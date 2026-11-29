@@ -74,6 +74,7 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.Phaser;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import okhttp3.HttpUrl;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
@@ -347,6 +348,30 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private Runnable previewTransitionLoaderTimeoutRunnable;
     private boolean previewTransitionLoaderRequested = false;
     private WebViewListener webViewStatsListener;
+    private final PageTransitionEventGate<HeldPluginEvent> pageTransitionEvents = new PageTransitionEventGate<>();
+    // Matches the reload dispatch wait. Only reached when the next page never starts.
+    private static final long PAGE_TRANSITION_PLUGIN_THREAD_HOLD_MS = 10000;
+    private volatile boolean pageTransitionListenerInstalled = false;
+
+    private static final class HeldPluginEvent {
+
+        final String eventName;
+        final JSObject data;
+        final boolean retainUntilConsumed;
+        final boolean forwardToUpdaterEvent;
+
+        HeldPluginEvent(
+            final String eventName,
+            final JSObject data,
+            final boolean retainUntilConsumed,
+            final boolean forwardToUpdaterEvent
+        ) {
+            this.eventName = eventName;
+            this.data = data;
+            this.retainUntilConsumed = retainUntilConsumed;
+            this.forwardToUpdaterEvent = forwardToUpdaterEvent;
+        }
+    }
 
     private static final class FireAndForgetPluginCall extends PluginCall {
 
@@ -787,15 +812,86 @@ public class CapacitorUpdaterPlugin extends Plugin {
     // through the three-argument overload.
     @Override
     protected void notifyListeners(final String eventName, final JSObject data) {
+        // A replay held during a page transition goes back to the retained queue, so the next
+        // page's listener receives it instead of the page being replaced.
+        if (this.pageTransitionEvents.offer(new HeldPluginEvent(eventName, data, true, false))) {
+            return;
+        }
         super.notifyListeners(eventName, data, false);
     }
 
     @Override
     protected void notifyListeners(final String eventName, final JSObject data, final boolean retainUntilConsumed) {
+        if (this.pageTransitionEvents.offer(new HeldPluginEvent(eventName, data, retainUntilConsumed, true))) {
+            return;
+        }
+        this.deliverPluginEvent(eventName, data, retainUntilConsumed, true);
+    }
+
+    private void deliverPluginEvent(
+        final String eventName,
+        final JSObject data,
+        final boolean retainUntilConsumed,
+        final boolean forwardToUpdaterEvent
+    ) {
         super.notifyListeners(eventName, data, retainUntilConsumed);
-        if (shouldForwardToUpdaterEvent(eventName)) {
+        if (forwardToUpdaterEvent && shouldForwardToUpdaterEvent(eventName)) {
             super.notifyListeners(UPDATER_EVENT, updaterEventPayload(eventName, data), retainUntilConsumed);
         }
+    }
+
+    private void releasePluginEventsHeldForPageTransition() {
+        this.pageTransitionEvents.release((event) ->
+            this.deliverPluginEvent(event.eventName, event.data, event.retainUntilConsumed, event.forwardToUpdaterEvent)
+        );
+    }
+
+    private void holdPluginTrafficForPageTransition() {
+        // Without the onPageStarted listener nothing would end the hold early.
+        if (!this.pageTransitionListenerInstalled || this.bridge == null || !this.pageTransitionEvents.hold()) {
+            return;
+        }
+        // Calls the outgoing page makes from now on queue behind this task on Capacitor's plugin
+        // thread, so they are answered only after that page's frame is gone.
+        this.bridge.execute(() -> {
+            if (!this.pageTransitionEvents.awaitPluginThreadRelease(PAGE_TRANSITION_PLUGIN_THREAD_HOLD_MS)) {
+                logger.warn("Next page did not start in time, resuming plugin calls");
+                this.releasePluginEventsHeldForPageTransition();
+            }
+        });
+    }
+
+    // Main thread, from onPageStarted. Capacitor has already dropped the outgoing page's listeners.
+    private void finishPageTransition() {
+        if (!this.pageTransitionEvents.isHolding()) {
+            return;
+        }
+        if (this.bridge == null) {
+            this.releasePluginEventsHeldForPageTransition();
+            return;
+        }
+        this.pageTransitionEvents.openPluginThread();
+        // This runs after the calls the outgoing page queued during the hold. Drop the listeners
+        // they added, then deliver held events so retained ones wait for the next page.
+        this.bridge.execute(() -> {
+            this.bridge.reset();
+            this.releasePluginEventsHeldForPageTransition();
+        });
+    }
+
+    private void installPageTransitionEventRelease() {
+        if (this.bridge == null || this.pageTransitionListenerInstalled) {
+            return;
+        }
+        this.pageTransitionListenerInstalled = true;
+        this.bridge.addWebViewListener(
+            new WebViewListener() {
+                @Override
+                public void onPageStarted(final android.webkit.WebView view) {
+                    CapacitorUpdaterPlugin.this.finishPageTransition();
+                }
+            }
+        );
     }
 
     @Override
@@ -1123,6 +1219,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
         this.reportPreviousAppExitReasons();
         this.reportPreviousWebViewRenderProcessGone();
         this.installWebViewStatsReporter();
+        // Bridge.Builder replaces the WebView listener list after plugins load, so a listener
+        // added here would be lost. Add it once the bridge is built.
+        new Handler(Looper.getMainLooper()).post(this::installPageTransitionEventRelease);
         // Downloads (including shake-menu / CapgoUpdater entry points) wait on this gate.
         this.implementation.downloadGate = this::waitForCleanupIfNeeded;
         // Always run async cleanup: delete obsolete bundles on native update (when enabled)
@@ -3687,6 +3786,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
         // Reject the previous document while the main-thread reload is still queued.
         final int generation = this.armReloadReadyGuard();
+        // Plugin traffic from here until the next page starts would go to the outgoing page.
+        this.holdPluginTrafficForPageTransition();
+        final AtomicBoolean pageLoadDispatched = new AtomicBoolean(false);
         final Object dispatchLock = new Object();
         final FutureTask<Void> dispatch = new FutureTask<>(() -> {
             final boolean guardArmed = this.stampReadyGenerationBeforeReload(generation);
@@ -3717,6 +3819,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 this.bridge.getLocalServer().hostFiles(path);
             }
             webView.loadUrl(targetUrl);
+            pageLoadDispatched.set(true);
             synchronized (this.readyGuardLock) {
                 this.liveReadyPage = new ReadyPageState(path, generation, guardArmed);
             }
@@ -3754,6 +3857,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
             }
             if (cancelled) {
                 this.restoreUndispatchedReadyGuard(generation);
+            }
+            if (!pageLoadDispatched.get()) {
+                // No page change is coming, so nothing else would release held events.
+                this.releasePluginEventsHeldForPageTransition();
             }
         }
         return false;

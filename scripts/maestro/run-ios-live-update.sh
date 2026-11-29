@@ -542,44 +542,22 @@ regex_contains_for_maestro() {
   printf '.*%s.*' "$(regex_escape_for_maestro "$1")"
 }
 
-run_core_assert() {
-  local label="$1"
-  local build_label="$2"
-  local scenario_line="$3"
-  local direct_update_line="$4"
-  local auto_update_enabled_line="$5"
-  local auto_update_available_line="$6"
-  local notify_ready_line="$7"
-  local current_source_line="$8"
-  local current_version_line="$9"
-  local summary_pattern=""
-  summary_pattern="$(edge_summary_pattern \
-    "$build_label" \
-    "$scenario_line" \
-    "$direct_update_line" \
-    "$auto_update_enabled_line" \
-    "$auto_update_available_line" \
-    "$notify_ready_line" \
-    "$current_source_line" \
-    "$current_version_line")"
-
-  run_flow \
-    "$label" \
-    "$ROOT_DIR/.maestro/ios/assert-live-update-summary.yaml" \
-    "SUMMARY_PATTERN=$summary_pattern"
-}
-
-run_on_launch_assert() {
-  local builtin_label="$1"
-  local builtin_version="$2"
-  local first_release="$3"
+# Direct update scenarios install the first release on launch, unless the download finishes
+# after the autoSplashscreen deadline. Then the plugin queues it (setNext) and installs it on
+# the next background, so the flow accepts both paths and requires the applied state at the end.
+run_direct_update_first_release_assert() {
+  local scenario_id="$1"
+  local direct_update_mode="$2"
+  local builtin_label="$3"
+  local builtin_version="$4"
+  local first_release="$5"
   local applied_pattern=""
   local queued_pattern=""
 
   applied_pattern="$(edge_summary_pattern \
     "Build label: $first_release" \
-    'Scenario: on-launch' \
-    'Direct update mode: onLaunch' \
+    "Scenario: $scenario_id" \
+    "Direct update mode: $direct_update_mode" \
     "$ASSERT_AUTO_UPDATE_ENABLED" \
     "$ASSERT_AUTO_UPDATE_AVAILABLE" \
     "Notify app ready: ok ($first_release)" \
@@ -588,8 +566,8 @@ run_on_launch_assert() {
     'Next bundle version: none')"
   queued_pattern="$(edge_summary_pattern \
     "Build label: $builtin_label" \
-    'Scenario: on-launch' \
-    'Direct update mode: onLaunch' \
+    "Scenario: $scenario_id" \
+    "Direct update mode: $direct_update_mode" \
     "$ASSERT_AUTO_UPDATE_ENABLED" \
     "$ASSERT_AUTO_UPDATE_AVAILABLE" \
     "Notify app ready: ok ($builtin_version)" \
@@ -599,8 +577,8 @@ run_on_launch_assert() {
     "Last completed download: $first_release")"
 
   run_flow \
-    'on-launch-first-release' \
-    "$ROOT_DIR/.maestro/ios/live-update-on-launch.yaml" \
+    "${scenario_id}-first-release" \
+    "$ROOT_DIR/.maestro/ios/live-update-direct-first-release.yaml" \
     "APPLIED_PATTERN=$applied_pattern" \
     "QUEUED_PATTERN=$queued_pattern"
 }
@@ -900,43 +878,16 @@ run_scenario() {
       run_combined_deferred_flow "$scenario_id" "$builtin_label" "$builtin_version" "$first_release"
       ;;
     always)
-      run_core_assert \
-        "${scenario_id}-first-release" \
-        "Build label: $first_release" \
-        'Scenario: always' \
-        'Direct update mode: always' \
-        "$ASSERT_AUTO_UPDATE_ENABLED" \
-        "$ASSERT_AUTO_UPDATE_AVAILABLE" \
-        "Notify app ready: ok ($first_release)" \
-        "$ASSERT_SOURCE_DOWNLOADED" \
-        "Current bundle version: $first_release"
+      run_direct_update_first_release_assert "$scenario_id" always "$builtin_label" "$builtin_version" "$first_release"
       ;;
     legacy-true)
-      run_core_assert \
-        "${scenario_id}-first-release" \
-        "Build label: $first_release" \
-        'Scenario: legacy-true' \
-        'Direct update mode: true' \
-        "$ASSERT_AUTO_UPDATE_ENABLED" \
-        "$ASSERT_AUTO_UPDATE_AVAILABLE" \
-        "Notify app ready: ok ($first_release)" \
-        "$ASSERT_SOURCE_DOWNLOADED" \
-        "Current bundle version: $first_release"
+      run_direct_update_first_release_assert "$scenario_id" true "$builtin_label" "$builtin_version" "$first_release"
       ;;
     at-install)
-      run_core_assert \
-        "${scenario_id}-first-release" \
-        "Build label: $first_release" \
-        'Scenario: at-install' \
-        'Direct update mode: atInstall' \
-        "$ASSERT_AUTO_UPDATE_ENABLED" \
-        "$ASSERT_AUTO_UPDATE_AVAILABLE" \
-        "Notify app ready: ok ($first_release)" \
-        "$ASSERT_SOURCE_DOWNLOADED" \
-        "Current bundle version: $first_release"
+      run_direct_update_first_release_assert "$scenario_id" atInstall "$builtin_label" "$builtin_version" "$first_release"
       ;;
     on-launch)
-      run_on_launch_assert "$builtin_label" "$builtin_version" "$first_release"
+      run_direct_update_first_release_assert "$scenario_id" onLaunch "$builtin_label" "$builtin_version" "$first_release"
       ;;
     manual-zip)
       run_flow "${scenario_id}-flow" "$ROOT_DIR/.maestro/ios/manual-zip-flow.yaml"

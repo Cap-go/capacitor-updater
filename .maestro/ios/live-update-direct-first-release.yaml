@@ -1,7 +1,8 @@
 appId: app.capgo.updater
 ---
 - launchApp
-# A download that finishes after the launch splash deadline must remain queued.
+# Direct update installs the first release on launch. A download that finishes after the
+# autoSplashscreen deadline is queued instead, and installs on the next background.
 - extendedWaitUntil:
     visible: '${APPLIED_PATTERN}|${QUEUED_PATTERN}'
     timeout: 120000
