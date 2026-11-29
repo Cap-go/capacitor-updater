@@ -14,7 +14,10 @@ ADB_STATE="device"
 PIDOF_RESULTS=()
 # The helper reads adb through command substitution, so the call count lives in a file, not a variable.
 PIDOF_CALLS_FILE="$(mktemp)"
-trap 'rm -f "$PIDOF_CALLS_FILE"' EXIT
+STATE_CALLS_FILE="$(mktemp)"
+# 1-based get-state call from which adb reports the device offline; empty keeps it online.
+OFFLINE_FROM_STATE_CALL=""
+trap 'rm -f "$PIDOF_CALLS_FILE" "$STATE_CALLS_FILE"' EXIT
 
 pidof_calls() {
   wc -l <"$PIDOF_CALLS_FILE" | tr -d ' '
@@ -24,7 +27,8 @@ run_adb_command() {
   shift
   case "$1" in
     get-state)
-      if [[ "$ADB_STATE" != "device" ]]; then
+      echo get-state >>"$STATE_CALLS_FILE"
+      if [[ "$ADB_STATE" != "device" ]] || { [[ -n "$OFFLINE_FROM_STATE_CALL" ]] && (($(wc -l <"$STATE_CALLS_FILE") >= OFFLINE_FROM_STATE_CALL)); }; then
         echo "error: device offline" >&2
         return 1
       fi
@@ -53,7 +57,9 @@ fail() {
 
 reset_case() {
   ADB_STATE="device"
+  OFFLINE_FROM_STATE_CALL=""
   : >"$PIDOF_CALLS_FILE"
+  : >"$STATE_CALLS_FILE"
   PIDOF_RESULTS=("$@")
 }
 
@@ -71,6 +77,10 @@ reset_case "" ""
 ADB_STATE="offline"
 if android_app_exited; then fail "an offline device was reported as an exited app"; fi
 [[ "$(pidof_calls)" -eq 0 ]] || fail "pidof ran on an offline device"
+
+reset_case "" ""
+OFFLINE_FROM_STATE_CALL=2
+if android_app_exited; then fail "adb dropping after the first state check was reported as an exited app"; fi
 
 crash_log="$(print_android_app_crash_log "always direct update applies on first launch" 2>&1)"
 [[ "$crash_log" == *"no longer running while waiting for: always direct update applies on first launch"* ]] ||

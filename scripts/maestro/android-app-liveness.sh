@@ -21,6 +21,11 @@ android_app_exited() {
     if [[ -n "${pid//[[:space:]]/}" ]]; then
       return 1
     fi
+    # No pid output can also mean adb dropped mid-check: only an online device confirms the app is gone.
+    state="$(run_adb_command "$ADB_COMMAND_TIMEOUT_SECONDS" get-state 2>/dev/null | tr -d '\r' || true)"
+    if [[ "$state" != "device" ]]; then
+      return 1
+    fi
     if [[ $check -eq 1 ]]; then
       sleep "${CAPGO_MAESTRO_APP_EXIT_RECHECK_SECONDS:-1}"
     fi
