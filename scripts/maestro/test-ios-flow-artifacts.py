@@ -22,6 +22,7 @@ IOS_MAESTRO_ENV=(env)
 MAESTRO_WORKSPACE_CONFIG=fake-config
 SIMULATOR_ID=fake-device
 APP_ID=fake-app
+XCTEST_RUNNER_LOG_DIR="$ARTIFACT_DIR/xctest-runner-logs"
 run_with_timeout() {
   local report='' debug=''
   shift
@@ -34,6 +35,9 @@ run_with_timeout() {
   done
   mkdir -p "$debug"
   printf 'attempt %s\n' "$attempt" > "$debug/maestro.log"
+  mkdir -p "$XCTEST_RUNNER_LOG_DIR"
+  command sleep 0.05  # file times are coarse: write the runner log after the attempt's start marker
+  printf 'runner attempt %s\n' "$attempt" > "$XCTEST_RUNNER_LOG_DIR/xctest_runner_2026-11-29_19093${attempt}.log"
   echo "output attempt $attempt"
   if [[ "$attempt" == 2 && "$TEST_END" == cancel ]]; then
     kill -TERM "$$"
@@ -76,7 +80,8 @@ class IOSFlowArtifactTests(unittest.TestCase):
 
     def run_flow(self, ending='pass', count=1):
         return self.run_shell(
-            FLOW_FIXTURE + runner_function('report_maestro_startup') + runner_function('run_flow')
+            FLOW_FIXTURE + runner_function('report_maestro_startup') + runner_function('report_xctest_runner_startup')
+            + runner_function('keep_xctest_runner_logs') + runner_function('run_flow')
             + '\nrun_flow legacy-true-first-release fake-flow\n' * count,
             ending,
         )
@@ -96,6 +101,50 @@ class IOSFlowArtifactTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assert_failed_evidence()
         self.assertEqual(len(list(self.results.rglob('junit.xml'))), 2)
+        runner_logs = sorted(
+            (path.parent.parent.name.split('.')[0], path.read_text())
+            for path in self.results.rglob('xctest_runner_*.log')
+        )
+        self.assertEqual(runner_logs, [('attempt-1', 'runner attempt 1\n'), ('attempt-2', 'runner attempt 2\n')])
+
+    def test_xctest_runner_report_shows_where_the_driver_stopped(self):
+        log = self.root / 'xctest_runner_2026-11-29_190932.log'
+        log.write_text(
+            '2026-11-29 19:09:51.686372-0800 maestro-driver-iosUITests-Runner[1:2] [Default] Running tests...\n'
+            "Test Suite 'Selected tests' started at 2026-11-29 19:10:44.947.\n"
+            '2026-11-29 19:10:46.214733-0800 maestro-driver-iosUITests-Runner[1:3] [FlyingFox] starting server 127.0.0.1:7001\n'
+        )
+        result = self.run_shell(runner_function('report_xctest_runner_startup') + f'report_xctest_runner_startup "{log}"\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            result.stdout,
+            f'Maestro iOS driver ({log.name}): runner launched 19s, test suite started 72s, driver server started 74s\n',
+        )
+        log.write_text('2026-11-29 19:09:51.686372-0800 maestro-driver-iosUITests-Runner[1:2] [Default] Running tests...\n')
+        stopped = self.run_shell(runner_function('report_xctest_runner_startup') + f'report_xctest_runner_startup "{log}"\n')
+        self.assertEqual(
+            stopped.stdout,
+            f'Maestro iOS driver ({log.name}): runner launched 19s, test suite started not seen\n',
+        )
+
+    def test_keep_xctest_runner_logs_copies_only_logs_after_the_marker(self):
+        logs = self.root / 'runner-logs'
+        logs.mkdir()
+        old = logs / 'xctest_runner_2026-11-29_080000.log'
+        old.write_text('old\n')
+        os.utime(old, (1, 1))
+        result = self.run_shell(
+            f'XCTEST_RUNNER_LOG_DIR="{logs}"\n' + runner_function('report_xctest_runner_startup')
+            + runner_function('keep_xctest_runner_logs') + f'''
+touch "{self.root}/marker"
+printf 'new\\n' > "{logs}/xctest_runner_2026-11-29_190932.log"
+touch -d '+5 seconds' "{logs}/xctest_runner_2026-11-29_190932.log" 2>/dev/null || touch -A 05 "{logs}/xctest_runner_2026-11-29_190932.log"
+keep_xctest_runner_logs "{self.root}/marker" "{self.root}/debug"
+keep_xctest_runner_logs "{self.root}/missing-marker" "{self.root}/debug-missing"
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sorted(p.name for p in (self.root / 'debug').iterdir()), ['xctest_runner_2026-11-29_190932.log'])
+        self.assertFalse((self.root / 'debug-missing').exists())
 
     def test_cancelled_retry_keeps_first_failure_and_partial_log(self):
         result = self.run_flow('cancel')

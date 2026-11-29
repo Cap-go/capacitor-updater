@@ -174,6 +174,59 @@ report_maestro_startup() {
   ' "$debug_log" || true
 }
 
+XCTEST_RUNNER_LOG_DIR="${CAPGO_MAESTRO_XCTEST_RUNNER_LOG_DIR:-$HOME/Library/Logs/maestro/xctest_runner_logs}"
+
+# Copies the XCTest driver logs Maestro wrote after the marker file into the flow's debug dir.
+keep_xctest_runner_logs() {
+  local marker="$1"
+  local debug_dir="$2"
+  local runner_log=""
+
+  [[ -d "$XCTEST_RUNNER_LOG_DIR" && -f "$marker" ]] || return 0
+  mkdir -p "$debug_dir"
+  while IFS= read -r runner_log; do
+    cp "$runner_log" "$debug_dir/" || true
+    report_xctest_runner_startup "$runner_log"
+  done < <(find "$XCTEST_RUNNER_LOG_DIR" -type f -name 'xctest_runner_*.log' -newer "$marker" 2>/dev/null | sort)
+  return 0
+}
+
+# Prints when Maestro's XCTest driver reached each startup step, counted from the xcodebuild start
+# (the log file name), so a driver that is not ready in time shows where it stopped.
+report_xctest_runner_startup() {
+  python3 - "$1" <<'PY' || true
+import datetime
+import pathlib
+import re
+import sys
+
+path = pathlib.Path(sys.argv[1])
+name = re.match(r"xctest_runner_(\d{4}-\d{2}-\d{2}_\d{6})\.log$", path.name)
+if not name:
+    sys.exit(0)
+start = datetime.datetime.strptime(name.group(1), "%Y-%m-%d_%H%M%S")
+steps = [
+    ("runner launched", re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\.\d+\S* .*Running tests\.\.\.")),
+    ("test suite started", re.compile(r"^Test Suite 'Selected tests' started at (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")),
+    ("driver server started", re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\.\d+\S* .*\[FlyingFox\] starting server")),
+]
+found = {}
+for line in path.read_text(errors="replace").splitlines():
+    for label, pattern in steps:
+        match = pattern.match(line)
+        if label not in found and match:
+            found[label] = datetime.datetime.strptime(match.group(1), "%Y-%m-%d %H:%M:%S")
+parts = []
+for label, _ in steps:
+    if label in found:
+        parts.append(f"{label} {(found[label] - start).total_seconds():.0f}s")
+    else:
+        parts.append(f"{label} not seen")
+        break
+print(f"Maestro iOS driver ({path.name}): " + ", ".join(parts))
+PY
+}
+
 cleanup() {
   rm -rf "$IOS_MAESTRO_BIN_DIR"
 
@@ -530,6 +583,7 @@ run_flow() {
     output_file="$flow_results_dir/console.log"
 
     echo "Running iOS Maestro flow: ${label} (attempt ${attempt}/${MAESTRO_TEST_RETRIES})"
+    touch "$flow_results_dir/.maestro-started"
 
     set +e
     if ((${#maestro_args[@]} > 0)); then
@@ -563,6 +617,7 @@ run_flow() {
     status=${PIPESTATUS[0]}
     set -e
     report_maestro_startup "$flow_results_dir/debug/maestro.log"
+    keep_xctest_runner_logs "$flow_results_dir/.maestro-started" "$flow_results_dir/debug"
 
     if [[ $status -eq 0 ]]; then
       return 0
