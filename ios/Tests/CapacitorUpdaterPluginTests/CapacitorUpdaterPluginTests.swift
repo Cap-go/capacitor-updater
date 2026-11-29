@@ -10,12 +10,17 @@ private func channelSelfTestURL() throws -> URL {
 
 private func persistDefaultChannelTestUpdater(defaultChannel: String) -> ChannelRequestCapgoUpdater {
     let updater = ChannelRequestCapgoUpdater()
-    updater.setLogger(Logger(withTag: "TestLogger"))
+    updater.setLogger(Logger.quietForTests())
     updater.defaultChannel = defaultChannel
     return updater
 }
 
 private class TestableCapacitorUpdaterPlugin: CapacitorUpdaterPlugin {
+    override init() {
+        super.init()
+        useQuietTestLogger()
+    }
+
     private(set) var notifiedEventNames: [String] = []
     private(set) var notifiedEventPayloads: [String: [String: Any]] = [:]
     private(set) var notifiedEventRetainValues: [String: Bool] = [:]
@@ -48,6 +53,11 @@ private class TestableCapacitorUpdaterPlugin: CapacitorUpdaterPlugin {
 }
 
 private final class RealSendReadyCapacitorUpdaterPlugin: CapacitorUpdaterPlugin {
+    override init() {
+        super.init()
+        useQuietTestLogger()
+    }
+
     private let eventLock = NSLock()
     private var _notifiedEventNames: [String] = []
     private var _notifiedEventPayloads: [String: [String: Any]] = [:]
@@ -641,7 +651,7 @@ class CapacitorUpdaterTests: XCTestCase {
         testPlugin.implementation = freshDownloadImplementation
         testPlugin.setAutoUpdateModeForTesting("onlyDownload")
         testPlugin.setUpdateUrlForTesting("https://example.com/channel")
-        CryptoCipher.setLogger(Logger(withTag: "TestLogger"))
+        CryptoCipher.setLogger(Logger.quietForTests())
 
         return (testPlugin, freshDownloadImplementation)
     }
@@ -666,7 +676,7 @@ class CapacitorUpdaterTests: XCTestCase {
         testPlugin.implementation = implementation
         testPlugin.setAutoUpdateModeForTesting("atBackground")
         testPlugin.setUpdateUrlForTesting("https://example.com/channel")
-        CryptoCipher.setLogger(Logger(withTag: "TestLogger"))
+        CryptoCipher.setLogger(Logger.quietForTests())
 
         return (testPlugin, implementation)
     }
@@ -683,7 +693,7 @@ class CapacitorUpdaterTests: XCTestCase {
     }
 
     private func makeDelayUpdateUtils() throws -> DelayUpdateUtils {
-        let logger = Logger(withTag: "TestLogger")
+        let logger = Logger.quietForTests()
         let version = try CapgoSemanticVersion("1.0.0")
         return DelayUpdateUtils(currentVersionNative: version, logger: logger)
     }
@@ -1128,7 +1138,7 @@ class CapacitorUpdaterTests: XCTestCase {
 
     func testSetChannelRejectsNonSuccessStatusWithoutPersistingDefaultChannel() throws {
         let updater = ChannelRequestCapgoUpdater()
-        updater.setLogger(Logger(withTag: "TestLogger"))
+        updater.setLogger(Logger.quietForTests())
         updater.channelUrl = channelSelfTestURLString
         updater.defaultChannel = "stable"
 
@@ -1160,7 +1170,7 @@ class CapacitorUpdaterTests: XCTestCase {
 
     func testUnsetChannelClearsOverrideWhenAllowed() {
         let updater = CapgoUpdater()
-        updater.setLogger(Logger(withTag: "TestLogger"))
+        updater.setLogger(Logger.quietForTests())
         updater.defaultChannel = "beta"
 
         let defaultsKey = "CapacitorUpdaterTests.defaultChannel.\(UUID().uuidString)"
@@ -1186,7 +1196,7 @@ class CapacitorUpdaterTests: XCTestCase {
 
     func testUnsetChannelRejectsWhenDisabledByConfig() {
         let updater = CapgoUpdater()
-        updater.setLogger(Logger(withTag: "TestLogger"))
+        updater.setLogger(Logger.quietForTests())
         updater.defaultChannel = "beta"
 
         let defaultsKey = "CapacitorUpdaterTests.defaultChannel.\(UUID().uuidString)"
@@ -1516,7 +1526,7 @@ class CapacitorUpdaterTests: XCTestCase {
 
     func testGetChannelPersistsServerChannelAsDefaultChannel() throws {
         let updater = ChannelRequestCapgoUpdater()
-        updater.setLogger(Logger(withTag: "TestLogger"))
+        updater.setLogger(Logger.quietForTests())
         updater.channelUrl = channelSelfTestURLString
 
         let channelURL = try channelSelfTestURL()
@@ -1540,7 +1550,7 @@ class CapacitorUpdaterTests: XCTestCase {
 
     func testGetChannelDoesNotPersistBuiltinVersionNameAsDefaultChannel() {
         let updater = ChannelRequestCapgoUpdater()
-        updater.setLogger(Logger(withTag: "TestLogger"))
+        updater.setLogger(Logger.quietForTests())
         updater.defaultChannel = "stable"
 
         let defaultsKey = "CapacitorUpdaterTests.defaultChannel.\(UUID().uuidString)"
@@ -1556,7 +1566,7 @@ class CapacitorUpdaterTests: XCTestCase {
 
     func testGetChannelDoesNotPersistDefaultStatusChannel() throws {
         let updater = ChannelRequestCapgoUpdater()
-        updater.setLogger(Logger(withTag: "TestLogger"))
+        updater.setLogger(Logger.quietForTests())
         updater.channelUrl = channelSelfTestURLString
         updater.defaultChannel = ""
 
@@ -3048,7 +3058,7 @@ class CapacitorUpdaterTests: XCTestCase {
 
     private func makeSplashTimeoutPlugin(mode: String = "onLaunch") throws -> (SplashTimeoutCapacitorUpdaterPlugin, SplashTimeoutCapgoUpdater) {
         clearDelayStorage()
-        CryptoCipher.setLogger(Logger(withTag: "TestLogger"))
+        CryptoCipher.setLogger(Logger.quietForTests())
         let implementation = SplashTimeoutCapgoUpdater()
         implementation.currentBundleValue = makeOnlyDownloadBundle(id: "current-id", version: "1.0.0", status: .SUCCESS)
         implementation.latestResponse = makeOnlyDownloadLatest()
@@ -3284,6 +3294,12 @@ class CapacitorUpdaterTests: XCTestCase {
     }
 
     // MARK: - Logger Tests
+
+    /// Test plugins log errors only: info lines block the test thread when xcodebuild drains the output pipe late.
+    func testTestPluginsLogErrorsOnly() {
+        XCTAssertEqual(TestableCapacitorUpdaterPlugin().logger.level, .error)
+        XCTAssertEqual(Logger.quietForTests().level, .error)
+    }
 
     func testLoggerInitialization() {
         let logger = Logger(withTag: "TestTag")
@@ -3573,7 +3589,7 @@ class CapacitorUpdaterTests: XCTestCase {
 
     func testDeleteRejectsPathTraversalOutsideBundleRoot() throws {
         let updater = CapgoUpdater()
-        updater.setLogger(Logger(withTag: "TestLogger"))
+        updater.setLogger(Logger.quietForTests())
 
         let deleted = updater.delete(id: "../outside-target", removeInfo: true)
 
@@ -3582,7 +3598,7 @@ class CapacitorUpdaterTests: XCTestCase {
 
     func testDeleteRemovesLegitimateInSandboxBundle() throws {
         let updater = CapgoUpdater()
-        updater.setLogger(Logger(withTag: "TestLogger"))
+        updater.setLogger(Logger.quietForTests())
         let bundleId = "sandbox-\(UUID().uuidString)"
         let bundleDir = try updater.getBundleDirectory(id: bundleId)
         try FileManager.default.createDirectory(at: bundleDir, withIntermediateDirectories: true)
@@ -3607,7 +3623,7 @@ class CapacitorUpdaterTests: XCTestCase {
 
     func testDeleteRejectsDotBundleId() throws {
         let updater = CapgoUpdater()
-        updater.setLogger(Logger(withTag: "TestLogger"))
+        updater.setLogger(Logger.quietForTests())
 
         XCTAssertFalse(updater.delete(id: ".", removeInfo: true))
     }
