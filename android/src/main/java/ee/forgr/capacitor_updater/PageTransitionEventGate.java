@@ -81,11 +81,20 @@ final class PageTransitionEventGate<T> {
         }
     }
 
-    /** Call right before the reload with this id dispatches its page load. */
+    /**
+     * Call right before the reload with this id dispatches its page load. A reload that was taken
+     * over in this hold records that its page is on its way, without becoming the owner. Ids from
+     * an ended hold are ignored.
+     */
     void markDispatched(final long id) {
         synchronized (lock) {
-            if (holding && holdId == id) {
+            if (!holding) {
+                return;
+            }
+            if (holdId == id) {
                 ownerDispatched = true;
+            } else if (id >= firstHoldIdOfSession && id < holdId) {
+                supersededDispatchPending = true;
             }
         }
     }

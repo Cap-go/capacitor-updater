@@ -412,7 +412,17 @@ import UIKit
             }
         }
     }
-    private let networkResponseQueue = DispatchQueue(label: "ee.forgr.capacitor-updater.network-response", qos: .utility)
+    /// Completion hop for callers that block on a semaphore until the response arrives. It runs at the
+    /// waiting thread's QoS: a fixed utility hop queues behind busier higher QoS work while a user initiated
+    /// caller waits on it, because a semaphore does not donate priority (Xcode flags it as a priority inversion).
+    func networkResponseQueue() -> DispatchQueue {
+        let callerClass = DispatchQoS.QoSClass(rawValue: qos_class_self()) ?? .unspecified
+        let qosClass: DispatchQoS.QoSClass = callerClass == .unspecified ? .utility : callerClass
+        return DispatchQueue(
+            label: "ee.forgr.capacitor-updater.network-response",
+            qos: DispatchQoS(qosClass: qosClass, relativePriority: 0)
+        )
+    }
 
     public var notifyDownloadRaw: (String, Int, Bool, BundleInfo?) -> Void = { _, _, _, _  in }
     public func notifyDownload(id: String, percent: Int, ignoreMultipleOfTen: Bool = false, bundle: BundleInfo? = nil) {
@@ -469,7 +479,8 @@ import UIKit
         var responseData: Data?
         var httpResponse: HTTPURLResponse?
         var requestError: Error?
-        let dataTask = self.startDataTask(request, completionQueue: self.networkResponseQueue) { data, response, error in
+        let responseQueue = self.networkResponseQueue()
+        let dataTask = self.startDataTask(request, completionQueue: responseQueue) { data, response, error in
             responseData = data
             httpResponse = response
             requestError = error
@@ -526,6 +537,7 @@ import UIKit
         var requestError: Error?
         var interruptedResumeData: Data?
         let temporaryDownloadURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let responseQueue = self.networkResponseQueue()
         let completion: (URL?, URLResponse?, Error?) -> Void = { location, response, error in
             // URLSession deletes `location` once this handler returns, so move it synchronously here.
             var movedFileURL: URL?
@@ -550,7 +562,7 @@ import UIKit
                 }
             }
             let taskResponse = response as? HTTPURLResponse
-            self.networkResponseQueue.async {
+            responseQueue.async {
                 tempFileURL = movedFileURL
                 httpResponse = taskResponse
                 requestError = resultError

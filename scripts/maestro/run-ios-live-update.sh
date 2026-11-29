@@ -119,8 +119,8 @@ ios_maestro_path() {
 
   IFS=':' read -r -a entries <<< "$PATH"
   for entry in "${entries[@]}"; do
-    if [[ -n "${ANDROID_HOME:-}" && "$entry" == "${ANDROID_HOME%/}"* ]] ||
-      [[ -n "${ANDROID_SDK_ROOT:-}" && "$entry" == "${ANDROID_SDK_ROOT%/}"* ]] ||
+    if [[ -n "${ANDROID_HOME:-}" && ( "$entry" == "${ANDROID_HOME%/}" || "$entry" == "${ANDROID_HOME%/}/"* ) ]] ||
+      [[ -n "${ANDROID_SDK_ROOT:-}" && ( "$entry" == "${ANDROID_SDK_ROOT%/}" || "$entry" == "${ANDROID_SDK_ROOT%/}/"* ) ]] ||
       [[ "$entry" == */platform-tools || "$entry" == */platform-tools/ ]]; then
       continue
     fi

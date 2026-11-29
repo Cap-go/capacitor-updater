@@ -86,6 +86,34 @@ public class PageTransitionEventGateTest {
     }
 
     @Test
+    public void supersededReloadDispatchingAfterTakeoverKeepsTheHoldForItsPage() {
+        final PageTransitionEventGate<String> gate = new PageTransitionEventGate<>();
+        final long first = gate.hold();
+        final long second = gate.hold();
+        gate.markDispatched(first);
+        gate.offer("set");
+        final List<String> delivered = new ArrayList<>();
+        assertFalse(gate.releaseUndispatched(second, delivered::add));
+        assertTrue("the first reload's page is still on its way", gate.isHolding());
+        assertTrue(delivered.isEmpty());
+        assertFalse("its task stays parked", gate.awaitPluginThreadRelease(first, 50));
+        assertEquals(second, gate.pageStarted());
+        assertTrue(gate.release(second, delivered::add));
+        assertEquals(Collections.singletonList("set"), delivered);
+    }
+
+    @Test
+    public void dispatchFromAnEndedHoldDoesNotKeepALaterHold() {
+        final PageTransitionEventGate<String> gate = new PageTransitionEventGate<>();
+        final long first = gate.hold();
+        assertTrue(gate.release(first, (event) -> {}));
+        final long second = gate.hold();
+        gate.markDispatched(first);
+        assertTrue("a marker from an ended hold must not keep this one", gate.releaseUndispatched(second, (event) -> {}));
+        assertFalse(gate.isHolding());
+    }
+
+    @Test
     public void undispatchedReloadWithNothingPendingEndsTheHold() {
         final PageTransitionEventGate<String> gate = new PageTransitionEventGate<>();
         final long hold = gate.hold();

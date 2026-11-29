@@ -748,6 +748,31 @@ final class NetworkTransportTests: XCTestCase {
         return request
     }
 
+    /// performRequest and performDownloadRequest block their caller until the URLSession completion hops to
+    /// this queue. The hop is submitted from a URLSession thread, so it must still run at the waiting caller's
+    /// QoS: at utility it starved behind busy higher QoS work and pushed downloads past their wait budget.
+    func testNetworkResponseHopRunsAtTheWaitingCallersQoS() throws {
+        let updater = makeUpdater()
+        let observed = expectation(description: "hop ran")
+        let lock = NSLock()
+        var hopClass: DispatchQoS.QoSClass = .unspecified
+        DispatchQueue.global(qos: .userInitiated).async {
+            let responseQueue = updater.networkResponseQueue()
+            DispatchQueue.global(qos: .utility).async {
+                responseQueue.async {
+                    lock.lock()
+                    hopClass = DispatchQoS.QoSClass(rawValue: qos_class_self()) ?? .unspecified
+                    lock.unlock()
+                    observed.fulfill()
+                }
+            }
+        }
+        wait(for: [observed], timeout: 5)
+        lock.lock()
+        defer { lock.unlock() }
+        XCTAssertEqual(hopClass, .userInitiated)
+    }
+
     func testPerformRequestReturnsBodyStatusAndSendsUserAgent() throws {
         server.respond { _ in .init(status: 200, body: Data("{\"ok\":true}".utf8), headers: ["Content-Type": "application/json"]) }
         let updater = makeUpdater()
