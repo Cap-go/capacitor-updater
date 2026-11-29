@@ -109,7 +109,70 @@ maestro_runtime_js() {
   node "$@"
 }
 
+# Maestro lists every Android device before each iOS run (avdmanager list avd, adb start-server,
+# emulator -list-avds) whenever it can reach an Android SDK. On macOS CI runners that cold probe
+# took 30-90 s of every iOS job, so iOS runs hide the Android SDK from Maestro.
+ios_maestro_path() {
+  local entry=""
+  local filtered=""
+  local -a entries=()
+
+  IFS=':' read -r -a entries <<< "$PATH"
+  for entry in "${entries[@]}"; do
+    if [[ -n "${ANDROID_HOME:-}" && "$entry" == "${ANDROID_HOME%/}"* ]] ||
+      [[ -n "${ANDROID_SDK_ROOT:-}" && "$entry" == "${ANDROID_SDK_ROOT%/}"* ]] ||
+      [[ "$entry" == */platform-tools || "$entry" == */platform-tools/ ]]; then
+      continue
+    fi
+    filtered="${filtered:+$filtered:}$entry"
+  done
+  printf '%s\n' "$filtered"
+}
+
+IOS_MAESTRO_ENV=(env -u ANDROID_HOME -u ANDROID_SDK_ROOT "PATH=$(ios_maestro_path)")
+
+# Maestro also asks devicectl for physical devices; its first call on a fresh runner is slow,
+# so warm it up while the app installs instead of inside the first Maestro run.
+DEVICECTL_WARMUP_PID=""
+warm_up_devicectl() {
+  (
+    started=$SECONDS
+    output_file="$(mktemp "${TMPDIR:-/tmp}/capgo-devicectl.XXXXXX")"
+    xcrun devicectl --json-output "$output_file" list devices >/dev/null 2>&1 || true
+    rm -f "$output_file"
+    echo "devicectl warm-up finished in $((SECONDS - started))s."
+  ) &
+  DEVICECTL_WARMUP_PID=$!
+}
+
+# Prints how long Maestro spent before selecting the device and before the first flow step.
+report_maestro_startup() {
+  local debug_log="$1"
+
+  [[ -f "$debug_log" ]] || return 0
+  awk '
+    function seconds(stamp, parts) {
+      split(stamp, parts, ":")
+      return parts[1] * 3600 + parts[2] * 60 + parts[3]
+    }
+    NR == 1 { start = seconds($1) }
+    !selected && /Selected device/ { selected = seconds($1) }
+    !flow && /Running flow/ { flow = seconds($1) }
+    END {
+      if (start && selected) {
+        printf "Maestro startup: device selection %.0fs", selected - start
+        if (flow) printf ", first flow step %.0fs", flow - start
+        printf "\n"
+      }
+    }
+  ' "$debug_log" || true
+}
+
 cleanup() {
+  if [[ -n "$DEVICECTL_WARMUP_PID" ]] && kill -0 "$DEVICECTL_WARMUP_PID" >/dev/null 2>&1; then
+    kill "$DEVICECTL_WARMUP_PID" >/dev/null 2>&1 || true
+  fi
+
   if [[ -n "$SERVER_PID" ]] && kill -0 "$SERVER_PID" >/dev/null 2>&1; then
     kill "$SERVER_PID" >/dev/null 2>&1 || true
     wait "$SERVER_PID" 2>/dev/null || true
@@ -467,7 +530,7 @@ run_flow() {
     set +e
     if ((${#maestro_args[@]} > 0)); then
       run_with_timeout "$MAESTRO_TIMEOUT_SECONDS" \
-        maestro test \
+        "${IOS_MAESTRO_ENV[@]}" maestro test \
           --config "$MAESTRO_WORKSPACE_CONFIG" \
           -p ios \
           --device "$SIMULATOR_ID" \
@@ -481,7 +544,7 @@ run_flow() {
           --test-output-dir "$flow_results_dir/artifacts" 2>&1 | tee "$output_file"
     else
       run_with_timeout "$MAESTRO_TIMEOUT_SECONDS" \
-        maestro test \
+        "${IOS_MAESTRO_ENV[@]}" maestro test \
           --config "$MAESTRO_WORKSPACE_CONFIG" \
           -p ios \
           --device "$SIMULATOR_ID" \
@@ -495,6 +558,7 @@ run_flow() {
     fi
     status=${PIPESTATUS[0]}
     set -e
+    report_maestro_startup "$flow_results_dir/debug/maestro.log"
 
     if [[ $status -eq 0 ]]; then
       return 0
@@ -1043,6 +1107,7 @@ rm -rf -- "$RESULTS_DIR"
 mkdir -p "$RESULTS_DIR"
 
 echo "Using iOS device server URL: $DEVICE_SERVER_URL"
+warm_up_devicectl
 
 if [[ "${CAPGO_MAESTRO_IOS_SKIP_BOOT:-0}" == "1" ]]; then
   xcrun simctl boot "$SIMULATOR_ID" >/dev/null 2>&1 || true

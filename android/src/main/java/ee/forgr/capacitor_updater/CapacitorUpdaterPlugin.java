@@ -18,6 +18,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -840,26 +841,29 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
     }
 
-    private void releasePluginEventsHeldForPageTransition(final long hold) {
-        this.pageTransitionEvents.release(hold, (event) ->
-            this.deliverPluginEvent(event.eventName, event.data, event.retainUntilConsumed, event.forwardToUpdaterEvent)
-        );
+    private void deliverHeldPluginEvent(final HeldPluginEvent event) {
+        this.deliverPluginEvent(event.eventName, event.data, event.retainUntilConsumed, event.forwardToUpdaterEvent);
     }
 
-    /** Returns the id of the hold this call started, or NO_HOLD when it started none. */
+    private void releasePluginEventsHeldForPageTransition(final long hold) {
+        this.pageTransitionEvents.release(hold, this::deliverHeldPluginEvent);
+    }
+
+    /**
+     * Returns the id of the hold this reload owns, or NO_HOLD when it holds nothing. A reload that
+     * starts while another one holds takes the hold over, so it stays until this reload's page starts.
+     */
     private long holdPluginTrafficForPageTransition() {
         // Without the onPageStarted listener nothing would end the hold early.
         if (!this.pageTransitionListenerInstalled || this.bridge == null) {
             return PageTransitionEventGate.NO_HOLD;
         }
         final long hold = this.pageTransitionEvents.hold();
-        if (hold == PageTransitionEventGate.NO_HOLD) {
-            return hold;
-        }
+        final long deadline = SystemClock.uptimeMillis() + PAGE_TRANSITION_PLUGIN_THREAD_HOLD_MS;
         // Calls the outgoing page makes from now on queue behind this task on Capacitor's plugin
         // thread, so they are answered only after that page's frame is gone.
         this.bridge.execute(() -> {
-            if (!this.pageTransitionEvents.awaitPluginThreadRelease(PAGE_TRANSITION_PLUGIN_THREAD_HOLD_MS)) {
+            if (!this.pageTransitionEvents.awaitPluginThreadRelease(hold, deadline - SystemClock.uptimeMillis())) {
                 logger.warn("Next page did not start in time, resuming plugin calls");
                 this.releasePluginEventsHeldForPageTransition(hold);
             }
@@ -869,7 +873,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     // Main thread, from onPageStarted. Capacitor has already dropped the outgoing page's listeners.
     private void finishPageTransition() {
-        final long hold = this.pageTransitionEvents.activeHold();
+        // NO_HOLD also when this is the page of a reload that a newer reload took over.
+        final long hold = this.pageTransitionEvents.pageStarted();
         if (hold == PageTransitionEventGate.NO_HOLD) {
             return;
         }
@@ -877,7 +882,6 @@ public class CapacitorUpdaterPlugin extends Plugin {
             this.releasePluginEventsHeldForPageTransition(hold);
             return;
         }
-        this.pageTransitionEvents.openPluginThread(hold);
         // This runs after the calls the outgoing page queued during the hold. Drop the listeners
         // they added, then deliver held events so retained ones wait for the next page.
         this.bridge.execute(() -> {
@@ -3825,6 +3829,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             } else {
                 this.bridge.getLocalServer().hostFiles(path);
             }
+            this.pageTransitionEvents.markDispatched(pageTransitionHold);
             webView.loadUrl(targetUrl);
             pageLoadDispatched.set(true);
             synchronized (this.readyGuardLock) {
@@ -3866,9 +3871,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 this.restoreUndispatchedReadyGuard(generation);
             }
             if (!pageLoadDispatched.get() && pageTransitionHold != PageTransitionEventGate.NO_HOLD) {
-                // No page change is coming from this reload, so release the hold it started. A
-                // hold another reload started stays until that reload's page starts.
-                this.releasePluginEventsHeldForPageTransition(pageTransitionHold);
+                // No page change is coming from this reload. End its hold, unless the page of a
+                // reload it took over is still on its way; that page start ends it instead.
+                this.pageTransitionEvents.releaseUndispatched(pageTransitionHold, this::deliverHeldPluginEvent);
             }
         }
         return false;

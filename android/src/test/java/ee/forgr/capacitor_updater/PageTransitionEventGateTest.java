@@ -37,12 +37,10 @@ public class PageTransitionEventGateTest {
     }
 
     @Test
-    public void holdReportsOnlyTheCallThatStartedIt() {
+    public void everyHoldGetsItsOwnId() {
         final PageTransitionEventGate<String> gate = new PageTransitionEventGate<>();
         final long first = gate.hold();
         assertNotEquals(PageTransitionEventGate.NO_HOLD, first);
-        assertEquals(PageTransitionEventGate.NO_HOLD, gate.hold());
-        assertEquals(first, gate.activeHold());
         assertTrue(gate.release(first, (event) -> {}));
         assertEquals(PageTransitionEventGate.NO_HOLD, gate.activeHold());
         final long second = gate.hold();
@@ -51,18 +49,61 @@ public class PageTransitionEventGateTest {
     }
 
     @Test
-    public void callerThatStartedNoHoldCannotReleaseTheActiveOne() {
+    public void overlappingReloadTakesOverAndOnlyItsPageEndsTheHold() {
         final PageTransitionEventGate<String> gate = new PageTransitionEventGate<>();
-        final long owner = gate.hold();
-        final long other = gate.hold();
+        final long first = gate.hold();
+        gate.markDispatched(first);
+        final long second = gate.hold();
+        assertNotEquals(first, second);
+        assertEquals(second, gate.activeHold());
         gate.offer("set");
-        final List<String> delivered = new ArrayList<>();
-        assertFalse(gate.release(other, delivered::add));
+
+        // The first reload's page starts before the second reload dispatched: keep holding.
+        assertEquals(PageTransitionEventGate.NO_HOLD, gate.pageStarted());
+        assertFalse("the first reload can no longer end the hold", gate.release(first, (event) -> {}));
         assertTrue(gate.isHolding());
         assertTrue(gate.offer("appReady"));
-        assertEquals(Collections.emptyList(), delivered);
-        assertTrue(gate.release(owner, delivered::add));
+
+        gate.markDispatched(second);
+        final List<String> delivered = new ArrayList<>();
+        assertEquals(second, gate.pageStarted());
+        assertTrue(gate.release(second, delivered::add));
         assertEquals(Arrays.asList("set", "appReady"), delivered);
+        assertFalse(gate.isHolding());
+    }
+
+    @Test
+    public void undispatchedTakeoverLeavesTheHoldToThePendingPage() {
+        final PageTransitionEventGate<String> gate = new PageTransitionEventGate<>();
+        final long first = gate.hold();
+        gate.markDispatched(first);
+        final long second = gate.hold();
+        assertFalse(gate.releaseUndispatched(second, (event) -> {}));
+        assertTrue("the first reload's page has not started yet", gate.isHolding());
+        assertEquals(second, gate.pageStarted());
+        assertTrue(gate.release(second, (event) -> {}));
+        assertFalse(gate.isHolding());
+    }
+
+    @Test
+    public void undispatchedReloadWithNothingPendingEndsTheHold() {
+        final PageTransitionEventGate<String> gate = new PageTransitionEventGate<>();
+        final long hold = gate.hold();
+        gate.offer("set");
+        final List<String> delivered = new ArrayList<>();
+        assertTrue(gate.releaseUndispatched(hold, delivered::add));
+        assertEquals(Collections.singletonList("set"), delivered);
+        assertFalse(gate.isHolding());
+    }
+
+    @Test
+    public void pageStartBeforeDispatchDoesNotEndTheHold() {
+        final PageTransitionEventGate<String> gate = new PageTransitionEventGate<>();
+        final long hold = gate.hold();
+        assertEquals(PageTransitionEventGate.NO_HOLD, gate.pageStarted());
+        assertTrue(gate.isHolding());
+        gate.markDispatched(hold);
+        assertEquals(hold, gate.pageStarted());
     }
 
     @Test
@@ -72,22 +113,55 @@ public class PageTransitionEventGateTest {
         assertTrue(gate.release(first, (event) -> {}));
         final long second = gate.hold();
         assertFalse(gate.release(first, (event) -> {}));
-        gate.openPluginThread(first);
-        assertFalse("stale id must not open the later hold", gate.awaitPluginThreadRelease(0));
+        assertFalse(gate.releaseUndispatched(first, (event) -> {}));
+        gate.markDispatched(first);
+        assertEquals("stale id must not mark the later hold dispatched", PageTransitionEventGate.NO_HOLD, gate.pageStarted());
         assertTrue(gate.isHolding());
         assertTrue(gate.release(second, (event) -> {}));
     }
 
     @Test
-    public void parkedPluginThreadWaitsUntilOpened() throws Exception {
+    public void lateTaskOfAnEndedHoldDoesNotWaitOnALaterHold() {
+        final PageTransitionEventGate<String> gate = new PageTransitionEventGate<>();
+        final long first = gate.hold();
+        assertTrue(gate.releaseUndispatched(first, (event) -> {}));
+        final long second = gate.hold();
+        final long started = System.nanoTime();
+        assertTrue(gate.awaitPluginThreadRelease(first, 5_000));
+        assertTrue("must return at once", System.nanoTime() - started < 1_000_000_000L);
+        assertFalse("the later hold still parks its own task", gate.awaitPluginThreadRelease(second, 50));
+    }
+
+    @Test
+    public void takeoverKeepsTheFirstTaskParkedUntilTheLatestPageStarts() throws Exception {
+        final PageTransitionEventGate<String> gate = new PageTransitionEventGate<>();
+        final long first = gate.hold();
+        final boolean[] opened = new boolean[1];
+        final Thread parked = new Thread(() -> opened[0] = gate.awaitPluginThreadRelease(first, 10_000));
+        parked.start();
+        gate.markDispatched(first);
+        final long second = gate.hold();
+        assertEquals(PageTransitionEventGate.NO_HOLD, gate.pageStarted());
+        parked.join(200);
+        assertTrue(parked.isAlive());
+        gate.markDispatched(second);
+        assertEquals(second, gate.pageStarted());
+        parked.join(10_000);
+        assertFalse(parked.isAlive());
+        assertTrue(opened[0]);
+    }
+
+    @Test
+    public void parkedPluginThreadWaitsUntilPageStarts() throws Exception {
         final PageTransitionEventGate<String> gate = new PageTransitionEventGate<>();
         final long hold = gate.hold();
         final boolean[] opened = new boolean[1];
-        final Thread parked = new Thread(() -> opened[0] = gate.awaitPluginThreadRelease(10_000));
+        final Thread parked = new Thread(() -> opened[0] = gate.awaitPluginThreadRelease(hold, 10_000));
         parked.start();
         parked.join(200);
         assertTrue(parked.isAlive());
-        gate.openPluginThread(hold);
+        gate.markDispatched(hold);
+        assertEquals(hold, gate.pageStarted());
         parked.join(10_000);
         assertFalse(parked.isAlive());
         assertTrue(opened[0]);
@@ -97,8 +171,8 @@ public class PageTransitionEventGateTest {
     @Test
     public void parkedPluginThreadGivesUpAfterTimeout() {
         final PageTransitionEventGate<String> gate = new PageTransitionEventGate<>();
-        gate.hold();
-        assertFalse(gate.awaitPluginThreadRelease(50));
+        final long hold = gate.hold();
+        assertFalse(gate.awaitPluginThreadRelease(hold, 50));
         assertTrue(gate.isHolding());
     }
 
@@ -107,13 +181,13 @@ public class PageTransitionEventGateTest {
         final PageTransitionEventGate<String> gate = new PageTransitionEventGate<>();
         final long hold = gate.hold();
         gate.release(hold, (event) -> {});
-        assertTrue(gate.awaitPluginThreadRelease(0));
+        assertTrue(gate.awaitPluginThreadRelease(hold, 0));
     }
 
     @Test
     public void awaitWithoutHoldDoesNotBlock() {
         final PageTransitionEventGate<String> gate = new PageTransitionEventGate<>();
-        assertTrue(gate.awaitPluginThreadRelease(0));
+        assertTrue(gate.awaitPluginThreadRelease(1L, 0));
     }
 
     @Test
