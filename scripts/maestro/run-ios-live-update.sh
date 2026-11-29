@@ -206,14 +206,15 @@ if not name:
     sys.exit(0)
 start = datetime.datetime.strptime(name.group(1), "%Y-%m-%d_%H%M%S")
 steps = [
-    ("runner launched", re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\.\d+\S* .*Running tests\.\.\.")),
+    # xcodebuild can prefix this line ("--- xcodebuild: WARNING:2026-...Runner[...] Running tests...").
+    ("runner launched", re.compile(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\.\d+\S* \S*Runner\[\d+:\d+\].*Running tests\.\.\.")),
     ("test suite started", re.compile(r"^Test Suite 'Selected tests' started at (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")),
     ("driver server started", re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\.\d+\S* .*\[FlyingFox\] starting server")),
 ]
 found = {}
 for line in path.read_text(errors="replace").splitlines():
     for label, pattern in steps:
-        match = pattern.match(line)
+        match = pattern.search(line)
         if label not in found and match:
             found[label] = datetime.datetime.strptime(match.group(1), "%Y-%m-%d %H:%M:%S")
 parts = []

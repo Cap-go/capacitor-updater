@@ -3,9 +3,12 @@ import pathlib
 import signal
 import subprocess
 import tempfile
+import time
 import unittest
 
 RUNNER = pathlib.Path(__file__).with_name('run-ios-live-update.sh').read_text()
+SELECT_SIMULATOR = pathlib.Path(__file__).with_name('select-ios-simulator.sh')
+SIMULATOR_ID = '9A69A419-485F-4D52-958E-41462990C38C'
 
 
 def runner_function(name):
@@ -13,6 +16,32 @@ def runner_function(name):
     start = RUNNER.index(f'{name}() {{\n')
     end = RUNNER.index('\n}\n', start) + 3
     return RUNNER[start:end]
+
+
+# Fake xcrun for select-ios-simulator.sh: one iPhone 16e whose state lives in a file; boot flips it
+# to Booting at once and then holds on like a slow runner's boot; a busy device refuses a second boot.
+FAKE_SIMCTL = r'''#!/bin/sh
+echo "$*" >> "$FAKE_SIMCTL_DIR/calls"
+state="$(cat "$FAKE_SIMCTL_DIR/state")"
+case "$*" in
+  "simctl list devices"|"simctl list devices available")
+    echo "== Devices =="
+    echo "-- iOS 26.5 --"
+    echo "    iPhone 16e (9A69A419-485F-4D52-958E-41462990C38C) ($state) "
+    ;;
+  "simctl list devicetypes") echo "iPhone 16e (com.apple.CoreSimulator.SimDeviceType.iPhone-16e)" ;;
+  "simctl boot "*)
+    if [ "$state" != Shutdown ]; then
+      echo "Unable to boot device in current state: $state" >&2
+      exit 149
+    fi
+    echo Booting > "$FAKE_SIMCTL_DIR/state"
+    sleep "${FAKE_BOOT_SECONDS:-0}"
+    echo Booted > "$FAKE_SIMCTL_DIR/state"
+    ;;
+  *) exit 2 ;;
+esac
+'''
 
 
 FLOW_FIXTURE = r'''
@@ -126,6 +155,65 @@ class IOSFlowArtifactTests(unittest.TestCase):
             stopped.stdout,
             f'Maestro iOS driver ({log.name}): runner launched 19s, test suite started not seen\n',
         )
+
+    def test_xctest_runner_report_reads_the_prefixed_ci_runner_line(self):
+        log = self.root / 'xctest_runner_2026-11-29_202238.log'
+        log.write_text(
+            '--- xcodebuild: WARNING:2026-11-29 20:23:51.727326+0000 maestro-driver-iosUITests-Runner[9480:33811]'
+            ' [Default] Running tests...\n'
+            "Test Suite 'Selected tests' started at 2026-11-29 20:24:07.013.\n"
+            '2026-11-29 20:24:35.567752+0000 maestro-driver-iosUITests-Runner[9480:34600] [FlyingFox] starting server'
+            ' 127.0.0.1:7001\n'
+        )
+        result = self.run_shell(runner_function('report_xctest_runner_startup') + f'report_xctest_runner_startup "{log}"\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            result.stdout,
+            f'Maestro iOS driver ({log.name}): runner launched 73s, test suite started 89s, driver server started 117s\n',
+        )
+
+    def select_simulator(self, state='Shutdown', **env):
+        fake_bin = self.root / 'fake-bin'
+        fake_bin.mkdir(exist_ok=True)
+        (fake_bin / 'xcrun').write_text(FAKE_SIMCTL)
+        (fake_bin / 'xcrun').chmod(0o755)
+        (self.root / 'state').write_text(state + '\n')
+        (self.root / 'calls').write_text('')
+        clean = {k: v for k, v in os.environ.items() if k not in ('GITHUB_ACTIONS', 'CAPGO_MAESTRO_IOS_SKIP_BOOT')}
+        started = time.monotonic()
+        # Same shape as the workflow step: command substitution, then the workflow's own boot.
+        result = subprocess.run(
+            ['bash', '-c', f'set -euo pipefail\nid="$("{SELECT_SIMULATOR}")"\nprintf "%s\\n" "$id"\n'
+             'xcrun simctl boot "$id" >/dev/null 2>&1 || true\n'],
+            env={**clean, 'PATH': f'{fake_bin}:{os.environ["PATH"]}', 'FAKE_SIMCTL_DIR': str(self.root),
+                 'RUNNER_TEMP': str(self.root), **env},
+            capture_output=True, text=True, timeout=30,
+        )
+        return result, time.monotonic() - started, (self.root / 'calls').read_text().splitlines()
+
+    def test_select_simulator_starts_the_ci_boot_without_waiting_for_it(self):
+        result, elapsed, calls = self.select_simulator(
+            GITHUB_ACTIONS='true', CAPGO_MAESTRO_IOS_SKIP_BOOT='1', FAKE_BOOT_SECONDS='6',
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, SIMULATOR_ID + '\n')
+        self.assertLess(elapsed, 4, calls)
+        # The early boot, then the workflow's boot, which finds the device busy and returns.
+        self.assertEqual(calls.count(f'simctl boot {SIMULATOR_ID}'), 2, calls)
+        self.assertNotIn('simctl list devicetypes', calls)
+        self.assertIn('Started early boot', result.stderr)
+
+    def test_select_simulator_only_prints_the_id_outside_ci(self):
+        result, _, calls = self.select_simulator(CAPGO_MAESTRO_IOS_SKIP_BOOT='1')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, SIMULATOR_ID + '\n')
+        self.assertEqual(calls, ['simctl list devices available', f'simctl boot {SIMULATOR_ID}'])
+
+    def test_select_simulator_leaves_a_booted_device_alone(self):
+        result, _, calls = self.select_simulator('Booted', GITHUB_ACTIONS='true', CAPGO_MAESTRO_IOS_SKIP_BOOT='1')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, SIMULATOR_ID + '\n')
+        self.assertEqual(calls.count(f'simctl boot {SIMULATOR_ID}'), 1, calls)
 
     def test_keep_xctest_runner_logs_copies_only_logs_after_the_marker(self):
         logs = self.root / 'runner-logs'
