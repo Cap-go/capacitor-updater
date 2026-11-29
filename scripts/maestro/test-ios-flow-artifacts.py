@@ -148,5 +148,30 @@ echo "$filtered"
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, '/usr/bin:/bin\n')
 
+    def test_maestro_xcrun_reports_no_physical_devices(self):
+        result = self.run_shell(runner_function('write_ios_maestro_xcrun') + f'''
+write_ios_maestro_xcrun "{self.root}"
+"{self.root}/xcrun" devicectl --json-output "{self.root}/devices.json" list devices
+cat "{self.root}/devices.json"
+grep -q 'exec /usr/bin/xcrun "$@"' "{self.root}/xcrun"
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, '{"result":{"devices":[]}}\n')
+
+    def test_maestro_xcrun_forwards_other_commands(self):
+        fake_bin = self.root / 'fake-usr-bin'
+        result = self.run_shell(runner_function('write_ios_maestro_xcrun') + f'''
+write_ios_maestro_xcrun "{self.root}"
+sed 's#/usr/bin/xcrun#{fake_bin}/xcrun#' "{self.root}/xcrun" > "{self.root}/xcrun-test"
+mkdir -p "{fake_bin}"
+printf '#!/bin/sh\necho "real xcrun $*"\n' > "{fake_bin}/xcrun"
+chmod +x "{fake_bin}/xcrun" "{self.root}/xcrun-test"
+"{self.root}/xcrun-test" simctl list -j
+"{self.root}/xcrun-test" devicectl device uninstall app --device x y
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, 'real xcrun simctl list -j\nreal xcrun devicectl device uninstall app --device x y\n')
+
+
 if __name__ == '__main__':
     unittest.main()

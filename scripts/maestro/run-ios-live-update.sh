@@ -129,21 +129,27 @@ ios_maestro_path() {
   printf '%s\n' "$filtered"
 }
 
-IOS_MAESTRO_ENV=(env -u ANDROID_HOME -u ANDROID_SDK_ROOT "PATH=$(ios_maestro_path)")
+# Maestro also lists physical iPhones with `xcrun devicectl list devices` before it picks the
+# simulator. On hosted macOS runners each call took 15-60 s, and warming devicectl up first did
+# not help. These runs only target a simulator, so Maestro gets an xcrun that answers that one
+# query with no devices and forwards every other call to the real xcrun.
+IOS_MAESTRO_BIN_DIR="$(mktemp -d "${TMPDIR:-/tmp}/capgo-ios-maestro-bin.XXXXXX")"
+write_ios_maestro_xcrun() {
+  local bin_dir="$1"
 
-# Maestro also asks devicectl for physical devices; its first call on a fresh runner is slow,
-# so warm it up while the app installs instead of inside the first Maestro run.
-DEVICECTL_WARMUP_PID=""
-warm_up_devicectl() {
-  (
-    started=$SECONDS
-    output_file="$(mktemp "${TMPDIR:-/tmp}/capgo-devicectl.XXXXXX")"
-    xcrun devicectl --json-output "$output_file" list devices >/dev/null 2>&1 || true
-    rm -f "$output_file"
-    echo "devicectl warm-up finished in $((SECONDS - started))s."
-  ) &
-  DEVICECTL_WARMUP_PID=$!
+  cat >"$bin_dir/xcrun" <<'XCRUN'
+#!/bin/sh
+if [ "$#" -eq 5 ] && [ "$1" = devicectl ] && [ "$2" = --json-output ] && [ "$4" = list ] && [ "$5" = devices ]; then
+  printf '{"result":{"devices":[]}}\n' >"$3"
+  exit 0
+fi
+exec /usr/bin/xcrun "$@"
+XCRUN
+  chmod +x "$bin_dir/xcrun"
 }
+write_ios_maestro_xcrun "$IOS_MAESTRO_BIN_DIR"
+
+IOS_MAESTRO_ENV=(env -u ANDROID_HOME -u ANDROID_SDK_ROOT "PATH=$IOS_MAESTRO_BIN_DIR:$(ios_maestro_path)")
 
 # Prints how long Maestro spent before selecting the device and before the first flow step.
 report_maestro_startup() {
@@ -169,9 +175,7 @@ report_maestro_startup() {
 }
 
 cleanup() {
-  if [[ -n "$DEVICECTL_WARMUP_PID" ]] && kill -0 "$DEVICECTL_WARMUP_PID" >/dev/null 2>&1; then
-    kill "$DEVICECTL_WARMUP_PID" >/dev/null 2>&1 || true
-  fi
+  rm -rf "$IOS_MAESTRO_BIN_DIR"
 
   if [[ -n "$SERVER_PID" ]] && kill -0 "$SERVER_PID" >/dev/null 2>&1; then
     kill "$SERVER_PID" >/dev/null 2>&1 || true
@@ -1107,8 +1111,6 @@ rm -rf -- "$RESULTS_DIR"
 mkdir -p "$RESULTS_DIR"
 
 echo "Using iOS device server URL: $DEVICE_SERVER_URL"
-warm_up_devicectl
-
 if [[ "${CAPGO_MAESTRO_IOS_SKIP_BOOT:-0}" == "1" ]]; then
   xcrun simctl boot "$SIMULATOR_ID" >/dev/null 2>&1 || true
   "$ROOT_DIR/scripts/maestro/disable-device-animations.sh" ios "$SIMULATOR_ID"
