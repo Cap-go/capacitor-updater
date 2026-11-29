@@ -44,6 +44,8 @@ EDGE_CASE_UI_TIMEOUT_SECONDS="${CAPGO_MAESTRO_EDGE_CASE_UI_TIMEOUT_SECONDS:-150}
 source "$ROOT_DIR/scripts/maestro/edge-cases.sh"
 # shellcheck source=scripts/maestro/android-app-liveness.sh
 source "$ROOT_DIR/scripts/maestro/android-app-liveness.sh"
+# shellcheck source=scripts/maestro/android-scroll-gesture.sh
+source "$ROOT_DIR/scripts/maestro/android-scroll-gesture.sh"
 # Set to 1 by waits that expect the app in the foreground the whole time: they return 3 when the process died.
 UI_WAIT_RETURN_ON_APP_EXIT=0
 SCENARIO_SEQUENCE+=("${EDGE_CASE_IDS[@]}")
@@ -212,7 +214,7 @@ scroll_page_down() {
   local end_y=""
 
   read -r width height <<<"$(get_device_screen_size)"
-  x=$((width / 2))
+  x="$(android_scroll_gesture_x "$width")"
   start_y=$(((height * 4) / 5))
   end_y=$((height / 5))
   run_adb_command "$ADB_COMMAND_TIMEOUT_SECONDS" shell input swipe "$x" "$start_y" "$x" "$end_y" 300 >/dev/null 2>&1 || true
@@ -229,7 +231,7 @@ scroll_page_to_top() {
   local attempt
 
   read -r width height <<<"$(get_device_screen_size)"
-  x=$((width / 2))
+  x="$(android_scroll_gesture_x "$width")"
   start_y=$((height / 4))
   end_y=$(((height * 4) / 5))
 
