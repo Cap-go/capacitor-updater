@@ -18,6 +18,7 @@ def runner_function(name):
 FLOW_FIXTURE = r'''
 MAESTRO_TEST_RETRIES=2
 MAESTRO_TIMEOUT_SECONDS=10
+IOS_MAESTRO_ENV=(env)
 MAESTRO_WORKSPACE_CONFIG=fake-config
 SIMULATOR_ID=fake-device
 APP_ID=fake-app
@@ -75,7 +76,7 @@ class IOSFlowArtifactTests(unittest.TestCase):
 
     def run_flow(self, ending='pass', count=1):
         return self.run_shell(
-            FLOW_FIXTURE + runner_function('run_flow')
+            FLOW_FIXTURE + runner_function('report_maestro_startup') + runner_function('run_flow')
             + '\nrun_flow legacy-true-first-release fake-flow\n' * count,
             ending,
         )
@@ -125,6 +126,27 @@ sleep() { :; }
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.results / 'fake-capgo-server-ios.log').read_text(), 'server event\n')
 
+    def test_maestro_startup_report_reads_debug_log(self):
+        log = self.root / 'maestro.log'
+        log.write_text(
+            '10:00:00.000 [ INFO] logSystemInfo: Debug output path\n'
+            '10:01:14.000 [ INFO] runShardSuite: [shard 1] Selected device fake using port 7001\n'
+            '10:02:40.000 [ INFO] runFlow:  Running flow fake-flow\n'
+        )
+        result = self.run_shell(runner_function('report_maestro_startup') + f'report_maestro_startup "{log}"\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, 'Maestro startup: device selection 74s, first flow step 160s\n')
+        missing = self.run_shell(runner_function('report_maestro_startup') + 'report_maestro_startup /missing/maestro.log\n')
+        self.assertEqual((missing.returncode, missing.stdout), (0, ''))
+
+    def test_ios_maestro_path_hides_android_sdk(self):
+        result = self.run_shell(runner_function('ios_maestro_path') + r'''
+unset ANDROID_SDK_ROOT
+filtered="$(ANDROID_HOME=/sdk PATH=/sdk/platform-tools:/usr/bin:/sdk/emulator:/opt/tools/platform-tools:/bin ios_maestro_path)"
+echo "$filtered"
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, '/usr/bin:/bin\n')
 
 if __name__ == '__main__':
     unittest.main()
