@@ -42,6 +42,10 @@ EDGE_CASE_UI_TIMEOUT_SECONDS="${CAPGO_MAESTRO_EDGE_CASE_UI_TIMEOUT_SECONDS:-150}
 
 # shellcheck source=scripts/maestro/edge-cases.sh
 source "$ROOT_DIR/scripts/maestro/edge-cases.sh"
+# shellcheck source=scripts/maestro/android-app-liveness.sh
+source "$ROOT_DIR/scripts/maestro/android-app-liveness.sh"
+# Set to 1 by waits that expect the app in the foreground the whole time: they return 3 when the process died.
+UI_WAIT_RETURN_ON_APP_EXIT=0
 SCENARIO_SEQUENCE+=("${EDGE_CASE_IDS[@]}")
 
 if [[ -n "${JAVA_TOOL_OPTIONS:-}" ]]; then
@@ -330,6 +334,11 @@ wait_for_ui_state_with_timeout() {
       scroll_page_down
     done
 
+    if [[ "$UI_WAIT_RETURN_ON_APP_EXIT" == "1" ]] && android_app_exited; then
+      print_android_app_crash_log "$description"
+      return 3
+    fi
+
     sleep 2
   done
 
@@ -412,16 +421,28 @@ wait_for_direct_update_ui_state() {
   local description="$1"
   shift
   local -a fragments=("$@")
+  local status=0
 
-  if wait_for_ui_state_with_timeout "$description" "$DIRECT_UPDATE_SETTLE_TIMEOUT_SECONDS" "${fragments[@]}"; then
+  # Applying a direct update reloads the WebView. When the process dies there (reported as app_crash_native on
+  # the next launch), relaunch right away instead of watching the launcher for the whole settle window.
+  UI_WAIT_RETURN_ON_APP_EXIT=1
+  wait_for_ui_state_with_timeout "$description" "$DIRECT_UPDATE_SETTLE_TIMEOUT_SECONDS" "${fragments[@]}" || status=$?
+  if [[ $status -eq 0 ]]; then
+    UI_WAIT_RETURN_ON_APP_EXIT=0
     return 0
   fi
 
-  echo "Direct update UI did not settle for ${description}; force-stopping and relaunching once." >&2
+  if [[ $status -eq 3 ]]; then
+    echo "App exited before the direct update UI settled for ${description}; relaunching once." >&2
+  else
+    echo "Direct update UI did not settle for ${description}; force-stopping and relaunching once." >&2
+  fi
   run_adb_command "$ADB_COMMAND_TIMEOUT_SECONDS" shell am force-stop "$APP_ID" >/dev/null 2>&1 || true
   relaunch_android_app
-  wait_for_ui_state_with_timeout "$description" "$DIRECT_UPDATE_SETTLE_TIMEOUT_SECONDS" "${fragments[@]}"
-  return 0
+  status=0
+  wait_for_ui_state_with_timeout "$description" "$DIRECT_UPDATE_SETTLE_TIMEOUT_SECONDS" "${fragments[@]}" || status=$?
+  UI_WAIT_RETURN_ON_APP_EXIT=0
+  return "$status"
 }
 
 wait_for_at_install_direct_update_ui_state() {
