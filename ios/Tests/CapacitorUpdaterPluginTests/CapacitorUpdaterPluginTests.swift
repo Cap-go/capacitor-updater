@@ -612,6 +612,42 @@ class CapacitorUpdaterTests: XCTestCase {
         super.tearDown()
     }
 
+    /// Clearing a session-only ID must also remove an ID saved before persistence was disabled.
+    func testSetCustomIdClearsStoredValueRegardlessOfPersistence() throws {
+        let defaults = UserDefaults.standard
+        let key = "CapacitorUpdater.customId"
+        let previousValue = defaults.object(forKey: key)
+        defer {
+            defaults.set(previousValue, forKey: key)
+            defaults.synchronize()
+        }
+        for persistAfterSaving in [false, true] {
+            let testPlugin = CapacitorUpdaterPlugin()
+            var resolved = 0
+            for customId in ["alice", "bob", ""] {
+                if customId != "alice" {
+                    testPlugin.persistCustomId = persistAfterSaving
+                }
+                let call = try XCTUnwrap(CAPPluginCall(
+                    callbackId: "custom-id-test",
+                    options: ["customId": customId],
+                    success: { _, _ in resolved += 1 },
+                    error: { _ in XCTFail("setCustomId should resolve") }
+                ))
+                testPlugin.setCustomId(call)
+                XCTAssertEqual(testPlugin.implementation.customId, customId)
+                if customId.isEmpty {
+                    testPlugin.persistCustomId = true
+                    XCTAssertNil(defaults.string(forKey: key))
+                } else {
+                    let expected = persistAfterSaving || customId == "alice" ? customId : "alice"
+                    XCTAssertEqual(defaults.string(forKey: key), expected)
+                }
+            }
+            XCTAssertEqual(resolved, 3)
+        }
+    }
+
     private func makeOnlyDownloadBundle(
         id: String = "downloaded-id",
         version: String = "2.0.0",

@@ -1487,6 +1487,48 @@ public class CapacitorUpdaterUnitTest {
         throw new NoSuchFieldException(fieldName);
     }
 
+    /** Clearing a session-only ID must also remove an ID saved before persistence was disabled. */
+    @Test
+    public void testSetCustomIdClearsStoredValueRegardlessOfPersistence() throws Exception {
+        try (MockedStatic<Looper> looperMock = mockStatic(Looper.class)) {
+            looperMock.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+            for (final boolean persistAfterSaving : new boolean[] { false, true }) {
+                final CapacitorUpdaterPlugin plugin = new CapacitorUpdaterPlugin();
+                plugin.implementation = new CapgoUpdater(mock(Logger.class));
+                final SharedPreferences.Editor editor = mock(SharedPreferences.Editor.class);
+                final Map<String, String> storedValues = new HashMap<>();
+                when(editor.putString(anyString(), anyString())).thenAnswer((invocation) -> {
+                    storedValues.put(invocation.getArgument(0), invocation.getArgument(1));
+                    return editor;
+                });
+                when(editor.remove(anyString())).thenAnswer((invocation) -> {
+                    storedValues.remove(invocation.getArgument(0));
+                    return editor;
+                });
+                setPrivateField(plugin, "editor", editor);
+                final PluginCall call = mock(PluginCall.class);
+                when(call.getString("customId")).thenReturn("alice");
+                plugin.setCustomId(call);
+                assertEquals("alice", plugin.implementation.customId);
+                assertEquals("alice", storedValues.get(CapacitorUpdaterPlugin.CUSTOM_ID_PREF_KEY));
+
+                setPrivateField(plugin, "persistCustomId", persistAfterSaving);
+                when(call.getString("customId")).thenReturn("bob");
+                plugin.setCustomId(call);
+                assertEquals("bob", plugin.implementation.customId);
+                assertEquals(persistAfterSaving ? "bob" : "alice", storedValues.get(CapacitorUpdaterPlugin.CUSTOM_ID_PREF_KEY));
+
+                when(call.getString("customId")).thenReturn("");
+                plugin.setCustomId(call);
+                setPrivateField(plugin, "persistCustomId", true);
+                assertEquals("", plugin.implementation.customId);
+                assertFalse(storedValues.containsKey(CapacitorUpdaterPlugin.CUSTOM_ID_PREF_KEY));
+                verify(editor, times(persistAfterSaving ? 3 : 2)).apply();
+                verify(call, times(3)).resolve();
+            }
+        }
+    }
+
     @Test
     public void mapsHealthExitReasonsToStatsActions() {
         assertEquals("app_crash", CapacitorUpdaterPlugin.statsActionForApplicationExitReason(ApplicationExitInfo.REASON_CRASH));

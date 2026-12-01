@@ -80,6 +80,15 @@ remaining_operation_seconds() {
   echo "$requested"
 }
 
+# Preserve the caller's absolute boundary when starting a nested observation window.
+operation_deadline() {
+  local deadline=$((SECONDS + $1))
+  if ((${android_recovery_deadline:-0} > 0 && android_recovery_deadline < deadline)); then
+    deadline="$android_recovery_deadline"
+  fi
+  echo "$deadline"
+}
+
 # Bound both the command and every lifecycle sleep by the same inherited deadline.
 run_with_timeout() {
   local timeout_seconds
@@ -332,11 +341,11 @@ wait_for_example_app_ui() {
 # Scan only until the deadline; a timely snapshot remains valid if processing finishes later.
 wait_for_ui_state_with_timeout() {
   local description="$1"
-  local timeout_seconds
-  timeout_seconds="$(remaining_operation_seconds "$2")" || return 1
+  local scan_deadline
+  scan_deadline="$(operation_deadline "$2")"
   shift 2
   local -a fragments=("$@")
-  local android_recovery_deadline=$((SECONDS + timeout_seconds))
+  local android_recovery_deadline="$scan_deadline"
   local hierarchy=""
   local observed_at=0
   local fragment=""
@@ -408,13 +417,13 @@ hierarchy_contains_all_fragments() {
 # As with the plain state wait, the snapshot must be observed before the deadline.
 wait_for_activated_or_queued_ui_state() {
   local description="$1"
-  local timeout_seconds
-  timeout_seconds="$(remaining_operation_seconds "$2")" || return 1
+  local scan_deadline
+  scan_deadline="$(operation_deadline "$2")"
   local activated_fragments_name="$3[@]"
   local queued_fragments_name="$4[@]"
   local -a expected_activated_fragments=("${!activated_fragments_name}")
   local -a expected_queued_fragments=("${!queued_fragments_name}")
-  local android_recovery_deadline=$((SECONDS + timeout_seconds))
+  local android_recovery_deadline="$scan_deadline"
   local hierarchy=""
   local observed_at=0
   local swipe_count=0

@@ -3353,12 +3353,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
             return;
         }
         this.implementation.customId = customId;
-        if (Boolean.TRUE.equals(this.persistCustomId)) {
-            if (customId.isEmpty()) {
-                this.editor.remove(CUSTOM_ID_PREF_KEY);
-            } else {
-                this.editor.putString(CUSTOM_ID_PREF_KEY, customId);
-            }
+        if (customId.isEmpty()) {
+            this.editor.remove(CUSTOM_ID_PREF_KEY);
+            this.editor.apply();
+        } else if (Boolean.TRUE.equals(this.persistCustomId)) {
+            this.editor.putString(CUSTOM_ID_PREF_KEY, customId);
             this.editor.apply();
         }
         call.resolve();

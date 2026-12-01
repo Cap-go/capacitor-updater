@@ -18,7 +18,7 @@ def shell_function(name):
 def budget_functions():
     """Use the production command and sleep budget primitives in every fixture."""
     return '\n'.join(shell_function(name) for name in [
-        'remaining_operation_seconds', 'run_with_timeout', 'sleep_with_deadline',
+        'remaining_operation_seconds', 'operation_deadline', 'run_with_timeout', 'sleep_with_deadline',
     ])
 
 
@@ -158,7 +158,7 @@ class AndroidQueuedRecoveryTests(unittest.TestCase):
         self.assertEqual((result, resets, successes), (0, 1, 1))
         self.assertGreater(backgrounds, 1)
 
-    def run_scan_case(self, name, scroll, processing):
+    def run_scan_case(self, name, scroll, processing, inherited=0, setup_delay=0):
         """Run either real scanner with controlled scrolling and snapshot-processing time."""
         fixtures = r'''
 scroll_page_to_top() { SECONDS=$((SECONDS + SCROLL_DELAY)); }
@@ -166,6 +166,10 @@ tap_android_anr_wait_button_if_present() { SECONDS=$((SECONDS + PROCESSING_DELAY
 dump_ui_hierarchy() { echo 'active target'; }
 activated=('active target')
 queued=('queued target')
+android_recovery_deadline=$INHERITED_DEADLINE
+# Model a scheduler pause immediately before the scanner installs its scoped deadline.
+set -T
+trap 'if [[ "$BASH_COMMAND" == "local android_recovery_deadline="* ]]; then SECONDS=$((SECONDS + SETUP_DELAY)); fi' DEBUG
 result=0
 if [[ "$SCAN_FUNCTION" == wait_for_activated_or_queued_ui_state ]]; then
   wait_for_activated_or_queued_ui_state scan 90 activated queued || result=$?
@@ -181,7 +185,10 @@ echo "TRACE $result"
             shell_function(name),
             fixtures,
         ])
-        env = {**os.environ, 'SCROLL_DELAY': str(scroll), 'PROCESSING_DELAY': str(processing), 'SCAN_FUNCTION': name}
+        env = {
+            **os.environ, 'SCROLL_DELAY': str(scroll), 'PROCESSING_DELAY': str(processing), 'SCAN_FUNCTION': name,
+            'INHERITED_DEADLINE': str(inherited), 'SETUP_DELAY': str(setup_delay),
+        }
         run = subprocess.run(['/bin/bash'], input=script, text=True, capture_output=True, env=env, timeout=10)
         self.assertEqual(run.returncode, 0, run.stderr)
         trace = next(line for line in run.stdout.splitlines() if line.startswith('TRACE '))
@@ -198,6 +205,19 @@ echo "TRACE $result"
         for name in ['wait_for_ui_state_with_timeout', 'wait_for_activated_or_queued_ui_state']:
             with self.subTest(helper=name):
                 self.assertEqual(self.run_scan_case(name, scroll=89, processing=3), 0)
+
+    def test_scanner_setup_cannot_extend_inherited_deadline(self):
+        """A clock tick during setup must not permit a snapshot at the caller's deadline."""
+        for name in ['wait_for_ui_state_with_timeout', 'wait_for_activated_or_queued_ui_state']:
+            for inherited in [30, 90]:
+                with self.subTest(helper=name, inherited=inherited):
+                    self.assertEqual(self.run_scan_case(name, inherited - 1, 0, inherited, 1), 1)
+
+    def test_scanner_setup_keeps_timely_snapshot_valid_after_processing(self):
+        """The inherited boundary applies to observation time, not later processing time."""
+        for name in ['wait_for_ui_state_with_timeout', 'wait_for_activated_or_queued_ui_state']:
+            with self.subTest(helper=name):
+                self.assertEqual(self.run_scan_case(name, 88, 3, 90, 1), 0)
 
     def run_lifecycle_case(self, deadline, home=0, start=0, ready=True, fail_start=False, cold=False,
                            routing_device_state=None):

@@ -226,7 +226,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private var cleanupTimedOut = false
     private var cleanupThread: Thread?
     private var defaultChannelCleanupMustRetry = false
-    private var persistCustomId = true
+    var persistCustomId = true
     private var persistModifyUrl = false
     private var allowManualBundleError = false
     private var allowPreview = false
@@ -3302,12 +3302,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
         self.implementation.customId = customId
-        if persistCustomId {
-            if customId.isEmpty {
-                UserDefaults.standard.removeObject(forKey: customIdDefaultsKey)
-            } else {
-                UserDefaults.standard.set(customId, forKey: customIdDefaultsKey)
-            }
+        if customId.isEmpty {
+            UserDefaults.standard.removeObject(forKey: customIdDefaultsKey)
+            UserDefaults.standard.synchronize()
+        } else if persistCustomId {
+            UserDefaults.standard.set(customId, forKey: customIdDefaultsKey)
             UserDefaults.standard.synchronize()
         }
         call.resolve()

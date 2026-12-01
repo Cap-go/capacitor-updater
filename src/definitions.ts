@@ -373,7 +373,7 @@ declare module '@capacitor/cli' {
       /**
        * Persist the customId set through {@link CapacitorUpdaterPlugin.setCustomId} across app restarts.
        * Set it to `false` to keep the customId in memory only, so it resets on every app launch.
-       * Calling `setCustomId({ customId: '' })` clears the saved value.
+       * Calling `setCustomId({ customId: '' })` clears the saved value even when persistence is disabled.
        *
        * Only available for Android and iOS.
        *
@@ -1302,7 +1302,7 @@ export interface CapacitorUpdaterPlugin {
    * - When `false`, the ID is only kept for the current session
    *
    * **Clearing the custom ID:**
-   * - Pass an empty string `""` to remove any stored custom ID
+   * - Pass an empty string `""` to remove any stored custom ID, even when persistence is disabled
    *
    * @param options The {@link SetCustomIdOptions} containing the custom identifier string.
    * @returns {Promise<void>} Resolves immediately (synchronous operation).
