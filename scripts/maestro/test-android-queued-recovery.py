@@ -166,7 +166,11 @@ tap_android_anr_wait_button_if_present() { SECONDS=$((SECONDS + PROCESSING_DELAY
 dump_ui_hierarchy() { echo 'active target'; }
 activated=('active target')
 queued=('queued target')
-android_recovery_deadline=$INHERITED_DEADLINE
+if [[ -n "$INHERITED_DEADLINE" ]]; then
+  android_recovery_deadline=$INHERITED_DEADLINE
+else
+  unset android_recovery_deadline
+fi
 # Model a scheduler pause immediately before the scanner installs its scoped deadline.
 set -T
 trap 'if [[ "$BASH_COMMAND" == "local android_recovery_deadline="* ]]; then SECONDS=$((SECONDS + SETUP_DELAY)); fi' DEBUG
@@ -187,7 +191,7 @@ echo "TRACE $result"
         ])
         env = {
             **os.environ, 'SCROLL_DELAY': str(scroll), 'PROCESSING_DELAY': str(processing), 'SCAN_FUNCTION': name,
-            'INHERITED_DEADLINE': str(inherited), 'SETUP_DELAY': str(setup_delay),
+            'INHERITED_DEADLINE': '' if inherited is None else str(inherited), 'SETUP_DELAY': str(setup_delay),
         }
         run = subprocess.run(['/bin/bash'], input=script, text=True, capture_output=True, env=env, timeout=10)
         self.assertEqual(run.returncode, 0, run.stderr)
@@ -199,6 +203,12 @@ echo "TRACE $result"
         for name in ['wait_for_ui_state_with_timeout', 'wait_for_activated_or_queued_ui_state']:
             with self.subTest(helper=name):
                 self.assertEqual(self.run_scan_case(name, scroll=91, processing=0), 1)
+
+    def test_scans_without_inherited_deadline_keep_relative_window(self):
+        """Ordinary callers may leave the optional deadline unset, including under Bash nounset."""
+        for name in ['wait_for_ui_state_with_timeout', 'wait_for_activated_or_queued_ui_state']:
+            with self.subTest(helper=name):
+                self.assertEqual(self.run_scan_case(name, 0, 0, inherited=None), 0)
 
     def test_scans_accept_timely_observation_despite_later_processing(self):
         """Processing after the deadline must not discard an observation captured in time."""
@@ -218,6 +228,42 @@ echo "TRACE $result"
         for name in ['wait_for_ui_state_with_timeout', 'wait_for_activated_or_queued_ui_state']:
             with self.subTest(helper=name):
                 self.assertEqual(self.run_scan_case(name, 88, 3, 90, 1), 0)
+
+    def test_initial_queue_scan_inherits_absolute_deadline(self):
+        """The scenario must reject a late queue observation before attempting a lifecycle transition."""
+        fixtures = r'''
+LOST_TRANSITIONS=0
+ACTIVATION_DELAY=0
+android_recovery_deadline=0
+scroll_page_to_top() { SECONDS=$CAPGO_MAESTRO_EDGE_NETWORK_DROP_RECOVERY_WAIT_SECONDS; }
+wait_for_ui_state_with_timeout() {
+  if [[ "$1" == *'is queued'* ]]; then
+    # The relative argument was evaluated before this scheduler pause.
+    SECONDS=$((SECONDS + 1))
+    scan_ui_state "$@"
+  else
+    return 0
+  fi
+}
+result=0
+run_edge_case_once edge-network-drop || result=$?
+echo "TRACE $result $backgrounds $successes"
+'''
+        scanner = shell_function('wait_for_ui_state_with_timeout').replace(
+            'wait_for_ui_state_with_timeout()', 'scan_ui_state()', 1,
+        )
+        script = '\n'.join([
+            HARNESS, budget_functions(), scanner, shell_function('run_edge_case_once'), fixtures,
+        ])
+        for budget in [30, 90]:
+            with self.subTest(budget=budget):
+                run = subprocess.run(
+                    ['/bin/bash'], input=script, text=True, capture_output=True, timeout=10,
+                    env={**os.environ, 'CAPGO_MAESTRO_EDGE_NETWORK_DROP_RECOVERY_WAIT_SECONDS': str(budget)},
+                )
+                self.assertEqual(run.returncode, 0, run.stderr)
+                trace = next(line for line in run.stdout.splitlines() if line.startswith('TRACE '))
+                self.assertEqual(trace, 'TRACE 1 0 0')
 
     def run_lifecycle_case(self, deadline, home=0, start=0, ready=True, fail_start=False, cold=False,
                            routing_device_state=None):

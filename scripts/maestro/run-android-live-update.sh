@@ -83,8 +83,9 @@ remaining_operation_seconds() {
 # Preserve the caller's absolute boundary when starting a nested observation window.
 operation_deadline() {
   local deadline=$((SECONDS + $1))
-  if ((${android_recovery_deadline:-0} > 0 && android_recovery_deadline < deadline)); then
-    deadline="$android_recovery_deadline"
+  local inherited_deadline="${android_recovery_deadline:-0}"
+  if ((inherited_deadline > 0 && inherited_deadline < deadline)); then
+    deadline="$inherited_deadline"
   fi
   echo "$deadline"
 }
@@ -867,7 +868,7 @@ run_edge_case_once() {
       # Deferred updates activate on a background transition after the resumed download queues.
       # Queueing and activation share the existing recovery budget; neither phase restarts the clock.
       network_drop_recovery_deadline=$((SECONDS + ${CAPGO_MAESTRO_EDGE_NETWORK_DROP_RECOVERY_WAIT_SECONDS:-90}))
-      wait_for_ui_state_with_timeout \
+      android_recovery_deadline="$network_drop_recovery_deadline" wait_for_ui_state_with_timeout \
         "${edge_case_id}: the resumed download is queued while builtin keeps running" \
         "$((network_drop_recovery_deadline - SECONDS))" \
         "Build label: $builtin_label" \
