@@ -8,6 +8,7 @@ import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
@@ -16,14 +17,21 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import android.content.Context;
+import android.content.Intent;
+import android.net.Uri;
+import androidx.appcompat.app.AppCompatActivity;
+import com.getcapacitor.Bridge;
 import com.getcapacitor.PluginCall;
+import com.getcapacitor.PluginConfig;
 import java.io.File;
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
+import java.util.Map;
 import okhttp3.Interceptor;
 import okhttp3.Protocol;
 import okhttp3.Request;
@@ -57,6 +65,7 @@ public class HttpsOnlyBuiltinMinimumTest {
     private static final class StatsCapturingUpdater extends CapgoUpdater {
 
         final List<String> stats = new ArrayList<>();
+        final List<String> startupEvents = new ArrayList<>();
 
         StatsCapturingUpdater() {
             super(mock(Logger.class));
@@ -65,6 +74,19 @@ public class HttpsOnlyBuiltinMinimumTest {
         @Override
         public void sendStats(final String action, final String versionName) {
             this.stats.add(action + ":" + versionName);
+            this.startupEvents.add(action + ":" + versionName);
+        }
+
+        @Override
+        public void sendStats(
+            final String action,
+            final String versionName,
+            final String oldVersionName,
+            final Map<String, String> metadata
+        ) {
+            if ("app_launch_start".equals(action)) {
+                this.startupEvents.add(action + ":" + versionName);
+            }
         }
     }
 
@@ -174,6 +196,134 @@ public class HttpsOnlyBuiltinMinimumTest {
         BundleInfo bundle = new BundleInfo(id, version, BundleStatus.SUCCESS, new Date(), "checksum");
         assertTrue(updater.saveBundleInfo(id, bundle));
         return bundle;
+    }
+
+    /** Recreates the updater from persisted state, without carrying an earlier instance's policy decisions. */
+    private StatsCapturingUpdater restoredUpdater(final StatsCapturingUpdater previous) {
+        StatsCapturingUpdater restored = new StatsCapturingUpdater();
+        restored.documentsDir = previous.documentsDir;
+        restored.CAP_SERVER_PATH = previous.CAP_SERVER_PATH;
+        restored.prefs = previous.prefs;
+        restored.editor = restored.prefs.edit();
+        restored.statsUrl = "https://stats.example.invalid";
+        restored.versionBuild = "2.0.0";
+        return restored;
+    }
+
+    /** Uses the same final startup transition as load(), including preview restoration and launch reporting. */
+    private CapacitorUpdaterPlugin startupPlugin(final StatsCapturingUpdater updater) throws ReflectiveOperationException {
+        CapacitorUpdaterPlugin plugin = spy(new CapacitorUpdaterPlugin());
+        plugin.implementation = updater;
+        plugin.setLoggerForTesting(mock(Logger.class));
+        plugin.setCurrentBuildVersionForTesting("new-native-build");
+        for (String name : List.of("prefs", "editor")) {
+            Field field = CapacitorUpdaterPlugin.class.getDeclaredField(name);
+            field.setAccessible(true);
+            field.set(plugin, "prefs".equals(name) ? updater.prefs : updater.editor);
+        }
+        return plugin;
+    }
+
+    /** An OTA retained by resetWhenUpdate:false cannot boot below an upgraded native version. */
+    @Test
+    public void startupRejectsOlderRestoredBundleAndRetainsItsFiles() throws Exception {
+        StatsCapturingUpdater previous = activationUpdater();
+        BundleInfo retained = retainedBundle(previous, "retained01", "1.9.9");
+        previous.editor
+            .putString(previous.CAP_SERVER_PATH, CapgoUpdater.resolveBundleDirectory(previous.documentsDir, retained.getId()).getPath())
+            .commit();
+        previous.editor.putString("pastVersion", retained.getId()).commit();
+        BundleInfo queued = retainedBundle(previous, "queued0001", "2.2.0");
+        assertTrue(previous.setNextBundle(queued.getId()));
+        previous.editor.putString("LatestNativeBuildVersion", "old-native-build").commit();
+        String metadata = previous.prefs.getString(retained.getId() + "_info", "");
+        StatsCapturingUpdater restored = restoredUpdater(previous);
+
+        startupPlugin(restored).resetStartupBundleAndReportAppLaunchStartForTesting(false, true);
+
+        assertTrue(restored.getCurrentBundle().isBuiltin());
+        assertTrue(restored.getFallbackBundle().isBuiltin());
+        assertNull(restored.getNextBundle());
+        assertTrue(restored.bundleExists(retained.getId()));
+        assertEquals(metadata, restored.prefs.getString(retained.getId() + "_info", ""));
+        assertEquals(List.of("version_below_native:1.9.9"), restored.stats);
+        assertEquals(List.of("version_below_native:1.9.9", "app_launch_start:2.0.0"), restored.startupEvents);
+        assertTrue(restoredUpdater(restored).getCurrentBundle().isBuiltin());
+    }
+
+    /** Compatible and unversioned restored bundles retain their startup state when native resets are disabled. */
+    @Test
+    public void startupKeepsCompatibleOrUnparseableRestoredBundles() throws Exception {
+        for (String version : List.of("2.0.0", "2.1.0", "development")) {
+            StatsCapturingUpdater previous = activationUpdater();
+            BundleInfo retained = retainedBundle(previous, "retained01", version);
+            previous.editor
+                .putString(previous.CAP_SERVER_PATH, CapgoUpdater.resolveBundleDirectory(previous.documentsDir, retained.getId()).getPath())
+                .commit();
+            previous.editor.putString("pastVersion", retained.getId()).commit();
+            BundleInfo queued = retainedBundle(previous, "queued0001", "2.2.0");
+            assertTrue(previous.setNextBundle(queued.getId()));
+            previous.editor.putString("LatestNativeBuildVersion", "old-native-build").commit();
+            StatsCapturingUpdater restored = restoredUpdater(previous);
+
+            startupPlugin(restored).resetStartupBundleAndReportAppLaunchStartForTesting(false, true);
+
+            assertEquals(retained.getId(), restored.getCurrentBundle().getId());
+            assertEquals(retained.getId(), restored.getFallbackBundle().getId());
+            assertEquals(queued.getId(), restored.getNextBundle().getId());
+            assertTrue(restored.stats.isEmpty());
+            assertEquals(List.of("app_launch_start:" + version), restored.startupEvents);
+        }
+    }
+
+    /** Disabling the floor keeps an older stored bundle even across a native upgrade. */
+    @Test
+    public void startupHonorsBuiltinMinimumOptOut() throws Exception {
+        StatsCapturingUpdater previous = activationUpdater();
+        BundleInfo retained = retainedBundle(previous, "retained01", "1.9.9");
+        previous.editor
+            .putString(previous.CAP_SERVER_PATH, CapgoUpdater.resolveBundleDirectory(previous.documentsDir, retained.getId()).getPath())
+            .commit();
+        previous.editor.putString("pastVersion", retained.getId()).commit();
+        BundleInfo queued = retainedBundle(previous, "queued0001", "2.2.0");
+        assertTrue(previous.setNextBundle(queued.getId()));
+        StatsCapturingUpdater restored = restoredUpdater(previous);
+        restored.builtinMinimum = false;
+
+        startupPlugin(restored).resetStartupBundleAndReportAppLaunchStartForTesting(false, true);
+
+        assertEquals(retained.getId(), restored.getCurrentBundle().getId());
+        assertEquals(retained.getId(), restored.getFallbackBundle().getId());
+        assertEquals(queued.getId(), restored.getNextBundle().getId());
+        assertTrue(restored.stats.isEmpty());
+        assertEquals(List.of("app_launch_start:1.9.9"), restored.startupEvents);
+    }
+
+    /** A launch-intent preview restoration must pass the floor after selecting its final startup bundle. */
+    @Test
+    public void startupRejectsOlderPreviewFallbackRestoredByLaunchIntent() throws Exception {
+        StatsCapturingUpdater previous = activationUpdater();
+        BundleInfo current = retainedBundle(previous, "current001", "2.1.0");
+        BundleInfo fallback = retainedBundle(previous, "retained01", "1.9.9");
+        assertTrue(previous.set(current));
+        previous.setPreviewFallbackBundle(fallback.getId());
+        StatsCapturingUpdater restored = restoredUpdater(previous);
+        CapacitorUpdaterPlugin plugin = startupPlugin(restored);
+        Bridge bridge = mock(Bridge.class);
+        AppCompatActivity activity = mock(AppCompatActivity.class);
+        when(bridge.getActivity()).thenReturn(activity);
+        when(activity.getIntent()).thenReturn(new Intent(Intent.ACTION_VIEW, Uri.parse("capgo://preview/bundle")));
+        doReturn(bridge).when(plugin).getBridge();
+        doReturn(null).when(plugin).getActivity();
+        doReturn(mock(PluginConfig.class)).when(plugin).getConfig();
+        plugin.previewSessionEnabled = true;
+
+        plugin.resetStartupBundleAndReportAppLaunchStartForTesting(false, false);
+
+        assertTrue(restored.getCurrentBundle().isBuiltin());
+        assertTrue(restored.bundleExists(fallback.getId()));
+        assertEquals(List.of("version_below_native:1.9.9"), restored.stats);
+        assertEquals(List.of("version_below_native:1.9.9", "app_launch_start:2.0.0"), restored.startupEvents);
     }
 
     /** Repeated reloads explain the policy rejection without changing the queue or reporting duplicate stats. */

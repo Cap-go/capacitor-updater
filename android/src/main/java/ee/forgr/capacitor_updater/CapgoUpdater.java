@@ -3183,6 +3183,20 @@ public class CapgoUpdater {
         this.autoReset(currentNativeBuildVersion, true);
     }
 
+    /** Enforces the floor on the final restored startup bundle without deleting retained bundle files or metadata. */
+    void enforceStartupVersionFloor() {
+        final BundleInfo currentBundle = this.getCurrentBundle();
+        if (currentBundle.isBuiltin()) {
+            return;
+        }
+        try {
+            this.requireVersionNotBelowBuiltin(currentBundle.getVersionName());
+        } catch (IOException e) {
+            logger.info("Stored startup bundle is below the native version. Falling back to builtin.");
+            this.reset();
+        }
+    }
+
     public void autoReset(final String currentNativeBuildVersion, final boolean resetWhenNativeVersionChanged) {
         final BundleInfo currentBundle = this.getCurrentBundle();
         if (!currentBundle.isBuiltin() && !this.bundleExists(currentBundle.getId())) {

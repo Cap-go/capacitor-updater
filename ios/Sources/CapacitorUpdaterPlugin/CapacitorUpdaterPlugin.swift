@@ -1101,7 +1101,19 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             UserDefaults.standard.set(self.currentBuildVersion, forKey: "LatestNativeBuildVersion")
             UserDefaults.standard.synchronize()
         }
-        let didResetCurrentBundle = resetWhenUpdate ? self.resetCurrentBundleForNativeBuildChangeIfNeeded() : false
+        var didResetCurrentBundle = resetWhenUpdate ? self.resetCurrentBundleForNativeBuildChangeIfNeeded() : false
+        // Preview restoration can change the stored current bundle too. Enforce the startup
+        // floor after every selection, before reporting or loading the chosen bundle.
+        let currentBundle = self.implementation.getCurrentBundle()
+        if !currentBundle.isBuiltin() {
+            do {
+                try self.implementation.requireVersionNotBelowBuiltin(currentBundle.getVersionName())
+            } catch {
+                self.logger.warn("Stored bundle is below the native version. Resetting startup bundle to builtin.")
+                self.implementation.reset(isInternal: true)
+                didResetCurrentBundle = true
+            }
+        }
         self.reportAppLaunchStart()
         return didResetCurrentBundle
     }

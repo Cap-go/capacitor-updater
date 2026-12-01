@@ -2844,6 +2844,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             this.clearPreviewSessionForNativeBuildChange();
         }
         this.leavePreviewSessionForLaunchIntentIfNeeded();
+        this.implementation.enforceStartupVersionFloor();
         this.reportAppLaunchStart();
     }
 
