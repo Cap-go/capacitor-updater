@@ -8,12 +8,12 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         var sentStatsActions: [String] = []
         var sentStatsVersions: [String?] = []
 
-        override func sendStats(action: String, versionName: String? = nil, oldVersionName: String? = "") {
+        override func sendStats(action: String, versionName: String? = nil, oldVersionName _: String? = "") {
             sentStatsActions.append(action)
             sentStatsVersions.append(versionName)
         }
 
-        override func sendStats(action: String, versionName: String?, oldVersionName: String?, metadata: [String: String]) {
+        override func sendStats(action: String, versionName: String?, oldVersionName _: String?, metadata _: [String: String]) {
             sentStatsActions.append(action)
             sentStatsVersions.append(versionName)
         }
@@ -23,6 +23,15 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         let updater = StatsTrackingCapgoUpdater()
         updater.setLogger(Logger(withTag: "HttpsOnlyBuiltinMinimumTests", options: Logger.Options(level: .silent)))
         return updater
+    }
+
+    /// Builds fixture URLs from the endpoint or launch-intent components required by each test.
+    private func makeFixtureURL(scheme: String, host: String, path: String) throws -> URL {
+        var components = URLComponents()
+        components.scheme = scheme
+        components.host = host
+        components.path = path
+        return try XCTUnwrap(components.url)
     }
 
     private final class ReloadTrackingPlugin: CapacitorUpdaterPlugin {
@@ -128,7 +137,7 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         _ updater: StatsTrackingCapgoUpdater,
         plugin: CapacitorUpdaterPlugin = CapacitorUpdaterPlugin(),
         nativeBuildVersionChanged: Bool = true
-    ) -> Bool {
+    ) throws -> Bool {
         let defaults = UserDefaults.standard
         let sessionKeys = [
             "LatestNativeBuildVersion",
@@ -150,7 +159,7 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         }
         sessionKeys.forEach { defaults.removeObject(forKey: $0) }
         defaults.set(nativeBuildVersionChanged ? "1" : "2", forKey: "LatestNativeBuildVersion")
-        updater.statsUrl = "https://example.com/stats"
+        updater.statsUrl = try makeFixtureURL(scheme: "https", host: "example.com", path: "/stats").absoluteString
         plugin.implementation = updater
         plugin.setCurrentBuildVersionForTesting("2")
         return plugin.resetStartupBundleAndReportAppLaunchStartForTesting(
@@ -169,7 +178,7 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
                 nextBundleId: bundle.getId()
             ))
 
-            XCTAssertTrue(startRetainedBundle(updater))
+            XCTAssertTrue(try startRetainedBundle(updater))
 
             XCTAssertTrue(updater.getCurrentBundle().isBuiltin())
             XCTAssertTrue(updater.getFallbackBundle().isBuiltin())
@@ -192,7 +201,7 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
                     nextBundleId: bundle.getId()
                 ))
 
-                XCTAssertFalse(startRetainedBundle(updater))
+                XCTAssertFalse(try startRetainedBundle(updater))
 
                 XCTAssertEqual(updater.getCurrentBundleId(), bundle.getId())
                 XCTAssertEqual(updater.getFallbackBundle().getId(), bundle.getId())
@@ -235,10 +244,10 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
             plugin.previewSessionEnabled = true
             updater.previewSession = true
             XCTAssertTrue(updater.setPreviewFallbackBundle(fallback: bundle.getId()))
-            proxy.lastURL = try XCTUnwrap(URL(string: "capgo://preview/bundle"))
+            proxy.lastURL = try makeFixtureURL(scheme: "capgo", host: "preview", path: "/bundle")
 
             XCTAssertTrue(updater.getCurrentBundle().isBuiltin())
-            XCTAssertTrue(startRetainedBundle(updater, plugin: plugin, nativeBuildVersionChanged: false))
+            XCTAssertTrue(try startRetainedBundle(updater, plugin: plugin, nativeBuildVersionChanged: false))
 
             XCTAssertFalse(plugin.previewSessionEnabled)
             XCTAssertTrue(updater.getCurrentBundle().isBuiltin())
@@ -262,7 +271,7 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
             ))
             updater.builtinMinimum = false
 
-            XCTAssertFalse(startRetainedBundle(updater))
+            XCTAssertFalse(try startRetainedBundle(updater))
 
             XCTAssertEqual(updater.getCurrentBundleId(), bundle.getId())
             XCTAssertEqual(updater.getFallbackBundle().getId(), bundle.getId())
