@@ -9,9 +9,9 @@ const repoRoot = new URL('../../', import.meta.url);
 /** Execute real scenario dispatch and pattern builders with provisioning and Maestro mocked. */
 function patterns(scenario) {
   const definitions = [...runner.matchAll(/^(\w+)\(\) \{/gm)];
-  const names = ['regex_escape_for_maestro', 'edge_summary_pattern', 'run_core_assert', 'run_startup_update_assert', 'run_scenario'];
+  const names = new Set(['regex_escape_for_maestro', 'edge_summary_pattern', 'run_core_assert', 'run_startup_update_assert', 'run_scenario']);
   const functions = definitions.flatMap((definition, index) => {
-    if (!names.includes(definition[1])) {
+    if (!names.has(definition[1])) {
       return [];
     }
     const block = runner.slice(definition.index, definitions[index + 1]?.index ?? runner.length);
