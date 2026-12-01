@@ -22,7 +22,7 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         var reloadCalls = 0
 
         /// Simulates a successful WebView reload and records whether activation reached that step.
-        override func _reload() -> Bool { // NOSONAR Must match the inherited plugin method name.
+        override func reloadCurrentBundle() -> Bool {
             reloadCalls += 1
             return true
         }

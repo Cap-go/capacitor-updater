@@ -1864,7 +1864,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
-    public func _reload() -> Bool {
+    /// Reloads the current bundle on the main thread and starts its app-ready timeout.
+    public func reloadCurrentBundle() -> Bool {
         guard let bridge = self.bridge else { return false }
         self.semaphoreUp()
 
@@ -1939,7 +1940,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             } else {
                 didApplyPendingBundle = self.implementation.stagePendingReload(bundle: next)
             }
-            if didApplyPendingBundle && self._reload() {
+            if didApplyPendingBundle && self.reloadCurrentBundle() {
                 if next.isBuiltin() {
                     self.implementation.finalizeResetTransition(previousBundleName: previousBundleName, isInternal: false)
                 } else {
@@ -1958,7 +1959,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
 
-        if self._reload() {
+        if self.reloadCurrentBundle() {
             self.showPreviewSessionNoticeIfNeeded()
             call.resolve()
         } else {
@@ -1985,7 +1986,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return false
         }
 
-        if self._reload() {
+        if self.reloadCurrentBundle() {
             self.implementation.finalizePendingReload(bundle: next, previousBundleName: previousBundleName)
             _ = self.implementation.setNextBundle(next: Optional<String>.none)
             return true
@@ -2037,7 +2038,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             self.notifyBundleSet(bundle)
             self.showPreviewSessionNoticeIfNeeded()
             call.resolve()
-        } else if !self._reload() {
+        } else if !self.reloadCurrentBundle() {
             call.reject("Reload failed after setting bundle \(id)")
         } else {
             self.notifyBundleSet(self.implementation.getBundleInfo(id: id))
@@ -3332,7 +3333,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             } else {
                 didApplyPendingBundle = self.implementation.set(bundle: pending)
             }
-            if didApplyPendingBundle && self._reload() {
+            if didApplyPendingBundle && self.reloadCurrentBundle() {
                 self.implementation.finalizeResetTransition(previousBundleName: previousBundleName, isInternal: isInternal)
                 self.notifyBundleSet(pending)
                 _ = self.implementation.setNextBundle(next: Optional<String>.none)
@@ -3349,7 +3350,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             if self.implementation.canSet(bundle: fallback) {
                 self.implementation.prepareResetStateForTransition()
                 logger.info("Resetting to: \(fallback.toString())")
-                if self.implementation.set(bundle: fallback) && self._reload() {
+                if self.implementation.set(bundle: fallback) && self.reloadCurrentBundle() {
                     self.implementation.finalizeResetTransition(previousBundleName: previousBundleName, isInternal: isInternal)
                     self.notifyBundleSet(fallback)
                     return true
@@ -3367,7 +3368,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
         self.implementation.prepareResetStateForTransition()
         logger.info("Resetting to builtin version")
-        if self._reload() {
+        if self.reloadCurrentBundle() {
             self.implementation.finalizeResetTransition(previousBundleName: previousBundleName, isInternal: isInternal)
             return true
         }
@@ -5187,7 +5188,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 logger.error("Update to bundle: \(next!.toString()) Failed!")
                 return false
             }
-            guard self._reload() else {
+            guard self.reloadCurrentBundle() else {
                 // Built-in `set` may reset fallback/next; restore the full pre-install state for retry.
                 self.implementation.restoreResetState(resetState)
                 logger.error("Update to bundle: \(next!.toString()) Failed! Reload failed, keeping it as next")

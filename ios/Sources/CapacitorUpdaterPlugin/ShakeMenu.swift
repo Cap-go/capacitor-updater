@@ -801,7 +801,7 @@ extension UIWindow {
                                         bridge: bridge,
                                         onReload: {
                                             _ = updater.set(bundle: bundle)
-                                            _ = plugin._reload()
+                                            _ = plugin.reloadCurrentBundle()
                                         }
                                     )
                                 }

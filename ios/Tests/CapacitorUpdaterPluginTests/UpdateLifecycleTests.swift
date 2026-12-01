@@ -144,7 +144,7 @@ private final class LifecyclePlugin: CapacitorUpdaterPlugin {
     // Matches the real plugin without a bridge: reloads fail unless a test opts in.
     var reloadResult = false
 
-    override func _reload() -> Bool {
+    override func reloadCurrentBundle() -> Bool {
         reloadResult
     }
 

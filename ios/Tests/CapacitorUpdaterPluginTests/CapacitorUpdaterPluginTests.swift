@@ -253,7 +253,7 @@ private final class SplashTimeoutCapacitorUpdaterPlugin: TestableCapacitorUpdate
     override func beginDownloadBackgroundTask() {}
     override func checkAppReady() {}
 
-    override func _reload() -> Bool {
+    override func reloadCurrentBundle() -> Bool {
         reloadCalls += 1
         return true
     }
@@ -511,7 +511,7 @@ private final class ResetTestableCapacitorUpdaterPlugin: TestableCapacitorUpdate
         true
     }
 
-    override func _reload() -> Bool {
+    override func reloadCurrentBundle() -> Bool {
         true
     }
 
@@ -521,7 +521,7 @@ private final class ResetTestableCapacitorUpdaterPlugin: TestableCapacitorUpdate
 }
 
 private final class ReloadBypassCapacitorUpdaterPlugin: TestableCapacitorUpdaterPlugin {
-    override func _reload() -> Bool {
+    override func reloadCurrentBundle() -> Bool {
         true
     }
 
@@ -537,7 +537,7 @@ private final class ReloadFailureCapacitorUpdaterPlugin: TestableCapacitorUpdate
         true
     }
 
-    override func _reload() -> Bool {
+    override func reloadCurrentBundle() -> Bool {
         false
     }
 
@@ -559,7 +559,7 @@ private final class SequenceReloadCapacitorUpdaterPlugin: TestableCapacitorUpdat
         true
     }
 
-    override func _reload() -> Bool {
+    override func reloadCurrentBundle() -> Bool {
         let resultIndex = min(reloadCallCount, reloadResults.count - 1)
         reloadCallCount += 1
         return reloadResults[resultIndex]

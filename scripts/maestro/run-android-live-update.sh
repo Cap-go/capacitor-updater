@@ -14,6 +14,7 @@ APP_ID="app.capgo.updater"
 APP_ACTIVITY="${CAPGO_MAESTRO_ANDROID_ACTIVITY:-app.capgo.updater/.MainActivity}"
 APP_READY_TITLE="@capgo/capacitor-updater"
 APP_READY_ACTION="Run notifyAppReady"
+BUILTIN_BUNDLE_SOURCE_LABEL="Current bundle source: builtin"
 APK_PATH="$ROOT_DIR/example-app/android/app/build/outputs/apk/debug/app-debug.apk"
 SCENARIO_SELECTION="${1:-all}"
 ACTIVE_SCENARIO_ID=""
@@ -673,7 +674,7 @@ wait_for_edge_queued_recovery() {
     "Build label: $builtin_label"
     "Scenario: $app_scenario"
     "$direct_update_line"
-    'Current bundle source: builtin'
+    "$BUILTIN_BUNDLE_SOURCE_LABEL"
     "Current bundle version: $builtin_version"
     "Next bundle version: $first_release"
     "Last completed download: $first_release"
@@ -793,7 +794,7 @@ run_edge_case_once() {
         "Build label: $builtin_label" \
         "Scenario: $app_scenario" \
         "$direct_update_line" \
-        'Current bundle source: builtin' \
+        "$BUILTIN_BUNDLE_SOURCE_LABEL" \
         "Current bundle version: $builtin_version" || return 1
       # Deferred updates activate on a background transition after the resumed download queues.
       # Waiting for activation before that transition only burns the WorkManager retry budget.
@@ -802,7 +803,7 @@ run_edge_case_once() {
         "${CAPGO_MAESTRO_EDGE_NETWORK_DROP_RECOVERY_WAIT_SECONDS:-90}" \
         "Build label: $builtin_label" \
         "Scenario: $app_scenario" \
-        'Current bundle source: builtin' \
+        "$BUILTIN_BUNDLE_SOURCE_LABEL" \
         "Current bundle version: $builtin_version" \
         "Next bundle version: $first_release" \
         "Last completed download: $first_release" || return 1
@@ -817,7 +818,7 @@ run_edge_case_once() {
         "Build label: $builtin_label" \
         "Scenario: $app_scenario" \
         "$direct_update_line" \
-        'Current bundle source: builtin' \
+        "$BUILTIN_BUNDLE_SOURCE_LABEL" \
         "Current bundle version: $builtin_version" \
         'Next bundle version: none' || return 1
       assert_edge_case_failure_contained "$edge_case_id" "$app_scenario" || return 1
@@ -965,7 +966,7 @@ run_scenario() {
         "Build label: $builtin_label" \
         'Scenario: deferred' \
         'Direct update mode: false' \
-        'Current bundle source: builtin' \
+        "$BUILTIN_BUNDLE_SOURCE_LABEL" \
         "Current bundle version: $builtin_version" \
         "Next bundle version: $first_release" \
         "Last completed download: $first_release"
