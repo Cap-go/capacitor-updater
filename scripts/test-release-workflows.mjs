@@ -13,7 +13,7 @@ const release = publish.jobs.deploy.steps.find((step) => step.id === 'create_rel
 const stablePublish = publish.jobs.deploy.steps.find((step) => step.name === 'Stage publish to npm');
 const version = JSON.parse(readFileSync(new URL('package.json', root), 'utf8')).version;
 
-assert.match(version, /^9\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/);
+assert.match(version, /^9\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/);
 for (const [file, declaration] of [
   ['ios/Sources/CapacitorUpdaterPlugin/CapacitorUpdaterPlugin.swift', /private let pluginVersion: String = "([^"]+)"/],
   ['android/src/main/java/ee/forgr/capacitor_updater/CapacitorUpdaterPlugin.java', /static final String PLUGIN_VERSION = "([^"]+)"/],
@@ -65,7 +65,7 @@ try {
     }
   }
   const tags = git('tag', '--list');
-  for (const candidate of ['9.0.0-beta.0', '9.0.0-alpha.1', '8.49.0', '10.0.0', '9.00.0', '9.1.0.1', 'unexpected/9.0.0']) {
+  for (const candidate of ['9.0.0-beta.0', '9.0.0-alpha.1', '8.49.0', '10.0.0', '9.00.0', '9.1000.0.1', 'unexpected/9.0.0']) {
     writeFileSync(path.join(fixture, 'package.json'), JSON.stringify({ version: candidate }));
     assert.notEqual(run('/bin/bash', ['-c', tagStep.run], { GITHUB_REF: 'refs/heads/v9' }).status, 0, candidate);
     assert.notEqual(run('/bin/bash', ['-c', guard.run], { GITHUB_REF_NAME: candidate }).status, 0, candidate);
