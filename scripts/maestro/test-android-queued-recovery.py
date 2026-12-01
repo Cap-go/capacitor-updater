@@ -199,7 +199,8 @@ echo "TRACE $result"
             with self.subTest(helper=name):
                 self.assertEqual(self.run_scan_case(name, scroll=89, processing=3), 0)
 
-    def run_lifecycle_case(self, deadline, home=0, start=0, ready=True, fail_start=False, cold=False):
+    def run_lifecycle_case(self, deadline, home=0, start=0, ready=True, fail_start=False, cold=False,
+                           routing_device_state=None):
         """Exercise the full lifecycle, relaunch, command, and UI-wait chain with simulated ADB."""
         fixtures = r'''
 exec 3>"$TRACE_FILE"
@@ -221,6 +222,14 @@ adb() {
       if [[ "$UI_READY" == 1 ]]; then echo app-ready; else echo waiting; fi
       ;;
     'shell settings get global adb_enabled') echo 1 ;;
+    'get-state') printf '%s\n' "$DEVICE_STATE" ;;
+    'devices')
+      printf 'List of devices attached\n'
+      if [[ "$DEVICE_STATE" == device ]]; then printf 'fixture\tdevice\n'; fi
+      ;;
+    'reverse '*)
+      if [[ "$FAIL_REVERSE" == 1 ]]; then return 1; fi
+      ;;
     'shell am start '*|'shell monkey '*)
       if [[ "$FAIL_START" == 1 ]]; then return 1; fi
       ;;
@@ -255,6 +264,7 @@ echo "TRACE $result $SECONDS"
         functions = [
             'run_adb_command', 'dump_ui_hierarchy', 'tap_android_anr_wait_button_if_present',
             'wait_for_example_app_ui', 'wait_for_package_manager', 'launch_android_app',
+            'ensure_android_device', 'restart_adb_server',
             'configure_server_routing', 'force_kill_app', 'cold_launch_app',
             'relaunch_android_app', 'background_and_resume_app',
         ]
@@ -265,6 +275,8 @@ echo "TRACE $result $SECONDS"
                 **os.environ, 'TRACE_FILE': str(trace_file), 'CASE_DEADLINE': str(deadline),
                 'HOME_DURATION': str(home), 'START_DURATION': str(start),
                 'UI_READY': str(int(ready)), 'FAIL_START': str(int(fail_start)), 'COLD': str(int(cold)),
+                'FAIL_REVERSE': str(int(routing_device_state is not None)),
+                'DEVICE_STATE': routing_device_state if routing_device_state is not None else 'device',
             }
             run = subprocess.run(['/bin/bash'], input=script, text=True, capture_output=True, env=env, timeout=10)
             self.assertEqual(run.returncode, 0, run.stderr)
@@ -325,6 +337,41 @@ echo "TRACE $result $SECONDS"
         self.assertNotEqual(result, 0)
         self.assertEqual(elapsed, 1)
         self.assertFalse(any('am start' in line for line in operations))
+
+    def test_failed_routing_with_unavailable_device_stops_at_deadline(self):
+        """Device discovery after a failed reverse cannot start its own 60-second polling budget."""
+        for state in ['offline', '']:
+            with self.subTest(state=state):
+                result, elapsed, operations = self.run_lifecycle_case(deadline=7, routing_device_state=state)
+                self.assertNotEqual(result, 0)
+                self.assertEqual(elapsed, 7)
+                self.assertTrue(any('get-state' in line for line in operations))
+                self.assertFalse(any('am start' in line for line in operations))
+
+    def test_daemon_restart_in_routing_recovery_keeps_deadline(self):
+        """Device discovery can restart ADB without extending the original recovery budget."""
+        result, elapsed, operations = self.run_lifecycle_case(
+            deadline=8, routing_device_state='Unable to connect to adb daemon',
+        )
+        self.assertNotEqual(result, 0)
+        self.assertEqual(elapsed, 8)
+        for command in ['get-state', 'kill-server', 'start-server']:
+            self.assertTrue(any(command in line for line in operations), command)
+        self.assertFalse(any('am start' in line for line in operations))
+
+    def test_available_device_preserves_routing_retry_behavior(self):
+        """Failed reverse retries still check the device and continue the ordinary ready-app path."""
+        result, elapsed, operations = self.run_lifecycle_case(deadline=30, routing_device_state='device')
+        self.assertEqual((result, elapsed), (0, 9))
+        for command in ['get-state', 'devices', 'am start']:
+            self.assertTrue(any(command in line for line in operations), command)
+
+    def test_failed_launch_with_budget_left_cannot_enter_boot_preparation(self):
+        """A quick launch failure retries readiness without entering an unrelated device-boot path."""
+        result, elapsed, operations = self.run_lifecycle_case(deadline=30, fail_start=True)
+        self.assertNotEqual(result, 0)
+        self.assertLess(elapsed, 30)
+        self.assertTrue(any('cmd package list packages' in line for line in operations))
 
 
 if __name__ == '__main__':

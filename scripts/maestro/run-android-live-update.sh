@@ -519,11 +519,13 @@ wait_for_at_install_direct_update_ui_state() {
   return 1
 }
 
+# Routing recovery shares the same device-discovery deadline as the lifecycle transition.
 ensure_android_device() {
   local state=""
   local state_output=""
 
   for _ in $(seq 1 30); do
+    remaining_operation_seconds 0 >/dev/null || return 1
     state_output="$(
       {
         run_adb_command "$ADB_COMMAND_TIMEOUT_SECONDS" get-state 2>&1 || true
@@ -531,6 +533,7 @@ ensure_android_device() {
     )"
     state="$state_output"
     if [[ "$state" == "device" ]] && run_adb_command "$ADB_COMMAND_TIMEOUT_SECONDS" devices | awk 'NR > 1 && $2 == "device" { found = 1 } END { exit(found ? 0 : 1) }'; then
+      remaining_operation_seconds 0 >/dev/null || return 1
       return 0
     fi
 
@@ -539,7 +542,7 @@ ensure_android_device() {
       restart_adb_server
     fi
 
-    sleep 2
+    sleep_with_deadline 2 || return 1
   done
 
   echo "No Android emulator/device became available for Maestro." >&2
