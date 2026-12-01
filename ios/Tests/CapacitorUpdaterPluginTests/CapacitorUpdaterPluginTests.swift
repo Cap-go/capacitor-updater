@@ -3151,6 +3151,18 @@ class CapacitorUpdaterTests: XCTestCase {
         assertDeferredBundleInstallsOnNextBackground(plugin: testPlugin, implementation: implementation, expectedBundleId: "downloaded-id")
     }
 
+    func testExpiredAlwaysDownloadInstallsOnNextBackground() throws {
+        let (testPlugin, implementation) = try makeSplashTimeoutPlugin(mode: "always")
+        defer { implementation.onDownloadStart = nil; clearDelayStorage() }
+        implementation.onDownloadStart = { testPlugin.fireSplashscreenTimeoutForTesting() }
+
+        testPlugin.backgroundDownload()
+
+        XCTAssertEqual(testPlugin.reloadCalls, 0)
+        XCTAssertEqual(implementation.currentBundleValue.getVersionName(), "1.0.0")
+        assertDeferredBundleInstallsOnNextBackground(plugin: testPlugin, implementation: implementation, expectedBundleId: "downloaded-id")
+    }
+
     func testExpiredLaunchCachedBundleStaysDeferredAfterBackgroundAndForeground() throws {
         let (testPlugin, implementation) = try makeSplashTimeoutPlugin()
         implementation.existingBundleValue = makeOnlyDownloadBundle()

@@ -569,19 +569,21 @@ run_core_assert() {
     "SUMMARY_PATTERN=$summary_pattern"
 }
 
-# Assert on-launch activation with one in-session cold retry after a completed failed check.
-run_on_launch_assert() {
-  local builtin_label="$1"
-  local builtin_version="$2"
-  local first_release="$3"
+# Assert instant-mode activation, including queued fallback and one completed-check retry.
+run_startup_update_assert() {
+  local scenario_id="$1"
+  local direct_update_mode="$2"
+  local builtin_label="$3"
+  local builtin_version="$4"
+  local first_release="$5"
   local applied_pattern=""
   local queued_pattern=""
   local failed_check_pattern=""
 
   applied_pattern="$(edge_summary_pattern \
     "Build label: $first_release" \
-    'Scenario: on-launch' \
-    'Direct update mode: onLaunch' \
+    "Scenario: $scenario_id" \
+    "Direct update mode: $direct_update_mode" \
     "$ASSERT_AUTO_UPDATE_ENABLED" \
     "$ASSERT_AUTO_UPDATE_AVAILABLE" \
     "Notify app ready: ok ($first_release)" \
@@ -590,8 +592,8 @@ run_on_launch_assert() {
     'Next bundle version: none')"
   queued_pattern="$(edge_summary_pattern \
     "Build label: $builtin_label" \
-    'Scenario: on-launch' \
-    'Direct update mode: onLaunch' \
+    "Scenario: $scenario_id" \
+    "Direct update mode: $direct_update_mode" \
     "$ASSERT_AUTO_UPDATE_ENABLED" \
     "$ASSERT_AUTO_UPDATE_AVAILABLE" \
     "Notify app ready: ok ($builtin_version)" \
@@ -601,8 +603,8 @@ run_on_launch_assert() {
     "Last completed download: $first_release")"
   failed_check_pattern="$(edge_summary_pattern \
     "Build label: $builtin_label" \
-    'Scenario: on-launch' \
-    'Direct update mode: onLaunch' \
+    "Scenario: $scenario_id" \
+    "Direct update mode: $direct_update_mode" \
     "$ASSERT_AUTO_UPDATE_ENABLED" \
     "$ASSERT_AUTO_UPDATE_AVAILABLE" \
     "Notify app ready: ok ($builtin_version)" \
@@ -613,8 +615,8 @@ run_on_launch_assert() {
     "No need update event: $builtin_version")"
 
   run_flow \
-    'on-launch-first-release' \
-    "$ROOT_DIR/.maestro/ios/live-update-on-launch.yaml" \
+    "${scenario_id}-first-release" \
+    "$ROOT_DIR/.maestro/ios/live-update-startup.yaml" \
     "APPLIED_PATTERN=$applied_pattern" \
     "QUEUED_PATTERN=$queued_pattern" \
     "FAILED_CHECK_PATTERN=$failed_check_pattern"
@@ -915,16 +917,7 @@ run_scenario() {
       run_combined_deferred_flow "$scenario_id" "$builtin_label" "$builtin_version" "$first_release"
       ;;
     always)
-      run_core_assert \
-        "${scenario_id}-first-release" \
-        "Build label: $first_release" \
-        'Scenario: always' \
-        'Direct update mode: always' \
-        "$ASSERT_AUTO_UPDATE_ENABLED" \
-        "$ASSERT_AUTO_UPDATE_AVAILABLE" \
-        "Notify app ready: ok ($first_release)" \
-        "$ASSERT_SOURCE_DOWNLOADED" \
-        "Current bundle version: $first_release"
+      run_startup_update_assert "$scenario_id" always "$builtin_label" "$builtin_version" "$first_release"
       ;;
     at-install)
       run_core_assert \
@@ -939,7 +932,7 @@ run_scenario() {
         "Current bundle version: $first_release"
       ;;
     on-launch)
-      run_on_launch_assert "$builtin_label" "$builtin_version" "$first_release"
+      run_startup_update_assert "$scenario_id" onLaunch "$builtin_label" "$builtin_version" "$first_release"
       ;;
     manual-zip)
       run_flow "${scenario_id}-flow" "$ROOT_DIR/.maestro/ios/manual-zip-flow.yaml"

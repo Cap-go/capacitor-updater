@@ -1,7 +1,7 @@
 appId: app.capgo.updater
 ---
 - launchApp
-# A download that finishes after the launch splash deadline must remain queued.
+# Instant-update modes queue downloads that finish after the launch splash deadline.
 - extendedWaitUntil:
     visible: '${APPLIED_PATTERN}|${QUEUED_PATTERN}|${FAILED_CHECK_PATTERN}'
     timeout: 120000
