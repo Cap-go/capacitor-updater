@@ -26,11 +26,11 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
     }
 
     /// Builds fixture URLs from the endpoint or launch-intent components required by each test.
-    private func makeFixtureURL(scheme: String, host: String, path: String) throws -> URL {
+    private func makeFixtureURL(scheme: String, host: String, pathComponent: String) throws -> URL {
         var components = URLComponents()
         components.scheme = scheme
         components.host = host
-        components.path = path
+        components.path = "/" + pathComponent
         return try XCTUnwrap(components.url)
     }
 
@@ -159,7 +159,7 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         }
         sessionKeys.forEach { defaults.removeObject(forKey: $0) }
         defaults.set(nativeBuildVersionChanged ? "1" : "2", forKey: "LatestNativeBuildVersion")
-        updater.statsUrl = try makeFixtureURL(scheme: "https", host: "example.com", path: "/stats").absoluteString
+        updater.statsUrl = try makeFixtureURL(scheme: "https", host: "example.com", pathComponent: "stats").absoluteString
         plugin.implementation = updater
         plugin.setCurrentBuildVersionForTesting("2")
         return plugin.resetStartupBundleAndReportAppLaunchStartForTesting(
@@ -244,7 +244,7 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
             plugin.previewSessionEnabled = true
             updater.previewSession = true
             XCTAssertTrue(updater.setPreviewFallbackBundle(fallback: bundle.getId()))
-            proxy.lastURL = try makeFixtureURL(scheme: "capgo", host: "preview", path: "/bundle")
+            proxy.lastURL = try makeFixtureURL(scheme: "capgo", host: "preview", pathComponent: "bundle")
 
             XCTAssertTrue(updater.getCurrentBundle().isBuiltin())
             XCTAssertTrue(try startRetainedBundle(updater, plugin: plugin, nativeBuildVersionChanged: false))
