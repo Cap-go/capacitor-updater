@@ -13,15 +13,15 @@
     "preview": "vite preview"
   },
   "dependencies": {
-    "@capacitor/app": "next",
-    "@capacitor/core": "next",
-    "@capacitor/android": "next",
-    "@capacitor/ios": "next",
+    "@capacitor/app": "^9.0.0",
+    "@capacitor/core": "^9.0.0",
+    "@capacitor/android": "^9.0.0",
+    "@capacitor/ios": "^9.0.0",
     "@capgo/capacitor-updater": "file:..",
-    "@capacitor/splash-screen": "next"
+    "@capacitor/splash-screen": "^9.0.0"
   },
   "devDependencies": {
-    "@capacitor/cli": "next",
+    "@capacitor/cli": "^9.0.0",
     "typescript": "^6.0.3",
     "vite": "^7.3.8"
   },
