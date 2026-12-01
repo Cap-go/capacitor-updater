@@ -210,13 +210,29 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private var backgroundWork: DispatchWorkItem?
     private var taskRunning = false
     private var periodCheckDelay = 0
+    private struct ManifestFingerprintEntry: Equatable {
+        let targetPath: String
+        let fileHash: String
+    }
+
+    private enum VersionDownloadDescriptor: Equatable {
+        case zip(expectedChecksum: String)
+        case manifest(entries: [ManifestFingerprintEntry])
+    }
+
     private final class InFlightVersionDownload {
+        let descriptor: VersionDownloadDescriptor
         let group = DispatchGroup()
         var result: Result<BundleInfo, Error>?
+
+        init(descriptor: VersionDownloadDescriptor) {
+            self.descriptor = descriptor
+        }
     }
 
     private let downloadLock = NSLock()
     private var inFlightDownloadsByVersion: [String: InFlightVersionDownload] = [:]
+    internal var onCoalesceWaiterJoinedForTesting: ((String) -> Void)?
     private let onLaunchDirectUpdateStateLock = NSLock()
     private var downloadInProgress = false
     private var downloadStartTime: Date?
@@ -1727,50 +1743,181 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         NSError(domain: "CapacitorUpdaterPreview", code: 0, userInfo: [NSLocalizedDescriptionKey: message])
     }
 
+    private func validateAndBuildDownloadDescriptor(
+        url: URL,
+        version: String,
+        expectedZipChecksum: String,
+        manifestEntries: [ManifestEntry]?
+    ) throws -> VersionDownloadDescriptor {
+        try self.implementation.requireVersionNotBelowBuiltin(version)
+
+        if let manifestEntries = manifestEntries {
+            for entry in manifestEntries {
+                if let downloadUrl = entry.download_url, let entryUrl = URL(string: downloadUrl) {
+                    try self.implementation.assertAllowedScheme(entryUrl)
+                }
+            }
+
+            let syntheticRoot = URL(fileURLWithPath: "/capgo-manifest-root")
+            var seenTargets = Set<String>()
+            var entries: [ManifestFingerprintEntry] = []
+            entries.reserveCapacity(manifestEntries.count)
+
+            for entry in manifestEntries {
+                guard let fileName = entry.file_name,
+                      let downloadUrl = entry.download_url else {
+                    throw NSError(
+                        domain: "ManifestEntryError",
+                        code: 1,
+                        userInfo: [
+                            NSLocalizedDescriptionKey: "Manifest entry is missing file_name or download_url"
+                        ]
+                    )
+                }
+                guard URL(string: downloadUrl) != nil else {
+                    throw NSError(
+                        domain: "ManifestDownloadError",
+                        code: 1,
+                        userInfo: [
+                            NSLocalizedDescriptionKey: "Invalid manifest download URL for file \(fileName): \(downloadUrl)"
+                        ]
+                    )
+                }
+                guard let entryFileHash = entry.file_hash, !entryFileHash.isEmpty else {
+                    throw NSError(
+                        domain: "ManifestEntryError",
+                        code: 2,
+                        userInfo: [
+                            NSLocalizedDescriptionKey: "Manifest entry is missing file_hash for \(fileName)"
+                        ]
+                    )
+                }
+                let finalFileHash: String
+                if !self.implementation.publicKey.isEmpty {
+                    finalFileHash = try CryptoCipher.decryptChecksum(
+                        checksum: entryFileHash,
+                        publicKey: self.implementation.publicKey
+                    )
+                } else {
+                    finalFileHash = entryFileHash
+                }
+                let targetFile = try CapgoUpdater.resolveManifestTargetPath(
+                    baseDirectory: syntheticRoot,
+                    fileName: fileName
+                )
+                guard CapgoUpdater.rememberManifestTarget(&seenTargets, targetFile: targetFile) else {
+                    throw NSError(
+                        domain: "ManifestEntryError",
+                        code: 3,
+                        userInfo: [
+                            NSLocalizedDescriptionKey: "Duplicate manifest target path for \(fileName)"
+                        ]
+                    )
+                }
+                entries.append(
+                    ManifestFingerprintEntry(
+                        targetPath: targetFile.standardizedFileURL.path,
+                        fileHash: finalFileHash
+                    )
+                )
+            }
+
+            entries.sort {
+                if $0.targetPath != $1.targetPath {
+                    return $0.targetPath < $1.targetPath
+                }
+                return $0.fileHash < $1.fileHash
+            }
+            return .manifest(entries: entries)
+        }
+
+        try self.implementation.assertAllowedScheme(url)
+        return .zip(expectedChecksum: expectedZipChecksum)
+    }
+
+    private func deleteIncompleteBundle(_ existing: BundleInfo) {
+        self.logger.info("Latest bundle already exists in incomplete state (\(existing.getStatus())) and will be deleted, download will overwrite it.")
+        if self.implementation.getNextBundle()?.getId() == existing.getId() {
+            _ = self.implementation.setNextBundle(next: Optional<String>.none)
+        }
+        let deleted = self.implementation.delete(id: existing.getId(), removeInfo: true)
+        if deleted {
+            self.logger.info("Incomplete bundle deleted: \(existing.toString())")
+        } else {
+            self.logger.error("Failed to delete incomplete bundle: \(existing.toString())")
+        }
+    }
+
+    private func deleteStaleIncompleteBundleIfIdle(version: String) {
+        let key = version.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.downloadLock.lock()
+        let inFlight = !key.isEmpty && self.inFlightDownloadsByVersion[key] != nil
+        let existing = inFlight ? nil : self.implementation.getBundleInfoByVersionName(version: version)
+        self.downloadLock.unlock()
+        guard let existing, Self.shouldRetryDownloadForExistingBundle(existing) else {
+            return
+        }
+        self.deleteIncompleteBundle(existing)
+    }
+
     private func coalesceVersionDownload(
         version: String,
-        work: () throws -> BundleInfo
+        descriptor: VersionDownloadDescriptor,
+        work: (_ waitedForIncompatibleFlight: Bool) throws -> BundleInfo
     ) throws -> (bundle: BundleInfo, coalesced: Bool) {
         let key = version.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else {
-            return (try work(), false)
+            return (try work(false), false)
         }
 
-        self.downloadLock.lock()
-        if let existing = self.inFlightDownloadsByVersion[key] {
-            self.downloadLock.unlock()
-            self.logger.info("Coalescing concurrent download for version \(key)")
-            existing.group.wait()
-            if let result = existing.result {
-                return (try result.get(), true)
+        var waitedForIncompatibleFlight = false
+        while true {
+            self.downloadLock.lock()
+            if let existing = self.inFlightDownloadsByVersion[key] {
+                let matchesDescriptor = existing.descriptor == descriptor
+                self.downloadLock.unlock()
+                if matchesDescriptor {
+                    self.logger.info("Coalescing concurrent download for version \(key)")
+                } else {
+                    self.logger.info("Waiting for incompatible in-flight download for version \(key) before downloading")
+                }
+                self.onCoalesceWaiterJoinedForTesting?(key)
+                existing.group.wait()
+                if matchesDescriptor {
+                    if let result = existing.result {
+                        return (try result.get(), true)
+                    }
+                    throw NSError(
+                        domain: "CapacitorUpdater",
+                        code: -1,
+                        userInfo: [NSLocalizedDescriptionKey: "Concurrent download for \(key) completed without a result"]
+                    )
+                }
+                waitedForIncompatibleFlight = true
+                continue
             }
-            throw NSError(
-                domain: "CapacitorUpdater",
-                code: -1,
-                userInfo: [NSLocalizedDescriptionKey: "Concurrent download for \(key) completed without a result"]
-            )
+
+            let entry = InFlightVersionDownload(descriptor: descriptor)
+            entry.group.enter()
+            self.inFlightDownloadsByVersion[key] = entry
+            self.downloadLock.unlock()
+
+            let result: Result<BundleInfo, Error>
+            do {
+                let bundle = try work(waitedForIncompatibleFlight)
+                result = .success(bundle)
+            } catch {
+                result = .failure(error)
+            }
+
+            self.downloadLock.lock()
+            entry.result = result
+            self.inFlightDownloadsByVersion.removeValue(forKey: key)
+            self.downloadLock.unlock()
+            entry.group.leave()
+
+            return (try result.get(), false)
         }
-
-        let entry = InFlightVersionDownload()
-        entry.group.enter()
-        self.inFlightDownloadsByVersion[key] = entry
-        self.downloadLock.unlock()
-
-        let result: Result<BundleInfo, Error>
-        do {
-            let bundle = try work()
-            result = .success(bundle)
-        } catch {
-            result = .failure(error)
-        }
-
-        self.downloadLock.lock()
-        entry.result = result
-        self.inFlightDownloadsByVersion.removeValue(forKey: key)
-        self.downloadLock.unlock()
-        entry.group.leave()
-
-        return (try result.get(), false)
     }
 
     private func downloadBundle(urlString: String, version: String, sessionKey: String, checksum rawChecksum: String, manifestEntries: [ManifestEntry]?) throws -> BundleInfo {
@@ -1784,14 +1931,27 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             throw makePreviewError("Session key required when public key is present")
         }
 
-        var checksum = rawChecksum
-        if manifestEntries == nil && checksum.isEmpty {
+        if manifestEntries == nil && rawChecksum.isEmpty {
             self.logger.error("No checksum provided")
             self.implementation.sendStats(action: "checksum_required", versionName: version)
             throw makePreviewError("Checksum required")
         }
 
-        let (next, coalesced) = try self.coalesceVersionDownload(version: version) {
+        let expectedChecksum: String
+        if manifestEntries == nil {
+            expectedChecksum = try CryptoCipher.decryptChecksum(checksum: rawChecksum, publicKey: self.implementation.publicKey)
+        } else {
+            expectedChecksum = ""
+        }
+
+        let descriptor = try self.validateAndBuildDownloadDescriptor(
+            url: url,
+            version: version,
+            expectedZipChecksum: expectedChecksum,
+            manifestEntries: manifestEntries
+        )
+
+        let (next, coalesced) = try self.coalesceVersionDownload(version: version, descriptor: descriptor) { _ in
             if let manifestEntries = manifestEntries {
                 return try self.implementation.downloadManifest(manifest: manifestEntries, version: version, sessionKey: sessionKey)
             }
@@ -1799,11 +1959,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
 
         if manifestEntries == nil {
-            checksum = try CryptoCipher.decryptChecksum(checksum: checksum, publicKey: self.implementation.publicKey)
             CryptoCipher.logChecksumInfo(label: "Bundle checksum", hexChecksum: next.getChecksum())
-            CryptoCipher.logChecksumInfo(label: "Expected checksum", hexChecksum: checksum)
-            if next.getChecksum() != checksum {
-                self.logger.error("Error checksum \(next.getChecksum()) \(checksum)")
+            CryptoCipher.logChecksumInfo(label: "Expected checksum", hexChecksum: expectedChecksum)
+            if next.getChecksum() != expectedChecksum {
+                self.logger.error("Error checksum \(next.getChecksum()) \(expectedChecksum)")
                 self.implementation.sendStats(action: "checksum_fail", versionName: next.getVersionName())
                 if !coalesced {
                     let id = next.getId()
@@ -1816,7 +1975,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             }
         }
 
-        self.logger.info("Good checksum \(next.getChecksum()) \(checksum)")
+        self.logger.info("Good checksum \(next.getChecksum()) \(expectedChecksum)")
         return next
     }
 
@@ -5024,9 +5183,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         return
                     }
                     var nextImpl = self.implementation.getBundleInfoByVersionName(version: latestVersionName)
+                    var didCoalesceDownload = false
+                    var expectedZipChecksum: String?
                     let needsDownload = nextImpl.map(Self.shouldRetryDownloadForExistingBundle) ?? true
                     if needsDownload {
                         if res.manifest == nil && res.checksum.isEmpty {
+                            self.deleteStaleIncompleteBundleIfIdle(version: latestVersionName)
                             self.logger.error("No checksum provided")
                             self.implementation.sendStats(action: "checksum_required", versionName: latestVersionName)
                             self.endBackGroundTaskWithNotif(
@@ -5037,19 +5199,34 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                             )
                             return
                         }
-                        let (resolvedBundle, _) = try self.coalesceVersionDownload(version: latestVersionName) {
+                        if res.manifest == nil {
+                            expectedZipChecksum = try CryptoCipher.decryptChecksum(
+                                checksum: res.checksum,
+                                publicKey: self.implementation.publicKey
+                            )
+                        }
+                        let descriptor = try self.validateAndBuildDownloadDescriptor(
+                            url: downloadUrl,
+                            version: latestVersionName,
+                            expectedZipChecksum: expectedZipChecksum ?? "",
+                            manifestEntries: res.manifest
+                        )
+                        let (resolvedBundle, coalesced) = try self.coalesceVersionDownload(
+                            version: latestVersionName,
+                            descriptor: descriptor
+                        ) { waitedForIncompatibleFlight in
                             let latestExisting = self.implementation.getBundleInfoByVersionName(version: latestVersionName)
                             if let existing = latestExisting {
                                 if !Self.shouldRetryDownloadForExistingBundle(existing) {
-                                    return existing
-                                }
-                                self.logger.info("Latest bundle already exists in incomplete state (\(existing.getStatus())) and will be deleted, download will overwrite it.")
-                                _ = self.implementation.setNextBundle(next: Optional<String>.none)
-                                let deleted = self.implementation.delete(id: existing.getId(), removeInfo: true)
-                                if deleted {
-                                    self.logger.info("Incomplete bundle deleted: \(existing.toString())")
+                                    if let expectedZipChecksum {
+                                        if !existing.getChecksum().isEmpty && existing.getChecksum() == expectedZipChecksum {
+                                            return existing
+                                        }
+                                    } else if !waitedForIncompatibleFlight {
+                                        return existing
+                                    }
                                 } else {
-                                    self.logger.error("Failed to delete incomplete bundle: \(existing.toString())")
+                                    self.deleteIncompleteBundle(existing)
                                 }
                             }
                             self.consumeOnLaunchDirectUpdateAttempt(plannedDirectUpdate: plannedDirectUpdate)
@@ -5066,6 +5243,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                             )
                         }
                         nextImpl = resolvedBundle
+                        didCoalesceDownload = coalesced
                     }
                     guard let next = nextImpl else {
                         self.logger.error("Error downloading file")
@@ -5093,16 +5271,21 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         return
                     }
                     if res.manifest == nil {
-                        res.checksum = try CryptoCipher.decryptChecksum(checksum: res.checksum, publicKey: self.implementation.publicKey)
+                        res.checksum = try expectedZipChecksum ?? CryptoCipher.decryptChecksum(
+                            checksum: res.checksum,
+                            publicKey: self.implementation.publicKey
+                        )
                         CryptoCipher.logChecksumInfo(label: "Bundle checksum", hexChecksum: next.getChecksum())
                         CryptoCipher.logChecksumInfo(label: "Expected checksum", hexChecksum: res.checksum)
                         if next.getChecksum() != res.checksum {
                             self.logger.error("Error checksum \(next.getChecksum()) \(res.checksum)")
                             self.implementation.sendStats(action: "checksum_fail", versionName: next.getVersionName())
-                            let id = next.getId()
-                            let resDel = self.implementation.delete(id: id)
-                            if !resDel {
-                                self.logger.error("Delete failed, id \(id) doesn't exist")
+                            if !didCoalesceDownload {
+                                let id = next.getId()
+                                let resDel = self.implementation.delete(id: id)
+                                if !resDel {
+                                    self.logger.error("Delete failed, id \(id) doesn't exist")
+                                }
                             }
                             self.endBackGroundTaskWithNotif(
                                 msg: "Error checksum",

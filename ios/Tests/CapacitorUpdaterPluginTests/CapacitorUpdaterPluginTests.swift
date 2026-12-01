@@ -3863,8 +3863,14 @@ class CapacitorUpdaterTests: XCTestCase {
     }
 
     func testConcurrentJsDownloadAndBackgroundDownloadCoalesceWithoutDeletingActiveBundle() throws {
-        let downloadEntered = DispatchSemaphore(value: 0)
-        let allowDownloadFinish = DispatchSemaphore(value: 0)
+        let testLogger = Logger(withTag: "TestLogger", options: Logger.Options(level: .silent))
+        CryptoCipher.setLogger(testLogger)
+        let downloadEntered = DispatchGroup()
+        downloadEntered.enter()
+        let waiterJoined = DispatchGroup()
+        waiterJoined.enter()
+        let allowDownloadFinish = DispatchGroup()
+        allowDownloadFinish.enter()
         let backgroundFinished = expectation(description: "backgroundDownload finished")
         let jsDownloadFinished = expectation(description: "JS download resolved")
 
@@ -3895,13 +3901,13 @@ class CapacitorUpdaterTests: XCTestCase {
         latest.checksum = "abc123"
 
         let updater = CoalescingDownloadCapgoUpdater()
-        updater.setLogger(Logger(withTag: "TestLogger"))
+        updater.setLogger(testLogger)
         updater.currentBundleValue = current
         updater.latestResponse = latest
         updater.downloadedBundleValue = completedBundle
         updater.onDownloadStart = {
             updater.existingBundleValue = inFlightDownloading
-            downloadEntered.signal()
+            downloadEntered.leave()
             _ = allowDownloadFinish.wait(timeout: .now() + 5.0)
             updater.existingBundleValue = completedBundle
         }
@@ -3913,6 +3919,11 @@ class CapacitorUpdaterTests: XCTestCase {
         concurrentPlugin.implementation = updater
         concurrentPlugin.setAutoUpdateModeForTesting(CapacitorUpdaterPlugin.autoUpdateModeBackground)
         concurrentPlugin.setUpdateUrlForTesting("https://example.com/channel")
+        concurrentPlugin.onCoalesceWaiterJoinedForTesting = { version in
+            if version == "2.0.0" {
+                waiterJoined.leave()
+            }
+        }
 
         var resolvedId: String?
         let call = try XCTUnwrap(CAPPluginCall(
@@ -3936,9 +3947,8 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertEqual(downloadEntered.wait(timeout: .now() + 5.0), .success)
 
         concurrentPlugin.backgroundDownload()
-        // Give backgroundDownload a brief moment to reach getLatest + coalesceVersionDownload before releasing.
-        Thread.sleep(forTimeInterval: 0.1)
-        allowDownloadFinish.signal()
+        XCTAssertEqual(waiterJoined.wait(timeout: .now() + 5.0), .success)
+        allowDownloadFinish.leave()
 
         wait(for: [jsDownloadFinished, backgroundFinished], timeout: 5.0)
         XCTAssertEqual(resolvedId, "fresh-id")
@@ -3948,10 +3958,16 @@ class CapacitorUpdaterTests: XCTestCase {
     }
 
     func testCoalescedDownloadPropagatesErrorAndClearsInFlightSlotForRetry() throws {
-        let downloadEntered = DispatchSemaphore(value: 0)
-        let allowFailure = DispatchSemaphore(value: 0)
+        let testLogger = Logger(withTag: "TestLogger", options: Logger.Options(level: .silent))
+        CryptoCipher.setLogger(testLogger)
+        let downloadEntered = DispatchGroup()
+        downloadEntered.enter()
+        let waiterJoined = DispatchGroup()
+        waiterJoined.enter()
+        let allowFailure = DispatchGroup()
+        allowFailure.enter()
         let updater = CoalescingDownloadCapgoUpdater()
-        updater.setLogger(Logger(withTag: "TestLogger"))
+        updater.setLogger(testLogger)
         updater.currentBundleValue = BundleInfo(
             id: "current-id",
             version: "1.0.0",
@@ -3961,12 +3977,17 @@ class CapacitorUpdaterTests: XCTestCase {
         )
         updater.downloadedBundleValue = nil
         updater.onDownloadStart = {
-            downloadEntered.signal()
+            downloadEntered.leave()
             _ = allowFailure.wait(timeout: .now() + 5.0)
         }
 
         let testPlugin = ConcurrentDownloadCapacitorUpdaterPlugin()
         testPlugin.implementation = updater
+        testPlugin.onCoalesceWaiterJoinedForTesting = { version in
+            if version == "3.0.0" {
+                waiterJoined.leave()
+            }
+        }
 
         let firstDone = expectation(description: "first download failed")
         let secondDone = expectation(description: "coalesced download failed")
@@ -4005,8 +4026,8 @@ class CapacitorUpdaterTests: XCTestCase {
             secondDone.fulfill()
         }
 
-        Thread.sleep(forTimeInterval: 0.1)
-        allowFailure.signal()
+        XCTAssertEqual(waiterJoined.wait(timeout: .now() + 5.0), .success)
+        allowFailure.leave()
         wait(for: [firstDone, secondDone], timeout: 5.0)
 
         XCTAssertTrue(firstFailed)
@@ -4033,6 +4054,429 @@ class CapacitorUpdaterTests: XCTestCase {
         )
         XCTAssertEqual(retryBundle.getId(), "recovered-id")
         XCTAssertEqual(updater.downloadCalls, 2)
+    }
+
+    func testCoalescedDownloadEnforcesHttpsOnlyForJoiningZipAndManifestCallers() throws {
+        let testLogger = Logger(withTag: "TestLogger", options: Logger.Options(level: .silent))
+        CryptoCipher.setLogger(testLogger)
+        let downloadEntered = DispatchGroup()
+        downloadEntered.enter()
+        let allowFinish = DispatchGroup()
+        allowFinish.enter()
+
+        let completedBundle = BundleInfo(
+            id: "secure-id",
+            version: "4.0.0",
+            status: .PENDING,
+            downloaded: Date(),
+            checksum: "abc123"
+        )
+        let updater = CoalescingDownloadCapgoUpdater()
+        updater.setLogger(testLogger)
+        updater.httpsOnly = true
+        updater.downloadedBundleValue = completedBundle
+        updater.onDownloadStart = {
+            downloadEntered.leave()
+            _ = allowFinish.wait(timeout: .now() + 5.0)
+        }
+
+        let testPlugin = ConcurrentDownloadCapacitorUpdaterPlugin()
+        testPlugin.implementation = updater
+        var waiterJoinedCount = 0
+        testPlugin.onCoalesceWaiterJoinedForTesting = { _ in
+            waiterJoinedCount += 1
+        }
+
+        let firstDone = expectation(description: "https download succeeded")
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { firstDone.fulfill() }
+            do {
+                let bundle = try testPlugin.downloadBundleForTesting(
+                    urlString: "https://example.com/update-4.0.0.zip",
+                    version: "4.0.0",
+                    sessionKey: "",
+                    checksum: "abc123",
+                    manifestEntries: nil
+                )
+                XCTAssertEqual(bundle.getId(), "secure-id")
+            } catch {
+                XCTFail("HTTPS download should succeed: \(error.localizedDescription)")
+            }
+        }
+
+        XCTAssertEqual(downloadEntered.wait(timeout: .now() + 5.0), .success)
+
+        // Plain HTTP zip caller must fail httpsOnly before joining the in-flight HTTPS download.
+        XCTAssertThrowsError(
+            try testPlugin.downloadBundleForTesting(
+                urlString: "http://example.com/update-4.0.0.zip",
+                version: "4.0.0",
+                sessionKey: "",
+                checksum: "abc123",
+                manifestEntries: nil
+            )
+        ) { error in
+            XCTAssertEqual((error as NSError).code, 7)
+        }
+
+        // Manifest caller containing a plain HTTP entry URL must also fail httpsOnly before joining.
+        let insecureManifest = [
+            ManifestEntry(
+                file_name: "index.html",
+                file_hash: "deadbeef",
+                download_url: "http://example.com/index.html"
+            )
+        ]
+        XCTAssertThrowsError(
+            try testPlugin.downloadBundleForTesting(
+                urlString: "https://example.com/manifest-4.0.0",
+                version: "4.0.0",
+                sessionKey: "",
+                checksum: "",
+                manifestEntries: insecureManifest
+            )
+        ) { error in
+            XCTAssertEqual((error as NSError).code, 7)
+        }
+
+        XCTAssertEqual(waiterJoinedCount, 0)
+        allowFinish.leave()
+        wait(for: [firstDone], timeout: 5.0)
+    }
+
+    func testConcurrentManifestAndZipDownloadsSerializeWithoutDeletingCompletedBundle() throws {
+        let testLogger = Logger(withTag: "TestLogger", options: Logger.Options(level: .silent))
+        CryptoCipher.setLogger(testLogger)
+        let manifestEntered = DispatchGroup()
+        manifestEntered.enter()
+        let waiterJoined = DispatchGroup()
+        waiterJoined.enter()
+        let allowManifestFinish = DispatchGroup()
+        allowManifestFinish.enter()
+
+        let current = BundleInfo(
+            id: "current-id",
+            version: "1.0.0",
+            status: .SUCCESS,
+            downloaded: Date(),
+            checksum: "current-checksum"
+        )
+        let manifestBundle = BundleInfo(
+            id: "manifest-id",
+            version: "5.0.0",
+            status: .PENDING,
+            downloaded: Date(),
+            checksum: ""
+        )
+        let zipBundle = BundleInfo(
+            id: "zip-id",
+            version: "5.0.0",
+            status: .PENDING,
+            downloaded: Date(),
+            checksum: "zip-checksum"
+        )
+        let latest = AppVersion()
+        latest.version = "5.0.0"
+        latest.url = "https://example.com/update-5.0.0.zip"
+        latest.checksum = "zip-checksum"
+
+        let updater = CoalescingDownloadCapgoUpdater()
+        updater.setLogger(testLogger)
+        updater.currentBundleValue = current
+        updater.latestResponse = latest
+        updater.downloadedManifestBundleValue = manifestBundle
+        updater.downloadedBundleValue = zipBundle
+        updater.onManifestDownloadStart = {
+            updater.existingBundleValue = BundleInfo(
+                id: "manifest-id",
+                version: "5.0.0",
+                status: .DOWNLOADING,
+                downloaded: Date(),
+                checksum: ""
+            )
+            manifestEntered.leave()
+            _ = allowManifestFinish.wait(timeout: .now() + 5.0)
+            updater.existingBundleValue = manifestBundle
+        }
+        let backgroundFinished = expectation(description: "background zip download finished")
+        updater.onSetNextBundle = {
+            backgroundFinished.fulfill()
+        }
+
+        let testPlugin = ConcurrentDownloadCapacitorUpdaterPlugin()
+        testPlugin.implementation = updater
+        testPlugin.setAutoUpdateModeForTesting(CapacitorUpdaterPlugin.autoUpdateModeBackground)
+        testPlugin.setUpdateUrlForTesting("https://example.com/channel")
+        testPlugin.onCoalesceWaiterJoinedForTesting = { version in
+            if version == "5.0.0" {
+                waiterJoined.leave()
+            }
+        }
+
+        let manifestDone = expectation(description: "manifest download finished")
+        var manifestResultId: String?
+        let manifest = [
+            ManifestEntry(
+                file_name: "index.html",
+                file_hash: "file-hash-1",
+                download_url: "https://example.com/index.html"
+            )
+        ]
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { manifestDone.fulfill() }
+            do {
+                let bundle = try testPlugin.downloadBundleForTesting(
+                    urlString: "https://example.com/manifest-5.0.0",
+                    version: "5.0.0",
+                    sessionKey: "",
+                    checksum: "",
+                    manifestEntries: manifest
+                )
+                manifestResultId = bundle.getId()
+            } catch {
+                XCTFail("Manifest download should succeed: \(error.localizedDescription)")
+            }
+        }
+
+        XCTAssertEqual(manifestEntered.wait(timeout: .now() + 5.0), .success)
+
+        testPlugin.backgroundDownload()
+        XCTAssertEqual(waiterJoined.wait(timeout: .now() + 5.0), .success)
+        XCTAssertEqual(updater.downloadCalls, 0)
+
+        allowManifestFinish.leave()
+        wait(for: [manifestDone, backgroundFinished], timeout: 5.0)
+
+        XCTAssertEqual(manifestResultId, "manifest-id")
+        XCTAssertEqual(updater.manifestDownloadCalls, 1)
+        XCTAssertEqual(updater.downloadCalls, 1)
+        XCTAssertEqual(updater.deleteCalls, 0)
+        XCTAssertEqual(updater.lastSetNextBundleId, "zip-id")
+    }
+
+    func testConcurrentManifestDownloadsCoalesceOnlyWhenManifestMatches() throws {
+        let testLogger = Logger(withTag: "TestLogger", options: Logger.Options(level: .silent))
+        CryptoCipher.setLogger(testLogger)
+
+        let manifestA = [
+            ManifestEntry(file_name: "index.html.br", file_hash: "hash-index", download_url: "https://cdn-a.example.com/index.html.br"),
+            ManifestEntry(file_name: "app.js", file_hash: "hash-app", download_url: "https://cdn-a.example.com/app.js")
+        ]
+        let manifestAEquivalent = [
+            ManifestEntry(file_name: "app.js", file_hash: "hash-app", download_url: "https://cdn-b.example.com/app.js?sig=2"),
+            ManifestEntry(file_name: "index.html", file_hash: "hash-index", download_url: "https://cdn-b.example.com/index.html?sig=2")
+        ]
+        let manifestB = [
+            ManifestEntry(file_name: "index.html", file_hash: "different-hash", download_url: "https://cdn-a.example.com/index.html")
+        ]
+
+        // 1. Equivalent manifests coalesce into a single download.
+        do {
+            let manifestEntered = DispatchGroup()
+            manifestEntered.enter()
+            let waiterJoined = DispatchGroup()
+            waiterJoined.enter()
+            let allowFinish = DispatchGroup()
+            allowFinish.enter()
+
+            let updater = CoalescingDownloadCapgoUpdater()
+            updater.setLogger(testLogger)
+            updater.downloadedManifestBundleValue = BundleInfo(
+                id: "manifest-shared",
+                version: "6.0.0",
+                status: .PENDING,
+                downloaded: Date(),
+                checksum: ""
+            )
+            updater.onManifestDownloadStart = {
+                manifestEntered.leave()
+                _ = allowFinish.wait(timeout: .now() + 5.0)
+            }
+
+            let testPlugin = ConcurrentDownloadCapacitorUpdaterPlugin()
+            testPlugin.implementation = updater
+            testPlugin.onCoalesceWaiterJoinedForTesting = { _ in waiterJoined.leave() }
+
+            let firstDone = expectation(description: "first matching manifest finished")
+            let secondDone = expectation(description: "second matching manifest finished")
+            var secondId: String?
+
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { firstDone.fulfill() }
+                _ = try? testPlugin.downloadBundleForTesting(
+                    urlString: "https://example.com/m",
+                    version: "6.0.0",
+                    sessionKey: "",
+                    checksum: "",
+                    manifestEntries: manifestA
+                )
+            }
+            XCTAssertEqual(manifestEntered.wait(timeout: .now() + 5.0), .success)
+
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { secondDone.fulfill() }
+                secondId = try? testPlugin.downloadBundleForTesting(
+                    urlString: "https://example.com/m",
+                    version: "6.0.0",
+                    sessionKey: "",
+                    checksum: "",
+                    manifestEntries: manifestAEquivalent
+                ).getId()
+            }
+            XCTAssertEqual(waiterJoined.wait(timeout: .now() + 5.0), .success)
+            allowFinish.leave()
+            wait(for: [firstDone, secondDone], timeout: 5.0)
+
+            XCTAssertEqual(secondId, "manifest-shared")
+            XCTAssertEqual(updater.manifestDownloadCalls, 1)
+        }
+
+        // 2. Different manifests for the same version serialize and both execute.
+        do {
+            let manifestEntered = DispatchGroup()
+            manifestEntered.enter()
+            let waiterJoined = DispatchGroup()
+            waiterJoined.enter()
+            let allowFinish = DispatchGroup()
+            allowFinish.enter()
+
+            let updater = CoalescingDownloadCapgoUpdater()
+            updater.setLogger(testLogger)
+            updater.manifestDownloadBundles = [
+                BundleInfo(id: "manifest-a", version: "6.0.1", status: .PENDING, downloaded: Date(), checksum: ""),
+                BundleInfo(id: "manifest-b", version: "6.0.1", status: .PENDING, downloaded: Date(), checksum: "")
+            ]
+            var firstStarted = false
+            updater.onManifestDownloadStart = {
+                if !firstStarted {
+                    firstStarted = true
+                    manifestEntered.leave()
+                    _ = allowFinish.wait(timeout: .now() + 5.0)
+                }
+            }
+
+            let testPlugin = ConcurrentDownloadCapacitorUpdaterPlugin()
+            testPlugin.implementation = updater
+            testPlugin.onCoalesceWaiterJoinedForTesting = { _ in waiterJoined.leave() }
+
+            let firstDone = expectation(description: "manifest A finished")
+            let secondDone = expectation(description: "manifest B finished")
+            var firstId: String?
+            var secondId: String?
+
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { firstDone.fulfill() }
+                firstId = try? testPlugin.downloadBundleForTesting(
+                    urlString: "https://example.com/m",
+                    version: "6.0.1",
+                    sessionKey: "",
+                    checksum: "",
+                    manifestEntries: manifestA
+                ).getId()
+            }
+            XCTAssertEqual(manifestEntered.wait(timeout: .now() + 5.0), .success)
+
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { secondDone.fulfill() }
+                secondId = try? testPlugin.downloadBundleForTesting(
+                    urlString: "https://example.com/m",
+                    version: "6.0.1",
+                    sessionKey: "",
+                    checksum: "",
+                    manifestEntries: manifestB
+                ).getId()
+            }
+            XCTAssertEqual(waiterJoined.wait(timeout: .now() + 5.0), .success)
+            XCTAssertEqual(updater.manifestDownloadCalls, 1)
+
+            allowFinish.leave()
+            wait(for: [firstDone, secondDone], timeout: 5.0)
+
+            XCTAssertEqual(firstId, "manifest-a")
+            XCTAssertEqual(secondId, "manifest-b")
+            XCTAssertEqual(updater.manifestDownloadCalls, 2)
+        }
+    }
+
+    func testBackgroundDownloadWithMissingChecksumCleansStaleIncompleteBundleOnlyWhenIdle() throws {
+        let testLogger = Logger(withTag: "TestLogger", options: Logger.Options(level: .silent))
+        CryptoCipher.setLogger(testLogger)
+
+        // 1. Idle: stale DOWNLOADING bundle is cleaned before reporting checksum_required.
+        do {
+            let stale = makeOnlyDownloadBundle(id: "stale-id", status: .DOWNLOADING, checksum: "")
+            let (testPlugin, implementation) = makeAtBackgroundPlugin(existing: stale)
+            implementation.setLogger(testLogger)
+            implementation.latestResponse.checksum = ""
+
+            testPlugin.backgroundDownload()
+
+            XCTAssertEqual(implementation.deleteCalls, 1)
+            XCTAssertEqual(implementation.lastDeletedId, "stale-id")
+            XCTAssertTrue(implementation.sentStatsActions.contains("checksum_required"))
+        }
+
+        // 2. Active in-flight download: checksum-less background response does not delete it.
+        do {
+            let downloadEntered = DispatchGroup()
+            downloadEntered.enter()
+            let allowFinish = DispatchGroup()
+            allowFinish.enter()
+
+            let current = BundleInfo(id: "current-id", version: "1.0.0", status: .SUCCESS, downloaded: Date(), checksum: "cur")
+            let inFlight = BundleInfo(id: "active-id", version: "7.0.0", status: .DOWNLOADING, downloaded: Date(), checksum: "")
+            let completed = BundleInfo(id: "active-id", version: "7.0.0", status: .PENDING, downloaded: Date(), checksum: "abc123")
+            let latest = AppVersion()
+            latest.version = "7.0.0"
+            latest.url = "https://example.com/update-7.0.0.zip"
+            latest.checksum = ""
+
+            let updater = CoalescingDownloadCapgoUpdater()
+            updater.setLogger(testLogger)
+            updater.currentBundleValue = current
+            updater.latestResponse = latest
+            updater.downloadedBundleValue = completed
+            updater.onDownloadStart = {
+                updater.existingBundleValue = inFlight
+                downloadEntered.leave()
+                _ = allowFinish.wait(timeout: .now() + 5.0)
+                updater.existingBundleValue = completed
+            }
+
+            let testPlugin = ConcurrentDownloadCapacitorUpdaterPlugin()
+            testPlugin.implementation = updater
+            testPlugin.setAutoUpdateModeForTesting(CapacitorUpdaterPlugin.autoUpdateModeBackground)
+            testPlugin.setUpdateUrlForTesting("https://example.com/channel")
+
+            let bgDone = expectation(description: "background checksum_required completed")
+            testPlugin.onSendReadyToJs = { msg in
+                if msg == "Checksum required" {
+                    bgDone.fulfill()
+                }
+            }
+
+            let jsDone = expectation(description: "active JS download finished")
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { jsDone.fulfill() }
+                _ = try? testPlugin.downloadBundleForTesting(
+                    urlString: "https://example.com/update-7.0.0.zip",
+                    version: "7.0.0",
+                    sessionKey: "",
+                    checksum: "abc123",
+                    manifestEntries: nil
+                )
+            }
+            XCTAssertEqual(downloadEntered.wait(timeout: .now() + 5.0), .success)
+
+            testPlugin.backgroundDownload()
+            wait(for: [bgDone], timeout: 5.0)
+            XCTAssertEqual(updater.deleteCalls, 0)
+            XCTAssertTrue(updater.sentStatsActions.contains("checksum_required"))
+
+            allowFinish.leave()
+            wait(for: [jsDone], timeout: 5.0)
+        }
     }
 
     func testApplyCurrentBundleToBridgeReloadsAtomicallyOnMainThread() throws {
@@ -4067,6 +4511,16 @@ class CapacitorUpdaterTests: XCTestCase {
 private final class CoalescingDownloadCapgoUpdater: FreshDownloadCapgoUpdater {
     private let stateLock = NSLock()
     var onSetNextBundle: (() -> Void)?
+    var onManifestDownloadStart: (() -> Void)?
+    var downloadedManifestBundleValue: BundleInfo?
+    var manifestDownloadBundles: [BundleInfo] = []
+    private var manifestCallCount = 0
+
+    var manifestDownloadCalls: Int {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return manifestCallCount
+    }
 
     override var existingBundleValue: BundleInfo? {
         get {
@@ -4081,6 +4535,28 @@ private final class CoalescingDownloadCapgoUpdater: FreshDownloadCapgoUpdater {
         }
     }
 
+    override func downloadManifest(
+        manifest _: [ManifestEntry],
+        version _: String,
+        sessionKey _: String,
+        link _: String? = nil,
+        comment _: String? = nil
+    ) throws -> BundleInfo {
+        stateLock.lock()
+        manifestCallCount += 1
+        let index = manifestCallCount - 1
+        let bundle = index < manifestDownloadBundles.count
+            ? manifestDownloadBundles[index]
+            : downloadedManifestBundleValue
+        stateLock.unlock()
+
+        onManifestDownloadStart?()
+        if let bundle {
+            return bundle
+        }
+        throw NSError(domain: "CapacitorUpdaterPluginTests", code: 2)
+    }
+
     override func setNextBundle(next: String?) -> Bool {
         let result = super.setNextBundle(next: next)
         onSetNextBundle?()
@@ -4089,8 +4565,12 @@ private final class CoalescingDownloadCapgoUpdater: FreshDownloadCapgoUpdater {
 }
 
 private final class ConcurrentDownloadCapacitorUpdaterPlugin: CapacitorUpdaterPlugin {
+    var onSendReadyToJs: ((String) -> Void)?
+
     override func beginDownloadBackgroundTask() {}
     override func endBackGroundTask() {}
     override func notifyListeners(_ eventName: String, data: [String: Any]?, retainUntilConsumed retain: Bool) {}
-    override func sendReadyToJs(current: BundleInfo, msg: String) {}
+    override func sendReadyToJs(current: BundleInfo, msg: String) {
+        onSendReadyToJs?(msg)
+    }
 }
