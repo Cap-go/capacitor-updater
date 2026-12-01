@@ -3,8 +3,18 @@ appId: app.capgo.updater
 - launchApp
 # A download that finishes after the launch splash deadline must remain queued.
 - extendedWaitUntil:
-    visible: '${APPLIED_PATTERN}|${QUEUED_PATTERN}'
+    visible: '${APPLIED_PATTERN}|${QUEUED_PATTERN}|${FAILED_CHECK_PATTERN}'
     timeout: 120000
+# A completed failed check cannot progress by waiting. Retry its launch once in this
+# driver session, without reinstalling or repeating XCTest startup.
+- runFlow:
+    when:
+      visible: '${FAILED_CHECK_PATTERN}'
+    commands:
+      - runFlow: ../helpers/cold-launch-app.yaml
+      - extendedWaitUntil:
+          visible: '${APPLIED_PATTERN}|${QUEUED_PATTERN}'
+          timeout: 120000
 - runFlow:
     when:
       visible: '${QUEUED_PATTERN}'

@@ -569,12 +569,14 @@ run_core_assert() {
     "SUMMARY_PATTERN=$summary_pattern"
 }
 
+# Assert on-launch activation with one in-session cold retry after a completed failed check.
 run_on_launch_assert() {
   local builtin_label="$1"
   local builtin_version="$2"
   local first_release="$3"
   local applied_pattern=""
   local queued_pattern=""
+  local failed_check_pattern=""
 
   applied_pattern="$(edge_summary_pattern \
     "Build label: $first_release" \
@@ -597,12 +599,25 @@ run_on_launch_assert() {
     "Current bundle version: $builtin_version" \
     "Next bundle version: $first_release" \
     "Last completed download: $first_release")"
+  failed_check_pattern="$(edge_summary_pattern \
+    "Build label: $builtin_label" \
+    'Scenario: on-launch' \
+    'Direct update mode: onLaunch' \
+    "$ASSERT_AUTO_UPDATE_ENABLED" \
+    "$ASSERT_AUTO_UPDATE_AVAILABLE" \
+    "Notify app ready: ok ($builtin_version)" \
+    "$ASSERT_SOURCE_BUILTIN" \
+    "Current bundle version: $builtin_version" \
+    'Next bundle version: none' \
+    'Last completed download: none' \
+    "No need update event: $builtin_version")"
 
   run_flow \
     'on-launch-first-release' \
     "$ROOT_DIR/.maestro/ios/live-update-on-launch.yaml" \
     "APPLIED_PATTERN=$applied_pattern" \
-    "QUEUED_PATTERN=$queued_pattern"
+    "QUEUED_PATTERN=$queued_pattern" \
+    "FAILED_CHECK_PATTERN=$failed_check_pattern"
 }
 
 run_download_assert() {
