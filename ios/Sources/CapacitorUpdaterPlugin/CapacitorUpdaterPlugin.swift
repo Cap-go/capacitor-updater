@@ -95,7 +95,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     deinit {
         implementation.shutdown()
     }
-    private let pluginVersion: String = "8.54.2"
+    private let pluginVersion: String = "9.0.0-beta.0"
     private let launchStartedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
     static let updateUrlDefault = "https://plugin.capgo.app/updates"
     static let statsUrlDefault = "https://plugin.capgo.app/stats"
@@ -122,6 +122,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private let statsUrlDefaultsKey = "CapacitorUpdater.statsUrl"
     private let channelUrlDefaultsKey = "CapacitorUpdater.channelUrl"
     private let defaultChannelDefaultsKey = "CapacitorUpdater.defaultChannel"
+    static let defaultChannelFromSetChannelStorageKey = "CapacitorUpdater.defaultChannelFromSetChannel"
+    private let defaultChannelFromSetChannelDefaultsKey = CapacitorUpdaterPlugin.defaultChannelFromSetChannelStorageKey
     private let lastFailedBundleDefaultsKey = "CapacitorUpdater.lastFailedBundle"
     private let lastVersionOsDefaultsKey = "CapacitorUpdater.lastVersionOs"
     private let lastVersionBuildDefaultsKey = "CapacitorUpdater.lastVersionBuild"
@@ -184,7 +186,21 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private let splashscreenPluginName = "SplashScreen"
     private let splashscreenRetryDelayMilliseconds = 100
     private let splashscreenMaxRetries = 20
-    private var autoSplashscreenTimedOut = false
+    private let splashscreenTimeoutStateLock = NSLock()
+    private var splashscreenTimeoutGeneration = 0
+    private var splashscreenTimedOut = false
+    private var autoSplashscreenTimedOut: Bool {
+        get {
+            splashscreenTimeoutStateLock.lock()
+            defer { splashscreenTimeoutStateLock.unlock() }
+            return splashscreenTimedOut
+        }
+        set {
+            splashscreenTimeoutStateLock.lock()
+            defer { splashscreenTimeoutStateLock.unlock() }
+            splashscreenTimedOut = newValue
+        }
+    }
     private var splashscreenInvocationToken = 0
     private var autoDeleteFailed = false
     private var autoDeletePrevious = false
@@ -672,6 +688,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 file: previewSnapshotFile
             )
             UserDefaults.standard.removeObject(forKey: defaultChannelDefaultsKey)
+            UserDefaults.standard.removeObject(forKey: defaultChannelFromSetChannelDefaultsKey)
             UserDefaults.standard.removeObject(forKey: previewPreviousDefaultChannelDefaultsKey)
             UserDefaults.standard.removeObject(forKey: previewPreviousDefaultChannelWasSetDefaultsKey)
             return true
@@ -883,6 +900,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             UserDefaults.standard.set(channel, forKey: defaultChannelDefaultsKey)
         } else {
             UserDefaults.standard.removeObject(forKey: defaultChannelDefaultsKey)
+            UserDefaults.standard.removeObject(forKey: defaultChannelFromSetChannelDefaultsKey)
         }
     }
 
@@ -2671,6 +2689,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             logger.info("Restored defaultChannel after preview")
         } else {
             UserDefaults.standard.removeObject(forKey: self.defaultChannelDefaultsKey)
+            UserDefaults.standard.removeObject(forKey: self.defaultChannelFromSetChannelDefaultsKey)
             self.implementation.defaultChannel = configDefaultChannel
             logger.info("Restored defaultChannel after preview to config value")
         }
@@ -3134,6 +3153,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             let configDefaultChannel = self.getConfig().getString("defaultChannel", "")!
             let res = self.implementation.unsetChannel(
                 defaultChannelKey: self.defaultChannelDefaultsKey,
+                defaultChannelFromSetChannelKey: self.defaultChannelFromSetChannelDefaultsKey,
                 configDefaultChannel: configDefaultChannel,
                 allowSetDefaultChannel: self.allowSetDefaultChannel
             )
@@ -3178,6 +3198,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             let res = self.implementation.setChannel(
                 channel: channel,
                 defaultChannelKey: self.defaultChannelDefaultsKey,
+                defaultChannelFromSetChannelKey: self.defaultChannelFromSetChannelDefaultsKey,
                 allowSetDefaultChannel: self.allowSetDefaultChannel,
                 configDefaultChannel: configDefaultChannel
             )
@@ -3226,7 +3247,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     @objc func getChannel(_ call: CAPPluginCall) {
         self.saveCallForAsyncHandling(call)
         DispatchQueue.global(qos: .utility).async {
-            let res = self.implementation.getChannel(defaultChannelKey: self.defaultChannelDefaultsKey)
+            let configDefaultChannel = self.getConfig().getString("defaultChannel", "")!
+            let res = self.implementation.getChannel(
+                defaultChannelKey: self.defaultChannelDefaultsKey,
+                defaultChannelFromSetChannelKey: self.defaultChannelFromSetChannelDefaultsKey,
+                configDefaultChannel: configDefaultChannel
+            )
             if res.error != "" {
                 self.rejectCall(call, message: res.error, code: "GETCHANNEL_FAILED", data: [
                     "message": res.error,
@@ -3875,16 +3901,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             guard let self = self, requestToken == self.splashscreenInvocationToken else {
                 return
             }
-            webView.callAsyncJavaScript(
-                script,
-                arguments: [:],
-                in: nil,
-                in: .page
-            ) { [weak self] (result: Result<Any, Error>) in
+            webView.capgo_callAsyncJavaScriptInPage(script, arguments: [:]) { [weak self] (_, error) in
                 guard let self = self, requestToken == self.splashscreenInvocationToken else {
                     return
                 }
-                if case .failure(let error) = result {
+                if let error {
                     self.retrySplashscreenAction(
                         action,
                         retriesRemaining: retriesRemaining,
@@ -4139,6 +4160,70 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         )
     }
 
+    private func isDirectUpdateEligibleForLaunchSplashTimeout() -> Bool {
+        if !self.autoUpdate || self.autoUpdateMode == Self.autoUpdateModeOnlyDownload {
+            return false
+        }
+        if self.autoSplashscreenTimedOut {
+            return false
+        }
+        switch directUpdateMode {
+        case "false":
+            return false
+        case "always":
+            return true
+        case "atInstall":
+            return self.wasRecentlyInstalledOrUpdated
+        case "onLaunch":
+            return !self.getOnLaunchDirectUpdateUsed()
+        default:
+            return false
+        }
+    }
+
+    private func scheduleLaunchSplashscreenTimeoutIfNeeded() {
+        guard self.autoSplashscreen else {
+            return
+        }
+        guard self.isDirectUpdateEligibleForLaunchSplashTimeout() else {
+            return
+        }
+        self.scheduleSplashscreenTimeout()
+    }
+
+    func hasSplashscreenTimeoutScheduledForTesting() -> Bool {
+        self.autoSplashscreenTimeoutWorkItem != nil
+    }
+
+    func scheduleLaunchSplashscreenTimeoutIfNeededForTesting() {
+        self.scheduleLaunchSplashscreenTimeoutIfNeeded()
+    }
+
+    func fireSplashscreenTimeoutForTesting() {
+        self.autoSplashscreenTimeoutWorkItem?.perform()
+        self.cancelSplashscreenTimeout()
+    }
+
+    private func recordSplashscreenTimeout() {
+        splashscreenTimeoutStateLock.lock()
+        defer { splashscreenTimeoutStateLock.unlock() }
+        splashscreenTimedOut = true
+        splashscreenTimeoutGeneration += 1
+    }
+
+    private func getSplashscreenTimeoutGeneration() -> Int {
+        splashscreenTimeoutStateLock.lock()
+        defer { splashscreenTimeoutStateLock.unlock() }
+        return splashscreenTimeoutGeneration
+    }
+
+    private func isDirectUpdateAllowedAfterDownload(timeoutGeneration: Int) -> Bool {
+        splashscreenTimeoutStateLock.lock()
+        defer { splashscreenTimeoutStateLock.unlock() }
+        // A later lifecycle cycle may clear the flag, but cannot revive an expired download.
+        return !splashscreenTimedOut && splashscreenTimeoutGeneration == timeoutGeneration
+    }
+
     private func scheduleSplashscreenTimeout() {
         guard self.autoSplashscreenTimeout > 0 else {
             return
@@ -4150,7 +4235,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
             let workItem = DispatchWorkItem { [weak self] in
                 guard let self = self else { return }
-                self.autoSplashscreenTimedOut = true
+                self.recordSplashscreenTimeout()
                 self.logger.info("autoSplashscreen timeout reached, hiding splashscreen")
                 self.hideSplashscreen()
             }
@@ -4370,6 +4455,15 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         self.autoUpdate = Self.isAutoUpdateModeEnabled(self.autoUpdateMode)
         self.directUpdate = Self.isDirectUpdateMode(self.directUpdateMode)
         self.setOnLaunchDirectUpdateUsed(onLaunchDirectUpdateUsed)
+    }
+
+    func configureAutoSplashscreenForTesting(enabled: Bool, timeoutMs: Int) {
+        self.autoSplashscreen = enabled
+        self.autoSplashscreenTimeout = max(0, timeoutMs)
+    }
+
+    func setWasRecentlyInstalledOrUpdatedForTesting(_ value: Bool) {
+        self.wasRecentlyInstalledOrUpdated = value
     }
 
     func setUpdateUrlForTesting(_ updateUrl: String) {
@@ -4696,6 +4790,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         downloadStartTime = Date()
         downloadLock.unlock()
 
+        let timeoutGeneration = self.getSplashscreenTimeoutGeneration()
         let plannedDirectUpdate = self.shouldUseDirectUpdate()
         let messageUpdate: String
         if plannedDirectUpdate {
@@ -4754,7 +4849,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             current = self.implementation.getCurrentBundle()
             if res.version == "builtin" {
                 self.logger.info("Latest version is builtin")
-                let directUpdateAllowed = plannedDirectUpdate && !self.autoSplashscreenTimedOut
+                let directUpdateAllowed = plannedDirectUpdate && self.isDirectUpdateAllowedAfterDownload(timeoutGeneration: timeoutGeneration)
                 if directUpdateAllowed {
                     self.logger.info("Direct update to builtin version")
                     _ = self._reset(toLastSuccessful: false, usePendingBundle: false)
@@ -4924,7 +5019,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         self.endBackGroundTask()
                         return
                     }
-                    let directUpdateAllowed = plannedDirectUpdate && !self.autoSplashscreenTimedOut
+                    let directUpdateAllowed = plannedDirectUpdate && self.isDirectUpdateAllowedAfterDownload(timeoutGeneration: timeoutGeneration)
                     if directUpdateAllowed {
                         let delayUpdatePreferences = UserDefaults.standard.string(forKey: DelayUpdateUtils.DELAY_CONDITION_PREFERENCES) ?? "[]"
                         let delayConditionList = DelayUpdateUtils.parseDelayConditions(json: delayUpdatePreferences)
@@ -5126,6 +5221,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         self.installQueuedBundleOnForegroundIfNeeded()
         if self._isAutoUpdateEnabled() {
+            self.scheduleLaunchSplashscreenTimeoutIfNeeded()
             // Check if download is already in progress (with timeout protection)
             if !isDownloadStuckOrTimedOut() {
                 self.backgroundDownload()

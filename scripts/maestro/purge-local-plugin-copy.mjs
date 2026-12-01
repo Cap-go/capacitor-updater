@@ -1,5 +1,23 @@
-import { readdirSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, readdirSync, renameSync, rmSync } from 'node:fs';
+import path from 'node:path';
 import { exampleAppDir, repoRoot } from './scenarios.mjs';
+
+/**
+ * Capacitor rewrites the installed manifest during iOS sync. Bun can hardlink it
+ * to the repository manifest, so replace the installed copy before that write.
+ */
+export function detachLocalPluginManifest(
+  manifestPath = path.join(exampleAppDir, 'node_modules/@capgo/capacitor-updater/Package.swift'),
+) {
+  const tempDir = mkdtempSync(path.join(path.dirname(manifestPath), '.capgo-manifest-'));
+  try {
+    const detachedManifest = path.join(tempDir, 'Package.swift');
+    copyFileSync(manifestPath, detachedManifest);
+    renameSync(detachedManifest, manifestPath);
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+}
 
 /**
  * Bun's file:.. store can keep removed native sources across CI cache restores.

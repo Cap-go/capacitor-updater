@@ -36,7 +36,13 @@ public class HeadlessUpdateTest {
 
     @After
     public void resetInstanceFlag() {
-        CapacitorUpdaterPlugin.instanceLoaded = false;
+        synchronized (CapacitorUpdaterPlugin.INSTANCE_LOADED_LOCK) {
+            CapacitorUpdaterPlugin.instanceLoaded = false;
+        }
+        DownloadService.setHttpsOnly(true);
+        DownloadService.setAllowHttpsToHttpRedirect(false);
+        DownloadService.setLogger(null);
+        DownloadWorkerManager.setLogger(null);
     }
 
     private static PluginConfig config(final String autoUpdate, final boolean autoUpdateBool, final String directUpdate) throws Exception {
@@ -91,7 +97,9 @@ public class HeadlessUpdateTest {
 
     @Test
     public void keepsTheBundleAsNextWhenThePluginRuns() {
-        CapacitorUpdaterPlugin.instanceLoaded = true;
+        synchronized (CapacitorUpdaterPlugin.INSTANCE_LOADED_LOCK) {
+            CapacitorUpdaterPlugin.instanceLoaded = true;
+        }
         final CapgoUpdater updater = updaterWithDelays("[]");
         final BundleInfo bundle = new BundleInfo("id1", "1.0.1", BundleStatus.PENDING, "", "");
 
@@ -161,21 +169,9 @@ public class HeadlessUpdateTest {
         if (builtinMinimum != null) {
             when(config.getBoolean("builtinMinimum", true)).thenReturn(builtinMinimum);
         }
-        final CapgoUpdater updater = new CapgoUpdater(new Logger("test"));
-        final Context context = RuntimeEnvironment.getApplication();
-        final SharedPreferences prefs = context.getSharedPreferences("headless-config-test", Context.MODE_PRIVATE);
-        final PackageInfo packageInfo = context.getPackageManager().getPackageInfo(context.getPackageName(), 0);
-        final Method configure = HeadlessUpdateWorker.class.getDeclaredMethod(
-            "configure",
-            CapgoUpdater.class,
-            Context.class,
-            PluginConfig.class,
-            SharedPreferences.class,
-            PackageInfo.class,
-            String.class
-        );
-        configure.setAccessible(true);
-        configure.invoke(null, updater, context, config, prefs, packageInfo, "42");
+        final Logger logger = new Logger("test");
+        final CapgoUpdater updater = new CapgoUpdater(logger);
+        invokeHeadlessConfigureWith("headless-config-test", config, logger, updater);
         return updater;
     }
 
@@ -196,5 +192,110 @@ public class HeadlessUpdateTest {
         when(fresh.getString("LatestNativeBuildVersion", "")).thenReturn("");
         when(fresh.getString("LatestVersionNative", "")).thenReturn("");
         assertFalse(HeadlessUpdateWorker.nativeBuildChanged(fresh, "42"));
+    }
+
+    @Test
+    public void configureMirrorsDownloadSecurityFlagsFromPluginConfig() throws Exception {
+        DownloadService.setHttpsOnly(true);
+        DownloadService.setAllowHttpsToHttpRedirect(false);
+        final PluginConfig config = mockHeadlessPluginConfig();
+        when(config.getBoolean("allowHttpsToHttpRedirect", false)).thenReturn(true);
+        when(config.getBoolean("httpsOnly", true)).thenReturn(false);
+        when(config.getBoolean("builtinMinimum", true)).thenReturn(true);
+        final Logger headlessLogger = new Logger("headless-config-test");
+        final CapgoUpdater updater = new CapgoUpdater(headlessLogger);
+        invokeHeadlessConfigureWith("headless-config-test", config, headlessLogger, updater);
+
+        assertTrue(updater.builtinMinimum);
+        assertFalse(updater.httpsOnly);
+        assertFalse(DownloadService.httpsOnly);
+        assertTrue(DownloadService.isAllowHttpsToHttpRedirect());
+    }
+
+    @Test
+    public void builtinMinimumSkipsExistingBundleBelowNativeInHeadlessPath() {
+        final CapgoUpdater updater = new CapgoUpdater(new Logger("test"));
+        updater.builtinMinimum = true;
+        updater.versionBuild = "2.0.0";
+        final Logger logger = new Logger("test");
+        assertTrue(HeadlessUpdateWorker.builtinMinimumBlocksExistingBundle(updater, "1.0.0", logger));
+        assertFalse(HeadlessUpdateWorker.builtinMinimumBlocksExistingBundle(updater, "2.0.0", logger));
+    }
+
+    @Test
+    public void builtinMinimumBlocksExistingBundleRejectsOversizedCoreBelowNative() {
+        final CapgoUpdater updater = new CapgoUpdater(new Logger("test"));
+        updater.builtinMinimum = true;
+        updater.versionBuild = "2.0.0";
+        final Logger logger = new Logger("test");
+        assertTrue(HeadlessUpdateWorker.builtinMinimumBlocksExistingBundle(updater, "1.9223372036854775808.0", logger));
+        assertFalse(HeadlessUpdateWorker.builtinMinimumBlocksExistingBundle(updater, "9223372036854775808.0.0", logger));
+    }
+
+    @Test
+    public void configureInitializesDownloadLoggerWhenUnset() throws Exception {
+        DownloadService.setLogger(null);
+        DownloadWorkerManager.setLogger(null);
+        final Logger headlessLogger = new Logger("configure-logger-test");
+        invokeHeadlessConfigure("headless-logger-test", headlessLogger);
+        org.junit.Assert.assertSame(headlessLogger, DownloadService.getLogger());
+        org.junit.Assert.assertSame(headlessLogger, DownloadWorkerManager.getLogger());
+    }
+
+    @Test
+    public void configureInitializesWorkerManagerLoggerWhenServiceAlreadySet() throws Exception {
+        final Logger preset = new Logger("preset-service");
+        DownloadService.setLogger(preset);
+        DownloadWorkerManager.setLogger(null);
+        final Logger headlessLogger = new Logger("configure-partial-logger-test");
+        invokeHeadlessConfigure("headless-partial-logger-test", headlessLogger);
+        org.junit.Assert.assertSame(preset, DownloadService.getLogger());
+        org.junit.Assert.assertSame(headlessLogger, DownloadWorkerManager.getLogger());
+    }
+
+    private static void invokeHeadlessConfigure(final String prefsName, final Logger headlessLogger) throws Exception {
+        final CapgoUpdater updater = new CapgoUpdater(headlessLogger);
+        invokeHeadlessConfigureWith(prefsName, mockHeadlessPluginConfig(), headlessLogger, updater);
+    }
+
+    private static void invokeHeadlessConfigureWith(
+        final String prefsName,
+        final PluginConfig config,
+        final Logger headlessLogger,
+        final CapgoUpdater updater
+    ) throws Exception {
+        final Context context = RuntimeEnvironment.getApplication();
+        final SharedPreferences prefs = context.getSharedPreferences(prefsName, Context.MODE_PRIVATE);
+        final PackageInfo packageInfo = context.getPackageManager().getPackageInfo(context.getPackageName(), 0);
+
+        final Method configure = HeadlessUpdateWorker.class.getDeclaredMethod(
+            "configure",
+            CapgoUpdater.class,
+            Context.class,
+            PluginConfig.class,
+            SharedPreferences.class,
+            PackageInfo.class,
+            String.class,
+            Logger.class
+        );
+        configure.setAccessible(true);
+        configure.invoke(null, updater, context, config, prefs, packageInfo, "42", headlessLogger);
+    }
+
+    private static PluginConfig mockHeadlessPluginConfig() {
+        final PluginConfig config = mock(PluginConfig.class);
+        when(config.getString("publicKey", "")).thenReturn("");
+        when(config.getBoolean("allowHttpsToHttpRedirect", false)).thenReturn(false);
+        when(config.getBoolean("httpsOnly", true)).thenReturn(true);
+        when(config.getBoolean("builtinMinimum", true)).thenReturn(false);
+        when(config.getBoolean("persistModifyUrl", false)).thenReturn(false);
+        when(config.getString("statsUrl", CapacitorUpdaterPlugin.statsUrlDefault)).thenReturn(CapacitorUpdaterPlugin.statsUrlDefault);
+        when(config.getString("channelUrl", CapacitorUpdaterPlugin.channelUrlDefault)).thenReturn(CapacitorUpdaterPlugin.channelUrlDefault);
+        when(config.getString("defaultChannel", "")).thenReturn("");
+        when(config.getBoolean("persistCustomId", true)).thenReturn(false);
+        when(config.getInt("responseTimeout", 20)).thenReturn(20);
+        when(config.getString("version", "2.0.0")).thenReturn("2.0.0");
+        when(config.getString("appId", "app")).thenReturn("app");
+        return config;
     }
 }
