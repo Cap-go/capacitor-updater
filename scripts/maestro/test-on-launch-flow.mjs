@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 
-const runner = await readFile(new URL('run-ios-live-update.sh', import.meta.url), 'utf8');
+const runner = readFileSync(new URL('run-ios-live-update.sh', import.meta.url), 'utf8');
 const flowRoot = new URL('../../.maestro/ios/', import.meta.url);
 
 /** Execute the production pattern builder, substituting only the Maestro process boundary. */
@@ -20,7 +20,7 @@ function patterns() {
     "ASSERT_SOURCE_BUILTIN='Current bundle source: builtin'",
     "ASSERT_SOURCE_DOWNLOADED='Current bundle source: downloaded'",
     ...functions,
-    'run_flow() { shift 2; printf "%s\\0" "$@"; }',
+    String.raw`run_flow() { shift 2; printf "%s\0" "$@"; }`,
     'run_on_launch_assert on-launch-builtin 1.0 on-launch-v1',
   ].join('\n');
   const result = spawnSync('/bin/bash', ['-c', script], { encoding: 'utf8', timeout: 5000 });
@@ -48,7 +48,7 @@ const states = {
 };
 
 /** Run actual YAML control flow against settled simulator states, including the cold-launch helper. */
-async function exercise(initial, afterRetry = 'failed') {
+function exercise(initial, afterRetry = 'failed') {
   let state = initial;
   let stopped = false;
   let coldLaunches = 0;
@@ -63,18 +63,18 @@ async function exercise(initial, afterRetry = 'failed') {
     return new RegExp(`^(?:${pattern})$`).test(states[state]);
   }
   /** Load each referenced YAML file, including the shared cold-launch helper. */
-  async function execute(file) {
-    const [, commands] = Bun.YAML.parse(await readFile(file, 'utf8'));
-    await steps(commands);
+  function execute(file) {
+    const [, commands] = Bun.YAML.parse(readFileSync(file, 'utf8'));
+    steps(commands);
   }
   /** Preserve Maestro's sequential command execution. */
-  async function steps(commands) {
+  function steps(commands) {
     for (const command of commands) {
-      await step(command);
+      step(command);
     }
   }
   /** Apply one YAML command using the simulator's launch and queue transitions. */
-  async function step(command) {
+  function step(command) {
     const [name, value] = typeof command === 'string' ? [command] : Object.entries(command)[0];
     switch (name) {
       case 'stopApp':
@@ -98,25 +98,25 @@ async function exercise(initial, afterRetry = 'failed') {
         break;
       case 'runFlow':
         if (typeof value === 'string') {
-          await execute(new URL(value, flowRoot));
+          execute(new URL(value, flowRoot));
         } else if (visible(value.when.visible)) {
-          await steps(value.commands);
+          steps(value.commands);
         }
         break;
       default:
         assert.fail(`Unsupported Maestro command ${JSON.stringify(command)}`);
     }
   }
-  await execute(new URL('live-update-on-launch.yaml', flowRoot));
+  execute(new URL('live-update-on-launch.yaml', flowRoot));
   return { state, coldLaunches, backgrounds };
 }
 
-assert.deepEqual(await exercise('applied'), { state: 'applied', coldLaunches: 0, backgrounds: 0 });
-assert.deepEqual(await exercise('queued'), { state: 'applied', coldLaunches: 0, backgrounds: 1 });
-assert.deepEqual(await exercise('failed', 'queued'), { state: 'applied', coldLaunches: 1, backgrounds: 1 });
-assert.deepEqual(await exercise('failed', 'applied'), { state: 'applied', coldLaunches: 1, backgrounds: 0 });
-await assert.rejects(exercise('failed', 'failed'), /Unmatched state: failed/);
-await assert.rejects(exercise('inProgress', 'applied'), /Unmatched state: inProgress/);
+assert.deepEqual(exercise('applied'), { state: 'applied', coldLaunches: 0, backgrounds: 0 });
+assert.deepEqual(exercise('queued'), { state: 'applied', coldLaunches: 0, backgrounds: 1 });
+assert.deepEqual(exercise('failed', 'queued'), { state: 'applied', coldLaunches: 1, backgrounds: 1 });
+assert.deepEqual(exercise('failed', 'applied'), { state: 'applied', coldLaunches: 1, backgrounds: 0 });
+assert.throws(() => exercise('failed', 'failed'), /Unmatched state: failed/);
+assert.throws(() => exercise('inProgress', 'applied'), /Unmatched state: inProgress/);
 console.log(
   'On-launch flow checks passed (direct/queued success, one failed-check cold retry, repeated failure, in-progress rejection).',
 );
