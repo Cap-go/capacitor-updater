@@ -68,10 +68,40 @@ write_maestro_success_marker() {
   return 0
 }
 
+# Descendants inherit android_recovery_deadline through Bash function scope, including command substitutions.
+# Zero means the caller is using its ordinary per-operation limits rather than a shared recovery deadline.
+remaining_operation_seconds() {
+  local requested="$1"
+  if ((${android_recovery_deadline:-0} > 0)); then
+    local remaining=$((android_recovery_deadline - SECONDS))
+    if ((remaining <= 0)); then return 1; fi
+    if ((requested > remaining)); then requested="$remaining"; fi
+  fi
+  echo "$requested"
+}
+
+# Bound both the command and every lifecycle sleep by the same inherited deadline.
 run_with_timeout() {
-  local timeout_seconds="$1"
+  local timeout_seconds
+  timeout_seconds="$(remaining_operation_seconds "$1")" || return 124
   shift
+  if ((timeout_seconds <= 0)); then return 124; fi
+  if ((${android_recovery_deadline:-0} > 0)); then
+    # A child ignoring TERM must not keep the recovery running past its deadline.
+    "$TIMEOUT_CMD" --foreground --signal=KILL "${timeout_seconds}s" "$@"
+    return $?
+  fi
   "$TIMEOUT_CMD" --foreground "${timeout_seconds}s" "$@"
+}
+
+# Sleep within the inherited recovery deadline, including fractional settle durations.
+sleep_with_deadline() {
+  if ((${android_recovery_deadline:-0} > 0)); then
+    run_with_timeout 600 sleep "$1" || return 1
+  else
+    sleep "$1" || return 1
+  fi
+  remaining_operation_seconds 0 >/dev/null
 }
 
 run_adb_command() {
@@ -125,6 +155,7 @@ reset_adb_forwarding() {
   return 0
 }
 
+# Restore server routing without restarting any caller-supplied recovery budget.
 configure_server_routing() {
   local attempt=1
   local max_attempts=3
@@ -138,6 +169,7 @@ configure_server_routing() {
   esac
 
   while [[ $attempt -le $max_attempts ]]; do
+    remaining_operation_seconds 0 >/dev/null || return 1
     if run_adb_command "$ADB_COMMAND_TIMEOUT_SECONDS" reverse "tcp:${HOST_SERVER_PORT}" "tcp:${HOST_SERVER_PORT}" >/dev/null 2>&1; then
       return 0
     fi
@@ -145,7 +177,7 @@ configure_server_routing() {
     if [[ $attempt -lt $max_attempts ]]; then
       echo "adb reverse tcp:${HOST_SERVER_PORT} failed (attempt ${attempt}/${max_attempts}); retrying." >&2
       ensure_android_device || true
-      sleep 2
+      sleep_with_deadline 2 || return 1
     fi
 
     attempt=$((attempt + 1))
@@ -165,6 +197,7 @@ dump_ui_hierarchy() {
   return 0
 }
 
+# Dismiss the Android ANR dialog within the caller's command and sleep budget.
 tap_android_anr_wait_button_if_present() {
   local hierarchy="$1"
   local wait_button_pattern='text="Wait".*bounds="\[([0-9]+),([0-9]+)\]\[([0-9]+),([0-9]+)\]"'
@@ -176,7 +209,7 @@ tap_android_anr_wait_button_if_present() {
     y=$(((BASH_REMATCH[2] + BASH_REMATCH[4]) / 2))
     echo "Detected Android ANR dialog; tapping Wait." >&2
     run_adb_command "$ADB_COMMAND_TIMEOUT_SECONDS" shell input tap "$x" "$y" >/dev/null 2>&1 || true
-    sleep 1
+    sleep_with_deadline 1 || return 1
     return 0
   fi
 
@@ -201,6 +234,7 @@ get_device_screen_size() {
   return 0
 }
 
+# Scroll the state panel within any active observation deadline.
 scroll_page_down() {
   local width=""
   local height=""
@@ -213,10 +247,11 @@ scroll_page_down() {
   start_y=$(((height * 4) / 5))
   end_y=$((height / 5))
   run_adb_command "$ADB_COMMAND_TIMEOUT_SECONDS" shell input swipe "$x" "$start_y" "$x" "$end_y" 300 >/dev/null 2>&1 || true
-  sleep 1
+  sleep_with_deadline 1 || return 1
   return 0
 }
 
+# Return to the panel top without extending the active observation deadline.
 scroll_page_to_top() {
   local width=""
   local height=""
@@ -232,68 +267,76 @@ scroll_page_to_top() {
 
   for attempt in 1 2 3 4; do
     run_adb_command "$ADB_COMMAND_TIMEOUT_SECONDS" shell input swipe "$x" "$start_y" "$x" "$end_y" 250 >/dev/null 2>&1 || true
-    sleep 1
+    sleep_with_deadline 1 || return 1
   done
 
   return 0
 }
 
+# Retry launch/readiness within the inherited recovery budget, retaining ordinary limits otherwise.
 wait_for_example_app_ui() {
   local attempt=1
   local hierarchy=""
   local deadline=0
 
   while (( attempt <= APP_LAUNCH_RETRIES )); do
+    remaining_operation_seconds 0 >/dev/null || return 1
     hierarchy="$(dump_ui_hierarchy)"
+    remaining_operation_seconds 0 >/dev/null || return 1
     if [[ "$hierarchy" == *"$APP_READY_TITLE"* || "$hierarchy" == *"$APP_READY_ACTION"* ]]; then
       return 0
     fi
 
     if ! launch_android_app; then
       hierarchy="$(dump_ui_hierarchy)"
+      remaining_operation_seconds 0 >/dev/null || return 1
       if [[ "$hierarchy" == *"$APP_READY_TITLE"* || "$hierarchy" == *"$APP_READY_ACTION"* ]]; then
         return 0
       fi
 
       echo "Android app launch attempt ${attempt} failed before the UI became visible." >&2
       wait_for_package_manager || true
-      sleep 2
+      sleep_with_deadline 2 || return 1
       ((attempt += 1))
       continue
     fi
 
-    deadline=$((SECONDS + APP_UI_TIMEOUT_SECONDS))
+    local ui_wait_seconds
+    ui_wait_seconds="$(remaining_operation_seconds "$APP_UI_TIMEOUT_SECONDS")" || return 1
+    deadline=$((SECONDS + ui_wait_seconds))
 
     while (( SECONDS < deadline )); do
       hierarchy="$(dump_ui_hierarchy)"
+      remaining_operation_seconds 0 >/dev/null || return 1
       if tap_android_anr_wait_button_if_present "$hierarchy"; then
-        sleep 2
+        sleep_with_deadline 2 || return 1
         continue
       fi
       if [[ "$hierarchy" == *"$APP_READY_TITLE"* || "$hierarchy" == *"$APP_READY_ACTION"* ]]; then
         return 0
       fi
-      sleep 5
+      sleep_with_deadline 5 || return 1
     done
 
     echo "Example app UI did not appear on Android launch attempt ${attempt}; restarting the app." >&2
     run_adb_command "$ADB_COMMAND_TIMEOUT_SECONDS" shell am force-stop "$APP_ID" >/dev/null 2>&1 || true
     wait_for_package_manager || true
-    sleep 2
+    sleep_with_deadline 2 || return 1
     ((attempt += 1))
   done
 
   echo "Example app UI never became visible on Android after ${APP_LAUNCH_RETRIES} attempts." >&2
   return 1
 }
-
 # Scan only until the deadline; a timely snapshot remains valid if processing finishes later.
 wait_for_ui_state_with_timeout() {
   local description="$1"
-  local timeout_seconds="$2"
+  local timeout_seconds
+  timeout_seconds="$(remaining_operation_seconds "$2")" || return 1
   shift 2
   local -a fragments=("$@")
   local deadline=$((SECONDS + timeout_seconds))
+  local android_recovery_deadline="$deadline"
   local hierarchy=""
   local observed_at=0
   local fragment=""
@@ -338,7 +381,7 @@ wait_for_ui_state_with_timeout() {
     done
 
     if ((SECONDS >= deadline)); then break; fi
-    sleep 2
+    sleep_with_deadline 2 || break
   done
 
   echo "Timed out waiting for UI state: ${description}" >&2
@@ -365,12 +408,14 @@ hierarchy_contains_all_fragments() {
 # As with the plain state wait, the snapshot must be observed before the deadline.
 wait_for_activated_or_queued_ui_state() {
   local description="$1"
-  local timeout_seconds="$2"
+  local timeout_seconds
+  timeout_seconds="$(remaining_operation_seconds "$2")" || return 1
   local activated_fragments_name="$3[@]"
   local queued_fragments_name="$4[@]"
   local -a expected_activated_fragments=("${!activated_fragments_name}")
   local -a expected_queued_fragments=("${!queued_fragments_name}")
   local deadline=$((SECONDS + timeout_seconds))
+  local android_recovery_deadline="$deadline"
   local hierarchy=""
   local observed_at=0
   local swipe_count=0
@@ -401,7 +446,7 @@ wait_for_activated_or_queued_ui_state() {
     done
 
     if ((SECONDS >= deadline)); then break; fi
-    sleep 2
+    sleep_with_deadline 2 || break
   done
 
   echo "Timed out waiting for activated or queued UI state: ${description}" >&2
@@ -617,13 +662,14 @@ force_kill_app() {
   return 0
 }
 
+# Force-stop and relaunch while retaining any caller-supplied absolute deadline.
 cold_launch_app() {
+  local android_recovery_deadline="${1:-${android_recovery_deadline:-0}}"
+  remaining_operation_seconds 0 >/dev/null || return 1
   force_kill_app
-  sleep 1
-  relaunch_android_app
-  return 0
+  sleep_with_deadline 1 || return 1
+  relaunch_android_app "$android_recovery_deadline"
 }
-
 # Recovery can need several lifecycle cycles on Android: a dropped download is retried by
 # WorkManager with backoff (30s+ on emulators), a download killed with the app resumes in a
 # worker nobody observes anymore, and only a later foreground check starts a fresh one. Each
@@ -667,6 +713,7 @@ wait_for_edge_recovery_with_wait_seconds() {
 # Retry lifecycle delivery while the release stays queued, bounded by the caller's absolute deadline.
 wait_for_edge_queued_recovery() {
   local recovery_deadline="$1"
+  local android_recovery_deadline="$recovery_deadline"
   shift
   local recovery_wait_seconds="$1"
   local description="$2"
@@ -716,7 +763,7 @@ wait_for_edge_queued_recovery() {
     fi
     if [[ $poll_result -eq 2 ]]; then
       recovery_wait_budget_seconds 0 >/dev/null || return 1
-      background_and_resume_app
+      background_and_resume_app "$APP_BACKGROUND_SETTLE_SECONDS" "$recovery_deadline" || return 1
       wait_budget="$(recovery_wait_budget_seconds "$requested_wait")" || return 1
       wait_for_ui_state_with_timeout \
         "${label}: deferred release applies after resume from queued" \
@@ -736,9 +783,9 @@ wait_for_edge_queued_recovery() {
 
     recovery_wait_budget_seconds 0 >/dev/null || return 1
     if [[ "$cycle_mode" == "cold-launch" ]]; then
-      cold_launch_app
+      cold_launch_app "$recovery_deadline" || return 1
     else
-      background_and_resume_app
+      background_and_resume_app "$APP_BACKGROUND_SETTLE_SECONDS" "$recovery_deadline" || return 1
     fi
 
     cycle=$((cycle + 1))
@@ -819,7 +866,7 @@ run_edge_case_once() {
         "Current bundle version: $builtin_version" \
         "Next bundle version: $first_release" \
         "Last completed download: $first_release" || return 1
-      background_and_resume_app
+      background_and_resume_app "$APP_BACKGROUND_SETTLE_SECONDS" "$network_drop_recovery_deadline" || return 1
       ;;
     *)
       # The failed update must leave the builtin bundle running and usable.
@@ -1198,10 +1245,12 @@ prepare_device_for_maestro() {
   return 0
 }
 
+# Wait for Android services using the remaining shared budget when recovery supplies one.
 wait_for_package_manager() {
   local settings_output=""
 
   for _ in $(seq 1 30); do
+    remaining_operation_seconds 0 >/dev/null || return 1
     settings_output="$(
       {
         run_adb_command "$ADB_COMMAND_TIMEOUT_SECONDS" shell settings get global adb_enabled 2>&1 || true
@@ -1214,7 +1263,7 @@ wait_for_package_manager() {
       [[ "$settings_output" =~ ^(0|1|null)$ ]]; then
       return 0
     fi
-    sleep 2
+    sleep_with_deadline 2 || return 1
   done
 
   echo "Android package manager and settings provider did not become ready in time for APK installation." >&2
@@ -1224,6 +1273,7 @@ wait_for_package_manager() {
   return 1
 }
 
+# Try the activity and fallback launcher with the inherited command budget.
 launch_android_app() {
   if run_adb_command "$APP_START_TIMEOUT_SECONDS" shell am start -n "$APP_ACTIVITY" >/dev/null 2>&1; then
     return 0
@@ -1238,30 +1288,45 @@ launch_android_app() {
   return 1
 }
 
+# Relaunch and wait for readiness; shared-deadline recovery never re-enters unbounded device preparation.
 relaunch_android_app() {
-  configure_server_routing
+  local android_recovery_deadline="${1:-${android_recovery_deadline:-0}}"
+  remaining_operation_seconds 0 >/dev/null || return 1
+  configure_server_routing || true
+  remaining_operation_seconds 0 >/dev/null || return 1
 
   if launch_android_app && wait_for_example_app_ui; then
-    sleep 2
+    sleep_with_deadline 2 || return 1
     return 0
   fi
 
+  remaining_operation_seconds 0 >/dev/null || return 1
+  if ((android_recovery_deadline > 0)); then
+    # The device was already running this scenario. Retry its launch without an unbounded boot/preparation path.
+    wait_for_package_manager || return 1
+    launch_android_app || return 1
+    wait_for_example_app_ui || return 1
+    sleep_with_deadline 2 || return 1
+    return 0
+  fi
   echo "Android relaunch failed; re-preparing the device before retrying." >&2
   prepare_device_for_maestro
   launch_android_app || true
   wait_for_example_app_ui || true
-  sleep 2
+  sleep_with_deadline 2 || return 1
   return 0
 }
 
+# Deliver a background transition and relaunch, optionally under one absolute deadline.
 background_and_resume_app() {
   local settle_seconds="${1:-$APP_BACKGROUND_SETTLE_SECONDS}"
+  local android_recovery_deadline="${2:-${android_recovery_deadline:-0}}"
+  remaining_operation_seconds 0 >/dev/null || return 1
 
   echo "Backgrounding ${APP_ID} and waiting ${settle_seconds}s for Android lifecycle delivery"
   run_adb_command "$ADB_COMMAND_TIMEOUT_SECONDS" shell input keyevent KEYCODE_HOME >/dev/null 2>&1 || true
-  sleep "$settle_seconds"
-  relaunch_android_app
-  return 0
+  sleep_with_deadline "$settle_seconds" || return 1
+  relaunch_android_app "$android_recovery_deadline"
 }
 
 install_apk() {
