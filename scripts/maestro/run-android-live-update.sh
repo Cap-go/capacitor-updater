@@ -755,6 +755,7 @@ run_edge_case_once() {
   local first_release=""
   local direct_update_line=""
   local cycle_mode="background"
+  local network_drop_recovery_deadline=0
 
   app_scenario="$(edge_case_app_scenario "$edge_case_id")" || return 1
   IFS=$'\t' read -r builtin_label builtin_version first_release _ <<<"$(load_scenario_config "$app_scenario")"
@@ -797,10 +798,11 @@ run_edge_case_once() {
         "$BUILTIN_BUNDLE_SOURCE_LABEL" \
         "Current bundle version: $builtin_version" || return 1
       # Deferred updates activate on a background transition after the resumed download queues.
-      # Waiting for activation before that transition only burns the WorkManager retry budget.
+      # Queueing and activation share the existing recovery budget; neither phase restarts the clock.
+      network_drop_recovery_deadline=$((SECONDS + ${CAPGO_MAESTRO_EDGE_NETWORK_DROP_RECOVERY_WAIT_SECONDS:-90}))
       wait_for_ui_state_with_timeout \
         "${edge_case_id}: the resumed download is queued while builtin keeps running" \
-        "${CAPGO_MAESTRO_EDGE_NETWORK_DROP_RECOVERY_WAIT_SECONDS:-90}" \
+        "$((network_drop_recovery_deadline - SECONDS))" \
         "Build label: $builtin_label" \
         "Scenario: $app_scenario" \
         "$BUILTIN_BUNDLE_SOURCE_LABEL" \
@@ -847,7 +849,11 @@ run_edge_case_once() {
     recovery_wait_seconds="${CAPGO_MAESTRO_EDGE_KILL_RECOVERY_WAIT_SECONDS:-90}"
     background_and_resume_app
   elif [[ "$edge_case_id" == "edge-network-drop" ]]; then
-    recovery_wait_seconds="${CAPGO_MAESTRO_EDGE_NETWORK_DROP_RECOVERY_WAIT_SECONDS:-20}"
+    recovery_wait_seconds=$((network_drop_recovery_deadline - SECONDS))
+    if ((recovery_wait_seconds <= 0)); then
+      echo "${edge_case_id}: recovery budget exhausted before activation" >&2
+      return 1
+    fi
   elif [[ "$edge_case_id" == "edge-offline-check" ]]; then
     recovery_wait_seconds="${CAPGO_MAESTRO_EDGE_OFFLINE_RECOVERY_WAIT_SECONDS:-20}"
     EDGE_CASE_RECOVERY_CYCLES="${CAPGO_MAESTRO_EDGE_OFFLINE_RECOVERY_CYCLES:-2}"

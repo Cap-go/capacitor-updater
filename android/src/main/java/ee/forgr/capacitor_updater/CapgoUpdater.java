@@ -2965,7 +2965,7 @@ public class CapgoUpdater {
         }
     }
 
-    private boolean bundleExists(final String id) {
+    boolean bundleExists(final String id) {
         if (id != null && this.isBundleBeingDeleted(id)) {
             return false;
         }

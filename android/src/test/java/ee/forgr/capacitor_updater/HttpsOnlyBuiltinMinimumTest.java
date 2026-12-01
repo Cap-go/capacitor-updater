@@ -208,6 +208,67 @@ public class HttpsOnlyBuiltinMinimumTest {
         assertEquals(List.of("version_below_native:1.9.9"), updater.stats);
     }
 
+    /** Manual set reports an incompatible existing bundle without reloading or mutating state. */
+    @Test
+    public void manualSetReportsVersionFloorRejectionWithoutRepeatingStats() throws IOException {
+        StatsCapturingUpdater updater = activationUpdater();
+        BundleInfo retained = retainedBundle(updater, "retained01", "1.9.9");
+        CapacitorUpdaterPlugin plugin = spy(new CapacitorUpdaterPlugin());
+        plugin.implementation = updater;
+        plugin.setLoggerForTesting(mock(Logger.class));
+        doAnswer((invocation) -> {
+            Runnable work = invocation.getArgument(0);
+            work.run();
+            return new Thread();
+        })
+            .when(plugin)
+            .startNewThread(any(Runnable.class));
+        PluginCall call = mock(PluginCall.class);
+        when(call.getString("id")).thenReturn(retained.getId());
+
+        for (BundleStatus status : List.of(BundleStatus.SUCCESS, BundleStatus.ERROR)) {
+            assertTrue(updater.saveBundleInfo(retained.getId(), retained.setStatus(status)));
+            plugin.set(call);
+            assertEquals(status, updater.getBundleInfo(retained.getId()).getStatus());
+        }
+
+        verify(call, times(2)).reject(
+            eq("Bundle version 1.9.9 is below native version 2.0.0 (builtinMinimum)"),
+            eq("VERSION_BELOW_NATIVE"),
+            any(IOException.class)
+        );
+        verify(plugin, never())._reload();
+        assertTrue(updater.getCurrentBundle().isBuiltin());
+        assertEquals(List.of("version_below_native:1.9.9"), updater.stats);
+    }
+
+    /** Missing bundle files keep the missing-ID error even when old metadata contains a below-native version. */
+    @Test
+    public void manualSetReportsMissingBundleInsteadOfVersionFloor() throws IOException {
+        StatsCapturingUpdater updater = activationUpdater();
+        BundleInfo retained = retainedBundle(updater, "retained01", "1.9.9");
+        assertTrue(new File(CapgoUpdater.resolveBundleDirectory(updater.documentsDir, retained.getId()), "index.html").delete());
+        CapacitorUpdaterPlugin plugin = spy(new CapacitorUpdaterPlugin());
+        plugin.implementation = updater;
+        plugin.setLoggerForTesting(mock(Logger.class));
+        doAnswer((invocation) -> {
+            Runnable work = invocation.getArgument(0);
+            work.run();
+            return new Thread();
+        })
+            .when(plugin)
+            .startNewThread(any(Runnable.class));
+        PluginCall call = mock(PluginCall.class);
+        when(call.getString("id")).thenReturn(retained.getId());
+
+        plugin.set(call);
+
+        verify(call).reject("Update failed, id " + retained.getId() + " does not exist.");
+        verify(plugin, never())._reload();
+        assertTrue(updater.getCurrentBundle().isBuiltin());
+        assertEquals(List.of("set_fail:1.9.9"), updater.stats);
+    }
+
     /** Suppressing consecutive telemetry never caches the policy decision or hides a changed native floor. */
     @Test
     public void versionFloorStatsFollowPolicyChanges() throws IOException {

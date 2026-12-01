@@ -163,6 +163,68 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         }
     }
 
+    /// Manual set reports its policy rejection without reloading or reporting duplicate telemetry.
+    func testManualSetReportsVersionFloorRejection() throws {
+        try withStoredBundle(version: "1.9.9") { updater, bundle in
+            let previousState = updater.captureResetState()
+            let plugin = ReloadTrackingPlugin()
+            plugin.implementation = updater
+            var messages: [String] = []
+            var codes: [String?] = []
+            let call = try XCTUnwrap(CAPPluginCall(
+                callbackId: "set-version-floor",
+                methodName: "set",
+                options: ["id": bundle.getId()],
+                success: { _, _ in XCTFail("Set must reject the old bundle") },
+                error: { error in
+                    messages.append(error?.message ?? "")
+                    codes.append(error?.code)
+                }
+            ))
+
+            for status in [BundleStatus.SUCCESS, BundleStatus.ERROR] {
+                XCTAssertTrue(updater.saveBundleInfo(id: bundle.getId(), bundle: bundle.setStatus(status: status.storedValue)))
+                plugin.set(call)
+                XCTAssertEqual(updater.getBundleInfo(id: bundle.getId()).getStatus(), status.storedValue)
+            }
+
+            XCTAssertEqual(messages, Array(repeating: "Bundle version 1.9.9 is below native version 2.0.0 (builtinMinimum)", count: 2))
+            XCTAssertEqual(codes, ["VERSION_BELOW_NATIVE", "VERSION_BELOW_NATIVE"])
+            XCTAssertEqual(plugin.reloadCalls, 0)
+            XCTAssertEqual(updater.captureResetState().currentBundlePath, previousState.currentBundlePath)
+            XCTAssertEqual(updater.sentStatsActions, ["version_below_native"])
+        }
+    }
+
+    /// Below-native metadata cannot hide a genuinely missing bundle behind a version-floor error.
+    func testManualSetReportsMissingBundleInsteadOfVersionFloor() throws {
+        try withStoredBundle(version: "1.9.9") { updater, bundle in
+            try FileManager.default.removeItem(at: updater.getBundleDirectory(id: bundle.getId()).appendingPathComponent("index.html"))
+            let plugin = ReloadTrackingPlugin()
+            plugin.implementation = updater
+            var messages: [String] = []
+            var codes: [String?] = []
+            let call = try XCTUnwrap(CAPPluginCall(
+                callbackId: "set-missing-bundle",
+                methodName: "set",
+                options: ["id": bundle.getId()],
+                success: { _, _ in XCTFail("Set must reject the missing bundle") },
+                error: { error in
+                    messages.append(error?.message ?? "")
+                    codes.append(error?.code)
+                }
+            ))
+
+            plugin.set(call)
+
+            XCTAssertEqual(messages, ["Update failed, id \(bundle.getId()) doesn't exist"])
+            XCTAssertEqual(codes, [nil])
+            XCTAssertEqual(plugin.reloadCalls, 0)
+            XCTAssertTrue(updater.getCurrentBundle().isBuiltin())
+            XCTAssertEqual(updater.sentStatsActions, ["set_fail"])
+        }
+    }
+
     /// Duplicate reporting is suppressed without caching validation or hiding changes to the native floor or opt-out.
     func testVersionFloorStatsFollowPolicyChanges() throws {
         let updater = makeUpdater()

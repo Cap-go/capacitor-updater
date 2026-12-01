@@ -3919,6 +3919,15 @@ public class CapacitorUpdaterPlugin extends Plugin {
             try {
                 logger.info("Setting active bundle " + id);
                 if (!this.implementation.set(id)) {
+                    final BundleInfo bundle = this.implementation.getBundleInfo(id);
+                    if (!bundle.isBuiltin() && this.implementation.bundleExists(id)) {
+                        try {
+                            this.implementation.requireVersionNotBelowBuiltin(bundle.getVersionName());
+                        } catch (IOException e) {
+                            call.reject(e.getMessage(), "VERSION_BELOW_NATIVE", e);
+                            return;
+                        }
+                    }
                     logger.info("No such bundle " + id);
                     call.reject("Update failed, id " + id + " does not exist.");
                     return;

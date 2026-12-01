@@ -122,6 +122,16 @@ jobs:
           distribution: 'zulu'
           java-version: '21'
           cache: gradle
+          # Keep full test runtimes separate from compile-only jobs' immutable cache entries.
+          cache-dependency-path: |
+            **/*.gradle*
+            **/gradle.properties
+            **/gradle-wrapper.properties
+            buildSrc/**/Versions.kt
+            buildSrc/**/Dependencies.kt
+            gradle/*.versions.toml
+            **/versions.properties
+            .github/workflows/test.yml
       - name: Build plugin bundle
         run: bun run build
       - name: Build and test Android plugin

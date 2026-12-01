@@ -2022,7 +2022,16 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         let res = implementation.set(id: id)
         logger.info("Set active bundle: \(id)")
         if !res {
-            logger.info("Bundle successfully set to: \(id) ")
+            let bundle = self.implementation.getBundleInfo(id: id)
+            if !bundle.isBuiltin(), self.implementation.bundleExists(id: id) {
+                do {
+                    try self.implementation.requireVersionNotBelowBuiltin(bundle.getVersionName())
+                } catch {
+                    call.reject(error.localizedDescription, "VERSION_BELOW_NATIVE", error)
+                    return
+                }
+            }
+            logger.info("No such bundle: \(id)")
             call.reject("Update failed, id \(id) doesn't exist")
             return
         }

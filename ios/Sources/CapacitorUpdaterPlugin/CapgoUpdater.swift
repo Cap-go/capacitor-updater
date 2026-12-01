@@ -3466,7 +3466,7 @@ import UIKit
         return self.set(id: bundle.getId())
     }
 
-    private func bundleExists(id: String) -> Bool {
+    func bundleExists(id: String) -> Bool {
         let destPersist: URL
         do {
             destPersist = try self.getBundleDirectory(id: id)

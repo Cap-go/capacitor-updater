@@ -1993,9 +1993,10 @@ export interface ChannelPrivateEvent {
  * - `download`: download progress of a bundle, from start to finish (`percent` between 0 and 100).
  * - `noNeedUpdate`: the update check found nothing to install.
  * - `updateCheckResult`: classified result of an update check, before the updater decides whether to download.
- *   For `up_to_date` and `blocked` it is emitted before `noNeedUpdate` and no `downloadFailed` follows. For `failed`
- *   it is emitted before `downloadFailed`, and native code sends an `update_check_error` stat instead of
- *   `download_fail` because no bundle download was attempted.
+ *   In the background update pipeline, `up_to_date` and `blocked` are emitted before `noNeedUpdate` and no
+ *   `downloadFailed` follows. A `failed` result is emitted before `downloadFailed`, and native code sends an
+ *   `update_check_error` stat instead of `download_fail` because no bundle download was attempted.
+ *   Periodic checks (`periodCheckDelay`) may emit only `updateCheckResult`, without those follow-up events or stats.
  * - `updateAvailable`: a new bundle is downloaded and ready.
  * - `downloadComplete`: a bundle download finished.
  * - `downloadFailed`: a bundle download or update check failed.
