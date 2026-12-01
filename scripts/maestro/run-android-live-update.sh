@@ -287,6 +287,7 @@ wait_for_example_app_ui() {
   return 1
 }
 
+# Scan only until the deadline; a timely snapshot remains valid if processing finishes later.
 wait_for_ui_state_with_timeout() {
   local description="$1"
   local timeout_seconds="$2"
@@ -294,6 +295,7 @@ wait_for_ui_state_with_timeout() {
   local -a fragments=("$@")
   local deadline=$((SECONDS + timeout_seconds))
   local hierarchy=""
+  local observed_at=0
   local fragment=""
   local found_fragments=""
   local matched=0
@@ -306,7 +308,10 @@ wait_for_ui_state_with_timeout() {
     found_fragments=""
 
     for swipe_count in 0 1 2 3 4 5; do
+      if ((SECONDS >= deadline)); then break; fi
       hierarchy="$(dump_ui_hierarchy)"
+      observed_at=$SECONDS
+      if ((observed_at >= deadline)); then break; fi
       tap_android_anr_wait_button_if_present "$hierarchy" || true
 
       for fragment in "${fragments[@]}"; do
@@ -323,14 +328,16 @@ wait_for_ui_state_with_timeout() {
         fi
       done
 
-      if [[ $matched -eq 1 ]]; then
+      if [[ $matched -eq 1 ]] && ((observed_at < deadline)); then
         echo "Verified UI state: ${description}"
         return 0
       fi
 
+      if ((SECONDS >= deadline)); then break; fi
       scroll_page_down
     done
 
+    if ((SECONDS >= deadline)); then break; fi
     sleep 2
   done
 
@@ -355,13 +362,17 @@ hierarchy_contains_all_fragments() {
 }
 
 # Returns 0 when activated fragments match, 2 when queued fragments match, 1 on timeout.
+# As with the plain state wait, the snapshot must be observed before the deadline.
 wait_for_activated_or_queued_ui_state() {
   local description="$1"
   local timeout_seconds="$2"
-  local -n activated_fragments_ref="$3"
-  local -n queued_fragments_ref="$4"
+  local activated_fragments_name="$3[@]"
+  local queued_fragments_name="$4[@]"
+  local -a expected_activated_fragments=("${!activated_fragments_name}")
+  local -a expected_queued_fragments=("${!queued_fragments_name}")
   local deadline=$((SECONDS + timeout_seconds))
   local hierarchy=""
+  local observed_at=0
   local swipe_count=0
 
   echo "Waiting for activated or queued UI state: ${description}"
@@ -370,36 +381,31 @@ wait_for_activated_or_queued_ui_state() {
     scroll_page_to_top
 
     for swipe_count in 0 1 2 3 4 5; do
+      if ((SECONDS >= deadline)); then break; fi
       hierarchy="$(dump_ui_hierarchy)"
+      observed_at=$SECONDS
+      if ((observed_at >= deadline)); then break; fi
       tap_android_anr_wait_button_if_present "$hierarchy" || true
 
-      if hierarchy_contains_all_fragments "$hierarchy" "${activated_fragments_ref[@]}"; then
+      if ((observed_at < deadline)) && hierarchy_contains_all_fragments "$hierarchy" "${expected_activated_fragments[@]}"; then
         echo "Verified activated UI state: ${description}"
         return 0
       fi
-      if hierarchy_contains_all_fragments "$hierarchy" "${queued_fragments_ref[@]}"; then
+      if ((observed_at < deadline)) && hierarchy_contains_all_fragments "$hierarchy" "${expected_queued_fragments[@]}"; then
         echo "Verified queued UI state: ${description}"
         return 2
       fi
 
+      if ((SECONDS >= deadline)); then break; fi
       scroll_page_down
     done
 
+    if ((SECONDS >= deadline)); then break; fi
     sleep 2
   done
 
   echo "Timed out waiting for activated or queued UI state: ${description}" >&2
   return 1
-}
-
-resume_and_wait_for_activated_fragments() {
-  local label="$1"
-  local wait_seconds="$2"
-  shift 2
-  local -a activated_fragments=("$@")
-
-  background_and_resume_app
-  wait_for_ui_state_with_timeout "$label" "$wait_seconds" "${activated_fragments[@]}"
 }
 
 wait_for_ui_state() {
@@ -658,8 +664,10 @@ wait_for_edge_recovery_with_wait_seconds() {
 # Deferred recovery can finish the download while the UI still shows the builtin bundle as
 # current with the release queued as next. The generic recovery loop only looks for "current:
 # downloaded", so it backgrounds without seeing the queued state and the final wait times out.
-# Treat "download complete + queued next" like early success: resume once, then wait for activation.
+# Retry lifecycle delivery while the release stays queued, bounded by the caller's absolute deadline.
 wait_for_edge_queued_recovery() {
+  local recovery_deadline="$1"
+  shift
   local recovery_wait_seconds="$1"
   local description="$2"
   local cycle_mode="$3"
@@ -680,7 +688,6 @@ wait_for_edge_queued_recovery() {
     "Last completed download: $first_release"
   )
   local cycle=1
-  local recovery_deadline=$((SECONDS + recovery_wait_seconds * (EDGE_CASE_RECOVERY_CYCLES + 2)))
   local wait_budget=0
   local poll_result=0
 
@@ -708,8 +715,10 @@ wait_for_edge_queued_recovery() {
       return 0
     fi
     if [[ $poll_result -eq 2 ]]; then
+      recovery_wait_budget_seconds 0 >/dev/null || return 1
+      background_and_resume_app
       wait_budget="$(recovery_wait_budget_seconds "$requested_wait")" || return 1
-      resume_and_wait_for_activated_fragments \
+      wait_for_ui_state_with_timeout \
         "${label}: deferred release applies after resume from queued" \
         "$wait_budget" \
         "${activated_fragments[@]}"
@@ -725,6 +734,7 @@ wait_for_edge_queued_recovery() {
       return 0
     fi
 
+    recovery_wait_budget_seconds 0 >/dev/null || return 1
     if [[ "$cycle_mode" == "cold-launch" ]]; then
       cold_launch_app
     else
@@ -849,8 +859,7 @@ run_edge_case_once() {
     recovery_wait_seconds="${CAPGO_MAESTRO_EDGE_KILL_RECOVERY_WAIT_SECONDS:-90}"
     background_and_resume_app
   elif [[ "$edge_case_id" == "edge-network-drop" ]]; then
-    recovery_wait_seconds=$((network_drop_recovery_deadline - SECONDS))
-    if ((recovery_wait_seconds <= 0)); then
+    if ((SECONDS >= network_drop_recovery_deadline)); then
       echo "${edge_case_id}: recovery budget exhausted before activation" >&2
       return 1
     fi
@@ -876,12 +885,20 @@ run_edge_case_once() {
   fi
 
   if [[ "$edge_case_id" == "edge-network-drop" ]]; then
-    wait_for_ui_state_with_timeout \
+    wait_for_edge_queued_recovery \
+      "$network_drop_recovery_deadline" \
+      "$EDGE_CASE_RECOVERY_WAIT_SECONDS" \
       "${edge_case_id}: the queued release applies after background" \
-      "$recovery_wait_seconds" \
+      "$recovery_cycle_mode" \
+      "$builtin_label" \
+      "$builtin_version" \
+      "$first_release" \
+      "$app_scenario" \
+      "$direct_update_line" \
       "${recovery_fragments[@]}" || return 1
   elif [[ "$edge_case_id" == "edge-offline-check" ]]; then
     if ! wait_for_edge_queued_recovery \
+      "$((SECONDS + recovery_wait_seconds * (EDGE_CASE_RECOVERY_CYCLES + 2)))" \
       "$recovery_wait_seconds" \
       "${edge_case_id}: the release applies once the network is back" \
       "$recovery_cycle_mode" \
