@@ -210,7 +210,13 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private var backgroundWork: DispatchWorkItem?
     private var taskRunning = false
     private var periodCheckDelay = 0
+    private final class InFlightVersionDownload {
+        let group = DispatchGroup()
+        var result: Result<BundleInfo, Error>?
+    }
+
     private let downloadLock = NSLock()
+    private var inFlightDownloadsByVersion: [String: InFlightVersionDownload] = [:]
     private let onLaunchDirectUpdateStateLock = NSLock()
     private var downloadInProgress = false
     private var downloadStartTime: Date?
@@ -1721,6 +1727,52 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         NSError(domain: "CapacitorUpdaterPreview", code: 0, userInfo: [NSLocalizedDescriptionKey: message])
     }
 
+    private func coalesceVersionDownload(
+        version: String,
+        work: () throws -> BundleInfo
+    ) throws -> (bundle: BundleInfo, coalesced: Bool) {
+        let key = version.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else {
+            return (try work(), false)
+        }
+
+        self.downloadLock.lock()
+        if let existing = self.inFlightDownloadsByVersion[key] {
+            self.downloadLock.unlock()
+            self.logger.info("Coalescing concurrent download for version \(key)")
+            existing.group.wait()
+            if let result = existing.result {
+                return (try result.get(), true)
+            }
+            throw NSError(
+                domain: "CapacitorUpdater",
+                code: -1,
+                userInfo: [NSLocalizedDescriptionKey: "Concurrent download for \(key) completed without a result"]
+            )
+        }
+
+        let entry = InFlightVersionDownload()
+        entry.group.enter()
+        self.inFlightDownloadsByVersion[key] = entry
+        self.downloadLock.unlock()
+
+        let result: Result<BundleInfo, Error>
+        do {
+            let bundle = try work()
+            result = .success(bundle)
+        } catch {
+            result = .failure(error)
+        }
+
+        self.downloadLock.lock()
+        entry.result = result
+        self.inFlightDownloadsByVersion.removeValue(forKey: key)
+        self.downloadLock.unlock()
+        entry.group.leave()
+
+        return (try result.get(), false)
+    }
+
     private func downloadBundle(urlString: String, version: String, sessionKey: String, checksum rawChecksum: String, manifestEntries: [ManifestEntry]?) throws -> BundleInfo {
         guard let url = URL(string: urlString) else {
             throw makePreviewError("Invalid download URL")
@@ -1739,11 +1791,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             throw makePreviewError("Checksum required")
         }
 
-        let next: BundleInfo
-        if let manifestEntries = manifestEntries {
-            next = try self.implementation.downloadManifest(manifest: manifestEntries, version: version, sessionKey: sessionKey)
-        } else {
-            next = try self.implementation.downloadVerified(url: url, version: version, sessionKey: sessionKey, expectedChecksum: rawChecksum)
+        let (next, coalesced) = try self.coalesceVersionDownload(version: version) {
+            if let manifestEntries = manifestEntries {
+                return try self.implementation.downloadManifest(manifest: manifestEntries, version: version, sessionKey: sessionKey)
+            }
+            return try self.implementation.downloadVerified(url: url, version: version, sessionKey: sessionKey, expectedChecksum: rawChecksum)
         }
 
         if manifestEntries == nil {
@@ -1753,10 +1805,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             if next.getChecksum() != checksum {
                 self.logger.error("Error checksum \(next.getChecksum()) \(checksum)")
                 self.implementation.sendStats(action: "checksum_fail", versionName: next.getVersionName())
-                let id = next.getId()
-                let resDel = self.implementation.delete(id: id)
-                if !resDel {
-                    self.logger.error("Delete failed, id \(id) doesn't exist")
+                if !coalesced {
+                    let id = next.getId()
+                    let resDel = self.implementation.delete(id: id)
+                    if !resDel {
+                        self.logger.error("Delete failed, id \(id) doesn't exist")
+                    }
                 }
                 throw ObjectSavableError.checksum
             }
@@ -1818,6 +1872,25 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
+    static func reloadServerBasePathAtomically(
+        path: String,
+        serverURL: URL,
+        setServerBasePath: (String) -> Void,
+        loadRequest: (URLRequest) -> Void
+    ) {
+        setServerBasePath(path)
+        loadRequest(URLRequest(url: serverURL))
+    }
+
+    private func reloadServerBasePathAtomically(path: String, capBridge: CAPBridgeProtocol, webView: WKWebView?) {
+        Self.reloadServerBasePathAtomically(
+            path: path,
+            serverURL: capBridge.config.serverURL,
+            setServerBasePath: { capBridge.setServerBasePath($0) },
+            loadRequest: { _ = webView?.load($0) }
+        )
+    }
+
     private func applyCurrentBundleToBridge(_ bridge: CAPBridgeProtocol) -> Bool {
         let id = self.implementation.getCurrentBundleId()
         let dest = self.currentReloadDestination()
@@ -1843,14 +1916,14 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     _ = vc.webView?.load(URLRequest(url: finalUrl))
                 } else {
                     self.logger.error("Unable to build final URL when keeping path after reload; falling back to base path")
-                    vc.setServerBasePath(path: dest.path)
+                    self.reloadServerBasePathAtomically(path: dest.path, capBridge: capBridge, webView: vc.webView)
                 }
             } else {
                 self.logger.error("vc.webView?.url is null? Falling back to base path reload.")
-                vc.setServerBasePath(path: dest.path)
+                self.reloadServerBasePathAtomically(path: dest.path, capBridge: capBridge, webView: vc.webView)
             }
         } else {
-            vc.setServerBasePath(path: dest.path)
+            self.reloadServerBasePathAtomically(path: dest.path, capBridge: capBridge, webView: vc.webView)
         }
         return true
     }
@@ -4795,7 +4868,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     func runGetLatestWork(_ work: @escaping () -> Void) {
-        DispatchQueue.global(qos: .background).async(execute: work)
+        // Explicit getLatest() checks are user-visible cold-start / foreground work.
+        // Using `.background` allows iOS QoS scheduling to starve them behind lower-priority tasks.
+        DispatchQueue.global(qos: .userInitiated).async(execute: work)
     }
 
     func backgroundDownload() {
@@ -4951,32 +5026,37 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     var nextImpl = self.implementation.getBundleInfoByVersionName(version: latestVersionName)
                     let needsDownload = nextImpl.map(Self.shouldRetryDownloadForExistingBundle) ?? true
                     if needsDownload {
-                        if let existing = nextImpl {
-                            self.logger.info("Latest bundle already exists in incomplete state (\(existing.getStatus())) and will be deleted, download will overwrite it.")
-                            _ = self.implementation.setNextBundle(next: Optional<String>.none)
-                            let deleted = self.implementation.delete(id: existing.getId(), removeInfo: true)
-                            if deleted {
-                                self.logger.info("Incomplete bundle deleted: \(existing.toString())")
-                            } else {
-                                self.logger.error("Failed to delete incomplete bundle: \(existing.toString())")
-                            }
+                        if res.manifest == nil && res.checksum.isEmpty {
+                            self.logger.error("No checksum provided")
+                            self.implementation.sendStats(action: "checksum_required", versionName: latestVersionName)
+                            self.endBackGroundTaskWithNotif(
+                                msg: "Checksum required",
+                                latestVersionName: latestVersionName,
+                                current: current,
+                                plannedDirectUpdate: plannedDirectUpdate
+                            )
+                            return
                         }
-                        self.consumeOnLaunchDirectUpdateAttempt(plannedDirectUpdate: plannedDirectUpdate)
-                        if res.manifest != nil {
-                            nextImpl = try self.implementation.downloadManifest(manifest: res.manifest!, version: latestVersionName, sessionKey: sessionKey, link: res.link, comment: res.comment)
-                        } else {
-                            if res.checksum.isEmpty {
-                                self.logger.error("No checksum provided")
-                                self.implementation.sendStats(action: "checksum_required", versionName: latestVersionName)
-                                self.endBackGroundTaskWithNotif(
-                                    msg: "Checksum required",
-                                    latestVersionName: latestVersionName,
-                                    current: current,
-                                    plannedDirectUpdate: plannedDirectUpdate
-                                )
-                                return
+                        let (resolvedBundle, _) = try self.coalesceVersionDownload(version: latestVersionName) {
+                            let latestExisting = self.implementation.getBundleInfoByVersionName(version: latestVersionName)
+                            if let existing = latestExisting {
+                                if !Self.shouldRetryDownloadForExistingBundle(existing) {
+                                    return existing
+                                }
+                                self.logger.info("Latest bundle already exists in incomplete state (\(existing.getStatus())) and will be deleted, download will overwrite it.")
+                                _ = self.implementation.setNextBundle(next: Optional<String>.none)
+                                let deleted = self.implementation.delete(id: existing.getId(), removeInfo: true)
+                                if deleted {
+                                    self.logger.info("Incomplete bundle deleted: \(existing.toString())")
+                                } else {
+                                    self.logger.error("Failed to delete incomplete bundle: \(existing.toString())")
+                                }
                             }
-                            nextImpl = try self.implementation.downloadVerified(
+                            self.consumeOnLaunchDirectUpdateAttempt(plannedDirectUpdate: plannedDirectUpdate)
+                            if let manifest = res.manifest {
+                                return try self.implementation.downloadManifest(manifest: manifest, version: latestVersionName, sessionKey: sessionKey, link: res.link, comment: res.comment)
+                            }
+                            return try self.implementation.downloadVerified(
                                 url: downloadUrl,
                                 version: latestVersionName,
                                 sessionKey: sessionKey,
@@ -4985,6 +5065,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                 comment: res.comment
                             )
                         }
+                        nextImpl = resolvedBundle
                     }
                     guard let next = nextImpl else {
                         self.logger.error("Error downloading file")

@@ -3847,4 +3847,250 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertFalse(script.contains("plugin.notifyAppReady="))
     }
 
+    func testRunGetLatestWorkUsesUserInitiatedQoS() {
+        let basePlugin = CapacitorUpdaterPlugin()
+        let executed = expectation(description: "runGetLatestWork executed")
+        var observedQoS: qos_class_t = QOS_CLASS_UNSPECIFIED
+
+        basePlugin.runGetLatestWork {
+            observedQoS = qos_class_self()
+            executed.fulfill()
+        }
+
+        wait(for: [executed], timeout: 5.0)
+        XCTAssertGreaterThanOrEqual(observedQoS.rawValue, QOS_CLASS_USER_INITIATED.rawValue)
+        XCTAssertNotEqual(observedQoS, QOS_CLASS_BACKGROUND)
+    }
+
+    func testConcurrentJsDownloadAndBackgroundDownloadCoalesceWithoutDeletingActiveBundle() throws {
+        let downloadEntered = DispatchSemaphore(value: 0)
+        let allowDownloadFinish = DispatchSemaphore(value: 0)
+        let backgroundFinished = expectation(description: "backgroundDownload finished")
+        let jsDownloadFinished = expectation(description: "JS download resolved")
+
+        let current = BundleInfo(
+            id: "current-id",
+            version: "1.0.0",
+            status: .SUCCESS,
+            downloaded: Date(),
+            checksum: "current-checksum"
+        )
+        let inFlightDownloading = BundleInfo(
+            id: "in-flight-id",
+            version: "2.0.0",
+            status: .DOWNLOADING,
+            downloaded: Date(),
+            checksum: ""
+        )
+        let completedBundle = BundleInfo(
+            id: "fresh-id",
+            version: "2.0.0",
+            status: .PENDING,
+            downloaded: Date(),
+            checksum: "abc123"
+        )
+        let latest = AppVersion()
+        latest.version = "2.0.0"
+        latest.url = "https://example.com/update-2.0.0.zip"
+        latest.checksum = "abc123"
+
+        let updater = CoalescingDownloadCapgoUpdater()
+        updater.setLogger(Logger(withTag: "TestLogger"))
+        updater.currentBundleValue = current
+        updater.latestResponse = latest
+        updater.downloadedBundleValue = completedBundle
+        updater.onDownloadStart = {
+            updater.existingBundleValue = inFlightDownloading
+            downloadEntered.signal()
+            _ = allowDownloadFinish.wait(timeout: .now() + 5.0)
+            updater.existingBundleValue = completedBundle
+        }
+        updater.onSetNextBundle = {
+            backgroundFinished.fulfill()
+        }
+
+        let concurrentPlugin = ConcurrentDownloadCapacitorUpdaterPlugin()
+        concurrentPlugin.implementation = updater
+        concurrentPlugin.setAutoUpdateModeForTesting(CapacitorUpdaterPlugin.autoUpdateModeBackground)
+        concurrentPlugin.setUpdateUrlForTesting("https://example.com/channel")
+
+        var resolvedId: String?
+        let call = try XCTUnwrap(CAPPluginCall(
+            callbackId: "coalesce-js-download",
+            options: [
+                "url": "https://example.com/update-2.0.0.zip",
+                "version": "2.0.0",
+                "checksum": "abc123"
+            ],
+            success: { result, _ in
+                resolvedId = result?.data?["id"] as? String
+                jsDownloadFinished.fulfill()
+            },
+            error: { error in
+                XCTFail("JS download should coalesce and succeed: \(error?.message ?? "unknown")")
+                jsDownloadFinished.fulfill()
+            }
+        ))
+
+        concurrentPlugin.download(call)
+        XCTAssertEqual(downloadEntered.wait(timeout: .now() + 5.0), .success)
+
+        concurrentPlugin.backgroundDownload()
+        // Give backgroundDownload a brief moment to reach getLatest + coalesceVersionDownload before releasing.
+        Thread.sleep(forTimeInterval: 0.1)
+        allowDownloadFinish.signal()
+
+        wait(for: [jsDownloadFinished, backgroundFinished], timeout: 5.0)
+        XCTAssertEqual(resolvedId, "fresh-id")
+        XCTAssertEqual(updater.downloadCalls, 1)
+        XCTAssertEqual(updater.deleteCalls, 0)
+        XCTAssertEqual(updater.lastSetNextBundleId, "fresh-id")
+    }
+
+    func testCoalescedDownloadPropagatesErrorAndClearsInFlightSlotForRetry() throws {
+        let downloadEntered = DispatchSemaphore(value: 0)
+        let allowFailure = DispatchSemaphore(value: 0)
+        let updater = CoalescingDownloadCapgoUpdater()
+        updater.setLogger(Logger(withTag: "TestLogger"))
+        updater.currentBundleValue = BundleInfo(
+            id: "current-id",
+            version: "1.0.0",
+            status: .SUCCESS,
+            downloaded: Date(),
+            checksum: "current-checksum"
+        )
+        updater.downloadedBundleValue = nil
+        updater.onDownloadStart = {
+            downloadEntered.signal()
+            _ = allowFailure.wait(timeout: .now() + 5.0)
+        }
+
+        let testPlugin = ConcurrentDownloadCapacitorUpdaterPlugin()
+        testPlugin.implementation = updater
+
+        let firstDone = expectation(description: "first download failed")
+        let secondDone = expectation(description: "coalesced download failed")
+        var firstFailed = false
+        var secondFailed = false
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                _ = try testPlugin.downloadBundleForTesting(
+                    urlString: "https://example.com/update-3.0.0.zip",
+                    version: "3.0.0",
+                    sessionKey: "",
+                    checksum: "abc123",
+                    manifestEntries: nil
+                )
+            } catch {
+                firstFailed = true
+            }
+            firstDone.fulfill()
+        }
+
+        XCTAssertEqual(downloadEntered.wait(timeout: .now() + 5.0), .success)
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                _ = try testPlugin.downloadBundleForTesting(
+                    urlString: "https://example.com/update-3.0.0.zip",
+                    version: "3.0.0",
+                    sessionKey: "",
+                    checksum: "abc123",
+                    manifestEntries: nil
+                )
+            } catch {
+                secondFailed = true
+            }
+            secondDone.fulfill()
+        }
+
+        Thread.sleep(forTimeInterval: 0.1)
+        allowFailure.signal()
+        wait(for: [firstDone, secondDone], timeout: 5.0)
+
+        XCTAssertTrue(firstFailed)
+        XCTAssertTrue(secondFailed)
+        XCTAssertEqual(updater.downloadCalls, 1)
+
+        // Slot must be cleared so a subsequent retry executes cleanly.
+        let recovered = BundleInfo(
+            id: "recovered-id",
+            version: "3.0.0",
+            status: .PENDING,
+            downloaded: Date(),
+            checksum: "abc123"
+        )
+        updater.downloadedBundleValue = recovered
+        updater.onDownloadStart = nil
+
+        let retryBundle = try testPlugin.downloadBundleForTesting(
+            urlString: "https://example.com/update-3.0.0.zip",
+            version: "3.0.0",
+            sessionKey: "",
+            checksum: "abc123",
+            manifestEntries: nil
+        )
+        XCTAssertEqual(retryBundle.getId(), "recovered-id")
+        XCTAssertEqual(updater.downloadCalls, 2)
+    }
+
+    func testApplyCurrentBundleToBridgeReloadsAtomicallyOnMainThread() throws {
+        let serverURL = try XCTUnwrap(URL(string: "capacitor://localhost"))
+        let targetPath = "/var/mobile/Containers/Data/Application/bundle-2.0.0"
+        var activeBasePath = "/var/mobile/Containers/Data/Application/public"
+        var events: [String] = []
+        var loadedURL: URL?
+        var basePathAtLoadTime: String?
+
+        CapacitorUpdaterPlugin.reloadServerBasePathAtomically(
+            path: targetPath,
+            serverURL: serverURL,
+            setServerBasePath: { nextPath in
+                activeBasePath = nextPath
+                events.append("setServerBasePath")
+            },
+            loadRequest: { request in
+                loadedURL = request.url
+                basePathAtLoadTime = activeBasePath
+                events.append("load")
+            }
+        )
+
+        XCTAssertEqual(events, ["setServerBasePath", "load"])
+        XCTAssertEqual(loadedURL, serverURL)
+        XCTAssertEqual(basePathAtLoadTime, targetPath)
+    }
+
+}
+
+private final class CoalescingDownloadCapgoUpdater: FreshDownloadCapgoUpdater {
+    private let stateLock = NSLock()
+    var onSetNextBundle: (() -> Void)?
+
+    override var existingBundleValue: BundleInfo? {
+        get {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return super.existingBundleValue
+        }
+        set {
+            stateLock.lock()
+            super.existingBundleValue = newValue
+            stateLock.unlock()
+        }
+    }
+
+    override func setNextBundle(next: String?) -> Bool {
+        let result = super.setNextBundle(next: next)
+        onSetNextBundle?()
+        return result
+    }
+}
+
+private final class ConcurrentDownloadCapacitorUpdaterPlugin: CapacitorUpdaterPlugin {
+    override func beginDownloadBackgroundTask() {}
+    override func endBackGroundTask() {}
+    override func notifyListeners(_ eventName: String, data: [String: Any]?, retainUntilConsumed retain: Bool) {}
+    override func sendReadyToJs(current: BundleInfo, msg: String) {}
 }
