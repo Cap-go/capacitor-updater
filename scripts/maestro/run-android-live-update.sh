@@ -96,10 +96,11 @@ run_with_timeout() {
 
 # Sleep within the inherited recovery deadline, including fractional settle durations.
 sleep_with_deadline() {
+  local requested_sleep_seconds="$1"
   if ((${android_recovery_deadline:-0} > 0)); then
-    run_with_timeout 600 sleep "$1" || return 1
+    run_with_timeout 600 sleep "$requested_sleep_seconds" || return 1
   else
-    sleep "$1" || return 1
+    sleep "$requested_sleep_seconds" || return 1
   fi
   remaining_operation_seconds 0 >/dev/null
 }
@@ -335,8 +336,7 @@ wait_for_ui_state_with_timeout() {
   timeout_seconds="$(remaining_operation_seconds "$2")" || return 1
   shift 2
   local -a fragments=("$@")
-  local deadline=$((SECONDS + timeout_seconds))
-  local android_recovery_deadline="$deadline"
+  local android_recovery_deadline=$((SECONDS + timeout_seconds))
   local hierarchy=""
   local observed_at=0
   local fragment=""
@@ -346,15 +346,15 @@ wait_for_ui_state_with_timeout() {
 
   echo "Waiting for UI state: ${description}"
 
-  while ((SECONDS < deadline)); do
+  while ((SECONDS < android_recovery_deadline)); do
     scroll_page_to_top
     found_fragments=""
 
     for swipe_count in 0 1 2 3 4 5; do
-      if ((SECONDS >= deadline)); then break; fi
+      if ((SECONDS >= android_recovery_deadline)); then break; fi
       hierarchy="$(dump_ui_hierarchy)"
       observed_at=$SECONDS
-      if ((observed_at >= deadline)); then break; fi
+      if ((observed_at >= android_recovery_deadline)); then break; fi
       tap_android_anr_wait_button_if_present "$hierarchy" || true
 
       for fragment in "${fragments[@]}"; do
@@ -371,16 +371,16 @@ wait_for_ui_state_with_timeout() {
         fi
       done
 
-      if [[ $matched -eq 1 ]] && ((observed_at < deadline)); then
+      if [[ $matched -eq 1 ]] && ((observed_at < android_recovery_deadline)); then
         echo "Verified UI state: ${description}"
         return 0
       fi
 
-      if ((SECONDS >= deadline)); then break; fi
+      if ((SECONDS >= android_recovery_deadline)); then break; fi
       scroll_page_down
     done
 
-    if ((SECONDS >= deadline)); then break; fi
+    if ((SECONDS >= android_recovery_deadline)); then break; fi
     sleep_with_deadline 2 || break
   done
 
@@ -414,38 +414,37 @@ wait_for_activated_or_queued_ui_state() {
   local queued_fragments_name="$4[@]"
   local -a expected_activated_fragments=("${!activated_fragments_name}")
   local -a expected_queued_fragments=("${!queued_fragments_name}")
-  local deadline=$((SECONDS + timeout_seconds))
-  local android_recovery_deadline="$deadline"
+  local android_recovery_deadline=$((SECONDS + timeout_seconds))
   local hierarchy=""
   local observed_at=0
   local swipe_count=0
 
   echo "Waiting for activated or queued UI state: ${description}"
 
-  while ((SECONDS < deadline)); do
+  while ((SECONDS < android_recovery_deadline)); do
     scroll_page_to_top
 
     for swipe_count in 0 1 2 3 4 5; do
-      if ((SECONDS >= deadline)); then break; fi
+      if ((SECONDS >= android_recovery_deadline)); then break; fi
       hierarchy="$(dump_ui_hierarchy)"
       observed_at=$SECONDS
-      if ((observed_at >= deadline)); then break; fi
+      if ((observed_at >= android_recovery_deadline)); then break; fi
       tap_android_anr_wait_button_if_present "$hierarchy" || true
 
-      if ((observed_at < deadline)) && hierarchy_contains_all_fragments "$hierarchy" "${expected_activated_fragments[@]}"; then
+      if ((observed_at < android_recovery_deadline)) && hierarchy_contains_all_fragments "$hierarchy" "${expected_activated_fragments[@]}"; then
         echo "Verified activated UI state: ${description}"
         return 0
       fi
-      if ((observed_at < deadline)) && hierarchy_contains_all_fragments "$hierarchy" "${expected_queued_fragments[@]}"; then
+      if ((observed_at < android_recovery_deadline)) && hierarchy_contains_all_fragments "$hierarchy" "${expected_queued_fragments[@]}"; then
         echo "Verified queued UI state: ${description}"
         return 2
       fi
 
-      if ((SECONDS >= deadline)); then break; fi
+      if ((SECONDS >= android_recovery_deadline)); then break; fi
       scroll_page_down
     done
 
-    if ((SECONDS >= deadline)); then break; fi
+    if ((SECONDS >= android_recovery_deadline)); then break; fi
     sleep_with_deadline 2 || break
   done
 
@@ -712,8 +711,7 @@ wait_for_edge_recovery_with_wait_seconds() {
 # downloaded", so it backgrounds without seeing the queued state and the final wait times out.
 # Retry lifecycle delivery while the release stays queued, bounded by the caller's absolute deadline.
 wait_for_edge_queued_recovery() {
-  local recovery_deadline="$1"
-  local android_recovery_deadline="$recovery_deadline"
+  local android_recovery_deadline="$1"
   shift
   local recovery_wait_seconds="$1"
   local description="$2"
@@ -740,7 +738,7 @@ wait_for_edge_queued_recovery() {
 
   recovery_wait_budget_seconds() {
     local requested="$1"
-    local budget=$((recovery_deadline - SECONDS))
+    local budget=$((android_recovery_deadline - SECONDS))
     if ((budget <= 0)); then
       return 1
     fi
@@ -763,7 +761,7 @@ wait_for_edge_queued_recovery() {
     fi
     if [[ $poll_result -eq 2 ]]; then
       recovery_wait_budget_seconds 0 >/dev/null || return 1
-      background_and_resume_app "$APP_BACKGROUND_SETTLE_SECONDS" "$recovery_deadline" || return 1
+      background_and_resume_app "$APP_BACKGROUND_SETTLE_SECONDS" "$android_recovery_deadline" || return 1
       wait_budget="$(recovery_wait_budget_seconds "$requested_wait")" || return 1
       wait_for_ui_state_with_timeout \
         "${label}: deferred release applies after resume from queued" \
@@ -783,9 +781,9 @@ wait_for_edge_queued_recovery() {
 
     recovery_wait_budget_seconds 0 >/dev/null || return 1
     if [[ "$cycle_mode" == "cold-launch" ]]; then
-      cold_launch_app "$recovery_deadline" || return 1
+      cold_launch_app "$android_recovery_deadline" || return 1
     else
-      background_and_resume_app "$APP_BACKGROUND_SETTLE_SECONDS" "$recovery_deadline" || return 1
+      background_and_resume_app "$APP_BACKGROUND_SETTLE_SECONDS" "$android_recovery_deadline" || return 1
     fi
 
     cycle=$((cycle + 1))
