@@ -61,26 +61,11 @@ jobs:
       - name: Create version bump main
         if: github.ref == 'refs/heads/main'
         run: bunx capacitor-plugin-standard-version@2.0.19 --skip.changelog
-      - name: Create version bump v9
-        if: github.ref == 'refs/heads/v9'
-        run: |
-          set -euo pipefail
-          MAJOR=$(node -p "require('./package.json').version.split('.')[0]")
-          if [ "$MAJOR" -lt 9 ]; then
-            bunx capacitor-plugin-standard-version@2.0.19 --release-as 9.0.0 --prerelease beta --skip.changelog
-          else
-            bunx capacitor-plugin-standard-version@2.0.19 --prerelease beta --skip.changelog
-          fi
-          VERSION=$(node -p "require('./package.json').version")
-          case "$VERSION" in
-            9.0.0-beta.*) echo "v9 prerelease $VERSION" ;;
-            *) echo "Refusing to tag $VERSION on v9: only 9.0.0-beta.* is allowed"; exit 1 ;;
-          esac
       - name: Create version bump development
         if: github.ref == 'refs/heads/development'
         run: bunx capacitor-plugin-standard-version@2.0.19 --prerelease alpha --skip.changelog
-      - name: Tag existing version on LTS branches
-        if: github.ref == 'refs/heads/v5' || github.ref == 'refs/heads/v6' || github.ref == 'refs/heads/v7'
+      - name: Tag existing version on versioned branches
+        if: github.ref == 'refs/heads/v5' || github.ref == 'refs/heads/v6' || github.ref == 'refs/heads/v7' || github.ref == 'refs/heads/v9'
         run: |
           set -euo pipefail
           VERSION=$(node -p "require('./package.json').version")
@@ -89,7 +74,11 @@ jobs:
             echo "Ref $GITHUB_REF does not match package major $MAJOR"
             exit 1
           fi
-          if git rev-parse "$VERSION" >/dev/null 2>&1; then
+          if [ "$GITHUB_REF" = 'refs/heads/v9' ] && [[ ! "$VERSION" =~ ^9\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "Refusing to tag $VERSION on v9: a stable 9.x.y version is required"
+            exit 1
+          fi
+          if git rev-parse --verify "refs/tags/$VERSION" >/dev/null 2>&1; then
             echo "Tag $VERSION already exists"
             exit 0
           fi

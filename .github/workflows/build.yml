@@ -20,16 +20,16 @@ jobs:
       contents: write
       id-token: write
     steps:
-      - name: Refuse tags outside the Capacitor 9 beta line
+      - name: Validate stable Capacitor 9 release tag
         run: |
           set -euo pipefail
-          REF_NAME="${{ github.ref_name }}"
-          VERSION="${REF_NAME##*/}"
-          VERSION="${VERSION#v}"
-          case "$VERSION" in
-            9.0.0-beta.*) echo "Publishing $REF_NAME to npm beta" ;;
-            *) echo "Refusing to publish $REF_NAME from v9: only 9.0.0-beta.* tags are allowed"; exit 1 ;;
-          esac
+          REF_NAME="$GITHUB_REF_NAME"
+          VERSION="${REF_NAME#v}"
+          if [[ ! "$VERSION" =~ ^9\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "Refusing to publish $REF_NAME from v9: a stable 9.x.y tag is required"
+            exit 1
+          fi
+          echo "Publishing $REF_NAME to npm latest"
       - name: Check out
         uses: actions/checkout@v7
         with:
@@ -123,6 +123,6 @@ jobs:
             ---
 
             🔗 **Full Changelog**: https://github.com/${{ github.repository }}/compare/${{ steps.changelog.outputs.from_tag || github.ref_name }}...${{ steps.changelog.outputs.to_tag || github.ref_name }}
-          make_latest: false
+          make_latest: true
           token: '${{ secrets.PERSONAL_ACCESS_TOKEN }}'
-          prerelease: true
+          prerelease: false
