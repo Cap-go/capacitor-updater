@@ -1,0 +1,49 @@
+import assert from 'node:assert/strict';
+import { linkSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { detachLocalPluginManifest } from './purge-local-plugin-copy.mjs';
+
+const tempDir = mkdtempSync(path.join(os.tmpdir(), 'capgo-manifest-test-'));
+try {
+  const originalManifest = path.join(tempDir, 'canonical-Package.swift');
+  const installedManifest = path.join(tempDir, 'installed-Package.swift');
+  const canonicalContent = '.package(url: "https://github.com/ionic-team/capacitor-swift-pm.git", from: "9.0.0")\n';
+  const installedContent = '.package(name: "Capacitor", path: "../../../@capacitor/ios")\n';
+  writeFileSync(originalManifest, canonicalContent);
+  linkSync(originalManifest, installedManifest);
+  assert.equal(
+    statSync(originalManifest).ino,
+    statSync(installedManifest).ino,
+    'Fixture must use hardlinked manifests',
+  );
+  assert.equal(statSync(originalManifest).nlink, 2);
+
+  detachLocalPluginManifest(installedManifest);
+  assert.notEqual(
+    statSync(originalManifest).ino,
+    statSync(installedManifest).ino,
+    'Installed manifest must be detached',
+  );
+  assert.equal(readFileSync(installedManifest, 'utf8'), canonicalContent, 'Detaching must preserve manifest content');
+
+  // Match Capacitor's in-place rewrite of the installed plugin's SPM dependency.
+  writeFileSync(installedManifest, installedContent);
+  assert.equal(readFileSync(originalManifest, 'utf8'), canonicalContent, 'Sync must preserve the repository manifest');
+  assert.equal(
+    readFileSync(installedManifest, 'utf8'),
+    installedContent,
+    'Sync must still update the installed manifest',
+  );
+  assert.deepEqual(readdirSync(tempDir).sort(), ['canonical-Package.swift', 'installed-Package.swift']);
+
+  assert.throws(() => detachLocalPluginManifest(path.join(tempDir, 'missing-Package.swift')), { code: 'ENOENT' });
+  assert.deepEqual(
+    readdirSync(tempDir).sort(),
+    ['canonical-Package.swift', 'installed-Package.swift'],
+    'Failed detachment must clean up temporary files',
+  );
+  console.log('Local plugin manifest regression passed (hardlink isolation, installed rewrite, temporary cleanup).');
+} finally {
+  rmSync(tempDir, { recursive: true, force: true });
+}

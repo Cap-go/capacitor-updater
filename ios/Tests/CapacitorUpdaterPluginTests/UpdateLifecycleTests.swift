@@ -144,14 +144,16 @@ private final class LifecyclePlugin: CapacitorUpdaterPlugin {
     // Matches the real plugin without a bridge: reloads fail unless a test opts in.
     var reloadResult = false
 
-    override func _reload() -> Bool {
+    override func reloadCurrentBundle() -> Bool {
         reloadResult
     }
 
-    override func deliverEvent(_ eventName: String, data: [String: Any]?, retainUntilConsumed retain: Bool) {
-        events.append(eventName)
-        if let data {
-            payloads[eventName] = data
+    /// Records the decoded updaterEvent type and payload.
+    override func notifyListeners(_ eventName: String, data: [String: Any]?, retainUntilConsumed retain: Bool) {
+        let event = decodeUpdaterEvent(eventName, data: data)
+        events.append(event.name)
+        if let payload = event.data {
+            payloads[event.name] = payload
         }
     }
 

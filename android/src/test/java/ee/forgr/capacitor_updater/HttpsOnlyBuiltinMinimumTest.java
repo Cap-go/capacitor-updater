@@ -2,15 +2,36 @@ package ee.forgr.capacitor_updater;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import android.content.Context;
+import android.content.Intent;
+import android.net.Uri;
+import androidx.appcompat.app.AppCompatActivity;
+import com.getcapacitor.Bridge;
+import com.getcapacitor.PluginCall;
+import com.getcapacitor.PluginConfig;
+import java.io.File;
 import java.io.IOException;
+import java.lang.reflect.Field;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
+import java.util.Map;
 import okhttp3.Interceptor;
 import okhttp3.Protocol;
 import okhttp3.Request;
@@ -19,15 +40,21 @@ import okhttp3.ResponseBody;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.junit.After;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
+import org.robolectric.RuntimeEnvironment;
 import org.robolectric.annotation.Config;
 
-/** httpsOnly and builtinMinimum download gates. */
+/** httpsOnly download gates and builtinMinimum download and activation gates. */
 @RunWith(RobolectricTestRunner.class)
 @Config(manifest = Config.NONE)
 public class HttpsOnlyBuiltinMinimumTest {
+
+    @Rule
+    public final TemporaryFolder temporaryFolder = new TemporaryFolder();
 
     @After
     public void tearDown() {
@@ -38,6 +65,7 @@ public class HttpsOnlyBuiltinMinimumTest {
     private static final class StatsCapturingUpdater extends CapgoUpdater {
 
         final List<String> stats = new ArrayList<>();
+        final List<String> startupEvents = new ArrayList<>();
 
         StatsCapturingUpdater() {
             super(mock(Logger.class));
@@ -46,21 +74,35 @@ public class HttpsOnlyBuiltinMinimumTest {
         @Override
         public void sendStats(final String action, final String versionName) {
             this.stats.add(action + ":" + versionName);
+            this.startupEvents.add(action + ":" + versionName);
+        }
+
+        @Override
+        public void sendStats(
+            final String action,
+            final String versionName,
+            final String oldVersionName,
+            final Map<String, String> metadata
+        ) {
+            if ("app_launch_start".equals(action)) {
+                this.startupEvents.add(action + ":" + versionName);
+            }
         }
     }
 
     // --- defaults ---
 
     @Test
-    public void defaultsAreHttpsOnlyOnAndBuiltinMinimumOff() throws Exception {
+    public void defaultsAreHttpsOnlyOnAndBuiltinMinimumOn() throws Exception {
         StatsCapturingUpdater updater = new StatsCapturingUpdater();
         assertTrue(updater.httpsOnly);
-        assertFalse(updater.builtinMinimum);
+        assertTrue(updater.builtinMinimum);
         assertTrue(DownloadService.httpsOnly);
         updater.versionBuild = "2.0.0";
-        updater.runPreDownloadSecurityGates("https://example.com/a.zip", "1.0.0", null);
+        updater.runPreDownloadSecurityGates("https://example.com/a.zip", "2.0.0", null);
+        assertThrows(IOException.class, () -> updater.runPreDownloadSecurityGates("https://example.com/a.zip", "1.0.0", null));
         assertThrows(IOException.class, () -> updater.runPreDownloadSecurityGates("http://example.com/a.zip", "3.0.0", null));
-        assertTrue(updater.stats.isEmpty());
+        assertEquals(List.of("version_below_native:1.0.0"), updater.stats);
     }
 
     // --- builtinMinimum ---
@@ -130,6 +172,386 @@ public class HttpsOnlyBuiltinMinimumTest {
         updater.versionBuild = "1.2.3";
         updater.builtinMinimum = false;
         updater.requireVersionNotBelowBuiltin("0.0.1");
+        assertTrue(updater.stats.isEmpty());
+    }
+
+    /** Creates isolated persistent updater state with the native version already upgraded to 2.0.0. */
+    private StatsCapturingUpdater activationUpdater() throws IOException {
+        StatsCapturingUpdater updater = new StatsCapturingUpdater();
+        updater.documentsDir = this.temporaryFolder.newFolder();
+        updater.CAP_SERVER_PATH = "server-path";
+        updater.prefs = RuntimeEnvironment.getApplication().getSharedPreferences("activation-floor", Context.MODE_PRIVATE);
+        updater.prefs.edit().clear().commit();
+        updater.editor = updater.prefs.edit();
+        updater.statsUrl = "";
+        updater.versionBuild = "2.0.0";
+        return updater;
+    }
+
+    /** Installs a real on-disk bundle and its metadata as if it survived a native upgrade. */
+    private BundleInfo retainedBundle(final CapgoUpdater updater, final String id, final String version) throws IOException {
+        File directory = CapgoUpdater.resolveBundleDirectory(updater.documentsDir, id);
+        assertTrue(directory.mkdirs());
+        Files.write(new File(directory, "index.html").toPath(), "<html></html>".getBytes(StandardCharsets.UTF_8));
+        BundleInfo bundle = new BundleInfo(id, version, BundleStatus.SUCCESS, new Date(), "checksum");
+        assertTrue(updater.saveBundleInfo(id, bundle));
+        return bundle;
+    }
+
+    /** Recreates the updater from persisted state, without carrying an earlier instance's policy decisions. */
+    private StatsCapturingUpdater restoredUpdater(final StatsCapturingUpdater previous) {
+        StatsCapturingUpdater restored = new StatsCapturingUpdater();
+        restored.documentsDir = previous.documentsDir;
+        restored.CAP_SERVER_PATH = previous.CAP_SERVER_PATH;
+        restored.prefs = previous.prefs;
+        restored.editor = restored.prefs.edit();
+        restored.statsUrl = "https://stats.example.invalid";
+        restored.versionBuild = "2.0.0";
+        return restored;
+    }
+
+    /** Uses the same final startup transition as load(), including preview restoration and launch reporting. */
+    private CapacitorUpdaterPlugin startupPlugin(final StatsCapturingUpdater updater) throws ReflectiveOperationException {
+        CapacitorUpdaterPlugin plugin = spy(new CapacitorUpdaterPlugin());
+        plugin.implementation = updater;
+        plugin.setLoggerForTesting(mock(Logger.class));
+        plugin.setCurrentBuildVersionForTesting("new-native-build");
+        for (String name : List.of("prefs", "editor")) {
+            Field field = CapacitorUpdaterPlugin.class.getDeclaredField(name);
+            field.setAccessible(true);
+            field.set(plugin, "prefs".equals(name) ? updater.prefs : updater.editor);
+        }
+        return plugin;
+    }
+
+    /** An OTA retained by resetWhenUpdate:false cannot boot below an upgraded native version. */
+    @Test
+    public void startupRejectsOlderRestoredBundleAndRetainsItsFiles() throws Exception {
+        StatsCapturingUpdater previous = activationUpdater();
+        BundleInfo retained = retainedBundle(previous, "retained01", "1.9.9");
+        previous.editor
+            .putString(previous.CAP_SERVER_PATH, CapgoUpdater.resolveBundleDirectory(previous.documentsDir, retained.getId()).getPath())
+            .commit();
+        previous.editor.putString("pastVersion", retained.getId()).commit();
+        BundleInfo queued = retainedBundle(previous, "queued0001", "2.2.0");
+        assertTrue(previous.setNextBundle(queued.getId()));
+        previous.editor.putString("LatestNativeBuildVersion", "old-native-build").commit();
+        String metadata = previous.prefs.getString(retained.getId() + "_info", "");
+        StatsCapturingUpdater restored = restoredUpdater(previous);
+
+        startupPlugin(restored).resetStartupBundleAndReportAppLaunchStartForTesting(false, true);
+
+        assertTrue(restored.getCurrentBundle().isBuiltin());
+        assertTrue(restored.getFallbackBundle().isBuiltin());
+        assertNull(restored.getNextBundle());
+        assertTrue(restored.bundleExists(retained.getId()));
+        assertEquals(metadata, restored.prefs.getString(retained.getId() + "_info", ""));
+        assertEquals(List.of("version_below_native:1.9.9"), restored.stats);
+        assertEquals(List.of("version_below_native:1.9.9", "app_launch_start:2.0.0"), restored.startupEvents);
+        assertTrue(restoredUpdater(restored).getCurrentBundle().isBuiltin());
+    }
+
+    /** Compatible and unversioned restored bundles retain their startup state when native resets are disabled. */
+    @Test
+    public void startupKeepsCompatibleOrUnparseableRestoredBundles() throws Exception {
+        for (String version : List.of("2.0.0", "2.1.0", "development")) {
+            StatsCapturingUpdater previous = activationUpdater();
+            BundleInfo retained = retainedBundle(previous, "retained01", version);
+            previous.editor
+                .putString(previous.CAP_SERVER_PATH, CapgoUpdater.resolveBundleDirectory(previous.documentsDir, retained.getId()).getPath())
+                .commit();
+            previous.editor.putString("pastVersion", retained.getId()).commit();
+            BundleInfo queued = retainedBundle(previous, "queued0001", "2.2.0");
+            assertTrue(previous.setNextBundle(queued.getId()));
+            previous.editor.putString("LatestNativeBuildVersion", "old-native-build").commit();
+            StatsCapturingUpdater restored = restoredUpdater(previous);
+
+            startupPlugin(restored).resetStartupBundleAndReportAppLaunchStartForTesting(false, true);
+
+            assertEquals(retained.getId(), restored.getCurrentBundle().getId());
+            assertEquals(retained.getId(), restored.getFallbackBundle().getId());
+            assertEquals(queued.getId(), restored.getNextBundle().getId());
+            assertTrue(restored.stats.isEmpty());
+            assertEquals(List.of("app_launch_start:" + version), restored.startupEvents);
+        }
+    }
+
+    /** Disabling the floor keeps an older stored bundle even across a native upgrade. */
+    @Test
+    public void startupHonorsBuiltinMinimumOptOut() throws Exception {
+        StatsCapturingUpdater previous = activationUpdater();
+        BundleInfo retained = retainedBundle(previous, "retained01", "1.9.9");
+        previous.editor
+            .putString(previous.CAP_SERVER_PATH, CapgoUpdater.resolveBundleDirectory(previous.documentsDir, retained.getId()).getPath())
+            .commit();
+        previous.editor.putString("pastVersion", retained.getId()).commit();
+        BundleInfo queued = retainedBundle(previous, "queued0001", "2.2.0");
+        assertTrue(previous.setNextBundle(queued.getId()));
+        StatsCapturingUpdater restored = restoredUpdater(previous);
+        restored.builtinMinimum = false;
+
+        startupPlugin(restored).resetStartupBundleAndReportAppLaunchStartForTesting(false, true);
+
+        assertEquals(retained.getId(), restored.getCurrentBundle().getId());
+        assertEquals(retained.getId(), restored.getFallbackBundle().getId());
+        assertEquals(queued.getId(), restored.getNextBundle().getId());
+        assertTrue(restored.stats.isEmpty());
+        assertEquals(List.of("app_launch_start:1.9.9"), restored.startupEvents);
+    }
+
+    /** A launch-intent preview restoration must pass the floor after selecting its final startup bundle. */
+    @Test
+    public void startupRejectsOlderPreviewFallbackRestoredByLaunchIntent() throws Exception {
+        StatsCapturingUpdater previous = activationUpdater();
+        BundleInfo current = retainedBundle(previous, "current001", "2.1.0");
+        BundleInfo fallback = retainedBundle(previous, "retained01", "1.9.9");
+        assertTrue(previous.set(current));
+        previous.setPreviewFallbackBundle(fallback.getId());
+        StatsCapturingUpdater restored = restoredUpdater(previous);
+        CapacitorUpdaterPlugin plugin = startupPlugin(restored);
+        Bridge bridge = mock(Bridge.class);
+        AppCompatActivity activity = mock(AppCompatActivity.class);
+        when(bridge.getActivity()).thenReturn(activity);
+        when(activity.getIntent()).thenReturn(new Intent(Intent.ACTION_VIEW, Uri.parse("capgo://preview/bundle")));
+        doReturn(bridge).when(plugin).getBridge();
+        doReturn(null).when(plugin).getActivity();
+        doReturn(mock(PluginConfig.class)).when(plugin).getConfig();
+        plugin.previewSessionEnabled = true;
+
+        plugin.resetStartupBundleAndReportAppLaunchStartForTesting(false, false);
+
+        assertTrue(restored.getCurrentBundle().isBuiltin());
+        assertTrue(restored.bundleExists(fallback.getId()));
+        assertEquals(List.of("version_below_native:1.9.9"), restored.stats);
+        assertEquals(List.of("version_below_native:1.9.9", "app_launch_start:2.0.0"), restored.startupEvents);
+    }
+
+    /** Repeated reloads explain the policy rejection without changing the queue or reporting duplicate stats. */
+    @Test
+    public void reloadReportsVersionFloorRejectionWithoutRepeatingStats() throws IOException {
+        StatsCapturingUpdater updater = activationUpdater();
+        BundleInfo retained = retainedBundle(updater, "retained01", "1.9.9");
+        assertTrue(updater.setNextBundle(retained.getId()));
+        CapacitorUpdaterPlugin plugin = spy(new CapacitorUpdaterPlugin());
+        plugin.implementation = updater;
+        plugin.setLoggerForTesting(mock(Logger.class));
+        doAnswer((invocation) -> {
+            Runnable work = invocation.getArgument(0);
+            work.run();
+            return new Thread();
+        })
+            .when(plugin)
+            .startNewThread(any(Runnable.class));
+        PluginCall call = mock(PluginCall.class);
+
+        plugin.reload(call);
+        plugin.reload(call);
+
+        verify(call, times(2)).reject(
+            eq("Bundle version 1.9.9 is below native version 2.0.0 (builtinMinimum)"),
+            eq("VERSION_BELOW_NATIVE"),
+            any(IOException.class)
+        );
+        verify(plugin, never())._reload();
+        assertTrue(updater.getCurrentBundle().isBuiltin());
+        assertEquals(retained.getId(), updater.getNextBundle().getId());
+        assertEquals(List.of("version_below_native:1.9.9"), updater.stats);
+    }
+
+    /** Manual set reports an incompatible existing bundle without reloading or mutating state. */
+    @Test
+    public void manualSetReportsVersionFloorRejectionWithoutRepeatingStats() throws IOException {
+        StatsCapturingUpdater updater = activationUpdater();
+        BundleInfo retained = retainedBundle(updater, "retained01", "1.9.9");
+        CapacitorUpdaterPlugin plugin = spy(new CapacitorUpdaterPlugin());
+        plugin.implementation = updater;
+        plugin.setLoggerForTesting(mock(Logger.class));
+        doAnswer((invocation) -> {
+            Runnable work = invocation.getArgument(0);
+            work.run();
+            return new Thread();
+        })
+            .when(plugin)
+            .startNewThread(any(Runnable.class));
+        PluginCall call = mock(PluginCall.class);
+        when(call.getString("id")).thenReturn(retained.getId());
+
+        for (BundleStatus status : List.of(BundleStatus.SUCCESS, BundleStatus.ERROR)) {
+            assertTrue(updater.saveBundleInfo(retained.getId(), retained.setStatus(status)));
+            plugin.set(call);
+            assertEquals(status, updater.getBundleInfo(retained.getId()).getStatus());
+        }
+
+        verify(call, times(2)).reject(
+            eq("Bundle version 1.9.9 is below native version 2.0.0 (builtinMinimum)"),
+            eq("VERSION_BELOW_NATIVE"),
+            any(IOException.class)
+        );
+        verify(plugin, never())._reload();
+        assertTrue(updater.getCurrentBundle().isBuiltin());
+        assertEquals(List.of("version_below_native:1.9.9"), updater.stats);
+    }
+
+    /** Missing bundle files keep the missing-ID error even when old metadata contains a below-native version. */
+    @Test
+    public void manualSetReportsMissingBundleInsteadOfVersionFloor() throws IOException {
+        StatsCapturingUpdater updater = activationUpdater();
+        BundleInfo retained = retainedBundle(updater, "retained01", "1.9.9");
+        assertTrue(new File(CapgoUpdater.resolveBundleDirectory(updater.documentsDir, retained.getId()), "index.html").delete());
+        CapacitorUpdaterPlugin plugin = spy(new CapacitorUpdaterPlugin());
+        plugin.implementation = updater;
+        plugin.setLoggerForTesting(mock(Logger.class));
+        doAnswer((invocation) -> {
+            Runnable work = invocation.getArgument(0);
+            work.run();
+            return new Thread();
+        })
+            .when(plugin)
+            .startNewThread(any(Runnable.class));
+        PluginCall call = mock(PluginCall.class);
+        when(call.getString("id")).thenReturn(retained.getId());
+
+        plugin.set(call);
+
+        verify(call).reject("Update failed, id " + retained.getId() + " does not exist.");
+        verify(plugin, never())._reload();
+        assertTrue(updater.getCurrentBundle().isBuiltin());
+        assertEquals(List.of("set_fail:1.9.9"), updater.stats);
+    }
+
+    /** Suppressing consecutive telemetry never caches the policy decision or hides a changed native floor. */
+    @Test
+    public void versionFloorStatsFollowPolicyChanges() throws IOException {
+        StatsCapturingUpdater updater = new StatsCapturingUpdater();
+        updater.versionBuild = "2.0.0";
+        assertThrows(IOException.class, () -> updater.requireVersionNotBelowBuiltin("1.9.9"));
+        assertThrows(IOException.class, () -> updater.requireVersionNotBelowBuiltin("1.9.9"));
+        assertEquals(1, updater.stats.size());
+        updater.versionBuild = "3.0.0";
+        assertThrows(IOException.class, () -> updater.requireVersionNotBelowBuiltin("1.9.9"));
+        assertEquals(2, updater.stats.size());
+        updater.builtinMinimum = false;
+        updater.requireVersionNotBelowBuiltin("1.9.9");
+        updater.builtinMinimum = true;
+        assertThrows(IOException.class, () -> updater.requireVersionNotBelowBuiltin("1.9.9"));
+        assertEquals(3, updater.stats.size());
+        updater.requireVersionNotBelowBuiltin("3.0.0");
+        assertThrows(IOException.class, () -> updater.requireVersionNotBelowBuiltin("1.9.9"));
+        assertEquals(4, updater.stats.size());
+    }
+
+    /** Rejecting manual activation leaves the running bundle, queued bundle, and queued metadata unchanged. */
+    @Test
+    public void manualSetRejectsRetainedOlderBundleWithoutChangingState() throws IOException {
+        StatsCapturingUpdater updater = activationUpdater();
+        BundleInfo current = retainedBundle(updater, "current001", "3.0.0");
+        BundleInfo retained = retainedBundle(updater, "retained01", "1.9.9");
+        assertTrue(updater.set(current));
+        assertTrue(updater.setNextBundle(retained.getId()));
+        String pendingInfo = updater.prefs.getString(retained.getId() + "_info", "");
+
+        updater.autoReset("new-native-build", false);
+        assertFalse(updater.set(retained.getId()));
+
+        assertEquals(current.getId(), updater.getCurrentBundle().getId());
+        assertEquals(retained.getId(), updater.getNextBundle().getId());
+        assertEquals(pendingInfo, updater.prefs.getString(retained.getId() + "_info", ""));
+        assertEquals(List.of("version_below_native:1.9.9"), updater.stats);
+    }
+
+    /** Both activation overloads still install compatible retained bundles. */
+    @Test
+    public void manualSetAcceptsEqualAndNewerStoredBundles() throws IOException {
+        StatsCapturingUpdater updater = activationUpdater();
+        BundleInfo equal = retainedBundle(updater, "equal00001", "2.0.0");
+        BundleInfo newer = retainedBundle(updater, "newer00001", "2.1.0");
+
+        assertTrue(updater.set(equal));
+        assertEquals(equal.getId(), updater.getCurrentBundle().getId());
+        assertTrue(updater.set(newer.getId()));
+        assertEquals(newer.getId(), updater.getCurrentBundle().getId());
+    }
+
+    /** Apps can deliberately allow native-version downgrades with builtinMinimum disabled. */
+    @Test
+    public void manualSetAllowsOlderBundleWhenBuiltinMinimumIsDisabled() throws IOException {
+        StatsCapturingUpdater updater = activationUpdater();
+        BundleInfo retained = retainedBundle(updater, "retained01", "1.9.9");
+        updater.builtinMinimum = false;
+
+        assertTrue(updater.set(retained));
+        assertEquals(retained.getId(), updater.getCurrentBundle().getId());
+        assertTrue(updater.stats.isEmpty());
+    }
+
+    /** A rejected pending bundle cannot prevent the user from clearing it by resetting to builtin. */
+    @Test
+    public void builtinResetRemainsAvailableAfterRejectingAnOlderBundle() throws IOException {
+        StatsCapturingUpdater updater = activationUpdater();
+        BundleInfo current = retainedBundle(updater, "current001", "3.0.0");
+        BundleInfo retained = retainedBundle(updater, "retained01", "1.9.9");
+        assertTrue(updater.set(current));
+        assertTrue(updater.setNextBundle(retained.getId()));
+        assertFalse(updater.set(retained));
+
+        assertTrue(updater.set(BundleInfo.ID_BUILTIN));
+
+        assertTrue(updater.getCurrentBundle().isBuiltin());
+        assertNull(updater.getNextBundle());
+    }
+
+    /** Reload rejection preserves both the active bundle and the queued retained bundle. */
+    @Test
+    public void pendingReloadRejectsRetainedOlderBundleWithoutChangingState() throws IOException {
+        StatsCapturingUpdater updater = activationUpdater();
+        BundleInfo current = retainedBundle(updater, "current001", "3.0.0");
+        BundleInfo retained = retainedBundle(updater, "retained01", "1.9.9");
+        assertTrue(updater.set(current));
+        assertTrue(updater.setNextBundle(retained.getId()));
+        String pendingInfo = updater.prefs.getString(retained.getId() + "_info", "");
+
+        updater.autoReset("new-native-build", false);
+        assertFalse(updater.stagePendingReload(updater.getNextBundle()));
+
+        assertEquals(current.getId(), updater.getCurrentBundle().getId());
+        assertEquals(retained.getId(), updater.getNextBundle().getId());
+        assertEquals(pendingInfo, updater.prefs.getString(retained.getId() + "_info", ""));
+        assertEquals(List.of("version_below_native:1.9.9"), updater.stats);
+    }
+
+    /** Pending reload can stage bundles at or above the current native version. */
+    @Test
+    public void pendingReloadAcceptsEqualAndNewerStoredBundles() throws IOException {
+        StatsCapturingUpdater updater = activationUpdater();
+        BundleInfo equal = retainedBundle(updater, "equal00001", "2.0.0");
+        BundleInfo newer = retainedBundle(updater, "newer00001", "2.1.0");
+
+        assertTrue(updater.stagePendingReload(equal));
+        assertEquals(equal.getId(), updater.getCurrentBundle().getId());
+        assertTrue(updater.stagePendingReload(newer));
+        assertEquals(newer.getId(), updater.getCurrentBundle().getId());
+    }
+
+    /** The configured opt-out applies to pending reload as well as manual activation. */
+    @Test
+    public void pendingReloadAllowsOlderBundleWhenBuiltinMinimumIsDisabled() throws IOException {
+        StatsCapturingUpdater updater = activationUpdater();
+        BundleInfo retained = retainedBundle(updater, "retained01", "1.9.9");
+        updater.builtinMinimum = false;
+
+        assertTrue(updater.stagePendingReload(retained));
+        assertEquals(retained.getId(), updater.getCurrentBundle().getId());
+        assertTrue(updater.stats.isEmpty());
+    }
+
+    /** Recovery can restore a previously active preview fallback even when it predates the native version. */
+    @Test
+    public void previewFallbackRecoveryCanRestoreAnOlderStoredBundle() throws IOException {
+        StatsCapturingUpdater updater = activationUpdater();
+        BundleInfo retained = retainedBundle(updater, "retained01", "1.9.9");
+
+        assertTrue(updater.stagePreviewFallbackReload(retained));
+        assertEquals(retained.getId(), updater.getCurrentBundle().getId());
         assertTrue(updater.stats.isEmpty());
     }
 

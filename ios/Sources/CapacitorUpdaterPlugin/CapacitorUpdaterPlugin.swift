@@ -95,7 +95,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     deinit {
         implementation.shutdown()
     }
-    private let pluginVersion: String = "8.54.2"
+    private let pluginVersion: String = "9.0.0"
     private let launchStartedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
     static let updateUrlDefault = "https://plugin.capgo.app/updates"
     static let statsUrlDefault = "https://plugin.capgo.app/stats"
@@ -105,8 +105,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     static let updateCheckErrorAction = "update_check_error"
     // Single listener that receives every plugin event as { type, data }.
     static let updaterEvent = "updaterEvent"
-    // Deprecated alias emitted next to breakingAvailable; not forwarded to avoid duplicates.
-    static let deprecatedMajorAvailableEvent = "majorAvailable"
+    // Config key removed in 9.0.0. Still read once at load to warn apps that kept it.
+    static let removedDirectUpdateConfigKey = "directUpdate"
     static let autoUpdateModeOff = "off"
     static let autoUpdateModeBackground = "atBackground"
     static let autoUpdateModeInstall = "atInstall"
@@ -226,7 +226,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private var cleanupTimedOut = false
     private var cleanupThread: Thread?
     private var defaultChannelCleanupMustRetry = false
-    private var persistCustomId = false
+    var persistCustomId = true
     private var persistModifyUrl = false
     private var allowManualBundleError = false
     private var allowPreview = false
@@ -256,6 +256,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private var delayUpdateUtils: DelayUpdateUtils!
     private var nativeUpdatePromptCoordinator: NativeUpdatePromptCoordinator?
 
+    /// Reads the plugin config, applies its defaults (`httpsOnly`, `builtinMinimum` and `persistCustomId` are on
+    /// unless the app opts out) and starts the updater.
     override public func load() {
         let disableJSLogging = getConfig().getBoolean("disableJSLogging", false)
         // Set webView for logging to JavaScript console
@@ -286,7 +288,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         // Use DeviceIdHelper to get or create device ID that persists across reinstalls
         self.implementation.deviceID = DeviceIdHelper.getOrCreateDeviceId()
-        persistCustomId = getConfig().getBoolean("persistCustomId", false)
+        persistCustomId = getConfig().getBoolean("persistCustomId", true)
         allowSetDefaultChannel = getConfig().getBoolean("allowSetDefaultChannel", true)
         persistDefaultChannelOnReinstall = getConfig().getBoolean("persistDefaultChannelOnReinstall", true)
         if persistCustomId {
@@ -332,7 +334,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         implementation.timeout = Double(getConfig().getInt("responseTimeout", 20))
         implementation.allowHttpsToHttpRedirect = getConfig().getBoolean("allowHttpsToHttpRedirect", false)
         implementation.httpsOnly = getConfig().getBoolean("httpsOnly", true)
-        implementation.builtinMinimum = getConfig().getBoolean("builtinMinimum", false)
+        implementation.builtinMinimum = getConfig().getBoolean("builtinMinimum", true)
         resetWhenUpdate = getConfig().getBoolean("resetWhenUpdate", true)
         shakeMenuEnabled = getConfig().getBoolean("shakeMenu", false)
         shakeChannelSelectorEnabled = getConfig().getBoolean("allowShakeChannelSelector", false)
@@ -1099,7 +1101,19 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             UserDefaults.standard.set(self.currentBuildVersion, forKey: "LatestNativeBuildVersion")
             UserDefaults.standard.synchronize()
         }
-        let didResetCurrentBundle = resetWhenUpdate ? self.resetCurrentBundleForNativeBuildChangeIfNeeded() : false
+        var didResetCurrentBundle = resetWhenUpdate ? self.resetCurrentBundleForNativeBuildChangeIfNeeded() : false
+        // Preview restoration can change the stored current bundle too. Enforce the startup
+        // floor after every selection, before reporting or loading the chosen bundle.
+        let currentBundle = self.implementation.getCurrentBundle()
+        if !currentBundle.isBuiltin() {
+            do {
+                try self.implementation.requireVersionNotBelowBuiltin(currentBundle.getVersionName())
+            } catch {
+                self.logger.warn("Stored bundle is below the native version. Resetting startup bundle to builtin.")
+                self.implementation.reset(isInternal: true)
+                didResetCurrentBundle = true
+            }
+        }
         self.reportAppLaunchStart()
         return didResetCurrentBundle
     }
@@ -1316,28 +1330,18 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return ["type": eventName, "data": data ?? [:]]
     }
 
-    static func shouldForwardToUpdaterEvent(_ eventName: String) -> Bool {
-        return eventName != updaterEvent && eventName != deprecatedMajorAvailableEvent
-    }
-
-    /// Single delivery point for every event this plugin emits. Capacitor 9 no longer lets plugins
-    /// override `notifyListeners` (non-open), so tests override this hook to capture events.
-    func deliverEvent(_ eventName: String, data: [String: Any]?, retainUntilConsumed: Bool) {
-        notifyListeners(eventName, data: data, retainUntilConsumed: retainUntilConsumed)
-    }
-
+    /// Every plugin event is delivered to JavaScript as a single `updaterEvent` with `{ type, data }`.
+    /// `eventName` is the event type (`download`, `appReady`, ...). The per-event listeners were removed in 9.0.0.
+    ///
     /// CAPPlugin's listener storage is not thread-safe (ionic-team/capacitor#8157), so every
     /// event this plugin emits goes through the main thread. Calls already on main stay synchronous.
     private func notifyListenersOnMain(_ eventName: String, data: [String: Any]?, retainUntilConsumed: Bool = false) {
         let notify = {
-            self.deliverEvent(eventName, data: data, retainUntilConsumed: retainUntilConsumed)
-            if CapacitorUpdaterPlugin.shouldForwardToUpdaterEvent(eventName) {
-                self.deliverEvent(
-                    CapacitorUpdaterPlugin.updaterEvent,
-                    data: CapacitorUpdaterPlugin.updaterEventPayload(eventName: eventName, data: data),
-                    retainUntilConsumed: retainUntilConsumed
-                )
-            }
+            self.notifyListeners(
+                CapacitorUpdaterPlugin.updaterEvent,
+                data: CapacitorUpdaterPlugin.updaterEventPayload(eventName: eventName, data: data),
+                retainUntilConsumed: retainUntilConsumed
+            )
         }
 
         if Thread.isMainThread {
@@ -1872,7 +1876,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
-    public func _reload() -> Bool {
+    /// Reloads the current bundle on the main thread and starts its app-ready timeout.
+    public func reloadCurrentBundle() -> Bool {
         guard let bridge = self.bridge else { return false }
         self.semaphoreUp()
 
@@ -1920,6 +1925,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
+    /// Reloads the app, rejecting an incompatible pending bundle with VERSION_BELOW_NATIVE before changing state.
     @objc func reload(_ call: CAPPluginCall) {
         let current: BundleInfo = self.implementation.getCurrentBundle()
         let next: BundleInfo? = self.implementation.getNextBundle()
@@ -1928,6 +1934,14 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
            let next = next,
            !next.isErrorStatus(),
            next.getId() != current.getId() {
+            if !next.isBuiltin() {
+                do {
+                    try self.implementation.requireVersionNotBelowBuiltin(next.getVersionName())
+                } catch {
+                    call.reject(error.localizedDescription, "VERSION_BELOW_NATIVE", error)
+                    return
+                }
+            }
             let previousState = self.implementation.captureResetState()
             let previousBundleName = self.implementation.getCurrentBundle().getVersionName()
             logger.info("Applying pending bundle before reload: \(next.toString())")
@@ -1938,7 +1952,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             } else {
                 didApplyPendingBundle = self.implementation.stagePendingReload(bundle: next)
             }
-            if didApplyPendingBundle && self._reload() {
+            if didApplyPendingBundle && self.reloadCurrentBundle() {
                 if next.isBuiltin() {
                     self.implementation.finalizeResetTransition(previousBundleName: previousBundleName, isInternal: false)
                 } else {
@@ -1957,7 +1971,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
 
-        if self._reload() {
+        if self.reloadCurrentBundle() {
             self.showPreviewSessionNoticeIfNeeded()
             call.resolve()
         } else {
@@ -1984,7 +1998,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return false
         }
 
-        if self._reload() {
+        if self.reloadCurrentBundle() {
             self.implementation.finalizePendingReload(bundle: next, previousBundleName: previousBundleName)
             _ = self.implementation.setNextBundle(next: Optional<String>.none)
             return true
@@ -2020,7 +2034,16 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         let res = implementation.set(id: id)
         logger.info("Set active bundle: \(id)")
         if !res {
-            logger.info("Bundle successfully set to: \(id) ")
+            let bundle = self.implementation.getBundleInfo(id: id)
+            if !bundle.isBuiltin(), self.implementation.bundleExists(id: id) {
+                do {
+                    try self.implementation.requireVersionNotBelowBuiltin(bundle.getVersionName())
+                } catch {
+                    call.reject(error.localizedDescription, "VERSION_BELOW_NATIVE", error)
+                    return
+                }
+            }
+            logger.info("No such bundle: \(id)")
             call.reject("Update failed, id \(id) doesn't exist")
             return
         }
@@ -2036,7 +2059,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             self.notifyBundleSet(bundle)
             self.showPreviewSessionNoticeIfNeeded()
             call.resolve()
-        } else if !self._reload() {
+        } else if !self.reloadCurrentBundle() {
             call.reject("Reload failed after setting bundle \(id)")
         } else {
             self.notifyBundleSet(self.implementation.getBundleInfo(id: id))
@@ -3291,12 +3314,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
         self.implementation.customId = customId
-        if persistCustomId {
-            if customId.isEmpty {
-                UserDefaults.standard.removeObject(forKey: customIdDefaultsKey)
-            } else {
-                UserDefaults.standard.set(customId, forKey: customIdDefaultsKey)
-            }
+        if customId.isEmpty {
+            UserDefaults.standard.removeObject(forKey: customIdDefaultsKey)
+            UserDefaults.standard.synchronize()
+        } else if persistCustomId {
+            UserDefaults.standard.set(customId, forKey: customIdDefaultsKey)
             UserDefaults.standard.synchronize()
         }
         call.resolve()
@@ -3331,7 +3353,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             } else {
                 didApplyPendingBundle = self.implementation.set(bundle: pending)
             }
-            if didApplyPendingBundle && self._reload() {
+            if didApplyPendingBundle && self.reloadCurrentBundle() {
                 self.implementation.finalizeResetTransition(previousBundleName: previousBundleName, isInternal: isInternal)
                 self.notifyBundleSet(pending)
                 _ = self.implementation.setNextBundle(next: Optional<String>.none)
@@ -3348,7 +3370,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             if self.implementation.canSet(bundle: fallback) {
                 self.implementation.prepareResetStateForTransition()
                 logger.info("Resetting to: \(fallback.toString())")
-                if self.implementation.set(bundle: fallback) && self._reload() {
+                if self.implementation.set(bundle: fallback) && self.reloadCurrentBundle() {
                     self.implementation.finalizeResetTransition(previousBundleName: previousBundleName, isInternal: isInternal)
                     self.notifyBundleSet(fallback)
                     return true
@@ -3366,7 +3388,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
         self.implementation.prepareResetStateForTransition()
         logger.info("Resetting to builtin version")
-        if self._reload() {
+        if self.reloadCurrentBundle() {
             self.implementation.finalizeResetTransition(previousBundleName: previousBundleName, isInternal: isInternal)
             return true
         }
@@ -4312,6 +4334,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
+    /// Resolves `autoUpdate` (boolean or string mode) into the auto update and instant apply state.
+    /// The `directUpdate` key removed in 9.0.0 is ignored and only logged.
     private func configureAutoUpdateModeFromConfig() {
         if let configuredMode = getConfig().getString("autoUpdate"),
            configuredMode != "",
@@ -4327,9 +4351,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         } else {
             let configuredMode = getConfig().getString("autoUpdate")
             let enabled = configuredMode != nil ? configuredMode == "true" : getConfig().getBoolean("autoUpdate", true)
-            autoUpdateMode = enabled
-                ? Self.autoUpdateModeForLegacyDirectUpdateMode(resolveLegacyDirectUpdateModeFromConfig())
-                : Self.autoUpdateModeOff
+            autoUpdateMode = enabled ? Self.autoUpdateModeBackground : Self.autoUpdateModeOff
+        }
+
+        if getConfig().getConfigJSON()[Self.removedDirectUpdateConfigKey] != nil {
+            logger.error(Self.removedDirectUpdateConfigMessage)
         }
 
         autoUpdate = Self.isAutoUpdateModeEnabled(autoUpdateMode)
@@ -4337,23 +4363,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         directUpdate = Self.isDirectUpdateMode(directUpdateMode)
     }
 
-    private func resolveLegacyDirectUpdateModeFromConfig() -> String {
-        if let directUpdateString = getConfig().getString("directUpdate") {
-            if directUpdateString == "true" {
-                return Self.autoUpdateModeAlways
-            }
-            if directUpdateString == "false" || Self.isDirectUpdateMode(directUpdateString) {
-                return directUpdateString
-            }
-            logger.error(
-                "Invalid directUpdate value: \"\(directUpdateString)\". Supported values are: false, true, " +
-                    "\"always\", \"atInstall\", \"onLaunch\". Defaulting to \"false\"."
-            )
-            return "false"
-        }
-
-        return getConfig().getBoolean("directUpdate", false) ? Self.autoUpdateModeAlways : "false"
-    }
+    static let removedDirectUpdateConfigMessage =
+        "The directUpdate config option was removed in 9.0.0 and is ignored. " +
+        "Use autoUpdate: \"atInstall\", \"onLaunch\" or \"always\" instead."
 
     static func normalizedAutoUpdateMode(_ value: String?) -> String {
         guard let value else {
@@ -4391,15 +4403,6 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return false
         }
         return normalized == shakeMenuGestureShake || normalized == shakeMenuGestureThreeFingerPinch
-    }
-
-    static func autoUpdateModeForLegacyDirectUpdateMode(_ directUpdateMode: String) -> String {
-        switch directUpdateMode {
-        case autoUpdateModeInstall, autoUpdateModeLaunch, autoUpdateModeAlways:
-            return directUpdateMode
-        default:
-            return autoUpdateModeBackground
-        }
     }
 
     static func directUpdateModeForAutoUpdateMode(_ autoUpdateMode: String) -> String {
@@ -4465,9 +4468,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         self.setOnLaunchDirectUpdateUsed(true)
     }
 
+    /// Test hook: sets an instant apply mode (`"false"`, `"always"`, `"atInstall"`, `"onLaunch"`) and the
+    /// matching `autoUpdate` mode, as if it came from the config.
     func configureDirectUpdateModeForTesting(_ directUpdateMode: String, onLaunchDirectUpdateUsed: Bool = false) {
         self.directUpdateMode = directUpdateMode
-        self.autoUpdateMode = Self.autoUpdateModeForLegacyDirectUpdateMode(directUpdateMode)
+        self.autoUpdateMode = Self.isDirectUpdateMode(directUpdateMode) ? directUpdateMode : Self.autoUpdateModeBackground
         self.autoUpdate = Self.isAutoUpdateModeEnabled(self.autoUpdateMode)
         self.directUpdate = Self.isDirectUpdateMode(self.directUpdateMode)
         self.setOnLaunchDirectUpdateUsed(onLaunchDirectUpdateUsed)
@@ -4571,13 +4576,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         self.getOnLaunchDirectUpdateUsed()
     }
 
+    /// Emits the `breakingAvailable` updater event for `version`. Empty versions are skipped.
     private func notifyBreakingEvents(version: String) {
         guard !version.isEmpty else {
             return
         }
-        let payload: [String: Any] = ["version": version]
-        self.notifyListenersOnMain("breakingAvailable", data: payload)
-        self.notifyListenersOnMain("majorAvailable", data: payload)
+        self.notifyListenersOnMain("breakingAvailable", data: ["version": version])
     }
 
     private func shouldNotifyBreakingEvents(response: AppVersion) -> Bool {
@@ -5204,7 +5208,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 logger.error("Update to bundle: \(next!.toString()) Failed!")
                 return false
             }
-            guard self._reload() else {
+            guard self.reloadCurrentBundle() else {
                 // Built-in `set` may reset fallback/next; restore the full pre-install state for retry.
                 self.implementation.restoreResetState(resetState)
                 logger.error("Update to bundle: \(next!.toString()) Failed! Reload failed, keeping it as next")
@@ -5333,9 +5337,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
             if !self.shouldUseDirectUpdate() {
                 if self.directUpdateMode == "false" {
-                    logger.warn("autoSplashscreen is enabled but directUpdate is not configured for immediate updates. Set directUpdate to 'always' or disable autoSplashscreen.")
+                    logger.warn("autoSplashscreen is enabled but autoUpdate is not configured for immediate updates. Set autoUpdate to 'always' or disable autoSplashscreen.")
                 } else if self.directUpdateMode == "atInstall" || self.directUpdateMode == "onLaunch" {
-                    logger.info("autoSplashscreen is enabled but directUpdate is set to \"\(self.directUpdateMode)\". This is normal. Skipping autoSplashscreen logic.")
+                    logger.info("autoSplashscreen is enabled but autoUpdate is set to \"\(self.autoUpdateMode)\". This is normal. Skipping autoSplashscreen logic.")
                 }
                 canShowSplashscreen = false
             }

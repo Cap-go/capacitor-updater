@@ -476,6 +476,7 @@ final class NetworkTransportTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: target), body)
     }
 
+    /// Verifies recovery and exact installed content after two dropped connections, allowing internal URLSession retries.
     func testManifestRetriesDroppedConnections() throws {
         let body = Data("<html>reconnected \(UUID().uuidString)</html>".utf8)
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -512,6 +513,7 @@ final class NetworkTransportTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: target), body)
     }
 
+    /// Verifies the resumed offset and assembled content while allowing URLSession's internal request retries.
     func testManifestResumesInterruptedTransferInsteadOfRestarting() throws {
         var body = Data()
         for index in 0..<4096 {
@@ -581,8 +583,9 @@ final class NetworkTransportTests: XCTestCase {
         let didReceiveChunkBeforeDrop = receivedChunkBeforeDrop
         lock.unlock()
         XCTAssertTrue(didReceiveChunkBeforeDrop, "fixture disconnected before the client received a partial download")
-        XCTAssertEqual(attemptCount, 2)
-        // The retry continued the interrupted transfer rather than fetching from byte 0.
+        // URLSession can retry a request internally, so the wire count is not the plugin retry count.
+        XCTAssertGreaterThanOrEqual(attemptCount, 2)
+        // The final retry continued the interrupted transfer rather than fetching from byte 0.
         let start = Int(range?.dropFirst("bytes=".count).split(separator: "-").first ?? "") ?? 0
         XCTAssertGreaterThan(start, 0, "retry did not resume: \(range ?? "no Range header")")
         let target = try updater.getBundleDirectory(id: installed.getId()).appendingPathComponent("app.js")
