@@ -304,6 +304,12 @@ final class NetworkTransportTests: XCTestCase {
         private(set) var downloadAttempts = 0
         private(set) var failedTransportAttempts = 0
         private(set) var injectedConnectionLosses = 0
+        private(set) var summaries: [[String: String]] = []
+
+        override func sendStats(action: String, versionName _: String?, oldVersionName _: String?, metadata: [String: String]) {
+            if action == "download_manifest_file_fail" { summaries.append(metadata) }
+        }
+
         var initialConnectionLosses = 0
         var responseAfterConnectionLosses: DownloadRequestResult?
 
@@ -615,6 +621,51 @@ final class NetworkTransportTests: XCTestCase {
         XCTAssertTrue(CapgoUpdater.isRetryableManifestError(NSError(domain: CapgoUpdater.manifestResumeErrorDomain, code: 1)))
     }
 
+    func testManifestSummaryCountsRejectedEntriesBeforeScheduling() throws {
+        let updater = CountingDownloadUpdater()
+        _ = makeUpdater(updater)
+        defer { releaseUpdater(updater) }
+        let version = UUID().uuidString
+        defer {
+            for bundle in updater.list(raw: true) where bundle.getVersionName() == version {
+                _ = updater.delete(id: bundle.getId())
+            }
+        }
+        let entries = [nil, "first.js", "second.js"].map {
+            ManifestEntry(file_name: $0, file_hash: "", download_url: server.baseURL.absoluteString)
+        }
+        XCTAssertThrowsError(try updater.downloadManifest(manifest: entries, version: version, sessionKey: ""))
+        let summary = try XCTUnwrap(updater.summaries.first)
+        XCTAssertEqual(updater.summaries.count, 1)
+        XCTAssertEqual(summary["files_failed"], "3")
+        XCTAssertEqual(summary["error_code"], "1")
+        XCTAssertEqual(summary["first_file"], "first.js")
+        XCTAssertEqual(summary["failure_stage"], "prepare_or_schedule")
+        XCTAssertEqual(updater.downloadAttempts, 0)
+    }
+
+    func testManifestSummaryPreservesTransportDomainAndCode() throws {
+        let updater = CountingDownloadUpdater()
+        _ = makeUpdater(updater)
+        defer { releaseUpdater(updater) }
+        updater.initialConnectionLosses = 3
+        let version = UUID().uuidString
+        defer {
+            for bundle in updater.list(raw: true) where bundle.getVersionName() == version {
+                _ = updater.delete(id: bundle.getId())
+            }
+        }
+        XCTAssertThrowsError(try updater.downloadManifest(manifest: [ManifestEntry(
+            file_name: UUID().uuidString, file_hash: String(repeating: "a", count: 64),
+            download_url: server.baseURL.absoluteString
+        )], version: version, sessionKey: ""))
+        XCTAssertEqual(updater.summaries.count, 1)
+        let summary = try XCTUnwrap(updater.summaries.first)
+        XCTAssertEqual(summary["error_type"], NSURLErrorDomain)
+        XCTAssertEqual(summary["error_code"], String(NSURLErrorNetworkConnectionLost))
+        XCTAssertNil(summary["http_status"])
+    }
+
     func testManifestPermanentFailuresAndRetryBudget() throws {
         try assertManifestRetryBudget(dropFirstConnection: false)
     }
@@ -673,6 +724,14 @@ final class NetworkTransportTests: XCTestCase {
                 XCTAssertEqual(failure.domain, status == 200 ? "ChecksumError" : "StatusCodeError")
                 XCTAssertEqual(failure.code, status == 200 ? 1 : status)
             }
+            XCTAssertEqual(updater.summaries.count, 1)
+            let summary = try XCTUnwrap(updater.summaries.first)
+            XCTAssertEqual(summary["first_file"], "index.html")
+            XCTAssertEqual(summary["files_completed"], "0")
+            XCTAssertEqual(summary["files_failed"], "1")
+            XCTAssertEqual(summary["files_total"], "1")
+            XCTAssertEqual(summary["http_status"], status == 200 ? nil : String(status))
+            XCTAssertFalse((summary["attempt_id"] ?? "").isEmpty)
             // Internal URLSession replays do not consume plugin attempts; surfaced transport
             // errors do. A permanent response must never earn another attempt of its own.
             XCTAssertEqual(updater.injectedConnectionLosses, initialConnectionLosses)
@@ -972,5 +1031,65 @@ final class NetworkTransportTests: XCTestCase {
         XCTAssertThrowsError(try invalid.get()) { error in
             XCTAssertEqual(error.localizedDescription, "URL is not valid: ")
         }
+    }
+
+    func testPreferHTTP3MarksOnlyHttpsDownloadsWhenEnabled() throws {
+        let https = URLRequest(url: try XCTUnwrap(URL(string: "https://cdn.example.com/bundle.zip")))
+        XCTAssertFalse(https.assumesHTTP3Capable)
+        XCTAssertTrue(CapgoUpdater.preferHTTP3(https, enabled: true).assumesHTTP3Capable)
+        // http3: false keeps the default negotiation (HTTP/2 unless Alt-Svc was already seen in this session).
+        XCTAssertFalse(CapgoUpdater.preferHTTP3(https, enabled: false).assumesHTTP3Capable)
+
+        // HTTP/3 needs TLS: plain http (local dev servers) is left untouched.
+        let plain = URLRequest(url: try XCTUnwrap(URL(string: "http://127.0.0.1:3192/bundle.zip")))
+        XCTAssertFalse(CapgoUpdater.preferHTTP3(plain, enabled: true).assumesHTTP3Capable)
+
+        var ranged = https
+        ranged.setValue("bytes=10-", forHTTPHeaderField: "Range")
+        ranged.timeoutInterval = 42
+        let marked = CapgoUpdater.preferHTTP3(ranged, enabled: true)
+        XCTAssertEqual(marked.value(forHTTPHeaderField: "Range"), "bytes=10-")
+        XCTAssertEqual(marked.timeoutInterval, 42)
+    }
+
+    func testPlainHttpDownloadsKeepTheSessionWithoutMetricsCollection() throws {
+        XCTAssertTrue(CapgoUpdater.isHTTPS(URL(string: "HTTPS://cdn.example.com/a.zip")))
+        XCTAssertFalse(CapgoUpdater.isHTTPS(URL(string: "http://127.0.0.1:3192/a.zip")))
+        XCTAssertFalse(CapgoUpdater.isHTTPS(nil))
+        // URLSession only collects metrics for tasks whose delegate implements didFinishCollecting. The session
+        // delegate must not, so plain http downloads and API calls run exactly as before; only https download
+        // tasks get the metrics task delegate.
+        let selector = #selector(URLSessionTaskDelegate.urlSession(_:task:didFinishCollecting:))
+        XCTAssertFalse(RedirectPolicyDelegate().responds(to: selector))
+        XCTAssertTrue(DownloadMetricsDelegate().responds(to: selector))
+    }
+
+    func testUpdaterEnablesHTTP3ByDefault() {
+        XCTAssertTrue(CapgoUpdater().http3Enabled)
+    }
+
+    func testNetworkProtocolUsesLastTransactionThatHitTheNetwork() {
+        XCTAssertEqual(CapgoUpdater.networkProtocol(of: ["h2", "h3"]), "h3")
+        // A redirect hop over h3 followed by a local-cache transaction with no protocol keeps "h3".
+        XCTAssertEqual(CapgoUpdater.networkProtocol(of: ["h3", nil]), "h3")
+        XCTAssertEqual(CapgoUpdater.networkProtocol(of: ["http/1.1", ""]), "http/1.1")
+        XCTAssertNil(CapgoUpdater.networkProtocol(of: []))
+        XCTAssertNil(CapgoUpdater.networkProtocol(of: [nil]))
+    }
+
+    func testPlainHttpDownloadStillWorksWithHTTP3Enabled() throws {
+        server.respond { _ in .init(status: 200, body: Data("zip-bytes".utf8)) }
+        let updater = makeUpdater()
+        XCTAssertTrue(updater.http3Enabled)
+        let result = updater.performDownloadRequest(request("h3-fallback.zip"), label: "test")
+        defer {
+            if let fileURL = result.fileURL {
+                try? FileManager.default.removeItem(at: fileURL)
+            }
+        }
+        XCTAssertNil(result.error)
+        XCTAssertEqual(result.response?.statusCode, 200)
+        let fileURL = try XCTUnwrap(result.fileURL)
+        XCTAssertEqual(try Data(contentsOf: fileURL), Data("zip-bytes".utf8))
     }
 }
