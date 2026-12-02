@@ -2023,14 +2023,15 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 result = .failure(error)
             }
 
-            self.downloadLock.lock()
-            entry.result = result
-            self.inFlightDownloadsByVersion.removeValue(forKey: key)
-            self.downloadLock.unlock()
             if case let .success(bundle) = result,
                case let .manifest(entries, _) = descriptor {
                 self.recordCompletedManifestFingerprint(bundleId: bundle.getId(), entries: entries)
             }
+
+            self.downloadLock.lock()
+            entry.result = result
+            self.inFlightDownloadsByVersion.removeValue(forKey: key)
+            self.downloadLock.unlock()
             entry.group.leave()
 
             return (try result.get(), false)
@@ -5330,8 +5331,37 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     var nextImpl = self.implementation.getBundleInfoByVersionName(version: latestVersionName)
                     var didCoalesceDownload = false
                     var expectedZipChecksum: String?
+                    var prebuiltManifestDescriptor: VersionDownloadDescriptor?
+                    let hasMismatchedManifestFingerprint: Bool
+                    if let existing = nextImpl,
+                       !existing.isErrorStatus(),
+                       !Self.shouldRetryDownloadForExistingBundle(existing),
+                       let manifest = res.manifest {
+                        self.downloadLock.lock()
+                        let recordedEntries = self.completedManifestFingerprintsByBundleId[existing.getId()]
+                        self.downloadLock.unlock()
+                        if let recordedEntries {
+                            let descriptor = try self.validateAndBuildDownloadDescriptor(
+                                url: downloadUrl,
+                                version: latestVersionName,
+                                sessionKey: sessionKey,
+                                expectedZipChecksum: "",
+                                manifestEntries: manifest
+                            )
+                            prebuiltManifestDescriptor = descriptor
+                            if case let .manifest(requestedEntries, _) = descriptor {
+                                hasMismatchedManifestFingerprint = recordedEntries != requestedEntries
+                            } else {
+                                hasMismatchedManifestFingerprint = false
+                            }
+                        } else {
+                            hasMismatchedManifestFingerprint = false
+                        }
+                    } else {
+                        hasMismatchedManifestFingerprint = false
+                    }
                     let needsDownload = !(nextImpl?.isErrorStatus() ?? false)
-                        && (inFlightDownload || (nextImpl.map(Self.shouldRetryDownloadForExistingBundle) ?? true))
+                        && (inFlightDownload || hasMismatchedManifestFingerprint || (nextImpl.map(Self.shouldRetryDownloadForExistingBundle) ?? true))
                     if needsDownload {
                         if res.manifest == nil && res.checksum.isEmpty {
                             self.deleteStaleIncompleteBundleIfIdle(version: latestVersionName)
@@ -5351,7 +5381,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                 publicKey: self.implementation.publicKey
                             )
                         }
-                        let descriptor = try self.validateAndBuildDownloadDescriptor(
+                        let descriptor = try prebuiltManifestDescriptor ?? self.validateAndBuildDownloadDescriptor(
                             url: downloadUrl,
                             version: latestVersionName,
                             sessionKey: sessionKey,

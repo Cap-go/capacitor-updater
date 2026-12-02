@@ -4904,6 +4904,96 @@ class CapacitorUpdaterTests: XCTestCase {
         wait(for: [jsDone], timeout: 5.0)
     }
 
+    func testBackgroundDownloadDoesNotReuseMismatchedCompletedManifestBundle() throws {
+        let testLogger = Logger(withTag: "TestLogger", options: Logger.Options(level: .silent))
+        CryptoCipher.setLogger(testLogger)
+
+        let current = BundleInfo(
+            id: "current-id",
+            version: "1.0.0",
+            status: .SUCCESS,
+            downloaded: Date(),
+            checksum: "cur"
+        )
+        let manifestABundle = BundleInfo(
+            id: "manifest-a-id",
+            version: "9.2.0",
+            status: .PENDING,
+            downloaded: Date(),
+            checksum: ""
+        )
+        let manifestBBundle = BundleInfo(
+            id: "manifest-b-id",
+            version: "9.2.0",
+            status: .PENDING,
+            downloaded: Date(),
+            checksum: ""
+        )
+        let manifestA = [
+            ManifestEntry(
+                file_name: "index.html",
+                file_hash: "hash-manifest-a",
+                download_url: "https://example.com/a/index.html"
+            )
+        ]
+        let manifestB = [
+            ManifestEntry(
+                file_name: "index.html",
+                file_hash: "hash-manifest-b",
+                download_url: "https://example.com/b/index.html"
+            )
+        ]
+
+        let latest = AppVersion()
+        latest.version = "9.2.0"
+        latest.url = "https://example.com/manifest-9.2.0"
+        latest.manifest = manifestB
+
+        let updater = CoalescingDownloadCapgoUpdater()
+        updater.setLogger(testLogger)
+        updater.currentBundleValue = current
+        updater.latestResponse = latest
+        updater.manifestDownloadBundles = [manifestABundle, manifestBBundle]
+
+        let testPlugin = ConcurrentDownloadCapacitorUpdaterPlugin()
+        testPlugin.implementation = updater
+        testPlugin.setAutoUpdateModeForTesting(CapacitorUpdaterPlugin.autoUpdateModeBackground)
+        testPlugin.setUpdateUrlForTesting("https://example.com/channel")
+
+        let jsBundle = try testPlugin.downloadBundleForTesting(
+            urlString: "https://example.com/manifest-9.2.0",
+            version: "9.2.0",
+            sessionKey: "",
+            checksum: "",
+            manifestEntries: manifestA
+        )
+        XCTAssertEqual(jsBundle.getId(), "manifest-a-id")
+        XCTAssertEqual(updater.manifestDownloadCalls, 1)
+        updater.existingBundleValue = manifestABundle
+
+        let mismatchHandled = expectation(description: "backgroundDownload downloaded manifest B instead of reusing manifest A")
+        testPlugin.onSendReadyToJs = { _ in
+            mismatchHandled.fulfill()
+        }
+        testPlugin.backgroundDownload()
+        wait(for: [mismatchHandled], timeout: 5.0)
+
+        XCTAssertEqual(updater.manifestDownloadCalls, 2)
+        XCTAssertEqual(updater.lastSetNextBundleId, "manifest-b-id")
+
+        // A subsequent backgroundDownload requesting the same manifest B should reuse it.
+        updater.existingBundleValue = manifestBBundle
+        let matchReused = expectation(description: "backgroundDownload reused matching manifest B")
+        testPlugin.onSendReadyToJs = { _ in
+            matchReused.fulfill()
+        }
+        testPlugin.backgroundDownload()
+        wait(for: [matchReused], timeout: 5.0)
+
+        XCTAssertEqual(updater.manifestDownloadCalls, 2)
+        XCTAssertEqual(updater.lastSetNextBundleId, "manifest-b-id")
+    }
+
     func testApplyCurrentBundleToBridgeReloadsAtomicallyOnMainThread() throws {
         let serverURL = try XCTUnwrap(URL(string: "capacitor://localhost"))
         let targetPath = "/var/mobile/Containers/Data/Application/bundle-2.0.0"
