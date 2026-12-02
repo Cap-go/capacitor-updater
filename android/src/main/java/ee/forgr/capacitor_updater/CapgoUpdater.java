@@ -3781,16 +3781,6 @@ public class CapgoUpdater {
         final SharedPreferences.Editor editor,
         final String defaultChannelKey,
         final boolean allowSetDefaultChannel,
-        final Callback callback
-    ) {
-        this.setChannel(channel, editor, defaultChannelKey, allowSetDefaultChannel, "", callback);
-    }
-
-    public void setChannel(
-        final String channel,
-        final SharedPreferences.Editor editor,
-        final String defaultChannelKey,
-        final boolean allowSetDefaultChannel,
         final String configDefaultChannel,
         final Callback callback
     ) {
@@ -3858,13 +3848,6 @@ public class CapgoUpdater {
                 callback.callback(res);
             }
         });
-    }
-
-    /**
-     * Legacy entry point. Does not persist or clear channel state because editor and preference keys are null.
-     */
-    public void getChannel(final Callback callback) {
-        this.getChannel(callback, null, null, null, null);
     }
 
     public void getChannel(
