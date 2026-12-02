@@ -216,22 +216,26 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     private enum VersionDownloadDescriptor: Equatable {
-        case zip(expectedChecksum: String)
-        case manifest(entries: [ManifestFingerprintEntry])
+        case zip(expectedChecksum: String, sessionKey: String)
+        case manifest(entries: [ManifestFingerprintEntry], sessionKey: String)
     }
 
     private final class InFlightVersionDownload {
+        let version: String
         let descriptor: VersionDownloadDescriptor
         let group = DispatchGroup()
         var result: Result<BundleInfo, Error>?
 
-        init(descriptor: VersionDownloadDescriptor) {
+        init(version: String, descriptor: VersionDownloadDescriptor) {
+            self.version = version
             self.descriptor = descriptor
         }
     }
 
     private let downloadLock = NSLock()
+    private let nextBundleLock = NSLock()
     private var inFlightDownloadsByVersion: [String: InFlightVersionDownload] = [:]
+    private var completedManifestFingerprintsByBundleId: [String: [ManifestFingerprintEntry]] = [:]
     internal var onCoalesceWaiterJoinedForTesting: ((String) -> Void)?
     private let onLaunchDirectUpdateStateLock = NSLock()
     private var downloadInProgress = false
@@ -1746,10 +1750,21 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private func validateAndBuildDownloadDescriptor(
         url: URL,
         version: String,
+        sessionKey: String,
         expectedZipChecksum: String,
         manifestEntries: [ManifestEntry]?
     ) throws -> VersionDownloadDescriptor {
         try self.implementation.requireVersionNotBelowBuiltin(version)
+        let normalizedSessionKey: String
+        if !self.implementation.publicKey.isEmpty {
+            try CryptoCipher.validateDecryptionKey(
+                publicKey: self.implementation.publicKey,
+                sessionKey: sessionKey
+            )
+            normalizedSessionKey = sessionKey
+        } else {
+            normalizedSessionKey = ""
+        }
 
         if let manifestEntries = manifestEntries {
             for entry in manifestEntries {
@@ -1828,24 +1843,39 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 }
                 return $0.fileHash < $1.fileHash
             }
-            return .manifest(entries: entries)
+            return .manifest(entries: entries, sessionKey: normalizedSessionKey)
         }
 
         try self.implementation.assertAllowedScheme(url)
-        return .zip(expectedChecksum: expectedZipChecksum)
+        return .zip(expectedChecksum: expectedZipChecksum, sessionKey: normalizedSessionKey)
     }
 
     private func deleteIncompleteBundle(_ existing: BundleInfo) {
         self.logger.info("Latest bundle already exists in incomplete state (\(existing.getStatus())) and will be deleted, download will overwrite it.")
+        self.nextBundleLock.lock()
         if self.implementation.getNextBundle()?.getId() == existing.getId() {
             _ = self.implementation.setNextBundle(next: Optional<String>.none)
         }
+        self.nextBundleLock.unlock()
+        self.downloadLock.lock()
+        self.completedManifestFingerprintsByBundleId.removeValue(forKey: existing.getId())
+        self.downloadLock.unlock()
         let deleted = self.implementation.delete(id: existing.getId(), removeInfo: true)
         if deleted {
             self.logger.info("Incomplete bundle deleted: \(existing.toString())")
         } else {
             self.logger.error("Failed to delete incomplete bundle: \(existing.toString())")
         }
+    }
+
+    private func isVersionDownloadInFlight(version: String) -> Bool {
+        let key = version.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else {
+            return false
+        }
+        self.downloadLock.lock()
+        defer { self.downloadLock.unlock() }
+        return self.inFlightDownloadsByVersion[key] != nil
     }
 
     private func deleteStaleIncompleteBundleIfIdle(version: String) {
@@ -1863,27 +1893,26 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private func coalesceVersionDownload(
         version: String,
         descriptor: VersionDownloadDescriptor,
-        work: (_ waitedForIncompatibleFlight: Bool) throws -> BundleInfo
+        work: () throws -> BundleInfo
     ) throws -> (bundle: BundleInfo, coalesced: Bool) {
         let key = version.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else {
-            return (try work(false), false)
+            return (try work(), false)
         }
 
-        var waitedForIncompatibleFlight = false
         while true {
             self.downloadLock.lock()
             if let existing = self.inFlightDownloadsByVersion[key] {
-                let matchesDescriptor = existing.descriptor == descriptor
+                let matchesFlight = existing.version == version && existing.descriptor == descriptor
                 self.downloadLock.unlock()
-                if matchesDescriptor {
+                if matchesFlight {
                     self.logger.info("Coalescing concurrent download for version \(key)")
                 } else {
                     self.logger.info("Waiting for incompatible in-flight download for version \(key) before downloading")
                 }
                 self.onCoalesceWaiterJoinedForTesting?(key)
                 existing.group.wait()
-                if matchesDescriptor {
+                if matchesFlight {
                     if let result = existing.result {
                         return (try result.get(), true)
                     }
@@ -1893,18 +1922,17 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         userInfo: [NSLocalizedDescriptionKey: "Concurrent download for \(key) completed without a result"]
                     )
                 }
-                waitedForIncompatibleFlight = true
                 continue
             }
 
-            let entry = InFlightVersionDownload(descriptor: descriptor)
+            let entry = InFlightVersionDownload(version: version, descriptor: descriptor)
             entry.group.enter()
             self.inFlightDownloadsByVersion[key] = entry
             self.downloadLock.unlock()
 
             let result: Result<BundleInfo, Error>
             do {
-                let bundle = try work(waitedForIncompatibleFlight)
+                let bundle = try work()
                 result = .success(bundle)
             } catch {
                 result = .failure(error)
@@ -1912,6 +1940,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
             self.downloadLock.lock()
             entry.result = result
+            if case let .success(bundle) = result,
+               case let .manifest(entries, _) = descriptor {
+                self.completedManifestFingerprintsByBundleId[bundle.getId()] = entries
+            }
             self.inFlightDownloadsByVersion.removeValue(forKey: key)
             self.downloadLock.unlock()
             entry.group.leave()
@@ -1947,11 +1979,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         let descriptor = try self.validateAndBuildDownloadDescriptor(
             url: url,
             version: version,
+            sessionKey: sessionKey,
             expectedZipChecksum: expectedChecksum,
             manifestEntries: manifestEntries
         )
 
-        let (next, coalesced) = try self.coalesceVersionDownload(version: version, descriptor: descriptor) { _ in
+        let (next, coalesced) = try self.coalesceVersionDownload(version: version, descriptor: descriptor) {
             if let manifestEntries = manifestEntries {
                 return try self.implementation.downloadManifest(manifest: manifestEntries, version: version, sessionKey: sessionKey)
             }
@@ -2200,7 +2233,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     private func queueBundleForNextBackgroundInstall(_ next: BundleInfo) -> Bool {
-        guard self.implementation.setNextBundle(next: next.getId()) else {
+        self.nextBundleLock.lock()
+        let didSetNext = self.implementation.setNextBundle(next: next.getId())
+        self.nextBundleLock.unlock()
+        guard didSetNext else {
             self.logger.error("Failed to queue downloaded bundle as next: \(next.toString())")
             return false
         }
@@ -2236,7 +2272,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
         logger.info("Setting next active id \(id)")
-        if !self.implementation.setNextBundle(next: id) {
+        self.nextBundleLock.lock()
+        let didSetNext = self.implementation.setNextBundle(next: id)
+        self.nextBundleLock.unlock()
+        if !didSetNext {
             logger.error("Set next version failed. id \(id) does not exist.")
             call.reject("Set next version failed. id \(id) does not exist.")
         } else {
@@ -5182,10 +5221,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         )
                         return
                     }
+                    let inFlightDownload = self.isVersionDownloadInFlight(version: latestVersionName)
                     var nextImpl = self.implementation.getBundleInfoByVersionName(version: latestVersionName)
                     var didCoalesceDownload = false
                     var expectedZipChecksum: String?
-                    let needsDownload = nextImpl.map(Self.shouldRetryDownloadForExistingBundle) ?? true
+                    let needsDownload = inFlightDownload || (nextImpl.map(Self.shouldRetryDownloadForExistingBundle) ?? true)
                     if needsDownload {
                         if res.manifest == nil && res.checksum.isEmpty {
                             self.deleteStaleIncompleteBundleIfIdle(version: latestVersionName)
@@ -5208,13 +5248,14 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         let descriptor = try self.validateAndBuildDownloadDescriptor(
                             url: downloadUrl,
                             version: latestVersionName,
+                            sessionKey: sessionKey,
                             expectedZipChecksum: expectedZipChecksum ?? "",
                             manifestEntries: res.manifest
                         )
                         let (resolvedBundle, coalesced) = try self.coalesceVersionDownload(
                             version: latestVersionName,
                             descriptor: descriptor
-                        ) { waitedForIncompatibleFlight in
+                        ) {
                             let latestExisting = self.implementation.getBundleInfoByVersionName(version: latestVersionName)
                             if let existing = latestExisting {
                                 if !Self.shouldRetryDownloadForExistingBundle(existing) {
@@ -5222,8 +5263,13 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                         if !existing.getChecksum().isEmpty && existing.getChecksum() == expectedZipChecksum {
                                             return existing
                                         }
-                                    } else if !waitedForIncompatibleFlight {
-                                        return existing
+                                    } else if case let .manifest(requestedEntries, _) = descriptor {
+                                        self.downloadLock.lock()
+                                        let recordedEntries = self.completedManifestFingerprintsByBundleId[existing.getId()]
+                                        self.downloadLock.unlock()
+                                        if recordedEntries == requestedEntries {
+                                            return existing
+                                        }
                                     }
                                 } else {
                                     self.deleteIncompleteBundle(existing)
@@ -5299,6 +5345,18 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     if self.shouldBlockAutoUpdateForPreviewSession() {
                         self.clearDownloadInProgressState()
                         self.endBackGroundTask()
+                        return
+                    }
+                    let activeBundle = self.implementation.getCurrentBundle()
+                    if activeBundle.getId() == next.getId() {
+                        self.logger.info("Downloaded bundle \(next.getId()) is already active; skipping install/queue.")
+                        self.endBackGroundTaskWithNotif(
+                            msg: "No need to update",
+                            latestVersionName: latestVersionName,
+                            current: activeBundle,
+                            error: false,
+                            plannedDirectUpdate: plannedDirectUpdate
+                        )
                         return
                     }
                     let directUpdateAllowed = plannedDirectUpdate && self.isDirectUpdateAllowedAfterDownload(timeoutGeneration: timeoutGeneration)
