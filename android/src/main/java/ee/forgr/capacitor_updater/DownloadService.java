@@ -480,6 +480,8 @@ public class DownloadService extends Worker {
 
         final String fileName;
         final String finalFileHash;
+        /** SHA-256 of the encrypted bytes from the signed file_hash; {@code null} for unencrypted manifests. */
+        final String ciphertextHash;
         final String downloadUrl;
         final boolean isBrotli;
         final File targetFile;
@@ -490,6 +492,7 @@ public class DownloadService extends Worker {
         ManifestDownloadTask(
             final String fileName,
             final String finalFileHash,
+            final String ciphertextHash,
             final String downloadUrl,
             final boolean isBrotli,
             final File targetFile,
@@ -499,6 +502,7 @@ public class DownloadService extends Worker {
         ) {
             this.fileName = fileName;
             this.finalFileHash = finalFileHash;
+            this.ciphertextHash = ciphertextHash;
             this.downloadUrl = downloadUrl;
             this.isBrotli = isBrotli;
             this.targetFile = targetFile;
@@ -900,6 +904,7 @@ public class DownloadService extends Worker {
                 String fileName = entry.getString("file_name");
                 String fileHash = entry.optString("file_hash", "");
                 String downloadUrl = entry.getString("download_url");
+                String ciphertextHash = null;
 
                 if (fileHash.isEmpty()) {
                     logger.error("Missing file_hash for manifest entry: " + fileName);
@@ -923,7 +928,9 @@ public class DownloadService extends Worker {
                         continue;
                     }
                     try {
-                        fileHash = CryptoCipher.decryptChecksum(fileHash, publicKey);
+                        final CryptoCipher.BundleChecksum signed = CryptoCipher.decryptBundleChecksum(fileHash, publicKey);
+                        fileHash = signed.plain;
+                        ciphertextHash = signed.ciphertext;
                     } catch (Exception e) {
                         logger.error("Error decrypting checksum for " + fileName + "fileHash: " + fileHash);
                         recordManifestFileFailure(summary, failedFiles, fileName, "prepare_or_schedule", e);
@@ -974,6 +981,7 @@ public class DownloadService extends Worker {
                     new ManifestDownloadTask(
                         fileName,
                         finalFileHash,
+                        ciphertextHash,
                         downloadUrl,
                         isBrotli,
                         targetFile,
@@ -1017,6 +1025,7 @@ public class DownloadService extends Worker {
                                 task.targetFile,
                                 task.cacheFile,
                                 task.finalFileHash,
+                                task.ciphertextHash,
                                 decryptionSession,
                                 task.isBrotli,
                                 task.fileName
@@ -1511,6 +1520,7 @@ public class DownloadService extends Worker {
         File targetFile,
         File cacheFile,
         String expectedHash,
+        String expectedCiphertextHash,
         CryptoCipher.DecryptionSession decryptionSession,
         boolean isBrotli,
         String relativeName
@@ -1518,7 +1528,16 @@ public class DownloadService extends Worker {
         for (int attempt = 1; ; attempt++) {
             if (isStopped()) throw new IOException("download_stopped");
             try {
-                downloadAndVerifyOnce(downloadUrl, targetFile, cacheFile, expectedHash, decryptionSession, isBrotli, relativeName);
+                downloadAndVerifyOnce(
+                    downloadUrl,
+                    targetFile,
+                    cacheFile,
+                    expectedHash,
+                    expectedCiphertextHash,
+                    decryptionSession,
+                    isBrotli,
+                    relativeName
+                );
                 return;
             } catch (Exception error) {
                 if (attempt >= 3 || !isRetryableManifestError(error)) throw error;
@@ -1550,6 +1569,7 @@ public class DownloadService extends Worker {
         File targetFile,
         File cacheFile,
         String expectedHash,
+        String expectedCiphertextHash,
         CryptoCipher.DecryptionSession decryptionSession,
         boolean isBrotli,
         String relativeName
@@ -1618,11 +1638,17 @@ public class DownloadService extends Worker {
                 copyFile(partial, workFile);
                 try {
                     logger.debug("Decrypting file " + targetFile.getName());
-                    decryptionSession.decryptFile(workFile);
+                    decryptionSession.decryptFile(workFile, expectedCiphertextHash);
                     source = workFile;
                 } catch (Exception e) {
                     keepPartial = false;
                     if (resumed) throw new DownloadRetryException("resumed_partial_failed_decryption", e);
+                    if (CryptoCipher.CIPHERTEXT_CHECKSUM_MISMATCH.equals(e.getMessage())) {
+                        sendStatsAsync(
+                            "download_manifest_checksum_fail",
+                            getInputData().getString(VERSION) + ":" + finalTargetFile.getName()
+                        );
+                    }
                     throw e;
                 }
             }

@@ -12927,7 +12927,7 @@ public class CapacitorUpdaterUnitTest {
         Arrays.fill(cipherBytes, (byte) 7);
         Files.write(file.toPath(), cipherBytes);
         try {
-            CryptoCipher.decryptFile(file, "not-a-public-key", "aXY=:c2Vzc2lvbg==");
+            CryptoCipher.decryptFile(file, "not-a-public-key", "aXY=:c2Vzc2lvbg==", CryptoCipher.calcChecksum(file));
             fail("an unusable public key must not leave the bundle encrypted silently");
         } catch (IOException e) {
             assertTrue(e.getMessage().contains("AES file decryption failed"));

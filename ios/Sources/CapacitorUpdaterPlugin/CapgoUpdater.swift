@@ -226,6 +226,8 @@ import UIKit
         let fileName: String
         let downloadUrl: String
         let finalFileHash: String
+        /// SHA-256 of the encrypted bytes from the signed file_hash; `nil` for unencrypted manifests.
+        let ciphertextHash: String?
         let isBrotli: Bool
         let destFileName: String
         let destFilePath: URL
@@ -2055,6 +2057,7 @@ import UIKit
                 continue
             }
             var fileHash = entryFileHash
+            var ciphertextHash: String?
 
             // Decrypt checksum if needed (done before creating operation)
             if !self.publicKey.isEmpty {
@@ -2070,7 +2073,9 @@ import UIKit
                     continue
                 }
                 do {
-                    fileHash = try CryptoCipher.decryptChecksum(checksum: fileHash, publicKey: self.publicKey)
+                    let signed = try CryptoCipher.decryptBundleChecksum(checksum: fileHash, publicKey: self.publicKey)
+                    fileHash = signed.plain
+                    ciphertextHash = signed.ciphertext
                 } catch {
                     recordInvalidEntry(error, entry.file_name)
                     logger.error("Checksum decryption failed")
@@ -2121,6 +2126,7 @@ import UIKit
                     fileName: fileName,
                     downloadUrl: downloadUrl,
                     finalFileHash: finalFileHash,
+                    ciphertextHash: ciphertextHash,
                     isBrotli: isBrotli,
                     destFileName: destFileName,
                     destFilePath: destFilePath,
@@ -2424,11 +2430,15 @@ import UIKit
                 try FileManager.default.copyItem(at: partialURL, to: work)
                 workURL = work
                 do {
-                    try decryptionSession.decryptFile(filePath: work)
+                    try decryptionSession.decryptFile(filePath: work, expectedCiphertextSha256: task.ciphertextHash)
                 } catch {
                     try? FileManager.default.removeItem(at: partialURL)
                     if resumed { throw Self.resumeVerificationError(error, fileName: fileName) }
-                    self.sendStats(action: "decrypt_fail", versionName: version)
+                    if case CryptoCipher.CiphertextChecksumError.mismatch = error {
+                        self.sendStats(action: "download_manifest_checksum_fail", versionName: "\(version):\(destFileName)")
+                    } else {
+                        self.sendStats(action: "decrypt_fail", versionName: version)
+                    }
                     throw error
                 }
                 source = work
@@ -2770,17 +2780,19 @@ import UIKit
         return hasher.hex()
     }
 
-    /// Resolves the checksum a zip bundle must match: required, and RSA-decrypted when a public key is set.
-    func resolveExpectedBundleChecksum(_ checksum: String, versionName: String) throws -> String {
+    /// Resolves the checksums a zip bundle must match: required, and RSA-decrypted when a public key is set
+    /// (`ciphertext` is then the signed SHA-256 of the encrypted zip, checked before decrypting).
+    func resolveExpectedBundleChecksum(_ checksum: String, versionName: String) throws -> CryptoCipher.BundleChecksum {
         if checksum.isEmpty {
             logger.error("No checksum provided")
             self.sendStats(action: "checksum_required", versionName: versionName)
             throw NSError(domain: "ChecksumError", code: 2, userInfo: [NSLocalizedDescriptionKey: "Checksum required"])
         }
-        return try CryptoCipher.decryptChecksum(checksum: checksum, publicKey: self.publicKey)
+        return try CryptoCipher.decryptBundleChecksum(checksum: checksum, publicKey: self.publicKey)
     }
 
     /// Downloads and extracts a zip bundle without checking its checksum; the caller must verify it.
+    /// Encrypted bundles always fail here: decrypting needs the signed ciphertext checksum (`downloadVerified`).
     /// Prefer `downloadVerified`, which rejects a bad archive before extracting it.
     public func download(url: URL, version: String, sessionKey: String, link: String? = nil, comment: String? = nil) throws -> BundleInfo {
         return try self.downloadZip(url: url, version: version, sessionKey: sessionKey, link: link, comment: comment, expectedChecksum: nil)
@@ -2813,7 +2825,8 @@ import UIKit
         try self.requireSessionKeyForEncryptedUpdate(sessionKey: sessionKey, versionName: version)
         try self.requireVersionNotBelowBuiltin(version)
         try self.assertAllowedScheme(url)
-        let expectedHash = try expectedChecksum.map { try self.resolveExpectedBundleChecksum($0, versionName: version) }
+        let expectedChecksums = try expectedChecksum.map { try self.resolveExpectedBundleChecksum($0, versionName: version) }
+        let expectedHash = expectedChecksums?.plain
         try self.runBeforeDownload()
         let id: String = self.randomString(length: 10)
         // Each download uses its own temp files keyed by bundle ID to prevent collisions
@@ -2928,9 +2941,19 @@ import UIKit
 
         let finalPath = tempPath.deletingLastPathComponent().appendingPathComponent("\(id)")
         do {
-            try CryptoCipher.decryptFile(filePath: tempPath, publicKey: self.publicKey, sessionKey: sessionKey, version: version)
+            // The encrypted zip is hashed and checked against the signed digest before decrypting.
+            try CryptoCipher.decryptFile(
+                filePath: tempPath,
+                publicKey: self.publicKey,
+                sessionKey: sessionKey,
+                version: version,
+                expectedCiphertextSha256: expectedChecksums?.ciphertext
+            )
             try FileManager.default.moveItem(at: tempPath, to: finalPath)
         } catch {
+            if case CryptoCipher.CiphertextChecksumError.mismatch = error {
+                self.sendStats(action: "checksum_fail", versionName: version)
+            }
             logger.error("Failed to decrypt file")
             logger.debug("Error: \(error)")
             self.saveBundleInfo(id: id, bundle: BundleInfo(id: id, version: version, status: BundleStatus.ERROR, downloaded: Date(), checksum: checksum, link: link, comment: comment))

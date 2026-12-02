@@ -1838,8 +1838,17 @@ public class CapgoUpdater {
                 this.requireBundleChecksum(expectedChecksum);
 
                 if (CryptoCipher.isValidSessionKey(sessionKey)) {
-                    CryptoCipher.decryptFile(downloaded, publicKey, sessionKey);
-                    expectedChecksum = CryptoCipher.decryptChecksum(checksumRes, publicKey);
+                    final CryptoCipher.BundleChecksum signed = CryptoCipher.decryptBundleChecksum(checksumRes, publicKey);
+                    try {
+                        // The encrypted zip is hashed and checked against the signed digest before decrypting.
+                        CryptoCipher.decryptFile(downloaded, publicKey, sessionKey, signed.ciphertext);
+                    } catch (IOException e) {
+                        if (CryptoCipher.CIPHERTEXT_CHECKSUM_MISMATCH.equals(e.getMessage())) {
+                            this.sendStats("checksum_fail");
+                        }
+                        throw e;
+                    }
+                    expectedChecksum = signed.plain;
                 }
                 checksum = CryptoCipher.calcChecksum(downloaded);
                 CryptoCipher.logChecksumInfo("Calculated checksum", checksum);

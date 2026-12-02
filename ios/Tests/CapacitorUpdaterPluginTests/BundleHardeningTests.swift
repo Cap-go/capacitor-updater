@@ -279,7 +279,13 @@ final class BundleHardeningTests: XCTestCase {
         try ciphertext.write(to: file)
 
         XCTAssertThrowsError(
-            try CryptoCipher.decryptFile(filePath: file, publicKey: "not-a-public-key", sessionKey: "aXY=:c2Vzc2lvbg==", version: "1.0.0")
+            try CryptoCipher.decryptFile(
+                filePath: file,
+                publicKey: "not-a-public-key",
+                sessionKey: "aXY=:c2Vzc2lvbg==",
+                version: "1.0.0",
+                expectedCiphertextSha256: CryptoCipher.calcChecksum(filePath: file)
+            )
         )
         XCTAssertEqual(try Data(contentsOf: file), ciphertext)
     }

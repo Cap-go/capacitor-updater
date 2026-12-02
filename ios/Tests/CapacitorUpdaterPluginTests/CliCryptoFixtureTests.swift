@@ -101,8 +101,16 @@ final class CliCryptoFixtureTests: XCTestCase {
                 try bundle.encrypted.write(to: file)
 
                 XCTAssertTrue(CryptoCipher.isValidSessionKey(bundle.ivSessionKey), bundle.id)
-                try CryptoCipher.decryptFile(filePath: file, publicKey: fixture.publicKey, sessionKey: bundle.ivSessionKey, version: "1.0.0")
-                let expectedChecksum = try CryptoCipher.decryptChecksum(checksum: bundle.checksum, publicKey: fixture.publicKey)
+                let signed = try CryptoCipher.decryptBundleChecksum(checksum: bundle.checksum, publicKey: fixture.publicKey)
+                XCTAssertEqual(signed.ciphertext, CryptoCipher.calcChecksum(filePath: file), "\(bundle.id): signed ciphertext checksum")
+                try CryptoCipher.decryptFile(
+                    filePath: file,
+                    publicKey: fixture.publicKey,
+                    sessionKey: bundle.ivSessionKey,
+                    version: "1.0.0",
+                    expectedCiphertextSha256: signed.ciphertext
+                )
+                let expectedChecksum = signed.plain
 
                 XCTAssertEqual(try Data(contentsOf: file), bundle.zip, "\(bundle.id): decrypted bytes")
                 XCTAssertEqual(expectedChecksum, bundle.sha256, "\(bundle.id): decrypted checksum")
@@ -174,7 +182,7 @@ final class CliCryptoFixtureTests: XCTestCase {
                     let selected = index % bundles.count
                     let file = root.appendingPathComponent("session-file-\(index)")
                     try bundles[selected].encrypted.write(to: file)
-                    try sessions[selected].decryptFile(filePath: file)
+                    try sessions[selected].decryptFile(filePath: file, expectedCiphertextSha256: CryptoCipher.calcChecksum(filePath: file))
                     let actual = try Data(contentsOf: file)
                     if actual != bundles[selected].zip {
                         throw NSError(domain: "SessionTest", code: 1)
@@ -195,15 +203,47 @@ final class CliCryptoFixtureTests: XCTestCase {
             let bundle = try XCTUnwrap(bundles.first)
             let file = root.appendingPathComponent("invalid-session")
             try bundle.encrypted.write(to: file)
-            XCTAssertThrowsError(try CryptoCipher.DecryptionSession(publicKey: publicKey, sessionKey: "").decryptFile(filePath: file))
+            let encryptedSha256 = CryptoCipher.calcChecksum(filePath: file)
+            XCTAssertThrowsError(
+                try CryptoCipher.DecryptionSession(publicKey: publicKey, sessionKey: "")
+                    .decryptFile(filePath: file, expectedCiphertextSha256: encryptedSha256)
+            )
             XCTAssertEqual(try Data(contentsOf: file), bundle.encrypted)
             let invalid = CryptoCipher.DecryptionSession(publicKey: publicKey, sessionKey: "AAAA:AAAA")
             for _ in 0..<2 {
-                XCTAssertThrowsError(try invalid.decryptFile(filePath: file))
+                XCTAssertThrowsError(try invalid.decryptFile(filePath: file, expectedCiphertextSha256: encryptedSha256))
                 XCTAssertEqual(try Data(contentsOf: file), bundle.encrypted)
             }
-            try CryptoCipher.DecryptionSession(publicKey: publicKey, sessionKey: bundle.ivSessionKey).decryptFile(filePath: file)
+            try CryptoCipher.DecryptionSession(publicKey: publicKey, sessionKey: bundle.ivSessionKey)
+                .decryptFile(filePath: file, expectedCiphertextSha256: encryptedSha256)
             XCTAssertEqual(try Data(contentsOf: file), bundle.zip)
+        }
+    }
+
+    func testTamperedCiphertextIsRejectedBeforeAnyDecryption() throws {
+        for fixture in try loadFixtures() {
+            let bundle = try XCTUnwrap(fixture.bundles.first)
+            let signed = try CryptoCipher.decryptBundleChecksum(checksum: bundle.checksum, publicKey: fixture.publicKey)
+            // Flip a bit in the second to last block: in CBC this only changes the final padding byte.
+            var tampered = bundle.encrypted
+            tampered[tampered.count - 17] ^= 1
+            let file = root.appendingPathComponent("tampered")
+            try tampered.write(to: file)
+            // An invalid session key would fail the moment the key is unwrapped: the mismatch error proves the
+            // encrypted bytes were rejected first.
+            let session = CryptoCipher.DecryptionSession(publicKey: fixture.publicKey, sessionKey: bundle.ivSessionKey)
+            XCTAssertThrowsError(try session.decryptFile(filePath: file, expectedCiphertextSha256: signed.ciphertext)) { error in
+                guard case CryptoCipher.CiphertextChecksumError.mismatch = error else {
+                    return XCTFail("\(fixture.label): expected a ciphertext checksum mismatch, got \(error)")
+                }
+            }
+            XCTAssertEqual(try Data(contentsOf: file), tampered)
+            XCTAssertThrowsError(try session.decryptFile(filePath: file, expectedCiphertextSha256: nil)) { error in
+                guard case CryptoCipher.CiphertextChecksumError.missing = error else {
+                    return XCTFail("\(fixture.label): expected a missing ciphertext checksum, got \(error)")
+                }
+            }
+            XCTAssertEqual(try Data(contentsOf: file), tampered)
         }
     }
 }

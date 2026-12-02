@@ -2538,7 +2538,11 @@ export interface DownloadOptions {
    */
   sessionKey?: string;
   /**
-   * The checksum for the update, it should be in sha256 and encrypted with private key if the bundle is encrypted
+   * The checksum for the update, it should be in sha256 and encrypted with private key if the bundle is encrypted.
+   *
+   * Since 9.0.0, the checksum of an encrypted bundle must sign both the SHA-256 of the bundle zip and the
+   * SHA-256 of the encrypted bytes (the format `npx @capgo/cli@latest bundle encrypt` produces for updater 9).
+   * The plugin checks the downloaded bytes against it before decrypting them.
    * @since 4.0.0
    * @default undefined
    */

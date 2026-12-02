@@ -117,7 +117,7 @@ Join the [discord](https://discord.gg/VnYRvBfgA6) to get help.
 
 ## Migration to v9
 
-This prerelease requires Capacitor 9.0.0 or later within major version 9, including the iOS listener override fix.
+This version requires Capacitor 9.0.0 or later within major version 9, including the iOS listener override fix.
 Both CocoaPods and Swift Package Manager integrations require iOS 16 or later.
 
 This major version follows Capacitor major version 9. It removes every API deprecated in v8 and turns on stricter defaults.
@@ -161,6 +161,7 @@ First follow the migration guide of Capacitor:
   | `autoUpdate: true, directUpdate: "atInstall"` | `autoUpdate: "atInstall"` |
   | `autoUpdate: true, directUpdate: "onLaunch"` | `autoUpdate: "onLaunch"` |
 - **Base64 encrypted checksums**: the native code only accepts the hex checksum format that the Capgo CLI has produced since plugin versions 5.30.0, 6.30.0 and 7.30.0. Re-upload bundles made with an older CLI. The CRC32 checksum labels were removed too: SHA-256 is the only supported checksum.
+- **Encrypted checksums that sign only the decrypted bundle**: for encrypted bundles and encrypted delta files, v9 checks the downloaded encrypted bytes against the signed checksum before it decrypts anything. The checksum must sign the SHA-256 of the bundle (or file) followed by the SHA-256 of the encrypted bytes. The Capgo CLI produces this format when it detects `@capgo/capacitor-updater` 9 in the project: upload encrypted bundles with `npx @capgo/cli@latest`, and re-upload encrypted bundles made with an older CLI. Unencrypted bundles are not affected.
 - **Android `CapgoUpdater.autoReset()`** without arguments: call `autoReset(currentNativeBuildVersion)`.
 
 ### New defaults
@@ -268,11 +269,11 @@ npx cap sync
 Use npm tags to install the version matching your Capacitor version:
 
 ```bash
-# For Capacitor 9 (plugin prerelease)
-bun add @capgo/capacitor-updater@beta
-
-# For Capacitor 8 (latest)
+# For Capacitor 9 (latest)
 npm install @capgo/capacitor-updater@latest
+
+# For Capacitor 8
+npm install @capgo/capacitor-updater@^8
 
 # For Capacitor 7
 npm install @capgo/capacitor-updater@lts-v7
@@ -2224,13 +2225,13 @@ and restart the app.
 This URL and versions are used to download the bundle from the server, If you use backend all information will be given by the method getLatest.
 If you don't use backend, you need to provide the URL and version of the bundle. Checksum and sessionKey are required if you encrypted the bundle with the CLI command encrypt, you should receive them as result of the command.
 
-| Prop             | Type                         | Description                                                                                                                                                      | Default                | Since |
-| ---------------- | ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- | ----- |
-| **`url`**        | <code>string</code>          | The URL of the bundle zip file (e.g: dist.zip) to be downloaded. (This can be any URL. E.g: Amazon S3, a GitHub tag, any other place you've hosted your bundle.) |                        |       |
-| **`version`**    | <code>string</code>          | The version code/name of this bundle/version                                                                                                                     |                        |       |
-| **`sessionKey`** | <code>string</code>          | The session key for the update, when the bundle is encrypted with a session key                                                                                  | <code>undefined</code> | 4.0.0 |
-| **`checksum`**   | <code>string</code>          | The checksum for the update, it should be in sha256 and encrypted with private key if the bundle is encrypted                                                    | <code>undefined</code> | 4.0.0 |
-| **`manifest`**   | <code>ManifestEntry[]</code> | The manifest for multi-file downloads                                                                                                                            | <code>undefined</code> | 6.1.0 |
+| Prop             | Type                         | Description                                                                                                                                                                                                                                                                                                                                                                                               | Default                | Since |
+| ---------------- | ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- | ----- |
+| **`url`**        | <code>string</code>          | The URL of the bundle zip file (e.g: dist.zip) to be downloaded. (This can be any URL. E.g: Amazon S3, a GitHub tag, any other place you've hosted your bundle.)                                                                                                                                                                                                                                          |                        |       |
+| **`version`**    | <code>string</code>          | The version code/name of this bundle/version                                                                                                                                                                                                                                                                                                                                                              |                        |       |
+| **`sessionKey`** | <code>string</code>          | The session key for the update, when the bundle is encrypted with a session key                                                                                                                                                                                                                                                                                                                           | <code>undefined</code> | 4.0.0 |
+| **`checksum`**   | <code>string</code>          | The checksum for the update, it should be in sha256 and encrypted with private key if the bundle is encrypted. Since 9.0.0, the checksum of an encrypted bundle must sign both the SHA-256 of the bundle zip and the SHA-256 of the encrypted bytes (the format `npx @capgo/cli@latest bundle encrypt` produces for updater 9). The plugin checks the downloaded bytes against it before decrypting them. | <code>undefined</code> | 4.0.0 |
+| **`manifest`**   | <code>ManifestEntry[]</code> | The manifest for multi-file downloads                                                                                                                                                                                                                                                                                                                                                                     | <code>undefined</code> | 6.1.0 |
 
 
 ##### ManifestEntry
