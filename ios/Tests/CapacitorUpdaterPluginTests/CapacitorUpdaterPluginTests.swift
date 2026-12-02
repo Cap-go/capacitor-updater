@@ -4761,6 +4761,149 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertEqual(updater.lastSetNextBundleId, "manifest-b-pending")
     }
 
+    func testCoalescedDownloadRetriesDifferentSourceUrlAfterLeaderFailure() throws {
+        let testLogger = Logger(withTag: "TestLogger", options: Logger.Options(level: .silent))
+        CryptoCipher.setLogger(testLogger)
+        let downloadEntered = OnceSignal()
+        let waiterJoined = OnceSignal()
+        let allowFailure = OnceSignal()
+
+        let recovered = BundleInfo(
+            id: "fallback-url-id",
+            version: "9.0.0",
+            status: .PENDING,
+            downloaded: Date(),
+            checksum: "abc123"
+        )
+        let updater = CoalescingDownloadCapgoUpdater()
+        updater.setLogger(testLogger)
+        updater.zipDownloadBundles = [nil, recovered]
+        updater.onDownloadStart = {
+            if downloadEntered.signal() {
+                _ = allowFailure.wait(timeout: .now() + 5.0)
+            }
+        }
+
+        let testPlugin = ConcurrentDownloadCapacitorUpdaterPlugin()
+        testPlugin.implementation = updater
+        testPlugin.onCoalesceWaiterJoinedForTesting = { _ in waiterJoined.signal() }
+
+        let firstDone = expectation(description: "first URL failed")
+        let secondDone = expectation(description: "different URL retried and succeeded")
+        var firstFailed = false
+        var secondId: String?
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { firstDone.fulfill() }
+            do {
+                _ = try testPlugin.downloadBundleForTesting(
+                    urlString: "https://cdn-a.example.com/update-9.0.0.zip",
+                    version: "9.0.0",
+                    sessionKey: "",
+                    checksum: "abc123",
+                    manifestEntries: nil
+                )
+            } catch {
+                firstFailed = true
+            }
+        }
+        XCTAssertEqual(downloadEntered.wait(timeout: .now() + 5.0), .success)
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { secondDone.fulfill() }
+            secondId = try? testPlugin.downloadBundleForTesting(
+                urlString: "https://cdn-b.example.com/update-9.0.0.zip",
+                version: "9.0.0",
+                sessionKey: "",
+                checksum: "abc123",
+                manifestEntries: nil
+            ).getId()
+        }
+        XCTAssertEqual(waiterJoined.wait(timeout: .now() + 5.0), .success)
+        allowFailure.signal()
+        wait(for: [firstDone, secondDone], timeout: 5.0)
+
+        XCTAssertTrue(firstFailed)
+        XCTAssertEqual(secondId, "fallback-url-id")
+        XCTAssertEqual(updater.downloadCalls, 2)
+    }
+
+    func testBackgroundDownloadRejectsRetainedErrorBundleEvenWhileJsDownloadsSameVersion() throws {
+        let testLogger = Logger(withTag: "TestLogger", options: Logger.Options(level: .silent))
+        CryptoCipher.setLogger(testLogger)
+        let downloadEntered = OnceSignal()
+        let allowFinish = OnceSignal()
+
+        let current = BundleInfo(
+            id: "current-id",
+            version: "1.0.0",
+            status: .SUCCESS,
+            downloaded: Date(),
+            checksum: "cur"
+        )
+        let retainedError = BundleInfo(
+            id: "failed-9.1.0",
+            version: "9.1.0",
+            status: .ERROR,
+            downloaded: Date(),
+            checksum: "abc123"
+        )
+        let jsBundle = BundleInfo(
+            id: "js-9.1.0",
+            version: "9.1.0",
+            status: .PENDING,
+            downloaded: Date(),
+            checksum: "abc123"
+        )
+        let latest = AppVersion()
+        latest.version = "9.1.0"
+        latest.url = "https://example.com/update-9.1.0.zip"
+        latest.checksum = "abc123"
+
+        let updater = CoalescingDownloadCapgoUpdater()
+        updater.setLogger(testLogger)
+        updater.currentBundleValue = current
+        updater.existingBundleValue = retainedError
+        updater.latestResponse = latest
+        updater.downloadedBundleValue = jsBundle
+        updater.onDownloadStart = {
+            downloadEntered.signal()
+            _ = allowFinish.wait(timeout: .now() + 5.0)
+        }
+
+        let testPlugin = ConcurrentDownloadCapacitorUpdaterPlugin()
+        testPlugin.implementation = updater
+        testPlugin.setAutoUpdateModeForTesting(CapacitorUpdaterPlugin.autoUpdateModeBackground)
+        testPlugin.setUpdateUrlForTesting("https://example.com/channel")
+
+        let bgRejected = expectation(description: "backgroundDownload rejected retained ERROR bundle")
+        testPlugin.onSendReadyToJs = { msg in
+            if msg == "Latest version is in error state. Aborting update." {
+                bgRejected.fulfill()
+            }
+        }
+
+        let jsDone = expectation(description: "JS download succeeded")
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { jsDone.fulfill() }
+            _ = try? testPlugin.downloadBundleForTesting(
+                urlString: "https://example.com/update-9.1.0.zip",
+                version: "9.1.0",
+                sessionKey: "",
+                checksum: "abc123",
+                manifestEntries: nil
+            )
+        }
+        XCTAssertEqual(downloadEntered.wait(timeout: .now() + 5.0), .success)
+
+        testPlugin.backgroundDownload()
+        wait(for: [bgRejected], timeout: 5.0)
+        XCTAssertEqual(updater.setNextBundleCalls, 0)
+
+        allowFinish.signal()
+        wait(for: [jsDone], timeout: 5.0)
+    }
+
     func testApplyCurrentBundleToBridgeReloadsAtomicallyOnMainThread() throws {
         let serverURL = try XCTUnwrap(URL(string: "capacitor://localhost"))
         let targetPath = "/var/mobile/Containers/Data/Application/bundle-2.0.0"
@@ -4822,7 +4965,7 @@ private final class CoalescingDownloadCapgoUpdater: FreshDownloadCapgoUpdater {
     var onManifestDownloadStart: (() -> Void)?
     var downloadedManifestBundleValue: BundleInfo?
     var manifestDownloadBundles: [BundleInfo] = []
-    var zipDownloadBundles: [BundleInfo] = []
+    var zipDownloadBundles: [BundleInfo?] = []
     private var manifestCallCount = 0
 
     var manifestDownloadCalls: Int {
@@ -4858,27 +5001,26 @@ private final class CoalescingDownloadCapgoUpdater: FreshDownloadCapgoUpdater {
     }
 
     override func downloadVerified(
-        url: URL,
-        version: String,
-        sessionKey: String,
-        expectedChecksum: String,
-        link: String? = nil,
-        comment: String? = nil
+        url _: URL,
+        version _: String,
+        sessionKey _: String,
+        expectedChecksum _: String,
+        link _: String? = nil,
+        comment _: String? = nil
     ) throws -> BundleInfo {
         stateLock.lock()
-        let nextIndex = downloadCalls
-        if nextIndex < zipDownloadBundles.count {
-            downloadedBundleValue = zipDownloadBundles[nextIndex]
-        }
+        let index = downloadCalls
+        downloadCalls += 1
+        let bundle: BundleInfo? = index < zipDownloadBundles.count
+            ? zipDownloadBundles[index]
+            : downloadedBundleValue
         stateLock.unlock()
-        return try super.downloadVerified(
-            url: url,
-            version: version,
-            sessionKey: sessionKey,
-            expectedChecksum: expectedChecksum,
-            link: link,
-            comment: comment
-        )
+
+        onDownloadStart?()
+        if let bundle {
+            return bundle
+        }
+        throw NSError(domain: "CapacitorUpdaterPluginTests", code: 1)
     }
 
     override func downloadManifest(

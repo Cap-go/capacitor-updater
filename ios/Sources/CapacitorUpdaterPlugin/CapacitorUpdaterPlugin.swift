@@ -220,15 +220,23 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         case manifest(entries: [ManifestFingerprintEntry], sessionKey: String)
     }
 
+    private enum QueueNextBundleResult {
+        case queued
+        case alreadyActive
+        case failed
+    }
+
     private final class InFlightVersionDownload {
         let version: String
         let descriptor: VersionDownloadDescriptor
+        let sourceIdentity: String
         let group = DispatchGroup()
         var result: Result<BundleInfo, Error>?
 
-        init(version: String, descriptor: VersionDownloadDescriptor) {
+        init(version: String, descriptor: VersionDownloadDescriptor, sourceIdentity: String) {
             self.version = version
             self.descriptor = descriptor
+            self.sourceIdentity = sourceIdentity
         }
     }
 
@@ -1850,6 +1858,67 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return .zip(expectedChecksum: expectedZipChecksum, sessionKey: normalizedSessionKey)
     }
 
+    private static func downloadSourceIdentity(url: URL, manifestEntries: [ManifestEntry]?) -> String {
+        if let manifestEntries = manifestEntries {
+            let urls = manifestEntries
+                .map { "\($0.file_name ?? "")=\($0.download_url ?? "")" }
+                .sorted()
+            return "manifest:\(urls.joined(separator: "\n"))"
+        }
+        return "zip:\(url.absoluteString)"
+    }
+
+    private func recordCompletedManifestFingerprint(bundleId: String, entries: [ManifestFingerprintEntry]) {
+        self.downloadLock.lock()
+        self.completedManifestFingerprintsByBundleId[bundleId] = entries
+        let candidateIds = self.completedManifestFingerprintsByBundleId.count > 16
+            ? Array(self.completedManifestFingerprintsByBundleId.keys)
+            : []
+        self.downloadLock.unlock()
+
+        guard !candidateIds.isEmpty else {
+            return
+        }
+        let staleIds = candidateIds.filter { id in
+            guard id != bundleId else {
+                return false
+            }
+            let stored = self.implementation.getBundleInfo(id: id)
+            return stored.isUnknown() || stored.isDeleted()
+        }
+        guard !staleIds.isEmpty else {
+            return
+        }
+        self.downloadLock.lock()
+        for id in staleIds {
+            self.completedManifestFingerprintsByBundleId.removeValue(forKey: id)
+        }
+        self.downloadLock.unlock()
+    }
+
+    private func applyServerMetadataIfMissing(bundle: BundleInfo, link: String?, comment: String?) -> BundleInfo {
+        let needsLink = link != nil && bundle.getLink() == nil
+        let needsComment = comment != nil && bundle.getComment() == nil
+        guard needsLink || needsComment else {
+            return bundle
+        }
+        self.nextBundleLock.lock()
+        defer { self.nextBundleLock.unlock() }
+        let stored = self.implementation.getBundleInfo(id: bundle.getId())
+        let hasMatchingStored = !stored.isUnknown() && stored.getId() == bundle.getId()
+        var updated = hasMatchingStored ? stored : bundle
+        if let link, updated.getLink() == nil {
+            updated = updated.setLink(link: link)
+        }
+        if let comment, updated.getComment() == nil {
+            updated = updated.setComment(comment: comment)
+        }
+        if hasMatchingStored {
+            _ = self.implementation.saveBundleInfo(id: updated.getId(), bundle: updated)
+        }
+        return updated
+    }
+
     private func deleteIncompleteBundle(_ existing: BundleInfo) {
         self.logger.info("Latest bundle already exists in incomplete state (\(existing.getStatus())) and will be deleted, download will overwrite it.")
         self.nextBundleLock.lock()
@@ -1857,11 +1926,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             _ = self.implementation.setNextBundle(next: Optional<String>.none)
         }
         self.nextBundleLock.unlock()
-        self.downloadLock.lock()
-        self.completedManifestFingerprintsByBundleId.removeValue(forKey: existing.getId())
-        self.downloadLock.unlock()
         let deleted = self.implementation.delete(id: existing.getId(), removeInfo: true)
         if deleted {
+            self.downloadLock.lock()
+            self.completedManifestFingerprintsByBundleId.removeValue(forKey: existing.getId())
+            self.downloadLock.unlock()
             self.logger.info("Incomplete bundle deleted: \(existing.toString())")
         } else {
             self.logger.error("Failed to delete incomplete bundle: \(existing.toString())")
@@ -1893,6 +1962,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private func coalesceVersionDownload(
         version: String,
         descriptor: VersionDownloadDescriptor,
+        sourceIdentity: String,
         work: () throws -> BundleInfo
     ) throws -> (bundle: BundleInfo, coalesced: Bool) {
         let key = version.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1900,10 +1970,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return (try work(), false)
         }
 
+        var retriedAfterDifferentSourceFailure = false
         while true {
             self.downloadLock.lock()
             if let existing = self.inFlightDownloadsByVersion[key] {
                 let matchesFlight = existing.version == version && existing.descriptor == descriptor
+                let matchesSource = existing.sourceIdentity == sourceIdentity
                 self.downloadLock.unlock()
                 if matchesFlight {
                     self.logger.info("Coalescing concurrent download for version \(key)")
@@ -1914,7 +1986,16 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 existing.group.wait()
                 if matchesFlight {
                     if let result = existing.result {
-                        return (try result.get(), true)
+                        switch result {
+                        case let .success(bundle):
+                            return (bundle, true)
+                        case let .failure(error):
+                            if !matchesSource && !retriedAfterDifferentSourceFailure {
+                                retriedAfterDifferentSourceFailure = true
+                                continue
+                            }
+                            throw error
+                        }
                     }
                     throw NSError(
                         domain: "CapacitorUpdater",
@@ -1925,7 +2006,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 continue
             }
 
-            let entry = InFlightVersionDownload(version: version, descriptor: descriptor)
+            let entry = InFlightVersionDownload(
+                version: version,
+                descriptor: descriptor,
+                sourceIdentity: sourceIdentity
+            )
             entry.group.enter()
             self.inFlightDownloadsByVersion[key] = entry
             self.downloadLock.unlock()
@@ -1940,12 +2025,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
             self.downloadLock.lock()
             entry.result = result
-            if case let .success(bundle) = result,
-               case let .manifest(entries, _) = descriptor {
-                self.completedManifestFingerprintsByBundleId[bundle.getId()] = entries
-            }
             self.inFlightDownloadsByVersion.removeValue(forKey: key)
             self.downloadLock.unlock()
+            if case let .success(bundle) = result,
+               case let .manifest(entries, _) = descriptor {
+                self.recordCompletedManifestFingerprint(bundleId: bundle.getId(), entries: entries)
+            }
             entry.group.leave()
 
             return (try result.get(), false)
@@ -1983,8 +2068,13 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             expectedZipChecksum: expectedChecksum,
             manifestEntries: manifestEntries
         )
+        let sourceIdentity = Self.downloadSourceIdentity(url: url, manifestEntries: manifestEntries)
 
-        let (next, coalesced) = try self.coalesceVersionDownload(version: version, descriptor: descriptor) {
+        let (next, coalesced) = try self.coalesceVersionDownload(
+            version: version,
+            descriptor: descriptor,
+            sourceIdentity: sourceIdentity
+        ) {
             if let manifestEntries = manifestEntries {
                 return try self.implementation.downloadManifest(manifest: manifestEntries, version: version, sessionKey: sessionKey)
             }
@@ -2232,15 +2322,21 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
-    private func queueBundleForNextBackgroundInstall(_ next: BundleInfo) -> Bool {
+    private func queueBundleForNextBackgroundInstall(_ next: BundleInfo) -> QueueNextBundleResult {
         self.nextBundleLock.lock()
+        let currentBundle = self.implementation.getCurrentBundle()
+        if currentBundle.getId() == next.getId() {
+            self.nextBundleLock.unlock()
+            self.logger.info("Downloaded bundle \(next.getId()) is already active; skipping next queue.")
+            return .alreadyActive
+        }
         let didSetNext = self.implementation.setNextBundle(next: next.getId())
         self.nextBundleLock.unlock()
         guard didSetNext else {
             self.logger.error("Failed to queue downloaded bundle as next: \(next.toString())")
-            return false
+            return .failed
         }
-        return true
+        return .queued
     }
 
     private func applyDownloadedBundleForDirectUpdate(_ next: BundleInfo) -> Bool {
@@ -2289,15 +2385,19 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             call.reject("Set called without id")
             return
         }
+        self.nextBundleLock.lock()
         let res = implementation.set(id: id)
+        if res {
+            // The bundle is now active: it must not stay reported as the pending next bundle.
+            self.implementation.clearNextBundleIfCurrent()
+        }
+        self.nextBundleLock.unlock()
         logger.info("Set active bundle: \(id)")
         if !res {
             logger.info("Bundle successfully set to: \(id) ")
             call.reject("Update failed, id \(id) doesn't exist")
             return
         }
-        // The bundle is now active: it must not stay reported as the pending next bundle.
-        self.implementation.clearNextBundleIfCurrent()
         if self.previewSessionEnabled {
             let bundle = self.implementation.getBundleInfo(id: id)
             _ = self.recordPreviewBundle(bundle)
@@ -3243,6 +3343,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         let res = implementation.delete(id: id)
         if res {
+            self.downloadLock.lock()
+            self.completedManifestFingerprintsByBundleId.removeValue(forKey: id)
+            self.downloadLock.unlock()
             call.resolve()
         } else {
             logger.error("Delete failed, id \(id) doesn't exist or it cannot be deleted (perhaps it is the 'next' bundle)")
@@ -3803,8 +3906,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
         self.semaphoreDown()
+        self.nextBundleLock.lock()
         let bundle = self.implementation.getCurrentBundle()
         self.implementation.setSuccess(bundle: bundle, autoDeletePrevious: self.autoDeletePrevious)
+        self.nextBundleLock.unlock()
         self.reportAppLaunchReady(bundle)
         logger.info("Current bundle loaded successfully. [notifyAppReady was called] \(bundle.toString())")
         self.clearIncomingPreviewTransition()
@@ -5225,7 +5330,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     var nextImpl = self.implementation.getBundleInfoByVersionName(version: latestVersionName)
                     var didCoalesceDownload = false
                     var expectedZipChecksum: String?
-                    let needsDownload = inFlightDownload || (nextImpl.map(Self.shouldRetryDownloadForExistingBundle) ?? true)
+                    let needsDownload = !(nextImpl?.isErrorStatus() ?? false)
+                        && (inFlightDownload || (nextImpl.map(Self.shouldRetryDownloadForExistingBundle) ?? true))
                     if needsDownload {
                         if res.manifest == nil && res.checksum.isEmpty {
                             self.deleteStaleIncompleteBundleIfIdle(version: latestVersionName)
@@ -5252,9 +5358,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                             expectedZipChecksum: expectedZipChecksum ?? "",
                             manifestEntries: res.manifest
                         )
+                        let sourceIdentity = Self.downloadSourceIdentity(url: downloadUrl, manifestEntries: res.manifest)
                         let (resolvedBundle, coalesced) = try self.coalesceVersionDownload(
                             version: latestVersionName,
-                            descriptor: descriptor
+                            descriptor: descriptor,
+                            sourceIdentity: sourceIdentity
                         ) {
                             let latestExisting = self.implementation.getBundleInfoByVersionName(version: latestVersionName)
                             if let existing = latestExisting {
@@ -5347,9 +5455,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         self.endBackGroundTask()
                         return
                     }
+                    let resolvedNext = didCoalesceDownload
+                        ? self.applyServerMetadataIfMissing(bundle: next, link: res.link, comment: res.comment)
+                        : next
                     let activeBundle = self.implementation.getCurrentBundle()
-                    if activeBundle.getId() == next.getId() {
-                        self.logger.info("Downloaded bundle \(next.getId()) is already active; skipping install/queue.")
+                    if activeBundle.getId() == resolvedNext.getId() {
+                        self.logger.info("Downloaded bundle \(resolvedNext.getId()) is already active; skipping install/queue.")
                         self.endBackGroundTaskWithNotif(
                             msg: "No need to update",
                             latestVersionName: latestVersionName,
@@ -5368,44 +5479,56 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                             self.endBackGroundTaskWithNotif(
                                 msg: "Update delayed until delay conditions met",
                                 latestVersionName: latestVersionName,
-                                current: next,
+                                current: resolvedNext,
                                 error: false,
                                 plannedDirectUpdate: plannedDirectUpdate
                             )
                             return
                         }
-                        if self.applyDownloadedBundleForDirectUpdate(next) {
-                            self.notifyBundleSet(next)
+                        if self.applyDownloadedBundleForDirectUpdate(resolvedNext) {
+                            self.notifyBundleSet(resolvedNext)
                             self.endBackGroundTaskWithNotif(
                                 msg: "update installed",
                                 latestVersionName: latestVersionName,
-                                current: next,
-                                error: false,
-                                plannedDirectUpdate: plannedDirectUpdate
-                            )
-                        } else if self.queueBundleForNextBackgroundInstall(next) {
-                            self.notifyListenersOnMain("updateAvailable", data: ["bundle": next.toJSON()])
-                            self.endBackGroundTaskWithNotif(
-                                msg: "Direct update reload failed, update will install next background",
-                                latestVersionName: latestVersionName,
-                                current: self.implementation.getCurrentBundle(),
+                                current: resolvedNext,
                                 error: false,
                                 plannedDirectUpdate: plannedDirectUpdate
                             )
                         } else {
-                            self.endBackGroundTaskWithNotif(
-                                msg: "Direct update reload failed, and next bundle could not be queued",
-                                latestVersionName: latestVersionName,
-                                current: current,
-                                plannedDirectUpdate: plannedDirectUpdate
-                            )
+                            switch self.queueBundleForNextBackgroundInstall(resolvedNext) {
+                            case .queued:
+                                self.notifyListenersOnMain("updateAvailable", data: ["bundle": resolvedNext.toJSON()])
+                                self.endBackGroundTaskWithNotif(
+                                    msg: "Direct update reload failed, update will install next background",
+                                    latestVersionName: latestVersionName,
+                                    current: self.implementation.getCurrentBundle(),
+                                    error: false,
+                                    plannedDirectUpdate: plannedDirectUpdate
+                                )
+                            case .alreadyActive:
+                                self.endBackGroundTaskWithNotif(
+                                    msg: "No need to update",
+                                    latestVersionName: latestVersionName,
+                                    current: self.implementation.getCurrentBundle(),
+                                    error: false,
+                                    plannedDirectUpdate: plannedDirectUpdate
+                                )
+                            case .failed:
+                                self.endBackGroundTaskWithNotif(
+                                    msg: "Direct update reload failed, and next bundle could not be queued",
+                                    latestVersionName: latestVersionName,
+                                    current: current,
+                                    plannedDirectUpdate: plannedDirectUpdate
+                                )
+                            }
                         }
                     } else if self.shouldAutoSetNextBundle() {
                         if plannedDirectUpdate && !directUpdateAllowed {
                             self.logger.info("Direct update skipped because splashscreen timeout occurred. Update will install on next app background.")
                         }
-                        if self.queueBundleForNextBackgroundInstall(next) {
-                            self.notifyListenersOnMain("updateAvailable", data: ["bundle": next.toJSON()])
+                        switch self.queueBundleForNextBackgroundInstall(resolvedNext) {
+                        case .queued:
+                            self.notifyListenersOnMain("updateAvailable", data: ["bundle": resolvedNext.toJSON()])
                             let installed = self.installNextIfInBackground()
                             self.endBackGroundTaskWithNotif(
                                 msg: installed ? "update downloaded and installed in background" : "update downloaded, will install next background",
@@ -5414,7 +5537,15 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                 error: false,
                                 plannedDirectUpdate: plannedDirectUpdate
                             )
-                        } else {
+                        case .alreadyActive:
+                            self.endBackGroundTaskWithNotif(
+                                msg: "No need to update",
+                                latestVersionName: latestVersionName,
+                                current: self.implementation.getCurrentBundle(),
+                                error: false,
+                                plannedDirectUpdate: plannedDirectUpdate
+                            )
+                        case .failed:
                             self.endBackGroundTaskWithNotif(
                                 msg: "Update downloaded, but next bundle could not be queued",
                                 latestVersionName: latestVersionName,
@@ -5424,7 +5555,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         }
                     } else {
                         self.logger.info("autoUpdate is set to onlyDownload, downloaded update will not be set as next bundle")
-                        self.notifyListenersOnMain("updateAvailable", data: ["bundle": next.toJSON()], retainUntilConsumed: true)
+                        self.notifyListenersOnMain("updateAvailable", data: ["bundle": resolvedNext.toJSON()], retainUntilConsumed: true)
                         self.endBackGroundTaskWithNotif(
                             msg: "update downloaded, autoUpdate onlyDownload",
                             latestVersionName: latestVersionName,
