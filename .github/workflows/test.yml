@@ -150,6 +150,15 @@ jobs:
             gradle/*.versions.toml
             **/versions.properties
             .github/workflows/test.yml
+      - name: Cache Robolectric Android runtimes
+        # Robolectric downloads its android-all jars into ~/.m2 at test time, outside the Gradle cache. Re-downloading
+        # them on every run hits Maven Central rate limits (HTTP 429) and fails the job.
+        uses: actions/cache@v6
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: ${{ runner.os }}-robolectric-${{ hashFiles('android/build.gradle', 'android/src/test/**/robolectric.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-robolectric-
       - name: Build plugin bundle
         run: bun run build
       - name: Build and test Android plugin

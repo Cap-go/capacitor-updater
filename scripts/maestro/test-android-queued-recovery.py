@@ -277,6 +277,49 @@ wait_for_ui_state_with_timeout scan 10 'never shown' || true
         """The dump cannot extend a caller deadline that the scan already used up."""
         self.assertEqual(self.run_timeout_dump_case(5), 'DUMP skipped')
 
+    def run_direct_scan_with_failing_scrolls(self, name, failing):
+        """Call a real scanner as a plain statement under set -e while one scroll helper fails at the deadline."""
+        fixtures = r'''
+tap_android_anr_wait_button_if_present() { return 1; }
+dump_ui_hierarchy() {
+  local remaining
+  if remaining="$(remaining_operation_seconds 20)"; then echo "DUMP $remaining"; else echo 'DUMP skipped'; fi
+}
+scroll_page_to_top() { if [[ "$FAILING" == top ]]; then SECONDS=$((SECONDS + 11)); return 1; fi; }
+scroll_page_down() { if [[ "$FAILING" == down ]]; then SECONDS=$((SECONDS + 11)); return 1; fi; }
+activated=('active target')
+queued=('queued target')
+unset android_recovery_deadline
+if [[ "$SCAN_FUNCTION" == wait_for_activated_or_queued_ui_state ]]; then
+  wait_for_activated_or_queued_ui_state scan 10 activated queued
+else
+  wait_for_ui_state_with_timeout scan 10 'never shown'
+fi
+echo 'UNREACHABLE'
+'''
+        script = '\n'.join([
+            HARNESS, budget_functions(), shell_function('hierarchy_contains_all_fragments'), shell_function(name), fixtures,
+        ])
+        env = {
+            **os.environ, 'CAPGO_MAESTRO_SKIP_UI_HIERARCHY_DUMP_ON_TIMEOUT': '0', 'FAILING': failing, 'SCAN_FUNCTION': name,
+        }
+        return subprocess.run(['/bin/bash'], input=script, text=True, capture_output=True, env=env, timeout=10)
+
+    def test_scroll_failure_at_deadline_reaches_timeout_report(self):
+        """set -e must not exit on a failed scroll before the scanner reports its timeout."""
+        for name, report in [
+            ('wait_for_ui_state_with_timeout', 'Timed out waiting for UI state: scan'),
+            ('wait_for_activated_or_queued_ui_state', 'Timed out waiting for activated or queued UI state: scan'),
+        ]:
+            for failing in ['top', 'down']:
+                with self.subTest(helper=name, failing=failing):
+                    run = self.run_direct_scan_with_failing_scrolls(name, failing)
+                    self.assertEqual(run.returncode, 1, run.stderr)
+                    self.assertNotIn('UNREACHABLE', run.stdout)
+                    self.assertIn(report, run.stderr)
+                    if name == 'wait_for_ui_state_with_timeout':
+                        self.assertEqual(run.stderr.strip().splitlines()[-1], 'DUMP 20')
+
     def test_initial_queue_scan_inherits_absolute_deadline(self):
         """The scenario must reject a late queue observation before attempting a lifecycle transition."""
         fixtures = r'''

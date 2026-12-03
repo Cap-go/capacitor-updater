@@ -367,7 +367,8 @@ wait_for_ui_state_with_timeout() {
   echo "Waiting for UI state: ${description}"
 
   while ((SECONDS < android_recovery_deadline)); do
-    scroll_page_to_top
+    # A scroll that hits the deadline ends the scan here, so the timeout report still runs under set -e.
+    scroll_page_to_top || break
     found_fragments=""
 
     for swipe_count in 0 1 2 3 4 5; do
@@ -397,7 +398,7 @@ wait_for_ui_state_with_timeout() {
       fi
 
       if ((SECONDS >= android_recovery_deadline)); then break; fi
-      scroll_page_down
+      scroll_page_down || break 2
     done
 
     if ((SECONDS >= android_recovery_deadline)); then break; fi
@@ -444,7 +445,8 @@ wait_for_activated_or_queued_ui_state() {
   echo "Waiting for activated or queued UI state: ${description}"
 
   while ((SECONDS < android_recovery_deadline)); do
-    scroll_page_to_top
+    # A scroll that hits the deadline ends the scan here, so the timeout report still runs under set -e.
+    scroll_page_to_top || break
 
     for swipe_count in 0 1 2 3 4 5; do
       if ((SECONDS >= android_recovery_deadline)); then break; fi
@@ -463,7 +465,7 @@ wait_for_activated_or_queued_ui_state() {
       fi
 
       if ((SECONDS >= android_recovery_deadline)); then break; fi
-      scroll_page_down
+      scroll_page_down || break 2
     done
 
     if ((SECONDS >= android_recovery_deadline)); then break; fi
