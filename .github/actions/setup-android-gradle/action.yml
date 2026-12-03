@@ -24,6 +24,7 @@ runs:
     # One shared cache for every Android job. setup-java `cache: gradle` only matches its exact key, which
     # hashes every *.gradle file in the workspace (node_modules included), so every lock or build change
     # made every job start cold. Restoring by prefix reuses the newest main entry and only fetches the delta.
+    # Robolectric keeps the android-all jars it downloads at test time in ~/.m2.
     # Only build_android saves it, on main, so pull requests no longer fill the repository cache.
     - name: Restore Gradle dependency cache
       id: gradle_cache
@@ -34,6 +35,7 @@ runs:
           !~/.gradle/caches/modules-2/*.lock
           !~/.gradle/caches/modules-2/gc.properties
           ~/.gradle/wrapper/dists
+          ~/.m2/repository/org/robolectric
         key: ${{ runner.os }}-gradle-deps-v1-${{ hashFiles('android/*.gradle', 'android/gradle/wrapper/gradle-wrapper.properties', 'example-app/android/*.gradle', 'example-app/android/app/*.gradle', 'example-app/android/gradle/wrapper/gradle-wrapper.properties', 'bun.lock', 'example-app/bun.lock') }}
         restore-keys: |
           ${{ runner.os }}-gradle-deps-v1-

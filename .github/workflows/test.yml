@@ -130,6 +130,7 @@ jobs:
             !~/.gradle/caches/modules-2/*.lock
             !~/.gradle/caches/modules-2/gc.properties
             ~/.gradle/wrapper/dists
+            ~/.m2/repository/org/robolectric
           key: ${{ steps.android_gradle.outputs.cache-key }}
       - name: Decrypt bundles freshly encrypted by the latest Capgo CLI
         # The committed fixtures ran above; also check compatibility with the current CLI release.

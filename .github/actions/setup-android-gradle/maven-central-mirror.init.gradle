@@ -24,4 +24,9 @@ logger.lifecycle("Capgo CI: Maven Central requests go to ${mirrorUrl}")
 gradle.allprojects { project ->
     useMirror(project.buildscript.repositories)
     useMirror(project.repositories)
+    // Robolectric downloads its android-all jars itself at test time, from repo1.maven.org by default.
+    project.tasks.withType(Test).configureEach { task ->
+        task.systemProperty('robolectric.dependency.repo.id', 'google-maven-central-mirror')
+        task.systemProperty('robolectric.dependency.repo.url', mirrorUrl.replaceAll('/+$', ''))
+    }
 }
