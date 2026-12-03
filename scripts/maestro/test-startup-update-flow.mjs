@@ -53,10 +53,11 @@ function patterns(scenario) {
   );
 }
 
+let maxWaitBudgetMs = 0;
 const environments = new Map(['always', 'on-launch'].map((scenario) => [scenario, patterns(scenario)]));
 
 /** Run actual YAML control flow against settled simulator states, including the cold-launch helper. */
-function exercise(scenario, initial, afterRetry = 'failed', afterBackground = 'applied') {
+function exercise(scenario, initial, afterRetry = 'failed', afterBackground = 'applied', { processDiesOnHome = false } = {}) {
   const env = environments.get(scenario);
   const mode = scenario === 'always' ? 'always' : 'onLaunch';
   const builtin = `Harness: ready | Build label: ${scenario}-builtin | Scenario: ${scenario} | Direct update mode: ${mode} | Auto update enabled: true | Auto update available: true | Notify app ready: ok (1.0) | Current bundle source: builtin | Current bundle version: 1.0`;
@@ -78,14 +79,33 @@ function exercise(scenario, initial, afterRetry = 'failed', afterBackground = 'a
   let coldLaunches = 0;
   let resumes = 0;
   let backgrounds = 0;
+  let waitBudgetMs = 0;
+  // A new process gets a new web session token; a resume, including the in-WebView bundle reload, keeps it.
+  let webSession = 1;
+  let processAlive = true;
+  let copiedText = '';
+  const output = {};
+  /** The e2e summary as the example app renders it. */
+  function screen() {
+    return `${states[state]} | Web session: s${webSession} | Last error: none`;
+  }
+  function startNewProcess() {
+    webSession += 1;
+    processAlive = true;
+  }
   /** Match a production-supplied pattern against the simulated screen. */
   function visible(template) {
     if (template === '@capgo/capacitor-updater') return true;
-    const pattern = template.replace(/\$\{(\w+)\}/g, (_, name) => {
+    const pattern = template.replace(/\$\{([\w.]+)\}/g, (_, name) => {
+      if (name.startsWith('output.')) {
+        const key = name.slice('output.'.length);
+        assert.ok(Object.hasOwn(output, key), `Flow reads ${name} before setting it`);
+        return output[key];
+      }
       assert.ok(Object.hasOwn(env, name), `Missing production parameter ${name}`);
       return env[name];
     });
-    return new RegExp(`^(?:${pattern})$`).test(states[state]);
+    return new RegExp(`^(?:${pattern})$`).test(screen());
   }
   /** Load each referenced YAML file, including the shared cold-launch helper. */
   function execute(file) {
@@ -108,19 +128,37 @@ function exercise(scenario, initial, afterRetry = 'failed', afterBackground = 'a
         // Maestro 2.4.0 stops a running app before launching it unless stopApp is false.
         if (!launched) {
           launched = true;
-        } else if (value?.stopApp === false) {
+        } else if (value?.stopApp === false && processAlive) {
           resumes += 1;
+        } else if (value?.stopApp === false) {
+          // The app exited after Home: Maestro starts a new process, which applies the persisted queue at startup.
+          startNewProcess();
         } else {
           coldLaunches += 1;
+          startNewProcess();
           state = afterRetry;
         }
         break;
+      case 'copyTextFrom':
+        assert.equal(value.id, 'e2e-summary');
+        copiedText = screen();
+        break;
+      case 'evalScript': {
+        const expression = /^\$\{([\s\S]*)\}$/.exec(value)?.[1];
+        assert.ok(expression, `evalScript must be a single JavaScript expression: ${value}`);
+        new Function('maestro', 'output', `${expression};`)({ copiedText }, output);
+        break;
+      }
       case 'pressKey':
         assert.equal(value, 'Home');
         backgrounds += 1;
         if (state === 'queued') state = afterBackground;
+        if (processDiesOnHome) processAlive = false;
         break;
       case 'extendedWaitUntil':
+        waitBudgetMs += Number(value.timeout);
+        assert.ok(visible(value.visible ?? value), `Unmatched state: ${state}`);
+        break;
       case 'assertVisible':
         assert.ok(visible(value.visible ?? value), `Unmatched state: ${state}`);
         break;
@@ -136,6 +174,7 @@ function exercise(scenario, initial, afterRetry = 'failed', afterBackground = 'a
     }
   }
   execute(pathToFileURL(env.FLOW));
+  maxWaitBudgetMs = Math.max(maxWaitBudgetMs, waitBudgetMs);
   return { state, coldLaunches, resumes, backgrounds };
 }
 
@@ -152,7 +191,19 @@ for (const scenario of environments.keys()) {
   }
   assert.throws(() => exercise(scenario, 'queued', 'failed', 'queued'), /Unmatched state: queued/);
   assert.throws(() => exercise(scenario, 'queued', 'failed', 'appliedNotReady'), /Unmatched state: appliedNotReady/);
+  // A relaunched process also applies the persisted queue; only the web session token shows it was not a resume.
+  assert.throws(() => exercise(scenario, 'queued', 'failed', 'applied', { processDiesOnHome: true }), /Unmatched state: applied/);
 }
+// The CI wrapper kills the whole Maestro run at CAPGO_MAESTRO_TIMEOUT_SECONDS. Keep the summed wait bounds of the
+// longest path under it, leaving at least a minute for driver startup and app launches.
+const workflow = readFileSync(new URL('../../.github/workflows/test.yml', import.meta.url), 'utf8');
+const liveUpdateJob = workflow.slice(workflow.indexOf('\n  maestro_ios_live_update:'));
+const wrapperSeconds = Number(/CAPGO_MAESTRO_TIMEOUT_SECONDS=(\d+)/.exec(liveUpdateJob)?.[1]);
+assert.ok(wrapperSeconds > 0, 'maestro_ios_live_update must set CAPGO_MAESTRO_TIMEOUT_SECONDS');
+assert.ok(
+  maxWaitBudgetMs + 60_000 <= wrapperSeconds * 1000,
+  `Longest startup path waits up to ${maxWaitBudgetMs} ms; the ${wrapperSeconds} s wrapper needs 60 s of headroom`,
+);
 console.log(
   'Startup flow checks passed (both modes: direct/queued success, one failed-check cold retry, repeated failure, invalid states, failed activation).',
 );

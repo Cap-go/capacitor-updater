@@ -162,6 +162,8 @@ First follow the migration guide of Capacitor:
   | `autoUpdate: true, directUpdate: "onLaunch"` | `autoUpdate: "onLaunch"` |
 - **Base64 encrypted checksums**: the native code only accepts the hex checksum format that the Capgo CLI has produced since plugin versions 5.30.0, 6.30.0 and 7.30.0. Re-upload bundles made with an older CLI. The CRC32 checksum labels were removed too: SHA-256 is the only supported checksum.
 - **Encrypted checksums that sign only the decrypted bundle**: for encrypted bundles and encrypted delta files, v9 checks the downloaded encrypted bytes against the signed checksum before it decrypts anything. The checksum must sign the SHA-256 of the bundle (or file) followed by the SHA-256 of the encrypted bytes. The Capgo CLI produces this format when it detects `@capgo/capacitor-updater` 9 in the project: upload encrypted bundles with `npx @capgo/cli@latest`, and re-upload encrypted bundles made with an older CLI. Unencrypted bundles are not affected.
+
+  This format only works on v9. A v8 app that receives an encrypted bundle signed this way fails its checksum check, deletes the download, and stays on its current bundle until the native app is upgraded to v9. If v8 apps are still in the field, make sure they never receive these bundles. For example, keep them on a channel that only serves bundles uploaded for v8.
 - **Android `CapgoUpdater.autoReset()`** without arguments: call `autoReset(currentNativeBuildVersion)`.
 
 ### New defaults

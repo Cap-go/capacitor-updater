@@ -454,10 +454,11 @@ final class HttpEngineTransport implements Http3.Transport {
                 // rides a warm connection. The first request of a process, a lone one after a quiet period, and one to
                 // a host the engine has not reached recently (a redirect target, another CDN) pay a full handshake
                 // that can take longer on a slow network, and keep the normal timeout instead of suspending HTTP/3.
-                // Judge the current hop: after a redirect followed during this wait, the target must have been active
-                // within the stall window before the redirect, not merely at some point since the wait began. The
-                // verdict is fixed once per hop, so the hop's own callbacks cannot make a cold host warm mid-wait.
-                long hopStart = redirected && hopStartNanos - waitStartNanos > 0 ? hopStartNanos : waitStartNanos;
+                // Judge the current hop: after a followed redirect (before or during this wait), the target must have
+                // been active within the stall window before the redirect, not merely at some point since. The verdict
+                // is fixed once per hop, so later callbacks cannot make a cold host warm. Silence and the deadline still
+                // count from the wait start.
+                long hopStart = redirected ? hopStartNanos : waitStartNanos;
                 if (!warmDecided || warmHopStart != hopStart) {
                     decideHopWarmth(hopStart);
                 }

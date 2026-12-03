@@ -304,6 +304,22 @@ const smokeSequenceActionIdsByScenario = {
   ],
 };
 
+// One token per WebView page session: a bundle reload in the same WebView keeps it, a new app process starts
+// without it. E2E flows compare it across a background install to prove the app was resumed, not relaunched.
+const WEB_SESSION_STORAGE_KEY = 'capgo-e2e-web-session';
+const webSessionId = (() => {
+  try {
+    let id = window.sessionStorage.getItem(WEB_SESSION_STORAGE_KEY);
+    if (!id) {
+      id = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+      window.sessionStorage.setItem(WEB_SESSION_STORAGE_KEY, id);
+    }
+    return id;
+  } catch {
+    return 'unavailable';
+  }
+})();
+
 const state = {
   autoUpdateAvailable: 'loading',
   autoUpdateEnabled: 'loading',
@@ -934,6 +950,7 @@ function renderState() {
     `No need update event: ${state.eventMarkers.noNeedUpdate} | ` +
     `Update failed event: ${state.eventMarkers.updateFailed} | ` +
     `Failed update: ${getBundleVersion(state.failedUpdate?.bundle ?? state.failedUpdate)} | ` +
+    `Web session: ${webSessionId} | ` +
     `Last error: ${state.lastError ?? 'none'}`;
   elements.debugOutput.textContent = JSON.stringify(
     {

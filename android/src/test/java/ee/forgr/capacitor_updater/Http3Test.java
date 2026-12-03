@@ -746,6 +746,29 @@ public class Http3Test {
     }
 
     @Test
+    public void coldRedirectBeforeTheWaitStaysColdWhenTheTargetAnswersBeforeTheWait() throws Exception {
+        FakeClock clock = new FakeClock();
+        HttpEngineTransport.Liveness liveness = new HttpEngineTransport.Liveness(clock);
+        HttpEngineTransport.EngineCall call = new HttpEngineTransport.EngineCall(FILE_URL, null, liveness, 500);
+        UrlRequest request = mock(UrlRequest.class);
+        call.start(request);
+        // The redirect reaches a target never seen before; another request reaches it 50 ms later, and the header
+        // wait only starts 100 ms after the redirect.
+        clock.advance(100);
+        call.onRedirectReceived(request, info(), "https://edge.example.net/1.0.0/files/main.js");
+        clock.advance(50);
+        liveness.mark("edge.example.net");
+        clock.advance(50);
+        try {
+            call.awaitResponse(3000);
+            fail("expected a timeout");
+        } catch (SocketTimeoutException expected) {
+            assertFalse("the redirect-time verdict stays cold", expected instanceof Http3.EngineStalledException);
+        }
+        assertFalse(Http3.isSuspended(clock.nanoTime()));
+    }
+
+    @Test
     public void coldFirstHopThatAnswersOnceDuringItsWaitKeepsTheNormalTimeout() throws Exception {
         FakeClock clock = new FakeClock();
         HttpEngineTransport.Liveness liveness = new HttpEngineTransport.Liveness(clock);

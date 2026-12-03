@@ -85,6 +85,11 @@ dump_ui_hierarchy() {
 wait_for_ui_state_with_timeout() {
   case "$1" in
     *'is queued'*)
+      # Like the production scanner, a queue first observed at the deadline is too late.
+      if ((QUEUE_DELAY >= $2)); then
+        SECONDS=$((SECONDS + $2))
+        return 1
+      fi
       SECONDS=$((SECONDS + QUEUE_DELAY))
       ;;
     *'deferred release applies'*)
@@ -156,6 +161,16 @@ class AndroidQueuedRecoveryTests(unittest.TestCase):
         result, elapsed, backgrounds, resets, successes = self.run_case(budget=45)
         self.assertEqual((result, backgrounds, resets, successes), (0, 2, 1, 1))
         self.assertLessEqual(elapsed, 45)
+
+    def test_queue_observed_exactly_at_deadline_fails_without_home(self):
+        result, elapsed, backgrounds, resets, successes = self.run_case(queue=90, budget=90)
+        self.assertNotEqual(result, 0)
+        self.assertEqual((elapsed, backgrounds, resets, successes), (90, 0, 1, 0))
+
+    def test_queue_observed_before_deadline_proceeds_to_home(self):
+        result, _, backgrounds, resets, successes = self.run_case(queue=10, budget=90)
+        self.assertEqual((result, resets, successes), (0, 1, 1))
+        self.assertGreater(backgrounds, 0)
 
     def test_activation_exactly_at_shared_deadline_fails(self):
         # The second HOME ends at second 16 and activation lands at second 41: at the deadline, not before it.

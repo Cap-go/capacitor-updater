@@ -1,6 +1,8 @@
 appId: app.capgo.updater
 ---
 - launchApp
+# Every wait on the longest path (failed check, retry, queued, resume) must fit the CI wrapper timeout
+# (CAPGO_MAESTRO_TIMEOUT_SECONDS) with room for driver startup and launches; test-startup-update-flow.mjs checks it.
 # Instant-update modes queue downloads that finish after the launch splash deadline.
 - extendedWaitUntil:
     visible: '${APPLIED_PATTERN}|${QUEUED_PATTERN}|${FAILED_CHECK_PATTERN}'
@@ -14,19 +16,24 @@ appId: app.capgo.updater
       - runFlow: ../helpers/cold-launch-app.yaml
       - extendedWaitUntil:
           visible: '${APPLIED_PATTERN}|${QUEUED_PATTERN}'
-          timeout: 120000
+          timeout: 75000
 - runFlow:
     when:
       visible: '${QUEUED_PATTERN}'
     commands:
       # Background installs the queued release; resume the same process (Maestro's launchApp stops the app by
       # default) so this proves the in-process install, not a cold start.
+      # The web session token survives the in-WebView bundle reload but not a new process: record it before Home.
+      - copyTextFrom:
+          id: 'e2e-summary'
+      - evalScript: '${output.webSession = /Web session: ([a-z0-9]+)/.exec(maestro.copiedText)[1]}'
       - pressKey: Home
       - launchApp:
           stopApp: false
       - extendedWaitUntil:
           visible: '${APPLIED_PATTERN}'
-          timeout: 120000
+          timeout: 45000
+      - assertVisible: '.*Web session: ${output.webSession} .*'
 # Queuing alone is not success: installation, app readiness, and queue clearing are required.
 - assertVisible: '${APPLIED_PATTERN}'
 - assertVisible: '@capgo/capacitor-updater'
