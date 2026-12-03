@@ -1937,14 +1937,34 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
-    private func isVersionDownloadInFlight(version: String) -> Bool {
+    private struct VersionDownloadSnapshot {
+        let inFlight: Bool
+        let existing: BundleInfo?
+        let retainedErrorBundle: BundleInfo?
+        let recordedManifestEntries: [ManifestFingerprintEntry]?
+    }
+
+    /// Reads the in-flight slot, the stored bundles for `version` and the recorded manifest fingerprint
+    /// under `downloadLock`. A leader records its fingerprint before releasing its slot under the same lock,
+    /// so a bundle seen here without an in-flight slot can never be a half-published in-process download.
+    private func snapshotVersionDownloadState(version: String) -> VersionDownloadSnapshot {
         let key = version.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty else {
-            return false
-        }
         self.downloadLock.lock()
         defer { self.downloadLock.unlock() }
-        return self.inFlightDownloadsByVersion[key] != nil
+        let inFlight = !key.isEmpty && self.inFlightDownloadsByVersion[key] != nil
+        let existing = self.implementation.getBundleInfoByVersionName(version: version)
+        // getBundleInfoByVersionName returns the first match only; a retained ERROR copy of the same
+        // version must still block automatic updates even when a newer copy is listed first.
+        let retainedErrorBundle = existing?.isErrorStatus() == true
+            ? existing
+            : self.implementation.getBundleInfosByVersionName(version: version).first { $0.isErrorStatus() }
+        let recordedManifestEntries = existing.flatMap { self.completedManifestFingerprintsByBundleId[$0.getId()] }
+        return VersionDownloadSnapshot(
+            inFlight: inFlight,
+            existing: existing,
+            retainedErrorBundle: retainedErrorBundle,
+            recordedManifestEntries: recordedManifestEntries
+        )
     }
 
     private func deleteStaleIncompleteBundleIfIdle(version: String) {
@@ -5327,8 +5347,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         )
                         return
                     }
-                    let inFlightDownload = self.isVersionDownloadInFlight(version: latestVersionName)
-                    var nextImpl = self.implementation.getBundleInfoByVersionName(version: latestVersionName)
+                    let versionSnapshot = self.snapshotVersionDownloadState(version: latestVersionName)
+                    let inFlightDownload = versionSnapshot.inFlight
+                    var nextImpl = versionSnapshot.retainedErrorBundle ?? versionSnapshot.existing
                     var didCoalesceDownload = false
                     var expectedZipChecksum: String?
                     var prebuiltManifestDescriptor: VersionDownloadDescriptor?
@@ -5337,10 +5358,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                        !existing.isErrorStatus(),
                        !Self.shouldRetryDownloadForExistingBundle(existing),
                        let manifest = res.manifest {
-                        self.downloadLock.lock()
-                        let recordedEntries = self.completedManifestFingerprintsByBundleId[existing.getId()]
-                        self.downloadLock.unlock()
-                        if let recordedEntries {
+                        if let recordedEntries = versionSnapshot.recordedManifestEntries,
+                           versionSnapshot.existing?.getId() == existing.getId() {
                             let descriptor = try self.validateAndBuildDownloadDescriptor(
                                 url: downloadUrl,
                                 version: latestVersionName,

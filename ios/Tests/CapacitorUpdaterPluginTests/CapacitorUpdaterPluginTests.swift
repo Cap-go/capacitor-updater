@@ -144,6 +144,14 @@ private class FreshDownloadCapgoUpdater: CapgoUpdater {
         return existingBundleValue
     }
 
+    /// Bundles listed after `existingBundleValue` when every same-version entry is requested.
+    var additionalVersionBundles: [BundleInfo] = []
+
+    override func getBundleInfosByVersionName(version: String) -> [BundleInfo] {
+        ([existingBundleValue].compactMap { $0 } + additionalVersionBundles)
+            .filter { $0.getVersionName() == version }
+    }
+
     override func getBundleInfo(id: String?) -> BundleInfo {
         if id == BundleInfo.ID_BUILTIN {
             return builtinBundleValue
@@ -4994,6 +5002,187 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertEqual(updater.lastSetNextBundleId, "manifest-b-id")
     }
 
+    func testBackgroundDownloadRejectsRetainedErrorBundleListedAfterNewerSameVersionBundle() throws {
+        let testLogger = Logger(withTag: "TestLogger", options: Logger.Options(level: .silent))
+        CryptoCipher.setLogger(testLogger)
+        let downloadEntered = OnceSignal()
+        let allowFinish = OnceSignal()
+
+        let current = BundleInfo(
+            id: "current-id",
+            version: "1.0.0",
+            status: .SUCCESS,
+            downloaded: Date(),
+            checksum: "cur"
+        )
+        let retainedError = BundleInfo(
+            id: "failed-9.3.0",
+            version: "9.3.0",
+            status: .ERROR,
+            downloaded: Date(),
+            checksum: "abc123"
+        )
+        let jsBundle = BundleInfo(
+            id: "js-9.3.0",
+            version: "9.3.0",
+            status: .PENDING,
+            downloaded: Date(),
+            checksum: "abc123"
+        )
+        let latest = AppVersion()
+        latest.version = "9.3.0"
+        latest.url = "https://example.com/update-9.3.0.zip"
+        latest.checksum = "abc123"
+
+        let updater = CoalescingDownloadCapgoUpdater()
+        updater.setLogger(testLogger)
+        updater.currentBundleValue = current
+        updater.latestResponse = latest
+        updater.downloadedBundleValue = jsBundle
+        // The retained ERROR copy is listed after the new JS copy, so a first-match lookup would miss it.
+        updater.additionalVersionBundles = [retainedError]
+        updater.onDownloadStart = {
+            updater.existingBundleValue = jsBundle
+            downloadEntered.signal()
+            _ = allowFinish.wait(timeout: .now() + 5.0)
+        }
+
+        let testPlugin = ConcurrentDownloadCapacitorUpdaterPlugin()
+        testPlugin.implementation = updater
+        testPlugin.setAutoUpdateModeForTesting(CapacitorUpdaterPlugin.autoUpdateModeBackground)
+        testPlugin.setUpdateUrlForTesting("https://example.com/channel")
+
+        let bgRejected = expectation(description: "backgroundDownload rejected retained ERROR bundle listed second")
+        testPlugin.onSendReadyToJs = { msg in
+            if msg == "Latest version is in error state. Aborting update." {
+                bgRejected.fulfill()
+            }
+        }
+
+        let jsDone = expectation(description: "JS download succeeded")
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { jsDone.fulfill() }
+            _ = try? testPlugin.downloadBundleForTesting(
+                urlString: "https://example.com/update-9.3.0.zip",
+                version: "9.3.0",
+                sessionKey: "",
+                checksum: "abc123",
+                manifestEntries: nil
+            )
+        }
+        XCTAssertEqual(downloadEntered.wait(timeout: .now() + 5.0), .success)
+        XCTAssertEqual(updater.getBundleInfoByVersionName(version: "9.3.0")?.getId(), "js-9.3.0")
+
+        testPlugin.backgroundDownload()
+        wait(for: [bgRejected], timeout: 5.0)
+        XCTAssertEqual(updater.setNextBundleCalls, 0)
+        XCTAssertEqual(updater.downloadCalls, 1)
+
+        allowFinish.signal()
+        wait(for: [jsDone], timeout: 5.0)
+    }
+
+    func testBackgroundDownloadDoesNotReuseManifestBundlePublishedBetweenInFlightCheckAndLookup() throws {
+        let testLogger = Logger(withTag: "TestLogger", options: Logger.Options(level: .silent))
+        CryptoCipher.setLogger(testLogger)
+        let jsManifestPersisted = OnceSignal()
+        let allowJsFinish = OnceSignal()
+        let backgroundLookupStarted = OnceSignal()
+        let waiterJoined = OnceSignal()
+
+        let current = BundleInfo(
+            id: "current-id",
+            version: "1.0.0",
+            status: .SUCCESS,
+            downloaded: Date(),
+            checksum: "cur"
+        )
+        let manifestABundle = BundleInfo(
+            id: "race-manifest-a",
+            version: "9.4.0",
+            status: .PENDING,
+            downloaded: Date(),
+            checksum: ""
+        )
+        let manifestBBundle = BundleInfo(
+            id: "race-manifest-b",
+            version: "9.4.0",
+            status: .PENDING,
+            downloaded: Date(),
+            checksum: ""
+        )
+        let manifestA = [
+            ManifestEntry(file_name: "index.html", file_hash: "race-hash-a", download_url: "https://example.com/a/index.html")
+        ]
+        let manifestB = [
+            ManifestEntry(file_name: "index.html", file_hash: "race-hash-b", download_url: "https://example.com/b/index.html")
+        ]
+
+        let latest = AppVersion()
+        latest.version = "9.4.0"
+        latest.url = "https://example.com/manifest-9.4.0"
+        latest.manifest = manifestB
+
+        let updater = CoalescingDownloadCapgoUpdater()
+        updater.setLogger(testLogger)
+        updater.currentBundleValue = current
+        updater.latestResponse = latest
+        updater.manifestBundlesByFirstHash = [
+            "race-hash-a": manifestABundle,
+            "race-hash-b": manifestBBundle
+        ]
+        updater.onManifestDownload = { manifest in
+            guard manifest.first?.file_hash == "race-hash-a" else {
+                return
+            }
+            // Simulate downloadManifest persisting PENDING A before its fingerprint is recorded.
+            updater.existingBundleValue = manifestABundle
+            jsManifestPersisted.signal()
+            _ = allowJsFinish.wait(timeout: .now() + 5.0)
+        }
+
+        let testPlugin = ConcurrentDownloadCapacitorUpdaterPlugin()
+        testPlugin.implementation = updater
+        testPlugin.setAutoUpdateModeForTesting(CapacitorUpdaterPlugin.autoUpdateModeBackground)
+        testPlugin.setUpdateUrlForTesting("https://example.com/channel")
+        testPlugin.onCoalesceWaiterJoinedForTesting = { _ in waiterJoined.signal() }
+
+        let jsDone = expectation(description: "JS manifest A finished")
+        // Start the JS download for manifest A exactly when the background check looks up the stored bundle,
+        // i.e. after it decided whether a download is in flight. Give it time to persist A before the lookup returns.
+        updater.onVersionLookup = {
+            guard backgroundLookupStarted.signal() else {
+                return
+            }
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { jsDone.fulfill() }
+                _ = try? testPlugin.downloadBundleForTesting(
+                    urlString: "https://example.com/manifest-9.4.0",
+                    version: "9.4.0",
+                    sessionKey: "",
+                    checksum: "",
+                    manifestEntries: manifestA
+                )
+            }
+            _ = jsManifestPersisted.wait(timeout: .now() + 0.5)
+        }
+
+        let bgFinished = expectation(description: "background queued a bundle")
+        updater.onSetNextBundle = {
+            bgFinished.fulfill()
+        }
+
+        testPlugin.backgroundDownload()
+        XCTAssertEqual(backgroundLookupStarted.wait(timeout: .now() + 5.0), .success)
+        // Either the background check waits behind JS manifest A, or JS waits behind manifest B.
+        _ = waiterJoined.wait(timeout: .now() + 2.0)
+        allowJsFinish.signal()
+        wait(for: [bgFinished, jsDone], timeout: 5.0)
+
+        XCTAssertEqual(updater.lastSetNextBundleId, "race-manifest-b")
+        XCTAssertEqual(updater.manifestDownloadCalls, 2)
+    }
+
     func testApplyCurrentBundleToBridgeReloadsAtomicallyOnMainThread() throws {
         let serverURL = try XCTUnwrap(URL(string: "capacitor://localhost"))
         let targetPath = "/var/mobile/Containers/Data/Application/bundle-2.0.0"
@@ -5055,6 +5244,10 @@ private final class CoalescingDownloadCapgoUpdater: FreshDownloadCapgoUpdater {
     var onManifestDownloadStart: (() -> Void)?
     var downloadedManifestBundleValue: BundleInfo?
     var manifestDownloadBundles: [BundleInfo] = []
+    /// When set, manifest downloads return the bundle keyed by the first entry's file hash instead of call order.
+    var manifestBundlesByFirstHash: [String: BundleInfo] = [:]
+    var onManifestDownload: (([ManifestEntry]) -> Void)?
+    var onVersionLookup: (() -> Void)?
     var zipDownloadBundles: [BundleInfo?] = []
     private var manifestCallCount = 0
 
@@ -5113,8 +5306,13 @@ private final class CoalescingDownloadCapgoUpdater: FreshDownloadCapgoUpdater {
         throw NSError(domain: "CapacitorUpdaterPluginTests", code: 1)
     }
 
+    override func getBundleInfoByVersionName(version: String) -> BundleInfo? {
+        onVersionLookup?()
+        return super.getBundleInfoByVersionName(version: version)
+    }
+
     override func downloadManifest(
-        manifest _: [ManifestEntry],
+        manifest: [ManifestEntry],
         version _: String,
         sessionKey _: String,
         link _: String? = nil,
@@ -5123,12 +5321,18 @@ private final class CoalescingDownloadCapgoUpdater: FreshDownloadCapgoUpdater {
         stateLock.lock()
         manifestCallCount += 1
         let index = manifestCallCount - 1
-        let bundle = index < manifestDownloadBundles.count
-            ? manifestDownloadBundles[index]
-            : downloadedManifestBundleValue
+        let bundle: BundleInfo?
+        if let hash = manifest.first?.file_hash, let mapped = manifestBundlesByFirstHash[hash] {
+            bundle = mapped
+        } else {
+            bundle = index < manifestDownloadBundles.count
+                ? manifestDownloadBundles[index]
+                : downloadedManifestBundleValue
+        }
         stateLock.unlock()
 
         onManifestDownloadStart?()
+        onManifestDownload?(manifest)
         if let bundle {
             return bundle
         }

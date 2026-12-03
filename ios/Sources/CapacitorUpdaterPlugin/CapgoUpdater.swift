@@ -4385,6 +4385,11 @@ import UIKit
         return result
     }
 
+    /// Every stored bundle whose version name matches `version`, in `list()` order.
+    public func getBundleInfosByVersionName(version: String) -> [BundleInfo] {
+        self.list().filter { $0.getVersionName() == version }
+    }
+
     public func getBundleInfoByVersionName(version: String) -> BundleInfo? {
         let installed: [BundleInfo] = self.list()
         for i in installed {
