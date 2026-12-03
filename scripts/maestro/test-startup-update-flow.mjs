@@ -1,11 +1,12 @@
-import vm from 'node:vm';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import process from 'node:process';
 
 const runner = readFileSync(new URL('run-ios-live-update.sh', import.meta.url), 'utf8');
 const repoRoot = new URL('../../', import.meta.url);
+const scriptHost = new URL('maestro-script-host.mjs', import.meta.url).href;
 
 /** Execute real scenario dispatch and pattern builders with provisioning and Maestro mocked. */
 function patterns(scenario) {
@@ -153,9 +154,8 @@ function exercise(
     assert.ok(match, `Unmatched state: ${state} (evalScript found no match)`);
     output[parts[1]] = match[1];
   }
-  /** Run the real host-side script against a fake server that reports releaseOffers for this scenario. */
+  /** Run the real host-side script under Node against a fake server that reports releaseOffers. */
   function runScript(value, file) {
-    const source = readFileSync(new URL(value.file, file), 'utf8');
     const scriptEnv = Object.fromEntries(
       Object.entries(value.env ?? {}).map(([key, template]) => [
         key,
@@ -165,13 +165,23 @@ function exercise(
         }),
       ]),
     );
-    const http = {
-      get(url) {
-        assert.equal(url, `${env.HOST_SERVER_URL}/api/control/state?scenario=${scenario}`);
-        return { ok: true, status: 200, body: JSON.stringify({ debug: { releaseOffers } }) };
+    const stateUrl = `${env.HOST_SERVER_URL}/api/control/state?scenario=${scenario}`;
+    const responses = { [stateUrl]: { status: 200, body: JSON.stringify({ debug: { releaseOffers } }) } };
+    const result = spawnSync(
+      process.execPath,
+      ['--import', scriptHost, fileURLToPath(new URL(value.file, file))],
+      {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          MAESTRO_SCRIPT_ENV: JSON.stringify(scriptEnv),
+          FAKE_HTTP_RESPONSES: JSON.stringify(responses),
+        },
+        timeout: 5000,
       },
-    };
-    vm.runInNewContext(source, { ...scriptEnv, http });
+    );
+    // Maestro fails the flow when the script throws.
+    assert.equal(result.status, 0, `runScript ${value.file} failed: ${result.stderr}`);
   }
   function pressHome(value) {
     assert.equal(value, 'Home');
