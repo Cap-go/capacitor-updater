@@ -25,6 +25,7 @@ import java.net.SocketTimeoutException;
 import java.net.UnknownHostException;
 import java.nio.ByteBuffer;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -219,10 +220,15 @@ final class HttpEngineTransport implements Http3.Transport {
         return (int) Math.min(MAX_HEADER_WAIT_MS, readTimeoutMs);
     }
 
-    /** Last time any request on the shared engine got a callback: one engine, one picture of whether it is alive. */
+    /**
+     * Last time any request on the shared engine got a callback (one engine, one picture of whether it is alive),
+     * and the last time per host, which tells a request on a warm connection from one still setting up a new one.
+     */
     static final class Liveness {
 
         private final AtomicLong lastNanos = new AtomicLong();
+        // A handful of download hosts per process (update server, CDN, redirect targets), so this stays tiny.
+        private final ConcurrentHashMap<String, Long> hostNanos = new ConcurrentHashMap<>();
         // False until the first callback: a new engine has not proven it is alive, so nothing can stall yet.
         private volatile boolean seen;
         final Clock clock;
@@ -235,9 +241,17 @@ final class HttpEngineTransport implements Http3.Transport {
             this.clock = clock;
         }
 
-        void mark() {
-            lastNanos.set(clock.nanoTime());
+        void mark(@NonNull String host) {
+            long now = clock.nanoTime();
+            lastNanos.set(now);
+            hostNanos.put(host, now);
             seen = true;
+        }
+
+        /** Last callback for a request to {@code host}, or null when the engine has not talked to it yet. */
+        @Nullable
+        Long lastNanos(@NonNull String host) {
+            return hostNanos.get(host);
         }
 
         boolean seen() {
@@ -289,6 +303,7 @@ final class HttpEngineTransport implements Http3.Transport {
 
         private volatile UrlRequest request;
         private volatile String currentUrl;
+        private volatile String currentHost;
         private volatile IOException redirectError;
 
         private final Liveness liveness;
@@ -301,6 +316,7 @@ final class HttpEngineTransport implements Http3.Transport {
         EngineCall(String url, @Nullable Call call, @NonNull Liveness liveness, long stallMs) {
             this.url = url;
             this.currentUrl = url;
+            this.currentHost = Http3.safeHost(url);
             this.call = call;
             this.liveness = liveness;
             this.stallNanos = TimeUnit.MILLISECONDS.toNanos(stallMs);
@@ -313,7 +329,7 @@ final class HttpEngineTransport implements Http3.Transport {
 
         @Override
         public void onRedirectReceived(@NonNull UrlRequest urlRequest, @NonNull UrlResponseInfo info, @NonNull String newLocationUrl) {
-            liveness.mark();
+            liveness.mark(currentHost);
             IOException error = Http3.redirectError(currentUrl, newLocationUrl);
             if (error != null) {
                 redirectError = error;
@@ -321,6 +337,7 @@ final class HttpEngineTransport implements Http3.Transport {
                 return;
             }
             currentUrl = newLocationUrl;
+            currentHost = Http3.safeHost(newLocationUrl);
             urlRequest.followRedirect();
         }
 
@@ -356,7 +373,7 @@ final class HttpEngineTransport implements Http3.Transport {
          */
         private void publish(@NonNull Object event) {
             synchronized (liveness) {
-                liveness.mark();
+                liveness.mark(currentHost);
                 events.offer(event);
             }
         }
@@ -415,10 +432,13 @@ final class HttpEngineTransport implements Http3.Transport {
                 long now = liveness.clock.nanoTime();
                 boolean seen = liveness.seen();
                 long last = seen ? liveness.lastNanos() : waitStartNanos;
-                // Headers: only when the engine was busy right before this wait, since the first request of a
-                // process, or a lone one after a quiet period, pays a full handshake that can take longer on a slow
-                // network.
-                boolean armed = waitingForHeaders ? seen && last - (waitStartNanos - stallNanos) >= 0 : Http3.isSuspended(now);
+                // Headers: only when the engine was talking to this same host right before this wait, so the request
+                // rides a warm connection. The first request of a process, a lone one after a quiet period, and one to
+                // a host the engine has not reached recently (a redirect target, another CDN) pay a full handshake
+                // that can take longer on a slow network, and keep the normal timeout instead of suspending HTTP/3.
+                Long hostLast = liveness.lastNanos(currentHost);
+                boolean warm = hostLast != null && hostLast - (waitStartNanos - stallNanos) >= 0;
+                boolean armed = waitingForHeaders ? warm : Http3.isSuspended(now);
                 long silentSince = last - waitStartNanos >= 0 ? last : waitStartNanos;
                 if (!armed || now - silentSince < stallNanos) {
                     return null;

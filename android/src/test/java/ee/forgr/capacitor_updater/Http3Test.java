@@ -52,6 +52,7 @@ import org.robolectric.annotation.Config;
 public class Http3Test {
 
     private static final String FILE_URL = "https://cdn.example.com/1.0.0/files/main.js";
+    private static final String HOST = "cdn.example.com";
 
     /** Records what reached the engine path instead of opening a real HttpEngine. */
     static final class FakeTransport implements Http3.Transport {
@@ -586,7 +587,7 @@ public class Http3Test {
     public void busyEngineThatGoesSilentStallsWithinTheWindowAndCancels() throws Exception {
         FakeClock clock = new FakeClock();
         HttpEngineTransport.Liveness liveness = new HttpEngineTransport.Liveness(clock);
-        liveness.mark();
+        liveness.mark(HOST);
         HttpEngineTransport.EngineCall call = new HttpEngineTransport.EngineCall(FILE_URL + "?token=secret", null, liveness, 100);
         UrlRequest request = mock(UrlRequest.class);
         call.start(request);
@@ -628,7 +629,7 @@ public class Http3Test {
     public void loneRequestAfterAQuietPeriodKeepsTheNormalTimeout() throws Exception {
         FakeClock clock = new FakeClock();
         HttpEngineTransport.Liveness liveness = new HttpEngineTransport.Liveness(clock);
-        liveness.mark();
+        liveness.mark(HOST);
         clock.advance(250);
         HttpEngineTransport.EngineCall call = new HttpEngineTransport.EngineCall(FILE_URL, null, liveness, 100);
         UrlRequest request = mock(UrlRequest.class);
@@ -642,17 +643,55 @@ public class Http3Test {
     }
 
     @Test
+    public void slowHandshakeToANewHostIsNotAStallWhileTheEngineWasBusy() throws Exception {
+        FakeClock clock = new FakeClock();
+        HttpEngineTransport.Liveness liveness = new HttpEngineTransport.Liveness(clock);
+        // The engine was just busy on another host, then a download to a new CDN host waits on its handshake.
+        liveness.mark("api.example.com");
+        HttpEngineTransport.EngineCall call = new HttpEngineTransport.EngineCall(FILE_URL, null, liveness, 100);
+        UrlRequest request = mock(UrlRequest.class);
+        call.start(request);
+        try {
+            call.awaitResponse(500);
+            fail("expected a timeout");
+        } catch (SocketTimeoutException expected) {
+            assertFalse("connection setup to a new host is not an engine stall", expected instanceof Http3.EngineStalledException);
+            assertTrue(clock.elapsedMs() >= 500);
+        }
+        assertFalse("a slow new connection must not turn HTTP/3 off for every download", Http3.isSuspended(clock.nanoTime()));
+    }
+
+    @Test
+    public void redirectToANewHostDisarmsTheHeaderStall() throws Exception {
+        FakeClock clock = new FakeClock();
+        HttpEngineTransport.Liveness liveness = new HttpEngineTransport.Liveness(clock);
+        liveness.mark(HOST);
+        HttpEngineTransport.EngineCall call = new HttpEngineTransport.EngineCall(FILE_URL, null, liveness, 100);
+        UrlRequest request = mock(UrlRequest.class);
+        call.start(request);
+        // The warm host answers with a redirect to a host the engine has not reached yet.
+        call.onRedirectReceived(request, info(), "https://edge.example.net/1.0.0/files/main.js");
+        verify(request).followRedirect();
+        try {
+            call.awaitResponse(500);
+            fail("expected a timeout");
+        } catch (SocketTimeoutException expected) {
+            assertFalse("the redirect target is still setting up its connection", expected instanceof Http3.EngineStalledException);
+        }
+    }
+
+    @Test
     public void progressOnOtherRequestsKeepsAWaitingRequestOnTheEngine() throws Exception {
         FakeClock clock = new FakeClock();
         HttpEngineTransport.Liveness liveness = new HttpEngineTransport.Liveness(clock);
-        liveness.mark();
+        liveness.mark(HOST);
         HttpEngineTransport.EngineCall call = new HttpEngineTransport.EngineCall(FILE_URL, null, liveness, 100);
         UrlRequest request = mock(UrlRequest.class);
         UrlResponseInfo info = info();
         long waitStart = clock.elapsedMs();
         // Other requests make progress on every wait, then this one gets its headers well past the stall window.
         clock.onWait = () -> {
-            liveness.mark();
+            liveness.mark(HOST);
             if (clock.elapsedMs() - waitStart >= 400) {
                 call.onResponseStarted(request, info);
             }
@@ -691,7 +730,7 @@ public class Http3Test {
             }
         };
         HttpEngineTransport.Liveness liveness = new HttpEngineTransport.Liveness(racy);
-        liveness.mark();
+        liveness.mark(HOST);
         HttpEngineTransport.EngineCall call = new HttpEngineTransport.EngineCall(FILE_URL, null, liveness, 100);
         holder.set(call);
         call.start(request);
