@@ -290,8 +290,10 @@ export function createBuildEnv({
     const suffix = scenario.websiteLiveSuffix ?? scenarioId;
     const rawTlsPort = env.CAPGO_MAESTRO_TLS_PORT?.trim() || '3193';
     const tlsPort = Number.parseInt(rawTlsPort, 10);
+    // extraEnv wins so iOS builds (prepare-ios-scenario) get the simulator loopback base even when
+    // the caller did not export CAPGO_MAESTRO_DEVICE_HTTPS_BASE; 10.0.2.2 only reaches the host from Android.
     const deviceHttpsBase =
-      env.CAPGO_MAESTRO_DEVICE_HTTPS_BASE ?? `https://10.0.2.2:${tlsPort}`; // NOSONAR Maestro emulator HTTPS
+      mergedEnv.CAPGO_MAESTRO_DEVICE_HTTPS_BASE ?? `https://10.0.2.2:${tlsPort}`; // NOSONAR Maestro emulator HTTPS
     return {
       ...mergedEnv,
       CAPGO_AUTO_UPDATE: String(autoUpdate),

@@ -229,7 +229,11 @@ trust_website_tls_cert() {
     return 1
   fi
 
-  xcrun simctl keychain booted add-root-cert "$ca_path" >/dev/null 2>&1 || true
+  if ! xcrun simctl keychain "$SIMULATOR_ID" add-root-cert "$ca_path"; then
+    echo "Could not trust the website TLS CA on simulator $SIMULATOR_ID" >&2
+    return 1
+  fi
+  echo "Trusted website TLS CA on simulator $SIMULATOR_ID"
   return 0
 }
 
@@ -997,7 +1001,7 @@ if (failures.length) {
       ;;
     website-good)
       trust_website_tls_cert
-      run_flow "$scenario_id" "$ROOT_DIR/.maestro/helpers/launch-app-e2e.yaml"
+      # website-mode-good relaunches with clearState, so a separate warm-up launch only costs job time.
       run_flow "$scenario_id" "$ROOT_DIR/.maestro/website-mode-good.yaml"
       ;;
     website-fail)
