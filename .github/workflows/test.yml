@@ -63,6 +63,16 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: node scripts/check-capacitor-plugin-wiring.mjs && node scripts/test-builtin-hashes-hook.mjs
+      - name: Setup Bun (Windows)
+        if: runner.os == 'Windows'
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - name: Check release workflows (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        # The release test spawns git and bash from PATH; Git for Windows provides both here.
+        run: bun scripts/test-release-workflows.mjs
 
   guard_swiftpm_version:
     permissions:
