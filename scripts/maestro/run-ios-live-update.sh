@@ -372,7 +372,12 @@ reset_ios_maestro_driver() {
 control_server() {
   local action="$1"
   local scenario="$2"
-  curl --silent --show-error --fail -X POST "$HOST_SERVER_URL/api/control/$action?scenario=$scenario" >/dev/null
+  # Control calls are instant on a healthy fake server: bound them so a hung server fails the step instead of the job.
+  if ! curl --silent --show-error --fail --connect-timeout 5 --max-time 15 \
+    -X POST "$HOST_SERVER_URL/api/control/$action?scenario=$scenario" >/dev/null; then
+    echo "Fake server control request failed or timed out: $action ($scenario)" >&2
+    return 1
+  fi
 }
 
 assert_server_debug_state() {

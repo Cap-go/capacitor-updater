@@ -428,11 +428,18 @@ final class HttpEngineTransport implements Http3.Transport {
                     if (ready != null) {
                         return ready;
                     }
-                    long remainingMs = timeoutMs > 0 ? TimeUnit.NANOSECONDS.toMillis(deadline - clock.nanoTime()) : POLL_MS;
-                    if (remainingMs <= 0) {
-                        return null;
+                    long remainingNanos;
+                    synchronized (liveness) {
+                        // Decide the deadline in nanoseconds and under the publish lock: a sub-millisecond budget is
+                        // still a budget, and a callback published right at the deadline is handed over, not dropped.
+                        remainingNanos = timeoutMs > 0 ? deadline - clock.nanoTime() : TimeUnit.MILLISECONDS.toNanos(POLL_MS);
+                        if (remainingNanos <= 0) {
+                            return events.poll();
+                        }
                     }
-                    Object event = clock.poll(events, Math.min(POLL_MS, remainingMs));
+                    // Round up so the last partial millisecond is waited for instead of read as zero.
+                    long waitMs = Math.min(POLL_MS, Math.max(1, (remainingNanos + 999_999L) / 1_000_000L));
+                    Object event = clock.poll(events, waitMs);
                     if (event != null) {
                         return event;
                     }

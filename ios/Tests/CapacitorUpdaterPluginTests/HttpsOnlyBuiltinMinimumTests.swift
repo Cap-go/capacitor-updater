@@ -113,11 +113,11 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         let fallback = { (version: String) in
             BundleInfo(id: UUID().uuidString, version: version, status: .SUCCESS, downloaded: Date(), checksum: "abc")
         }
-        XCTAssertFalse(plugin.previewFallbackMeetsVersionFloor(fallback("1.9.9")))
-        XCTAssertTrue(plugin.previewFallbackMeetsVersionFloor(fallback("2.0.0")))
-        XCTAssertTrue(plugin.previewFallbackMeetsVersionFloor(updater.getBundleInfo(id: BundleInfo.ID_BUILTIN)))
+        XCTAssertFalse(plugin.fallbackMeetsVersionFloor(fallback("1.9.9")))
+        XCTAssertTrue(plugin.fallbackMeetsVersionFloor(fallback("2.0.0")))
+        XCTAssertTrue(plugin.fallbackMeetsVersionFloor(updater.getBundleInfo(id: BundleInfo.ID_BUILTIN)))
         updater.builtinMinimum = false
-        XCTAssertTrue(plugin.previewFallbackMeetsVersionFloor(fallback("1.9.9")))
+        XCTAssertTrue(plugin.fallbackMeetsVersionFloor(fallback("1.9.9")))
     }
 
     func testBuiltinMinimumRejectsVersionBelowNative() throws {
@@ -148,6 +148,14 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         updater.versionBuild = "2.0.0.4"
         XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9.9"))
         XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("2.0.0"))
+        // Whitespace is dropped before the digit check, like Android: padded and plain versions decide the same way.
+        for nativeVersion in ["2.0.0", " 2.0.0"] {
+            updater.versionBuild = nativeVersion
+            XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9.9"))
+            XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin(" 1.9.9"))
+            XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("2.0.0"))
+            XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin(" 2.0.0"))
+        }
         // Unparseable versions never block.
         XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("builtin"))
         updater.versionBuild = "not-a-version"

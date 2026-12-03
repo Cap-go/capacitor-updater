@@ -4461,7 +4461,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         final BundleInfo fallback = this.implementation.getPreviewFallbackBundle();
         final boolean usable = fallback != null && !fallback.isErrorStatus() && this.implementation.canSet(fallback);
         // A native upgrade during preview can leave the fallback below the version floor; never reactivate it.
-        final boolean meetsFloor = usable && (!enforceVersionFloor || this.previewFallbackMeetsVersionFloor(fallback));
+        final boolean meetsFloor = usable && (!enforceVersionFloor || this.fallbackMeetsVersionFloor(fallback));
         if (meetsFloor) {
             return fallback;
         }
@@ -4485,7 +4485,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         return null;
     }
 
-    boolean previewFallbackMeetsVersionFloor(final BundleInfo fallback) {
+    boolean fallbackMeetsVersionFloor(final BundleInfo fallback) {
         if (fallback.isBuiltin()) {
             return true;
         }
@@ -5178,7 +5178,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
 
         if (Boolean.TRUE.equals(toLastSuccessful) && !fallback.isBuiltin()) {
-            if (this.implementation.canSet(fallback)) {
+            // A last successful bundle below the native version floor cannot be activated: use builtin instead.
+            if (this.implementation.canSet(fallback) && this.fallbackMeetsVersionFloor(fallback)) {
                 this.implementation.prepareResetStateForTransition();
                 logger.info("Resetting to: " + fallback);
                 if (this.implementation.set(fallback)) {

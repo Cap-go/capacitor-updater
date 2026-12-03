@@ -827,20 +827,29 @@ public class CapgoUpdater {
     }
 
     /** Parses major, minor, patch as arbitrary-precision integers; returns null when the core is not numeric. */
+    private static boolean isAsciiDigit(final char c) {
+        return c >= '0' && c <= '9';
+    }
+
     static BigInteger[] parseCoreVersionComponents(final String version) {
-        final String core = stripBuildMetadata(version);
-        if (core == null || core.isEmpty() || !Character.isDigit(core.charAt(0))) {
+        final String withoutBuild = stripBuildMetadata(version);
+        if (withoutBuild == null) {
+            return null;
+        }
+        // Same order as iOS: drop whitespace first, so " 2.0.0" is read as 2.0.0 on both platforms.
+        final String core = withoutBuild.replaceAll("\\s", "");
+        if (core.isEmpty() || !isAsciiDigit(core.charAt(0))) {
             return null;
         }
         // Cut the prerelease before splitting, so "1.2-rc.7" reads as 1.2.0, not 1.2.7.
-        final String numeric = core.replaceAll("\\s", "").split("-", 2)[0];
+        final String numeric = core.split("-", 2)[0];
         final String[] tokens = numeric.split("\\.");
         final BigInteger[] components = new BigInteger[3];
         for (int i = 0; i < 3; i++) {
             if (i < tokens.length) {
                 final String token = tokens[i];
                 int end = 0;
-                while (end < token.length() && Character.isDigit(token.charAt(end))) {
+                while (end < token.length() && isAsciiDigit(token.charAt(end))) {
                     end++;
                 }
                 if (end == 0) {

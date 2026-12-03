@@ -3,6 +3,15 @@ import { linkSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, wri
 import os from 'node:os';
 import path from 'node:path';
 import { detachLocalPluginManifest } from './purge-local-plugin-copy.mjs';
+import { exampleAppDir } from './scenarios.mjs';
+
+// Ordinary `bun install` + `cap sync ios` in the example app must detach the manifest too, not only Maestro prep.
+const examplePackage = JSON.parse(readFileSync(path.join(exampleAppDir, 'package.json'), 'utf8'));
+assert.equal(
+  examplePackage.scripts?.postinstall,
+  'node ../scripts/maestro/detach-example-plugin-manifest.mjs',
+  'The example app must detach the installed plugin manifest after every install',
+);
 
 const tempDir = mkdtempSync(path.join(os.tmpdir(), 'capgo-manifest-test-'));
 try {

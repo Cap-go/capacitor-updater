@@ -118,15 +118,15 @@ public class HttpsOnlyBuiltinMinimumTest {
         updater.versionBuild = "2.0.0";
         CapacitorUpdaterPlugin plugin = new CapacitorUpdaterPlugin();
         plugin.implementation = updater;
-        assertFalse(plugin.previewFallbackMeetsVersionFloor(new BundleInfo("fallback01", "1.9.9", BundleStatus.SUCCESS, new Date(), "c")));
-        assertTrue(plugin.previewFallbackMeetsVersionFloor(new BundleInfo("fallback02", "2.0.0", BundleStatus.SUCCESS, new Date(), "c")));
+        assertFalse(plugin.fallbackMeetsVersionFloor(new BundleInfo("fallback01", "1.9.9", BundleStatus.SUCCESS, new Date(), "c")));
+        assertTrue(plugin.fallbackMeetsVersionFloor(new BundleInfo("fallback02", "2.0.0", BundleStatus.SUCCESS, new Date(), "c")));
         assertTrue(
-            plugin.previewFallbackMeetsVersionFloor(
+            plugin.fallbackMeetsVersionFloor(
                 new BundleInfo(BundleInfo.ID_BUILTIN, "builtin", BundleStatus.SUCCESS, BundleInfo.DOWNLOADED_BUILTIN, "builtin")
             )
         );
         updater.builtinMinimum = false;
-        assertTrue(plugin.previewFallbackMeetsVersionFloor(new BundleInfo("fallback01", "1.9.9", BundleStatus.SUCCESS, new Date(), "c")));
+        assertTrue(plugin.fallbackMeetsVersionFloor(new BundleInfo("fallback01", "1.9.9", BundleStatus.SUCCESS, new Date(), "c")));
     }
 
     @Test
@@ -202,6 +202,14 @@ public class HttpsOnlyBuiltinMinimumTest {
         updater.versionBuild = "2.0.0.4";
         assertThrows(IOException.class, () -> updater.requireVersionNotBelowBuiltin("1.9.9"));
         updater.requireVersionNotBelowBuiltin("2.0.0");
+        // Whitespace is dropped before the digit check, like iOS: padded and plain versions decide the same way.
+        for (final String nativeVersion : new String[] { "2.0.0", " 2.0.0" }) {
+            updater.versionBuild = nativeVersion;
+            assertThrows(IOException.class, () -> updater.requireVersionNotBelowBuiltin("1.9.9"));
+            assertThrows(IOException.class, () -> updater.requireVersionNotBelowBuiltin(" 1.9.9"));
+            updater.requireVersionNotBelowBuiltin("2.0.0");
+            updater.requireVersionNotBelowBuiltin(" 2.0.0");
+        }
     }
 
     @Test

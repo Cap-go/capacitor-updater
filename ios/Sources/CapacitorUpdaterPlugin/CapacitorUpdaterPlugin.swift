@@ -2555,7 +2555,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         let fallback = self.implementation.getPreviewFallbackBundle()
         let usable = fallback.map { !$0.isErrorStatus() && self.implementation.canSet(bundle: $0) } ?? false
         // A native upgrade during preview can leave the fallback below the version floor; never reactivate it.
-        if let fallback, usable, !enforceVersionFloor || self.previewFallbackMeetsVersionFloor(fallback) {
+        if let fallback, usable, !enforceVersionFloor || self.fallbackMeetsVersionFloor(fallback) {
             return fallback
         }
 
@@ -2580,7 +2580,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return nil
     }
 
-    func previewFallbackMeetsVersionFloor(_ fallback: BundleInfo) -> Bool {
+    func fallbackMeetsVersionFloor(_ fallback: BundleInfo) -> Bool {
         if fallback.isBuiltin() {
             return true
         }
@@ -3389,7 +3389,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         // If developer wants to reset to the last successful bundle, and that bundle is not
         // the built-in bundle, set it as the bundle to use and reload.
         if toLastSuccessful && !fallback.isBuiltin() {
-            if self.implementation.canSet(bundle: fallback) {
+            // A last successful bundle below the native version floor cannot be activated: use builtin instead.
+            if self.implementation.canSet(bundle: fallback) && self.fallbackMeetsVersionFloor(fallback) {
                 self.implementation.prepareResetStateForTransition()
                 logger.info("Resetting to: \(fallback.toString())")
                 if self.implementation.set(bundle: fallback) && self.reloadCurrentBundle() {

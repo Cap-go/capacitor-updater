@@ -361,13 +361,24 @@ echo 'UNREACHABLE'
                     if name == 'wait_for_ui_state_with_timeout':
                         self.assertEqual(run.stderr.strip().splitlines()[-1], 'DUMP 20')
 
-    def test_initial_queue_scan_inherits_absolute_deadline(self):
-        """The scenario must reject a late queue observation before attempting a lifecycle transition."""
+    def run_initial_queue_scan_case(self, budget, scroll_early):
+        """Run the edge case with the real scanner and matcher; the queue only shows after the first scroll."""
         fixtures = r'''
 LOST_TRANSITIONS=0
 ACTIVATION_DELAY=0
 android_recovery_deadline=0
-scroll_page_to_top() { SECONDS=$CAPGO_MAESTRO_EDGE_NETWORK_DROP_RECOVERY_WAIT_SECONDS; }
+SCROLLED=0
+# The scroll settles $SCROLL_EARLY seconds before the recovery budget ends.
+scroll_page_to_top() { SECONDS=$((CAPGO_MAESTRO_EDGE_NETWORK_DROP_RECOVERY_WAIT_SECONDS - SCROLL_EARLY)); SCROLLED=1; }
+dump_ui_hierarchy() {
+  if ((activation_at >= 0 && SECONDS >= activation_at)); then
+    echo 'Build label: 2.1.0 | Scenario: edge-deferred | Direct update mode: false | Current bundle source: downloaded | Current bundle version: 2.1.0 | Notify app ready: ok (2.1.0)'
+  elif ((SCROLLED)); then
+    echo 'Build label: builtin | Scenario: edge-deferred | Direct update mode: false | Current bundle source: builtin | Current bundle version: 2.0.0 | Next bundle version: 2.1.0 | Last completed download: 2.1.0'
+  else
+    echo 'Build label: builtin | Scenario: edge-deferred | Direct update mode: false | Current bundle source: builtin | Current bundle version: 2.0.0'
+  fi
+}
 wait_for_ui_state_with_timeout() {
   if [[ "$1" == *'is queued'* ]]; then
     # The relative argument was evaluated before this scheduler pause.
@@ -385,17 +396,31 @@ echo "TRACE $result $backgrounds $successes"
             'wait_for_ui_state_with_timeout()', 'scan_ui_state()', 1,
         )
         script = '\n'.join([
-            HARNESS, budget_functions(), scanner, shell_function('run_edge_case_once'), fixtures,
+            HARNESS, budget_functions(), shell_function('hierarchy_contains_all_fragments'), scanner,
+            shell_function('run_edge_case_once'), fixtures,
         ])
+        run = subprocess.run(
+            ['/bin/bash'], input=script, text=True, capture_output=True, timeout=10,
+            env={
+                **os.environ, 'CAPGO_MAESTRO_EDGE_NETWORK_DROP_RECOVERY_WAIT_SECONDS': str(budget),
+                'SCROLL_EARLY': str(scroll_early),
+            },
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        return next(line for line in run.stdout.splitlines() if line.startswith('TRACE ')).split()[1:]
+
+    def test_initial_queue_scan_inherits_absolute_deadline(self):
+        """The scenario must reject a queue first observed at the deadline before attempting a lifecycle transition."""
         for budget in [30, 90]:
             with self.subTest(budget=budget):
-                run = subprocess.run(
-                    ['/bin/bash'], input=script, text=True, capture_output=True, timeout=10,
-                    env={**os.environ, 'CAPGO_MAESTRO_EDGE_NETWORK_DROP_RECOVERY_WAIT_SECONDS': str(budget)},
-                )
-                self.assertEqual(run.returncode, 0, run.stderr)
-                trace = next(line for line in run.stdout.splitlines() if line.startswith('TRACE '))
-                self.assertEqual(trace, 'TRACE 1 0 0')
+                self.assertEqual(self.run_initial_queue_scan_case(budget, 0), ['1', '0', '0'])
+
+    def test_initial_queue_scan_accepts_a_queue_seen_just_before_the_deadline(self):
+        """Control: the same queue seen one second earlier is accepted and the runner sends the app HOME."""
+        for budget in [30, 90]:
+            with self.subTest(budget=budget):
+                result, backgrounds, _ = self.run_initial_queue_scan_case(budget, 1)
+                self.assertGreaterEqual(int(backgrounds), 1, (result, backgrounds))
 
     def run_lifecycle_case(self, deadline, home=0, start=0, ready=True, fail_start=False, cold=False,
                            routing_device_state=None):

@@ -798,18 +798,27 @@ public class Http3Test {
         call.start(mock(UrlRequest.class));
         UrlRequest otherRequest = mock(UrlRequest.class);
         UrlResponseInfo otherInfo = info();
+        AtomicReference<Thread> racerRef = new AtomicReference<>();
+        AtomicBoolean heldMonitor = new AtomicBoolean();
+        AtomicBoolean racerBlocked = new AtomicBoolean();
+        AtomicBoolean published = new AtomicBoolean();
         onNextNanoTime.set(() -> {
+            // The wait start is read while next() holds the liveness monitor.
+            heldMonitor.set(Thread.holdsLock(liveness));
             // Another request on the same host publishes 1 ms after the wait start was read.
             Thread racer = new Thread(() -> {
                 fake.advance(1);
                 other.onResponseStarted(otherRequest, otherInfo);
+                published.set(true);
             });
+            racerRef.set(racer);
             racer.start();
-            try {
-                racer.join(200);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
+            // Wait until the racer is parked on the monitor, so its callback is ordered after the wait start.
+            long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (racer.getState() != Thread.State.BLOCKED && racer.isAlive() && System.nanoTime() - until < 0) {
+                Thread.onSpinWait();
             }
+            racerBlocked.set(racer.getState() == Thread.State.BLOCKED);
         });
         try {
             call.awaitResponse(3000);
@@ -817,6 +826,12 @@ public class Http3Test {
         } catch (SocketTimeoutException expected) {
             assertTrue("the warm verdict uses activity from before the wait", expected instanceof Http3.EngineStalledException);
         }
+        assertTrue("the wait start is read under the liveness monitor", heldMonitor.get());
+        assertTrue("the racing callback waited for the monitor", racerBlocked.get());
+        Thread racer = racerRef.get();
+        racer.join(5000);
+        assertFalse(racer.isAlive());
+        assertTrue("the racing callback published once the monitor was released", published.get());
     }
 
     @Test

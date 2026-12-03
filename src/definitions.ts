@@ -77,7 +77,8 @@ declare module '@capacitor/cli' {
        *
        * Instant apply modes (`"atInstall"`, `"onLaunch"`, `"always"`) apply while the user is waiting.
        * Upload with `npx @capgo/cli@latest bundle upload --delta` so only changed files download. A full zip upload slows the user experience.
-       * These modes require `autoSplashscreen: true` and `@capacitor/splash-screen` installed with `launchAutoHide: false`.
+       * They apply without `autoSplashscreen`, but `autoSplashscreen: true` (with `@capacitor/splash-screen` installed and
+       * `launchAutoHide: false`) is recommended so the splash screen covers the wait and hides itself afterwards.
        *
        * Only available for Android and iOS.
        *
@@ -165,8 +166,10 @@ declare module '@capacitor/cli' {
       version?: string;
 
       /**
-       * Automatically hide the splashscreen after instant apply updates finish, or when no update is needed.
-       * Required when using the instant apply {@link autoUpdate} modes (`"atInstall"`, `"onLaunch"`, `"always"`).
+       * Let the plugin handle the splashscreen: keep it up while an instant apply update runs, then hide it when the
+       * update finishes, when no update is needed, or after {@link autoSplashscreenTimeout}. It controls splash handling
+       * only, not whether an update applies immediately (that is {@link autoUpdate}); it is recommended with the instant
+       * apply modes (`"atInstall"`, `"onLaunch"`, `"always"`) so users do not see the app reload.
        * `@capacitor/splash-screen` must be installed and configured with `launchAutoHide: false`.
        * This removes the need to manually listen for appReady events and call SplashScreen.hide().
        *
@@ -349,9 +352,12 @@ declare module '@capacitor/cli' {
        * Refuse to download or install a bundle whose version is lower than the native app version
        * (`version` config override, else `CFBundleShortVersionString` / `versionName`). This is the on-device
        * counterpart of the Capgo channel setting "disable auto update under native" and protects against a
-       * replayed old update response rolling the app back below its store version. Only the numeric
-       * `major.minor.patch` part is compared (a `1.2.3-beta.1` bundle is accepted on native `1.2.3`), and
-       * versions that do not parse as semver skip the check. Rejections are reported as the
+       * replayed old update response rolling the app back below its store version. This is not strict semver
+       * validation: both versions are read as a numeric core, ignoring whitespace and `+build` metadata, cutting the
+       * prerelease at the first `-`, and taking the leading digits of the first three dot-separated parts (missing or
+       * non-numeric parts count as `0`, extra parts are ignored). So a `1.2.3-beta.1` bundle is accepted on native
+       * `1.2.3`, `1.2.preview` is read as `1.2.0`, and native `2.0.0.4` compares as `2.0.0`. Only a version that does
+       * not start with a digit (after whitespace is removed) skips the check. Rejections are reported as the
        * `version_below_native` stat. Set it to `false` if you version web bundles independently of the native
        * app (for example native `2.0.0` with bundle `1.4.7`). The default was `false` before 9.0.0.
        *
@@ -2042,7 +2048,9 @@ export interface ChannelPrivateEvent {
  * - `downloadComplete`: a bundle download finished.
  * - `downloadFailed`: a bundle download or update check failed.
  * - `breakingAvailable`: the backend blocked an update as incompatible with the current native app.
- * - `updateFailed`: a bundle failed to install at the next app start and was rolled back.
+ * - `updateFailed`: a bundle failed its readiness check (no `notifyAppReady()` in time) and was rolled back. This happens
+ *   at the next app start or after an in-session reload (for example `set()`, `next()` applied on background, or an
+ *   instant apply update).
  * - `set`: a bundle was applied. Retained natively until a listener consumes it.
  * - `setNext`: a bundle was queued as the next bundle to install.
  * - `appReloaded`: the app reloaded.

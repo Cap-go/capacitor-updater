@@ -867,7 +867,8 @@ public class CapacitorUpdaterUnitTest {
         final List<BundleStatus> savedStatuses = new ArrayList<>();
 
         RevertStatusCapgoUpdater() {
-            super(null);
+            // Reset now checks the version floor, which logs unparseable native versions.
+            super(mock(Logger.class));
         }
 
         @Override
@@ -2859,6 +2860,33 @@ public class CapacitorUpdaterUnitTest {
             assertTrue(updater.finalizeResetTransitionCalled);
             assertEquals("1.0.0", updater.finalizeResetTransitionPreviousBundleName);
             assertFalse(updater.finalizeResetTransitionInternal);
+            assertEquals(0, updater.restoreResetStateCalls);
+        }
+    }
+
+    @Test
+    public void testResetToLastSuccessfulBelowNativeFloorFallsBackToBuiltin() throws Exception {
+        try (
+            MockedStatic<Looper> looperMock = mockStatic(Looper.class);
+            MockedConstruction<Handler> ignored = mockConstruction(Handler.class)
+        ) {
+            looperMock.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+
+            final ReloadBypassCapacitorUpdaterPlugin plugin = new ReloadBypassCapacitorUpdaterPlugin();
+            final ResetTrackingCapgoUpdater updater = new ResetTrackingCapgoUpdater();
+            // A native upgrade to 2.0.0 left a 1.5.0 last successful bundle behind.
+            updater.versionBuild = "2.0.0";
+            updater.fallbackBundle = new BundleInfo("fallback-id", "1.5.0", BundleStatus.SUCCESS, new Date(), "fallback");
+
+            plugin.implementation = updater;
+            plugin.setLoggerForTesting(mock(Logger.class));
+
+            final boolean result = invokePrivateResetMethod(plugin, true, false);
+
+            assertTrue(result);
+            assertEquals(0, updater.setCalls);
+            assertTrue(updater.prepareResetStateForTransitionCalled);
+            assertTrue(updater.finalizeResetTransitionCalled);
             assertEquals(0, updater.restoreResetStateCalls);
         }
     }

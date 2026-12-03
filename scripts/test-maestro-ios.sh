@@ -316,8 +316,10 @@ fi
 
 cd "$ROOT_DIR"
 
-rm -rf "$RESULTS_DIR"
+# Clear only what this runner writes: a caller may stage files here, such as the
+# app bundle used with CAPGO_MAESTRO_SKIP_BUILD=1.
 mkdir -p "$ARTIFACT_DIR" "$RESULTS_DIR"
+rm -rf "$RESULTS_DIR"/attempt-* "$SERVER_LOG_PATH" "$RESULTS_DIR/runner-metadata.txt"
 printf 'scenario=%s\n' "$SCENARIO_ID" >"$RESULTS_DIR/runner-metadata.txt"
 
 xcrun simctl boot "$SIMULATOR_ID" >/dev/null 2>&1 || true
