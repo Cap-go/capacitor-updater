@@ -375,6 +375,12 @@ async function handleControlState(requestUrl) {
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
 
+  // delayMs holds the response, so a Maestro script can let the app settle without a sleep or a busy loop.
+  const delayMs = Math.min(Number(requestUrl.searchParams.get('delayMs')) || 0, MAX_STATE_WAIT_MS);
+  if (delayMs > 0) {
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+  }
+
   const debugState = scenarioDebugState.get(scenario.id) ?? createScenarioDebugState();
 
   return jsonResponse({

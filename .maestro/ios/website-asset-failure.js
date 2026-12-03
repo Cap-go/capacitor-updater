@@ -18,4 +18,8 @@ while (failures < 1 && Date.now() < deadline) {
 if (failures < 1) {
   throw new Error(`The website crawl never requested the missing asset. Last fake server state: ${lastState}`);
 }
+// A required asset's 404 aborts the crawl at once (no further fetch) and the check then only discards its
+// staging folder and reports downloadFailed, so a few seconds cover it before the flow stops the app. The app
+// has no reliable marker for this: its downloadFailed listener may attach after an early failure.
+http.get(`${HOST_SERVER_URL}/api/control/state?scenario=website-fail&delayMs=5000`);
 output.websiteAssetFailures = failures;
