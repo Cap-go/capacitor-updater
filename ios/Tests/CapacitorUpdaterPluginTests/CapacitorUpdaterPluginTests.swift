@@ -3276,6 +3276,32 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertEqual(setBundleVersions.count, 1)
     }
 
+    func testDirectUpdateIsSupersededByBackgroundInstallDuringItsReload() throws {
+        let (testPlugin, implementation) = try makeSplashTimeoutPlugin()
+        defer { testPlugin.onReload = nil; clearDelayStorage() }
+        let builtin = implementation.builtinBundleValue
+        let directVersion = try XCTUnwrap(implementation.downloadedBundleValue?.getVersionName())
+        var backgroundInstalled = false
+        testPlugin.onReload = {
+            guard !backgroundInstalled else {
+                return
+            }
+            backgroundInstalled = true
+            // While the direct update reloads, the app goes to background and installs a queued bundle.
+            _ = implementation.setNextBundle(next: BundleInfo.ID_BUILTIN)
+            XCTAssertTrue(testPlugin.installNextForTesting())
+        }
+
+        testPlugin.backgroundDownload()
+
+        XCTAssertTrue(backgroundInstalled)
+        XCTAssertEqual(implementation.currentBundleValue.getId(), builtin.getId())
+        let setBundleVersions = testPlugin.notifiedEvents
+            .filter { $0.name == "set" }
+            .compactMap { ($0.data?["bundle"] as? [String: Any])?["version"] as? String }
+        XCTAssertFalse(setBundleVersions.contains(directVersion))
+    }
+
     func testDirectUpdateIgnoresRejectedNextDuringReload() throws {
         let (testPlugin, implementation) = try makeSplashTimeoutPlugin()
         defer { testPlugin.onReload = nil; clearDelayStorage() }
@@ -5319,8 +5345,9 @@ class CapacitorUpdaterTests: XCTestCase {
 
         testPlugin.backgroundDownload()
         XCTAssertEqual(backgroundLookupStarted.wait(timeout: .now() + 5.0), .success)
-        // Either the background check waits behind JS manifest A, or JS waits behind manifest B.
-        XCTAssertEqual(waiterJoined.wait(timeout: .now() + 5.0), .success)
+        // Usually one download waits behind the other, but they may also serialize without overlapping
+        // (the background check finishes B before JS takes the slot), so a waiter is not required.
+        _ = waiterJoined.wait(timeout: .now() + 2.0)
         allowJsFinish.signal()
         wait(for: [bgFinished, jsDone], timeout: 5.0)
 

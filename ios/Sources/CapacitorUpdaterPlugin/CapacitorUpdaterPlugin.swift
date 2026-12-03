@@ -5054,6 +5054,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         )
     }
 
+    func installNextForTesting() -> Bool {
+        self.installNext()
+    }
+
     func setAutoUpdateModeForTesting(_ autoUpdateMode: String) {
         self.autoUpdateMode = Self.normalizedAutoUpdateMode(autoUpdateMode)
         self.autoUpdate = Self.isAutoUpdateModeEnabled(self.autoUpdateMode)
@@ -5883,6 +5887,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             logger.info("Update delayed until delay conditions met")
             return false
         }
+        // Decide and activate under nextBundleLock, like set(), so a concurrent direct update sees this
+        // activation through activeBundleGeneration. The reload runs after releasing the lock.
+        self.nextBundleLock.lock()
         let current: BundleInfo = self.implementation.getCurrentBundle()
         let next: BundleInfo? = self.implementation.getNextBundle()
 
@@ -5890,9 +5897,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             logger.info("Next bundle is: \(next!.toString())")
             let resetState = self.implementation.captureResetState()
             guard self.implementation.set(bundle: next!) else {
+                self.nextBundleLock.unlock()
                 logger.error("Update to bundle: \(next!.toString()) Failed!")
                 return false
             }
+            self.activeBundleGeneration &+= 1
+            self.nextBundleLock.unlock()
             guard self._reload() else {
                 // Built-in `set` may reset fallback/next; restore the full pre-install state for retry.
                 self.implementation.restoreResetState(resetState)
@@ -5904,6 +5914,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             _ = self.implementation.setNextBundle(next: Optional<String>.none)
             return true
         }
+        self.nextBundleLock.unlock()
         return false
     }
 
