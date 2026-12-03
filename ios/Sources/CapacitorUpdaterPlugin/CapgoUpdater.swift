@@ -3551,14 +3551,30 @@ import UIKit
         let currentBundlePath: String
         let fallbackBundleId: String
         let nextBundleId: String?
+        /// App ID a Website Live queue of `nextBundleId` was bound to, or nil for any other queue.
+        var nextWebsiteAppId: String?
     }
 
     func captureResetState() -> ResetState {
-        ResetState(
+        websiteQueueLock.lock()
+        defer { websiteQueueLock.unlock() }
+        let nextBundleId = UserDefaults.standard.string(forKey: self.NEXT_VERSION)
+        return ResetState(
             currentBundlePath: UserDefaults.standard.string(forKey: self.CAP_SERVER_PATH) ?? self.DEFAULT_FOLDER,
             fallbackBundleId: UserDefaults.standard.string(forKey: self.FALLBACK_VERSION) ?? BundleInfo.ID_BUILTIN,
-            nextBundleId: UserDefaults.standard.string(forKey: self.NEXT_VERSION)
+            nextBundleId: nextBundleId,
+            nextWebsiteAppId: self.getQueuedWebsiteAppId(id: nextBundleId)
         )
+    }
+
+    /// The queued next bundle and the app ID Website Live bound it to (nil for other queues), read together.
+    func getQueuedNextBundle() -> (bundle: BundleInfo?, websiteAppId: String?) {
+        websiteQueueLock.lock()
+        defer { websiteQueueLock.unlock() }
+        guard let next = self.getNextBundle(), !next.isUnknown() else {
+            return (nil, nil)
+        }
+        return (next, self.getQueuedWebsiteAppId(id: next.getId()))
     }
 
     func restoreResetState(_ state: ResetState) {
@@ -3574,6 +3590,14 @@ import UIKit
             UserDefaults.standard.set(nextBundleId, forKey: self.NEXT_VERSION)
         } else {
             UserDefaults.standard.removeObject(forKey: self.NEXT_VERSION)
+        }
+        // The restored queue keeps exactly the Website Live provenance it was captured with.
+        if let nextBundleId = state.nextBundleId, !nextBundleId.isEmpty, let websiteAppId = state.nextWebsiteAppId {
+            UserDefaults.standard.set(nextBundleId, forKey: self.nextVersionWebsiteIdKey)
+            UserDefaults.standard.set(websiteAppId, forKey: self.nextVersionWebsiteAppIdKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: self.nextVersionWebsiteIdKey)
+            UserDefaults.standard.removeObject(forKey: self.nextVersionWebsiteAppIdKey)
         }
         UserDefaults.standard.synchronize()
         websiteQueueLock.unlock()
@@ -4668,6 +4692,8 @@ import UIKit
         guard let nextId: String = next else {
             websiteQueueLock.lock()
             UserDefaults.standard.removeObject(forKey: self.NEXT_VERSION)
+            UserDefaults.standard.removeObject(forKey: self.nextVersionWebsiteIdKey)
+            UserDefaults.standard.removeObject(forKey: self.nextVersionWebsiteAppIdKey)
             UserDefaults.standard.synchronize()
             websiteQueueLock.unlock()
             return false

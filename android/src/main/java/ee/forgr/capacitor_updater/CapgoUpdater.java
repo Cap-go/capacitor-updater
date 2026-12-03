@@ -3072,20 +3072,55 @@ public class CapgoUpdater {
         final String currentBundlePath;
         final String fallbackBundleId;
         final String nextBundleId;
+        /** App ID a Website Live queue of {@link #nextBundleId} was bound to, or null for any other queue. */
+        final String nextWebsiteAppId;
 
         ResetState(final String currentBundlePath, final String fallbackBundleId, final String nextBundleId) {
+            this(currentBundlePath, fallbackBundleId, nextBundleId, null);
+        }
+
+        ResetState(
+            final String currentBundlePath,
+            final String fallbackBundleId,
+            final String nextBundleId,
+            final String nextWebsiteAppId
+        ) {
             this.currentBundlePath = currentBundlePath;
             this.fallbackBundleId = fallbackBundleId;
             this.nextBundleId = nextBundleId;
+            this.nextWebsiteAppId = nextBundleId == null ? null : nextWebsiteAppId;
         }
     }
 
     ResetState captureResetState() {
-        return new ResetState(
-            this.getCurrentBundlePath(),
-            this.prefs.getString(FALLBACK_VERSION, BundleInfo.ID_BUILTIN),
-            this.prefs.getString(NEXT_VERSION, null)
-        );
+        synchronized (nextBundleLock) {
+            final String nextBundleId = this.prefs.getString(NEXT_VERSION, null);
+            return new ResetState(
+                this.getCurrentBundlePath(),
+                this.prefs.getString(FALLBACK_VERSION, BundleInfo.ID_BUILTIN),
+                nextBundleId,
+                this.getQueuedWebsiteAppId(nextBundleId)
+            );
+        }
+    }
+
+    /** The queued next bundle and the app ID Website Live bound it to (null for other queues), read together. */
+    static final class QueuedNextBundle {
+
+        final BundleInfo bundle;
+        final String websiteAppId;
+
+        QueuedNextBundle(final BundleInfo bundle, final String websiteAppId) {
+            this.bundle = bundle;
+            this.websiteAppId = websiteAppId;
+        }
+    }
+
+    QueuedNextBundle getQueuedNextBundle() {
+        synchronized (nextBundleLock) {
+            final BundleInfo next = this.getNextBundle();
+            return new QueuedNextBundle(next, next == null ? null : this.getQueuedWebsiteAppId(next.getId()));
+        }
     }
 
     void restoreResetState(final ResetState state) {
@@ -3106,8 +3141,9 @@ public class CapgoUpdater {
             final ResetState target = targetAvailable ? state : new ResetState("public", BundleInfo.ID_BUILTIN, state.nextBundleId);
             synchronized (nextBundleLock) {
                 final BundleInfo next = this.getNextBundle();
+                final String nextId = next == null ? null : next.getId();
                 this.restoreResetState(
-                    new ResetState(target.currentBundlePath, target.fallbackBundleId, next == null ? null : next.getId())
+                    new ResetState(target.currentBundlePath, target.fallbackBundleId, nextId, this.getQueuedWebsiteAppId(nextId))
                 );
             }
         }
@@ -3123,6 +3159,14 @@ public class CapgoUpdater {
                 this.editor.remove(NEXT_VERSION);
             } else {
                 this.editor.putString(NEXT_VERSION, state.nextBundleId);
+            }
+            // The restored queue keeps exactly the Website Live provenance it was captured with.
+            if (state.nextWebsiteAppId != null && state.nextBundleId != null && !state.nextBundleId.isEmpty()) {
+                this.editor.putString(NEXT_VERSION_WEBSITE_ID, state.nextBundleId);
+                this.editor.putString(NEXT_VERSION_WEBSITE_APP_ID, state.nextWebsiteAppId);
+            } else {
+                this.editor.remove(NEXT_VERSION_WEBSITE_ID);
+                this.editor.remove(NEXT_VERSION_WEBSITE_APP_ID);
             }
             this.editor.commit();
         }
@@ -5240,6 +5284,8 @@ public class CapgoUpdater {
             }
             if (next == null) {
                 this.editor.remove(NEXT_VERSION);
+                this.editor.remove(NEXT_VERSION_WEBSITE_ID);
+                this.editor.remove(NEXT_VERSION_WEBSITE_APP_ID);
             } else {
                 final BundleInfo newBundle = this.getBundleInfo(next);
                 if (!newBundle.isBuiltin() && !this.bundleExists(next)) {

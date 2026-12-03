@@ -151,6 +151,34 @@ public class WebsiteBundleActivationTest {
     }
 
     @Test
+    public void resetStateKeepsTheWebsiteProvenanceOfTheQueueItRestores() throws Exception {
+        final CapgoUpdater updater = updater(new ConcurrentHashMap<>());
+        bundle(updater, "webK000001", "web-kkkkkkkkkkkk", BundleStatus.PENDING, true);
+
+        assertTrue(updater.setWebsiteNextBundle("webK000001", false, "app.a"));
+        final CapgoUpdater.QueuedNextBundle queued = updater.getQueuedNextBundle();
+        assertEquals("webK000001", queued.bundle.getId());
+        assertEquals("app.a", queued.websiteAppId);
+        final CapgoUpdater.ResetState websiteState = updater.captureResetState();
+        assertEquals("app.a", websiteState.nextWebsiteAppId);
+
+        // A manual queue of the same id captured during a reset is restored as manual, not as app.a's crawl.
+        assertTrue(updater.setNextBundle("webK000001"));
+        final CapgoUpdater.ResetState manualState = updater.captureResetState();
+        assertNull(manualState.nextWebsiteAppId);
+        updater.restoreResetStateRollbackTargets(websiteState);
+        assertEquals("app.a", updater.getQueuedWebsiteAppId("webK000001"));
+        updater.restoreResetStateRollbackTargets(manualState);
+        assertNull(updater.getQueuedWebsiteAppId("webK000001"));
+        assertNull(updater.getQueuedNextBundle().websiteAppId);
+
+        // Clearing the queue clears its provenance too.
+        assertTrue(updater.setWebsiteNextBundle("webK000001", false, "app.a"));
+        updater.setNextBundle(null);
+        assertNull(updater.getQueuedNextBundle().bundle);
+    }
+
+    @Test
     public void rollbackPagePathMustExistInTheTargetBundle() {
         final Set<String> files = Set.of("index.html", "new.html", "docs/index.html", "assets/app.js");
         assertTrue(CapacitorUpdaterPlugin.pagePathExists("/", files::contains));

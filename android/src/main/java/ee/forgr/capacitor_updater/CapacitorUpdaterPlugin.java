@@ -3920,6 +3920,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
         startNewThread(() -> {
             try {
                 final BundleInfo current = this.implementation.getCurrentBundle();
+                // A Website Live bundle queued for another app ID (setAppId() changed it since) must not activate.
+                this.implementation.discardForeignWebsiteNextBundle(this.implementation.appId);
                 final BundleInfo next = this.implementation.getNextBundle();
 
                 if (!this.isPreviewSessionStateActive() && next != null && !next.isErrorStatus() && !next.getId().equals(current.getId())) {
@@ -4056,16 +4058,17 @@ public class CapacitorUpdaterPlugin extends Plugin {
             return false;
         }
 
-        final BundleInfo previousNext = this.implementation.getNextBundle();
+        // The bundle and its Website Live provenance are read together, so a concurrent next() cannot pair them wrongly.
+        final CapgoUpdater.QueuedNextBundle queuedNext = this.implementation.getQueuedNextBundle();
+        final BundleInfo previousNext = queuedNext.bundle;
         this.editor.remove(PREVIEW_PREVIOUS_NEXT_WEBSITE_APP_ID_PREF_KEY);
         if (previousNext == null || previousNext.isDeleted() || previousNext.isErrorStatus()) {
             this.editor.remove(PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY);
         } else {
             this.editor.putString(PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY, previousNext.getId());
             // Keep a Website Live queue bound to its app ID across the preview session.
-            final String websiteAppId = this.implementation.getQueuedWebsiteAppId(previousNext.getId());
-            if (websiteAppId != null) {
-                this.editor.putString(PREVIEW_PREVIOUS_NEXT_WEBSITE_APP_ID_PREF_KEY, websiteAppId);
+            if (queuedNext.websiteAppId != null) {
+                this.editor.putString(PREVIEW_PREVIOUS_NEXT_WEBSITE_APP_ID_PREF_KEY, queuedNext.websiteAppId);
             }
         }
 
@@ -5207,6 +5210,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private boolean performResetBody(final Boolean toLastSuccessful, final Boolean usePendingBundle, final boolean internal) {
         this.reloadSupersededByPageReplacement.set(false);
         final BundleInfo fallback = this.implementation.getFallbackBundle();
+        if (Boolean.TRUE.equals(usePendingBundle)) {
+            // A Website Live bundle queued for another app ID (setAppId() changed it since) must not activate.
+            this.implementation.discardForeignWebsiteNextBundle(this.implementation.appId);
+        }
         final BundleInfo pending = this.implementation.getNextBundle();
         final CapgoUpdater.ResetState previousState = this.implementation.captureResetState();
         final String previousBundleName = this.implementation.getCurrentBundle().getVersionName();

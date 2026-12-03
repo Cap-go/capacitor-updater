@@ -1992,6 +1992,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
     @objc func reload(_ call: CAPPluginCall) {
         let current: BundleInfo = self.implementation.getCurrentBundle()
+        // A Website Live bundle queued for another app ID (setAppId changed it since) must not activate.
+        self.implementation.discardForeignWebsiteNextBundle(appId: self.implementation.appId)
         let next: BundleInfo? = self.implementation.getNextBundle()
 
         if !self.isPreviewSessionStateActive(),
@@ -2177,12 +2179,14 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
 
         UserDefaults.standard.removeObject(forKey: self.previewPreviousNextWebsiteAppIdDefaultsKey)
-        if let previousNext = self.implementation.getNextBundle(),
+        // The bundle and its Website Live provenance are read together, so a concurrent next() cannot pair them wrongly.
+        let queuedNext = self.implementation.getQueuedNextBundle()
+        if let previousNext = queuedNext.bundle,
            !previousNext.isDeleted(),
            !previousNext.isErrorStatus() {
             UserDefaults.standard.set(previousNext.getId(), forKey: self.previewPreviousNextBundleDefaultsKey)
             // Keep a Website Live queue bound to its app ID across the preview session.
-            if let websiteAppId = self.implementation.getQueuedWebsiteAppId(id: previousNext.getId()) {
+            if let websiteAppId = queuedNext.websiteAppId {
                 UserDefaults.standard.set(websiteAppId, forKey: self.previewPreviousNextWebsiteAppIdDefaultsKey)
             }
         } else {
@@ -3420,6 +3424,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         guard self.canPerformResetTransition() else { return false }
 
         let fallback: BundleInfo = self.implementation.getFallbackBundle()
+        if usePendingBundle {
+            // A Website Live bundle queued for another app ID (setAppId changed it since) must not activate.
+            self.implementation.discardForeignWebsiteNextBundle(appId: self.implementation.appId)
+        }
         let pending: BundleInfo? = self.implementation.getNextBundle()
         let previousState = self.implementation.captureResetState()
         let previousBundleName = self.implementation.getCurrentBundle().getVersionName()

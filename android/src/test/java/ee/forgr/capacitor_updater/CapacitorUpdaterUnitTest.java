@@ -6681,6 +6681,23 @@ public class CapacitorUpdaterUnitTest {
     }
 
     @Test
+    public void testResetToPendingDoesNotActivateAWebsiteBundleQueuedForAnotherAppId() throws Exception {
+        try (MockedStatic<Looper> looperMock = mockStatic(Looper.class)) {
+            looperMock.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+            final CapgoUpdater updater = persistentQueuedInstallUpdater();
+            updater.appId = "app.a";
+            assertTrue(updater.set("bundleA001"));
+            assertTrue(updater.setWebsiteNextBundle("bundleB002", false, "app.a"));
+            final QueuedInstallPlugin plugin = queuedInstallPlugin(updater, new ArrayList<>());
+            // setAppId("app.b"), then reset({ usePendingBundle: true }) before any background install.
+            updater.appId = "app.b";
+            assertFalse(invokePrivateResetMethod(plugin, false, true));
+            assertNull(updater.getNextBundle());
+            assertEquals("bundleA001", updater.getCurrentBundle().getId());
+        }
+    }
+
+    @Test
     public void testClaimedWebsiteBundleKeepsItsAppIdAfterANewerBundleIsQueued() throws Exception {
         try (MockedStatic<Looper> looperMock = mockStatic(Looper.class)) {
             looperMock.when(Looper::getMainLooper).thenReturn(mock(Looper.class));

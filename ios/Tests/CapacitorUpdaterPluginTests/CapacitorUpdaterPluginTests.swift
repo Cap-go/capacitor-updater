@@ -4033,6 +4033,43 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertEqual(staged, 2)
     }
 
+    func testResetStateKeepsTheWebsiteProvenanceOfTheQueueItRestores() throws {
+        let ids = ["webTestK01"]
+        let previousNext = implementation.getNextBundle()
+        removeWebsiteBundles(ids)
+        defer {
+            _ = implementation.setNextBundle(next: Optional<String>.none)
+            removeWebsiteBundles(ids)
+            if let previousNext, !previousNext.isUnknown() {
+                _ = implementation.setNextBundle(next: previousNext.getId())
+            }
+        }
+        try saveWebsiteBundle("webTestK01", version: "web-kkkkkkkkkkkk", status: .PENDING, files: true)
+
+        XCTAssertTrue(implementation.setWebsiteNextBundle(next: "webTestK01", appId: "app.a"))
+        let queued = implementation.getQueuedNextBundle()
+        XCTAssertEqual(queued.bundle?.getId(), "webTestK01")
+        XCTAssertEqual(queued.websiteAppId, "app.a")
+        let websiteState = implementation.captureResetState()
+        XCTAssertEqual(websiteState.nextWebsiteAppId, "app.a")
+
+        // A manual queue of the same id captured during a reset is restored as manual, not as app.a's crawl.
+        XCTAssertTrue(implementation.setNextBundle(next: "webTestK01"))
+        let manualState = implementation.captureResetState()
+        XCTAssertNil(manualState.nextWebsiteAppId)
+        implementation.restoreResetState(websiteState)
+        XCTAssertEqual(implementation.getQueuedWebsiteAppId(id: "webTestK01"), "app.a")
+        implementation.restoreResetState(manualState)
+        XCTAssertNil(implementation.getQueuedWebsiteAppId(id: "webTestK01"))
+        XCTAssertNil(implementation.getQueuedNextBundle().websiteAppId)
+
+        // Clearing the queue clears its provenance too.
+        XCTAssertTrue(implementation.setWebsiteNextBundle(next: "webTestK01", appId: "app.a"))
+        _ = implementation.setNextBundle(next: Optional<String>.none)
+        XCTAssertNil(UserDefaults.standard.string(forKey: "nextVersionWebsiteId"))
+        XCTAssertNil(implementation.getQueuedNextBundle().bundle)
+    }
+
     func testWebsiteQueueIsNeverStagedWithoutItsProvenance() throws {
         let ids = ["webTestJ01"]
         let previousNext = implementation.getNextBundle()
