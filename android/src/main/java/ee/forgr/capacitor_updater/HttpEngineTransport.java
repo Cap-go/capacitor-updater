@@ -405,7 +405,16 @@ final class HttpEngineTransport implements Http3.Transport {
         @Nullable
         private Object next(long timeoutMs, boolean waitingForHeaders) throws IOException {
             Clock clock = liveness.clock;
-            long start = clock.nanoTime();
+            long start;
+            synchronized (liveness) {
+                start = clock.nanoTime();
+                // Decide the first hop's warmth with its boundary, under the lock: a mark from another request on this
+                // host between the two would otherwise replace the earlier activity the verdict needs. A followed
+                // redirect was already decided when it arrived.
+                if (!redirected) {
+                    decideHopWarmth(start);
+                }
+            }
             long deadline = timeoutMs > 0 ? start + TimeUnit.MILLISECONDS.toNanos(timeoutMs) : Long.MAX_VALUE;
             try {
                 while (true) {

@@ -124,6 +124,37 @@ function exercise(
       step(command, file);
     }
   }
+  /** Maestro 2.4.0 stops a running app before launching it unless stopApp is false. */
+  function launchApp(value) {
+    if (!launched) {
+      launched = true;
+    } else if (value?.stopApp === false && processAlive) {
+      resumes += 1;
+    } else if (value?.stopApp === false) {
+      // The app exited after Home: Maestro starts a new process, which applies the persisted queue at startup.
+      startNewProcess();
+    } else {
+      coldLaunches += 1;
+      startNewProcess();
+      // An applied bundle persists across a relaunch; otherwise the relaunch is the failed-check retry.
+      if (!state.startsWith('applied')) state = afterRetry;
+    }
+  }
+  /** Interpret the one supported form instead of executing flow text: output.<name> = /<regex>/.exec(...)[1]. */
+  function evalScript(value) {
+    const parts = /^\$\{output\.(\w+) = \/(.+)\/\.exec\(maestro\.copiedText\)\[1\]\}$/.exec(value);
+    assert.ok(parts, `Unsupported evalScript: ${value}`);
+    const match = new RegExp(parts[2]).exec(copiedText);
+    // Maestro's script fails on a null match, which fails the flow.
+    assert.ok(match, `Unmatched state: ${state} (evalScript found no match)`);
+    output[parts[1]] = match[1];
+  }
+  function pressHome(value) {
+    assert.equal(value, 'Home');
+    backgrounds += 1;
+    if (state === 'queued') state = afterBackground;
+    if (processDiesOnHome) processAlive = false;
+  }
   /** Apply one YAML command using the simulator's launch and queue transitions. */
   function step(command, file) {
     const [name, value] = typeof command === 'string' ? [command] : Object.entries(command)[0];
@@ -132,40 +163,17 @@ function exercise(
         processAlive = false;
         break;
       case 'launchApp':
-        // Maestro 2.4.0 stops a running app before launching it unless stopApp is false.
-        if (!launched) {
-          launched = true;
-        } else if (value?.stopApp === false && processAlive) {
-          resumes += 1;
-        } else if (value?.stopApp === false) {
-          // The app exited after Home: Maestro starts a new process, which applies the persisted queue at startup.
-          startNewProcess();
-        } else {
-          coldLaunches += 1;
-          startNewProcess();
-          // An applied bundle persists across a relaunch; otherwise the relaunch is the failed-check retry.
-          if (!state.startsWith('applied')) state = afterRetry;
-        }
+        launchApp(value);
         break;
       case 'copyTextFrom':
         assert.equal(value.id, 'e2e-summary');
         copiedText = screen();
         break;
-      case 'evalScript': {
-        // Interpret the one supported form instead of executing flow text: output.<name> = /<regex>/.exec(...)[1].
-        const parts = /^\$\{output\.(\w+) = \/(.+)\/\.exec\(maestro\.copiedText\)\[1\]\}$/.exec(value);
-        assert.ok(parts, `Unsupported evalScript: ${value}`);
-        const match = new RegExp(parts[2]).exec(copiedText);
-        // Maestro's script fails on a null match, which fails the flow.
-        assert.ok(match, `Unmatched state: ${state} (evalScript found no match)`);
-        output[parts[1]] = match[1];
+      case 'evalScript':
+        evalScript(value);
         break;
-      }
       case 'pressKey':
-        assert.equal(value, 'Home');
-        backgrounds += 1;
-        if (state === 'queued') state = afterBackground;
-        if (processDiesOnHome) processAlive = false;
+        pressHome(value);
         break;
       case 'extendedWaitUntil':
         waitBudgetMs += Number(value.timeout);

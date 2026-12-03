@@ -769,6 +769,57 @@ public class Http3Test {
     }
 
     @Test
+    public void warmFirstHopStaysWarmWhenAnotherRequestOnTheHostAnswersAsTheWaitStarts() throws Exception {
+        FakeClock fake = new FakeClock();
+        AtomicReference<Runnable> onNextNanoTime = new AtomicReference<>();
+        // Runs a hook right after reading the time that becomes the wait start, like a racing callback thread.
+        HttpEngineTransport.Clock clock = new HttpEngineTransport.Clock() {
+            @Override
+            public long nanoTime() {
+                long now = fake.nanoTime();
+                Runnable hook = onNextNanoTime.getAndSet(null);
+                if (hook != null) {
+                    hook.run();
+                }
+                return now;
+            }
+
+            @Override
+            public Object poll(BlockingQueue<Object> events, long timeoutMs) {
+                return fake.poll(events, timeoutMs);
+            }
+        };
+        HttpEngineTransport.Liveness liveness = new HttpEngineTransport.Liveness(clock);
+        // The host answered 100 ms before this wait: the first hop is warm.
+        liveness.mark(HOST);
+        fake.advance(100);
+        HttpEngineTransport.EngineCall call = new HttpEngineTransport.EngineCall(FILE_URL, null, liveness, 500);
+        HttpEngineTransport.EngineCall other = new HttpEngineTransport.EngineCall(FILE_URL, null, liveness, 500);
+        call.start(mock(UrlRequest.class));
+        UrlRequest otherRequest = mock(UrlRequest.class);
+        UrlResponseInfo otherInfo = info();
+        onNextNanoTime.set(() -> {
+            // Another request on the same host publishes 1 ms after the wait start was read.
+            Thread racer = new Thread(() -> {
+                fake.advance(1);
+                other.onResponseStarted(otherRequest, otherInfo);
+            });
+            racer.start();
+            try {
+                racer.join(200);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        try {
+            call.awaitResponse(3000);
+            fail("expected a timeout");
+        } catch (SocketTimeoutException expected) {
+            assertTrue("the warm verdict uses activity from before the wait", expected instanceof Http3.EngineStalledException);
+        }
+    }
+
+    @Test
     public void coldFirstHopThatAnswersOnceDuringItsWaitKeepsTheNormalTimeout() throws Exception {
         FakeClock clock = new FakeClock();
         HttpEngineTransport.Liveness liveness = new HttpEngineTransport.Liveness(clock);

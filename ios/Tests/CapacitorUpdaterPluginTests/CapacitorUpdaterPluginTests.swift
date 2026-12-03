@@ -623,6 +623,14 @@ class CapacitorUpdaterTests: XCTestCase {
         }
         for persistAfterSaving in [false, true] {
             let testPlugin = CapacitorUpdaterPlugin()
+            // The plugin's own updater persists its stats queue on shutdown (deinit): keep it off the real
+            // capgo_pending_stats.json. The teardown block removes the directory after every plugin is gone.
+            let statsDirectory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("CustomIdTests-\(UUID().uuidString)", isDirectory: true)
+            testPlugin.implementation.pendingStatsDirectoryOverride = statsDirectory
+            addTeardownBlock {
+                try? FileManager.default.removeItem(at: statsDirectory)
+            }
             var resolved = 0
             for customId in ["alice", "bob", ""] {
                 if customId != "alice" {
