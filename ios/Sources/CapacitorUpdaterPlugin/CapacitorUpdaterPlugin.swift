@@ -5413,9 +5413,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     /// check started, and `autoUpdate: "onlyDownload"`.
     private func applyWebsiteBundle(_ check: WebsiteCheck, _ target: BundleInfo, current: BundleInfo) {
         let version = target.getVersionName()
-        guard self.ownsWebsiteCheck(check) else {
-            logger.info("Website update not applied, a newer check owns the update state: \(version)")
-            check.endBackgroundTask()
+        if self.websiteCheckWasSuperseded(check, version) {
             return
         }
         // The preview check and the install-or-queue decision run under the preview transition lock, so a
@@ -5425,8 +5423,22 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
+    /// True (after ending the check's background task) when a newer check took the download slot. Checked again
+    /// right before every install, queue or announcement, since the slot can change while waiting for a lock.
+    private func websiteCheckWasSuperseded(_ check: WebsiteCheck, _ version: String) -> Bool {
+        guard !self.ownsWebsiteCheck(check) else {
+            return false
+        }
+        logger.info("Website update not applied, a newer check owns the update state: \(version)")
+        check.endBackgroundTask()
+        return true
+    }
+
     private func applyWebsiteBundleLocked(_ check: WebsiteCheck, _ target: BundleInfo, current: BundleInfo) {
         let version = target.getVersionName()
+        if self.websiteCheckWasSuperseded(check, version) {
+            return
+        }
         if self.shouldBlockAutoUpdateForPreviewSession() {
             logger.info("Website update not applied while preview session state is active")
             self.releaseWebsiteCheck(check)
@@ -5435,6 +5447,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         if !self.shouldAutoSetNextBundle() {
             // onlyDownload: keep the downloaded bundle and let the app decide when to set it.
             logger.info("Website update downloaded, autoUpdate onlyDownload leaves it to the app: \(version)")
+            if self.websiteCheckWasSuperseded(check, version) {
+                return
+            }
             self.notifyListenersOnMain("updateAvailable", data: ["bundle": target.toJSON()])
             self.endWebsiteCheck(
                 check,
@@ -5451,6 +5466,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         if !delayConditionList.isEmpty || !self.isDirectUpdateAllowedAfterDownload(timeoutGeneration: check.timeoutGeneration) {
             logger.info("Website update cannot be applied now, it will install on next background")
             self.queueWebsiteBundle(check, target, current: current)
+            return
+        }
+        if self.websiteCheckWasSuperseded(check, version) {
             return
         }
         // A cached website bundle (autoDeletePrevious: false) may already be SUCCESS from an earlier run.
@@ -5477,6 +5495,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
     private func queueWebsiteBundle(_ check: WebsiteCheck, _ target: BundleInfo, current: BundleInfo) {
         let version = target.getVersionName()
+        if self.websiteCheckWasSuperseded(check, version) {
+            return
+        }
         guard self.queueBundleForNextBackgroundInstall(target) else {
             self.endWebsiteCheck(
                 check,
@@ -5485,6 +5506,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 current: current,
                 error: true
             )
+            return
+        }
+        if self.websiteCheckWasSuperseded(check, version) {
             return
         }
         self.notifyListenersOnMain("updateAvailable", data: ["bundle": target.toJSON()])

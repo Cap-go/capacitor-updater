@@ -553,18 +553,21 @@ final class WebsiteModeUpdater {
         "var tries=0;" +
         // Media and form elements only count when rendered: in the DOM but hidden (zero size, visibility
         // hidden/collapse on the element, display:none or opacity 0 on it or any ancestor) is still a blank page.
-        "function shown(e){var r=e.getBoundingClientRect();if(!(r.width>0&&r.height>0)){return false;}" +
-        "var s=window.getComputedStyle(e);if(s.visibility==='hidden'||s.visibility==='collapse'){return false;}" +
+        "function vis(e){var s=window.getComputedStyle(e);if(s.visibility==='hidden'||s.visibility==='collapse'){return false;}" +
         "for(var n=e;n&&n.nodeType===1;n=n.parentElement){var c=window.getComputedStyle(n);" +
         "if(c.display==='none'||parseFloat(c.opacity)===0){return false;}if(n===document.documentElement){break;}}" +
         "return true;}" +
-        // Text only counts when its parent element is shown: innerText would include text under an ancestor at
+        "function sized(r){return r.width>0&&r.height>0;}" +
+        "function shown(e){return sized(e.getBoundingClientRect())&&vis(e);}" +
+        // Text counts when its own rendered box is non-empty (measured with a Range: a display:contents parent has
+        // no box of its own) and its parent chain is visible: innerText would include text under an ancestor at
         // opacity 0 (an app shell that never faded in because its JS failed).
         "function hasContent(){var b=document.body;if(!b){return false;}" +
         "var w=document.createTreeWalker(b,NodeFilter.SHOW_TEXT,null,false),t;" +
         "while((t=w.nextNode())){var p=t.parentElement||t.parentNode;" +
         "if(p&&p.nodeType===1&&!/^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE)$/i.test(p.nodeName)&&" +
-        "String(t.nodeValue||'').trim().length>0&&shown(p)){return true;}}" +
+        "String(t.nodeValue||'').trim().length>0){var g=document.createRange();g.selectNodeContents(t);" +
+        "if(sized(g.getBoundingClientRect())&&vis(p)){return true;}}}" +
         "var els=b.querySelectorAll('img,svg,canvas,video,picture,iframe,input,button,textarea,select');" +
         "for(var i=0;i<els.length;i++){if(shown(els[i])){return true;}}return false;}" +
         "function tick(){try{var cap=window.Capacitor;var p=cap&&cap.Plugins&&cap.Plugins.CapacitorUpdater;" +
@@ -1228,28 +1231,114 @@ final class WebsiteModeUpdater {
      * HTML text with every {@code <!-- ... -->} comment replaced by a space, so commented-out tags are not
      * discovered (a stale {@code <!-- <script src="/old.js"> -->} would otherwise become a required asset that
      * 404s on every check). An unterminated {@code <!--} comments out the rest of the document, as in a browser.
+     * Comment markers are only recognized in markup: inside a tag (quoted attribute values) or a raw text element
+     * such as {@code <script>} they are text, like the HTML parser treats them.
      * Only used for HTML discovery: CSS/JS discovery and the rewrite pass see the original text.
      */
     static String stripHtmlComments(final String html) {
         if (html == null || !html.contains("<!--")) {
             return html;
         }
-        final StringBuilder out = new StringBuilder(html.length());
-        int from = 0;
-        while (true) {
-            final int start = html.indexOf("<!--", from);
-            if (start < 0) {
-                out.append(html, from, html.length());
-                break;
+        final int n = html.length();
+        final StringBuilder out = new StringBuilder(n);
+        int i = 0;
+        while (i < n) {
+            final char c = html.charAt(i);
+            if (c != '<' || i + 1 >= n) {
+                out.append(c);
+                i++;
+                continue;
             }
-            out.append(html, from, start).append(' ');
-            final int end = html.indexOf("-->", start + 4);
-            if (end < 0) {
-                break;
+            if (html.startsWith("<!--", i)) {
+                out.append(' ');
+                final int end = html.indexOf("-->", i + 4);
+                if (end < 0) {
+                    break;
+                }
+                i = end + 3;
+                continue;
             }
-            from = end + 3;
+            final char next = html.charAt(i + 1);
+            if (!(isAsciiLetter(next) || next == '/' || next == '!' || next == '?')) {
+                out.append(c);
+                i++;
+                continue;
+            }
+            // A tag is copied whole: "<!--" inside a quoted attribute value is attribute text, not a comment.
+            final int tagEnd = htmlTagEnd(html, i + 1);
+            out.append(html, i, tagEnd);
+            final String rawTextElement = rawTextElementName(html, i, tagEnd);
+            i = tagEnd;
+            if (rawTextElement != null) {
+                // Raw text elements (script, style, ...) hold no markup until their end tag, so no comments either.
+                final int close = indexOfEndTag(html, rawTextElement, i);
+                out.append(html, i, close);
+                i = close;
+            }
         }
         return out.toString();
+    }
+
+    private static final Pattern RAW_TEXT_START_TAG = Pattern.compile(
+        "<(script|style|textarea|title|xmp|iframe|noembed|noframes|noscript)(?=[ \\t\\n\\f\\r/>])",
+        Pattern.CASE_INSENSITIVE
+    );
+
+    /** Index just past the {@code >} closing the tag that starts before {@code from}; quotes only open after {@code =}. */
+    private static int htmlTagEnd(final String html, final int from) {
+        final int n = html.length();
+        char quote = 0;
+        boolean expectValue = false;
+        for (int j = from; j < n; j++) {
+            final char d = html.charAt(j);
+            if (quote != 0) {
+                if (d == quote) {
+                    quote = 0;
+                }
+            } else if (d == '>') {
+                return j + 1;
+            } else if (d == '=') {
+                expectValue = true;
+            } else if (expectValue && (d == '"' || d == '\'')) {
+                quote = d;
+                expectValue = false;
+            } else if (!isHtmlWhitespace(d)) {
+                expectValue = false;
+            }
+        }
+        return n;
+    }
+
+    private static boolean isAsciiLetter(final char c) {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+    }
+
+    private static boolean isHtmlWhitespace(final char c) {
+        return c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r';
+    }
+
+    private static String rawTextElementName(final String html, final int tagStart, final int tagEnd) {
+        final Matcher matcher = RAW_TEXT_START_TAG.matcher(html);
+        matcher.region(tagStart, tagEnd);
+        // Like the HTML parser, a trailing "/" does not make <script/> self-closing.
+        if (!matcher.lookingAt()) {
+            return null;
+        }
+        return matcher.group(1);
+    }
+
+    private static int indexOfEndTag(final String html, final String name, final int from) {
+        int at = from;
+        while (true) {
+            at = html.indexOf("</", at);
+            if (at < 0) {
+                return html.length();
+            }
+            if (html.regionMatches(true, at + 2, name, 0, name.length())) {
+                return at;
+            }
+            at += 2;
+        }
     }
 
     /**

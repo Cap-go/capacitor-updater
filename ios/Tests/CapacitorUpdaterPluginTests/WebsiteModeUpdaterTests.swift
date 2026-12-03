@@ -747,7 +747,9 @@ final class WebsiteModeUpdaterTests: XCTestCase {
         XCTAssertTrue(script.contains("document.createTreeWalker(b,NodeFilter.SHOW_TEXT,null,false)"))
         XCTAssertTrue(script.contains("var p=t.parentElement||t.parentNode;"))
         XCTAssertTrue(script.contains("!/^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE)$/i.test(p.nodeName)"))
-        XCTAssertTrue(script.contains("String(t.nodeValue||'').trim().length>0&&shown(p)){return true;}"))
+        // Text is measured with a Range (a display:contents parent has no box) plus the parent visibility chain.
+        XCTAssertTrue(script.contains("var g=document.createRange();g.selectNodeContents(t);"))
+        XCTAssertTrue(script.contains("if(sized(g.getBoundingClientRect())&&vis(p)){return true;}"))
         // Media and form elements only count when rendered.
         XCTAssertTrue(script.contains("getBoundingClientRect()"))
         XCTAssertTrue(script.contains("if(s.visibility==='hidden'||s.visibility==='collapse'){return false;}"))
@@ -755,7 +757,8 @@ final class WebsiteModeUpdaterTests: XCTestCase {
         XCTAssertTrue(script.contains("for(var n=e;n&&n.nodeType===1;n=n.parentElement)"))
         XCTAssertTrue(script.contains("if(c.display==='none'||parseFloat(c.opacity)===0){return false;}"))
         XCTAssertTrue(script.contains("if(n===document.documentElement){break;}"))
-        XCTAssertTrue(script.contains("if(!(r.width>0&&r.height>0)){return false;}"))
+        XCTAssertTrue(script.contains("function sized(r){return r.width>0&&r.height>0;}"))
+        XCTAssertTrue(script.contains("function shown(e){return sized(e.getBoundingClientRect())&&vis(e);}"))
         XCTAssertTrue(script.contains("if(shown(els[i])){return true;}"))
         XCTAssertFalse(script.contains("return !!b.querySelector("))
     }
@@ -768,6 +771,14 @@ final class WebsiteModeUpdaterTests: XCTestCase {
         // An unterminated comment comments out the rest of the document.
         XCTAssertEqual(WebsiteModeUpdater.stripHtmlComments("a<!-- <script src=\"/x.js\">"), "a ")
         XCTAssertEqual(WebsiteModeUpdater.stripHtmlComments("no comment"), "no comment")
+        // "<!--" inside a quoted attribute value or a raw text element (script, style) is text, not a comment.
+        XCTAssertEqual(WebsiteModeUpdater.stripHtmlComments("<p title=\"<!--\">Hello</p><script src=\"/app.js\"></script>"), "<p title=\"<!--\">Hello</p><script src=\"/app.js\"></script>")
+        XCTAssertEqual(WebsiteModeUpdater.stripHtmlComments("<p title='a<!--b'>x</p><!--c-->d"), "<p title='a<!--b'>x</p> d")
+        XCTAssertEqual(WebsiteModeUpdater.stripHtmlComments("<script>var s=\"<!--\";</script><script src=\"/app.js\"></script>"), "<script>var s=\"<!--\";</script><script src=\"/app.js\"></script>")
+        XCTAssertEqual(WebsiteModeUpdater.stripHtmlComments("<style>/* <!-- */</style><!-- <script src=\"/old.js\"></script> --><b>x</b>"), "<style>/* <!-- */</style> <b>x</b>")
+        XCTAssertEqual(WebsiteModeUpdater.stripHtmlComments("<SCRIPT>a=\"<!--\"</SCRIPT><!--x-->y"), "<SCRIPT>a=\"<!--\"</SCRIPT> y")
+        XCTAssertEqual(WebsiteModeUpdater.stripHtmlComments("<p title=it's><!--x-->z"), "<p title=it's> z")
+        XCTAssertEqual(WebsiteModeUpdater.stripHtmlComments("a < b <!--x--> c"), "a < b   c")
     }
 
     func testCommentedOutAssetsAreNotDiscoveredOrRequired() throws {

@@ -899,7 +899,9 @@ public class WebsiteModeUpdaterTest {
         assertTrue(script.contains("document.createTreeWalker(b,NodeFilter.SHOW_TEXT,null,false)"));
         assertTrue(script.contains("var p=t.parentElement||t.parentNode;"));
         assertTrue(script.contains("!/^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE)$/i.test(p.nodeName)"));
-        assertTrue(script.contains("String(t.nodeValue||'').trim().length>0&&shown(p)){return true;}"));
+        // Text is measured with a Range (a display:contents parent has no box) plus the parent visibility chain.
+        assertTrue(script.contains("var g=document.createRange();g.selectNodeContents(t);"));
+        assertTrue(script.contains("if(sized(g.getBoundingClientRect())&&vis(p)){return true;}"));
         // Media and form elements only count when rendered.
         assertTrue(script.contains("getBoundingClientRect()"));
         assertTrue(script.contains("if(s.visibility==='hidden'||s.visibility==='collapse'){return false;}"));
@@ -907,7 +909,8 @@ public class WebsiteModeUpdaterTest {
         assertTrue(script.contains("for(var n=e;n&&n.nodeType===1;n=n.parentElement)"));
         assertTrue(script.contains("if(c.display==='none'||parseFloat(c.opacity)===0){return false;}"));
         assertTrue(script.contains("if(n===document.documentElement){break;}"));
-        assertTrue(script.contains("if(!(r.width>0&&r.height>0)){return false;}"));
+        assertTrue(script.contains("function sized(r){return r.width>0&&r.height>0;}"));
+        assertTrue(script.contains("function shown(e){return sized(e.getBoundingClientRect())&&vis(e);}"));
         assertTrue(script.contains("if(shown(els[i])){return true;}"));
         assertFalse(script.contains("return !!b.querySelector("));
     }
@@ -928,6 +931,23 @@ public class WebsiteModeUpdaterTest {
         // An unterminated comment comments out the rest of the document.
         assertEquals("a ", WebsiteModeUpdater.stripHtmlComments("a<!-- <script src=\"/x.js\">"));
         assertEquals("no comment", WebsiteModeUpdater.stripHtmlComments("no comment"));
+        // "<!--" inside a quoted attribute value or a raw text element (script, style) is text, not a comment.
+        assertEquals(
+            "<p title=\"<!--\">Hello</p><script src=\"/app.js\"></script>",
+            WebsiteModeUpdater.stripHtmlComments("<p title=\"<!--\">Hello</p><script src=\"/app.js\"></script>")
+        );
+        assertEquals("<p title='a<!--b'>x</p> d", WebsiteModeUpdater.stripHtmlComments("<p title='a<!--b'>x</p><!--c-->d"));
+        assertEquals(
+            "<script>var s=\"<!--\";</script><script src=\"/app.js\"></script>",
+            WebsiteModeUpdater.stripHtmlComments("<script>var s=\"<!--\";</script><script src=\"/app.js\"></script>")
+        );
+        assertEquals(
+            "<style>/* <!-- */</style> <b>x</b>",
+            WebsiteModeUpdater.stripHtmlComments("<style>/* <!-- */</style><!-- <script src=\"/old.js\"></script> --><b>x</b>")
+        );
+        assertEquals("<SCRIPT>a=\"<!--\"</SCRIPT> y", WebsiteModeUpdater.stripHtmlComments("<SCRIPT>a=\"<!--\"</SCRIPT><!--x-->y"));
+        assertEquals("<p title=it's> z", WebsiteModeUpdater.stripHtmlComments("<p title=it's><!--x-->z"));
+        assertEquals("a < b   c", WebsiteModeUpdater.stripHtmlComments("a < b <!--x--> c"));
     }
 
     @Test

@@ -196,16 +196,18 @@ final class WebsiteModeUpdater {
     if(window.__capgoWebsiteAutoReady){return;}\
     window.__capgoWebsiteAutoReady=true;\
     var tries=0;\
-    function shown(e){var r=e.getBoundingClientRect();if(!(r.width>0&&r.height>0)){return false;}\
-    var s=window.getComputedStyle(e);if(s.visibility==='hidden'||s.visibility==='collapse'){return false;}\
+    function vis(e){var s=window.getComputedStyle(e);if(s.visibility==='hidden'||s.visibility==='collapse'){return false;}\
     for(var n=e;n&&n.nodeType===1;n=n.parentElement){var c=window.getComputedStyle(n);\
     if(c.display==='none'||parseFloat(c.opacity)===0){return false;}if(n===document.documentElement){break;}}\
     return true;}\
+    function sized(r){return r.width>0&&r.height>0;}\
+    function shown(e){return sized(e.getBoundingClientRect())&&vis(e);}\
     function hasContent(){var b=document.body;if(!b){return false;}\
     var w=document.createTreeWalker(b,NodeFilter.SHOW_TEXT,null,false),t;\
     while((t=w.nextNode())){var p=t.parentElement||t.parentNode;\
     if(p&&p.nodeType===1&&!/^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE)$/i.test(p.nodeName)&&\
-    String(t.nodeValue||'').trim().length>0&&shown(p)){return true;}}\
+    String(t.nodeValue||'').trim().length>0){var g=document.createRange();g.selectNodeContents(t);\
+    if(sized(g.getBoundingClientRect())&&vis(p)){return true;}}}\
     var els=b.querySelectorAll('img,svg,canvas,video,picture,iframe,input,button,textarea,select');\
     for(var i=0;i<els.length;i++){if(shown(els[i])){return true;}}return false;}\
     function tick(){try{var cap=window.Capacitor;var p=cap&&cap.Plugins&&cap.Plugins.CapacitorUpdater;\
@@ -665,23 +667,6 @@ extension WebsiteModeUpdater {
                 }
             }
         }
-    }
-
-    /// HTML with each `<!-- ... -->` (an unterminated one runs to the end) replaced by a space, so a commented-out
-    /// `<script src>` never becomes a required asset that 404s. HTML discovery only: CSS/JS and the rewrite keep it.
-    static func stripHtmlComments(_ html: String) -> String {
-        var out = ""
-        var rest = html[...]
-        while let start = rest.range(of: "<!--", options: .literal) {
-            out += rest[..<start.lowerBound]
-            out += " "
-            guard let end = rest.range(of: "-->", options: .literal, range: start.upperBound..<rest.endIndex) else {
-                return out
-            }
-            rest = rest[end.upperBound...]
-        }
-        out += rest
-        return out
     }
 
     /// Base URL relative refs of an HTML document resolve against: its first `<base href>` when it is on the
