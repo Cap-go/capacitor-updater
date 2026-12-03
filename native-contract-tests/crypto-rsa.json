@@ -1,12 +1,12 @@
 {
   "version": 1,
   "description": "RSA public-decrypt contract vectors generated with crypto.privateEncrypt (PKCS#1), matching Capgo CLI encryption.",
-  "publicKeyPem": "-----BEGIN RSA PUBLIC KEY-----\nMIIBCgKCAQEAqJikYizowR4jGct5Uv8NdTjc+oXdnSp+I/P27huEx/eHTP+UQRIR\nv6cYq2d9wOCU5qZpyf4P7u5qibvfWM+Db2L9FS6zjLrFxaKIVk4bnixHEkzFEwJ4\nlIWq2cuwyVpdwriXvKRTen1bxslJHDKSkRAZX/u2rS+lbfs5k//2FBnVXK2aNGIv\nI3Kl9bHl4xhnwe1CAahX+5j4mB50jrGJEYU/Ocp9gGHwwm4+smJhJRw8d6060dRY\nSmoGQ34X4J4jO16Wln26TGNaSA0iBPVJt82MvO1FJJJFMAuIJDQfbysIKYFBWlBA\n2OCmylv7cVls7DdUCiDIWbzNefCZa3RyBwIDAQAB\n-----END RSA PUBLIC KEY-----",
+  "publicKeyPem": "-----BEGIN RSA PUBLIC KEY-----\nMIIBCgKCAQEAtxr0pl0YlVk1cmc0wwGC5M0eT8P7ctJbdmdQmjw9SbW1wf1vzF4B\noTg5HkD6xrf+ed/C8p3Hvqn0xKoeSTm6p5mlvq2NY4L5I7CQQs39twPmPYB54Adr\nnxLGo3+FxzWlKx/C3sHsvXbTCBj7/kXBmPvC4Nh+C+LcD+7xXGrfERae2tt92Iqc\nA1loLXpcFezGTUv8zisxuD/+CvK2kcgmqhA3ecx6XD+azrpJTrvO3ps0D0dCu78A\nJXCLoEZ9HhOUQlSQ3iX8gtfTmNt7RyIL3adr1NS++IfvD34GhEjETbMa72hcuY54\nN9Q+DZJGsjTyhyYCV/FfBy5mJXkSOe52XwIDAQAB\n-----END RSA PUBLIC KEY-----",
   "rsaPublicDecrypt": [
     {
       "id": "session-key-16-bytes",
       "input": {
-        "ciphertextHex": "371cabdcb9827ffbc75fa978701d4bb5751fbdbddc0f46b6670c10f4529a0d212ecebd1460b5aecda16fe3a13f14cfbc48da3768db978b93acc1e707fa7eab54ffc13062601eb2bce6a8f17bd0faa042cc44660f8f7235451c96860977abb57bfe031e01a21787d21fcc2f9bdf9f9fba07a8ab089db417bd0443633accbdad56d4a8ec0a1d3d35c7aafd163bd5f1b96fd94791911b2fe7f4561038dd9350ad703839281da43f07b06c78418e6af3530dc78d1fb9d4467ab2c83d745f01f051431cfbd70c8cad6db2f3153759e5bed6045a7e1b316d18a6aa06a1af38277e1daca559c5f1dc887268c1ff19b51199a51e948fcc9cb9de8be0a05d2fd90c1d1988"
+        "ciphertextHex": "165e8fefe52644a0a7c13bd391db6d14347576ddce3e59a4c869c585f2d3743d8d55613ea1c7ca7c0da8d4e5fc724461b68e0b94e72dad7833d25a43ade876f2adbd4f3ceaf9b1437b654d4e2a19c419d1b26f8d1cbe7d810389d7af0de53985f2ab7b3fb13d07984473fece5aaa8d887cde91ec9893e15fe10ff68721e08b7296877299d8bd9d2c8aa9d98c4dc7fe54b0e3125fe99e78c8f169b811177f0de8a345057708a24fb88469f155c01ffe106cac6ba6abb73d34b618afe1a3b01e9567491745bd1a5d7f5d2b7eb510ce76d5486e90d8cf1f3781491d9bc0015e0a5b7b8dd9fd3610abf2b6dc77e2c05515c6c3bc929b9786a0e0848593bc1b80fb34"
       },
       "expect": {
         "plaintextHex": "abababababababababababababababab"
@@ -15,7 +15,7 @@
     {
       "id": "checksum-sha256-32-bytes",
       "input": {
-        "ciphertextHex": "05d6d98e02793a420054175330ffdad7bf0bbf64459829341663ca59c9ee2ef278ab8291b6d094410fbdd25d4bf40528d965d8b4fad590daf212b0d309602f895b3bbcd492e7fd42783fbfe23afa70370afa9e6c6a0a606dc12ecbc2c14c6d7bde8e008b378c9dbe4d269626ecb2475c6ab86e8f9ea183352bad4439fd561273b8fa75799382b4dc99d16172793ac200c5f885c9f5e91527afe2b95b0d0c6a9bcd8ce12897a7aff0c4901551f444396ba059d9adf4805719a86529ccc77cbaae58f6456eeeb44b936443b37a40e3b86ec883e4d58b16fb5dc1059171d4149568d42cda2ba474dcea82d706a8d89b55620c5fbac3d719922ee6753ff05f0d2bc8"
+        "ciphertextHex": "5d297ba4cbb10a3029ae431891c3584eccf75e365ca0d399d8d7f16e73ba6089e9f838af47988d3127cbdd5a270c0e1df4a406de75119bc62a531903a08361ed8748c5b5663464a4bc086be8f83a9dec27404cc86d48ae8442fd0112db029f847561afa87fc19bbc34fa9eff5b7ea4e89c84a19459b1050c42281e7e1616c68fa418f036a13e06935678c112e0e8676a628f9854bd2a5e13be878960a83655a483dc11681b34a862db549f03f243b5263dffb831014a7904adcf9fabe82571222300c94a177f2cd295d96e829a91596268dbbb6386e175e4d0889194254e5b291f51321aff200682cd28d078b28858105fce0c0d653ba7451fb50942b4e43f56"
       },
       "expect": {
         "plaintextHex": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
@@ -24,12 +24,13 @@
   ],
   "decryptChecksum": [
     {
-      "id": "hex-encoded-rsa-ciphertext",
+      "id": "signed-plaintext-and-ciphertext-sha256",
       "input": {
-        "checksumHex": "05d6d98e02793a420054175330ffdad7bf0bbf64459829341663ca59c9ee2ef278ab8291b6d094410fbdd25d4bf40528d965d8b4fad590daf212b0d309602f895b3bbcd492e7fd42783fbfe23afa70370afa9e6c6a0a606dc12ecbc2c14c6d7bde8e008b378c9dbe4d269626ecb2475c6ab86e8f9ea183352bad4439fd561273b8fa75799382b4dc99d16172793ac200c5f885c9f5e91527afe2b95b0d0c6a9bcd8ce12897a7aff0c4901551f444396ba059d9adf4805719a86529ccc77cbaae58f6456eeeb44b936443b37a40e3b86ec883e4d58b16fb5dc1059171d4149568d42cda2ba474dcea82d706a8d89b55620c5fbac3d719922ee6753ff05f0d2bc8"
+        "checksumHex": "4e612cca3534b626eb5f0c300f22b26ee2c3b0d857d6f890dbb2748d8f4f1eaeaae10721d63021d36450c2da347f649e820114cec84d8cb5327ec86096290279f9928ef549230ccfe08347536b76a690ec8e00f2bacbf59ad5e9b08ddef130b5fbe72123ef013a098ba263b6f7aae24a46e1d0329e9f75892220c6baf4b5bc602957ca5c996ebd0653cb2472d3d6ed690ae713a48da0c2de0c2e86f0ce1f2dd5dace5cb79e18a3df0de49872f91730d2c6426532e7e51403fc23a5a2cb0e5414fdf585551ad21d3fe6c0c51bfc945155ebfdbe315cc48cd3dd1ad8508dc36389cf810d7df0a2bbb0925ea49d7b8ed829ecbf758dd702993b9c15c548b66fc57e"
       },
       "expect": {
-        "decryptedHex": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        "decryptedHex": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "ciphertextHex": "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae"
       }
     }
   ],
@@ -37,10 +38,10 @@
     {
       "id": "fixture-public-key",
       "input": {
-        "publicKeyPem": "-----BEGIN RSA PUBLIC KEY-----\nMIIBCgKCAQEAqJikYizowR4jGct5Uv8NdTjc+oXdnSp+I/P27huEx/eHTP+UQRIR\nv6cYq2d9wOCU5qZpyf4P7u5qibvfWM+Db2L9FS6zjLrFxaKIVk4bnixHEkzFEwJ4\nlIWq2cuwyVpdwriXvKRTen1bxslJHDKSkRAZX/u2rS+lbfs5k//2FBnVXK2aNGIv\nI3Kl9bHl4xhnwe1CAahX+5j4mB50jrGJEYU/Ocp9gGHwwm4+smJhJRw8d6060dRY\nSmoGQ34X4J4jO16Wln26TGNaSA0iBPVJt82MvO1FJJJFMAuIJDQfbysIKYFBWlBA\n2OCmylv7cVls7DdUCiDIWbzNefCZa3RyBwIDAQAB\n-----END RSA PUBLIC KEY-----"
+        "publicKeyPem": "-----BEGIN RSA PUBLIC KEY-----\nMIIBCgKCAQEAtxr0pl0YlVk1cmc0wwGC5M0eT8P7ctJbdmdQmjw9SbW1wf1vzF4B\noTg5HkD6xrf+ed/C8p3Hvqn0xKoeSTm6p5mlvq2NY4L5I7CQQs39twPmPYB54Adr\nnxLGo3+FxzWlKx/C3sHsvXbTCBj7/kXBmPvC4Nh+C+LcD+7xXGrfERae2tt92Iqc\nA1loLXpcFezGTUv8zisxuD/+CvK2kcgmqhA3ecx6XD+azrpJTrvO3ps0D0dCu78A\nJXCLoEZ9HhOUQlSQ3iX8gtfTmNt7RyIL3adr1NS++IfvD34GhEjETbMa72hcuY54\nN9Q+DZJGsjTyhyYCV/FfBy5mJXkSOe52XwIDAQAB\n-----END RSA PUBLIC KEY-----"
       },
       "expect": {
-        "keyId": "MIIBCgKCAQEAqJikYizo"
+        "keyId": "MIIBCgKCAQEAtxr0pl0Y"
       }
     }
   ],
@@ -48,7 +49,7 @@
     {
       "id": "valid-pkcs1-pem",
       "input": {
-        "publicKeyPem": "-----BEGIN RSA PUBLIC KEY-----\nMIIBCgKCAQEAqJikYizowR4jGct5Uv8NdTjc+oXdnSp+I/P27huEx/eHTP+UQRIR\nv6cYq2d9wOCU5qZpyf4P7u5qibvfWM+Db2L9FS6zjLrFxaKIVk4bnixHEkzFEwJ4\nlIWq2cuwyVpdwriXvKRTen1bxslJHDKSkRAZX/u2rS+lbfs5k//2FBnVXK2aNGIv\nI3Kl9bHl4xhnwe1CAahX+5j4mB50jrGJEYU/Ocp9gGHwwm4+smJhJRw8d6060dRY\nSmoGQ34X4J4jO16Wln26TGNaSA0iBPVJt82MvO1FJJJFMAuIJDQfbysIKYFBWlBA\n2OCmylv7cVls7DdUCiDIWbzNefCZa3RyBwIDAQAB\n-----END RSA PUBLIC KEY-----"
+        "publicKeyPem": "-----BEGIN RSA PUBLIC KEY-----\nMIIBCgKCAQEAtxr0pl0YlVk1cmc0wwGC5M0eT8P7ctJbdmdQmjw9SbW1wf1vzF4B\noTg5HkD6xrf+ed/C8p3Hvqn0xKoeSTm6p5mlvq2NY4L5I7CQQs39twPmPYB54Adr\nnxLGo3+FxzWlKx/C3sHsvXbTCBj7/kXBmPvC4Nh+C+LcD+7xXGrfERae2tt92Iqc\nA1loLXpcFezGTUv8zisxuD/+CvK2kcgmqhA3ecx6XD+azrpJTrvO3ps0D0dCu78A\nJXCLoEZ9HhOUQlSQ3iX8gtfTmNt7RyIL3adr1NS++IfvD34GhEjETbMa72hcuY54\nN9Q+DZJGsjTyhyYCV/FfBy5mJXkSOe52XwIDAQAB\n-----END RSA PUBLIC KEY-----"
       },
       "expect": {
         "loads": true
@@ -77,7 +78,7 @@
     {
       "id": "base64-encoded-rsa-ciphertext-removed-in-v9",
       "input": {
-        "checksumHex": "BdbZjgJ5OkIAVBdTMP/a178Lv2RFmCk0FmPKWcnuLvJ4q4KRttCUQQ+90l1L9AUo2WXYtPrVkNryErDTCWAviVs7vNSS5/1CeD+/4jr6cDcK+p5sagpgbcEuy8LBTG173o4AizeMnb5NJpYm7LJHXGq4bo+eoYM1K61EOf1WEnO4+nV5k4K03JnRYXJ5OsIAxfiFyfXpFSev4rlbDQxqm82M4SiXp6/wxJAVUfREOWugWdmt9IBXGahlKczHfLquWPZFbu60S5NkQ7N6QOO4bsiD5NWLFvtdwQWRcdQUlWjULNorpHTc6oLXBqjYm1ViDF+6w9cZki7mdT/wXw0ryA=="
+        "checksumHex": "XSl7pMuxCjAprkMYkcNYTsz3XjZcoNOZ2NfxbnO6YInp+DivR5iNMSfL3VonDA4d9KQG3nURm8YqUxkDoINh7YdIxbVmNGSkvAhr6Pg6newnQEzIbUiuhEL9ARLbAp+EdWGvqH/Bm7w0+p7/W36k6JyEoZRZsQUMQigefhYWxo+kGPA2oT4Gk1Z4wRLg6GdqYo+YVL0qXhO+h4lgqDZVpIPcEWgbNKhi21SfA/JDtSY9/7gxAUp5BK3Pn6voJXEiIwDJShd/LNKV2W6CmpFZYmjbu2OG4XXk0IiRlCVOWykfUTIa/yAGgs0o0HiyiFgQX84MDWU7p0UftQlCtOQ/Vg=="
       },
       "expect": {
         "throws": true
@@ -86,7 +87,16 @@
     {
       "id": "odd-length-hex-rejected",
       "input": {
-        "checksumHex": "05d6d98e02793a420054175330ffdad7bf0bbf64459829341663ca59c9ee2ef278ab8291b6d094410fbdd25d4bf40528d965d8b4fad590daf212b0d309602f895b3bbcd492e7fd42783fbfe23afa70370afa9e6c6a0a606dc12ecbc2c14c6d7bde8e008b378c9dbe4d269626ecb2475c6ab86e8f9ea183352bad4439fd561273b8fa75799382b4dc99d16172793ac200c5f885c9f5e91527afe2b95b0d0c6a9bcd8ce12897a7aff0c4901551f444396ba059d9adf4805719a86529ccc77cbaae58f6456eeeb44b936443b37a40e3b86ec883e4d58b16fb5dc1059171d4149568d42cda2ba474dcea82d706a8d89b55620c5fbac3d719922ee6753ff05f0d2bc80"
+        "checksumHex": "4e612cca3534b626eb5f0c300f22b26ee2c3b0d857d6f890dbb2748d8f4f1eaeaae10721d63021d36450c2da347f649e820114cec84d8cb5327ec86096290279f9928ef549230ccfe08347536b76a690ec8e00f2bacbf59ad5e9b08ddef130b5fbe72123ef013a098ba263b6f7aae24a46e1d0329e9f75892220c6baf4b5bc602957ca5c996ebd0653cb2472d3d6ed690ae713a48da0c2de0c2e86f0ce1f2dd5dace5cb79e18a3df0de49872f91730d2c6426532e7e51403fc23a5a2cb0e5414fdf585551ad21d3fe6c0c51bfc945155ebfdbe315cc48cd3dd1ad8508dc36389cf810d7df0a2bbb0925ea49d7b8ed829ecbf758dd702993b9c15c548b66fc57e0"
+      },
+      "expect": {
+        "throws": true
+      }
+    },
+    {
+      "id": "plaintext-only-checksum-rejected-in-v9",
+      "input": {
+        "checksumHex": "5d297ba4cbb10a3029ae431891c3584eccf75e365ca0d399d8d7f16e73ba6089e9f838af47988d3127cbdd5a270c0e1df4a406de75119bc62a531903a08361ed8748c5b5663464a4bc086be8f83a9dec27404cc86d48ae8442fd0112db029f847561afa87fc19bbc34fa9eff5b7ea4e89c84a19459b1050c42281e7e1616c68fa418f036a13e06935678c112e0e8676a628f9854bd2a5e13be878960a83655a483dc11681b34a862db549f03f243b5263dffb831014a7904adcf9fabe82571222300c94a177f2cd295d96e829a91596268dbbb6386e175e4d0889194254e5b291f51321aff200682cd28d078b28858105fce0c0d653ba7451fb50942b4e43f56"
       },
       "expect": {
         "throws": true

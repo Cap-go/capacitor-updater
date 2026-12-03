@@ -100,6 +100,11 @@ public class DownloadService extends Worker {
     private static volatile Logger logger;
     private static final Object LOGGER_LOCK = new Object();
 
+    @androidx.annotation.Nullable
+    static Logger logger() {
+        return logger;
+    }
+
     public static void setLogger(Logger loggerInstance) {
         synchronized (LOGGER_LOCK) {
             logger = loggerInstance;
@@ -144,6 +149,7 @@ public class DownloadService extends Worker {
     public static final String DEFAULT_CHANNEL = "default_channel";
     public static final String IS_PROD = "is_prod";
     public static final String IS_EMULATOR = "is_emulator";
+    public static final String HTTP3 = "http3";
     // 32 files in flight on every device. Fewer leaves 2-core phones waiting on per-request latency;
     // capping by CPU count (8 on 4 cores) was 2-4x slower on emulators limited to 2, 4 and 8 cores.
     // Keep the global cap at 64 so API calls on another host are not starved by manifest downloads.
@@ -188,6 +194,8 @@ public class DownloadService extends Worker {
                 Request requestWithUserAgent = originalRequest.newBuilder().header("User-Agent", userAgent).build();
                 return chain.proceed(requestWithUserAgent);
             })
+            // Last application interceptor: tagged https downloads go over HttpEngine (HTTP/3) when available.
+            .addInterceptor(new Http3.EngineInterceptor())
             .addNetworkInterceptor((chain) -> {
                 // Network interceptor: runs once per hop, so a redirect to http is rejected here too.
                 assertHttpsAllowed(chain.request());
@@ -472,6 +480,8 @@ public class DownloadService extends Worker {
 
         final String fileName;
         final String finalFileHash;
+        /** SHA-256 of the encrypted bytes from the signed file_hash; {@code null} for unencrypted manifests. */
+        final String ciphertextHash;
         final String downloadUrl;
         final boolean isBrotli;
         final File targetFile;
@@ -482,6 +492,7 @@ public class DownloadService extends Worker {
         ManifestDownloadTask(
             final String fileName,
             final String finalFileHash,
+            final String ciphertextHash,
             final String downloadUrl,
             final boolean isBrotli,
             final File targetFile,
@@ -491,6 +502,7 @@ public class DownloadService extends Worker {
         ) {
             this.fileName = fileName;
             this.finalFileHash = finalFileHash;
+            this.ciphertextHash = ciphertextHash;
             this.downloadUrl = downloadUrl;
             this.isBrotli = isBrotli;
             this.targetFile = targetFile;
@@ -721,6 +733,13 @@ public class DownloadService extends Worker {
         final String dest = getInputData().getString(FILEDEST);
         final String version = getInputData().getString(VERSION);
         final boolean isManifest = getInputData().getBoolean(IS_MANIFEST, false);
+        // Every bundle download runs here, possibly in a fresh process where no config was loaded yet:
+        // fall back to the http3 option saved with the job (absent on older jobs, keep the default), then
+        // build the shared HttpEngine once. A config already loaded in this process always wins.
+        if (getInputData().hasKeyWithValueOfType(HTTP3, Boolean.class)) {
+            Http3.restoreSavedOption(getInputData().getBoolean(HTTP3, true));
+        }
+        Http3.init(getApplicationContext(), logger);
         try {
             String url = getInputData().getString(URL);
             String id = getInputData().getString(ID);
@@ -775,6 +794,10 @@ public class DownloadService extends Worker {
     }
 
     private void sendStatsAsync(String action, String version) {
+        sendStatsAsync(action, version, null);
+    }
+
+    private void sendStatsAsync(String action, String version, Map<String, String> metadata) {
         try {
             String statsUrl = getInputData().getString(STATS_URL);
             if (statsUrl == null || statsUrl.isEmpty()) {
@@ -789,6 +812,7 @@ public class DownloadService extends Worker {
             json.put("version_name", version != null ? version : "");
             json.put("old_version_name", "");
             json.put("action", action);
+            if (metadata != null) json.put("metadata", new JSONObject(metadata));
             json.put("device_id", getInputString(DEVICE_ID, ""));
             json.put("custom_id", getInputString(CUSTOM_ID, ""));
             json.put("version_build", getInputString(VERSION_BUILD, ""));
@@ -839,6 +863,11 @@ public class DownloadService extends Worker {
         String publicKey,
         JSONArray manifest
     ) {
+        final long started = android.os.SystemClock.elapsedRealtime();
+        final AtomicLong completedFiles = new AtomicLong(0);
+        final AtomicLong failedFiles = new AtomicLong(0);
+        final Map<String, String> summary = new HashMap<>();
+        summary.put("attempt_id", id);
         try {
             logger.debug("handleManifestDownload");
 
@@ -849,7 +878,7 @@ public class DownloadService extends Worker {
             }
 
             // Send stats for manifest download start
-            sendStatsAsync("download_manifest_start", version);
+            sendStatsAsync("download_manifest_start", version, java.util.Collections.singletonMap("attempt_id", id));
 
             File destFolder = new File(documentsDir, dest);
             File cacheFolder = new File(getApplicationContext().getCacheDir(), "capgo_downloads");
@@ -866,7 +895,6 @@ public class DownloadService extends Worker {
             }
 
             int totalFiles = manifest.length();
-            final AtomicLong completedFiles = new AtomicLong(0);
             final AtomicBoolean hasError = new AtomicBoolean(false);
             final List<ManifestDownloadTask> tasks = new ArrayList<>();
             final Set<String> seenTargets = new HashSet<>();
@@ -876,9 +904,11 @@ public class DownloadService extends Worker {
                 String fileName = entry.getString("file_name");
                 String fileHash = entry.optString("file_hash", "");
                 String downloadUrl = entry.getString("download_url");
+                String ciphertextHash = null;
 
                 if (fileHash.isEmpty()) {
                     logger.error("Missing file_hash for manifest entry: " + fileName);
+                    recordManifestFileFailure(summary, failedFiles, fileName, "prepare_or_schedule", new IOException("Missing file hash"));
                     hasError.set(true);
                     continue;
                 }
@@ -887,13 +917,23 @@ public class DownloadService extends Worker {
                     if (!CryptoCipher.isValidSessionKey(sessionKey)) {
                         logger.error("Public key present but no valid session key provided");
                         sendStatsAsync("session_key_required", version);
+                        recordManifestFileFailure(
+                            summary,
+                            failedFiles,
+                            fileName,
+                            "prepare_or_schedule",
+                            new IOException("Invalid session key")
+                        );
                         hasError.set(true);
                         continue;
                     }
                     try {
-                        fileHash = CryptoCipher.decryptChecksum(fileHash, publicKey);
+                        final CryptoCipher.BundleChecksum signed = CryptoCipher.decryptBundleChecksum(fileHash, publicKey);
+                        fileHash = signed.plain;
+                        ciphertextHash = signed.ciphertext;
                     } catch (Exception e) {
                         logger.error("Error decrypting checksum for " + fileName + "fileHash: " + fileHash);
+                        recordManifestFileFailure(summary, failedFiles, fileName, "prepare_or_schedule", e);
                         hasError.set(true);
                         continue;
                     }
@@ -913,12 +953,20 @@ public class DownloadService extends Worker {
                     if (!rememberManifestTarget(seenTargets, targetFile)) {
                         logger.error("Duplicate manifest target path: " + fileName);
                         sendStatsAsync("manifest_path_fail", version + ":" + fileName);
+                        recordManifestFileFailure(
+                            summary,
+                            failedFiles,
+                            fileName,
+                            "prepare_or_schedule",
+                            new IOException("Duplicate target path")
+                        );
                         hasError.set(true);
                         continue;
                     }
                 } catch (IOException e) {
                     logger.error("Invalid manifest file path: " + fileName);
                     sendStatsAsync("manifest_path_fail", version + ":" + fileName);
+                    recordManifestFileFailure(summary, failedFiles, fileName, "prepare_or_schedule", e);
                     hasError.set(true);
                     continue;
                 }
@@ -933,6 +981,7 @@ public class DownloadService extends Worker {
                     new ManifestDownloadTask(
                         fileName,
                         finalFileHash,
+                        ciphertextHash,
                         downloadUrl,
                         isBrotli,
                         targetFile,
@@ -976,6 +1025,7 @@ public class DownloadService extends Worker {
                                 task.targetFile,
                                 task.cacheFile,
                                 task.finalFileHash,
+                                task.ciphertextHash,
                                 decryptionSession,
                                 task.isBrotli,
                                 task.fileName
@@ -987,7 +1037,7 @@ public class DownloadService extends Worker {
                         setProgress(percent);
                     } catch (Exception e) {
                         logger.error("Error processing file: " + task.fileName + " " + e.getMessage());
-                        sendStatsAsync("download_manifest_file_fail", version + ":" + task.fileName);
+                        recordManifestFileFailure(summary, failedFiles, task.fileName, "process_file", e);
                         hasError.set(true);
                     }
                 });
@@ -1020,10 +1070,50 @@ public class DownloadService extends Worker {
             }
 
             // Send stats for manifest download complete
-            sendStatsAsync("download_manifest_complete", version);
+            sendStatsAsync("download_manifest_complete", version, java.util.Collections.singletonMap("attempt_id", id));
         } catch (Exception e) {
+            synchronized (summary) {
+                if (!summary.containsKey("error_type")) {
+                    summary.put("failure_stage", "prepare_or_schedule");
+                    recordManifestError(summary, e);
+                }
+                summary.put("files_completed", String.valueOf(completedFiles.get()));
+                summary.put("files_total", String.valueOf(manifest.length()));
+                summary.put(
+                    "last_percent",
+                    String.valueOf(completedFiles.get() == 0 ? 0 : calcTotalPercent(completedFiles.get(), manifest.length()))
+                );
+                summary.put("files_failed", String.valueOf(failedFiles.get()));
+                summary.put("elapsed_ms", String.valueOf(android.os.SystemClock.elapsedRealtime() - started));
+                sendStatsAsync("download_manifest_file_fail", version, summary);
+            }
             logger.error("Error in handleManifestDownload " + e.getMessage());
             throw new RuntimeException(e.getLocalizedMessage());
+        }
+    }
+
+    private static void recordManifestFileFailure(
+        Map<String, String> summary,
+        AtomicLong failedFiles,
+        String fileName,
+        String stage,
+        Exception error
+    ) {
+        synchronized (summary) {
+            if (failedFiles.incrementAndGet() == 1) {
+                summary.put("first_file", fileName);
+                summary.put("failure_stage", stage);
+                recordManifestError(summary, error);
+            }
+        }
+    }
+
+    static void recordManifestError(Map<String, String> summary, Throwable error) {
+        while (error.getCause() != null && error != error.getCause()) error = error.getCause();
+        summary.put("error_type", error.getClass().getSimpleName());
+        String message = error.getMessage();
+        if (message != null && message.matches("Unexpected response code: [0-9]{3}")) {
+            summary.put("http_status", message.substring(message.length() - 3));
         }
     }
 
@@ -1050,7 +1140,7 @@ public class DownloadService extends Worker {
         }
 
         // Send stats for zip download start
-        sendStatsAsync("download_zip_start", version);
+        sendStatsAsync("download_zip_start", version, java.util.Collections.singletonMap("attempt_id", id));
 
         File target = new File(documentsDir, dest);
         // Use bundle ID in temp file names to prevent collisions when multiple downloads run concurrently
@@ -1162,7 +1252,7 @@ public class DownloadService extends Worker {
                     infoFile.delete();
 
                     // Send stats for zip download complete
-                    sendStatsAsync("download_zip_complete", version);
+                    sendStatsAsync("download_zip_complete", version, java.util.Collections.singletonMap("attempt_id", id));
                 } catch (OutOfMemoryError e) {
                     logger.error("Out of memory during download: " + e.getMessage());
                     // Try to free some memory
@@ -1236,7 +1326,7 @@ public class DownloadService extends Worker {
             .readTimeout(zipTimeoutMs, TimeUnit.MILLISECONDS)
             .writeTimeout(zipTimeoutMs, TimeUnit.MILLISECONDS)
             .build();
-        Request.Builder builder = new Request.Builder().url(url);
+        Request.Builder builder = Http3.markDownload(new Request.Builder().url(url));
         if (downloadedBytes > 0) {
             builder.header("Range", "bytes=" + downloadedBytes + "-");
         }
@@ -1430,6 +1520,7 @@ public class DownloadService extends Worker {
         File targetFile,
         File cacheFile,
         String expectedHash,
+        String expectedCiphertextHash,
         CryptoCipher.DecryptionSession decryptionSession,
         boolean isBrotli,
         String relativeName
@@ -1437,7 +1528,16 @@ public class DownloadService extends Worker {
         for (int attempt = 1; ; attempt++) {
             if (isStopped()) throw new IOException("download_stopped");
             try {
-                downloadAndVerifyOnce(downloadUrl, targetFile, cacheFile, expectedHash, decryptionSession, isBrotli, relativeName);
+                downloadAndVerifyOnce(
+                    downloadUrl,
+                    targetFile,
+                    cacheFile,
+                    expectedHash,
+                    expectedCiphertextHash,
+                    decryptionSession,
+                    isBrotli,
+                    relativeName
+                );
                 return;
             } catch (Exception error) {
                 if (attempt >= 3 || !isRetryableManifestError(error)) throw error;
@@ -1469,6 +1569,7 @@ public class DownloadService extends Worker {
         File targetFile,
         File cacheFile,
         String expectedHash,
+        String expectedCiphertextHash,
         CryptoCipher.DecryptionSession decryptionSession,
         boolean isBrotli,
         String relativeName
@@ -1487,7 +1588,7 @@ public class DownloadService extends Worker {
         boolean resumed = false;
         try {
             long existing = partial.isFile() ? partial.length() : 0;
-            Request.Builder builder = new Request.Builder().url(downloadUrl);
+            Request.Builder builder = Http3.markDownload(new Request.Builder().url(downloadUrl));
             if (existing > 0) {
                 builder.header("Range", "bytes=" + existing + "-");
             }
@@ -1537,11 +1638,17 @@ public class DownloadService extends Worker {
                 copyFile(partial, workFile);
                 try {
                     logger.debug("Decrypting file " + targetFile.getName());
-                    decryptionSession.decryptFile(workFile);
+                    decryptionSession.decryptFile(workFile, expectedCiphertextHash);
                     source = workFile;
                 } catch (Exception e) {
                     keepPartial = false;
                     if (resumed) throw new DownloadRetryException("resumed_partial_failed_decryption", e);
+                    if (CryptoCipher.CIPHERTEXT_CHECKSUM_MISMATCH.equals(e.getMessage())) {
+                        sendStatsAsync(
+                            "download_manifest_checksum_fail",
+                            getInputData().getString(VERSION) + ":" + finalTargetFile.getName()
+                        );
+                    }
                     throw e;
                 }
             }

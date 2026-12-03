@@ -35,10 +35,18 @@ const checksumPlaintext = Buffer.from(
   'hex',
 );
 
+// Since 9.0.0 the signed checksum holds the SHA-256 of the plaintext followed by the SHA-256 of the ciphertext.
+const ciphertextChecksum = Buffer.from(
+  '2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae',
+  'hex',
+);
+const signedPayload = Buffer.concat([checksumPlaintext, ciphertextChecksum]);
+
 const sessionKeyCiphertext = privateEncrypt(sessionKeyPlaintext);
 const checksumCiphertext = privateEncrypt(checksumPlaintext);
+const signedChecksumCiphertext = privateEncrypt(signedPayload);
 
-if (sessionKeyCiphertext.length !== 256 || checksumCiphertext.length !== 256) {
+if (sessionKeyCiphertext.length !== 256 || checksumCiphertext.length !== 256 || signedChecksumCiphertext.length !== 256) {
   throw new Error(`Expected 256-byte RSA ciphertext, got ${sessionKeyCiphertext.length}`);
 }
 
@@ -66,9 +74,9 @@ const fixture = {
   ],
   decryptChecksum: [
     {
-      id: 'hex-encoded-rsa-ciphertext',
-      input: { checksumHex: toHex(checksumCiphertext) },
-      expect: { decryptedHex: toHex(checksumPlaintext) },
+      id: 'signed-plaintext-and-ciphertext-sha256',
+      input: { checksumHex: toHex(signedChecksumCiphertext) },
+      expect: { decryptedHex: toHex(checksumPlaintext), ciphertextHex: toHex(ciphertextChecksum) },
     },
   ],
   calcKeyId: [
@@ -105,7 +113,14 @@ const fixture = {
     {
       // One extra digit must not be dropped: a valid ciphertext followed by a stray nibble is rejected.
       id: 'odd-length-hex-rejected',
-      input: { checksumHex: `${toHex(checksumCiphertext)}0` },
+      input: { checksumHex: `${toHex(signedChecksumCiphertext)}0` },
+      expect: { throws: true },
+    },
+    {
+      // CLI uploads made for plugins before 9.0.0 sign only the plaintext SHA-256. Without the ciphertext
+      // digest the encrypted bytes cannot be checked before decryption, so 9.0.0 rejects them.
+      id: 'plaintext-only-checksum-rejected-in-v9',
+      input: { checksumHex: toHex(checksumCiphertext) },
       expect: { throws: true },
     },
   ],

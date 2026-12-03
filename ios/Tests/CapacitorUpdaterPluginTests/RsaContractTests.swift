@@ -147,8 +147,13 @@ final class RsaContractTests: XCTestCase {
             let checksumHex = try string(input, "checksumHex", id: id)
             let expectedDecryptedHex = try string(expect, "decryptedHex", id: id)
 
+            let expectedCiphertextHex = try string(expect, "ciphertextHex", id: id)
+
             let result = try CryptoCipher.decryptChecksum(checksum: checksumHex, publicKey: publicKey)
             XCTAssertEqual(result, expectedDecryptedHex, id)
+            let signed = try CryptoCipher.decryptBundleChecksum(checksum: checksumHex, publicKey: publicKey)
+            XCTAssertEqual(signed.plain, expectedDecryptedHex, id)
+            XCTAssertEqual(signed.ciphertext, expectedCiphertextHex, id)
         }
     }
 
