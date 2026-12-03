@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import XCTest
 @testable import CapacitorUpdaterPlugin
@@ -1626,5 +1627,142 @@ final class WebsiteModeUpdaterTests: XCTestCase {
         // A page that was not redirected is left as served.
         XCTAssertTrue(exists(dir, "img/b.png"))
         XCTAssertEqual(try String(contentsOf: dir.appendingPathComponent("plain.html"), encoding: .utf8), #"<img src="img/b.png">"#)
+    }
+
+    private func read(_ dir: URL, _ path: String) throws -> String {
+        try String(contentsOf: dir.appendingPathComponent(path), encoding: .utf8)
+    }
+
+    func testDecodesHtmlCharacterReferencesOfAttributeValues() {
+        XCTAssertEqual(WebsiteModeUpdater.decodeHtmlAttribute("/a.js?v=1&amp;lang=en"), "/a.js?v=1&lang=en")
+        XCTAssertEqual(WebsiteModeUpdater.decodeHtmlAttribute("&#38;&#x26;&#X26&AMP;"), "&&&&")
+        XCTAssertEqual(WebsiteModeUpdater.decodeHtmlAttribute("&lt;&gt;&quot;&apos;&QUOT;"), "<>\"'\"")
+        XCTAssertEqual(WebsiteModeUpdater.decodeHtmlAttribute("&#233;1"), "é1")
+        // Named references need their ";", unknown ones and lone "&" are kept.
+        XCTAssertEqual(WebsiteModeUpdater.decodeHtmlAttribute("a&amp b&nbsp;c&d&#;&#x;"), "a&amp b&nbsp;c&d&#;&#x;")
+        XCTAssertEqual(WebsiteModeUpdater.decodeHtmlAttribute("&#0;&#x110000;&#xD800;"), "\u{FFFD}\u{FFFD}\u{FFFD}")
+        XCTAssertEqual(WebsiteModeUpdater.decodeHtmlAttribute("&#99999999999999999999;"), "\u{FFFD}")
+        XCTAssertEqual(WebsiteModeUpdater.escapeHtmlAttribute("&\"'<>"), "&amp;&quot;&#39;&lt;&gt;")
+    }
+
+    func testHtmlAttributeUrlsAreFetchedDecodedButCssUrlsAreNot() throws {
+        let site = FakeSite()
+        site.put("https://app.example.com/main.js?v=1&lang=en", "console.log(1)", "text/javascript")
+        site.put("https://app.example.com/s.css?a=1&b=2", "a{}", "text/css")
+        site.put("https://app.example.com/abs.js?v=1&x=2", "1", "text/javascript")
+        site.put("https://app.example.com/a.png?x=1&y=2", "PNG", "image/png")
+        site.put("https://app.example.com/b.png", "PNG", "image/png")
+        site.put("https://app.example.com/bg.png?a=1&amp;b=2", "PNG", "image/png")
+        site.put("https://app.example.com/p.html?q=1&r=2", "<p>page</p>", "text/html")
+        let html = #"<script src="/main.js?v=1&amp;lang=en"></script><link rel=stylesheet href=/s.css?a=1&#38;b=2>"#
+            + #"<script src='https://app.example.com/abs.js?v=1&#x26;x=2'></script>"#
+            + #"<img srcset="/a.png?x=1&amp;y=2 1x, /b.png 2x"><a href="/p.html?q=1&amp;r=2">p</a>"#
+            + "<style>body{background:url(/bg.png?a=1&amp;b=2)}</style>"
+        let dir = try download(site, html, "entities")
+        for url in site.requested {
+            XCTAssertFalse(url.contains("&amp;") && !url.contains("bg.png"), url)
+        }
+        XCTAssertTrue(site.requested.contains("https://app.example.com/main.js?v=1&lang=en"))
+        XCTAssertTrue(site.requested.contains("https://app.example.com/a.png?x=1&y=2"))
+        XCTAssertTrue(site.requested.contains("https://app.example.com/p.html?q=1&r=2"))
+        // CSS url() is CSS, not an attribute value: the reference is used as written.
+        XCTAssertTrue(site.requested.contains("https://app.example.com/bg.png?a=1&amp;b=2"))
+        // A rewritten attribute value is written back escaped, so it still reads as the same URL.
+        XCTAssertTrue(try read(dir, "index.html").contains("<script src='/abs.js?v=1&amp;x=2'></script>"))
+        let root = try XCTUnwrap(URL(string: "https://app.example.com/"))
+        XCTAssertEqual(
+            WebsiteModeUpdater.rewriteAbsoluteAssetUrls(
+                #"<img src="https://app.example.com/i.png?a=1&#38;b=2">"#, baseUrl: root, rootUrl: root, html: true
+            ) { _ in true },
+            #"<img src="/i.png?a=1&amp;b=2">"#
+        )
+        // Without the html flag (CSS) the value is not decoded.
+        XCTAssertEqual(
+            WebsiteModeUpdater.rewriteAbsoluteAssetUrls(
+                "a{background:url(https://app.example.com/bg.png?a=1&amp;b=2)}", baseUrl: root, rootUrl: root, html: false
+            ) { _ in true },
+            "a{background:url(/bg.png?a=1&amp;b=2)}"
+        )
+        XCTAssertEqual(
+            WebsiteModeUpdater.effectiveBaseUrl(#"<base href="/v2/?a=1&amp;b=2">"#, documentUrl: root, rootUrl: root).absoluteString,
+            "https://app.example.com/v2/?a=1&b=2"
+        )
+    }
+
+    func testReusedInstalledPathRequiresTheSameRedirectDirectory() throws {
+        let conflict = FakeSite()
+        conflict.redirect("https://app.example.com/style.css?v=1", to: "https://app.example.com/a/style.css", "b{background:url(./logo.png)}", "text/css")
+        conflict.redirect("https://app.example.com/style.css?v=2", to: "https://app.example.com/b/style.css", "b{background:url(./logo.png)}", "text/css")
+        conflict.put("https://app.example.com/a/logo.png", "A", "image/png")
+        conflict.put("https://app.example.com/b/logo.png", "B", "image/png")
+        let links = #"<link rel=stylesheet href="/style.css?v=1"><link rel=stylesheet href="/style.css?v=2">"#
+        XCTAssertThrowsError(try download(conflict, links, "redirectconflict")) { error in
+            XCTAssertTrue(
+                error.localizedDescription.hasPrefix("Redirect conflict: /style.css is installed as style.css"), error.localizedDescription
+            )
+        }
+
+        // Query variants served from the same directory (redirected or not) reuse the installed file.
+        let same = FakeSite()
+        same.put("https://app.example.com/style.css?v=1", "b{background:url(./logo.png)}", "text/css")
+        same.redirect("https://app.example.com/style.css?v=2", to: "https://app.example.com/style.css", "b{background:url(./logo.png)}", "text/css")
+        same.put("https://app.example.com/logo.png", "L", "image/png")
+        let dir = tempRoot.appendingPathComponent("redirectsame", isDirectory: true)
+        let result = try makeUpdater(same).downloadWebsite(
+            entryHtml: Data(links.utf8), websiteUrl: try XCTUnwrap(URL(string: "https://app.example.com/")), downloadBase: nil, targetDir: dir
+        )
+        XCTAssertEqual(result.fileCount, 3)
+        XCTAssertEqual(try read(dir, "style.css"), "b{background:url(./logo.png)}")
+
+        // A non-parsed file (image) has no relative refs: its redirect directory does not matter.
+        let image = FakeSite()
+        image.redirect("https://app.example.com/i.png?v=1", to: "https://app.example.com/a/i.png", "PNG", "image/png")
+        image.redirect("https://app.example.com/i.png?v=2", to: "https://app.example.com/b/i.png", "PNG", "image/png")
+        XCTAssertNoThrow(try download(image, #"<img src="/i.png?v=1"><img src="/i.png?v=2">"#, "redirectimage"))
+    }
+
+    func testIntegrityIsRecomputedForRewrittenFilesAndKeptOtherwise() throws {
+        let site = FakeSite()
+        site.put("https://app.example.com/app.js", #"import("https://app.example.com/chunk.js");"#, "text/javascript")
+        site.put("https://app.example.com/chunk.js", "export{}", "text/javascript")
+        site.put("https://app.example.com/plain.css", "a{}", "text/css")
+        site.put("https://app.example.com/theme.css", "a{background:url(https://app.example.com/bg.png)}", "text/css")
+        site.put("https://app.example.com/bg.png", "PNG", "image/png")
+        let html = #"<script type=module src="https://app.example.com/app.js" integrity="sha384-OLD" crossorigin></script>"#
+            + #"<link rel=stylesheet href="/plain.css" integrity="sha256-KEEP">"#
+            + "<link integrity='sha256-a sha512-b' rel=stylesheet href=/theme.css>"
+            + #"<link rel=modulepreload href="/app.js" integrity="md5-x">"#
+        let dir = tempRoot.appendingPathComponent("sri", isDirectory: true)
+        let result = try makeUpdater(site).downloadWebsite(
+            entryHtml: Data(html.utf8), websiteUrl: try XCTUnwrap(URL(string: "https://app.example.com/")), downloadBase: nil, targetDir: dir
+        )
+        let app = try Data(contentsOf: dir.appendingPathComponent("app.js"))
+        let theme = try Data(contentsOf: dir.appendingPathComponent("theme.css"))
+        XCTAssertEqual(String(bytes: app, encoding: .utf8), #"import("/chunk.js");"#)
+        XCTAssertEqual(String(bytes: theme, encoding: .utf8), "a{background:url(/bg.png)}")
+        let appSri = "sha384-" + Data(SHA384.hash(data: app)).base64EncodedString()
+        let themeSri = "sha512-" + Data(SHA512.hash(data: theme)).base64EncodedString()
+        let installed = try read(dir, "index.html")
+        XCTAssertEqual(
+            installed,
+            #"<script type=module src="/app.js" integrity="\#(appSri)" crossorigin></script>"#
+                + #"<link rel=stylesheet href="/plain.css" integrity="sha256-KEEP">"#
+                + "<link integrity='\(themeSri)' rel=stylesheet href=/theme.css>"
+                + #"<link rel=modulepreload href="/app.js" integrity="md5-x">"#
+        )
+        // The version records hash the installed index.html, integrity included.
+        XCTAssertTrue(
+            result.fileDigests.contains(
+                WebsiteModeUpdater.fileRecord(path: "index.html", sha256: WebsiteModeUpdater.sha256Hex(Data(installed.utf8)))
+            )
+        )
+    }
+
+    func testIntegrityOfAnUnchangedFileIsKept() throws {
+        let site = FakeSite()
+        site.put("https://app.example.com/a.js", "1", "text/javascript")
+        let html = #"<script src="/a.js" integrity="sha384-ORIGINAL"></script>"#
+        let dir = try download(site, html, "srikeep")
+        XCTAssertEqual(try read(dir, "index.html"), html)
     }
 }

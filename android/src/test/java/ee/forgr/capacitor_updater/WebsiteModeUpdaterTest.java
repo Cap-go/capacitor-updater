@@ -2046,4 +2046,218 @@ public class WebsiteModeUpdaterTest {
             new String(Files.readAllBytes(new File(dir, "plain.html").toPath()), StandardCharsets.UTF_8)
         );
     }
+
+    private static String read(File file) throws IOException {
+        return new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8);
+    }
+
+    @Test
+    public void decodesHtmlCharacterReferencesOfAttributeValues() {
+        assertEquals("/a.js?v=1&lang=en", WebsiteModeUpdater.decodeHtmlAttribute("/a.js?v=1&amp;lang=en"));
+        assertEquals("&&&&", WebsiteModeUpdater.decodeHtmlAttribute("&#38;&#x26;&#X26&AMP;"));
+        assertEquals("<>\"'\"", WebsiteModeUpdater.decodeHtmlAttribute("&lt;&gt;&quot;&apos;&QUOT;"));
+        assertEquals("é1", WebsiteModeUpdater.decodeHtmlAttribute("&#233;1"));
+        // Named references need their ";", unknown ones and lone "&" are kept.
+        assertEquals("a&amp b&nbsp;c&d&#;&#x;", WebsiteModeUpdater.decodeHtmlAttribute("a&amp b&nbsp;c&d&#;&#x;"));
+        assertEquals("���", WebsiteModeUpdater.decodeHtmlAttribute("&#0;&#x110000;&#xD800;"));
+        assertEquals("�", WebsiteModeUpdater.decodeHtmlAttribute("&#99999999999999999999;"));
+        assertEquals("&amp;&quot;&#39;&lt;&gt;", WebsiteModeUpdater.escapeHtmlAttribute("&\"'<>"));
+    }
+
+    @Test
+    public void htmlAttributeUrlsAreFetchedDecodedButCssUrlsAreNot() throws Exception {
+        final FakeSite site = new FakeSite();
+        site.put("https://app.example.com/main.js?v=1&lang=en", "console.log(1)", "text/javascript");
+        site.put("https://app.example.com/s.css?a=1&b=2", "a{}", "text/css");
+        site.put("https://app.example.com/abs.js?v=1&x=2", "1", "text/javascript");
+        site.put("https://app.example.com/a.png?x=1&y=2", "PNG", "image/png");
+        site.put("https://app.example.com/b.png", "PNG", "image/png");
+        site.put("https://app.example.com/bg.png?a=1&amp;b=2", "PNG", "image/png");
+        site.put("https://app.example.com/p.html?q=1&r=2", "<p>page</p>", "text/html");
+        final String html =
+            "<script src=\"/main.js?v=1&amp;lang=en\"></script><link rel=stylesheet href=/s.css?a=1&#38;b=2>" +
+            "<script src='https://app.example.com/abs.js?v=1&#x26;x=2'></script>" +
+            "<img srcset=\"/a.png?x=1&amp;y=2 1x, /b.png 2x\"><a href=\"/p.html?q=1&amp;r=2\">p</a>" +
+            "<style>body{background:url(/bg.png?a=1&amp;b=2)}</style>";
+        final File dir = tmp.newFolder("entities");
+        new WebsiteModeUpdater(null, site, new MemoryStore()).downloadWebsite(
+            html.getBytes(StandardCharsets.UTF_8),
+            new URL("https://app.example.com/"),
+            null,
+            dir
+        );
+        for (String url : site.requested) {
+            assertFalse(url, url.contains("&amp;") && !url.contains("bg.png"));
+        }
+        assertTrue(site.requested.contains("https://app.example.com/main.js?v=1&lang=en"));
+        assertTrue(site.requested.contains("https://app.example.com/a.png?x=1&y=2"));
+        assertTrue(site.requested.contains("https://app.example.com/p.html?q=1&r=2"));
+        // CSS url() is CSS, not an attribute value: the reference is used as written.
+        assertTrue(site.requested.contains("https://app.example.com/bg.png?a=1&amp;b=2"));
+        // A rewritten attribute value is written back escaped, so it still reads as the same URL.
+        assertTrue(read(new File(dir, "index.html")).contains("<script src='/abs.js?v=1&amp;x=2'></script>"));
+        assertEquals(
+            "<img src=\"/i.png?a=1&amp;b=2\">",
+            WebsiteModeUpdater.rewriteAbsoluteAssetUrls(
+                "<img src=\"https://app.example.com/i.png?a=1&#38;b=2\">",
+                new URL("https://app.example.com/"),
+                new URL("https://app.example.com/"),
+                (u) -> true,
+                false,
+                true
+            )
+        );
+        // Without the html flag (CSS) the value is not decoded.
+        assertEquals(
+            "a{background:url(/bg.png?a=1&amp;b=2)}",
+            WebsiteModeUpdater.rewriteAbsoluteAssetUrls(
+                "a{background:url(https://app.example.com/bg.png?a=1&amp;b=2)}",
+                new URL("https://app.example.com/"),
+                new URL("https://app.example.com/"),
+                (u) -> true,
+                false,
+                false
+            )
+        );
+        assertEquals(
+            "https://app.example.com/v2/?a=1&b=2",
+            WebsiteModeUpdater.effectiveBaseUrl(
+                "<base href=\"/v2/?a=1&amp;b=2\">",
+                new URL("https://app.example.com/"),
+                new URL("https://app.example.com/")
+            ).toString()
+        );
+    }
+
+    @Test
+    public void reusedInstalledPathRequiresTheSameRedirectDirectory() throws Exception {
+        final FakeSite conflict = new FakeSite();
+        conflict.redirect(
+            "https://app.example.com/style.css?v=1",
+            "https://app.example.com/a/style.css",
+            "b{background:url(./logo.png)}",
+            "text/css"
+        );
+        conflict.redirect(
+            "https://app.example.com/style.css?v=2",
+            "https://app.example.com/b/style.css",
+            "b{background:url(./logo.png)}",
+            "text/css"
+        );
+        conflict.put("https://app.example.com/a/logo.png", "A", "image/png");
+        conflict.put("https://app.example.com/b/logo.png", "B", "image/png");
+        final IOException error = assertThrows(IOException.class, () ->
+            new WebsiteModeUpdater(null, conflict, new MemoryStore()).downloadWebsite(
+                "<link rel=stylesheet href=\"/style.css?v=1\"><link rel=stylesheet href=\"/style.css?v=2\">".getBytes(
+                    StandardCharsets.UTF_8
+                ),
+                new URL("https://app.example.com/"),
+                null,
+                tmp.newFolder("redirectconflict")
+            )
+        );
+        assertTrue(error.getMessage(), error.getMessage().startsWith("Redirect conflict: /style.css is installed as style.css"));
+
+        // Query variants served from the same directory (redirected or not) reuse the installed file.
+        final FakeSite same = new FakeSite();
+        same.put("https://app.example.com/style.css?v=1", "b{background:url(./logo.png)}", "text/css");
+        same.redirect(
+            "https://app.example.com/style.css?v=2",
+            "https://app.example.com/style.css",
+            "b{background:url(./logo.png)}",
+            "text/css"
+        );
+        same.put("https://app.example.com/logo.png", "L", "image/png");
+        final File dir = tmp.newFolder("redirectsame");
+        final WebsiteModeUpdater.WebsiteDownloadResult result = new WebsiteModeUpdater(null, same, new MemoryStore()).downloadWebsite(
+            "<link rel=stylesheet href=\"/style.css?v=1\"><link rel=stylesheet href=\"/style.css?v=2\">".getBytes(StandardCharsets.UTF_8),
+            new URL("https://app.example.com/"),
+            null,
+            dir
+        );
+        assertEquals(3, result.fileCount);
+        assertEquals("b{background:url(./logo.png)}", read(new File(dir, "style.css")));
+
+        // A non-parsed file (image) has no relative refs: its redirect directory does not matter.
+        final FakeSite image = new FakeSite();
+        image.redirect("https://app.example.com/i.png?v=1", "https://app.example.com/a/i.png", "PNG", "image/png");
+        image.redirect("https://app.example.com/i.png?v=2", "https://app.example.com/b/i.png", "PNG", "image/png");
+        new WebsiteModeUpdater(null, image, new MemoryStore()).downloadWebsite(
+            "<img src=\"/i.png?v=1\"><img src=\"/i.png?v=2\">".getBytes(StandardCharsets.UTF_8),
+            new URL("https://app.example.com/"),
+            null,
+            tmp.newFolder("redirectimage")
+        );
+    }
+
+    private static String sri(String algorithm, byte[] data) throws Exception {
+        return (
+            algorithm.toLowerCase(java.util.Locale.ROOT).replace("-", "") +
+            "-" +
+            java.util.Base64.getEncoder().encodeToString(java.security.MessageDigest.getInstance(algorithm).digest(data))
+        );
+    }
+
+    @Test
+    public void integrityIsRecomputedForRewrittenFilesAndKeptOtherwise() throws Exception {
+        final FakeSite site = new FakeSite();
+        site.put("https://app.example.com/app.js", "import(\"https://app.example.com/chunk.js\");", "text/javascript");
+        site.put("https://app.example.com/chunk.js", "export{}", "text/javascript");
+        site.put("https://app.example.com/plain.css", "a{}", "text/css");
+        site.put("https://app.example.com/theme.css", "a{background:url(https://app.example.com/bg.png)}", "text/css");
+        site.put("https://app.example.com/bg.png", "PNG", "image/png");
+        final String html =
+            "<script type=module src=\"https://app.example.com/app.js\" integrity=\"sha384-OLD\" crossorigin></script>" +
+            "<link rel=stylesheet href=\"/plain.css\" integrity=\"sha256-KEEP\">" +
+            "<link integrity='sha256-a sha512-b' rel=stylesheet href=/theme.css>" +
+            "<link rel=modulepreload href=\"/app.js\" integrity=\"md5-x\">";
+        final File dir = tmp.newFolder("sri");
+        final WebsiteModeUpdater.WebsiteDownloadResult result = new WebsiteModeUpdater(null, site, new MemoryStore()).downloadWebsite(
+            html.getBytes(StandardCharsets.UTF_8),
+            new URL("https://app.example.com/"),
+            null,
+            dir
+        );
+        final byte[] app = Files.readAllBytes(new File(dir, "app.js").toPath());
+        final byte[] theme = Files.readAllBytes(new File(dir, "theme.css").toPath());
+        assertEquals("import(\"/chunk.js\");", new String(app, StandardCharsets.UTF_8));
+        assertEquals("a{background:url(/bg.png)}", new String(theme, StandardCharsets.UTF_8));
+        final String installed = read(new File(dir, "index.html"));
+        assertEquals(
+            "<script type=module src=\"/app.js\" integrity=\"" +
+                sri("SHA-384", app) +
+                "\" crossorigin></script>" +
+                "<link rel=stylesheet href=\"/plain.css\" integrity=\"sha256-KEEP\">" +
+                "<link integrity='" +
+                sri("SHA-512", theme) +
+                "' rel=stylesheet href=/theme.css>" +
+                "<link rel=modulepreload href=\"/app.js\" integrity=\"md5-x\">",
+            installed
+        );
+        // The version records hash the installed index.html, integrity included.
+        assertTrue(
+            result.fileDigests.contains(
+                WebsiteModeUpdater.fileRecord("index.html", WebsiteModeUpdater.sha256Hex(installed.getBytes(StandardCharsets.UTF_8)))
+            )
+        );
+        assertEquals("AAEC", WebsiteModeUpdater.base64(new byte[] { 0, 1, 2 }));
+        assertEquals("AAE=", WebsiteModeUpdater.base64(new byte[] { 0, 1 }));
+        assertEquals("AA==", WebsiteModeUpdater.base64(new byte[] { 0 }));
+        assertEquals("", WebsiteModeUpdater.base64(new byte[0]));
+    }
+
+    @Test
+    public void integrityOfAnUnchangedFileReferencedBeforeItIsCrawledIsKept() throws Exception {
+        final FakeSite site = new FakeSite();
+        site.put("https://app.example.com/a.js", "1", "text/javascript");
+        final String html = "<script src=\"/a.js\" integrity=\"sha384-ORIGINAL\"></script>";
+        final File dir = tmp.newFolder("srikeep");
+        new WebsiteModeUpdater(null, site, new MemoryStore()).downloadWebsite(
+            html.getBytes(StandardCharsets.UTF_8),
+            new URL("https://app.example.com/"),
+            null,
+            dir
+        );
+        assertEquals(html, read(new File(dir, "index.html")));
+    }
 }
