@@ -876,13 +876,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 @Override
                 public void notifyListeners(final String id, final Map<String, Object> res) {
                     if (activity != null) {
-                        activity.runOnUiThread(() -> {
-                            CapacitorUpdaterPlugin.this.notifyListeners(
-                                id,
-                                InternalUtils.mapToJSObject(res),
-                                CapacitorUpdaterPlugin.this.retainsUpdaterEvent(id)
-                            );
-                        });
+                        activity.runOnUiThread(() -> CapacitorUpdaterPlugin.this.emitCoreEvent(id, res));
                     } else {
                         logger.warn("notifyListeners: Activity is null, skipping notification for event: " + id);
                     }
@@ -2706,6 +2700,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
      * itself, so its updateAvailable must reach a listener that attaches later (as on iOS and the already-downloaded
      * path). Every other core event is delivered only to current listeners.
      */
+    /** Forwards an event raised by {@link CapgoUpdater}, retaining it when {@link #retainsUpdaterEvent} says so. */
+    void emitCoreEvent(final String eventName, final Map<String, Object> res) {
+        this.notifyListeners(eventName, InternalUtils.mapToJSObject(res), this.retainsUpdaterEvent(eventName));
+    }
+
     boolean retainsUpdaterEvent(final String eventName) {
         return "updateAvailable".equals(eventName) && AUTO_UPDATE_MODE_ONLY_DOWNLOAD.equals(this.autoUpdateMode);
     }

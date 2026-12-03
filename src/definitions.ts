@@ -353,11 +353,11 @@ declare module '@capacitor/cli' {
        * `major.minor.patch` part is compared (a `1.2.3-beta.1` bundle is accepted on native `1.2.3`), and
        * versions that do not parse as semver skip the check. Rejections are reported as the
        * `version_below_native` stat. Set it to `false` if you version web bundles independently of the native
-       * app (for example native `2.0.0` with bundle `1.4.7`).
+       * app (for example native `2.0.0` with bundle `1.4.7`). The default was `false` before 9.0.0.
        *
        * Only available for Android and iOS.
        *
-       * @default true (was `false` before 9.0.0)
+       * @default true
        * @since 8.54.0
        */
       builtinMinimum?: boolean;
@@ -395,10 +395,11 @@ declare module '@capacitor/cli' {
        * Persist the customId set through {@link CapacitorUpdaterPlugin.setCustomId} across app restarts.
        * Set it to `false` to keep the customId in memory only, so it resets on every app launch.
        * Calling `setCustomId({ customId: '' })` clears the saved value even when persistence is disabled.
+       * The default was `false` before 9.0.0.
        *
        * Only available for Android and iOS.
        *
-       * @default true (was `false` before 9.0.0)
+       * @default true
        * @since  7.17.3
        */
       persistCustomId?: boolean;

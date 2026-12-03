@@ -1373,7 +1373,7 @@ install_apk() {
     output_file="$(mktemp)"
     run_adb_command "$ADB_COMMAND_TIMEOUT_SECONDS" uninstall "$APP_ID" >/dev/null 2>&1 || true
 
-    if run_adb_command "$ADB_INSTALL_TIMEOUT_SECONDS" install -r "$APK_PATH" >"$output_file" 2>&1; then
+    if run_adb_command "$ADB_INSTALL_TIMEOUT_SECONDS" install -r -g "$APK_PATH" >"$output_file" 2>&1; then
       rm -f "$output_file"
       return 0
     fi

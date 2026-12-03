@@ -8393,15 +8393,25 @@ public class CapacitorUpdaterUnitTest {
             MockedConstruction<Handler> ignored = mockConstruction(Handler.class)
         ) {
             looperMock.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
-            final CapacitorUpdaterPlugin plugin = new CapacitorUpdaterPlugin();
-            plugin.setAutoUpdateModeForTesting("onlyDownload");
+            final Map<String, Object> res = new HashMap<>();
+            res.put("version", "1.2.3");
+
             // The app applies onlyDownload bundles itself, so a fresh download must reach a listener that attaches later.
-            assertTrue(plugin.retainsUpdaterEvent("updateAvailable"));
-            assertFalse(plugin.retainsUpdaterEvent("download"));
-            assertFalse(plugin.retainsUpdaterEvent("downloadComplete"));
+            final TestableCapacitorUpdaterPlugin onlyDownload = new TestableCapacitorUpdaterPlugin();
+            onlyDownload.setAutoUpdateModeForTesting("onlyDownload");
+            onlyDownload.emitCoreEvent("updateAvailable", res);
+            onlyDownload.emitCoreEvent("downloadComplete", res);
+            assertTrue(onlyDownload.hasRetainedEvent("updateAvailable"));
+            assertEquals("1.2.3", onlyDownload.getNotifiedEventPayload("updateAvailable").getString("version"));
+            assertTrue(onlyDownload.hasNotifiedEvent("downloadComplete"));
+            assertFalse(onlyDownload.hasRetainedEvent("downloadComplete"));
+
             for (final String mode : new String[] { "atBackground", "always", "off" }) {
-                plugin.setAutoUpdateModeForTesting(mode);
-                assertFalse(mode + " queues the bundle itself", plugin.retainsUpdaterEvent("updateAvailable"));
+                final TestableCapacitorUpdaterPlugin control = new TestableCapacitorUpdaterPlugin();
+                control.setAutoUpdateModeForTesting(mode);
+                control.emitCoreEvent("updateAvailable", res);
+                assertTrue(mode + " still notifies", control.hasNotifiedEvent("updateAvailable"));
+                assertFalse(mode + " queues the bundle itself", control.hasRetainedEvent("updateAvailable"));
             }
         }
     }
