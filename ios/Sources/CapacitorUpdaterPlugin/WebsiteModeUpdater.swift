@@ -187,16 +187,18 @@ final class WebsiteModeUpdater {
     /// website: it never imports the updater, so nothing calls notifyAppReady(). This script calls it
     /// through the native plugin proxy (so the readiness generation guard still applies) once the
     /// document is complete and shows content. A blank page never calls it, so the rollback still runs.
-    /// Media and form elements only count when rendered: in the DOM but hidden (display:none,
-    /// visibility:hidden, opacity 0, zero size) is still a blank page.
+    /// Media and form elements only count when rendered: in the DOM but hidden (zero size, visibility
+    /// hidden/collapse on the element, display:none or opacity 0 on it or any ancestor) is still a blank page.
     static let autoReadyScript = """
     (function(){\
     if(window.__capgoWebsiteAutoReady){return;}\
     window.__capgoWebsiteAutoReady=true;\
     var tries=0;\
     function shown(e){var r=e.getBoundingClientRect();if(!(r.width>0&&r.height>0)){return false;}\
-    var s=window.getComputedStyle(e);\
-    return s.display!=='none'&&s.visibility!=='hidden'&&s.visibility!=='collapse'&&parseFloat(s.opacity)!==0;}\
+    var s=window.getComputedStyle(e);if(s.visibility==='hidden'||s.visibility==='collapse'){return false;}\
+    for(var n=e;n&&n.nodeType===1;n=n.parentElement){var c=window.getComputedStyle(n);\
+    if(c.display==='none'||parseFloat(c.opacity)===0){return false;}if(n===document.documentElement){break;}}\
+    return true;}\
     function hasContent(){var b=document.body;if(!b){return false;}\
     if(String(b.innerText||'').trim().length>0){return true;}\
     var els=b.querySelectorAll('img,svg,canvas,video,picture,iframe,input,button,textarea,select');\
@@ -597,8 +599,10 @@ extension WebsiteModeUpdater {
     /// `<a href>`/`<area href>` of the entry HTML: same-origin static pages (.html/.htm) are bundled
     /// best effort so multi-page sites keep working offline. SPA routes (no extension) are not files.
     private static let pageLinkPattern = #"<a(?:rea)?\b[^>]*?\bhref\s*=\s*["']([^"']+)["']"#
-    /// First `<base href>` of an HTML document (see `effectiveBaseUrl`).
-    private static let baseHrefPattern = #"<base\b[^>]*?\bhref\s*=\s*["']([^"']+)["']"#
+    /// First `<base href>` of an HTML document (see `effectiveBaseUrl`). The value may be quoted (single or
+    /// double) or unquoted (`<base href=/app/>`); an unquoted value ends at whitespace or `>`. Group 1 is the
+    /// value in both forms: after a quote it runs to the next quote, otherwise to whitespace/quote/`>`.
+    private static let baseHrefPattern = #"<base\b[^>]*?\bhref\s*=\s*["']?((?<=["'])[^"']+|(?<!["'])[^\s"'>]+)"#
     private static let pageExtensions: Set<String> = ["html", "htm"]
 
     /// A static HTML page (.html/.htm) other than the entry.

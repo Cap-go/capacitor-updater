@@ -5,6 +5,9 @@ appId: app.capgo.updater
 - stopApp
 - launchApp
 - extendedWaitUntil:
-    visible: '@capgo/capacitor-updater'
+    visible: '.*Build label: website-fail-builtin.*'
     timeout: 120000
+- extendedWaitUntil:
+    visible: '.*Current bundle source: builtin.*'
+    timeout: 30000
 - assertNotVisible: 'Website Maestro Fail'

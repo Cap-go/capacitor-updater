@@ -1125,7 +1125,8 @@ if (failures.length) {
       prepare_scenario website-fail
       run_flow website-mode-fail.yaml
       wait_for_website_asset_failure
-      run_flow website-mode-fail-relaunch.yaml
+      # Flow retries could reset the device state left by the failed crawl, so the relaunch check runs once.
+      run_flow_once website-mode-fail-relaunch.yaml
       ;;
     *)
       echo "Unknown Maestro scenario selection: $scenario_id" >&2
@@ -1318,7 +1319,8 @@ wait_for_website_asset_failure() {
 
   echo "Waiting for the fake server to serve the failing website asset"
   while ((SECONDS < deadline)); do
-    server_state="$(curl --silent --show-error --fail "$HOST_SERVER_URL/api/control/state?scenario=website-fail" || true)"
+    server_state="$(curl --silent --show-error --fail --connect-timeout 5 --max-time 10 \
+      "$HOST_SERVER_URL/api/control/state?scenario=website-fail" || true)"
     if [[ -n "$server_state" ]] && bun "$ROOT_DIR/scripts/maestro/server-condition.mjs" "$server_state" \
       'debug.websiteAssetFailures >= 1' >/dev/null 2>&1; then
       echo "Verified the website crawl requested the missing asset and received a 404"

@@ -3480,6 +3480,11 @@ import UIKit
 
     /// Atomically promotes a fully downloaded website folder into a regular bundle folder and
     /// registers it as a PENDING bundle, so set/next/rollback treat it like any other bundle.
+    /// Re-arms a reused website bundle so the appReady rollback check applies to its next activation.
+    func markWebsiteBundlePending(id: String) {
+        self.setBundleStatus(id: id, status: BundleStatus.PENDING)
+    }
+
     func installWebsiteBundle(tempDir: URL, version: String, id: String? = nil) throws -> BundleInfo {
         let fileManager = FileManager.default
         guard fileManager.fileExists(atPath: tempDir.appendingPathComponent("index.html").path) else {
@@ -4320,6 +4325,11 @@ import UIKit
         // While Retry-After is active, keep stats queued and skip the network call.
         if isRemoteBlocked() {
             logger.debug("Deferring stats flush until Retry-After expires.")
+            return
+        }
+        // Website mode blanks statsUrl until the backend switches to Capgo mode: keep restored events
+        // queued instead of failing, requeueing and persisting them on every tick.
+        if statsUrl.isEmpty {
             return
         }
 

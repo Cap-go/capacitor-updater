@@ -2373,6 +2373,11 @@ public class CapgoUpdater {
      * Atomically promotes a fully downloaded website folder into a regular bundle folder and
      * registers it as a PENDING bundle, so set/next/rollback treat it like any other bundle.
      */
+    /** Re-arms a reused website bundle so the appReady rollback check applies to its next activation. */
+    void markWebsiteBundlePending(final String id) {
+        this.setBundleStatus(id, BundleStatus.PENDING);
+    }
+
     BundleInfo installWebsiteBundle(final File tempDir, final String version) throws IOException {
         return this.installWebsiteBundle(tempDir, version, this.randomString());
     }

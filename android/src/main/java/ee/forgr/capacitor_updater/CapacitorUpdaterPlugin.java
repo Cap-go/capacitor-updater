@@ -6480,6 +6480,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
         boolean installed = false;
         try {
+            if (target.getStatus() != BundleStatus.PENDING) {
+                // A cached website bundle (autoDeletePrevious: false) may already be SUCCESS from an earlier run.
+                // Re-arm it so checkRevert() can still roll back if this activation never reports ready.
+                this.implementation.markWebsiteBundlePending(target.getId());
+            }
             installed = this.applyDownloadedBundleForDirectUpdate(target);
             if (installed) {
                 this.implementation.clearNextBundleIfMatches(target.getId());

@@ -745,7 +745,12 @@ final class WebsiteModeUpdaterTests: XCTestCase {
         // Visible text still counts; media and form elements only count when rendered.
         XCTAssertTrue(script.contains("String(b.innerText||'').trim().length>0"))
         XCTAssertTrue(script.contains("getBoundingClientRect()"))
-        XCTAssertTrue(script.contains("s.display!=='none'&&s.visibility!=='hidden'"))
+        XCTAssertTrue(script.contains("if(s.visibility==='hidden'||s.visibility==='collapse'){return false;}"))
+        // display:none and opacity 0 are checked on the element and every ancestor (opacity is not inherited).
+        XCTAssertTrue(script.contains("for(var n=e;n&&n.nodeType===1;n=n.parentElement)"))
+        XCTAssertTrue(script.contains("if(c.display==='none'||parseFloat(c.opacity)===0){return false;}"))
+        XCTAssertTrue(script.contains("if(n===document.documentElement){break;}"))
+        XCTAssertTrue(script.contains("if(!(r.width>0&&r.height>0)){return false;}"))
         XCTAssertTrue(script.contains("if(shown(els[i])){return true;}"))
         XCTAssertFalse(script.contains("return !!b.querySelector("))
     }
@@ -995,5 +1000,73 @@ final class WebsiteModeUpdaterTests: XCTestCase {
                 .absoluteString,
             "https://app.example.com/assets/a%20b.js?q=a%26b&x=%2F"
         )
+    }
+
+    func testEffectiveBaseUrlAcceptsUnquotedBaseHref() {
+        let root = URL(string: "https://app.example.com/")!
+        func base(_ html: String) -> String {
+            WebsiteModeUpdater.effectiveBaseUrl(html, documentUrl: root, rootUrl: root).absoluteString
+        }
+        XCTAssertEqual(base("<base href=/app/>"), "https://app.example.com/app/")
+        XCTAssertEqual(base("<BASE HREF=https://app.example.com/v2/ target=_self>"), "https://app.example.com/v2/")
+        // Same-origin rule still applies to the unquoted form.
+        XCTAssertEqual(base("<base href=https://cdn.evil.com/>"), "https://app.example.com/")
+        XCTAssertEqual(base("<base href=//cdn.evil.com/x/>"), "https://app.example.com/")
+        XCTAssertEqual(base("<base href=http://app.example.com/x/>"), "https://app.example.com/")
+        XCTAssertEqual(base(#"<base href="">"#), "https://app.example.com/")
+    }
+
+    func testRewriteAbsoluteAssetUrlsRewritesUnquotedBaseHref() {
+        let root = URL(string: "https://app.example.com/")!
+        XCTAssertEqual(
+            WebsiteModeUpdater.rewriteAbsoluteAssetUrls("<base href=https://app.example.com/static/>", baseUrl: root, rootUrl: root),
+            "<base href=/static/>"
+        )
+        XCTAssertEqual(
+            WebsiteModeUpdater.rewriteAbsoluteAssetUrls("<base href=https://app.example.com/static/ target=_self>", baseUrl: root, rootUrl: root),
+            "<base href=/static/ target=_self>"
+        )
+        XCTAssertEqual(
+            WebsiteModeUpdater.rewriteAbsoluteAssetUrls("<base href=https://cdn.evil.com/static/>", baseUrl: root, rootUrl: root),
+            "<base href=https://cdn.evil.com/static/>"
+        )
+    }
+
+    func testDownloadResolvesEntryAssetsAgainstUnquotedBaseHref() throws {
+        let site = FakeSite()
+        site.put("https://app.example.com/static/app.js", "export{}", "text/javascript")
+        let html = #"<html><head><base href=https://app.example.com/static/></head><script src="app.js"></script></html>"#
+        let dir = try download(site, html, "unquotedbase")
+        XCTAssertTrue(exists(dir, "static/app.js"))
+        XCTAssertFalse(site.requested.contains("https://app.example.com/app.js"))
+        XCTAssertEqual(
+            try String(contentsOf: dir.appendingPathComponent("index.html"), encoding: .utf8),
+            #"<html><head><base href=/static/></head><script src="app.js"></script></html>"#
+        )
+    }
+
+    func testLocalPathKeepsMalformedEscapesRaw() throws {
+        // "100%.png" maps to the same bundle file on both platforms (Android keeps the malformed raw segment;
+        // here URL parsing may already encode the stray '%' as %25, which decodes back to it).
+        if let url = URL(string: "https://app.example.com/img/100%.png") {
+            XCTAssertEqual(try WebsiteModeUpdater.localPath(for: url), "img/100%.png")
+        }
+        XCTAssertEqual(try WebsiteModeUpdater.localPath(for: URL(string: "https://app.example.com/img/100%25.png")!), "img/100%.png")
+        // Bytes that are not valid UTF-8 keep the raw segment (Android does the same).
+        XCTAssertEqual(try WebsiteModeUpdater.localPath(for: URL(string: "https://app.example.com/x/%FF.js")!), "x/%FF.js")
+        // '+' is not a space in a path; valid escapes in the same segment still decode.
+        XCTAssertEqual(try WebsiteModeUpdater.localPath(for: URL(string: "https://app.example.com/a+b%20c.js")!), "a+b c.js")
+        XCTAssertEqual(try WebsiteModeUpdater.localPath(for: URL(string: "https://app.example.com/caf%C3%A9.js")!), "caf\u{e9}.js")
+        XCTAssertThrowsError(try WebsiteModeUpdater.localPath(for: URL(string: "https://app.example.com/a/%2e%2e/%FF.js")!))
+    }
+
+    func testSameOriginUrlKeepsUnderscoreHostAndPort() throws {
+        let root = URL(string: "https://my_app.example.com:8443/")!
+        XCTAssertEqual(
+            WebsiteModeUpdater.sameOriginUrl("https://u:p@my_app.example.com:8443/x.js?v=%3D1#f", baseUrl: root, rootUrl: root)?.absoluteString,
+            "https://my_app.example.com:8443/x.js?v=%3D1"
+        )
+        XCTAssertNil(WebsiteModeUpdater.sameOriginUrl("https://other_app.example.com:8443/x.js", baseUrl: root, rootUrl: root))
+        XCTAssertNil(WebsiteModeUpdater.sameOriginUrl("https://my_app.example.com/x.js", baseUrl: root, rootUrl: root))
     }
 }

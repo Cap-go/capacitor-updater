@@ -7,6 +7,7 @@
 package ee.forgr.capacitor_updater;
 
 import android.content.SharedPreferences;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -15,7 +16,6 @@ import java.io.InputStream;
 import java.net.MalformedURLException;
 import java.net.URI;
 import java.net.URL;
-import java.net.URLDecoder;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CodingErrorAction;
@@ -102,9 +102,13 @@ final class WebsiteModeUpdater {
         "<a(?:rea)?\\b[^>]*?\\bhref\\s*=\\s*[\"']([^\"']+)[\"']",
         Pattern.CASE_INSENSITIVE
     );
-    /** First {@code <base href>} of an HTML document (see {@link #effectiveBaseUrl}). */
+    /**
+     * First {@code <base href>} of an HTML document (see {@link #effectiveBaseUrl}). The value may be quoted
+     * (single or double) or unquoted ({@code <base href=/app/>}); an unquoted value ends at whitespace or {@code >}.
+     * Group 1 is the value in both forms: after a quote it runs to the next quote, otherwise to whitespace/quote/{@code >}.
+     */
     private static final Pattern BASE_HREF_PATTERN = Pattern.compile(
-        "<base\\b[^>]*?\\bhref\\s*=\\s*[\"']([^\"']+)[\"']",
+        "<base\\b[^>]*?\\bhref\\s*=\\s*[\"']?((?<=[\"'])[^\"']+|(?<![\"'])[^\\s\"'>]+)",
         Pattern.CASE_INSENSITIVE
     );
     private static final Pattern PAGE_EXTENSION = Pattern.compile("\\.html?$", Pattern.CASE_INSENSITIVE);
@@ -547,11 +551,13 @@ final class WebsiteModeUpdater {
         "if(window.__capgoWebsiteAutoReady){return;}" +
         "window.__capgoWebsiteAutoReady=true;" +
         "var tries=0;" +
-        // Media and form elements only count when rendered: in the DOM but hidden (display:none,
-        // visibility:hidden, opacity 0, zero size) is still a blank page.
+        // Media and form elements only count when rendered: in the DOM but hidden (zero size, visibility
+        // hidden/collapse on the element, display:none or opacity 0 on it or any ancestor) is still a blank page.
         "function shown(e){var r=e.getBoundingClientRect();if(!(r.width>0&&r.height>0)){return false;}" +
-        "var s=window.getComputedStyle(e);" +
-        "return s.display!=='none'&&s.visibility!=='hidden'&&s.visibility!=='collapse'&&parseFloat(s.opacity)!==0;}" +
+        "var s=window.getComputedStyle(e);if(s.visibility==='hidden'||s.visibility==='collapse'){return false;}" +
+        "for(var n=e;n&&n.nodeType===1;n=n.parentElement){var c=window.getComputedStyle(n);" +
+        "if(c.display==='none'||parseFloat(c.opacity)===0){return false;}if(n===document.documentElement){break;}}" +
+        "return true;}" +
         "function hasContent(){var b=document.body;if(!b){return false;}" +
         "if(String(b.innerText||'').trim().length>0){return true;}" +
         "var els=b.querySelectorAll('img,svg,canvas,video,picture,iframe,input,button,textarea,select');" +
@@ -1313,12 +1319,12 @@ final class WebsiteModeUpdater {
                 return null;
             }
             // Rebuilt from the raw (still percent-encoded) path and query: decoding them would change their
-            // meaning (e.g. %26 in a query value). Credentials and the fragment are dropped.
-            final URI uri = url.toURI();
-            final String rawPath = uri.getRawPath() == null ? "" : uri.getRawPath();
-            final String rawQuery = uri.getRawQuery() == null ? "" : "?" + uri.getRawQuery();
-            final String port = uri.getPort() == -1 ? "" : ":" + uri.getPort();
-            return new URL(uri.getScheme() + "://" + uri.getHost() + port + rawPath + rawQuery);
+            // meaning (e.g. %26 in a query value). Credentials and the fragment are dropped. URL.getFile() is
+            // used rather than toURI(), which throws on raw spaces and loses hosts containing '_'. Raw spaces
+            // are encoded as %20 (what an HTTP request line and iOS URL parsing both expect).
+            final String port = url.getPort() == -1 || url.getPort() == url.getDefaultPort() ? "" : ":" + url.getPort();
+            final String file = url.getFile() == null ? "" : url.getFile().replace(" ", "%20");
+            return new URL(url.getProtocol() + "://" + url.getHost() + port + file);
         } catch (Exception e) {
             return null;
         }
@@ -1338,7 +1344,7 @@ final class WebsiteModeUpdater {
             if (rawPart.isEmpty()) {
                 continue;
             }
-            final String part = URLDecoder.decode(rawPart.replace("+", "%2B"), StandardCharsets.UTF_8.name());
+            final String part = percentDecodeOrRaw(rawPart);
             if (".".equals(part) || "..".equals(part) || part.contains("\0") || part.contains("\\") || part.contains("/")) {
                 throw new IOException("Invalid asset path: " + url.getPath());
             }
@@ -1348,6 +1354,45 @@ final class WebsiteModeUpdater {
             return "index.html";
         }
         return String.join("/", parts);
+    }
+
+    /**
+     * Percent-decodes one path segment like iOS {@code removingPercentEncoding}: '+' stays '+', and a malformed
+     * escape (e.g. "100%.png", "%lang%") or bytes that are not valid UTF-8 yield the raw segment unchanged.
+     * The caller still applies every traversal/illegal-character check to the result.
+     */
+    static String percentDecodeOrRaw(final String raw) {
+        if (raw.indexOf('%') < 0) {
+            return raw;
+        }
+        final ByteArrayOutputStream bytes = new ByteArrayOutputStream(raw.length());
+        for (int i = 0; i < raw.length(); i++) {
+            final char c = raw.charAt(i);
+            if (c == '%') {
+                if (i + 2 >= raw.length()) {
+                    return raw;
+                }
+                final int hi = Character.digit(raw.charAt(i + 1), 16);
+                final int lo = Character.digit(raw.charAt(i + 2), 16);
+                if (hi < 0 || lo < 0) {
+                    return raw;
+                }
+                bytes.write((hi << 4) | lo);
+                i += 2;
+            } else {
+                final byte[] encoded = String.valueOf(c).getBytes(StandardCharsets.UTF_8);
+                bytes.write(encoded, 0, encoded.length);
+            }
+        }
+        try {
+            return StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(bytes.toByteArray()))
+                .toString();
+        } catch (CharacterCodingException e) {
+            return raw;
+        }
     }
 
     /** When download_base_url is set, fetch the same path (and query) from that base, keeping the base query. */

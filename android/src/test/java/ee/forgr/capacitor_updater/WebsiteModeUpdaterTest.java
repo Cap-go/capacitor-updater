@@ -897,7 +897,12 @@ public class WebsiteModeUpdaterTest {
         // Visible text still counts; media and form elements only count when rendered.
         assertTrue(script.contains("String(b.innerText||'').trim().length>0"));
         assertTrue(script.contains("getBoundingClientRect()"));
-        assertTrue(script.contains("s.display!=='none'&&s.visibility!=='hidden'"));
+        assertTrue(script.contains("if(s.visibility==='hidden'||s.visibility==='collapse'){return false;}"));
+        // display:none and opacity 0 are checked on the element and every ancestor (opacity is not inherited).
+        assertTrue(script.contains("for(var n=e;n&&n.nodeType===1;n=n.parentElement)"));
+        assertTrue(script.contains("if(c.display==='none'||parseFloat(c.opacity)===0){return false;}"));
+        assertTrue(script.contains("if(n===document.documentElement){break;}"));
+        assertTrue(script.contains("if(!(r.width>0&&r.height>0)){return false;}"));
         assertTrue(script.contains("if(shown(els[i])){return true;}"));
         assertFalse(script.contains("return !!b.querySelector("));
     }
@@ -1252,5 +1257,100 @@ public class WebsiteModeUpdaterTest {
             ).toString()
         );
         assertThrows(IOException.class, () -> WebsiteModeUpdater.localPath(WebsiteModeUpdater.sameOriginUrl("/a%2F..%2Fb.js", root, root)));
+    }
+
+    @Test
+    public void effectiveBaseUrlAcceptsUnquotedBaseHref() throws Exception {
+        final URL root = new URL("https://app.example.com/");
+        assertEquals("https://app.example.com/app/", WebsiteModeUpdater.effectiveBaseUrl("<base href=/app/>", root, root).toString());
+        assertEquals(
+            "https://app.example.com/v2/",
+            WebsiteModeUpdater.effectiveBaseUrl("<BASE HREF=https://app.example.com/v2/ target=_self>", root, root).toString()
+        );
+        // Same-origin rule still applies to the unquoted form.
+        assertEquals(root, WebsiteModeUpdater.effectiveBaseUrl("<base href=https://cdn.evil.com/>", root, root));
+        assertEquals(root, WebsiteModeUpdater.effectiveBaseUrl("<base href=//cdn.evil.com/x/>", root, root));
+        assertEquals(root, WebsiteModeUpdater.effectiveBaseUrl("<base href=http://app.example.com/x/>", root, root));
+        assertEquals(root, WebsiteModeUpdater.effectiveBaseUrl("<base href=\"\">", root, root));
+    }
+
+    @Test
+    public void rewriteAbsoluteAssetUrlsRewritesUnquotedBaseHref() throws Exception {
+        final URL root = new URL("https://app.example.com/");
+        assertEquals(
+            "<base href=/static/>",
+            WebsiteModeUpdater.rewriteAbsoluteAssetUrls("<base href=https://app.example.com/static/>", root, root)
+        );
+        assertEquals(
+            "<base href=/static/ target=_self>",
+            WebsiteModeUpdater.rewriteAbsoluteAssetUrls("<base href=https://app.example.com/static/ target=_self>", root, root)
+        );
+        assertEquals(
+            "<base href=https://cdn.evil.com/static/>",
+            WebsiteModeUpdater.rewriteAbsoluteAssetUrls("<base href=https://cdn.evil.com/static/>", root, root)
+        );
+    }
+
+    @Test
+    public void downloadResolvesEntryAssetsAgainstUnquotedBaseHref() throws Exception {
+        final FakeSite site = new FakeSite();
+        site.put("https://app.example.com/static/app.js", "export{}", "text/javascript");
+        final String html = "<html><head><base href=https://app.example.com/static/></head><script src=\"app.js\"></script></html>";
+        final File dir = tmp.newFolder("unquotedbase");
+        new WebsiteModeUpdater(null, site, new MemoryStore()).downloadWebsite(
+            html.getBytes(StandardCharsets.UTF_8),
+            new URL("https://app.example.com/"),
+            null,
+            dir
+        );
+        assertTrue(new File(dir, "static/app.js").isFile());
+        assertFalse(site.requested.contains("https://app.example.com/app.js"));
+        assertEquals(
+            "<html><head><base href=/static/></head><script src=\"app.js\"></script></html>",
+            new String(Files.readAllBytes(new File(dir, "index.html").toPath()), StandardCharsets.UTF_8)
+        );
+    }
+
+    @Test
+    public void sameOriginUrlKeepsRawSpacePathAndUnderscoreHost() throws Exception {
+        final URL root = new URL("https://app.example.com/");
+        // A raw space is not dropped (toURI() used to throw on it): it is encoded and still maps to the same file.
+        final URL spaced = WebsiteModeUpdater.sameOriginUrl("/assets/a b.js?x=1", root, root);
+        assertNotNull(spaced);
+        assertEquals("https://app.example.com/assets/a%20b.js?x=1", spaced.toString());
+        assertEquals("assets/a b.js", WebsiteModeUpdater.localPath(spaced));
+        // A host containing '_' keeps its host and explicit port (toURI() returned a null host).
+        final URL underscore = new URL("https://my_app.example.com:8443/");
+        assertEquals(
+            "https://my_app.example.com:8443/x.js?v=%3D1",
+            WebsiteModeUpdater.sameOriginUrl("https://u:p@my_app.example.com:8443/x.js?v=%3D1#f", underscore, underscore).toString()
+        );
+        assertNull(WebsiteModeUpdater.sameOriginUrl("https://other_app.example.com:8443/x.js", underscore, underscore));
+        assertNull(WebsiteModeUpdater.sameOriginUrl("https://my_app.example.com/x.js", underscore, underscore));
+        // A default explicit port is dropped; traversal hidden behind spaces or encoding is still rejected.
+        assertEquals(
+            "https://app.example.com/app.js",
+            WebsiteModeUpdater.sameOriginUrl("https://app.example.com:443/app.js", root, root).toString()
+        );
+        assertThrows(IOException.class, () ->
+            WebsiteModeUpdater.localPath(WebsiteModeUpdater.sameOriginUrl("/a b/%2e%2e/x.js", root, root))
+        );
+        assertThrows(IOException.class, () ->
+            WebsiteModeUpdater.localPath(WebsiteModeUpdater.sameOriginUrl("/a b/%2F..%2Fx.js", root, root))
+        );
+    }
+
+    @Test
+    public void localPathKeepsMalformedEscapesRaw() throws Exception {
+        // Same as iOS removingPercentEncoding: a malformed escape (or non-UTF-8 bytes) keeps the raw segment.
+        assertEquals("img/100%.png", WebsiteModeUpdater.localPath(new URL("https://app.example.com/img/100%.png")));
+        assertEquals("i18n/%lang%/a.json", WebsiteModeUpdater.localPath(new URL("https://app.example.com/i18n/%lang%/a.json")));
+        assertEquals("x/%FF.js", WebsiteModeUpdater.localPath(new URL("https://app.example.com/x/%FF.js")));
+        // '+' is not a space in a path; valid escapes in the same segment still decode.
+        assertEquals("a+b c.js", WebsiteModeUpdater.localPath(new URL("https://app.example.com/a+b%20c.js")));
+        assertEquals("caf\u00e9.js", WebsiteModeUpdater.localPath(new URL("https://app.example.com/caf%C3%A9.js")));
+        // The raw fallback still goes through the traversal checks.
+        assertThrows(IOException.class, () -> WebsiteModeUpdater.localPath(new URL("https://app.example.com/a/%2e%2e/%zz.js")));
+        assertThrows(IOException.class, () -> WebsiteModeUpdater.localPath(new URL("https://app.example.com/%zz/../x.js")));
     }
 }

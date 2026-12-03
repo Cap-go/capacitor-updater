@@ -405,7 +405,8 @@ wait_for_website_asset_failure() {
 
   echo "Waiting for the fake server to serve the failing website asset"
   while ((SECONDS < deadline)); do
-    server_state="$(curl --silent --show-error --fail "$HOST_SERVER_URL/api/control/state?scenario=website-fail" || true)"
+    server_state="$(curl --silent --show-error --fail --connect-timeout 5 --max-time 10 \
+      "$HOST_SERVER_URL/api/control/state?scenario=website-fail" || true)"
     if [[ -n "$server_state" ]] && maestro_runtime_js "$ROOT_DIR/scripts/maestro/server-condition.mjs" "$server_state" \
       'debug.websiteAssetFailures >= 1' >/dev/null 2>&1; then
       echo "Verified the website crawl requested the missing asset and received a 404"
@@ -1028,7 +1029,16 @@ if (failures.length) {
       trust_website_tls_cert
       run_flow "$scenario_id" "$ROOT_DIR/.maestro/website-mode-fail.yaml"
       wait_for_website_asset_failure
-      run_flow "$scenario_id-relaunch" "$ROOT_DIR/.maestro/website-mode-fail-relaunch.yaml"
+      # Flow-level retries reinstall the app, which would check a fresh install instead of the state
+      # left by the failed crawl, so the relaunch check runs once.
+      local previous_retries="$MAESTRO_TEST_RETRIES"
+      MAESTRO_TEST_RETRIES=1
+      local relaunch_status=0
+      run_flow "$scenario_id-relaunch" "$ROOT_DIR/.maestro/website-mode-fail-relaunch.yaml" || relaunch_status=$?
+      MAESTRO_TEST_RETRIES="$previous_retries"
+      if [[ $relaunch_status -ne 0 ]]; then
+        return "$relaunch_status"
+      fi
       ;;
   esac
 

@@ -228,7 +228,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private let onLaunchDirectUpdateStateLock = NSLock()
     private var downloadInProgress = false
     /// Identifies the website check that owns `downloadInProgress`; guarded by `downloadLock`.
-    private var websiteCheckAttempt: UInt64 = 0
+    private var downloadAttempt: UInt64 = 0
     private var downloadStartTime: Date?
     private let downloadTimeout: TimeInterval = 600 // 10 minute timeout
 
@@ -4736,6 +4736,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         )
     }
 
+    @discardableResult
     func endBackGroundTaskWithNotif(
         msg: String,
         latestVersionName: String,
@@ -4745,12 +4746,19 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         failureAction: String = "download_fail",
         failureEvent: String = "downloadFailed",
         sendStats: Bool = true,
-        notifyNoNeedUpdate: Bool = true
-    ) {
+        notifyNoNeedUpdate: Bool = true,
+        ownerAttempt: UInt64? = nil,
+        endSharedBackgroundTask: Bool = true
+    ) -> Bool {
         // Clear download in progress flag - this is called at the end of every download attempt
         // whether it succeeds, fails, or is skipped (e.g., already up to date)
         downloadLock.lock()
         defer { downloadLock.unlock() }
+        // Website checks pass their attempt: ownership is checked and the slot cleared under the same lock,
+        // so a check that lost the slot can neither clear nor report over the newer attempt.
+        if let ownerAttempt, !(downloadInProgress && downloadAttempt == ownerAttempt) {
+            return false
+        }
         downloadInProgress = false
         downloadStartTime = nil
 
@@ -4767,7 +4775,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         self.sendReadyToJs(current: current, msg: msg)
         logger.info("endBackGroundTaskWithNotif \(msg) current: \(current.getVersionName()) latestVersionName: \(latestVersionName)")
-        self.endBackGroundTask()
+        if endSharedBackgroundTask {
+            self.endBackGroundTask()
+        }
+        return true
     }
 
     private func isDownloadStuckOrTimedOut() -> Bool {
@@ -5012,20 +5023,85 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         downloadInProgress = true
         downloadStartTime = Date()
-        websiteCheckAttempt &+= 1
+        downloadAttempt &+= 1
         // The splashscreen timeout generation is captured at admission, so a crawl that outlives
         // the timeout stays deferred even if a later lifecycle event resets the timeout flag.
-        let check = WebsiteCheck(attempt: websiteCheckAttempt, timeoutGeneration: self.getSplashscreenTimeoutGeneration())
+        let check = WebsiteCheck(attempt: downloadAttempt, timeoutGeneration: self.getSplashscreenTimeoutGeneration())
         downloadLock.unlock()
         self.runBackgroundDownloadWork {
-            self.beginDownloadBackgroundTask()
+            check.beginBackgroundTask()
             self.runWebsiteCheck(check)
         }
     }
 
-    private struct WebsiteCheck {
+    /// One website check attempt. It owns its UIKit background task, so a check that outlived the
+    /// download timeout still ends its own assertion when a newer check took over the download slot.
+    private final class WebsiteCheck {
         let attempt: UInt64
         let timeoutGeneration: Int
+        private let taskLock = NSLock()
+        private var taskID = UIBackgroundTaskIdentifier.invalid
+
+        init(attempt: UInt64, timeoutGeneration: Int) {
+            self.attempt = attempt
+            self.timeoutGeneration = timeoutGeneration
+        }
+
+        func beginBackgroundTask() {
+            let register = {
+                let id = UIApplication.shared.beginBackgroundTask(withName: "Website update check") { [weak self] in
+                    self?.endBackgroundTask()
+                }
+                self.taskLock.lock()
+                self.taskID = id
+                self.taskLock.unlock()
+            }
+            if Thread.isMainThread {
+                register()
+            } else {
+                DispatchQueue.main.sync(execute: register)
+            }
+        }
+
+        /// Idempotent: completion and expiration both call it, the assertion is ended once.
+        func endBackgroundTask() {
+            taskLock.lock()
+            let id = taskID
+            taskID = .invalid
+            taskLock.unlock()
+            if id != .invalid {
+                UIApplication.shared.endBackgroundTask(id)
+            }
+        }
+    }
+
+    /// Runs `body` only while `check` owns the download slot, holding the slot lock so ownership cannot
+    /// change before the body's effects (telemetry, bundle promotion) are committed.
+    private func withWebsiteCheckOwnership(_ check: WebsiteCheck, _ body: () throws -> Void) rethrows -> Bool {
+        downloadLock.lock()
+        defer { downloadLock.unlock() }
+        guard downloadInProgress && downloadAttempt == check.attempt else {
+            return false
+        }
+        try body()
+        return true
+    }
+
+    /// Hands the download slot from a website check to the classic update flow without releasing it,
+    /// so no other check can claim it in between.
+    private func handOffWebsiteCheckToClassic(_ check: WebsiteCheck) {
+        downloadLock.lock()
+        let owns = downloadInProgress && downloadAttempt == check.attempt
+        if owns {
+            downloadStartTime = Date()
+        }
+        downloadLock.unlock()
+        check.endBackgroundTask()
+        guard owns else {
+            logger.info("Website check lost the download slot before the classic update check")
+            return
+        }
+        self.classicBackgroundDownload(slotAlreadyClaimed: true)
     }
 
     /// True while `check` still owns the in-progress state. A crawl that outlived the download timeout
@@ -5033,7 +5109,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private func ownsWebsiteCheck(_ check: WebsiteCheck) -> Bool {
         downloadLock.lock()
         defer { downloadLock.unlock() }
-        return downloadInProgress && websiteCheckAttempt == check.attempt
+        return downloadInProgress && downloadAttempt == check.attempt
     }
 
     private func endWebsiteCheck(
@@ -5041,27 +5117,33 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         msg: String,
         latestVersionName: String,
         current: BundleInfo,
-        error: Bool
+        error: Bool,
+        notifyNoNeedUpdate: Bool = true
     ) {
-        guard self.ownsWebsiteCheck(check) else {
-            logger.info("Website check result ignored, a newer check owns the update state: \(msg)")
-            return
-        }
-        self.endBackGroundTaskWithNotif(
+        let published = self.endBackGroundTaskWithNotif(
             msg: msg,
             latestVersionName: latestVersionName,
             current: current,
             error: error,
-            plannedDirectUpdate: true
+            plannedDirectUpdate: true,
+            notifyNoNeedUpdate: notifyNoNeedUpdate,
+            ownerAttempt: check.attempt,
+            endSharedBackgroundTask: false
         )
+        if !published {
+            logger.info("Website check result ignored, a newer check owns the update state: \(msg)")
+        }
+        check.endBackgroundTask()
     }
 
     private func releaseWebsiteCheck(_ check: WebsiteCheck) {
-        guard self.ownsWebsiteCheck(check) else {
-            return
+        downloadLock.lock()
+        if downloadInProgress && downloadAttempt == check.attempt {
+            downloadInProgress = false
+            downloadStartTime = nil
         }
-        self.clearDownloadInProgressState()
-        self.endBackGroundTask()
+        downloadLock.unlock()
+        check.endBackgroundTask()
     }
 
     private func runWebsiteCheck(_ check: WebsiteCheck) {
@@ -5074,11 +5156,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         if updater.isThrottled(nowMs: nowMs) {
             // Apps moved to full Capgo keep their classic checks between live checks.
             if updater.lastKnownModeIsCapgo {
-                guard self.ownsWebsiteCheck(check) else {
-                    return
-                }
-                self.releaseWebsiteCheck(check)
-                self.classicBackgroundDownload()
+                self.handOffWebsiteCheckToClassic(check)
                 return
             }
             logger.info("Website check skipped: check_interval_seconds not elapsed")
@@ -5106,19 +5184,23 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             )
             return
         }
-        updater.recordCheck(nowMs: nowMs, response: live)
+        // A check superseded while waiting on the live endpoint must not record its answer or flip the
+        // telemetry endpoints over the newer check's result.
+        let committed = self.withWebsiteCheckOwnership(check) {
+            updater.recordCheck(nowMs: nowMs, response: live)
+            self.applyWebsiteModeTelemetry(capgoMode: live.isCapgoMode)
+        }
+        guard committed else {
+            logger.info("Website live response ignored, a newer check owns the update state")
+            check.endBackgroundTask()
+            return
+        }
 
         if live.isCapgoMode {
             logger.info("Website live check: app uses full Capgo, running classic update check")
-            self.applyWebsiteModeTelemetry(capgoMode: true)
-            guard self.ownsWebsiteCheck(check) else {
-                return
-            }
-            self.releaseWebsiteCheck(check)
-            self.classicBackgroundDownload()
+            self.handOffWebsiteCheckToClassic(check)
             return
         }
-        self.applyWebsiteModeTelemetry(capgoMode: false)
 
         if live.isWebsiteUpdateAllowed,
            let candidate = WebsiteModeUpdater.parseHttpsUrl(live.websiteUrl),
@@ -5221,23 +5303,37 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 return
             }
 
-            var target = self.implementation.getBundleInfoByVersionName(version: version)
-            if target == nil || target!.isErrorStatus() || !self.implementation.canSet(bundle: target!) {
-                logger.info("New website version found: \(version). Installing from website crawl.")
-                let installed = try self.implementation.installWebsiteBundle(tempDir: temp, version: version, id: reservedId)
-                target = installed
-                self.notifyWebsiteDownload(installed, percent: 100)
-                tempDir = nil
-                logger.info("Website version \(version) downloaded (\(crawl.fileCount) files)")
-            } else {
-                logger.info("Website version already downloaded: \(version)")
+            var target: BundleInfo?
+            // Promotion and its downloadComplete event are committed only while this check owns the slot:
+            // a superseded crawl discards its staging folder instead of publishing a bundle.
+            let promoted = try self.withWebsiteCheckOwnership(check) {
+                target = self.implementation.getBundleInfoByVersionName(version: version)
+                if target == nil || target!.isErrorStatus() || !self.implementation.canSet(bundle: target!) {
+                    logger.info("New website version found: \(version). Installing from website crawl.")
+                    let installed = try self.implementation.installWebsiteBundle(tempDir: temp, version: version, id: reservedId)
+                    target = installed
+                    tempDir = nil
+                    self.notifyWebsiteDownload(installed, percent: 100)
+                    logger.info("Website version \(version) downloaded (\(crawl.fileCount) files)")
+                } else {
+                    logger.info("Website version already downloaded: \(version)")
+                    self.implementation.discardWebsiteTempDir(temp)
+                    tempDir = nil
+                }
+                if let bundle = target {
+                    self.notifyListenersOnMain("downloadComplete", data: ["bundle": bundle.toJSON()])
+                }
+            }
+            guard promoted else {
+                logger.info("Website crawl discarded, a newer check owns the update state: \(version)")
                 self.implementation.discardWebsiteTempDir(temp)
                 tempDir = nil
+                check.endBackgroundTask()
+                return
             }
             guard let bundle = target else {
                 throw WebsiteModeUpdater.WebsiteModeError.failed("Website bundle missing after download")
             }
-            self.notifyListenersOnMain("downloadComplete", data: ["bundle": bundle.toJSON()])
             self.applyWebsiteBundle(check, bundle, current: active)
         } catch {
             logger.error("Website download failed: \(error.localizedDescription)")
@@ -5265,6 +5361,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         let version = target.getVersionName()
         guard self.ownsWebsiteCheck(check) else {
             logger.info("Website update not applied, a newer check owns the update state: \(version)")
+            check.endBackgroundTask()
             return
         }
         if self.shouldBlockAutoUpdateForPreviewSession() {
@@ -5281,7 +5378,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 msg: "Website update downloaded and made available",
                 latestVersionName: version,
                 current: current,
-                error: false
+                error: false,
+                notifyNoNeedUpdate: false
             )
             return
         }
@@ -5291,6 +5389,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             logger.info("Website update cannot be applied now, it will install on next background")
             self.queueWebsiteBundle(check, target, current: current)
             return
+        }
+        if target.getStatus() != BundleStatus.PENDING.storedValue {
+            // A cached website bundle (autoDeletePrevious: false) may already be SUCCESS from an earlier run.
+            // Re-arm it so the appReady rollback still applies if this activation never reports ready.
+            self.implementation.markWebsiteBundlePending(id: target.getId())
         }
         if self.applyDownloadedBundleForDirectUpdate(target) {
             self.notifyBundleSet(target)
@@ -5339,14 +5442,20 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         self.classicBackgroundDownload()
     }
 
-    func classicBackgroundDownload() {
+    /// `slotAlreadyClaimed`: a website check handed its download slot over (see `handOffWebsiteCheckToClassic`).
+    func classicBackgroundDownload(slotAlreadyClaimed: Bool = false) {
         if self.shouldBlockAutoUpdateForPreviewSession() {
+            if slotAlreadyClaimed {
+                self.clearDownloadInProgressState()
+            }
             return
         }
-        // Set download in progress flag (thread-safe)
+        // Set download in progress flag (thread-safe). A new attempt id makes any stale website check
+        // that still runs lose ownership of the slot.
         downloadLock.lock()
         downloadInProgress = true
         downloadStartTime = Date()
+        downloadAttempt &+= 1
         downloadLock.unlock()
 
         let timeoutGeneration = self.getSplashscreenTimeoutGeneration()
