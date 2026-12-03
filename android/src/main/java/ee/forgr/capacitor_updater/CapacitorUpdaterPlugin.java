@@ -6562,8 +6562,15 @@ public class CapacitorUpdaterPlugin extends Plugin {
                                 ) {
                                     // The disk lookup returns the first matching directory: prefer an installable same-version
                                     // bundle over a failed one so it goes through the reuse gates instead of a charged retry.
+                                    final String failedId = latest.getId();
+                                    // Examine every installable same-version bundle: the first one whose checksum
+                                    // matches the offer is reused, a non-matching one does not end the search.
                                     final BundleInfo reusable = CapacitorUpdaterPlugin.this.implementation.findReusableBundleByVersionName(
-                                        latestVersionName
+                                        latestVersionName,
+                                        (candidate) ->
+                                            candidate.getId() != null &&
+                                            !candidate.getId().equals(failedId) &&
+                                            CapacitorUpdaterPlugin.matchesOfferedChecksum(candidate, offeredZipChecksum)
                                     );
                                     if (
                                         reusable != null &&

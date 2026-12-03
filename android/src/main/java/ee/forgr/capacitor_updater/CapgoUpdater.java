@@ -5478,6 +5478,11 @@ public class CapgoUpdater {
 
     /** A same-version bundle that is fully stored and installable, regardless of directory listing order. */
     BundleInfo findReusableBundleByVersionName(final String versionName) {
+        return this.findReusableBundleByVersionName(versionName, null);
+    }
+
+    /** First installable same-version bundle that {@code accept} also admits (all of them are examined). */
+    BundleInfo findReusableBundleByVersionName(final String versionName, final java.util.function.Predicate<BundleInfo> accept) {
         if (versionName == null || versionName.isEmpty() || this.documentsDir == null) {
             return null;
         }
@@ -5490,7 +5495,8 @@ public class CapgoUpdater {
                 !i.isDeleted() &&
                 !i.isDeleting() &&
                 BundleStatus.DOWNLOADING != i.getStatus() &&
-                this.isBundleOnDisk(i.getId())
+                this.isBundleOnDisk(i.getId()) &&
+                (accept == null || accept.test(i))
             ) {
                 return i;
             }
