@@ -247,8 +247,11 @@ private final class SplashTimeoutCapacitorUpdaterPlugin: TestableCapacitorUpdate
     override func beginDownloadBackgroundTask() {}
     override func checkAppReady() {}
 
+    var onReload: (() -> Void)?
+
     override func _reload() -> Bool {
         reloadCalls += 1
+        onReload?()
         return true
     }
 
@@ -3159,6 +3162,35 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertEqual(testPlugin.reloadCalls, 1)
         XCTAssertEqual(implementation.currentBundleValue.getVersionName(), "2.0.0")
         XCTAssertNil(implementation.lastSetNextBundleId)
+    }
+
+    func testDirectUpdateDoesNotFinalizeWhenJsChangesNextBundleDuringReload() throws {
+        let (testPlugin, implementation) = try makeSplashTimeoutPlugin()
+        defer { testPlugin.onReload = nil; clearDelayStorage() }
+        var jsNextResolved = false
+        testPlugin.onReload = {
+            // JS queues another bundle while the direct update's reload is in flight.
+            guard let call = CAPPluginCall(
+                callbackId: "next-during-direct-reload",
+                options: ["id": BundleInfo.ID_BUILTIN],
+                success: { _, _ in jsNextResolved = true },
+                error: { _ in XCTFail("next() should succeed for the builtin bundle") }
+            ) else {
+                XCTFail("could not build next() call")
+                return
+            }
+            testPlugin.next(call)
+        }
+
+        testPlugin.backgroundDownload()
+
+        XCTAssertTrue(jsNextResolved)
+        XCTAssertEqual(implementation.stagePendingReloadCalls, 1)
+        XCTAssertEqual(testPlugin.reloadCalls, 1)
+        // The concurrent next() owns the outcome: the direct update neither clears it nor finalizes over it.
+        XCTAssertEqual(implementation.getNextBundle()?.getId(), BundleInfo.ID_BUILTIN)
+        XCTAssertEqual(implementation.currentBundleValue.getVersionName(), "1.0.0")
+        XCTAssertFalse(testPlugin.notifiedEventNames.contains("set"))
     }
 
     func testLaterAlwaysDownloadCanInstallAfterEarlierSplashTimeout() throws {

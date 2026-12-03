@@ -229,6 +229,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private enum DirectUpdateResult {
         case applied
         case alreadyActive
+        /// A concurrent set()/next()/queue changed the active or next bundle during the reload; it owns the outcome.
+        case superseded
         case failed
     }
 
@@ -254,6 +256,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
     private let downloadLock = NSLock()
     private let nextBundleLock = NSLock()
+    /// Bumped under `nextBundleLock` by every active/next bundle transition, so a direct update that releases the
+    /// lock to reload can tell whether another transition happened meanwhile.
+    private var bundleTransitionGeneration: UInt64 = 0
     private var inFlightDownloadsByVersion: [String: InFlightVersionDownload] = [:]
     private var completedDownloadFingerprintsByBundleId: [String: CompletedDownloadFingerprint] = [:]
     internal var onCoalesceWaiterJoinedForTesting: ((String) -> Void)?
@@ -2412,6 +2417,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             self.logger.info("Downloaded bundle \(next.getId()) is already active; skipping next queue.")
             return .alreadyActive
         }
+        self.bundleTransitionGeneration &+= 1
         let didSetNext = self.implementation.setNextBundle(next: next.getId())
         self.nextBundleLock.unlock()
         guard didSetNext else {
@@ -2433,23 +2439,35 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         let previousState = self.implementation.captureResetState()
         let previousBundleName = activeBundle.getVersionName()
-        let staged = self.implementation.stagePendingReload(bundle: next)
-        self.nextBundleLock.unlock()
-
-        guard staged else {
+        guard self.implementation.stagePendingReload(bundle: next) else {
             self.implementation.restoreResetState(previousState)
+            self.nextBundleLock.unlock()
             logger.error("Direct update failed to stage downloaded bundle: \(next.toString())")
             return .failed
         }
+        self.bundleTransitionGeneration &+= 1
+        let stagedGeneration = self.bundleTransitionGeneration
+        self.nextBundleLock.unlock()
 
         // The reload hops to the main thread, so it must not run under nextBundleLock.
-        if self._reload() {
-            self.implementation.finalizePendingReload(bundle: next, previousBundleName: previousBundleName)
+        let reloaded = self._reload()
+
+        // Finalize (or roll back) only if no other transition happened during the reload; otherwise the
+        // concurrent set()/next() owns the active/next state and must not be overwritten here.
+        self.nextBundleLock.lock()
+        guard self.bundleTransitionGeneration == stagedGeneration else {
+            self.nextBundleLock.unlock()
+            logger.info("Direct update of \(next.getId()) was superseded by a concurrent bundle change during reload.")
+            return .superseded
+        }
+        if reloaded {
             _ = self.implementation.setNextBundle(next: Optional<String>.none)
+            self.nextBundleLock.unlock()
+            self.implementation.finalizePendingReload(bundle: next, previousBundleName: previousBundleName)
             return .applied
         }
-
         self.implementation.restoreResetState(previousState)
+        self.nextBundleLock.unlock()
         self.restoreLiveBundleStateAfterFailedReload()
         logger.error("Direct update reload failed after staging bundle: \(next.toString())")
         return .failed
@@ -2463,6 +2481,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         logger.info("Setting next active id \(id)")
         self.nextBundleLock.lock()
+        self.bundleTransitionGeneration &+= 1
         let didSetNext = self.implementation.setNextBundle(next: id)
         self.nextBundleLock.unlock()
         if !didSetNext {
@@ -2480,6 +2499,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
         self.nextBundleLock.lock()
+        self.bundleTransitionGeneration &+= 1
         let res = implementation.set(id: id)
         if res {
             // The bundle is now active: it must not stay reported as the pending next bundle.
@@ -5617,7 +5637,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                 error: false,
                                 plannedDirectUpdate: plannedDirectUpdate
                             )
-                        } else if directUpdateResult == .alreadyActive {
+                        } else if directUpdateResult == .alreadyActive || directUpdateResult == .superseded {
                             self.endBackGroundTaskWithNotif(
                                 msg: "No need to update",
                                 latestVersionName: latestVersionName,
