@@ -4,6 +4,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 MAESTRO_WORKSPACE_CONFIG="$ROOT_DIR/.maestro/config.yaml"
+IOS_DRIVER_USED_BY_FLOW=0
 # shellcheck source=scripts/maestro/start-fake-server.sh
 source "$ROOT_DIR/scripts/maestro/start-fake-server.sh"
 EXAMPLE_DIR="$ROOT_DIR/example-app"
@@ -363,6 +364,7 @@ reinstall_example_app() {
 }
 
 reset_ios_maestro_driver() {
+  IOS_DRIVER_USED_BY_FLOW=0
   run_cleanup_command 10 xcrun simctl terminate "$SIMULATOR_ID" dev.mobile.maestro-driver-iosUITests.xctrunner
   run_cleanup_command 10 xcrun simctl terminate "$SIMULATOR_ID" dev.mobile.maestro-driver-iosUITests
   run_cleanup_command 5 pkill -f 'maestro-driver-iosUITests'
@@ -463,6 +465,7 @@ run_flow() {
     output_file="$flow_results_dir/console.log"
 
     echo "Running iOS Maestro flow: ${label} (attempt ${attempt}/${MAESTRO_TEST_RETRIES})"
+    IOS_DRIVER_USED_BY_FLOW=1
 
     set +e
     if ((${#maestro_args[@]} > 0)); then
@@ -794,8 +797,10 @@ run_edge_case_once() {
     "$ASSERT_SOURCE_DOWNLOADED" \
     "Current bundle version: $first_release")"
 
-  # kill-download just relaunched the app; resetting the XCTest driver here can crash it mid-recovery.
-  if [[ "$edge_case_id" != "edge-kill-download" ]]; then
+  # Only drop a driver that an earlier flow used; a fresh or prewarmed driver carries no flow state,
+  # and restarting it costs a cold XCTest start. kill-download just relaunched the app, and resetting
+  # the XCTest driver there can crash it mid-recovery.
+  if [[ "$edge_case_id" != "edge-kill-download" && "$IOS_DRIVER_USED_BY_FLOW" == "1" ]]; then
     reset_ios_maestro_driver
   fi
 
