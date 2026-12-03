@@ -231,6 +231,22 @@ private final class SplashTimeoutCapgoUpdater: FreshDownloadCapgoUpdater {
         return true
     }
 
+    // Production keeps the queue in NEXT_VERSION, which reset-state capture/restore read and write; model that.
+    override func captureResetState() -> ResetState {
+        let state = super.captureResetState()
+        return ResetState(
+            currentBundlePath: state.currentBundlePath,
+            fallbackBundleId: state.fallbackBundleId,
+            nextBundleId: queuedBundle?.getId()
+        )
+    }
+
+    override func restoreResetState(_ state: ResetState) {
+        super.restoreResetState(state)
+        let bundles = [existingBundleValue, downloadedBundleValue, builtinBundleValue].compactMap { $0 }
+        queuedBundle = state.nextBundleId.flatMap { id in bundles.first(where: { $0.getId() == id }) }
+    }
+
     override func set(bundle: BundleInfo) -> Bool {
         currentBundleValue = bundle
         return true
@@ -254,11 +270,14 @@ private final class SplashTimeoutCapacitorUpdaterPlugin: TestableCapacitorUpdate
     override func checkAppReady() {}
 
     var onReload: (() -> Void)?
+    /// Result of the n-th `_reload()` call (1-based); nil means success.
+    var reloadResult: ((Int) -> Bool)?
 
     override func _reload() -> Bool {
         reloadCalls += 1
+        let call = reloadCalls
         onReload?()
-        return true
+        return reloadResult?(call) ?? true
     }
 
     override func _reset(toLastSuccessful: Bool, usePendingBundle: Bool) -> Bool {
@@ -3392,6 +3411,130 @@ class CapacitorUpdaterTests: XCTestCase {
         // Only the background install publishes its activation; the superseded reload must not emit set(2.0.0) after it.
         XCTAssertFalse(setBundleVersions.contains(downloaded.getVersionName()))
         XCTAssertEqual(setBundleVersions.count, 1)
+    }
+
+    func testFailedBackgroundInstallKeepsNextBundleQueuedByJsDuringReload() throws {
+        let (testPlugin, implementation) = try makeSplashTimeoutPlugin()
+        implementation.setLogger(Logger(withTag: "TestLogger", options: Logger.Options(level: .silent)))
+        let savedResetState = implementation.captureResetState()
+        defer {
+            testPlugin.onReload = nil
+            testPlugin.reloadResult = nil
+            implementation.restoreResetState(savedResetState)
+            clearDelayStorage()
+        }
+        let downloaded = try XCTUnwrap(implementation.downloadedBundleValue)
+        XCTAssertTrue(implementation.setNextBundle(next: downloaded.getId()))
+        var jsNextResolved = false
+        testPlugin.reloadResult = { _ in false }
+        testPlugin.onReload = {
+            // JS queues another bundle while the background install's reload is in flight; then the reload fails.
+            guard let call = self.makeNextCall(id: BundleInfo.ID_BUILTIN, onResolve: { jsNextResolved = true }) else {
+                XCTFail("could not build next() call")
+                return
+            }
+            testPlugin.next(call)
+        }
+
+        XCTAssertFalse(testPlugin.installNextForTesting())
+
+        XCTAssertTrue(jsNextResolved)
+        // The rollback must not overwrite the app's newer queue with the pre-install snapshot.
+        XCTAssertEqual(implementation.captureResetState().nextBundleId, BundleInfo.ID_BUILTIN)
+        XCTAssertFalse(testPlugin.notifiedEventNames.contains("set"))
+    }
+
+    func testFailedJsReloadKeepsNextBundleQueuedByJsDuringReload() throws {
+        let (testPlugin, implementation) = try makeSplashTimeoutPlugin()
+        implementation.setLogger(Logger(withTag: "TestLogger", options: Logger.Options(level: .silent)))
+        let savedResetState = implementation.captureResetState()
+        defer {
+            testPlugin.onReload = nil
+            testPlugin.reloadResult = nil
+            implementation.restoreResetState(savedResetState)
+            clearDelayStorage()
+        }
+        let downloaded = try XCTUnwrap(implementation.downloadedBundleValue)
+        XCTAssertTrue(implementation.setNextBundle(next: downloaded.getId()))
+        var jsNextResolved = false
+        testPlugin.reloadResult = { _ in false }
+        testPlugin.onReload = {
+            guard let call = self.makeNextCall(id: BundleInfo.ID_BUILTIN, onResolve: { jsNextResolved = true }) else {
+                XCTFail("could not build next() call")
+                return
+            }
+            testPlugin.next(call)
+        }
+        var reloadRejected = false
+        let call = try XCTUnwrap(CAPPluginCall(
+            callbackId: "failed-reload-with-next",
+            options: [:],
+            success: { _, _ in XCTFail("reload() should reject when its reload fails") },
+            error: { _ in reloadRejected = true }
+        ))
+
+        testPlugin.reload(call)
+
+        XCTAssertTrue(jsNextResolved)
+        XCTAssertTrue(reloadRejected)
+        XCTAssertEqual(implementation.captureResetState().nextBundleId, BundleInfo.ID_BUILTIN)
+    }
+
+    func testFailedBackgroundInstallDoesNotRevertConcurrentJsReload() throws {
+        let (testPlugin, implementation) = try makeSplashTimeoutPlugin()
+        implementation.setLogger(Logger(withTag: "TestLogger", options: Logger.Options(level: .silent)))
+        let savedResetState = implementation.captureResetState()
+        defer {
+            testPlugin.onReload = nil
+            testPlugin.reloadResult = nil
+            implementation.restoreResetState(savedResetState)
+            clearDelayStorage()
+        }
+        let downloaded = try XCTUnwrap(implementation.downloadedBundleValue)
+        XCTAssertTrue(implementation.setNextBundle(next: downloaded.getId()))
+        // The background install's own reload (call 1) fails; the nested JS reload (call 2) succeeds.
+        testPlugin.reloadResult = { call in call != 1 }
+        var stateAfterJsReload: CapgoUpdater.ResetState?
+        testPlugin.onReload = {
+            guard stateAfterJsReload == nil, testPlugin.reloadCalls == 1 else {
+                return
+            }
+            // JS queues the builtin bundle and reloads into it while the background install reloads.
+            _ = implementation.setNextBundle(next: BundleInfo.ID_BUILTIN)
+            if let call = CAPPluginCall(
+                callbackId: "reload-during-failed-background-install",
+                options: [:],
+                success: { _, _ in },
+                error: { _ in XCTFail("reload() should apply the queued bundle") }
+            ) {
+                testPlugin.reload(call)
+            }
+            stateAfterJsReload = implementation.captureResetState()
+        }
+
+        XCTAssertFalse(testPlugin.installNextForTesting())
+
+        let expected = try XCTUnwrap(stateAfterJsReload)
+        let actual = implementation.captureResetState()
+        // The failed install must not roll back over the activation JS completed during its reload.
+        XCTAssertEqual(actual.currentBundlePath, expected.currentBundlePath)
+        XCTAssertEqual(actual.fallbackBundleId, expected.fallbackBundleId)
+        XCTAssertEqual(actual.nextBundleId, expected.nextBundleId)
+    }
+
+    func testCompletedDownloadFingerprintsArePrunedForBundlesWithoutStoredRecord() {
+        // Ids with no stored record behave like bundles removed by autoDeletePrevious; getBundleInfo(id:)
+        // returns a PENDING placeholder for them, which previously kept their fingerprints forever.
+        plugin.implementation.setLogger(Logger(withTag: "TestLogger", options: Logger.Options(level: .silent)))
+        let staleIds = (0..<40).map { "pruned-fingerprint-\($0)-\(UUID().uuidString)" }
+        for id in staleIds {
+            plugin.recordCompletedZipDownloadForTesting(bundleId: id)
+        }
+
+        // Pruning runs once the map exceeds 16 entries and always keeps the id just recorded.
+        let remaining = plugin.completedDownloadFingerprintIdsForTesting
+        XCTAssertLessThanOrEqual(remaining.count, 17)
+        XCTAssertTrue(remaining.contains(staleIds[staleIds.count - 1]))
     }
 
     func testDirectUpdateIgnoresRejectedNextDuringReload() throws {

@@ -1909,8 +1909,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             guard id != bundleId else {
                 return false
             }
-            let stored = self.implementation.getBundleInfo(id: id)
-            return stored.isUnknown() || stored.isDeleted()
+            // getBundleInfo(id:) returns a PENDING placeholder for a missing record, so check storage directly:
+            // bundles removed by autoDeletePrevious/delete(id:) have no record or no folder any more.
+            return !self.implementation.hasStoredDownloadedBundle(id: id)
         }
         guard !staleIds.isEmpty else {
             return
@@ -2397,6 +2398,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 self.activeBundleGeneration &+= 1
             }
             let stagedActiveGeneration = self.activeBundleGeneration
+            let stagedQueueGeneration = self.queuedBundleGeneration
             self.nextBundleLock.unlock()
             if didApplyPendingBundle && self._reload() {
                 self.nextBundleLock.lock()
@@ -2420,7 +2422,16 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 call.resolve()
                 return
             }
-            self.implementation.restoreResetState(previousState)
+            self.nextBundleLock.lock()
+            guard !didApplyPendingBundle || self.activeBundleGeneration == stagedActiveGeneration else {
+                // A concurrent activation replaced this one during the reload; keep its newer state.
+                self.nextBundleLock.unlock()
+                logger.error("Reload failed after applying pending bundle: \(next.toString()); a concurrent activation replaced it")
+                call.reject("Reload failed after applying pending bundle")
+                return
+            }
+            self.restoreResetStateKeepingAppQueue(previousState, appChangedQueue: self.queuedBundleGeneration != stagedQueueGeneration)
+            self.nextBundleLock.unlock()
             self.restoreLiveBundleStateAfterFailedReload()
             logger.error("Reload failed after applying pending bundle: \(next.toString())")
             call.reject("Reload failed after applying pending bundle")
@@ -2461,6 +2472,21 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return .failed
         }
         return .queued
+    }
+
+    /// Rolls back a failed activation. When the app queued a bundle with next() during the reload, keeps that
+    /// queue instead of restoring the snapshot's. Call with nextBundleLock held.
+    private func restoreResetStateKeepingAppQueue(_ previousState: CapgoUpdater.ResetState, appChangedQueue: Bool) {
+        guard appChangedQueue else {
+            self.implementation.restoreResetState(previousState)
+            return
+        }
+        let appQueue = self.implementation.captureResetState().nextBundleId
+        self.implementation.restoreResetState(CapgoUpdater.ResetState(
+            currentBundlePath: previousState.currentBundlePath,
+            fallbackBundleId: previousState.fallbackBundleId,
+            nextBundleId: appQueue
+        ))
     }
 
     private func applyDownloadedBundleForDirectUpdate(_ next: BundleInfo) -> DirectUpdateResult {
@@ -2516,16 +2542,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             self.implementation.finalizePendingReload(bundle: next, previousBundleName: previousBundleName)
             return .applied
         }
-        if appChangedQueue {
-            let appQueue = self.implementation.captureResetState().nextBundleId
-            self.implementation.restoreResetState(CapgoUpdater.ResetState(
-                currentBundlePath: previousState.currentBundlePath,
-                fallbackBundleId: previousState.fallbackBundleId,
-                nextBundleId: appQueue
-            ))
-        } else {
-            self.implementation.restoreResetState(previousState)
-        }
+        self.restoreResetStateKeepingAppQueue(previousState, appChangedQueue: appChangedQueue)
         self.nextBundleLock.unlock()
         self.restoreLiveBundleStateAfterFailedReload()
         if markedErrorDuringReload {
@@ -5065,6 +5082,16 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         )
     }
 
+    func recordCompletedZipDownloadForTesting(bundleId: String) {
+        self.recordCompletedDownloadFingerprint(bundleId: bundleId, fingerprint: .zip)
+    }
+
+    var completedDownloadFingerprintIdsForTesting: Set<String> {
+        self.downloadLock.lock()
+        defer { self.downloadLock.unlock() }
+        return Set(self.completedDownloadFingerprintsByBundleId.keys)
+    }
+
     func installNextForTesting() -> Bool {
         self.installNext()
     }
@@ -5912,12 +5939,23 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 logger.error("Update to bundle: \(next!.toString()) Failed!")
                 return false
             }
+            // The generation stays bumped on failure: generations only need to change on every transition attempt.
             self.activeBundleGeneration &+= 1
             let stagedActiveGeneration = self.activeBundleGeneration
+            let stagedQueueGeneration = self.queuedBundleGeneration
             self.nextBundleLock.unlock()
             guard self._reload() else {
-                // Built-in `set` may reset fallback/next; restore the full pre-install state for retry.
-                self.implementation.restoreResetState(resetState)
+                self.nextBundleLock.lock()
+                guard self.activeBundleGeneration == stagedActiveGeneration else {
+                    // A concurrent activation replaced this one during the reload; keep its newer state.
+                    self.nextBundleLock.unlock()
+                    logger.error("Update to bundle: \(next!.toString()) Failed! Reload failed after a concurrent activation; keeping it")
+                    return false
+                }
+                // Built-in `set` may reset fallback/next; restore the pre-install state for retry, but keep a
+                // bundle the app queued with next() during the reload.
+                self.restoreResetStateKeepingAppQueue(resetState, appChangedQueue: self.queuedBundleGeneration != stagedQueueGeneration)
+                self.nextBundleLock.unlock()
                 logger.error("Update to bundle: \(next!.toString()) Failed! Reload failed, keeping it as next")
                 return false
             }

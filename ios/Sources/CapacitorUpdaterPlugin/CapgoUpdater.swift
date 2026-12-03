@@ -3508,6 +3508,11 @@ import UIKit
         return self.set(id: bundle.getId())
     }
 
+    /// True when `id` still has a stored record and an installed folder (not deleted or being deleted).
+    func hasStoredDownloadedBundle(id: String) -> Bool {
+        self.hasStoredBundleInfo(id: id) && self.bundleExists(id: id)
+    }
+
     private func bundleExists(id: String) -> Bool {
         let destPersist: URL
         do {
