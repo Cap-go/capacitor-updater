@@ -3137,8 +3137,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             logger.info("Download already in progress, skipping duplicate download request")
             return "already_running"
         }
-        self.backgroundDownload()
-        return "queued"
+        return self.backgroundDownload() ? "queued" : "already_running"
     }
 
     @objc func triggerUpdateCheck(_ call: CAPPluginCall) {
@@ -4428,7 +4427,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         latestVersionName: String,
         current: BundleInfo
     ) -> Bool {
-        if bundle.isDownloaded() && !bundle.isDownloading() && !bundle.isErrorStatus() {
+        if bundle.isDownloaded() && !bundle.isDownloading() && !bundle.isErrorStatus()
+            && self.implementation.isBundleOnDisk(id: bundle.getId()) {
             return false
         }
         if bundle.isDownloading() && self.isVersionDownloadInProgress(version: latestVersionName) {
@@ -4897,9 +4897,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         DispatchQueue.global(qos: .background).async(execute: work)
     }
 
-    func backgroundDownload() {
+    /// Returns false only when another auto-update download already owns the in-progress flag.
+    @discardableResult
+    func backgroundDownload() -> Bool {
         if self.shouldBlockAutoUpdateForPreviewSession() {
-            return
+            return true
         }
         // Test and set the in-progress flag in one lock section so two checks cannot both start
         // (and both charge a retry for) the same version.
@@ -4909,7 +4911,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             if !timedOut {
                 downloadLock.unlock()
                 logger.info("Auto-update download already in progress, skipping this check")
-                return
+                return false
             }
         }
         downloadInProgress = true
@@ -4933,7 +4935,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             defer { downloadLock.unlock() }
             downloadInProgress = false
             downloadStartTime = nil
-            return
+            return true
         }
 
         self.runBackgroundDownloadWork {
@@ -5086,7 +5088,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                 msg: "Latest version is in error state. Aborting update.",
                                 latestVersionName: latestVersionName,
                                 current: current,
-                                plannedDirectUpdate: plannedDirectUpdate
+                                plannedDirectUpdate: plannedDirectUpdate,
+                                sendStats: false
                             )
                             return
                         }
@@ -5149,6 +5152,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                 return
                             }
                             try self.implementation.assertAllowedScheme(downloadUrl)
+                            // Disk-space admission before charging: a refused download starts no transfer.
+                            try self.implementation.assertDiskSpaceForDownload()
                             self.implementation.chargeIncompleteDownloadRetry(version: latestVersionName, admittedRetry: consumeRetrySlotOnStart)
                             nextImpl = try self.implementation.downloadVerified(
                                 url: downloadUrl,
@@ -5166,7 +5171,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                             msg: "Latest version is in error state. Aborting update.",
                             latestVersionName: latestVersionName,
                             current: current,
-                            plannedDirectUpdate: plannedDirectUpdate
+                            plannedDirectUpdate: plannedDirectUpdate,
+                            sendStats: false
                         )
                         return
                     }
@@ -5186,7 +5192,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                             msg: "Latest version is in error state. Aborting update.",
                             latestVersionName: latestVersionName,
                             current: current,
-                            plannedDirectUpdate: plannedDirectUpdate
+                            plannedDirectUpdate: plannedDirectUpdate,
+                            sendStats: false
                         )
                         return
                     }
@@ -5321,6 +5328,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 return
             }
         }
+        return true
     }
 
     /// A download that finishes while the app is in the background (silent push,

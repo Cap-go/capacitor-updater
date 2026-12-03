@@ -528,15 +528,27 @@ public class CapgoUpdater {
      * Charge one retry slot before a replacement download starts. Returns whether a slot was charged so the
      * caller can settle it with {@link #settleIncompleteDownloadRetry} once it knows whether work started.
      */
-    boolean chargeIncompleteDownloadRetry(final String version, final boolean admittedRetry) {
+    static final int RETRY_NOT_CHARGED = 0;
+    static final int RETRY_CHARGED = 1;
+    /** The retry cap was reached (for example by a concurrent charge): the replacement must not start. */
+    static final int RETRY_REFUSED = 2;
+    private static final Object RETRY_ACCOUNTING_LOCK = new Object();
+
+    int chargeIncompleteDownloadRetry(final String version, final boolean admittedRetry) {
         if (version == null || version.isEmpty()) {
-            return false;
+            return RETRY_NOT_CHARGED;
         }
-        if (!admittedRetry && !this.hasIncompleteDownloadRetryReservation(version)) {
-            return false;
+        synchronized (RETRY_ACCOUNTING_LOCK) {
+            if (!admittedRetry && !this.hasIncompleteDownloadRetryReservation(version)) {
+                return RETRY_NOT_CHARGED;
+            }
+            // Check and charge in one step so concurrent plugin/headless checks cannot exceed the cap.
+            if (this.incompleteDownloadRetryCount(version) >= MAX_INCOMPLETE_DOWNLOAD_RETRIES) {
+                return RETRY_REFUSED;
+            }
+            this.incrementIncompleteDownloadRetryCount(version);
+            return RETRY_CHARGED;
         }
-        this.incrementIncompleteDownloadRetryCount(version);
-        return true;
     }
 
     /**
@@ -547,6 +559,12 @@ public class CapgoUpdater {
         if (this.editor == null || version == null || version.isEmpty() || !charged) {
             return;
         }
+        synchronized (RETRY_ACCOUNTING_LOCK) {
+            this.settleChargedRetry(version, started, reused);
+        }
+    }
+
+    private void settleChargedRetry(final String version, final boolean started, final boolean reused) {
         if (!started) {
             final int refunded = Math.max(0, this.incompleteDownloadRetryCount(version) - 1);
             if (refunded == 0) {
@@ -728,6 +746,15 @@ public class CapgoUpdater {
                 }
                 this.markInterruptedDownloadBundle(info.getId());
                 this.saveBundleInfo(info.getId(), info.setStatus(BundleStatus.ERROR));
+                if (this.incompleteDownloadRetryCount(version) >= MAX_INCOMPLETE_DOWNLOAD_RETRIES) {
+                    // No retry will replace a capped bundle and cleanup protects every non-deleted row: drop its
+                    // abandoned files (sandboxed bundle dir). The row and marker stay for retry accounting.
+                    try {
+                        this.safeDelete(this.getBundleDirectory(info.getId()));
+                    } catch (final IOException e) {
+                        logger.error("Failed to remove abandoned bundle directory: " + info.getId());
+                    }
+                }
                 if (this.prefs != null && !this.prefs.getBoolean(reportedKey, false)) {
                     reportFailure = true;
                     if (this.editor != null) {
@@ -2639,6 +2666,10 @@ public class CapgoUpdater {
             logger.warn("Failed to reschedule Background Runner work after bundle switch.");
             logger.debug("Background Runner reschedule error: " + e.getMessage());
         }
+    }
+
+    boolean hasStoredBundleInfoForRetry(final String id) {
+        return this.hasStoredBundleInfo(id);
     }
 
     private boolean hasStoredBundleInfo(final String id) {

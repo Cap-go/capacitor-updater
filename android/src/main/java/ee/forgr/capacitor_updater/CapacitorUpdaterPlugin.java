@@ -6477,6 +6477,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                                 }
                             }
                             boolean retryDownloadSlot = false;
+                            boolean substitutedCandidate = false;
                             if (latest != null) {
                                 if (latest.isDeleted() || latest.isDeleting() || latest.isErrorStatus()) {
                                     final BundleInfo preferredBeforeRetry = CapacitorUpdaterPlugin.this.preferredAutoUpdateBundle(
@@ -6484,6 +6485,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
                                         latestVersionName
                                     );
                                     if (preferredBeforeRetry != null) {
+                                        substitutedCandidate =
+                                            preferredBeforeRetry.getId() != null && !preferredBeforeRetry.getId().equals(latest.getId());
                                         latest = preferredBeforeRetry;
                                     }
                                 }
@@ -6510,6 +6513,30 @@ public class CapacitorUpdaterPlugin extends Plugin {
                                 final JSObject ret = new JSObject();
                                 ret.put("bundle", InternalUtils.mapToJSObject(latest.toJSONMap()));
                                 final String latestSessionKey = jsRes.has("sessionKey") ? jsRes.getString("sessionKey") : "";
+                                final boolean reusableOnDisk =
+                                    latest.isDownloaded() &&
+                                    !latest.isErrorStatus() &&
+                                    BundleStatus.DOWNLOADING != latest.getStatus() &&
+                                    CapacitorUpdaterPlugin.this.implementation.isBundleOnDisk(latest.getId());
+                                if (reusableOnDisk && substitutedCandidate) {
+                                    // A queued bundle substituted for a failed row must pass the session/checksum gates
+                                    // before reuse; previously the failed row aborted this check.
+                                    final String reuseBlockedReason = CapacitorUpdaterPlugin.this.autoUpdateReuseBlockedReason(
+                                        jsRes,
+                                        latestVersionName
+                                    );
+                                    if (reuseBlockedReason != null) {
+                                        CapacitorUpdaterPlugin.this.endBackGroundTaskWithNotif(
+                                            reuseBlockedReason,
+                                            latestVersionName,
+                                            current,
+                                            true,
+                                            plannedDirectUpdate,
+                                            downloadContext
+                                        );
+                                        return;
+                                    }
+                                }
                                 if (
                                     latest.isDownloaded() &&
                                     !latest.isErrorStatus() &&
@@ -6623,6 +6650,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                                 if (
                                     latest != null &&
                                     (!latest.isDownloaded() ||
+                                        !CapacitorUpdaterPlugin.this.implementation.isBundleOnDisk(latest.getId()) ||
                                         BundleStatus.DOWNLOADING == latest.getStatus() ||
                                         latest.isErrorStatus() ||
                                         latest.isDeleted() ||
@@ -6665,6 +6693,13 @@ public class CapacitorUpdaterPlugin extends Plugin {
                                         logger.error(
                                             "Failed to delete incomplete bundle: " + latest.getVersionName() + " " + e.getMessage()
                                         );
+                                    }
+                                    if (
+                                        !incompleteDeleted &&
+                                        !CapacitorUpdaterPlugin.this.implementation.hasStoredBundleInfoForRetry(latest.getId())
+                                    ) {
+                                        // Already removed in this check (e.g. a DELETED tombstone cleaned just above).
+                                        incompleteDeleted = true;
                                     }
                                     if (!incompleteDeleted) {
                                         // A pending deletion resumes with a version-wide cancel and would kill the
@@ -6747,10 +6782,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
                                       directUpdateStillAllowed
                                     : directUpdateStillAllowed;
                             }
+                            // Any download after an earlier failed attempt of this version is a charged retry,
+                            // whether or not a stored row was left behind.
                             if (
-                                latest == null &&
-                                (CapacitorUpdaterPlugin.this.implementation.incompleteDownloadRetryCount(latestVersionName) > 0 ||
-                                    CapacitorUpdaterPlugin.this.implementation.isIntegrityBlockedVersion(latestVersionName))
+                                CapacitorUpdaterPlugin.this.implementation.incompleteDownloadRetryCount(latestVersionName) > 0 ||
+                                CapacitorUpdaterPlugin.this.implementation.isIntegrityBlockedVersion(latestVersionName)
                             ) {
                                 retryDownloadSlot = true;
                             }
@@ -6779,10 +6815,26 @@ public class CapacitorUpdaterPlugin extends Plugin {
                                     final String checksum = jsRes.has("checksum") ? jsRes.getString("checksum") : "";
 
                                     final JSONArray manifest = jsRes.has("manifest") ? jsRes.getJSONArray("manifest") : null;
-                                    retryCharged = CapacitorUpdaterPlugin.this.implementation.chargeIncompleteDownloadRetry(
+                                    final int retryCharge = CapacitorUpdaterPlugin.this.implementation.chargeIncompleteDownloadRetry(
                                         latestVersionName,
                                         consumeRetrySlotOnStart
                                     );
+                                    if (retryCharge == CapgoUpdater.RETRY_REFUSED) {
+                                        logger.error("Latest bundle exceeded incomplete download retries. Aborting update.");
+                                        CapacitorUpdaterPlugin.this.endBackGroundTaskWithNotif(
+                                            "Latest version is in error state. Aborting update.",
+                                            latestVersionName,
+                                            current,
+                                            true,
+                                            plannedDirectUpdate,
+                                            "download_fail",
+                                            "downloadFailed",
+                                            false,
+                                            downloadContext
+                                        );
+                                        return;
+                                    }
+                                    retryCharged = retryCharge == CapgoUpdater.RETRY_CHARGED;
                                     final CapgoUpdater.BackgroundDownloadResult result =
                                         CapacitorUpdaterPlugin.this.implementation.downloadBackground(
                                             url,

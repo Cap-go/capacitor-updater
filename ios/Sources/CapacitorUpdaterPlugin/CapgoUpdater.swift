@@ -869,6 +869,11 @@ import UIKit
      * Matches Android behavior: 2x safety margin, throws "insufficient_disk_space"
      * - Parameter estimatedSize: The estimated size of the download in bytes. Defaults to 50MB.
      */
+    /// Same disk-space admission `downloadZip` runs, exposed so a retry is charged only after it passes.
+    func assertDiskSpaceForDownload() throws {
+        try checkDiskSpace()
+    }
+
     private func checkDiskSpace(estimatedSize: Int64 = 50 * 1024 * 1024) throws {
         let fileManager = FileManager.default
         guard let documentDirectory = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first else {
@@ -1931,6 +1936,9 @@ import UIKit
         var lastProgressPercent = -1
         let hasError = AtomicBool(initialValue: false)
         let hasChecksumError = AtomicBool(initialValue: false)
+        // Classify this attempt on its own: a block left by an earlier attempt must not turn a connection loss
+        // into an integrity failure. File decryption failures set the block during this attempt.
+        let integrityBlockedBeforeAttempt = self.isIntegrityBlockedVersion(version: version)
         var downloadError: Error?
         var firstFile: String?
         var failedFiles = 0
@@ -2220,7 +2228,7 @@ import UIKit
             let errorBundle = bundleInfo.setStatus(status: BundleStatus.ERROR.storedValue)
             let checksumFailure = hasChecksumError.value
                 || (resolvedError as NSError).domain == "ChecksumError"
-                || self.isIntegrityBlockedVersion(version: version)
+                || (!integrityBlockedBeforeAttempt && self.isIntegrityBlockedVersion(version: version))
             if checksumFailure {
                 self.markIntegrityBlockedVersion(version: version)
             } else {
@@ -3711,6 +3719,11 @@ import UIKit
                let partialDir = try? self.getBundleDirectory(id: info.getId()) {
                 removePartialManifestBundleDirectory(partialDir)
                 cleanDownloadData(for: info.getId())
+                // The decrypted ZIP renamed to Documents/<id> before extraction is not covered by cleanDownloadData.
+                let renamedZip = tempDataPath(for: info.getId()).deletingLastPathComponent().appendingPathComponent(info.getId())
+                if FileManager.default.fileExists(atPath: renamedZip.path), renamedZip.path != partialDir.path {
+                    try? FileManager.default.removeItem(at: renamedZip)
+                }
             }
         }
     }

@@ -292,10 +292,14 @@ public class HeadlessUpdateWorker extends Worker {
             if (updater.incompleteDownloadRetryCount(version) >= CapgoUpdater.MAX_INCOMPLETE_DOWNLOAD_RETRIES) {
                 return "failed";
             }
-            if (existing == null && (updater.incompleteDownloadRetryCount(version) > 0 || updater.isIntegrityBlockedVersion(version))) {
+            if (updater.incompleteDownloadRetryCount(version) > 0 || updater.isIntegrityBlockedVersion(version)) {
                 retryDownloadSlot = true;
             }
-            final boolean retryCharged = updater.chargeIncompleteDownloadRetry(version, retryDownloadSlot);
+            final int retryCharge = updater.chargeIncompleteDownloadRetry(version, retryDownloadSlot);
+            if (retryCharge == CapgoUpdater.RETRY_REFUSED) {
+                return "failed";
+            }
+            final boolean retryCharged = retryCharge == CapgoUpdater.RETRY_CHARGED;
             final String startedId;
             try {
                 startedId = updater.downloadBackground((String) url, version, sessionKey, checksum, manifestOf(latest), setNext);

@@ -36,7 +36,7 @@ public class IncompleteDownloadRetryAccountingTest {
         assertTrue(updater.hasIncompleteDownloadRetryReservation(VERSION));
 
         // Simulates a new process: the record that justified the retry is gone, but the reservation survived.
-        final boolean charged = updater.chargeIncompleteDownloadRetry(VERSION, false);
+        final boolean charged = updater.chargeIncompleteDownloadRetry(VERSION, false) == CapgoUpdater.RETRY_CHARGED;
         assertTrue(charged);
         assertEquals(1, updater.incompleteDownloadRetryCount(VERSION));
 
@@ -48,7 +48,7 @@ public class IncompleteDownloadRetryAccountingTest {
     @Test
     public void notStartedRefundsButKeepsReservation() {
         updater.reserveIncompleteDownloadRetry(VERSION);
-        final boolean charged = updater.chargeIncompleteDownloadRetry(VERSION, true);
+        final boolean charged = updater.chargeIncompleteDownloadRetry(VERSION, true) == CapgoUpdater.RETRY_CHARGED;
         updater.settleIncompleteDownloadRetry(VERSION, charged, false, false);
 
         assertEquals(0, updater.incompleteDownloadRetryCount(VERSION));
@@ -59,7 +59,7 @@ public class IncompleteDownloadRetryAccountingTest {
     public void reusedRefundsAndClearsReservation() {
         updater.incrementIncompleteDownloadRetryCount(VERSION);
         updater.reserveIncompleteDownloadRetry(VERSION);
-        final boolean charged = updater.chargeIncompleteDownloadRetry(VERSION, true);
+        final boolean charged = updater.chargeIncompleteDownloadRetry(VERSION, true) == CapgoUpdater.RETRY_CHARGED;
         assertEquals(2, updater.incompleteDownloadRetryCount(VERSION));
 
         updater.settleIncompleteDownloadRetry(VERSION, charged, false, true);
@@ -69,7 +69,7 @@ public class IncompleteDownloadRetryAccountingTest {
 
     @Test
     public void firstDownloadWithoutAdmissionOrReservationIsFree() {
-        assertFalse(updater.chargeIncompleteDownloadRetry(VERSION, false));
+        assertEquals(CapgoUpdater.RETRY_NOT_CHARGED, updater.chargeIncompleteDownloadRetry(VERSION, false));
         assertEquals(0, updater.incompleteDownloadRetryCount(VERSION));
     }
 
@@ -77,11 +77,15 @@ public class IncompleteDownloadRetryAccountingTest {
     public void integrityBlockedRetriesStayBoundedUntilSuccess() {
         updater.markIntegrityBlockedVersion(VERSION);
         for (int i = 0; i < CapgoUpdater.MAX_INCOMPLETE_DOWNLOAD_RETRIES; i++) {
-            final boolean charged = updater.chargeIncompleteDownloadRetry(VERSION, updater.isIntegrityBlockedVersion(VERSION));
+            final boolean charged =
+                updater.chargeIncompleteDownloadRetry(VERSION, updater.isIntegrityBlockedVersion(VERSION)) == CapgoUpdater.RETRY_CHARGED;
             updater.settleIncompleteDownloadRetry(VERSION, charged, true, false);
         }
         assertEquals(CapgoUpdater.MAX_INCOMPLETE_DOWNLOAD_RETRIES, updater.incompleteDownloadRetryCount(VERSION));
         assertTrue(updater.isIntegrityBlockedVersion(VERSION));
+        // At the cap, an admitted charge is refused atomically instead of starting another replacement.
+        assertEquals(CapgoUpdater.RETRY_REFUSED, updater.chargeIncompleteDownloadRetry(VERSION, true));
+        assertEquals(CapgoUpdater.MAX_INCOMPLETE_DOWNLOAD_RETRIES, updater.incompleteDownloadRetryCount(VERSION));
 
         updater.resetIncompleteDownloadRetryCount(VERSION);
         assertEquals(0, updater.incompleteDownloadRetryCount(VERSION));
