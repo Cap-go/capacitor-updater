@@ -20,11 +20,58 @@ jobs:
       contents: write
       id-token: write
     steps:
+      - name: Pick npm dist-tag
+        id: route
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [[ ! "$VERSION" =~ ^([0-9]+)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-.+)?$ ]]; then
+            echo "Refusing to publish $GITHUB_REF_NAME: not a semver tag"
+            exit 1
+          fi
+          MAJOR="${BASH_REMATCH[1]}"
+          PRE="${BASH_REMATCH[4]}"
+          MAKE_LATEST=false
+          PRERELEASE=false
+          # main carries the current Capacitor major (npm latest); vN branches carry older majors (npm lts-vN).
+          if (( MAJOR >= 5 && MAJOR <= 8 )); then
+            DIST_TAG="lts-v${MAJOR}"
+          elif (( MAJOR < 9 )); then
+            echo "Refusing to publish $GITHUB_REF_NAME: no npm dist-tag for major $MAJOR"
+            exit 1
+          elif [[ "$PRE" == -alpha.* ]]; then
+            DIST_TAG=next
+            PRERELEASE=true
+          elif [[ "$PRE" == -beta.* ]]; then
+            DIST_TAG=beta
+            PRERELEASE=true
+          elif [[ -z "$PRE" ]]; then
+            DIST_TAG=latest
+            MAKE_LATEST=true
+          else
+            echo "Refusing to publish $GITHUB_REF_NAME: unknown prerelease $PRE"
+            exit 1
+          fi
+          echo "Publishing $GITHUB_REF_NAME to npm $DIST_TAG"
+          {
+            echo "dist_tag=$DIST_TAG"
+            echo "make_latest=$MAKE_LATEST"
+            echo "prerelease=$PRERELEASE"
+          } >> "$GITHUB_OUTPUT"
       - name: Check out
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
           filter: blob:none
+      - name: Require release tag to match package version
+        run: |
+          set -euo pipefail
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          PACKAGE_VERSION="$(node -p "require('./package.json').version")"
+          if [[ "$TAG_VERSION" != "$PACKAGE_VERSION" ]]; then
+            echo "Refusing to publish $GITHUB_REF_NAME: package.json declares $PACKAGE_VERSION"
+            exit 1
+          fi
       - uses: oven-sh/setup-bun@v2
       - name: Install dependencies
         id: install_code
@@ -49,41 +96,13 @@ jobs:
           registry-url: 'https://registry.npmjs.org'
       - name: Install npm CLI for staged publishing
         run: npm install -g npm@^11.15.0
-      - name: Stage publish lts-v5 to npm
-        if: ${{ startsWith(github.ref, 'refs/tags/5.') }}
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          npm --version
-          npm stage publish --tag lts-v5 --provenance --access public --ignore-scripts
-      - name: Stage publish lts-v6 to npm
-        if: ${{ startsWith(github.ref, 'refs/tags/6.') }}
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          npm --version
-          npm stage publish --tag lts-v6 --provenance --access public --ignore-scripts
-      - name: Stage publish lts-v7 to npm
-        if: ${{ startsWith(github.ref, 'refs/tags/7.') }}
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          npm --version
-          npm stage publish --tag lts-v7 --provenance --access public --ignore-scripts
       - name: Stage publish to npm
-        if: ${{ !contains(github.ref, '-alpha.') && !startsWith(github.ref, 'refs/tags/5.') && !startsWith(github.ref, 'refs/tags/6.') && !startsWith(github.ref, 'refs/tags/7.') }}
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          DIST_TAG: ${{ steps.route.outputs.dist_tag }}
         run: |
           npm --version
-          npm stage publish --tag latest --provenance --access public --ignore-scripts
-      - name: Stage publish to npm with next tag
-        if: ${{ contains(github.ref, '-alpha.') && !startsWith(github.ref, 'refs/tags/5.') && !startsWith(github.ref, 'refs/tags/6.') && !startsWith(github.ref, 'refs/tags/7.') }}
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          npm --version
-          npm stage publish --tag next --provenance --access public --ignore-scripts
+          npm stage publish --tag "$DIST_TAG" --provenance --access public --ignore-scripts
       - name: Request stage approval
         continue-on-error: true
         env:
@@ -106,6 +125,6 @@ jobs:
             ---
 
             🔗 **Full Changelog**: https://github.com/${{ github.repository }}/compare/${{ steps.changelog.outputs.from_tag || github.ref_name }}...${{ steps.changelog.outputs.to_tag || github.ref_name }}
-          make_latest: ${{ !contains(github.ref, '-alpha.') && !startsWith(github.ref, 'refs/tags/5.') && !startsWith(github.ref, 'refs/tags/6.') && !startsWith(github.ref, 'refs/tags/7.') }}
+          make_latest: ${{ steps.route.outputs.make_latest }}
           token: '${{ secrets.PERSONAL_ACCESS_TOKEN }}'
-          prerelease: ${{ contains(github.ref, '-alpha.') }}
+          prerelease: ${{ steps.route.outputs.prerelease == 'true' }}
