@@ -353,6 +353,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private final PageTransitionEventGate<HeldPluginEvent> pageTransitionEvents = new PageTransitionEventGate<>();
     // Matches the reload dispatch wait. Only reached when the next page never starts.
     private static final long PAGE_TRANSITION_PLUGIN_THREAD_HOLD_MS = 10000;
+    // Name of Capacitor's plugin HandlerThread (Bridge). A reload started on it cannot wait for its own barrier.
+    private static final String CAPACITOR_PLUGIN_THREAD_NAME = "CapacitorPlugins";
     private volatile boolean pageTransitionListenerInstalled = false;
 
     private static final class HeldPluginEvent {
@@ -850,11 +852,17 @@ public class CapacitorUpdaterPlugin extends Plugin {
         this.pageTransitionEvents.release(hold, this::deliverHeldPluginEvent);
     }
 
+    private long holdPluginTrafficForPageTransition() {
+        return this.holdPluginTrafficForPageTransition(null);
+    }
+
     /**
      * Returns the id of the hold this reload owns, or NO_HOLD when it holds nothing. A reload that
      * starts while another one holds takes the hold over, so it stays until this reload's page starts.
+     * {@code onBarrierReached} runs on the plugin thread once the work queued before the hold has
+     * finished, right before the plugin thread parks. It does not run when NO_HOLD is returned.
      */
-    private long holdPluginTrafficForPageTransition() {
+    private long holdPluginTrafficForPageTransition(final Runnable onBarrierReached) {
         // Without the onPageStarted listener nothing would end the hold early.
         if (!this.pageTransitionListenerInstalled || this.bridge == null) {
             return PageTransitionEventGate.NO_HOLD;
@@ -864,6 +872,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
         // Calls the outgoing page makes from now on queue behind this task on Capacitor's plugin
         // thread, so they are answered only after that page's frame is gone.
         this.bridge.execute(() -> {
+            if (onBarrierReached != null) {
+                onBarrierReached.run();
+            }
             if (!this.pageTransitionEvents.awaitPluginThreadRelease(hold, deadline - SystemClock.uptimeMillis())) {
                 logger.warn("Next page did not start in time, resuming plugin calls");
                 this.releasePluginEventsHeldForPageTransition(hold);
@@ -3798,8 +3809,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
         // Reject the previous document while the main-thread reload is still queued.
         final int generation = this.armReloadReadyGuard();
-        // Plugin traffic from here until the next page starts would go to the outgoing page.
-        final AtomicLong pageTransitionHold = new AtomicLong(this.holdPluginTrafficForPageTransition());
+        // Set below, before the dispatch can run.
+        final AtomicLong pageTransitionHold = new AtomicLong(PageTransitionEventGate.NO_HOLD);
         final AtomicBoolean pageLoadDispatched = new AtomicBoolean(false);
         final Object dispatchLock = new Object();
         final FutureTask<Void> dispatch = new FutureTask<>(() -> {
@@ -3851,16 +3862,35 @@ public class CapacitorUpdaterPlugin extends Plugin {
             }
             return null;
         });
-        try {
-            if (Looper.myLooper() == Looper.getMainLooper()) {
-                dispatch.run();
-            } else if (
+        final AtomicBoolean dispatchRejected = new AtomicBoolean(false);
+        final Runnable postDispatch = () -> {
+            if (
                 !webView.post(() -> {
                     synchronized (dispatchLock) {
                         dispatch.run();
                     }
                 })
             ) {
+                dispatchRejected.set(true);
+                synchronized (dispatchLock) {
+                    dispatch.cancel(false);
+                }
+            }
+        };
+        final boolean onMainThread = Looper.myLooper() == Looper.getMainLooper();
+        // Plugin calls already queued on the plugin thread run before the hold's barrier. Off the
+        // main and plugin threads, dispatch the load from that barrier, so those calls are answered
+        // before the outgoing page starts going away. The wait stays on this thread.
+        final boolean dispatchFromBarrier = !onMainThread && !CAPACITOR_PLUGIN_THREAD_NAME.equals(Thread.currentThread().getName());
+        // Plugin traffic from here until the next page starts would go to the outgoing page.
+        pageTransitionHold.set(this.holdPluginTrafficForPageTransition(dispatchFromBarrier ? postDispatch : null));
+        try {
+            if (onMainThread) {
+                dispatch.run();
+            } else if (!dispatchFromBarrier || pageTransitionHold.get() == PageTransitionEventGate.NO_HOLD) {
+                postDispatch.run();
+            }
+            if (dispatchRejected.get()) {
                 logger.error("WebView rejected reload dispatch");
                 return false;
             }
@@ -3870,13 +3900,14 @@ public class CapacitorUpdaterPlugin extends Plugin {
             Thread.currentThread().interrupt();
             logger.error("Interrupted waiting for WebView reload dispatch");
         } catch (final ExecutionException | TimeoutException | RuntimeException e) {
-            logger.error("WebView reload dispatch failed: " + e.getMessage());
+            logger.error(dispatchRejected.get() ? "WebView rejected reload dispatch" : "WebView reload dispatch failed: " + e.getMessage());
         } finally {
             // Cancel a queued dispatch before releasing install admission. If it has started,
             // let its short native loadUrl call finish before another bundle can be staged.
             final boolean cancelled;
             synchronized (dispatchLock) {
-                cancelled = dispatch.cancel(false);
+                // A rejected post already cancelled the dispatch before it could run.
+                cancelled = dispatch.cancel(false) || dispatchRejected.get();
             }
             if (cancelled) {
                 this.restoreUndispatchedReadyGuard(generation);

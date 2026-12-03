@@ -5805,6 +5805,86 @@ public class CapacitorUpdaterUnitTest {
     }
 
     @Test
+    public void testReloadDispatchWaitsForPluginCallsQueuedBeforeTheHold() throws Exception {
+        try (MockedStatic<Looper> loopers = mockStatic(Looper.class)) {
+            final Looper main = mock(Looper.class);
+            loopers.when(Looper::getMainLooper).thenReturn(main);
+            final NoOpThreadCapacitorUpdaterPlugin plugin = new NoOpThreadCapacitorUpdaterPlugin();
+            final Bridge bridge = mock(Bridge.class);
+            final WebView webView = mock(WebView.class);
+            final com.getcapacitor.WebViewLocalServer server = mock(com.getcapacitor.WebViewLocalServer.class);
+            when(bridge.getWebView()).thenReturn(webView);
+            when(bridge.getLocalServer()).thenReturn(server);
+            when(bridge.getAppUrl()).thenReturn("https://local-app-domain.com");
+            plugin.implementation = new FixedPathCapgoUpdater("/tmp/capgo-bundle", false);
+            plugin.setLoggerForTesting(mock(Logger.class));
+            plugin.setBridge(bridge);
+            setPrivateField(plugin, "appInBackground", false);
+            setPrivateField(plugin, "pageTransitionListenerInstalled", true);
+            final java.util.concurrent.BlockingQueue<Runnable> pluginQueue = new java.util.concurrent.LinkedBlockingQueue<>();
+            final java.util.concurrent.BlockingQueue<Runnable> mainQueue = new java.util.concurrent.LinkedBlockingQueue<>();
+            final List<String> order = java.util.Collections.synchronizedList(new ArrayList<>());
+            doAnswer((inv) -> {
+                pluginQueue.add(inv.getArgument(0));
+                return null;
+            })
+                .when(bridge)
+                .execute(any(Runnable.class));
+            when(webView.post(any())).thenAnswer((inv) -> {
+                order.add("post");
+                mainQueue.add(inv.getArgument(0));
+                return true;
+            });
+            doAnswer((inv) -> {
+                order.add("loadUrl");
+                return null;
+            })
+                .when(webView)
+                .loadUrl(anyString());
+            // A call the outgoing page queued before the reload.
+            pluginQueue.add(() -> order.add("queued call"));
+            final Thread worker = new Thread(() -> {
+                try (
+                    MockedStatic<Looper> workerLoopers = mockStatic(Looper.class);
+                    MockedStatic<android.os.SystemClock> clock = mockStatic(android.os.SystemClock.class)
+                ) {
+                    workerLoopers.when(Looper::getMainLooper).thenReturn(main);
+                    clock.when(android.os.SystemClock::uptimeMillis).thenAnswer((inv) -> System.nanoTime() / 1_000_000L);
+                    plugin._reload();
+                }
+            });
+            worker.start();
+            final Thread pluginThread = new Thread(() -> {
+                try (MockedStatic<android.os.SystemClock> clock = mockStatic(android.os.SystemClock.class)) {
+                    clock.when(android.os.SystemClock::uptimeMillis).thenAnswer((inv) -> System.nanoTime() / 1_000_000L);
+                    while (!Thread.currentThread().isInterrupted()) {
+                        pluginQueue.take().run();
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            try {
+                // The load is not posted while the plugin thread has not reached the barrier.
+                Thread.sleep(300);
+                assertFalse(order.contains("post"));
+                pluginThread.start();
+                final Runnable dispatch = mainQueue.poll(2, TimeUnit.SECONDS);
+                assertNotNull(dispatch);
+                // This thread stands in for the main thread.
+                loopers.when(Looper::myLooper).thenReturn(main);
+                dispatch.run();
+                assertEquals(Arrays.asList("queued call", "post", "loadUrl"), order);
+            } finally {
+                worker.interrupt();
+                worker.join(2000);
+                pluginThread.interrupt();
+                pluginThread.join(2000);
+            }
+        }
+    }
+
+    @Test
     public void testRejectedReloadRetainsLastDispatchedPageGuard() throws Exception {
         try (MockedStatic<Looper> loopers = mockStatic(Looper.class)) {
             loopers.when(Looper::getMainLooper).thenReturn(mock(Looper.class));

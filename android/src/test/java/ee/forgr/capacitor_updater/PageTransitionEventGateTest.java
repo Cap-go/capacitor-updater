@@ -9,6 +9,8 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import org.junit.Test;
 
 public class PageTransitionEventGateTest {
@@ -266,13 +268,16 @@ public class PageTransitionEventGateTest {
         final long second = gate.hold(10_000);
         final boolean[] opened = { false };
         final long[] waitedMs = { 0L };
+        final CountDownLatch started = new CountDownLatch(1);
         final Thread parked = new Thread(() -> {
             final long start = System.nanoTime();
+            started.countDown();
             // The first reload's own deadline is 50 ms, but the newer reload still holds.
             opened[0] = gate.awaitPluginThreadRelease(first, 50);
             waitedMs[0] = (System.nanoTime() - start) / 1_000_000L;
         });
         parked.start();
+        assertTrue(started.await(5, TimeUnit.SECONDS));
         Thread.sleep(300);
         assertTrue("still parked behind the newer hold", parked.isAlive());
         gate.markDispatched(second);
