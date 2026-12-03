@@ -8,9 +8,8 @@ on:
   push:
     branches:
       - renovate/**
-      - v9
   pull_request:
-    branches: [main, v5, v6, v7, v9]
+    branches: [main, v5, v6, v7, v8]
   workflow_dispatch:
   workflow_call: # Allow this workflow to be called by other workflows
 
@@ -76,22 +75,30 @@ jobs:
         uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Enforce Capacitor 9 SwiftPM dependency
+      - name: Enforce Capacitor SwiftPM dependency
         run: |
           set -euo pipefail
-          # Capacitor 9: plugins depend on ionic-team/capacitor.git 9.x, capacitor-swift-pm is gone.
+          # LTS branches run this file after a backport, so follow the Capacitor major the package declares
+          # (the @capacitor/core peer range, which is already 9 before the 9.0.0 release commit).
+          # Capacitor 9+: plugins depend on ionic-team/capacitor.git; older majors use capacitor-swift-pm.
+          MAJOR=$(node -p "require('./package.json').peerDependencies['@capacitor/core'].replace(/^[^0-9]*/, '').split('.')[0]")
           files=$(git ls-files 'Package.swift' '*/Package.swift' | grep -v -E '(^|/)example-app/' || true)
           if [ -z "$files" ]; then
             echo "No Package.swift found"
             exit 1
           fi
           for f in $files; do
-            if grep -q 'capacitor-swift-pm' "$f"; then
-              echo "$f still depends on capacitor-swift-pm (Capacitor 8)"
-              exit 1
-            fi
-            if ! grep -Eq 'https://github.com/ionic-team/capacitor\.git"[[:space:]]*,[[:space:]]*from:[[:space:]]*"9\.' "$f"; then
-              echo "Expected ionic-team/capacitor.git from 9.x in $f"
+            if [ "$MAJOR" -ge 9 ]; then
+              if grep -q 'capacitor-swift-pm' "$f"; then
+                echo "$f still depends on capacitor-swift-pm (Capacitor 8 or older)"
+                exit 1
+              fi
+              if ! grep -Eq "https://github.com/ionic-team/capacitor\\.git\"[[:space:]]*,[[:space:]]*from:[[:space:]]*\"${MAJOR}\\." "$f"; then
+                echo "Expected ionic-team/capacitor.git from ${MAJOR}.x in $f"
+                exit 1
+              fi
+            elif ! grep -Eq "https://github.com/ionic-team/capacitor-swift-pm\\.git\"[[:space:]]*,[[:space:]]*from:[[:space:]]*\"${MAJOR}\\.0\\.0\"" "$f"; then
+              echo "Expected capacitor-swift-pm to be pinned to ${MAJOR}.0.0 in $f"
               exit 1
             fi
           done
@@ -674,8 +681,7 @@ jobs:
         with:
           path: |
             ~/Library/Caches/org.swift.swiftpm
-            ~/Library/Developer/Xcode/DerivedData
-            build/ios-derived
+            ${{ runner.temp }}/maestro-ios-derived
           key: ${{ runner.os }}-cap9-ios-${{ hashFiles('**/Package.swift', '**/Package.resolved', '**/*.podspec', '!**/node_modules/**') }}
           restore-keys: |
             ${{ runner.os }}-cap9-ios-
@@ -695,7 +701,8 @@ jobs:
             manual-manifest
           )
 
-          rm -rf "$artifact_root" "$derived_data_path"
+          # Keep derived data: the cache step restores it so Capacitor 9 SwiftPM sources are not rebuilt.
+          rm -rf "$artifact_root"
           mkdir -p "$artifact_root/maestro-ios-apps"
 
           for scenario in "${scenarios[@]}"; do
@@ -1092,8 +1099,7 @@ jobs:
         with:
           path: |
             ~/Library/Caches/org.swift.swiftpm
-            ~/Library/Developer/Xcode/DerivedData
-            build/ios-derived
+            ${{ runner.temp }}/maestro-ios-derived
           key: ${{ runner.os }}-cap9-ios-${{ hashFiles('**/Package.swift', '**/Package.resolved', '**/*.podspec', '!**/node_modules/**') }}
           restore-keys: |
             ${{ runner.os }}-cap9-ios-
@@ -1107,7 +1113,8 @@ jobs:
             edge-direct
           )
 
-          rm -rf "$artifact_root" "$derived_data_path"
+          # Keep derived data: the cache step restores it so Capacitor 9 SwiftPM sources are not rebuilt.
+          rm -rf "$artifact_root"
           mkdir -p "$artifact_root"
 
           for scenario in "${scenarios[@]}"; do

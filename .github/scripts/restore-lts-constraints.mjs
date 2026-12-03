@@ -4,7 +4,7 @@
  * Config: .github/lts-backport.json
  *
  * Usage:
- *   node restore-lts-constraints.mjs --target v7
+ *   node restore-lts-constraints.mjs --target v7 [--current-version 7.54.2]
  *   node restore-lts-constraints.mjs --self-test
  */
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -35,12 +35,39 @@ export function loadConfig(configPath = resolveConfigPath()) {
   return JSON.parse(readFileSync(configPath, 'utf8'));
 }
 
-export function ltsVersionFromMain(mainVersion, targetMajor) {
-  const parts = String(mainVersion).split('.');
-  if (parts.length < 3 || parts.some((part) => !/^\d+$/.test(part))) {
-    throw new Error(`Unexpected version "${mainVersion}"`);
+function parseVersion(version) {
+  const parts = String(version).split('.');
+  if (parts.length !== 3 || parts.some((part) => !/^\d+$/.test(part))) {
+    throw new Error(`Unexpected version "${version}"`);
   }
-  return `${targetMajor}.${parts[1]}.${parts[2]}`;
+  return parts.map(Number);
+}
+
+function compareVersions(a, b) {
+  for (let i = 0; i < 3; i += 1) {
+    if (a[i] !== b[i]) {
+      return a[i] - b[i];
+    }
+  }
+  return 0;
+}
+
+/**
+ * LTS releases mirror main's minor and patch under the LTS major (main 8.54.2 -> 7.54.2).
+ * When main starts a new major its minor resets (9.0.0 -> 7.0.0), and that version already
+ * exists on the LTS line. Then the LTS release takes the next patch after the current LTS
+ * version instead, so every backport still publishes a new, higher version.
+ */
+export function ltsVersionFromMain(mainVersion, targetMajor, currentLtsVersion = null) {
+  const main = parseVersion(mainVersion);
+  const mirrored = [Number(targetMajor), main[1], main[2]];
+  if (currentLtsVersion) {
+    const current = parseVersion(currentLtsVersion);
+    if (current[0] === Number(targetMajor) && compareVersions(mirrored, current) <= 0) {
+      return `${current[0]}.${current[1]}.${current[2] + 1}`;
+    }
+  }
+  return mirrored.join('.');
 }
 
 function pinCapacitorDeps(deps, range, extra = {}) {
@@ -99,6 +126,12 @@ export function patchAndroidBuildGradle(src, android) {
   );
   out = out.replace(/sourceCompatibility JavaVersion\.VERSION_\d+/, `sourceCompatibility JavaVersion.VERSION_${android.java}`);
   out = out.replace(/targetCompatibility JavaVersion\.VERSION_\d+/, `targetCompatibility JavaVersion.VERSION_${android.java}`);
+  if (android.appcompat) {
+    out = out.replace(
+      /(androidxAppCompatVersion = project\.hasProperty\('androidxAppCompatVersion'\) \? rootProject\.ext\.androidxAppCompatVersion : )'[^']+'/,
+      `$1'${android.appcompat}'`,
+    );
+  }
   out = out.replace(
     /implementation 'com\.squareup\.okhttp3:okhttp:[^']+'/,
     `implementation 'com.squareup.okhttp3:okhttp:${android.okhttp}'`,
@@ -128,6 +161,16 @@ export function iosPlatformExpr(value) {
 
 export function patchPackageSwift(src, target) {
   let out = src;
+  // Capacitor 9 replaced capacitor-swift-pm with the capacitor repository itself. LTS majors still
+  // resolve Capacitor and Cordova from capacitor-swift-pm, so turn a Capacitor 9+ manifest back.
+  out = out.replace(
+    /\.package\(url: "https:\/\/github\.com\/ionic-team\/capacitor\.git",\s*(?:from|exact):\s*"[^"]+"\)/,
+    `.package(url: "https://github.com/ionic-team/capacitor-swift-pm.git", from: "${target.swiftPm}")`,
+  );
+  out = out.replace(
+    /^(\s*)\.product\(name: "Capacitor", package: "capacitor"\)/m,
+    '$1.product(name: "Capacitor", package: "capacitor-swift-pm"),\n$1.product(name: "Cordova", package: "capacitor-swift-pm")',
+  );
   out = out.replace(/platforms:\s*\[\.iOS\([^)]+\)\]/, `platforms: [.iOS(${iosPlatformExpr(target.iosPlatform)})]`);
   out = out.replace(
     /ionic-team\/capacitor-swift-pm\.git",\s*(?:from|exact):\s*"[^"]+"/,
@@ -159,11 +202,11 @@ function writeText(path, value) {
   writeFileSync(path, value);
 }
 
-export function applyConstraints(repoRoot, target) {
+export function applyConstraints(repoRoot, target, currentLtsVersion = null) {
   const pkgPath = join(repoRoot, 'package.json');
   const pkg = JSON.parse(readText(pkgPath));
   const fromVersion = pkg.version;
-  const toVersion = ltsVersionFromMain(fromVersion, target.major);
+  const toVersion = ltsVersionFromMain(fromVersion, target.major, currentLtsVersion);
   writeJson(pkgPath, rewritePackageJson(pkg, target, toVersion));
 
   const examplePkgPath = join(repoRoot, 'example-app/package.json');
@@ -236,6 +279,15 @@ function selfTest() {
   assert.equal(rewritten.devDependencies.typescript, '^5.9.2');
   assert.equal(rewritten.peerDependencies['@capacitor/core'], '^7.0.0');
   assert.equal(ltsVersionFromMain('8.51.15', 5), '5.51.15');
+  assert.equal(ltsVersionFromMain('8.54.3', 7, '7.54.2'), '7.54.3');
+  // main moved to a new major: its minor reset, so continue after the current LTS version.
+  assert.equal(ltsVersionFromMain('9.0.0', 8, '8.54.2'), '8.54.3');
+  assert.equal(ltsVersionFromMain('9.0.1', 7, '7.54.3'), '7.54.4');
+  assert.equal(ltsVersionFromMain('9.54.2', 8, '8.54.9'), '8.54.10');
+  assert.equal(ltsVersionFromMain('9.55.0', 8, '8.54.10'), '8.55.0');
+  // Branch still on another major (first backport onto a branch cut from main): mirror main.
+  assert.equal(ltsVersionFromMain('9.0.0', 8, '9.0.0'), '8.0.0');
+  assert.throws(() => ltsVersionFromMain('9.0.0-beta.1', 8, '8.54.2'));
 
   const gradle = patchAndroidBuildGradle(
     `
@@ -254,6 +306,33 @@ function selfTest() {
   assert.match(gradle, /VERSION_17/);
   assert.match(gradle, /okhttp:4\.12\.0/);
   assert.match(gradle, /gradle:8\.7\.2/);
+
+  const appcompatGradle = patchAndroidBuildGradle(
+    `androidxAppCompatVersion = project.hasProperty('androidxAppCompatVersion') ? rootProject.ext.androidxAppCompatVersion : '1.8.0'`,
+    { appcompat: '1.7.1' },
+  );
+  assert.match(appcompatGradle, /: '1\.7\.1'$/);
+
+  const cap9Swift = patchPackageSwift(
+    `platforms: [.iOS(.v16)],
+    dependencies: [
+        .package(url: "https://github.com/ionic-team/capacitor.git", from: "9.0.0")
+    ],
+    targets: [
+        .target(
+            name: "CapacitorUpdaterPlugin",
+            dependencies: [
+                .product(name: "Capacitor", package: "capacitor")
+            ],`,
+    { iosPlatform: '15.0', swiftPm: '8.0.0' },
+  );
+  assert.match(cap9Swift, /\.iOS\("15\.0"\)/);
+  assert.match(cap9Swift, /capacitor-swift-pm\.git", from: "8\.0\.0"\)/);
+  assert.doesNotMatch(cap9Swift, /ionic-team\/capacitor\.git/);
+  assert.match(
+    cap9Swift,
+    /\n {16}\.product\(name: "Capacitor", package: "capacitor-swift-pm"\),\n {16}\.product\(name: "Cordova", package: "capacitor-swift-pm"\)\n/,
+  );
 
   const swift = patchPackageSwift(
     `platforms: [.iOS("15.0")],
@@ -316,7 +395,8 @@ function selfTest() {
   assert.equal(native, 'private let pluginVersion: String = "7.51.15"');
 
   const config = loadConfig();
-  assert.ok(config.targets.v5 && config.targets.v6 && config.targets.v7);
+  assert.ok(config.targets.v5 && config.targets.v6 && config.targets.v7 && config.targets.v8);
+  assert.equal(config.targets.v8.capacitorRange, '^8.0.0');
   assert.equal(config.targets.v6.android.minSdk, 23);
 
   const stashDir = join(tmpdir(), `lts-restore-stash-${process.pid}`);
@@ -333,7 +413,7 @@ function selfTest() {
 }
 
 function parseArgs(argv) {
-  const args = { target: null, selfTest: false, repoRoot: REPO_ROOT, config: null };
+  const args = { target: null, selfTest: false, repoRoot: REPO_ROOT, config: null, currentVersion: null };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--self-test') {
@@ -343,6 +423,9 @@ function parseArgs(argv) {
       i += 1;
     } else if (arg === '--repo-root') {
       args.repoRoot = argv[i + 1];
+      i += 1;
+    } else if (arg === '--current-version') {
+      args.currentVersion = argv[i + 1];
       i += 1;
     } else if (arg === '--config') {
       args.config = argv[i + 1];
@@ -360,7 +443,7 @@ if (args.selfTest || args.target || isDirectRun) {
     process.exit(0);
   }
   if (!args.target) {
-    console.error('Usage: restore-lts-constraints.mjs --target v5|v6|v7');
+    console.error('Usage: restore-lts-constraints.mjs --target v5|v6|v7|v8 [--current-version x.y.z]');
     process.exit(1);
   }
   const config = loadConfig(args.config || resolveConfigPath());
@@ -369,6 +452,6 @@ if (args.selfTest || args.target || isDirectRun) {
     console.error(`Unknown target "${args.target}". Valid: ${Object.keys(config.targets).join(', ')}`);
     process.exit(1);
   }
-  const result = applyConstraints(args.repoRoot, target);
+  const result = applyConstraints(args.repoRoot, target, args.currentVersion);
   console.log(`Restored ${args.target} constraints: ${result.fromVersion} -> ${result.toVersion}`);
 }

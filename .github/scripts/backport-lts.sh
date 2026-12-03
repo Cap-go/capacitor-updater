@@ -6,7 +6,7 @@ set -euo pipefail
 
 TARGET="${1:-}"
 if [ -z "$TARGET" ]; then
-  echo "Usage: backport-lts.sh v5|v6|v7"
+  echo "Usage: backport-lts.sh v5|v6|v7|v8"
   exit 1
 fi
 
@@ -30,9 +30,18 @@ fi
 TARGET_BRANCH="$(jq -r --arg target "$TARGET" '.targets[$target].branch' "$SCRIPT_STASH/lts-backport.json")"
 DROP_UISCENE="$(jq -r --arg target "$TARGET" '.targets[$target].dropUiScene' "$SCRIPT_STASH/lts-backport.json")"
 NPM_TAG="$(jq -r --arg target "$TARGET" '.targets[$target].npmTag' "$SCRIPT_STASH/lts-backport.json")"
+KEEP_NATIVE_PROJECTS="$(jq -r --arg target "$TARGET" '.targets[$target].keepNativeProjects // false' "$SCRIPT_STASH/lts-backport.json")"
 SYNC_BRANCH="backport/main-to-${TARGET_BRANCH}"
 
 git fetch origin main "$TARGET_BRANCH"
+
+# Each backport merges main into the LTS branch, so main being an ancestor means nothing is new.
+# Stop here: the constraint restore would otherwise bump the LTS patch on every scheduled run.
+if git merge-base --is-ancestor origin/main "origin/${TARGET_BRANCH}"; then
+  echo "No backport needed for ${TARGET_BRANCH}; origin/main is already merged"
+  exit 0
+fi
+
 git checkout -B "$SYNC_BRANCH" "origin/${TARGET_BRANCH}"
 
 MAIN_VERSION="$(git show origin/main:package.json | node -e "let s='';process.stdin.on('data',d=>s+=d);process.stdin.on('end',()=>console.log(JSON.parse(s).version))")"
@@ -59,16 +68,29 @@ if [ -n "$UNMERGED" ] || [ "$USED_PREFERRED_MERGE" != "true" ]; then
   exit 1
 fi
 
-# The example app builds against main's Android SDK and AGP. A merge keeps older LTS values when the branch
-# changed them, so take them from main before the restore (which leaves the example app alone).
-git checkout origin/main -- example-app/android/variables.gradle
-MAIN_EXAMPLE_AGP="$(git show origin/main:example-app/android/build.gradle | sed -n "s/.*classpath 'com\.android\.tools\.build:gradle:\([^']*\)'.*/\1/p" | head -1)"
-if [ -n "$MAIN_EXAMPLE_AGP" ]; then
-  sed -i.bak "s/classpath 'com\.android\.tools\.build:gradle:[^']*'/classpath 'com.android.tools.build:gradle:${MAIN_EXAMPLE_AGP}'/" example-app/android/build.gradle
-  rm -f example-app/android/build.gradle.bak
+if [ "$KEEP_NATIVE_PROJECTS" = "true" ]; then
+  # main's native projects follow a newer Capacitor template and toolchain (Capacitor 9: AGP 9, Gradle 9,
+  # iOS 16) that older Capacitor majors do not build with. Keep the LTS branch's own native example
+  # projects and Gradle wrappers; the plugin source, web example app and tests still come from main.
+  for path in example-app/android example-app/ios android/gradle android/gradlew android/gradlew.bat; do
+    git rm -r -q --ignore-unmatch -- "$path"
+    rm -rf "$path"
+    if git cat-file -e "origin/${TARGET_BRANCH}:${path}" 2>/dev/null; then
+      git checkout "origin/${TARGET_BRANCH}" -- "$path"
+    fi
+  done
+else
+  # The example app builds against main's Android SDK and AGP. A merge keeps older LTS values when the branch
+  # changed them, so take them from main before the restore (which leaves the example app alone).
+  git checkout origin/main -- example-app/android/variables.gradle
+  MAIN_EXAMPLE_AGP="$(git show origin/main:example-app/android/build.gradle | sed -n "s/.*classpath 'com\.android\.tools\.build:gradle:\([^']*\)'.*/\1/p" | head -1)"
+  if [ -n "$MAIN_EXAMPLE_AGP" ]; then
+    sed -i.bak "s/classpath 'com\.android\.tools\.build:gradle:[^']*'/classpath 'com.android.tools.build:gradle:${MAIN_EXAMPLE_AGP}'/" example-app/android/build.gradle
+    rm -f example-app/android/build.gradle.bak
+  fi
 fi
 
-node "$RESTORE" --target "$TARGET" --repo-root "$ROOT" --config "$SCRIPT_STASH/lts-backport.json"
+node "$RESTORE" --target "$TARGET" --repo-root "$ROOT" --config "$SCRIPT_STASH/lts-backport.json" --current-version "$TARGET_VERSION"
 
 if command -v bun >/dev/null 2>&1; then
   bun install

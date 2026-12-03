@@ -1,5 +1,5 @@
 {
-  "$comment": "Instructions for backporting main onto Capacitor LTS branches. After merging main (prefer main on conflicts), restore these pins so each major stays compatible. Add a new major here when main moves forward. npm dist-tags are applied by .github/workflows/build.yml from the tag major.",
+  "$comment": "Instructions for backporting main onto Capacitor LTS branches. After merging main (prefer main on conflicts), restore these pins so each major stays compatible. Add a new major here when main moves forward. npm dist-tags are applied by .github/workflows/build.yml from the tag major. keepNativeProjects keeps the LTS branch's own example-app/android, example-app/ios and Gradle wrappers, because main's native projects target a newer Capacitor toolchain (Capacitor 9: AGP 9, Gradle 9, iOS 16).",
   "targets": {
     "v5": {
       "branch": "v5",
@@ -17,8 +17,10 @@
         "targetSdk": 35,
         "java": 21,
         "okhttp": "4.12.0",
-        "agp": "8.7.2"
-      }
+        "agp": "8.7.2",
+        "appcompat": "1.7.1"
+      },
+      "keepNativeProjects": true
     },
     "v6": {
       "branch": "v6",
@@ -35,8 +37,10 @@
         "targetSdk": 35,
         "java": 17,
         "okhttp": "4.12.0",
-        "agp": "8.7.2"
-      }
+        "agp": "8.7.2",
+        "appcompat": "1.7.1"
+      },
+      "keepNativeProjects": true
     },
     "v7": {
       "branch": "v7",
@@ -53,7 +57,29 @@
         "targetSdk": 35,
         "java": 21,
         "okhttp": "4.12.0",
-        "agp": "8.7.2"
+        "agp": "8.7.2",
+        "appcompat": "1.7.1"
+      },
+      "keepNativeProjects": true
+    },
+    "v8": {
+      "branch": "v8",
+      "major": 8,
+      "npmTag": "lts-v8",
+      "capacitorRange": "^8.0.0",
+      "iosDeployment": "15.0",
+      "iosPlatform": "15.0",
+      "swiftPm": "8.0.0",
+      "dropUiScene": false,
+      "keepNativeProjects": true,
+      "android": {
+        "minSdk": 24,
+        "compileSdk": 36,
+        "targetSdk": 36,
+        "java": 21,
+        "okhttp": "4.12.0",
+        "agp": "8.13.0",
+        "appcompat": "1.7.1"
       }
     }
   }
