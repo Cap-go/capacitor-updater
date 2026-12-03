@@ -1,23 +1,8 @@
-import { copyFileSync, mkdtempSync, readdirSync, renameSync, rmSync } from 'node:fs';
-import path from 'node:path';
+import { readdirSync, rmSync } from 'node:fs';
 import { exampleAppDir, repoRoot } from './scenarios.mjs';
 
-/**
- * Capacitor rewrites the installed manifest during iOS sync. Bun can hardlink it
- * to the repository manifest, so replace the installed copy before that write.
- */
-export function detachLocalPluginManifest(
-  manifestPath = path.join(exampleAppDir, 'node_modules/@capgo/capacitor-updater/Package.swift'),
-) {
-  const tempDir = mkdtempSync(path.join(path.dirname(manifestPath), '.capgo-manifest-'));
-  try {
-    const detachedManifest = path.join(tempDir, 'Package.swift');
-    copyFileSync(manifestPath, detachedManifest);
-    renameSync(detachedManifest, manifestPath);
-  } finally {
-    rmSync(tempDir, { recursive: true, force: true });
-  }
-}
+// The example app owns the detach step (it is also its postinstall); Maestro prep reuses it.
+export { detachLocalPluginManifest } from '../../example-app/scripts/detach-plugin-manifest.mjs';
 
 /**
  * Bun's file:.. store can keep removed native sources across CI cache restores.

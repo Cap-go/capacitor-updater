@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { linkSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { cpSync, linkSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { detachLocalPluginManifest } from './purge-local-plugin-copy.mjs';
@@ -9,9 +10,18 @@ import { exampleAppDir } from './scenarios.mjs';
 const examplePackage = JSON.parse(readFileSync(path.join(exampleAppDir, 'package.json'), 'utf8'));
 assert.equal(
   examplePackage.scripts?.postinstall,
-  'node ../scripts/maestro/detach-example-plugin-manifest.mjs',
+  'node scripts/detach-plugin-manifest.mjs',
   'The example app must detach the installed plugin manifest after every install',
 );
+// CI copies the example app elsewhere to verify the packed plugin: the postinstall must run from the copy alone.
+const copiedApp = mkdtempSync(path.join(os.tmpdir(), 'capgo-example-copy-'));
+try {
+  cpSync(path.join(exampleAppDir, 'scripts'), path.join(copiedApp, 'scripts'), { recursive: true });
+  const postinstall = spawnSync(process.execPath, ['scripts/detach-plugin-manifest.mjs'], { cwd: copiedApp, encoding: 'utf8' });
+  assert.equal(postinstall.status, 0, postinstall.stderr);
+} finally {
+  rmSync(copiedApp, { recursive: true, force: true });
+}
 
 const tempDir = mkdtempSync(path.join(os.tmpdir(), 'capgo-manifest-test-'));
 try {

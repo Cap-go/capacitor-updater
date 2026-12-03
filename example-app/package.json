@@ -11,7 +11,7 @@
     "start": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "postinstall": "node ../scripts/maestro/detach-example-plugin-manifest.mjs"
+    "postinstall": "node scripts/detach-plugin-manifest.mjs"
   },
   "dependencies": {
     "@capacitor/app": "^9.0.0",
