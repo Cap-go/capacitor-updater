@@ -231,31 +231,57 @@ private final class SplashTimeoutCapgoUpdater: FreshDownloadCapgoUpdater {
         return true
     }
 
-    // Production keeps the queue in NEXT_VERSION, which reset-state capture/restore read and write; model that.
+    /// Fixture-only active bundle path. Production persists the active path and the queue (NEXT_VERSION) and
+    /// reset-state capture/restore read and write both; this fixture models that in memory so tests never
+    /// leave fixture state in the shared UserDefaults.
+    private static let fixturePathPrefix = "fixture-bundle/"
+    private var fixtureFallbackBundleId = BundleInfo.ID_BUILTIN
+    /// Every bundle the fixture has had active, so a restored path can resolve the initial bundle too.
+    private var knownActiveBundles: [String: BundleInfo] = [:]
+
+    private func activate(_ bundle: BundleInfo) {
+        knownActiveBundles[currentBundleValue.getId()] = currentBundleValue
+        knownActiveBundles[bundle.getId()] = bundle
+        currentBundleValue = bundle
+    }
+
     override func captureResetState() -> ResetState {
-        let state = super.captureResetState()
+        knownActiveBundles[currentBundleValue.getId()] = currentBundleValue
         return ResetState(
-            currentBundlePath: state.currentBundlePath,
-            fallbackBundleId: state.fallbackBundleId,
+            currentBundlePath: Self.fixturePathPrefix + currentBundleValue.getId(),
+            fallbackBundleId: fixtureFallbackBundleId,
             nextBundleId: queuedBundle?.getId()
         )
     }
 
     override func restoreResetState(_ state: ResetState) {
-        super.restoreResetState(state)
-        let bundles = [existingBundleValue, downloadedBundleValue, builtinBundleValue].compactMap { $0 }
+        let bundles = [existingBundleValue, downloadedBundleValue, builtinBundleValue, currentBundleValue].compactMap { $0 }
+        if state.currentBundlePath.hasPrefix(Self.fixturePathPrefix) {
+            let activeId = String(state.currentBundlePath.dropFirst(Self.fixturePathPrefix.count))
+            if let active = knownActiveBundles[activeId] ?? bundles.first(where: { $0.getId() == activeId }) {
+                currentBundleValue = active
+            }
+        }
+        fixtureFallbackBundleId = state.fallbackBundleId
         queuedBundle = state.nextBundleId.flatMap { id in bundles.first(where: { $0.getId() == id }) }
     }
 
+    override func prepareResetStateForTransition() {
+        // Production clears the active path, fallback and queue and activates the builtin bundle.
+        activate(builtinBundleValue)
+        fixtureFallbackBundleId = BundleInfo.ID_BUILTIN
+        queuedBundle = nil
+    }
+
     override func set(bundle: BundleInfo) -> Bool {
-        currentBundleValue = bundle
+        activate(bundle)
         return true
     }
 
     override func stagePendingReload(bundle: BundleInfo) -> Bool {
         stagePendingReloadCalls += 1
         // Production staging points the current bundle at the new one; finalization only sends stats.
-        currentBundleValue = bundle
+        activate(bundle)
         return true
     }
 
@@ -3363,6 +3389,7 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertFalse(testPlugin.installNextForTesting())
 
         XCTAssertTrue(jsReloadResolved)
+        XCTAssertTrue(implementation.getCurrentBundle().isBuiltin())
         let setBundleVersions = testPlugin.notifiedEvents
             .filter { $0.name == "set" }
             .compactMap { ($0.data?["bundle"] as? [String: Any])?["version"] as? String }
@@ -3424,6 +3451,8 @@ class CapacitorUpdaterTests: XCTestCase {
             clearDelayStorage()
         }
         let downloaded = try XCTUnwrap(implementation.downloadedBundleValue)
+        let previousActiveId = implementation.currentBundleValue.getId()
+        XCTAssertNotEqual(previousActiveId, downloaded.getId())
         XCTAssertTrue(implementation.setNextBundle(next: downloaded.getId()))
         var jsNextResolved = false
         testPlugin.reloadResult = { _ in false }
@@ -3442,6 +3471,8 @@ class CapacitorUpdaterTests: XCTestCase {
         // The rollback must not overwrite the app's newer queue with the pre-install snapshot.
         XCTAssertEqual(implementation.captureResetState().nextBundleId, BundleInfo.ID_BUILTIN)
         XCTAssertFalse(testPlugin.notifiedEventNames.contains("set"))
+        // The failed activation is rolled back to the previously active bundle.
+        XCTAssertEqual(implementation.getCurrentBundle().getId(), previousActiveId)
     }
 
     func testFailedBackgroundInstallKeepsBuiltinQueuedByUpdateCheckDuringReload() throws {
@@ -3455,6 +3486,8 @@ class CapacitorUpdaterTests: XCTestCase {
             clearDelayStorage()
         }
         let downloaded = try XCTUnwrap(implementation.downloadedBundleValue)
+        let previousActiveId = implementation.currentBundleValue.getId()
+        XCTAssertNotEqual(previousActiveId, downloaded.getId())
         XCTAssertTrue(implementation.setNextBundle(next: downloaded.getId()))
         testPlugin.reloadResult = { _ in false }
         testPlugin.onReload = {
@@ -3465,6 +3498,8 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertFalse(testPlugin.installNextForTesting())
 
         XCTAssertEqual(implementation.captureResetState().nextBundleId, BundleInfo.ID_BUILTIN)
+        // The failed activation is rolled back to the previously active bundle.
+        XCTAssertEqual(implementation.getCurrentBundle().getId(), previousActiveId)
     }
 
     func testFailedJsReloadKeepsNextBundleQueuedByJsDuringReload() throws {
@@ -3478,6 +3513,8 @@ class CapacitorUpdaterTests: XCTestCase {
             clearDelayStorage()
         }
         let downloaded = try XCTUnwrap(implementation.downloadedBundleValue)
+        let previousActiveId = implementation.currentBundleValue.getId()
+        XCTAssertNotEqual(previousActiveId, downloaded.getId())
         XCTAssertTrue(implementation.setNextBundle(next: downloaded.getId()))
         var jsNextResolved = false
         testPlugin.reloadResult = { _ in false }
@@ -3501,6 +3538,8 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertTrue(jsNextResolved)
         XCTAssertTrue(reloadRejected)
         XCTAssertEqual(implementation.captureResetState().nextBundleId, BundleInfo.ID_BUILTIN)
+        // The failed activation is rolled back to the previously active bundle.
+        XCTAssertEqual(implementation.getCurrentBundle().getId(), previousActiveId)
     }
 
     func testFailedBackgroundInstallDoesNotRevertConcurrentJsReload() throws {
@@ -3543,6 +3582,8 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertEqual(actual.currentBundlePath, expected.currentBundlePath)
         XCTAssertEqual(actual.fallbackBundleId, expected.fallbackBundleId)
         XCTAssertEqual(actual.nextBundleId, expected.nextBundleId)
+        // The bundle JS activated stays active.
+        XCTAssertTrue(implementation.getCurrentBundle().isBuiltin())
     }
 
     func testCompletedDownloadFingerprintsArePrunedForBundlesWithoutStoredRecord() {
