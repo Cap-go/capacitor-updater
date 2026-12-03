@@ -19,8 +19,11 @@ appId: app.capgo.updater
     when:
       visible: '${QUEUED_PATTERN}'
     commands:
+      # Background installs the queued release; resume the same process (Maestro's launchApp stops the app by
+      # default) so this proves the in-process install, not a cold start.
       - pressKey: Home
-      - launchApp
+      - launchApp:
+          stopApp: false
       - extendedWaitUntil:
           visible: '${APPLIED_PATTERN}'
           timeout: 120000

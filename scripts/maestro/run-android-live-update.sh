@@ -354,6 +354,8 @@ wait_for_ui_state_with_timeout() {
   scan_deadline="$(operation_deadline "$2")"
   shift 2
   local -a fragments=("$@")
+  # The opt-in timeout dump runs under the caller's deadline, not the expired scan window.
+  local caller_deadline="${android_recovery_deadline:-0}"
   local android_recovery_deadline="$scan_deadline"
   local hierarchy=""
   local observed_at=0
@@ -405,6 +407,8 @@ wait_for_ui_state_with_timeout() {
   echo "Timed out waiting for UI state: ${description}" >&2
   printf 'Last captured UI hierarchy:\n%s\n' "$hierarchy" >&2
   if [[ "${CAPGO_MAESTRO_SKIP_UI_HIERARCHY_DUMP_ON_TIMEOUT:-1}" != "1" ]]; then
+    # Zero restores ordinary ADB limits; an expired recovery deadline still skips the dump.
+    android_recovery_deadline="$caller_deadline"
     dump_ui_hierarchy >&2 || true
   fi
   return 1

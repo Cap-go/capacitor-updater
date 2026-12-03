@@ -308,6 +308,11 @@ final class HttpEngineTransport implements Http3.Transport {
         // from the redirect, not from the start of the whole header wait. Guarded by the liveness monitor.
         private long hopStartNanos;
         private boolean redirected;
+        // Warm/cold verdict for the hop that started at warmHopStart, decided once from activity recorded before that
+        // hop: callbacks of the hop itself must never turn a cold hop warm mid-wait. Guarded by the liveness monitor.
+        private boolean warmDecided;
+        private long warmHopStart;
+        private boolean hopWarm;
         private volatile IOException redirectError;
 
         private final Liveness liveness;
@@ -348,6 +353,8 @@ final class HttpEngineTransport implements Http3.Transport {
                 currentHost = Http3.safeHost(newLocationUrl);
                 hopStartNanos = liveness.clock.nanoTime();
                 redirected = true;
+                // Decide now, before the target can answer: only activity before the redirect counts.
+                decideHopWarmth(hopStartNanos);
             }
             urlRequest.followRedirect();
         }
@@ -447,12 +454,14 @@ final class HttpEngineTransport implements Http3.Transport {
                 // rides a warm connection. The first request of a process, a lone one after a quiet period, and one to
                 // a host the engine has not reached recently (a redirect target, another CDN) pay a full handshake
                 // that can take longer on a slow network, and keep the normal timeout instead of suspending HTTP/3.
-                Long hostLast = liveness.lastNanos(currentHost);
                 // Judge the current hop: after a redirect followed during this wait, the target must have been active
-                // within the stall window before the redirect, not merely at some point since the wait began.
+                // within the stall window before the redirect, not merely at some point since the wait began. The
+                // verdict is fixed once per hop, so the hop's own callbacks cannot make a cold host warm mid-wait.
                 long hopStart = redirected && hopStartNanos - waitStartNanos > 0 ? hopStartNanos : waitStartNanos;
-                boolean warm = hostLast != null && hostLast - (hopStart - stallNanos) >= 0;
-                boolean armed = waitingForHeaders ? warm : Http3.isSuspended(now);
+                if (!warmDecided || warmHopStart != hopStart) {
+                    decideHopWarmth(hopStart);
+                }
+                boolean armed = waitingForHeaders ? hopWarm : Http3.isSuspended(now);
                 long silentSince = last - waitStartNanos >= 0 ? last : waitStartNanos;
                 if (!armed || now - silentSince < stallNanos) {
                     return null;
@@ -462,6 +471,14 @@ final class HttpEngineTransport implements Http3.Transport {
             // Outside the lock: cancelling posts onCanceled to the callback executor.
             cancel();
             throw new Http3.EngineStalledException("HttpEngine made no progress for " + silentMs + " ms on " + Http3.safeHost(url));
+        }
+
+        /** Caller holds the liveness monitor. Warm only for activity on currentHost within the stall window before hopStart. */
+        private void decideHopWarmth(long hopStart) {
+            Long hostLast = liveness.lastNanos(currentHost);
+            hopWarm = hostLast != null && hostLast - (hopStart - stallNanos) >= 0 && hopStart - hostLast >= 0;
+            warmHopStart = hopStart;
+            warmDecided = true;
         }
 
         UrlResponseInfo awaitResponse(long timeoutMs) throws IOException {

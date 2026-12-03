@@ -89,7 +89,8 @@ wait_for_ui_state_with_timeout() {
       ;;
     *'deferred release applies'*)
       local needed=$((activation_at - SECONDS))
-      if ((activation_at >= 0 && needed <= $2)); then
+      # Like the production scanner, a state first observed at the deadline is too late.
+      if ((activation_at >= 0 && needed < $2)); then
         if ((needed > 0)); then SECONDS=$((SECONDS + needed)); fi
         return 0
       fi
@@ -155,6 +156,16 @@ class AndroidQueuedRecoveryTests(unittest.TestCase):
         result, elapsed, backgrounds, resets, successes = self.run_case(budget=45)
         self.assertEqual((result, backgrounds, resets, successes), (0, 2, 1, 1))
         self.assertLessEqual(elapsed, 45)
+
+    def test_activation_exactly_at_shared_deadline_fails(self):
+        # The second HOME ends at second 16 and activation lands at second 41: at the deadline, not before it.
+        result, elapsed, _, resets, successes = self.run_case(budget=41)
+        self.assertNotEqual(result, 0)
+        self.assertEqual((elapsed, resets, successes), (41, 1, 0))
+
+    def test_activation_one_second_before_shared_deadline_passes(self):
+        result, elapsed, _, resets, successes = self.run_case(budget=42)
+        self.assertEqual((result, elapsed, resets, successes), (0, 41, 1, 1))
 
     def test_offline_recovery_retains_lifecycle_retries(self):
         result, _, backgrounds, resets, successes = self.run_case(scenario='edge-offline-check')
@@ -231,6 +242,40 @@ echo "TRACE $result"
         for name in ['wait_for_ui_state_with_timeout', 'wait_for_activated_or_queued_ui_state']:
             with self.subTest(helper=name):
                 self.assertEqual(self.run_scan_case(name, 88, 3, 90, 1), 0)
+
+    def run_timeout_dump_case(self, inherited):
+        """Let the real scanner time out with the opt-in dump enabled; report the budget the final dump received."""
+        fixtures = r'''
+scroll_page_to_top() { :; }
+scroll_page_down() { :; }
+tap_android_anr_wait_button_if_present() { return 1; }
+dump_ui_hierarchy() {
+  local remaining
+  if remaining="$(remaining_operation_seconds 20)"; then echo "DUMP $remaining"; else echo 'DUMP skipped'; fi
+}
+if [[ -n "$INHERITED_DEADLINE" ]]; then android_recovery_deadline=$INHERITED_DEADLINE; else unset android_recovery_deadline; fi
+wait_for_ui_state_with_timeout scan 10 'never shown' || true
+'''
+        script = '\n'.join([HARNESS, budget_functions(), shell_function('wait_for_ui_state_with_timeout'), fixtures])
+        env = {
+            **os.environ, 'CAPGO_MAESTRO_SKIP_UI_HIERARCHY_DUMP_ON_TIMEOUT': '0',
+            'INHERITED_DEADLINE': '' if inherited is None else str(inherited),
+        }
+        run = subprocess.run(['/bin/bash'], input=script, text=True, capture_output=True, env=env, timeout=10)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        return run.stderr.strip().splitlines()[-1]
+
+    def test_opt_in_timeout_dump_runs_after_ordinary_scan(self):
+        """Without a caller deadline the diagnostic dump keeps the ordinary ADB timeout."""
+        self.assertEqual(self.run_timeout_dump_case(None), 'DUMP 20')
+
+    def test_opt_in_timeout_dump_uses_remaining_caller_budget(self):
+        """The scan window ends at 10 s; a caller deadline at 100 s still leaves the dump time to run."""
+        self.assertEqual(self.run_timeout_dump_case(100), 'DUMP 20')
+
+    def test_opt_in_timeout_dump_skips_expired_recovery_budget(self):
+        """The dump cannot extend a caller deadline that the scan already used up."""
+        self.assertEqual(self.run_timeout_dump_case(5), 'DUMP skipped')
 
     def test_initial_queue_scan_inherits_absolute_deadline(self):
         """The scenario must reject a late queue observation before attempting a lifecycle transition."""

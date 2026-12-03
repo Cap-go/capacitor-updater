@@ -74,8 +74,9 @@ function exercise(scenario, initial, afterRetry = 'failed', afterBackground = 'a
     appliedWrongVersion: applied.replace(`Current bundle version: ${scenario}-v1`, 'Current bundle version: wrong-v1'),
   };
   let state = initial;
-  let stopped = false;
+  let launched = false;
   let coldLaunches = 0;
+  let resumes = 0;
   let backgrounds = 0;
   /** Match a production-supplied pattern against the simulated screen. */
   function visible(template) {
@@ -102,13 +103,16 @@ function exercise(scenario, initial, afterRetry = 'failed', afterBackground = 'a
     const [name, value] = typeof command === 'string' ? [command] : Object.entries(command)[0];
     switch (name) {
       case 'stopApp':
-        stopped = true;
         break;
       case 'launchApp':
-        if (stopped) {
+        // Maestro 2.4.0 stops a running app before launching it unless stopApp is false.
+        if (!launched) {
+          launched = true;
+        } else if (value?.stopApp === false) {
+          resumes += 1;
+        } else {
           coldLaunches += 1;
           state = afterRetry;
-          stopped = false;
         }
         break;
       case 'pressKey':
@@ -132,14 +136,15 @@ function exercise(scenario, initial, afterRetry = 'failed', afterBackground = 'a
     }
   }
   execute(pathToFileURL(env.FLOW));
-  return { state, coldLaunches, backgrounds };
+  return { state, coldLaunches, resumes, backgrounds };
 }
 
 for (const scenario of environments.keys()) {
-  assert.deepEqual(exercise(scenario, 'applied'), { state: 'applied', coldLaunches: 0, backgrounds: 0 });
-  assert.deepEqual(exercise(scenario, 'queued'), { state: 'applied', coldLaunches: 0, backgrounds: 1 });
-  assert.deepEqual(exercise(scenario, 'failed', 'queued'), { state: 'applied', coldLaunches: 1, backgrounds: 1 });
-  assert.deepEqual(exercise(scenario, 'failed', 'applied'), { state: 'applied', coldLaunches: 1, backgrounds: 0 });
+  assert.deepEqual(exercise(scenario, 'applied'), { state: 'applied', coldLaunches: 0, resumes: 0, backgrounds: 0 });
+  // The queued release must apply when the same process resumes, never through a cold relaunch.
+  assert.deepEqual(exercise(scenario, 'queued'), { state: 'applied', coldLaunches: 0, resumes: 1, backgrounds: 1 });
+  assert.deepEqual(exercise(scenario, 'failed', 'queued'), { state: 'applied', coldLaunches: 1, resumes: 1, backgrounds: 1 });
+  assert.deepEqual(exercise(scenario, 'failed', 'applied'), { state: 'applied', coldLaunches: 1, resumes: 0, backgrounds: 0 });
   assert.throws(() => exercise(scenario, 'failed', 'failed'), /Unmatched state: failed/);
   assert.throws(() => exercise(scenario, 'inProgress', 'applied'), /Unmatched state: inProgress/);
   for (const invalid of ['wrongQueue', 'incomplete', 'notReady', 'appliedQueued', 'appliedNotReady', 'appliedWrongVersion']) {

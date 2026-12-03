@@ -715,6 +715,61 @@ public class Http3Test {
     }
 
     @Test
+    public void coldRedirectTargetThatAnswersOnceDuringItsWaitKeepsTheNormalTimeout() throws Exception {
+        FakeClock clock = new FakeClock();
+        HttpEngineTransport.Liveness liveness = new HttpEngineTransport.Liveness(clock);
+        HttpEngineTransport.EngineCall call = new HttpEngineTransport.EngineCall(FILE_URL, null, liveness, 500);
+        UrlRequest request = mock(UrlRequest.class);
+        long waitStart = clock.elapsedMs();
+        AtomicBoolean redirected = new AtomicBoolean();
+        AtomicBoolean markedTarget = new AtomicBoolean();
+        // The target was never reached before the redirect; one callback for it arrives after the hop starts, then
+        // everything goes quiet for longer than the stall window.
+        clock.onWait = () -> {
+            long elapsed = clock.elapsedMs() - waitStart;
+            if (elapsed >= 100 && redirected.compareAndSet(false, true)) {
+                call.onRedirectReceived(request, info(), "https://edge.example.net/1.0.0/files/main.js");
+            }
+            if (elapsed >= 200 && markedTarget.compareAndSet(false, true)) {
+                liveness.mark("edge.example.net");
+            }
+        };
+        call.start(request);
+        try {
+            call.awaitResponse(3000);
+            fail("expected a timeout");
+        } catch (SocketTimeoutException expected) {
+            assertTrue("the target was marked after its hop started", markedTarget.get());
+            assertFalse("a cold hop stays cold for its whole wait", expected instanceof Http3.EngineStalledException);
+        }
+        assertFalse(Http3.isSuspended(clock.nanoTime()));
+    }
+
+    @Test
+    public void coldFirstHopThatAnswersOnceDuringItsWaitKeepsTheNormalTimeout() throws Exception {
+        FakeClock clock = new FakeClock();
+        HttpEngineTransport.Liveness liveness = new HttpEngineTransport.Liveness(clock);
+        HttpEngineTransport.EngineCall call = new HttpEngineTransport.EngineCall(FILE_URL, null, liveness, 500);
+        UrlRequest request = mock(UrlRequest.class);
+        long waitStart = clock.elapsedMs();
+        AtomicBoolean marked = new AtomicBoolean();
+        clock.onWait = () -> {
+            if (clock.elapsedMs() - waitStart >= 100 && marked.compareAndSet(false, true)) {
+                liveness.mark(HOST);
+            }
+        };
+        call.start(request);
+        try {
+            call.awaitResponse(3000);
+            fail("expected a timeout");
+        } catch (SocketTimeoutException expected) {
+            assertTrue(marked.get());
+            assertFalse("activity after the wait began does not make the first hop warm", expected instanceof Http3.EngineStalledException);
+        }
+        assertFalse(Http3.isSuspended(clock.nanoTime()));
+    }
+
+    @Test
     public void progressOnOtherRequestsKeepsAWaitingRequestOnTheEngine() throws Exception {
         FakeClock clock = new FakeClock();
         HttpEngineTransport.Liveness liveness = new HttpEngineTransport.Liveness(clock);
