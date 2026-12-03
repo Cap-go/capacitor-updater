@@ -177,7 +177,24 @@ async function readJsonPayload(request) {
   }
 }
 
+// Every HTTP request gets an arrival number before its body is read. A reset or release-offer clear records the
+// latest arrival, and an update request counts an offer only if it arrived after that, so a request from an
+// earlier attempt that finishes late (or whose body arrives late) cannot count in the current attempt.
+let requestArrivalCounter = 0;
+const requestArrivals = new WeakMap();
+const releaseOfferClearedAt = new Map();
+
+function startReleaseOfferGeneration(scenarioId) {
+  releaseOfferClearedAt.set(scenarioId, requestArrivalCounter);
+}
+
+function arrivedAfterReleaseOfferClear(request, scenarioId) {
+  const arrival = requestArrivals.get(request) ?? requestArrivalCounter + 1;
+  return arrival > (releaseOfferClearedAt.get(scenarioId) ?? 0);
+}
+
 function resetScenarioDebugState(scenarioId) {
+  startReleaseOfferGeneration(scenarioId);
   scenarioDebugState.set(scenarioId, createScenarioDebugState());
 }
 
@@ -340,6 +357,7 @@ function handleControlClearReleaseOffers(requestUrl) {
     return scenario;
   }
 
+  startReleaseOfferGeneration(scenario.id);
   const debugState = scenarioDebugState.get(scenario.id);
   if (debugState) {
     debugState.releaseOffers = 0;
@@ -450,8 +468,10 @@ async function handleUpdate(request, scenarioId) {
   console.log(`[fake-capgo] scenario=${scenario.id} current=${currentVersion} active=${activeRelease.version}`);
   const countReleaseOffer = (response) => {
     const debugState = scenarioDebugState.get(scenario.id);
-    if (debugState) {
+    if (debugState && arrivedAfterReleaseOfferClear(request, scenario.id)) {
       debugState.releaseOffers += 1;
+    } else if (debugState) {
+      console.log(`[fake-capgo] scenario=${scenario.id} ignoring a release offer from a request before the last clear`);
     }
     return response;
   };
@@ -996,6 +1016,8 @@ function trackConnection(req) {
 
 const server = http.createServer(async (req, res) => {
   const connection = trackConnection(req);
+  requestArrivalCounter += 1;
+  const arrival = requestArrivalCounter;
 
   try {
     const chunks = [];
@@ -1014,6 +1036,7 @@ const server = http.createServer(async (req, res) => {
       headers: toRequestHeaders(req.headers),
       body: hasBody ? Buffer.concat(chunks) : undefined,
     });
+    requestArrivals.set(request, arrival);
     const response = await handleRequest(request);
 
     if (response instanceof InterruptedResponse) {

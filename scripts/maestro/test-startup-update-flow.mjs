@@ -65,7 +65,13 @@ function exercise(
   initial,
   afterRetry = 'failed',
   afterBackground = 'applied',
-  { processDiesOnHome = false, webSessionToken = null, retryHelperSkipsLaunchStop = false, releaseOffers = 0 } = {},
+  {
+    processDiesOnHome = false,
+    webSessionToken = null,
+    retryHelperSkipsLaunchStop = false,
+    releaseOffers = 0,
+    copySelector = null,
+  } = {},
 ) {
   const env = environments.get(scenario);
   const mode = scenario === 'always' ? 'always' : 'onLaunch';
@@ -102,9 +108,12 @@ function exercise(
     webSession += 1;
     processAlive = true;
   }
-  /** Match a production-supplied pattern against the simulated screen. */
-  function visible(template) {
-    if (template === '@capgo/capacitor-updater') return true;
+  /** The text elements Maestro can match: the e2e summary and the app title are separate elements. */
+  function elements() {
+    return [screen(), '@capgo/capacitor-updater'];
+  }
+  /** The element whose whole text matches a production-supplied pattern, like Maestro's text selector. */
+  function matchingElement(template) {
     const pattern = template.replace(/\$\{([\w.]+)\}/g, (_, name) => {
       if (name.startsWith('output.')) {
         const key = name.slice('output.'.length);
@@ -114,7 +123,11 @@ function exercise(
       assert.ok(Object.hasOwn(env, name), `Missing production parameter ${name}`);
       return env[name];
     });
-    return new RegExp(`^(?:${pattern})$`).test(screen());
+    const regex = new RegExp(`^(?:${pattern})$`);
+    return elements().find((element) => regex.test(element));
+  }
+  function visible(template) {
+    return matchingElement(template) !== undefined;
   }
   /** Load each referenced YAML file, including the shared cold-launch helper. */
   function execute(file) {
@@ -203,9 +216,12 @@ function exercise(
         // iOS WebView content has no accessibility ids: the flow must select the summary by its text.
         assert.equal(value.id, undefined, 'copyTextFrom by id never matches WebView content on iOS');
         assert.equal(typeof value.text, 'string');
-        // Maestro fails the step when no element matches the selector.
-        assert.ok(visible(value.text), `Unmatched state: ${state} (copyTextFrom found no element)`);
-        copiedText = screen();
+        {
+          // Maestro copies the text of the element that matched, and fails the step when none matches.
+          const element = matchingElement(copySelector ?? value.text);
+          assert.ok(element !== undefined, `Unmatched state: ${state} (copyTextFrom found no element)`);
+          copiedText = element;
+        }
         break;
       case 'evalScript':
         evalScript(value);
@@ -255,6 +271,12 @@ for (const scenario of environments.keys()) {
     /copyTextFrom found no element/,
   );
   assert.throws(() => exercise(scenario, 'applied', 'failed', 'applied', { webSessionToken: 'unavailable' }), /copyTextFrom found no element/);
+  // Maestro copies the matched element: selecting the title copies no session token, while the summary selector
+  // in the flow (the control above) does.
+  assert.throws(
+    () => exercise(scenario, 'applied', 'failed', 'applied', { copySelector: '@capgo/capacitor-updater' }),
+    /evalScript found no match/,
+  );
   // A token that survives a real termination would make the resume check meaningless; the control step catches it.
   assert.throws(
     () => exercise(scenario, 'applied', 'failed', 'applied', { webSessionToken: '0123456789abcdef0123456789abcdef' }),

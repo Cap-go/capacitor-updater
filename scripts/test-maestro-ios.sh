@@ -316,10 +316,18 @@ fi
 
 cd "$ROOT_DIR"
 
-# Clear only what this runner writes: a caller may stage files here, such as the
-# app bundle used with CAPGO_MAESTRO_SKIP_BUILD=1.
+# Clear only what this runner wrote: a caller may stage files here, such as the app
+# bundle used with CAPGO_MAESTRO_SKIP_BUILD=1, even in a folder named attempt-*.
+# Attempt folders are ours only when they carry the marker written below.
+RUNNER_ATTEMPT_MARKER=".capgo-maestro-runner-attempt"
 mkdir -p "$ARTIFACT_DIR" "$RESULTS_DIR"
-rm -rf "$RESULTS_DIR"/attempt-* "$SERVER_LOG_PATH" "$RESULTS_DIR/runner-metadata.txt"
+for previous_attempt_dir in "$RESULTS_DIR"/attempt-*; do
+  # Never delete the app this run installs, even from a folder an earlier run used.
+  if [[ -f "$previous_attempt_dir/$RUNNER_ATTEMPT_MARKER" && "$APP_PATH" != "$previous_attempt_dir"/* ]]; then
+    rm -rf "$previous_attempt_dir"
+  fi
+done
+rm -f "$SERVER_LOG_PATH" "$RESULTS_DIR/runner-metadata.txt"
 printf 'scenario=%s\n' "$SCENARIO_ID" >"$RESULTS_DIR/runner-metadata.txt"
 
 xcrun simctl boot "$SIMULATOR_ID" >/dev/null 2>&1 || true
@@ -383,6 +391,7 @@ attempt=1
 while (( attempt <= MAESTRO_TEST_RETRIES )); do
   attempt_results_dir="$RESULTS_DIR/attempt-$attempt"
   mkdir -p "$attempt_results_dir"
+  : >"$attempt_results_dir/$RUNNER_ATTEMPT_MARKER"
   output_file="$attempt_results_dir/console.log"
 
   echo "Running iOS Maestro smoke flow (attempt ${attempt}/${MAESTRO_TEST_RETRIES})"

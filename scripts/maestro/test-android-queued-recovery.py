@@ -290,13 +290,18 @@ dump_ui_hierarchy() {
 if [[ -n "$INHERITED_DEADLINE" ]]; then android_recovery_deadline=$INHERITED_DEADLINE; else unset android_recovery_deadline; fi
 wait_for_ui_state_with_timeout scan 10 'never shown' || true
 '''
-        script = '\n'.join([HARNESS, budget_functions(), shell_function('wait_for_ui_state_with_timeout'), fixtures])
+        script = '\n'.join([
+            HARNESS, budget_functions(), shell_function('hierarchy_contains_all_fragments'),
+            shell_function('wait_for_ui_state_with_timeout'), fixtures,
+        ])
         env = {
             **os.environ, 'CAPGO_MAESTRO_SKIP_UI_HIERARCHY_DUMP_ON_TIMEOUT': '0',
             'INHERITED_DEADLINE': '' if inherited is None else str(inherited),
         }
         run = subprocess.run(['/bin/bash'], input=script, text=True, capture_output=True, env=env, timeout=10)
         self.assertEqual(run.returncode, 0, run.stderr)
+        # The scan must time out because 'never shown' is absent, not because a helper is missing.
+        self.assertNotIn('command not found', run.stderr)
         return run.stderr.strip().splitlines()[-1]
 
     def test_opt_in_timeout_dump_runs_after_ordinary_scan(self):

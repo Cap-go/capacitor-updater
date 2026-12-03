@@ -99,6 +99,34 @@ try {
   assert.equal(failedCheck.status, 500);
   assert.equal(await releaseOffers('edge-deferred'), 0);
   await request('/api/control/fault?scenario=edge-deferred&target=update&mode=none', { method: 'POST' });
+  // An update request from an earlier attempt that is still in flight when the next attempt clears the count
+  // must not count its offer afterwards. Hold its body open across the clear, then let it finish.
+  let finishBody;
+  const bodyDone = new Promise((resolve) => {
+    finishBody = resolve;
+  });
+  const staleBody = new ReadableStream({
+    async start(controller) {
+      controller.enqueue(new TextEncoder().encode('{"version_name":'));
+      await bodyDone;
+      controller.enqueue(new TextEncoder().encode('"1.0"}'));
+      controller.close();
+    },
+  });
+  const staleUpdate = fetch(`${base}/api/updates/manual-manifest`, {
+    method: 'POST',
+    body: staleBody,
+    duplex: 'half',
+    signal: AbortSignal.timeout(3000),
+  });
+  // Let the server receive the request headers before the clear.
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  await request('/api/control/clear-release-offers?scenario=manual-manifest', { method: 'POST' });
+  finishBody();
+  assert.equal((await staleUpdate).status, 200);
+  assert.equal(await releaseOffers('manual-manifest'), 0, 'An offer from a request before the clear must not count');
+  await request('/api/updates/manual-manifest', { method: 'POST', body: JSON.stringify({ version_name: '1.0' }) });
+  assert.equal(await releaseOffers('manual-manifest'), 1, 'A request after the clear still counts');
   const conditions = new Map([
     ['downloads.aborted >= 1', { bundleDownloads: { aborted: 1 } }],
     ['downloads.ranged >= 1', { bundleDownloads: { ranged: 1 } }],

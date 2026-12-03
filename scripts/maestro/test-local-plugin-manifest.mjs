@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { cpSync, linkSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { detachLocalPluginManifest } from './purge-local-plugin-copy.mjs';
@@ -17,8 +17,18 @@ assert.equal(
 const copiedApp = mkdtempSync(path.join(os.tmpdir(), 'capgo-example-copy-'));
 try {
   cpSync(path.join(exampleAppDir, 'scripts'), path.join(copiedApp, 'scripts'), { recursive: true });
+  // Hardlink a manifest at the copied app's installed plugin path, so the default lookup is exercised.
+  const pluginDir = path.join(copiedApp, 'node_modules/@capgo/capacitor-updater');
+  mkdirSync(pluginDir, { recursive: true });
+  const original = path.join(copiedApp, 'original-Package.swift');
+  const installed = path.join(pluginDir, 'Package.swift');
+  writeFileSync(original, 'original manifest\n');
+  linkSync(original, installed);
   const postinstall = spawnSync(process.execPath, ['scripts/detach-plugin-manifest.mjs'], { cwd: copiedApp, encoding: 'utf8' });
   assert.equal(postinstall.status, 0, postinstall.stderr);
+  assert.notEqual(statSync(original).ino, statSync(installed).ino, 'The postinstall must detach the installed manifest');
+  writeFileSync(installed, 'rewritten by cap sync\n');
+  assert.equal(readFileSync(original, 'utf8'), 'original manifest\n', 'The original manifest must stay unchanged');
 } finally {
   rmSync(copiedApp, { recursive: true, force: true });
 }
