@@ -180,7 +180,9 @@ export function patchPackageSwift(src, target) {
 }
 
 export function patchPodspec(src, target) {
-  return src.replace(/s\.ios\.deployment_target = '[^']+'/, `s.ios.deployment_target = '${target.iosDeployment}'`);
+  return src
+    .replace(/s\.ios\.deployment_target = '[^']+'/, `s.ios.deployment_target = '${target.iosDeployment}'`)
+    .replace(/s\.dependency 'Capacitor'(?:\s*,\s*'[^']*')?/, `s.dependency 'Capacitor', '~> ${target.major}.0'`);
 }
 
 export function patchPluginVersion(src, fromVersion, toVersion) {
@@ -352,6 +354,20 @@ function selfTest() {
 
   const podspec = patchPodspec("s.ios.deployment_target = '15.0'", { iosDeployment: '14.0' });
   assert.equal(podspec, "s.ios.deployment_target = '14.0'");
+  const cap9Podspec = "  s.ios.deployment_target = '16.0'\n  s.dependency 'Capacitor', '~> 9.0'\n";
+  assert.equal(
+    patchPodspec(cap9Podspec, { iosDeployment: '15.0', major: 8 }),
+    "  s.ios.deployment_target = '15.0'\n  s.dependency 'Capacitor', '~> 8.0'\n",
+  );
+  assert.equal(
+    patchPodspec("  s.dependency 'Capacitor'\n", { iosDeployment: '14.0', major: 7 }),
+    "  s.dependency 'Capacitor', '~> 7.0'\n",
+  );
+  const podspecConfig = loadConfig();
+  const realPodspec = patchPodspec(readText(join(REPO_ROOT, 'CapgoCapacitorUpdater.podspec')), podspecConfig.targets.v8);
+  assert.match(realPodspec, /s\.dependency 'Capacitor', '~> 8\.0'/);
+  assert.doesNotMatch(realPodspec, /~> 9/);
+  assert.match(podspecConfig.mainUntil ?? '', /^[0-9a-f]{40}$/, 'mainUntil must be a full commit SHA');
 
   const swift134 = patchPackageSwift(
     `platforms: [.iOS("15.0")],

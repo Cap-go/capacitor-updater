@@ -35,23 +35,35 @@ SYNC_BRANCH="backport/main-to-${TARGET_BRANCH}"
 
 git fetch origin main "$TARGET_BRANCH"
 
-# Each backport merges main into the LTS branch, so main being an ancestor means nothing is new.
+# mainUntil caps what a backport may take from main (see lts-backport.json): commits after it change
+# runtime behavior that LTS patch releases must keep.
+MAIN_REF="origin/main"
+MAIN_UNTIL="$(jq -r '.mainUntil // empty' "$SCRIPT_STASH/lts-backport.json")"
+if [ -n "$MAIN_UNTIL" ]; then
+  if ! git merge-base --is-ancestor "$MAIN_UNTIL" origin/main; then
+    echo "mainUntil $MAIN_UNTIL is not a commit on origin/main"
+    exit 1
+  fi
+  MAIN_REF="$MAIN_UNTIL"
+fi
+
+# Each backport merges main into the LTS branch, so the merge source being an ancestor means nothing is new.
 # Stop here: the constraint restore would otherwise bump the LTS patch on every scheduled run.
-if git merge-base --is-ancestor origin/main "origin/${TARGET_BRANCH}"; then
-  echo "No backport needed for ${TARGET_BRANCH}; origin/main is already merged"
+if git merge-base --is-ancestor "$MAIN_REF" "origin/${TARGET_BRANCH}"; then
+  echo "No backport needed for ${TARGET_BRANCH}; ${MAIN_REF} is already merged"
   exit 0
 fi
 
 git checkout -B "$SYNC_BRANCH" "origin/${TARGET_BRANCH}"
 
-MAIN_VERSION="$(git show origin/main:package.json | node -e "let s='';process.stdin.on('data',d=>s+=d);process.stdin.on('end',()=>console.log(JSON.parse(s).version))")"
+MAIN_VERSION="$(git show "${MAIN_REF}:package.json" | node -e "let s='';process.stdin.on('data',d=>s+=d);process.stdin.on('end',()=>console.log(JSON.parse(s).version))")"
 TARGET_VERSION="$(node -p "require('./package.json').version")"
 echo "main=$MAIN_VERSION ${TARGET_BRANCH}=$TARGET_VERSION"
 
 COMMIT_MESSAGE="chore: backport ${MAIN_VERSION} onto ${TARGET_BRANCH}"
 USED_PREFERRED_MERGE="false"
 
-if merge_main_preferred "$COMMIT_MESSAGE"; then
+if merge_main_preferred "$COMMIT_MESSAGE" "$MAIN_REF"; then
   USED_PREFERRED_MERGE="true"
 else
   git merge --abort || git reset --hard "origin/${TARGET_BRANCH}"
@@ -82,8 +94,8 @@ if [ "$KEEP_NATIVE_PROJECTS" = "true" ]; then
 else
   # The example app builds against main's Android SDK and AGP. A merge keeps older LTS values when the branch
   # changed them, so take them from main before the restore (which leaves the example app alone).
-  git checkout origin/main -- example-app/android/variables.gradle
-  MAIN_EXAMPLE_AGP="$(git show origin/main:example-app/android/build.gradle | sed -n "s/.*classpath 'com\.android\.tools\.build:gradle:\([^']*\)'.*/\1/p" | head -1)"
+  git checkout "$MAIN_REF" -- example-app/android/variables.gradle
+  MAIN_EXAMPLE_AGP="$(git show "${MAIN_REF}:example-app/android/build.gradle" | sed -n "s/.*classpath 'com\.android\.tools\.build:gradle:\([^']*\)'.*/\1/p" | head -1)"
   if [ -n "$MAIN_EXAMPLE_AGP" ]; then
     sed -i.bak "s/classpath 'com\.android\.tools\.build:gradle:[^']*'/classpath 'com.android.tools.build:gradle:${MAIN_EXAMPLE_AGP}'/" example-app/android/build.gradle
     rm -f example-app/android/build.gradle.bak

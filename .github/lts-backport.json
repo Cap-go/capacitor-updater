@@ -1,5 +1,7 @@
 {
   "$comment": "Instructions for backporting main onto Capacitor LTS branches. After merging main (prefer main on conflicts), restore these pins so each major stays compatible. Add a new major here when main moves forward. npm dist-tags are applied by .github/workflows/build.yml from the tag major. keepNativeProjects keeps the LTS branch's own example-app/android, example-app/ios and Gradle wrappers, because main's native projects target a newer Capacitor toolchain (Capacitor 9: AGP 9, Gradle 9, iOS 16).",
+  "mainUntil": "ec4b7f47be9c180d98d92faa1cced6be9c09f0fe",
+  "$mainUntilComment": "Backports merge main only up to mainUntil when it is set. ec4b7f47 is the last Capacitor 8 commit on main: after it, main carries the Capacitor 9 runtime changes (no per-event notifyListeners, directUpdate removal, V4 checksums required for encrypted bundles), which must not ship in LTS patch releases. Fixes after that point reach LTS branches through a PR into the vN branch. Remove or move mainUntil only when every commit up to the new value is safe for every LTS major.",
   "targets": {
     "v5": {
       "branch": "v5",
