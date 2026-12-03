@@ -82,8 +82,9 @@ public struct CapgoSemanticVersion: Comparable, Hashable, CustomStringConvertibl
     }
 
     /// Compares only `MAJOR.MINOR.PATCH` of two version strings, with numeric components of any length
-    /// (no `Int` limit). Prerelease and build parts are ignored and missing minor/patch count as `0`.
-    /// Returns nil when either string does not match the version grammar.
+    /// (no `Int` limit). Prerelease and build parts are ignored, missing minor/patch count as `0`, and extra
+    /// components (a `2.0.0.4` native version) are ignored, like Android's floor parser.
+    /// Returns nil when either string does not start with a digit.
     static func compareNumericCore(_ lhs: String, _ rhs: String) -> ComparisonResult? {
         guard let left = numericCore(lhs), let right = numericCore(rhs) else {
             return nil
@@ -97,22 +98,23 @@ public struct CapgoSemanticVersion: Comparable, Hashable, CustomStringConvertibl
         return .orderedSame
     }
 
-    /// Major, minor and patch digit strings without leading zeros (missing components are "0").
+    /// Major, minor and patch digit strings without leading zeros (missing components are "0"). Mirrors Android's
+    /// `parseCoreVersionComponents`: drop build metadata and whitespace, cut the prerelease at the first `-`, then
+    /// read the leading digits of the first three dot-separated tokens. This is deliberately looser than the public
+    /// version grammar, so native overrides such as `2.0.0.4` still get a floor instead of skipping it.
     private static func numericCore(_ string: String) -> [String]? {
-        guard let regex = Self.versionRegex else {
+        let withoutBuild = string.split(separator: "+", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
+        let compact = withoutBuild.filter { !$0.isWhitespace }
+        guard let first = compact.first, first.isASCII, first.isNumber else {
             return nil
         }
-        let nsString = string as NSString
-        guard let match = regex.firstMatch(in: string, options: [], range: NSRange(location: 0, length: nsString.length)),
-              match.numberOfRanges == 6 else {
-            return nil
-        }
-        return (1...3).map { index in
-            let range = match.range(at: index)
-            guard range.location != NSNotFound else {
+        let core = compact.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
+        let tokens = core.split(separator: ".", omittingEmptySubsequences: false)
+        return (0..<3).map { index in
+            guard index < tokens.count else {
                 return "0"
             }
-            let digits = nsString.substring(with: range).drop { $0 == "0" }
+            let digits = tokens[index].prefix { $0.isASCII && $0.isNumber }.drop { $0 == "0" }
             return digits.isEmpty ? "0" : String(digits)
         }
     }

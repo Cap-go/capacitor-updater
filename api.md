@@ -924,10 +924,13 @@ bundle without reimplementing the update protocol in JavaScript.
 
 The promise resolves after the native background work has been queued, not
 after the update has been downloaded or installed. Listen to `updaterEvent`:
-its `updateCheckResult` type classifies the check (`kind` with the backend
-error or message), including blocked and up-to-date results, which both
-emit `noNeedUpdate`. Use `updateAvailable`, `downloadComplete`,
-`downloadFailed`, and `noNeedUpdate` for download and activation progress.
+its `updateCheckResult` type reports classified responses (`kind` with the
+backend error or message), including blocked and up-to-date results, which
+both emit `noNeedUpdate`. A successful offer of a new bundle is not always
+classified: it can go straight to `download` and `updateAvailable` events
+without an `updateCheckResult`, so do not wait for one after every check.
+Use `updateAvailable`, `downloadComplete`, `downloadFailed`, and
+`noNeedUpdate` for download and activation progress.
 
 Native support is available on iOS and Android. On Web, this method returns
 a result with `status: 'unavailable'`. Native platforms also return
@@ -1943,8 +1946,9 @@ Monitor the download progress with the `onFlexibleUpdateStateChange` type of `up
 - The update must allow flexible updates (`flexibleUpdateAllowed: true`)
 
 **Typical flow:**
-1. Call `startFlexibleUpdate()` to begin download
-2. Listen to `updaterEvent` and handle `onFlexibleUpdateStateChange` for progress
+1. Register `addListener('updaterEvent', ...)` and await it, handling `onFlexibleUpdateStateChange`
+   for progress, so no state change is missed
+2. Call `startFlexibleUpdate()` to begin download
 3. When status is `DOWNLOADED`, prompt user to restart
 4. Call `completeFlexibleUpdate()` to install and restart
 

@@ -924,8 +924,26 @@ public class Http3Test {
         // The read timeout moves the caller's retry to OkHttp instead of the same engine.
         assertTrue("a body read timeout skips the engine for the cooldown", Http3.isSuspended(clock.nanoTime()));
         assertFalse(Http3.shouldUseEngine(Http3.markDownload(new Request.Builder().url(FILE_URL)).build()));
+        assertFalse("one slow body is not a confirmed engine stall", Http3.isStallConfirmed(clock.nanoTime()));
 
-        // While suspended, a body on a silent engine trips the stall window instead of the full read timeout.
+        // Another body already on the engine keeps its full read timeout after that ordinary timeout.
+        HttpEngineTransport.EngineCall other = new HttpEngineTransport.EngineCall(FILE_URL, null, liveness, 100);
+        UrlRequest otherRequest = mock(UrlRequest.class);
+        other.start(otherRequest);
+        other.onResponseStarted(otherRequest, info);
+        other.awaitResponse(1000);
+        long otherStart = clock.elapsedMs();
+        try (InputStream body = other.bodyStream(400)) {
+            body.read();
+            fail("expected the read timeout");
+        } catch (SocketTimeoutException expected) {
+            assertFalse("no early stall without a confirmed one", expected instanceof Http3.EngineStalledException);
+            assertTrue(clock.elapsedMs() - otherStart >= 400);
+        }
+
+        // After a confirmed stall, a body on a silent engine trips the stall window instead of the full read timeout.
+        Http3.suspendAfterStall(clock.nanoTime());
+        assertTrue(Http3.isStallConfirmed(clock.nanoTime()));
         HttpEngineTransport.EngineCall stuck = new HttpEngineTransport.EngineCall(FILE_URL, null, liveness, 100);
         UrlRequest stuckRequest = mock(UrlRequest.class);
         stuck.start(stuckRequest);
@@ -954,6 +972,7 @@ public class Http3Test {
         assertEquals(1, engineCalls.get());
         assertEquals(1, okHttp.get());
         assertTrue(Http3.isSuspended(System.nanoTime()));
+        assertTrue("an engine stall is confirmed", Http3.isStallConfirmed(System.nanoTime()));
 
         Response second = intercept(download(FILE_URL), okHttp);
         assertEquals("cooldown skips the engine", 1, engineCalls.get());

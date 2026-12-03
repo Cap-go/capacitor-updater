@@ -471,7 +471,7 @@ final class HttpEngineTransport implements Http3.Transport {
                 if (!warmDecided || warmHopStart != hopStart) {
                     decideHopWarmth(hopStart);
                 }
-                boolean armed = waitingForHeaders ? hopWarm : Http3.isSuspended(now);
+                boolean armed = waitingForHeaders ? hopWarm : Http3.isStallConfirmed(now);
                 long silentSince = last - waitStartNanos >= 0 ? last : waitStartNanos;
                 if (!armed || now - silentSince < stallNanos) {
                     return null;
@@ -562,11 +562,12 @@ final class HttpEngineTransport implements Http3.Transport {
                         done = true;
                         buffer.limit(0);
                         cancel();
-                        // The body stalled on the engine. Skip it for the cooldown so the caller's retry, which
+                        // The body timed out on the engine. Skip it for the cooldown so the caller's retry, which
                         // starts a new request and keeps its own partial-file and checksum checks, runs on OkHttp
                         // instead of waiting on the same engine again. Bytes already delivered stay from this
-                        // response; nothing switches streams mid-body.
-                        Http3.suspendAfterStall(liveness.clock.nanoTime());
+                        // response; nothing switches streams mid-body. One slow body is not a confirmed engine
+                        // stall, so other bodies still streaming on the engine keep their normal read timeout.
+                        Http3.suspendAfterBodyTimeout(liveness.clock.nanoTime());
                         throw new SocketTimeoutException("HttpEngine read timeout");
                     }
                 }

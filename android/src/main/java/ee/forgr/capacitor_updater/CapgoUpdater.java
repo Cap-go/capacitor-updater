@@ -832,7 +832,9 @@ public class CapgoUpdater {
         if (core == null || core.isEmpty() || !Character.isDigit(core.charAt(0))) {
             return null;
         }
-        final String[] tokens = core.replaceAll("\\s", "").split("\\.");
+        // Cut the prerelease before splitting, so "1.2-rc.7" reads as 1.2.0, not 1.2.7.
+        final String numeric = core.replaceAll("\\s", "").split("-", 2)[0];
+        final String[] tokens = numeric.split("\\.");
         final BigInteger[] components = new BigInteger[3];
         for (int i = 0; i < 3; i++) {
             if (i < tokens.length) {
@@ -3207,10 +3209,11 @@ public class CapgoUpdater {
                 this.requireVersionNotBelowBuiltin(currentBundle.getVersionName());
             } catch (IOException e) {
                 logger.info("Stored startup bundle is below the native version. Falling back to builtin.");
-                // Same as reset(), but a distinct queued update stays pending: its activation runs its own floor check.
+                // Like reset(), but a distinct queued update stays pending (its activation runs its own floor check) and
+                // downloads keep running: only an explicit reset cancels unrelated work. The reset stat is still sent.
                 this.clearNextBundleIfMatches(currentBundle.getId());
                 this.prepareBuiltinTransition();
-                this.finalizeResetTransition(currentBundle.getVersionName(), false);
+                this.finalizeBuiltinUpdate(currentBundle.getVersionName());
             }
         }
     }

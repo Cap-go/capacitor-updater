@@ -66,6 +66,14 @@ private final class RealSendReadyCapacitorUpdaterPlugin: CapacitorUpdaterPlugin 
     private var _appReadyNotifiedAt: Date?
     private var _appReadyNotifiedOnMainThread: Bool?
     private var _appReadyRetainUntilConsumed: Bool?
+    private var _appReadyRawEventName: String?
+
+    /// The bridge event name the appReady notification went out under (v9: `updaterEvent`).
+    var appReadyRawEventName: String? {
+        eventLock.lock()
+        defer { eventLock.unlock() }
+        return _appReadyRawEventName
+    }
 
     var appReadyNotifiedOnMainThread: Bool? {
         eventLock.lock()
@@ -106,6 +114,7 @@ private final class RealSendReadyCapacitorUpdaterPlugin: CapacitorUpdaterPlugin 
             _appReadyNotifiedAt = Date()
             _appReadyNotifiedOnMainThread = Thread.isMainThread
             _appReadyRetainUntilConsumed = retain
+            _appReadyRawEventName = eventName
         }
         if let payload = event.data {
             _notifiedEventPayloads[event.name] = payload
@@ -3111,6 +3120,14 @@ class CapacitorUpdaterTests: XCTestCase {
         implementation.latestResponse = makeOnlyDownloadLatest()
         implementation.downloadedBundleValue = makeOnlyDownloadBundle()
         let testPlugin = SplashTimeoutCapacitorUpdaterPlugin()
+        // Both the replaced default updater and the test updater write pending stats; keep them out of the real file.
+        let statsDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SplashTimeoutTests-\(UUID().uuidString)", isDirectory: true)
+        testPlugin.implementation.pendingStatsDirectoryOverride = statsDirectory
+        implementation.pendingStatsDirectoryOverride = statsDirectory
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: statsDirectory)
+        }
         testPlugin.implementation = implementation
         testPlugin.configureDirectUpdateModeForTesting(mode)
         testPlugin.configureAutoSplashscreenForTesting(enabled: true, timeoutMs: 5000)
@@ -3807,6 +3824,7 @@ class CapacitorUpdaterTests: XCTestCase {
         wait(for: [expectation], timeout: 2.0)
         XCTAssertEqual(testPlugin.appReadyNotifiedOnMainThread, true)
         XCTAssertEqual(testPlugin.appReadyRetainUntilConsumed, true)
+        XCTAssertEqual(testPlugin.appReadyRawEventName, CapacitorUpdaterPlugin.updaterEvent)
     }
 
     func testSendReadyToJsWaitsOnlyWhenArmed() {

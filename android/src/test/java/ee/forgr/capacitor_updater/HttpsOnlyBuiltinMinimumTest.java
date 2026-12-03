@@ -10,6 +10,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
@@ -44,6 +45,7 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 import org.junit.runner.RunWith;
+import org.mockito.MockedStatic;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.RuntimeEnvironment;
 import org.robolectric.annotation.Config;
@@ -189,6 +191,19 @@ public class HttpsOnlyBuiltinMinimumTest {
         assertEquals("Bundle version 1.9223372036854775808.0 is below native version 2.0.0 (builtinMinimum)", error.getMessage());
     }
 
+    /** Same numeric-core reading as iOS: the prerelease never supplies a patch, extra components are ignored. */
+    @Test
+    public void builtinMinimumReadsPrereleaseAndFourComponentVersionsLikeIos() throws Exception {
+        StatsCapturingUpdater updater = new StatsCapturingUpdater();
+        updater.builtinMinimum = true;
+        updater.versionBuild = "1.2.5";
+        assertThrows("1.2-rc.7 is core 1.2.0, below 1.2.5", IOException.class, () -> updater.requireVersionNotBelowBuiltin("1.2-rc.7"));
+        updater.requireVersionNotBelowBuiltin("1.2.5-rc.7");
+        updater.versionBuild = "2.0.0.4";
+        assertThrows(IOException.class, () -> updater.requireVersionNotBelowBuiltin("1.9.9"));
+        updater.requireVersionNotBelowBuiltin("2.0.0");
+    }
+
     @Test
     public void builtinMinimumAcceptsBundleWhenMinorComponentExceedsLongMax() throws Exception {
         StatsCapturingUpdater updater = new StatsCapturingUpdater();
@@ -264,6 +279,24 @@ public class HttpsOnlyBuiltinMinimumTest {
             field.set(plugin, "prefs".equals(name) ? updater.prefs : updater.editor);
         }
         return plugin;
+    }
+
+    /** Startup floor recovery reports the reset but, unlike an explicit reset, leaves unrelated downloads running. */
+    @Test
+    public void startupFloorRecoveryKeepsDownloadsRunning() throws Exception {
+        StatsCapturingUpdater updater = activationUpdater();
+        updater.appContext = RuntimeEnvironment.getApplication();
+        BundleInfo retained = retainedBundle(updater, "retained02", "1.9.9");
+        updater.editor
+            .putString(updater.CAP_SERVER_PATH, CapgoUpdater.resolveBundleDirectory(updater.documentsDir, retained.getId()).getPath())
+            .commit();
+
+        try (MockedStatic<DownloadWorkerManager> workers = mockStatic(DownloadWorkerManager.class)) {
+            updater.enforceStartupVersionFloor();
+            workers.verify(() -> DownloadWorkerManager.cancelAllDownloads(any()), never());
+        }
+        assertTrue(updater.getCurrentBundle().isBuiltin());
+        assertTrue(updater.stats.toString(), updater.stats.contains("version_below_native:1.9.9"));
     }
 
     /** An OTA retained by resetWhenUpdate:false cannot boot below an upgraded native version. */

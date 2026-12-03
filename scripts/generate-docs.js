@@ -275,6 +275,18 @@ function tweakReadmeHeadings() {
     }
     return lines.join('\n');
   });
+  // Docgen HTML-escapes JSDoc example code, but fenced Markdown code is shown
+  // literally, so `=>` would read as `=&gt;`. Restore the characters in fences.
+  md = md.replace(/^```[^\n]*\n[\s\S]*?^```/gm, (fence) =>
+    fence
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'")
+      .replace(/&amp;/g, '&'),
+  );
+  // Docgen copies CRLF line endings from type text into the README.
+  md = md.replace(/\r\n?/g, '\n');
   writeFileSync(README, md);
   log('ok', 'README polished (headings + index)');
 }

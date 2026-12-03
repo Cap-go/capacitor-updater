@@ -95,6 +95,10 @@ final class Http3 {
     // System.nanoTime() until which downloads skip the engine after a stall; only read while stalledOnce is true.
     private static volatile long suspendedUntilNanos;
     private static volatile boolean stalledOnce;
+    // Same cooldown, but set only by a confirmed engine stall (no progress while requests waited on it). Only this
+    // arms early cancellation of bodies already streaming; an ordinary body read timeout just reroutes new requests.
+    private static volatile long stallConfirmedUntilNanos;
+    private static volatile boolean stallConfirmedOnce;
     // True once the plugin or the headless worker applied the http3 config in this process.
     private static volatile boolean configured;
     // Guards the configured check plus the enabled write, kept apart from init() so it never waits on engine setup.
@@ -188,12 +192,28 @@ final class Http3 {
 
     /** Called when the engine stalled: downloads use OkHttp for {@link #STALL_COOLDOWN_MS}. */
     static void suspendAfterStall(long nowNanos) {
+        suspendAfterBodyTimeout(nowNanos);
+        stallConfirmedUntilNanos = nowNanos + TimeUnit.MILLISECONDS.toNanos(STALL_COOLDOWN_MS);
+        stallConfirmedOnce = true;
+    }
+
+    /**
+     * Called when a body read timed out: new downloads use OkHttp for {@link #STALL_COOLDOWN_MS}, but bodies already
+     * streaming on the engine keep their normal read timeout, because one slow response does not prove the engine stalled.
+     */
+    static void suspendAfterBodyTimeout(long nowNanos) {
         suspendedUntilNanos = nowNanos + TimeUnit.MILLISECONDS.toNanos(STALL_COOLDOWN_MS);
         stalledOnce = true;
     }
 
+    /** Whether new downloads skip the engine (after a confirmed stall or a body read timeout). */
     static boolean isSuspended(long nowNanos) {
         return stalledOnce && nowNanos - suspendedUntilNanos < 0;
+    }
+
+    /** Whether a confirmed engine stall is recent enough to cancel silent bodies early. */
+    static boolean isStallConfirmed(long nowNanos) {
+        return stallConfirmedOnce && nowNanos - stallConfirmedUntilNanos < 0;
     }
 
     /** Test hook: forget the engine so the next init() starts over. */
@@ -201,6 +221,7 @@ final class Http3 {
         transport = null;
         initialized = false;
         stalledOnce = false;
+        stallConfirmedOnce = false;
         synchronized (OPTION_LOCK) {
             enabled = true;
             configured = false;

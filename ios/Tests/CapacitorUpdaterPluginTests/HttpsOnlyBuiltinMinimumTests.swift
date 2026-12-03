@@ -141,6 +141,13 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("2.0.0+build.42"))
         updater.versionBuild = "2.0.0+ci.7"
         XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9.9"))
+        // Same numeric-core reading as Android: the prerelease never supplies a patch, extra components are ignored.
+        updater.versionBuild = "1.2.5"
+        XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.2-rc.7"))
+        XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("1.2.5-rc.7"))
+        updater.versionBuild = "2.0.0.4"
+        XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9.9"))
+        XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("2.0.0"))
         // Unparseable versions never block.
         XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("builtin"))
         updater.versionBuild = "not-a-version"

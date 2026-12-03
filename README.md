@@ -1296,10 +1296,13 @@ bundle without reimplementing the update protocol in JavaScript.
 
 The promise resolves after the native background work has been queued, not
 after the update has been downloaded or installed. Listen to `updaterEvent`:
-its `updateCheckResult` type classifies the check (`kind` with the backend
-error or message), including blocked and up-to-date results, which both
-emit `noNeedUpdate`. Use `updateAvailable`, `downloadComplete`,
-`downloadFailed`, and `noNeedUpdate` for download and activation progress.
+its `updateCheckResult` type reports classified responses (`kind` with the
+backend error or message), including blocked and up-to-date results, which
+both emit `noNeedUpdate`. A successful offer of a new bundle is not always
+classified: it can go straight to `download` and `updateAvailable` events
+without an `updateCheckResult`, so do not wait for one after every check.
+Use `updateAvailable`, `downloadComplete`, `downloadFailed`, and
+`noNeedUpdate` for download and activation progress.
 
 Native support is available on iOS and Android. On Web, this method returns
 a result with `status: 'unavailable'`. Native platforms also return
@@ -1471,7 +1474,7 @@ throw an error AND emit a `channelPrivate` {@link <a href="#updaterevent">Update
 to provide appropriate feedback to users:
 
 ```typescript
-CapacitorUpdater.addListener('updaterEvent', (event) =&gt; {
+CapacitorUpdater.addListener('updaterEvent', (event) => {
   if (event.type === 'channelPrivate') {
     console.warn(`Cannot access channel "${event.data.channel}": ${event.data.message}`);
     // Show user-friendly message
@@ -1762,7 +1765,7 @@ retained event in emission order, so these are still delivered after a reload or
 even when the listener is registered later in app startup.
 
 ```typescript
-CapacitorUpdater.addListener('updaterEvent', (event) =&gt; {
+CapacitorUpdater.addListener('updaterEvent', (event) => {
   switch (event.type) {
     case 'download':
       console.log('progress', event.data.percent);
@@ -2150,8 +2153,9 @@ Monitor the download progress with the `onFlexibleUpdateStateChange` type of `up
 - The update must allow flexible updates (`flexibleUpdateAllowed: true`)
 
 **Typical flow:**
-1. Call `startFlexibleUpdate()` to begin download
-2. Listen to `updaterEvent` and handle `onFlexibleUpdateStateChange` for progress
+1. Register `addListener('updaterEvent', ...)` and await it, handling `onFlexibleUpdateStateChange`
+   for progress, so no state change is missed
+2. Call `startFlexibleUpdate()` to begin download
 3. When status is `DOWNLOADED`, prompt user to restart
 4. Call `completeFlexibleUpdate()` to install and restart
 
@@ -2231,13 +2235,13 @@ and restart the app.
 This URL and versions are used to download the bundle from the server, If you use backend all information will be given by the method getLatest.
 If you don't use backend, you need to provide the URL and version of the bundle. Checksum and sessionKey are required if you encrypted the bundle with the CLI command encrypt, you should receive them as result of the command.
 
-| Prop             | Type                         | Description                                                                                                                                                                                                                                                                                                                                                                                               | Default                | Since |
-| ---------------- | ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- | ----- |
-| **`url`**        | <code>string</code>          | The URL of the bundle zip file (e.g: dist.zip) to be downloaded. (This can be any URL. E.g: Amazon S3, a GitHub tag, any other place you've hosted your bundle.)                                                                                                                                                                                                                                          |                        |       |
-| **`version`**    | <code>string</code>          | The version code/name of this bundle/version                                                                                                                                                                                                                                                                                                                                                              |                        |       |
-| **`sessionKey`** | <code>string</code>          | The session key for the update, when the bundle is encrypted with a session key                                                                                                                                                                                                                                                                                                                           | <code>undefined</code> | 4.0.0 |
-| **`checksum`**   | <code>string</code>          | The checksum for the update, it should be in sha256 and encrypted with private key if the bundle is encrypted. Since 9.0.0, the checksum of an encrypted bundle must sign both the SHA-256 of the bundle zip and the SHA-256 of the encrypted bytes (the format `npx @capgo/cli@latest bundle encrypt` produces for updater 9). The plugin checks the downloaded bytes against it before decrypting them. | <code>undefined</code> | 4.0.0 |
-| **`manifest`**   | <code>ManifestEntry[]</code> | The manifest for multi-file downloads                                                                                                                                                                                                                                                                                                                                                                     | <code>undefined</code> | 6.1.0 |
+| Prop             | Type                         | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | Default                | Since |
+| ---------------- | ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- | ----- |
+| **`url`**        | <code>string</code>          | The URL of the bundle zip file (e.g: dist.zip) to be downloaded. (This can be any URL. E.g: Amazon S3, a GitHub tag, any other place you've hosted your bundle.)                                                                                                                                                                                                                                                                                                                                                                            |                        |       |
+| **`version`**    | <code>string</code>          | The version code/name of this bundle/version                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |                        |       |
+| **`sessionKey`** | <code>string</code>          | The session key for the update, when the bundle is encrypted with a session key                                                                                                                                                                                                                                                                                                                                                                                                                                                             | <code>undefined</code> | 4.0.0 |
+| **`checksum`**   | <code>string</code>          | The checksum for the update, it should be in sha256 and encrypted with private key if the bundle is encrypted. Since 9.0.0, the checksum of an encrypted bundle must sign both the SHA-256 of the bundle zip and the SHA-256 of the encrypted bytes. The plugin checks the downloaded bytes against it before decrypting them. The Capgo CLI upload flow produces this format when it detects updater 9 in the project; for self-hosted updates, follow "Migration to v9" in the README instead of relying on a standalone encrypt command. | <code>undefined</code> | 4.0.0 |
+| **`manifest`**   | <code>ManifestEntry[]</code> | The manifest for multi-file downloads                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | <code>undefined</code> | 6.1.0 |
 
 
 ##### ManifestEntry
@@ -2785,11 +2789,13 @@ Payload of the single `updaterEvent` listener: every plugin event as `{ type, da
 Switch on `type` to get a typed `data`.
 
 - `download`: download progress of a bundle, from start to finish (`percent` between 0 and 100).
-- `noNeedUpdate`: the update pipeline finished without a pending download. `data.bundle` is usually the running
+- `noNeedUpdate`: the update pipeline run completed. It does not mean nothing is pending: a bundle can already be
+  downloaded and waiting (iOS can queue one to apply on background), so use `getNextBundle()` for what is queued
+  and `updateCheckResult.kind` for the backend's classification. `data.bundle` is usually the running
   bundle, but after a download waiting on install conditions (for example `autoUpdate: 'always'` with delay
   conditions) it is that downloaded bundle, not the active one; use `current()` for the running bundle.
   It is not proof that no update existed (it also follows a blocked check and a background install).
-  Use `updateCheckResult.kind` for the backend's classification. Retained natively until a listener consumes it.
+  Retained natively until a listener consumes it.
 - `updateCheckResult`: classified result of an update check, before the updater decides whether to download.
   In the background update pipeline, `up_to_date` and `blocked` are emitted before `noNeedUpdate` and no
   `downloadFailed` follows. A `failed` result is emitted before `downloadFailed`, and native code sends an
