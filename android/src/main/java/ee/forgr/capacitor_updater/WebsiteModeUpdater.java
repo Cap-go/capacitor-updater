@@ -1090,8 +1090,16 @@ final class WebsiteModeUpdater {
                     final URL source = sources.get(relativePath);
                     // One installed file has one location: the relative refs of a CSS, JS or HTML file (resolved and
                     // rewritten for the URL that served it first) would be wrong for bytes served from another
-                    // directory (style.css?v=1 redirected to /a/style.css, ?v=2 to /b/style.css).
-                    if (parsed && source != null && !directoryOf(source).equals(directoryOf(contentUrl))) {
+                    // directory (style.css?v=1 redirected to /a/style.css, ?v=2 to /b/style.css) when they resolve to
+                    // other files there. Bytes whose references resolve the same in both directories are reused.
+                    if (
+                        parsed &&
+                        source != null &&
+                        !directoryOf(source).equals(directoryOf(contentUrl)) &&
+                        !dependencies(asset.url, response, source, websiteUrl).equals(
+                            dependencies(asset.url, response, contentUrl, websiteUrl)
+                        )
+                    ) {
                         throw new IOException(
                             "Redirect conflict: " +
                                 asset.url.getPath() +
@@ -1194,8 +1202,10 @@ final class WebsiteModeUpdater {
         // Subresource Integrity: a script or stylesheet whose installed bytes differ from the fetched ones (rewritten
         // URLs) would be rejected by the WebView, so the integrity of each HTML reference to it is recomputed from the
         // installed bytes. Done once every file is rewritten, whatever the crawl order.
-        final Map<String, byte[]> installedChanges = new HashMap<>();
-        final ChangedBytes changedBytes = (url) -> {
+        // Only digests are cached (keyed by path and algorithm), never file bodies: files are hashed while streamed.
+        final Map<String, Boolean> changedPaths = new HashMap<>();
+        final Map<String, String> installedDigests = new HashMap<>();
+        final InstalledIntegrity installedIntegrity = (url, algorithm) -> {
             final String path;
             try {
                 path = localPath(url);
@@ -1206,11 +1216,20 @@ final class WebsiteModeUpdater {
             if (fetched == null || !writtenPaths.containsKey(path)) {
                 return null;
             }
-            if (!installedChanges.containsKey(path)) {
-                final byte[] installed = readFile(new File(targetDir, path));
-                installedChanges.put(path, sha256Hex(installed).equals(fetched) ? null : installed);
+            final File file = new File(targetDir, path);
+            if (!changedPaths.containsKey(path)) {
+                final byte[] sha256 = fileDigest(file, "sha256");
+                installedDigests.put(path + "\u0000sha256", base64(sha256));
+                changedPaths.put(path, !hex(sha256).equals(fetched));
             }
-            return installedChanges.get(path);
+            if (!changedPaths.get(path)) {
+                return null;
+            }
+            final String key = path + "\u0000" + algorithm;
+            if (!installedDigests.containsKey(key)) {
+                installedDigests.put(key, base64(fileDigest(file, algorithm)));
+            }
+            return algorithm + "-" + installedDigests.get(key);
         };
         for (TextFile textFile : textFiles) {
             if (!textFile.html) {
@@ -1221,7 +1240,7 @@ final class WebsiteModeUpdater {
             if (text == null) {
                 continue;
             }
-            final String updated = updateSubresourceIntegrity(text, textFile.baseUrl, websiteUrl, changedBytes);
+            final String updated = updateSubresourceIntegrity(text, textFile.baseUrl, websiteUrl, installedIntegrity);
             if (!updated.equals(text)) {
                 save(updated.getBytes(StandardCharsets.UTF_8), file, targetDir);
             }
@@ -1239,6 +1258,27 @@ final class WebsiteModeUpdater {
         }
         records.sort(WebsiteModeUpdater::compareUtf8);
         return new WebsiteDownloadResult(writtenPaths.size(), records);
+    }
+
+    /**
+     * Same-origin URLs a parsed file (CSS, JS or HTML page) references when served from {@code contentUrl}, discovered
+     * the same way as during the crawl. Two directories serving the same bytes are equivalent when these are equal.
+     */
+    private static Set<String> dependencies(final URL assetUrl, final FetchResponse response, final URL contentUrl, final URL rootUrl)
+        throws IOException {
+        final Set<String> result = new HashSet<>();
+        final AssetSink collect = (asset) -> result.add(asset.url.toString());
+        final String text = new String(response.data, StandardCharsets.UTF_8);
+        if (isCss(assetUrl, response.contentType)) {
+            discoverMarkupAssets(text, contentUrl, rootUrl, false, collect);
+        } else if (isJavaScript(assetUrl, response.contentType)) {
+            discoverJavaScriptAssets(text, contentUrl, rootUrl, collect);
+        } else {
+            final URL pageBase = effectiveBaseUrl(text, contentUrl, rootUrl);
+            result.add("base:" + pageBase);
+            discoverMarkupAssets(stripHtmlComments(text), pageBase, rootUrl, false, false, true, collect);
+        }
+        return result;
     }
 
     /** Adds received bytes to the crawl total; fails once the crawl-wide budget is exceeded. */
@@ -1403,21 +1443,21 @@ final class WebsiteModeUpdater {
         String result = text;
         for (Pattern pattern : COMPILED_MARKUP_PATTERNS) {
             final boolean srcset = isSrcsetPattern(pattern);
-            final boolean attribute = html && !isCssPattern(pattern);
-            result = rewriteMatches(
-                result,
-                pattern,
-                attributeRewriter(attribute, (value) -> {
-                    if (srcset) {
-                        return rewriteSrcset(value, baseUrl, rootUrl, accept, relocated);
-                    }
-                    String rewritten = rewriteAbsoluteValue(value, baseUrl, rootUrl, accept);
-                    if (rewritten == null && relocated) {
-                        rewritten = rewriteRelativeValue(value, baseUrl, rootUrl, accept);
-                    }
-                    return rewritten != null ? rewritten : absoluteMediaValue(value, baseUrl, rootUrl);
-                })
-            );
+            final ValueRewriter rewriter = (value) -> {
+                if (srcset) {
+                    return rewriteSrcset(value, baseUrl, rootUrl, accept, relocated);
+                }
+                String rewritten = rewriteAbsoluteValue(value, baseUrl, rootUrl, accept);
+                if (rewritten == null && relocated) {
+                    rewritten = rewriteRelativeValue(value, baseUrl, rootUrl, accept);
+                }
+                return rewritten != null ? rewritten : absoluteMediaValue(value, baseUrl, rootUrl);
+            };
+            if (html && isCssPattern(pattern)) {
+                result = rewriteHtmlCss(result, pattern, rewriter);
+            } else {
+                result = rewriteMatches(result, pattern, attributeRewriter(html, rewriter));
+            }
         }
         // A same-origin absolute <base href> becomes root-relative so relative refs keep resolving into the bundle.
         result = rewriteMatches(
@@ -1432,6 +1472,63 @@ final class WebsiteModeUpdater {
             attributeRewriter(html, (value) -> rewriteAbsoluteValue(value, baseUrl, rootUrl, (url) -> isPage(url) && accept.test(url)))
         );
         return result;
+    }
+
+    /**
+     * CSS {@code url()} / {@code @import} of an HTML document: outside start tags ({@code <style>} bodies) the CSS is
+     * literal; in a {@code style} attribute it is an attribute value, so it is rewritten decoded and escaped back.
+     */
+    private static String rewriteHtmlCss(final String html, final Pattern pattern, final ValueRewriter rewriter) {
+        final String literal = rewriteMatches(html, pattern, rewriter, htmlStartTagRanges(html));
+        final List<int[]> styles = styleAttributeRanges(literal);
+        final StringBuilder out = new StringBuilder();
+        int last = 0;
+        for (int[] style : styles) {
+            final String decoded = decodeHtmlAttribute(literal.substring(style[0], style[1]));
+            final String rewritten = rewriteMatches(decoded, pattern, rewriter);
+            if (!rewritten.equals(decoded)) {
+                out.append(literal, last, style[0]).append(escapeHtmlAttribute(rewritten));
+                last = style[1];
+            }
+        }
+        if (last == 0) {
+            return literal;
+        }
+        out.append(literal, last, literal.length());
+        return out.toString();
+    }
+
+    /** Value ranges of the {@code style} attribute of each real start tag, in document order. */
+    private static List<int[]> styleAttributeRanges(final String html) {
+        final List<int[]> result = new ArrayList<>();
+        if (html.toLowerCase(Locale.ROOT).indexOf("style") < 0) {
+            return result;
+        }
+        for (int[] tag : htmlStartTagRanges(html)) {
+            final int[] style = attributeValueRanges(html, tag[0], tag[1]).get("style");
+            if (style != null) {
+                result.add(style);
+            }
+        }
+        return result;
+    }
+
+    /** True when {@code position} is inside one of the sorted, disjoint {@code ranges} ({start, end}). */
+    private static boolean isInside(final List<int[]> ranges, final int position) {
+        int low = 0;
+        int high = ranges.size() - 1;
+        while (low <= high) {
+            final int mid = (low + high) >>> 1;
+            final int[] range = ranges.get(mid);
+            if (position < range[0]) {
+                high = mid - 1;
+            } else if (position >= range[1]) {
+                low = mid + 1;
+            } else {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** For an HTML attribute: {@code rewriter} sees the decoded value and its result is escaped back. */
@@ -1547,19 +1644,14 @@ final class WebsiteModeUpdater {
         return out.toString();
     }
 
-    /** Installed bytes of the saved file {@code url} maps to when they differ from the fetched ones, otherwise null. */
-    interface ChangedBytes {
-        byte[] get(URL url) throws IOException;
+    /**
+     * {@code <alg>-<base64 digest>} of the installed bytes of the saved file {@code url} maps to, with {@code algorithm}
+     * (sha256, sha384 or sha512), when they differ from the fetched ones; otherwise null.
+     */
+    interface InstalledIntegrity {
+        String get(URL url, String algorithm) throws IOException;
     }
 
-    /**
-     * {@code <script src>} and {@code <link href>} start tags (group 1: tag name, group 2: attributes), whose
-     * {@code integrity} metadata is checked against the installed file.
-     */
-    private static final Pattern SRI_TAG_PATTERN = Pattern.compile(
-        "<(script|link)((?:\\s+[\\w:.@-]+(?:\\s*=\\s*(?:\"[^\"]*\"|'[^']*'|" + UNQUOTED_VALUE_TEXT + "))?)*)\\s*/?>",
-        Pattern.CASE_INSENSITIVE
-    );
     /** One attribute of a start tag: name (1) and value, double quoted (2), single quoted (3) or unquoted (4). */
     private static final Pattern TAG_ATTRIBUTE_PATTERN = Pattern.compile(
         "\\s+([\\w:.@-]+)(?:\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|(" + UNQUOTED_VALUE_TEXT + ")))?"
@@ -1569,60 +1661,40 @@ final class WebsiteModeUpdater {
 
     /**
      * Subresource Integrity of an HTML document: the {@code integrity} of each {@code <script src>} / {@code <link href>}
-     * whose installed file differs from the fetched one ({@code changedBytes} non-null, e.g. URLs rewritten inside it)
-     * is replaced by a digest of the installed bytes, with the strongest algorithm of the original metadata. Integrity
-     * of unchanged files, and metadata without a supported algorithm (which the browser does not check), is kept.
+     * whose installed file differs from the fetched one ({@code installedIntegrity} non-null, e.g. URLs rewritten inside
+     * it) is replaced by a digest of the installed bytes, with the strongest algorithm of the original metadata.
+     * Integrity of unchanged files, and metadata without a supported algorithm (which the browser does not check), is
+     * kept. Only real start tags are read ({@link #htmlStartTagRanges}): tag-like text in comments or raw text
+     * ({@code <textarea>}, {@code <script>} code) is left untouched.
      */
-    static String updateSubresourceIntegrity(final String html, final URL baseUrl, final URL rootUrl, final ChangedBytes changedBytes)
-        throws IOException {
+    static String updateSubresourceIntegrity(
+        final String html,
+        final URL baseUrl,
+        final URL rootUrl,
+        final InstalledIntegrity installedIntegrity
+    ) throws IOException {
         if (html == null || html.toLowerCase(Locale.ROOT).indexOf("integrity") < 0) {
             return html;
         }
-        final Matcher tag = SRI_TAG_PATTERN.matcher(html);
         final StringBuilder out = new StringBuilder();
         int last = 0;
-        while (tag.find()) {
-            final String urlAttribute = "script".equalsIgnoreCase(tag.group(1)) ? "src" : "href";
-            String url = null;
-            String integrity = null;
-            int integrityStart = -1;
-            int integrityEnd = -1;
-            final Matcher attribute = TAG_ATTRIBUTE_PATTERN.matcher(html);
-            attribute.region(tag.start(2), tag.end(2));
-            final Set<String> seen = new HashSet<>();
-            while (attribute.find()) {
-                final String name = attribute.group(1).toLowerCase(Locale.ROOT);
-                // Like the HTML parser, only the first of duplicated attributes counts.
-                if (!seen.add(name)) {
-                    continue;
-                }
-                int group = 0;
-                for (int g = 2; g <= 4; g++) {
-                    if (attribute.group(g) != null) {
-                        group = g;
-                        break;
-                    }
-                }
-                if (group == 0) {
-                    continue;
-                }
-                if (name.equals(urlAttribute)) {
-                    url = decodeHtmlAttribute(attribute.group(group));
-                } else if ("integrity".equals(name)) {
-                    integrity = attribute.group(group);
-                    integrityStart = attribute.start(group);
-                    integrityEnd = attribute.end(group);
-                }
+        for (int[] tag : htmlStartTagRanges(html)) {
+            final String name = tagName(html, tag[0]);
+            if (!"script".equals(name) && !"link".equals(name)) {
+                continue;
             }
+            final Map<String, int[]> attributes = attributeValueRanges(html, tag[0], tag[1]);
+            final int[] url = attributes.get("script".equals(name) ? "src" : "href");
+            final int[] integrity = attributes.get("integrity");
             if (url == null || integrity == null) {
                 continue;
             }
-            final URL resolved = sameOriginUrl(url, baseUrl, rootUrl);
-            final byte[] installed = resolved == null ? null : changedBytes.get(resolved);
-            final String updated = installed == null ? null : integrityFor(integrity, installed);
+            final String algorithm = strongestIntegrityAlgorithm(html.substring(integrity[0], integrity[1]));
+            final URL resolved = sameOriginUrl(decodeHtmlAttribute(html.substring(url[0], url[1])), baseUrl, rootUrl);
+            final String updated = algorithm == null || resolved == null ? null : installedIntegrity.get(resolved, algorithm);
             if (updated != null) {
-                out.append(html, last, integrityStart).append(updated);
-                last = integrityEnd;
+                out.append(html, last, integrity[0]).append(updated);
+                last = integrity[1];
             }
         }
         if (last == 0) {
@@ -1632,8 +1704,41 @@ final class WebsiteModeUpdater {
         return out.toString();
     }
 
-    /** {@code <alg>-<base64 digest>} of {@code data} with the strongest supported algorithm of {@code metadata}, or null. */
-    static String integrityFor(final String metadata, final byte[] data) {
+    /** Lowercased name of the start tag at {@code tagStart} (up to whitespace, {@code /} or {@code >}). */
+    private static String tagName(final String html, final int tagStart) {
+        int end = tagStart + 1;
+        while (end < html.length() && !isHtmlWhitespace(html.charAt(end)) && html.charAt(end) != '/' && html.charAt(end) != '>') {
+            end++;
+        }
+        return html.substring(tagStart + 1, end).toLowerCase(Locale.ROOT);
+    }
+
+    /**
+     * Value ranges ({start, end}) of the attributes of the start tag {@code [tagStart, tagEnd)}, by lowercased name.
+     * Like the HTML parser, only the first of duplicated attributes counts; attributes without a value are left out.
+     */
+    private static Map<String, int[]> attributeValueRanges(final String html, final int tagStart, final int tagEnd) {
+        final Map<String, int[]> result = new HashMap<>();
+        final Set<String> seen = new HashSet<>();
+        final Matcher attribute = TAG_ATTRIBUTE_PATTERN.matcher(html);
+        attribute.region(tagStart + 1, tagEnd);
+        while (attribute.find()) {
+            final String name = attribute.group(1).toLowerCase(Locale.ROOT);
+            if (!seen.add(name)) {
+                continue;
+            }
+            for (int g = 2; g <= 4; g++) {
+                if (attribute.group(g) != null) {
+                    result.put(name, new int[] { attribute.start(g), attribute.end(g) });
+                    break;
+                }
+            }
+        }
+        return result;
+    }
+
+    /** Strongest supported algorithm (sha256, sha384, sha512) of integrity {@code metadata}, or null. */
+    static String strongestIntegrityAlgorithm(final String metadata) {
         int strongest = -1;
         for (String token : decodeHtmlAttribute(metadata).trim().split("\\s+")) {
             final int dash = token.indexOf('-');
@@ -1647,16 +1752,33 @@ final class WebsiteModeUpdater {
                 }
             }
         }
-        if (strongest < 0) {
-            return null;
-        }
-        final String algorithm = SRI_ALGORITHMS[strongest];
+        return strongest < 0 ? null : SRI_ALGORITHMS[strongest];
+    }
+
+    /** Digest of a file with {@code algorithm} (sha256, sha384, sha512), hashed while streamed (the body is not kept). */
+    static byte[] fileDigest(final File file, final String algorithm) throws IOException {
+        final MessageDigest digest;
         try {
-            final MessageDigest digest = MessageDigest.getInstance("SHA-" + algorithm.substring(3));
-            return algorithm + "-" + base64(digest.digest(data));
+            digest = MessageDigest.getInstance("SHA-" + algorithm.substring(3));
         } catch (NoSuchAlgorithmException e) {
             throw new IllegalStateException(algorithm + " unavailable", e);
         }
+        try (FileInputStream input = new FileInputStream(file)) {
+            final byte[] buffer = new byte[64 * 1024];
+            int read;
+            while ((read = input.read(buffer)) != -1) {
+                digest.update(buffer, 0, read);
+            }
+        }
+        return digest.digest();
+    }
+
+    private static String hex(final byte[] bytes) {
+        final StringBuilder builder = new StringBuilder(bytes.length * 2);
+        for (byte b : bytes) {
+            builder.append(String.format(Locale.ROOT, "%02x", b));
+        }
+        return builder.toString();
     }
 
     private static final char[] BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".toCharArray();
@@ -1714,10 +1836,18 @@ final class WebsiteModeUpdater {
     }
 
     private static String rewriteMatches(final String text, final Pattern pattern, final ValueRewriter rewriter) {
+        return rewriteMatches(text, pattern, rewriter, null);
+    }
+
+    /** Same as {@link #rewriteMatches(String, Pattern, ValueRewriter)}, skipping matches that start inside {@code skip}. */
+    private static String rewriteMatches(final String text, final Pattern pattern, final ValueRewriter rewriter, final List<int[]> skip) {
         final Matcher matcher = pattern.matcher(text);
         final StringBuilder out = new StringBuilder();
         int last = 0;
         while (matcher.find()) {
+            if (skip != null && isInside(skip, matcher.start())) {
+                continue;
+            }
             final String rewritten = rewriter.rewrite(matcher.group(1));
             if (rewritten != null) {
                 out.append(text, last, matcher.start(1)).append(rewritten);
@@ -1813,6 +1943,11 @@ final class WebsiteModeUpdater {
             }
         }
         return changed ? String.join(",", items) : null;
+    }
+
+    /** Receives raw reference values as they are found. */
+    private interface ValueSink {
+        void accept(String value) throws IOException;
     }
 
     /** Receives assets as they are discovered. */
@@ -1913,12 +2048,12 @@ final class WebsiteModeUpdater {
         if (text == null) {
             return;
         }
+        List<int[]> startTags = null;
+        List<String> styles = null;
         for (Pattern pattern : COMPILED_MARKUP_PATTERNS) {
-            final boolean attribute = html && !isCssPattern(pattern);
-            final Matcher matcher = pattern.matcher(text);
-            while (matcher.find()) {
-                final String value = attribute ? decodeHtmlAttribute(matcher.group(1)) : matcher.group(1);
-                final List<String> candidates = isSrcsetPattern(pattern) ? srcsetCandidates(value) : Collections.singletonList(value);
+            final boolean srcset = isSrcsetPattern(pattern);
+            final ValueSink onValue = (value) -> {
+                final List<String> candidates = srcset ? srcsetCandidates(value) : Collections.singletonList(value);
                 for (String candidate : candidates) {
                     final URL url = sameOriginUrl(candidate, baseUrl, rootUrl);
                     if (url != null && !isMedia(url)) {
@@ -1932,6 +2067,32 @@ final class WebsiteModeUpdater {
                         }
                         sink.accept(new Asset(url, required));
                     }
+                }
+            };
+            final Matcher matcher = pattern.matcher(text);
+            if (html && isCssPattern(pattern)) {
+                // CSS of an HTML document: literal outside start tags (<style> bodies), decoded in style attributes.
+                if (startTags == null) {
+                    startTags = htmlStartTagRanges(text);
+                    styles = new ArrayList<>();
+                    for (int[] style : styleAttributeRanges(text)) {
+                        styles.add(decodeHtmlAttribute(text.substring(style[0], style[1])));
+                    }
+                }
+                while (matcher.find()) {
+                    if (!isInside(startTags, matcher.start())) {
+                        onValue.accept(matcher.group(1));
+                    }
+                }
+                for (String style : styles) {
+                    final Matcher styleMatcher = pattern.matcher(style);
+                    while (styleMatcher.find()) {
+                        onValue.accept(styleMatcher.group(1));
+                    }
+                }
+            } else {
+                while (matcher.find()) {
+                    onValue.accept(html ? decodeHtmlAttribute(matcher.group(1)) : matcher.group(1));
                 }
             }
         }
@@ -2017,6 +2178,55 @@ final class WebsiteModeUpdater {
             }
         }
         return out.toString();
+    }
+
+    /**
+     * Ranges ({start, end}, end just past {@code >}) of the real start tags of an HTML document, in order: the markup
+     * tokens {@link #stripHtmlComments} keeps. Comments, end tags, {@code <!doctype>}, and the text of raw text
+     * elements ({@code <script>}, {@code <style>}, {@code <textarea>}, ...) are not start tags, even when they contain
+     * tag-like text.
+     */
+    static List<int[]> htmlStartTagRanges(final String html) {
+        final List<int[]> result = new ArrayList<>();
+        final int n = html.length();
+        int i = 0;
+        while (i < n) {
+            if (html.charAt(i) != '<' || i + 1 >= n) {
+                i++;
+                continue;
+            }
+            if (html.startsWith("<!--", i)) {
+                if (html.startsWith("<!-->", i)) {
+                    i += 5;
+                    continue;
+                }
+                if (html.startsWith("<!--->", i)) {
+                    i += 6;
+                    continue;
+                }
+                final int end = commentEnd(html, i + 4);
+                if (end < 0) {
+                    break;
+                }
+                i = end;
+                continue;
+            }
+            final char next = html.charAt(i + 1);
+            if (!(isAsciiLetter(next) || next == '/' || next == '!' || next == '?')) {
+                i++;
+                continue;
+            }
+            final int tagEnd = htmlTagEnd(html, i + 1);
+            if (isAsciiLetter(next)) {
+                result.add(new int[] { i, tagEnd });
+            }
+            final String rawTextElement = rawTextElementName(html, i, tagEnd);
+            i = tagEnd;
+            if (rawTextElement != null) {
+                i = indexOfEndTag(html, rawTextElement, i);
+            }
+        }
+        return result;
     }
 
     /** Index just past the first {@code -->} or {@code --!>} at or after {@code from}, or -1 when the comment is unterminated. */

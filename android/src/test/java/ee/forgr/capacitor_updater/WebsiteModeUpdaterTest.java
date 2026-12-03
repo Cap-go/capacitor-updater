@@ -2260,4 +2260,133 @@ public class WebsiteModeUpdaterTest {
         );
         assertEquals(html, read(new File(dir, "index.html")));
     }
+
+    @Test
+    public void integrityIsOnlyUpdatedInRealStartTags() throws Exception {
+        final URL root = new URL("https://app.example.com/");
+        final String html =
+            "<textarea><script src=\"/app.js\" integrity=\"sha384-OLD\"></script></textarea>" +
+            "<!-- <link rel=stylesheet href=\"/app.css\" integrity=\"sha384-OLD\"> -->" +
+            "<script>var s='<script src=\"/app.js\" integrity=\"sha384-OLD\">';</script>" +
+            "<p>&lt;script src=/app.js integrity=sha384-OLD&gt;</p>" +
+            "<script src=\"/app.js\" integrity=\"sha384-OLD\"></script>" +
+            "<link href=/app.css rel=stylesheet integrity=sha256-OLD>";
+        final String updated = WebsiteModeUpdater.updateSubresourceIntegrity(
+            html,
+            root,
+            root,
+            (url, algorithm) -> algorithm + "-NEW" + url.getPath()
+        );
+        assertEquals(
+            "<textarea><script src=\"/app.js\" integrity=\"sha384-OLD\"></script></textarea>" +
+                "<!-- <link rel=stylesheet href=\"/app.css\" integrity=\"sha384-OLD\"> -->" +
+                "<script>var s='<script src=\"/app.js\" integrity=\"sha384-OLD\">';</script>" +
+                "<p>&lt;script src=/app.js integrity=sha384-OLD&gt;</p>" +
+                "<script src=\"/app.js\" integrity=\"sha384-NEW/app.js\"></script>" +
+                "<link href=/app.css rel=stylesheet integrity=sha256-NEW/app.css>",
+            updated
+        );
+        final List<int[]> tags = WebsiteModeUpdater.htmlStartTagRanges(
+            "<a><!-- <b> --><textarea><i></textarea></x><!doctype html><p class='>'>"
+        );
+        final List<String> names = new ArrayList<>();
+        for (int[] tag : tags) {
+            names.add("<a><!-- <b> --><textarea><i></textarea></x><!doctype html><p class='>'>".substring(tag[0], tag[1]));
+        }
+        assertEquals(Arrays.asList("<a>", "<textarea>", "<p class='>'>"), names);
+    }
+
+    @Test
+    public void fileDigestStreamsTheFile() throws Exception {
+        final File file = tmp.newFile("digest.bin");
+        final byte[] data = new byte[200 * 1024 + 7];
+        for (int i = 0; i < data.length; i++) {
+            data[i] = (byte) (i * 31);
+        }
+        Files.write(file.toPath(), data);
+        for (String algorithm : new String[] { "sha256", "sha384", "sha512" }) {
+            assertTrue(
+                Arrays.equals(
+                    java.security.MessageDigest.getInstance("SHA-" + algorithm.substring(3)).digest(data),
+                    WebsiteModeUpdater.fileDigest(file, algorithm)
+                )
+            );
+        }
+        assertEquals("sha512", WebsiteModeUpdater.strongestIntegrityAlgorithm("sha256-a  SHA512-b sha384-c"));
+        assertNull(WebsiteModeUpdater.strongestIntegrityAlgorithm("md5-a"));
+    }
+
+    @Test
+    public void styleAttributeCssIsDecodedButStyleElementsAreNot() throws Exception {
+        final FakeSite site = new FakeSite();
+        site.put("https://app.example.com/hero.png?v=1&theme=dark", "PNG", "image/png");
+        site.put("https://app.example.com/abs.png?a=1&b=2", "PNG", "image/png");
+        site.put("https://app.example.com/bg.png?a=1&amp;b=2", "PNG", "image/png");
+        final String html =
+            "<div style=\"background:url(/hero.png?v=1&amp;theme=dark)\"></div>" +
+            "<i style='background:url(https://app.example.com/abs.png?a=1&amp;b=2)'></i>" +
+            "<style>body{background:url(/bg.png?a=1&amp;b=2)}</style>";
+        final File dir = tmp.newFolder("styleattr");
+        new WebsiteModeUpdater(null, site, new MemoryStore()).downloadWebsite(
+            html.getBytes(StandardCharsets.UTF_8),
+            new URL("https://app.example.com/"),
+            null,
+            dir
+        );
+        assertTrue(site.requested.contains("https://app.example.com/hero.png?v=1&theme=dark"));
+        assertTrue(site.requested.contains("https://app.example.com/abs.png?a=1&b=2"));
+        assertFalse(site.requested.contains("https://app.example.com/hero.png?v=1&amp;theme=dark"));
+        assertTrue(site.requested.contains("https://app.example.com/bg.png?a=1&amp;b=2"));
+        assertEquals(
+            "<div style=\"background:url(/hero.png?v=1&amp;theme=dark)\"></div>" +
+                "<i style='background:url(/abs.png?a=1&amp;b=2)'></i>" +
+                "<style>body{background:url(/bg.png?a=1&amp;b=2)}</style>",
+            read(new File(dir, "index.html"))
+        );
+        final URL root = new URL("https://app.example.com/");
+        assertEquals(
+            "<style>a{background:url(/x.png?a=1&amp;b=2)}</style><p style=\"background:url(/y.png?a=1&amp;b=2)\">",
+            WebsiteModeUpdater.rewriteAbsoluteAssetUrls(
+                "<style>a{background:url(https://app.example.com/x.png?a=1&amp;b=2)}</style>" +
+                    "<p style=\"background:url(https://app.example.com/y.png?a=1&#38;b=2)\">",
+                root,
+                root,
+                (u) -> true,
+                false,
+                true
+            )
+        );
+    }
+
+    @Test
+    public void redirectedCopiesWithTheSameDependenciesAreReused() throws Exception {
+        final FakeSite site = new FakeSite();
+        site.redirect("https://app.example.com/style.css?v=1", "https://app.example.com/a/style.css", "body{color:red}", "text/css");
+        site.redirect("https://app.example.com/style.css?v=2", "https://app.example.com/b/style.css", "body{color:red}", "text/css");
+        site.redirect(
+            "https://app.example.com/root.css?v=1",
+            "https://app.example.com/a/root.css",
+            "i{background:url(/r.png)}",
+            "text/css"
+        );
+        site.redirect(
+            "https://app.example.com/root.css?v=2",
+            "https://app.example.com/b/root.css",
+            "i{background:url(/r.png)}",
+            "text/css"
+        );
+        site.put("https://app.example.com/r.png", "PNG", "image/png");
+        final File dir = tmp.newFolder("redirectreuse");
+        new WebsiteModeUpdater(null, site, new MemoryStore()).downloadWebsite(
+            (
+                "<link rel=stylesheet href=\"/style.css?v=1\"><link rel=stylesheet href=\"/style.css?v=2\">" +
+                "<link rel=stylesheet href=\"/root.css?v=1\"><link rel=stylesheet href=\"/root.css?v=2\">"
+            ).getBytes(StandardCharsets.UTF_8),
+            new URL("https://app.example.com/"),
+            null,
+            dir
+        );
+        assertEquals("body{color:red}", read(new File(dir, "style.css")));
+        assertTrue(new File(dir, "r.png").isFile());
+    }
 }

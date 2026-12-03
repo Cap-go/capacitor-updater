@@ -1765,4 +1765,90 @@ final class WebsiteModeUpdaterTests: XCTestCase {
         let dir = try download(site, html, "srikeep")
         XCTAssertEqual(try read(dir, "index.html"), html)
     }
+
+    func testIntegrityIsOnlyUpdatedInRealStartTags() throws {
+        let root = try XCTUnwrap(URL(string: "https://app.example.com/"))
+        let html = #"<textarea><script src="/app.js" integrity="sha384-OLD"></script></textarea>"#
+            + #"<!-- <link rel=stylesheet href="/app.css" integrity="sha384-OLD"> -->"#
+            + #"<script>var s='<script src="/app.js" integrity="sha384-OLD">';</script>"#
+            + "<p>&lt;script src=/app.js integrity=sha384-OLD&gt;</p>"
+            + #"<script src="/app.js" integrity="sha384-OLD"></script>"#
+            + "<link href=/app.css rel=stylesheet integrity=sha256-OLD>"
+        let updated = WebsiteModeUpdater.updateSubresourceIntegrity(html, baseUrl: root, rootUrl: root) { url, algorithm in
+            algorithm + "-NEW" + url.path
+        }
+        XCTAssertEqual(
+            updated,
+            #"<textarea><script src="/app.js" integrity="sha384-OLD"></script></textarea>"#
+                + #"<!-- <link rel=stylesheet href="/app.css" integrity="sha384-OLD"> -->"#
+                + #"<script>var s='<script src="/app.js" integrity="sha384-OLD">';</script>"#
+                + "<p>&lt;script src=/app.js integrity=sha384-OLD&gt;</p>"
+                + #"<script src="/app.js" integrity="sha384-NEW/app.js"></script>"#
+                + "<link href=/app.css rel=stylesheet integrity=sha256-NEW/app.css>"
+        )
+        let sample = "<a><!-- <b> --><textarea><i></textarea></x><!doctype html><p class='>'>"
+        XCTAssertEqual(
+            WebsiteModeUpdater.htmlStartTagRanges(sample).map { (sample as NSString).substring(with: $0) },
+            ["<a>", "<textarea>", "<p class='>'>"]
+        )
+    }
+
+    func testFileDigestStreamsTheFile() throws {
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        let file = tempRoot.appendingPathComponent("digest.bin")
+        let data = Data((0..<(200 * 1024 + 7)).map { UInt8(truncatingIfNeeded: $0 * 31) })
+        try data.write(to: file)
+        XCTAssertEqual(try WebsiteModeUpdater.fileDigest(file, algorithm: "sha256"), Data(SHA256.hash(data: data)))
+        XCTAssertEqual(try WebsiteModeUpdater.fileDigest(file, algorithm: "sha384"), Data(SHA384.hash(data: data)))
+        XCTAssertEqual(try WebsiteModeUpdater.fileDigest(file, algorithm: "sha512"), Data(SHA512.hash(data: data)))
+        XCTAssertEqual(WebsiteModeUpdater.strongestIntegrityAlgorithm("sha256-a  SHA512-b sha384-c"), "sha512")
+        XCTAssertNil(WebsiteModeUpdater.strongestIntegrityAlgorithm("md5-a"))
+    }
+
+    func testStyleAttributeCssIsDecodedButStyleElementsAreNot() throws {
+        let site = FakeSite()
+        site.put("https://app.example.com/hero.png?v=1&theme=dark", "PNG", "image/png")
+        site.put("https://app.example.com/abs.png?a=1&b=2", "PNG", "image/png")
+        site.put("https://app.example.com/bg.png?a=1&amp;b=2", "PNG", "image/png")
+        let html = #"<div style="background:url(/hero.png?v=1&amp;theme=dark)"></div>"#
+            + "<i style='background:url(https://app.example.com/abs.png?a=1&amp;b=2)'></i>"
+            + "<style>body{background:url(/bg.png?a=1&amp;b=2)}</style>"
+        let dir = try download(site, html, "styleattr")
+        XCTAssertTrue(site.requested.contains("https://app.example.com/hero.png?v=1&theme=dark"))
+        XCTAssertTrue(site.requested.contains("https://app.example.com/abs.png?a=1&b=2"))
+        XCTAssertFalse(site.requested.contains("https://app.example.com/hero.png?v=1&amp;theme=dark"))
+        XCTAssertTrue(site.requested.contains("https://app.example.com/bg.png?a=1&amp;b=2"))
+        XCTAssertEqual(
+            try read(dir, "index.html"),
+            #"<div style="background:url(/hero.png?v=1&amp;theme=dark)"></div>"#
+                + "<i style='background:url(/abs.png?a=1&amp;b=2)'></i>"
+                + "<style>body{background:url(/bg.png?a=1&amp;b=2)}</style>"
+        )
+        let root = try XCTUnwrap(URL(string: "https://app.example.com/"))
+        XCTAssertEqual(
+            WebsiteModeUpdater.rewriteAbsoluteAssetUrls(
+                "<style>a{background:url(https://app.example.com/x.png?a=1&amp;b=2)}</style>"
+                    + #"<p style="background:url(https://app.example.com/y.png?a=1&#38;b=2)">"#,
+                baseUrl: root, rootUrl: root, html: true
+            ) { _ in true },
+            #"<style>a{background:url(/x.png?a=1&amp;b=2)}</style><p style="background:url(/y.png?a=1&amp;b=2)">"#
+        )
+    }
+
+    func testRedirectedCopiesWithTheSameDependenciesAreReused() throws {
+        let site = FakeSite()
+        site.redirect("https://app.example.com/style.css?v=1", to: "https://app.example.com/a/style.css", "body{color:red}", "text/css")
+        site.redirect("https://app.example.com/style.css?v=2", to: "https://app.example.com/b/style.css", "body{color:red}", "text/css")
+        site.redirect("https://app.example.com/root.css?v=1", to: "https://app.example.com/a/root.css", "i{background:url(/r.png)}", "text/css")
+        site.redirect("https://app.example.com/root.css?v=2", to: "https://app.example.com/b/root.css", "i{background:url(/r.png)}", "text/css")
+        site.put("https://app.example.com/r.png", "PNG", "image/png")
+        let dir = try download(
+            site,
+            #"<link rel=stylesheet href="/style.css?v=1"><link rel=stylesheet href="/style.css?v=2">"#
+                + #"<link rel=stylesheet href="/root.css?v=1"><link rel=stylesheet href="/root.css?v=2">"#,
+            "redirectreuse"
+        )
+        XCTAssertEqual(try read(dir, "style.css"), "body{color:red}")
+        XCTAssertTrue(exists(dir, "r.png"))
+    }
 }

@@ -526,7 +526,7 @@ final class WebsiteModeUpdater {
                 downloadBase: downloadBase
             )
             let saved = SavedResponse(asset: asset, path: relativePath, response: response, contentUrl: contentUrl)
-            guard try saveAsset(saved, root: targetDir, crawl: &crawl) else {
+            guard try saveAsset(saved, websiteUrl: websiteUrl, root: targetDir, crawl: &crawl) else {
                 continue
             }
             try discoverReferences(of: saved, websiteUrl: websiteUrl, crawl: &crawl, enqueue: enqueue)
@@ -683,7 +683,7 @@ final class WebsiteModeUpdater {
     }
 
     /// Saves a fetched asset. Returns false when nothing new was written (same path, same bytes).
-    private func saveAsset(_ saved: SavedResponse, root: URL, crawl: inout Crawl) throws -> Bool {
+    private func saveAsset(_ saved: SavedResponse, websiteUrl: URL, root: URL, crawl: inout Crawl) throws -> Bool {
         let asset = saved.asset
         let relativePath = saved.path
         let response = saved.response
@@ -701,9 +701,12 @@ final class WebsiteModeUpdater {
             if crawl.writtenPaths[relativePath] != nil {
                 // One installed file has one location: the relative refs of a CSS, JS or HTML file (resolved and
                 // rewritten for the URL that served it first) would be wrong for bytes served from another
-                // directory (style.css?v=1 redirected to /a/style.css, ?v=2 to /b/style.css).
+                // directory (style.css?v=1 redirected to /a/style.css, ?v=2 to /b/style.css) when they resolve to
+                // other files there. Bytes whose references resolve the same in both directories are reused.
                 if saved.isParsed, let source = crawl.sources[relativePath],
-                   Self.directory(of: source) != Self.directory(of: saved.contentUrl) {
+                   Self.directory(of: source) != Self.directory(of: saved.contentUrl),
+                   try Self.dependencies(asset.url, response: response, contentUrl: source, rootUrl: websiteUrl)
+                    != Self.dependencies(asset.url, response: response, contentUrl: saved.contentUrl, rootUrl: websiteUrl) {
                     throw WebsiteModeError.failed(
                         "Redirect conflict: \(asset.url.path) is installed as \(relativePath) but was served from "
                             + "\(Self.directory(of: source)) and \(Self.directory(of: saved.contentUrl)): "
@@ -772,18 +775,27 @@ final class WebsiteModeUpdater {
     /// URLs) would be rejected by the WebView, so the integrity of each HTML reference to it is recomputed from the
     /// installed bytes. Done once every file is rewritten, whatever the crawl order. `written` holds the fetched digests.
     private func updateSubresourceIntegrity(of written: Crawl, websiteUrl: URL, root: URL) throws {
-        var installedChanges: [String: Data?] = [:]
-        let changedBytes = { (url: URL) throws -> Data? in
+        // Only digests are cached (keyed by path and algorithm), never file bodies: files are hashed while streamed.
+        var changedPaths: [String: Bool] = [:]
+        var installedDigests: [String: String] = [:]
+        let installedIntegrity = { (url: URL, algorithm: String) throws -> String? in
             guard let path = try? Self.localPath(for: url), let fetched = written.writtenPaths[path] else {
                 return nil
             }
-            if let cached = installedChanges[path] {
-                return cached
+            let file = root.appendingPathComponent(path)
+            if changedPaths[path] == nil {
+                let sha256 = try Self.fileDigest(file, algorithm: "sha256")
+                installedDigests[path + "\u{0}sha256"] = sha256.base64EncodedString()
+                changedPaths[path] = sha256.map { String(format: "%02x", $0) }.joined() != fetched
             }
-            let installed = try Data(contentsOf: root.appendingPathComponent(path))
-            let changed: Data? = Self.sha256Hex(installed) == fetched ? nil : installed
-            installedChanges[path] = .some(changed)
-            return changed
+            guard changedPaths[path] == true else {
+                return nil
+            }
+            let key = path + "\u{0}" + algorithm
+            if installedDigests[key] == nil {
+                installedDigests[key] = try Self.fileDigest(file, algorithm: algorithm).base64EncodedString()
+            }
+            return installedDigests[key].map { algorithm + "-" + $0 }
         }
         for file in written.textFiles where file.isHtml {
             let target = root.appendingPathComponent(file.path)
@@ -791,7 +803,7 @@ final class WebsiteModeUpdater {
                 continue
             }
             let updated = try Self.updateSubresourceIntegrity(
-                text, baseUrl: file.baseUrl, rootUrl: websiteUrl, changedBytes: changedBytes
+                text, baseUrl: file.baseUrl, rootUrl: websiteUrl, installedIntegrity: installedIntegrity
             )
             if updated != text {
                 try Self.save(Data(updated.utf8), relativePath: file.path, root: root)
@@ -943,10 +955,10 @@ extension WebsiteModeUpdater {
         onAsset: (Asset) throws -> Void
     ) throws {
         let isHtml = html ?? fromEntryHtml
+        var startTags: [NSRange]?
+        var styles: [String] = []
         for (pattern, isSrcset) in markupPatterns {
-            let attribute = isHtml && !cssPatterns.contains(pattern)
-            try forEachCapture(pattern: pattern, text: text) { raw in
-                let value = attribute ? decodeHtmlAttribute(raw) : raw
+            func onValue(_ value: String) throws {
                 let candidates = isSrcset ? srcsetCandidates(value) : [value]
                 for candidate in candidates {
                     if let url = sameOriginUrl(candidate, baseUrl: baseUrl, rootUrl: rootUrl), !isMedia(url) {
@@ -961,6 +973,20 @@ extension WebsiteModeUpdater {
                         try onAsset(Asset(url: url, required: required))
                     }
                 }
+            }
+            if isHtml && cssPatterns.contains(pattern) {
+                // CSS of an HTML document: literal outside start tags (<style> bodies), decoded in style attributes.
+                if startTags == nil {
+                    startTags = htmlStartTagRanges(text)
+                    styles = styleAttributeRanges(text).map { decodeHtmlAttribute((text as NSString).substring(with: $0)) }
+                }
+                let tags = startTags ?? []
+                try forEachCapture(pattern: pattern, text: text, skip: { isInside(tags, $0) }, body: onValue)
+                for style in styles {
+                    try forEachCapture(pattern: pattern, text: style, body: onValue)
+                }
+            } else {
+                try forEachCapture(pattern: pattern, text: text) { try onValue(isHtml ? decodeHtmlAttribute($0) : $0) }
             }
         }
         if fromEntryHtml {
@@ -1065,7 +1091,7 @@ extension WebsiteModeUpdater {
     ) -> String {
         var result = text
         for (pattern, isSrcset) in markupPatterns {
-            result = rewriteMatches(result, pattern: pattern, attribute: html && !cssPatterns.contains(pattern)) { value in
+            func rewrite(_ value: String) -> String? {
                 if isSrcset {
                     return rewriteSrcset(value, baseUrl: baseUrl, rootUrl: rootUrl, relocated: relocated, accept: accept)
                 }
@@ -1073,6 +1099,9 @@ extension WebsiteModeUpdater {
                     ?? (relocated ? rewriteRelativeValue(value, baseUrl: baseUrl, rootUrl: rootUrl, accept: accept) : nil)
                     ?? absoluteMediaValue(value, baseUrl: baseUrl, rootUrl: rootUrl)
             }
+            result = html && cssPatterns.contains(pattern)
+                ? rewriteHtmlCss(result, pattern: pattern, rewrite: rewrite)
+                : rewriteMatches(result, pattern: pattern, attribute: html, rewrite: rewrite)
         }
         // A same-origin absolute <base href> becomes root-relative so relative refs keep resolving into the bundle.
         result = rewriteMatches(result, pattern: baseHrefPattern, attribute: html) { value in
@@ -1125,10 +1154,12 @@ extension WebsiteModeUpdater {
     }
 
     /// With `attribute` (an HTML attribute value) `rewrite` sees the decoded value and its result is escaped back.
-    private static func rewriteMatches(
+    /// Matches starting inside one of the sorted `skip` ranges are left as they are.
+    static func rewriteMatches(
         _ text: String,
         pattern: String,
         attribute: Bool = false,
+        skip: [NSRange]? = nil,
         rewrite: (String) -> String?
     ) -> String {
         guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
@@ -1140,7 +1171,7 @@ extension WebsiteModeUpdater {
         // Replace from the end so earlier ranges stay valid.
         for match in matches.reversed() where match.numberOfRanges > 1 {
             let range = match.range(at: 1)
-            guard range.location != NSNotFound else {
+            guard range.location != NSNotFound, !(skip.map { isInside($0, match.range.location) } ?? false) else {
                 continue
             }
             let value = source.substring(with: range)
@@ -1285,7 +1316,7 @@ extension WebsiteModeUpdater {
         return url
     }
 
-    private static func text(_ data: Data) -> String {
+    static func text(_ data: Data) -> String {
         String(bytes: data, encoding: .utf8) ?? String(bytes: data, encoding: .isoLatin1) ?? ""
     }
 
@@ -1307,11 +1338,11 @@ extension WebsiteModeUpdater {
         try data.write(to: target)
     }
 
-    fileprivate static func isCss(_ url: URL, contentType: String) -> Bool {
+    static func isCss(_ url: URL, contentType: String) -> Bool {
         contentType.lowercased().contains("text/css") || url.path.lowercased().hasSuffix(".css")
     }
 
-    fileprivate static func isJavaScript(_ url: URL, contentType: String) -> Bool {
+    static func isJavaScript(_ url: URL, contentType: String) -> Bool {
         let path = url.path.lowercased()
         return contentType.lowercased().contains("javascript") || path.hasSuffix(".js") || path.hasSuffix(".mjs")
     }
@@ -1324,11 +1355,12 @@ extension WebsiteModeUpdater {
     }
 
     /// Calls `body` with capture group 1 of each match, one match at a time (no list of all matches is built),
-    /// so a throwing `body` stops scanning at once.
+    /// so a throwing `body` stops scanning at once. Matches whose start `skip` accepts are passed over.
     private static func forEachCapture(
         pattern: String,
         text: String,
         limit: Int = Int.max,
+        skip: ((Int) -> Bool)? = nil,
         body: (String) throws -> Void
     ) rethrows {
         guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
@@ -1345,6 +1377,9 @@ extension WebsiteModeUpdater {
               ) {
             location = max(match.range.location + match.range.length, match.range.location + 1)
             count += 1
+            if skip?(match.range.location) == true {
+                continue
+            }
             if match.numberOfRanges > 1, let swiftRange = Range(match.range(at: 1), in: text) {
                 try body(String(text[swiftRange]))
             }
