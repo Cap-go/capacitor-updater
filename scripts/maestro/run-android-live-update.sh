@@ -78,10 +78,12 @@ write_maestro_success_marker() {
 
 # Descendants inherit android_recovery_deadline through Bash function scope, including command substitutions.
 # Zero means the caller is using its ordinary per-operation limits rather than a shared recovery deadline.
+# SECONDS counts whole seconds, so up to one more second may already have passed: allow one second less than the
+# counter shows, so a command can never end after the deadline.
 remaining_operation_seconds() {
   local requested="$1"
   if ((${android_recovery_deadline:-0} > 0)); then
-    local remaining=$((android_recovery_deadline - SECONDS))
+    local remaining=$((android_recovery_deadline - SECONDS - 1))
     if ((remaining <= 0)); then return 1; fi
     if ((requested > remaining)); then requested="$remaining"; fi
   fi
@@ -1317,7 +1319,12 @@ launch_android_app() {
 relaunch_android_app() {
   local android_recovery_deadline="${1:-${android_recovery_deadline:-0}}"
   remaining_operation_seconds 0 >/dev/null || return 1
-  configure_server_routing || true
+  if ! configure_server_routing; then
+    # Bounded recovery only re-checks a release the app already downloaded, so it may continue without routing.
+    # An ordinary relaunch may need the host server (the next release), so a routing failure stops it.
+    if ((android_recovery_deadline <= 0)); then return 1; fi
+    echo "Continuing deadline-bound recovery without adb reverse." >&2
+  fi
   remaining_operation_seconds 0 >/dev/null || return 1
 
   if launch_android_app && wait_for_example_app_ui; then

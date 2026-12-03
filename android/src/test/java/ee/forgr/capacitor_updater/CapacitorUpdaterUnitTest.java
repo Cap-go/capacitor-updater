@@ -8387,6 +8387,26 @@ public class CapacitorUpdaterUnitTest {
     }
 
     @Test
+    public void testFreshDownloadUpdateAvailableIsRetainedOnlyInOnlyDownloadMode() {
+        try (
+            MockedStatic<Looper> looperMock = mockStatic(Looper.class);
+            MockedConstruction<Handler> ignored = mockConstruction(Handler.class)
+        ) {
+            looperMock.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+            final CapacitorUpdaterPlugin plugin = new CapacitorUpdaterPlugin();
+            plugin.setAutoUpdateModeForTesting("onlyDownload");
+            // The app applies onlyDownload bundles itself, so a fresh download must reach a listener that attaches later.
+            assertTrue(plugin.retainsUpdaterEvent("updateAvailable"));
+            assertFalse(plugin.retainsUpdaterEvent("download"));
+            assertFalse(plugin.retainsUpdaterEvent("downloadComplete"));
+            for (final String mode : new String[] { "atBackground", "always", "off" }) {
+                plugin.setAutoUpdateModeForTesting(mode);
+                assertFalse(mode + " queues the bundle itself", plugin.retainsUpdaterEvent("updateAvailable"));
+            }
+        }
+    }
+
+    @Test
     public void testOnlyDownloadModeBuiltinDoesNotNotifyWhenBuiltinIsCurrent() throws Exception {
         try (
             MockedStatic<Looper> looperMock = mockStatic(Looper.class);

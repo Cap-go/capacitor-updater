@@ -62,7 +62,7 @@ function exercise(
   initial,
   afterRetry = 'failed',
   afterBackground = 'applied',
-  { processDiesOnHome = false, webSessionToken = null } = {},
+  { processDiesOnHome = false, webSessionToken = null, retryHelperSkipsLaunchStop = false } = {},
 ) {
   const env = environments.get(scenario);
   const mode = scenario === 'always' ? 'always' : 'onLaunch';
@@ -115,7 +115,11 @@ function exercise(
   }
   /** Load each referenced YAML file, including the shared cold-launch helper. */
   function execute(file) {
-    const [, commands] = Bun.YAML.parse(readFileSync(file, 'utf8'));
+    let [, commands] = Bun.YAML.parse(readFileSync(file, 'utf8'));
+    if (retryHelperSkipsLaunchStop && String(file).endsWith('/helpers/cold-launch-app.yaml')) {
+      // Variant of the shared retry helper whose launch after stopApp sets stopApp: false.
+      commands = commands.map((command) => (command.launchApp ? { launchApp: { ...command.launchApp, stopApp: false } } : command));
+    }
     steps(commands, file);
   }
   /** Preserve Maestro's sequential command execution. */
@@ -130,13 +134,11 @@ function exercise(
       launched = true;
     } else if (value?.stopApp === false && processAlive) {
       resumes += 1;
-    } else if (value?.stopApp === false) {
-      // The app exited after Home: Maestro starts a new process, which applies the persisted queue at startup.
-      startNewProcess();
     } else {
+      // A new process: either launchApp stopped the app, or it was already gone (an explicit stopApp, or an exit
+      // after Home). An applied bundle persists across it; otherwise this is the failed-check retry.
       coldLaunches += 1;
       startNewProcess();
-      // An applied bundle persists across a relaunch; otherwise the relaunch is the failed-check retry.
       if (!state.startsWith('applied')) state = afterRetry;
     }
   }
@@ -226,6 +228,13 @@ for (const scenario of environments.keys()) {
   }
   assert.throws(() => exercise(scenario, 'queued', 'failed', 'queued'), /Unmatched state: queued/);
   assert.throws(() => exercise(scenario, 'queued', 'failed', 'appliedNotReady'), /Unmatched state: appliedNotReady/);
+  // A retry helper that adds stopApp: false after its explicit stopApp still launches a new process.
+  assert.deepEqual(exercise(scenario, 'failed', 'applied', 'applied', { retryHelperSkipsLaunchStop: true }), {
+    state: 'applied',
+    coldLaunches: 2,
+    resumes: 0,
+    backgrounds: 0,
+  });
   // A relaunched process also applies the persisted queue; only the web session token shows it was not a resume.
   assert.throws(() => exercise(scenario, 'queued', 'failed', 'applied', { processDiesOnHome: true }), /Unmatched state: applied/);
 }

@@ -466,16 +466,22 @@ echo "TRACE $result $SECONDS"
         return result, elapsed, operations
 
     def test_expiring_home_command_stops_before_sleep_or_relaunch(self):
-        """A blocked HOME command gets only the final second and cannot start more work."""
-        result, elapsed, operations = self.run_lifecycle_case(deadline=1, home=20)
+        """A blocked HOME command gets only the final safe second and cannot start more work."""
+        result, elapsed, operations = self.run_lifecycle_case(deadline=2, home=20)
         self.assertNotEqual(result, 0)
         self.assertEqual(elapsed, 1)
         self.assertEqual(len(operations), 1)
         self.assertIn('KEYCODE_HOME', operations[0])
 
+    def test_last_counter_second_starts_no_command(self):
+        """With one second left on the whole-second counter, real time may already be at the deadline."""
+        result, elapsed, operations = self.run_lifecycle_case(deadline=1, home=20)
+        self.assertNotEqual(result, 0)
+        self.assertEqual((elapsed, operations), (0, []))
+
     def test_settle_sleep_is_capped_by_remaining_time(self):
-        """A three-second lifecycle settle cannot consume more than the remaining second."""
-        result, elapsed, operations = self.run_lifecycle_case(deadline=1)
+        """A three-second lifecycle settle cannot consume more than the remaining safe second."""
+        result, elapsed, operations = self.run_lifecycle_case(deadline=2)
         self.assertNotEqual(result, 0)
         self.assertEqual(elapsed, 1)
         self.assertTrue(operations[-1].endswith('sleep 3'))
@@ -485,13 +491,13 @@ echo "TRACE $result $SECONDS"
         """An absent UI cannot reset the recovery clock to the normal 180-second UI timeout."""
         result, elapsed, _ = self.run_lifecycle_case(deadline=8, ready=False)
         self.assertNotEqual(result, 0)
-        self.assertEqual(elapsed, 8)
+        self.assertEqual(elapsed, 7)
 
     def test_launch_retries_cannot_reset_deadline(self):
         """Primary activity and fallback launch attempts share the command budget."""
         result, elapsed, operations = self.run_lifecycle_case(deadline=11, start=4, fail_start=True)
         self.assertNotEqual(result, 0)
-        self.assertEqual(elapsed, 11)
+        self.assertEqual(elapsed, 10)
         self.assertIn('monkey', operations[-1])
 
     def test_normal_lifecycle_path_is_preserved_with_sufficient_time(self):
@@ -505,7 +511,7 @@ echo "TRACE $result $SECONDS"
 
     def test_cold_launch_settle_respects_deadline(self):
         """Cold recovery cannot launch after its force-stop and settle consume the remaining time."""
-        result, elapsed, operations = self.run_lifecycle_case(deadline=1, cold=True)
+        result, elapsed, operations = self.run_lifecycle_case(deadline=2, cold=True)
         self.assertNotEqual(result, 0)
         self.assertEqual(elapsed, 1)
         self.assertFalse(any('am start' in line for line in operations))
@@ -516,7 +522,8 @@ echo "TRACE $result $SECONDS"
             with self.subTest(state=state):
                 result, elapsed, operations = self.run_lifecycle_case(deadline=7, routing_device_state=state)
                 self.assertNotEqual(result, 0)
-                self.assertEqual(elapsed, 7)
+                # Commands stop one counter-second early: SECONDS can lag real time by up to a second.
+                self.assertEqual(elapsed, 6)
                 self.assertTrue(any('get-state' in line for line in operations))
                 self.assertFalse(any('am start' in line for line in operations))
 
@@ -526,7 +533,7 @@ echo "TRACE $result $SECONDS"
             deadline=8, routing_device_state='Unable to connect to adb daemon',
         )
         self.assertNotEqual(result, 0)
-        self.assertEqual(elapsed, 8)
+        self.assertEqual(elapsed, 7)
         for command in ['get-state', 'kill-server', 'start-server']:
             self.assertTrue(any(command in line for line in operations), command)
         self.assertFalse(any('am start' in line for line in operations))
@@ -537,6 +544,12 @@ echo "TRACE $result $SECONDS"
         self.assertEqual((result, elapsed), (0, 9))
         for command in ['get-state', 'devices', 'am start']:
             self.assertTrue(any(command in line for line in operations), command)
+
+    def test_ordinary_relaunch_stops_when_routing_cannot_be_restored(self):
+        """Without a recovery deadline the app may need the host server, so a routing failure must stop the relaunch."""
+        result, _, operations = self.run_lifecycle_case(deadline=0, routing_device_state='device')
+        self.assertNotEqual(result, 0)
+        self.assertFalse(any('am start' in line for line in operations))
 
     def test_failed_launch_with_budget_left_cannot_enter_boot_preparation(self):
         """A quick launch failure retries readiness without entering an unrelated device-boot path."""

@@ -877,7 +877,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 public void notifyListeners(final String id, final Map<String, Object> res) {
                     if (activity != null) {
                         activity.runOnUiThread(() -> {
-                            CapacitorUpdaterPlugin.this.notifyListeners(id, InternalUtils.mapToJSObject(res), false);
+                            CapacitorUpdaterPlugin.this.notifyListeners(
+                                id,
+                                InternalUtils.mapToJSObject(res),
+                                CapacitorUpdaterPlugin.this.retainsUpdaterEvent(id)
+                            );
                         });
                     } else {
                         logger.warn("notifyListeners: Activity is null, skipping notification for event: " + id);
@@ -2695,6 +2699,15 @@ public class CapacitorUpdaterPlugin extends Plugin {
             return false;
         }
         return SHAKE_MENU_GESTURE_SHAKE.equals(normalized) || SHAKE_MENU_GESTURE_THREE_FINGER_PINCH.equals(normalized);
+    }
+
+    /**
+     * Events from the updater core that wait for a listener. In onlyDownload mode the app applies a fresh download
+     * itself, so its updateAvailable must reach a listener that attaches later (as on iOS and the already-downloaded
+     * path). Every other core event is delivered only to current listeners.
+     */
+    boolean retainsUpdaterEvent(final String eventName) {
+        return "updateAvailable".equals(eventName) && AUTO_UPDATE_MODE_ONLY_DOWNLOAD.equals(this.autoUpdateMode);
     }
 
     static String directUpdateModeForAutoUpdateMode(final String autoUpdateMode) {
