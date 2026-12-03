@@ -109,7 +109,7 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         let updater = makeUpdater()
         updater.versionBuild = "2.0.0"
         let plugin = CapacitorUpdaterPlugin()
-        plugin.implementation = updater
+        install(updater, into: plugin)
         let fallback = { (version: String) in
             BundleInfo(id: UUID().uuidString, version: version, status: .SUCCESS, downloaded: Date(), checksum: "abc")
         }
