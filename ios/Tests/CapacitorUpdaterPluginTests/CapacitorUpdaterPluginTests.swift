@@ -152,9 +152,15 @@ private class FreshDownloadCapgoUpdater: CapgoUpdater {
             .filter { $0.getVersionName() == version }
     }
 
+    /// Stored records returned by getBundleInfo(id:) instead of the current bundle, e.g. a bundle marked ERROR.
+    var storedBundleInfoOverrides: [String: BundleInfo] = [:]
+
     override func getBundleInfo(id: String?) -> BundleInfo {
         if id == BundleInfo.ID_BUILTIN {
             return builtinBundleValue
+        }
+        if let id, let override = storedBundleInfoOverrides[id] {
+            return override
         }
         return currentBundleValue
     }
@@ -232,12 +238,12 @@ private final class SplashTimeoutCapgoUpdater: FreshDownloadCapgoUpdater {
 
     override func stagePendingReload(bundle: BundleInfo) -> Bool {
         stagePendingReloadCalls += 1
+        // Production staging points the current bundle at the new one; finalization only sends stats.
+        currentBundleValue = bundle
         return true
     }
 
-    override func finalizePendingReload(bundle: BundleInfo, previousBundleName: String) {
-        currentBundleValue = bundle
-    }
+    override func finalizePendingReload(bundle: BundleInfo, previousBundleName: String) {}
 }
 
 private final class SplashTimeoutCapacitorUpdaterPlugin: TestableCapacitorUpdaterPlugin {
@@ -3164,18 +3170,22 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertNil(implementation.lastSetNextBundleId)
     }
 
-    func testDirectUpdateDoesNotFinalizeWhenJsChangesNextBundleDuringReload() throws {
+    private func makeNextCall(id: String, onResolve: @escaping () -> Void) -> CAPPluginCall? {
+        CAPPluginCall(
+            callbackId: "next-during-direct-reload-\(id)",
+            options: ["id": id],
+            success: { _, _ in onResolve() },
+            error: { _ in }
+        )
+    }
+
+    func testDirectUpdateKeepsNextBundleQueuedByJsDuringReload() throws {
         let (testPlugin, implementation) = try makeSplashTimeoutPlugin()
         defer { testPlugin.onReload = nil; clearDelayStorage() }
         var jsNextResolved = false
         testPlugin.onReload = {
             // JS queues another bundle while the direct update's reload is in flight.
-            guard let call = CAPPluginCall(
-                callbackId: "next-during-direct-reload",
-                options: ["id": BundleInfo.ID_BUILTIN],
-                success: { _, _ in jsNextResolved = true },
-                error: { _ in XCTFail("next() should succeed for the builtin bundle") }
-            ) else {
+            guard let call = self.makeNextCall(id: BundleInfo.ID_BUILTIN, onResolve: { jsNextResolved = true }) else {
                 XCTFail("could not build next() call")
                 return
             }
@@ -3187,10 +3197,32 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertTrue(jsNextResolved)
         XCTAssertEqual(implementation.stagePendingReloadCalls, 1)
         XCTAssertEqual(testPlugin.reloadCalls, 1)
-        // The concurrent next() owns the outcome: the direct update neither clears it nor finalizes over it.
+        // The direct update still completes the activation of 2.0.0 and publishes it...
+        XCTAssertEqual(implementation.currentBundleValue.getVersionName(), "2.0.0")
+        XCTAssertTrue(testPlugin.notifiedEventNames.contains("set"))
+        // ...but keeps the bundle the app queued instead of clearing it.
         XCTAssertEqual(implementation.getNextBundle()?.getId(), BundleInfo.ID_BUILTIN)
-        XCTAssertEqual(implementation.currentBundleValue.getVersionName(), "1.0.0")
-        XCTAssertFalse(testPlugin.notifiedEventNames.contains("set"))
+    }
+
+    func testDirectUpdateIgnoresRejectedNextDuringReload() throws {
+        let (testPlugin, implementation) = try makeSplashTimeoutPlugin()
+        defer { testPlugin.onReload = nil; clearDelayStorage() }
+        var rejectedNextResolved = false
+        testPlugin.onReload = {
+            // A next() for a bundle that is not installed changes nothing and must not invalidate the update.
+            guard let call = self.makeNextCall(id: "not-installed", onResolve: { rejectedNextResolved = true }) else {
+                XCTFail("could not build next() call")
+                return
+            }
+            testPlugin.next(call)
+        }
+
+        testPlugin.backgroundDownload()
+
+        XCTAssertFalse(rejectedNextResolved)
+        XCTAssertEqual(implementation.currentBundleValue.getVersionName(), "2.0.0")
+        XCTAssertTrue(testPlugin.notifiedEventNames.contains("set"))
+        XCTAssertNil(implementation.getNextBundle())
     }
 
     func testLaterAlwaysDownloadCanInstallAfterEarlierSplashTimeout() throws {
@@ -5448,22 +5480,80 @@ class CapacitorUpdaterTests: XCTestCase {
             )
         }
 
-        let bgFinished = expectation(description: "background queued the reused bundle")
-        updater.onSetNextBundle = { bgFinished.fulfill() }
+        let metadataNotified = expectation(description: "updateAvailable emitted for the reused bundle")
+        var notifiedBundle: [String: Any]?
+        testPlugin.onUpdateAvailable = { bundle in
+            guard bundle["id"] as? String == "reuse-js-9.8.0" else {
+                return
+            }
+            notifiedBundle = bundle
+            metadataNotified.fulfill()
+        }
         testPlugin.backgroundDownload()
-        wait(for: [bgFinished], timeout: 5.0)
+        wait(for: [metadataNotified], timeout: 5.0)
 
         // Only the JS download hit the network; the slot owner reused its bundle by checksum.
         XCTAssertEqual(updater.downloadCalls, 1)
         XCTAssertEqual(updater.lastSetNextBundleId, "reuse-js-9.8.0")
-        let metadataNotified = expectation(description: "updateAvailable carried server metadata")
-        DispatchQueue.main.async {
-            let bundle = testPlugin.notifiedUpdateAvailableBundles.last
-            XCTAssertEqual(bundle?["link"] as? String, "https://example.com/release-notes")
-            XCTAssertEqual(bundle?["comment"] as? String, "server comment")
-            metadataNotified.fulfill()
+        XCTAssertEqual(notifiedBundle?["link"] as? String, "https://example.com/release-notes")
+        XCTAssertEqual(notifiedBundle?["comment"] as? String, "server comment")
+    }
+
+    func testBackgroundDownloadDoesNotQueueBundleMarkedErrorBeforeCommit() throws {
+        let testLogger = Logger(withTag: "TestLogger", options: Logger.Options(level: .silent))
+        CryptoCipher.setLogger(testLogger)
+
+        let current = BundleInfo(id: "current-id", version: "1.0.0", status: .SUCCESS, downloaded: Date(), checksum: "cur")
+        let downloaded = BundleInfo(id: "commit-9.9.0", version: "9.9.0", status: .PENDING, downloaded: Date(), checksum: "abc123")
+        let latest = AppVersion()
+        latest.version = "9.9.0"
+        latest.url = "https://example.com/update-9.9.0.zip"
+        latest.checksum = "abc123"
+
+        let updater = CoalescingDownloadCapgoUpdater()
+        updater.setLogger(testLogger)
+        updater.currentBundleValue = current
+        updater.latestResponse = latest
+        updater.downloadedBundleValue = downloaded
+        updater.onDownloadStart = {
+            // setBundleError marks the bundle after the automatic check scanned the version for ERROR copies.
+            updater.storedBundleInfoOverrides["commit-9.9.0"] = BundleInfo(
+                id: "commit-9.9.0",
+                version: "9.9.0",
+                status: .ERROR,
+                downloaded: Date(),
+                checksum: "abc123"
+            )
         }
-        wait(for: [metadataNotified], timeout: 5.0)
+
+        let testPlugin = ConcurrentDownloadCapacitorUpdaterPlugin()
+        testPlugin.implementation = updater
+        testPlugin.setAutoUpdateModeForTesting(CapacitorUpdaterPlugin.autoUpdateModeBackground)
+        testPlugin.setUpdateUrlForTesting("https://example.com/channel")
+
+        let bgRejected = expectation(description: "commit rejected the bundle marked ERROR")
+        testPlugin.onSendReadyToJs = { msg in
+            if msg == "Latest version is in error state. Aborting update." {
+                bgRejected.fulfill()
+            }
+        }
+        testPlugin.backgroundDownload()
+        wait(for: [bgRejected], timeout: 5.0)
+
+        XCTAssertEqual(updater.downloadCalls, 1)
+        XCTAssertEqual(updater.setNextBundleCalls, 0)
+    }
+
+    func testFillStoredBundleMetadataDoesNotRecreateDeletedRecord() {
+        let updater = CapgoUpdater()
+        updater.setLogger(Logger(withTag: "TestLogger", options: Logger.Options(level: .silent)))
+        let id = "deletedMeta"
+        UserDefaults.standard.removeObject(forKey: "\(id)_info")
+
+        let filled = updater.fillStoredBundleMetadataIfPresent(id: id, link: "https://example.com", comment: "c")
+
+        XCTAssertNil(filled)
+        XCTAssertNil(UserDefaults.standard.object(forKey: "\(id)_info"))
     }
 
     func testApplyCurrentBundleToBridgeReloadsAtomicallyOnMainThread() throws {
@@ -5631,6 +5721,7 @@ private final class CoalescingDownloadCapgoUpdater: FreshDownloadCapgoUpdater {
 
 private final class ConcurrentDownloadCapacitorUpdaterPlugin: CapacitorUpdaterPlugin {
     var onSendReadyToJs: ((String) -> Void)?
+    var onUpdateAvailable: (([String: Any]) -> Void)?
     private let eventsLock = NSLock()
     private var updateAvailableBundles: [[String: Any]] = []
 
@@ -5649,6 +5740,7 @@ private final class ConcurrentDownloadCapacitorUpdaterPlugin: CapacitorUpdaterPl
         eventsLock.lock()
         updateAvailableBundles.append(bundle)
         eventsLock.unlock()
+        onUpdateAvailable?(bundle)
     }
     override func sendReadyToJs(current: BundleInfo, msg: String) {
         onSendReadyToJs?(msg)
