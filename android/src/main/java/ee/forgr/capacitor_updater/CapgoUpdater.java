@@ -900,7 +900,9 @@ public class CapgoUpdater {
         if (cmp < 0) {
             final String message = "Bundle version " + version + " is below native version " + this.versionBuild + " (builtinMinimum)";
             logger.error(message);
-            if (!message.equals(this.lastVersionFloorRejection.getAndSet(message))) {
+            // Latch only a stat that will be queued, so a rejection dropped by preview or a missing stats URL
+            // is still reported once stats become available.
+            if (this.canQueueStats() && !message.equals(this.lastVersionFloorRejection.getAndSet(message))) {
                 this.sendStats("version_below_native", version);
             }
             throw new IOException(message);
@@ -3202,7 +3204,10 @@ public class CapgoUpdater {
             this.requireVersionNotBelowBuiltin(currentBundle.getVersionName());
         } catch (IOException e) {
             logger.info("Stored startup bundle is below the native version. Falling back to builtin.");
-            this.reset();
+            // Same as reset(), but a distinct queued update stays pending: its activation runs its own floor check.
+            this.clearNextBundleIfMatches(currentBundle.getId());
+            this.prepareBuiltinTransition();
+            this.finalizeResetTransition(currentBundle.getVersionName(), false);
         }
     }
 
@@ -3496,6 +3501,11 @@ public class CapgoUpdater {
         synchronized (rateLimitStateLock) {
             rateLimitStatisticSent = false;
         }
+    }
+
+    /** Whether sendStats would queue an event right now (not stopped, not previewing, stats URL set). */
+    boolean canQueueStats() {
+        return !this.statsStopped.get() && !this.previewSession && this.hasStatsUrl();
     }
 
     private boolean hasStatsUrl() {

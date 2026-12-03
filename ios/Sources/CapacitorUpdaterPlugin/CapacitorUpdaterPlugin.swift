@@ -1111,7 +1111,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 try self.implementation.requireVersionNotBelowBuiltin(currentBundle.getVersionName())
             } catch {
                 self.logger.warn("Stored bundle is below the native version. Resetting startup bundle to builtin.")
-                self.implementation.reset(isInternal: true)
+                self.implementation.resetRejectedStartupBundle()
                 didResetCurrentBundle = true
             }
         }
@@ -4748,7 +4748,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             self.notifyListenersOnMain(failureEvent, data: ["version": latestVersionName])
         }
         if notifyNoNeedUpdate {
-            self.notifyListenersOnMain("noNeedUpdate", data: ["bundle": current.toJSON()])
+            // Retained like updateAvailable/appReady: the check can finish before the JS listener attaches.
+            self.notifyListenersOnMain("noNeedUpdate", data: ["bundle": current.toJSON()], retainUntilConsumed: true)
         }
         self.sendReadyToJs(current: current, msg: msg)
         logger.info("endBackGroundTaskWithNotif \(msg) current: \(current.getVersionName()) latestVersionName: \(latestVersionName)")

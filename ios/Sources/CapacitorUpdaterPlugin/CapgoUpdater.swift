@@ -802,19 +802,19 @@ import UIKit
         // Build metadata (+...) never takes part in ordering, and may contain dots the parser rejects.
         let bundleCore = String(version.split(separator: "+", maxSplits: 1).first ?? "")
         let nativeCore = String(self.versionBuild.split(separator: "+", maxSplits: 1).first ?? "")
-        guard let parsedBundle = try? CapgoSemanticVersion(bundleCore),
-              let parsedNative = try? CapgoSemanticVersion(nativeCore) else {
+        // Only major.minor.patch matter: a prerelease bundle at the native version is not a rollback.
+        // Components are compared without an Int limit, like Android.
+        guard let order = CapgoSemanticVersion.compareNumericCore(bundleCore, nativeCore) else {
             _ = self.recordVersionFloorRejection(nil)
             logger?.debug("builtinMinimum skipped: cannot parse bundle version \(version) or native version \(self.versionBuild)")
             return
         }
-        // Only major.minor.patch matter: a prerelease bundle at the native version is not a rollback.
-        let bundleVersion = CapgoSemanticVersion(major: parsedBundle.major, minor: parsedBundle.minor, patch: parsedBundle.patch)
-        let nativeVersion = CapgoSemanticVersion(major: parsedNative.major, minor: parsedNative.minor, patch: parsedNative.patch)
-        if bundleVersion < nativeVersion {
+        if order == .orderedAscending {
             let message = "Bundle version \(version) is below native version \(self.versionBuild) (builtinMinimum)"
             logger?.error(message)
-            if self.recordVersionFloorRejection(message) {
+            // Latch only a stat that will be queued, so a rejection dropped by preview or a missing stats URL
+            // is still reported once stats become available.
+            if self.canQueueStats() && self.recordVersionFloorRejection(message) {
                 self.sendStats(action: "version_below_native", versionName: version)
             }
             throw NSError(
@@ -824,6 +824,11 @@ import UIKit
             )
         }
         _ = self.recordVersionFloorRejection(nil)
+    }
+
+    /// Whether `sendStats` would queue an event right now (not stopped, not previewing, stats URL set).
+    func canQueueStats() -> Bool {
+        return !statsStopped && !previewSession && !statsUrl.isEmpty
     }
 
     /// Records the latest rejection atomically and returns whether it needs a stat. Nil clears the last rejection.
@@ -2825,6 +2830,15 @@ import UIKit
         try self.requireSessionKeyForEncryptedUpdate(sessionKey: sessionKey, versionName: version)
         try self.requireVersionNotBelowBuiltin(version)
         try self.assertAllowedScheme(url)
+        if expectedChecksum == nil && !self.publicKey.isEmpty && CryptoCipher.isValidSessionKey(sessionKey) {
+            // Decrypting needs the signed ciphertext checksum: fail before any download state or network I/O.
+            logger.error("Encrypted bundle download needs its signed checksum, use downloadVerified")
+            throw NSError(
+                domain: "ChecksumError",
+                code: 2,
+                userInfo: [NSLocalizedDescriptionKey: "Checksum required: download encrypted bundles with downloadVerified"]
+            )
+        }
         let expectedChecksums = try expectedChecksum.map { try self.resolveExpectedBundleChecksum($0, versionName: version) }
         let expectedHash = expectedChecksums?.plain
         try self.runBeforeDownload()
@@ -2951,13 +2965,21 @@ import UIKit
             )
             try FileManager.default.moveItem(at: tempPath, to: finalPath)
         } catch {
+            let ciphertextMismatch: Bool
             if case CryptoCipher.CiphertextChecksumError.mismatch = error {
+                ciphertextMismatch = true
                 self.sendStats(action: "checksum_fail", versionName: version)
+            } else {
+                ciphertextMismatch = false
             }
             logger.error("Failed to decrypt file")
             logger.debug("Error: \(error)")
             self.saveBundleInfo(id: id, bundle: BundleInfo(id: id, version: version, status: BundleStatus.ERROR, downloaded: Date(), checksum: checksum, link: link, comment: comment))
             cleanDownloadData(for: id)
+            // Callers see the same checksum error whether the encrypted or the decrypted bytes mismatch.
+            if ciphertextMismatch {
+                throw ObjectSavableError.checksum
+            }
             throw error
         }
 
@@ -3533,6 +3555,14 @@ import UIKit
         self.setCurrentBundle(bundle: "")
         self.setFallbackBundle(fallback: Optional<BundleInfo>.none)
         _ = self.setNextBundle(next: Optional<String>.none)
+    }
+
+    /// Startup floor fallback: an internal reset to builtin that keeps a distinct queued update pending,
+    /// because activating that update runs its own floor check.
+    func resetRejectedStartupBundle() {
+        self.clearNextBundleIfCurrent()
+        self.setCurrentBundle(bundle: "")
+        self.setFallbackBundle(fallback: Optional<BundleInfo>.none)
     }
 
     func finalizeResetTransition(previousBundleName: String, isInternal: Bool) {

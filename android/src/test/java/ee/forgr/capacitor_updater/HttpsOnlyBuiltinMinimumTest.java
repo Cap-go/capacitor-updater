@@ -69,6 +69,8 @@ public class HttpsOnlyBuiltinMinimumTest {
 
         StatsCapturingUpdater() {
             super(mock(Logger.class));
+            // Stats are captured by the overrides below; a configured URL lets the floor queue its stat.
+            this.statsUrl = "https://stats.example.invalid";
         }
 
         @Override
@@ -137,6 +139,29 @@ public class HttpsOnlyBuiltinMinimumTest {
         assertEquals(List.of("version_below_native:1.2.2", "version_below_native:0.9.0"), updater.stats);
     }
 
+    /** A rejection whose stat is dropped must not suppress the first report once stats can be queued. */
+    @Test
+    public void builtinMinimumReportsRejectionDroppedByPreviewOrMissingStatsUrl() {
+        StatsCapturingUpdater updater = new StatsCapturingUpdater();
+        updater.versionBuild = "2.0.0";
+        updater.previewSession = true;
+        assertThrows(IOException.class, () -> updater.requireVersionNotBelowBuiltin("1.9.9"));
+        assertTrue(updater.stats.isEmpty());
+        updater.previewSession = false;
+        assertThrows(IOException.class, () -> updater.requireVersionNotBelowBuiltin("1.9.9"));
+        assertThrows(IOException.class, () -> updater.requireVersionNotBelowBuiltin("1.9.9"));
+        assertEquals(List.of("version_below_native:1.9.9"), updater.stats);
+
+        StatsCapturingUpdater withoutStatsUrl = new StatsCapturingUpdater();
+        withoutStatsUrl.versionBuild = "2.0.0";
+        withoutStatsUrl.statsUrl = "";
+        assertThrows(IOException.class, () -> withoutStatsUrl.requireVersionNotBelowBuiltin("1.9.9"));
+        assertTrue(withoutStatsUrl.stats.isEmpty());
+        withoutStatsUrl.statsUrl = "https://stats.example.invalid";
+        assertThrows(IOException.class, () -> withoutStatsUrl.requireVersionNotBelowBuiltin("1.9.9"));
+        assertEquals(List.of("version_below_native:1.9.9"), withoutStatsUrl.stats);
+    }
+
     @Test
     public void builtinMinimumRejectsBundleBelowNativeByMajor() throws Exception {
         StatsCapturingUpdater updater = new StatsCapturingUpdater();
@@ -183,7 +208,6 @@ public class HttpsOnlyBuiltinMinimumTest {
         updater.prefs = RuntimeEnvironment.getApplication().getSharedPreferences("activation-floor", Context.MODE_PRIVATE);
         updater.prefs.edit().clear().commit();
         updater.editor = updater.prefs.edit();
-        updater.statsUrl = "";
         updater.versionBuild = "2.0.0";
         return updater;
     }
@@ -243,12 +267,34 @@ public class HttpsOnlyBuiltinMinimumTest {
 
         assertTrue(restored.getCurrentBundle().isBuiltin());
         assertTrue(restored.getFallbackBundle().isBuiltin());
-        assertNull(restored.getNextBundle());
+        // A distinct compatible queued update survives the fallback; only the rejected bundle leaves the queue.
+        assertEquals(queued.getId(), restored.getNextBundle().getId());
         assertTrue(restored.bundleExists(retained.getId()));
         assertEquals(metadata, restored.prefs.getString(retained.getId() + "_info", ""));
         assertEquals(List.of("version_below_native:1.9.9"), restored.stats);
         assertEquals(List.of("version_below_native:1.9.9", "app_launch_start:2.0.0"), restored.startupEvents);
-        assertTrue(restoredUpdater(restored).getCurrentBundle().isBuiltin());
+        StatsCapturingUpdater reopened = restoredUpdater(restored);
+        assertTrue(reopened.getCurrentBundle().isBuiltin());
+        assertEquals(queued.getId(), reopened.getNextBundle().getId());
+    }
+
+    /** The rejected startup bundle never stays queued after the floor falls back to builtin. */
+    @Test
+    public void startupRejectsOlderRestoredBundleAndClearsItFromTheQueue() throws Exception {
+        StatsCapturingUpdater previous = activationUpdater();
+        BundleInfo retained = retainedBundle(previous, "retained01", "1.9.9");
+        previous.editor
+            .putString(previous.CAP_SERVER_PATH, CapgoUpdater.resolveBundleDirectory(previous.documentsDir, retained.getId()).getPath())
+            .commit();
+        assertTrue(previous.setNextBundle(retained.getId()));
+        previous.editor.putString("LatestNativeBuildVersion", "old-native-build").commit();
+        StatsCapturingUpdater restored = restoredUpdater(previous);
+
+        startupPlugin(restored).resetStartupBundleAndReportAppLaunchStartForTesting(false, true);
+
+        assertTrue(restored.getCurrentBundle().isBuiltin());
+        assertNull(restored.getNextBundle());
+        assertTrue(restored.bundleExists(retained.getId()));
     }
 
     /** Compatible and unversioned restored bundles retain their startup state when native resets are disabled. */

@@ -801,6 +801,36 @@ public class Http3Test {
     }
 
     @Test
+    public void headerTimeoutOnAColdHostRetriesOnOkHttpWithoutSuspendingTheEngine() throws Exception {
+        FakeClock clock = new FakeClock();
+        HttpEngineTransport.Liveness liveness = new HttpEngineTransport.Liveness(clock);
+        liveness.mark("api.example.com");
+        HttpEngineTransport.EngineCall cold = new HttpEngineTransport.EngineCall(FILE_URL, null, liveness, 100);
+        cold.start(mock(UrlRequest.class));
+        try {
+            cold.awaitResponse(500);
+            fail("expected a header timeout");
+        } catch (Http3.EngineHeaderTimeoutException expected) {
+            assertTrue(clock.elapsedMs() >= 500);
+        }
+
+        AtomicInteger engineCalls = new AtomicInteger();
+        Http3.init(context, null, 34, 0, (ctx, logger) -> (request, connectTimeoutMs, readTimeoutMs, call) -> {
+            engineCalls.incrementAndGet();
+            throw new Http3.EngineHeaderTimeoutException("no headers");
+        });
+        AtomicInteger okHttp = new AtomicInteger();
+        Response first = intercept(download(FILE_URL), okHttp);
+        assertEquals(Protocol.HTTP_2, first.protocol());
+        assertEquals(1, engineCalls.get());
+        assertEquals(1, okHttp.get());
+        assertFalse("a cold host timeout must not turn HTTP/3 off for every download", Http3.isSuspended(System.nanoTime()));
+
+        intercept(download(FILE_URL), okHttp);
+        assertEquals("the next download still tries the engine", 2, engineCalls.get());
+    }
+
+    @Test
     public void headerWaitBudgetAddsTheTimeoutsAndCapsAtTenMinutes() {
         assertEquals(15_000, HttpEngineTransport.headerWaitBudgetMs(5_000, 10_000));
         assertEquals("two 360 s timeouts must not wait 720 s", 600_000, HttpEngineTransport.headerWaitBudgetMs(360_000, 360_000));

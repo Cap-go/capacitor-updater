@@ -21,6 +21,15 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
 
     private func makeUpdater() -> StatsTrackingCapgoUpdater {
         let updater = StatsTrackingCapgoUpdater()
+        // Stats are captured by the overrides above; a configured URL lets the floor queue its stat.
+        updater.statsUrl = "https://stats.example.invalid"
+        // shutdown() persists the stats queue: keep it away from the real capgo_pending_stats.json.
+        let statsDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("HttpsOnlyBuiltinMinimumTests-\(UUID().uuidString)", isDirectory: true)
+        updater.pendingStatsDirectoryOverride = statsDirectory
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: statsDirectory)
+        }
         updater.setLogger(Logger(withTag: "HttpsOnlyBuiltinMinimumTests", options: Logger.Options(level: .silent)))
         return updater
     }
@@ -112,6 +121,45 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("0.0.1"))
     }
 
+    /// Numeric components larger than Int still take part in the floor, matching Android.
+    func testBuiltinMinimumComparesComponentsBeyondIntRange() {
+        let updater = makeUpdater()
+        updater.versionBuild = "2.0.0"
+        XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9223372036854775808.0")) { error in
+            XCTAssertEqual(
+                (error as NSError).localizedDescription,
+                "Bundle version 1.9223372036854775808.0 is below native version 2.0.0 (builtinMinimum)"
+            )
+        }
+        XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("9223372036854775808.0.0"))
+        XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("002.0.0"))
+        updater.versionBuild = "1.0.0"
+        XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("1.9223372036854775808.0"))
+        XCTAssertEqual(updater.sentStatsActions, ["version_below_native"])
+    }
+
+    /// A rejection whose stat is dropped must not suppress the first report once stats can be queued.
+    func testBuiltinMinimumReportsRejectionDroppedByPreviewOrMissingStatsUrl() {
+        let updater = makeUpdater()
+        updater.versionBuild = "2.0.0"
+        updater.previewSession = true
+        XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9.9"))
+        XCTAssertEqual(updater.sentStatsActions, [])
+        updater.previewSession = false
+        XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9.9"))
+        XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9.9"))
+        XCTAssertEqual(updater.sentStatsActions, ["version_below_native"])
+
+        let withoutStatsUrl = makeUpdater()
+        withoutStatsUrl.versionBuild = "2.0.0"
+        withoutStatsUrl.statsUrl = ""
+        XCTAssertThrowsError(try withoutStatsUrl.requireVersionNotBelowBuiltin("1.9.9"))
+        XCTAssertEqual(withoutStatsUrl.sentStatsActions, [])
+        withoutStatsUrl.statsUrl = "https://stats.example.invalid"
+        XCTAssertThrowsError(try withoutStatsUrl.requireVersionNotBelowBuiltin("1.9.9"))
+        XCTAssertEqual(withoutStatsUrl.sentStatsActions, ["version_below_native"])
+    }
+
     func testBuiltinMinimumGatesDownloadBeforeNetwork() throws {
         let updater = makeUpdater()
         updater.builtinMinimum = true
@@ -187,6 +235,35 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
             XCTAssertEqual(updater.getBundleInfo(id: bundle.getId()).getStatus(), BundleStatus.SUCCESS.storedValue)
             XCTAssertEqual(updater.sentStatsActions, ["version_below_native", "app_launch_start"])
             XCTAssertEqual(updater.sentStatsVersions, ["1.9.9", "2.0.0"])
+        }
+    }
+
+    /// The startup fallback keeps a distinct compatible queued update; its activation runs its own floor check.
+    func testStartupRejectsRetainedBundleBelowNativeAndKeepsDistinctPendingUpdate() throws {
+        try withStoredBundle(version: "1.9.9") { updater, bundle in
+            let queued = BundleInfo(id: UUID().uuidString, version: "2.2.0", status: .SUCCESS, downloaded: Date(), checksum: "abc")
+            let queuedDirectory = try updater.getBundleDirectory(id: queued.getId())
+            defer {
+                updater.saveBundleInfo(id: queued.getId(), bundle: nil)
+                try? FileManager.default.removeItem(at: queuedDirectory)
+            }
+            try FileManager.default.createDirectory(at: queuedDirectory, withIntermediateDirectories: true)
+            try "<html>queued bundle</html>".write(to: queuedDirectory.appendingPathComponent("index.html"), atomically: true, encoding: .utf8)
+            XCTAssertTrue(updater.saveBundleInfo(id: queued.getId(), bundle: queued))
+            let directory = try updater.getBundleDirectory(id: bundle.getId())
+            updater.restoreResetState(.init(
+                currentBundlePath: directory.path,
+                fallbackBundleId: bundle.getId(),
+                nextBundleId: queued.getId()
+            ))
+
+            XCTAssertTrue(try startRetainedBundle(updater))
+
+            XCTAssertTrue(updater.getCurrentBundle().isBuiltin())
+            XCTAssertTrue(updater.getFallbackBundle().isBuiltin())
+            XCTAssertEqual(updater.getNextBundle()?.getId(), queued.getId())
+            XCTAssertTrue(updater.bundleExists(id: bundle.getId()))
+            XCTAssertEqual(updater.sentStatsActions, ["version_below_native", "app_launch_start"])
         }
     }
 

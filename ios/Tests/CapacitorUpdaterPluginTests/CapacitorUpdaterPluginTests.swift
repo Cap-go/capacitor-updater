@@ -2529,6 +2529,8 @@ class CapacitorUpdaterTests: XCTestCase {
         testPlugin.backgroundDownload()
 
         XCTAssertTrue(testPlugin.notifiedEventNames.contains("noNeedUpdate"))
+        // Retained like updateAvailable and appReady, so a listener attached after the check still sees it.
+        XCTAssertEqual(testPlugin.notifiedEventRetainValues["noNeedUpdate"], true)
         XCTAssertTrue(testPlugin.notifiedEventNames.contains("updateCheckResult"))
         XCTAssertFalse(testPlugin.notifiedEventNames.contains("downloadFailed"))
         XCTAssertFalse(noUpdateImplementation.sentStatsActions.contains("download_fail"))
@@ -2808,6 +2810,10 @@ class CapacitorUpdaterTests: XCTestCase {
         // Per-event listeners were removed in 9.0.0: one bridge call per event, always as updaterEvent.
         XCTAssertEqual(testPlugin.notifiedEvents.map { $0.name }, ["updaterEvent", "updaterEvent"])
         let events = testPlugin.notifiedEvents
+        guard events.count == 2 else {
+            XCTFail("Expected exactly two bridge events, got \(events.count)")
+            return
+        }
         XCTAssertEqual(events[0].data?["type"] as? String, "download")
         XCTAssertEqual((events[0].data?["data"] as? [String: Any])?["percent"] as? Int, 10)
         XCTAssertFalse(events[0].retain)
@@ -3161,6 +3167,20 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertEqual(testPlugin.reloadCalls, 0)
         XCTAssertEqual(implementation.currentBundleValue.getVersionName(), "1.0.0")
         assertDeferredBundleInstallsOnNextBackground(plugin: testPlugin, implementation: implementation, expectedBundleId: "downloaded-id")
+    }
+
+    /// Control for the expired case: without a splash timeout, `always` installs the download immediately.
+    func testUnexpiredAlwaysDownloadInstallsImmediately() throws {
+        let (testPlugin, implementation) = try makeSplashTimeoutPlugin(mode: "always")
+        defer { clearDelayStorage() }
+
+        testPlugin.backgroundDownload()
+
+        XCTAssertEqual(implementation.downloadCalls, 1)
+        XCTAssertEqual(implementation.stagePendingReloadCalls, 1)
+        XCTAssertEqual(testPlugin.reloadCalls, 1)
+        XCTAssertEqual(implementation.currentBundleValue.getVersionName(), "2.0.0")
+        XCTAssertNil(implementation.lastSetNextBundleId)
     }
 
     func testExpiredLaunchCachedBundleStaysDeferredAfterBackgroundAndForeground() throws {

@@ -66,6 +66,7 @@ public class CapacitorUpdaterUnitTest {
 
         private final List<String> notifiedEventNames = new java.util.concurrent.CopyOnWriteArrayList<>();
         private final Map<String, JSObject> notifiedEventPayloads = new java.util.concurrent.ConcurrentHashMap<>();
+        private final List<String> retainedEventNames = new java.util.concurrent.CopyOnWriteArrayList<>();
 
         @Override
         public void notifyListeners(String eventName, JSObject data) {
@@ -77,10 +78,17 @@ public class CapacitorUpdaterUnitTest {
         public void notifyListeners(String eventName, JSObject data, boolean retainUntilConsumed) {
             this.notifiedEventNames.add(eventName);
             this.notifiedEventPayloads.put(eventName, data);
+            if (retainUntilConsumed) {
+                this.retainedEventNames.add(eventName);
+            }
         }
 
         boolean hasNotifiedEvent(final String eventName) {
             return this.notifiedEventNames.contains(eventName);
+        }
+
+        boolean hasRetainedEvent(final String eventName) {
+            return this.retainedEventNames.contains(eventName);
         }
 
         JSObject getNotifiedEventPayload(final String eventName) {
@@ -8424,6 +8432,8 @@ public class CapacitorUpdaterUnitTest {
             invokeBackgroundDownload(plugin);
 
             assertTrue(plugin.hasNotifiedEvent("noNeedUpdate"));
+            // Retained like updateAvailable and appReady, so a listener attached after the check still sees it.
+            assertTrue(plugin.hasRetainedEvent("noNeedUpdate"));
             assertTrue(plugin.hasNotifiedEvent("updateCheckResult"));
             JSObject payload = plugin.getNotifiedEventPayload("updateCheckResult");
             assertNotNull(payload);

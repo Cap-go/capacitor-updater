@@ -5903,8 +5903,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
         if (!this.ownsBackgroundDownload(downloadContext)) {
             return false;
         }
-        // Admit delivery before another thread can replace this check's ownership.
-        this.notifyListeners(event, data, false);
+        // Admit delivery before another thread can replace this check's ownership. noNeedUpdate is retained like
+        // updateAvailable/appReady: the check can finish before the JS listener attaches.
+        this.notifyListeners(event, data, "noNeedUpdate".equals(event));
         return true;
     }
 

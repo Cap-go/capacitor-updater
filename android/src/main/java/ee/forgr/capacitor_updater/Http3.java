@@ -71,6 +71,18 @@ final class Http3 {
     }
 
     /**
+     * No response headers within the full header-wait budget, without an engine stall (a cold host still setting up
+     * its connection). Nothing reached the caller, so the download retries once on OkHttp, but HTTP/3 stays on for
+     * other downloads: a slow handshake to one host is not an engine failure.
+     */
+    static final class EngineHeaderTimeoutException extends SocketTimeoutException {
+
+        EngineHeaderTimeoutException(String message) {
+            super(message);
+        }
+    }
+
+    /**
      * How long the whole engine may stay silent, while downloads wait on it, before they move to OkHttp. A live
      * connection with requests in flight answers in a few round trips, far below this.
      */
@@ -238,6 +250,15 @@ final class Http3 {
                 Logger logger = DownloadService.logger();
                 if (logger != null) {
                     logger.warn("HttpEngine stalled, download moved to OkHttp: " + stall.getMessage());
+                }
+                Response response = chain.proceed(request);
+                logProtocol("OkHttp", response.protocol().toString(), request.url(), response.code());
+                return response;
+            } catch (EngineHeaderTimeoutException timeout) {
+                // Same recovery for a cold host that never answered, without suspending HTTP/3 for other downloads.
+                Logger logger = DownloadService.logger();
+                if (logger != null) {
+                    logger.warn("HttpEngine header timeout, download moved to OkHttp: " + timeout.getMessage());
                 }
                 Response response = chain.proceed(request);
                 logProtocol("OkHttp", response.protocol().toString(), request.url(), response.code());

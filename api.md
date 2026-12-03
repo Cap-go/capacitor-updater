@@ -923,9 +923,11 @@ such as a silent push notification asking the app to check for a Capgo
 bundle without reimplementing the update protocol in JavaScript.
 
 The promise resolves after the native background work has been queued, not
-after the update has been downloaded or installed. Listen to `updaterEvent`
-and its `updateAvailable`, `downloadComplete`, `downloadFailed`, and
-`noNeedUpdate` types for the final result.
+after the update has been downloaded or installed. Listen to `updaterEvent`:
+its `updateCheckResult` type classifies the check (`kind` with the backend
+error or message), including blocked and up-to-date results, which both
+emit `noNeedUpdate`. Use `updateAvailable`, `downloadComplete`,
+`downloadFailed`, and `noNeedUpdate` for download and activation progress.
 
 Native support is available on iOS and Android. On Web, this method returns
 a result with `status: 'unavailable'`. Native platforms also return

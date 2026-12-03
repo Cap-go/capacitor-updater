@@ -215,5 +215,6 @@ else
     EXISTING_PR="$(create_pr_and_capture_number "${GITHUB_REPOSITORY}" "$TARGET_BRANCH" "$SYNC_BRANCH" "chore: backport ${MAIN_VERSION} to ${TARGET_BRANCH}" "$PR_BODY")"
   fi
   add_labels_to_pr "${GITHUB_REPOSITORY}" "$EXISTING_PR" lts-backport automated || true
-  gh pr merge "$EXISTING_PR" --repo "${GITHUB_REPOSITORY}" --squash --auto >/dev/null 2>&1 || true
+  # A merge commit keeps the merged main commit as an ancestor, so the next run's "already merged" check skips it.
+  gh pr merge "$EXISTING_PR" --repo "${GITHUB_REPOSITORY}" --merge --auto >/dev/null 2>&1 || true
 fi

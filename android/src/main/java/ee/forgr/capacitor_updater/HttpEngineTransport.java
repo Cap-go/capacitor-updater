@@ -329,7 +329,10 @@ final class HttpEngineTransport implements Http3.Transport {
 
         @Override
         public void onRedirectReceived(@NonNull UrlRequest urlRequest, @NonNull UrlResponseInfo info, @NonNull String newLocationUrl) {
-            liveness.mark(currentHost);
+            // Same monitor as the stall check, so it never sees a host mark without the matching global mark.
+            synchronized (liveness) {
+                liveness.mark(currentHost);
+            }
             IOException error = Http3.redirectError(currentUrl, newLocationUrl);
             if (error != null) {
                 redirectError = error;
@@ -459,7 +462,8 @@ final class HttpEngineTransport implements Http3.Transport {
                 throw ((Failed) event).error;
             }
             cancel();
-            throw new SocketTimeoutException("HttpEngine timeout waiting for response headers from " + Http3.safeHost(url));
+            // No headers yet: the interceptor can still retry this request on OkHttp (see EngineHeaderTimeoutException).
+            throw new Http3.EngineHeaderTimeoutException("HttpEngine timeout waiting for response headers from " + Http3.safeHost(url));
         }
 
         InputStream bodyStream(int readTimeoutMs) {

@@ -1081,9 +1081,11 @@ export interface CapacitorUpdaterPlugin {
    * bundle without reimplementing the update protocol in JavaScript.
    *
    * The promise resolves after the native background work has been queued, not
-   * after the update has been downloaded or installed. Listen to `updaterEvent`
-   * and its `updateAvailable`, `downloadComplete`, `downloadFailed`, and
-   * `noNeedUpdate` types for the final result.
+   * after the update has been downloaded or installed. Listen to `updaterEvent`:
+   * its `updateCheckResult` type classifies the check (`kind` with the backend
+   * error or message), including blocked and up-to-date results, which both
+   * emit `noNeedUpdate`. Use `updateAvailable`, `downloadComplete`,
+   * `downloadFailed`, and `noNeedUpdate` for download and activation progress.
    *
    * Native support is available on iOS and Android. On Web, this method returns
    * a result with `status: 'unavailable'`. Native platforms also return
@@ -1935,6 +1937,10 @@ export interface BreakingAvailableEvent {
   /**
    * Version of the breaking update that the backend blocked for this native app.
    *
+   * This is the target version when the backend sends one. When the backend omits it,
+   * the native code can fall back to the current bundle version, so do not show this
+   * value as the required upgrade without checking that it differs from the running bundle.
+   *
    * @since 7.22.0
    */
   version: string;
@@ -2012,7 +2018,9 @@ export interface ChannelPrivateEvent {
  * Switch on `type` to get a typed `data`.
  *
  * - `download`: download progress of a bundle, from start to finish (`percent` between 0 and 100).
- * - `noNeedUpdate`: the update check found nothing to install.
+ * - `noNeedUpdate`: the update pipeline finished without a pending download; `data.bundle` is the current bundle.
+ *   It is not proof that no update existed (it also follows a blocked check and a background install).
+ *   Use `updateCheckResult.kind` for the backend's classification.
  * - `updateCheckResult`: classified result of an update check, before the updater decides whether to download.
  *   In the background update pipeline, `up_to_date` and `blocked` are emitted before `noNeedUpdate` and no
  *   `downloadFailed` follows. A `failed` result is emitted before `downloadFailed`, and native code sends an

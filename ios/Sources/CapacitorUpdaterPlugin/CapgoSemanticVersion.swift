@@ -81,6 +81,42 @@ public struct CapgoSemanticVersion: Comparable, Hashable, CustomStringConvertibl
         self.build = group(5)
     }
 
+    /// Compares only `MAJOR.MINOR.PATCH` of two version strings, with numeric components of any length
+    /// (no `Int` limit). Prerelease and build parts are ignored and missing minor/patch count as `0`.
+    /// Returns nil when either string does not match the version grammar.
+    static func compareNumericCore(_ lhs: String, _ rhs: String) -> ComparisonResult? {
+        guard let left = numericCore(lhs), let right = numericCore(rhs) else {
+            return nil
+        }
+        for (leftComponent, rightComponent) in zip(left, right) where leftComponent != rightComponent {
+            if leftComponent.count != rightComponent.count {
+                return leftComponent.count < rightComponent.count ? .orderedAscending : .orderedDescending
+            }
+            return leftComponent < rightComponent ? .orderedAscending : .orderedDescending
+        }
+        return .orderedSame
+    }
+
+    /// Major, minor and patch digit strings without leading zeros (missing components are "0").
+    private static func numericCore(_ string: String) -> [String]? {
+        guard let regex = Self.versionRegex else {
+            return nil
+        }
+        let nsString = string as NSString
+        guard let match = regex.firstMatch(in: string, options: [], range: NSRange(location: 0, length: nsString.length)),
+              match.numberOfRanges == 6 else {
+            return nil
+        }
+        return (1...3).map { index in
+            let range = match.range(at: index)
+            guard range.location != NSNotFound else {
+                return "0"
+            }
+            let digits = nsString.substring(with: range).drop { $0 == "0" }
+            return digits.isEmpty ? "0" : String(digits)
+        }
+    }
+
     public var description: String {
         var result = "\(major)"
         if let minor {
