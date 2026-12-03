@@ -221,6 +221,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     var allowSetDefaultChannel = true
     var persistDefaultChannelOnReinstall = true
     private var keepUrlPathAfterReload = false
+    /// Set while the notifyAppReady rollback reloads the fallback: the failed bundle's page may not exist there.
+    private var rollbackReloadInProgress = false
     private var backgroundWork: DispatchWorkItem?
     private var taskRunning = false
     private var periodCheckDelay = 0
@@ -270,6 +272,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     // A call from the previous page has no matching generation and must not mark the new bundle successful.
     private var readyGuardArmed = false
     private var readyGeneration = 0
+    /// Guards `readyGuardArmed` / `readyGeneration`, and makes a notifyAppReady acceptance and its setSuccess atomic
+    /// against `stageBundleForReload`. Held only briefly, never across a main-thread wait.
+    private let readyGuardLock = NSLock()
     private let semaphoreWaitTestingLock = NSLock()
     private var didEnterSemaphoreWaitForTesting = false
 
@@ -1865,7 +1870,14 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return false
         }
         self.armReadyGuard(webView: vc.webView)
-        if self.keepUrlPathAfterReload {
+        if self.keepUrlPathAfterReload,
+           self.rollbackReloadInProgress,
+           let currentURL = vc.webView?.url,
+           !Self.pagePathExists(currentURL.path, in: dest) {
+            // Rolling back from a failed bundle: open the fallback's entry page instead of a page it does not have.
+            logger.info("Rollback target has no \(currentURL.path), reloading its entry page")
+            vc.setServerBasePath(path: dest.path)
+        } else if self.keepUrlPathAfterReload {
             if let currentURL = vc.webView?.url {
                 capBridge.setServerBasePath(dest.path)
                 var urlComponents = URLComponents(url: capBridge.config.serverURL, resolvingAgainstBaseURL: false)!
@@ -1886,6 +1898,25 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             vc.setServerBasePath(path: dest.path)
         }
         return true
+    }
+
+    /// Whether a preserved URL path names a page of the bundle at `root`: the root, a file, or a folder with an
+    /// index.html. Paths that escape the bundle never exist.
+    static func pagePathExists(_ urlPath: String, in root: URL) -> Bool {
+        let relative = urlPath.drop(while: { $0 == "/" })
+        if relative.isEmpty {
+            return true
+        }
+        if relative.split(separator: "/").contains("..") {
+            return false
+        }
+        let fileManager = FileManager.default
+        var isDirectory: ObjCBool = false
+        let candidate = root.appendingPathComponent(String(relative))
+        if fileManager.fileExists(atPath: candidate.path, isDirectory: &isDirectory) {
+            return !isDirectory.boolValue || fileManager.fileExists(atPath: candidate.appendingPathComponent("index.html").path)
+        }
+        return false
     }
 
     func restoreLiveBundleStateAfterFailedReload() {
@@ -1970,7 +2001,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 self.implementation.prepareResetStateForTransition()
                 didApplyPendingBundle = true
             } else {
-                didApplyPendingBundle = self.implementation.stagePendingReload(bundle: next)
+                didApplyPendingBundle = self.stageBundleForReload { self.implementation.stagePendingReload(bundle: next) }
             }
             if didApplyPendingBundle && self._reload() {
                 if next.isBuiltin() {
@@ -2012,7 +2043,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         let previousState = self.implementation.captureResetState()
         let previousBundleName = self.implementation.getCurrentBundle().getVersionName()
 
-        guard self.implementation.stagePendingReload(bundle: next) else {
+        guard self.stageBundleForReload({ self.implementation.stagePendingReload(bundle: next) }) else {
             self.implementation.restoreResetState(previousState)
             logger.error("Direct update failed to stage downloaded bundle: \(next.toString())")
             return false
@@ -2051,7 +2082,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             call.reject("Set called without id")
             return
         }
-        let res = implementation.set(id: id)
+        let res = self.stageBundleForReload { implementation.set(id: id) }
         logger.info("Set active bundle: \(id)")
         if !res {
             logger.info("Bundle successfully set to: \(id) ")
@@ -3546,6 +3577,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     private func armReadyGuard(webView: WKWebView?) {
+        readyGuardLock.lock()
+        defer { readyGuardLock.unlock() }
         let generation = self.readyGeneration + 1
         guard let webView else {
             logger.warn("Cannot stamp notifyAppReady generation without a webview")
@@ -3562,6 +3595,47 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         self.readyGuardArmed = true
     }
 
+    /// Runs `stage`, which changes the stored current bundle before a reload, after invalidating the readiness
+    /// generation: a notifyAppReady from a document loaded before the change (even one that was never stamped) can no
+    /// longer mark the staged bundle successful. When staging fails no document was dispatched, so the previous
+    /// generation is restored and the live page can still report ready. Same as Android `stageBundleForReload`.
+    func stageBundleForReload(_ stage: () -> Bool) -> Bool {
+        readyGuardLock.lock()
+        let previousGeneration = self.readyGeneration
+        let previousGuardArmed = self.readyGuardArmed
+        let invalidatedGeneration = previousGeneration + 1
+        self.readyGeneration = invalidatedGeneration
+        self.readyGuardArmed = true
+        readyGuardLock.unlock()
+        let staged = stage()
+        if !staged {
+            readyGuardLock.lock()
+            if self.readyGeneration == invalidatedGeneration {
+                self.readyGeneration = previousGeneration
+                self.readyGuardArmed = previousGuardArmed
+            }
+            readyGuardLock.unlock()
+        }
+        return staged
+    }
+
+    /// Test hook: whether a notifyAppReady carrying `reportedGeneration` would be accepted now.
+    func acceptsReadyGenerationForTesting(_ reportedGeneration: Int?) -> Bool {
+        readyGuardLock.lock()
+        defer { readyGuardLock.unlock() }
+        return CapacitorUpdaterPlugin.shouldAcceptReadyCall(
+            guardArmed: self.readyGuardArmed,
+            expectedGeneration: self.readyGeneration,
+            reportedGeneration: reportedGeneration
+        )
+    }
+
+    var readyGenerationForTesting: Int {
+        readyGuardLock.lock()
+        defer { readyGuardLock.unlock() }
+        return self.readyGeneration
+    }
+
     private func reportedReadyGeneration(_ call: CAPPluginCall) -> Int? {
         if let generation = call.getInt("loadGeneration") {
             return generation
@@ -3573,6 +3647,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return nil
     }
 
+    /// Callers hold `readyGuardLock`.
     private func acceptsReadyCall(_ call: CAPPluginCall) -> Bool {
         let reported = self.readyGuardArmed ? self.reportedReadyGeneration(call) : nil
         return CapacitorUpdaterPlugin.shouldAcceptReadyCall(
@@ -3583,7 +3658,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     @objc func notifyAppReady(_ call: CAPPluginCall) {
+        // Acceptance and setSuccess are atomic against staging: the bundle marked ready is the one the
+        // accepted document was loaded for.
+        readyGuardLock.lock()
         if !self.acceptsReadyCall(call) {
+            readyGuardLock.unlock()
             logger.info("Ignoring notifyAppReady from a page that is no longer current")
             call.resolve(["bundle": self.implementation.getCurrentBundle().toJSON()])
             return
@@ -3591,6 +3670,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         self.semaphoreDown()
         let bundle = self.implementation.getCurrentBundle()
         self.implementation.setSuccess(bundle: bundle, autoDeletePrevious: self.autoDeletePrevious)
+        readyGuardLock.unlock()
         self.reportAppLaunchReady(bundle)
         logger.info("Current bundle loaded successfully. [notifyAppReady was called] \(bundle.toString())")
         self.clearIncomingPreviewTransition()
@@ -3716,7 +3796,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             self.implementation.sendStats(action: "update_fail", versionName: current.getVersionName())
             self.implementation.setError(bundle: current)
             self.markWebsiteVersionFailed(current.getVersionName())
+            self.rollbackReloadInProgress = true
             _ = self.performReset(toLastSuccessful: true, usePendingBundle: false, isInternal: true)
+            self.rollbackReloadInProgress = false
             if self.autoDeleteFailed && !current.isBuiltin() {
                 let failedId = current.getId()
                 logger.info("Deleting failing bundle: \(current.toString())")
@@ -3752,6 +3834,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     func endBackGroundTask() {
+        // Website mode never registers the shared assertion (each attempt owns one): nothing to end then.
+        guard self.backgroundTaskID != UIBackgroundTaskIdentifier.invalid else {
+            return
+        }
         UIApplication.shared.endBackgroundTask(self.backgroundTaskID)
         self.backgroundTaskID = UIBackgroundTaskIdentifier.invalid
     }
@@ -4895,16 +4981,16 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
         let liveUrl = getConfig().getString("websiteLiveUrl", WebsiteModeUpdater.defaultWebsiteLiveUrl)
-        let updater = WebsiteModeUpdater(websiteLiveUrl: liveUrl, fetcher: { [weak self] url, bypassCache in
+        let updater = WebsiteModeUpdater(websiteLiveUrl: liveUrl, limitedFetcher: { [weak self] url, bypassCache, maxBytes in
             guard let self else {
                 throw WebsiteModeUpdater.WebsiteModeError.failed("Plugin released")
             }
-            return try self.websiteFetch(url, bypassCache: bypassCache)
+            return try self.websiteFetch(url, bypassCache: bypassCache, maxBytes: maxBytes)
         })
         updater.log = { [weak self] message in self?.logger.info(message) }
         self.websiteModeUpdater = updater
         logger.info("Website mode enabled, live check via: \(updater.websiteLiveUrl)")
-        self.applyWebsiteModeTelemetry(capgoMode: updater.lastKnownModeIsCapgo)
+        self.applyWebsiteModeTelemetry(capgoMode: updater.isLastKnownModeCapgo(appId: implementation.appId))
     }
 
     /// A website bundle is the customer's plain website and never calls notifyAppReady(). Observe the
@@ -4959,7 +5045,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
     /// Runtime setStatsUrl / setChannelUrl keep the website-mode gate and survive a later switch to Capgo mode.
     private func effectiveTelemetryUrl(_ url: String) -> String {
-        Self.websiteTelemetryUrl(url, websiteMode: self.websiteMode, capgoMode: self.websiteModeUpdater?.lastKnownModeIsCapgo ?? false)
+        Self.websiteTelemetryUrl(
+            url,
+            websiteMode: self.websiteMode,
+            capgoMode: self.websiteModeUpdater?.isLastKnownModeCapgo(appId: implementation.appId) ?? false
+        )
     }
 
     /// Website mode never talks to stats or channel endpoints, unless the backend switched the app to full Capgo.
@@ -5005,7 +5095,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
     /// Plain GET (no cookies, same-origin redirects only). Website files send no-cache; the live check
     /// sends no cache header so its device independent answer can be served from the edge cache.
-    private func websiteFetch(_ url: URL, bypassCache: Bool) throws -> WebsiteModeUpdater.FetchResponse {
+    /// `maxBytes` caps this body (e.g. the remaining crawl budget): a larger one fails with `assetTooLarge`.
+    private func websiteFetch(_ url: URL, bypassCache: Bool, maxBytes: Int) throws -> WebsiteModeUpdater.FetchResponse {
         // Same rule as every other updater request: with httpsOnly (default) plain http is refused,
         // including a loopback websiteLiveUrl. Redirects stay same-origin, so they keep the https scheme.
         if let schemeError = implementation.checkAllowedScheme(url) {
@@ -5026,7 +5117,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         var urlResponse: URLResponse?
         var responseError: Error?
         let task = websiteSession.dataTask(with: request)
-        websiteFetchDelegate.register(task) { data, response, error in
+        websiteFetchDelegate.register(task, maxBytes: maxBytes) { data, response, error in
             responseData = data
             urlResponse = response
             responseError = error
@@ -5049,13 +5140,14 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             throw WebsiteModeUpdater.WebsiteModeError.failed("Cross-origin redirect to \(finalUrl.host ?? "unknown host")")
         }
         let data = responseData ?? Data()
-        if data.count > WebsiteModeUpdater.maxAssetBytes {
-            throw WebsiteModeUpdater.WebsiteModeError.failed("Asset too large")
+        if data.count > maxBytes {
+            throw WebsiteModeUpdater.WebsiteModeError.assetTooLarge(receivedBytes: data.count)
         }
         return WebsiteModeUpdater.FetchResponse(
             statusCode: http.statusCode,
             data: data,
-            contentType: (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+            contentType: (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased(),
+            finalUrl: http.url
         )
     }
 
@@ -5076,7 +5168,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         downloadAttempt &+= 1
         // The splashscreen timeout generation is captured at admission, so a crawl that outlives
         // the timeout stays deferred even if a later lifecycle event resets the timeout flag.
-        let check = WebsiteCheck(attempt: downloadAttempt, timeoutGeneration: self.getSplashscreenTimeoutGeneration())
+        let check = WebsiteCheck(
+            attempt: downloadAttempt,
+            timeoutGeneration: self.getSplashscreenTimeoutGeneration(),
+            appId: implementation.appId
+        )
         downloadLock.unlock()
         self.runBackgroundDownloadWork {
             check.beginBackgroundTask()
@@ -5084,23 +5180,21 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
-    /// One website check attempt. It owns its UIKit background task, so a check that outlived the
-    /// download timeout still ends its own assertion when a newer check took over the download slot.
-    private final class WebsiteCheck {
-        let attempt: UInt64
-        let timeoutGeneration: Int
+    /// A UIKit background assertion owned by one update attempt, so an attempt that outlived the download timeout
+    /// still ends its own assertion (on completion or expiration) when a newer attempt took over the download slot.
+    final class AttemptBackgroundTask {
+        private let name: String
         private let taskLock = NSLock()
         private var taskID = UIBackgroundTaskIdentifier.invalid
 
-        init(attempt: UInt64, timeoutGeneration: Int) {
-            self.attempt = attempt
-            self.timeoutGeneration = timeoutGeneration
+        init(name: String) {
+            self.name = name
         }
 
-        func beginBackgroundTask() {
+        func begin() {
             let register = {
-                let id = UIApplication.shared.beginBackgroundTask(withName: "Website update check") { [weak self] in
-                    self?.endBackgroundTask()
+                let id = UIApplication.shared.beginBackgroundTask(withName: self.name) { [weak self] in
+                    self?.end()
                 }
                 self.taskLock.lock()
                 self.taskID = id
@@ -5114,7 +5208,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
 
         /// Idempotent: completion and expiration both call it, the assertion is ended once.
-        func endBackgroundTask() {
+        func end() {
             taskLock.lock()
             let id = taskID
             taskID = .invalid
@@ -5122,6 +5216,30 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             if id != .invalid {
                 UIApplication.shared.endBackgroundTask(id)
             }
+        }
+    }
+
+    /// One website check attempt. It owns its UIKit background task, so a check that outlived the
+    /// download timeout still ends its own assertion when a newer check took over the download slot.
+    private final class WebsiteCheck {
+        let attempt: UInt64
+        let timeoutGeneration: Int
+        /// App ID the live check asks about: its throttle state, mode and crawl all belong to it.
+        let appId: String
+        private let backgroundTask = AttemptBackgroundTask(name: "Website update check")
+
+        init(attempt: UInt64, timeoutGeneration: Int, appId: String) {
+            self.attempt = attempt
+            self.timeoutGeneration = timeoutGeneration
+            self.appId = appId
+        }
+
+        func beginBackgroundTask() {
+            backgroundTask.begin()
+        }
+
+        func endBackgroundTask() {
+            backgroundTask.end()
         }
     }
 
@@ -5203,9 +5321,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-        if updater.isThrottled(nowMs: nowMs) {
+        if updater.isThrottled(nowMs: nowMs, appId: check.appId) {
             // Apps moved to full Capgo keep their classic checks between live checks.
-            if updater.lastKnownModeIsCapgo {
+            if updater.isLastKnownModeCapgo(appId: check.appId) {
                 self.handOffWebsiteCheckToClassic(check)
                 return
             }
@@ -5222,7 +5340,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
         let live: WebsiteModeUpdater.LiveResponse
         do {
-            live = try updater.fetchLiveResponse(appId: implementation.appId)
+            live = try updater.fetchLiveResponse(appId: check.appId)
         } catch {
             logger.error("Website live check failed: \(error.localizedDescription)")
             self.endWebsiteCheck(
@@ -5236,13 +5354,28 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         // A check superseded while waiting on the live endpoint must not record its answer or flip the
         // telemetry endpoints over the newer check's result.
+        var appIdChanged = false
         let committed = self.withWebsiteCheckOwnership(check) {
-            updater.recordCheck(nowMs: nowMs, response: live)
-            self.applyWebsiteModeTelemetry(capgoMode: live.isCapgoMode)
+            updater.recordCheck(nowMs: nowMs, response: live, appId: check.appId)
+            appIdChanged = self.websiteCheckAppIdChanged(check)
+            if !appIdChanged {
+                self.applyWebsiteModeTelemetry(capgoMode: live.isCapgoMode)
+            }
         }
         guard committed else {
             logger.info("Website live response ignored, a newer check owns the update state")
             check.endBackgroundTask()
+            return
+        }
+        if appIdChanged {
+            logger.info("Website live response ignored, the app ID changed during the check")
+            self.endWebsiteCheck(
+                check,
+                msg: "Website check app ID changed",
+                latestVersionName: current.getVersionName(),
+                current: current,
+                error: false
+            )
             return
         }
 
@@ -5302,8 +5435,15 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private func downloadAndApplyWebsite(_ check: WebsiteCheck, updater: WebsiteModeUpdater, websiteUrl: URL, downloadBase: URL?, current: BundleInfo) {
         var version = current.getVersionName()
         var tempDir: URL?
+        // Stops a crawl before its next fetch once a newer check took the download slot or the app ID changed.
+        let isCancelled: () -> Bool = { [weak self] in
+            guard let self else {
+                return true
+            }
+            return !self.ownsWebsiteCheck(check) || self.websiteCheckAppIdChanged(check)
+        }
         do {
-            let entryHtml = try updater.fetchEntryHtml(websiteUrl: websiteUrl, downloadBase: downloadBase)
+            let entryHtml = try updater.fetchEntryHtml(websiteUrl: websiteUrl, downloadBase: downloadBase, isCancelled: isCancelled)
             // The launch cleanup sweeps capgo_unzip_* folders: never create one before it finishes.
             try self.waitForCleanupIfNeeded()
             let temp = try self.implementation.createWebsiteTempDir()
@@ -5318,21 +5458,25 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 downloaded: Date(),
                 checksum: ""
             )
-            self.notifyWebsiteDownload(downloading, percent: 0)
+            // Progress goes through the ownership-guarded dispatch: a superseded crawl reports nothing.
+            self.notifyWebsiteDownload(check, downloading, percent: 0)
             let crawl = try updater.downloadWebsite(
                 entryHtml: entryHtml,
                 websiteUrl: websiteUrl,
                 downloadBase: downloadBase,
                 targetDir: temp,
                 progress: { [weak self] percent in
-                    self?.notifyWebsiteDownload(downloading, percent: percent)
-                }
+                    self?.notifyWebsiteDownload(check, downloading, percent: percent)
+                },
+                isCancelled: isCancelled
             )
             version = WebsiteModeUpdater.versionForWebsite(websiteUrl, entryHtml: entryHtml, fileDigests: crawl.fileDigests)
             if updater.isFailedVersion(version) {
                 logger.info("Website version previously failed, skipping: \(version)")
                 self.implementation.discardWebsiteTempDir(temp)
                 tempDir = nil
+                // The progress stream under the reserved id still ends at 100; no downloadComplete, nothing installable.
+                self.notifyWebsiteDownload(check, downloading, percent: 100)
                 self.endWebsiteCheck(
                     check,
                     msg: "Website version previously failed",
@@ -5348,6 +5492,14 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 logger.info("Website is up to date: \(version)")
                 self.implementation.discardWebsiteTempDir(temp)
                 tempDir = nil
+                _ = self.withWebsiteCheckOwnership(check) {
+                    // An older website bundle queued behind a delay condition must not install over the version
+                    // the website serves now. Manually queued bundles are kept.
+                    if !self.websiteCheckAppIdChanged(check) {
+                        self.implementation.clearQueuedWebsiteBundle(except: active.getId())
+                    }
+                }
+                self.notifyWebsiteDownload(check, downloading, percent: 100)
                 self.endWebsiteCheck(
                     check,
                     msg: "No need to update",
@@ -5366,16 +5518,22 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 return
             }
             var target: BundleInfo?
+            var appIdChanged = false
             // Promotion and its downloadComplete event are committed only while this check owns the slot:
             // a superseded crawl discards its staging folder instead of publishing a bundle.
             let promoted = try self.withWebsiteCheckOwnership(check) {
+                // The live response that allowed this crawl was for another app ID: never install it.
+                appIdChanged = self.websiteCheckAppIdChanged(check)
+                if appIdChanged {
+                    return
+                }
                 target = self.implementation.getBundleInfoByVersionName(version: version)
                 if target == nil || target!.isErrorStatus() || !self.implementation.canSet(bundle: target!) {
                     logger.info("New website version found: \(version). Installing from website crawl.")
                     let installed = try self.implementation.installWebsiteBundle(tempDir: temp, version: version, id: reservedId)
                     target = installed
                     tempDir = nil
-                    self.notifyWebsiteDownload(installed, percent: 100)
+                    self.notifyListenersOnMain("download", data: ["percent": 100, "bundle": installed.toJSON()])
                     logger.info("Website version \(version) downloaded (\(crawl.fileCount) files)")
                 } else {
                     logger.info("Website version already downloaded: \(version)")
@@ -5383,7 +5541,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     tempDir = nil
                     // Finish the progress stream reported under the reserved id; downloadComplete then names
                     // the cached bundle, which is the one that can be installed.
-                    self.notifyWebsiteDownload(downloading, percent: 100)
+                    self.notifyListenersOnMain("download", data: ["percent": 100, "bundle": downloading.toJSON()])
                 }
                 if let bundle = target {
                     self.notifyListenersOnMain("downloadComplete", data: ["bundle": bundle.toJSON()])
@@ -5396,10 +5554,37 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 check.endBackgroundTask()
                 return
             }
+            if appIdChanged {
+                logger.info("Website crawl discarded, the app ID changed during the check: \(version)")
+                self.implementation.discardWebsiteTempDir(temp)
+                tempDir = nil
+                self.endWebsiteCheck(
+                    check,
+                    msg: "Website check app ID changed",
+                    latestVersionName: version,
+                    current: current,
+                    error: false
+                )
+                return
+            }
             guard let bundle = target else {
                 throw WebsiteModeUpdater.WebsiteModeError.failed("Website bundle missing after download")
             }
             self.applyWebsiteBundle(check, bundle, current: active)
+        } catch WebsiteModeUpdater.WebsiteModeError.cancelled {
+            // Superseded (or the app ID changed): drop this attempt's staging folder. The owner-guarded end emits
+            // nothing for a superseded crawl and only ends this attempt's own background task.
+            logger.info("Website crawl cancelled")
+            if let tempDir {
+                self.implementation.discardWebsiteTempDir(tempDir)
+            }
+            self.endWebsiteCheck(
+                check,
+                msg: "Website check cancelled",
+                latestVersionName: version,
+                current: current,
+                error: false
+            )
         } catch {
             logger.error("Website download failed: \(error.localizedDescription)")
             if let tempDir {
@@ -5415,8 +5600,16 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
-    private func notifyWebsiteDownload(_ bundle: BundleInfo, percent: Int) {
-        self.notifyListenersOnMain("download", data: ["percent": percent, "bundle": bundle.toJSON()])
+    /// Owner-guarded: a crawl superseded by a newer check emits no progress.
+    private func notifyWebsiteDownload(_ check: WebsiteCheck, _ bundle: BundleInfo, percent: Int) {
+        _ = self.withWebsiteCheckOwnership(check) {
+            self.notifyListenersOnMain("download", data: ["percent": percent, "bundle": bundle.toJSON()])
+        }
+    }
+
+    /// True once `setAppId` moved away from the app ID this check's live response was for.
+    private func websiteCheckAppIdChanged(_ check: WebsiteCheck) -> Bool {
+        implementation.appId != check.appId
     }
 
     /// Website mode applies updates directly through the regular set/reload path, with the classic
@@ -5448,6 +5641,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private func applyWebsiteBundleLocked(_ check: WebsiteCheck, _ target: BundleInfo, current: BundleInfo) {
         let version = target.getVersionName()
         if self.websiteCheckWasSuperseded(check, version) {
+            return
+        }
+        if self.websiteCheckAppIdChanged(check) {
+            // The bundle stays cached; it is only not applied for an app ID it was not checked for.
+            logger.info("Website update not applied, the app ID changed during the check: \(version)")
+            self.endWebsiteCheck(check, msg: "Website check app ID changed", latestVersionName: version, current: current, error: false)
             return
         }
         if self.shouldBlockAutoUpdateForPreviewSession() {
@@ -5485,7 +5684,18 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         // A cached website bundle (autoDeletePrevious: false) may already be SUCCESS from an earlier run, and
         // the stored status may have changed since `target` was read. Always re-arm it from the stored state and
         // activate that PENDING snapshot so the appReady rollback still applies.
-        let activation = self.implementation.markWebsiteBundlePending(id: target.getId())
+        guard let activation = self.implementation.markWebsiteBundlePending(id: target.getId()) else {
+            // Deleted, being deleted or failed since the crawl: never activate (or re-arm) it.
+            logger.info("Website bundle is no longer available, update not applied: \(version)")
+            self.endWebsiteCheck(
+                check,
+                msg: "Website update could not be applied",
+                latestVersionName: version,
+                current: self.implementation.getCurrentBundle(),
+                error: false
+            )
+            return
+        }
         if self.applyDownloadedBundleForDirectUpdate(activation) {
             self.notifyBundleSet(activation)
             self.endWebsiteCheck(
@@ -5522,12 +5732,14 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
         self.notifyListenersOnMain("updateAvailable", data: ["bundle": target.toJSON()])
+        // An update was found and queued: like onlyDownload, this is not a "no need to update" outcome.
         self.endWebsiteCheck(
             check,
             msg: "Website update will install next background",
             latestVersionName: version,
             current: current,
-            error: false
+            error: false,
+            notifyNoNeedUpdate: false
         )
     }
 
@@ -5579,12 +5791,22 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
 
+        // A classic attempt handed off by a website check holds its own UIKit assertion: an attempt that outlives the
+        // slot timeout must neither lose its assertion to, nor end, the one of a newer handed-off attempt. It is
+        // ended when this attempt finishes or expires, whether or not it still owns the slot. Classic-only apps keep
+        // the shared assertion.
+        let attemptTask: AttemptBackgroundTask? = classicOwner == nil ? nil : AttemptBackgroundTask(name: "Finish Download Tasks")
         self.runBackgroundDownloadWork {
+            defer { attemptTask?.end() }
             if self.shouldBlockAutoUpdateForPreviewSession() {
                 self.clearDownloadInProgressState(ownerAttempt: classicOwner)
                 return
             }
-            self.beginDownloadBackgroundTask()
+            if let attemptTask {
+                attemptTask.begin()
+            } else {
+                self.beginDownloadBackgroundTask()
+            }
             self.logger.info("Check for update via \(self.updateUrl)")
             let res = self.implementation.getLatest(url: url, channel: nil)
             var current = self.implementation.getCurrentBundle()
@@ -5978,7 +6200,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         if next != nil && !next!.isErrorStatus() && next!.getVersionName() != current.getVersionName() {
             logger.info("Next bundle is: \(next!.toString())")
             let resetState = self.implementation.captureResetState()
-            guard self.implementation.set(bundle: next!) else {
+            guard let nextBundle = next, self.stageBundleForReload({ self.implementation.set(bundle: nextBundle) }) else {
                 logger.error("Update to bundle: \(next!.toString()) Failed!")
                 return false
             }
@@ -6224,6 +6446,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
         implementation.appId = appId
+        if let updater = self.websiteModeUpdater {
+            // The remembered website/capgo mode belongs to the previous app ID.
+            self.applyWebsiteModeTelemetry(capgoMode: updater.isLastKnownModeCapgo(appId: appId))
+        }
         call.resolve()
     }
 

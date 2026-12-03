@@ -3479,8 +3479,23 @@ import UIKit
     }
 
     /// Re-arms a reused website bundle so the appReady rollback check applies to its next activation.
-    /// Returns the stored bundle as it is after the change.
-    func markWebsiteBundlePending(id: String) -> BundleInfo {
+    /// Returns the stored bundle as it is after the change, or nil without changing anything when the bundle can no
+    /// longer be activated: deleted, being deleted, failed, or its files are missing. Validation and re-arming run
+    /// under the delete lock, so a concurrent `delete` cannot be undone by this call.
+    func markWebsiteBundlePending(id: String) -> BundleInfo? {
+        self.deleteLock.lock()
+        defer { self.deleteLock.unlock() }
+        guard self.hasStoredBundleInfo(id: id), !self.getPendingDeleteIds().contains(id) else {
+            return nil
+        }
+        let stored = self.getBundleInfo(id: id)
+        if stored.isDeleted() || stored.isDeleting() || stored.isErrorStatus() {
+            return nil
+        }
+        guard let folder = try? self.getBundleDirectory(id: id),
+              FileManager.default.fileExists(atPath: folder.appendingPathComponent("index.html").path) else {
+            return nil
+        }
         self.setBundleStatus(id: id, status: BundleStatus.PENDING)
         return self.getBundleInfo(id: id)
     }
@@ -4539,6 +4554,20 @@ import UIKit
             return false
         }
         logger?.info("Next bundle \(next.getId()) is already the current bundle. Clearing next.")
+        _ = self.setNextBundle(next: Optional<String>.none)
+        return true
+    }
+
+    /// Clears the queued next bundle when it is a website-mode bundle (`web-*`) other than `keepId`: the website now
+    /// serves the running version, so an older crawl queued behind a delay condition must not install later.
+    /// Manually queued (non-website) bundles are preserved.
+    @discardableResult
+    func clearQueuedWebsiteBundle(except keepId: String) -> Bool {
+        guard let next = self.getNextBundle(), !next.isUnknown(), next.getId() != keepId,
+              WebsiteModeUpdater.isWebsiteVersion(next.getVersionName()) else {
+            return false
+        }
+        logger?.info("Queued website bundle \(next.getId()) is outdated, the website serves the running version. Clearing next.")
         _ = self.setNextBundle(next: Optional<String>.none)
         return true
     }

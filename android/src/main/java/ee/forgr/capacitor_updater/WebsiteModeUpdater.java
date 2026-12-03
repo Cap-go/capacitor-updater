@@ -33,6 +33,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -67,6 +68,8 @@ final class WebsiteModeUpdater {
     static final String PREF_LAST_CHECK_MS = "CapacitorUpdater.websiteMode.lastCheckMs";
     static final String PREF_CHECK_INTERVAL_MS = "CapacitorUpdater.websiteMode.checkIntervalMs";
     static final String PREF_LAST_MODE = "CapacitorUpdater.websiteMode.lastMode";
+    /** App ID the stored throttle interval and mode were recorded for: another app ID is never throttled by them. */
+    static final String PREF_LAST_APP_ID = "CapacitorUpdater.websiteMode.lastAppId";
     static final String PREF_FAILED_VERSIONS = "CapacitorUpdater.websiteMode.failedVersions";
 
     static final String MODE_WEBSITE = "website";
@@ -76,24 +79,42 @@ final class WebsiteModeUpdater {
      * href is only taken from {@code <link>} elements (stylesheets, icons, manifest, preloads) and SVG
      * {@code <use>}/{@code <image>} (sprites, also {@code xlink:href}): {@code <a href>} is navigation,
      * handled separately by {@link #PAGE_LINK_PATTERN}.
+     * Unquoted attribute values ({@code <script src=/main.js>}) are valid HTML: they end at whitespace or
+     * {@code >} and are only matched inside a start tag, with the attribute name after whitespace, so script
+     * code such as {@code el.src=x} is not taken for markup.
      */
+    private static final String UNQUOTED_VALUE = "([^\\s\"'=<>`]+)";
     private static final String[] MARKUP_PATTERNS = new String[] {
         "src\\s*=\\s*[\"']([^\"']+)[\"']",
         "<link\\b[^>]*?\\bhref\\s*=\\s*[\"']([^\"']+)[\"']",
         "srcset\\s*=\\s*[\"']([^\"']+)[\"']",
         "url\\(\\s*[\"']?([^\"')]+)[\"']?\\s*\\)",
         "@import\\s+[\"']([^\"']+)[\"']",
-        "<(?:use|image|feimage)\\b[^>]*?\\bhref\\s*=\\s*[\"']([^\"']+)[\"']"
+        "<(?:use|image|feimage)\\b[^>]*?\\bhref\\s*=\\s*[\"']([^\"']+)[\"']",
+        "<[a-z][^>]*?\\ssrc\\s*=\\s*" + UNQUOTED_VALUE,
+        "<link\\b[^>]*?\\bhref\\s*=\\s*" + UNQUOTED_VALUE,
+        "<[a-z][^>]*?\\ssrcset\\s*=\\s*" + UNQUOTED_VALUE,
+        "<(?:use|image|feimage)\\b[^>]*?\\bhref\\s*=\\s*" + UNQUOTED_VALUE
     };
     private static final Pattern SRCSET_PATTERN = Pattern.compile(MARKUP_PATTERNS[2], Pattern.CASE_INSENSITIVE);
+    private static final Pattern UNQUOTED_SRCSET_PATTERN = Pattern.compile(MARKUP_PATTERNS[8], Pattern.CASE_INSENSITIVE);
     private static final Pattern[] COMPILED_MARKUP_PATTERNS = new Pattern[] {
         Pattern.compile(MARKUP_PATTERNS[0], Pattern.CASE_INSENSITIVE),
         Pattern.compile(MARKUP_PATTERNS[1], Pattern.CASE_INSENSITIVE),
         SRCSET_PATTERN,
         Pattern.compile(MARKUP_PATTERNS[3], Pattern.CASE_INSENSITIVE),
         Pattern.compile(MARKUP_PATTERNS[4], Pattern.CASE_INSENSITIVE),
-        Pattern.compile(MARKUP_PATTERNS[5], Pattern.CASE_INSENSITIVE)
+        Pattern.compile(MARKUP_PATTERNS[5], Pattern.CASE_INSENSITIVE),
+        Pattern.compile(MARKUP_PATTERNS[6], Pattern.CASE_INSENSITIVE),
+        Pattern.compile(MARKUP_PATTERNS[7], Pattern.CASE_INSENSITIVE),
+        UNQUOTED_SRCSET_PATTERN,
+        Pattern.compile(MARKUP_PATTERNS[9], Pattern.CASE_INSENSITIVE)
     };
+
+    private static boolean isSrcsetPattern(final Pattern pattern) {
+        return pattern == SRCSET_PATTERN || pattern == UNQUOTED_SRCSET_PATTERN;
+    }
+
     /**
      * {@code <a href>}/{@code <area href>} of the entry HTML: same-origin static pages (.html/.htm) are
      * bundled best effort so multi-page sites keep working offline. SPA routes (no extension) are not files.
@@ -196,11 +217,21 @@ final class WebsiteModeUpdater {
         final int statusCode;
         final byte[] data;
         final String contentType;
+        /**
+         * URL that answered after same-origin redirects (the transport URL, so under download_base_url when one
+         * is used), or null when unknown / not redirected. Relative refs inside the body resolve against it.
+         */
+        final URL finalUrl;
 
         FetchResponse(final int statusCode, final byte[] data, final String contentType) {
+            this(statusCode, data, contentType, null);
+        }
+
+        FetchResponse(final int statusCode, final byte[] data, final String contentType, final URL finalUrl) {
             this.statusCode = statusCode;
             this.data = data == null ? new byte[0] : data;
             this.contentType = contentType == null ? "" : contentType.toLowerCase(Locale.ROOT);
+            this.finalUrl = finalUrl;
         }
 
         boolean isSuccess() {
@@ -214,6 +245,16 @@ final class WebsiteModeUpdater {
          *     live check, whose answer may come from the edge cache but never from a device cache
          */
         FetchResponse fetch(URL url, boolean bypassCache) throws IOException;
+
+        /**
+         * Same as {@link #fetch(URL, boolean)}, but a body larger than {@code maxBytes} must be rejected before it is
+         * buffered: from its declared Content-Length, or while streaming an undeclared body, with a
+         * {@link TransferException} marked {@link TransferException#tooLarge}. The crawl passes
+         * min(remaining crawl budget, per-file limit). The default ignores the limit (the crawl still checks it).
+         */
+        default FetchResponse fetch(URL url, boolean bypassCache, long maxBytes) throws IOException {
+            return fetch(url, bypassCache);
+        }
     }
 
     /** Minimal persistent key-value store so the logic stays testable on the JVM. */
@@ -265,63 +306,98 @@ final class WebsiteModeUpdater {
     static final class TransferException extends IOException {
 
         final long receivedBytes;
+        /** The body was larger than the requested limit (declared or streamed). */
+        final boolean tooLarge;
 
         TransferException(final String message, final long receivedBytes) {
+            this(message, receivedBytes, false);
+        }
+
+        TransferException(final String message, final long receivedBytes, final boolean tooLarge) {
             super(message);
             this.receivedBytes = receivedBytes;
+            this.tooLarge = tooLarge;
+        }
+    }
+
+    /** Thrown when the attempt-scoped cancellation check of a download returns true. */
+    static final class CancelledException extends IOException {
+
+        CancelledException() {
+            super("Website download cancelled");
+        }
+    }
+
+    private static void throwIfCancelled(final BooleanSupplier isCancelled) throws CancelledException {
+        if (isCancelled != null && isCancelled.getAsBoolean()) {
+            throw new CancelledException();
         }
     }
 
     static Fetcher okHttpFetcher() {
-        return (url, bypassCache) -> {
-            // Redirects are followed by hand so every hop can be checked against
-            // the requested origin: files are saved under the requested path, so
-            // another origin must never supply bundle code. The shared client and
-            // its policy for other downloads stay unchanged.
-            final OkHttpClient.Builder clientBuilder = DownloadService.sharedClient
-                .newBuilder()
-                .followRedirects(false)
-                .followSslRedirects(false);
-            if (!bypassCache) {
-                // The live check must reach the network (the edge may cache it): no local
-                // OkHttp cache, and no Cache-Control request header sent to the server.
-                clientBuilder.cache(null);
+        return new Fetcher() {
+            @Override
+            public FetchResponse fetch(final URL url, final boolean bypassCache) throws IOException {
+                return fetch(url, bypassCache, MAX_ASSET_BYTES);
             }
-            final OkHttpClient client = clientBuilder.build();
-            HttpUrl target = HttpUrl.get(url.toString());
-            for (int hop = 0; hop <= MAX_WEBSITE_REDIRECTS; hop++) {
-                final Request.Builder builder = new Request.Builder().url(target).header("Accept", "*/*").get();
-                if (bypassCache) {
-                    builder.header("Cache-Control", "no-cache");
-                }
-                final Request request = builder.build();
-                try (Response response = client.newCall(request).execute()) {
-                    if (response.isRedirect()) {
-                        final String location = response.header("Location");
-                        final HttpUrl next = location == null ? null : response.request().url().resolve(location);
-                        if (next == null || !isSameOrigin(url, next.url())) {
-                            throw new IOException("Cross-origin redirect from " + url + " blocked");
-                        }
-                        target = next;
-                        continue;
-                    }
-                    final ResponseBody body = response.body();
-                    final String contentType = response.header("Content-Type", "");
-                    if (!response.isSuccessful() || body == null) {
-                        return new FetchResponse(response.code(), new byte[0], contentType);
-                    }
-                    final long declared = body.contentLength();
-                    if (declared > MAX_ASSET_BYTES) {
-                        // Rejected from the declared size: no body read, nothing charged to the budget.
-                        throw new IOException("Asset too large: " + url);
-                    }
-                    try (InputStream stream = body.byteStream()) {
-                        return new FetchResponse(response.code(), readLimited(stream, url, MAX_ASSET_BYTES), contentType);
-                    }
-                }
+
+            @Override
+            public FetchResponse fetch(final URL url, final boolean bypassCache, final long maxBytes) throws IOException {
+                return okHttpFetch(url, bypassCache, Math.min(maxBytes, MAX_ASSET_BYTES));
             }
-            throw new IOException("Too many redirects: " + url);
         };
+    }
+
+    private static FetchResponse okHttpFetch(final URL url, final boolean bypassCache, final long maxBytes) throws IOException {
+        // Redirects are followed by hand so every hop can be checked against
+        // the requested origin: files are saved under the requested path, so
+        // another origin must never supply bundle code. The shared client and
+        // its policy for other downloads stay unchanged.
+        final OkHttpClient.Builder clientBuilder = DownloadService.sharedClient
+            .newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false);
+        if (!bypassCache) {
+            // The live check must reach the network (the edge may cache it): no local
+            // OkHttp cache, and no Cache-Control request header sent to the server.
+            clientBuilder.cache(null);
+        }
+        final OkHttpClient client = clientBuilder.build();
+        HttpUrl target = HttpUrl.get(url.toString());
+        for (int hop = 0; hop <= MAX_WEBSITE_REDIRECTS; hop++) {
+            final Request.Builder builder = new Request.Builder().url(target).header("Accept", "*/*").get();
+            if (bypassCache) {
+                builder.header("Cache-Control", "no-cache");
+            }
+            final Request request = builder.build();
+            try (Response response = client.newCall(request).execute()) {
+                if (response.isRedirect()) {
+                    final String location = response.header("Location");
+                    final HttpUrl next = location == null ? null : response.request().url().resolve(location);
+                    if (next == null || !isSameOrigin(url, next.url())) {
+                        throw new IOException("Cross-origin redirect from " + url + " blocked");
+                    }
+                    target = next;
+                    continue;
+                }
+                final ResponseBody body = response.body();
+                final String contentType = response.header("Content-Type", "");
+                // The URL that answered: relative refs in a redirected stylesheet or script resolve against it.
+                final URL finalUrl = response.request().url().url();
+                if (!response.isSuccessful() || body == null) {
+                    return new FetchResponse(response.code(), new byte[0], contentType, finalUrl);
+                }
+                final long declared = body.contentLength();
+                if (declared > maxBytes) {
+                    // Rejected from the declared size: no body read, nothing charged to the budget.
+                    throw new TransferException("Asset too large: " + url, 0, true);
+                }
+                try (InputStream stream = body.byteStream()) {
+                    return new FetchResponse(response.code(), readLimited(stream, url, maxBytes), contentType, finalUrl);
+                }
+            }
+        }
+        throw new IOException("Too many redirects: " + url);
     }
 
     /** Reads at most {@code maxBytes}; any failure reports the bytes already received as a {@link TransferException}. */
@@ -341,7 +417,7 @@ final class WebsiteModeUpdater {
             }
             total += read;
             if (total > maxBytes) {
-                throw new TransferException("Asset too large: " + url, total);
+                throw new TransferException("Asset too large: " + url, total, true);
             }
             out.write(buffer, 0, read);
         }
@@ -437,6 +513,14 @@ final class WebsiteModeUpdater {
     // ---- Persistent state ----
 
     boolean isThrottled(final long nowMs) {
+        return isThrottled(nowMs, "");
+    }
+
+    /** Only the last check of the same {@code appId} throttles: a setAppId() always gets a fresh live check. */
+    boolean isThrottled(final long nowMs, final String appId) {
+        if (!isRecordedFor(appId)) {
+            return false;
+        }
         final long last = this.store.getLong(PREF_LAST_CHECK_MS, 0L);
         final long interval = this.store.getLong(PREF_CHECK_INTERVAL_MS, 0L);
         if (last <= 0 || interval <= 0) {
@@ -450,13 +534,27 @@ final class WebsiteModeUpdater {
     }
 
     void recordCheck(final long nowMs, final LiveResponse response) {
+        recordCheck(nowMs, response, "");
+    }
+
+    void recordCheck(final long nowMs, final LiveResponse response, final String appId) {
+        this.store.putString(PREF_LAST_APP_ID, appId == null ? "" : appId);
         this.store.putLong(PREF_LAST_CHECK_MS, nowMs);
         this.store.putLong(PREF_CHECK_INTERVAL_MS, response == null ? 0L : response.checkIntervalSeconds * 1000L);
         this.store.putString(PREF_LAST_MODE, response != null && response.isCapgoMode() ? MODE_CAPGO : MODE_WEBSITE);
     }
 
     boolean lastKnownModeIsCapgo() {
-        return MODE_CAPGO.equals(this.store.getString(PREF_LAST_MODE, MODE_WEBSITE));
+        return lastKnownModeIsCapgo("");
+    }
+
+    /** The mode recorded for {@code appId}; website mode when the last live answer was for another app ID. */
+    boolean lastKnownModeIsCapgo(final String appId) {
+        return isRecordedFor(appId) && MODE_CAPGO.equals(this.store.getString(PREF_LAST_MODE, MODE_WEBSITE));
+    }
+
+    private boolean isRecordedFor(final String appId) {
+        return this.store.getString(PREF_LAST_APP_ID, "").equals(appId == null ? "" : appId);
     }
 
     boolean isFailedVersion(final String version) {
@@ -557,7 +655,10 @@ final class WebsiteModeUpdater {
         "for(var n=e;n&&n.nodeType===1;n=n.parentElement){var c=window.getComputedStyle(n);" +
         "if(c.display==='none'||parseFloat(c.opacity)===0){return false;}if(n===document.documentElement){break;}}" +
         "return true;}" +
-        "function sized(r){return r.width>0&&r.height>0;}" +
+        // A box only counts when it is non-empty and intersects the viewport: content rendered offscreen (an
+        // error message pushed out of view, a hidden-by-position shell) is still a blank screen for the user.
+        "function sized(r){var d=document.documentElement,w=window.innerWidth||d.clientWidth,h=window.innerHeight||d.clientHeight;" +
+        "return r.width>0&&r.height>0&&r.right>0&&r.bottom>0&&r.left<w&&r.top<h;}" +
         "function shown(e){return sized(e.getBoundingClientRect())&&vis(e);}" +
         // Text counts when its own rendered box is non-empty (measured with a Range: a display:contents parent has
         // no box of its own) and its parent chain is visible: innerText would include text under an ancestor at
@@ -718,7 +819,13 @@ final class WebsiteModeUpdater {
     }
 
     byte[] fetchEntryHtml(final URL websiteUrl, final URL downloadBase) throws IOException {
-        final FetchResponse response = this.fetcher.fetch(rebase(websiteUrl, downloadBase), true);
+        return fetchEntryHtml(websiteUrl, downloadBase, null);
+    }
+
+    /** Same as {@link #fetchEntryHtml(URL, URL)}; throws {@link CancelledException} when {@code isCancelled} returns true first. */
+    byte[] fetchEntryHtml(final URL websiteUrl, final URL downloadBase, final BooleanSupplier isCancelled) throws IOException {
+        throwIfCancelled(isCancelled);
+        final FetchResponse response = this.fetcher.fetch(rebase(websiteUrl, downloadBase), true, this.maxAssetBytes);
         if (!response.isSuccess()) {
             throw new IOException("HTTP " + response.statusCode + " while fetching website entry");
         }
@@ -751,11 +858,21 @@ final class WebsiteModeUpdater {
         final String path;
         final URL baseUrl;
         final boolean javaScript;
+        /**
+         * The file was served from another path (same-origin redirect) than the one it is saved under: its relative
+         * refs resolved against {@link #baseUrl} on the website, so saved ones become root-relative to keep working.
+         */
+        final boolean relocated;
 
         TextFile(final String path, final URL baseUrl, final boolean javaScript) {
+            this(path, baseUrl, javaScript, false);
+        }
+
+        TextFile(final String path, final URL baseUrl, final boolean javaScript, final boolean relocated) {
             this.path = path;
             this.baseUrl = baseUrl;
             this.javaScript = javaScript;
+            this.relocated = relocated;
         }
     }
 
@@ -788,6 +905,22 @@ final class WebsiteModeUpdater {
         final File targetDir,
         final ProgressListener progress
     ) throws IOException {
+        return downloadWebsite(entryHtml, websiteUrl, downloadBase, targetDir, progress, null);
+    }
+
+    /**
+     * Same as {@link #downloadWebsite(byte[], URL, URL, File, ProgressListener)} with an attempt-scoped cancellation
+     * check: {@code isCancelled} (may be null) is called before every fetch; once it returns true the crawl stops
+     * with a {@link CancelledException} and reports no further progress.
+     */
+    WebsiteDownloadResult downloadWebsite(
+        final byte[] entryHtml,
+        final URL websiteUrl,
+        final URL downloadBase,
+        final File targetDir,
+        final ProgressListener progress,
+        final BooleanSupplier isCancelled
+    ) throws IOException {
         if (!targetDir.exists() && !targetDir.mkdirs()) {
             throw new IOException("Unable to create website download directory");
         }
@@ -802,18 +935,24 @@ final class WebsiteModeUpdater {
         writtenPaths.put("index.html", sha256Hex(entryHtml));
         // Relative refs of an HTML document resolve against its same-origin <base href>, if any.
         final URL entryBase = effectiveBaseUrl(entryText, websiteUrl, websiteUrl);
-        textFiles.add(new TextFile("index.html", entryBase, false));
+        // A cross-origin <base href> is ignored by the crawler but not by the browser: the installed HTML is left
+        // as served (rewritten root-relative refs would resolve against that base too).
+        final boolean entryForeignBase = hasForeignBase(entryText, websiteUrl, websiteUrl);
+        if (!entryForeignBase) {
+            textFiles.add(new TextFile("index.html", entryBase, false));
+        }
         long totalBytes = entryHtml.length;
 
         final ArrayDeque<Asset> queue = new ArrayDeque<>();
         final Set<String> queued = new HashSet<>();
         final Map<String, List<URL>> requiredReferences = new LinkedHashMap<>();
         final AssetSink enqueueAsset = (asset) -> enqueue(asset, queue, queued);
-        discoverMarkupAssets(stripHtmlComments(entryText), entryBase, websiteUrl, true, enqueueAsset);
+        discoverMarkupAssets(stripHtmlComments(entryText), entryBase, websiteUrl, true, entryForeignBase, enqueueAsset);
 
         int processed = 0;
         int lastPercent = 0;
         while (!queue.isEmpty()) {
+            throwIfCancelled(isCancelled);
             final Asset asset = queue.poll();
             if (++processed > MAX_ASSET_COUNT) {
                 throw new IOException("Website references more than " + MAX_ASSET_COUNT + " assets");
@@ -839,13 +978,22 @@ final class WebsiteModeUpdater {
             }
             FetchResponse response = null;
             String failure;
+            final URL transportUrl = rebase(asset.url, downloadBase);
+            // A body is never buffered past the remaining crawl budget nor the per-file limit.
+            final long remainingBudget = Math.max(0L, this.maxTotalBytes - totalBytes);
+            final long limit = Math.min(this.maxAssetBytes, remainingBudget);
+            throwIfCancelled(isCancelled);
             try {
-                response = this.fetcher.fetch(rebase(asset.url, downloadBase), true);
+                response = this.fetcher.fetch(transportUrl, true, limit);
                 failure = null;
             } catch (TransferException e) {
                 // Bytes received before the transfer failed still count, even when the asset is skipped.
                 failure = e.getMessage();
                 totalBytes = chargeBudget(totalBytes, e.receivedBytes);
+                if (e.tooLarge && remainingBudget <= this.maxAssetBytes) {
+                    // Larger than what the budget has left: the website is over budget, as if it had been read.
+                    throw budgetExceeded();
+                }
             } catch (IOException e) {
                 failure = e.getMessage();
             }
@@ -906,14 +1054,17 @@ final class WebsiteModeUpdater {
             writtenPaths.put(relativePath, hash);
 
             // References are queued as they are found, so the asset limit stops discovery early.
+            // A same-origin redirect (/style.css -> /theme/main.css) moves the base of the file's relative refs.
+            final URL contentUrl = siteUrlForResponse(asset.url, transportUrl, response.finalUrl, downloadBase);
+            final boolean relocated = !contentUrl.toString().equals(asset.url.toString());
             if (isCss(asset.url, response.contentType)) {
-                textFiles.add(new TextFile(relativePath, asset.url, false));
+                textFiles.add(new TextFile(relativePath, contentUrl, false, relocated));
                 final String text = new String(response.data, StandardCharsets.UTF_8);
-                discoverMarkupAssets(text, asset.url, websiteUrl, false, enqueueAsset);
+                discoverMarkupAssets(text, contentUrl, websiteUrl, false, enqueueAsset);
             } else if (isJavaScript(asset.url, response.contentType)) {
-                textFiles.add(new TextFile(relativePath, asset.url, true));
+                textFiles.add(new TextFile(relativePath, contentUrl, true, relocated));
                 final String text = new String(response.data, StandardCharsets.UTF_8);
-                discoverJavaScriptAssets(text, asset.url, websiteUrl, (child) -> {
+                discoverJavaScriptAssets(text, contentUrl, websiteUrl, (child) -> {
                     if (!child.requiredCandidates.isEmpty()) {
                         requiredReferences.put(candidatesKey(child.requiredCandidates), child.requiredCandidates);
                     }
@@ -922,7 +1073,9 @@ final class WebsiteModeUpdater {
             } else if (isPage(asset.url)) {
                 final String text = new String(response.data, StandardCharsets.UTF_8);
                 final URL pageBase = effectiveBaseUrl(text, asset.url, websiteUrl);
-                textFiles.add(new TextFile(relativePath, pageBase, false));
+                if (!hasForeignBase(text, asset.url, websiteUrl)) {
+                    textFiles.add(new TextFile(relativePath, pageBase, false));
+                }
                 discoverMarkupAssets(stripHtmlComments(text), pageBase, websiteUrl, false, enqueueAsset);
             }
         }
@@ -960,8 +1113,8 @@ final class WebsiteModeUpdater {
                 continue;
             }
             final String rewritten = textFile.javaScript
-                ? rewriteJavaScriptAssetUrls(text, textFile.baseUrl, websiteUrl, isSaved)
-                : rewriteAbsoluteAssetUrls(text, textFile.baseUrl, websiteUrl, isSaved);
+                ? rewriteJavaScriptAssetUrls(text, textFile.baseUrl, websiteUrl, isSaved, textFile.relocated)
+                : rewriteAbsoluteAssetUrls(text, textFile.baseUrl, websiteUrl, isSaved, textFile.relocated);
             if (!rewritten.equals(text)) {
                 save(rewritten.getBytes(StandardCharsets.UTF_8), file, targetDir);
             }
@@ -978,9 +1131,82 @@ final class WebsiteModeUpdater {
     private long chargeBudget(final long totalBytes, final long receivedBytes) throws IOException {
         final long total = totalBytes + Math.max(0L, receivedBytes);
         if (total > this.maxTotalBytes) {
-            throw new IOException("Website is larger than the " + this.maxTotalBytes + " bytes download budget");
+            throw budgetExceeded();
         }
         return total;
+    }
+
+    private IOException budgetExceeded() {
+        return new IOException("Website is larger than the " + this.maxTotalBytes + " bytes download budget");
+    }
+
+    /**
+     * Website URL whose content a fetch returned: {@code siteUrl} unless the transport followed a same-origin
+     * redirect. With download_base_url the final transport URL is mapped back to the website path (the base path
+     * removed, the base query dropped); a final URL outside the base keeps {@code siteUrl}.
+     */
+    static URL siteUrlForResponse(final URL siteUrl, final URL transportUrl, final URL finalUrl, final URL downloadBase) {
+        if (finalUrl == null || finalUrl.toString().equals(transportUrl.toString())) {
+            return siteUrl;
+        }
+        String candidate = finalUrl.toString();
+        if (downloadBase != null) {
+            if (!isSameOrigin(downloadBase, finalUrl)) {
+                return siteUrl;
+            }
+            String basePath = downloadBase.getPath() == null ? "" : downloadBase.getPath();
+            while (basePath.endsWith("/")) {
+                basePath = basePath.substring(0, basePath.length() - 1);
+            }
+            final String finalPath = finalUrl.getPath() == null || finalUrl.getPath().isEmpty() ? "/" : finalUrl.getPath();
+            if (!finalPath.startsWith(basePath + "/")) {
+                return siteUrl;
+            }
+            final String baseQuery = downloadBase.getQuery() == null ? "" : downloadBase.getQuery();
+            String query = finalUrl.getQuery() == null ? "" : finalUrl.getQuery();
+            if (!baseQuery.isEmpty() && query.equals(baseQuery)) {
+                query = "";
+            } else if (!baseQuery.isEmpty() && query.startsWith(baseQuery + "&")) {
+                query = query.substring(baseQuery.length() + 1);
+            }
+            final String port = siteUrl.getPort() == -1 ? "" : ":" + siteUrl.getPort();
+            candidate =
+                siteUrl.getProtocol() +
+                "://" +
+                siteUrl.getHost() +
+                port +
+                finalPath.substring(basePath.length()) +
+                (query.isEmpty() ? "" : "?" + query);
+        }
+        final URL mapped = sameOriginUrl(candidate, siteUrl, siteUrl);
+        return mapped != null ? mapped : siteUrl;
+    }
+
+    /**
+     * True when the document's first {@code <base href>} points to another origin than the website (or downgrades
+     * its scheme). The crawler ignores such a base, but the browser does not: relative and root-relative refs of
+     * the installed page resolve against it.
+     */
+    static boolean hasForeignBase(final String html, final URL documentUrl, final URL rootUrl) {
+        if (html == null) {
+            return false;
+        }
+        final Matcher matcher = BASE_HREF_PATTERN.matcher(stripHtmlComments(html));
+        if (!matcher.find()) {
+            return false;
+        }
+        final String value = matcher.group(1).trim();
+        if (value.isEmpty()) {
+            return false;
+        }
+        try {
+            final URL base = new URL(documentUrl, value);
+            final String protocol = base.getProtocol().toLowerCase(Locale.ROOT);
+            return ("http".equals(protocol) || "https".equals(protocol)) && !isSameOrigin(base, rootUrl);
+        } catch (MalformedURLException e) {
+            // An unparsable base is ignored by the browser too; non-HTTP bases are not handled here.
+            return false;
+        }
     }
 
     /**
@@ -1026,17 +1252,34 @@ final class WebsiteModeUpdater {
 
     /** Same as {@link #rewriteAbsoluteAssetUrls(String, URL, URL)}, only for URLs accepted by {@code accept}. */
     static String rewriteAbsoluteAssetUrls(final String text, final URL baseUrl, final URL rootUrl, final Predicate<URL> accept) {
+        return rewriteAbsoluteAssetUrls(text, baseUrl, rootUrl, accept, false);
+    }
+
+    /**
+     * Same as {@link #rewriteAbsoluteAssetUrls(String, URL, URL, Predicate)}; with {@code relocated} (a file saved under
+     * another path than the one that served it) accepted relative refs also become root-relative paths.
+     */
+    static String rewriteAbsoluteAssetUrls(
+        final String text,
+        final URL baseUrl,
+        final URL rootUrl,
+        final Predicate<URL> accept,
+        final boolean relocated
+    ) {
         if (text == null) {
             return null;
         }
         String result = text;
         for (Pattern pattern : COMPILED_MARKUP_PATTERNS) {
-            final boolean srcset = pattern == SRCSET_PATTERN;
+            final boolean srcset = isSrcsetPattern(pattern);
             result = rewriteMatches(result, pattern, (value) -> {
                 if (srcset) {
-                    return rewriteSrcset(value, baseUrl, rootUrl, accept);
+                    return rewriteSrcset(value, baseUrl, rootUrl, accept, relocated);
                 }
-                final String rewritten = rewriteAbsoluteValue(value, baseUrl, rootUrl, accept);
+                String rewritten = rewriteAbsoluteValue(value, baseUrl, rootUrl, accept);
+                if (rewritten == null && relocated) {
+                    rewritten = rewriteRelativeValue(value, baseUrl, rootUrl, accept);
+                }
                 return rewritten != null ? rewritten : absoluteMediaValue(value, baseUrl, rootUrl);
             });
         }
@@ -1054,11 +1297,32 @@ final class WebsiteModeUpdater {
      * root-relative. Other URLs (API endpoints, data files, anything not saved) are left untouched.
      */
     static String rewriteJavaScriptAssetUrls(final String text, final URL baseUrl, final URL rootUrl, final Predicate<URL> isSaved) {
+        return rewriteJavaScriptAssetUrls(text, baseUrl, rootUrl, isSaved, false);
+    }
+
+    /**
+     * Same as {@link #rewriteJavaScriptAssetUrls(String, URL, URL, Predicate)}; with {@code relocated} (a script saved
+     * under another path than the one that served it) module-relative literals ("./x.js", "../x.js") of saved files
+     * also become root-relative paths. Bare names are left alone: they may be resolved against the document.
+     */
+    static String rewriteJavaScriptAssetUrls(
+        final String text,
+        final URL baseUrl,
+        final URL rootUrl,
+        final Predicate<URL> isSaved,
+        final boolean relocated
+    ) {
         if (text == null) {
             return null;
         }
         final Predicate<URL> accept = (url) -> !DATA_EXTENSION.matcher(url.getPath()).find() && isSaved.test(url);
-        return rewriteMatches(text, JS_ASSET_PATTERN, (value) -> rewriteAbsoluteValue(value, baseUrl, rootUrl, accept));
+        return rewriteMatches(text, JS_ASSET_PATTERN, (value) -> {
+            final String rewritten = rewriteAbsoluteValue(value, baseUrl, rootUrl, accept);
+            if (rewritten != null || !relocated || !(value.startsWith("./") || value.startsWith("../"))) {
+                return rewritten;
+            }
+            return rewriteRelativeValue(value, baseUrl, rootUrl, accept);
+        });
     }
 
     private interface ValueRewriter {
@@ -1100,6 +1364,26 @@ final class WebsiteModeUpdater {
     }
 
     /**
+     * A relative ref (not absolute, not root-relative) resolved against {@code baseUrl} becomes the root-relative path
+     * of that file when {@code accept} takes it, so it no longer depends on where the containing file is saved.
+     */
+    private static String rewriteRelativeValue(final String value, final URL baseUrl, final URL rootUrl, final Predicate<URL> accept) {
+        final String trimmed = value.trim();
+        final String lower = trimmed.toLowerCase(Locale.ROOT);
+        if (trimmed.isEmpty() || trimmed.startsWith("/") || lower.startsWith("https:") || lower.startsWith("http:")) {
+            return null;
+        }
+        final URL url = sameOriginUrl(trimmed, baseUrl, rootUrl);
+        if (url == null || !accept.test(url)) {
+            return null;
+        }
+        final String path = url.getPath() == null || url.getPath().isEmpty() ? "/" : url.getPath();
+        final String query = url.getQuery() == null ? "" : "?" + url.getQuery();
+        final int hash = trimmed.indexOf('#');
+        return path + query + (hash >= 0 ? trimmed.substring(hash) : "");
+    }
+
+    /**
      * Media is never bundled, so a relative media ref (resolved against the document base) is made absolute on
      * the website's own HTTPS origin: inside the app it would otherwise point at the bundle, where it does not
      * exist. Absolute media URLs, other origins and non-HTTPS sites are left untouched.
@@ -1121,7 +1405,13 @@ final class WebsiteModeUpdater {
         return url.toString() + (hash >= 0 ? trimmed.substring(hash) : "");
     }
 
-    private static String rewriteSrcset(final String value, final URL baseUrl, final URL rootUrl, final Predicate<URL> accept) {
+    private static String rewriteSrcset(
+        final String value,
+        final URL baseUrl,
+        final URL rootUrl,
+        final Predicate<URL> accept,
+        final boolean relocated
+    ) {
         final String[] items = value.split(",", -1);
         boolean changed = false;
         for (int i = 0; i < items.length; i++) {
@@ -1129,7 +1419,10 @@ final class WebsiteModeUpdater {
             if (!item.matches()) {
                 continue;
             }
-            final String rewritten = rewriteAbsoluteValue(item.group(2), baseUrl, rootUrl, accept);
+            String rewritten = rewriteAbsoluteValue(item.group(2), baseUrl, rootUrl, accept);
+            if (rewritten == null && relocated) {
+                rewritten = rewriteRelativeValue(item.group(2), baseUrl, rootUrl, accept);
+            }
             if (rewritten != null) {
                 items[i] = item.group(1) + rewritten + item.group(3);
                 changed = true;
@@ -1198,6 +1491,23 @@ final class WebsiteModeUpdater {
         final boolean fromEntryHtml,
         final AssetSink sink
     ) throws IOException {
+        discoverMarkupAssets(text, baseUrl, rootUrl, fromEntryHtml, false, sink);
+    }
+
+    /**
+     * Same as {@link #discoverMarkupAssets(String, URL, URL, boolean, AssetSink)}. With {@code foreignBase} (the document
+     * has a cross-origin {@code <base href>}, see {@link #hasForeignBase}) a required script or stylesheet must be an
+     * absolute same-origin URL: a relative or root-relative ref would load from the foreign base, never from the
+     * bundle, so the crawl fails instead of installing a page that does not run its saved code.
+     */
+    static void discoverMarkupAssets(
+        final String text,
+        final URL baseUrl,
+        final URL rootUrl,
+        final boolean fromEntryHtml,
+        final boolean foreignBase,
+        final AssetSink sink
+    ) throws IOException {
         if (text == null) {
             return;
         }
@@ -1205,11 +1515,18 @@ final class WebsiteModeUpdater {
             final Matcher matcher = pattern.matcher(text);
             while (matcher.find()) {
                 final String value = matcher.group(1);
-                final List<String> candidates = pattern == SRCSET_PATTERN ? srcsetCandidates(value) : Collections.singletonList(value);
+                final List<String> candidates = isSrcsetPattern(pattern) ? srcsetCandidates(value) : Collections.singletonList(value);
                 for (String candidate : candidates) {
                     final URL url = sameOriginUrl(candidate, baseUrl, rootUrl);
                     if (url != null && !isMedia(url)) {
                         final boolean required = fromEntryHtml && REQUIRED_EXTENSION.matcher(url.getPath()).find();
+                        if (required && foreignBase && !isAbsoluteHttpUrl(candidate)) {
+                            throw new IOException(
+                                "Unsupported cross-origin <base href>: required asset " +
+                                    candidate.trim() +
+                                    " would not load from the bundle"
+                            );
+                        }
                         sink.accept(new Asset(url, required));
                     }
                 }
@@ -1230,7 +1547,8 @@ final class WebsiteModeUpdater {
     /**
      * HTML text with every {@code <!-- ... -->} comment replaced by a space, so commented-out tags are not
      * discovered (a stale {@code <!-- <script src="/old.js"> -->} would otherwise become a required asset that
-     * 404s on every check). An unterminated {@code <!--} comments out the rest of the document, as in a browser.
+     * 404s on every check). An unterminated {@code <!--} comments out the rest of the document, as in a browser;
+     * {@code <!-->} and {@code <!--->} are complete empty comments (abrupt closing), so markup after them is kept.
      * Comment markers are only recognized in markup: inside a tag (quoted attribute values) or a raw text element
      * such as {@code <script>} they are text, like the HTML parser treats them.
      * The text of raw text elements the browser never parses as markup ({@code <textarea>}, {@code <title>},
@@ -1255,6 +1573,15 @@ final class WebsiteModeUpdater {
             }
             if (html.startsWith("<!--", i)) {
                 out.append(' ');
+                // "<!-->" and "<!--->" are complete (empty) comments for the HTML parser (abrupt closing).
+                if (html.startsWith("<!-->", i)) {
+                    i += 5;
+                    continue;
+                }
+                if (html.startsWith("<!--->", i)) {
+                    i += 6;
+                    continue;
+                }
                 final int end = html.indexOf("-->", i + 4);
                 if (end < 0) {
                     break;
@@ -1376,6 +1703,11 @@ final class WebsiteModeUpdater {
         }
         final URL base = sameOriginUrl(matcher.group(1), documentUrl, rootUrl);
         return base != null ? base : documentUrl;
+    }
+
+    private static boolean isAbsoluteHttpUrl(final String value) {
+        final String lower = value.trim().toLowerCase(Locale.ROOT);
+        return lower.startsWith("https://") || lower.startsWith("http://");
     }
 
     /** A static HTML page (.html/.htm) other than the entry. */

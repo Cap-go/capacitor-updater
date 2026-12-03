@@ -12,11 +12,20 @@ extension WebsiteModeUpdater {
         /// A transfer that failed after part of the body was received (too large while streaming,
         /// connection lost). The crawl charges `receivedBytes` to its byte budget even though the asset is skipped.
         case transferFailed(String, receivedBytes: Int)
+        /// The body was larger than the requested limit (declared Content-Length, or while streaming).
+        /// `receivedBytes` (0 for a declared size) is charged to the crawl budget like `transferFailed`.
+        case assetTooLarge(receivedBytes: Int)
+        /// The attempt-scoped cancellation check of a download returned true.
+        case cancelled
 
         var errorDescription: String? {
             switch self {
             case .failed(let message), .transferFailed(let message, _):
                 return message
+            case .assetTooLarge:
+                return "Asset too large"
+            case .cancelled:
+                return "Website download cancelled"
             }
         }
     }
@@ -69,6 +78,9 @@ extension WebsiteModeUpdater {
         let statusCode: Int
         let data: Data
         let contentType: String
+        /// URL that answered after same-origin redirects (the transport URL, so under download_base_url when one is
+        /// used), or nil when unknown / not redirected. Relative refs inside the body resolve against it.
+        var finalUrl: URL?
 
         var isSuccess: Bool {
             (200..<300).contains(statusCode)
@@ -108,6 +120,7 @@ final class WebsiteFetchDelegate: NSObject, URLSessionDataDelegate {
         var response: URLResponse?
         var tooLarge = false
         var crossOriginRejected = false
+        let maxBytes: Int
         let completion: Completion
     }
 
@@ -119,10 +132,17 @@ final class WebsiteFetchDelegate: NSObject, URLSessionDataDelegate {
         self.maxBytes = maxBytes
     }
 
-    func register(_ task: URLSessionTask, completion: @escaping Completion) {
+    /// - Parameter maxBytes: body cap for this task (e.g. the remaining crawl budget), never above the delegate cap.
+    func register(_ task: URLSessionTask, maxBytes: Int? = nil, completion: @escaping Completion) {
         lock.lock()
-        states[task.taskIdentifier] = TaskState(completion: completion)
+        states[task.taskIdentifier] = TaskState(maxBytes: min(maxBytes ?? self.maxBytes, self.maxBytes), completion: completion)
         lock.unlock()
+    }
+
+    private func limit(for task: URLSessionTask) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return states[task.taskIdentifier]?.maxBytes ?? maxBytes
     }
 
     private func update(_ task: URLSessionTask, _ change: (inout TaskState) -> Void) {
@@ -161,7 +181,7 @@ final class WebsiteFetchDelegate: NSObject, URLSessionDataDelegate {
         didReceive response: URLResponse,
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
     ) {
-        let declaredTooLarge = response.expectedContentLength > Int64(maxBytes)
+        let declaredTooLarge = response.expectedContentLength > Int64(limit(for: dataTask))
         update(dataTask) { state in
             state.response = response
             state.tooLarge = declaredTooLarge
@@ -176,7 +196,7 @@ final class WebsiteFetchDelegate: NSObject, URLSessionDataDelegate {
                 return
             }
             state.receivedBytes += data.count
-            if state.data.count + data.count > maxBytes {
+            if state.data.count + data.count > state.maxBytes {
                 state.tooLarge = true
                 state.data = Data()
                 exceeded = true
@@ -199,7 +219,7 @@ final class WebsiteFetchDelegate: NSObject, URLSessionDataDelegate {
         // Failures report the body bytes already received so the crawl can charge them to its budget.
         // A declared-size rejection cancels before any body arrives, so it reports 0 bytes.
         if state.tooLarge {
-            let error = WebsiteModeUpdater.WebsiteModeError.transferFailed("Asset too large", receivedBytes: state.receivedBytes)
+            let error = WebsiteModeUpdater.WebsiteModeError.assetTooLarge(receivedBytes: state.receivedBytes)
             state.completion(nil, state.response, error)
             return
         }

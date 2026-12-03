@@ -32,17 +32,28 @@ private final class StubProtocol: URLProtocol {
 }
 
 final class WebsiteFetchDelegateTests: XCTestCase {
+    private struct FetchResult {
+        var data: Data?
+        var error: Error?
+        var response: URLResponse?
+    }
+
     private func fetch(_ url: URL, maxBytes: Int) -> (Data?, Error?) {
+        let result = fetchResult(url, maxBytes: maxBytes)
+        return (result.data, result.error)
+    }
+
+    private func fetchResult(_ url: URL, maxBytes: Int, taskMaxBytes: Int? = nil) -> FetchResult {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [StubProtocol.self]
         let delegate = WebsiteFetchDelegate(maxBytes: maxBytes)
         let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
         let done = expectation(description: "fetch")
-        var result: (Data?, Error?) = (nil, nil)
+        var result = FetchResult()
         let task = session.dataTask(with: url)
-        delegate.register(task) { data, _, error in
-            result = (data, error)
+        delegate.register(task, maxBytes: taskMaxBytes) { data, response, error in
+            result = FetchResult(data: data, error: error, response: response)
             done.fulfill()
         }
         task.resume()
@@ -74,10 +85,12 @@ final class WebsiteFetchDelegateTests: XCTestCase {
     }
 
     private func receivedBytes(_ error: Error?) -> Int? {
-        if case .transferFailed(_, let received)? = error as? WebsiteModeUpdater.WebsiteModeError {
+        switch error as? WebsiteModeUpdater.WebsiteModeError {
+        case .transferFailed(_, let received)?, .assetTooLarge(let received)?:
             return received
+        default:
+            return nil
         }
-        return nil
     }
 
     func testReportsReceivedBytesWhenStreamingBodyIsTooLarge() {
@@ -112,5 +125,43 @@ final class WebsiteFetchDelegateTests: XCTestCase {
         XCTAssertNotEqual(data, Data("evil".utf8))
         XCTAssertNotNil(error)
         XCTAssertEqual((error as? WebsiteModeUpdater.WebsiteModeError)?.errorDescription, "Cross-origin redirect")
+    }
+
+    private static func reply(_ request: URLRequest, _ status: Int, _ headers: [String: String]? = nil) -> HTTPURLResponse {
+        // swiftlint:disable:next force_unwrapping
+        HTTPURLResponse(url: request.url ?? URL(fileURLWithPath: "/"), statusCode: status, httpVersion: nil, headerFields: headers)!
+    }
+
+    func testPerTaskLimitRejectsBodiesOverTheRemainingBudget() throws {
+        StubProtocol.handler = { request in (Self.reply(request, 200, ["Content-Length": "2048"]), Data(count: 2048)) }
+        let url = try XCTUnwrap(URL(string: "https://app.example.com/a.png"))
+        // The delegate allows 4096, the crawl only has 1024 left: rejected from the declared size, nothing buffered.
+        let rejected = fetchResult(url, maxBytes: 4096, taskMaxBytes: 1024)
+        XCTAssertNil(rejected.data)
+        guard case .assetTooLarge(let received)? = rejected.error as? WebsiteModeUpdater.WebsiteModeError else {
+            return XCTFail("\(String(describing: rejected.error))")
+        }
+        XCTAssertEqual(received, 0)
+        // A task limit never raises the delegate cap.
+        let capped = fetchResult(url, maxBytes: 1024, taskMaxBytes: 4096)
+        XCTAssertNil(capped.data)
+        XCTAssertNotNil(capped.error)
+        let allowed = fetchResult(url, maxBytes: 4096, taskMaxBytes: 2048)
+        XCTAssertNil(allowed.error)
+        XCTAssertEqual(allowed.data?.count, 2048)
+    }
+
+    func testSameOriginRedirectReportsTheFinalUrl() throws {
+        StubProtocol.handler = { request in
+            if request.url?.path == "/style.css" {
+                return (Self.reply(request, 302, ["Location": "/theme/main.css"]), Data())
+            }
+            return (Self.reply(request, 200), Data("a{}".utf8))
+        }
+        let result = fetchResult(try XCTUnwrap(URL(string: "https://app.example.com/style.css")), maxBytes: 4096)
+        XCTAssertNil(result.error)
+        XCTAssertEqual(result.data, Data("a{}".utf8))
+        // The plugin passes this URL as FetchResponse.finalUrl so the crawl resolves relative refs against it.
+        XCTAssertEqual(result.response?.url?.absoluteString, "https://app.example.com/theme/main.css")
     }
 }

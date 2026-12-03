@@ -63,13 +63,14 @@ If your app is already a static site (Vite, Vue, React, and similar), **website 
   "plugins": {
     "CapacitorUpdater": {
       "autoUpdate": true,
-      "directUpdate": "always",
       "websiteMode": true,
       "websiteLiveUrl": "https://plugin.capgo.app/website_live/"
     }
   }
 }
 ```
+
+A new website version applies as soon as it is downloaded unless a delay condition defers it, so `directUpdate` is not needed for website mode (it only affects classic Capgo updates, and its instant modes require the splash screen setup described in the configuration reference).
 
 Details: [capgo.app/docs/plugins/updater/website-live/](https://capgo.app/docs/plugins/updater/website-live/)
 

@@ -27,6 +27,8 @@ final class WebsiteModeUpdater {
     static let lastCheckKey = "CapacitorUpdater.websiteMode.lastCheckMs"
     static let checkIntervalKey = "CapacitorUpdater.websiteMode.checkIntervalMs"
     static let lastModeKey = "CapacitorUpdater.websiteMode.lastMode"
+    /// App ID the stored throttle interval and mode were recorded for: another app ID is never throttled by them.
+    static let lastAppIdKey = "CapacitorUpdater.websiteMode.lastAppId"
     static let failedVersionsKey = "CapacitorUpdater.websiteMode.failedVersions"
 
     static let modeWebsite = "website"
@@ -35,9 +37,13 @@ final class WebsiteModeUpdater {
     /// Fetches a URL. The Bool is `bypassCache`: true for website files (always fetch the deployed
     /// bytes), false for the live check, whose answer may come from the edge cache but never from a device cache.
     typealias Fetcher = (URL, Bool) throws -> FetchResponse
+    /// Same as `Fetcher`, plus `maxBytes`: a body larger than it must be rejected before it is buffered (declared
+    /// Content-Length, or while streaming) with `WebsiteModeError.assetTooLarge`. The crawl passes
+    /// min(remaining crawl budget, per-file limit).
+    typealias LimitedFetcher = (URL, Bool, Int) throws -> FetchResponse
 
     let websiteLiveUrl: String
-    private let fetcher: Fetcher
+    private let fetcher: LimitedFetcher
     private let defaults: UserDefaults
     /// Logging hook so the crawl can report skipped optional assets.
     var log: (String) -> Void = { _ in }
@@ -46,10 +52,15 @@ final class WebsiteModeUpdater {
     /// Per-asset size cap; only lowered by tests.
     var maxAssetBytes = WebsiteModeUpdater.maxAssetBytes
 
-    init(websiteLiveUrl: String?, fetcher: @escaping Fetcher, defaults: UserDefaults = .standard) {
+    /// A `Fetcher` ignores the body limit; the crawl still checks every response against it.
+    convenience init(websiteLiveUrl: String?, fetcher: @escaping Fetcher, defaults: UserDefaults = .standard) {
+        self.init(websiteLiveUrl: websiteLiveUrl, limitedFetcher: { url, bypassCache, _ in try fetcher(url, bypassCache) }, defaults: defaults)
+    }
+
+    init(websiteLiveUrl: String?, limitedFetcher: @escaping LimitedFetcher, defaults: UserDefaults = .standard) {
         let trimmed = websiteLiveUrl?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         self.websiteLiveUrl = trimmed.isEmpty ? Self.defaultWebsiteLiveUrl : trimmed
-        self.fetcher = fetcher
+        self.fetcher = limitedFetcher
         self.defaults = defaults
     }
 
@@ -98,7 +109,7 @@ final class WebsiteModeUpdater {
         }
         // No cache bypass header: the live answer is device independent and edge cached.
         // The fetcher never serves it from a device-side cache.
-        let response = try fetcher(url, false)
+        let response = try fetcher(url, false, maxAssetBytes)
         guard response.isSuccess else {
             throw WebsiteModeError.failed("Website live check failed with HTTP \(response.statusCode)")
         }
@@ -111,6 +122,14 @@ final class WebsiteModeUpdater {
     // MARK: - Persistent state
 
     func isThrottled(nowMs: Int64) -> Bool {
+        isThrottled(nowMs: nowMs, appId: "")
+    }
+
+    /// Only the last check of the same `appId` throttles: a setAppId() always gets a fresh live check.
+    func isThrottled(nowMs: Int64, appId: String) -> Bool {
+        guard isRecorded(for: appId) else {
+            return false
+        }
         let last = (defaults.object(forKey: Self.lastCheckKey) as? NSNumber)?.int64Value ?? 0
         let interval = (defaults.object(forKey: Self.checkIntervalKey) as? NSNumber)?.int64Value ?? 0
         if last <= 0 || interval <= 0 || nowMs < last {
@@ -120,13 +139,27 @@ final class WebsiteModeUpdater {
     }
 
     func recordCheck(nowMs: Int64, response: LiveResponse?) {
+        recordCheck(nowMs: nowMs, response: response, appId: "")
+    }
+
+    func recordCheck(nowMs: Int64, response: LiveResponse?, appId: String) {
+        defaults.set(appId, forKey: Self.lastAppIdKey)
         defaults.set(NSNumber(value: nowMs), forKey: Self.lastCheckKey)
         defaults.set(NSNumber(value: Int64(response?.checkIntervalSeconds ?? 0) * 1000), forKey: Self.checkIntervalKey)
         defaults.set(response?.isCapgoMode == true ? Self.modeCapgo : Self.modeWebsite, forKey: Self.lastModeKey)
     }
 
     var lastKnownModeIsCapgo: Bool {
-        defaults.string(forKey: Self.lastModeKey) == Self.modeCapgo
+        isLastKnownModeCapgo(appId: "")
+    }
+
+    /// The mode recorded for `appId`; website mode when the last live answer was for another app ID.
+    func isLastKnownModeCapgo(appId: String) -> Bool {
+        isRecorded(for: appId) && defaults.string(forKey: Self.lastModeKey) == Self.modeCapgo
+    }
+
+    private func isRecorded(for appId: String) -> Bool {
+        (defaults.string(forKey: Self.lastAppIdKey) ?? "") == appId
     }
 
     static func currentTimeMs() -> Int64 {
@@ -191,6 +224,8 @@ final class WebsiteModeUpdater {
     /// hidden/collapse on the element, display:none or opacity 0 on it or any ancestor) is still a blank page.
     /// Text only counts when its parent element is shown: innerText would include text under an ancestor at
     /// opacity 0 (an app shell that never faded in because its JS failed).
+    /// A box (text Range or element) only counts when it is non-empty and intersects the viewport: content
+    /// rendered offscreen is still a blank screen for the user.
     static let autoReadyScript = """
     (function(){\
     if(window.__capgoWebsiteAutoReady){return;}\
@@ -200,7 +235,8 @@ final class WebsiteModeUpdater {
     for(var n=e;n&&n.nodeType===1;n=n.parentElement){var c=window.getComputedStyle(n);\
     if(c.display==='none'||parseFloat(c.opacity)===0){return false;}if(n===document.documentElement){break;}}\
     return true;}\
-    function sized(r){return r.width>0&&r.height>0;}\
+    function sized(r){var d=document.documentElement,w=window.innerWidth||d.clientWidth,h=window.innerHeight||d.clientHeight;\
+    return r.width>0&&r.height>0&&r.right>0&&r.bottom>0&&r.left<w&&r.top<h;}\
     function shown(e){return sized(e.getBoundingClientRect())&&vis(e);}\
     function hasContent(){var b=document.body;if(!b){return false;}\
     var w=document.createTreeWalker(b,NodeFilter.SHOW_TEXT,null,false),t;\
@@ -306,8 +342,10 @@ final class WebsiteModeUpdater {
         return scheme + "://" + host + portPart + path + query
     }
 
-    func fetchEntryHtml(websiteUrl: URL, downloadBase: URL?) throws -> Data {
-        let response = try fetcher(Self.rebase(websiteUrl, downloadBase: downloadBase), true)
+    /// - Parameter isCancelled: attempt-scoped check called before the fetch; true throws `WebsiteModeError.cancelled`.
+    func fetchEntryHtml(websiteUrl: URL, downloadBase: URL?, isCancelled: (() -> Bool)? = nil) throws -> Data {
+        try Self.throwIfCancelled(isCancelled)
+        let response = try fetcher(Self.rebase(websiteUrl, downloadBase: downloadBase), true, maxAssetBytes)
         guard response.isSuccess else {
             throw WebsiteModeError.failed("HTTP \(response.statusCode) while fetching website entry")
         }
@@ -325,6 +363,9 @@ final class WebsiteModeUpdater {
         let path: String
         let baseUrl: URL
         let isJavaScript: Bool
+        /// The file was served from another path (same-origin redirect) than the one it is saved under: its relative
+        /// refs resolved against `baseUrl` on the website, so saved ones become root-relative to keep working.
+        var relocated = false
     }
 
     /// Mutable state of one crawl.
@@ -350,8 +391,12 @@ final class WebsiteModeUpdater {
         mutating func charge(_ bytes: Int, budget: Int) throws {
             totalBytes += max(0, bytes)
             if totalBytes > budget {
-                throw WebsiteModeError.failed("Website is larger than the \(budget) bytes download budget")
+                throw Self.budgetExceeded(budget)
             }
+        }
+
+        static func budgetExceeded(_ budget: Int) -> WebsiteModeError {
+            WebsiteModeError.failed("Website is larger than the \(budget) bytes download budget")
         }
 
         mutating func addRequired(_ candidates: [URL]) {
@@ -373,12 +418,15 @@ final class WebsiteModeUpdater {
     /// Required assets (scripts and stylesheets of the entry HTML, JS code chunks) fail the update when
     /// missing; every other asset is skipped on any failure.
     /// - Parameter progress: called with a never decreasing percent (5...95) while files are fetched
+    /// - Parameter isCancelled: attempt-scoped check called before every fetch; once it returns true the crawl
+    ///   stops with `WebsiteModeError.cancelled` and reports no further progress
     func downloadWebsite(
         entryHtml: Data,
         websiteUrl: URL,
         downloadBase: URL?,
         targetDir: URL,
-        progress: ((Int) -> Void)? = nil
+        progress: ((Int) -> Void)? = nil,
+        isCancelled: (() -> Bool)? = nil
     ) throws -> WebsiteDownloadResult {
         try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
         try Self.save(entryHtml, relativePath: "index.html", root: targetDir)
@@ -404,13 +452,21 @@ final class WebsiteModeUpdater {
         let entryText = Self.text(entryHtml)
         // Relative refs of an HTML document resolve against its same-origin <base href>, if any.
         let entryBase = Self.effectiveBaseUrl(entryText, documentUrl: websiteUrl, rootUrl: websiteUrl)
-        crawl.textFiles.append(TextFile(path: "index.html", baseUrl: entryBase, isJavaScript: false))
+        // A cross-origin <base href> is ignored by the crawler but not by the browser: the installed HTML is left
+        // as served (rewritten root-relative refs would resolve against that base too).
+        let entryForeignBase = Self.hasForeignBase(entryText, documentUrl: websiteUrl, rootUrl: websiteUrl)
+        if !entryForeignBase {
+            crawl.textFiles.append(TextFile(path: "index.html", baseUrl: entryBase, isJavaScript: false))
+        }
         let entryMarkup = Self.stripHtmlComments(entryText)
-        try Self.discoverMarkupAssets(entryMarkup, baseUrl: entryBase, rootUrl: websiteUrl, fromEntryHtml: true, onAsset: enqueue)
+        try Self.discoverMarkupAssets(
+            entryMarkup, baseUrl: entryBase, rootUrl: websiteUrl, fromEntryHtml: true, foreignBase: entryForeignBase, onAsset: enqueue
+        )
 
         var index = 0
         var lastPercent = 0
         while index < queue.count {
+            try Self.throwIfCancelled(isCancelled)
             let asset = queue[index]
             index += 1
             if index > Self.maxAssetCount {
@@ -423,30 +479,14 @@ final class WebsiteModeUpdater {
             }
             // The entry HTML is already saved; another URL mapping to it is ignored.
             guard let relativePath = try bundlePath(for: asset), relativePath.lowercased() != "index.html",
-                  let response = try fetchAsset(asset, downloadBase: downloadBase, entryHtml: entryHtml, crawl: &crawl),
+                  let response = try fetchAsset(
+                    asset, downloadBase: downloadBase, entryHtml: entryHtml, isCancelled: isCancelled, crawl: &crawl
+                  ),
                   try saveAsset(asset, path: relativePath, response: response, root: targetDir, crawl: &crawl) else {
                 continue
             }
-            if Self.isCss(asset.url, contentType: response.contentType) {
-                crawl.textFiles.append(TextFile(path: relativePath, baseUrl: asset.url, isJavaScript: false))
-                let css = Self.text(response.data)
-                try Self.discoverMarkupAssets(css, baseUrl: asset.url, rootUrl: websiteUrl, fromEntryHtml: false, onAsset: enqueue)
-            } else if Self.isJavaScript(asset.url, contentType: response.contentType) {
-                crawl.textFiles.append(TextFile(path: relativePath, baseUrl: asset.url, isJavaScript: true))
-                let jsText = Self.text(response.data)
-                try Self.discoverJavaScriptAssets(jsText, baseUrl: asset.url, rootUrl: websiteUrl) { child in
-                    if !child.requiredCandidates.isEmpty {
-                        crawl.addRequired(child.requiredCandidates)
-                    }
-                    try enqueue(child)
-                }
-            } else if Self.isPage(asset.url) {
-                let html = Self.text(response.data)
-                let pageBase = Self.effectiveBaseUrl(html, documentUrl: asset.url, rootUrl: websiteUrl)
-                crawl.textFiles.append(TextFile(path: relativePath, baseUrl: pageBase, isJavaScript: false))
-                let markup = Self.stripHtmlComments(html)
-                try Self.discoverMarkupAssets(markup, baseUrl: pageBase, rootUrl: websiteUrl, fromEntryHtml: false, onAsset: enqueue)
-            }
+            let saved = SavedResponse(asset: asset, path: relativePath, response: response)
+            try discoverReferences(of: saved, downloadBase: downloadBase, websiteUrl: websiteUrl, crawl: &crawl, enqueue: enqueue)
         }
 
         // A code chunk referenced from JS must exist under at least one of its candidate paths,
@@ -462,18 +502,98 @@ final class WebsiteModeUpdater {
         return WebsiteDownloadResult(fileCount: crawl.writtenPaths.count, fileDigests: records)
     }
 
+    private static func throwIfCancelled(_ isCancelled: (() -> Bool)?) throws {
+        if isCancelled?() == true {
+            throw WebsiteModeError.cancelled
+        }
+    }
+
+    /// A fetched file just saved under `path`.
+    private struct SavedResponse {
+        let asset: Asset
+        let path: String
+        let response: FetchResponse
+    }
+
+    /// Queues the references of a saved CSS, JS or HTML page file.
+    private func discoverReferences(
+        of saved: SavedResponse,
+        downloadBase: URL?,
+        websiteUrl: URL,
+        crawl: inout Crawl,
+        enqueue: (Asset) throws -> Void
+    ) throws {
+        let asset = saved.asset
+        let response = saved.response
+        // A same-origin redirect (/style.css -> /theme/main.css) moves the base of the file's relative refs.
+        let contentUrl = Self.siteUrlForResponse(
+            siteUrl: asset.url,
+            transportUrl: Self.rebase(asset.url, downloadBase: downloadBase),
+            finalUrl: response.finalUrl,
+            downloadBase: downloadBase
+        )
+        let relocated = contentUrl.absoluteString != asset.url.absoluteString
+        if Self.isCss(asset.url, contentType: response.contentType) {
+            crawl.textFiles.append(TextFile(path: saved.path, baseUrl: contentUrl, isJavaScript: false, relocated: relocated))
+            let css = Self.text(response.data)
+            try Self.discoverMarkupAssets(css, baseUrl: contentUrl, rootUrl: websiteUrl, fromEntryHtml: false, onAsset: enqueue)
+        } else if Self.isJavaScript(asset.url, contentType: response.contentType) {
+            crawl.textFiles.append(TextFile(path: saved.path, baseUrl: contentUrl, isJavaScript: true, relocated: relocated))
+            var required: [[URL]] = []
+            try Self.discoverJavaScriptAssets(Self.text(response.data), baseUrl: contentUrl, rootUrl: websiteUrl) { child in
+                if !child.requiredCandidates.isEmpty {
+                    required.append(child.requiredCandidates)
+                }
+                try enqueue(child)
+            }
+            required.forEach { crawl.addRequired($0) }
+        } else if Self.isPage(asset.url) {
+            let html = Self.text(response.data)
+            let pageBase = Self.effectiveBaseUrl(html, documentUrl: asset.url, rootUrl: websiteUrl)
+            if !Self.hasForeignBase(html, documentUrl: asset.url, rootUrl: websiteUrl) {
+                crawl.textFiles.append(TextFile(path: saved.path, baseUrl: pageBase, isJavaScript: false))
+            }
+            let markup = Self.stripHtmlComments(html)
+            try Self.discoverMarkupAssets(markup, baseUrl: pageBase, rootUrl: websiteUrl, fromEntryHtml: false, onAsset: enqueue)
+        }
+    }
+
+    /// Charges the bytes a failed transfer received. A body over the limit fails the crawl when the limit was
+    /// what the budget had left: the website is over budget, as if it had been read.
+    private func chargeFailedTransfer(_ error: Error, remainingBudget: Int, crawl: inout Crawl) throws {
+        switch error as? WebsiteModeError {
+        case .transferFailed(_, let receivedBytes)?:
+            try crawl.charge(receivedBytes, budget: totalBytesBudget)
+        case .assetTooLarge(let receivedBytes)?:
+            try crawl.charge(receivedBytes, budget: totalBytesBudget)
+            if remainingBudget <= maxAssetBytes {
+                throw Crawl.budgetExceeded(totalBytesBudget)
+            }
+        default:
+            break
+        }
+    }
+
     /// Fetches one asset. Returns nil when an optional asset failed (logged and skipped).
-    private func fetchAsset(_ asset: Asset, downloadBase: URL?, entryHtml: Data, crawl: inout Crawl) throws -> FetchResponse? {
+    private func fetchAsset(
+        _ asset: Asset,
+        downloadBase: URL?,
+        entryHtml: Data,
+        isCancelled: (() -> Bool)?,
+        crawl: inout Crawl
+    ) throws -> FetchResponse? {
         var failure: String?
         var response: FetchResponse?
+        // A body is never buffered past the remaining crawl budget nor the per-file limit.
+        let remainingBudget = max(0, totalBytesBudget - crawl.totalBytes)
+        let limit = min(maxAssetBytes, remainingBudget)
+        try Self.throwIfCancelled(isCancelled)
         do {
-            response = try fetcher(Self.rebase(asset.url, downloadBase: downloadBase), true)
+            response = try fetcher(Self.rebase(asset.url, downloadBase: downloadBase), true, limit)
         } catch {
             failure = error.localizedDescription
             // Bytes received before the transfer failed still count, even when the asset is skipped.
-            if case WebsiteModeError.transferFailed(_, let receivedBytes)? = error as? WebsiteModeError {
-                try crawl.charge(receivedBytes, budget: totalBytesBudget)
-            }
+            try chargeFailedTransfer(error, remainingBudget: remainingBudget, crawl: &crawl)
         }
         if let response {
             if response.data.count > maxAssetBytes {
@@ -566,8 +686,12 @@ final class WebsiteModeUpdater {
             }
             let base = file.baseUrl
             let rewritten = file.isJavaScript
-                ? Self.rewriteJavaScriptAssetUrls(text, baseUrl: base, rootUrl: websiteUrl, isSaved: crawl.isSaved)
-                : Self.rewriteAbsoluteAssetUrls(text, baseUrl: base, rootUrl: websiteUrl, accept: crawl.isSaved)
+                ? Self.rewriteJavaScriptAssetUrls(
+                    text, baseUrl: base, rootUrl: websiteUrl, relocated: file.relocated, isSaved: crawl.isSaved
+                )
+                : Self.rewriteAbsoluteAssetUrls(
+                    text, baseUrl: base, rootUrl: websiteUrl, relocated: file.relocated, accept: crawl.isSaved
+                )
             if rewritten != text {
                 try Self.save(Data(rewritten.utf8), relativePath: file.path, root: root)
             }
@@ -590,6 +714,47 @@ final class WebsiteModeUpdater {
         head = head.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return head.hasPrefix("<!doctype html") || head.hasPrefix("<html")
     }
+
+    /// Website URL whose content a fetch returned: `siteUrl` unless the transport followed a same-origin redirect.
+    /// With download_base_url the final transport URL is mapped back to the website path (the base path removed,
+    /// the base query dropped); a final URL outside the base keeps `siteUrl`.
+    static func siteUrlForResponse(siteUrl: URL, transportUrl: URL, finalUrl: URL?, downloadBase: URL?) -> URL {
+        guard let finalUrl, finalUrl.absoluteString != transportUrl.absoluteString,
+              let finalComponents = URLComponents(url: finalUrl, resolvingAgainstBaseURL: false) else {
+            return siteUrl
+        }
+        var candidate = finalUrl.absoluteString
+        if let downloadBase {
+            guard isSameOrigin(downloadBase, finalUrl),
+                  let base = URLComponents(url: downloadBase, resolvingAgainstBaseURL: false),
+                  var site = URLComponents(url: siteUrl, resolvingAgainstBaseURL: false) else {
+                return siteUrl
+            }
+            var basePath = base.percentEncodedPath
+            while basePath.hasSuffix("/") {
+                basePath.removeLast()
+            }
+            let finalPath = finalComponents.percentEncodedPath.isEmpty ? "/" : finalComponents.percentEncodedPath
+            guard finalPath.hasPrefix(basePath + "/") else {
+                return siteUrl
+            }
+            let baseQuery = base.percentEncodedQuery ?? ""
+            var query = finalComponents.percentEncodedQuery ?? ""
+            if !baseQuery.isEmpty && query == baseQuery {
+                query = ""
+            } else if !baseQuery.isEmpty && query.hasPrefix(baseQuery + "&") {
+                query = String(query.dropFirst(baseQuery.count + 1))
+            }
+            site.percentEncodedPath = String(finalPath.dropFirst(basePath.count))
+            site.percentEncodedQuery = query.isEmpty ? nil : query
+            site.fragment = nil
+            guard let mapped = site.url else {
+                return siteUrl
+            }
+            candidate = mapped.absoluteString
+        }
+        return sameOriginUrl(candidate, baseUrl: siteUrl, rootUrl: siteUrl) ?? siteUrl
+    }
 }
 
 // MARK: - Asset discovery
@@ -597,13 +762,21 @@ final class WebsiteModeUpdater {
 extension WebsiteModeUpdater {
     /// href is only taken from `<link>` elements (stylesheets, icons, manifest, preloads) and SVG
     /// `<use>`/`<image>` (sprites, also `xlink:href`): `<a href>` is navigation, handled by `pageLinkPattern`.
+    /// Unquoted attribute values (`<script src=/main.js>`) are valid HTML: they end at whitespace or `>` and are
+    /// only matched inside a start tag, with the attribute name after whitespace, so script code such as
+    /// `el.src=x` is not taken for markup.
+    private static let unquotedValue = #"([^\s"'=<>`]+)"#
     private static let markupPatterns: [(pattern: String, isSrcset: Bool)] = [
         (#"src\s*=\s*["']([^"']+)["']"#, false),
         (#"<link\b[^>]*?\bhref\s*=\s*["']([^"']+)["']"#, false),
         (#"srcset\s*=\s*["']([^"']+)["']"#, true),
         (#"url\(\s*["']?([^"')]+)["']?\s*\)"#, false),
         (#"@import\s+["']([^"']+)["']"#, false),
-        (#"<(?:use|image|feimage)\b[^>]*?\bhref\s*=\s*["']([^"']+)["']"#, false)
+        (#"<(?:use|image|feimage)\b[^>]*?\bhref\s*=\s*["']([^"']+)["']"#, false),
+        (#"<[a-z][^>]*?\ssrc\s*=\s*"# + unquotedValue, false),
+        (#"<link\b[^>]*?\bhref\s*=\s*"# + unquotedValue, false),
+        (#"<[a-z][^>]*?\ssrcset\s*=\s*"# + unquotedValue, true),
+        (#"<(?:use|image|feimage)\b[^>]*?\bhref\s*=\s*"# + unquotedValue, false)
     ]
     /// `<a href>`/`<area href>` of the entry HTML: same-origin static pages (.html/.htm) are bundled
     /// best effort so multi-page sites keep working offline. SPA routes (no extension) are not files.
@@ -635,18 +808,28 @@ extension WebsiteModeUpdater {
     /// Video and audio are never bundled.
     static func discoverMarkupAssets(_ text: String, baseUrl: URL, rootUrl: URL, fromEntryHtml: Bool) -> [Asset] {
         var result: [Asset] = []
-        discoverMarkupAssets(text, baseUrl: baseUrl, rootUrl: rootUrl, fromEntryHtml: fromEntryHtml) { result.append($0) }
+        // Without a foreign base nothing throws.
+        _ = try? discoverMarkupAssets(text, baseUrl: baseUrl, rootUrl: rootUrl, fromEntryHtml: fromEntryHtml) { result.append($0) }
         return result
     }
 
+    private static func isAbsoluteHttpUrl(_ value: String) -> Bool {
+        let lower = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower.hasPrefix("https://") || lower.hasPrefix("http://")
+    }
+
     /// Same as `discoverMarkupAssets(_:baseUrl:rootUrl:fromEntryHtml:)`, feeding each asset to `onAsset` as it is found.
+    /// With `foreignBase` (the document has a cross-origin `<base href>`, see `hasForeignBase`) a required script or
+    /// stylesheet must be an absolute same-origin URL: a relative or root-relative ref would load from the foreign
+    /// base, never from the bundle, so the crawl fails instead of installing a page that does not run its saved code.
     static func discoverMarkupAssets(
         _ text: String,
         baseUrl: URL,
         rootUrl: URL,
         fromEntryHtml: Bool,
+        foreignBase: Bool = false,
         onAsset: (Asset) throws -> Void
-    ) rethrows {
+    ) throws {
         for (pattern, isSrcset) in markupPatterns {
             try forEachCapture(pattern: pattern, text: text) { value in
                 let candidates = isSrcset ? srcsetCandidates(value) : [value]
@@ -654,6 +837,12 @@ extension WebsiteModeUpdater {
                     if let url = sameOriginUrl(candidate, baseUrl: baseUrl, rootUrl: rootUrl), !isMedia(url) {
                         let ext = url.pathExtension.lowercased()
                         let required = fromEntryHtml && ["js", "mjs", "css"].contains(ext)
+                        if required && foreignBase && !isAbsoluteHttpUrl(candidate) {
+                            let ref = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+                            throw WebsiteModeError.failed(
+                                "Unsupported cross-origin <base href>: required asset \(ref) would not load from the bundle"
+                            )
+                        }
                         try onAsset(Asset(url: url, required: required))
                     }
                 }
@@ -679,6 +868,22 @@ extension WebsiteModeUpdater {
             base = sameOriginUrl(value, baseUrl: documentUrl, rootUrl: rootUrl)
         }
         return base ?? documentUrl
+    }
+
+    /// True when the document's first `<base href>` points to another HTTP(S) origin than the website (or downgrades
+    /// its scheme). The crawler ignores such a base, but the browser does not: relative and root-relative refs of the
+    /// installed page resolve against it.
+    static func hasForeignBase(_ html: String, documentUrl: URL, rootUrl: URL) -> Bool {
+        var foreign = false
+        forEachCapture(pattern: baseHrefPattern, text: stripHtmlComments(html), limit: 1) { value in
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, let base = URL(string: trimmed, relativeTo: documentUrl)?.absoluteURL,
+                  let scheme = base.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+                return
+            }
+            foreign = !isSameOrigin(base, rootUrl)
+        }
+        return foreign
     }
 
     /// Heuristic string refs inside JS bundles. Bundlers emit both module-relative refs ("./chunk.js")
@@ -730,13 +935,23 @@ extension WebsiteModeUpdater {
     }
 
     /// Same as `rewriteAbsoluteAssetUrls(_:baseUrl:rootUrl:)`, only for URLs accepted by `accept`.
-    static func rewriteAbsoluteAssetUrls(_ text: String, baseUrl: URL, rootUrl: URL, accept: (URL) -> Bool) -> String {
+    /// With `relocated` (a file saved under another path than the one that served it) accepted relative refs also
+    /// become root-relative paths.
+    static func rewriteAbsoluteAssetUrls(
+        _ text: String,
+        baseUrl: URL,
+        rootUrl: URL,
+        relocated: Bool = false,
+        accept: (URL) -> Bool
+    ) -> String {
         var result = text
         for (pattern, isSrcset) in markupPatterns {
             result = rewriteMatches(result, pattern: pattern) { value in
-                isSrcset
-                    ? rewriteSrcset(value, baseUrl: baseUrl, rootUrl: rootUrl, accept: accept)
-                    : rewriteAbsoluteValue(value, baseUrl: baseUrl, rootUrl: rootUrl, accept: accept)
+                if isSrcset {
+                    return rewriteSrcset(value, baseUrl: baseUrl, rootUrl: rootUrl, relocated: relocated, accept: accept)
+                }
+                return rewriteAbsoluteValue(value, baseUrl: baseUrl, rootUrl: rootUrl, accept: accept)
+                    ?? (relocated ? rewriteRelativeValue(value, baseUrl: baseUrl, rootUrl: rootUrl, accept: accept) : nil)
                     ?? absoluteMediaValue(value, baseUrl: baseUrl, rootUrl: rootUrl)
             }
         }
@@ -753,17 +968,41 @@ extension WebsiteModeUpdater {
 
     /// JS: only exact string literals that are same-origin absolute URLs of files saved into the bundle become
     /// root-relative. Other URLs (API endpoints, data files, anything not saved) are left untouched.
+    /// With `relocated` (a script saved under another path than the one that served it) module-relative literals
+    /// ("./x.js", "../x.js") of saved files also become root-relative paths. Bare names are left alone: they may be
+    /// resolved against the document.
     static func rewriteJavaScriptAssetUrls(
         _ text: String,
         baseUrl: URL,
         rootUrl: URL,
+        relocated: Bool = false,
         isSaved: (URL) -> Bool
     ) -> String {
         rewriteMatches(text, pattern: javaScriptAssetPattern) { value in
-            rewriteAbsoluteValue(value, baseUrl: baseUrl, rootUrl: rootUrl) { url in
-                !dataExtensions.contains(url.pathExtension.lowercased()) && isSaved(url)
+            let moduleRelative = relocated && (value.hasPrefix("./") || value.hasPrefix("../"))
+            return withoutActuallyEscaping(isSaved) { isSaved in
+                let accept = { (url: URL) in !dataExtensions.contains(url.pathExtension.lowercased()) && isSaved(url) }
+                return rewriteAbsoluteValue(value, baseUrl: baseUrl, rootUrl: rootUrl, accept: accept)
+                    ?? (moduleRelative ? rewriteRelativeValue(value, baseUrl: baseUrl, rootUrl: rootUrl, accept: accept) : nil)
             }
         }
+    }
+
+    /// A relative ref (not absolute, not root-relative) resolved against `baseUrl` becomes the root-relative path of
+    /// that file when `accept` takes it, so it no longer depends on where the containing file is saved.
+    private static func rewriteRelativeValue(_ value: String, baseUrl: URL, rootUrl: URL, accept: (URL) -> Bool) -> String? {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        guard !trimmed.isEmpty, !trimmed.hasPrefix("/"), !lower.hasPrefix("https:"), !lower.hasPrefix("http:"),
+              let url = sameOriginUrl(trimmed, baseUrl: baseUrl, rootUrl: rootUrl),
+              accept(url),
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        let path = components.percentEncodedPath.isEmpty ? "/" : components.percentEncodedPath
+        let query = components.percentEncodedQuery.map { "?" + $0 } ?? ""
+        let fragment = trimmed.firstIndex(of: "#").map { String(trimmed[$0...]) } ?? ""
+        return path + query + fragment
     }
 
     private static func rewriteMatches(_ text: String, pattern: String, rewrite: (String) -> String?) -> String {
@@ -821,16 +1060,22 @@ extension WebsiteModeUpdater {
         return url.absoluteString + fragment
     }
 
-    private static func rewriteSrcset(_ value: String, baseUrl: URL, rootUrl: URL, accept: (URL) -> Bool) -> String? {
+    private static func rewriteSrcset(
+        _ value: String,
+        baseUrl: URL,
+        rootUrl: URL,
+        relocated: Bool,
+        accept: (URL) -> Bool
+    ) -> String? {
         var changed = false
         let items = value.components(separatedBy: ",").map { item -> String in
             let leading = item.prefix { $0.isWhitespace }
             let rest = item.dropFirst(leading.count)
             let token = rest.prefix { !$0.isWhitespace }
             guard !token.isEmpty,
-                  let rewritten = rewriteAbsoluteValue(
-                    String(token), baseUrl: baseUrl, rootUrl: rootUrl, accept: accept
-                  ) else {
+                  let rewritten = rewriteAbsoluteValue(String(token), baseUrl: baseUrl, rootUrl: rootUrl, accept: accept)
+                    ?? (relocated ? rewriteRelativeValue(String(token), baseUrl: baseUrl, rootUrl: rootUrl, accept: accept) : nil)
+            else {
                 return item
             }
             changed = true

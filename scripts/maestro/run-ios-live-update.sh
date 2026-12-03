@@ -399,27 +399,6 @@ control_server() {
   curl --silent --show-error --fail -X POST "$HOST_SERVER_URL/api/control/$action?scenario=$scenario" >/dev/null
 }
 
-wait_for_website_asset_failure() {
-  local deadline=$((SECONDS + 90))
-  local server_state=""
-
-  echo "Waiting for the fake server to serve the failing website asset"
-  while ((SECONDS < deadline)); do
-    server_state="$(curl --silent --show-error --fail --connect-timeout 5 --max-time 10 \
-      "$HOST_SERVER_URL/api/control/state?scenario=website-fail" || true)"
-    if [[ -n "$server_state" ]] && maestro_runtime_js "$ROOT_DIR/scripts/maestro/server-condition.mjs" "$server_state" \
-      'debug.websiteAssetFailures >= 1' >/dev/null 2>&1; then
-      echo "Verified the website crawl requested the missing asset and received a 404"
-      return 0
-    fi
-    sleep 1
-  done
-
-  echo "Timed out waiting for the failing website asset request" >&2
-  echo "Last fake server state: ${server_state}" >&2
-  return 1
-}
-
 assert_server_debug_state() {
   local scenario="$1"
   local assertion_script="$2"
@@ -1027,17 +1006,17 @@ if (failures.length) {
       ;;
     website-fail)
       trust_website_tls_cert
-      run_flow "$scenario_id" "$ROOT_DIR/.maestro/website-mode-fail.yaml"
-      wait_for_website_asset_failure
-      # Flow-level retries reinstall the app, which would check a fresh install instead of the state
-      # left by the failed crawl, so the relaunch check runs once.
+      # One Maestro run covers the failed crawl, the check that it hit the missing asset and the
+      # relaunch, so the XCTest driver starts once. A flow-level retry reinstalls the app and would
+      # check a fresh install instead of the state left by the failed crawl, so the run happens once.
       local previous_retries="$MAESTRO_TEST_RETRIES"
       MAESTRO_TEST_RETRIES=1
-      local relaunch_status=0
-      run_flow "$scenario_id-relaunch" "$ROOT_DIR/.maestro/website-mode-fail-relaunch.yaml" || relaunch_status=$?
+      local fail_status=0
+      run_flow "$scenario_id" "$ROOT_DIR/.maestro/ios/website-mode-fail-and-relaunch.yaml" \
+        "HOST_SERVER_URL=$HOST_SERVER_URL" || fail_status=$?
       MAESTRO_TEST_RETRIES="$previous_retries"
-      if [[ $relaunch_status -ne 0 ]]; then
-        return "$relaunch_status"
+      if [[ $fail_status -ne 0 ]]; then
+        return "$fail_status"
       fi
       ;;
   esac

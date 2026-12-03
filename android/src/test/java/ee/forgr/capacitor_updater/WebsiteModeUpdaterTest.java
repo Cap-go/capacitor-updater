@@ -60,6 +60,8 @@ public class WebsiteModeUpdaterTest {
         final List<String> requested = new ArrayList<>();
         final Map<String, Boolean> bypassCache = new HashMap<>();
         final Map<String, IOException> errors = new HashMap<>();
+        /** Body limit passed by the crawl for each requested URL. */
+        final Map<String, Long> limits = new HashMap<>();
 
         void put(String url, String body, String contentType) {
             put(url, 200, body, contentType);
@@ -67,6 +69,20 @@ public class WebsiteModeUpdaterTest {
 
         void put(String url, int status, String body, String contentType) {
             responses.put(url, new WebsiteModeUpdater.FetchResponse(status, body.getBytes(StandardCharsets.UTF_8), contentType));
+        }
+
+        /** {@code url} answered by {@code finalUrl} after a same-origin redirect. */
+        void redirect(String url, String finalUrl, String body, String contentType) throws IOException {
+            responses.put(
+                url,
+                new WebsiteModeUpdater.FetchResponse(200, body.getBytes(StandardCharsets.UTF_8), contentType, new URL(finalUrl))
+            );
+        }
+
+        @Override
+        public WebsiteModeUpdater.FetchResponse fetch(URL url, boolean bypass, long maxBytes) throws IOException {
+            limits.put(url.toString(), maxBytes);
+            return fetch(url, bypass);
         }
 
         @Override
@@ -617,7 +633,18 @@ public class WebsiteModeUpdaterTest {
         assertTrue(new File(dir, "ok.png").isFile());
         assertFalse(new File(dir, "assets/pdf.worker.js").exists());
         assertFalse(new File(dir, "manifest.webmanifest").exists());
-        assertTrue(logs.size() >= 5);
+        // Every injected failure was actually requested and skipped with its own reason.
+        final Map<String, String> expected = new java.util.LinkedHashMap<>();
+        expected.put("/manifest.webmanifest", "HTTP 500");
+        expected.put("/icon.png", "Cross-origin redirect blocked");
+        expected.put("/big.png", "Asset too large");
+        expected.put("/assets/data.json", "timeout");
+        expected.put("/assets/pdf.worker.js", "HTML fallback page served instead of the file");
+        for (Map.Entry<String, String> failure : expected.entrySet()) {
+            assertTrue(failure.getKey(), site.requested.contains("https://app.example.com" + failure.getKey()));
+            final String log = "Skipping website asset " + failure.getKey() + ": " + failure.getValue();
+            assertTrue(log + " in " + logs, logs.contains(log));
+        }
     }
 
     @Test
@@ -827,17 +854,44 @@ public class WebsiteModeUpdaterTest {
     }
 
     @Test
+    public void throttleAndModeAreScopedToTheAppId() {
+        final WebsiteModeUpdater updater = new WebsiteModeUpdater(null, new FakeSite(), new MemoryStore());
+        updater.recordCheck(
+            1_000L,
+            WebsiteModeUpdater.LiveResponse.parse("{\"allowed\":false,\"mode\":\"capgo\",\"check_interval_seconds\":600}"),
+            "com.example.a"
+        );
+        // Repeated checks of the same app ID stay throttled and keep its mode.
+        assertTrue(updater.isThrottled(2_000L, "com.example.a"));
+        assertTrue(updater.lastKnownModeIsCapgo("com.example.a"));
+        // After setAppId(B), A's decision neither throttles B nor switches B to Capgo mode.
+        assertFalse(updater.isThrottled(2_000L, "com.example.b"));
+        assertFalse(updater.lastKnownModeIsCapgo("com.example.b"));
+        updater.recordCheck(
+            3_000L,
+            WebsiteModeUpdater.LiveResponse.parse("{\"allowed\":true,\"mode\":\"website\",\"check_interval_seconds\":600}"),
+            "com.example.b"
+        );
+        assertTrue(updater.isThrottled(4_000L, "com.example.b"));
+        assertFalse(updater.lastKnownModeIsCapgo("com.example.b"));
+        assertFalse(updater.isThrottled(4_000L, "com.example.a"));
+    }
+
+    @Test
     public void remembersFailedWebsiteVersions() {
         final WebsiteModeUpdater updater = new WebsiteModeUpdater(null, new FakeSite(), new MemoryStore());
-        updater.markFailedVersion("web-aaaaaaaaaaaa");
-        updater.markFailedVersion("1.0.0");
-        assertTrue(updater.isFailedVersion("web-aaaaaaaaaaaa"));
-        assertFalse(updater.isFailedVersion("1.0.0"));
+        // Fixed timestamps: eviction is by count, never by the TTL of a slow test run.
+        final long now = 1_000_000L;
+        updater.markFailedVersion("web-aaaaaaaaaaaa", now);
+        updater.markFailedVersion("1.0.0", now);
+        assertTrue(updater.isFailedVersion("web-aaaaaaaaaaaa", now));
+        assertFalse(updater.isFailedVersion("1.0.0", now));
         for (int i = 0; i < WebsiteModeUpdater.MAX_FAILED_VERSIONS + 5; i++) {
-            updater.markFailedVersion(String.format("web-%012d", i));
+            updater.markFailedVersion(String.format("web-%012d", i), now + i + 1);
         }
-        assertFalse(updater.isFailedVersion("web-aaaaaaaaaaaa"));
-        assertTrue(updater.isFailedVersion(String.format("web-%012d", WebsiteModeUpdater.MAX_FAILED_VERSIONS + 4)));
+        final long end = now + WebsiteModeUpdater.MAX_FAILED_VERSIONS + 5;
+        assertFalse(updater.isFailedVersion("web-aaaaaaaaaaaa", end));
+        assertTrue(updater.isFailedVersion(String.format("web-%012d", WebsiteModeUpdater.MAX_FAILED_VERSIONS + 4), end));
     }
 
     @Test
@@ -909,7 +963,13 @@ public class WebsiteModeUpdaterTest {
         assertTrue(script.contains("for(var n=e;n&&n.nodeType===1;n=n.parentElement)"));
         assertTrue(script.contains("if(c.display==='none'||parseFloat(c.opacity)===0){return false;}"));
         assertTrue(script.contains("if(n===document.documentElement){break;}"));
-        assertTrue(script.contains("function sized(r){return r.width>0&&r.height>0;}"));
+        // A box only counts when it is non-empty and intersects the viewport (offscreen content is still blank).
+        assertTrue(
+            script.contains(
+                "function sized(r){var d=document.documentElement,w=window.innerWidth||d.clientWidth,h=window.innerHeight||d.clientHeight;" +
+                    "return r.width>0&&r.height>0&&r.right>0&&r.bottom>0&&r.left<w&&r.top<h;}"
+            )
+        );
         assertTrue(script.contains("function shown(e){return sized(e.getBoundingClientRect())&&vis(e);}"));
         assertTrue(script.contains("if(shown(els[i])){return true;}"));
         assertFalse(script.contains("return !!b.querySelector("));
@@ -967,6 +1027,12 @@ public class WebsiteModeUpdaterTest {
             "<textarea> </textarea >z",
             WebsiteModeUpdater.stripHtmlComments("<textarea></textareax><img src=\"/x.png\"></textarea >z")
         );
+        // "<!-->" and "<!--->" are complete empty comments (abrupt closing): what follows is markup.
+        assertEquals(" <script src=\"/app.js\"></script>", WebsiteModeUpdater.stripHtmlComments("<!--><script src=\"/app.js\"></script>"));
+        assertEquals("a b", WebsiteModeUpdater.stripHtmlComments("a<!--->b"));
+        assertEquals("a b", WebsiteModeUpdater.stripHtmlComments("a<!---->b"));
+        // A genuine unterminated comment still runs to the end.
+        assertEquals("a ", WebsiteModeUpdater.stripHtmlComments("a<!-- -><script src=\"/x.js\">"));
     }
 
     @Test
@@ -1184,10 +1250,34 @@ public class WebsiteModeUpdaterTest {
     }
 
     @Test
-    public void downloadIgnoresCrossOriginBaseHref() throws Exception {
+    public void downloadRejectsRelativeRequiredRefsUnderCrossOriginBaseHref() throws Exception {
+        // The browser would load relative (and root-relative) code from the foreign base, never the saved file.
+        for (String src : new String[] { "app.js", "/app.js", "//app.example.com/app.js" }) {
+            final FakeSite site = new FakeSite();
+            site.put("https://app.example.com/app.js", "export{}", "text/javascript");
+            final String html = "<base href=\"https://cdn.evil.com/\"><script src=\"" + src + "\"></script>";
+            final IOException error = assertThrows(IOException.class, () ->
+                new WebsiteModeUpdater(null, site, new MemoryStore()).downloadWebsite(
+                    html.getBytes(StandardCharsets.UTF_8),
+                    new URL("https://app.example.com/"),
+                    null,
+                    tmp.newFolder()
+                )
+            );
+            assertTrue(error.getMessage(), error.getMessage().contains("cross-origin <base href>"));
+            for (String url : site.requested) {
+                assertTrue(url, url.startsWith("https://app.example.com/"));
+            }
+        }
+    }
+
+    @Test
+    public void downloadKeepsAbsoluteRequiredRefsUnderCrossOriginBaseHref() throws Exception {
         final FakeSite site = new FakeSite();
         site.put("https://app.example.com/app.js", "export{}", "text/javascript");
-        final String html = "<base href=\"https://cdn.evil.com/\"><script src=\"app.js\"></script>";
+        // A foreign base alone is fine: code is referenced by absolute same-origin URLs, optional refs may be relative.
+        final String html =
+            "<base href=\"https://cdn.evil.com/\"><script src=\"https://app.example.com/app.js\"></script><img src=\"logo.png\">";
         final File dir = tmp.newFolder("evilbase");
         new WebsiteModeUpdater(null, site, new MemoryStore()).downloadWebsite(
             html.getBytes(StandardCharsets.UTF_8),
@@ -1199,7 +1289,14 @@ public class WebsiteModeUpdaterTest {
         for (String url : site.requested) {
             assertTrue(url, url.startsWith("https://app.example.com/"));
         }
+        // Not rewritten: a root-relative "/app.js" would resolve against the foreign base.
         assertEquals(html, new String(Files.readAllBytes(new File(dir, "index.html").toPath()), StandardCharsets.UTF_8));
+        final URL root = new URL("https://app.example.com/");
+        assertTrue(WebsiteModeUpdater.hasForeignBase("<base href=\"https://cdn.evil.com/\">", root, root));
+        assertTrue(WebsiteModeUpdater.hasForeignBase("<base href=http://app.example.com/>", root, root));
+        assertFalse(WebsiteModeUpdater.hasForeignBase("<base href=\"/static/\">", root, root));
+        assertFalse(WebsiteModeUpdater.hasForeignBase("<!-- <base href=\"https://cdn.evil.com/\"> -->", root, root));
+        assertFalse(WebsiteModeUpdater.hasForeignBase("<base target=_blank>", root, root));
     }
 
     @Test
@@ -1474,5 +1571,291 @@ public class WebsiteModeUpdaterTest {
         // The raw fallback still goes through the traversal checks.
         assertThrows(IOException.class, () -> WebsiteModeUpdater.localPath(new URL("https://app.example.com/a/%2e%2e/%zz.js")));
         assertThrows(IOException.class, () -> WebsiteModeUpdater.localPath(new URL("https://app.example.com/%zz/../x.js")));
+    }
+
+    // ---- Review follow-ups ----
+
+    @Test
+    public void discoversUnquotedAttributeValues() throws Exception {
+        final URL root = new URL("https://app.example.com/");
+        final String html =
+            "<script src=/main.js></script><link rel=stylesheet href=/s.css><img srcset=/a.png\nalt=x>" +
+            "<svg><use xlink:href=/sprite.svg#i></use></svg><img src=https://other.com/x.png>" +
+            "<script>el.src=foo;var a=b<c&&d.src=e;</script><IMG SRC=pic.png>";
+        final List<WebsiteModeUpdater.Asset> assets = WebsiteModeUpdater.discoverMarkupAssets(html, root, root, true);
+        final List<String> found = urls(assets);
+        assertTrue(found.toString(), found.contains("https://app.example.com/main.js"));
+        assertTrue(found.contains("https://app.example.com/s.css"));
+        assertTrue(found.contains("https://app.example.com/a.png"));
+        assertTrue(found.contains("https://app.example.com/sprite.svg"));
+        assertTrue(found.contains("https://app.example.com/pic.png"));
+        assertFalse(found.contains("https://other.com/x.png"));
+        // Script code is not markup.
+        assertFalse(found.contains("https://app.example.com/foo;var"));
+        assertFalse(found.contains("https://app.example.com/e;"));
+        assertEquals(5, found.size());
+        for (WebsiteModeUpdater.Asset asset : assets) {
+            final boolean code = asset.url.getPath().endsWith(".js") || asset.url.getPath().endsWith(".css");
+            assertEquals(asset.url.toString(), code, asset.required);
+        }
+    }
+
+    @Test
+    public void downloadSavesAndRewritesUnquotedRefs() throws Exception {
+        final FakeSite site = new FakeSite();
+        site.put("https://app.example.com/main.js", "export{}", "text/javascript");
+        site.put("https://app.example.com/a.css", "a{}", "text/css");
+        final String html = "<script src=https://app.example.com/main.js></script><link rel=stylesheet href=/a.css>";
+        final File dir = tmp.newFolder("unquoted");
+        new WebsiteModeUpdater(null, site, new MemoryStore()).downloadWebsite(
+            html.getBytes(StandardCharsets.UTF_8),
+            new URL("https://app.example.com/"),
+            null,
+            dir
+        );
+        assertTrue(new File(dir, "main.js").isFile());
+        assertTrue(new File(dir, "a.css").isFile());
+        assertEquals(
+            "<script src=/main.js></script><link rel=stylesheet href=/a.css>",
+            new String(Files.readAllBytes(new File(dir, "index.html").toPath()), StandardCharsets.UTF_8)
+        );
+        // A missing unquoted script is required.
+        final FakeSite missing = new FakeSite();
+        assertThrows(IOException.class, () ->
+            new WebsiteModeUpdater(null, missing, new MemoryStore()).downloadWebsite(
+                "<script src=/main.js></script>".getBytes(StandardCharsets.UTF_8),
+                new URL("https://app.example.com/"),
+                null,
+                tmp.newFolder()
+            )
+        );
+    }
+
+    @Test
+    public void redirectedStylesheetAndScriptResolveAgainstTheFinalUrl() throws Exception {
+        final FakeSite site = new FakeSite();
+        site.redirect(
+            "https://app.example.com/style.css",
+            "https://app.example.com/theme/main.css",
+            "@import \"base.css\";body{background:url(img/bg.png)}i{background:url(/root.png)}",
+            "text/css"
+        );
+        site.put("https://app.example.com/theme/base.css", "b{}", "text/css");
+        site.put("https://app.example.com/theme/img/bg.png", "PNG", "image/png");
+        site.put("https://app.example.com/root.png", "PNG", "image/png");
+        site.redirect("https://app.example.com/app.js", "https://app.example.com/js/app.js", "import('./chunk.js');", "text/javascript");
+        site.put("https://app.example.com/js/chunk.js", "export{}", "text/javascript");
+        final String html = "<link rel=stylesheet href=\"/style.css\"><script src=\"/app.js\"></script>";
+        final File dir = tmp.newFolder("redirected");
+        new WebsiteModeUpdater(null, site, new MemoryStore()).downloadWebsite(
+            html.getBytes(StandardCharsets.UTF_8),
+            new URL("https://app.example.com/"),
+            null,
+            dir
+        );
+        // Dependencies are saved where the browser requests them on the website...
+        assertTrue(new File(dir, "theme/base.css").isFile());
+        assertTrue(new File(dir, "theme/img/bg.png").isFile());
+        assertTrue(new File(dir, "js/chunk.js").isFile());
+        assertFalse(site.requested.contains("https://app.example.com/img/bg.png"));
+        // ...and the relocated files point at them root-relative, since they are saved under the requested path.
+        assertEquals(
+            "@import \"/theme/base.css\";body{background:url(/theme/img/bg.png)}i{background:url(/root.png)}",
+            new String(Files.readAllBytes(new File(dir, "style.css").toPath()), StandardCharsets.UTF_8)
+        );
+        assertEquals("import('/js/chunk.js');", new String(Files.readAllBytes(new File(dir, "app.js").toPath()), StandardCharsets.UTF_8));
+    }
+
+    @Test
+    public void redirectedStylesheetMapsDownloadBaseBackToTheSitePath() throws Exception {
+        final FakeSite site = new FakeSite();
+        site.redirect(
+            "https://cdn.example.com/v1/style.css?t=1",
+            "https://cdn.example.com/v1/theme/main.css?t=1",
+            "a{background:url(bg.png)}",
+            "text/css"
+        );
+        site.put("https://cdn.example.com/v1/theme/bg.png?t=1", "PNG", "image/png");
+        final File dir = tmp.newFolder("redirectedcdn");
+        new WebsiteModeUpdater(null, site, new MemoryStore()).downloadWebsite(
+            "<link rel=stylesheet href=\"/style.css\">".getBytes(StandardCharsets.UTF_8),
+            new URL("https://app.example.com/"),
+            new URL("https://cdn.example.com/v1?t=1"),
+            dir
+        );
+        assertTrue(new File(dir, "theme/bg.png").isFile());
+        assertEquals(
+            "a{background:url(/theme/bg.png)}",
+            new String(Files.readAllBytes(new File(dir, "style.css").toPath()), StandardCharsets.UTF_8)
+        );
+
+        final URL page = new URL("https://app.example.com/style.css");
+        final URL base = new URL("https://cdn.example.com/v1?t=1");
+        final URL transport = WebsiteModeUpdater.rebase(page, base);
+        assertEquals(page, WebsiteModeUpdater.siteUrlForResponse(page, transport, null, base));
+        assertEquals(page, WebsiteModeUpdater.siteUrlForResponse(page, transport, transport, base));
+        assertEquals(
+            "https://app.example.com/a/b.css?x=2",
+            WebsiteModeUpdater.siteUrlForResponse(page, transport, new URL("https://cdn.example.com/v1/a/b.css?t=1&x=2"), base).toString()
+        );
+        // Outside the download base (or another origin): the requested site URL is kept.
+        assertEquals(page, WebsiteModeUpdater.siteUrlForResponse(page, transport, new URL("https://cdn.example.com/v2/a.css"), base));
+        assertEquals(page, WebsiteModeUpdater.siteUrlForResponse(page, transport, new URL("https://evil.example.com/v1/a.css"), base));
+        assertEquals(
+            "https://app.example.com/theme/a.css",
+            WebsiteModeUpdater.siteUrlForResponse(page, page, new URL("https://app.example.com/theme/a.css"), null).toString()
+        );
+    }
+
+    @Test
+    public void fetchesAreLimitedToTheRemainingBudget() throws Exception {
+        final FakeSite site = new FakeSite();
+        site.put("https://app.example.com/a.png", "0123456789", "image/png");
+        site.put("https://app.example.com/b.png", "01234", "image/png");
+        final byte[] html = "<img src=\"/a.png\"><img src=\"/b.png\">".getBytes(StandardCharsets.UTF_8);
+        final WebsiteModeUpdater updater = new WebsiteModeUpdater(null, site, new MemoryStore());
+        updater.maxAssetBytes = 30;
+        updater.maxTotalBytes = html.length + 25;
+        updater.downloadWebsite(html, new URL("https://app.example.com/"), null, tmp.newFolder("limits"));
+        // The per-file cap while the budget is larger, then what the budget has left.
+        assertEquals(Long.valueOf(25), site.limits.get("https://app.example.com/a.png"));
+        assertEquals(Long.valueOf(15), site.limits.get("https://app.example.com/b.png"));
+    }
+
+    @Test
+    public void bodyOverTheRemainingBudgetFailsWithoutBeingBuffered() throws Exception {
+        final byte[] html = "<img src=\"/a.png\"><img src=\"/b.png\">".getBytes(StandardCharsets.UTF_8);
+        // Declared size over the remaining budget: rejected before reading, and the crawl is over budget.
+        final FakeSite declared = new FakeSite();
+        declared.put("https://app.example.com/a.png", "0123456789", "image/png");
+        declared.errors.put("https://app.example.com/b.png", new WebsiteModeUpdater.TransferException("Asset too large", 0, true));
+        final WebsiteModeUpdater budget = new WebsiteModeUpdater(null, declared, new MemoryStore());
+        budget.maxTotalBytes = html.length + 20;
+        final IOException error = assertThrows(IOException.class, () ->
+            budget.downloadWebsite(html, new URL("https://app.example.com/"), null, tmp.newFolder("overbudget"))
+        );
+        assertTrue(error.getMessage(), error.getMessage().contains("budget"));
+
+        // Over the per-file cap only (budget left): an optional asset is still skipped.
+        final FakeSite perFile = new FakeSite();
+        perFile.put("https://app.example.com/a.png", "0123456789", "image/png");
+        perFile.errors.put("https://app.example.com/b.png", new WebsiteModeUpdater.TransferException("Asset too large", 0, true));
+        final WebsiteModeUpdater skip = new WebsiteModeUpdater(null, perFile, new MemoryStore());
+        skip.maxAssetBytes = 20;
+        assertEquals(2, skip.downloadWebsite(html, new URL("https://app.example.com/"), null, tmp.newFolder("perfile")).fileCount);
+    }
+
+    @Test
+    public void okHttpFetcherEnforcesLimitAndReportsFinalUrl() throws Exception {
+        DownloadService.setHttpsOnly(false);
+        try (okhttp3.mockwebserver.MockWebServer server = new okhttp3.mockwebserver.MockWebServer()) {
+            server.setDispatcher(
+                new okhttp3.mockwebserver.Dispatcher() {
+                    @Override
+                    public okhttp3.mockwebserver.MockResponse dispatch(okhttp3.mockwebserver.RecordedRequest request) {
+                        switch (request.getPath()) {
+                            case "/style.css":
+                                return new okhttp3.mockwebserver.MockResponse()
+                                    .setResponseCode(302)
+                                    .setHeader("Location", "/theme/main.css");
+                            case "/theme/main.css":
+                                return new okhttp3.mockwebserver.MockResponse().setHeader("Content-Type", "text/css").setBody("a{}");
+                            case "/declared.png":
+                                return new okhttp3.mockwebserver.MockResponse().setBody(new String(new char[100]));
+                            case "/chunked.png":
+                                return new okhttp3.mockwebserver.MockResponse().setChunkedBody(new String(new char[100]), 10);
+                            default:
+                                return new okhttp3.mockwebserver.MockResponse().setResponseCode(404);
+                        }
+                    }
+                }
+            );
+            server.start();
+            final WebsiteModeUpdater.Fetcher fetcher = WebsiteModeUpdater.okHttpFetcher();
+            final WebsiteModeUpdater.FetchResponse css = fetcher.fetch(server.url("/style.css").url(), true, 50);
+            assertEquals("a{}", new String(css.data, StandardCharsets.UTF_8));
+            assertEquals(server.url("/theme/main.css").url().toString(), css.finalUrl.toString());
+
+            final WebsiteModeUpdater.TransferException declared = assertThrows(WebsiteModeUpdater.TransferException.class, () ->
+                fetcher.fetch(server.url("/declared.png").url(), true, 50)
+            );
+            assertTrue(declared.tooLarge);
+            assertEquals(0L, declared.receivedBytes);
+            assertEquals(100, fetcher.fetch(server.url("/declared.png").url(), true, 100).data.length);
+
+            final WebsiteModeUpdater.TransferException chunked = assertThrows(WebsiteModeUpdater.TransferException.class, () ->
+                fetcher.fetch(server.url("/chunked.png").url(), true, 50)
+            );
+            assertTrue(chunked.tooLarge);
+            assertTrue(chunked.receivedBytes > 50 && chunked.receivedBytes <= 100);
+        } finally {
+            DownloadService.setHttpsOnly(true);
+        }
+    }
+
+    @Test
+    public void readLimitedMarksOnlyOversizeBodiesTooLarge() throws Exception {
+        final URL url = new URL("https://app.example.com/a.bin");
+        assertTrue(
+            assertThrows(WebsiteModeUpdater.TransferException.class, () ->
+                WebsiteModeUpdater.readLimited(new java.io.ByteArrayInputStream(new byte[100]), url, 50)
+            ).tooLarge
+        );
+        assertFalse(new WebsiteModeUpdater.TransferException("connection reset", 10).tooLarge);
+    }
+
+    @Test
+    public void cancellationStopsTheCrawlBeforeTheNextFetch() throws Exception {
+        final FakeSite site = new FakeSite();
+        site.put("https://app.example.com/a.png", "A", "image/png");
+        site.put("https://app.example.com/b.png", "B", "image/png");
+        site.put("https://app.example.com/c.png", "C", "image/png");
+        final byte[] html = "<img src=\"/a.png\"><img src=\"/b.png\"><img src=\"/c.png\">".getBytes(StandardCharsets.UTF_8);
+        final WebsiteModeUpdater updater = new WebsiteModeUpdater(null, site, new MemoryStore());
+        final List<Integer> progress = new ArrayList<>();
+        site.requested.clear();
+        // Cancelled once the first asset was fetched: no further fetch and no further progress.
+        assertThrows(WebsiteModeUpdater.CancelledException.class, () ->
+            updater.downloadWebsite(
+                html,
+                new URL("https://app.example.com/"),
+                null,
+                tmp.newFolder("cancel"),
+                progress::add,
+                () -> !site.requested.isEmpty()
+            )
+        );
+        assertEquals(Collections.singletonList("https://app.example.com/a.png"), site.requested);
+        assertEquals(1, progress.size());
+
+        // Cancelled from the progress callback: the fetch that follows it does not start.
+        final FakeSite during = new FakeSite();
+        final boolean[] cancelled = { false };
+        assertThrows(WebsiteModeUpdater.CancelledException.class, () ->
+            new WebsiteModeUpdater(null, during, new MemoryStore()).downloadWebsite(
+                html,
+                new URL("https://app.example.com/"),
+                null,
+                tmp.newFolder("canceldirect"),
+                (percent) -> cancelled[0] = true,
+                () -> cancelled[0]
+            )
+        );
+        assertTrue(during.requested.isEmpty());
+
+        // Cancelled before anything: not even the entry is fetched.
+        final FakeSite entry = new FakeSite();
+        assertThrows(WebsiteModeUpdater.CancelledException.class, () ->
+            new WebsiteModeUpdater(null, entry, new MemoryStore()).fetchEntryHtml(new URL("https://app.example.com/"), null, () -> true)
+        );
+        assertTrue(entry.requested.isEmpty());
+
+        // No check (null) or a check that stays false: the crawl completes as before.
+        assertEquals(
+            4,
+            new WebsiteModeUpdater(null, site, new MemoryStore())
+                .downloadWebsite(html, new URL("https://app.example.com/"), null, tmp.newFolder("nocancel"), null, () -> false)
+                .fileCount
+        );
     }
 }

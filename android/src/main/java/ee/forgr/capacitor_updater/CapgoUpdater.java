@@ -2371,11 +2371,31 @@ public class CapgoUpdater {
 
     /**
      * Re-arms a reused website bundle so the appReady rollback check applies to its next activation.
-     * Returns the stored bundle as it is after the change.
+     * Returns the stored bundle as it is after the change, or null without changing anything when the bundle
+     * can no longer be activated: deleted, being deleted, failed, or its files are missing. Validation and
+     * re-arming run under the delete lock, so a concurrent delete() cannot be undone by this call.
      */
     BundleInfo markWebsiteBundlePending(final String id) {
-        this.setBundleStatus(id, BundleStatus.PENDING);
-        return this.getBundleInfo(id);
+        synchronized (deleteLock) {
+            if (!this.hasStoredBundleInfo(id) || this.isBundleBeingDeleted(id) || this.getPendingDeleteIds().contains(id)) {
+                return null;
+            }
+            final BundleInfo stored = this.getBundleInfo(id);
+            if (stored.isDeleted() || stored.isDeleting() || stored.isErrorStatus()) {
+                return null;
+            }
+            final File folder;
+            try {
+                folder = this.getBundleDirectory(id);
+            } catch (final IOException e) {
+                return null;
+            }
+            if (!new File(folder, "index.html").isFile()) {
+                return null;
+            }
+            this.setBundleStatus(id, BundleStatus.PENDING);
+            return this.getBundleInfo(id);
+        }
     }
 
     /**
@@ -5067,6 +5087,26 @@ public class CapgoUpdater {
         synchronized (nextBundleLock) {
             final BundleInfo next = this.getNextBundle();
             if (next == null || !next.getId().equals(installedBundleId)) {
+                return false;
+            }
+            return this.setNextBundle(null);
+        }
+    }
+
+    /**
+     * Clears the queued next bundle when it is a website-mode bundle ({@code web-*}) other than {@code keepId}:
+     * the website now serves the running version, so an older crawl queued behind a delay condition must not
+     * install later. Manually queued (non-website) bundles are preserved.
+     */
+    boolean clearQueuedWebsiteBundleExcept(final String keepId) {
+        synchronized (nextBundleLock) {
+            final BundleInfo next = this.getNextBundle();
+            if (
+                next == null ||
+                next.getId() == null ||
+                next.getId().equals(keepId) ||
+                !WebsiteModeUpdater.isWebsiteVersion(next.getVersionName())
+            ) {
                 return false;
             }
             return this.setNextBundle(null);

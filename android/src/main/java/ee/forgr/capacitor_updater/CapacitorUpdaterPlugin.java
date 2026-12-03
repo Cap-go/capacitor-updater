@@ -3709,6 +3709,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
         // Reject the previous document while the main-thread reload is still queued.
         final int generation = this.armReloadReadyGuard();
+        final boolean rollbackRecovery;
+        synchronized (this.automaticInstallLock) {
+            rollbackRecovery = this.watchdogRollbackInProgress;
+        }
         final Object dispatchLock = new Object();
         final FutureTask<Void> dispatch = new FutureTask<>(() -> {
             final boolean guardArmed = this.stampReadyGenerationBeforeReload(generation);
@@ -3717,14 +3721,19 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 this.syncKeepUrlPathFlag(true);
                 try {
                     final String currentUrl = webView.getUrl();
-                    if (currentUrl != null) {
+                    final String currentPath = currentUrl != null ? new URL(currentUrl).getPath() : null;
+                    if (
+                        currentPath != null &&
+                        rollbackRecovery &&
+                        !pagePathExists(decodedUrlPath(currentUrl, currentPath), (relative) ->
+                            this.bundleHasFile(path, usingBuiltin, relative)
+                        )
+                    ) {
+                        // Rolling back from a failed bundle: the page it was on may not exist in the fallback.
+                        logger.info("Rollback target has no " + currentPath + ", reloading its entry page");
+                    } else if (currentPath != null) {
                         final URL appUrl = new URL(targetUrl);
-                        targetUrl = new URL(
-                            appUrl.getProtocol(),
-                            appUrl.getHost(),
-                            appUrl.getPort(),
-                            new URL(currentUrl).getPath()
-                        ).toString();
+                        targetUrl = new URL(appUrl.getProtocol(), appUrl.getHost(), appUrl.getPort(), currentPath).toString();
                     }
                 } catch (final MalformedURLException e) {
                     logger.warn("Cannot preserve the current URL path: " + e.getMessage());
@@ -3779,6 +3788,53 @@ public class CapacitorUpdaterPlugin extends Plugin {
             }
         }
         return false;
+    }
+
+    /**
+     * Whether a preserved URL path names a file of the bundle ({@code hasFile} gets the bundle relative path): the
+     * root, a file, or a folder with an index.html. Paths that escape the bundle never exist.
+     */
+    static boolean pagePathExists(final String urlPath, final java.util.function.Predicate<String> hasFile) {
+        String relative = urlPath == null ? "" : urlPath;
+        while (relative.startsWith("/")) {
+            relative = relative.substring(1);
+        }
+        if (relative.isEmpty()) {
+            return true;
+        }
+        for (final String segment : relative.split("/")) {
+            if (segment.equals("..")) {
+                return false;
+            }
+        }
+        if (relative.endsWith("/")) {
+            return hasFile.test(relative + "index.html");
+        }
+        return hasFile.test(relative) || hasFile.test(relative + "/index.html");
+    }
+
+    private static String decodedUrlPath(final String url, final String rawPath) {
+        try {
+            final String decoded = new java.net.URI(url).getPath();
+            return decoded != null ? decoded : rawPath;
+        } catch (final java.net.URISyntaxException e) {
+            return rawPath;
+        }
+    }
+
+    private boolean bundleHasFile(final String bundlePath, final boolean usingBuiltin, final String relative) {
+        if (usingBuiltin) {
+            try (
+                java.io.InputStream ignored = this.getContext()
+                    .getAssets()
+                    .open(bundlePath + "/" + relative)
+            ) {
+                return true;
+            } catch (final IOException | RuntimeException e) {
+                return false;
+            }
+        }
+        return new File(bundlePath, relative).isFile();
     }
 
     protected void restoreLiveBundleStateAfterFailedReload() {
@@ -4570,6 +4626,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
         this.implementation.appId = appId;
         if (this.implementation.versionOs != null) {
             DownloadService.updateUserAgent(this.implementation.appId, this.pluginVersion, this.implementation.versionOs);
+        }
+        if (this.websiteModeUpdater != null) {
+            // The remembered website/capgo mode belongs to the previous app ID.
+            this.applyWebsiteModeTelemetry(this.websiteModeUpdater.lastKnownModeIsCapgo(appId));
         }
     }
 
@@ -6190,7 +6250,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         );
         this.websiteModeUpdater.setLog((message) -> logger.info(message));
         logger.info("Website mode enabled, live check via: " + this.websiteModeUpdater.getWebsiteLiveUrl());
-        this.applyWebsiteModeTelemetry(this.websiteModeUpdater.lastKnownModeIsCapgo());
+        this.applyWebsiteModeTelemetry(this.websiteModeUpdater.lastKnownModeIsCapgo(this.implementation.appId));
     }
 
     /**
@@ -6245,7 +6305,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     /** Runtime setStatsUrl / setChannelUrl keep the website-mode gate and survive a later switch to Capgo mode. */
     private String effectiveTelemetryUrl(final String url) {
-        final boolean capgoMode = this.websiteModeUpdater != null && this.websiteModeUpdater.lastKnownModeIsCapgo();
+        final boolean capgoMode =
+            this.websiteModeUpdater != null && this.websiteModeUpdater.lastKnownModeIsCapgo(this.implementation.appId);
         return websiteTelemetryUrl(url, this.websiteMode, capgoMode);
     }
 
@@ -6295,10 +6356,13 @@ public class CapacitorUpdaterPlugin extends Plugin {
             this.clearBackgroundDownloadState(downloadContext);
             return;
         }
+        // Each check is bound to the app ID it asks the live endpoint about: throttling, the remembered mode and
+        // the crawl it installs all belong to that app ID, so a setAppId() during the check cannot mix them.
+        final String appId = this.implementation.appId;
         final long now = System.currentTimeMillis();
-        if (updater.isThrottled(now)) {
+        if (updater.isThrottled(now, appId)) {
             // Apps moved to full Capgo keep their classic checks between live checks.
-            if (updater.lastKnownModeIsCapgo()) {
+            if (updater.lastKnownModeIsCapgo(appId)) {
                 synchronized (this) {
                     if (this.ownsBackgroundDownload(downloadContext)) {
                         this.clearBackgroundDownloadState();
@@ -6314,7 +6378,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
         final WebsiteModeUpdater.LiveResponse live;
         try {
-            live = updater.fetchLiveResponse(this.implementation.appId);
+            live = updater.fetchLiveResponse(appId);
         } catch (final Exception e) {
             logger.error("Website live check failed: " + e.getMessage());
             this.endBackGroundTaskWithNotif("Website live check failed", current.getVersionName(), current, false, true, downloadContext);
@@ -6323,15 +6387,31 @@ public class CapacitorUpdaterPlugin extends Plugin {
         // A check superseded while waiting on the live endpoint must not record its answer or flip the
         // telemetry endpoints over the newer check's result.
         final boolean committed;
+        final boolean appIdChanged;
         synchronized (this) {
             committed = this.ownsBackgroundDownload(downloadContext);
+            appIdChanged = !appId.equals(this.implementation.appId);
             if (committed) {
-                updater.recordCheck(now, live);
-                this.applyWebsiteModeTelemetry(live.isCapgoMode());
+                updater.recordCheck(now, live, appId);
+                if (!appIdChanged) {
+                    this.applyWebsiteModeTelemetry(live.isCapgoMode());
+                }
             }
         }
         if (!committed) {
             logger.info("Website live response ignored, a newer check owns the update state");
+            return;
+        }
+        if (appIdChanged) {
+            logger.info("Website live response ignored, the app ID changed during the check");
+            this.endBackGroundTaskWithNotif(
+                "Website check app ID changed",
+                current.getVersionName(),
+                current,
+                false,
+                true,
+                downloadContext
+            );
             return;
         }
 
@@ -6379,8 +6459,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
         String version = current.getVersionName();
         File tempDir = null;
+        // Stops a crawl before its next fetch once a newer check took the download slot or the app ID changed.
+        final java.util.function.BooleanSupplier isCancelled = () ->
+            !this.ownsBackgroundDownload(downloadContext) || !appId.equals(this.implementation.appId);
         try {
-            final byte[] entryHtml = updater.fetchEntryHtml(websiteUrl, downloadBase);
+            final byte[] entryHtml = updater.fetchEntryHtml(websiteUrl, downloadBase, isCancelled);
             // Launch cleanup deletes capgo_unzip_* folders: never create one while it runs.
             this.waitForCleanupIfNeeded();
             tempDir = this.implementation.createWebsiteTempDir();
@@ -6394,19 +6477,23 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 new Date(System.currentTimeMillis()),
                 ""
             );
-            this.notifyWebsiteDownload(downloading, 0);
+            // Progress goes through the ownership-guarded dispatch: a superseded crawl reports nothing.
+            this.notifyWebsiteDownload(downloading, 0, downloadContext);
             final WebsiteModeUpdater.WebsiteDownloadResult crawl = updater.downloadWebsite(
                 entryHtml,
                 websiteUrl,
                 downloadBase,
                 tempDir,
-                (percent) -> this.notifyWebsiteDownload(downloading, percent)
+                (percent) -> this.notifyWebsiteDownload(downloading, percent, downloadContext),
+                isCancelled
             );
             version = WebsiteModeUpdater.versionForWebsite(websiteUrl, entryHtml, crawl.fileDigests);
             if (updater.isFailedVersion(version)) {
                 logger.info("Website version previously failed, skipping: " + version);
                 this.implementation.discardWebsiteTempDir(tempDir);
                 tempDir = null;
+                // The progress stream under the reserved id still ends at 100; no downloadComplete, nothing installable.
+                this.notifyWebsiteDownload(downloading, 100, downloadContext);
                 this.endBackGroundTaskWithNotif("Website version previously failed", version, current, false, true, downloadContext);
                 return;
             }
@@ -6417,6 +6504,14 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 logger.info("Website is up to date: " + version);
                 this.implementation.discardWebsiteTempDir(tempDir);
                 tempDir = null;
+                synchronized (this) {
+                    if (this.ownsBackgroundDownload(downloadContext) && appId.equals(this.implementation.appId)) {
+                        // An older website bundle queued behind a delay condition must not install over the
+                        // version the website serves now. Manually queued bundles are kept.
+                        this.implementation.clearQueuedWebsiteBundleExcept(active.getId());
+                    }
+                }
+                this.notifyWebsiteDownload(downloading, 100, downloadContext);
                 this.endBackGroundTaskWithNotif("No need to update", version, active, false, true, downloadContext);
                 return;
             }
@@ -6438,12 +6533,20 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     tempDir = null;
                     return;
                 }
+                if (!appId.equals(this.implementation.appId)) {
+                    // The live response that allowed this crawl was for another app ID.
+                    logger.info("Website crawl discarded, the app ID changed during the check: " + version);
+                    this.implementation.discardWebsiteTempDir(tempDir);
+                    tempDir = null;
+                    this.endBackGroundTaskWithNotif("Website check app ID changed", version, current, false, true, downloadContext);
+                    return;
+                }
                 target = this.implementation.getBundleInfoByName(version);
                 if (target == null || !this.implementation.canSet(target) || target.isErrorStatus()) {
                     logger.info("New website version found: " + version + ". Installing from website crawl.");
                     target = this.implementation.installWebsiteBundle(tempDir, version, reservedId);
                     tempDir = null;
-                    this.notifyWebsiteDownload(target, 100);
+                    this.notifyWebsiteDownload(target, 100, downloadContext);
                     logger.info("Website version " + version + " downloaded (" + crawl.fileCount + " files)");
                 } else {
                     logger.info("Website version already downloaded: " + version);
@@ -6451,13 +6554,21 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     tempDir = null;
                     // Finish the progress stream reported under the reserved id; downloadComplete then names
                     // the cached bundle, which is the one that can be installed.
-                    this.notifyWebsiteDownload(downloading, 100);
+                    this.notifyWebsiteDownload(downloading, 100, downloadContext);
                 }
                 final JSObject downloaded = new JSObject();
                 downloaded.put("bundle", InternalUtils.mapToJSObject(target.toJSONMap()));
                 this.notifyListeners("downloadComplete", downloaded, false);
             }
-            this.applyWebsiteBundle(target, active, downloadContext);
+            this.applyWebsiteBundle(target, active, downloadContext, appId);
+        } catch (final WebsiteModeUpdater.CancelledException e) {
+            // Superseded (or the app ID changed): drop this attempt's staging folder. The owner-guarded end is a
+            // no-op for a superseded crawl, so it emits nothing and leaves the newer check's state untouched.
+            logger.info("Website crawl cancelled: " + e.getMessage());
+            if (tempDir != null) {
+                this.implementation.discardWebsiteTempDir(tempDir);
+            }
+            this.endBackGroundTaskWithNotif("Website check cancelled", version, current, false, true, downloadContext);
         } catch (final Exception | OutOfMemoryError e) {
             // OutOfMemoryError: a site with very large assets must fail this check (and drop the
             // temp folder) instead of killing the app on every live check.
@@ -6469,11 +6580,16 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
     }
 
-    private void notifyWebsiteDownload(final BundleInfo bundle, final int percent) {
+    /** Owner-guarded: a crawl superseded by a newer check emits no progress. */
+    private void notifyWebsiteDownload(
+        final BundleInfo bundle,
+        final int percent,
+        final CapgoUpdater.BackgroundDownloadContext downloadContext
+    ) {
         final JSObject ret = new JSObject();
         ret.put("percent", percent);
         ret.put("bundle", InternalUtils.mapToJSObject(bundle.toJSONMap()));
-        this.notifyListeners("download", ret, false);
+        this.notifyBackgroundDownloadListeners("download", ret, downloadContext);
     }
 
     /**
@@ -6484,10 +6600,17 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private void applyWebsiteBundle(
         final BundleInfo target,
         final BundleInfo current,
-        final CapgoUpdater.BackgroundDownloadContext downloadContext
+        final CapgoUpdater.BackgroundDownloadContext downloadContext,
+        final String appId
     ) {
         final String version = target.getVersionName();
         final Thread downloadTask = Thread.currentThread();
+        if (!appId.equals(this.implementation.appId)) {
+            // The bundle stays cached; it is only not applied for an app ID it was not checked for.
+            logger.info("Website update not applied, the app ID changed during the check: " + version);
+            this.endBackGroundTaskWithNotif("Website check app ID changed", version, current, false, true, downloadContext);
+            return;
+        }
         if (this.shouldBlockAutoUpdateForPreviewSession()) {
             logger.info("Website update not applied while preview session state is active");
             this.clearDirectUpdateDownloadState(downloadTask, downloadContext);
@@ -6532,6 +6655,19 @@ public class CapacitorUpdaterPlugin extends Plugin {
             // activate that PENDING snapshot so an appReady timeout is handled like a fresh download: checkRevert()
             // rolls back and marks the website version failed.
             final BundleInfo activation = this.implementation.markWebsiteBundlePending(target.getId());
+            if (activation == null) {
+                // Deleted, being deleted or failed since the crawl: never activate (or re-arm) it.
+                logger.info("Website bundle is no longer available, update not applied: " + version);
+                this.endBackGroundTaskWithNotif(
+                    "Website update could not be applied",
+                    version,
+                    this.implementation.getCurrentBundle(),
+                    false,
+                    true,
+                    downloadContext
+                );
+                return;
+            }
             installed = this.applyDownloadedBundleForDirectUpdate(activation);
             if (installed) {
                 this.implementation.clearNextBundleIfMatches(target.getId());
@@ -6549,12 +6685,17 @@ public class CapacitorUpdaterPlugin extends Plugin {
             if (queued) {
                 this.notifyWebsiteUpdateAvailable(target);
             }
+            // A queued update is not a "no need to update" outcome (same as the delay-condition queue path).
             this.endBackGroundTaskWithNotif(
                 queued ? "Website update will install next background" : "Website update could not be applied",
                 version,
                 this.implementation.getCurrentBundle(),
                 false,
                 true,
+                "download_fail",
+                "downloadFailed",
+                true,
+                !queued,
                 downloadContext
             );
         } finally {

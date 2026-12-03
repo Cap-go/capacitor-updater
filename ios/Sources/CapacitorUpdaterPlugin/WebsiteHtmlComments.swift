@@ -2,7 +2,8 @@ import Foundation
 
 /// HTML comment removal for website-mode markup discovery, kept apart from the crawler for readability.
 extension WebsiteModeUpdater {
-    /// HTML with each `<!-- ... -->` (an unterminated one runs to the end) replaced by a space, so a commented-out
+    /// HTML with each `<!-- ... -->` (an unterminated one runs to the end; `<!-->` and `<!--->` are empty comments)
+    /// replaced by a space, so a commented-out
     /// `<script src>` never becomes a required asset that 404s. HTML discovery only: CSS/JS and the rewrite keep it.
     /// The text of raw text elements the browser never parses as markup (`<textarea>`, `<title>`, `<noscript>`, ...)
     /// is replaced by a space too, so `<textarea><script src="/old.js"></textarea>` is not discovered; `<style>`
@@ -23,6 +24,15 @@ extension WebsiteModeUpdater {
             }
             if hasPrefix(units, at: index, "<!--") {
                 out.append(space)
+                // "<!-->" and "<!--->" are complete (empty) comments for the HTML parser (abrupt closing).
+                if hasPrefix(units, at: index, "<!-->") {
+                    index += 5
+                    continue
+                }
+                if hasPrefix(units, at: index, "<!--->") {
+                    index += 6
+                    continue
+                }
                 guard let end = find(units, "-->", from: index + 4) else {
                     break
                 }

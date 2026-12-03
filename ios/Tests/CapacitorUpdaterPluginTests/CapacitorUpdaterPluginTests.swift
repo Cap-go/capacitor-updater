@@ -3847,4 +3847,105 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertFalse(script.contains("plugin.notifyAppReady="))
     }
 
+    func testStagingRejectsReadinessFromThePreviousDocument() {
+        // Launch document: no generation stamp, guard not armed yet, so it may report ready.
+        XCTAssertTrue(plugin.acceptsReadyGenerationForTesting(nil))
+        let previous = plugin.readyGenerationForTesting
+        // Staging changes the stored current bundle before the reload: the old document must be rejected from now on.
+        XCTAssertTrue(plugin.stageBundleForReload { true })
+        XCTAssertFalse(plugin.acceptsReadyGenerationForTesting(nil))
+        XCTAssertFalse(plugin.acceptsReadyGenerationForTesting(previous))
+        XCTAssertGreaterThan(plugin.readyGenerationForTesting, previous)
+    }
+
+    func testFailedStagingKeepsTheLivePageAbleToReportReady() {
+        let previous = plugin.readyGenerationForTesting
+        XCTAssertFalse(plugin.stageBundleForReload { false })
+        XCTAssertEqual(plugin.readyGenerationForTesting, previous)
+        XCTAssertTrue(plugin.acceptsReadyGenerationForTesting(nil))
+    }
+
+    func testRollbackPagePathMustExistInTheTargetBundle() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("capgo-rollback-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("docs"), withIntermediateDirectories: true)
+        try Data("i".utf8).write(to: root.appendingPathComponent("index.html"))
+        try Data("n".utf8).write(to: root.appendingPathComponent("new.html"))
+        try Data("d".utf8).write(to: root.appendingPathComponent("docs/index.html"))
+        XCTAssertTrue(CapacitorUpdaterPlugin.pagePathExists("/", in: root))
+        XCTAssertTrue(CapacitorUpdaterPlugin.pagePathExists("", in: root))
+        XCTAssertTrue(CapacitorUpdaterPlugin.pagePathExists("/new.html", in: root))
+        XCTAssertTrue(CapacitorUpdaterPlugin.pagePathExists("/docs", in: root))
+        XCTAssertFalse(CapacitorUpdaterPlugin.pagePathExists("/old.html", in: root))
+        XCTAssertFalse(CapacitorUpdaterPlugin.pagePathExists("/../new.html", in: root))
+    }
+
+    private func saveWebsiteBundle(_ id: String, version: String, status: BundleStatus, files: Bool) throws {
+        if files {
+            let folder = try implementation.getBundleDirectory(id: id)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data("site".utf8).write(to: folder.appendingPathComponent("index.html"))
+        }
+        XCTAssertTrue(implementation.saveBundleInfo(
+            id: id,
+            bundle: BundleInfo(id: id, version: version, status: status, downloaded: Date(), checksum: "")
+        ))
+    }
+
+    private func removeWebsiteBundles(_ ids: [String]) {
+        implementation.setLogger(Logger(withTag: "website-bundle-tests", options: Logger.Options(level: .silent)))
+        for id in ids {
+            _ = implementation.saveBundleInfo(id: id, bundle: nil)
+            if let folder = try? implementation.getBundleDirectory(id: id) {
+                try? FileManager.default.removeItem(at: folder)
+            }
+        }
+    }
+
+    func testMarkWebsiteBundlePendingOnlyReArmsEligibleBundles() throws {
+        let ids = ["webTestA01", "webTestB01", "webTestC01", "webTestD01", "webTestE01"]
+        removeWebsiteBundles(ids)
+        defer { removeWebsiteBundles(ids) }
+        try saveWebsiteBundle("webTestA01", version: "web-aaaaaaaaaaaa", status: .SUCCESS, files: true)
+        try saveWebsiteBundle("webTestB01", version: "web-bbbbbbbbbbbb", status: .DELETING, files: true)
+        try saveWebsiteBundle("webTestC01", version: "web-cccccccccccc", status: .ERROR, files: true)
+        try saveWebsiteBundle("webTestD01", version: "web-dddddddddddd", status: .SUCCESS, files: false)
+
+        XCTAssertEqual(implementation.markWebsiteBundlePending(id: "webTestA01")?.getStatus(), BundleStatus.PENDING.storedValue)
+        XCTAssertNil(implementation.markWebsiteBundlePending(id: "webTestB01"))
+        XCTAssertEqual(implementation.getBundleInfo(id: "webTestB01").getStatus(), BundleStatus.DELETING.storedValue)
+        XCTAssertNil(implementation.markWebsiteBundlePending(id: "webTestC01"))
+        XCTAssertEqual(implementation.getBundleInfo(id: "webTestC01").getStatus(), BundleStatus.ERROR.storedValue)
+        XCTAssertNil(implementation.markWebsiteBundlePending(id: "webTestD01"))
+        XCTAssertEqual(implementation.getBundleInfo(id: "webTestD01").getStatus(), BundleStatus.SUCCESS.storedValue)
+        // A deleted bundle (metadata gone) is not restored as PENDING.
+        XCTAssertNil(implementation.markWebsiteBundlePending(id: "webTestE01"))
+        XCTAssertNil(UserDefaults.standard.object(forKey: "webTestE01_info"))
+    }
+
+    func testClearsOnlyAnOutdatedQueuedWebsiteBundle() throws {
+        let ids = ["webTestF01", "manualT001"]
+        let previousNext = implementation.getNextBundle()
+        removeWebsiteBundles(ids)
+        defer {
+            _ = implementation.setNextBundle(next: Optional<String>.none)
+            removeWebsiteBundles(ids)
+            if let previousNext, !previousNext.isUnknown() {
+                _ = implementation.setNextBundle(next: previousNext.getId())
+            }
+        }
+        try saveWebsiteBundle("webTestF01", version: "web-ffffffffffff", status: .PENDING, files: true)
+        try saveWebsiteBundle("manualT001", version: "1.2.3", status: .PENDING, files: true)
+
+        XCTAssertTrue(implementation.setNextBundle(next: "webTestF01"))
+        XCTAssertFalse(implementation.clearQueuedWebsiteBundle(except: "webTestF01"))
+        XCTAssertEqual(implementation.getNextBundle()?.getId(), "webTestF01")
+        XCTAssertTrue(implementation.clearQueuedWebsiteBundle(except: "webTestG01"))
+        XCTAssertNil(UserDefaults.standard.string(forKey: "nextVersion"))
+
+        XCTAssertTrue(implementation.setNextBundle(next: "manualT001"))
+        XCTAssertFalse(implementation.clearQueuedWebsiteBundle(except: "webTestG01"))
+        XCTAssertEqual(implementation.getNextBundle()?.getId(), "manualT001")
+    }
+
 }

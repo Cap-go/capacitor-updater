@@ -26,19 +26,34 @@ final class WebsiteModeUpdaterTests: XCTestCase {
         var bypassCache: [String: Bool] = [:]
         var errors: [String: String] = [:]
         var transferErrors: [String: (String, Int)] = [:]
+        /// Bodies rejected as larger than the limit, with the bytes received before.
+        var tooLarge: [String: Int] = [:]
+        /// Body limit passed by the crawl for each requested URL.
+        var limits: [String: Int] = [:]
 
         func put(_ url: String, _ body: String, _ contentType: String, status: Int = 200) {
             responses[url] = WebsiteModeUpdater.FetchResponse(statusCode: status, data: Data(body.utf8), contentType: contentType)
         }
 
-        func fetch(_ url: URL, bypass: Bool) throws -> WebsiteModeUpdater.FetchResponse {
+        /// `url` answered by `finalUrl` after a same-origin redirect.
+        func redirect(_ url: String, to finalUrl: String, _ body: String, _ contentType: String) {
+            responses[url] = WebsiteModeUpdater.FetchResponse(
+                statusCode: 200, data: Data(body.utf8), contentType: contentType, finalUrl: URL(string: finalUrl)
+            )
+        }
+
+        func fetch(_ url: URL, bypass: Bool, maxBytes: Int = Int.max) throws -> WebsiteModeUpdater.FetchResponse {
             requested.append(url.absoluteString)
             bypassCache[url.absoluteString] = bypass
+            limits[url.absoluteString] = maxBytes
             if let message = errors[url.absoluteString] {
                 throw WebsiteModeUpdater.WebsiteModeError.failed(message)
             }
             if let (message, received) = transferErrors[url.absoluteString] {
                 throw WebsiteModeUpdater.WebsiteModeError.transferFailed(message, receivedBytes: received)
+            }
+            if let received = tooLarge[url.absoluteString] {
+                throw WebsiteModeUpdater.WebsiteModeError.assetTooLarge(receivedBytes: received)
             }
             return responses[url.absoluteString] ?? WebsiteModeUpdater.FetchResponse(statusCode: 404, data: Data(), contentType: "text/plain")
         }
@@ -49,19 +64,20 @@ final class WebsiteModeUpdaterTests: XCTestCase {
     }
 
     private func makeUpdater(_ site: FakeSite) -> WebsiteModeUpdater {
-        WebsiteModeUpdater(websiteLiveUrl: nil, fetcher: { try site.fetch($0, bypass: $1) }, defaults: defaults)
+        WebsiteModeUpdater(websiteLiveUrl: nil, limitedFetcher: { try site.fetch($0, bypass: $1, maxBytes: $2) }, defaults: defaults)
     }
 
     // MARK: - Response parsing
 
-    func testParsesAllowedWebsiteResponse() {
-        let res = parse(#"{"allowed":true,"mode":"website","website_url":"https://app.example.com/","check_interval_seconds":600,"extra":1}"#)
-        XCTAssertNotNil(res)
-        XCTAssertTrue(res!.isWebsiteUpdateAllowed)
-        XCTAssertFalse(res!.isCapgoMode)
-        XCTAssertEqual(res!.websiteUrl, "https://app.example.com/")
-        XCTAssertEqual(res!.downloadBaseUrl, "")
-        XCTAssertEqual(res!.checkIntervalSeconds, 600)
+    func testParsesAllowedWebsiteResponse() throws {
+        let res = try XCTUnwrap(
+            parse(#"{"allowed":true,"mode":"website","website_url":"https://app.example.com/","check_interval_seconds":600,"extra":1}"#)
+        )
+        XCTAssertTrue(res.isWebsiteUpdateAllowed)
+        XCTAssertFalse(res.isCapgoMode)
+        XCTAssertEqual(res.websiteUrl, "https://app.example.com/")
+        XCTAssertEqual(res.downloadBaseUrl, "")
+        XCTAssertEqual(res.checkIntervalSeconds, 600)
     }
 
     func testParsesDeniedAndCapgoResponses() {
@@ -497,7 +513,19 @@ final class WebsiteModeUpdaterTests: XCTestCase {
         XCTAssertTrue(exists(dir, "ok.png"))
         XCTAssertFalse(exists(dir, "assets/pdf.worker.js"))
         XCTAssertFalse(exists(dir, "manifest.webmanifest"))
-        XCTAssertGreaterThanOrEqual(logs.count, 5)
+        // Every injected failure was actually requested and skipped with its own reason.
+        let expected: [(path: String, reason: String)] = [
+            ("/manifest.webmanifest", "HTTP 500"),
+            ("/icon.png", "Cross-origin redirect blocked"),
+            ("/big.png", "Asset too large"),
+            ("/assets/data.json", "timeout"),
+            ("/assets/pdf.worker.js", "HTML fallback page served instead of the file")
+        ]
+        for (path, reason) in expected {
+            XCTAssertTrue(site.requested.contains("https://app.example.com" + path), path)
+            let log = "Skipping website asset \(path): \(reason)"
+            XCTAssertTrue(logs.contains(log), "\(log) in \(logs)")
+        }
     }
 
     func testDownloadFailsWhenRequiredAssetFailsInAnyWay() {
@@ -656,17 +684,43 @@ final class WebsiteModeUpdaterTests: XCTestCase {
         XCTAssertTrue(updater.lastKnownModeIsCapgo)
     }
 
+    func testThrottleAndModeAreScopedToTheAppId() {
+        let updater = makeUpdater(FakeSite())
+        updater.recordCheck(
+            nowMs: 1_000,
+            response: parse(#"{"allowed":false,"mode":"capgo","check_interval_seconds":600}"#),
+            appId: "com.example.a"
+        )
+        // Repeated checks of the same app ID stay throttled and keep its mode.
+        XCTAssertTrue(updater.isThrottled(nowMs: 2_000, appId: "com.example.a"))
+        XCTAssertTrue(updater.isLastKnownModeCapgo(appId: "com.example.a"))
+        // After setAppId(B), A's decision neither throttles B nor switches B to Capgo mode.
+        XCTAssertFalse(updater.isThrottled(nowMs: 2_000, appId: "com.example.b"))
+        XCTAssertFalse(updater.isLastKnownModeCapgo(appId: "com.example.b"))
+        updater.recordCheck(
+            nowMs: 3_000,
+            response: parse(#"{"allowed":true,"mode":"website","check_interval_seconds":600}"#),
+            appId: "com.example.b"
+        )
+        XCTAssertTrue(updater.isThrottled(nowMs: 4_000, appId: "com.example.b"))
+        XCTAssertFalse(updater.isLastKnownModeCapgo(appId: "com.example.b"))
+        XCTAssertFalse(updater.isThrottled(nowMs: 4_000, appId: "com.example.a"))
+    }
+
     func testRemembersFailedWebsiteVersions() {
         let updater = makeUpdater(FakeSite())
-        updater.markFailedVersion("web-aaaaaaaaaaaa")
-        updater.markFailedVersion("1.0.0")
-        XCTAssertTrue(updater.isFailedVersion("web-aaaaaaaaaaaa"))
-        XCTAssertFalse(updater.isFailedVersion("1.0.0"))
+        // Fixed timestamps: eviction is by count, never by the TTL of a slow test run.
+        let now: Int64 = 1_000_000
+        updater.markFailedVersion("web-aaaaaaaaaaaa", nowMs: now)
+        updater.markFailedVersion("1.0.0", nowMs: now)
+        XCTAssertTrue(updater.isFailedVersion("web-aaaaaaaaaaaa", nowMs: now))
+        XCTAssertFalse(updater.isFailedVersion("1.0.0", nowMs: now))
         for index in 0..<(WebsiteModeUpdater.maxFailedVersions + 5) {
-            updater.markFailedVersion(String(format: "web-%012d", index))
+            updater.markFailedVersion(String(format: "web-%012d", index), nowMs: now + Int64(index) + 1)
         }
-        XCTAssertFalse(updater.isFailedVersion("web-aaaaaaaaaaaa"))
-        XCTAssertTrue(updater.isFailedVersion(String(format: "web-%012d", WebsiteModeUpdater.maxFailedVersions + 4)))
+        let end = now + Int64(WebsiteModeUpdater.maxFailedVersions + 5)
+        XCTAssertFalse(updater.isFailedVersion("web-aaaaaaaaaaaa", nowMs: end))
+        XCTAssertTrue(updater.isFailedVersion(String(format: "web-%012d", WebsiteModeUpdater.maxFailedVersions + 4), nowMs: end))
     }
 
     func testFailedWebsiteVersionsExpireAfterOneDay() {
@@ -757,7 +811,11 @@ final class WebsiteModeUpdaterTests: XCTestCase {
         XCTAssertTrue(script.contains("for(var n=e;n&&n.nodeType===1;n=n.parentElement)"))
         XCTAssertTrue(script.contains("if(c.display==='none'||parseFloat(c.opacity)===0){return false;}"))
         XCTAssertTrue(script.contains("if(n===document.documentElement){break;}"))
-        XCTAssertTrue(script.contains("function sized(r){return r.width>0&&r.height>0;}"))
+        // A box only counts when it is non-empty and intersects the viewport (offscreen content is still blank).
+        XCTAssertTrue(script.contains(
+            "function sized(r){var d=document.documentElement,w=window.innerWidth||d.clientWidth,h=window.innerHeight||d.clientHeight;"
+                + "return r.width>0&&r.height>0&&r.right>0&&r.bottom>0&&r.left<w&&r.top<h;}"
+        ))
         XCTAssertTrue(script.contains("function shown(e){return sized(e.getBoundingClientRect())&&vis(e);}"))
         XCTAssertTrue(script.contains("if(shown(els[i])){return true;}"))
         XCTAssertFalse(script.contains("return !!b.querySelector("))
@@ -798,6 +856,12 @@ final class WebsiteModeUpdaterTests: XCTestCase {
             WebsiteModeUpdater.stripHtmlComments("<textarea></textareax><img src=\"/x.png\"></textarea >z"),
             "<textarea> </textarea >z"
         )
+        // "<!-->" and "<!--->" are complete empty comments (abrupt closing): what follows is markup.
+        XCTAssertEqual(WebsiteModeUpdater.stripHtmlComments("<!--><script src=\"/app.js\"></script>"), " <script src=\"/app.js\"></script>")
+        XCTAssertEqual(WebsiteModeUpdater.stripHtmlComments("a<!--->b"), "a b")
+        XCTAssertEqual(WebsiteModeUpdater.stripHtmlComments("a<!---->b"), "a b")
+        // A genuine unterminated comment still runs to the end.
+        XCTAssertEqual(WebsiteModeUpdater.stripHtmlComments("a<!-- -><script src=\"/x.js\">"), "a ")
     }
 
     func testRawTextBodiesAreNotDiscovered() {
@@ -965,14 +1029,35 @@ final class WebsiteModeUpdaterTests: XCTestCase {
         )
     }
 
-    func testDownloadIgnoresCrossOriginBaseHref() throws {
+    func testDownloadRejectsRelativeRequiredRefsUnderCrossOriginBaseHref() {
+        // The browser would load relative (and root-relative) code from the foreign base, never the saved file.
+        for (index, src) in ["app.js", "/app.js", "//app.example.com/app.js"].enumerated() {
+            let site = FakeSite()
+            site.put("https://app.example.com/app.js", "export{}", "text/javascript")
+            let html = #"<base href="https://cdn.evil.com/"><script src=""# + src + #""></script>"#
+            XCTAssertThrowsError(try download(site, html, "evilbase\(index)")) { error in
+                XCTAssertTrue(error.localizedDescription.contains("cross-origin <base href>"), error.localizedDescription)
+            }
+            XCTAssertTrue(site.requested.allSatisfy { $0.hasPrefix("https://app.example.com/") }, "\(site.requested)")
+        }
+    }
+
+    func testDownloadKeepsAbsoluteRequiredRefsUnderCrossOriginBaseHref() throws {
         let site = FakeSite()
         site.put("https://app.example.com/app.js", "export{}", "text/javascript")
-        let html = #"<base href="https://cdn.evil.com/"><script src="app.js"></script>"#
+        // A foreign base alone is fine: code is referenced by absolute same-origin URLs, optional refs may be relative.
+        let html = #"<base href="https://cdn.evil.com/"><script src="https://app.example.com/app.js"></script><img src="logo.png">"#
         let dir = try download(site, html, "evilbase")
         XCTAssertTrue(exists(dir, "app.js"))
         XCTAssertTrue(site.requested.allSatisfy { $0.hasPrefix("https://app.example.com/") }, "\(site.requested)")
+        // Not rewritten: a root-relative "/app.js" would resolve against the foreign base.
         XCTAssertEqual(try String(contentsOf: dir.appendingPathComponent("index.html"), encoding: .utf8), html)
+        let root = try XCTUnwrap(URL(string: "https://app.example.com/"))
+        XCTAssertTrue(WebsiteModeUpdater.hasForeignBase(#"<base href="https://cdn.evil.com/">"#, documentUrl: root, rootUrl: root))
+        XCTAssertTrue(WebsiteModeUpdater.hasForeignBase("<base href=http://app.example.com/>", documentUrl: root, rootUrl: root))
+        XCTAssertFalse(WebsiteModeUpdater.hasForeignBase(#"<base href="/static/">"#, documentUrl: root, rootUrl: root))
+        XCTAssertFalse(WebsiteModeUpdater.hasForeignBase(#"<!-- <base href="https://cdn.evil.com/"> -->"#, documentUrl: root, rootUrl: root))
+        XCTAssertFalse(WebsiteModeUpdater.hasForeignBase("<base target=_blank>", documentUrl: root, rootUrl: root))
     }
 
     func testDownloadChargesBytesOfFailedOptionalTransfers() throws {
@@ -1165,5 +1250,225 @@ final class WebsiteModeUpdaterTests: XCTestCase {
         )
         XCTAssertNil(WebsiteModeUpdater.sameOriginUrl("https://other_app.example.com:8443/x.js", baseUrl: root, rootUrl: root))
         XCTAssertNil(WebsiteModeUpdater.sameOriginUrl("https://my_app.example.com/x.js", baseUrl: root, rootUrl: root))
+    }
+
+    // MARK: - Review follow-ups
+
+    func testDiscoversUnquotedAttributeValues() throws {
+        let root = try XCTUnwrap(URL(string: "https://app.example.com/"))
+        let html = "<script src=/main.js></script><link rel=stylesheet href=/s.css><img srcset=/a.png\nalt=x>"
+            + "<svg><use xlink:href=/sprite.svg#i></use></svg><img src=https://other.com/x.png>"
+            + "<script>el.src=foo;var a=b<c&&d.src=e;</script><IMG SRC=pic.png>"
+        let assets = WebsiteModeUpdater.discoverMarkupAssets(html, baseUrl: root, rootUrl: root, fromEntryHtml: true)
+        let found = assets.map(\.url.absoluteString)
+        XCTAssertEqual(
+            Set(found),
+            [
+                "https://app.example.com/main.js",
+                "https://app.example.com/s.css",
+                "https://app.example.com/a.png",
+                "https://app.example.com/sprite.svg",
+                "https://app.example.com/pic.png"
+            ]
+        )
+        XCTAssertEqual(found.count, 5)
+        for asset in assets {
+            XCTAssertEqual(asset.required, ["js", "css"].contains(asset.url.pathExtension), asset.url.absoluteString)
+        }
+    }
+
+    func testDownloadSavesAndRewritesUnquotedRefs() throws {
+        let site = FakeSite()
+        site.put("https://app.example.com/main.js", "export{}", "text/javascript")
+        site.put("https://app.example.com/a.css", "a{}", "text/css")
+        let dir = try download(site, "<script src=https://app.example.com/main.js></script><link rel=stylesheet href=/a.css>", "unquoted")
+        XCTAssertTrue(exists(dir, "main.js"))
+        XCTAssertTrue(exists(dir, "a.css"))
+        XCTAssertEqual(
+            try String(contentsOf: dir.appendingPathComponent("index.html"), encoding: .utf8),
+            "<script src=/main.js></script><link rel=stylesheet href=/a.css>"
+        )
+        // A missing unquoted script is required.
+        XCTAssertThrowsError(try download(FakeSite(), "<script src=/main.js></script>", "unquotedmissing"))
+    }
+
+    func testRedirectedStylesheetAndScriptResolveAgainstTheFinalUrl() throws {
+        let site = FakeSite()
+        site.redirect(
+            "https://app.example.com/style.css",
+            to: "https://app.example.com/theme/main.css",
+            #"@import "base.css";body{background:url(img/bg.png)}i{background:url(/root.png)}"#,
+            "text/css"
+        )
+        site.put("https://app.example.com/theme/base.css", "b{}", "text/css")
+        site.put("https://app.example.com/theme/img/bg.png", "PNG", "image/png")
+        site.put("https://app.example.com/root.png", "PNG", "image/png")
+        site.redirect("https://app.example.com/app.js", to: "https://app.example.com/js/app.js", "import('./chunk.js');", "text/javascript")
+        site.put("https://app.example.com/js/chunk.js", "export{}", "text/javascript")
+        let dir = try download(site, #"<link rel=stylesheet href="/style.css"><script src="/app.js"></script>"#, "redirected")
+        // Dependencies are saved where the browser requests them on the website...
+        XCTAssertTrue(exists(dir, "theme/base.css"))
+        XCTAssertTrue(exists(dir, "theme/img/bg.png"))
+        XCTAssertTrue(exists(dir, "js/chunk.js"))
+        XCTAssertFalse(site.requested.contains("https://app.example.com/img/bg.png"))
+        // ...and the relocated files point at them root-relative, since they are saved under the requested path.
+        XCTAssertEqual(
+            try String(contentsOf: dir.appendingPathComponent("style.css"), encoding: .utf8),
+            #"@import "/theme/base.css";body{background:url(/theme/img/bg.png)}i{background:url(/root.png)}"#
+        )
+        XCTAssertEqual(try String(contentsOf: dir.appendingPathComponent("app.js"), encoding: .utf8), "import('/js/chunk.js');")
+    }
+
+    func testRedirectedStylesheetMapsDownloadBaseBackToTheSitePath() throws {
+        let site = FakeSite()
+        site.redirect(
+            "https://cdn.example.com/v1/style.css?t=1",
+            to: "https://cdn.example.com/v1/theme/main.css?t=1",
+            "a{background:url(bg.png)}",
+            "text/css"
+        )
+        site.put("https://cdn.example.com/v1/theme/bg.png?t=1", "PNG", "image/png")
+        let dir = tempRoot.appendingPathComponent("redirectedcdn", isDirectory: true)
+        try makeUpdater(site).downloadWebsite(
+            entryHtml: Data(#"<link rel=stylesheet href="/style.css">"#.utf8),
+            websiteUrl: try XCTUnwrap(URL(string: "https://app.example.com/")),
+            downloadBase: URL(string: "https://cdn.example.com/v1?t=1"),
+            targetDir: dir
+        )
+        XCTAssertTrue(exists(dir, "theme/bg.png"))
+        XCTAssertEqual(try String(contentsOf: dir.appendingPathComponent("style.css"), encoding: .utf8), "a{background:url(/theme/bg.png)}")
+
+        let page = try XCTUnwrap(URL(string: "https://app.example.com/style.css"))
+        let base = try XCTUnwrap(URL(string: "https://cdn.example.com/v1?t=1"))
+        let transport = WebsiteModeUpdater.rebase(page, downloadBase: base)
+        func map(_ final: String?, _ downloadBase: URL?, transport: URL) -> String {
+            WebsiteModeUpdater.siteUrlForResponse(
+                siteUrl: page, transportUrl: transport, finalUrl: final.flatMap(URL.init(string:)), downloadBase: downloadBase
+            ).absoluteString
+        }
+        XCTAssertEqual(map(nil, base, transport: transport), page.absoluteString)
+        XCTAssertEqual(map(transport.absoluteString, base, transport: transport), page.absoluteString)
+        XCTAssertEqual(map("https://cdn.example.com/v1/a/b.css?t=1&x=2", base, transport: transport), "https://app.example.com/a/b.css?x=2")
+        // Outside the download base (or another origin): the requested site URL is kept.
+        XCTAssertEqual(map("https://cdn.example.com/v2/a.css", base, transport: transport), page.absoluteString)
+        XCTAssertEqual(map("https://evil.example.com/v1/a.css", base, transport: transport), page.absoluteString)
+        XCTAssertEqual(map("https://app.example.com/theme/a.css", nil, transport: page), "https://app.example.com/theme/a.css")
+    }
+
+    func testFetchesAreLimitedToTheRemainingBudget() throws {
+        let site = FakeSite()
+        site.put("https://app.example.com/a.png", "0123456789", "image/png")
+        site.put("https://app.example.com/b.png", "01234", "image/png")
+        let html = #"<img src="/a.png"><img src="/b.png">"#
+        let updater = makeUpdater(site)
+        updater.maxAssetBytes = 30
+        updater.totalBytesBudget = html.utf8.count + 25
+        _ = try download(site, html, "limits", updater: updater)
+        // The per-file cap while the budget is larger, then what the budget has left.
+        XCTAssertEqual(site.limits["https://app.example.com/a.png"], 25)
+        XCTAssertEqual(site.limits["https://app.example.com/b.png"], 15)
+    }
+
+    func testBodyOverTheRemainingBudgetFailsWithoutBeingBuffered() throws {
+        let html = #"<img src="/a.png"><img src="/b.png">"#
+        // Declared size over the remaining budget: rejected before reading, and the crawl is over budget.
+        let declared = FakeSite()
+        declared.put("https://app.example.com/a.png", "0123456789", "image/png")
+        declared.tooLarge["https://app.example.com/b.png"] = 0
+        let budget = makeUpdater(declared)
+        budget.totalBytesBudget = html.utf8.count + 20
+        XCTAssertThrowsError(try download(declared, html, "overbudget", updater: budget)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("budget"), error.localizedDescription)
+        }
+
+        // Over the per-file cap only (budget left): an optional asset is still skipped.
+        let perFile = FakeSite()
+        perFile.put("https://app.example.com/a.png", "0123456789", "image/png")
+        perFile.tooLarge["https://app.example.com/b.png"] = 0
+        let skip = makeUpdater(perFile)
+        skip.maxAssetBytes = 20
+        let result = try skip.downloadWebsite(
+            entryHtml: Data(html.utf8),
+            websiteUrl: try XCTUnwrap(URL(string: "https://app.example.com/")),
+            downloadBase: nil,
+            targetDir: tempRoot.appendingPathComponent("perfile", isDirectory: true)
+        )
+        XCTAssertEqual(result.fileCount, 2)
+    }
+
+    private let threeImages = #"<img src="/a.png"><img src="/b.png"><img src="/c.png">"#
+
+    private func makeThreeImageSite() -> FakeSite {
+        let site = FakeSite()
+        site.put("https://app.example.com/a.png", "A", "image/png")
+        site.put("https://app.example.com/b.png", "B", "image/png")
+        site.put("https://app.example.com/c.png", "C", "image/png")
+        return site
+    }
+
+    private func isCancelled(_ error: Error) -> Bool {
+        if case .cancelled? = error as? WebsiteModeUpdater.WebsiteModeError {
+            return true
+        }
+        return false
+    }
+
+    func testCancellationStopsTheCrawlBeforeTheNextFetch() throws {
+        let html = threeImages
+        let root = try XCTUnwrap(URL(string: "https://app.example.com/"))
+        let makeSite = makeThreeImageSite
+
+        // Cancelled once the first asset was fetched: no further fetch and no further progress.
+        let site = makeSite()
+        var progress: [Int] = []
+        XCTAssertThrowsError(
+            try makeUpdater(site).downloadWebsite(
+                entryHtml: Data(html.utf8),
+                websiteUrl: root,
+                downloadBase: nil,
+                targetDir: tempRoot.appendingPathComponent("cancel", isDirectory: true),
+                progress: { progress.append($0) },
+                isCancelled: { !site.requested.isEmpty }
+            )
+        ) { XCTAssertTrue(isCancelled($0), "\($0)") }
+        XCTAssertEqual(site.requested, ["https://app.example.com/a.png"])
+        XCTAssertEqual(progress.count, 1)
+
+        // Cancelled from the progress callback: the fetch that follows it does not start.
+        let during = makeSite()
+        var cancelled = false
+        XCTAssertThrowsError(
+            try makeUpdater(during).downloadWebsite(
+                entryHtml: Data(html.utf8),
+                websiteUrl: root,
+                downloadBase: nil,
+                targetDir: tempRoot.appendingPathComponent("canceldirect", isDirectory: true),
+                progress: { _ in cancelled = true },
+                isCancelled: { cancelled }
+            )
+        ) { XCTAssertTrue(isCancelled($0), "\($0)") }
+        XCTAssertTrue(during.requested.isEmpty)
+    }
+
+    func testCancellationChecksTheEntryFetchAndDefaultsToNoCancellation() throws {
+        let html = threeImages
+        let root = try XCTUnwrap(URL(string: "https://app.example.com/"))
+
+        // Cancelled before anything: not even the entry is fetched.
+        let entry = FakeSite()
+        XCTAssertThrowsError(try makeUpdater(entry).fetchEntryHtml(websiteUrl: root, downloadBase: nil, isCancelled: { true })) {
+            XCTAssertTrue(isCancelled($0), "\($0)")
+        }
+        XCTAssertTrue(entry.requested.isEmpty)
+
+        // A check that stays false: the crawl completes as before.
+        let result = try makeUpdater(makeThreeImageSite()).downloadWebsite(
+            entryHtml: Data(html.utf8),
+            websiteUrl: root,
+            downloadBase: nil,
+            targetDir: tempRoot.appendingPathComponent("nocancel", isDirectory: true),
+            isCancelled: { false }
+        )
+        XCTAssertEqual(result.fileCount, 4)
     }
 }
