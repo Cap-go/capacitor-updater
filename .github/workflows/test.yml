@@ -352,6 +352,10 @@ jobs:
         uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Start booting the iOS simulator
+        # Overlaps the simulator cold boot with the remaining set-up steps; xcodebuild waits for it to finish.
+        timeout-minutes: 1
+        run: ./scripts/ci/ios-preboot-simulator.sh
       - name: Setup Bun
         # Only the core shard selector invokes Node; other shards run prebuilt Swift tests directly.
         if: matrix.select_cmd != ''
