@@ -91,4 +91,35 @@ public class IncompleteDownloadRetryAccountingTest {
         assertEquals(0, updater.incompleteDownloadRetryCount(VERSION));
         assertFalse(updater.isIntegrityBlockedVersion(VERSION));
     }
+
+    @Test
+    public void onlyTheChargedAttemptSettlesItsCharge() {
+        updater.reserveIncompleteDownloadRetry(VERSION);
+        final boolean charged = updater.chargeIncompleteDownloadRetry(VERSION, true) == CapgoUpdater.RETRY_CHARGED;
+        assertTrue(charged);
+        updater.bindChargedRetryAttempt(VERSION, "AAAAAAAAAA");
+        updater.settleIncompleteDownloadRetry(VERSION, charged, true, false);
+        assertEquals("AAAAAAAAAA", updater.pendingRetryChargeAttempt(VERSION));
+
+        // A different same-version attempt (for example a manual download) refused before its request: not refunded.
+        updater.retireChargedRetryAttempt(VERSION, "BBBBBBBBBB", true);
+        assertEquals(1, updater.incompleteDownloadRetryCount(VERSION));
+        assertTrue(updater.hasPendingRetryCharge(VERSION));
+
+        // The charged attempt's own pre-request refusal returns its slot and restores the reservation, once.
+        updater.retireChargedRetryAttempt(VERSION, "AAAAAAAAAA", true);
+        assertEquals(0, updater.incompleteDownloadRetryCount(VERSION));
+        assertTrue(updater.hasIncompleteDownloadRetryReservation(VERSION));
+        assertFalse(updater.hasPendingRetryCharge(VERSION));
+        updater.retireChargedRetryAttempt(VERSION, "AAAAAAAAAA", true);
+        assertEquals(0, updater.incompleteDownloadRetryCount(VERSION));
+    }
+
+    @Test
+    public void zipDestSweepOnlyMatchesArchiveRecordKeys() {
+        assertTrue(CapgoUpdater.isZipDestKey("Ab3dE5gH9k" + CapgoUpdater.ZIP_DEST_SUFFIX));
+        assertFalse(CapgoUpdater.isZipDestKey("release" + CapgoUpdater.ZIP_DEST_SUFFIX));
+        assertFalse(CapgoUpdater.isZipDestKey("capgo_incomplete_retry_count_x" + CapgoUpdater.ZIP_DEST_SUFFIX));
+        assertFalse(CapgoUpdater.isZipDestKey(CapgoUpdater.ZIP_DEST_SUFFIX));
+    }
 }

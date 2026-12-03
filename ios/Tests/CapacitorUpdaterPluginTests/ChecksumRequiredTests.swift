@@ -18,7 +18,7 @@ final class ChecksumRequiredTests: XCTestCase {
             super.init()
         }
 
-        override func downloadVerified(
+        override func downloadVerifiedWithTransferHook(
             url _: URL,
             version _: String,
             sessionKey _: String,

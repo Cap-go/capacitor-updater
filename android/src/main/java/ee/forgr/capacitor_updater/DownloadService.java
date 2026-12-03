@@ -795,7 +795,10 @@ public class DownloadService extends Worker {
             if (isManifest) {
                 CapgoUpdater.deleteManifestStagingFolderAt(documentsDir != null ? new File(documentsDir) : null, dest, logger);
             }
-            return createFailureResult(e.getMessage(), version, dest, isManifest, e instanceof PreRequestRefusalException);
+            // Only the first run of this work request is a confirmed pre-request refusal: a WorkManager retry run
+            // follows a run that already passed this check and sent the ZIP request, so its charge is kept.
+            final boolean preRequestRefusal = e instanceof PreRequestRefusalException && getRunAttemptCount() == 0;
+            return createFailureResult(e.getMessage(), version, dest, isManifest, preRequestRefusal);
         }
     }
 

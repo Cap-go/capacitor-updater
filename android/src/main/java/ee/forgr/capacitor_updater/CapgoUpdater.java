@@ -536,7 +536,13 @@ public class CapgoUpdater {
     /** The retry cap was reached (for example by a concurrent charge): the replacement must not start. */
     static final int RETRY_REFUSED = 2;
     private static final Object RETRY_ACCOUNTING_LOCK = new Object();
-    private static final String RETRY_CHARGE_PENDING_PREFIX = "capgo_incomplete_retry_charge_pending_";
+    /**
+     * Pending charge of a version: "" until the charging thread enqueues its attempt, then that attempt's bundle id.
+     * Only the worker of that attempt can retire (or refund) it, never another same-version attempt.
+     */
+    private static final String RETRY_CHARGE_PENDING_PREFIX = "capgo_incomplete_retry_charge_attempt_";
+    /** Scoped version charged on this thread and not yet bound to the attempt this thread enqueues. */
+    private static final ThreadLocal<String> CHARGE_AWAITING_ATTEMPT = new ThreadLocal<>();
 
     /**
      * Same minimum free-space admission {@link DownloadService} applies before a ZIP request (twice the 50MB estimate),
@@ -569,10 +575,12 @@ public class CapgoUpdater {
                 this.editor.commit();
             }
             // Remember the charge until the attempt's worker reports: a confirmed pre-request refusal refunds it once.
+            // It is bound to the attempt this thread enqueues next (bindChargedRetryAttempt).
             if (this.editor != null) {
-                this.editor.putBoolean(RETRY_CHARGE_PENDING_PREFIX + this.retryScopedVersion(version), true);
+                this.editor.putString(RETRY_CHARGE_PENDING_PREFIX + this.retryScopedVersion(version), "");
                 this.editor.commit();
             }
+            CHARGE_AWAITING_ATTEMPT.set(this.retryScopedVersion(version));
             return RETRY_CHARGED;
         }
     }
@@ -582,13 +590,14 @@ public class CapgoUpdater {
      * confirmed pre-request refusal (no byte requested): the slot is returned and the reservation restored, once.
      * Any other outcome keeps the charge.
      */
-    void retireChargedRetryAttempt(final String version, final boolean refund) {
-        if (this.editor == null || this.prefs == null || version == null || version.isEmpty()) {
+    void retireChargedRetryAttempt(final String version, final String attemptId, final boolean refund) {
+        if (this.editor == null || this.prefs == null || version == null || version.isEmpty() || attemptId == null) {
             return;
         }
         synchronized (RETRY_ACCOUNTING_LOCK) {
             final String pendingKey = RETRY_CHARGE_PENDING_PREFIX + this.retryScopedVersion(version);
-            if (!this.prefs.getBoolean(pendingKey, false)) {
+            if (attemptId.isEmpty() || !attemptId.equals(this.pendingRetryChargeAttempt(version))) {
+                // Not the charged attempt (another same-version download): its outcome does not settle the charge.
                 return;
             }
             this.editor.remove(pendingKey);
@@ -606,12 +615,37 @@ public class CapgoUpdater {
     }
 
     boolean hasPendingRetryCharge(final String version) {
-        return (
-            this.prefs != null &&
-            version != null &&
-            !version.isEmpty() &&
-            this.prefs.getBoolean(RETRY_CHARGE_PENDING_PREFIX + this.retryScopedVersion(version), false)
-        );
+        return this.pendingRetryChargeAttempt(version) != null;
+    }
+
+    /** The attempt id bound to the version's pending charge ("" while unbound), or null when none is pending. */
+    String pendingRetryChargeAttempt(final String version) {
+        if (this.prefs == null || version == null || version.isEmpty()) {
+            return null;
+        }
+        try {
+            return this.prefs.getString(RETRY_CHARGE_PENDING_PREFIX + this.retryScopedVersion(version), null);
+        } catch (final ClassCastException e) {
+            return null;
+        }
+    }
+
+    /**
+     * Binds the charge taken on this thread to the attempt it is enqueuing, before the attempt's observer exists.
+     * Attempts enqueued from other threads (for example a manual download of the same version) stay unbound.
+     */
+    void bindChargedRetryAttempt(final String version, final String attemptId) {
+        final String awaiting = CHARGE_AWAITING_ATTEMPT.get();
+        if (awaiting == null || this.editor == null || version == null || !awaiting.equals(this.retryScopedVersion(version))) {
+            return;
+        }
+        CHARGE_AWAITING_ATTEMPT.remove();
+        synchronized (RETRY_ACCOUNTING_LOCK) {
+            if (this.pendingRetryChargeAttempt(version) != null) {
+                this.editor.putString(RETRY_CHARGE_PENDING_PREFIX + this.retryScopedVersion(version), attemptId);
+                this.editor.commit();
+            }
+        }
     }
 
     /**
@@ -619,6 +653,10 @@ public class CapgoUpdater {
      * (refused, or an existing bundle was reused) is refunded; only a reuse clears the reservation.
      */
     void settleIncompleteDownloadRetry(final String version, final boolean charged, final boolean started, final boolean reused) {
+        if (charged) {
+            // Whatever happened, this thread's charge no longer waits for an attempt to bind to.
+            CHARGE_AWAITING_ATTEMPT.remove();
+        }
         if (this.editor == null || version == null || version.isEmpty() || !charged) {
             return;
         }
@@ -980,7 +1018,14 @@ public class CapgoUpdater {
      * Returns false while the archive still exists, so the caller keeps the cleanup record.
      */
     private boolean removeAbandonedZip(final String bundleId) {
-        final String zipDest = this.prefs != null ? this.prefs.getString(bundleId + ZIP_DEST_SUFFIX, null) : null;
+        String zipDest = null;
+        try {
+            zipDest = this.prefs != null ? this.prefs.getString(bundleId + ZIP_DEST_SUFFIX, null) : null;
+        } catch (final ClassCastException e) {
+            // Not an archive record: leave the preference alone.
+            logger.warn("Ignoring non-string abandoned download record");
+            return false;
+        }
         if (zipDest == null || zipDest.isEmpty() || this.documentsDir == null) {
             return true;
         }
@@ -1009,19 +1054,22 @@ public class CapgoUpdater {
         this.clearManifestStagingDest(bundleId);
     }
 
+    static boolean isZipDestKey(final String key) {
+        return key != null && key.matches("[A-Za-z0-9]{10}" + ZIP_DEST_SUFFIX);
+    }
+
     /** Launch sweep: retries removal of every recorded ZIP whose attempt is no longer downloading. */
     private void sweepAbandonedZips() {
         if (this.prefs == null || this.editor == null) {
             return;
         }
         for (final String key : new ArrayList<>(this.prefs.getAll().keySet())) {
-            if (!key.endsWith(ZIP_DEST_SUFFIX)) {
+            if (!isZipDestKey(key)) {
+                // Only keys written by saveZipDest (ten-character bundle id + suffix): other preferences such as
+                // retry counters of a version named "x_zip_dest" share the suffix but are not archive records.
                 continue;
             }
             final String id = key.substring(0, key.length() - ZIP_DEST_SUFFIX.length());
-            if (id.isEmpty()) {
-                continue;
-            }
             synchronized (this.deleteLock) {
                 final BundleInfo info = this.getBundleInfo(id);
                 if (
@@ -2072,7 +2120,7 @@ public class CapgoUpdater {
                                 }
 
                                 CapgoUpdater.this.clearManifestStagingDest(id);
-                                CapgoUpdater.this.retireChargedRetryAttempt(version, false);
+                                CapgoUpdater.this.retireChargedRetryAttempt(version, id, false);
 
                                 // Complete the future if it exists. download() waits on it.
                                 // downloadBackground does not, so the launch check must emit appReady here.
@@ -2098,7 +2146,7 @@ public class CapgoUpdater {
                             },
                             () -> {
                                 cleanupIncompleteDownload(id, dest, isManifest);
-                                CapgoUpdater.this.retireChargedRetryAttempt(observedVersion, false);
+                                CapgoUpdater.this.retireChargedRetryAttempt(observedVersion, id, false);
                                 cancelled.run();
                             }
                         );
@@ -2117,6 +2165,7 @@ public class CapgoUpdater {
                         // A confirmed pre-request refusal never transferred: refund that attempt's retry charge once.
                         CapgoUpdater.this.retireChargedRetryAttempt(
                             observedVersion,
+                            id,
                             failedData.getBoolean(DownloadService.PRE_REQUEST_REFUSAL, false)
                         );
 
@@ -2174,7 +2223,7 @@ public class CapgoUpdater {
                         DataManager.getInstance().clearManifest(id);
                         retireDownloadFinalization(finalization);
                         io.execute(() -> this.cleanupManifestStagingAfterDownloadCancelled(id));
-                        this.retireChargedRetryAttempt(observedVersion, false);
+                        this.retireChargedRetryAttempt(observedVersion, id, false);
                         cancelled.run();
                         break;
                 }
@@ -2987,6 +3036,7 @@ public class CapgoUpdater {
         this.notifyDownload(id, 5);
 
         final String dest = manifest != null ? this.manifestStagingDest() : this.randomString();
+        this.bindChargedRetryAttempt(version, id);
         if (downloadContext == null) {
             this.download(id, url, dest, version, sessionKey, checksum, manifest, setNext, null);
         } else {

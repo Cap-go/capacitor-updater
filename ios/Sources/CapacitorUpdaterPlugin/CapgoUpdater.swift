@@ -1933,7 +1933,7 @@ import UIKit
     }
 
     public func downloadManifest(manifest: [ManifestEntry], version: String, sessionKey: String, link: String? = nil, comment: String? = nil) throws -> BundleInfo {
-        return try self.downloadManifest(
+        return try self.downloadManifestWithTransferHook(
             manifest: manifest,
             version: version,
             sessionKey: sessionKey,
@@ -1945,7 +1945,8 @@ import UIKit
 
     /// `beforeTransfer` runs once every admission check and entry validation has passed, right before the first
     /// file operation is submitted; throwing from it aborts the attempt without starting a transfer.
-    public func downloadManifest(
+    /// A distinct name (not an overload) keeps bare references to `downloadManifest` unambiguous.
+    public func downloadManifestWithTransferHook(
         manifest: [ManifestEntry],
         version: String,
         sessionKey: String,
@@ -2156,24 +2157,16 @@ import UIKit
             // Invalid entries (bad path, undecryptable checksum) fail before any transfer: an artifact
             // problem, not an interruption, so it uses the integrity retry budget.
             self.markIntegrityBlockedVersion(version: version)
+            // An automatic replacement of an invalid manifest still spends a retry slot (a refusal at the cap ends
+            // the same way), so repeated invalid offers of this version stay bounded by the retry budget.
+            try? beforeTransfer?()
             self.saveBundleInfo(id: id, bundle: errorBundle)
             removePartialManifestBundleDirectory(destFolder)
             reportFailure(resolvedError)
             throw resolvedError
         }
 
-        // Every entry is valid and the destination is prepared: admit the transfer (an automatic retry is charged
-        // here). A refusal leaves no record behind and starts no file operation.
-        do {
-            try beforeTransfer?()
-        } catch {
-            self.saveBundleInfo(id: id, bundle: nil)
-            removePartialManifestBundleDirectory(destFolder)
-            throw error
-        }
-
-        var operations: [Operation] = []
-
+        // Prepare every parent directory first: a failure here submits no file operation and charges no retry.
         for task in tasks {
             do {
                 try FileManager.default.createDirectory(
@@ -2191,7 +2184,21 @@ import UIKit
                 reportFailure(error)
                 throw error
             }
+        }
 
+        // Every entry is valid and the destination is prepared: admit the transfer (an automatic retry is charged
+        // here), right before the first file operation. A refusal leaves no record behind and starts no operation.
+        do {
+            try beforeTransfer?()
+        } catch {
+            self.saveBundleInfo(id: id, bundle: nil)
+            removePartialManifestBundleDirectory(destFolder)
+            throw error
+        }
+
+        var operations: [Operation] = []
+
+        for task in tasks {
             let operation = BlockOperation { [weak self] in
                 guard let self = self else { return }
                 guard !hasError.value else { return } // Skip if error already occurred
@@ -2847,7 +2854,7 @@ import UIKit
         link: String? = nil,
         comment: String? = nil
     ) throws -> BundleInfo {
-        return try self.downloadVerified(
+        return try self.downloadVerifiedWithTransferHook(
             url: url,
             version: version,
             sessionKey: sessionKey,
@@ -2860,7 +2867,8 @@ import UIKit
 
     /// `beforeTransfer` runs once every admission check has passed, right before the ZIP is requested;
     /// throwing from it aborts the attempt without starting a transfer.
-    public func downloadVerified(
+    /// A distinct name (not an overload) keeps bare references to `downloadVerified` unambiguous.
+    public func downloadVerifiedWithTransferHook(
         url: URL,
         version: String,
         sessionKey: String,

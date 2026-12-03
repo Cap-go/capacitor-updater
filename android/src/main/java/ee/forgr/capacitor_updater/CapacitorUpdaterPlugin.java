@@ -2841,14 +2841,25 @@ public class CapacitorUpdaterPlugin extends Plugin {
             latestVersionName.equals(queued.getVersionName()) &&
             !existing.getId().equals(queued.getId()) &&
             !queued.isDeleted() &&
-            !queued.isDeleting()
+            !queued.isDeleting() &&
+            (!existing.isErrorStatus() || this.isInstallableBundle(queued))
         ) {
+            // A failed row keeps its ERROR stop unless the queued same-version bundle is itself installable.
             return queued;
         }
         if (existing.isDeleted() || existing.isDeleting()) {
             return null;
         }
         return existing;
+    }
+
+    private boolean isInstallableBundle(final BundleInfo bundle) {
+        return (
+            bundle.isDownloaded() &&
+            !bundle.isErrorStatus() &&
+            BundleStatus.DOWNLOADING != bundle.getStatus() &&
+            this.implementation.isBundleOnDisk(bundle.getId())
+        );
     }
 
     private boolean shouldRetryIncompleteDownload(final BundleInfo bundle, final String latestVersionName, final BundleInfo current) {
@@ -6232,7 +6243,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             return "Session key required when public key is present";
         }
         final String checksum = latest.getString("checksum", "");
-        if (!latest.has("manifest") && (checksum == null || checksum.isEmpty())) {
+        if (latest.optJSONArray("manifest") == null && (checksum == null || checksum.isEmpty())) {
             logger.error("No checksum provided");
             this.implementation.sendStats("checksum_required", latestVersionName);
             return "Checksum required";

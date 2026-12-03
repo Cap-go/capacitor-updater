@@ -4486,9 +4486,17 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return queued
     }
 
-    private func preferredAutoUpdateBundle(existing: BundleInfo?, latestVersionName: String) -> BundleInfo? {
+    private func preferredAutoUpdateBundle(existing: BundleInfo?, latestVersionName: String, offeredZipChecksum: String? = nil) -> BundleInfo? {
         guard let existing else {
             return nil
+        }
+        // A usable lookup result whose ZIP checksum matches the offer is the right bundle: a queued same-version
+        // bundle with other content would only fail the checksum gate (which still runs before activation).
+        if let offeredZipChecksum, !offeredZipChecksum.isEmpty,
+           existing.getChecksum() == offeredZipChecksum,
+           !existing.isErrorStatus(), !existing.isDeleted(), !existing.isDeleting(), !existing.isDownloading(),
+           self.implementation.isBundleOnDisk(id: existing.getId()) {
+            return existing
         }
         // Prefer the queued bundle only when it is usable; an errored or missing queued bundle must not
         // displace a usable lookup result.
@@ -5113,7 +5121,14 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         self.shouldRetryDownloadForExistingBundle($0, latestVersionName: latestVersionName, current: current)
                     } ?? self.shouldRetryDownloadForMissingBundle(latestVersionName: latestVersionName)
                     if !needsDownload, let existing = nextImpl {
-                        nextImpl = self.preferredAutoUpdateBundle(existing: existing, latestVersionName: latestVersionName)
+                        let offeredZipChecksum = res.manifest == nil
+                            ? try? CryptoCipher.decryptChecksum(checksum: res.checksum, publicKey: self.implementation.publicKey)
+                            : nil
+                        nextImpl = self.preferredAutoUpdateBundle(
+                            existing: existing,
+                            latestVersionName: latestVersionName,
+                            offeredZipChecksum: offeredZipChecksum
+                        )
                     }
                     if !needsDownload, let active = nextImpl, active.isDownloading() {
                         // Another download still owns this row: it is neither verified nor reusable yet.
@@ -5184,7 +5199,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                             }
                         }
                         if let manifest = res.manifest {
-                            nextImpl = try self.implementation.downloadManifest(
+                            nextImpl = try self.implementation.downloadManifestWithTransferHook(
                                 manifest: manifest,
                                 version: latestVersionName,
                                 sessionKey: sessionKey,
@@ -5204,7 +5219,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                 )
                                 return
                             }
-                            nextImpl = try self.implementation.downloadVerified(
+                            nextImpl = try self.implementation.downloadVerifiedWithTransferHook(
                                 url: downloadUrl,
                                 version: latestVersionName,
                                 sessionKey: sessionKey,

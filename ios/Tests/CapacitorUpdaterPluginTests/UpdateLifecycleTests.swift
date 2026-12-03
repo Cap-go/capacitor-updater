@@ -94,7 +94,7 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
         )
     }
 
-    override func downloadVerified(
+    override func downloadVerifiedWithTransferHook(
         url _: URL,
         version _: String,
         sessionKey _: String,

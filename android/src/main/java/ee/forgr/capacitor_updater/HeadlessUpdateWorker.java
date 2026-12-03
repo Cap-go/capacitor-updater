@@ -330,6 +330,12 @@ public class HeadlessUpdateWorker extends Worker {
                 return "downloaded";
             }
 
+            if (existing != null && existing.isDeleting()) {
+                // The old row's deletion has not finished: when it resumes it cancels same-version work, so do
+                // not start (or charge) a replacement yet. Any reservation keeps the retry charged.
+                logger.info("Bundle still pending deletion, skipping replacement: " + version);
+                return "skipped";
+            }
             // downloadBackground returns null when it refuses the download (blocked encryption, gate,
             // version already downloading): only wait for a download it started.
             if (updater.incompleteDownloadRetryCount(version) >= CapgoUpdater.MAX_INCOMPLETE_DOWNLOAD_RETRIES) {
