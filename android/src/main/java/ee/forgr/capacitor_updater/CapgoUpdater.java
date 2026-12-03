@@ -713,14 +713,20 @@ public class CapgoUpdater {
             if (info == null || info.isBuiltin() || info.getId() == null || info.getId().isEmpty()) {
                 continue;
             }
-            if (info.getStatus() != BundleStatus.DOWNLOADING) {
-                continue;
-            }
             if (info.getId().equals(this.getCurrentBundleId())) {
                 continue;
             }
             final String version = info.getVersionName();
             if (this.isVersionDownloadObservedInThisProcess(version)) {
+                continue;
+            }
+            if (info.getStatus() == BundleStatus.ERROR) {
+                // Recoverable capped cleanup: a previous launch may have died after the ERROR write, or failed to
+                // remove the directory. Retry on every launch until the files are gone.
+                this.removeCappedInterruptedBundleFiles(info.getId(), version);
+                continue;
+            }
+            if (info.getStatus() != BundleStatus.DOWNLOADING) {
                 continue;
             }
             final String reportedKey = INCOMPLETE_FAIL_REPORTED_PREFIX + info.getId();
@@ -742,19 +748,12 @@ public class CapgoUpdater {
                 }
                 this.cleanupManifestStagingAfterDownloadCancelled(info.getId());
                 if (this.context() != null) {
-                    DownloadWorkerManager.cancelVersionDownload(this.context(), version);
+                    // Cancel only the stale bundle's unique work, never a newer same-version download.
+                    DownloadWorkerManager.cancelBundleDownload(this.context(), info.getId(), version);
                 }
                 this.markInterruptedDownloadBundle(info.getId());
                 this.saveBundleInfo(info.getId(), info.setStatus(BundleStatus.ERROR));
-                if (this.incompleteDownloadRetryCount(version) >= MAX_INCOMPLETE_DOWNLOAD_RETRIES) {
-                    // No retry will replace a capped bundle and cleanup protects every non-deleted row: drop its
-                    // abandoned files (sandboxed bundle dir). The row and marker stay for retry accounting.
-                    try {
-                        this.safeDelete(this.getBundleDirectory(info.getId()));
-                    } catch (final IOException e) {
-                        logger.error("Failed to remove abandoned bundle directory: " + info.getId());
-                    }
-                }
+                this.removeCappedInterruptedBundleFilesLocked(info.getId(), version);
                 if (this.prefs != null && !this.prefs.getBoolean(reportedKey, false)) {
                     reportFailure = true;
                     if (this.editor != null) {
@@ -766,6 +765,40 @@ public class CapgoUpdater {
             if (reportFailure) {
                 this.sendStats("download_fail", version);
             }
+        }
+    }
+
+    private void removeCappedInterruptedBundleFiles(final String id, final String version) {
+        synchronized (this.deleteLock) {
+            final BundleInfo currentInfo = this.getBundleInfo(id);
+            if (
+                this.hasPendingDownloadFinalizationForBundleId(id) || currentInfo == null || currentInfo.getStatus() != BundleStatus.ERROR
+            ) {
+                return;
+            }
+            this.removeCappedInterruptedBundleFilesLocked(id, version);
+        }
+    }
+
+    /**
+     * No retry will replace a capped interrupted bundle and cleanup protects every non-deleted row: drop its
+     * abandoned files (sandboxed bundle dir). The row and marker stay for retry accounting. Caller holds deleteLock.
+     */
+    private void removeCappedInterruptedBundleFilesLocked(final String id, final String version) {
+        if (!this.isInterruptedDownloadBundle(id) || this.incompleteDownloadRetryCount(version) < MAX_INCOMPLETE_DOWNLOAD_RETRIES) {
+            return;
+        }
+        try {
+            final File bundleDir = this.getBundleDirectory(id);
+            if (!bundleDir.exists()) {
+                return;
+            }
+            this.safeDelete(bundleDir);
+            if (bundleDir.exists()) {
+                logger.error("Failed to remove abandoned bundle directory, will retry next launch: " + id);
+            }
+        } catch (final IOException e) {
+            logger.error("Failed to remove abandoned bundle directory: " + id);
         }
     }
 

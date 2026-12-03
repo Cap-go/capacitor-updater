@@ -29,6 +29,9 @@ import UIKit
     private static let emptySha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     private let deletePaceSeconds: TimeInterval = 0.075
     private let deleteLock = NSLock()
+    private let decryptFailureLock = NSLock()
+    /// Bundle IDs whose current manifest attempt hit a file decryption failure (attempt-local classification).
+    private var decryptFailedBundleIds = Set<String>()
 
     // Add this line to declare cacheFolder
     private let cacheFolder: URL = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!.appendingPathComponent("capgo_downloads")
@@ -872,6 +875,16 @@ import UIKit
     /// Same disk-space admission `downloadZip` runs, exposed so a retry is charged only after it passes.
     func assertDiskSpaceForDownload() throws {
         try checkDiskSpace()
+    }
+
+    /// Same disk-space admission `downloadManifest` runs, exposed so a manifest retry is charged only after it passes.
+    func assertDiskSpaceForManifest(fileCount: Int) throws {
+        try checkDiskSpace(estimatedSize: Self.manifestDiskEstimate(fileCount: fileCount))
+    }
+
+    /// 100KB per file, minimum 50MB.
+    static func manifestDiskEstimate(fileCount: Int) -> Int64 {
+        Int64(max(fileCount * 100 * 1024, 50 * 1024 * 1024))
     }
 
     private func checkDiskSpace(estimatedSize: Int64 = 50 * 1024 * 1024) throws {
@@ -1936,9 +1949,9 @@ import UIKit
         var lastProgressPercent = -1
         let hasError = AtomicBool(initialValue: false)
         let hasChecksumError = AtomicBool(initialValue: false)
-        // Classify this attempt on its own: a block left by an earlier attempt must not turn a connection loss
-        // into an integrity failure. File decryption failures set the block during this attempt.
-        let integrityBlockedBeforeAttempt = self.isIntegrityBlockedVersion(version: version)
+        // Classify this attempt on its own: a block left by an earlier (or concurrent) attempt must not turn a
+        // connection loss into an integrity failure. File decryption failures are recorded per bundle ID.
+        self.takeDecryptFailure(bundleId: id)
         var downloadError: Error?
         var firstFile: String?
         var failedFiles = 0
@@ -1992,8 +2005,7 @@ import UIKit
             destFolder = try self.getBundleDirectory(id: id)
 
             // Check disk space before starting manifest download (estimate 100KB per file, minimum 50MB)
-            let estimatedSize = Int64(max(manifest.count * 100 * 1024, 50 * 1024 * 1024))
-            try checkDiskSpace(estimatedSize: estimatedSize)
+            try checkDiskSpace(estimatedSize: Self.manifestDiskEstimate(fileCount: manifest.count))
 
             try FileManager.default.createDirectory(at: cacheFolder, withIntermediateDirectories: true, attributes: nil)
             cleanupOldManifestPartials()
@@ -2226,9 +2238,10 @@ import UIKit
             )
             // Update bundle status to ERROR if download failed
             let errorBundle = bundleInfo.setStatus(status: BundleStatus.ERROR.storedValue)
+            let decryptFailed = self.takeDecryptFailure(bundleId: id)
             let checksumFailure = hasChecksumError.value
                 || (resolvedError as NSError).domain == "ChecksumError"
-                || (!integrityBlockedBeforeAttempt && self.isIntegrityBlockedVersion(version: version))
+                || decryptFailed
             if checksumFailure {
                 self.markIntegrityBlockedVersion(version: version)
             } else {
@@ -2250,6 +2263,7 @@ import UIKit
             oldVersionName: "", metadata: ["attempt_id": id]
         )
 
+        self.takeDecryptFailure(bundleId: id)
         self.notifyDownload(id: id, percent: 100, bundle: updatedBundle)
         logger.info("downloadManifest done \(id)")
         return updatedBundle
@@ -2439,6 +2453,7 @@ import UIKit
                     self.sendStats(action: "decrypt_fail", versionName: version)
                     // A fresh file that cannot be decrypted is an integrity failure, not an interruption.
                     self.markIntegrityBlockedVersion(version: version)
+                    self.recordDecryptFailure(bundleId: bundleId)
                     throw error
                 }
                 source = work
@@ -3684,6 +3699,19 @@ import UIKit
         return false
     }
 
+    private func recordDecryptFailure(bundleId: String) {
+        decryptFailureLock.lock()
+        decryptFailedBundleIds.insert(bundleId)
+        decryptFailureLock.unlock()
+    }
+
+    @discardableResult
+    private func takeDecryptFailure(bundleId: String) -> Bool {
+        decryptFailureLock.lock()
+        defer { decryptFailureLock.unlock() }
+        return decryptFailedBundleIds.remove(bundleId) != nil
+    }
+
     func isBundleOnDisk(id: String) -> Bool {
         self.bundleExists(id: id)
     }
@@ -3694,38 +3722,63 @@ import UIKit
             if info.isBuiltin() || info.getId().isEmpty {
                 continue
             }
-            if !info.isDownloading() {
-                continue
-            }
             if info.getId() == self.getCurrentBundleId() {
                 continue
             }
             let version = info.getVersionName()
-            let reportedKey = incompleteFailReportedPrefix + info.getId()
-            if !UserDefaults.standard.bool(forKey: reportedKey) {
-                self.sendStats(action: "download_fail", versionName: version)
-                UserDefaults.standard.set(true, forKey: reportedKey)
-                UserDefaults.standard.synchronize()
-            }
-            let currentInfo = self.getBundleInfo(id: info.getId())
-            if currentInfo.isDeleted() || currentInfo.isDeleting() || !currentInfo.isDownloading() {
+            if info.isErrorStatus() {
+                // Recoverable capped cleanup: a previous launch may have died after the ERROR write, or failed to
+                // remove the files. Retry on every launch until they are gone.
+                self.deleteLock.lock()
+                if self.getBundleInfo(id: info.getId()).isErrorStatus() {
+                    self.removeCappedInterruptedBundleFilesLocked(id: info.getId(), version: version)
+                }
+                self.deleteLock.unlock()
                 continue
             }
-            self.markInterruptedDownloadBundle(bundleId: info.getId())
-            _ = self.saveBundleInfo(id: info.getId(), bundle: info.setStatus(status: BundleStatus.ERROR.storedValue))
-            // No retry will replace a capped bundle, and cleanup protects every non-deleted record:
-            // drop its partial files here. The record and interruption marker stay for retry accounting.
-            if self.incompleteDownloadRetryCount(version: version) >= CapgoUpdater.maxIncompleteDownloadRetries,
-               let partialDir = try? self.getBundleDirectory(id: info.getId()) {
-                removePartialManifestBundleDirectory(partialDir)
-                cleanDownloadData(for: info.getId())
-                // The decrypted ZIP renamed to Documents/<id> before extraction is not covered by cleanDownloadData.
+            if !info.isDownloading() {
+                continue
+            }
+            let reportedKey = incompleteFailReportedPrefix + info.getId()
+            // Claim the row under deleteLock so a concurrent delete/replacement cannot interleave between the
+            // reread and the ERROR write. The stat is sent outside the lock.
+            var shouldReport = false
+            self.deleteLock.lock()
+            let currentInfo = self.getBundleInfo(id: info.getId())
+            if !currentInfo.isDeleted() && !currentInfo.isDeleting() && currentInfo.isDownloading() {
+                self.markInterruptedDownloadBundle(bundleId: info.getId())
+                _ = self.saveBundleInfo(id: info.getId(), bundle: currentInfo.setStatus(status: BundleStatus.ERROR.storedValue))
+                // The decrypted ZIP renamed to Documents/<id> before extraction is not covered by cleanDownloadData,
+                // and no later attempt reuses this id: drop it for every stale attempt.
                 let renamedZip = tempDataPath(for: info.getId()).deletingLastPathComponent().appendingPathComponent(info.getId())
-                if FileManager.default.fileExists(atPath: renamedZip.path), renamedZip.path != partialDir.path {
+                let partialDir = try? self.getBundleDirectory(id: info.getId())
+                if FileManager.default.fileExists(atPath: renamedZip.path), renamedZip.path != partialDir?.path {
                     try? FileManager.default.removeItem(at: renamedZip)
                 }
+                self.removeCappedInterruptedBundleFilesLocked(id: info.getId(), version: version)
+                if !UserDefaults.standard.bool(forKey: reportedKey) {
+                    UserDefaults.standard.set(true, forKey: reportedKey)
+                    UserDefaults.standard.synchronize()
+                    shouldReport = true
+                }
+            }
+            self.deleteLock.unlock()
+            if shouldReport {
+                self.sendStats(action: "download_fail", versionName: version)
             }
         }
+    }
+
+    /// No retry will replace a capped interrupted bundle, and cleanup protects every non-deleted record: drop its
+    /// partial files. The record and interruption marker stay for retry accounting. Caller holds `deleteLock`.
+    private func removeCappedInterruptedBundleFilesLocked(id: String, version: String) {
+        guard self.isInterruptedDownloadBundle(bundleId: id),
+              self.incompleteDownloadRetryCount(version: version) >= CapgoUpdater.maxIncompleteDownloadRetries,
+              let partialDir = try? self.getBundleDirectory(id: id) else {
+            return
+        }
+        removePartialManifestBundleDirectory(partialDir)
+        cleanDownloadData(for: id)
     }
 
     func canSet(bundle: BundleInfo) -> Bool {

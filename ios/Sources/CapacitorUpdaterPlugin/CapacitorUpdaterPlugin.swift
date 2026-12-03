@@ -5137,6 +5137,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                     try self.implementation.assertAllowedScheme(entryUrl)
                                 }
                             }
+                            // Disk-space admission before charging: a refused download starts no transfer.
+                            try self.implementation.assertDiskSpaceForManifest(fileCount: manifest.count)
                             self.implementation.chargeIncompleteDownloadRetry(version: latestVersionName, admittedRetry: consumeRetrySlotOnStart)
                             nextImpl = try self.implementation.downloadManifest(manifest: res.manifest!, version: latestVersionName, sessionKey: sessionKey, link: res.link, comment: res.comment)
                         } else {

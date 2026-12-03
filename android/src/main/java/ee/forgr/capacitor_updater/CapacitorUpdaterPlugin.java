@@ -2854,6 +2854,15 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private boolean shouldRetryIncompleteDownload(final BundleInfo bundle, final String latestVersionName, final BundleInfo current) {
         if (
             bundle != null &&
+            BundleStatus.DOWNLOADING != bundle.getStatus() &&
+            this.implementation.isVersionDownloadActive(latestVersionName)
+        ) {
+            // Another live download (e.g. a manual download()) owns this version: deleting the old row would
+            // run a version-wide cancel and kill it.
+            return false;
+        }
+        if (
+            bundle != null &&
             BundleStatus.DOWNLOADING == bundle.getStatus() &&
             this.isVersionDownloadInProgress(latestVersionName) &&
             !this.implementation.isInterruptedDownloadBundle(bundle.getId())
@@ -6664,13 +6673,13 @@ public class CapacitorUpdaterPlugin extends Plugin {
                                     );
                                     // Every replacement of a stored record for this version consumes a retry slot.
                                     retryDownloadSlot = true;
-                                    final BundleInfo queuedNext = CapacitorUpdaterPlugin.this.implementation.getNextBundle();
                                     synchronized (CapacitorUpdaterPlugin.this) {
                                         if (!CapacitorUpdaterPlugin.this.ownsBackgroundDownload(downloadContext)) {
                                             return;
                                         }
-                                        if (queuedNext != null && latest.getId() != null && latest.getId().equals(queuedNext.getId())) {
-                                            CapacitorUpdaterPlugin.this.implementation.setNextBundle(null);
+                                        // Compare and clear under nextBundleLock so a concurrent next(B) is preserved.
+                                        if (latest.getId() != null) {
+                                            CapacitorUpdaterPlugin.this.implementation.clearNextBundleIfMatches(latest.getId());
                                         }
                                     }
                                     if (!CapacitorUpdaterPlugin.this.ownsBackgroundDownload(downloadContext)) {
