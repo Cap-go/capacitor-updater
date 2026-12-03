@@ -76,6 +76,7 @@ import java.util.concurrent.Phaser;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import okhttp3.HttpUrl;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
@@ -858,7 +859,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         if (!this.pageTransitionListenerInstalled || this.bridge == null) {
             return PageTransitionEventGate.NO_HOLD;
         }
-        final long hold = this.pageTransitionEvents.hold();
+        final long hold = this.pageTransitionEvents.hold(PAGE_TRANSITION_PLUGIN_THREAD_HOLD_MS);
         final long deadline = SystemClock.uptimeMillis() + PAGE_TRANSITION_PLUGIN_THREAD_HOLD_MS;
         // Calls the outgoing page makes from now on queue behind this task on Capacitor's plugin
         // thread, so they are answered only after that page's frame is gone.
@@ -3798,7 +3799,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         // Reject the previous document while the main-thread reload is still queued.
         final int generation = this.armReloadReadyGuard();
         // Plugin traffic from here until the next page starts would go to the outgoing page.
-        final long pageTransitionHold = this.holdPluginTrafficForPageTransition();
+        final AtomicLong pageTransitionHold = new AtomicLong(this.holdPluginTrafficForPageTransition());
         final AtomicBoolean pageLoadDispatched = new AtomicBoolean(false);
         final Object dispatchLock = new Object();
         final FutureTask<Void> dispatch = new FutureTask<>(() -> {
@@ -3829,7 +3830,17 @@ public class CapacitorUpdaterPlugin extends Plugin {
             } else {
                 this.bridge.getLocalServer().hostFiles(path);
             }
-            this.pageTransitionEvents.markDispatched(pageTransitionHold);
+            final long heldForThisReload = pageTransitionHold.get();
+            if (heldForThisReload != PageTransitionEventGate.NO_HOLD && !this.pageTransitionEvents.markDispatched(heldForThisReload)) {
+                // The hold ended before this dispatch ran (timeout, or a newer reload's page
+                // started). Hold again so the outgoing page gets no replies during this load.
+                // Page starts run on this thread too, so none can end it before loadUrl.
+                final long newHold = this.holdPluginTrafficForPageTransition();
+                pageTransitionHold.set(newHold);
+                if (newHold != PageTransitionEventGate.NO_HOLD) {
+                    this.pageTransitionEvents.markDispatched(newHold);
+                }
+            }
             webView.loadUrl(targetUrl);
             pageLoadDispatched.set(true);
             synchronized (this.readyGuardLock) {
@@ -3870,10 +3881,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
             if (cancelled) {
                 this.restoreUndispatchedReadyGuard(generation);
             }
-            if (!pageLoadDispatched.get() && pageTransitionHold != PageTransitionEventGate.NO_HOLD) {
+            if (!pageLoadDispatched.get() && pageTransitionHold.get() != PageTransitionEventGate.NO_HOLD) {
                 // No page change is coming from this reload. End its hold, unless the page of a
                 // reload it took over is still on its way; that page start ends it instead.
-                this.pageTransitionEvents.releaseUndispatched(pageTransitionHold, this::deliverHeldPluginEvent);
+                this.pageTransitionEvents.releaseUndispatched(pageTransitionHold.get(), this::deliverHeldPluginEvent);
             }
         }
         return false;

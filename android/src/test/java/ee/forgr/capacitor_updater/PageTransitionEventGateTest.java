@@ -258,4 +258,65 @@ public class PageTransitionEventGateTest {
         other[0].join();
         assertEquals(Arrays.asList("held", "live"), delivered);
     }
+
+    @Test
+    public void takenOverTaskStaysParkedUntilTheNewerReloadDeadline() throws Exception {
+        final PageTransitionEventGate<String> gate = new PageTransitionEventGate<>();
+        final long first = gate.hold(10_000);
+        final long second = gate.hold(10_000);
+        final boolean[] opened = { false };
+        final long[] waitedMs = { 0L };
+        final Thread parked = new Thread(() -> {
+            final long start = System.nanoTime();
+            // The first reload's own deadline is 50 ms, but the newer reload still holds.
+            opened[0] = gate.awaitPluginThreadRelease(first, 50);
+            waitedMs[0] = (System.nanoTime() - start) / 1_000_000L;
+        });
+        parked.start();
+        Thread.sleep(300);
+        assertTrue("still parked behind the newer hold", parked.isAlive());
+        gate.markDispatched(second);
+        assertEquals(second, gate.pageStarted());
+        parked.join(5_000);
+        assertTrue(opened[0]);
+        assertTrue(waitedMs[0] >= 250);
+    }
+
+    @Test
+    public void takenOverTaskTimesOutAtTheNewerReloadDeadline() {
+        final PageTransitionEventGate<String> gate = new PageTransitionEventGate<>();
+        final long first = gate.hold(10_000);
+        gate.hold(200);
+        final long start = System.nanoTime();
+        assertFalse(gate.awaitPluginThreadRelease(first, 10));
+        final long waitedMs = (System.nanoTime() - start) / 1_000_000L;
+        assertTrue("waited for the newer deadline: " + waitedMs, waitedMs >= 150);
+    }
+
+    @Test
+    public void markDispatchedReportsAnEndedHold() {
+        final PageTransitionEventGate<String> gate = new PageTransitionEventGate<>();
+        final long hold = gate.hold();
+        gate.release(hold, (event) -> {});
+        assertFalse("the caller must hold again before loading", gate.markDispatched(hold));
+        final long next = gate.hold();
+        assertFalse("an id from an ended hold is not recorded in a later hold", gate.markDispatched(hold));
+        assertTrue(gate.markDispatched(next));
+        assertEquals(next, gate.pageStarted());
+    }
+
+    @Test
+    public void startedPageOfATakenOverReloadDoesNotKeepTheHoldOpen() {
+        final PageTransitionEventGate<String> gate = new PageTransitionEventGate<>();
+        final long first = gate.hold();
+        gate.markDispatched(first);
+        assertEquals(first, gate.pageStarted());
+        // A newer reload takes over before the first page's release ran, then fails to dispatch.
+        final long second = gate.hold();
+        final List<String> delivered = new ArrayList<>();
+        assertTrue(gate.offer("set"));
+        assertTrue("no other page is on its way", gate.releaseUndispatched(second, delivered::add));
+        assertFalse(gate.isHolding());
+        assertEquals(Collections.singletonList("set"), delivered);
+    }
 }

@@ -31,6 +31,10 @@ final class PageTransitionEventGate<T> {
     private long firstHoldIdOfSession = NO_HOLD;
     // The active reload has dispatched its page load.
     private boolean ownerDispatched = false;
+    // The page of the active reload has started.
+    private boolean ownerPageStarted = false;
+    // When the active reload stops parking the plugin thread (System.nanoTime).
+    private long holdDeadlineNanos = 0L;
     // A reload that was taken over had dispatched a load whose page has not started yet.
     private boolean supersededDispatchPending = false;
     private CountDownLatch pluginThreadRelease = new CountDownLatch(0);
@@ -40,9 +44,18 @@ final class PageTransitionEventGate<T> {
 
     /** Starts a hold, or takes over the active one, and returns this reload's id. */
     long hold() {
+        return hold(0L);
+    }
+
+    /**
+     * Starts a hold, or takes over the active one, and returns this reload's id. Plugin thread tasks
+     * of reloads this one takes over stay parked until {@code timeoutMs} from now at most.
+     */
+    long hold(final long timeoutMs) {
         synchronized (lock) {
             if (holding) {
-                supersededDispatchPending = supersededDispatchPending || ownerDispatched;
+                // A taken-over page that already started is not on its way any more.
+                supersededDispatchPending = supersededDispatchPending || (ownerDispatched && !ownerPageStarted);
             } else {
                 holding = true;
                 firstHoldIdOfSession = lastHoldId + 1;
@@ -50,6 +63,8 @@ final class PageTransitionEventGate<T> {
             }
             holdId = ++lastHoldId;
             ownerDispatched = false;
+            ownerPageStarted = false;
+            holdDeadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(0L, timeoutMs));
             if (pluginThreadRelease.getCount() == 0) {
                 pluginThreadRelease = new CountDownLatch(1);
             }
@@ -83,40 +98,62 @@ final class PageTransitionEventGate<T> {
 
     /**
      * Call right before the reload with this id dispatches its page load. A reload that was taken
-     * over in this hold records that its page is on its way, without becoming the owner. Ids from
-     * an ended hold are ignored.
+     * over in this hold records that its page is on its way, without becoming the owner. Returns
+     * false, and records nothing, when the hold of this id already ended: the caller must hold
+     * again before it loads, or the load would run without a hold.
      */
-    void markDispatched(final long id) {
+    boolean markDispatched(final long id) {
         synchronized (lock) {
-            if (!holding) {
-                return;
+            if (!holding || id < firstHoldIdOfSession || id > holdId) {
+                return false;
             }
             if (holdId == id) {
                 ownerDispatched = true;
-            } else if (id >= firstHoldIdOfSession && id < holdId) {
+            } else {
                 supersededDispatchPending = true;
             }
+            return true;
         }
     }
 
     /**
      * Blocks the plugin thread task scheduled by reload {@code id} until the hold opens or the
      * timeout passes. Returns at once when that reload's hold already ended, so a late task never
-     * waits on a later hold. Returns true when it did not time out.
+     * waits on a later hold. When a newer reload took this hold over, the task stays parked until
+     * that reload's deadline, so calls queued behind it are not answered while the hold is still
+     * active. Returns true when it did not time out.
      */
     boolean awaitPluginThreadRelease(final long id, final long timeoutMs) {
-        final CountDownLatch latch;
-        synchronized (lock) {
-            if (!holding || id < firstHoldIdOfSession) {
-                return true;
+        long waitMs = Math.max(0L, timeoutMs);
+        while (true) {
+            final CountDownLatch latch;
+            synchronized (lock) {
+                if (!holding || id < firstHoldIdOfSession) {
+                    return true;
+                }
+                latch = pluginThreadRelease;
             }
-            latch = pluginThreadRelease;
-        }
-        try {
-            return latch.await(Math.max(0L, timeoutMs), TimeUnit.MILLISECONDS);
-        } catch (final InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return false;
+            try {
+                if (latch.await(waitMs, TimeUnit.MILLISECONDS)) {
+                    return true;
+                }
+            } catch (final InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+            synchronized (lock) {
+                if (!holding || id < firstHoldIdOfSession) {
+                    return true;
+                }
+                if (holdId == id) {
+                    return false;
+                }
+                final long remainingMs = TimeUnit.NANOSECONDS.toMillis(holdDeadlineNanos - System.nanoTime());
+                if (remainingMs <= 0) {
+                    return false;
+                }
+                waitMs = remainingMs;
+            }
         }
     }
 
@@ -135,6 +172,7 @@ final class PageTransitionEventGate<T> {
                 supersededDispatchPending = false;
                 return NO_HOLD;
             }
+            ownerPageStarted = true;
             pluginThreadRelease.countDown();
             return holdId;
         }
@@ -176,6 +214,7 @@ final class PageTransitionEventGate<T> {
         holding = false;
         holdId = NO_HOLD;
         ownerDispatched = false;
+        ownerPageStarted = false;
         supersededDispatchPending = false;
         pluginThreadRelease.countDown();
         final List<T> pending = new ArrayList<>(held);

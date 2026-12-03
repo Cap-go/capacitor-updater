@@ -179,7 +179,7 @@ class IOSFlowArtifactTests(unittest.TestCase):
         (fake_bin / 'xcrun').chmod(0o755)
         (self.root / 'state').write_text(state + '\n')
         (self.root / 'calls').write_text('')
-        clean = {k: v for k, v in os.environ.items() if k not in ('GITHUB_ACTIONS', 'CAPGO_MAESTRO_IOS_SKIP_BOOT')}
+        clean = {k: v for k, v in os.environ.items() if k not in ('GITHUB_ACTIONS', 'CAPGO_MAESTRO_IOS_SKIP_BOOT', 'CAPGO_MAESTRO_IOS_EARLY_BOOT')}
         started = time.monotonic()
         # Same shape as the workflow step: command substitution, then the workflow's own boot.
         result = subprocess.run(
