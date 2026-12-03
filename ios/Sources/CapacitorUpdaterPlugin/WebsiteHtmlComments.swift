@@ -4,10 +4,10 @@ import Foundation
 extension WebsiteModeUpdater {
     /// HTML with each `<!-- ... -->` (an unterminated one runs to the end) replaced by a space, so a commented-out
     /// `<script src>` never becomes a required asset that 404s. HTML discovery only: CSS/JS and the rewrite keep it.
+    /// The text of raw text elements the browser never parses as markup (`<textarea>`, `<title>`, `<noscript>`, ...)
+    /// is replaced by a space too, so `<textarea><script src="/old.js"></textarea>` is not discovered; `<style>`
+    /// (CSS `url()`) and `<script>` (markup the code may write) keep their text, and start tags keep their attributes.
     static func stripHtmlComments(_ html: String) -> String {
-        guard html.contains("<!--") else {
-            return html
-        }
         // Markup delimiters are ASCII, so scanning UTF-16 units never splits a surrogate pair.
         let units = Array(html.utf16)
         let count = units.count
@@ -43,7 +43,11 @@ extension WebsiteModeUpdater {
             if let rawText {
                 // Raw text elements (script, style, ...) hold no markup until their end tag, so no comments either.
                 let close = indexOfEndTag(units, name: rawText, from: index)
-                out.append(contentsOf: units[index..<close])
+                if rawText == "script" || rawText == "style" {
+                    out.append(contentsOf: units[index..<close])
+                } else {
+                    out.append(space)
+                }
                 index = close
             }
         }
@@ -139,11 +143,16 @@ extension WebsiteModeUpdater {
         return nil
     }
 
+    /// Start of the `</name` end tag (name complete, then whitespace, `/` or `>`), or the text end.
     private static func indexOfEndTag(_ units: [UInt16], name: String, from: Int) -> Int {
         var index = from
         while let at = find(units, "</", from: index) {
-            if hasPrefix(units, at: at + 2, name, caseInsensitive: true) {
-                return at
+            let nameEnd = at + 2 + name.utf16.count
+            if nameEnd < units.count, hasPrefix(units, at: at + 2, name, caseInsensitive: true) {
+                let after = units[nameEnd]
+                if isHtmlWhitespace(after) || after == slash || after == greaterThan {
+                    return at
+                }
             }
             index = at + 2
         }

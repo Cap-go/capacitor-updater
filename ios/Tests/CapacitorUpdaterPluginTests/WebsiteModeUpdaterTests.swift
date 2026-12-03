@@ -779,6 +779,41 @@ final class WebsiteModeUpdaterTests: XCTestCase {
         XCTAssertEqual(WebsiteModeUpdater.stripHtmlComments("<SCRIPT>a=\"<!--\"</SCRIPT><!--x-->y"), "<SCRIPT>a=\"<!--\"</SCRIPT> y")
         XCTAssertEqual(WebsiteModeUpdater.stripHtmlComments("<p title=it's><!--x-->z"), "<p title=it's> z")
         XCTAssertEqual(WebsiteModeUpdater.stripHtmlComments("a < b <!--x--> c"), "a < b   c")
+        // Raw text the browser never parses as markup is blanked; start tags keep their attributes.
+        XCTAssertEqual(
+            WebsiteModeUpdater.stripHtmlComments("<textarea name=\"t\"><script src=\"/old.js\"></script></textarea><img src=\"/a.png\">"),
+            "<textarea name=\"t\"> </textarea><img src=\"/a.png\">"
+        )
+        XCTAssertEqual(WebsiteModeUpdater.stripHtmlComments("<TITLE><link href=\"/old.css\"></TITLE>x"), "<TITLE> </TITLE>x")
+        XCTAssertEqual(
+            WebsiteModeUpdater.stripHtmlComments("<noscript><img src=\"/c.png\"></noscript><style>a{background:url(/b.png)}</style>"),
+            "<noscript> </noscript><style>a{background:url(/b.png)}</style>"
+        )
+        // An end tag needs the whole name followed by whitespace, "/" or ">".
+        XCTAssertEqual(
+            WebsiteModeUpdater.stripHtmlComments("<script>const s=\"</scriptx>\";</script><!--x-->y"),
+            "<script>const s=\"</scriptx>\";</script> y"
+        )
+        XCTAssertEqual(
+            WebsiteModeUpdater.stripHtmlComments("<textarea></textareax><img src=\"/x.png\"></textarea >z"),
+            "<textarea> </textarea >z"
+        )
+    }
+
+    func testRawTextBodiesAreNotDiscovered() {
+        let html = "<textarea><script src=\"/old.js\"></script></textarea><title><link rel=stylesheet href=\"/old.css\"></title>" +
+            "<style>body{background:url(/bg.png)}</style><script src=\"/app.js\"></script>"
+        let root = URL(string: "https://app.example.com/")!
+        let urls = WebsiteModeUpdater.discoverMarkupAssets(
+            WebsiteModeUpdater.stripHtmlComments(html),
+            baseUrl: root,
+            rootUrl: root,
+            fromEntryHtml: true
+        ).map { $0.url.absoluteString }
+        XCTAssertTrue(urls.contains("https://app.example.com/app.js"))
+        XCTAssertTrue(urls.contains("https://app.example.com/bg.png"))
+        XCTAssertFalse(urls.contains("https://app.example.com/old.js"))
+        XCTAssertFalse(urls.contains("https://app.example.com/old.css"))
     }
 
     func testCommentedOutAssetsAreNotDiscoveredOrRequired() throws {

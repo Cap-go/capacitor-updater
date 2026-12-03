@@ -4838,6 +4838,17 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return true
     }
 
+    /// Whether the classic attempt `ownerAttempt` still owns the download slot; always true without an owner
+    /// (classic-only apps, where no website check can take the slot over).
+    private func classicAttemptOwnsSlot(_ ownerAttempt: UInt64?) -> Bool {
+        guard let ownerAttempt else {
+            return true
+        }
+        downloadLock.lock()
+        defer { downloadLock.unlock() }
+        return downloadInProgress && downloadAttempt == ownerAttempt
+    }
+
     /// With `ownerAttempt`, clears the slot only while that attempt still owns it.
     private func clearDownloadInProgressState(ownerAttempt: UInt64? = nil) {
         downloadLock.lock()
@@ -5471,11 +5482,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         if self.websiteCheckWasSuperseded(check, version) {
             return
         }
-        // A cached website bundle (autoDeletePrevious: false) may already be SUCCESS from an earlier run.
-        // Re-arm it and activate the PENDING snapshot so the appReady rollback still applies.
-        let activation = target.getStatus() == BundleStatus.PENDING.storedValue
-            ? target
-            : self.implementation.markWebsiteBundlePending(id: target.getId())
+        // A cached website bundle (autoDeletePrevious: false) may already be SUCCESS from an earlier run, and
+        // the stored status may have changed since `target` was read. Always re-arm it from the stored state and
+        // activate that PENDING snapshot so the appReady rollback still applies.
+        let activation = self.implementation.markWebsiteBundlePending(id: target.getId())
         if self.applyDownloadedBundleForDirectUpdate(activation) {
             self.notifyBundleSet(activation)
             self.endWebsiteCheck(
@@ -5787,6 +5797,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     if self.shouldBlockAutoUpdateForPreviewSession() {
                         self.clearDownloadInProgressState(ownerAttempt: classicOwner)
                         self.endBackGroundTask()
+                        return
+                    }
+                    // A request that outlived the slot timeout must not install, queue or announce its bundle
+                    // over the newer check that now owns the slot (and the shared background task).
+                    if !self.classicAttemptOwnsSlot(classicOwner) {
+                        self.logger.info("Update check was superseded by a newer check, \(next.getVersionName()) not applied")
                         return
                     }
                     let directUpdateAllowed = plannedDirectUpdate && self.isDirectUpdateAllowedAfterDownload(timeoutGeneration: timeoutGeneration)

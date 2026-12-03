@@ -1233,11 +1233,15 @@ final class WebsiteModeUpdater {
      * 404s on every check). An unterminated {@code <!--} comments out the rest of the document, as in a browser.
      * Comment markers are only recognized in markup: inside a tag (quoted attribute values) or a raw text element
      * such as {@code <script>} they are text, like the HTML parser treats them.
+     * The text of raw text elements the browser never parses as markup ({@code <textarea>}, {@code <title>},
+     * {@code <noscript>}, ...) is replaced by a space too, so {@code <textarea><script src="/old.js"></textarea>}
+     * is not discovered; {@code <style>} (CSS {@code url()}) and {@code <script>} (markup the code may write) keep
+     * their text, and every start tag keeps its attributes.
      * Only used for HTML discovery: CSS/JS discovery and the rewrite pass see the original text.
      */
     static String stripHtmlComments(final String html) {
-        if (html == null || !html.contains("<!--")) {
-            return html;
+        if (html == null) {
+            return null;
         }
         final int n = html.length();
         final StringBuilder out = new StringBuilder(n);
@@ -1272,7 +1276,11 @@ final class WebsiteModeUpdater {
             if (rawTextElement != null) {
                 // Raw text elements (script, style, ...) hold no markup until their end tag, so no comments either.
                 final int close = indexOfEndTag(html, rawTextElement, i);
-                out.append(html, i, close);
+                if (keepsRawText(rawTextElement)) {
+                    out.append(html, i, close);
+                } else {
+                    out.append(' ');
+                }
                 i = close;
             }
         }
@@ -1327,15 +1335,26 @@ final class WebsiteModeUpdater {
         return matcher.group(1);
     }
 
+    /** Raw text whose content discovery still reads: CSS of {@code <style>}, markup strings of {@code <script>}. */
+    private static boolean keepsRawText(final String name) {
+        return "script".equalsIgnoreCase(name) || "style".equalsIgnoreCase(name);
+    }
+
+    /** Start of the {@code </name} end tag (name complete, then whitespace, {@code /} or {@code >}), or the text end. */
     private static int indexOfEndTag(final String html, final String name, final int from) {
+        final int n = html.length();
         int at = from;
         while (true) {
             at = html.indexOf("</", at);
             if (at < 0) {
-                return html.length();
+                return n;
             }
-            if (html.regionMatches(true, at + 2, name, 0, name.length())) {
-                return at;
+            final int nameEnd = at + 2 + name.length();
+            if (nameEnd < n && html.regionMatches(true, at + 2, name, 0, name.length())) {
+                final char after = html.charAt(nameEnd);
+                if (isHtmlWhitespace(after) || after == '/' || after == '>') {
+                    return at;
+                }
             }
             at += 2;
         }

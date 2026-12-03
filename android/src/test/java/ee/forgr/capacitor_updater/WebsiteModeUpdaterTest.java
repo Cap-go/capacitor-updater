@@ -948,6 +948,45 @@ public class WebsiteModeUpdaterTest {
         assertEquals("<SCRIPT>a=\"<!--\"</SCRIPT> y", WebsiteModeUpdater.stripHtmlComments("<SCRIPT>a=\"<!--\"</SCRIPT><!--x-->y"));
         assertEquals("<p title=it's> z", WebsiteModeUpdater.stripHtmlComments("<p title=it's><!--x-->z"));
         assertEquals("a < b   c", WebsiteModeUpdater.stripHtmlComments("a < b <!--x--> c"));
+        // Raw text the browser never parses as markup is blanked; start tags keep their attributes.
+        assertEquals(
+            "<textarea name=\"t\"> </textarea><img src=\"/a.png\">",
+            WebsiteModeUpdater.stripHtmlComments("<textarea name=\"t\"><script src=\"/old.js\"></script></textarea><img src=\"/a.png\">")
+        );
+        assertEquals("<TITLE> </TITLE>x", WebsiteModeUpdater.stripHtmlComments("<TITLE><link href=\"/old.css\"></TITLE>x"));
+        assertEquals(
+            "<noscript> </noscript><style>a{background:url(/b.png)}</style>",
+            WebsiteModeUpdater.stripHtmlComments("<noscript><img src=\"/c.png\"></noscript><style>a{background:url(/b.png)}</style>")
+        );
+        // An end tag needs the whole name followed by whitespace, "/" or ">".
+        assertEquals(
+            "<script>const s=\"</scriptx>\";</script> y",
+            WebsiteModeUpdater.stripHtmlComments("<script>const s=\"</scriptx>\";</script><!--x-->y")
+        );
+        assertEquals(
+            "<textarea> </textarea >z",
+            WebsiteModeUpdater.stripHtmlComments("<textarea></textareax><img src=\"/x.png\"></textarea >z")
+        );
+    }
+
+    @Test
+    public void rawTextBodiesAreNotDiscovered() throws Exception {
+        final String html =
+            "<textarea><script src=\"/old.js\"></script></textarea><title><link rel=stylesheet href=\"/old.css\"></title>" +
+            "<style>body{background:url(/bg.png)}</style><script src=\"/app.js\"></script>";
+        final List<String> urls = new ArrayList<>();
+        for (WebsiteModeUpdater.Asset asset : WebsiteModeUpdater.discoverMarkupAssets(
+            WebsiteModeUpdater.stripHtmlComments(html),
+            new URL("https://app.example.com/"),
+            new URL("https://app.example.com/"),
+            true
+        )) {
+            urls.add(asset.url.toString());
+        }
+        assertTrue(urls.contains("https://app.example.com/app.js"));
+        assertTrue(urls.contains("https://app.example.com/bg.png"));
+        assertFalse(urls.contains("https://app.example.com/old.js"));
+        assertFalse(urls.contains("https://app.example.com/old.css"));
     }
 
     @Test

@@ -6527,13 +6527,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
         boolean installed = false;
         try {
-            final BundleInfo activation =
-                target.getStatus() == BundleStatus.PENDING
-                    ? target
-                    : // A cached website bundle (autoDeletePrevious: false) may already be SUCCESS from an earlier
-                      // run. Re-arm it and activate the PENDING snapshot so an appReady timeout is handled like a
-                      // fresh download: checkRevert() rolls back and marks the website version failed.
-                      this.implementation.markWebsiteBundlePending(target.getId());
+            // A cached website bundle (autoDeletePrevious: false) may already be SUCCESS from an earlier run, and the
+            // stored status may have changed since target was read. Always re-arm it from the stored state and
+            // activate that PENDING snapshot so an appReady timeout is handled like a fresh download: checkRevert()
+            // rolls back and marks the website version failed.
+            final BundleInfo activation = this.implementation.markWebsiteBundlePending(target.getId());
             installed = this.applyDownloadedBundleForDirectUpdate(activation);
             if (installed) {
                 this.implementation.clearNextBundleIfMatches(target.getId());

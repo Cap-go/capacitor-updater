@@ -3478,8 +3478,6 @@ import UIKit
         randomString(length: 10)
     }
 
-    /// Atomically promotes a fully downloaded website folder into a regular bundle folder and
-    /// registers it as a PENDING bundle, so set/next/rollback treat it like any other bundle.
     /// Re-arms a reused website bundle so the appReady rollback check applies to its next activation.
     /// Returns the stored bundle as it is after the change.
     func markWebsiteBundlePending(id: String) -> BundleInfo {
@@ -3487,6 +3485,8 @@ import UIKit
         return self.getBundleInfo(id: id)
     }
 
+    /// Atomically promotes a fully downloaded website folder into a regular bundle folder and
+    /// registers it as a PENDING bundle, so set/next/rollback treat it like any other bundle.
     func installWebsiteBundle(tempDir: URL, version: String, id: String? = nil) throws -> BundleInfo {
         let fileManager = FileManager.default
         guard fileManager.fileExists(atPath: tempDir.appendingPathComponent("index.html").path) else {
