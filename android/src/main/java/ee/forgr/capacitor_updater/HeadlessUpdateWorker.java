@@ -221,8 +221,7 @@ public class HeadlessUpdateWorker extends Worker {
                 );
                 // A finished worker whose bundle is still being finalized owns this row too: deleting it now would
                 // cancel the finalization and discard a completed transfer.
-                final boolean versionDownloadActive =
-                    updater.isVersionDownloadActive(version) || updater.hasPendingDownloadFinalizationForBundleId(existing.getId());
+                final boolean versionDownloadActive = hasLiveDownloadOwner(updater, version, existing.getId());
                 if (replaceExisting && BundleStatus.DOWNLOADING != existing.getStatus() && versionDownloadActive) {
                     // Another live attempt (e.g. a manual download()) owns this version: deleting the older row
                     // would cancel its work by version. Defer to it.
@@ -300,7 +299,7 @@ public class HeadlessUpdateWorker extends Worker {
                 ) {
                     return "failed";
                 }
-                if (updater.isVersionDownloadActive(version) || updater.hasPendingDownloadFinalizationForBundleId(existing.getId())) {
+                if (hasLiveDownloadOwner(updater, version, existing.getId())) {
                     if (CapacitorUpdaterPlugin.isInstanceLoaded()) {
                         updater.handOverPendingStats();
                         return "handed_over";
@@ -400,6 +399,22 @@ public class HeadlessUpdateWorker extends Worker {
                 }
             }
         }
+    }
+
+    /**
+     * Whether a live owner will finish the version's download: a pending finalization, work observed by this
+     * process, or (with a plugin instance loaded) persisted work the plugin owns or restarts itself. Persisted
+     * WorkManager work that nothing in this process observes was left by a killed process: nobody would verify,
+     * extract or queue its result, so the headless check recovers it (downloadBackground restarts orphaned work).
+     */
+    static boolean hasLiveDownloadOwner(final CapgoUpdater updater, final String version, final String bundleId) {
+        if (updater.hasPendingDownloadFinalizationForBundleId(bundleId)) {
+            return true;
+        }
+        if (!updater.isVersionDownloadActive(version)) {
+            return false;
+        }
+        return CapacitorUpdaterPlugin.isInstanceLoaded() || updater.isVersionDownloadObservedInThisProcess(version);
     }
 
     /**

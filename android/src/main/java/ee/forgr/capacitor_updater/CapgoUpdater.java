@@ -997,9 +997,9 @@ public class CapgoUpdater {
             return;
         }
         this.editor.remove(bundleId + MANIFEST_DEST_SUFFIX);
-        // The renamed ZIP is only temporary: retire its record once the archive is confirmed gone, otherwise keep it
-        // for the launch sweep.
-        if (this.removeAbandonedZip(bundleId)) {
+        // The renamed ZIP is only temporary: retire its record once the archive is confirmed gone and the attempt's
+        // worker has finished (a cancelled worker may still rename it), otherwise keep it for the launch sweep.
+        if (this.removeAbandonedZip(bundleId) && !this.isBundleWorkUnfinished(bundleId)) {
             this.editor.remove(bundleId + ZIP_DEST_SUFFIX);
         }
         this.editor.commit();
@@ -1054,6 +1054,11 @@ public class CapgoUpdater {
         this.clearManifestStagingDest(bundleId);
     }
 
+    private boolean isBundleWorkUnfinished(final String bundleId) {
+        final Context context = this.context();
+        return context != null && DownloadWorkerManager.isBundleWorkUnfinished(context, bundleId);
+    }
+
     static boolean isZipDestKey(final String key) {
         return key != null && key.matches("[A-Za-z0-9]{10}" + ZIP_DEST_SUFFIX);
     }
@@ -1079,7 +1084,7 @@ public class CapgoUpdater {
                 ) {
                     continue;
                 }
-                if (this.removeAbandonedZip(id)) {
+                if (this.removeAbandonedZip(id) && !this.isBundleWorkUnfinished(id)) {
                     this.editor.remove(key);
                     this.editor.commit();
                 }

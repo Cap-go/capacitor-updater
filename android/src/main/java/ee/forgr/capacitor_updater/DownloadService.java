@@ -1258,9 +1258,19 @@ public class DownloadService extends Worker {
                         responseBodyLength
                     );
 
-                    // Rename the temp file with the final name (dest)
-                    if (!tempFile.renameTo(new File(documentsDir, dest))) {
+                    // Rename the temp file with the final name (dest), never after a stop request: cleanup of a
+                    // cancelled attempt may already have checked that no archive exists.
+                    if (isStopped()) {
+                        throw new IOException("download_stopped");
+                    }
+                    final File finalArchive = new File(documentsDir, dest);
+                    if (!tempFile.renameTo(finalArchive)) {
                         throw new RuntimeException("Failed to rename temp file to final destination");
+                    }
+                    if (isStopped()) {
+                        // Stopped during the rename: remove the archive this cancelled attempt just produced.
+                        finalArchive.delete();
+                        throw new IOException("download_stopped");
                     }
                     infoFile.delete();
 
