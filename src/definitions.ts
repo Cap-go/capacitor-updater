@@ -2018,7 +2018,9 @@ export interface ChannelPrivateEvent {
  * Switch on `type` to get a typed `data`.
  *
  * - `download`: download progress of a bundle, from start to finish (`percent` between 0 and 100).
- * - `noNeedUpdate`: the update pipeline finished without a pending download; `data.bundle` is the current bundle.
+ * - `noNeedUpdate`: the update pipeline finished without a pending download. `data.bundle` is usually the running
+ *   bundle, but after a download waiting on install conditions (for example `autoUpdate: 'always'` with delay
+ *   conditions) it is that downloaded bundle, not the active one; use `current()` for the running bundle.
  *   It is not proof that no update existed (it also follows a blocked check and a background install).
  *   Use `updateCheckResult.kind` for the backend's classification.
  * - `updateCheckResult`: classified result of an update check, before the updater decides whether to download.
