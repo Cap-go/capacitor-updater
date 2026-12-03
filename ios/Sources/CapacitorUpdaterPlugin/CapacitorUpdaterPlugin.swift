@@ -1952,12 +1952,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         self.downloadLock.lock()
         defer { self.downloadLock.unlock() }
         let inFlight = !key.isEmpty && self.inFlightDownloadsByVersion[key] != nil
-        let existing = self.implementation.getBundleInfoByVersionName(version: version)
-        // getBundleInfoByVersionName returns the first match only; a retained ERROR copy of the same
-        // version must still block automatic updates even when a newer copy is listed first.
-        let retainedErrorBundle = existing?.isErrorStatus() == true
-            ? existing
-            : self.implementation.getBundleInfosByVersionName(version: version).first { $0.isErrorStatus() }
+        let matchingBundles = self.implementation.getBundleInfosByVersionName(version: version)
+        // The first match drives the normal reuse checks (same as getBundleInfoByVersionName), but a
+        // retained ERROR copy of the same version must still block automatic updates when listed later.
+        let existing = matchingBundles.first
+        let retainedErrorBundle = matchingBundles.first { $0.isErrorStatus() }
         let recordedManifestEntries = existing.flatMap { self.completedManifestFingerprintsByBundleId[$0.getId()] }
         return VersionDownloadSnapshot(
             inFlight: inFlight,

@@ -5148,8 +5148,11 @@ class CapacitorUpdaterTests: XCTestCase {
         testPlugin.onCoalesceWaiterJoinedForTesting = { _ in waiterJoined.signal() }
 
         let jsDone = expectation(description: "JS manifest A finished")
+        var persistDuringLookup: DispatchTimeoutResult?
         // Start the JS download for manifest A exactly when the background check looks up the stored bundle,
-        // i.e. after it decided whether a download is in flight. Give it time to persist A before the lookup returns.
+        // i.e. after it decided whether a download is in flight, and give it time to persist A before the lookup
+        // returns. With an atomic snapshot the JS download cannot claim its slot (and so cannot persist A) until the
+        // lookup is done; without it, A is persisted here and was previously reused without a fingerprint check.
         updater.onVersionLookup = {
             guard backgroundLookupStarted.signal() else {
                 return
@@ -5164,7 +5167,7 @@ class CapacitorUpdaterTests: XCTestCase {
                     manifestEntries: manifestA
                 )
             }
-            _ = jsManifestPersisted.wait(timeout: .now() + 0.5)
+            persistDuringLookup = jsManifestPersisted.wait(timeout: .now() + 0.5)
         }
 
         let bgFinished = expectation(description: "background queued a bundle")
@@ -5175,9 +5178,13 @@ class CapacitorUpdaterTests: XCTestCase {
         testPlugin.backgroundDownload()
         XCTAssertEqual(backgroundLookupStarted.wait(timeout: .now() + 5.0), .success)
         // Either the background check waits behind JS manifest A, or JS waits behind manifest B.
-        _ = waiterJoined.wait(timeout: .now() + 2.0)
+        XCTAssertEqual(waiterJoined.wait(timeout: .now() + 5.0), .success)
         allowJsFinish.signal()
         wait(for: [bgFinished, jsDone], timeout: 5.0)
+
+        // The lookup snapshot holds downloadLock, so JS manifest A could not be published mid-lookup.
+        XCTAssertEqual(persistDuringLookup, .timedOut)
+        XCTAssertEqual(jsManifestPersisted.wait(timeout: .now()), .success)
 
         XCTAssertEqual(updater.lastSetNextBundleId, "race-manifest-b")
         XCTAssertEqual(updater.manifestDownloadCalls, 2)
@@ -5306,9 +5313,9 @@ private final class CoalescingDownloadCapgoUpdater: FreshDownloadCapgoUpdater {
         throw NSError(domain: "CapacitorUpdaterPluginTests", code: 1)
     }
 
-    override func getBundleInfoByVersionName(version: String) -> BundleInfo? {
+    override func getBundleInfosByVersionName(version: String) -> [BundleInfo] {
         onVersionLookup?()
-        return super.getBundleInfoByVersionName(version: version)
+        return super.getBundleInfosByVersionName(version: version)
     }
 
     override func downloadManifest(
