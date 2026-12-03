@@ -37,8 +37,9 @@ DIRECT_UPDATE_BACKGROUND_SETTLE_SECONDS="${CAPGO_MAESTRO_DIRECT_UPDATE_BACKGROUN
 ADB_COMMAND_TIMEOUT_SECONDS="${CAPGO_MAESTRO_ADB_COMMAND_TIMEOUT_SECONDS:-20}"
 ADB_INSTALL_TIMEOUT_SECONDS="${CAPGO_MAESTRO_ADB_INSTALL_TIMEOUT_SECONDS:-180}"
 TIMEOUT_CMD="$(command -v gtimeout || command -v timeout || true)"
-# remaining_operation_seconds clamps these with Bash integer arithmetic, so a fractional value would bypass the deadline.
-for adb_timeout_var in ADB_COMMAND_TIMEOUT_SECONDS ADB_INSTALL_TIMEOUT_SECONDS; do
+# Every run_adb_command timeout goes through remaining_operation_seconds, which clamps with Bash integer
+# arithmetic, so a fractional value would bypass the deadline.
+for adb_timeout_var in ADB_COMMAND_TIMEOUT_SECONDS ADB_INSTALL_TIMEOUT_SECONDS APP_START_TIMEOUT_SECONDS; do
   if [[ ! "${!adb_timeout_var}" =~ ^[1-9][0-9]*$ ]]; then
     echo "CAPGO_MAESTRO_${adb_timeout_var} must be a positive whole number of seconds, got '${!adb_timeout_var}'." >&2
     exit 1
