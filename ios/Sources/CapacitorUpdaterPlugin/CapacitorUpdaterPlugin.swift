@@ -5104,7 +5104,17 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                             if deleted {
                                 self.logger.info("Incomplete bundle deleted: \(existing.toString())")
                             } else {
+                                // A pending deletion of the old record could later remove same-version work;
+                                // end this cycle. The reservation keeps the retry charged.
                                 self.logger.error("Failed to delete incomplete bundle: \(existing.toString())")
+                                self.endBackGroundTaskWithNotif(
+                                    msg: "Incomplete bundle deletion is still pending. Retrying later.",
+                                    latestVersionName: latestVersionName,
+                                    current: current,
+                                    plannedDirectUpdate: plannedDirectUpdate,
+                                    sendStats: false
+                                )
+                                return
                             }
                         } else if self.implementation.incompleteDownloadRetryCount(version: latestVersionName) > 0
                                     || self.implementation.isIntegrityBlockedVersion(version: latestVersionName) {

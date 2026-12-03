@@ -6651,9 +6651,12 @@ public class CapacitorUpdaterPlugin extends Plugin {
                                     // Persist the retry before deleting the record that proves it, so process death
                                     // between the delete and the download start cannot hand out a free retry.
                                     CapacitorUpdaterPlugin.this.implementation.reserveIncompleteDownloadRetry(latestVersionName);
+                                    boolean incompleteDeleted = false;
                                     try {
-                                        final Boolean deleted = CapacitorUpdaterPlugin.this.implementation.delete(latest.getId(), true);
-                                        if (Boolean.TRUE.equals(deleted)) {
+                                        incompleteDeleted = Boolean.TRUE.equals(
+                                            CapacitorUpdaterPlugin.this.implementation.delete(latest.getId(), true)
+                                        );
+                                        if (incompleteDeleted) {
                                             logger.info("Incomplete bundle deleted: " + latest.toString());
                                         } else {
                                             logger.error("Failed to delete incomplete bundle: " + latest.toString());
@@ -6662,6 +6665,22 @@ public class CapacitorUpdaterPlugin extends Plugin {
                                         logger.error(
                                             "Failed to delete incomplete bundle: " + latest.getVersionName() + " " + e.getMessage()
                                         );
+                                    }
+                                    if (!incompleteDeleted) {
+                                        // A pending deletion resumes with a version-wide cancel and would kill the
+                                        // replacement. End this cycle; the reservation keeps the retry charged.
+                                        CapacitorUpdaterPlugin.this.endBackGroundTaskWithNotif(
+                                            "Incomplete bundle deletion is still pending. Retrying later.",
+                                            latestVersionName,
+                                            current,
+                                            true,
+                                            plannedDirectUpdate,
+                                            "download_fail",
+                                            "downloadFailed",
+                                            false,
+                                            downloadContext
+                                        );
+                                        return;
                                     }
                                     if (!CapacitorUpdaterPlugin.this.ownsBackgroundDownload(downloadContext)) {
                                         return;
