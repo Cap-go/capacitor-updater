@@ -122,4 +122,14 @@ public class IncompleteDownloadRetryAccountingTest {
         assertFalse(CapgoUpdater.isZipDestKey("capgo_incomplete_retry_count_x" + CapgoUpdater.ZIP_DEST_SUFFIX));
         assertFalse(CapgoUpdater.isZipDestKey(CapgoUpdater.ZIP_DEST_SUFFIX));
     }
+
+    @Test
+    public void substitutedBundleMustMatchTheOfferedZipChecksum() {
+        final BundleInfo cached = new BundleInfo("Ab3dE5gH9k", VERSION, BundleStatus.SUCCESS, new java.util.Date(), "abc123");
+        assertTrue(CapacitorUpdaterPlugin.matchesOfferedChecksum(cached, "ABC123"));
+        assertFalse(CapacitorUpdaterPlugin.matchesOfferedChecksum(cached, "def456"));
+        assertFalse(CapacitorUpdaterPlugin.matchesOfferedChecksum(cached, ""));
+        // Manifest offers are not decided by a ZIP checksum.
+        assertTrue(CapacitorUpdaterPlugin.matchesOfferedChecksum(cached, null));
+    }
 }

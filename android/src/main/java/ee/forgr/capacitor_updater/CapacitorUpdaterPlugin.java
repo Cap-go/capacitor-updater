@@ -6233,6 +6233,41 @@ public class CapacitorUpdaterPlugin extends Plugin {
     }
 
     /**
+     * The checksum a ZIP offer expects of the bundle, decrypted the way the download path does; null for a manifest
+     * offer or when it cannot be resolved (then no same-version substitute is accepted on checksum grounds).
+     */
+    String offeredZipChecksum(final JSObject latest) {
+        if (latest == null || latest.optJSONArray("manifest") != null) {
+            return null;
+        }
+        final String checksum = latest.optString("checksum", "");
+        if (checksum.isEmpty()) {
+            return "";
+        }
+        final String sessionKey = latest.optString("sessionKey", "");
+        if (!CryptoCipher.isValidSessionKey(sessionKey)) {
+            return checksum;
+        }
+        try {
+            return CryptoCipher.decryptChecksum(checksum, this.implementation.publicKey);
+        } catch (final Exception e) {
+            return "";
+        }
+    }
+
+    /**
+     * A same-version bundle substituted for a failed row is reused only when its stored checksum is the one the ZIP
+     * offer expects; a manifest offer (null) leaves the decision to the manifest and session gates.
+     */
+    static boolean matchesOfferedChecksum(final BundleInfo candidate, final String offeredZipChecksum) {
+        if (offeredZipChecksum == null) {
+            return true;
+        }
+        final String stored = candidate.getChecksum();
+        return !offeredZipChecksum.isEmpty() && stored != null && stored.equalsIgnoreCase(offeredZipChecksum);
+    }
+
+    /**
      * Session/checksum checks before reusing an on-device bundle (does not re-run transport gates).
      */
     private String autoUpdateReuseBlockedReason(final JSObject latest, final String latestVersionName) {
@@ -6498,13 +6533,19 @@ public class CapacitorUpdaterPlugin extends Plugin {
                             }
                             boolean retryDownloadSlot = false;
                             boolean substitutedCandidate = false;
+                            final String offeredZipChecksum = CapacitorUpdaterPlugin.this.offeredZipChecksum(jsRes);
                             if (latest != null) {
                                 if (latest.isDeleted() || latest.isDeleting() || latest.isErrorStatus()) {
                                     final BundleInfo preferredBeforeRetry = CapacitorUpdaterPlugin.this.preferredAutoUpdateBundle(
                                         latest,
                                         latestVersionName
                                     );
-                                    if (preferredBeforeRetry != null) {
+                                    if (
+                                        preferredBeforeRetry != null &&
+                                        (preferredBeforeRetry.getId() == null ||
+                                            preferredBeforeRetry.getId().equals(latest.getId()) ||
+                                            CapacitorUpdaterPlugin.matchesOfferedChecksum(preferredBeforeRetry, offeredZipChecksum))
+                                    ) {
                                         substitutedCandidate =
                                             preferredBeforeRetry.getId() != null && !preferredBeforeRetry.getId().equals(latest.getId());
                                         latest = preferredBeforeRetry;
@@ -6524,7 +6565,12 @@ public class CapacitorUpdaterPlugin extends Plugin {
                                     final BundleInfo reusable = CapacitorUpdaterPlugin.this.implementation.findReusableBundleByVersionName(
                                         latestVersionName
                                     );
-                                    if (reusable != null && reusable.getId() != null && !reusable.getId().equals(latest.getId())) {
+                                    if (
+                                        reusable != null &&
+                                        reusable.getId() != null &&
+                                        !reusable.getId().equals(latest.getId()) &&
+                                        CapacitorUpdaterPlugin.matchesOfferedChecksum(reusable, offeredZipChecksum)
+                                    ) {
                                         latest = reusable;
                                         substitutedCandidate = true;
                                     }
