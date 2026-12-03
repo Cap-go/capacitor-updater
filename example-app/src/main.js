@@ -306,12 +306,13 @@ const smokeSequenceActionIdsByScenario = {
 
 // One token per WebView page session: a bundle reload in the same WebView keeps it, a new app process starts
 // without it. E2E flows compare it across a background install to prove the app was resumed, not relaunched.
+// Only a 32-hex token is valid: the 'unavailable' fallback never matches, so a flow cannot pass without storage.
 const WEB_SESSION_STORAGE_KEY = 'capgo-e2e-web-session';
 const webSessionId = (() => {
   try {
     let id = window.sessionStorage.getItem(WEB_SESSION_STORAGE_KEY);
     if (!id) {
-      id = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+      id = Array.from(window.crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, '0')).join('');
       window.sessionStorage.setItem(WEB_SESSION_STORAGE_KEY, id);
     }
     return id;

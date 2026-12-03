@@ -57,7 +57,13 @@ let maxWaitBudgetMs = 0;
 const environments = new Map(['always', 'on-launch'].map((scenario) => [scenario, patterns(scenario)]));
 
 /** Run actual YAML control flow against settled simulator states, including the cold-launch helper. */
-function exercise(scenario, initial, afterRetry = 'failed', afterBackground = 'applied', { processDiesOnHome = false } = {}) {
+function exercise(
+  scenario,
+  initial,
+  afterRetry = 'failed',
+  afterBackground = 'applied',
+  { processDiesOnHome = false, webSessionToken = null } = {},
+) {
   const env = environments.get(scenario);
   const mode = scenario === 'always' ? 'always' : 'onLaunch';
   const builtin = `Harness: ready | Build label: ${scenario}-builtin | Scenario: ${scenario} | Direct update mode: ${mode} | Auto update enabled: true | Auto update available: true | Notify app ready: ok (1.0) | Current bundle source: builtin | Current bundle version: 1.0`;
@@ -87,7 +93,7 @@ function exercise(scenario, initial, afterRetry = 'failed', afterBackground = 'a
   const output = {};
   /** The e2e summary as the example app renders it. */
   function screen() {
-    return `${states[state]} | Web session: s${webSession} | Last error: none`;
+    return `${states[state]} | Web session: ${webSessionToken ?? String(webSession).padStart(32, '0')} | Last error: none`;
   }
   function startNewProcess() {
     webSession += 1;
@@ -123,6 +129,7 @@ function exercise(scenario, initial, afterRetry = 'failed', afterBackground = 'a
     const [name, value] = typeof command === 'string' ? [command] : Object.entries(command)[0];
     switch (name) {
       case 'stopApp':
+        processAlive = false;
         break;
       case 'launchApp':
         // Maestro 2.4.0 stops a running app before launching it unless stopApp is false.
@@ -136,7 +143,8 @@ function exercise(scenario, initial, afterRetry = 'failed', afterBackground = 'a
         } else {
           coldLaunches += 1;
           startNewProcess();
-          state = afterRetry;
+          // An applied bundle persists across a relaunch; otherwise the relaunch is the failed-check retry.
+          if (!state.startsWith('applied')) state = afterRetry;
         }
         break;
       case 'copyTextFrom':
@@ -144,9 +152,13 @@ function exercise(scenario, initial, afterRetry = 'failed', afterBackground = 'a
         copiedText = screen();
         break;
       case 'evalScript': {
-        const expression = /^\$\{([\s\S]*)\}$/.exec(value)?.[1];
-        assert.ok(expression, `evalScript must be a single JavaScript expression: ${value}`);
-        new Function('maestro', 'output', `${expression};`)({ copiedText }, output);
+        // Interpret the one supported form instead of executing flow text: output.<name> = /<regex>/.exec(...)[1].
+        const parts = /^\$\{output\.(\w+) = \/(.+)\/\.exec\(maestro\.copiedText\)\[1\]\}$/.exec(value);
+        assert.ok(parts, `Unsupported evalScript: ${value}`);
+        const match = new RegExp(parts[2]).exec(copiedText);
+        // Maestro's script fails on a null match, which fails the flow.
+        assert.ok(match, `Unmatched state: ${state} (evalScript found no match)`);
+        output[parts[1]] = match[1];
         break;
       }
       case 'pressKey':
@@ -158,6 +170,9 @@ function exercise(scenario, initial, afterRetry = 'failed', afterBackground = 'a
       case 'extendedWaitUntil':
         waitBudgetMs += Number(value.timeout);
         assert.ok(visible(value.visible ?? value), `Unmatched state: ${state}`);
+        break;
+      case 'assertNotVisible':
+        assert.ok(!visible(value), `Unexpected match in state: ${state}`);
         break;
       case 'assertVisible':
         assert.ok(visible(value.visible ?? value), `Unmatched state: ${state}`);
@@ -179,11 +194,23 @@ function exercise(scenario, initial, afterRetry = 'failed', afterBackground = 'a
 }
 
 for (const scenario of environments.keys()) {
-  assert.deepEqual(exercise(scenario, 'applied'), { state: 'applied', coldLaunches: 0, resumes: 0, backgrounds: 0 });
+  // Every path ends with one control relaunch that must change the web session token.
+  assert.deepEqual(exercise(scenario, 'applied'), { state: 'applied', coldLaunches: 1, resumes: 0, backgrounds: 0 });
   // The queued release must apply when the same process resumes, never through a cold relaunch.
-  assert.deepEqual(exercise(scenario, 'queued'), { state: 'applied', coldLaunches: 0, resumes: 1, backgrounds: 1 });
-  assert.deepEqual(exercise(scenario, 'failed', 'queued'), { state: 'applied', coldLaunches: 1, resumes: 1, backgrounds: 1 });
-  assert.deepEqual(exercise(scenario, 'failed', 'applied'), { state: 'applied', coldLaunches: 1, resumes: 0, backgrounds: 0 });
+  assert.deepEqual(exercise(scenario, 'queued'), { state: 'applied', coldLaunches: 1, resumes: 1, backgrounds: 1 });
+  assert.deepEqual(exercise(scenario, 'failed', 'queued'), { state: 'applied', coldLaunches: 2, resumes: 1, backgrounds: 1 });
+  assert.deepEqual(exercise(scenario, 'failed', 'applied'), { state: 'applied', coldLaunches: 2, resumes: 0, backgrounds: 0 });
+  // Without sessionStorage the app shows a constant fallback; the flow must reject it, not compare it.
+  assert.throws(
+    () => exercise(scenario, 'queued', 'failed', 'applied', { webSessionToken: 'unavailable' }),
+    /evalScript found no match/,
+  );
+  assert.throws(() => exercise(scenario, 'applied', 'failed', 'applied', { webSessionToken: 'unavailable' }), /evalScript found no match/);
+  // A token that survives a real termination would make the resume check meaningless; the control step catches it.
+  assert.throws(
+    () => exercise(scenario, 'applied', 'failed', 'applied', { webSessionToken: '0123456789abcdef0123456789abcdef' }),
+    /Unexpected match in state: applied/,
+  );
   assert.throws(() => exercise(scenario, 'failed', 'failed'), /Unmatched state: failed/);
   assert.throws(() => exercise(scenario, 'inProgress', 'applied'), /Unmatched state: inProgress/);
   for (const invalid of ['wrongQueue', 'incomplete', 'notReady', 'appliedQueued', 'appliedNotReady', 'appliedWrongVersion']) {

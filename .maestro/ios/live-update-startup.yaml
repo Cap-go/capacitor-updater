@@ -6,7 +6,7 @@ appId: app.capgo.updater
 # Instant-update modes queue downloads that finish after the launch splash deadline.
 - extendedWaitUntil:
     visible: '${APPLIED_PATTERN}|${QUEUED_PATTERN}|${FAILED_CHECK_PATTERN}'
-    timeout: 120000
+    timeout: 105000
 # A completed failed check cannot progress by waiting. Retry its launch once in this
 # driver session, without reinstalling or repeating XCTest startup.
 - runFlow:
@@ -16,7 +16,7 @@ appId: app.capgo.updater
       - runFlow: ../helpers/cold-launch-app.yaml
       - extendedWaitUntil:
           visible: '${APPLIED_PATTERN}|${QUEUED_PATTERN}'
-          timeout: 75000
+          timeout: 60000
 - runFlow:
     when:
       visible: '${QUEUED_PATTERN}'
@@ -26,7 +26,7 @@ appId: app.capgo.updater
       # The web session token survives the in-WebView bundle reload but not a new process: record it before Home.
       - copyTextFrom:
           id: 'e2e-summary'
-      - evalScript: '${output.webSession = /Web session: ([a-z0-9]+)/.exec(maestro.copiedText)[1]}'
+      - evalScript: '${output.webSession = /Web session: ([a-f0-9]{32}) /.exec(maestro.copiedText)[1]}'
       - pressKey: Home
       - launchApp:
           stopApp: false
@@ -37,3 +37,15 @@ appId: app.capgo.updater
 # Queuing alone is not success: installation, app readiness, and queue clearing are required.
 - assertVisible: '${APPLIED_PATTERN}'
 - assertVisible: '@capgo/capacitor-updater'
+# Control for the resume check above: a real termination must produce a new web session token on this device,
+# so a matching token can only come from the same WebView (and process).
+- copyTextFrom:
+    id: 'e2e-summary'
+- evalScript: '${output.webSession = /Web session: ([a-f0-9]{32}) /.exec(maestro.copiedText)[1]}'
+- stopApp
+- launchApp
+- extendedWaitUntil:
+    visible: '${APPLIED_PATTERN}'
+    timeout: 30000
+- assertVisible: '.*Web session: [a-f0-9]{32} .*'
+- assertNotVisible: '.*Web session: ${output.webSession} .*'
