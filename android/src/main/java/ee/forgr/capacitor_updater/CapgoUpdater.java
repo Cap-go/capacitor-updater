@@ -470,6 +470,7 @@ public class CapgoUpdater {
     private static final String INCOMPLETE_FAIL_REPORTED_PREFIX = "capgo_incomplete_fail_reported_";
     private static final String INTEGRITY_BLOCKED_VERSION_PREFIX = "capgo_integrity_blocked_version_";
     private static final String INTERRUPTED_DOWNLOAD_BUNDLE_PREFIX = "capgo_interrupted_download_bundle_";
+    private static final String INCOMPLETE_RETRY_RESERVATION_PREFIX = "capgo_incomplete_retry_reserved_";
 
     static int incompleteDownloadRetryCount(final SharedPreferences prefs, final String version) {
         if (prefs == null || version == null || version.isEmpty()) {
@@ -496,7 +497,66 @@ public class CapgoUpdater {
             return;
         }
         this.editor.remove(INCOMPLETE_RETRY_COUNT_PREFIX + version);
+        this.editor.remove(INCOMPLETE_RETRY_RESERVATION_PREFIX + version);
         this.editor.remove(this.integrityBlockedVersionKey(version));
+        this.editor.commit();
+    }
+
+    /**
+     * Persist that the next download of {@code version} replaces a failed or interrupted attempt, before the
+     * old record is deleted. The reservation survives process death, so the replacement is still charged.
+     */
+    void reserveIncompleteDownloadRetry(final String version) {
+        if (this.editor == null || version == null || version.isEmpty()) {
+            return;
+        }
+        this.editor.putBoolean(INCOMPLETE_RETRY_RESERVATION_PREFIX + version, true);
+        this.editor.commit();
+    }
+
+    boolean hasIncompleteDownloadRetryReservation(final String version) {
+        return (
+            this.prefs != null &&
+            version != null &&
+            !version.isEmpty() &&
+            this.prefs.getBoolean(INCOMPLETE_RETRY_RESERVATION_PREFIX + version, false)
+        );
+    }
+
+    /**
+     * Charge one retry slot before a replacement download starts. Returns whether a slot was charged so the
+     * caller can settle it with {@link #settleIncompleteDownloadRetry} once it knows whether work started.
+     */
+    boolean chargeIncompleteDownloadRetry(final String version, final boolean admittedRetry) {
+        if (version == null || version.isEmpty()) {
+            return false;
+        }
+        if (!admittedRetry && !this.hasIncompleteDownloadRetryReservation(version)) {
+            return false;
+        }
+        this.incrementIncompleteDownloadRetryCount(version);
+        return true;
+    }
+
+    /**
+     * A started replacement keeps its charge and consumes the reservation. A download that did not start
+     * (refused, or an existing bundle was reused) is refunded; only a reuse clears the reservation.
+     */
+    void settleIncompleteDownloadRetry(final String version, final boolean charged, final boolean started, final boolean reused) {
+        if (this.editor == null || version == null || version.isEmpty() || !charged) {
+            return;
+        }
+        if (!started) {
+            final int refunded = Math.max(0, incompleteDownloadRetryCount(this.prefs, version) - 1);
+            if (refunded == 0) {
+                this.editor.remove(INCOMPLETE_RETRY_COUNT_PREFIX + version);
+            } else {
+                this.editor.putInt(INCOMPLETE_RETRY_COUNT_PREFIX + version, refunded);
+            }
+        }
+        if (started || reused) {
+            this.editor.remove(INCOMPLETE_RETRY_RESERVATION_PREFIX + version);
+        }
         this.editor.commit();
     }
 
@@ -657,19 +717,23 @@ public class CapgoUpdater {
                     this.editor.commit();
                 }
             }
-            this.cleanupManifestStagingAfterDownloadCancelled(info.getId());
-            if (this.context() != null) {
-                DownloadWorkerManager.cancelVersionDownload(this.context(), version);
-            }
+            // A headless download registers its finalization under deleteLock, possibly after the first check.
+            // Recheck under the same lock before touching its staging, worker or row.
             synchronized (this.deleteLock) {
                 final BundleInfo currentInfo = this.getBundleInfo(info.getId());
                 if (
+                    this.hasPendingDownloadFinalizationForBundleId(info.getId()) ||
+                    this.isVersionDownloadObservedInThisProcess(version) ||
                     currentInfo == null ||
                     currentInfo.isDeleted() ||
                     currentInfo.isDeleting() ||
                     BundleStatus.DOWNLOADING != currentInfo.getStatus()
                 ) {
                     continue;
+                }
+                this.cleanupManifestStagingAfterDownloadCancelled(info.getId());
+                if (this.context() != null) {
+                    DownloadWorkerManager.cancelVersionDownload(this.context(), version);
                 }
                 this.markInterruptedDownloadBundle(info.getId());
                 this.saveBundleInfo(info.getId(), info.setStatus(BundleStatus.ERROR));

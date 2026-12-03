@@ -6623,10 +6623,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
                                             latest.getStatus() +
                                             ") and will be deleted, download will overwrite it."
                                     );
-                                    retryDownloadSlot =
-                                        CapgoUpdater.incompleteDownloadRetryCount(CapacitorUpdaterPlugin.this.prefs, latestVersionName) >
-                                            0 ||
-                                        CapacitorUpdaterPlugin.this.implementation.isInterruptedDownloadBundle(latest.getId());
+                                    // Every replacement of a stored record for this version consumes a retry slot.
+                                    retryDownloadSlot = true;
                                     final BundleInfo queuedNext = CapacitorUpdaterPlugin.this.implementation.getNextBundle();
                                     synchronized (CapacitorUpdaterPlugin.this) {
                                         if (!CapacitorUpdaterPlugin.this.ownsBackgroundDownload(downloadContext)) {
@@ -6639,6 +6637,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
                                     if (!CapacitorUpdaterPlugin.this.ownsBackgroundDownload(downloadContext)) {
                                         return;
                                     }
+                                    // Persist the retry before deleting the record that proves it, so process death
+                                    // between the delete and the download start cannot hand out a free retry.
+                                    CapacitorUpdaterPlugin.this.implementation.reserveIncompleteDownloadRetry(latestVersionName);
                                     try {
                                         final Boolean deleted = CapacitorUpdaterPlugin.this.implementation.delete(latest.getId(), true);
                                         if (Boolean.TRUE.equals(deleted)) {
@@ -6679,9 +6680,6 @@ public class CapacitorUpdaterPlugin extends Plugin {
                                 );
                                 return;
                             }
-                            if (latest == null && CapacitorUpdaterPlugin.this.implementation.isIntegrityBlockedVersion(latestVersionName)) {
-                                CapacitorUpdaterPlugin.this.implementation.resetIncompleteDownloadRetryCount(latestVersionName);
-                            }
                             if (
                                 CapgoUpdater.incompleteDownloadRetryCount(CapacitorUpdaterPlugin.this.prefs, latestVersionName) >=
                                 CapgoUpdater.MAX_INCOMPLETE_DOWNLOAD_RETRIES
@@ -6717,12 +6715,14 @@ public class CapacitorUpdaterPlugin extends Plugin {
                             }
                             if (
                                 latest == null &&
-                                CapgoUpdater.incompleteDownloadRetryCount(CapacitorUpdaterPlugin.this.prefs, latestVersionName) > 0
+                                (CapgoUpdater.incompleteDownloadRetryCount(CapacitorUpdaterPlugin.this.prefs, latestVersionName) > 0 ||
+                                    CapacitorUpdaterPlugin.this.implementation.isIntegrityBlockedVersion(latestVersionName))
                             ) {
                                 retryDownloadSlot = true;
                             }
                             final boolean consumeRetrySlotOnStart = retryDownloadSlot;
                             startNewThread(() -> {
+                                boolean retryCharged = false;
                                 try {
                                     if (!CapacitorUpdaterPlugin.this.ownsBackgroundDownload(downloadContext)) {
                                         return;
@@ -6745,6 +6745,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
                                     final String checksum = jsRes.has("checksum") ? jsRes.getString("checksum") : "";
 
                                     final JSONArray manifest = jsRes.has("manifest") ? jsRes.getJSONArray("manifest") : null;
+                                    retryCharged = CapacitorUpdaterPlugin.this.implementation.chargeIncompleteDownloadRetry(
+                                        latestVersionName,
+                                        consumeRetrySlotOnStart
+                                    );
                                     final CapgoUpdater.BackgroundDownloadResult result =
                                         CapacitorUpdaterPlugin.this.implementation.downloadBackground(
                                             url,
@@ -6755,9 +6759,13 @@ public class CapacitorUpdaterPlugin extends Plugin {
                                             CapacitorUpdaterPlugin.this.shouldAutoSetNextBundle(),
                                             downloadContext
                                         );
-                                    if (result.status == CapgoUpdater.BackgroundDownloadResult.Status.STARTED && consumeRetrySlotOnStart) {
-                                        CapacitorUpdaterPlugin.this.implementation.incrementIncompleteDownloadRetryCount(latestVersionName);
-                                    }
+                                    CapacitorUpdaterPlugin.this.implementation.settleIncompleteDownloadRetry(
+                                        latestVersionName,
+                                        retryCharged,
+                                        result.status == CapgoUpdater.BackgroundDownloadResult.Status.STARTED,
+                                        result.status == CapgoUpdater.BackgroundDownloadResult.Status.REUSED
+                                    );
+                                    retryCharged = false;
                                     if (result.status == CapgoUpdater.BackgroundDownloadResult.Status.NOT_STARTED) {
                                         CapacitorUpdaterPlugin.this.endFailedBackgroundDownload(
                                             latestVersionName,
@@ -6767,6 +6775,12 @@ public class CapacitorUpdaterPlugin extends Plugin {
                                     }
                                 } catch (final Exception e) {
                                     logger.error("error downloading file " + e.getMessage());
+                                    CapacitorUpdaterPlugin.this.implementation.settleIncompleteDownloadRetry(
+                                        latestVersionName,
+                                        retryCharged,
+                                        false,
+                                        false
+                                    );
                                     CapacitorUpdaterPlugin.this.endFailedBackgroundDownload(
                                         latestVersionName,
                                         plannedDirectUpdate,

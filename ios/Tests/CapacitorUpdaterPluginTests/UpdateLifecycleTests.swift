@@ -194,13 +194,23 @@ final class UpdateLifecycleTests: XCTestCase {
         )
         UserDefaults.standard.removeObject(forKey: delayPreferencesKey)
         UserDefaults.standard.removeObject(forKey: delayConditionModeKey)
+        resetRetryState()
     }
 
     override func tearDown() {
         UserDefaults.standard.removeObject(forKey: delayPreferencesKey)
         UserDefaults.standard.removeObject(forKey: delayConditionModeKey)
         UserDefaults.standard.removeObject(forKey: lastFailedBundleKey)
+        resetRetryState()
         super.tearDown()
+    }
+
+    /// Retry budgets and integrity blocks persist in UserDefaults until a successful install; other suites
+    /// (checksum failures, invalid manifests) use the same versions, so start each test from a clean budget.
+    private func resetRetryState() {
+        for version in ["1.0.0", "2.0.0", "3.0.0"] {
+            updater.resetIncompleteDownloadRetryCount(version: version)
+        }
     }
 
     private func pendingBundle() -> BundleInfo {

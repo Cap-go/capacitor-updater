@@ -5057,9 +5057,6 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         nextImpl = self.preferredAutoUpdateBundle(existing: existing, latestVersionName: latestVersionName)
                     }
                     if needsDownload {
-                        if nextImpl == nil, self.implementation.isIntegrityBlockedVersion(version: latestVersionName) {
-                            self.implementation.resetIncompleteDownloadRetryCount(version: latestVersionName)
-                        }
                         if self.implementation.incompleteDownloadRetryCount(version: latestVersionName) >= CapgoUpdater.maxIncompleteDownloadRetries {
                             self.logger.error("Latest bundle exceeded incomplete download retries. Aborting update.")
                             self.endBackGroundTaskWithNotif(
@@ -5073,19 +5070,21 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         var retryDownloadSlot = false
                         if let existing = nextImpl {
                             self.logger.info("Latest bundle already exists in incomplete state (\(existing.getStatus())) and will be deleted, download will overwrite it.")
-                            retryDownloadSlot =
-                                self.implementation.incompleteDownloadRetryCount(version: latestVersionName) > 0 ||
-                                self.implementation.isInterruptedDownloadBundle(bundleId: existing.getId())
+                            // Every replacement of a stored record for this version consumes a retry slot.
+                            retryDownloadSlot = true
                             if self.implementation.getNextBundle()?.getId() == existing.getId() {
                                 _ = self.implementation.setNextBundle(next: Optional<String>.none)
                             }
+                            // Persist the retry before deleting the record that proves it (survives process death).
+                            self.implementation.reserveIncompleteDownloadRetry(version: latestVersionName)
                             let deleted = self.implementation.delete(id: existing.getId(), removeInfo: true)
                             if deleted {
                                 self.logger.info("Incomplete bundle deleted: \(existing.toString())")
                             } else {
                                 self.logger.error("Failed to delete incomplete bundle: \(existing.toString())")
                             }
-                        } else if self.implementation.incompleteDownloadRetryCount(version: latestVersionName) > 0 {
+                        } else if self.implementation.incompleteDownloadRetryCount(version: latestVersionName) > 0
+                                    || self.implementation.isIntegrityBlockedVersion(version: latestVersionName) {
                             retryDownloadSlot = true
                         }
                         self.downloadLock.lock()
@@ -5096,9 +5095,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         // restart that throws still counts toward maxIncompleteDownloadRetries.
                         let consumeRetrySlotOnStart = retryDownloadSlot
                         if res.manifest != nil {
-                            if consumeRetrySlotOnStart {
-                                self.implementation.incrementIncompleteDownloadRetryCount(version: latestVersionName)
-                            }
+                            self.implementation.chargeIncompleteDownloadRetry(version: latestVersionName, admittedRetry: consumeRetrySlotOnStart)
                             nextImpl = try self.implementation.downloadManifest(manifest: res.manifest!, version: latestVersionName, sessionKey: sessionKey, link: res.link, comment: res.comment)
                         } else {
                             if res.checksum.isEmpty {
@@ -5112,9 +5109,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                 )
                                 return
                             }
-                            if consumeRetrySlotOnStart {
-                                self.implementation.incrementIncompleteDownloadRetryCount(version: latestVersionName)
-                            }
+                            self.implementation.chargeIncompleteDownloadRetry(version: latestVersionName, admittedRetry: consumeRetrySlotOnStart)
                             nextImpl = try self.implementation.downloadVerified(
                                 url: downloadUrl,
                                 version: latestVersionName,

@@ -226,6 +226,8 @@ public class HeadlessUpdateWorker extends Worker {
                     if (isQueuedNext) {
                         updater.setNextBundle(null);
                     }
+                    // Persist the retry before deleting the record that proves it (survives process death).
+                    updater.reserveIncompleteDownloadRetry(version);
                     try {
                         updater.delete(existing.getId(), true);
                     } catch (final IOException e) {
@@ -280,21 +282,23 @@ public class HeadlessUpdateWorker extends Worker {
 
             // downloadBackground returns null when it refuses the download (blocked encryption, gate,
             // version already downloading): only wait for a download it started.
-            if (existing == null && updater.isIntegrityBlockedVersion(version)) {
-                updater.resetIncompleteDownloadRetryCount(version);
-            }
             if (updater.incompleteDownloadRetryCount(version) >= CapgoUpdater.MAX_INCOMPLETE_DOWNLOAD_RETRIES) {
                 return "failed";
             }
-            if (existing == null && updater.incompleteDownloadRetryCount(version) > 0) {
+            if (existing == null && (updater.incompleteDownloadRetryCount(version) > 0 || updater.isIntegrityBlockedVersion(version))) {
                 retryDownloadSlot = true;
             }
-            final String startedId = updater.downloadBackground((String) url, version, sessionKey, checksum, manifestOf(latest), setNext);
+            final boolean retryCharged = updater.chargeIncompleteDownloadRetry(version, retryDownloadSlot);
+            final String startedId;
+            try {
+                startedId = updater.downloadBackground((String) url, version, sessionKey, checksum, manifestOf(latest), setNext);
+            } catch (final RuntimeException e) {
+                updater.settleIncompleteDownloadRetry(version, retryCharged, false, false);
+                throw e;
+            }
+            updater.settleIncompleteDownloadRetry(version, retryCharged, startedId != null, false);
             if (startedId == null) {
                 return "skipped";
-            }
-            if (retryDownloadSlot) {
-                updater.incrementIncompleteDownloadRetryCount(version);
             }
             final long deadline = System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(FINISH_TIMEOUT_MINUTES);
             try {

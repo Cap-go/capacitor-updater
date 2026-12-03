@@ -815,9 +815,7 @@ final class NetworkTransportTests: XCTestCase {
         let result = makeUpdater().performRequest(slowRequest, label: "test")
 
         XCTAssertTrue(result.timedOut, "a wrapped NSURLErrorTimedOut must be reported as a timeout")
-        if let error = result.error {
-            XCTAssertTrue(error is NSError || error._code != 0)
-        }
+        XCTAssertNotNil(result.error, "a timed-out request must still carry its error")
     }
 
     func testPerformDownloadRequestMovesBodyToTemporaryFile() throws {

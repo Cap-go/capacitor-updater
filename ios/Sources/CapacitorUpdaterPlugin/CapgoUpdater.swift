@@ -2121,7 +2121,9 @@ import UIKit
                 userInfo: [NSLocalizedDescriptionKey: "Manifest download failed due to invalid or missing entries"]
             )
             let errorBundle = bundleInfo.setStatus(status: BundleStatus.ERROR.storedValue)
-            self.markInterruptedDownloadBundle(bundleId: id)
+            // Invalid entries (bad path, undecryptable checksum) fail before any transfer: an artifact
+            // problem, not an interruption, so it uses the integrity retry budget.
+            self.markIntegrityBlockedVersion(version: version)
             self.saveBundleInfo(id: id, bundle: errorBundle)
             removePartialManifestBundleDirectory(destFolder)
             reportFailure(resolvedError)
@@ -2927,9 +2929,19 @@ import UIKit
         let finalPath = tempPath.deletingLastPathComponent().appendingPathComponent("\(id)")
         do {
             try CryptoCipher.decryptFile(filePath: tempPath, publicKey: self.publicKey, sessionKey: sessionKey, version: version)
+        } catch {
+            // Decryption failure is an integrity failure (same handling as a checksum mismatch), not an interruption.
+            logger.error("Failed to decrypt file")
+            logger.debug("Error: \(error)")
+            self.markIntegrityBlockedVersion(version: version)
+            self.saveBundleInfo(id: id, bundle: BundleInfo(id: id, version: version, status: BundleStatus.ERROR, downloaded: Date(), checksum: checksum, link: link, comment: comment))
+            cleanDownloadData(for: id)
+            throw error
+        }
+        do {
             try FileManager.default.moveItem(at: tempPath, to: finalPath)
         } catch {
-            logger.error("Failed to decrypt file")
+            logger.error("Failed to move downloaded file")
             logger.debug("Error: \(error)")
             self.markInterruptedDownloadBundle(bundleId: id)
             self.saveBundleInfo(id: id, bundle: BundleInfo(id: id, version: version, status: BundleStatus.ERROR, downloaded: Date(), checksum: checksum, link: link, comment: comment))
@@ -3525,6 +3537,7 @@ import UIKit
     private let incompleteFailReportedPrefix = "capgo_incomplete_fail_reported_"
     private let integrityBlockedVersionPrefix = "capgo_integrity_blocked_version_"
     private let interruptedDownloadBundlePrefix = "capgo_interrupted_download_bundle_"
+    private let incompleteRetryReservationPrefix = "capgo_incomplete_retry_reserved_"
 
     func incompleteDownloadRetryCount(version: String) -> Int {
         guard !version.isEmpty else {
@@ -3547,7 +3560,34 @@ import UIKit
             return
         }
         UserDefaults.standard.removeObject(forKey: incompleteRetryCountPrefix + version)
+        UserDefaults.standard.removeObject(forKey: incompleteRetryReservationPrefix + version)
         UserDefaults.standard.removeObject(forKey: self.integrityBlockedVersionKey(version: version))
+        UserDefaults.standard.synchronize()
+    }
+
+    /// Persist that the next download of `version` replaces a failed or interrupted attempt, before the old
+    /// record is deleted, so process death between the delete and the download start cannot skip the charge.
+    func reserveIncompleteDownloadRetry(version: String) {
+        guard !version.isEmpty else {
+            return
+        }
+        UserDefaults.standard.set(true, forKey: incompleteRetryReservationPrefix + version)
+        UserDefaults.standard.synchronize()
+    }
+
+    func hasIncompleteDownloadRetryReservation(version: String) -> Bool {
+        !version.isEmpty && UserDefaults.standard.bool(forKey: incompleteRetryReservationPrefix + version)
+    }
+
+    /// Charge one retry slot right before a replacement download starts and consume the reservation.
+    /// Downloads on iOS run synchronously, so a started attempt keeps its charge even if it throws.
+    func chargeIncompleteDownloadRetry(version: String, admittedRetry: Bool) {
+        guard !version.isEmpty, admittedRetry || self.hasIncompleteDownloadRetryReservation(version: version) else {
+            return
+        }
+        let next = self.incompleteDownloadRetryCount(version: version) + 1
+        UserDefaults.standard.set(next, forKey: incompleteRetryCountPrefix + version)
+        UserDefaults.standard.removeObject(forKey: incompleteRetryReservationPrefix + version)
         UserDefaults.standard.synchronize()
     }
 
@@ -3656,6 +3696,13 @@ import UIKit
             }
             self.markInterruptedDownloadBundle(bundleId: info.getId())
             _ = self.saveBundleInfo(id: info.getId(), bundle: info.setStatus(status: BundleStatus.ERROR.storedValue))
+            // No retry will replace a capped bundle, and cleanup protects every non-deleted record:
+            // drop its partial files here. The record and interruption marker stay for retry accounting.
+            if self.incompleteDownloadRetryCount(version: version) >= CapgoUpdater.maxIncompleteDownloadRetries,
+               let partialDir = try? self.getBundleDirectory(id: info.getId()) {
+                removePartialManifestBundleDirectory(partialDir)
+                cleanDownloadData(for: info.getId())
+            }
         }
     }
 

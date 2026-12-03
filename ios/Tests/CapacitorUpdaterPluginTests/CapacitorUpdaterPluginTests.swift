@@ -1177,6 +1177,34 @@ class CapacitorUpdaterTests: XCTestCase {
         )
     }
 
+    func testIncompleteDownloadRetryReservationChargesNextStart() {
+        let updater = CapgoUpdater()
+        let version = "retry-accounting-\(UUID().uuidString)"
+        defer {
+            updater.resetIncompleteDownloadRetryCount(version: version)
+        }
+
+        // A first download with no admitted retry and no reservation is free.
+        updater.chargeIncompleteDownloadRetry(version: version, admittedRetry: false)
+        XCTAssertEqual(updater.incompleteDownloadRetryCount(version: version), 0)
+
+        // A reservation written before the old record is deleted survives process death and charges the restart.
+        updater.reserveIncompleteDownloadRetry(version: version)
+        XCTAssertTrue(updater.hasIncompleteDownloadRetryReservation(version: version))
+        updater.chargeIncompleteDownloadRetry(version: version, admittedRetry: false)
+        XCTAssertEqual(updater.incompleteDownloadRetryCount(version: version), 1)
+        XCTAssertFalse(updater.hasIncompleteDownloadRetryReservation(version: version))
+
+        // Integrity-blocked versions keep their block and count until a successful install resets them.
+        updater.markIntegrityBlockedVersion(version: version)
+        updater.chargeIncompleteDownloadRetry(version: version, admittedRetry: true)
+        XCTAssertEqual(updater.incompleteDownloadRetryCount(version: version), 2)
+        XCTAssertTrue(updater.isIntegrityBlockedVersion(version: version))
+        updater.resetIncompleteDownloadRetryCount(version: version)
+        XCTAssertEqual(updater.incompleteDownloadRetryCount(version: version), 0)
+        XCTAssertFalse(updater.isIntegrityBlockedVersion(version: version))
+    }
+
     func testBuildUserAgentStripsNonIsoCharacters() {
         let ua = CapgoUpdater.buildUserAgent(appId: "com.example.Тест", pluginVersion: "1.2.3🔥", versionOs: "18 😊")
         XCTAssertEqual(ua, "CapacitorUpdater/1.2.3 (com.example.) ios/18")
