@@ -35,6 +35,11 @@ jobs:
           PRERELEASE=false
           # main carries the current Capacitor major (npm latest); vN branches carry older majors (npm lts-vN).
           if (( MAJOR >= 5 && MAJOR <= 8 )); then
+            # LTS channels only carry stable releases.
+            if [[ -n "$PRE" ]]; then
+              echo "Refusing to publish $GITHUB_REF_NAME: prereleases are not published on lts-v${MAJOR}"
+              exit 1
+            fi
             DIST_TAG="lts-v${MAJOR}"
           elif (( MAJOR < 9 )); then
             echo "Refusing to publish $GITHUB_REF_NAME: no npm dist-tag for major $MAJOR"

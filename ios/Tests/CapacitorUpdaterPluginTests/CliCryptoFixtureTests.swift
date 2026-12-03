@@ -188,11 +188,16 @@ final class CliCryptoFixtureTests: XCTestCase {
             tampered[tampered.count - 17] ^= 1
             updater.payload = tampered
             defer { updater.shutdown() }
+            let tamperedVersion = "9.9.9-cli-tampered-\(bundle.id)"
+            // Bundle records live in the shared UserDefaults, so drop any left by earlier runs first.
+            for stale in updater.list(raw: true) where stale.getVersionName() == tamperedVersion {
+                _ = updater.saveBundleInfo(id: stale.getId(), bundle: nil)
+            }
 
             XCTAssertThrowsError(
                 try updater.downloadVerified(
                     url: root.appendingPathComponent("\(bundle.id)-tampered.zip"),
-                    version: "9.9.9-cli-tampered-\(bundle.id)",
+                    version: tamperedVersion,
                     sessionKey: bundle.ivSessionKey,
                     expectedChecksum: bundle.checksum
                 )
@@ -200,6 +205,9 @@ final class CliCryptoFixtureTests: XCTestCase {
                 XCTAssertEqual(error as? ObjectSavableError, .checksum, "\(fixture.label): \(error)")
             }
             XCTAssertTrue(updater.sentStatsActions.contains("checksum_fail"), fixture.label)
+            // No ERROR record may stay behind, or the next automatic check would not download this version again.
+            let leftover = updater.list(raw: true).filter { $0.getVersionName() == tamperedVersion && $0.isErrorStatus() }
+            XCTAssertTrue(leftover.isEmpty, "\(fixture.label): \(leftover)")
         }
     }
 

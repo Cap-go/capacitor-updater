@@ -2978,6 +2978,8 @@ import UIKit
             cleanDownloadData(for: id)
             // Callers see the same checksum error whether the encrypted or the decrypted bytes mismatch.
             if ciphertextMismatch {
+                // Drop the ERROR record like the plaintext mismatch does, so the next update check downloads it again.
+                _ = self.delete(id: id)
                 throw ObjectSavableError.checksum
             }
             throw error

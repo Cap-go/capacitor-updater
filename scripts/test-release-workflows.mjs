@@ -120,7 +120,7 @@ try {
     assert.equal(status, 0, tag);
     assert.deepEqual(outputs, { dist_tag, make_latest, prerelease }, tag);
   }
-  for (const tag of ['4.43.6', '9.0.0-rc.1', '9.00.0', '9.1000.0.1', 'unexpected/9.0.0', 'latest']) {
+  for (const tag of ['4.43.6', '8.55.0-beta.0', '7.54.0-alpha.1', '9.0.0-rc.1', '9.00.0', '9.1000.0.1', 'unexpected/9.0.0', 'latest']) {
     assert.equal(routeFor(tag).status, 1, `${tag} must not publish`);
   }
   for (const [ref, candidate] of [['refs/heads/v8', '9.0.0'], ['refs/heads/v8', '7.54.3'], ['refs/heads/v7', '8.54.3']]) {
