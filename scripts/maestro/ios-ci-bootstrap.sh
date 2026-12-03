@@ -14,6 +14,8 @@ unset ANDROID_HOME ANDROID_SDK_ROOT ANDROID_SDK_HOME ANDROID_SDK ANDROID
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 STATE_DIR="${CAPGO_MAESTRO_IOS_BOOTSTRAP_DIR:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}/capgo-maestro-ios-bootstrap}"
 STATUS_FILE="$STATE_DIR/status"
+STAGE_FILE="$STATE_DIR/stage"
+SIMULATOR_FILE="$STATE_DIR/simulator-id"
 LOG_FILE="$STATE_DIR/bootstrap.log"
 PREWARM_FLOW="$ROOT_DIR/.maestro/ios/prewarm-driver.yaml"
 MAESTRO_BIN_DIR="$HOME/.maestro/bin"
@@ -45,6 +47,7 @@ PY
 
 stage_started() {
   CURRENT_STAGE="$1"
+  echo "$CURRENT_STAGE" > "$STAGE_FILE"
   STAGE_STARTED_AT="$SECONDS"
   echo "[bootstrap] $CURRENT_STAGE: started"
 }
@@ -56,6 +59,7 @@ stage_done() {
 run_bootstrap() {
   local simulator_id="$1"
   CURRENT_STAGE="setup"
+  echo "$simulator_id" > "$SIMULATOR_FILE"
 
   # A background writer must not race the runner's step-file processing.
   unset GITHUB_PATH GITHUB_ENV
@@ -125,8 +129,17 @@ wait_for_bootstrap() {
 
   until [[ -f "$STATUS_FILE" ]]; do
     if ((SECONDS - started >= max_seconds)); then
-      echo "iOS Maestro bootstrap did not finish within ${max_seconds}s." >&2
       cat "$LOG_FILE" >&2 || true
+      if [[ "$(cat "$STAGE_FILE" 2>/dev/null)" == "maestro driver" ]]; then
+        # The simulator and Maestro are ready; only the driver is still starting. A new Maestro
+        # CLI does not adopt a half-started driver, so stop both and let the first flow start
+        # the driver itself, as it did before the prewarm existed.
+        pkill -9 -f "$PREWARM_FLOW" >/dev/null 2>&1 || true
+        pkill -f "xcodebuild test-without-building.*id=$(cat "$SIMULATOR_FILE")" >/dev/null 2>&1 || true
+        echo "::warning::Maestro iOS driver still starting after ${max_seconds}s; the first flow will start it." >&2
+        return 0
+      fi
+      echo "iOS Maestro bootstrap did not finish within ${max_seconds}s." >&2
       return 1
     fi
     sleep 1
