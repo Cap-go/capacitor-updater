@@ -2549,7 +2549,9 @@ export interface ChannelUrl {
 
 /**
  * This URL and versions are used to download the bundle from the server, If you use backend all information will be given by the method getLatest.
- * If you don't use backend, you need to provide the URL and version of the bundle. Checksum and sessionKey are required if you encrypted the bundle with the CLI command encrypt, you should receive them as result of the command.
+ * If you don't use backend, you need to provide the URL and version of the bundle. Checksum and sessionKey are required for an
+ * encrypted bundle. For updater 9, take them from the Capgo CLI upload flow, which produces the v9 checksum format when it
+ * detects updater 9 in the project; see "Migration to v9" in the README. A standalone encrypt command may not produce it.
  */
 export interface DownloadOptions {
   /**
