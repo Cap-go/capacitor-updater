@@ -3444,6 +3444,29 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertFalse(testPlugin.notifiedEventNames.contains("set"))
     }
 
+    func testFailedBackgroundInstallKeepsBuiltinQueuedByUpdateCheckDuringReload() throws {
+        let (testPlugin, implementation) = try makeSplashTimeoutPlugin()
+        implementation.setLogger(Logger(withTag: "TestLogger", options: Logger.Options(level: .silent)))
+        let savedResetState = implementation.captureResetState()
+        defer {
+            testPlugin.onReload = nil
+            testPlugin.reloadResult = nil
+            implementation.restoreResetState(savedResetState)
+            clearDelayStorage()
+        }
+        let downloaded = try XCTUnwrap(implementation.downloadedBundleValue)
+        XCTAssertTrue(implementation.setNextBundle(next: downloaded.getId()))
+        testPlugin.reloadResult = { _ in false }
+        testPlugin.onReload = {
+            // An update check whose latest version is builtin queues it while the background install reloads.
+            XCTAssertTrue(testPlugin.queueBuiltinBundleAsNextForTesting())
+        }
+
+        XCTAssertFalse(testPlugin.installNextForTesting())
+
+        XCTAssertEqual(implementation.captureResetState().nextBundleId, BundleInfo.ID_BUILTIN)
+    }
+
     func testFailedJsReloadKeepsNextBundleQueuedByJsDuringReload() throws {
         let (testPlugin, implementation) = try makeSplashTimeoutPlugin()
         implementation.setLogger(Logger(withTag: "TestLogger", options: Logger.Options(level: .silent)))

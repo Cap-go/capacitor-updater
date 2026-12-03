@@ -2474,6 +2474,18 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return .queued
     }
 
+    /// Queues the builtin bundle under nextBundleLock and records it in queuedBundleGeneration, so a failed
+    /// reload that rolls back concurrently keeps this queue instead of restoring its older snapshot.
+    private func queueBuiltinBundleAsNext() -> Bool {
+        self.nextBundleLock.lock()
+        defer { self.nextBundleLock.unlock() }
+        let didSetNext = self.implementation.setNextBundle(next: BundleInfo.ID_BUILTIN)
+        if didSetNext {
+            self.queuedBundleGeneration &+= 1
+        }
+        return didSetNext
+    }
+
     /// Rolls back a failed activation. When the app queued a bundle with next() during the reload, keeps that
     /// queue instead of restoring the snapshot's. Call with nextBundleLock held.
     private func restoreResetStateKeepingAppQueue(_ previousState: CapgoUpdater.ResetState, appChangedQueue: Bool) {
@@ -5092,6 +5104,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return Set(self.completedDownloadFingerprintsByBundleId.keys)
     }
 
+    func queueBuiltinBundleAsNextForTesting() -> Bool {
+        self.queueBuiltinBundleAsNext()
+    }
+
     func installNextForTesting() -> Bool {
         self.installNext()
     }
@@ -5474,7 +5490,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         self.logger.info("Direct update skipped because splashscreen timeout occurred. Update will apply later.")
                     }
                     self.logger.info("Setting next bundle to builtin")
-                    _ = self.implementation.setNextBundle(next: BundleInfo.ID_BUILTIN)
+                    _ = self.queueBuiltinBundleAsNext()
                     self.endBackGroundTaskWithNotif(
                         msg: "Next update will be to builtin version",
                         latestVersionName: res.version,
