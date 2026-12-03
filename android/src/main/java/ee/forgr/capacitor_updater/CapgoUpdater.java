@@ -3196,18 +3196,22 @@ public class CapgoUpdater {
 
     /** Enforces the floor on the final restored startup bundle without deleting retained bundle files or metadata. */
     void enforceStartupVersionFloor() {
-        final BundleInfo currentBundle = this.getCurrentBundle();
-        if (currentBundle.isBuiltin()) {
-            return;
-        }
-        try {
-            this.requireVersionNotBelowBuiltin(currentBundle.getVersionName());
-        } catch (IOException e) {
-            logger.info("Stored startup bundle is below the native version. Falling back to builtin.");
-            // Same as reset(), but a distinct queued update stays pending: its activation runs its own floor check.
-            this.clearNextBundleIfMatches(currentBundle.getId());
-            this.prepareBuiltinTransition();
-            this.finalizeResetTransition(currentBundle.getVersionName(), false);
+        // Same lock as set(): a headless worker that installs a compatible bundle waits for this check and fallback,
+        // so the fallback can never overwrite a bundle that became current after the read below.
+        synchronized (deleteLock) {
+            final BundleInfo currentBundle = this.getCurrentBundle();
+            if (currentBundle.isBuiltin()) {
+                return;
+            }
+            try {
+                this.requireVersionNotBelowBuiltin(currentBundle.getVersionName());
+            } catch (IOException e) {
+                logger.info("Stored startup bundle is below the native version. Falling back to builtin.");
+                // Same as reset(), but a distinct queued update stays pending: its activation runs its own floor check.
+                this.clearNextBundleIfMatches(currentBundle.getId());
+                this.prepareBuiltinTransition();
+                this.finalizeResetTransition(currentBundle.getVersionName(), false);
+            }
         }
     }
 

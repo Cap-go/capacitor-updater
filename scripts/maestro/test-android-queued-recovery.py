@@ -122,6 +122,9 @@ class AndroidQueuedRecoveryTests(unittest.TestCase):
             'ACTIVATION_DELAY': str(activation),
             'QUEUE_DELAY': str(queue),
             'CAPGO_MAESTRO_EDGE_NETWORK_DROP_RECOVERY_WAIT_SECONDS': str(budget),
+            # Pin the offline budget to the runner defaults so a developer's exported override cannot fail the fixture.
+            'CAPGO_MAESTRO_EDGE_OFFLINE_RECOVERY_WAIT_SECONDS': '20',
+            'CAPGO_MAESTRO_EDGE_OFFLINE_RECOVERY_CYCLES': '2',
             'SCENARIO': scenario,
         }
         run = subprocess.run(['/bin/bash'], input=script, text=True, capture_output=True, env=env, timeout=10)

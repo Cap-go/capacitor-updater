@@ -8380,6 +8380,8 @@ public class CapacitorUpdaterUnitTest {
             final JSObject updatePayload = plugin.getNotifiedEventPayload("updateAvailable");
             final JSONObject updateBundle = updatePayload.getJSONObject("bundle");
             assertEquals(BundleInfo.ID_BUILTIN, updateBundle.getString("id"));
+            // The app applies onlyDownload updates itself, so the event waits for a listener that attaches later.
+            assertTrue(plugin.hasRetainedEvent("updateAvailable"));
             assertFalse(plugin.hasNotifiedEvent("noNeedUpdate"));
         }
     }

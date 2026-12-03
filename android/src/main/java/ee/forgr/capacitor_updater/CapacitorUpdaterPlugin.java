@@ -6296,7 +6296,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
                                     if (!CapacitorUpdaterPlugin.this.ownsBackgroundDownload(downloadContext)) {
                                         return;
                                     }
-                                    CapacitorUpdaterPlugin.this.notifyListeners("updateAvailable", ret, false);
+                                    // Retained as on iOS: in onlyDownload mode the app applies this bundle itself, so a late listener must see it.
+                                    CapacitorUpdaterPlugin.this.notifyListeners("updateAvailable", ret, true);
                                 }
                                 CapacitorUpdaterPlugin.this.endBackGroundTaskWithNotif(
                                     "Latest version is builtin, autoUpdate onlyDownload",
@@ -6430,7 +6431,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
                                         if (!CapacitorUpdaterPlugin.this.ownsBackgroundDownload(downloadContext)) {
                                             return;
                                         }
-                                        CapacitorUpdaterPlugin.this.notifyListeners("updateAvailable", ret, false);
+                                        // Retained as on iOS: in onlyDownload mode the app applies this bundle itself, so a late listener must see it.
+                                        CapacitorUpdaterPlugin.this.notifyListeners("updateAvailable", ret, true);
                                         CapacitorUpdaterPlugin.this.endBackGroundTaskWithNotif(
                                             "update downloaded, autoUpdate onlyDownload",
                                             latestVersionName,

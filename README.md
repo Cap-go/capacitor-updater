@@ -1754,8 +1754,10 @@ Since 9.0.0 this is the only listener the plugin emits. The per-event listeners
 (`addListener('download', ...)`, `addListener('appReady', ...)`, ...) and the `majorAvailable`
 alias were removed: switch on `event.type` instead.
 
-`set` and `appReady` are retained natively until a listener attaches, so they are still
-delivered after a reload even when the listener is registered later in app startup.
+Some events are retained natively until a listener attaches: `set`, `appReady`, `noNeedUpdate`, and
+`updateAvailable` when `autoUpdate` is `onlyDownload`. The first `updaterEvent` listener receives every
+retained event in emission order, so these are still delivered after a reload or a fast update check
+even when the listener is registered later in app startup.
 
 ```typescript
 CapacitorUpdater.addListener('updaterEvent', (event) =&gt; {
@@ -2785,13 +2787,14 @@ Switch on `type` to get a typed `data`.
   bundle, but after a download waiting on install conditions (for example `autoUpdate: 'always'` with delay
   conditions) it is that downloaded bundle, not the active one; use `current()` for the running bundle.
   It is not proof that no update existed (it also follows a blocked check and a background install).
-  Use `updateCheckResult.kind` for the backend's classification.
+  Use `updateCheckResult.kind` for the backend's classification. Retained natively until a listener consumes it.
 - `updateCheckResult`: classified result of an update check, before the updater decides whether to download.
   In the background update pipeline, `up_to_date` and `blocked` are emitted before `noNeedUpdate` and no
   `downloadFailed` follows. A `failed` result is emitted before `downloadFailed`, and native code sends an
   `update_check_error` stat instead of `download_fail` because no bundle download was attempted.
   Periodic checks (`periodCheckDelay`) may emit only `updateCheckResult`, without those follow-up events or stats.
-- `updateAvailable`: a new bundle is downloaded and ready.
+- `updateAvailable`: a new bundle is downloaded and ready. Retained natively until a listener consumes it when
+  `autoUpdate` is `onlyDownload`, because the app must apply that bundle itself.
 - `downloadComplete`: a bundle download finished.
 - `downloadFailed`: a bundle download or update check failed.
 - `breakingAvailable`: the backend blocked an update as incompatible with the current native app.
