@@ -1020,7 +1020,9 @@ const server = http.createServer(async (req, res) => {
   const arrival = requestArrivalCounter;
   if (req.method === 'POST' && req.url?.startsWith('/api/updates/')) {
     // Logged before the body is read: tests wait for it to order a request before a control call.
-    console.log(`[fake-capgo] update request arrived #${arrival} ${req.url}`);
+    // Keep only URL-safe characters so a request cannot forge log lines.
+    const safeUrl = req.url.replace(/[^\w/?=&.-]/g, '_');
+    console.log(`[fake-capgo] update request arrived #${arrival} ${safeUrl}`);
   }
 
   try {

@@ -20,7 +20,7 @@ function cleanup({ resultsArg, keepArg, cwd = 'root' }) {
     writeFileSync(path.join(results, 'attempt-2', marker), '');
     symlinkSync(results, path.join(root, 'results-link'));
     const run = spawnSync(
-      'bash',
+      '/bin/bash',
       ['-c', 'source "$1"; clear_runner_attempt_dirs "$2" "$3"', 'cleanup', helper, resultsArg(root), keepArg(root)],
       { cwd: cwd === 'root' ? root : results, encoding: 'utf8' },
     );

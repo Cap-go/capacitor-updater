@@ -114,16 +114,23 @@ try {
     },
   });
   const logsBeforeStaleUpdate = logs.length;
-  const staleUpdate = fetch(`${base}/api/updates/manual-manifest`, {
+  // A unique tag tells this request's arrival apart from earlier requests to the same route.
+  const staleTag = `stale-${Date.now()}`;
+  const staleUpdate = fetch(`${base}/api/updates/manual-manifest?attempt=${staleTag}`, {
     method: 'POST',
     body: staleBody,
     duplex: 'half',
     signal: AbortSignal.timeout(3000),
   });
   // Clear only once the server has registered the request's arrival (logged before its body is read).
-  const arrived = /\[fake-capgo\] update request arrived #\d+ \/api\/updates\/manual-manifest/;
+  const arrivedUrl = `/api/updates/manual-manifest?attempt=${staleTag}`;
+  const hasArrived = () =>
+    logs
+      .slice(logsBeforeStaleUpdate)
+      .split('\n')
+      .some((line) => line.includes('update request arrived #') && line.endsWith(arrivedUrl));
   const arrivalDeadline = Date.now() + 3000;
-  while (!arrived.test(logs.slice(logsBeforeStaleUpdate))) {
+  while (!hasArrived()) {
     assert.ok(Date.now() < arrivalDeadline, `The stale update request never reached the server\n${logs}`);
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
