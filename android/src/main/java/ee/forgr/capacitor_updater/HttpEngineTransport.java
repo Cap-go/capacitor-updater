@@ -304,6 +304,10 @@ final class HttpEngineTransport implements Http3.Transport {
         private volatile UrlRequest request;
         private volatile String currentUrl;
         private volatile String currentHost;
+        // When the current hop started: set on each followed redirect, so a redirect target is judged warm or cold
+        // from the redirect, not from the start of the whole header wait. Guarded by the liveness monitor.
+        private long hopStartNanos;
+        private boolean redirected;
         private volatile IOException redirectError;
 
         private final Liveness liveness;
@@ -340,7 +344,11 @@ final class HttpEngineTransport implements Http3.Transport {
                 return;
             }
             currentUrl = newLocationUrl;
-            currentHost = Http3.safeHost(newLocationUrl);
+            synchronized (liveness) {
+                currentHost = Http3.safeHost(newLocationUrl);
+                hopStartNanos = liveness.clock.nanoTime();
+                redirected = true;
+            }
             urlRequest.followRedirect();
         }
 
@@ -440,7 +448,10 @@ final class HttpEngineTransport implements Http3.Transport {
                 // a host the engine has not reached recently (a redirect target, another CDN) pay a full handshake
                 // that can take longer on a slow network, and keep the normal timeout instead of suspending HTTP/3.
                 Long hostLast = liveness.lastNanos(currentHost);
-                boolean warm = hostLast != null && hostLast - (waitStartNanos - stallNanos) >= 0;
+                // Judge the current hop: after a redirect followed during this wait, the target must have been active
+                // within the stall window before the redirect, not merely at some point since the wait began.
+                long hopStart = redirected && hopStartNanos - waitStartNanos > 0 ? hopStartNanos : waitStartNanos;
+                boolean warm = hostLast != null && hostLast - (hopStart - stallNanos) >= 0;
                 boolean armed = waitingForHeaders ? warm : Http3.isSuspended(now);
                 long silentSince = last - waitStartNanos >= 0 ? last : waitStartNanos;
                 if (!armed || now - silentSince < stallNanos) {

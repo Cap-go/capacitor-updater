@@ -23,15 +23,25 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         let updater = StatsTrackingCapgoUpdater()
         // Stats are captured by the overrides above; a configured URL lets the floor queue its stat.
         updater.statsUrl = "https://stats.example.invalid"
-        // shutdown() persists the stats queue: keep it away from the real capgo_pending_stats.json.
+        isolatePendingStats(updater)
+        updater.setLogger(Logger(withTag: "HttpsOnlyBuiltinMinimumTests", options: Logger.Options(level: .silent)))
+        return updater
+    }
+
+    /// shutdown() (also run from deinit) persists the stats queue: keep it away from the real capgo_pending_stats.json.
+    private func isolatePendingStats(_ updater: CapgoUpdater) {
         let statsDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("HttpsOnlyBuiltinMinimumTests-\(UUID().uuidString)", isDirectory: true)
         updater.pendingStatsDirectoryOverride = statsDirectory
         addTeardownBlock {
             try? FileManager.default.removeItem(at: statsDirectory)
         }
-        updater.setLogger(Logger(withTag: "HttpsOnlyBuiltinMinimumTests", options: Logger.Options(level: .silent)))
-        return updater
+    }
+
+    /// The plugin creates its own updater; isolate it before replacing it, since its deinit shuts it down.
+    private func install(_ updater: CapgoUpdater, into plugin: CapacitorUpdaterPlugin) {
+        isolatePendingStats(plugin.implementation)
+        plugin.implementation = updater
     }
 
     /// Builds fixture URLs from the endpoint or launch-intent components required by each test.
@@ -208,7 +218,7 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         sessionKeys.forEach { defaults.removeObject(forKey: $0) }
         defaults.set(nativeBuildVersionChanged ? "1" : "2", forKey: "LatestNativeBuildVersion")
         updater.statsUrl = try makeFixtureURL(scheme: "https", host: "example.com", pathComponent: "stats").absoluteString
-        plugin.implementation = updater
+        install(updater, into: plugin)
         plugin.setCurrentBuildVersionForTesting("2")
         return plugin.resetStartupBundleAndReportAppLaunchStartForTesting(
             resetWhenUpdate: false,
@@ -317,6 +327,7 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
             }
             previousPreviewValues.keys.forEach { defaults.removeObject(forKey: $0) }
             let plugin = CapacitorUpdaterPlugin()
+            isolatePendingStats(plugin.implementation)
             try plugin.invalidateDefaultChannelPreviewSnapshot(file: snapshotFile)
             plugin.previewSessionEnabled = true
             updater.previewSession = true
@@ -378,7 +389,7 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
             XCTAssertTrue(updater.setNextBundle(next: bundle.getId()))
             let previousState = updater.captureResetState()
             let plugin = ReloadTrackingPlugin()
-            plugin.implementation = updater
+            install(updater, into: plugin)
             var rejectionMessages: [String] = []
             var rejectionCodes: [String?] = []
             let call = try XCTUnwrap(CAPPluginCall(
@@ -411,7 +422,7 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         try withStoredBundle(version: "1.9.9") { updater, bundle in
             let previousState = updater.captureResetState()
             let plugin = ReloadTrackingPlugin()
-            plugin.implementation = updater
+            install(updater, into: plugin)
             var messages: [String] = []
             var codes: [String?] = []
             let call = try XCTUnwrap(CAPPluginCall(
@@ -444,7 +455,7 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         try withStoredBundle(version: "1.9.9") { updater, bundle in
             try FileManager.default.removeItem(at: updater.getBundleDirectory(id: bundle.getId()).appendingPathComponent("index.html"))
             let plugin = ReloadTrackingPlugin()
-            plugin.implementation = updater
+            install(updater, into: plugin)
             var messages: [String] = []
             var codes: [String?] = []
             let call = try XCTUnwrap(CAPPluginCall(

@@ -367,7 +367,10 @@ function selfTest() {
   const realPodspec = patchPodspec(readText(join(REPO_ROOT, 'CapgoCapacitorUpdater.podspec')), podspecConfig.targets.v8);
   assert.match(realPodspec, /s\.dependency 'Capacitor', '~> 8\.0'/);
   assert.doesNotMatch(realPodspec, /~> 9/);
-  assert.match(podspecConfig.mainUntil ?? '', /^[0-9a-f]{40}$/, 'mainUntil must be a full commit SHA');
+  // mainUntil is optional (removing it lets backports take all of main again); when set, it must be a full SHA.
+  if (podspecConfig.mainUntil) {
+    assert.match(podspecConfig.mainUntil, /^[0-9a-f]{40}$/, 'mainUntil must be a full commit SHA');
+  }
 
   const swift134 = patchPackageSwift(
     `platforms: [.iOS("15.0")],

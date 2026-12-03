@@ -28,6 +28,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -678,6 +679,39 @@ public class Http3Test {
         } catch (SocketTimeoutException expected) {
             assertFalse("the redirect target is still setting up its connection", expected instanceof Http3.EngineStalledException);
         }
+    }
+
+    @Test
+    public void redirectToAHostThatWentQuietBeforeTheRedirectKeepsTheNormalTimeout() throws Exception {
+        FakeClock clock = new FakeClock();
+        HttpEngineTransport.Liveness liveness = new HttpEngineTransport.Liveness(clock);
+        HttpEngineTransport.EngineCall call = new HttpEngineTransport.EngineCall(FILE_URL, null, liveness, 500);
+        UrlRequest request = mock(UrlRequest.class);
+        long waitStart = clock.elapsedMs();
+        AtomicBoolean markedTarget = new AtomicBoolean();
+        AtomicBoolean redirected = new AtomicBoolean();
+        // Another request reaches the target early in this wait; the redirect to it only comes 900 ms later.
+        clock.onWait = () -> {
+            long elapsed = clock.elapsedMs() - waitStart;
+            if (elapsed >= 100 && markedTarget.compareAndSet(false, true)) {
+                liveness.mark("edge.example.net");
+            }
+            if (elapsed >= 1000 && redirected.compareAndSet(false, true)) {
+                call.onRedirectReceived(request, info(), "https://edge.example.net/1.0.0/files/main.js");
+            }
+        };
+        call.start(request);
+        try {
+            call.awaitResponse(3000);
+            fail("expected a timeout");
+        } catch (SocketTimeoutException expected) {
+            assertTrue("the redirect happened during the wait", redirected.get());
+            assertFalse(
+                "a target quiet for longer than the stall window before the redirect is cold",
+                expected instanceof Http3.EngineStalledException
+            );
+        }
+        assertFalse(Http3.isSuspended(clock.nanoTime()));
     }
 
     @Test

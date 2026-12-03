@@ -283,10 +283,12 @@ public class HttpsOnlyBuiltinMinimumTest {
     public void startupRejectsOlderRestoredBundleAndClearsItFromTheQueue() throws Exception {
         StatsCapturingUpdater previous = activationUpdater();
         BundleInfo retained = retainedBundle(previous, "retained01", "1.9.9");
+        // Queue it before it becomes current: setNextBundle() stores nothing for the bundle that is already current.
+        assertTrue(previous.setNextBundle(retained.getId()));
+        assertEquals(retained.getId(), previous.getNextBundle().getId());
         previous.editor
             .putString(previous.CAP_SERVER_PATH, CapgoUpdater.resolveBundleDirectory(previous.documentsDir, retained.getId()).getPath())
             .commit();
-        assertTrue(previous.setNextBundle(retained.getId()));
         previous.editor.putString("LatestNativeBuildVersion", "old-native-build").commit();
         StatsCapturingUpdater restored = restoredUpdater(previous);
 

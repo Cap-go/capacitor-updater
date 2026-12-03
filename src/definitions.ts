@@ -2037,7 +2037,7 @@ export interface ChannelPrivateEvent {
  * - `appReady`: the app is ready to use. Retained natively until a listener consumes it.
  * - `channelPrivate`: `setChannel()` targeted a channel that does not allow device self-assignment.
  * - `onFlexibleUpdateStateChange`: Android flexible in-app update progress and install status.
- *   When `installStatus` is `DOWNLOADED`, prompt the user and call
+ *   `installStatus` is numeric: when it equals `FlexibleUpdateInstallStatus.DOWNLOADED` (`11`), prompt the user and call
  *   {@link CapacitorUpdaterPlugin.completeFlexibleUpdate}.
  *
  * @since 8.53.0
