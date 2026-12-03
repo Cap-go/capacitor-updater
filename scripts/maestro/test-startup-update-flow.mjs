@@ -200,7 +200,11 @@ function exercise(
         launchApp(value);
         break;
       case 'copyTextFrom':
-        assert.equal(value.id, 'e2e-summary');
+        // iOS WebView content has no accessibility ids: the flow must select the summary by its text.
+        assert.equal(value.id, undefined, 'copyTextFrom by id never matches WebView content on iOS');
+        assert.equal(typeof value.text, 'string');
+        // Maestro fails the step when no element matches the selector.
+        assert.ok(visible(value.text), `Unmatched state: ${state} (copyTextFrom found no element)`);
         copiedText = screen();
         break;
       case 'evalScript':
@@ -245,12 +249,12 @@ for (const scenario of environments.keys()) {
   assert.deepEqual(exercise(scenario, 'queued'), { state: 'applied', coldLaunches: 1, resumes: 1, backgrounds: 1 });
   assert.deepEqual(exercise(scenario, 'failed', 'queued'), { state: 'applied', coldLaunches: 2, resumes: 1, backgrounds: 1 });
   assert.deepEqual(exercise(scenario, 'failed', 'applied'), { state: 'applied', coldLaunches: 2, resumes: 0, backgrounds: 0 });
-  // Without sessionStorage the app shows a constant fallback; the flow must reject it, not compare it.
+  // Without sessionStorage the app shows a constant fallback; the text selector only matches a 32-hex token, so the flow fails.
   assert.throws(
     () => exercise(scenario, 'queued', 'failed', 'applied', { webSessionToken: 'unavailable' }),
-    /evalScript found no match/,
+    /copyTextFrom found no element/,
   );
-  assert.throws(() => exercise(scenario, 'applied', 'failed', 'applied', { webSessionToken: 'unavailable' }), /evalScript found no match/);
+  assert.throws(() => exercise(scenario, 'applied', 'failed', 'applied', { webSessionToken: 'unavailable' }), /copyTextFrom found no element/);
   // A token that survives a real termination would make the resume check meaningless; the control step catches it.
   assert.throws(
     () => exercise(scenario, 'applied', 'failed', 'applied', { webSessionToken: '0123456789abcdef0123456789abcdef' }),
