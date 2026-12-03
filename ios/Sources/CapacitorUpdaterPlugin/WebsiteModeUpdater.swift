@@ -58,7 +58,7 @@ final class WebsiteModeUpdater {
     /// The live answer picks the code the app runs, so it must come over HTTPS.
     /// Plain HTTP is only accepted for loopback hosts (local development).
     static func isLoopbackHost(_ host: String) -> Bool {
-        host == "localhost" || host == "127.0.0.1" || host == "10.0.2.2" || host == "::1" || host == "[::1]"
+        host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]"
     }
 
     /// Same scheme, host and port: redirects must not change where bundle files come from.
@@ -352,13 +352,18 @@ final class WebsiteModeUpdater {
 
         var queue: [Asset] = []
         var queued = Set<String>()
-        func enqueue(_ assets: [Asset]) {
+        // Fails as soon as more unique assets are queued than can ever be processed,
+        // so one huge file cannot grow the queue unbounded.
+        func enqueue(_ assets: [Asset]) throws {
             for asset in assets where queued.insert(asset.url.absoluteString).inserted {
+                if queued.count > Self.maxAssetCount {
+                    throw WebsiteModeError.failed("Website references more than \(Self.maxAssetCount) assets")
+                }
                 queue.append(asset)
             }
         }
         let entryText = Self.text(entryHtml)
-        enqueue(Self.discoverMarkupAssets(entryText, baseUrl: websiteUrl, rootUrl: websiteUrl, fromEntryHtml: true))
+        try enqueue(Self.discoverMarkupAssets(entryText, baseUrl: websiteUrl, rootUrl: websiteUrl, fromEntryHtml: true))
 
         var index = 0
         var lastPercent = 0
@@ -382,7 +387,7 @@ final class WebsiteModeUpdater {
             if Self.isCss(asset.url, contentType: response.contentType) {
                 crawl.textFiles.append(TextFile(path: relativePath, baseUrl: asset.url, isJavaScript: false))
                 let css = Self.text(response.data)
-                enqueue(Self.discoverMarkupAssets(css, baseUrl: asset.url, rootUrl: websiteUrl, fromEntryHtml: false))
+                try enqueue(Self.discoverMarkupAssets(css, baseUrl: asset.url, rootUrl: websiteUrl, fromEntryHtml: false))
             } else if Self.isJavaScript(asset.url, contentType: response.contentType) {
                 crawl.textFiles.append(TextFile(path: relativePath, baseUrl: asset.url, isJavaScript: true))
                 let jsText = Self.text(response.data)
@@ -390,11 +395,11 @@ final class WebsiteModeUpdater {
                 for child in children where !child.requiredCandidates.isEmpty {
                     crawl.addRequired(child.requiredCandidates)
                 }
-                enqueue(children)
+                try enqueue(children)
             } else if Self.isPage(asset.url) {
                 crawl.textFiles.append(TextFile(path: relativePath, baseUrl: asset.url, isJavaScript: false))
                 let html = Self.text(response.data)
-                enqueue(Self.discoverMarkupAssets(html, baseUrl: asset.url, rootUrl: websiteUrl, fromEntryHtml: false))
+                try enqueue(Self.discoverMarkupAssets(html, baseUrl: asset.url, rootUrl: websiteUrl, fromEntryHtml: false))
             }
         }
 

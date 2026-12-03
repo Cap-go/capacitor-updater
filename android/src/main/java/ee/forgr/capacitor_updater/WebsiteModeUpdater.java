@@ -1029,9 +1029,13 @@ final class WebsiteModeUpdater {
         return changed ? String.join(",", items) : null;
     }
 
-    private static void enqueue(final Asset asset, final ArrayDeque<Asset> queue, final Set<String> queued) {
+    /** Fails as soon as more unique assets are queued than can ever be processed, so one huge file cannot grow the queue unbounded. */
+    private static void enqueue(final Asset asset, final ArrayDeque<Asset> queue, final Set<String> queued) throws IOException {
         final String key = asset.url.toString();
         if (queued.add(key)) {
+            if (queued.size() > MAX_ASSET_COUNT) {
+                throw new IOException("Website references more than " + MAX_ASSET_COUNT + " assets");
+            }
             queue.add(asset);
         }
     }

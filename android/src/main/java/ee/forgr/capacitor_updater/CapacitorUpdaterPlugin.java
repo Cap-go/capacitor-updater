@@ -6398,7 +6398,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
             downloaded.put("bundle", InternalUtils.mapToJSObject(target.toJSONMap()));
             this.notifyListeners("downloadComplete", downloaded, false);
             this.applyWebsiteBundle(target, active);
-        } catch (final Exception e) {
+        } catch (final Exception | OutOfMemoryError e) {
+            // OutOfMemoryError: a site with very large assets must fail this check (and drop the
+            // temp folder) instead of killing the app on every live check.
             logger.error("Website download failed: " + e.getMessage());
             if (tempDir != null) {
                 this.implementation.discardWebsiteTempDir(tempDir);

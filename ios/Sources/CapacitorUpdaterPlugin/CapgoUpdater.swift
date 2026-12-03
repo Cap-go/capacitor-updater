@@ -361,8 +361,6 @@ import UIKit
             let body: Data?
             if let data {
                 body = data.isEmpty ? nil : data
-            } else if error == nil, let status = httpResponse?.statusCode, [204, 205].contains(status) {
-                body = nil
             } else {
                 body = nil
             }
@@ -620,8 +618,7 @@ import UIKit
                 fileURL: existingDownloadFileURL(tempFileURL, fallback: temporaryDownloadURL),
                 response: httpResponse,
                 error: requestError,
-                timedOut: true,
-                resumeData: interruptedResumeData
+                timedOut: true
             )
         }
 
@@ -729,9 +726,7 @@ import UIKit
             return
         }
 
-        if fileManager.fileExists(atPath: tempPath.path) {
-            try fileManager.removeItem(at: tempPath)
-        }
+        removeFileIfPresent(at: tempPath)
         try fileManager.moveItem(at: downloadedFileURL, to: tempPath)
     }
 
@@ -763,11 +758,12 @@ import UIKit
 
     public func shutdown() {
         statsPersistLock.lock()
+        defer { statsPersistLock.unlock() }
+        guard !statsStopped else { return }
         statsStopped = true
-        statsPersistLock.unlock()
         statsFlushTimer?.invalidate()
         statsFlushTimer = nil
-        persistStatsQueue(force: true)
+        persistStatsQueueLocked()
     }
 
     private func calcTotalPercent(percent: Int, min: Int, max: Int) -> Int {
@@ -2787,6 +2783,7 @@ import UIKit
         return try self.downloadZip(url: url, version: version, sessionKey: sessionKey, link: link, comment: comment, expectedChecksum: expectedChecksum)
     }
 
+    /// Downloads, verifies, and extracts a zip bundle while emitting progress from 0% to 100%.
     private func downloadZip(
         url: URL,
         version: String,
@@ -4041,6 +4038,7 @@ import UIKit
         }
         logger.info("defaultChannel synchronized from getChannel(): \(channelName)")
     }
+
     func listChannels() -> ListChannels {
         let listChannels: ListChannels = ListChannels()
 
@@ -4256,29 +4254,16 @@ import UIKit
         pendingStatsRootDirectory().appendingPathComponent(pendingStatsFileName)
     }
 
-    private func persistStatsQueue(force: Bool = false) {
-        statsPersistLock.lock()
-        defer { statsPersistLock.unlock() }
-        if statsStopped && !force {
-            return
-        }
-
-        statsQueueLock.lock()
-        var events = statsInFlight.map(\.event) + statsQueue.map(\.event)
-        statsQueueLock.unlock()
-        if events.count > CapgoUpdater.maxPendingStats {
-            events = Array(events.suffix(CapgoUpdater.maxPendingStats))
-        }
-
+    private func writePendingStatsFile(events: [StatsEvent]) {
         let fileURL = pendingStatsFileURL()
-        if events.isEmpty {
-            try? FileManager.default.removeItem(at: fileURL)
-            return
-        }
-
+        let root = pendingStatsRootDirectory()
         do {
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             let data = try JSONEncoder().encode(events)
-            try data.write(to: fileURL, options: .atomic)
+            let temp = root.appendingPathComponent("\(pendingStatsFileName).\(UUID().uuidString).tmp")
+            defer { self.removeFileIfPresent(at: temp) }
+            try data.write(to: temp)
+            try replaceItemAtomically(at: fileURL, withItemAt: temp)
             var resourceURL = fileURL
             var values = URLResourceValues()
             values.isExcludedFromBackup = true
@@ -4287,6 +4272,25 @@ import UIKit
             logger.error("Failed to persist stats queue")
             logger.debug("Error: \(error.localizedDescription)")
         }
+    }
+
+    private func persistStatsQueue() {
+        statsPersistLock.lock()
+        defer { statsPersistLock.unlock() }
+        guard !statsStopped else { return }
+        persistStatsQueueLocked()
+    }
+
+    /// Caller must hold statsPersistLock, including for the final shutdown snapshot.
+    private func persistStatsQueueLocked() {
+        statsQueueLock.lock()
+        var events = statsInFlight.map(\.event) + statsQueue.map(\.event)
+        statsQueueLock.unlock()
+        if events.count > CapgoUpdater.maxPendingStats {
+            events = Array(events.suffix(CapgoUpdater.maxPendingStats))
+        }
+
+        writePendingStatsFile(events: events)
     }
 
     private func ensureStatsTimerStarted() {

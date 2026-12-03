@@ -4928,6 +4928,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     /// Plain GET (no cookies, same-origin redirects only). Website files send no-cache; the live check
     /// sends no cache header so its device independent answer can be served from the edge cache.
     private func websiteFetch(_ url: URL, bypassCache: Bool) throws -> WebsiteModeUpdater.FetchResponse {
+        // Same rule as every other updater request: with httpsOnly (default) plain http is refused,
+        // including a loopback websiteLiveUrl. Redirects stay same-origin, so they keep the https scheme.
+        if let schemeError = implementation.checkAllowedScheme(url) {
+            throw schemeError
+        }
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.timeoutInterval = implementation.timeout
