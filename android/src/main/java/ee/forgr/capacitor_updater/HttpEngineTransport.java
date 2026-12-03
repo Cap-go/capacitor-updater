@@ -59,6 +59,28 @@ final class HttpEngineTransport implements Http3.Transport {
     private final Executor callbackExecutor;
     private final Liveness liveness = new Liveness();
 
+    /** Time source and event wait. Tests replace it so stall timing never depends on thread scheduling. */
+    interface Clock {
+        long nanoTime();
+
+        /** Waits up to {@code timeoutMs} for the next event, null when none arrived. */
+        @Nullable
+        Object poll(@NonNull BlockingQueue<Object> events, long timeoutMs) throws InterruptedException;
+    }
+
+    static final Clock SYSTEM_CLOCK = new Clock() {
+        @Override
+        public long nanoTime() {
+            return System.nanoTime();
+        }
+
+        @Nullable
+        @Override
+        public Object poll(@NonNull BlockingQueue<Object> events, long timeoutMs) throws InterruptedException {
+            return events.poll(timeoutMs, TimeUnit.MILLISECONDS);
+        }
+    };
+
     private HttpEngineTransport(HttpEngine engine, Executor callbackExecutor) {
         this.engine = engine;
         this.callbackExecutor = callbackExecutor;
@@ -194,9 +216,18 @@ final class HttpEngineTransport implements Http3.Transport {
         private final AtomicLong lastNanos = new AtomicLong();
         // False until the first callback: a new engine has not proven it is alive, so nothing can stall yet.
         private volatile boolean seen;
+        final Clock clock;
+
+        Liveness() {
+            this(SYSTEM_CLOCK);
+        }
+
+        Liveness(@NonNull Clock clock) {
+            this.clock = clock;
+        }
 
         void mark() {
-            lastNanos.set(System.nanoTime());
+            lastNanos.set(clock.nanoTime());
             seen = true;
         }
 
@@ -322,7 +353,8 @@ final class HttpEngineTransport implements Http3.Transport {
          */
         @Nullable
         private Object next(long timeoutMs, boolean waitingForHeaders) throws IOException {
-            long start = System.nanoTime();
+            Clock clock = liveness.clock;
+            long start = clock.nanoTime();
             long deadline = timeoutMs > 0 ? start + TimeUnit.MILLISECONDS.toNanos(timeoutMs) : Long.MAX_VALUE;
             try {
                 while (true) {
@@ -330,12 +362,18 @@ final class HttpEngineTransport implements Http3.Transport {
                         cancel();
                         throw new IOException("Canceled");
                     }
+                    // An event already queued is progress, even if this thread resumed late: hand it over before
+                    // the stall check can cancel a request whose response already arrived.
+                    Object ready = events.poll();
+                    if (ready != null) {
+                        return ready;
+                    }
                     checkStall(start, waitingForHeaders);
-                    long remainingMs = timeoutMs > 0 ? TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()) : POLL_MS;
+                    long remainingMs = timeoutMs > 0 ? TimeUnit.NANOSECONDS.toMillis(deadline - clock.nanoTime()) : POLL_MS;
                     if (remainingMs <= 0) {
                         return null;
                     }
-                    Object event = events.poll(Math.min(POLL_MS, remainingMs), TimeUnit.MILLISECONDS);
+                    Object event = clock.poll(events, Math.min(POLL_MS, remainingMs));
                     if (event != null) {
                         return event;
                     }
@@ -348,7 +386,7 @@ final class HttpEngineTransport implements Http3.Transport {
         }
 
         private void checkStall(long waitStartNanos, boolean waitingForHeaders) throws Http3.EngineStalledException {
-            long now = System.nanoTime();
+            long now = liveness.clock.nanoTime();
             boolean seen = liveness.seen();
             long last = seen ? liveness.lastNanos() : waitStartNanos;
             // Headers: only when the engine was busy right before this wait, since the first request of a process,
@@ -358,7 +396,7 @@ final class HttpEngineTransport implements Http3.Transport {
             if (armed && now - silentSince >= stallNanos) {
                 cancel();
                 throw new Http3.EngineStalledException(
-                    "HttpEngine made no progress for " + TimeUnit.NANOSECONDS.toMillis(now - silentSince) + " ms on " + url
+                    "HttpEngine made no progress for " + TimeUnit.NANOSECONDS.toMillis(now - silentSince) + " ms on " + Http3.safeHost(url)
                 );
             }
         }
@@ -372,7 +410,7 @@ final class HttpEngineTransport implements Http3.Transport {
                 throw ((Failed) event).error;
             }
             cancel();
-            throw new SocketTimeoutException("HttpEngine timeout waiting for response headers from " + url);
+            throw new SocketTimeoutException("HttpEngine timeout waiting for response headers from " + Http3.safeHost(url));
         }
 
         InputStream bodyStream(int readTimeoutMs) {
@@ -433,6 +471,11 @@ final class HttpEngineTransport implements Http3.Transport {
                         done = true;
                         buffer.limit(0);
                         cancel();
+                        // The body stalled on the engine. Skip it for the cooldown so the caller's retry, which
+                        // starts a new request and keeps its own partial-file and checksum checks, runs on OkHttp
+                        // instead of waiting on the same engine again. Bytes already delivered stay from this
+                        // response; nothing switches streams mid-body.
+                        Http3.suspendAfterStall(liveness.clock.nanoTime());
                         throw new SocketTimeoutException("HttpEngine read timeout");
                     }
                 }

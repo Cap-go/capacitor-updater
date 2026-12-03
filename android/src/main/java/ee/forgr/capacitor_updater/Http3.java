@@ -274,7 +274,7 @@ final class Http3 {
     static Headers responseHeaders(@NonNull List<Map.Entry<String, String>> fields) {
         boolean decoded = false;
         for (Map.Entry<String, String> field : fields) {
-            if (field.getKey() != null && field.getKey().equalsIgnoreCase("Content-Encoding")) {
+            if (field.getKey() != null && field.getKey().equalsIgnoreCase("Content-Encoding") && isContentCoding(field.getValue())) {
                 decoded = true;
                 break;
             }
@@ -291,6 +291,22 @@ final class Http3 {
             headers.addUnsafeNonAscii(name, field.getValue());
         }
         return headers.build();
+    }
+
+    /** {@code identity} (or an empty value) means no coding was applied, so the Content-Length stays valid. */
+    private static boolean isContentCoding(@Nullable String value) {
+        if (value == null) {
+            return false;
+        }
+        String coding = value.trim();
+        return !coding.isEmpty() && !coding.equalsIgnoreCase("identity");
+    }
+
+    /** Host only, for log and error messages: a signed download URL carries credentials in its query. */
+    @NonNull
+    static String safeHost(@Nullable String url) {
+        HttpUrl parsed = url == null ? null : HttpUrl.parse(url);
+        return parsed != null ? parsed.host() : "unknown host";
     }
 
     /** Same policy as the shared client's network interceptor, for redirects the engine follows itself. */
