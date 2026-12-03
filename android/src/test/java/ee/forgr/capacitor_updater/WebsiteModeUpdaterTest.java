@@ -1251,8 +1251,8 @@ public class WebsiteModeUpdaterTest {
 
     @Test
     public void downloadRejectsRelativeRequiredRefsUnderCrossOriginBaseHref() throws Exception {
-        // The browser would load relative (and root-relative) code from the foreign base, never the saved file.
-        for (String src : new String[] { "app.js", "/app.js", "//app.example.com/app.js" }) {
+        // The browser would load relative code from the foreign base and absolute code from the live site, never the bundle.
+        for (String src : new String[] { "app.js", "/app.js", "//app.example.com/app.js", "https://app.example.com/app.js" }) {
             final FakeSite site = new FakeSite();
             site.put("https://app.example.com/app.js", "export{}", "text/javascript");
             final String html = "<base href=\"https://cdn.evil.com/\"><script src=\"" + src + "\"></script>";
@@ -1272,12 +1272,11 @@ public class WebsiteModeUpdaterTest {
     }
 
     @Test
-    public void downloadKeepsAbsoluteRequiredRefsUnderCrossOriginBaseHref() throws Exception {
+    public void downloadKeepsCrossOriginBaseHrefWithoutRequiredCode() throws Exception {
         final FakeSite site = new FakeSite();
-        site.put("https://app.example.com/app.js", "export{}", "text/javascript");
-        // A foreign base alone is fine: code is referenced by absolute same-origin URLs, optional refs may be relative.
-        final String html =
-            "<base href=\"https://cdn.evil.com/\"><script src=\"https://app.example.com/app.js\"></script><img src=\"logo.png\">";
+        site.put("https://app.example.com/logo.png", "PNG", "image/png");
+        // A foreign base alone is fine when the page has no required code: optional refs are best effort.
+        final String html = "<base href=\"https://cdn.evil.com/\"><img src=\"logo.png\"><p>Hello</p>";
         final File dir = tmp.newFolder("evilbase");
         new WebsiteModeUpdater(null, site, new MemoryStore()).downloadWebsite(
             html.getBytes(StandardCharsets.UTF_8),
@@ -1285,11 +1284,10 @@ public class WebsiteModeUpdaterTest {
             null,
             dir
         );
-        assertTrue(new File(dir, "app.js").isFile());
         for (String url : site.requested) {
             assertTrue(url, url.startsWith("https://app.example.com/"));
         }
-        // Not rewritten: a root-relative "/app.js" would resolve against the foreign base.
+        // Not rewritten: root-relative refs would resolve against the foreign base.
         assertEquals(html, new String(Files.readAllBytes(new File(dir, "index.html").toPath()), StandardCharsets.UTF_8));
         final URL root = new URL("https://app.example.com/");
         assertTrue(WebsiteModeUpdater.hasForeignBase("<base href=\"https://cdn.evil.com/\">", root, root));
@@ -1581,7 +1579,8 @@ public class WebsiteModeUpdaterTest {
         final String html =
             "<script src=/main.js></script><link rel=stylesheet href=/s.css><img srcset=/a.png\nalt=x>" +
             "<svg><use xlink:href=/sprite.svg#i></use></svg><img src=https://other.com/x.png>" +
-            "<script>el.src=foo;var a=b<c&&d.src=e;</script><IMG SRC=pic.png>";
+            "<script>el.src=foo;var a=b<c&&d.src=e;if (i<n) {\n const src = item.js\n}a<b; var src = logo.png</script>" +
+            "<IMG SRC=pic.png>";
         final List<WebsiteModeUpdater.Asset> assets = WebsiteModeUpdater.discoverMarkupAssets(html, root, root, true);
         final List<String> found = urls(assets);
         assertTrue(found.toString(), found.contains("https://app.example.com/main.js"));
@@ -1593,6 +1592,8 @@ public class WebsiteModeUpdaterTest {
         // Script code is not markup.
         assertFalse(found.contains("https://app.example.com/foo;var"));
         assertFalse(found.contains("https://app.example.com/e;"));
+        assertFalse(found.contains("https://app.example.com/item.js"));
+        assertFalse(found.contains("https://app.example.com/logo.png"));
         assertEquals(5, found.size());
         for (WebsiteModeUpdater.Asset asset : assets) {
             final boolean code = asset.url.getPath().endsWith(".js") || asset.url.getPath().endsWith(".css");

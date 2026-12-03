@@ -120,6 +120,8 @@ final class WebsiteFetchDelegate: NSObject, URLSessionDataDelegate {
         var response: URLResponse?
         var tooLarge = false
         var crossOriginRejected = false
+        /// A non-2xx response: its body is never read, like Android, so an error page cannot hit the size cap.
+        var unsuccessful = false
         let maxBytes: Int
         let completion: Completion
     }
@@ -181,6 +183,14 @@ final class WebsiteFetchDelegate: NSObject, URLSessionDataDelegate {
         didReceive response: URLResponse,
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
     ) {
+        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            update(dataTask) { state in
+                state.response = response
+                state.unsuccessful = true
+            }
+            completionHandler(.cancel)
+            return
+        }
         let declaredTooLarge = response.expectedContentLength > Int64(limit(for: dataTask))
         update(dataTask) { state in
             state.response = response
@@ -225,6 +235,10 @@ final class WebsiteFetchDelegate: NSObject, URLSessionDataDelegate {
         }
         if state.crossOriginRejected {
             state.completion(nil, state.response, WebsiteModeUpdater.WebsiteModeError.failed("Cross-origin redirect"))
+            return
+        }
+        if state.unsuccessful {
+            state.completion(Data(), state.response, nil)
             return
         }
         if let error, state.receivedBytes > 0 {

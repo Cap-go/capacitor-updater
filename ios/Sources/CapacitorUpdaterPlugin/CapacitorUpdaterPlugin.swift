@@ -275,6 +275,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     /// Guards `readyGuardArmed` / `readyGeneration`, and makes a notifyAppReady acceptance and its setSuccess atomic
     /// against `stageBundleForReload`. Held only briefly, never across a main-thread wait.
     private let readyGuardLock = NSLock()
+    /// Generation invalidated by the last `stageBundleForReload`, with the state to restore if its reload never
+    /// dispatched a document. Guarded by `readyGuardLock`.
+    private var undispatchedReadyGuard: (invalidated: Int, previous: Int, previousArmed: Bool)?
     private let semaphoreWaitTestingLock = NSLock()
     private var didEnterSemaphoreWaitForTesting = false
 
@@ -2016,6 +2019,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 return
             }
             self.implementation.restoreResetState(previousState)
+            self.restoreUndispatchedReadyGuard()
             self.restoreLiveBundleStateAfterFailedReload()
             logger.error("Reload failed after applying pending bundle: \(next.toString())")
             call.reject("Reload failed after applying pending bundle")
@@ -2056,6 +2060,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
 
         self.implementation.restoreResetState(previousState)
+        self.restoreUndispatchedReadyGuard()
         self.restoreLiveBundleStateAfterFailedReload()
         logger.error("Direct update reload failed after staging bundle: \(next.toString())")
         return false
@@ -3606,17 +3611,29 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         let invalidatedGeneration = previousGeneration + 1
         self.readyGeneration = invalidatedGeneration
         self.readyGuardArmed = true
+        self.undispatchedReadyGuard = (invalidatedGeneration, previousGeneration, previousGuardArmed)
         readyGuardLock.unlock()
         let staged = stage()
         if !staged {
-            readyGuardLock.lock()
-            if self.readyGeneration == invalidatedGeneration {
-                self.readyGeneration = previousGeneration
-                self.readyGuardArmed = previousGuardArmed
-            }
-            readyGuardLock.unlock()
+            self.restoreUndispatchedReadyGuard()
         }
         return staged
+    }
+
+    /// After a staging whose reload never dispatched a document (staging or `_reload()` failed), puts the previous
+    /// readiness generation back so the live page, which keeps running its bundle, can still report ready. A no-op
+    /// once a reload armed a newer generation. Same as Android `restoreUndispatchedReadyGuard`.
+    func restoreUndispatchedReadyGuard() {
+        readyGuardLock.lock()
+        defer { readyGuardLock.unlock() }
+        guard let pending = self.undispatchedReadyGuard else {
+            return
+        }
+        self.undispatchedReadyGuard = nil
+        if self.readyGeneration == pending.invalidated {
+            self.readyGeneration = pending.previous
+            self.readyGuardArmed = pending.previousArmed
+        }
     }
 
     /// Test hook: whether a notifyAppReady carrying `reportedGeneration` would be accepted now.
@@ -3796,7 +3813,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             self.implementation.sendStats(action: "update_fail", versionName: current.getVersionName())
             self.implementation.setError(bundle: current)
             self.markWebsiteVersionFailed(current.getVersionName())
-            self.rollbackReloadInProgress = true
+            // Only website pages may be missing from the fallback; classic SPA routes keep their path as before.
+            self.rollbackReloadInProgress = current.getVersionName().hasPrefix(WebsiteModeUpdater.versionPrefix)
             _ = self.performReset(toLastSuccessful: true, usePendingBundle: false, isInternal: true)
             self.rollbackReloadInProgress = false
             if self.autoDeleteFailed && !current.isBuiltin() {
@@ -6207,6 +6225,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             guard self._reload() else {
                 // Built-in `set` may reset fallback/next; restore the full pre-install state for retry.
                 self.implementation.restoreResetState(resetState)
+                self.restoreUndispatchedReadyGuard()
                 logger.error("Update to bundle: \(next!.toString()) Failed! Reload failed, keeping it as next")
                 return false
             }

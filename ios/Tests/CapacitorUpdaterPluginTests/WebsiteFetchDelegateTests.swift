@@ -151,6 +151,17 @@ final class WebsiteFetchDelegateTests: XCTestCase {
         XCTAssertEqual(allowed.data?.count, 2048)
     }
 
+    func testErrorPageIsNotCappedAndReturnsItsStatus() throws {
+        StubProtocol.handler = { request in (Self.reply(request, 404, ["Content-Length": "20480"]), Data(count: 20480)) }
+        let url = try XCTUnwrap(URL(string: "https://app.example.com/missing.png"))
+        // Like Android, a non-2xx body is never read, so an error page bigger than the remaining budget
+        // reports its status instead of failing the crawl as too large.
+        let result = fetchResult(url, maxBytes: 4096, taskMaxBytes: 1024)
+        XCTAssertNil(result.error)
+        XCTAssertEqual(result.data?.count, 0)
+        XCTAssertEqual((result.response as? HTTPURLResponse)?.statusCode, 404)
+    }
+
     func testSameOriginRedirectReportsTheFinalUrl() throws {
         StubProtocol.handler = { request in
             if request.url?.path == "/style.css" {

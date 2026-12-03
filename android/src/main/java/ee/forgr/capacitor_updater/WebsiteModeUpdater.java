@@ -80,10 +80,13 @@ final class WebsiteModeUpdater {
      * {@code <use>}/{@code <image>} (sprites, also {@code xlink:href}): {@code <a href>} is navigation,
      * handled separately by {@link #PAGE_LINK_PATTERN}.
      * Unquoted attribute values ({@code <script src=/main.js>}) are valid HTML: they end at whitespace or
-     * {@code >} and are only matched inside a start tag, with the attribute name after whitespace, so script
-     * code such as {@code el.src=x} is not taken for markup.
+     * {@code >} and are only matched in a well-formed start tag (tag name, then attributes made of name and
+     * optional value), so script code such as {@code el.src=x} or {@code if (i<n) { const src = item.js }} is
+     * not taken for markup.
      */
     private static final String UNQUOTED_VALUE = "([^\\s\"'=<>`]+)";
+    /** Attributes of a start tag before the one matched; non-capturing so each pattern keeps one group. */
+    private static final String START_TAG_ATTRIBUTES = "(?:\\s+[\\w:.@-]+(?:\\s*=\\s*(?:\"[^\"]*\"|'[^']*'|[^\\s\"'=<>`]+))?)*?";
     private static final String[] MARKUP_PATTERNS = new String[] {
         "src\\s*=\\s*[\"']([^\"']+)[\"']",
         "<link\\b[^>]*?\\bhref\\s*=\\s*[\"']([^\"']+)[\"']",
@@ -91,10 +94,10 @@ final class WebsiteModeUpdater {
         "url\\(\\s*[\"']?([^\"')]+)[\"']?\\s*\\)",
         "@import\\s+[\"']([^\"']+)[\"']",
         "<(?:use|image|feimage)\\b[^>]*?\\bhref\\s*=\\s*[\"']([^\"']+)[\"']",
-        "<[a-z][^>]*?\\ssrc\\s*=\\s*" + UNQUOTED_VALUE,
-        "<link\\b[^>]*?\\bhref\\s*=\\s*" + UNQUOTED_VALUE,
-        "<[a-z][^>]*?\\ssrcset\\s*=\\s*" + UNQUOTED_VALUE,
-        "<(?:use|image|feimage)\\b[^>]*?\\bhref\\s*=\\s*" + UNQUOTED_VALUE
+        "<[a-z][\\w:-]*" + START_TAG_ATTRIBUTES + "\\s+src\\s*=\\s*" + UNQUOTED_VALUE,
+        "<link" + START_TAG_ATTRIBUTES + "\\s+href\\s*=\\s*" + UNQUOTED_VALUE,
+        "<[a-z][\\w:-]*" + START_TAG_ATTRIBUTES + "\\s+srcset\\s*=\\s*" + UNQUOTED_VALUE,
+        "<(?:use|image|feimage)" + START_TAG_ATTRIBUTES + "\\s+(?:xlink:)?href\\s*=\\s*" + UNQUOTED_VALUE
     };
     private static final Pattern SRCSET_PATTERN = Pattern.compile(MARKUP_PATTERNS[2], Pattern.CASE_INSENSITIVE);
     private static final Pattern UNQUOTED_SRCSET_PATTERN = Pattern.compile(MARKUP_PATTERNS[8], Pattern.CASE_INSENSITIVE);
@@ -1496,9 +1499,9 @@ final class WebsiteModeUpdater {
 
     /**
      * Same as {@link #discoverMarkupAssets(String, URL, URL, boolean, AssetSink)}. With {@code foreignBase} (the document
-     * has a cross-origin {@code <base href>}, see {@link #hasForeignBase}) a required script or stylesheet must be an
-     * absolute same-origin URL: a relative or root-relative ref would load from the foreign base, never from the
-     * bundle, so the crawl fails instead of installing a page that does not run its saved code.
+     * has a cross-origin {@code <base href>}, see {@link #hasForeignBase}) any required script or stylesheet fails the
+     * crawl: the installed page is left as served, so relative refs would load from the foreign base and absolute
+     * ones from the live website, never from the bundle. Optional refs (images, icons) do not make it fail.
      */
     static void discoverMarkupAssets(
         final String text,
@@ -1520,7 +1523,7 @@ final class WebsiteModeUpdater {
                     final URL url = sameOriginUrl(candidate, baseUrl, rootUrl);
                     if (url != null && !isMedia(url)) {
                         final boolean required = fromEntryHtml && REQUIRED_EXTENSION.matcher(url.getPath()).find();
-                        if (required && foreignBase && !isAbsoluteHttpUrl(candidate)) {
+                        if (required && foreignBase) {
                             throw new IOException(
                                 "Unsupported cross-origin <base href>: required asset " +
                                     candidate.trim() +
@@ -1703,11 +1706,6 @@ final class WebsiteModeUpdater {
         }
         final URL base = sameOriginUrl(matcher.group(1), documentUrl, rootUrl);
         return base != null ? base : documentUrl;
-    }
-
-    private static boolean isAbsoluteHttpUrl(final String value) {
-        final String lower = value.trim().toLowerCase(Locale.ROOT);
-        return lower.startsWith("https://") || lower.startsWith("http://");
     }
 
     /** A static HTML page (.html/.htm) other than the entry. */

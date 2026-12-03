@@ -291,6 +291,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private boolean automaticInstallInProgress = false;
     private int automaticInstallPageGeneration = -1;
     private boolean watchdogRollbackInProgress = false;
+    // The rollback in progress replaces a website-mode bundle, whose page may not exist in the fallback.
+    private boolean watchdogRollbackFromWebsite = false;
     // When true, sendReadyToJs should wait for notifyAppReady before hiding splash.
     private volatile boolean pendingNotifyAppReadyWait = false;
     // Armed before staging or reload. The next document stamps this generation into notifyAppReady.
@@ -3711,7 +3713,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
         final int generation = this.armReloadReadyGuard();
         final boolean rollbackRecovery;
         synchronized (this.automaticInstallLock) {
-            rollbackRecovery = this.watchdogRollbackInProgress;
+            // Only website pages may be missing from the fallback; classic SPA routes keep their path as before.
+            rollbackRecovery = this.watchdogRollbackInProgress && this.watchdogRollbackFromWebsite;
         }
         final Object dispatchLock = new Object();
         final FutureTask<Void> dispatch = new FutureTask<>(() -> {
@@ -7317,6 +7320,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     return;
                 }
                 this.watchdogRollbackInProgress = true;
+                this.watchdogRollbackFromWebsite = current.getVersionName().startsWith(WebsiteModeUpdater.VERSION_PREFIX);
             }
             // Reject readiness from the failed page throughout rollback staging and dispatch.
             this.armReadyGuard();
@@ -7361,6 +7365,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         } finally {
             synchronized (this.automaticInstallLock) {
                 this.watchdogRollbackInProgress = false;
+                this.watchdogRollbackFromWebsite = false;
             }
             this.installNextIfInBackground();
         }

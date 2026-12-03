@@ -1030,8 +1030,8 @@ final class WebsiteModeUpdaterTests: XCTestCase {
     }
 
     func testDownloadRejectsRelativeRequiredRefsUnderCrossOriginBaseHref() {
-        // The browser would load relative (and root-relative) code from the foreign base, never the saved file.
-        for (index, src) in ["app.js", "/app.js", "//app.example.com/app.js"].enumerated() {
+        // The browser would load relative code from the foreign base and absolute code from the live site, never the bundle.
+        for (index, src) in ["app.js", "/app.js", "//app.example.com/app.js", "https://app.example.com/app.js"].enumerated() {
             let site = FakeSite()
             site.put("https://app.example.com/app.js", "export{}", "text/javascript")
             let html = #"<base href="https://cdn.evil.com/"><script src=""# + src + #""></script>"#
@@ -1042,15 +1042,14 @@ final class WebsiteModeUpdaterTests: XCTestCase {
         }
     }
 
-    func testDownloadKeepsAbsoluteRequiredRefsUnderCrossOriginBaseHref() throws {
+    func testDownloadKeepsCrossOriginBaseHrefWithoutRequiredCode() throws {
         let site = FakeSite()
-        site.put("https://app.example.com/app.js", "export{}", "text/javascript")
-        // A foreign base alone is fine: code is referenced by absolute same-origin URLs, optional refs may be relative.
-        let html = #"<base href="https://cdn.evil.com/"><script src="https://app.example.com/app.js"></script><img src="logo.png">"#
+        site.put("https://app.example.com/logo.png", "PNG", "image/png")
+        // A foreign base alone is fine when the page has no required code: optional refs are best effort.
+        let html = #"<base href="https://cdn.evil.com/"><img src="logo.png"><p>Hello</p>"#
         let dir = try download(site, html, "evilbase")
-        XCTAssertTrue(exists(dir, "app.js"))
         XCTAssertTrue(site.requested.allSatisfy { $0.hasPrefix("https://app.example.com/") }, "\(site.requested)")
-        // Not rewritten: a root-relative "/app.js" would resolve against the foreign base.
+        // Not rewritten: root-relative refs would resolve against the foreign base.
         XCTAssertEqual(try String(contentsOf: dir.appendingPathComponent("index.html"), encoding: .utf8), html)
         let root = try XCTUnwrap(URL(string: "https://app.example.com/"))
         XCTAssertTrue(WebsiteModeUpdater.hasForeignBase(#"<base href="https://cdn.evil.com/">"#, documentUrl: root, rootUrl: root))
@@ -1258,7 +1257,8 @@ final class WebsiteModeUpdaterTests: XCTestCase {
         let root = try XCTUnwrap(URL(string: "https://app.example.com/"))
         let html = "<script src=/main.js></script><link rel=stylesheet href=/s.css><img srcset=/a.png\nalt=x>"
             + "<svg><use xlink:href=/sprite.svg#i></use></svg><img src=https://other.com/x.png>"
-            + "<script>el.src=foo;var a=b<c&&d.src=e;</script><IMG SRC=pic.png>"
+            + "<script>el.src=foo;var a=b<c&&d.src=e;if (i<n) {\n const src = item.js\n}a<b; var src = logo.png</script>"
+            + "<IMG SRC=pic.png>"
         let assets = WebsiteModeUpdater.discoverMarkupAssets(html, baseUrl: root, rootUrl: root, fromEntryHtml: true)
         let found = assets.map(\.url.absoluteString)
         XCTAssertEqual(

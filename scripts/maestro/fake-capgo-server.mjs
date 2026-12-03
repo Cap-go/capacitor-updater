@@ -354,11 +354,25 @@ function handleControlFault(requestUrl) {
   return jsonResponse(getScenarioStatePayload(scenario));
 }
 
-function handleControlState(requestUrl) {
+// Upper bound for one long-poll of the control state, kept below HTTP client read timeouts.
+const MAX_STATE_WAIT_MS = 5000;
+
+async function handleControlState(requestUrl) {
   const scenario = getScenarioFromRequest(requestUrl);
 
   if (scenario instanceof Response) {
     return scenario;
+  }
+
+  // waitForWebsiteAssetFailureMs long-polls until the website crawl hit the missing asset, so a Maestro
+  // script can wait for it without a sleep (Maestro scripts have none) or a busy loop.
+  const waitMs = Math.min(Number(requestUrl.searchParams.get('waitForWebsiteAssetFailureMs')) || 0, MAX_STATE_WAIT_MS);
+  const waitDeadline = Date.now() + waitMs;
+  while (
+    Date.now() < waitDeadline &&
+    !((scenarioDebugState.get(scenario.id)?.websiteAssetFailures ?? 0) >= 1)
+  ) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
   }
 
   const debugState = scenarioDebugState.get(scenario.id) ?? createScenarioDebugState();

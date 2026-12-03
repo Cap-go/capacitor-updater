@@ -3865,6 +3865,19 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertTrue(plugin.acceptsReadyGenerationForTesting(nil))
     }
 
+    func testFailedReloadAfterStagingKeepsTheLivePageAbleToReportReady() {
+        let previous = plugin.readyGenerationForTesting
+        // Staging succeeded but the reload never dispatched a document: the live page keeps its bundle.
+        XCTAssertTrue(plugin.stageBundleForReload { true })
+        XCTAssertFalse(plugin.acceptsReadyGenerationForTesting(nil))
+        plugin.restoreUndispatchedReadyGuard()
+        XCTAssertEqual(plugin.readyGenerationForTesting, previous)
+        XCTAssertTrue(plugin.acceptsReadyGenerationForTesting(nil))
+        // Only the staging that invalidated the generation is restored, and only once.
+        plugin.restoreUndispatchedReadyGuard()
+        XCTAssertEqual(plugin.readyGenerationForTesting, previous)
+    }
+
     func testRollbackPagePathMustExistInTheTargetBundle() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("capgo-rollback-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }

@@ -763,9 +763,11 @@ extension WebsiteModeUpdater {
     /// href is only taken from `<link>` elements (stylesheets, icons, manifest, preloads) and SVG
     /// `<use>`/`<image>` (sprites, also `xlink:href`): `<a href>` is navigation, handled by `pageLinkPattern`.
     /// Unquoted attribute values (`<script src=/main.js>`) are valid HTML: they end at whitespace or `>` and are
-    /// only matched inside a start tag, with the attribute name after whitespace, so script code such as
-    /// `el.src=x` is not taken for markup.
+    /// only matched in a well-formed start tag (tag name, then attributes made of name and optional value), so
+    /// script code such as `el.src=x` or `if (i<n) { const src = item.js }` is not taken for markup.
     private static let unquotedValue = #"([^\s"'=<>`]+)"#
+    /// Attributes of a start tag before the one matched; non-capturing so each pattern keeps one group.
+    private static let startTagAttributes = #"(?:\s+[\w:.@-]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*?"#
     private static let markupPatterns: [(pattern: String, isSrcset: Bool)] = [
         (#"src\s*=\s*["']([^"']+)["']"#, false),
         (#"<link\b[^>]*?\bhref\s*=\s*["']([^"']+)["']"#, false),
@@ -773,10 +775,10 @@ extension WebsiteModeUpdater {
         (#"url\(\s*["']?([^"')]+)["']?\s*\)"#, false),
         (#"@import\s+["']([^"']+)["']"#, false),
         (#"<(?:use|image|feimage)\b[^>]*?\bhref\s*=\s*["']([^"']+)["']"#, false),
-        (#"<[a-z][^>]*?\ssrc\s*=\s*"# + unquotedValue, false),
-        (#"<link\b[^>]*?\bhref\s*=\s*"# + unquotedValue, false),
-        (#"<[a-z][^>]*?\ssrcset\s*=\s*"# + unquotedValue, true),
-        (#"<(?:use|image|feimage)\b[^>]*?\bhref\s*=\s*"# + unquotedValue, false)
+        (#"<[a-z][\w:-]*"# + startTagAttributes + #"\s+src\s*=\s*"# + unquotedValue, false),
+        (#"<link"# + startTagAttributes + #"\s+href\s*=\s*"# + unquotedValue, false),
+        (#"<[a-z][\w:-]*"# + startTagAttributes + #"\s+srcset\s*=\s*"# + unquotedValue, true),
+        (#"<(?:use|image|feimage)"# + startTagAttributes + #"\s+(?:xlink:)?href\s*=\s*"# + unquotedValue, false)
     ]
     /// `<a href>`/`<area href>` of the entry HTML: same-origin static pages (.html/.htm) are bundled
     /// best effort so multi-page sites keep working offline. SPA routes (no extension) are not files.
@@ -813,15 +815,10 @@ extension WebsiteModeUpdater {
         return result
     }
 
-    private static func isAbsoluteHttpUrl(_ value: String) -> Bool {
-        let lower = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return lower.hasPrefix("https://") || lower.hasPrefix("http://")
-    }
-
     /// Same as `discoverMarkupAssets(_:baseUrl:rootUrl:fromEntryHtml:)`, feeding each asset to `onAsset` as it is found.
-    /// With `foreignBase` (the document has a cross-origin `<base href>`, see `hasForeignBase`) a required script or
-    /// stylesheet must be an absolute same-origin URL: a relative or root-relative ref would load from the foreign
-    /// base, never from the bundle, so the crawl fails instead of installing a page that does not run its saved code.
+    /// With `foreignBase` (the document has a cross-origin `<base href>`, see `hasForeignBase`) any required script or
+    /// stylesheet fails the crawl: the installed page is left as served, so relative refs would load from the foreign
+    /// base and absolute ones from the live website, never from the bundle. Optional refs do not make it fail.
     static func discoverMarkupAssets(
         _ text: String,
         baseUrl: URL,
@@ -837,7 +834,7 @@ extension WebsiteModeUpdater {
                     if let url = sameOriginUrl(candidate, baseUrl: baseUrl, rootUrl: rootUrl), !isMedia(url) {
                         let ext = url.pathExtension.lowercased()
                         let required = fromEntryHtml && ["js", "mjs", "css"].contains(ext)
-                        if required && foreignBase && !isAbsoluteHttpUrl(candidate) {
+                        if required && foreignBase {
                             let ref = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
                             throw WebsiteModeError.failed(
                                 "Unsupported cross-origin <base href>: required asset \(ref) would not load from the bundle"

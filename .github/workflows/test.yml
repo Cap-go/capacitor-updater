@@ -1102,9 +1102,10 @@ jobs:
       - name: Wait for iOS simulator boot
         run: xcrun simctl bootstatus "$CAPGO_MAESTRO_IOS_SIMULATOR_ID" -b
       - name: Run website mode Maestro flows
-        # Measured on hosted runners: setup before this step takes 3 to 6.5 minutes and one scenario run
-        # (XCTest driver startup included) about 4 to 5 minutes, so a timed-out attempt plus a retry can
-        # never fit in the 10 minute job cap. Each scenario is a single Maestro run with no flow retry.
+        # Measured on hosted runners: setup before this step usually takes 3 to 5 minutes and one scenario
+        # run (XCTest driver startup included) about 4 to 5 minutes, so a timed-out attempt plus a retry can
+        # never fit in the 10 minute job cap. Each scenario is a single Maestro run with no flow retry; if
+        # the job cap still hits first, the artifact upload below runs on cancellation too.
         run: |
           set -euo pipefail
           CAPGO_MAESTRO_SKIP_BUILD=1 \
