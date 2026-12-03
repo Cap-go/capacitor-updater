@@ -210,6 +210,15 @@ final class HttpEngineTransport implements Http3.Transport {
         return Math.min(MAX_HEADER_WAIT_MS, (long) connectTimeoutMs + (long) readTimeoutMs);
     }
 
+    /** Wait for each body chunk: the read timeout, capped like the header wait (AGENTS.md: 10 minutes max). */
+    static int bodyReadTimeoutMs(int readTimeoutMs) {
+        // 0 means no timeout in OkHttp.
+        if (readTimeoutMs <= 0) {
+            return 0;
+        }
+        return (int) Math.min(MAX_HEADER_WAIT_MS, readTimeoutMs);
+    }
+
     /** Last time any request on the shared engine got a callback: one engine, one picture of whether it is alive. */
     static final class Liveness {
 
@@ -452,7 +461,7 @@ final class HttpEngineTransport implements Http3.Transport {
             private boolean closed;
 
             BodyStream(int readTimeoutMs) {
-                this.readTimeoutMs = readTimeoutMs;
+                this.readTimeoutMs = bodyReadTimeoutMs(readTimeoutMs);
                 buffer.limit(0);
             }
 

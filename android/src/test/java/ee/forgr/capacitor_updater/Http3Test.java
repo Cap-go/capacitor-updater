@@ -770,4 +770,13 @@ public class Http3Test {
         assertEquals("0 keeps meaning no timeout, like OkHttp", 0, HttpEngineTransport.headerWaitBudgetMs(0, 10_000));
         assertEquals(0, HttpEngineTransport.headerWaitBudgetMs(10_000, 0));
     }
+
+    @Test
+    public void bodyReadTimeoutIsCappedAtTenMinutes() {
+        assertEquals(20_000, HttpEngineTransport.bodyReadTimeoutMs(20_000));
+        assertEquals(600_000, HttpEngineTransport.bodyReadTimeoutMs(600_000));
+        assertEquals("a 900 s responseTimeout must not wait 900 s per chunk", 600_000, HttpEngineTransport.bodyReadTimeoutMs(900_000));
+        assertEquals(600_000, HttpEngineTransport.bodyReadTimeoutMs(Integer.MAX_VALUE));
+        assertEquals("0 keeps meaning no timeout, like OkHttp", 0, HttpEngineTransport.bodyReadTimeoutMs(0));
+    }
 }
