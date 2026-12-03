@@ -311,7 +311,8 @@ final class WebsiteModeUpdater {
 
     /// Deterministic bundle version:
     /// `web-<first 12 hex of sha256(normalized URL + "\n" + entry HTML + for each file record sorted by UTF-8 bytes:
-    /// "\n" + relative path + NUL + sha256 hex of the fetched bytes)>`.
+    /// "\n" + relative path + NUL + sha256 hex of the installed bytes)>`.
+    /// The entry HTML is the fetched entry; installed bytes are those written after the URL rewrite pass.
     /// Records cover every written file (index.html included), so renaming or moving a file changes the version
     /// and the crawl order does not. The URL is part of the hash so moving the app to another domain also
     /// produces a new version.
@@ -342,12 +343,22 @@ final class WebsiteModeUpdater {
         return scheme + "://" + host + portPart + path + query
     }
 
+    /// The entry is installed as the bundle's root `index.html` and its relative refs are resolved against the
+    /// website URL, so a redirect that moves it to another directory (`/` to `/release/index.html`, where
+    /// `./main.js` means `/release/main.js`) is rejected. A redirect within the same directory (`/` to
+    /// `/index.html`) is accepted.
     /// - Parameter isCancelled: attempt-scoped check called before the fetch; true throws `WebsiteModeError.cancelled`.
     func fetchEntryHtml(websiteUrl: URL, downloadBase: URL?, isCancelled: (() -> Bool)? = nil) throws -> Data {
         try Self.throwIfCancelled(isCancelled)
-        let response = try fetcher(Self.rebase(websiteUrl, downloadBase: downloadBase), true, maxAssetBytes)
+        let transportUrl = Self.rebase(websiteUrl, downloadBase: downloadBase)
+        let response = try fetcher(transportUrl, true, maxAssetBytes)
         guard response.isSuccess else {
             throw WebsiteModeError.failed("HTTP \(response.statusCode) while fetching website entry")
+        }
+        if let finalUrl = response.finalUrl, !Self.isSameDirectory(transportUrl, finalUrl: finalUrl) {
+            throw WebsiteModeError.failed(
+                "Website entry redirected to another directory (\(finalUrl.path)): set website_url to the final entry URL"
+            )
         }
         guard !response.data.isEmpty else {
             throw WebsiteModeError.failed("Website entry is empty")
@@ -356,6 +367,24 @@ final class WebsiteModeUpdater {
             throw WebsiteModeError.failed("Asset too large")
         }
         return response.data
+    }
+
+    /// True when `finalUrl` (nil when not redirected) is on the origin of `url` and in the same directory (path up
+    /// to its last `/`), so relative refs resolve the same against both. Query and file name may differ.
+    static func isSameDirectory(_ url: URL, finalUrl: URL?) -> Bool {
+        guard let finalUrl else {
+            return true
+        }
+        return isSameOrigin(url, finalUrl) && directory(of: url) == directory(of: finalUrl)
+    }
+
+    private static func directory(of url: URL) -> String {
+        let rawPath = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath ?? ""
+        let path = rawPath.isEmpty ? "/" : rawPath
+        guard let slash = path.lastIndex(of: "/") else {
+            return "/"
+        }
+        return String(path[...slash])
     }
 
     /// A saved HTML, CSS or JS file whose same-origin absolute asset URLs are rewritten once the crawl is done.
@@ -372,7 +401,7 @@ final class WebsiteModeUpdater {
     private struct Crawl {
         /// Keyed by lowercased path to detect case collisions (case-insensitive file systems).
         var saved: [String: (path: String, url: URL, sha256: String)] = [:]
-        /// Exact written path (case kept) to the SHA-256 of its fetched bytes.
+        /// Exact written path (case kept) to the SHA-256 of its bytes (fetched, then installed once rewritten).
         var writtenPaths: [String: String] = [:]
         var textFiles: [TextFile] = []
         var requiredReferences: [String: [URL]] = [:]
@@ -497,7 +526,7 @@ final class WebsiteModeUpdater {
                 throw WebsiteModeError.failed("Missing code chunk referenced from JS: \(first.path)")
             }
         }
-        try rewriteSavedTextFiles(crawl, websiteUrl: websiteUrl, root: targetDir)
+        try rewriteSavedTextFiles(&crawl, websiteUrl: websiteUrl, root: targetDir)
         let records = Self.sortedRecords(crawl.writtenPaths.map { Self.fileRecord(path: $0.key, sha256: $0.value) })
         return WebsiteDownloadResult(fileCount: crawl.writtenPaths.count, fileDigests: records)
     }
@@ -539,19 +568,21 @@ final class WebsiteModeUpdater {
             try Self.discoverMarkupAssets(css, baseUrl: contentUrl, rootUrl: websiteUrl, fromEntryHtml: false, onAsset: enqueue)
         } else if Self.isJavaScript(asset.url, contentType: response.contentType) {
             crawl.textFiles.append(TextFile(path: saved.path, baseUrl: contentUrl, isJavaScript: true, relocated: relocated))
-            var required: [[URL]] = []
+            // Each distinct candidate group is recorded once, as it is found (a chunk referenced many times
+            // does not grow the list).
             try Self.discoverJavaScriptAssets(Self.text(response.data), baseUrl: contentUrl, rootUrl: websiteUrl) { child in
                 if !child.requiredCandidates.isEmpty {
-                    required.append(child.requiredCandidates)
+                    crawl.addRequired(child.requiredCandidates)
                 }
                 try enqueue(child)
             }
-            required.forEach { crawl.addRequired($0) }
         } else if Self.isPage(asset.url) {
+            // Links point to the requested path, so a redirected page is saved there: its refs resolve against
+            // the URL that served it and saved relative ones become root-relative (like a redirected stylesheet).
             let html = Self.text(response.data)
-            let pageBase = Self.effectiveBaseUrl(html, documentUrl: asset.url, rootUrl: websiteUrl)
-            if !Self.hasForeignBase(html, documentUrl: asset.url, rootUrl: websiteUrl) {
-                crawl.textFiles.append(TextFile(path: saved.path, baseUrl: pageBase, isJavaScript: false))
+            let pageBase = Self.effectiveBaseUrl(html, documentUrl: contentUrl, rootUrl: websiteUrl)
+            if !Self.hasForeignBase(html, documentUrl: contentUrl, rootUrl: websiteUrl) {
+                crawl.textFiles.append(TextFile(path: saved.path, baseUrl: pageBase, isJavaScript: false, relocated: relocated))
             }
             let markup = Self.stripHtmlComments(html)
             try Self.discoverMarkupAssets(markup, baseUrl: pageBase, rootUrl: websiteUrl, fromEntryHtml: false, onAsset: enqueue)
@@ -675,8 +706,12 @@ final class WebsiteModeUpdater {
     }
 
     /// Same-origin absolute URLs of saved files become root-relative so the app loads them from the bundle.
-    private func rewriteSavedTextFiles(_ crawl: Crawl, websiteUrl: URL, root: URL) throws {
-        for file in crawl.textFiles {
+    /// The version covers the installed bytes: each text file is re-hashed as written, so a change in how files are
+    /// rewritten produces a new version while an identical crawl produces the same one.
+    private func rewriteSavedTextFiles(_ crawl: inout Crawl, websiteUrl: URL, root: URL) throws {
+        // Rewrites only read the crawl; digests are updated once every file is written.
+        let written = crawl
+        for file in written.textFiles {
             let target = root.appendingPathComponent(file.path)
             let data = try Data(contentsOf: target)
             // Only UTF-8 files are rewritten: re-encoding a Latin-1 decoded file would change its bytes.
@@ -687,14 +722,18 @@ final class WebsiteModeUpdater {
             let base = file.baseUrl
             let rewritten = file.isJavaScript
                 ? Self.rewriteJavaScriptAssetUrls(
-                    text, baseUrl: base, rootUrl: websiteUrl, relocated: file.relocated, isSaved: crawl.isSaved
+                    text, baseUrl: base, rootUrl: websiteUrl, relocated: file.relocated, isSaved: written.isSaved
                 )
                 : Self.rewriteAbsoluteAssetUrls(
-                    text, baseUrl: base, rootUrl: websiteUrl, relocated: file.relocated, accept: crawl.isSaved
+                    text, baseUrl: base, rootUrl: websiteUrl, relocated: file.relocated, accept: written.isSaved
                 )
             if rewritten != text {
                 try Self.save(Data(rewritten.utf8), relativePath: file.path, root: root)
             }
+        }
+        for file in written.textFiles where written.writtenPaths[file.path] != nil {
+            let installed = try Data(contentsOf: root.appendingPathComponent(file.path))
+            crawl.writtenPaths[file.path] = Self.sha256Hex(installed)
         }
     }
 
@@ -764,10 +803,14 @@ extension WebsiteModeUpdater {
     /// `<use>`/`<image>` (sprites, also `xlink:href`): `<a href>` is navigation, handled by `pageLinkPattern`.
     /// Unquoted attribute values (`<script src=/main.js>`) are valid HTML: they end at whitespace or `>` and are
     /// only matched in a well-formed start tag (tag name, then attributes made of name and optional value), so
-    /// script code such as `el.src=x` or `if (i<n) { const src = item.js }` is not taken for markup.
-    private static let unquotedValue = #"([^\s"'=<>`]+)"#
+    /// script code such as `el.src=x` or `if (i<n) { const src = item.js }` is not taken for markup. Like the HTML
+    /// tokenizer, an unquoted value keeps `=`, `<`, quotes and backticks after its first character
+    /// (`<script src=/main.js?rev=42>` loads `/main.js?rev=42`); a quote only opens a quoted value when it comes first.
+    private static let unquotedValueText = #"[^\s"'>][^\s>]*"#
+    private static let unquotedValue = "(" + unquotedValueText + ")"
     /// Attributes of a start tag before the one matched; non-capturing so each pattern keeps one group.
-    private static let startTagAttributes = #"(?:\s+[\w:.@-]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*?"#
+    private static let startTagAttributes =
+        #"(?:\s+[\w:.@-]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|"# + unquotedValueText + "))?)*?"
     private static let markupPatterns: [(pattern: String, isSrcset: Bool)] = [
         (#"src\s*=\s*["']([^"']+)["']"#, false),
         (#"<link\b[^>]*?\bhref\s*=\s*["']([^"']+)["']"#, false),
@@ -783,10 +826,13 @@ extension WebsiteModeUpdater {
     /// `<a href>`/`<area href>` of the entry HTML: same-origin static pages (.html/.htm) are bundled
     /// best effort so multi-page sites keep working offline. SPA routes (no extension) are not files.
     private static let pageLinkPattern = #"<a(?:rea)?\b[^>]*?\bhref\s*=\s*["']([^"']+)["']"#
-    /// First `<base href>` of an HTML document (see `effectiveBaseUrl`). The value may be quoted (single or
-    /// double) or unquoted (`<base href=/app/>`); an unquoted value ends at whitespace or `>`. Group 1 is the
-    /// value in both forms: after a quote it runs to the next quote, otherwise to whitespace/quote/`>`.
-    private static let baseHrefPattern = #"<base\b[^>]*?\bhref\s*=\s*["']?((?<=["'])[^"']+|(?<!["'])[^\s"'>]+)"#
+    /// First `<base href>` of an HTML document (see `effectiveBaseUrl`). Only the real `href` attribute counts
+    /// (preceded by whitespace in a well-formed start tag, like `startTagAttributes`), so
+    /// `<base data-href="https://cdn.example/" href="/">` reads `/`. The value may be quoted (single or double,
+    /// running to the matching quote) or unquoted (`<base href=/app/>`, ending at whitespace or `>`).
+    /// Group 1 is the value in every form.
+    private static let baseHrefPattern = "<base" + startTagAttributes
+        + #"\s+href\s*=\s*["']?((?<=")[^"]+|(?<=')[^']+|(?<!["'])"# + unquotedValueText + ")"
     private static let pageExtensions: Set<String> = ["html", "htm"]
 
     /// A static HTML page (.html/.htm) other than the entry.

@@ -1859,4 +1859,191 @@ public class WebsiteModeUpdaterTest {
                 .fileCount
         );
     }
+
+    // ---- Review round: tokenizer parity, relocated entries/pages, installed-bytes version ----
+
+    @Test
+    public void unquotedAttributeValuesKeepEqualsAndQuotesAfterTheFirstCharacter() throws Exception {
+        final URL root = new URL("https://app.example.com/");
+        final List<String> found = urls(
+            WebsiteModeUpdater.discoverMarkupAssets(
+                "<script src=/main.js?rev=42></script><img alt=a=b src=/c.png?x=1&y=2><link rel=stylesheet href=/s.css?v=1>",
+                root,
+                root,
+                true
+            )
+        );
+        assertTrue(found.toString(), found.contains("https://app.example.com/main.js?rev=42"));
+        assertTrue(found.toString(), found.contains("https://app.example.com/c.png?x=1&y=2"));
+        assertTrue(found.toString(), found.contains("https://app.example.com/s.css?v=1"));
+        assertFalse(found.contains("https://app.example.com/main.js?rev"));
+        assertEquals(3, found.size());
+
+        final FakeSite site = new FakeSite();
+        site.put("https://app.example.com/main.js?rev=42", "export{}", "text/javascript");
+        final File dir = tmp.newFolder("unquotedequals");
+        new WebsiteModeUpdater(null, site, new MemoryStore()).downloadWebsite(
+            "<script src=https://app.example.com/main.js?rev=42></script>".getBytes(StandardCharsets.UTF_8),
+            root,
+            null,
+            dir
+        );
+        assertTrue(site.requested.contains("https://app.example.com/main.js?rev=42"));
+        assertEquals(
+            "<script src=/main.js?rev=42></script>",
+            new String(Files.readAllBytes(new File(dir, "index.html").toPath()), StandardCharsets.UTF_8)
+        );
+    }
+
+    @Test
+    public void entryRedirectWithinTheSameDirectoryIsAcceptedOtherwiseRejected() throws Exception {
+        final URL root = new URL("https://app.example.com/");
+        final FakeSite same = new FakeSite();
+        same.redirect("https://app.example.com/", "https://app.example.com/index.html", "<p>hi</p>", "text/html");
+        assertEquals(
+            "<p>hi</p>",
+            new String(new WebsiteModeUpdater(null, same, new MemoryStore()).fetchEntryHtml(root, null), StandardCharsets.UTF_8)
+        );
+
+        final FakeSite moved = new FakeSite();
+        moved.redirect("https://app.example.com/", "https://app.example.com/release/index.html", "<p>hi</p>", "text/html");
+        final IOException error = assertThrows(IOException.class, () ->
+            new WebsiteModeUpdater(null, moved, new MemoryStore()).fetchEntryHtml(root, null)
+        );
+        assertTrue(error.getMessage(), error.getMessage().contains("another directory"));
+
+        // With download_base_url the transport URLs are compared.
+        final URL base = new URL("https://cdn.example.com/v1?t=1");
+        final FakeSite cdn = new FakeSite();
+        cdn.redirect("https://cdn.example.com/v1/?t=1", "https://cdn.example.com/v1/index.html?t=1", "<p>cdn</p>", "text/html");
+        assertEquals(
+            "<p>cdn</p>",
+            new String(new WebsiteModeUpdater(null, cdn, new MemoryStore()).fetchEntryHtml(root, base), StandardCharsets.UTF_8)
+        );
+        final FakeSite cdnMoved = new FakeSite();
+        cdnMoved.redirect("https://cdn.example.com/v1/?t=1", "https://cdn.example.com/v2/index.html?t=1", "<p>cdn</p>", "text/html");
+        assertThrows(IOException.class, () -> new WebsiteModeUpdater(null, cdnMoved, new MemoryStore()).fetchEntryHtml(root, base));
+
+        assertTrue(WebsiteModeUpdater.isSameDirectory(root, null));
+        assertTrue(WebsiteModeUpdater.isSameDirectory(new URL("https://app.example.com"), new URL("https://app.example.com/?a=1")));
+        assertTrue(WebsiteModeUpdater.isSameDirectory(new URL("https://app.example.com/index.html"), root));
+        assertFalse(WebsiteModeUpdater.isSameDirectory(root, new URL("https://app.example.com/app/")));
+        assertFalse(WebsiteModeUpdater.isSameDirectory(root, new URL("https://other.example.com/")));
+    }
+
+    @Test
+    public void versionRecordsHashTheInstalledBytes() throws Exception {
+        final URL root = new URL("https://app.example.com/");
+        final byte[] html = "<script src=\"https://app.example.com/main.js\"></script>".getBytes(StandardCharsets.UTF_8);
+        final FakeSite site = new FakeSite();
+        site.put("https://app.example.com/main.js", "import('https://app.example.com/chunk.js')", "text/javascript");
+        site.put("https://app.example.com/chunk.js", "export{}", "text/javascript");
+        final File dir = tmp.newFolder("installed");
+        final WebsiteModeUpdater.WebsiteDownloadResult result = new WebsiteModeUpdater(null, site, new MemoryStore()).downloadWebsite(
+            html,
+            root,
+            null,
+            dir
+        );
+        final byte[] installedHtml = Files.readAllBytes(new File(dir, "index.html").toPath());
+        final byte[] installedJs = Files.readAllBytes(new File(dir, "main.js").toPath());
+        assertEquals("<script src=\"/main.js\"></script>", new String(installedHtml, StandardCharsets.UTF_8));
+        assertEquals("import('/chunk.js')", new String(installedJs, StandardCharsets.UTF_8));
+        assertEquals(
+            Arrays.asList(
+                WebsiteModeUpdater.fileRecord("chunk.js", WebsiteModeUpdater.sha256Hex("export{}".getBytes(StandardCharsets.UTF_8))),
+                WebsiteModeUpdater.fileRecord("index.html", WebsiteModeUpdater.sha256Hex(installedHtml)),
+                WebsiteModeUpdater.fileRecord("main.js", WebsiteModeUpdater.sha256Hex(installedJs))
+            ),
+            result.fileDigests
+        );
+        // An identical crawl produces the same records, so the same version.
+        final WebsiteModeUpdater.WebsiteDownloadResult again = new WebsiteModeUpdater(null, site, new MemoryStore()).downloadWebsite(
+            html,
+            root,
+            null,
+            tmp.newFolder("installedagain")
+        );
+        assertEquals(result.fileDigests, again.fileDigests);
+        assertEquals(
+            WebsiteModeUpdater.versionForWebsite(root, html, result.fileDigests),
+            WebsiteModeUpdater.versionForWebsite(root, html, again.fileDigests)
+        );
+    }
+
+    @Test
+    public void baseHrefIsReadFromTheRealHrefAttribute() throws Exception {
+        final URL root = new URL("https://app.example.com/");
+        assertEquals(
+            "https://app.example.com/static/",
+            WebsiteModeUpdater.effectiveBaseUrl("<base data-href=\"https://cdn.evil.com/\" href=\"/static/\">", root, root).toString()
+        );
+        assertEquals(root, WebsiteModeUpdater.effectiveBaseUrl("<base data-href=\"/static/\">", root, root));
+        assertFalse(WebsiteModeUpdater.hasForeignBase("<base data-href=\"https://cdn.evil.com/\" href=\"/\">", root, root));
+        assertFalse(WebsiteModeUpdater.hasForeignBase("<base data-href=https://cdn.evil.com/ href=/>", root, root));
+        assertTrue(WebsiteModeUpdater.hasForeignBase("<base data-href=\"/\" href=\"https://cdn.evil.com/\">", root, root));
+        assertTrue(WebsiteModeUpdater.hasForeignBase("<base target=_blank href=https://cdn.evil.com/>", root, root));
+        assertTrue(WebsiteModeUpdater.hasForeignBase("<base href='https://cdn.evil.com/'>", root, root));
+        assertEquals(
+            "<base data-href=\"https://app.example.com/x/\" href=\"/static/\">",
+            WebsiteModeUpdater.rewriteAbsoluteAssetUrls(
+                "<base data-href=\"https://app.example.com/x/\" href=\"https://app.example.com/static/\">",
+                root,
+                root
+            )
+        );
+    }
+
+    @Test
+    public void htmlCommentsEndAtTheFirstDashDashGreaterOrDashDashBangGreater() {
+        assertEquals("a b", WebsiteModeUpdater.stripHtmlComments("a<!-- x --!>b"));
+        assertEquals(
+            " <script src=\"/y.js\"></script>",
+            WebsiteModeUpdater.stripHtmlComments("<!-- <script src=\"/x.js\"></script> --!><script src=\"/y.js\"></script>")
+        );
+        // Whichever comes first ends it.
+        assertEquals("  b -->c", WebsiteModeUpdater.stripHtmlComments("<!-- a --!> b -->c"));
+        assertEquals("  b --!>c", WebsiteModeUpdater.stripHtmlComments("<!-- a --> b --!>c"));
+        assertEquals(" b", WebsiteModeUpdater.stripHtmlComments("<!----!>b"));
+        // "--!" without ">" does not end it; unterminated runs to the end.
+        assertEquals("a c", WebsiteModeUpdater.stripHtmlComments("a<!-- --!x -->c"));
+        assertEquals("a ", WebsiteModeUpdater.stripHtmlComments("a<!-- --! <script src=\"/x.js\">"));
+    }
+
+    @Test
+    public void redirectedLinkedPageResolvesAgainstItsFinalUrl() throws Exception {
+        final FakeSite site = new FakeSite();
+        site.redirect(
+            "https://app.example.com/docs.html",
+            "https://app.example.com/guide/docs.html",
+            "<link rel=stylesheet href=\"style.css\"><img src=\"img/a.png\"><img src=\"/root.png\">",
+            "text/html"
+        );
+        site.put("https://app.example.com/guide/style.css", "a{}", "text/css");
+        site.put("https://app.example.com/guide/img/a.png", "PNG", "image/png");
+        site.put("https://app.example.com/root.png", "PNG", "image/png");
+        site.put("https://app.example.com/plain.html", "<img src=\"img/b.png\">", "text/html");
+        site.put("https://app.example.com/img/b.png", "PNG", "image/png");
+        final File dir = tmp.newFolder("redirectedpage");
+        new WebsiteModeUpdater(null, site, new MemoryStore()).downloadWebsite(
+            "<a href=\"docs.html\">Docs</a><a href=\"plain.html\">Plain</a>".getBytes(StandardCharsets.UTF_8),
+            new URL("https://app.example.com/"),
+            null,
+            dir
+        );
+        assertTrue(new File(dir, "guide/style.css").isFile());
+        assertTrue(new File(dir, "guide/img/a.png").isFile());
+        assertFalse(site.requested.contains("https://app.example.com/style.css"));
+        // Saved under the linked path, with relative refs made root-relative for that location.
+        assertEquals(
+            "<link rel=stylesheet href=\"/guide/style.css\"><img src=\"/guide/img/a.png\"><img src=\"/root.png\">",
+            new String(Files.readAllBytes(new File(dir, "docs.html").toPath()), StandardCharsets.UTF_8)
+        );
+        // A page that was not redirected is left as served.
+        assertTrue(new File(dir, "img/b.png").isFile());
+        assertEquals(
+            "<img src=\"img/b.png\">",
+            new String(Files.readAllBytes(new File(dir, "plain.html").toPath()), StandardCharsets.UTF_8)
+        );
+    }
 }

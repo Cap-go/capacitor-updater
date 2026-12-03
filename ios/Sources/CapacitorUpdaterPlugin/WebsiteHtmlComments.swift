@@ -2,7 +2,8 @@ import Foundation
 
 /// HTML comment removal for website-mode markup discovery, kept apart from the crawler for readability.
 extension WebsiteModeUpdater {
-    /// HTML with each `<!-- ... -->` (an unterminated one runs to the end; `<!-->` and `<!--->` are empty comments)
+    /// HTML with each `<!-- ... -->` (ended by the first `-->` or `--!>`; an unterminated one runs to the end;
+    /// `<!-->` and `<!--->` are empty comments)
     /// replaced by a space, so a commented-out
     /// `<script src>` never becomes a required asset that 404s. HTML discovery only: CSS/JS and the rewrite keep it.
     /// The text of raw text elements the browser never parses as markup (`<textarea>`, `<title>`, `<noscript>`, ...)
@@ -33,10 +34,11 @@ extension WebsiteModeUpdater {
                     index += 6
                     continue
                 }
-                guard let end = find(units, "-->", from: index + 4) else {
+                // A comment ends at the first "-->" or "--!>" (both close it for the HTML parser).
+                guard let end = commentEnd(units, from: index + 4) else {
                     break
                 }
-                index = end + 3
+                index = end
                 continue
             }
             let next = units[index + 1]
@@ -108,6 +110,21 @@ extension WebsiteModeUpdater {
                 return index
             }
             index += 1
+        }
+        return nil
+    }
+
+    /// Index just past the first `-->` or `--!>` at or after `from`, or nil when the comment is unterminated.
+    private static func commentEnd(_ units: [UInt16], from: Int) -> Int? {
+        var index = from
+        while let dashes = find(units, "--", from: index) {
+            if hasPrefix(units, at: dashes + 2, ">") {
+                return dashes + 3
+            }
+            if hasPrefix(units, at: dashes + 2, "!>") {
+                return dashes + 4
+            }
+            index = dashes + 1
         }
         return nil
     }

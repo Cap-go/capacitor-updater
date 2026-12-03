@@ -1471,4 +1471,160 @@ final class WebsiteModeUpdaterTests: XCTestCase {
         )
         XCTAssertEqual(result.fileCount, 4)
     }
+
+    // MARK: - Review round: tokenizer parity, relocated entries/pages, installed-bytes version
+
+    func testUnquotedAttributeValuesKeepEqualsAndQuotesAfterTheFirstCharacter() throws {
+        let root = try XCTUnwrap(URL(string: "https://app.example.com/"))
+        let html = "<script src=/main.js?rev=42></script><img alt=a=b src=/c.png?x=1&y=2><link rel=stylesheet href=/s.css?v=1>"
+        let found = WebsiteModeUpdater.discoverMarkupAssets(html, baseUrl: root, rootUrl: root, fromEntryHtml: true)
+            .map(\.url.absoluteString)
+        XCTAssertEqual(
+            Set(found),
+            [
+                "https://app.example.com/main.js?rev=42",
+                "https://app.example.com/c.png?x=1&y=2",
+                "https://app.example.com/s.css?v=1"
+            ]
+        )
+        XCTAssertEqual(found.count, 3)
+
+        let site = FakeSite()
+        site.put("https://app.example.com/main.js?rev=42", "export{}", "text/javascript")
+        let dir = try download(site, "<script src=https://app.example.com/main.js?rev=42></script>", "unquotedequals")
+        XCTAssertTrue(site.requested.contains("https://app.example.com/main.js?rev=42"))
+        XCTAssertEqual(
+            try String(contentsOf: dir.appendingPathComponent("index.html"), encoding: .utf8),
+            "<script src=/main.js?rev=42></script>"
+        )
+    }
+
+    func testEntryRedirectWithinTheSameDirectoryIsAcceptedOtherwiseRejected() throws {
+        let root = try XCTUnwrap(URL(string: "https://app.example.com/"))
+        let same = FakeSite()
+        same.redirect("https://app.example.com/", to: "https://app.example.com/index.html", "<p>hi</p>", "text/html")
+        XCTAssertEqual(try makeUpdater(same).fetchEntryHtml(websiteUrl: root, downloadBase: nil), Data("<p>hi</p>".utf8))
+
+        let moved = FakeSite()
+        moved.redirect("https://app.example.com/", to: "https://app.example.com/release/index.html", "<p>hi</p>", "text/html")
+        XCTAssertThrowsError(try makeUpdater(moved).fetchEntryHtml(websiteUrl: root, downloadBase: nil)) {
+            XCTAssertTrue("\($0)".contains("another directory"), "\($0)")
+        }
+
+        // With download_base_url the transport URLs are compared.
+        let base = try XCTUnwrap(URL(string: "https://cdn.example.com/v1?t=1"))
+        let cdn = FakeSite()
+        cdn.redirect("https://cdn.example.com/v1/?t=1", to: "https://cdn.example.com/v1/index.html?t=1", "<p>cdn</p>", "text/html")
+        XCTAssertEqual(try makeUpdater(cdn).fetchEntryHtml(websiteUrl: root, downloadBase: base), Data("<p>cdn</p>".utf8))
+        let cdnMoved = FakeSite()
+        cdnMoved.redirect("https://cdn.example.com/v1/?t=1", to: "https://cdn.example.com/v2/index.html?t=1", "<p>cdn</p>", "text/html")
+        XCTAssertThrowsError(try makeUpdater(cdnMoved).fetchEntryHtml(websiteUrl: root, downloadBase: base))
+
+        func url(_ value: String) throws -> URL {
+            try XCTUnwrap(URL(string: value))
+        }
+        XCTAssertTrue(WebsiteModeUpdater.isSameDirectory(root, finalUrl: nil))
+        XCTAssertTrue(WebsiteModeUpdater.isSameDirectory(try url("https://app.example.com"), finalUrl: try url("https://app.example.com/?a=1")))
+        XCTAssertTrue(WebsiteModeUpdater.isSameDirectory(try url("https://app.example.com/index.html"), finalUrl: root))
+        XCTAssertFalse(WebsiteModeUpdater.isSameDirectory(root, finalUrl: try url("https://app.example.com/app/")))
+        XCTAssertFalse(WebsiteModeUpdater.isSameDirectory(root, finalUrl: try url("https://other.example.com/")))
+    }
+
+    func testVersionRecordsHashTheInstalledBytes() throws {
+        let root = try XCTUnwrap(URL(string: "https://app.example.com/"))
+        let html = #"<script src="https://app.example.com/main.js"></script>"#
+        let site = FakeSite()
+        site.put("https://app.example.com/main.js", "import('https://app.example.com/chunk.js')", "text/javascript")
+        site.put("https://app.example.com/chunk.js", "export{}", "text/javascript")
+        let dir = tempRoot.appendingPathComponent("installed", isDirectory: true)
+        let result = try makeUpdater(site).downloadWebsite(entryHtml: Data(html.utf8), websiteUrl: root, downloadBase: nil, targetDir: dir)
+        let installedHtml = try Data(contentsOf: dir.appendingPathComponent("index.html"))
+        let installedJs = try Data(contentsOf: dir.appendingPathComponent("main.js"))
+        XCTAssertEqual(String(bytes: installedHtml, encoding: .utf8), #"<script src="/main.js"></script>"#)
+        XCTAssertEqual(String(bytes: installedJs, encoding: .utf8), "import('/chunk.js')")
+        XCTAssertEqual(
+            result.fileDigests,
+            [
+                WebsiteModeUpdater.fileRecord(path: "chunk.js", sha256: WebsiteModeUpdater.sha256Hex(Data("export{}".utf8))),
+                WebsiteModeUpdater.fileRecord(path: "index.html", sha256: WebsiteModeUpdater.sha256Hex(installedHtml)),
+                WebsiteModeUpdater.fileRecord(path: "main.js", sha256: WebsiteModeUpdater.sha256Hex(installedJs))
+            ]
+        )
+        // An identical crawl produces the same records, so the same version.
+        let again = try makeUpdater(site).downloadWebsite(
+            entryHtml: Data(html.utf8),
+            websiteUrl: root,
+            downloadBase: nil,
+            targetDir: tempRoot.appendingPathComponent("installedagain", isDirectory: true)
+        )
+        XCTAssertEqual(result.fileDigests, again.fileDigests)
+        XCTAssertEqual(
+            WebsiteModeUpdater.versionForWebsite(root, entryHtml: Data(html.utf8), fileDigests: result.fileDigests),
+            WebsiteModeUpdater.versionForWebsite(root, entryHtml: Data(html.utf8), fileDigests: again.fileDigests)
+        )
+    }
+
+    func testBaseHrefIsReadFromTheRealHrefAttribute() throws {
+        let root = try XCTUnwrap(URL(string: "https://app.example.com/"))
+        XCTAssertEqual(
+            WebsiteModeUpdater.effectiveBaseUrl(
+                #"<base data-href="https://cdn.evil.com/" href="/static/">"#, documentUrl: root, rootUrl: root
+            ).absoluteString,
+            "https://app.example.com/static/"
+        )
+        XCTAssertEqual(WebsiteModeUpdater.effectiveBaseUrl(#"<base data-href="/static/">"#, documentUrl: root, rootUrl: root), root)
+        XCTAssertFalse(WebsiteModeUpdater.hasForeignBase(#"<base data-href="https://cdn.evil.com/" href="/">"#, documentUrl: root, rootUrl: root))
+        XCTAssertFalse(WebsiteModeUpdater.hasForeignBase("<base data-href=https://cdn.evil.com/ href=/>", documentUrl: root, rootUrl: root))
+        XCTAssertTrue(WebsiteModeUpdater.hasForeignBase(#"<base data-href="/" href="https://cdn.evil.com/">"#, documentUrl: root, rootUrl: root))
+        XCTAssertTrue(WebsiteModeUpdater.hasForeignBase("<base target=_blank href=https://cdn.evil.com/>", documentUrl: root, rootUrl: root))
+        XCTAssertTrue(WebsiteModeUpdater.hasForeignBase("<base href='https://cdn.evil.com/'>", documentUrl: root, rootUrl: root))
+        XCTAssertEqual(
+            WebsiteModeUpdater.rewriteAbsoluteAssetUrls(
+                #"<base data-href="https://app.example.com/x/" href="https://app.example.com/static/">"#, baseUrl: root, rootUrl: root
+            ),
+            #"<base data-href="https://app.example.com/x/" href="/static/">"#
+        )
+    }
+
+    func testHtmlCommentsEndAtTheFirstDashDashGreaterOrDashDashBangGreater() {
+        XCTAssertEqual(WebsiteModeUpdater.stripHtmlComments("a<!-- x --!>b"), "a b")
+        XCTAssertEqual(
+            WebsiteModeUpdater.stripHtmlComments(#"<!-- <script src="/x.js"></script> --!><script src="/y.js"></script>"#),
+            #" <script src="/y.js"></script>"#
+        )
+        // Whichever comes first ends it.
+        XCTAssertEqual(WebsiteModeUpdater.stripHtmlComments("<!-- a --!> b -->c"), "  b -->c")
+        XCTAssertEqual(WebsiteModeUpdater.stripHtmlComments("<!-- a --> b --!>c"), "  b --!>c")
+        XCTAssertEqual(WebsiteModeUpdater.stripHtmlComments("<!----!>b"), " b")
+        // "--!" without ">" does not end it; unterminated runs to the end.
+        XCTAssertEqual(WebsiteModeUpdater.stripHtmlComments("a<!-- --!x -->c"), "a c")
+        XCTAssertEqual(WebsiteModeUpdater.stripHtmlComments(#"a<!-- --! <script src="/x.js">"#), "a ")
+    }
+
+    func testRedirectedLinkedPageResolvesAgainstItsFinalUrl() throws {
+        let site = FakeSite()
+        site.redirect(
+            "https://app.example.com/docs.html",
+            to: "https://app.example.com/guide/docs.html",
+            #"<link rel=stylesheet href="style.css"><img src="img/a.png"><img src="/root.png">"#,
+            "text/html"
+        )
+        site.put("https://app.example.com/guide/style.css", "a{}", "text/css")
+        site.put("https://app.example.com/guide/img/a.png", "PNG", "image/png")
+        site.put("https://app.example.com/root.png", "PNG", "image/png")
+        site.put("https://app.example.com/plain.html", #"<img src="img/b.png">"#, "text/html")
+        site.put("https://app.example.com/img/b.png", "PNG", "image/png")
+        let dir = try download(site, #"<a href="docs.html">Docs</a><a href="plain.html">Plain</a>"#, "redirectedpage")
+        XCTAssertTrue(exists(dir, "guide/style.css"))
+        XCTAssertTrue(exists(dir, "guide/img/a.png"))
+        XCTAssertFalse(site.requested.contains("https://app.example.com/style.css"))
+        // Saved under the linked path, with relative refs made root-relative for that location.
+        XCTAssertEqual(
+            try String(contentsOf: dir.appendingPathComponent("docs.html"), encoding: .utf8),
+            #"<link rel=stylesheet href="/guide/style.css"><img src="/guide/img/a.png"><img src="/root.png">"#
+        )
+        // A page that was not redirected is left as served.
+        XCTAssertTrue(exists(dir, "img/b.png"))
+        XCTAssertEqual(try String(contentsOf: dir.appendingPathComponent("plain.html"), encoding: .utf8), #"<img src="img/b.png">"#)
+    }
 }

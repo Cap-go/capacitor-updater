@@ -148,8 +148,9 @@ declare module '@capacitor/cli' {
        * website that references more than 1,000 assets fails the update.
        *
        * The bundle version is `web-<first 12 hex of sha256(normalized website URL + "\n" + entry HTML bytes + one
-       * "\n" + relative path + "\0" + SHA-256 hex of the fetched bytes record per file written by the crawl, including
-       * index.html, sorted by UTF-8 bytes)>`. The normalized URL
+       * "\n" + relative path + "\0" + SHA-256 hex of the installed bytes record per file written by the crawl, including
+       * index.html, sorted by UTF-8 bytes)>`. Installed bytes are the file as written to the bundle, after same-origin URLs
+       * are rewritten to bundle paths (the entry HTML bytes part stays the fetched entry). The normalized URL
        * lowercases scheme and host, drops the default port, uses `/` for an empty path, keeps the query and drops the fragment.
        * A new version is applied immediately (like `directUpdate: 'always'`) when nothing defers it: an active delay
        * condition (`setMultiDelay`) or a splashscreen timeout during the check queues it for the next app background

@@ -99,8 +99,8 @@ extension WebsiteModeUpdater {
     struct WebsiteDownloadResult: Equatable {
         let fileCount: Int
         /// One record per written file (including `index.html` and every written path case variant):
-        /// `fileRecord(path:sha256:)` (relative path + NUL + SHA-256 hex of the fetched bytes), sorted by UTF-8 bytes.
-        /// Digests are taken before any rewrite; on-disk bytes differ only when a successful UTF-8 rewrite changes the file.
+        /// `fileRecord(path:sha256:)` (relative path + NUL + SHA-256 hex of the installed bytes, after the URL rewrite
+        /// pass), sorted by UTF-8 bytes.
         let fileDigests: [String]
     }
 }

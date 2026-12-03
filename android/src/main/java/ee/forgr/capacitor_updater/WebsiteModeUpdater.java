@@ -82,11 +82,15 @@ final class WebsiteModeUpdater {
      * Unquoted attribute values ({@code <script src=/main.js>}) are valid HTML: they end at whitespace or
      * {@code >} and are only matched in a well-formed start tag (tag name, then attributes made of name and
      * optional value), so script code such as {@code el.src=x} or {@code if (i<n) { const src = item.js }} is
-     * not taken for markup.
+     * not taken for markup. Like the HTML tokenizer, an unquoted value keeps {@code =}, {@code <}, quotes and backticks after its first
+     * character ({@code <script src=/main.js?rev=42>} loads {@code /main.js?rev=42}); a quote only opens a
+     * quoted value when it comes first.
      */
-    private static final String UNQUOTED_VALUE = "([^\\s\"'=<>`]+)";
+    private static final String UNQUOTED_VALUE_TEXT = "[^\\s\"'>][^\\s>]*";
+    private static final String UNQUOTED_VALUE = "(" + UNQUOTED_VALUE_TEXT + ")";
     /** Attributes of a start tag before the one matched; non-capturing so each pattern keeps one group. */
-    private static final String START_TAG_ATTRIBUTES = "(?:\\s+[\\w:.@-]+(?:\\s*=\\s*(?:\"[^\"]*\"|'[^']*'|[^\\s\"'=<>`]+))?)*?";
+    private static final String START_TAG_ATTRIBUTES =
+        "(?:\\s+[\\w:.@-]+(?:\\s*=\\s*(?:\"[^\"]*\"|'[^']*'|" + UNQUOTED_VALUE_TEXT + "))?)*?";
     private static final String[] MARKUP_PATTERNS = new String[] {
         "src\\s*=\\s*[\"']([^\"']+)[\"']",
         "<link\\b[^>]*?\\bhref\\s*=\\s*[\"']([^\"']+)[\"']",
@@ -127,12 +131,14 @@ final class WebsiteModeUpdater {
         Pattern.CASE_INSENSITIVE
     );
     /**
-     * First {@code <base href>} of an HTML document (see {@link #effectiveBaseUrl}). The value may be quoted
-     * (single or double) or unquoted ({@code <base href=/app/>}); an unquoted value ends at whitespace or {@code >}.
-     * Group 1 is the value in both forms: after a quote it runs to the next quote, otherwise to whitespace/quote/{@code >}.
+     * First {@code <base href>} of an HTML document (see {@link #effectiveBaseUrl}). Only the real {@code href}
+     * attribute counts (preceded by whitespace in a well-formed start tag, like {@link #START_TAG_ATTRIBUTES}), so
+     * {@code <base data-href="https://cdn.example/" href="/">} reads {@code /}. The value may be quoted (single or
+     * double, running to the matching quote) or unquoted ({@code <base href=/app/>}, ending at whitespace or
+     * {@code >}). Group 1 is the value in every form.
      */
     private static final Pattern BASE_HREF_PATTERN = Pattern.compile(
-        "<base\\b[^>]*?\\bhref\\s*=\\s*[\"']?((?<=[\"'])[^\"']+|(?<![\"'])[^\\s\"'>]+)",
+        "<base" + START_TAG_ATTRIBUTES + "\\s+href\\s*=\\s*[\"']?((?<=\")[^\"]+|(?<=')[^']+|(?<![\"'])" + UNQUOTED_VALUE_TEXT + ")",
         Pattern.CASE_INSENSITIVE
     );
     private static final Pattern PAGE_EXTENSION = Pattern.compile("\\.html?$", Pattern.CASE_INSENSITIVE);
@@ -746,9 +752,8 @@ final class WebsiteModeUpdater {
         final int fileCount;
         /**
          * One record per written file (including {@code index.html} and every written path case variant):
-         * {@link #fileRecord(String, String) relative path + NUL + SHA-256 hex} of the fetched bytes, sorted by
-         * UTF-8 bytes. Digests are taken before any rewrite; on-disk bytes differ only when a successful UTF-8
-         * rewrite changes the file.
+         * {@link #fileRecord(String, String) relative path + NUL + SHA-256 hex} of the installed bytes (after the
+         * URL rewrite pass), sorted by UTF-8 bytes.
          */
         final List<String> fileDigests;
 
@@ -779,7 +784,8 @@ final class WebsiteModeUpdater {
 
     /**
      * Deterministic bundle version: {@code web-}&lt;first 12 hex of sha256(normalized URL + "\n" + entry HTML +
-     * for each file record sorted by UTF-8 bytes: "\n" + relative path + NUL + sha256 hex of the fetched bytes)&gt;.
+     * for each file record sorted by UTF-8 bytes: "\n" + relative path + NUL + sha256 hex of the installed bytes)&gt;.
+     * The entry HTML is the fetched entry; installed bytes are those written after the URL rewrite pass.
      * Records cover every written file (index.html included), so renaming or moving a file changes the version
      * and the crawl order does not. The URL is part of the hash so moving the app to another domain also
      * produces a new version.
@@ -825,12 +831,26 @@ final class WebsiteModeUpdater {
         return fetchEntryHtml(websiteUrl, downloadBase, null);
     }
 
-    /** Same as {@link #fetchEntryHtml(URL, URL)}; throws {@link CancelledException} when {@code isCancelled} returns true first. */
+    /**
+     * Same as {@link #fetchEntryHtml(URL, URL)}; throws {@link CancelledException} when {@code isCancelled} returns true first.
+     * The entry is installed as the bundle's root {@code index.html} and its relative refs are resolved against the
+     * website URL, so a redirect that moves it to another directory ({@code /} to {@code /release/index.html}, where
+     * {@code ./main.js} means {@code /release/main.js}) is rejected. A redirect within the same directory
+     * ({@code /} to {@code /index.html}) is accepted.
+     */
     byte[] fetchEntryHtml(final URL websiteUrl, final URL downloadBase, final BooleanSupplier isCancelled) throws IOException {
         throwIfCancelled(isCancelled);
-        final FetchResponse response = this.fetcher.fetch(rebase(websiteUrl, downloadBase), true, this.maxAssetBytes);
+        final URL transportUrl = rebase(websiteUrl, downloadBase);
+        final FetchResponse response = this.fetcher.fetch(transportUrl, true, this.maxAssetBytes);
         if (!response.isSuccess()) {
             throw new IOException("HTTP " + response.statusCode + " while fetching website entry");
+        }
+        if (!isSameDirectory(transportUrl, response.finalUrl)) {
+            throw new IOException(
+                "Website entry redirected to another directory (" +
+                    response.finalUrl.getPath() +
+                    "): set website_url to the final entry URL"
+            );
         }
         if (response.data.length == 0) {
             throw new IOException("Website entry is empty");
@@ -839,6 +859,22 @@ final class WebsiteModeUpdater {
             throw new IOException("Asset too large");
         }
         return response.data;
+    }
+
+    /**
+     * True when {@code finalUrl} (null when not redirected) is on the origin of {@code url} and in the same directory
+     * (path up to its last {@code /}), so relative refs resolve the same against both. Query and file name may differ.
+     */
+    static boolean isSameDirectory(final URL url, final URL finalUrl) {
+        if (finalUrl == null) {
+            return true;
+        }
+        return isSameOrigin(url, finalUrl) && directoryOf(url).equals(directoryOf(finalUrl));
+    }
+
+    private static String directoryOf(final URL url) {
+        final String path = url.getPath() == null || url.getPath().isEmpty() ? "/" : url.getPath();
+        return path.substring(0, path.lastIndexOf('/') + 1);
     }
 
     /** One file saved by the crawl. */
@@ -931,7 +967,7 @@ final class WebsiteModeUpdater {
         save(entryHtml, new File(targetDir, "index.html"), targetDir);
         // Keyed by lowercased path to detect case collisions (case-insensitive file systems).
         final Map<String, SavedFile> saved = new HashMap<>();
-        // Exact written path (case kept) to the SHA-256 of its fetched bytes.
+        // Exact written path (case kept) to the SHA-256 of its bytes (fetched, then installed once rewritten).
         final Map<String, String> writtenPaths = new LinkedHashMap<>();
         final List<TextFile> textFiles = new ArrayList<>();
         saved.put("index.html", new SavedFile("index.html", websiteUrl, sha256Hex(entryHtml)));
@@ -1074,10 +1110,12 @@ final class WebsiteModeUpdater {
                     enqueue(child, queue, queued);
                 });
             } else if (isPage(asset.url)) {
+                // Links point to the requested path, so a redirected page is saved there: its refs resolve against
+                // the URL that served it and saved relative ones become root-relative (like a redirected stylesheet).
                 final String text = new String(response.data, StandardCharsets.UTF_8);
-                final URL pageBase = effectiveBaseUrl(text, asset.url, websiteUrl);
-                if (!hasForeignBase(text, asset.url, websiteUrl)) {
-                    textFiles.add(new TextFile(relativePath, pageBase, false));
+                final URL pageBase = effectiveBaseUrl(text, contentUrl, websiteUrl);
+                if (!hasForeignBase(text, contentUrl, websiteUrl)) {
+                    textFiles.add(new TextFile(relativePath, pageBase, false, relocated));
                 }
                 discoverMarkupAssets(stripHtmlComments(text), pageBase, websiteUrl, false, enqueueAsset);
             }
@@ -1120,6 +1158,13 @@ final class WebsiteModeUpdater {
                 : rewriteAbsoluteAssetUrls(text, textFile.baseUrl, websiteUrl, isSaved, textFile.relocated);
             if (!rewritten.equals(text)) {
                 save(rewritten.getBytes(StandardCharsets.UTF_8), file, targetDir);
+            }
+        }
+        // The version covers the installed bytes: a rewritten file is hashed as written, so a change in how files
+        // are rewritten produces a new version while an identical crawl produces the same one.
+        for (TextFile textFile : textFiles) {
+            if (writtenPaths.containsKey(textFile.path)) {
+                writtenPaths.put(textFile.path, sha256Hex(readFile(new File(targetDir, textFile.path))));
             }
         }
         final List<String> records = new ArrayList<>();
@@ -1550,7 +1595,8 @@ final class WebsiteModeUpdater {
     /**
      * HTML text with every {@code <!-- ... -->} comment replaced by a space, so commented-out tags are not
      * discovered (a stale {@code <!-- <script src="/old.js"> -->} would otherwise become a required asset that
-     * 404s on every check). An unterminated {@code <!--} comments out the rest of the document, as in a browser;
+     * 404s on every check). A comment ends at the first {@code -->} or {@code --!>} (the HTML parser accepts both);
+     * an unterminated {@code <!--} comments out the rest of the document, as in a browser;
      * {@code <!-->} and {@code <!--->} are complete empty comments (abrupt closing), so markup after them is kept.
      * Comment markers are only recognized in markup: inside a tag (quoted attribute values) or a raw text element
      * such as {@code <script>} they are text, like the HTML parser treats them.
@@ -1585,11 +1631,12 @@ final class WebsiteModeUpdater {
                     i += 6;
                     continue;
                 }
-                final int end = html.indexOf("-->", i + 4);
+                // A comment ends at the first "-->" or "--!>" (both close it for the HTML parser).
+                final int end = commentEnd(html, i + 4);
                 if (end < 0) {
                     break;
                 }
-                i = end + 3;
+                i = end;
                 continue;
             }
             final char next = html.charAt(i + 1);
@@ -1615,6 +1662,21 @@ final class WebsiteModeUpdater {
             }
         }
         return out.toString();
+    }
+
+    /** Index just past the first {@code -->} or {@code --!>} at or after {@code from}, or -1 when the comment is unterminated. */
+    private static int commentEnd(final String html, final int from) {
+        int at = html.indexOf("--", from);
+        while (at >= 0) {
+            if (html.startsWith(">", at + 2)) {
+                return at + 3;
+            }
+            if (html.startsWith("!>", at + 2)) {
+                return at + 4;
+            }
+            at = html.indexOf("--", at + 1);
+        }
+        return -1;
     }
 
     private static final Pattern RAW_TEXT_START_TAG = Pattern.compile(
