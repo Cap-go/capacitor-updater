@@ -756,9 +756,13 @@ final class NetworkTransportTests: XCTestCase {
         let observed = expectation(description: "hop ran")
         let lock = NSLock()
         var hopClass: DispatchQoS.QoSClass = .unspecified
-        DispatchQueue.global(qos: .userInitiated).async {
+        // Private serial queues: unlike the global ones they get a thread even when earlier tests
+        // left the shared worker pool full of blocked waits, so the hop cannot starve here.
+        let caller = DispatchQueue(label: "test.network-hop.caller", qos: .userInitiated)
+        let completionSource = DispatchQueue(label: "test.network-hop.source", qos: .utility)
+        caller.async {
             let responseQueue = updater.networkResponseQueue()
-            DispatchQueue.global(qos: .utility).async {
+            completionSource.async {
                 responseQueue.async {
                     lock.lock()
                     hopClass = DispatchQoS.QoSClass(rawValue: qos_class_self()) ?? .unspecified
