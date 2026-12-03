@@ -7,6 +7,10 @@
 #   ios-ci-bootstrap.sh wait [seconds]   Wait until the bootstrap finishes (default 300s).
 set -Eeuo pipefail
 
+# Maestro probes the Android SDK on every run, even with `-p ios`: it starts avdmanager several
+# times through ANDROID_HOME and friends, which costs tens of seconds per call on CI runners.
+unset ANDROID_HOME ANDROID_SDK_ROOT ANDROID_SDK_HOME ANDROID_SDK ANDROID
+
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 STATE_DIR="${CAPGO_MAESTRO_IOS_BOOTSTRAP_DIR:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}/capgo-maestro-ios-bootstrap}"
 STATUS_FILE="$STATE_DIR/status"
@@ -57,6 +61,16 @@ run_bootstrap() {
   unset GITHUB_PATH GITHUB_ENV
   trap 'echo "failed:$CURRENT_STAGE" > "$STATUS_FILE.tmp" && mv "$STATUS_FILE.tmp" "$STATUS_FILE"' ERR
 
+  # The Maestro install does not need the simulator, so it runs while the simulator boots.
+  local install_log="$STATE_DIR/maestro-install.log"
+  local install_pid=""
+  local install_started="$SECONDS"
+  (
+    trap - ERR
+    run_with_timeout "$INSTALL_TIMEOUT_SECONDS" "$ROOT_DIR/scripts/ci/install-maestro.sh"
+  ) > "$install_log" 2>&1 &
+  install_pid=$!
+
   stage_started "simulator boot"
   xcrun simctl boot "$simulator_id" >/dev/null 2>&1 || true
   run_with_timeout "$BOOT_TIMEOUT_SECONDS" xcrun simctl bootstatus "$simulator_id" -b >/dev/null
@@ -64,7 +78,12 @@ run_bootstrap() {
   stage_done
 
   stage_started "maestro install"
-  run_with_timeout "$INSTALL_TIMEOUT_SECONDS" "$ROOT_DIR/scripts/ci/install-maestro.sh"
+  if ! wait "$install_pid"; then
+    cat "$install_log"
+    false
+  fi
+  cat "$install_log"
+  echo "[bootstrap] maestro install: finished $((SECONDS - install_started))s after it started in parallel"
   stage_done
 
   stage_started "maestro driver"
