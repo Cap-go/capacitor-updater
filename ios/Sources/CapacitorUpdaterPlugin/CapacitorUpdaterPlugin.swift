@@ -2468,7 +2468,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     private func leavePreviewSessionWithoutReload(keepPreviewGuard: Bool = false) -> Bool {
-        guard let previewFallbackBundle = self.resolvePreviewFallbackBundle(reason: "preview deeplink launch") else {
+        // Launch-time routing: the startup version floor runs afterwards and reports a below-native fallback.
+        guard let previewFallbackBundle = self.resolvePreviewFallbackBundle(
+            reason: "preview deeplink launch",
+            enforceVersionFloor: false
+        ) else {
             return false
         }
         guard self.implementation.stagePreviewFallbackReload(bundle: previewFallbackBundle) else {
@@ -2547,15 +2551,19 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return false
     }
 
-    private func resolvePreviewFallbackBundle(reason: String) -> BundleInfo? {
+    private func resolvePreviewFallbackBundle(reason: String, enforceVersionFloor: Bool = true) -> BundleInfo? {
         let fallback = self.implementation.getPreviewFallbackBundle()
-        if let fallback, !fallback.isErrorStatus(), self.implementation.canSet(bundle: fallback) {
+        let usable = fallback.map { !$0.isErrorStatus() && self.implementation.canSet(bundle: $0) } ?? false
+        // A native upgrade during preview can leave the fallback below the version floor; never reactivate it.
+        if let fallback, usable, !enforceVersionFloor || self.previewFallbackMeetsVersionFloor(fallback) {
             return fallback
         }
 
         if let fallback {
             if fallback.isErrorStatus() {
                 logger.warn("Preview fallback bundle is in error state for \(reason). Falling back to builtin bundle.")
+            } else if usable {
+                logger.warn("Preview fallback bundle is below the native version for \(reason). Falling back to builtin bundle.")
             } else {
                 logger.warn("Preview fallback bundle is not installable for \(reason). Falling back to builtin bundle.")
             }
@@ -2570,6 +2578,13 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
         logger.error("Builtin bundle is not available to leave preview for \(reason)")
         return nil
+    }
+
+    func previewFallbackMeetsVersionFloor(_ fallback: BundleInfo) -> Bool {
+        if fallback.isBuiltin() {
+            return true
+        }
+        return (try? self.implementation.requireVersionNotBelowBuiltin(fallback.getVersionName())) != nil
     }
 
     private func endPreviewSession(keepPreviewGuard: Bool = false) {

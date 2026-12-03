@@ -4400,7 +4400,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
     }
 
     private boolean leavePreviewSessionWithoutReload(final boolean keepPreviewGuard) {
-        final BundleInfo previewFallbackBundle = this.resolvePreviewFallbackBundle("preview deeplink launch");
+        // Launch-time routing: the startup version floor runs afterwards and reports a below-native fallback.
+        final BundleInfo previewFallbackBundle = this.resolvePreviewFallbackBundle("preview deeplink launch", false);
         if (previewFallbackBundle == null) {
             return false;
         }
@@ -4453,8 +4454,15 @@ public class CapacitorUpdaterPlugin extends Plugin {
     }
 
     private BundleInfo resolvePreviewFallbackBundle(final String reason) {
+        return this.resolvePreviewFallbackBundle(reason, true);
+    }
+
+    private BundleInfo resolvePreviewFallbackBundle(final String reason, final boolean enforceVersionFloor) {
         final BundleInfo fallback = this.implementation.getPreviewFallbackBundle();
-        if (fallback != null && !fallback.isErrorStatus() && this.implementation.canSet(fallback)) {
+        final boolean usable = fallback != null && !fallback.isErrorStatus() && this.implementation.canSet(fallback);
+        // A native upgrade during preview can leave the fallback below the version floor; never reactivate it.
+        final boolean meetsFloor = usable && (!enforceVersionFloor || this.previewFallbackMeetsVersionFloor(fallback));
+        if (meetsFloor) {
             return fallback;
         }
 
@@ -4462,6 +4470,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
             logger.warn("No preview fallback bundle available for " + reason + ". Falling back to builtin bundle.");
         } else if (fallback.isErrorStatus()) {
             logger.warn("Preview fallback bundle is in error state for " + reason + ". Falling back to builtin bundle.");
+        } else if (usable) {
+            logger.warn("Preview fallback bundle is below the native version for " + reason + ". Falling back to builtin bundle.");
         } else {
             logger.warn("Preview fallback bundle is not installable for " + reason + ". Falling back to builtin bundle.");
         }
@@ -4473,6 +4483,18 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
         logger.error("Builtin bundle is not available to leave preview for " + reason);
         return null;
+    }
+
+    boolean previewFallbackMeetsVersionFloor(final BundleInfo fallback) {
+        if (fallback.isBuiltin()) {
+            return true;
+        }
+        try {
+            this.implementation.requireVersionNotBelowBuiltin(fallback.getVersionName());
+            return true;
+        } catch (IOException e) {
+            return false;
+        }
     }
 
     private void endPreviewSession() {

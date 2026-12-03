@@ -332,6 +332,21 @@ function handleControlFault(requestUrl) {
   return jsonResponse(getScenarioStatePayload(scenario));
 }
 
+// Starts a fresh retry window for the iOS startup guard without resetting the scenario or its faults.
+function handleControlClearReleaseOffers(requestUrl) {
+  const scenario = getScenarioFromRequest(requestUrl);
+
+  if (scenario instanceof Response) {
+    return scenario;
+  }
+
+  const debugState = scenarioDebugState.get(scenario.id);
+  if (debugState) {
+    debugState.releaseOffers = 0;
+  }
+  return jsonResponse(getScenarioStatePayload(scenario));
+}
+
 function handleControlState(requestUrl) {
   const scenario = getScenarioFromRequest(requestUrl);
 
@@ -886,6 +901,10 @@ async function handleExactRoute(request, requestUrl, method, pathname) {
     'POST /api/control/fault': async () => {
       logRequest(requestUrl, method);
       return handleControlFault(requestUrl);
+    },
+    'POST /api/control/clear-release-offers': async () => {
+      logRequest(requestUrl, method);
+      return handleControlClearReleaseOffers(requestUrl);
     },
     'GET /api/control/state': async () => {
       logRequest(requestUrl, method);

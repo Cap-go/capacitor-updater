@@ -109,6 +109,24 @@ public class HttpsOnlyBuiltinMinimumTest {
 
     // --- builtinMinimum ---
 
+    /** A native upgrade during preview must not let leaving preview reactivate a fallback below the new floor. */
+    @Test
+    public void previewFallbackBelowNativeFloorIsNotReactivated() {
+        StatsCapturingUpdater updater = new StatsCapturingUpdater();
+        updater.versionBuild = "2.0.0";
+        CapacitorUpdaterPlugin plugin = new CapacitorUpdaterPlugin();
+        plugin.implementation = updater;
+        assertFalse(plugin.previewFallbackMeetsVersionFloor(new BundleInfo("fallback01", "1.9.9", BundleStatus.SUCCESS, new Date(), "c")));
+        assertTrue(plugin.previewFallbackMeetsVersionFloor(new BundleInfo("fallback02", "2.0.0", BundleStatus.SUCCESS, new Date(), "c")));
+        assertTrue(
+            plugin.previewFallbackMeetsVersionFloor(
+                new BundleInfo(BundleInfo.ID_BUILTIN, "builtin", BundleStatus.SUCCESS, BundleInfo.DOWNLOADED_BUILTIN, "builtin")
+            )
+        );
+        updater.builtinMinimum = false;
+        assertTrue(plugin.previewFallbackMeetsVersionFloor(new BundleInfo("fallback01", "1.9.9", BundleStatus.SUCCESS, new Date(), "c")));
+    }
+
     @Test
     public void builtinMinimumAcceptsEqualOrHigher() throws Exception {
         StatsCapturingUpdater updater = new StatsCapturingUpdater();

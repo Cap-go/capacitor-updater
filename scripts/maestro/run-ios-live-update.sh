@@ -463,6 +463,10 @@ run_flow() {
     output_file="$flow_results_dir/console.log"
 
     echo "Running iOS Maestro flow: ${label} (attempt ${attempt}/${MAESTRO_TEST_RETRIES})"
+    # The startup guard must only see release offers made during this attempt, not before a reinstall.
+    if [[ -n "${release_offers_scenario:-}" ]]; then
+      control_server clear-release-offers "$release_offers_scenario" || return 1
+    fi
 
     set +e
     if ((${#maestro_args[@]} > 0)); then
@@ -614,6 +618,8 @@ run_startup_update_assert() {
     'Last completed download: none' \
     "No need update event: $builtin_version")"
 
+  # Read by run_flow (dynamic scope): each attempt starts with no recorded release offers.
+  local release_offers_scenario="$scenario_id"
   run_flow \
     "${scenario_id}-first-release" \
     "$ROOT_DIR/.maestro/ios/live-update-startup.yaml" \

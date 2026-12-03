@@ -104,6 +104,22 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
 
     // MARK: - builtinMinimum
 
+    /// A native upgrade during preview must not let leaving preview reactivate a fallback below the new floor.
+    func testPreviewFallbackBelowNativeFloorIsNotReactivated() {
+        let updater = makeUpdater()
+        updater.versionBuild = "2.0.0"
+        let plugin = CapacitorUpdaterPlugin()
+        plugin.implementation = updater
+        let fallback = { (version: String) in
+            BundleInfo(id: UUID().uuidString, version: version, status: .SUCCESS, downloaded: Date(), checksum: "abc")
+        }
+        XCTAssertFalse(plugin.previewFallbackMeetsVersionFloor(fallback("1.9.9")))
+        XCTAssertTrue(plugin.previewFallbackMeetsVersionFloor(fallback("2.0.0")))
+        XCTAssertTrue(plugin.previewFallbackMeetsVersionFloor(updater.getBundleInfo(id: BundleInfo.ID_BUILTIN)))
+        updater.builtinMinimum = false
+        XCTAssertTrue(plugin.previewFallbackMeetsVersionFloor(fallback("1.9.9")))
+    }
+
     func testBuiltinMinimumRejectsVersionBelowNative() throws {
         let updater = makeUpdater()
         updater.builtinMinimum = true

@@ -85,6 +85,9 @@ try {
     (await (await request(`/api/control/state?scenario=${scenario}`)).json()).debug.releaseOffers;
   assert.equal(await releaseOffers('edge-deferred'), 2);
   assert.equal(await releaseOffers('manual-manifest'), 1);
+  await request('/api/control/clear-release-offers?scenario=manual-manifest', { method: 'POST' });
+  assert.equal(await releaseOffers('manual-manifest'), 0);
+  assert.equal(await releaseOffers('edge-deferred'), 2, 'Clearing offers is per scenario');
   await request('/api/control/reset?scenario=edge-deferred', { method: 'POST' });
   assert.equal(await releaseOffers('edge-deferred'), 0);
   await request('/api/control/fault?scenario=edge-deferred&target=update&mode=http-500', { method: 'POST' });

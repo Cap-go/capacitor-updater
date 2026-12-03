@@ -287,7 +287,11 @@ for (const scenario of environments.keys()) {
 // The CI wrapper kills the whole Maestro run at CAPGO_MAESTRO_TIMEOUT_SECONDS. Keep the summed wait bounds of the
 // longest path under it, leaving at least a minute for driver startup and app launches.
 const workflow = readFileSync(new URL('../../.github/workflows/test.yml', import.meta.url), 'utf8');
-const liveUpdateJob = workflow.slice(workflow.indexOf('\n  maestro_ios_live_update:'));
+const jobStart = workflow.indexOf('\n  maestro_ios_live_update:');
+assert.ok(jobStart >= 0, 'test.yml must define maestro_ios_live_update');
+// Stop at the next top-level job so a later job's timeout cannot satisfy this check.
+const nextJob = workflow.slice(jobStart + 1).search(/\n {2}[\w-]+:\n/);
+const liveUpdateJob = workflow.slice(jobStart, nextJob < 0 ? undefined : jobStart + 1 + nextJob);
 const wrapperSeconds = Number(/CAPGO_MAESTRO_TIMEOUT_SECONDS=(\d+)/.exec(liveUpdateJob)?.[1]);
 assert.ok(wrapperSeconds > 0, 'maestro_ios_live_update must set CAPGO_MAESTRO_TIMEOUT_SECONDS');
 assert.ok(

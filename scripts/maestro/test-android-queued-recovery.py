@@ -307,6 +307,13 @@ wait_for_ui_state_with_timeout scan 10 'never shown' || true
         """The scan window ends at 10 s; a caller deadline at 100 s still leaves the dump time to run."""
         self.assertEqual(self.run_timeout_dump_case(100), 'DUMP 20')
 
+    def test_opt_in_timeout_dump_is_capped_by_a_near_caller_deadline(self):
+        """A caller deadline at 25 s leaves the dump less than the ordinary 20 s ADB timeout.
+
+        The scan stops at 9 s (its last sleep keeps one second in hand), so the dump gets 25 - 9 - 1 = 15 s.
+        """
+        self.assertEqual(self.run_timeout_dump_case(25), 'DUMP 15')
+
     def test_opt_in_timeout_dump_skips_expired_recovery_budget(self):
         """The dump cannot extend a caller deadline that the scan already used up."""
         self.assertEqual(self.run_timeout_dump_case(5), 'DUMP skipped')
