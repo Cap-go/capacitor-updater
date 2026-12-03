@@ -154,7 +154,10 @@ declare module '@capacitor/cli' {
        * A new version is applied immediately (like `directUpdate: 'always'`) when nothing defers it: an active delay
        * condition (`setMultiDelay`) or a splashscreen timeout during the check queues it for the next app background
        * instead, and `autoUpdate: "onlyDownload"` only downloads it (an `updateAvailable` event is emitted and the app
-       * decides when to call `set()`). A preview session is never replaced. The website does not need to call `notifyAppReady()`: with
+       * decides when to call `set()`). A preview session is never replaced. During the crawl, `download` events report
+       * a reserved bundle id with an empty version (the version is only known once every file is fetched); a successful crawl
+       * ends them at 100, and `downloadComplete` names the installable bundle, which is an already cached bundle when the
+       * site did not change since it was downloaded. The website does not need to call `notifyAppReady()`: with
        * `websiteAutoNotifyReady` (default `true`) the plugin calls it once the page loaded and shows content. If the
        * bundle is not marked ready within `appReadyTimeout` (failed or blank load), the plugin rolls back to the
        * previous bundle and skips that `web-*` version for 24 hours.

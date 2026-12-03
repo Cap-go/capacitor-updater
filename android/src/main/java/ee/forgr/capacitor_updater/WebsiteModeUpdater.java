@@ -558,8 +558,13 @@ final class WebsiteModeUpdater {
         "for(var n=e;n&&n.nodeType===1;n=n.parentElement){var c=window.getComputedStyle(n);" +
         "if(c.display==='none'||parseFloat(c.opacity)===0){return false;}if(n===document.documentElement){break;}}" +
         "return true;}" +
+        // Text only counts when its parent element is shown: innerText would include text under an ancestor at
+        // opacity 0 (an app shell that never faded in because its JS failed).
         "function hasContent(){var b=document.body;if(!b){return false;}" +
-        "if(String(b.innerText||'').trim().length>0){return true;}" +
+        "var w=document.createTreeWalker(b,NodeFilter.SHOW_TEXT,null,false),t;" +
+        "while((t=w.nextNode())){var p=t.parentElement||t.parentNode;" +
+        "if(p&&p.nodeType===1&&!/^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE)$/i.test(p.nodeName)&&" +
+        "String(t.nodeValue||'').trim().length>0&&shown(p)){return true;}}" +
         "var els=b.querySelectorAll('img,svg,canvas,video,picture,iframe,input,button,textarea,select');" +
         "for(var i=0;i<els.length;i++){if(shown(els[i])){return true;}}return false;}" +
         "function tick(){try{var cap=window.Capacitor;var p=cap&&cap.Plugins&&cap.Plugins.CapacitorUpdater;" +
@@ -801,7 +806,7 @@ final class WebsiteModeUpdater {
         final Set<String> queued = new HashSet<>();
         final Map<String, List<URL>> requiredReferences = new LinkedHashMap<>();
         final AssetSink enqueueAsset = (asset) -> enqueue(asset, queue, queued);
-        discoverMarkupAssets(entryText, entryBase, websiteUrl, true, enqueueAsset);
+        discoverMarkupAssets(stripHtmlComments(entryText), entryBase, websiteUrl, true, enqueueAsset);
 
         int processed = 0;
         int lastPercent = 0;
@@ -915,7 +920,7 @@ final class WebsiteModeUpdater {
                 final String text = new String(response.data, StandardCharsets.UTF_8);
                 final URL pageBase = effectiveBaseUrl(text, asset.url, websiteUrl);
                 textFiles.add(new TextFile(relativePath, pageBase, false));
-                discoverMarkupAssets(text, pageBase, websiteUrl, false, enqueueAsset);
+                discoverMarkupAssets(stripHtmlComments(text), pageBase, websiteUrl, false, enqueueAsset);
             }
         }
 
@@ -1220,6 +1225,34 @@ final class WebsiteModeUpdater {
     }
 
     /**
+     * HTML text with every {@code <!-- ... -->} comment replaced by a space, so commented-out tags are not
+     * discovered (a stale {@code <!-- <script src="/old.js"> -->} would otherwise become a required asset that
+     * 404s on every check). An unterminated {@code <!--} comments out the rest of the document, as in a browser.
+     * Only used for HTML discovery: CSS/JS discovery and the rewrite pass see the original text.
+     */
+    static String stripHtmlComments(final String html) {
+        if (html == null || !html.contains("<!--")) {
+            return html;
+        }
+        final StringBuilder out = new StringBuilder(html.length());
+        int from = 0;
+        while (true) {
+            final int start = html.indexOf("<!--", from);
+            if (start < 0) {
+                out.append(html, from, html.length());
+                break;
+            }
+            out.append(html, from, start).append(' ');
+            final int end = html.indexOf("-->", start + 4);
+            if (end < 0) {
+                break;
+            }
+            from = end + 3;
+        }
+        return out.toString();
+    }
+
+    /**
      * Base URL relative refs of an HTML document resolve against: its first {@code <base href>} when it is on the
      * website origin, otherwise the document URL. A cross-origin base is ignored so it can never make the crawler
      * fetch from another origin.
@@ -1228,7 +1261,8 @@ final class WebsiteModeUpdater {
         if (html == null) {
             return documentUrl;
         }
-        final Matcher matcher = BASE_HREF_PATTERN.matcher(html);
+        // A commented-out <base> is ignored by the browser, so it must not move relative refs either.
+        final Matcher matcher = BASE_HREF_PATTERN.matcher(stripHtmlComments(html));
         if (!matcher.find()) {
             return documentUrl;
         }
@@ -1380,8 +1414,15 @@ final class WebsiteModeUpdater {
                 bytes.write((hi << 4) | lo);
                 i += 2;
             } else {
-                final byte[] encoded = String.valueOf(c).getBytes(StandardCharsets.UTF_8);
+                // Copy the whole run of literal text up to the next '%' at once, so a surrogate pair (emoji)
+                // is encoded as one code point instead of two unpaired halves ('?').
+                int end = raw.indexOf('%', i);
+                if (end < 0) {
+                    end = raw.length();
+                }
+                final byte[] encoded = raw.substring(i, end).getBytes(StandardCharsets.UTF_8);
                 bytes.write(encoded, 0, encoded.length);
+                i = end - 1;
             }
         }
         try {

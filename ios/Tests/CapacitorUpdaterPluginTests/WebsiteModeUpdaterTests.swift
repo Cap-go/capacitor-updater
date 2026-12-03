@@ -742,8 +742,13 @@ final class WebsiteModeUpdaterTests: XCTestCase {
         XCTAssertTrue(script.contains("document.readyState==='complete'&&hasContent()&&call"))
         XCTAssertTrue(script.contains("cap.nativePromise('CapacitorUpdater','notifyAppReady',{})"))
         XCTAssertFalse(script.contains("\n"))
-        // Visible text still counts; media and form elements only count when rendered.
-        XCTAssertTrue(script.contains("String(b.innerText||'').trim().length>0"))
+        // Text only counts when its parent element is rendered (innerText includes text under an opacity:0 shell).
+        XCTAssertFalse(script.contains("innerText"))
+        XCTAssertTrue(script.contains("document.createTreeWalker(b,NodeFilter.SHOW_TEXT,null,false)"))
+        XCTAssertTrue(script.contains("var p=t.parentElement||t.parentNode;"))
+        XCTAssertTrue(script.contains("!/^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE)$/i.test(p.nodeName)"))
+        XCTAssertTrue(script.contains("String(t.nodeValue||'').trim().length>0&&shown(p)){return true;}"))
+        // Media and form elements only count when rendered.
         XCTAssertTrue(script.contains("getBoundingClientRect()"))
         XCTAssertTrue(script.contains("if(s.visibility==='hidden'||s.visibility==='collapse'){return false;}"))
         // display:none and opacity 0 are checked on the element and every ancestor (opacity is not inherited).
@@ -753,6 +758,42 @@ final class WebsiteModeUpdaterTests: XCTestCase {
         XCTAssertTrue(script.contains("if(!(r.width>0&&r.height>0)){return false;}"))
         XCTAssertTrue(script.contains("if(shown(els[i])){return true;}"))
         XCTAssertFalse(script.contains("return !!b.querySelector("))
+    }
+
+    // MARK: - HTML comments
+
+    func testStripHtmlComments() {
+        XCTAssertEqual(WebsiteModeUpdater.stripHtmlComments("a<!-- x -->b"), "a b")
+        XCTAssertEqual(WebsiteModeUpdater.stripHtmlComments("a<!--\n<script src=\"/x.js\"></script>\n-->b<!--c-->d"), "a b d")
+        // An unterminated comment comments out the rest of the document.
+        XCTAssertEqual(WebsiteModeUpdater.stripHtmlComments("a<!-- <script src=\"/x.js\">"), "a ")
+        XCTAssertEqual(WebsiteModeUpdater.stripHtmlComments("no comment"), "no comment")
+    }
+
+    func testCommentedOutAssetsAreNotDiscoveredOrRequired() throws {
+        let site = FakeSite()
+        let html = "<!-- <script src=\"/old.js\"></script>\n<link rel=stylesheet href=\"/old.css\"> -->" +
+            "<script src=\"/app.js\"></script><!-- <a href=\"/old.html\">x</a> --><a href=\"/about.html\">a</a>"
+        // /old.js, /old.css and /old.html 404 (FakeSite default); the crawl must not request or require them.
+        site.put("https://app.example.com/app.js", "console.log(1)", "application/javascript")
+        site.put("https://app.example.com/about.html", "<!--<script src=\"/gone.js\"></script>--><img src=\"/a.png\">", "text/html")
+        site.put("https://app.example.com/a.png", "PNG", "image/png")
+        let dir = tempRoot.appendingPathComponent("comments", isDirectory: true)
+        try makeUpdater(site).downloadWebsite(
+            entryHtml: Data(html.utf8),
+            websiteUrl: URL(string: "https://app.example.com/")!,
+            downloadBase: nil,
+            targetDir: dir
+        )
+        XCTAssertTrue(site.requested.contains("https://app.example.com/app.js"))
+        XCTAssertTrue(site.requested.contains("https://app.example.com/a.png"))
+        for stale in ["old.js", "old.css", "old.html", "gone.js"] {
+            XCTAssertFalse(site.requested.contains("https://app.example.com/\(stale)"), stale)
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dir.appendingPathComponent("app.js").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dir.appendingPathComponent("a.png").path))
+        // The rewrite pass leaves the comment in the saved HTML.
+        XCTAssertTrue(try String(contentsOf: dir.appendingPathComponent("index.html"), encoding: .utf8).contains("<!-- <script src=\"/old.js\">"))
     }
 
     // MARK: - Gaps ported from the website updater
@@ -851,6 +892,9 @@ final class WebsiteModeUpdaterTests: XCTestCase {
         }
         XCTAssertEqual(base("<html><img src=a.png></html>"), "https://app.example.com/")
         XCTAssertEqual(base(#"<head><base href="/static/"></head>"#), "https://app.example.com/static/")
+        // A commented-out base is ignored, like the browser does.
+        XCTAssertEqual(base(#"<head><!-- <base href="/old/"> --><base href="/static/"></head>"#), "https://app.example.com/static/")
+        XCTAssertEqual(base(#"<head><!-- <base href="/old/"> --></head>"#), "https://app.example.com/")
         XCTAssertEqual(base("<BASE target=_self HREF='https://app.example.com/v2/#x'>"), "https://app.example.com/v2/")
         // Another origin (or a scheme downgrade) is ignored: the crawler never fetches from it.
         XCTAssertEqual(base(#"<base href="https://cdn.evil.com/">"#), "https://app.example.com/")
@@ -1057,6 +1101,13 @@ final class WebsiteModeUpdaterTests: XCTestCase {
         // '+' is not a space in a path; valid escapes in the same segment still decode.
         XCTAssertEqual(try WebsiteModeUpdater.localPath(for: URL(string: "https://app.example.com/a+b%20c.js")!), "a+b c.js")
         XCTAssertEqual(try WebsiteModeUpdater.localPath(for: URL(string: "https://app.example.com/caf%C3%A9.js")!), "caf\u{e9}.js")
+        // Supplementary characters (emoji) survive next to an escape; Android must decode them the same way.
+        XCTAssertEqual(try WebsiteModeUpdater.localPath(for: URL(string: "https://app.example.com/%F0%9F%98%80%20a.png")!), "\u{1F600} a.png")
+        XCTAssertEqual(try WebsiteModeUpdater.localPath(for: URL(string: "https://app.example.com/%F0%9F%98%81%20a.png")!), "\u{1F601} a.png")
+        // The per-segment decoder itself (Android percentDecodeOrRaw is asserted against these same strings).
+        XCTAssertEqual("\u{1F600}%20a.png".removingPercentEncoding, "\u{1F600} a.png")
+        XCTAssertEqual("\u{1F601}%20a.png".removingPercentEncoding, "\u{1F601} a.png")
+        XCTAssertEqual("a%20\u{1F600}b%C3%A9".removingPercentEncoding, "a \u{1F600}b\u{e9}")
         XCTAssertThrowsError(try WebsiteModeUpdater.localPath(for: URL(string: "https://app.example.com/a/%2e%2e/%FF.js")!))
     }
 

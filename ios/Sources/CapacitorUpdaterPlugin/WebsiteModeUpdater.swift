@@ -189,6 +189,8 @@ final class WebsiteModeUpdater {
     /// document is complete and shows content. A blank page never calls it, so the rollback still runs.
     /// Media and form elements only count when rendered: in the DOM but hidden (zero size, visibility
     /// hidden/collapse on the element, display:none or opacity 0 on it or any ancestor) is still a blank page.
+    /// Text only counts when its parent element is shown: innerText would include text under an ancestor at
+    /// opacity 0 (an app shell that never faded in because its JS failed).
     static let autoReadyScript = """
     (function(){\
     if(window.__capgoWebsiteAutoReady){return;}\
@@ -200,7 +202,10 @@ final class WebsiteModeUpdater {
     if(c.display==='none'||parseFloat(c.opacity)===0){return false;}if(n===document.documentElement){break;}}\
     return true;}\
     function hasContent(){var b=document.body;if(!b){return false;}\
-    if(String(b.innerText||'').trim().length>0){return true;}\
+    var w=document.createTreeWalker(b,NodeFilter.SHOW_TEXT,null,false),t;\
+    while((t=w.nextNode())){var p=t.parentElement||t.parentNode;\
+    if(p&&p.nodeType===1&&!/^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE)$/i.test(p.nodeName)&&\
+    String(t.nodeValue||'').trim().length>0&&shown(p)){return true;}}\
     var els=b.querySelectorAll('img,svg,canvas,video,picture,iframe,input,button,textarea,select');\
     for(var i=0;i<els.length;i++){if(shown(els[i])){return true;}}return false;}\
     function tick(){try{var cap=window.Capacitor;var p=cap&&cap.Plugins&&cap.Plugins.CapacitorUpdater;\
@@ -398,7 +403,8 @@ final class WebsiteModeUpdater {
         // Relative refs of an HTML document resolve against its same-origin <base href>, if any.
         let entryBase = Self.effectiveBaseUrl(entryText, documentUrl: websiteUrl, rootUrl: websiteUrl)
         crawl.textFiles.append(TextFile(path: "index.html", baseUrl: entryBase, isJavaScript: false))
-        try Self.discoverMarkupAssets(entryText, baseUrl: entryBase, rootUrl: websiteUrl, fromEntryHtml: true, onAsset: enqueue)
+        let entryMarkup = Self.stripHtmlComments(entryText)
+        try Self.discoverMarkupAssets(entryMarkup, baseUrl: entryBase, rootUrl: websiteUrl, fromEntryHtml: true, onAsset: enqueue)
 
         var index = 0
         var lastPercent = 0
@@ -436,7 +442,8 @@ final class WebsiteModeUpdater {
                 let html = Self.text(response.data)
                 let pageBase = Self.effectiveBaseUrl(html, documentUrl: asset.url, rootUrl: websiteUrl)
                 crawl.textFiles.append(TextFile(path: relativePath, baseUrl: pageBase, isJavaScript: false))
-                try Self.discoverMarkupAssets(html, baseUrl: pageBase, rootUrl: websiteUrl, fromEntryHtml: false, onAsset: enqueue)
+                let markup = Self.stripHtmlComments(html)
+                try Self.discoverMarkupAssets(markup, baseUrl: pageBase, rootUrl: websiteUrl, fromEntryHtml: false, onAsset: enqueue)
             }
         }
 
@@ -660,12 +667,30 @@ extension WebsiteModeUpdater {
         }
     }
 
+    /// HTML with each `<!-- ... -->` (an unterminated one runs to the end) replaced by a space, so a commented-out
+    /// `<script src>` never becomes a required asset that 404s. HTML discovery only: CSS/JS and the rewrite keep it.
+    static func stripHtmlComments(_ html: String) -> String {
+        var out = ""
+        var rest = html[...]
+        while let start = rest.range(of: "<!--", options: .literal) {
+            out += rest[..<start.lowerBound]
+            out += " "
+            guard let end = rest.range(of: "-->", options: .literal, range: start.upperBound..<rest.endIndex) else {
+                return out
+            }
+            rest = rest[end.upperBound...]
+        }
+        out += rest
+        return out
+    }
+
     /// Base URL relative refs of an HTML document resolve against: its first `<base href>` when it is on the
     /// website origin, otherwise the document URL. A cross-origin base is ignored so it can never make the
     /// crawler fetch from another origin.
     static func effectiveBaseUrl(_ html: String, documentUrl: URL, rootUrl: URL) -> URL {
         var base: URL?
-        forEachCapture(pattern: baseHrefPattern, text: html, limit: 1) { value in
+        // A commented-out <base> is ignored by the browser, so it must not move relative refs either.
+        forEachCapture(pattern: baseHrefPattern, text: stripHtmlComments(html), limit: 1) { value in
             base = sameOriginUrl(value, baseUrl: documentUrl, rootUrl: rootUrl)
         }
         return base ?? documentUrl

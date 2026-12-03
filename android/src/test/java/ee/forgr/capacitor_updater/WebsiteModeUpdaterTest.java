@@ -894,8 +894,13 @@ public class WebsiteModeUpdaterTest {
         assertTrue(script.contains("notifyAppReady()"));
         assertTrue(script.contains("document.readyState==='complete'&&hasContent()&&call"));
         assertTrue(script.contains("cap.nativePromise('CapacitorUpdater','notifyAppReady',{})"));
-        // Visible text still counts; media and form elements only count when rendered.
-        assertTrue(script.contains("String(b.innerText||'').trim().length>0"));
+        // Text only counts when its parent element is rendered (innerText includes text under an opacity:0 shell).
+        assertFalse(script.contains("innerText"));
+        assertTrue(script.contains("document.createTreeWalker(b,NodeFilter.SHOW_TEXT,null,false)"));
+        assertTrue(script.contains("var p=t.parentElement||t.parentNode;"));
+        assertTrue(script.contains("!/^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE)$/i.test(p.nodeName)"));
+        assertTrue(script.contains("String(t.nodeValue||'').trim().length>0&&shown(p)){return true;}"));
+        // Media and form elements only count when rendered.
         assertTrue(script.contains("getBoundingClientRect()"));
         assertTrue(script.contains("if(s.visibility==='hidden'||s.visibility==='collapse'){return false;}"));
         // display:none and opacity 0 are checked on the element and every ancestor (opacity is not inherited).
@@ -915,6 +920,47 @@ public class WebsiteModeUpdaterTest {
     }
 
     // ---- Gaps ported from the website updater ----
+
+    @Test
+    public void stripHtmlComments() {
+        assertEquals("a b", WebsiteModeUpdater.stripHtmlComments("a<!-- x -->b"));
+        assertEquals("a b d", WebsiteModeUpdater.stripHtmlComments("a<!--\n<script src=\"/x.js\"></script>\n-->b<!--c-->d"));
+        // An unterminated comment comments out the rest of the document.
+        assertEquals("a ", WebsiteModeUpdater.stripHtmlComments("a<!-- <script src=\"/x.js\">"));
+        assertEquals("no comment", WebsiteModeUpdater.stripHtmlComments("no comment"));
+    }
+
+    @Test
+    public void commentedOutAssetsAreNotDiscoveredOrRequired() throws Exception {
+        final FakeSite site = new FakeSite();
+        final String html =
+            "<!-- <script src=\"/old.js\"></script>\n<link rel=stylesheet href=\"/old.css\"> -->" +
+            "<script src=\"/app.js\"></script><!-- <a href=\"/old.html\">x</a> --><a href=\"/about.html\">a</a>";
+        // /old.js, /old.css and /old.html 404 (FakeSite default); the crawl must not request or require them.
+        site.put("https://app.example.com/app.js", "console.log(1)", "application/javascript");
+        site.put("https://app.example.com/about.html", "<!--<script src=\"/gone.js\"></script>--><img src=\"/a.png\">", "text/html");
+        site.put("https://app.example.com/a.png", "PNG", "image/png");
+        final File dir = tmp.newFolder("comments");
+        new WebsiteModeUpdater(null, site, new MemoryStore()).downloadWebsite(
+            html.getBytes(StandardCharsets.UTF_8),
+            new URL("https://app.example.com/"),
+            null,
+            dir
+        );
+        assertTrue(site.requested.contains("https://app.example.com/app.js"));
+        assertTrue(site.requested.contains("https://app.example.com/a.png"));
+        for (String stale : Arrays.asList("old.js", "old.css", "old.html", "gone.js")) {
+            assertFalse(stale, site.requested.contains("https://app.example.com/" + stale));
+        }
+        assertTrue(new File(dir, "app.js").isFile());
+        assertTrue(new File(dir, "a.png").isFile());
+        // The rewrite pass leaves the comment in the saved HTML.
+        assertTrue(
+            new String(Files.readAllBytes(new File(dir, "index.html").toPath()), StandardCharsets.UTF_8).contains(
+                "<!-- <script src=\"/old.js\">"
+            )
+        );
+    }
 
     @Test
     public void discoversSvgSpriteAndImageHrefs() throws Exception {
@@ -1033,6 +1079,16 @@ public class WebsiteModeUpdaterTest {
             "https://app.example.com/static/",
             WebsiteModeUpdater.effectiveBaseUrl("<head><base href=\"/static/\"></head>", root, root).toString()
         );
+        // A commented-out base is ignored, like the browser does.
+        assertEquals(
+            "https://app.example.com/static/",
+            WebsiteModeUpdater.effectiveBaseUrl(
+                "<head><!-- <base href=\"/old/\"> --><base href=\"/static/\"></head>",
+                root,
+                root
+            ).toString()
+        );
+        assertEquals(root, WebsiteModeUpdater.effectiveBaseUrl("<head><!-- <base href=\"/old/\"> --></head>", root, root));
         assertEquals(
             "https://app.example.com/v2/",
             WebsiteModeUpdater.effectiveBaseUrl("<BASE target=_self HREF='https://app.example.com/v2/#x'>", root, root).toString()
@@ -1349,6 +1405,13 @@ public class WebsiteModeUpdaterTest {
         // '+' is not a space in a path; valid escapes in the same segment still decode.
         assertEquals("a+b c.js", WebsiteModeUpdater.localPath(new URL("https://app.example.com/a+b%20c.js")));
         assertEquals("caf\u00e9.js", WebsiteModeUpdater.localPath(new URL("https://app.example.com/caf%C3%A9.js")));
+        // Supplementary characters (emoji, a surrogate pair) are kept whole next to an escape, as on iOS.
+        assertEquals("\uD83D\uDE00 a.png", WebsiteModeUpdater.percentDecodeOrRaw("\uD83D\uDE00%20a.png"));
+        assertEquals("\uD83D\uDE01 a.png", WebsiteModeUpdater.percentDecodeOrRaw("\uD83D\uDE01%20a.png"));
+        assertEquals("a \uD83D\uDE00b\u00e9", WebsiteModeUpdater.percentDecodeOrRaw("a%20\uD83D\uDE00b%C3%A9"));
+        assertEquals("\uD83D\uDE00 a.png", WebsiteModeUpdater.localPath(new URL("https://app.example.com/\uD83D\uDE00%20a.png")));
+        assertEquals("\uD83D\uDE01 a.png", WebsiteModeUpdater.localPath(new URL("https://app.example.com/\uD83D\uDE01%20a.png")));
+        assertEquals("\uD83D\uDE00 a.png", WebsiteModeUpdater.localPath(new URL("https://app.example.com/%F0%9F%98%80%20a.png")));
         // The raw fallback still goes through the traversal checks.
         assertThrows(IOException.class, () -> WebsiteModeUpdater.localPath(new URL("https://app.example.com/a/%2e%2e/%zz.js")));
         assertThrows(IOException.class, () -> WebsiteModeUpdater.localPath(new URL("https://app.example.com/%zz/../x.js")));

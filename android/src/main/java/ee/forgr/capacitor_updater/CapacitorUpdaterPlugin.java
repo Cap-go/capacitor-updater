@@ -3315,8 +3315,12 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 return;
             }
         }
-        this.configuredStatsUrl = url;
-        this.implementation.statsUrl = this.effectiveTelemetryUrl(url);
+        // Same monitor as the website live-response commit, so the mode read and the endpoint write cannot
+        // interleave with a switch to website mode that blanks the endpoint.
+        synchronized (this) {
+            this.configuredStatsUrl = url;
+            this.implementation.statsUrl = this.effectiveTelemetryUrl(url);
+        }
         call.resolve();
     }
 
@@ -3344,8 +3348,12 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 return;
             }
         }
-        this.configuredChannelUrl = url;
-        this.implementation.channelUrl = this.effectiveTelemetryUrl(url);
+        // Same monitor as the website live-response commit, so the mode read and the endpoint write cannot
+        // interleave with a switch to website mode that blanks the endpoint.
+        synchronized (this) {
+            this.configuredChannelUrl = url;
+            this.implementation.channelUrl = this.effectiveTelemetryUrl(url);
+        }
         call.resolve();
     }
 
@@ -5165,7 +5173,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
 
         if (Boolean.TRUE.equals(toLastSuccessful) && !fallback.isBuiltin()) {
-            if (this.implementation.canSet(fallback)) {
+            // Never roll back onto a failed bundle: a reused website bundle can be both the current bundle that
+            // just failed readiness and the saved fallback. canSet only checks files, so reject ERROR explicitly.
+            if (this.implementation.canSet(fallback) && !fallback.isErrorStatus()) {
                 this.implementation.prepareResetStateForTransition();
                 logger.info("Resetting to: " + fallback);
                 if (this.implementation.set(fallback)) {
@@ -6310,11 +6320,23 @@ public class CapacitorUpdaterPlugin extends Plugin {
             this.endBackGroundTaskWithNotif("Website live check failed", current.getVersionName(), current, false, true, downloadContext);
             return;
         }
-        updater.recordCheck(now, live);
+        // A check superseded while waiting on the live endpoint must not record its answer or flip the
+        // telemetry endpoints over the newer check's result.
+        final boolean committed;
+        synchronized (this) {
+            committed = this.ownsBackgroundDownload(downloadContext);
+            if (committed) {
+                updater.recordCheck(now, live);
+                this.applyWebsiteModeTelemetry(live.isCapgoMode());
+            }
+        }
+        if (!committed) {
+            logger.info("Website live response ignored, a newer check owns the update state");
+            return;
+        }
 
         if (live.isCapgoMode()) {
             logger.info("Website live check: app uses full Capgo, running classic update check");
-            this.applyWebsiteModeTelemetry(true);
             synchronized (this) {
                 if (this.ownsBackgroundDownload(downloadContext)) {
                     this.clearBackgroundDownloadState();
@@ -6323,7 +6345,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
             }
             return;
         }
-        this.applyWebsiteModeTelemetry(false);
+        // Like the classic path after getLatest(): a preview that started during the live request stops the crawl.
+        if (this.shouldBlockAutoUpdateForPreviewSession()) {
+            this.clearBackgroundDownloadState(downloadContext);
+            return;
+        }
 
         if (!live.isWebsiteUpdateAllowed()) {
             logger.info("Website update not allowed: " + (live.reason.isEmpty() ? "no reason" : live.reason));
@@ -6395,21 +6421,42 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 return;
             }
 
-            BundleInfo target = this.implementation.getBundleInfoByName(version);
-            if (target == null || !this.implementation.canSet(target) || target.isErrorStatus()) {
-                logger.info("New website version found: " + version + ". Installing from website crawl.");
-                target = this.implementation.installWebsiteBundle(tempDir, version, reservedId);
-                this.notifyWebsiteDownload(target, 100);
-                tempDir = null;
-                logger.info("Website version " + version + " downloaded (" + crawl.fileCount + " files)");
-            } else {
-                logger.info("Website version already downloaded: " + version);
+            // A preview that started during the crawl keeps the crawl unpublished.
+            if (this.shouldBlockAutoUpdateForPreviewSession()) {
                 this.implementation.discardWebsiteTempDir(tempDir);
                 tempDir = null;
+                this.clearBackgroundDownloadState(downloadContext);
+                return;
             }
-            final JSObject downloaded = new JSObject();
-            downloaded.put("bundle", InternalUtils.mapToJSObject(target.toJSONMap()));
-            this.notifyListeners("downloadComplete", downloaded, false);
+            BundleInfo target;
+            // Promotion and its downloadComplete event are committed only while this check owns the download:
+            // a superseded crawl discards its staging folder instead of publishing a bundle.
+            synchronized (this) {
+                if (!this.ownsBackgroundDownload(downloadContext)) {
+                    logger.info("Website crawl discarded, a newer check owns the update state: " + version);
+                    this.implementation.discardWebsiteTempDir(tempDir);
+                    tempDir = null;
+                    return;
+                }
+                target = this.implementation.getBundleInfoByName(version);
+                if (target == null || !this.implementation.canSet(target) || target.isErrorStatus()) {
+                    logger.info("New website version found: " + version + ". Installing from website crawl.");
+                    target = this.implementation.installWebsiteBundle(tempDir, version, reservedId);
+                    tempDir = null;
+                    this.notifyWebsiteDownload(target, 100);
+                    logger.info("Website version " + version + " downloaded (" + crawl.fileCount + " files)");
+                } else {
+                    logger.info("Website version already downloaded: " + version);
+                    this.implementation.discardWebsiteTempDir(tempDir);
+                    tempDir = null;
+                    // Finish the progress stream reported under the reserved id; downloadComplete then names
+                    // the cached bundle, which is the one that can be installed.
+                    this.notifyWebsiteDownload(downloading, 100);
+                }
+                final JSObject downloaded = new JSObject();
+                downloaded.put("bundle", InternalUtils.mapToJSObject(target.toJSONMap()));
+                this.notifyListeners("downloadComplete", downloaded, false);
+            }
             this.applyWebsiteBundle(target, active, downloadContext);
         } catch (final Exception | OutOfMemoryError e) {
             // OutOfMemoryError: a site with very large assets must fail this check (and drop the
@@ -6480,16 +6527,18 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
         boolean installed = false;
         try {
-            if (target.getStatus() != BundleStatus.PENDING) {
-                // A cached website bundle (autoDeletePrevious: false) may already be SUCCESS from an earlier run.
-                // Re-arm it so checkRevert() can still roll back if this activation never reports ready.
-                this.implementation.markWebsiteBundlePending(target.getId());
-            }
-            installed = this.applyDownloadedBundleForDirectUpdate(target);
+            final BundleInfo activation =
+                target.getStatus() == BundleStatus.PENDING
+                    ? target
+                    : // A cached website bundle (autoDeletePrevious: false) may already be SUCCESS from an earlier
+                      // run. Re-arm it and activate the PENDING snapshot so an appReady timeout is handled like a
+                      // fresh download: checkRevert() rolls back and marks the website version failed.
+                      this.implementation.markWebsiteBundlePending(target.getId());
+            installed = this.applyDownloadedBundleForDirectUpdate(activation);
             if (installed) {
                 this.implementation.clearNextBundleIfMatches(target.getId());
-                this.notifyBundleSet(target);
-                this.endBackGroundTaskWithNotif("Update installed", version, target, false, true, downloadContext);
+                this.notifyBundleSet(activation);
+                this.endBackGroundTaskWithNotif("Update installed", version, activation, false, true, downloadContext);
                 return;
             }
             // Staging or reload failed before the bundle ran: retry it at the next background instead of

@@ -225,6 +225,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private var taskRunning = false
     private var periodCheckDelay = 0
     private let downloadLock = NSLock()
+    /// Serializes preview starts (setPreview, shake menu) with the website install-or-queue decision.
+    /// Only worker queues take it: holders may wait for the main thread in _reload(), so the main
+    /// thread must never wait for this lock.
+    private let previewTransitionLock = NSLock()
     private let onLaunchDirectUpdateStateLock = NSLock()
     private var downloadInProgress = false
     /// Identifies the website check that owns `downloadInProgress`; guarded by `downloadLock`.
@@ -1449,8 +1453,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         guard allowUrlScheme(url, call: call, method: "setStatsUrl") else {
             return
         }
+        // Same lock as the website live-response commit, so the mode read and the endpoint write cannot
+        // interleave with a switch to website mode that blanks the endpoint.
+        downloadLock.lock()
         self.configuredStatsUrl = url
         self.implementation.statsUrl = self.effectiveTelemetryUrl(url)
+        downloadLock.unlock()
         if persistModifyUrl {
             UserDefaults.standard.set(url, forKey: statsUrlDefaultsKey)
             UserDefaults.standard.synchronize()
@@ -1472,8 +1480,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         guard allowUrlScheme(url, call: call, method: "setChannelUrl") else {
             return
         }
+        downloadLock.lock()
         self.configuredChannelUrl = url
         self.implementation.channelUrl = self.effectiveTelemetryUrl(url)
+        downloadLock.unlock()
         if persistModifyUrl {
             UserDefaults.standard.set(url, forKey: channelUrlDefaultsKey)
             UserDefaults.standard.synchronize()
@@ -2073,6 +2083,19 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         self.previewSessionEnabled || self.isLeavingPreviewForIncomingLink || self.implementation.previewSession
     }
 
+    /// Runs `body` while holding `previewTransitionLock`. On the main thread it runs without the lock
+    /// (callers are expected on worker queues) so the main thread can never block on it.
+    @discardableResult
+    private func withPreviewTransitionLock<T>(_ body: () -> T) -> T {
+        if Thread.isMainThread {
+            logger.warn("Preview transition started on the main thread; running without the transition lock")
+            return body()
+        }
+        previewTransitionLock.lock()
+        defer { previewTransitionLock.unlock() }
+        return body()
+    }
+
     private func shouldBlockAutoUpdateForPreviewSession() -> Bool {
         guard self.isPreviewSessionStateActive() else {
             return false
@@ -2239,31 +2262,33 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
         self.showPreviewTransitionLoader(reason: "set-preview")
         DispatchQueue.global(qos: .userInitiated).async {
-            guard self.preparePreviewFallbackIfNeeded() else {
-                self.hidePreviewTransitionLoader(reason: "set-preview-fallback-failed")
-                call.reject("Could not save current bundle as preview fallback")
-                return
-            }
+            self.withPreviewTransitionLock {
+                guard self.preparePreviewFallbackIfNeeded() else {
+                    self.hidePreviewTransitionLoader(reason: "set-preview-fallback-failed")
+                    call.reject("Could not save current bundle as preview fallback")
+                    return
+                }
 
-            guard self.implementation.set(id: id) else {
-                self.hidePreviewTransitionLoader(reason: "set-preview-failed")
-                call.reject("Preview \(id) cannot be applied")
-                return
-            }
+                guard self.implementation.set(id: id) else {
+                    self.hidePreviewTransitionLoader(reason: "set-preview-failed")
+                    call.reject("Preview \(id) cannot be applied")
+                    return
+                }
 
-            let bundle = self.implementation.getBundleInfo(id: id)
-            self.updateCurrentPreviewSessionMetadata(from: preview)
-            self.activatePreviewSessionState()
-            _ = self.recordPreviewBundle(bundle)
-            guard self.reloadWithoutWaitingForAppReady() else {
-                self.hidePreviewTransitionLoader(reason: "set-preview-reload-failed")
-                call.reject("Reload failed after setting preview \(id)")
-                return
-            }
+                let bundle = self.implementation.getBundleInfo(id: id)
+                self.updateCurrentPreviewSessionMetadata(from: preview)
+                self.activatePreviewSessionState()
+                _ = self.recordPreviewBundle(bundle)
+                guard self.reloadWithoutWaitingForAppReady() else {
+                    self.hidePreviewTransitionLoader(reason: "set-preview-reload-failed")
+                    call.reject("Reload failed after setting preview \(id)")
+                    return
+                }
 
-            self.notifyBundleSet(bundle)
-            self.showPreviewSessionNoticeIfNeeded()
-            call.resolve()
+                self.notifyBundleSet(bundle)
+                self.showPreviewSessionNoticeIfNeeded()
+                call.resolve()
+            }
         }
     }
 
@@ -2272,6 +2297,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     func setPreviewFromShakeMenu(id: String) -> Bool {
+        self.withPreviewTransitionLock {
+            self.setPreviewFromShakeMenuLocked(id: id)
+        }
+    }
+
+    private func setPreviewFromShakeMenuLocked(id: String) -> Bool {
         guard self.allowPreview, let preview = self.storedPreviewInfo(id: id) else {
             return false
         }
@@ -3370,7 +3401,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         // If developer wants to reset to the last successful bundle, and that bundle is not
         // the built-in bundle, set it as the bundle to use and reload.
         if toLastSuccessful && !fallback.isBuiltin() {
-            if self.implementation.canSet(bundle: fallback) {
+            // Never roll back onto a failed bundle: a reused website bundle can be both the current bundle that
+            // just failed readiness and the saved fallback. canSet only checks files, so reject ERROR explicitly.
+            if self.implementation.canSet(bundle: fallback) && !fallback.isErrorStatus() {
                 self.implementation.prepareResetStateForTransition()
                 logger.info("Resetting to: \(fallback.toString())")
                 if self.implementation.set(bundle: fallback) && self._reload() {
@@ -3385,7 +3418,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 }
                 logger.warn("Fallback reload failed during internal reset, resetting to builtin instead")
             } else {
-                logger.warn("Fallback bundle is not installable, resetting to builtin instead")
+                logger.warn("Fallback bundle is not installable or failed, resetting to builtin instead")
             }
         }
 
@@ -4707,7 +4740,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         backendError: String,
         res: AppVersion,
         current: BundleInfo,
-        plannedDirectUpdate: Bool
+        plannedDirectUpdate: Bool,
+        ownerAttempt: UInt64? = nil
     ) {
         let (responseKind, message, latestVersionName) = self.notifyUpdateCheckResult(
             backendError: backendError,
@@ -4732,7 +4766,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             current: current,
             error: isFailure,
             plannedDirectUpdate: plannedDirectUpdate,
-            sendStats: false
+            sendStats: false,
+            ownerAttempt: ownerAttempt
         )
     }
 
@@ -4803,9 +4838,13 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return true
     }
 
-    private func clearDownloadInProgressState() {
+    /// With `ownerAttempt`, clears the slot only while that attempt still owns it.
+    private func clearDownloadInProgressState(ownerAttempt: UInt64? = nil) {
         downloadLock.lock()
         defer { downloadLock.unlock() }
+        if let ownerAttempt, downloadAttempt != ownerAttempt {
+            return
+        }
         downloadInProgress = false
         downloadStartTime = nil
     }
@@ -5201,6 +5240,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             self.handOffWebsiteCheckToClassic(check)
             return
         }
+        // Like the classic path after getLatest(): a preview that started during the live request stops the crawl.
+        if self.shouldBlockAutoUpdateForPreviewSession() {
+            self.releaseWebsiteCheck(check)
+            return
+        }
 
         if live.isWebsiteUpdateAllowed,
            let candidate = WebsiteModeUpdater.parseHttpsUrl(live.websiteUrl),
@@ -5303,6 +5347,13 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 return
             }
 
+            // A preview that started during the crawl keeps the crawl unpublished.
+            if self.shouldBlockAutoUpdateForPreviewSession() {
+                self.implementation.discardWebsiteTempDir(temp)
+                tempDir = nil
+                self.releaseWebsiteCheck(check)
+                return
+            }
             var target: BundleInfo?
             // Promotion and its downloadComplete event are committed only while this check owns the slot:
             // a superseded crawl discards its staging folder instead of publishing a bundle.
@@ -5319,6 +5370,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     logger.info("Website version already downloaded: \(version)")
                     self.implementation.discardWebsiteTempDir(temp)
                     tempDir = nil
+                    // Finish the progress stream reported under the reserved id; downloadComplete then names
+                    // the cached bundle, which is the one that can be installed.
+                    self.notifyWebsiteDownload(downloading, percent: 100)
                 }
                 if let bundle = target {
                     self.notifyListenersOnMain("downloadComplete", data: ["bundle": bundle.toJSON()])
@@ -5364,6 +5418,15 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             check.endBackgroundTask()
             return
         }
+        // The preview check and the install-or-queue decision run under the preview transition lock, so a
+        // preview that starts now either wins before this check or waits until the website bundle is applied.
+        self.withPreviewTransitionLock {
+            self.applyWebsiteBundleLocked(check, target, current: current)
+        }
+    }
+
+    private func applyWebsiteBundleLocked(_ check: WebsiteCheck, _ target: BundleInfo, current: BundleInfo) {
+        let version = target.getVersionName()
         if self.shouldBlockAutoUpdateForPreviewSession() {
             logger.info("Website update not applied while preview session state is active")
             self.releaseWebsiteCheck(check)
@@ -5390,18 +5453,18 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             self.queueWebsiteBundle(check, target, current: current)
             return
         }
-        if target.getStatus() != BundleStatus.PENDING.storedValue {
-            // A cached website bundle (autoDeletePrevious: false) may already be SUCCESS from an earlier run.
-            // Re-arm it so the appReady rollback still applies if this activation never reports ready.
-            self.implementation.markWebsiteBundlePending(id: target.getId())
-        }
-        if self.applyDownloadedBundleForDirectUpdate(target) {
-            self.notifyBundleSet(target)
+        // A cached website bundle (autoDeletePrevious: false) may already be SUCCESS from an earlier run.
+        // Re-arm it and activate the PENDING snapshot so the appReady rollback still applies.
+        let activation = target.getStatus() == BundleStatus.PENDING.storedValue
+            ? target
+            : self.implementation.markWebsiteBundlePending(id: target.getId())
+        if self.applyDownloadedBundleForDirectUpdate(activation) {
+            self.notifyBundleSet(activation)
             self.endWebsiteCheck(
                 check,
                 msg: "Update installed",
                 latestVersionName: version,
-                current: target,
+                current: activation,
                 error: false
             )
             return
@@ -5456,6 +5519,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         downloadInProgress = true
         downloadStartTime = Date()
         downloadAttempt &+= 1
+        // In website mode the classic flow only runs after a website check handed its slot over. Its
+        // completions then carry this attempt id, so a request that outlives the slot timeout cannot clear
+        // or report over a newer website check. Classic-only apps keep the existing behavior.
+        let classicOwner: UInt64? = self.websiteMode ? downloadAttempt : nil
         downloadLock.unlock()
 
         let timeoutGeneration = self.getSplashscreenTimeoutGeneration()
@@ -5480,7 +5547,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
         self.runBackgroundDownloadWork {
             if self.shouldBlockAutoUpdateForPreviewSession() {
-                self.clearDownloadInProgressState()
+                self.clearDownloadInProgressState(ownerAttempt: classicOwner)
                 return
             }
             self.beginDownloadBackgroundTask()
@@ -5488,7 +5555,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             let res = self.implementation.getLatest(url: url, channel: nil)
             var current = self.implementation.getCurrentBundle()
             if self.shouldBlockAutoUpdateForPreviewSession() {
-                self.clearDownloadInProgressState()
+                self.clearDownloadInProgressState(ownerAttempt: classicOwner)
                 self.endBackGroundTask()
                 return
             }
@@ -5501,7 +5568,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     backendError: backendError,
                     res: res,
                     current: current,
-                    plannedDirectUpdate: plannedDirectUpdate
+                    plannedDirectUpdate: plannedDirectUpdate,
+                    ownerAttempt: classicOwner
                 )
                 return
             }
@@ -5510,7 +5578,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 try self.waitForCleanupIfNeeded()
             } catch {
                 self.logger.error("Cleanup still running, skipping download")
-                self.clearDownloadInProgressState()
+                self.clearDownloadInProgressState(ownerAttempt: classicOwner)
                 self.endBackGroundTask()
                 return
             }
@@ -5526,7 +5594,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         latestVersionName: res.version,
                         current: self.implementation.getCurrentBundle(),
                         error: false,
-                        plannedDirectUpdate: plannedDirectUpdate
+                        plannedDirectUpdate: plannedDirectUpdate,
+                        ownerAttempt: classicOwner
                     )
                 } else if self.shouldAutoSetNextBundle() {
                     if plannedDirectUpdate && !directUpdateAllowed {
@@ -5539,7 +5608,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         latestVersionName: res.version,
                         current: current,
                         error: false,
-                        plannedDirectUpdate: plannedDirectUpdate
+                        plannedDirectUpdate: plannedDirectUpdate,
+                        ownerAttempt: classicOwner
                     )
                 } else {
                     self.logger.info("autoUpdate is set to onlyDownload, builtin version will not be set as next bundle")
@@ -5554,7 +5624,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         current: current,
                         error: false,
                         plannedDirectUpdate: plannedDirectUpdate,
-                        notifyNoNeedUpdate: !builtinUpdateAvailable
+                        notifyNoNeedUpdate: !builtinUpdateAvailable,
+                        ownerAttempt: classicOwner
                     )
                 }
                 return
@@ -5568,7 +5639,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     msg: "Error no url or wrong format",
                     latestVersionName: latestVersionName,
                     current: current,
-                    plannedDirectUpdate: plannedDirectUpdate
+                    plannedDirectUpdate: plannedDirectUpdate,
+                    ownerAttempt: classicOwner
                 )
                 return
             }
@@ -5582,7 +5654,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                             msg: "Session key required when public key is present",
                             latestVersionName: latestVersionName,
                             current: current,
-                            plannedDirectUpdate: plannedDirectUpdate
+                            plannedDirectUpdate: plannedDirectUpdate,
+                            ownerAttempt: classicOwner
                         )
                         return
                     }
@@ -5594,7 +5667,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                             msg: error.localizedDescription,
                             latestVersionName: latestVersionName,
                             current: current,
-                            plannedDirectUpdate: plannedDirectUpdate
+                            plannedDirectUpdate: plannedDirectUpdate,
+                            ownerAttempt: classicOwner
                         )
                         return
                     }
@@ -5622,7 +5696,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                     msg: "Checksum required",
                                     latestVersionName: latestVersionName,
                                     current: current,
-                                    plannedDirectUpdate: plannedDirectUpdate
+                                    plannedDirectUpdate: plannedDirectUpdate,
+                                    ownerAttempt: classicOwner
                                 )
                                 return
                             }
@@ -5642,7 +5717,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                             msg: "Error downloading file",
                             latestVersionName: latestVersionName,
                             current: current,
-                            plannedDirectUpdate: plannedDirectUpdate
+                            plannedDirectUpdate: plannedDirectUpdate,
+                            ownerAttempt: classicOwner
                         )
                         return
                     }
@@ -5652,12 +5728,13 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                             msg: "Latest version is in error state. Aborting update.",
                             latestVersionName: latestVersionName,
                             current: current,
-                            plannedDirectUpdate: plannedDirectUpdate
+                            plannedDirectUpdate: plannedDirectUpdate,
+                            ownerAttempt: classicOwner
                         )
                         return
                     }
                     if self.shouldBlockAutoUpdateForPreviewSession() {
-                        self.clearDownloadInProgressState()
+                        self.clearDownloadInProgressState(ownerAttempt: classicOwner)
                         self.endBackGroundTask()
                         return
                     }
@@ -5677,13 +5754,14 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                 msg: "Error checksum",
                                 latestVersionName: latestVersionName,
                                 current: current,
-                                plannedDirectUpdate: plannedDirectUpdate
+                                plannedDirectUpdate: plannedDirectUpdate,
+                                ownerAttempt: classicOwner
                             )
                             return
                         }
                     }
                     if self.shouldBlockAutoUpdateForPreviewSession() {
-                        self.clearDownloadInProgressState()
+                        self.clearDownloadInProgressState(ownerAttempt: classicOwner)
                         self.endBackGroundTask()
                         return
                     }
@@ -5698,7 +5776,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                 latestVersionName: latestVersionName,
                                 current: next,
                                 error: false,
-                                plannedDirectUpdate: plannedDirectUpdate
+                                plannedDirectUpdate: plannedDirectUpdate,
+                                ownerAttempt: classicOwner
                             )
                             return
                         }
@@ -5709,7 +5788,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                 latestVersionName: latestVersionName,
                                 current: next,
                                 error: false,
-                                plannedDirectUpdate: plannedDirectUpdate
+                                plannedDirectUpdate: plannedDirectUpdate,
+                                ownerAttempt: classicOwner
                             )
                         } else if self.queueBundleForNextBackgroundInstall(next) {
                             self.notifyListenersOnMain("updateAvailable", data: ["bundle": next.toJSON()])
@@ -5718,14 +5798,16 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                 latestVersionName: latestVersionName,
                                 current: self.implementation.getCurrentBundle(),
                                 error: false,
-                                plannedDirectUpdate: plannedDirectUpdate
+                                plannedDirectUpdate: plannedDirectUpdate,
+                                ownerAttempt: classicOwner
                             )
                         } else {
                             self.endBackGroundTaskWithNotif(
                                 msg: "Direct update reload failed, and next bundle could not be queued",
                                 latestVersionName: latestVersionName,
                                 current: current,
-                                plannedDirectUpdate: plannedDirectUpdate
+                                plannedDirectUpdate: plannedDirectUpdate,
+                                ownerAttempt: classicOwner
                             )
                         }
                     } else if self.shouldAutoSetNextBundle() {
@@ -5740,14 +5822,16 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                 latestVersionName: latestVersionName,
                                 current: self.implementation.getCurrentBundle(),
                                 error: false,
-                                plannedDirectUpdate: plannedDirectUpdate
+                                plannedDirectUpdate: plannedDirectUpdate,
+                                ownerAttempt: classicOwner
                             )
                         } else {
                             self.endBackGroundTaskWithNotif(
                                 msg: "Update downloaded, but next bundle could not be queued",
                                 latestVersionName: latestVersionName,
                                 current: current,
-                                plannedDirectUpdate: plannedDirectUpdate
+                                plannedDirectUpdate: plannedDirectUpdate,
+                                ownerAttempt: classicOwner
                             )
                         }
                     } else {
@@ -5759,7 +5843,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                             current: current,
                             error: false,
                             plannedDirectUpdate: plannedDirectUpdate,
-                            notifyNoNeedUpdate: false
+                            notifyNoNeedUpdate: false,
+                            ownerAttempt: classicOwner
                         )
                     }
                     return
@@ -5770,7 +5855,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         msg: (error as? ObjectSavableError) == .checksum ? "Error checksum" : "Error downloading file",
                         latestVersionName: latestVersionName,
                         current: current,
-                        plannedDirectUpdate: plannedDirectUpdate
+                        plannedDirectUpdate: plannedDirectUpdate,
+                        ownerAttempt: classicOwner
                     )
                     return
                 }
@@ -5781,7 +5867,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     latestVersionName: latestVersionName,
                     current: current,
                     error: false,
-                    plannedDirectUpdate: plannedDirectUpdate
+                    plannedDirectUpdate: plannedDirectUpdate,
+                    ownerAttempt: classicOwner
                 )
                 return
             }
