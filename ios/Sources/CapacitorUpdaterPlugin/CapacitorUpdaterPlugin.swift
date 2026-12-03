@@ -220,6 +220,18 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         case manifest(entries: [ManifestFingerprintEntry], sessionKey: String)
     }
 
+    /// How a bundle completed by an in-process download was delivered, so reuse can require the same delivery.
+    private enum CompletedDownloadFingerprint: Equatable {
+        case zip
+        case manifest([ManifestFingerprintEntry])
+    }
+
+    private enum DirectUpdateResult {
+        case applied
+        case alreadyActive
+        case failed
+    }
+
     private enum QueueNextBundleResult {
         case queued
         case alreadyActive
@@ -243,8 +255,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private let downloadLock = NSLock()
     private let nextBundleLock = NSLock()
     private var inFlightDownloadsByVersion: [String: InFlightVersionDownload] = [:]
-    private var completedManifestFingerprintsByBundleId: [String: [ManifestFingerprintEntry]] = [:]
+    private var completedDownloadFingerprintsByBundleId: [String: CompletedDownloadFingerprint] = [:]
     internal var onCoalesceWaiterJoinedForTesting: ((String) -> Void)?
+    internal var onDownloadSlotAcquireAttemptForTesting: ((String) -> Void)?
     private let onLaunchDirectUpdateStateLock = NSLock()
     private var downloadInProgress = false
     private var downloadStartTime: Date?
@@ -1868,11 +1881,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return "zip:\(url.absoluteString)"
     }
 
-    private func recordCompletedManifestFingerprint(bundleId: String, entries: [ManifestFingerprintEntry]) {
+    private func recordCompletedDownloadFingerprint(bundleId: String, fingerprint: CompletedDownloadFingerprint) {
         self.downloadLock.lock()
-        self.completedManifestFingerprintsByBundleId[bundleId] = entries
-        let candidateIds = self.completedManifestFingerprintsByBundleId.count > 16
-            ? Array(self.completedManifestFingerprintsByBundleId.keys)
+        self.completedDownloadFingerprintsByBundleId[bundleId] = fingerprint
+        let candidateIds = self.completedDownloadFingerprintsByBundleId.count > 16
+            ? Array(self.completedDownloadFingerprintsByBundleId.keys)
             : []
         self.downloadLock.unlock()
 
@@ -1891,7 +1904,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         self.downloadLock.lock()
         for id in staleIds {
-            self.completedManifestFingerprintsByBundleId.removeValue(forKey: id)
+            self.completedDownloadFingerprintsByBundleId.removeValue(forKey: id)
         }
         self.downloadLock.unlock()
     }
@@ -1929,7 +1942,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         let deleted = self.implementation.delete(id: existing.getId(), removeInfo: true)
         if deleted {
             self.downloadLock.lock()
-            self.completedManifestFingerprintsByBundleId.removeValue(forKey: existing.getId())
+            self.completedDownloadFingerprintsByBundleId.removeValue(forKey: existing.getId())
             self.downloadLock.unlock()
             self.logger.info("Incomplete bundle deleted: \(existing.toString())")
         } else {
@@ -1941,29 +1954,71 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         let inFlight: Bool
         let existing: BundleInfo?
         let retainedErrorBundle: BundleInfo?
-        let recordedManifestEntries: [ManifestFingerprintEntry]?
+        let recordedFingerprint: CompletedDownloadFingerprint?
     }
 
     /// Reads the in-flight slot, the stored bundles for `version` and the recorded manifest fingerprint
     /// under `downloadLock`. A leader records its fingerprint before releasing its slot under the same lock,
     /// so a bundle seen here without an in-flight slot can never be a half-published in-process download.
-    private func snapshotVersionDownloadState(version: String) -> VersionDownloadSnapshot {
+    private func snapshotVersionDownloadState(
+        version: String,
+        requestedManifest: [ManifestFingerprintEntry]?
+    ) -> VersionDownloadSnapshot {
         let key = version.trimmingCharacters(in: .whitespacesAndNewlines)
         self.downloadLock.lock()
         defer { self.downloadLock.unlock() }
         let inFlight = !key.isEmpty && self.inFlightDownloadsByVersion[key] != nil
         let matchingBundles = self.implementation.getBundleInfosByVersionName(version: version)
-        // The first match drives the normal reuse checks (same as getBundleInfoByVersionName), but a
-        // retained ERROR copy of the same version must still block automatic updates when listed later.
-        let existing = matchingBundles.first
+        // A retained ERROR copy of the version must block automatic updates wherever it is listed.
         let retainedErrorBundle = matchingBundles.first { $0.isErrorStatus() }
-        let recordedManifestEntries = existing.flatMap { self.completedManifestFingerprintsByBundleId[$0.getId()] }
+        // For a manifest request, prefer a complete copy delivered with that exact manifest over the first match.
+        let matchingManifestCopy = requestedManifest.flatMap { requested in
+            matchingBundles.first { bundle in
+                !bundle.isErrorStatus()
+                    && !Self.shouldRetryDownloadForExistingBundle(bundle)
+                    && self.completedDownloadFingerprintsByBundleId[bundle.getId()] == .manifest(requested)
+            }
+        }
+        let existing = matchingManifestCopy ?? matchingBundles.first
+        let recordedFingerprint = existing.flatMap { self.completedDownloadFingerprintsByBundleId[$0.getId()] }
         return VersionDownloadSnapshot(
             inFlight: inFlight,
             existing: existing,
             retainedErrorBundle: retainedErrorBundle,
-            recordedManifestEntries: recordedManifestEntries
+            recordedFingerprint: recordedFingerprint
         )
+    }
+
+    /// Called by the slot owner: returns a stored copy of `version` that already satisfies `descriptor`,
+    /// deleting incomplete leftovers on the way. Copies are only reused on an exact in-process fingerprint
+    /// (manifest) or checksum (ZIP) match.
+    private func findReusableStoredBundle(
+        version: String,
+        descriptor: VersionDownloadDescriptor,
+        expectedZipChecksum: String?
+    ) -> BundleInfo? {
+        for candidate in self.implementation.getBundleInfosByVersionName(version: version) {
+            if Self.shouldRetryDownloadForExistingBundle(candidate) {
+                self.deleteIncompleteBundle(candidate)
+                continue
+            }
+            if candidate.isErrorStatus() {
+                continue
+            }
+            if let expectedZipChecksum {
+                if !candidate.getChecksum().isEmpty && candidate.getChecksum() == expectedZipChecksum {
+                    return candidate
+                }
+            } else if case let .manifest(requestedEntries, _) = descriptor {
+                self.downloadLock.lock()
+                let recorded = self.completedDownloadFingerprintsByBundleId[candidate.getId()]
+                self.downloadLock.unlock()
+                if recorded == .manifest(requestedEntries) {
+                    return candidate
+                }
+            }
+        }
+        return nil
     }
 
     private func deleteStaleIncompleteBundleIfIdle(version: String) {
@@ -1991,6 +2046,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
         var retriedAfterDifferentSourceFailure = false
         while true {
+            self.onDownloadSlotAcquireAttemptForTesting?(key)
             self.downloadLock.lock()
             if let existing = self.inFlightDownloadsByVersion[key] {
                 let matchesFlight = existing.version == version && existing.descriptor == descriptor
@@ -2042,9 +2098,15 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 result = .failure(error)
             }
 
-            if case let .success(bundle) = result,
-               case let .manifest(entries, _) = descriptor {
-                self.recordCompletedManifestFingerprint(bundleId: bundle.getId(), entries: entries)
+            if case let .success(bundle) = result {
+                let fingerprint: CompletedDownloadFingerprint
+                switch descriptor {
+                case .zip:
+                    fingerprint = .zip
+                case let .manifest(entries, _):
+                    fingerprint = .manifest(entries)
+                }
+                self.recordCompletedDownloadFingerprint(bundleId: bundle.getId(), fingerprint: fingerprint)
             }
 
             self.downloadLock.lock()
@@ -2359,26 +2421,38 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return .queued
     }
 
-    private func applyDownloadedBundleForDirectUpdate(_ next: BundleInfo) -> Bool {
+    private func applyDownloadedBundleForDirectUpdate(_ next: BundleInfo) -> DirectUpdateResult {
+        // Recheck the active bundle and stage under nextBundleLock (like queueBundleForNextBackgroundInstall),
+        // so a concurrent JS set() of the same bundle is not staged and reloaded a second time.
+        self.nextBundleLock.lock()
+        let activeBundle = self.implementation.getCurrentBundle()
+        if activeBundle.getId() == next.getId() {
+            self.nextBundleLock.unlock()
+            logger.info("Downloaded bundle \(next.getId()) is already active; skipping direct update.")
+            return .alreadyActive
+        }
         let previousState = self.implementation.captureResetState()
-        let previousBundleName = self.implementation.getCurrentBundle().getVersionName()
+        let previousBundleName = activeBundle.getVersionName()
+        let staged = self.implementation.stagePendingReload(bundle: next)
+        self.nextBundleLock.unlock()
 
-        guard self.implementation.stagePendingReload(bundle: next) else {
+        guard staged else {
             self.implementation.restoreResetState(previousState)
             logger.error("Direct update failed to stage downloaded bundle: \(next.toString())")
-            return false
+            return .failed
         }
 
+        // The reload hops to the main thread, so it must not run under nextBundleLock.
         if self._reload() {
             self.implementation.finalizePendingReload(bundle: next, previousBundleName: previousBundleName)
             _ = self.implementation.setNextBundle(next: Optional<String>.none)
-            return true
+            return .applied
         }
 
         self.implementation.restoreResetState(previousState)
         self.restoreLiveBundleStateAfterFailedReload()
         logger.error("Direct update reload failed after staging bundle: \(next.toString())")
-        return false
+        return .failed
     }
 
     @objc func next(_ call: CAPPluginCall) {
@@ -3364,7 +3438,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         let res = implementation.delete(id: id)
         if res {
             self.downloadLock.lock()
-            self.completedManifestFingerprintsByBundleId.removeValue(forKey: id)
+            self.completedDownloadFingerprintsByBundleId.removeValue(forKey: id)
             self.downloadLock.unlock()
             call.resolve()
         } else {
@@ -5346,35 +5420,40 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         )
                         return
                     }
-                    let versionSnapshot = self.snapshotVersionDownloadState(version: latestVersionName)
+                    var prebuiltManifestDescriptor: VersionDownloadDescriptor?
+                    var requestedManifestEntries: [ManifestFingerprintEntry]?
+                    if let manifest = res.manifest {
+                        let descriptor = try self.validateAndBuildDownloadDescriptor(
+                            url: downloadUrl,
+                            version: latestVersionName,
+                            sessionKey: sessionKey,
+                            expectedZipChecksum: "",
+                            manifestEntries: manifest
+                        )
+                        prebuiltManifestDescriptor = descriptor
+                        if case let .manifest(entries, _) = descriptor {
+                            requestedManifestEntries = entries
+                        }
+                    }
+                    let versionSnapshot = self.snapshotVersionDownloadState(
+                        version: latestVersionName,
+                        requestedManifest: requestedManifestEntries
+                    )
                     let inFlightDownload = versionSnapshot.inFlight
                     var nextImpl = versionSnapshot.retainedErrorBundle ?? versionSnapshot.existing
                     var didCoalesceDownload = false
+                    var downloadedByThisCheck = false
                     var expectedZipChecksum: String?
-                    var prebuiltManifestDescriptor: VersionDownloadDescriptor?
+                    // A copy completed in this process for a manifest request must carry the same manifest; a ZIP
+                    // or a different manifest is a mismatch. A copy with no record predates this process and keeps
+                    // the legacy version-name reuse.
                     let hasMismatchedManifestFingerprint: Bool
                     if let existing = nextImpl,
                        !existing.isErrorStatus(),
                        !Self.shouldRetryDownloadForExistingBundle(existing),
-                       let manifest = res.manifest {
-                        if let recordedEntries = versionSnapshot.recordedManifestEntries,
-                           versionSnapshot.existing?.getId() == existing.getId() {
-                            let descriptor = try self.validateAndBuildDownloadDescriptor(
-                                url: downloadUrl,
-                                version: latestVersionName,
-                                sessionKey: sessionKey,
-                                expectedZipChecksum: "",
-                                manifestEntries: manifest
-                            )
-                            prebuiltManifestDescriptor = descriptor
-                            if case let .manifest(requestedEntries, _) = descriptor {
-                                hasMismatchedManifestFingerprint = recordedEntries != requestedEntries
-                            } else {
-                                hasMismatchedManifestFingerprint = false
-                            }
-                        } else {
-                            hasMismatchedManifestFingerprint = false
-                        }
+                       let requestedManifestEntries,
+                       let recorded = versionSnapshot.recordedFingerprint {
+                        hasMismatchedManifestFingerprint = recorded != .manifest(requestedManifestEntries)
                     } else {
                         hasMismatchedManifestFingerprint = false
                     }
@@ -5412,25 +5491,14 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                             descriptor: descriptor,
                             sourceIdentity: sourceIdentity
                         ) {
-                            let latestExisting = self.implementation.getBundleInfoByVersionName(version: latestVersionName)
-                            if let existing = latestExisting {
-                                if !Self.shouldRetryDownloadForExistingBundle(existing) {
-                                    if let expectedZipChecksum {
-                                        if !existing.getChecksum().isEmpty && existing.getChecksum() == expectedZipChecksum {
-                                            return existing
-                                        }
-                                    } else if case let .manifest(requestedEntries, _) = descriptor {
-                                        self.downloadLock.lock()
-                                        let recordedEntries = self.completedManifestFingerprintsByBundleId[existing.getId()]
-                                        self.downloadLock.unlock()
-                                        if recordedEntries == requestedEntries {
-                                            return existing
-                                        }
-                                    }
-                                } else {
-                                    self.deleteIncompleteBundle(existing)
-                                }
+                            if let reusable = self.findReusableStoredBundle(
+                                version: latestVersionName,
+                                descriptor: descriptor,
+                                expectedZipChecksum: expectedZipChecksum
+                            ) {
+                                return reusable
                             }
+                            downloadedByThisCheck = true
                             self.consumeOnLaunchDirectUpdateAttempt(plannedDirectUpdate: plannedDirectUpdate)
                             if let manifest = res.manifest {
                                 return try self.implementation.downloadManifest(manifest: manifest, version: latestVersionName, sessionKey: sessionKey, link: res.link, comment: res.comment)
@@ -5446,6 +5514,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         }
                         nextImpl = resolvedBundle
                         didCoalesceDownload = coalesced
+                        // A copy of this version may have been marked ERROR while this check waited on the slot.
+                        if let retainedError = self.implementation.getBundleInfosByVersionName(version: latestVersionName)
+                            .first(where: { $0.isErrorStatus() }) {
+                            nextImpl = retainedError
+                        }
                     }
                     guard let next = nextImpl else {
                         self.logger.error("Error downloading file")
@@ -5503,9 +5576,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         self.endBackGroundTask()
                         return
                     }
-                    let resolvedNext = didCoalesceDownload
-                        ? self.applyServerMetadataIfMissing(bundle: next, link: res.link, comment: res.comment)
-                        : next
+                    // Only a bundle downloaded by this check already carries this response's link/comment.
+                    let resolvedNext = downloadedByThisCheck
+                        ? next
+                        : self.applyServerMetadataIfMissing(bundle: next, link: res.link, comment: res.comment)
                     let activeBundle = self.implementation.getCurrentBundle()
                     if activeBundle.getId() == resolvedNext.getId() {
                         self.logger.info("Downloaded bundle \(resolvedNext.getId()) is already active; skipping install/queue.")
@@ -5533,12 +5607,21 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                             )
                             return
                         }
-                        if self.applyDownloadedBundleForDirectUpdate(resolvedNext) {
+                        let directUpdateResult = self.applyDownloadedBundleForDirectUpdate(resolvedNext)
+                        if directUpdateResult == .applied {
                             self.notifyBundleSet(resolvedNext)
                             self.endBackGroundTaskWithNotif(
                                 msg: "update installed",
                                 latestVersionName: latestVersionName,
                                 current: resolvedNext,
+                                error: false,
+                                plannedDirectUpdate: plannedDirectUpdate
+                            )
+                        } else if directUpdateResult == .alreadyActive {
+                            self.endBackGroundTaskWithNotif(
+                                msg: "No need to update",
+                                latestVersionName: latestVersionName,
+                                current: self.implementation.getCurrentBundle(),
                                 error: false,
                                 plannedDirectUpdate: plannedDirectUpdate
                             )
