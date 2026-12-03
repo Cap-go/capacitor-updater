@@ -34,13 +34,6 @@ private final class LoopbackHTTPServer {
     private var handler: (RecordedRequest) -> Response = { _ in Response(status: 200, body: Data()) }
     private var recorded: [RecordedRequest] = []
     private var activeConnections = 0
-    // DIAG
-    static let t0 = DispatchTime.now().uptimeNanoseconds
-    static func ms() -> Int { let base = t0; return Int((DispatchTime.now().uptimeNanoseconds - base) / 1_000_000) }
-    private(set) var events: [String] = []
-    func event(_ name: String) {
-        lock.lock(); events.append("\(name)@\(Self.ms())"); lock.unlock()
-    }
 
     init() throws {
         let parameters = NWParameters.tcp
@@ -106,7 +99,6 @@ private final class LoopbackHTTPServer {
     }
 
     private func accept(_ connection: NWConnection) {
-        event("accept")
         connectionOpened()
         connection.stateUpdateHandler = { [weak self] state in
             if case .cancelled = state {
@@ -127,7 +119,6 @@ private final class LoopbackHTTPServer {
                 buffer.append(data)
             }
             if let request = Self.parse(buffer) {
-                self.event("parsed")
                 self.lock.lock()
                 self.recorded.append(request)
                 let handler = self.handler
@@ -213,8 +204,7 @@ private final class LoopbackHTTPServer {
 
         var payload = Data(head.utf8)
         payload.append(bodyData)
-        connection.send(content: payload, completion: .contentProcessed { [weak self] _ in
-            self?.event("sent")
+        connection.send(content: payload, completion: .contentProcessed { _ in
             connection.cancel()
         })
     }
@@ -392,13 +382,11 @@ final class NetworkTransportTests: XCTestCase {
     override func setUpWithError() throws {
         try super.setUpWithError()
         server = try LoopbackHTTPServer()
-        print("DIAG[\(name)] setup@\(LoopbackHTTPServer.ms())")
         activeUpdaters = []
         pendingStatsDirs = []
     }
 
     override func tearDownWithError() throws {
-        print("DIAG[\(name)] teardown@\(LoopbackHTTPServer.ms()) server: \(server.events.joined(separator: " "))")
         finishAllUpdaters()
         for dir in pendingStatsDirs {
             try? FileManager.default.removeItem(at: dir)
@@ -1101,56 +1089,4 @@ final class NetworkTransportTests: XCTestCase {
         let fileURL = try XCTUnwrap(result.fileURL)
         XCTAssertEqual(try Data(contentsOf: fileURL), Data("zip-bytes".utf8))
     }
-
-    // DIAG: temporary CI timing probe.
-    private func diagRun(_ tag: String) {
-        server.respond { _ in .init(status: 200, body: Data(repeating: 7, count: 200_000)) }
-        let updater = makeUpdater()
-        var lines: [String] = []
-        for index in 0..<6 {
-            let start = LoopbackHTTPServer.ms()
-            let result = updater.performDownloadRequest(request("diag-\(index).zip"), label: "diag")
-            lines.append("main-perform#\(index) start=\(start) end=\(LoopbackHTTPServer.ms()) status=\(result.response?.statusCode ?? 0) timedOut=\(result.timedOut)")
-            if let url = result.fileURL { try? FileManager.default.removeItem(at: url) }
-        }
-        for index in 0..<6 {
-            let start = LoopbackHTTPServer.ms()
-            let done = expectation(description: "bg")
-            var line = ""
-            DispatchQueue.global(qos: .userInitiated).async {
-                let result = updater.performDownloadRequest(self.request("diagbg-\(index).zip"), label: "diag")
-                line = "bg-perform#\(index) start=\(start) end=\(LoopbackHTTPServer.ms()) status=\(result.response?.statusCode ?? 0)"
-                if let url = result.fileURL { try? FileManager.default.removeItem(at: url) }
-                done.fulfill()
-            }
-            wait(for: [done], timeout: 15)
-            lines.append(line)
-        }
-        let session = URLSession(configuration: .ephemeral)
-        for index in 0..<6 {
-            let start = LoopbackHTTPServer.ms()
-            let sem = DispatchSemaphore(value: 0)
-            var cb = 0
-            var status = 0
-            let task = session.downloadTask(with: request("raw-\(index).zip")) { _, response, _ in
-                cb = LoopbackHTTPServer.ms()
-                status = (response as? HTTPURLResponse)?.statusCode ?? 0
-                sem.signal()
-            }
-            task.resume()
-            _ = sem.wait(timeout: .now() + 12)
-            lines.append("main-raw#\(index) start=\(start) cb=\(cb) end=\(LoopbackHTTPServer.ms()) status=\(status)")
-        }
-        for index in 0..<6 {
-            let start = LoopbackHTTPServer.ms()
-            let result = updater.performRequest(request("data-\(index)"), label: "diag")
-            lines.append("main-data#\(index) start=\(start) end=\(LoopbackHTTPServer.ms()) status=\(result.response?.statusCode ?? 0)")
-        }
-        session.invalidateAndCancel()
-        print("DIAG[\(tag)] client: \(lines.joined(separator: " | "))")
-        print("DIAG[\(tag)] server: \(server.events.joined(separator: " "))")
-    }
-
-    func testAAADiagnosticsEarly() { diagRun("early") }
-    func testZZZDiagnosticsLate() { diagRun("late") }
 }
