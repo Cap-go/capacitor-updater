@@ -187,12 +187,18 @@ class AndroidQueuedRecoveryTests(unittest.TestCase):
         self.assertEqual((result, resets, successes), (0, 1, 1))
         self.assertGreater(backgrounds, 1)
 
-    def run_scan_case(self, name, scroll, processing, inherited=0, setup_delay=0):
-        """Run either real scanner with controlled scrolling and snapshot-processing time."""
+    def run_scan_case(self, name, scroll, processing, inherited=0, setup_delay=0, visible_before_scroll=False):
+        """Run either real scanner with controlled scrolling and snapshot-processing time.
+
+        By default the target only appears once the page has scrolled to the top, so the scan's
+        initial viewport read misses it and the timing of the scrolled snapshot decides the result.
+        """
         fixtures = r'''
-scroll_page_to_top() { SECONDS=$((SECONDS + SCROLL_DELAY)); }
-tap_android_anr_wait_button_if_present() { SECONDS=$((SECONDS + PROCESSING_DELAY)); return 1; }
-dump_ui_hierarchy() { echo 'active target'; }
+scrolled=$VISIBLE_BEFORE_SCROLL
+scroll_page_to_top() { SECONDS=$((SECONDS + SCROLL_DELAY)); scrolled=1; }
+# Only the snapshot that can match spends processing time; a missed viewport read is cheap.
+tap_android_anr_wait_button_if_present() { if ((scrolled)); then SECONDS=$((SECONDS + PROCESSING_DELAY)); fi; return 1; }
+dump_ui_hierarchy() { if ((scrolled)); then echo 'active target'; else echo 'other screen'; fi; }
 activated=('active target')
 queued=('queued target')
 if [[ -n "$INHERITED_DEADLINE" ]]; then
@@ -221,6 +227,7 @@ echo "TRACE $result"
         env = {
             **os.environ, 'SCROLL_DELAY': str(scroll), 'PROCESSING_DELAY': str(processing), 'SCAN_FUNCTION': name,
             'INHERITED_DEADLINE': '' if inherited is None else str(inherited), 'SETUP_DELAY': str(setup_delay),
+            'VISIBLE_BEFORE_SCROLL': '1' if visible_before_scroll else '0',
         }
         run = subprocess.run(['/bin/bash'], input=script, text=True, capture_output=True, env=env, timeout=10)
         self.assertEqual(run.returncode, 0, run.stderr)
@@ -232,6 +239,18 @@ echo "TRACE $result"
         for name in ['wait_for_ui_state_with_timeout', 'wait_for_activated_or_queued_ui_state']:
             with self.subTest(helper=name):
                 self.assertEqual(self.run_scan_case(name, scroll=91, processing=0), 1)
+
+    def test_scans_read_the_current_viewport_before_scrolling(self):
+        """A target already on screen is accepted even when the scroll settles would use up the window."""
+        for name in ['wait_for_ui_state_with_timeout', 'wait_for_activated_or_queued_ui_state']:
+            with self.subTest(helper=name):
+                self.assertEqual(self.run_scan_case(name, scroll=91, processing=0, visible_before_scroll=True), 0)
+
+    def test_initial_viewport_read_still_respects_the_inherited_deadline(self):
+        """The first snapshot cannot count when setup already reached the caller's deadline."""
+        for name in ['wait_for_ui_state_with_timeout', 'wait_for_activated_or_queued_ui_state']:
+            with self.subTest(helper=name):
+                self.assertEqual(self.run_scan_case(name, 0, 0, 30, 30, visible_before_scroll=True), 1)
 
     def test_scans_without_inherited_deadline_keep_relative_window(self):
         """Ordinary callers may leave the optional deadline unset, including under Bash nounset."""

@@ -98,6 +98,16 @@ try {
     assert.equal(spawnSync(process.execPath, [conditionScript, '{}', condition]).status, 1, condition);
   }
   assert.equal(spawnSync(process.execPath, [conditionScript, '{}', 'process.exit(0)']).status, 2);
+  // The startup retry guard passes on a clean run and fails on any release rejected after a successful check.
+  const noRejection = 'no release rejection stats';
+  for (const counts of [{}, { set: 1, update_check_error: 2 }]) {
+    const state = JSON.stringify({ debug: { statsActionCounts: counts } });
+    assert.equal(spawnSync(process.execPath, [conditionScript, state, noRejection]).status, 0, JSON.stringify(counts));
+  }
+  for (const action of ['checksum_required', 'session_key_required', 'version_below_native', 'blocked_by_server_url']) {
+    const state = JSON.stringify({ debug: { statsActionCounts: { [action]: 1 } } });
+    assert.equal(spawnSync(process.execPath, [conditionScript, state, noRejection]).status, 1, action);
+  }
   console.log(
     'Maestro helper regression checks passed (Node server, ZIP, Range, corruption recovery, manifest, condition allowlist).',
   );

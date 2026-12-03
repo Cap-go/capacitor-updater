@@ -31,6 +31,7 @@ function patterns(scenario) {
     'is_supported_scenario() { return 0; }',
     'is_edge_case() { return 1; }',
     'control_server() { :; }',
+    String.raw`assert_no_release_rejection_stats() { printf '%s\0' "REJECTION_GUARD=$1" >&3; }`,
     'build_and_install_scenario() { :; }',
     String.raw`load_scenario_config() { printf '%s-builtin\t1.0\t%s-v1\tnone\n' "$1" "$1"; }`,
     'run_scenario "$SCENARIO" >/dev/null',
@@ -55,6 +56,10 @@ function patterns(scenario) {
 
 let maxWaitBudgetMs = 0;
 const environments = new Map(['always', 'on-launch'].map((scenario) => [scenario, patterns(scenario)]));
+for (const [scenario, environment] of environments) {
+  // The on-screen retry cannot tell a failed check from a rejected release; the server-side stats guard must run.
+  assert.equal(environment.REJECTION_GUARD, scenario, `${scenario} runs the release rejection guard`);
+}
 
 /** Run actual YAML control flow against settled simulator states, including the cold-launch helper. */
 function exercise(

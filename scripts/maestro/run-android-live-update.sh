@@ -368,6 +368,17 @@ wait_for_ui_state_with_timeout() {
 
   echo "Waiting for UI state: ${description}"
 
+  # Read the current viewport first: a short window may not leave time for the scroll settles.
+  hierarchy="$(dump_ui_hierarchy)"
+  observed_at=$SECONDS
+  if ((observed_at < android_recovery_deadline)); then
+    tap_android_anr_wait_button_if_present "$hierarchy" || true
+    if hierarchy_contains_all_fragments "$hierarchy" "${fragments[@]}"; then
+      echo "Verified UI state: ${description}"
+      return 0
+    fi
+  fi
+
   while ((SECONDS < android_recovery_deadline)); do
     # A scroll that hits the deadline ends the scan here, so the timeout report still runs under set -e.
     scroll_page_to_top || break
@@ -445,6 +456,21 @@ wait_for_activated_or_queued_ui_state() {
   local swipe_count=0
 
   echo "Waiting for activated or queued UI state: ${description}"
+
+  # Read the current viewport first: a short window may not leave time for the scroll settles.
+  hierarchy="$(dump_ui_hierarchy)"
+  observed_at=$SECONDS
+  if ((observed_at < android_recovery_deadline)); then
+    tap_android_anr_wait_button_if_present "$hierarchy" || true
+    if hierarchy_contains_all_fragments "$hierarchy" "${expected_activated_fragments[@]}"; then
+      echo "Verified activated UI state: ${description}"
+      return 0
+    fi
+    if hierarchy_contains_all_fragments "$hierarchy" "${expected_queued_fragments[@]}"; then
+      echo "Verified queued UI state: ${description}"
+      return 2
+    fi
+  fi
 
   while ((SECONDS < android_recovery_deadline)); do
     # A scroll that hits the deadline ends the scan here, so the timeout report still runs under set -e.
