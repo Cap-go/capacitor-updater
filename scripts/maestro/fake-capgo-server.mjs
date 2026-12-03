@@ -86,6 +86,8 @@ function createScenarioDebugState() {
       update: 0,
     },
     manifestFiles: [],
+    // Update responses that offered a release; the iOS startup flow retries only while this is zero.
+    releaseOffers: 0,
     statsActionCounts: {},
     statsActions: [],
     updateFaults: 0,
@@ -431,6 +433,13 @@ async function handleUpdate(request, scenarioId) {
   }
 
   console.log(`[fake-capgo] scenario=${scenario.id} current=${currentVersion} active=${activeRelease.version}`);
+  const countReleaseOffer = (response) => {
+    const debugState = scenarioDebugState.get(scenario.id);
+    if (debugState) {
+      debugState.releaseOffers += 1;
+    }
+    return response;
+  };
 
   if (scenario.delivery === 'manifest') {
     const manifestEntries = await loadManifestEntries(activeRelease.version);
@@ -445,11 +454,13 @@ async function handleUpdate(request, scenarioId) {
       );
     }
 
-    return jsonResponse({
-      manifest: manifestEntries,
-      url: `${defaultDeviceBaseUrl}/bundles/${activeRelease.version}.zip`,
-      version: activeRelease.version,
-    });
+    return countReleaseOffer(
+      jsonResponse({
+        manifest: manifestEntries,
+        url: `${defaultDeviceBaseUrl}/bundles/${activeRelease.version}.zip`,
+        version: activeRelease.version,
+      }),
+    );
   }
 
   const zipPath = getBundleZipPath(activeRelease.version);
@@ -475,11 +486,13 @@ async function handleUpdate(request, scenarioId) {
     );
   }
 
-  return jsonResponse({
-    checksum,
-    url: `${defaultDeviceBaseUrl}/bundles/${activeRelease.version}.zip`,
-    version: activeRelease.version,
-  });
+  return countReleaseOffer(
+    jsonResponse({
+      checksum,
+      url: `${defaultDeviceBaseUrl}/bundles/${activeRelease.version}.zip`,
+      version: activeRelease.version,
+    }),
+  );
 }
 
 // Marks a response that must die midway. Bun.serve cannot guarantee that (some versions drop

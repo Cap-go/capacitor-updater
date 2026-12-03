@@ -13,6 +13,14 @@ appId: app.capgo.updater
     when:
       visible: '${FAILED_CHECK_PATTERN}'
     commands:
+      # The screen alone cannot tell a failed check from a release rejected after a successful one (for
+      # example a ZIP without a checksum, or a download URL that fails). Retry only when the server never
+      # offered a release; this does not depend on JS listener timing or on stats delivery.
+      - runScript:
+          file: assert-update-check-failed.js
+          env:
+            HOST_SERVER_URL: '${HOST_SERVER_URL}'
+            SCENARIO_ID: '${SCENARIO_ID}'
       - runFlow: ../helpers/cold-launch-app.yaml
       - extendedWaitUntil:
           visible: '${APPLIED_PATTERN}|${QUEUED_PATTERN}'

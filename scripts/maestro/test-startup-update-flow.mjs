@@ -1,3 +1,4 @@
+import vm from 'node:vm';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
@@ -21,6 +22,7 @@ function patterns(scenario) {
     'set -euo pipefail',
     'ROOT_DIR=$PWD',
     'SKIP_BUILD=1',
+    'HOST_SERVER_URL=http://127.0.0.1:3192',
     "ASSERT_AUTO_UPDATE_ENABLED='Auto update enabled: true'",
     "ASSERT_AUTO_UPDATE_AVAILABLE='Auto update available: true'",
     "ASSERT_SOURCE_BUILTIN='Current bundle source: builtin'",
@@ -31,7 +33,6 @@ function patterns(scenario) {
     'is_supported_scenario() { return 0; }',
     'is_edge_case() { return 1; }',
     'control_server() { :; }',
-    String.raw`assert_no_release_rejection_stats() { printf '%s\0' "REJECTION_GUARD=$1" >&3; }`,
     'build_and_install_scenario() { :; }',
     String.raw`load_scenario_config() { printf '%s-builtin\t1.0\t%s-v1\tnone\n' "$1" "$1"; }`,
     'run_scenario "$SCENARIO" >/dev/null',
@@ -56,10 +57,6 @@ function patterns(scenario) {
 
 let maxWaitBudgetMs = 0;
 const environments = new Map(['always', 'on-launch'].map((scenario) => [scenario, patterns(scenario)]));
-for (const [scenario, environment] of environments) {
-  // The on-screen retry cannot tell a failed check from a rejected release; the server-side stats guard must run.
-  assert.equal(environment.REJECTION_GUARD, scenario, `${scenario} runs the release rejection guard`);
-}
 
 /** Run actual YAML control flow against settled simulator states, including the cold-launch helper. */
 function exercise(
@@ -67,7 +64,7 @@ function exercise(
   initial,
   afterRetry = 'failed',
   afterBackground = 'applied',
-  { processDiesOnHome = false, webSessionToken = null, retryHelperSkipsLaunchStop = false } = {},
+  { processDiesOnHome = false, webSessionToken = null, retryHelperSkipsLaunchStop = false, releaseOffers = 0 } = {},
 ) {
   const env = environments.get(scenario);
   const mode = scenario === 'always' ? 'always' : 'onLaunch';
@@ -156,6 +153,26 @@ function exercise(
     assert.ok(match, `Unmatched state: ${state} (evalScript found no match)`);
     output[parts[1]] = match[1];
   }
+  /** Run the real host-side script against a fake server that reports releaseOffers for this scenario. */
+  function runScript(value, file) {
+    const source = readFileSync(new URL(value.file, file), 'utf8');
+    const scriptEnv = Object.fromEntries(
+      Object.entries(value.env ?? {}).map(([key, template]) => [
+        key,
+        template.replace(/\$\{(\w+)\}/g, (_, name) => {
+          assert.ok(Object.hasOwn(env, name), `Missing production parameter ${name}`);
+          return env[name];
+        }),
+      ]),
+    );
+    const http = {
+      get(url) {
+        assert.equal(url, `${env.HOST_SERVER_URL}/api/control/state?scenario=${scenario}`);
+        return { ok: true, status: 200, body: JSON.stringify({ debug: { releaseOffers } }) };
+      },
+    };
+    vm.runInNewContext(source, { ...scriptEnv, http });
+  }
   function pressHome(value) {
     assert.equal(value, 'Home');
     backgrounds += 1;
@@ -178,6 +195,9 @@ function exercise(
         break;
       case 'evalScript':
         evalScript(value);
+        break;
+      case 'runScript':
+        runScript(value, file);
         break;
       case 'pressKey':
         pressHome(value);
@@ -233,6 +253,17 @@ for (const scenario of environments.keys()) {
   }
   assert.throws(() => exercise(scenario, 'queued', 'failed', 'queued'), /Unmatched state: queued/);
   assert.throws(() => exercise(scenario, 'queued', 'failed', 'appliedNotReady'), /Unmatched state: appliedNotReady/);
+  // A release rejected after a successful check (no checksum, failing download URL) looks like a failed check on
+  // screen; the server already offered it, so the flow must fail instead of retrying until a later launch works.
+  assert.throws(() => exercise(scenario, 'failed', 'applied', 'applied', { releaseOffers: 1 }), /update check succeeded/);
+  assert.throws(() => exercise(scenario, 'failed', 'queued', 'applied', { releaseOffers: 2 }), /update check succeeded/);
+  // Offers after a successful first launch do not matter: the retry branch never runs.
+  assert.deepEqual(exercise(scenario, 'applied', 'failed', 'applied', { releaseOffers: 1 }), {
+    state: 'applied',
+    coldLaunches: 1,
+    resumes: 0,
+    backgrounds: 0,
+  });
   // A retry helper that adds stopApp: false after its explicit stopApp still launches a new process.
   assert.deepEqual(exercise(scenario, 'failed', 'applied', 'applied', { retryHelperSkipsLaunchStop: true }), {
     state: 'applied',

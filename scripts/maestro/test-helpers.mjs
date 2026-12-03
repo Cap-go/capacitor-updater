@@ -80,6 +80,22 @@ try {
   ).json();
   assert.equal(manifestUpdate.manifest[0].file_name, 'index.html');
   assert.equal(await (await request('/manifest/manual-manifest-v1/index.html')).text(), 'manifest fixture');
+  // The iOS startup retry reads releaseOffers: ZIP and manifest offers count, injected update failures do not.
+  const releaseOffers = async (scenario) =>
+    (await (await request(`/api/control/state?scenario=${scenario}`)).json()).debug.releaseOffers;
+  assert.equal(await releaseOffers('edge-deferred'), 2);
+  assert.equal(await releaseOffers('manual-manifest'), 1);
+  await request('/api/control/reset?scenario=edge-deferred', { method: 'POST' });
+  assert.equal(await releaseOffers('edge-deferred'), 0);
+  await request('/api/control/fault?scenario=edge-deferred&target=update&mode=http-500', { method: 'POST' });
+  const failedCheck = await fetch(`${base}/api/updates/edge-deferred`, {
+    method: 'POST',
+    body: JSON.stringify({ version_name: '1.0' }),
+    signal: AbortSignal.timeout(3000),
+  });
+  assert.equal(failedCheck.status, 500);
+  assert.equal(await releaseOffers('edge-deferred'), 0);
+  await request('/api/control/fault?scenario=edge-deferred&target=update&mode=none', { method: 'POST' });
   const conditions = new Map([
     ['downloads.aborted >= 1', { bundleDownloads: { aborted: 1 } }],
     ['downloads.ranged >= 1', { bundleDownloads: { ranged: 1 } }],
@@ -98,16 +114,6 @@ try {
     assert.equal(spawnSync(process.execPath, [conditionScript, '{}', condition]).status, 1, condition);
   }
   assert.equal(spawnSync(process.execPath, [conditionScript, '{}', 'process.exit(0)']).status, 2);
-  // The startup retry guard passes on a clean run and fails on any release rejected after a successful check.
-  const noRejection = 'no release rejection stats';
-  for (const counts of [{}, { set: 1, update_check_error: 2 }]) {
-    const state = JSON.stringify({ debug: { statsActionCounts: counts } });
-    assert.equal(spawnSync(process.execPath, [conditionScript, state, noRejection]).status, 0, JSON.stringify(counts));
-  }
-  for (const action of ['checksum_required', 'session_key_required', 'version_below_native', 'blocked_by_server_url']) {
-    const state = JSON.stringify({ debug: { statsActionCounts: { [action]: 1 } } });
-    assert.equal(spawnSync(process.execPath, [conditionScript, state, noRejection]).status, 1, action);
-  }
   console.log(
     'Maestro helper regression checks passed (Node server, ZIP, Range, corruption recovery, manifest, condition allowlist).',
   );

@@ -619,25 +619,9 @@ run_startup_update_assert() {
     "$ROOT_DIR/.maestro/ios/live-update-startup.yaml" \
     "APPLIED_PATTERN=$applied_pattern" \
     "QUEUED_PATTERN=$queued_pattern" \
-    "FAILED_CHECK_PATTERN=$failed_check_pattern"
-
-  # The retry above is chosen from the screen, where a release rejected after a successful check (for
-  # example a ZIP without a checksum) looks like a failed check. Native code reports those rejections as
-  # stats, which reach the fake server whether or not a JS listener was attached, so fail on any of them.
-  assert_no_release_rejection_stats "$scenario_id"
-}
-
-assert_no_release_rejection_stats() {
-  local scenario="$1"
-  local server_state=""
-
-  server_state="$(curl --silent --show-error --fail "$HOST_SERVER_URL/api/control/state?scenario=$scenario")"
-  if ! maestro_runtime_js "$ROOT_DIR/scripts/maestro/server-condition.mjs" "$server_state" 'no release rejection stats'; then
-    echo "The device rejected a release served for ${scenario}; the startup retry must not hide it." >&2
-    echo "Fake server state: ${server_state}" >&2
-    return 1
-  fi
-  echo "Verified no release rejection stats for ${scenario}"
+    "FAILED_CHECK_PATTERN=$failed_check_pattern" \
+    "HOST_SERVER_URL=$HOST_SERVER_URL" \
+    "SCENARIO_ID=$scenario_id"
 }
 
 run_download_assert() {
