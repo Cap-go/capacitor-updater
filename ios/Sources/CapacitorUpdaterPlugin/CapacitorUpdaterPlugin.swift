@@ -2481,7 +2481,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         // A concurrent next() only changed the queue: keep the app's choice, but still finish (or undo) activation.
         let appChangedQueue = self.queuedBundleGeneration != stagedQueueGeneration
-        if reloaded {
+        // setBundleError (ordered by nextBundleLock) may have failed this bundle during the reload: roll it back.
+        let markedErrorDuringReload = self.implementation.getBundleInfo(id: next.getId()).isErrorStatus()
+        if reloaded && !markedErrorDuringReload {
             if !appChangedQueue {
                 _ = self.implementation.setNextBundle(next: Optional<String>.none)
             }
@@ -2503,6 +2505,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         self.nextBundleLock.unlock()
         self.restoreLiveBundleStateAfterFailedReload()
+        if markedErrorDuringReload {
+            logger.error("Bundle \(next.getId()) was marked as error during the direct update reload; restored the previous bundle.")
+            return .rejectedError
+        }
         logger.error("Direct update reload failed after staging bundle: \(next.toString())")
         return appChangedQueue ? .failedKeepingAppQueue : .failed
     }

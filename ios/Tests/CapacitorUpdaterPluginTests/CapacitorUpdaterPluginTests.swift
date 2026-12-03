@@ -3204,6 +3204,37 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertEqual(implementation.getNextBundle()?.getId(), BundleInfo.ID_BUILTIN)
     }
 
+    func testDirectUpdateRollsBackBundleMarkedErrorDuringReload() throws {
+        let (testPlugin, implementation) = try makeSplashTimeoutPlugin()
+        // The rollback restores persisted reset state, which logs through the updater.
+        implementation.setLogger(Logger(withTag: "TestLogger", options: Logger.Options(level: .silent)))
+        let savedResetState = implementation.captureResetState()
+        defer {
+            testPlugin.onReload = nil
+            implementation.restoreResetState(savedResetState)
+            clearDelayStorage()
+        }
+        let downloadedId = try XCTUnwrap(implementation.downloadedBundleValue?.getId())
+        let downloadedVersion = try XCTUnwrap(implementation.downloadedBundleValue?.getVersionName())
+        testPlugin.onReload = {
+            // setBundleError fails the bundle while its direct-update reload is in flight.
+            implementation.storedBundleInfoOverrides[downloadedId] = BundleInfo(
+                id: downloadedId,
+                version: downloadedVersion,
+                status: .ERROR,
+                downloaded: Date(),
+                checksum: "abc"
+            )
+        }
+
+        testPlugin.backgroundDownload()
+
+        XCTAssertEqual(implementation.stagePendingReloadCalls, 1)
+        XCTAssertFalse(testPlugin.notifiedEventNames.contains("set"))
+        XCTAssertNil(implementation.lastSetNextBundleId)
+        XCTAssertNil(implementation.getNextBundle())
+    }
+
     func testDirectUpdateIgnoresRejectedNextDuringReload() throws {
         let (testPlugin, implementation) = try makeSplashTimeoutPlugin()
         defer { testPlugin.onReload = nil; clearDelayStorage() }
