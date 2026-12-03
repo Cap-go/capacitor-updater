@@ -113,14 +113,20 @@ try {
       controller.close();
     },
   });
+  const logsBeforeStaleUpdate = logs.length;
   const staleUpdate = fetch(`${base}/api/updates/manual-manifest`, {
     method: 'POST',
     body: staleBody,
     duplex: 'half',
     signal: AbortSignal.timeout(3000),
   });
-  // Let the server receive the request headers before the clear.
-  await new Promise((resolve) => setTimeout(resolve, 100));
+  // Clear only once the server has registered the request's arrival (logged before its body is read).
+  const arrived = /\[fake-capgo\] update request arrived #\d+ \/api\/updates\/manual-manifest/;
+  const arrivalDeadline = Date.now() + 3000;
+  while (!arrived.test(logs.slice(logsBeforeStaleUpdate))) {
+    assert.ok(Date.now() < arrivalDeadline, `The stale update request never reached the server\n${logs}`);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
   await request('/api/control/clear-release-offers?scenario=manual-manifest', { method: 'POST' });
   finishBody();
   assert.equal((await staleUpdate).status, 200);

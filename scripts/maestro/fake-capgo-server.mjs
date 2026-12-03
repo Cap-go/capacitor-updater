@@ -1018,6 +1018,10 @@ const server = http.createServer(async (req, res) => {
   const connection = trackConnection(req);
   requestArrivalCounter += 1;
   const arrival = requestArrivalCounter;
+  if (req.method === 'POST' && req.url?.startsWith('/api/updates/')) {
+    // Logged before the body is read: tests wait for it to order a request before a control call.
+    console.log(`[fake-capgo] update request arrived #${arrival} ${req.url}`);
+  }
 
   try {
     const chunks = [];
