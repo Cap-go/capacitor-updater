@@ -15,7 +15,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 STATE_DIR="${CAPGO_MAESTRO_IOS_BOOTSTRAP_DIR:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}/capgo-maestro-ios-bootstrap}"
 STATUS_FILE="$STATE_DIR/status"
 STAGE_FILE="$STATE_DIR/stage"
-SIMULATOR_FILE="$STATE_DIR/simulator-id"
+PID_FILE="$STATE_DIR/pid"
 LOG_FILE="$STATE_DIR/bootstrap.log"
 PREWARM_FLOW="$ROOT_DIR/.maestro/ios/prewarm-driver.yaml"
 MAESTRO_BIN_DIR="$HOME/.maestro/bin"
@@ -59,7 +59,6 @@ stage_done() {
 run_bootstrap() {
   local simulator_id="$1"
   CURRENT_STAGE="setup"
-  echo "$simulator_id" > "$SIMULATOR_FILE"
 
   # A background writer must not race the runner's step-file processing.
   unset GITHUB_PATH GITHUB_ENV
@@ -119,6 +118,7 @@ start_bootstrap() {
   fi
 
   nohup bash "${BASH_SOURCE[0]}" run "$simulator_id" > "$LOG_FILE" 2>&1 < /dev/null &
+  echo "$!" > "$PID_FILE"
   echo "Started iOS Maestro bootstrap in the background (pid $!, log $LOG_FILE)."
 }
 
@@ -127,20 +127,26 @@ wait_for_bootstrap() {
   local started="$SECONDS"
   local status=""
 
+  local reported_driver_wait=0
+
   until [[ -f "$STATUS_FILE" ]]; do
-    if ((SECONDS - started >= max_seconds)); then
+    if ! kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null && [[ ! -f "$STATUS_FILE" ]]; then
       cat "$LOG_FILE" >&2 || true
-      if [[ "$(cat "$STAGE_FILE" 2>/dev/null)" == "maestro driver" ]]; then
-        # The simulator and Maestro are ready; only the driver is still starting. A new Maestro
-        # CLI does not adopt a half-started driver, so stop both and let the first flow start
-        # the driver itself, as it did before the prewarm existed.
-        pkill -9 -f "$PREWARM_FLOW" >/dev/null 2>&1 || true
-        pkill -f "xcodebuild test-without-building.*id=$(cat "$SIMULATOR_FILE")" >/dev/null 2>&1 || true
-        echo "::warning::Maestro iOS driver still starting after ${max_seconds}s; the first flow will start it." >&2
-        return 0
-      fi
-      echo "iOS Maestro bootstrap did not finish within ${max_seconds}s." >&2
+      echo "iOS Maestro bootstrap exited without a status." >&2
       return 1
+    fi
+    if ((SECONDS - started >= max_seconds)); then
+      if [[ "$(cat "$STAGE_FILE" 2>/dev/null)" != "maestro driver" ]]; then
+        cat "$LOG_FILE" >&2 || true
+        echo "iOS Maestro bootstrap did not finish within ${max_seconds}s." >&2
+        return 1
+      fi
+      # Only the driver is still starting. Stopping it now would make the first flow pay a
+      # full driver start again, so keep waiting; the bootstrap bounds this stage itself.
+      if [[ "$reported_driver_wait" == "0" ]]; then
+        echo "Maestro iOS driver still starting after ${max_seconds}s; waiting for it."
+        reported_driver_wait=1
+      fi
     fi
     sleep 1
   done
@@ -148,6 +154,9 @@ wait_for_bootstrap() {
   status="$(cat "$STATUS_FILE")"
   cat "$LOG_FILE" || true
   echo "iOS Maestro bootstrap finished after waiting $((SECONDS - started))s: $status"
+  if [[ ( "$status" == "ok" || "$status" == "failed:maestro driver" ) && -n "${GITHUB_ENV:-}" ]]; then
+    echo "CAPGO_MAESTRO_IOS_BOOTSTRAPPED=1" >> "$GITHUB_ENV"
+  fi
   if [[ "$status" == "ok" ]]; then
     return 0
   fi
