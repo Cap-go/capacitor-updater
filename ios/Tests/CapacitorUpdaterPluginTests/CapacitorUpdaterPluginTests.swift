@@ -156,9 +156,11 @@ private class FreshDownloadCapgoUpdater: CapgoUpdater {
         version _: String,
         sessionKey _: String,
         expectedChecksum _: String,
-        link _: String? = nil,
-        comment _: String? = nil
+        link _: String?,
+        comment _: String?,
+        beforeTransfer: (() throws -> Void)?
     ) throws -> BundleInfo {
+        try beforeTransfer?()
         downloadCalls += 1
         onDownloadStart?()
         if let downloadedBundleValue {
@@ -1209,6 +1211,12 @@ class CapacitorUpdaterTests: XCTestCase {
         updater.chargeIncompleteDownloadRetry(version: version, admittedRetry: true)
         XCTAssertEqual(updater.incompleteDownloadRetryCount(version: version), 2)
         XCTAssertTrue(updater.isIntegrityBlockedVersion(version: version))
+
+        // The cap check and charge are atomic: the last slot is charged once, then admitted retries are refused.
+        XCTAssertTrue(updater.chargeIncompleteDownloadRetry(version: version, admittedRetry: true))
+        XCTAssertEqual(updater.incompleteDownloadRetryCount(version: version), CapgoUpdater.maxIncompleteDownloadRetries)
+        XCTAssertFalse(updater.chargeIncompleteDownloadRetry(version: version, admittedRetry: true))
+        XCTAssertEqual(updater.incompleteDownloadRetryCount(version: version), CapgoUpdater.maxIncompleteDownloadRetries)
         updater.resetIncompleteDownloadRetryCount(version: version)
         XCTAssertEqual(updater.incompleteDownloadRetryCount(version: version), 0)
         XCTAssertFalse(updater.isIntegrityBlockedVersion(version: version))

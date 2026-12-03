@@ -88,6 +88,8 @@ public class CapgoUpdater {
     private static final String TEMP_UNZIP_PREFIX = "capgo_unzip_";
     static final String MANIFEST_STAGING_PREFIX = "capgo_manifest_";
     static final String MANIFEST_DEST_SUFFIX = "_manifest_dest";
+    /** ZIP archive name (under documentsDir) a background download renames its temp file to before unzip. */
+    static final String ZIP_DEST_SUFFIX = "_zip_dest";
     private static final String LEGACY_MANIFEST_STAGING_FOLDER_PATTERN = "^[0-9A-Za-z]{10}$";
     private static final long DELETE_PACE_MS = 75L;
     private static final Object deleteLock = new Object();
@@ -534,6 +536,18 @@ public class CapgoUpdater {
     static final int RETRY_REFUSED = 2;
     private static final Object RETRY_ACCOUNTING_LOCK = new Object();
 
+    /**
+     * Same minimum free-space admission {@link DownloadService} applies before a ZIP request (twice the 50MB estimate),
+     * so a retry is not charged for a worker that would refuse to start.
+     */
+    boolean hasDiskSpaceForZipDownload() {
+        // getUsableSpace() is 0 for a missing path: unknown space is admitted and the worker still checks it.
+        if (this.documentsDir == null || !this.documentsDir.exists()) {
+            return true;
+        }
+        return this.documentsDir.getUsableSpace() >= DownloadService.MIN_ZIP_FREE_BYTES;
+    }
+
     int chargeIncompleteDownloadRetry(final String version, final boolean admittedRetry) {
         if (version == null || version.isEmpty()) {
             return RETRY_NOT_CHARGED;
@@ -673,7 +687,9 @@ public class CapgoUpdater {
         if (bundle == null) {
             return true;
         }
-        if (integrityBlocked && !(bundle.isErrorStatus() && !bundleOnDisk)) {
+        // An integrity block (left by an earlier attempt) stops on-disk rows from being reused, but a later attempt
+        // that was interrupted is still a retry candidate: its files are deleted and the replacement is verified again.
+        if (integrityBlocked && !(bundle.isErrorStatus() && (!bundleOnDisk || interruptedDownloadFailure))) {
             return false;
         }
         if (bundle.isDeleted() || bundle.isDeleting() || BundleStatus.DOWNLOADING == bundle.getStatus()) {
@@ -775,6 +791,11 @@ public class CapgoUpdater {
                 this.hasPendingDownloadFinalizationForBundleId(id) || currentInfo == null || currentInfo.getStatus() != BundleStatus.ERROR
             ) {
                 return;
+            }
+            // A ZIP renamed by an abandoned attempt is retried until it is gone (the record is kept until then).
+            if (this.prefs != null && this.prefs.contains(id + ZIP_DEST_SUFFIX) && this.removeAbandonedZip(id) && this.editor != null) {
+                this.editor.remove(id + ZIP_DEST_SUFFIX);
+                this.editor.commit();
             }
             this.removeCappedInterruptedBundleFilesLocked(id, version);
         }
@@ -888,7 +909,37 @@ public class CapgoUpdater {
             return;
         }
         this.editor.remove(bundleId + MANIFEST_DEST_SUFFIX);
+        this.editor.remove(bundleId + ZIP_DEST_SUFFIX);
         this.editor.commit();
+    }
+
+    void saveZipDest(final String bundleId, final String dest) {
+        if (this.editor == null || bundleId == null || dest == null || dest.isEmpty()) {
+            return;
+        }
+        this.editor.putString(bundleId + ZIP_DEST_SUFFIX, dest);
+        this.editor.commit();
+    }
+
+    /**
+     * Removes the renamed ZIP an abandoned attempt may have left at {@code documentsDir/<dest>} (sandboxed).
+     * Returns false while the archive still exists, so the caller keeps the cleanup record.
+     */
+    private boolean removeAbandonedZip(final String bundleId) {
+        final String zipDest = this.prefs != null ? this.prefs.getString(bundleId + ZIP_DEST_SUFFIX, null) : null;
+        if (zipDest == null || zipDest.isEmpty() || this.documentsDir == null) {
+            return true;
+        }
+        try {
+            final File archive = resolvePathInsideDirectory(this.documentsDir, zipDest);
+            if (archive.isFile()) {
+                this.safeDelete(archive);
+            }
+            return !archive.exists();
+        } catch (final IOException e) {
+            logger.warn("Ignoring invalid abandoned download destination");
+            return true;
+        }
     }
 
     void cleanupManifestStagingAfterDownloadFailed(final String bundleId, final String failedDest, final boolean failedManifest) {
@@ -901,7 +952,13 @@ public class CapgoUpdater {
     void cleanupManifestStagingAfterDownloadCancelled(final String bundleId) {
         final String cancelledDest = this.prefs != null ? this.prefs.getString(bundleId + MANIFEST_DEST_SUFFIX, null) : null;
         this.deleteManifestStagingFolder(cancelledDest);
-        this.clearManifestStagingDest(bundleId);
+        if (this.removeAbandonedZip(bundleId)) {
+            this.clearManifestStagingDest(bundleId);
+        } else if (this.editor != null) {
+            // Keep the ZIP record so a later launch retries the removal.
+            this.editor.remove(bundleId + MANIFEST_DEST_SUFFIX);
+            this.editor.commit();
+        }
     }
 
     Set<String> activeManifestStagingDests() {
@@ -2090,6 +2147,8 @@ public class CapgoUpdater {
             if (manifest != null) {
                 DataManager.getInstance().setManifest(id, manifest);
                 this.saveManifestStagingDest(id, dest);
+            } else {
+                this.saveZipDest(id, dest);
             }
 
             DownloadWorkerManager.enqueueDownload(
@@ -5275,6 +5334,28 @@ public class CapgoUpdater {
         final List<BundleInfo> installed = this.list(false);
         for (final BundleInfo i : installed) {
             if (i.getVersionName().equals(versionName)) {
+                return i;
+            }
+        }
+        return null;
+    }
+
+    /** A same-version bundle that is fully stored and installable, regardless of directory listing order. */
+    BundleInfo findReusableBundleByVersionName(final String versionName) {
+        if (versionName == null || versionName.isEmpty() || this.documentsDir == null) {
+            return null;
+        }
+        for (final BundleInfo i : this.list(false)) {
+            if (
+                i != null &&
+                versionName.equals(i.getVersionName()) &&
+                i.isDownloaded() &&
+                !i.isErrorStatus() &&
+                !i.isDeleted() &&
+                !i.isDeleting() &&
+                BundleStatus.DOWNLOADING != i.getStatus() &&
+                this.isBundleOnDisk(i.getId())
+            ) {
                 return i;
             }
         }

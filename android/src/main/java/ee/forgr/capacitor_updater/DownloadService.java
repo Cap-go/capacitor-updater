@@ -131,6 +131,8 @@ public class DownloadService extends Worker {
     public static final String PERCENT = "percent";
     public static final String FILEDEST = "filendest";
     public static final String DOCDIR = "docdir";
+    /** Minimum free space before a ZIP request: twice the 50MB default size estimate. */
+    static final long MIN_ZIP_FREE_BYTES = 2L * 50 * 1024 * 1024;
     public static final String ERROR = "error";
     public static final String VERSION = "version";
     public static final String SESSIONKEY = "sessionkey";
@@ -1140,8 +1142,7 @@ public class DownloadService extends Worker {
 
         // Check available disk space before starting
         long availableSpace = target.getParentFile().getUsableSpace();
-        long estimatedSize = 50 * 1024 * 1024; // 50MB default estimate
-        if (availableSpace < estimatedSize * 2) {
+        if (availableSpace < MIN_ZIP_FREE_BYTES) {
             throw new RuntimeException("insufficient_disk_space");
         }
 

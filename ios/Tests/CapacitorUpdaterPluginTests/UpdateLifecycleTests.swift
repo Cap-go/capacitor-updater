@@ -99,9 +99,11 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
         version _: String,
         sessionKey _: String,
         expectedChecksum _: String,
-        link _: String? = nil,
-        comment _: String? = nil
+        link _: String?,
+        comment _: String?,
+        beforeTransfer: (() throws -> Void)?
     ) throws -> BundleInfo {
+        try beforeTransfer?()
         downloadCalls += 1
         guard let downloadedBundleValue else {
             throw NSError(domain: "UpdateLifecycleTests", code: 1)

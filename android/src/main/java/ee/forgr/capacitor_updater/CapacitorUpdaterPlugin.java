@@ -6501,6 +6501,25 @@ public class CapacitorUpdaterPlugin extends Plugin {
                                 }
                                 if (
                                     latest != null &&
+                                    (!latest.isDownloaded() ||
+                                        latest.isErrorStatus() ||
+                                        latest.isDeleted() ||
+                                        latest.isDeleting() ||
+                                        BundleStatus.DOWNLOADING == latest.getStatus() ||
+                                        !CapacitorUpdaterPlugin.this.implementation.isBundleOnDisk(latest.getId()))
+                                ) {
+                                    // The disk lookup returns the first matching directory: prefer an installable same-version
+                                    // bundle over a failed one so it goes through the reuse gates instead of a charged retry.
+                                    final BundleInfo reusable = CapacitorUpdaterPlugin.this.implementation.findReusableBundleByVersionName(
+                                        latestVersionName
+                                    );
+                                    if (reusable != null && reusable.getId() != null && !reusable.getId().equals(latest.getId())) {
+                                        latest = reusable;
+                                        substitutedCandidate = true;
+                                    }
+                                }
+                                if (
+                                    latest != null &&
                                     latest.isErrorStatus() &&
                                     !CapacitorUpdaterPlugin.this.shouldRetryIncompleteDownload(latest, latestVersionName, current)
                                 ) {
@@ -6824,6 +6843,30 @@ public class CapacitorUpdaterPlugin extends Plugin {
                                     final String checksum = jsRes.has("checksum") ? jsRes.getString("checksum") : "";
 
                                     final JSONArray manifest = jsRes.has("manifest") ? jsRes.getJSONArray("manifest") : null;
+                                    if (
+                                        manifest == null &&
+                                        (consumeRetrySlotOnStart ||
+                                            CapacitorUpdaterPlugin.this.implementation.hasIncompleteDownloadRetryReservation(
+                                                latestVersionName
+                                            )) &&
+                                        !CapacitorUpdaterPlugin.this.implementation.hasDiskSpaceForZipDownload()
+                                    ) {
+                                        // The ZIP worker would refuse before any request: do not spend a retry slot on it.
+                                        logger.error("Insufficient disk space for retry download of " + latestVersionName);
+                                        CapacitorUpdaterPlugin.this.implementation.sendStats("insufficient_disk_space", latestVersionName);
+                                        CapacitorUpdaterPlugin.this.endBackGroundTaskWithNotif(
+                                            "Insufficient disk space. Retrying later.",
+                                            latestVersionName,
+                                            current,
+                                            true,
+                                            plannedDirectUpdate,
+                                            "download_fail",
+                                            "downloadFailed",
+                                            false,
+                                            downloadContext
+                                        );
+                                        return;
+                                    }
                                     final int retryCharge = CapacitorUpdaterPlugin.this.implementation.chargeIncompleteDownloadRetry(
                                         latestVersionName,
                                         consumeRetrySlotOnStart

@@ -29,6 +29,7 @@ import UIKit
     private static let emptySha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     private let deletePaceSeconds: TimeInterval = 0.075
     private let deleteLock = NSLock()
+    private static let retryAccountingLock = NSLock()
     private let decryptFailureLock = NSLock()
     /// Bundle IDs whose current manifest attempt hit a file decryption failure (attempt-local classification).
     private var decryptFailedBundleIds = Set<String>()
@@ -872,16 +873,6 @@ import UIKit
      * Matches Android behavior: 2x safety margin, throws "insufficient_disk_space"
      * - Parameter estimatedSize: The estimated size of the download in bytes. Defaults to 50MB.
      */
-    /// Same disk-space admission `downloadZip` runs, exposed so a retry is charged only after it passes.
-    func assertDiskSpaceForDownload() throws {
-        try checkDiskSpace()
-    }
-
-    /// Same disk-space admission `downloadManifest` runs, exposed so a manifest retry is charged only after it passes.
-    func assertDiskSpaceForManifest(fileCount: Int) throws {
-        try checkDiskSpace(estimatedSize: Self.manifestDiskEstimate(fileCount: fileCount))
-    }
-
     /// 100KB per file, minimum 50MB.
     static func manifestDiskEstimate(fileCount: Int) -> Int64 {
         Int64(max(fileCount * 100 * 1024, 50 * 1024 * 1024))
@@ -1939,7 +1930,16 @@ import UIKit
         try beforeDownload?()
     }
 
-    public func downloadManifest(manifest: [ManifestEntry], version: String, sessionKey: String, link: String? = nil, comment: String? = nil) throws -> BundleInfo {
+    /// `beforeTransfer` runs once every admission check has passed, right before the first byte is requested;
+    /// throwing from it aborts the attempt without starting a transfer.
+    public func downloadManifest(
+        manifest: [ManifestEntry],
+        version: String,
+        sessionKey: String,
+        link: String? = nil,
+        comment: String? = nil,
+        beforeTransfer: (() throws -> Void)? = nil
+    ) throws -> BundleInfo {
         let id = self.randomString(length: 10)
         let totalFiles = manifest.count
 
@@ -2012,6 +2012,12 @@ import UIKit
             try FileManager.default.createDirectory(at: destFolder, withIntermediateDirectories: true, attributes: nil)
         } catch {
             reportFailure(error)
+            throw error
+        }
+        do {
+            try beforeTransfer?()
+        } catch {
+            removePartialManifestBundleDirectory(destFolder)
             throw error
         }
 
@@ -2823,7 +2829,37 @@ import UIKit
         link: String? = nil,
         comment: String? = nil
     ) throws -> BundleInfo {
-        return try self.downloadZip(url: url, version: version, sessionKey: sessionKey, link: link, comment: comment, expectedChecksum: expectedChecksum)
+        return try self.downloadVerified(
+            url: url,
+            version: version,
+            sessionKey: sessionKey,
+            expectedChecksum: expectedChecksum,
+            link: link,
+            comment: comment,
+            beforeTransfer: nil
+        )
+    }
+
+    /// `beforeTransfer` runs once every admission check has passed, right before the ZIP is requested;
+    /// throwing from it aborts the attempt without starting a transfer.
+    public func downloadVerified(
+        url: URL,
+        version: String,
+        sessionKey: String,
+        expectedChecksum: String,
+        link: String?,
+        comment: String?,
+        beforeTransfer: (() throws -> Void)?
+    ) throws -> BundleInfo {
+        return try self.downloadZip(
+            url: url,
+            version: version,
+            sessionKey: sessionKey,
+            link: link,
+            comment: comment,
+            expectedChecksum: expectedChecksum,
+            beforeTransfer: beforeTransfer
+        )
     }
 
     /// Downloads, verifies, and extracts a zip bundle while emitting progress from 0% to 100%.
@@ -2833,7 +2869,8 @@ import UIKit
         sessionKey: String,
         link: String?,
         comment: String?,
-        expectedChecksum: String?
+        expectedChecksum: String?,
+        beforeTransfer: (() throws -> Void)? = nil
     ) throws -> BundleInfo {
         try self.requireSessionKeyForEncryptedUpdate(sessionKey: sessionKey, versionName: version)
         try self.requireVersionNotBelowBuiltin(version)
@@ -2850,6 +2887,12 @@ import UIKit
 
         // Check disk space before starting download (matches Android behavior)
         try checkDiskSpace()
+        do {
+            try beforeTransfer?()
+        } catch {
+            cleanDownloadData(for: id)
+            throw error
+        }
 
         var checksum = ""
         var lastSentProgress = 0
@@ -3608,15 +3651,26 @@ import UIKit
 
     /// Charge one retry slot right before a replacement download starts and consume the reservation.
     /// Downloads on iOS run synchronously, so a started attempt keeps its charge even if it throws.
-    func chargeIncompleteDownloadRetry(version: String, admittedRetry: Bool) {
+    /// The cap check and the charge are atomic: returns false (refused, nothing charged) once the cap is reached.
+    @discardableResult
+    func chargeIncompleteDownloadRetry(version: String, admittedRetry: Bool) -> Bool {
+        CapgoUpdater.retryAccountingLock.lock()
+        defer { CapgoUpdater.retryAccountingLock.unlock() }
         guard !version.isEmpty, admittedRetry || self.hasIncompleteDownloadRetryReservation(version: version) else {
-            return
+            return true
         }
-        let next = self.incompleteDownloadRetryCount(version: version) + 1
-        UserDefaults.standard.set(next, forKey: incompleteRetryCountPrefix + self.retryScopedVersion(version))
+        let count = self.incompleteDownloadRetryCount(version: version)
+        if count >= CapgoUpdater.maxIncompleteDownloadRetries {
+            return false
+        }
+        UserDefaults.standard.set(count + 1, forKey: incompleteRetryCountPrefix + self.retryScopedVersion(version))
         UserDefaults.standard.removeObject(forKey: incompleteRetryReservationPrefix + self.retryScopedVersion(version))
         UserDefaults.standard.synchronize()
+        return true
     }
+
+    /// A transfer-start hook that refuses the download because the retry cap is already reached.
+    struct IncompleteRetryRefusedError: Error {}
 
     /// Preview sessions keep their own retry budget and reservation (same scope as the integrity block).
     private func retryScopedVersion(_ version: String) -> String {
@@ -3672,7 +3726,9 @@ import UIKit
         if incompleteRetryCount >= CapgoUpdater.maxIncompleteDownloadRetries {
             return false
         }
-        if integrityBlocked, !(bundle.isErrorStatus() && !bundleOnDisk) {
+        // An integrity block (left by an earlier attempt) stops on-disk rows from being reused, but a later attempt
+        // that was interrupted is still a retry candidate: its files are deleted and the replacement is verified again.
+        if integrityBlocked, !(bundle.isErrorStatus() && (!bundleOnDisk || interruptedDownloadFailure)) {
             return false
         }
         if bundle.isDeleted() || bundle.isDeleting() || bundle.isDownloading() {
@@ -3779,6 +3835,19 @@ import UIKit
         }
         removePartialManifestBundleDirectory(partialDir)
         cleanDownloadData(for: id)
+        self.removeManifestPartials(ownedBy: id)
+    }
+
+    /// Removes manifest partial files owned by one download ID (see `manifestPartialURL`). Verified cache files
+    /// and partials owned by other downloads are kept.
+    private func removeManifestPartials(ownedBy id: String) {
+        let prefix = "partial_\(CryptoCipher.shortPathKey(id))_"
+        guard let files = try? FileManager.default.contentsOfDirectory(at: cacheFolder, includingPropertiesForKeys: nil) else {
+            return
+        }
+        for url in files where url.lastPathComponent.hasPrefix(prefix) && url.lastPathComponent.hasSuffix(".tmp") {
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 
     func canSet(bundle: BundleInfo) -> Bool {

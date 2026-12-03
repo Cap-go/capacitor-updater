@@ -210,24 +210,42 @@ public class HeadlessUpdateWorker extends Worker {
                 ) {
                     return "failed";
                 }
-                if (
-                    CapgoUpdater.shouldRetryDownloadForExistingBundle(
-                        existing,
-                        bundleOnDisk,
-                        retryCount,
-                        integrityBlocked,
-                        interrupted,
-                        isCurrent,
-                        isQueuedNext
-                    ) &&
-                    !(BundleStatus.DOWNLOADING == existing.getStatus() && updater.isVersionDownloadActive(version))
-                ) {
-                    retryDownloadSlot = true;
-                    if (isQueuedNext) {
-                        updater.setNextBundle(null);
+                final boolean replaceExisting = CapgoUpdater.shouldRetryDownloadForExistingBundle(
+                    existing,
+                    bundleOnDisk,
+                    retryCount,
+                    integrityBlocked,
+                    interrupted,
+                    isCurrent,
+                    isQueuedNext
+                );
+                final boolean versionDownloadActive = updater.isVersionDownloadActive(version);
+                if (replaceExisting && BundleStatus.DOWNLOADING != existing.getStatus() && versionDownloadActive) {
+                    // Another live attempt (e.g. a manual download()) owns this version: deleting the older row
+                    // would cancel its work by version. Defer to it.
+                    if (CapacitorUpdaterPlugin.isInstanceLoaded()) {
+                        updater.handOverPendingStats();
+                        return "handed_over";
                     }
-                    // Persist the retry before deleting the record that proves it (survives process death).
-                    updater.reserveIncompleteDownloadRetry(version);
+                    return "skipped";
+                }
+                if (replaceExisting && !(BundleStatus.DOWNLOADING == existing.getStatus() && versionDownloadActive)) {
+                    // An ordinary deletion tombstone (a retired bundle) carries no retry history: removing it is
+                    // cleanup, and the next transfer is a first download. Anything else is a charged retry.
+                    final boolean retryHistory =
+                        !(existing.isDeleted() || existing.isDeleting()) ||
+                        interrupted ||
+                        retryCount > 0 ||
+                        integrityBlocked ||
+                        updater.hasIncompleteDownloadRetryReservation(version);
+                    retryDownloadSlot = retryHistory;
+                    if (isQueuedNext) {
+                        updater.clearNextBundleIfMatches(existing.getId());
+                    }
+                    if (retryHistory) {
+                        // Persist the retry before deleting the record that proves it (survives process death).
+                        updater.reserveIncompleteDownloadRetry(version);
+                    }
                     boolean deleted = false;
                     try {
                         deleted = Boolean.TRUE.equals(updater.delete(existing.getId(), true));
@@ -271,6 +289,8 @@ public class HeadlessUpdateWorker extends Worker {
                     }
                     return "skipped";
                 }
+                // The stale DOWNLOADING row's owner has ended: what follows replaces that attempt, so charge it.
+                retryDownloadSlot = true;
             }
             if (
                 existing != null && existing.isDownloaded() && BundleStatus.DOWNLOADING != existing.getStatus() && updater.canSet(existing)
@@ -295,6 +315,16 @@ public class HeadlessUpdateWorker extends Worker {
             if (updater.incompleteDownloadRetryCount(version) > 0 || updater.isIntegrityBlockedVersion(version)) {
                 retryDownloadSlot = true;
             }
+            final JSONArray manifest = manifestOf(latest);
+            if (
+                manifest == null &&
+                (retryDownloadSlot || updater.hasIncompleteDownloadRetryReservation(version)) &&
+                !updater.hasDiskSpaceForZipDownload()
+            ) {
+                // The ZIP worker would refuse before any request: do not spend a retry slot on it.
+                updater.sendStats("insufficient_disk_space", version);
+                return "failed";
+            }
             final int retryCharge = updater.chargeIncompleteDownloadRetry(version, retryDownloadSlot);
             if (retryCharge == CapgoUpdater.RETRY_REFUSED) {
                 return "failed";
@@ -302,7 +332,7 @@ public class HeadlessUpdateWorker extends Worker {
             final boolean retryCharged = retryCharge == CapgoUpdater.RETRY_CHARGED;
             final String startedId;
             try {
-                startedId = updater.downloadBackground((String) url, version, sessionKey, checksum, manifestOf(latest), setNext);
+                startedId = updater.downloadBackground((String) url, version, sessionKey, checksum, manifest, setNext);
             } catch (final RuntimeException e) {
                 updater.settleIncompleteDownloadRetry(version, retryCharged, false, false);
                 throw e;

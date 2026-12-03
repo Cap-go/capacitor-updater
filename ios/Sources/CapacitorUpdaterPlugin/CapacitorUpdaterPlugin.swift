@@ -3137,7 +3137,14 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             logger.info("Download already in progress, skipping duplicate download request")
             return "already_running"
         }
-        return self.backgroundDownload() ? "queued" : "already_running"
+        switch self.backgroundDownload() {
+        case .queued:
+            return "queued"
+        case .alreadyRunning:
+            return "already_running"
+        case .unavailable:
+            return "unavailable"
+        }
     }
 
     @objc func triggerUpdateCheck(_ call: CAPPluginCall) {
@@ -4475,7 +4482,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
            latestVersionName == queued.getVersionName(),
            existing.getId() != queued.getId(),
            !queued.isDeleted(),
-           !queued.isDeleting() {
+           !queued.isDeleting(),
+           !queued.isErrorStatus(),
+           self.implementation.isBundleOnDisk(id: queued.getId()) {
+            // Prefer the queued bundle only when it is usable; an errored or missing queued bundle must not
+            // displace a usable lookup result.
             return queued
         }
         if existing.isDeleted() || existing.isDeleting() {
@@ -4897,11 +4908,18 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         DispatchQueue.global(qos: .background).async(execute: work)
     }
 
-    /// Returns false only when another auto-update download already owns the in-progress flag.
+    enum BackgroundDownloadAdmission {
+        case queued
+        /// Another auto-update download already owns the in-progress flag.
+        case alreadyRunning
+        /// Nothing was scheduled (preview session, invalid update URL).
+        case unavailable
+    }
+
     @discardableResult
-    func backgroundDownload() -> Bool {
+    func backgroundDownload() -> BackgroundDownloadAdmission {
         if self.shouldBlockAutoUpdateForPreviewSession() {
-            return true
+            return .unavailable
         }
         // Test and set the in-progress flag in one lock section so two checks cannot both start
         // (and both charge a retry for) the same version.
@@ -4911,7 +4929,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             if !timedOut {
                 downloadLock.unlock()
                 logger.info("Auto-update download already in progress, skipping this check")
-                return false
+                return .alreadyRunning
             }
         }
         downloadInProgress = true
@@ -4935,7 +4953,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             defer { downloadLock.unlock() }
             downloadInProgress = false
             downloadStartTime = nil
-            return true
+            return .unavailable
         }
 
         self.runBackgroundDownloadWork {
@@ -5127,20 +5145,24 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         self.downloadActiveVersionName = latestVersionName
                         self.downloadLock.unlock()
                         self.consumeOnLaunchDirectUpdateAttempt(plannedDirectUpdate: plannedDirectUpdate)
-                        // Consume the retry slot before the (synchronous) download starts so a
-                        // restart that throws still counts toward maxIncompleteDownloadRetries.
+                        // Charge the retry slot once every admission check (scheme, session key, checksum metadata,
+                        // disk space) has passed and right before the synchronous transfer starts, so a refused offer
+                        // costs nothing and a started attempt that throws still counts. The charge refuses at the cap.
                         let consumeRetrySlotOnStart = retryDownloadSlot
-                        if let manifest = res.manifest {
-                            // Transport preflight (httpsOnly) before charging: a refused offer starts no transfer.
-                            for entry in manifest {
-                                if let rawUrl = entry.download_url, let entryUrl = URL(string: rawUrl) {
-                                    try self.implementation.assertAllowedScheme(entryUrl)
-                                }
+                        let chargeOnTransferStart: () throws -> Void = {
+                            if !self.implementation.chargeIncompleteDownloadRetry(version: latestVersionName, admittedRetry: consumeRetrySlotOnStart) {
+                                throw CapgoUpdater.IncompleteRetryRefusedError()
                             }
-                            // Disk-space admission before charging: a refused download starts no transfer.
-                            try self.implementation.assertDiskSpaceForManifest(fileCount: manifest.count)
-                            self.implementation.chargeIncompleteDownloadRetry(version: latestVersionName, admittedRetry: consumeRetrySlotOnStart)
-                            nextImpl = try self.implementation.downloadManifest(manifest: res.manifest!, version: latestVersionName, sessionKey: sessionKey, link: res.link, comment: res.comment)
+                        }
+                        if let manifest = res.manifest {
+                            nextImpl = try self.implementation.downloadManifest(
+                                manifest: manifest,
+                                version: latestVersionName,
+                                sessionKey: sessionKey,
+                                link: res.link,
+                                comment: res.comment,
+                                beforeTransfer: chargeOnTransferStart
+                            )
                         } else {
                             if res.checksum.isEmpty {
                                 self.logger.error("No checksum provided")
@@ -5153,17 +5175,14 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                 )
                                 return
                             }
-                            try self.implementation.assertAllowedScheme(downloadUrl)
-                            // Disk-space admission before charging: a refused download starts no transfer.
-                            try self.implementation.assertDiskSpaceForDownload()
-                            self.implementation.chargeIncompleteDownloadRetry(version: latestVersionName, admittedRetry: consumeRetrySlotOnStart)
                             nextImpl = try self.implementation.downloadVerified(
                                 url: downloadUrl,
                                 version: latestVersionName,
                                 sessionKey: sessionKey,
                                 expectedChecksum: res.checksum,
                                 link: res.link,
-                                comment: res.comment
+                                comment: res.comment,
+                                beforeTransfer: chargeOnTransferStart
                             )
                         }
                     }
@@ -5307,6 +5326,17 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         )
                     }
                     return
+                } catch is CapgoUpdater.IncompleteRetryRefusedError {
+                    // A concurrent check used the last slot: no transfer started, so no download_fail.
+                    self.logger.error("Latest bundle exceeded incomplete download retries. Aborting update.")
+                    self.endBackGroundTaskWithNotif(
+                        msg: "Latest version is in error state. Aborting update.",
+                        latestVersionName: latestVersionName,
+                        current: self.implementation.getCurrentBundle(),
+                        plannedDirectUpdate: plannedDirectUpdate,
+                        sendStats: false
+                    )
+                    return
                 } catch {
                     self.logger.error("Error downloading file \(error.localizedDescription)")
                     let current: BundleInfo = self.implementation.getCurrentBundle()
@@ -5330,7 +5360,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 return
             }
         }
-        return true
+        return .queued
     }
 
     /// A download that finishes while the app is in the background (silent push,

@@ -2256,6 +2256,10 @@ public class CapacitorUpdaterUnitTest {
             )
         );
         assertTrue(CapgoUpdater.shouldRetryDownloadForExistingBundle(interruptedError, false, 0, true, true, false, false));
+        // A later attempt interrupted after its files landed stays retryable despite an older integrity block,
+        // while an on-disk ERROR row without an interruption marker stays blocked.
+        assertTrue(CapgoUpdater.shouldRetryDownloadForExistingBundle(interruptedError, true, 1, true, true, false, false));
+        assertFalse(CapgoUpdater.shouldRetryDownloadForExistingBundle(interruptedError, true, 1, true, false, false, false));
     }
 
     @Test
