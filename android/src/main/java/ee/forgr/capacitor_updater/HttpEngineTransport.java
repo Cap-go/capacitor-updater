@@ -317,32 +317,39 @@ final class HttpEngineTransport implements Http3.Transport {
 
         @Override
         public void onResponseStarted(@NonNull UrlRequest urlRequest, @NonNull UrlResponseInfo info) {
-            liveness.mark();
-            events.offer(new Started(info));
+            publish(new Started(info));
         }
 
         @Override
         public void onReadCompleted(@NonNull UrlRequest urlRequest, @NonNull UrlResponseInfo info, @NonNull ByteBuffer byteBuffer) {
-            liveness.mark();
-            events.offer(new ReadDone(byteBuffer));
+            publish(new ReadDone(byteBuffer));
         }
 
         @Override
         public void onSucceeded(@NonNull UrlRequest urlRequest, @NonNull UrlResponseInfo info) {
-            liveness.mark();
-            events.offer(SUCCEEDED);
+            publish(SUCCEEDED);
         }
 
         @Override
         public void onFailed(@NonNull UrlRequest urlRequest, @Nullable UrlResponseInfo info, @NonNull HttpException error) {
-            liveness.mark();
-            events.offer(new Failed(translate(error)));
+            publish(new Failed(translate(error)));
         }
 
         @Override
         public void onCanceled(@NonNull UrlRequest urlRequest, @Nullable UrlResponseInfo info) {
             IOException error = redirectError;
             events.offer(new Failed(error != null ? error : new IOException("Canceled")));
+        }
+
+        /**
+         * Marks progress and queues an event under the liveness lock, so a stall decision either sees the event or
+         * finishes before it was published, never in between.
+         */
+        private void publish(@NonNull Object event) {
+            synchronized (liveness) {
+                liveness.mark();
+                events.offer(event);
+            }
         }
 
         /**
@@ -362,13 +369,12 @@ final class HttpEngineTransport implements Http3.Transport {
                         cancel();
                         throw new IOException("Canceled");
                     }
-                    // An event already queued is progress, even if this thread resumed late: hand it over before
-                    // the stall check can cancel a request whose response already arrived.
-                    Object ready = events.poll();
+                    // An event already queued is progress, even if this thread resumed late: hand it over instead
+                    // of cancelling a request whose response already arrived.
+                    Object ready = pollOrDetectStall(start, waitingForHeaders);
                     if (ready != null) {
                         return ready;
                     }
-                    checkStall(start, waitingForHeaders);
                     long remainingMs = timeoutMs > 0 ? TimeUnit.NANOSECONDS.toMillis(deadline - clock.nanoTime()) : POLL_MS;
                     if (remainingMs <= 0) {
                         return null;
@@ -385,20 +391,34 @@ final class HttpEngineTransport implements Http3.Transport {
             }
         }
 
-        private void checkStall(long waitStartNanos, boolean waitingForHeaders) throws Http3.EngineStalledException {
-            long now = liveness.clock.nanoTime();
-            boolean seen = liveness.seen();
-            long last = seen ? liveness.lastNanos() : waitStartNanos;
-            // Headers: only when the engine was busy right before this wait, since the first request of a process,
-            // or a lone one after a quiet period, pays a full handshake that can take longer on a slow network.
-            boolean armed = waitingForHeaders ? seen && last - (waitStartNanos - stallNanos) >= 0 : Http3.isSuspended(now);
-            long silentSince = last - waitStartNanos >= 0 ? last : waitStartNanos;
-            if (armed && now - silentSince >= stallNanos) {
-                cancel();
-                throw new Http3.EngineStalledException(
-                    "HttpEngine made no progress for " + TimeUnit.NANOSECONDS.toMillis(now - silentSince) + " ms on " + Http3.safeHost(url)
-                );
+        /**
+         * A queued event, else null when the engine is not stalled. The queue check and the stall decision run under
+         * the same lock as {@link #publish}, so a callback can never land between them and be dropped as a stall.
+         */
+        @Nullable
+        private Object pollOrDetectStall(long waitStartNanos, boolean waitingForHeaders) throws Http3.EngineStalledException {
+            long silentMs;
+            synchronized (liveness) {
+                Object ready = events.poll();
+                if (ready != null) {
+                    return ready;
+                }
+                long now = liveness.clock.nanoTime();
+                boolean seen = liveness.seen();
+                long last = seen ? liveness.lastNanos() : waitStartNanos;
+                // Headers: only when the engine was busy right before this wait, since the first request of a
+                // process, or a lone one after a quiet period, pays a full handshake that can take longer on a slow
+                // network.
+                boolean armed = waitingForHeaders ? seen && last - (waitStartNanos - stallNanos) >= 0 : Http3.isSuspended(now);
+                long silentSince = last - waitStartNanos >= 0 ? last : waitStartNanos;
+                if (!armed || now - silentSince < stallNanos) {
+                    return null;
+                }
+                silentMs = TimeUnit.NANOSECONDS.toMillis(now - silentSince);
             }
+            // Outside the lock: cancelling posts onCanceled to the callback executor.
+            cancel();
+            throw new Http3.EngineStalledException("HttpEngine made no progress for " + silentMs + " ms on " + Http3.safeHost(url));
         }
 
         UrlResponseInfo awaitResponse(long timeoutMs) throws IOException {
