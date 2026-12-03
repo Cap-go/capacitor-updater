@@ -2396,15 +2396,26 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             if didApplyPendingBundle {
                 self.activeBundleGeneration &+= 1
             }
+            let stagedActiveGeneration = self.activeBundleGeneration
             self.nextBundleLock.unlock()
             if didApplyPendingBundle && self._reload() {
+                self.nextBundleLock.lock()
+                guard self.activeBundleGeneration == stagedActiveGeneration else {
+                    // A concurrent set()/installNext()/direct update activated another bundle during this reload;
+                    // it owns the set event and the queue, so do not publish or clear anything for this one.
+                    self.nextBundleLock.unlock()
+                    logger.info("Reload of pending bundle \(next.getId()) was superseded by a concurrent activation.")
+                    call.resolve()
+                    return
+                }
+                self.notifyBundleSet(next)
+                _ = self.implementation.setNextBundle(next: Optional<String>.none)
+                self.nextBundleLock.unlock()
                 if next.isBuiltin() {
                     self.implementation.finalizeResetTransition(previousBundleName: previousBundleName, isInternal: false)
                 } else {
                     self.implementation.finalizePendingReload(bundle: next, previousBundleName: previousBundleName)
                 }
-                self.notifyBundleSet(next)
-                _ = self.implementation.setNextBundle(next: Optional<String>.none)
                 self.showPreviewSessionNoticeIfNeeded()
                 call.resolve()
                 return
@@ -5902,6 +5913,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 return false
             }
             self.activeBundleGeneration &+= 1
+            let stagedActiveGeneration = self.activeBundleGeneration
             self.nextBundleLock.unlock()
             guard self._reload() else {
                 // Built-in `set` may reset fallback/next; restore the full pre-install state for retry.
@@ -5909,9 +5921,18 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 logger.error("Update to bundle: \(next!.toString()) Failed! Reload failed, keeping it as next")
                 return false
             }
+            self.nextBundleLock.lock()
+            guard self.activeBundleGeneration == stagedActiveGeneration else {
+                // A concurrent set()/reload()/direct update activated another bundle during this reload; it owns
+                // the set event and the queue, so do not publish a stale set event or clear its next bundle.
+                self.nextBundleLock.unlock()
+                logger.info("Background install of \(next!.getId()) was superseded by a concurrent activation.")
+                return false
+            }
             logger.info("Updated to bundle: \(next!.toString())")
             self.notifyBundleSet(next!)
             _ = self.implementation.setNextBundle(next: Optional<String>.none)
+            self.nextBundleLock.unlock()
             return true
         }
         self.nextBundleLock.unlock()

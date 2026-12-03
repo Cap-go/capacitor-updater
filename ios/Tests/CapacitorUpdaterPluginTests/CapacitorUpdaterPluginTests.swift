@@ -3287,9 +3287,17 @@ class CapacitorUpdaterTests: XCTestCase {
                 return
             }
             backgroundInstalled = true
-            // While the direct update reloads, the app goes to background and installs a queued bundle.
+            // While the direct update reloads, the app goes to background and installs a queued bundle from
+            // another thread, as the background-task path does.
             _ = implementation.setNextBundle(next: BundleInfo.ID_BUILTIN)
-            XCTAssertTrue(testPlugin.installNextForTesting())
+            var installed = false
+            let installDone = DispatchSemaphore(value: 0)
+            DispatchQueue.global().async {
+                installed = testPlugin.installNextForTesting()
+                installDone.signal()
+            }
+            XCTAssertEqual(installDone.wait(timeout: .now() + 5), .success)
+            XCTAssertTrue(installed)
         }
 
         testPlugin.backgroundDownload()
@@ -3300,6 +3308,90 @@ class CapacitorUpdaterTests: XCTestCase {
             .filter { $0.name == "set" }
             .compactMap { ($0.data?["bundle"] as? [String: Any])?["version"] as? String }
         XCTAssertFalse(setBundleVersions.contains(directVersion))
+    }
+
+    func testBackgroundInstallIsSupersededByJsReloadDuringItsReload() throws {
+        let (testPlugin, implementation) = try makeSplashTimeoutPlugin()
+        implementation.setLogger(Logger(withTag: "TestLogger", options: Logger.Options(level: .silent)))
+        let savedResetState = implementation.captureResetState()
+        defer {
+            testPlugin.onReload = nil
+            implementation.restoreResetState(savedResetState)
+            clearDelayStorage()
+        }
+        let downloaded = try XCTUnwrap(implementation.downloadedBundleValue)
+        XCTAssertTrue(implementation.setNextBundle(next: downloaded.getId()))
+        var jsReloadStarted = false
+        var jsReloadResolved = false
+        testPlugin.onReload = {
+            guard !jsReloadStarted else {
+                return
+            }
+            jsReloadStarted = true
+            // While the background install reloads, JS queues the builtin bundle and calls reload(), which activates it.
+            _ = implementation.setNextBundle(next: BundleInfo.ID_BUILTIN)
+            let call = CAPPluginCall(
+                callbackId: "reload-during-background-install",
+                options: [:],
+                success: { _, _ in jsReloadResolved = true },
+                error: { _ in XCTFail("reload() should apply the queued bundle") }
+            )
+            if let call {
+                testPlugin.reload(call)
+            }
+        }
+
+        XCTAssertFalse(testPlugin.installNextForTesting())
+
+        XCTAssertTrue(jsReloadResolved)
+        let setBundleVersions = testPlugin.notifiedEvents
+            .filter { $0.name == "set" }
+            .compactMap { ($0.data?["bundle"] as? [String: Any])?["version"] as? String }
+        // Only reload() publishes its activation; the superseded install must not emit a stale set event after it.
+        XCTAssertFalse(setBundleVersions.contains(downloaded.getVersionName()))
+        XCTAssertEqual(setBundleVersions.count, 1)
+    }
+
+    func testJsReloadIsSupersededByBackgroundInstallDuringItsReload() throws {
+        let (testPlugin, implementation) = try makeSplashTimeoutPlugin()
+        implementation.setLogger(Logger(withTag: "TestLogger", options: Logger.Options(level: .silent)))
+        let savedResetState = implementation.captureResetState()
+        defer {
+            testPlugin.onReload = nil
+            implementation.restoreResetState(savedResetState)
+            clearDelayStorage()
+        }
+        let downloaded = try XCTUnwrap(implementation.downloadedBundleValue)
+        XCTAssertTrue(implementation.setNextBundle(next: downloaded.getId()))
+        var backgroundInstalled = false
+        testPlugin.onReload = {
+            guard !backgroundInstalled else {
+                return
+            }
+            backgroundInstalled = true
+            // While reload() applies the queued bundle, the app goes to background and installs another queued bundle.
+            _ = implementation.setNextBundle(next: BundleInfo.ID_BUILTIN)
+            XCTAssertTrue(testPlugin.installNextForTesting())
+        }
+        var jsReloadResolved = false
+        let call = try XCTUnwrap(CAPPluginCall(
+            callbackId: "reload-superseded-by-background-install",
+            options: [:],
+            success: { _, _ in jsReloadResolved = true },
+            error: { _ in XCTFail("reload() should resolve once its reload succeeded") }
+        ))
+
+        testPlugin.reload(call)
+
+        XCTAssertTrue(backgroundInstalled)
+        XCTAssertTrue(jsReloadResolved)
+        XCTAssertTrue(implementation.currentBundleValue.isBuiltin())
+        let setBundleVersions = testPlugin.notifiedEvents
+            .filter { $0.name == "set" }
+            .compactMap { ($0.data?["bundle"] as? [String: Any])?["version"] as? String }
+        // Only the background install publishes its activation; the superseded reload must not emit set(2.0.0) after it.
+        XCTAssertFalse(setBundleVersions.contains(downloaded.getVersionName()))
+        XCTAssertEqual(setBundleVersions.count, 1)
     }
 
     func testDirectUpdateIgnoresRejectedNextDuringReload() throws {
