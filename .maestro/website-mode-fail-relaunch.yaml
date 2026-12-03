@@ -1,0 +1,10 @@
+appId: app.capgo.updater
+---
+# Runs after the fake server observed the failing website asset request:
+# a cold relaunch must keep serving the builtin bundle.
+- stopApp
+- launchApp
+- extendedWaitUntil:
+    visible: '@capgo/capacitor-updater'
+    timeout: 120000
+- assertNotVisible: 'Website Maestro Fail'

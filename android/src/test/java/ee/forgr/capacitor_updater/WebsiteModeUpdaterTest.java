@@ -214,10 +214,10 @@ public class WebsiteModeUpdaterTest {
     public void versionIdHashesWebsiteUrlAndEntryHtml() throws Exception {
         final URL site = new URL("https://app.example.com/");
         final byte[] html = "<html></html>".getBytes(StandardCharsets.UTF_8);
-        final String entryDigest = WebsiteModeUpdater.sha256Hex(html);
+        final String entryDigest = WebsiteModeUpdater.fileRecord("index.html", WebsiteModeUpdater.sha256Hex(html));
         final String version = WebsiteModeUpdater.versionForWebsite(site, html, Collections.singletonList(entryDigest));
-        // sha256("https://app.example.com/\n<html></html>\n" + sha256(entry)), identical on iOS.
-        assertEquals("web-a3d99df0cc7d", version);
+        // sha256("https://app.example.com/\n<html></html>\nindex.html\0" + sha256(entry)), identical on iOS.
+        assertEquals("web-732fc17f7df6", version);
         assertEquals(
             version,
             WebsiteModeUpdater.versionForWebsite(
@@ -229,7 +229,11 @@ public class WebsiteModeUpdaterTest {
         final byte[] spaced = "<html> </html>".getBytes(StandardCharsets.UTF_8);
         assertFalse(
             version.equals(
-                WebsiteModeUpdater.versionForWebsite(site, spaced, Collections.singletonList(WebsiteModeUpdater.sha256Hex(spaced)))
+                WebsiteModeUpdater.versionForWebsite(
+                    site,
+                    spaced,
+                    Collections.singletonList(WebsiteModeUpdater.fileRecord("index.html", WebsiteModeUpdater.sha256Hex(spaced)))
+                )
             )
         );
         assertFalse(
@@ -247,12 +251,54 @@ public class WebsiteModeUpdaterTest {
     public void versionChangesWhenAssetBytesChange() throws Exception {
         final URL site = new URL("https://app.example.com/");
         final byte[] html = "<html><img src=\"/a.png\"></html>".getBytes(StandardCharsets.UTF_8);
-        final String entryDigest = WebsiteModeUpdater.sha256Hex(html);
-        final List<String> withA = Arrays.asList(entryDigest, WebsiteModeUpdater.sha256Hex("PNG-A".getBytes(StandardCharsets.UTF_8)));
-        final List<String> withB = Arrays.asList(entryDigest, WebsiteModeUpdater.sha256Hex("PNG-B".getBytes(StandardCharsets.UTF_8)));
-        assertFalse(
-            WebsiteModeUpdater.versionForWebsite(site, html, withA).equals(WebsiteModeUpdater.versionForWebsite(site, html, withB))
+        final String entryDigest = WebsiteModeUpdater.fileRecord("index.html", WebsiteModeUpdater.sha256Hex(html));
+        final String pngA = WebsiteModeUpdater.sha256Hex("PNG-A".getBytes(StandardCharsets.UTF_8));
+        final List<String> withA = Arrays.asList(entryDigest, WebsiteModeUpdater.fileRecord("a.png", pngA));
+        final List<String> withB = Arrays.asList(
+            entryDigest,
+            WebsiteModeUpdater.fileRecord("a.png", WebsiteModeUpdater.sha256Hex("PNG-B".getBytes(StandardCharsets.UTF_8)))
         );
+        final String versionA = WebsiteModeUpdater.versionForWebsite(site, html, withA);
+        assertFalse(versionA.equals(WebsiteModeUpdater.versionForWebsite(site, html, withB)));
+        // Same bytes under another path is another bundle.
+        assertFalse(
+            versionA.equals(
+                WebsiteModeUpdater.versionForWebsite(site, html, Arrays.asList(entryDigest, WebsiteModeUpdater.fileRecord("b.png", pngA)))
+            )
+        );
+        // Record order (crawl order) does not matter.
+        assertEquals(
+            versionA,
+            WebsiteModeUpdater.versionForWebsite(site, html, Arrays.asList(WebsiteModeUpdater.fileRecord("a.png", pngA), entryDigest))
+        );
+    }
+
+    @Test
+    public void downloadResultRecordsEveryWrittenPathWithItsDigest() throws Exception {
+        final FakeSite site = new FakeSite();
+        site.put("https://app.example.com/assets/Logo.png", "PNG", "image/png");
+        site.put("https://app.example.com/assets/logo.png", "PNG", "image/png");
+        site.put("https://app.example.com/b.png", "B", "image/png");
+        final byte[] html = "<img src=\"/b.png\"><img src=\"/assets/Logo.png\"><img src=\"/assets/logo.png\">".getBytes(
+            StandardCharsets.UTF_8
+        );
+        final WebsiteModeUpdater.WebsiteDownloadResult result = new WebsiteModeUpdater(null, site, new MemoryStore()).downloadWebsite(
+            html,
+            new URL("https://app.example.com/"),
+            null,
+            tmp.newFolder("records")
+        );
+        final String png = WebsiteModeUpdater.sha256Hex("PNG".getBytes(StandardCharsets.UTF_8));
+        assertEquals(
+            Arrays.asList(
+                WebsiteModeUpdater.fileRecord("assets/Logo.png", png),
+                WebsiteModeUpdater.fileRecord("assets/logo.png", png),
+                WebsiteModeUpdater.fileRecord("b.png", WebsiteModeUpdater.sha256Hex("B".getBytes(StandardCharsets.UTF_8))),
+                WebsiteModeUpdater.fileRecord("index.html", WebsiteModeUpdater.sha256Hex(html))
+            ),
+            result.fileDigests
+        );
+        assertEquals(4, result.fileCount);
     }
 
     // ---- Asset discovery ----
@@ -848,6 +894,12 @@ public class WebsiteModeUpdaterTest {
         assertTrue(script.contains("notifyAppReady()"));
         assertTrue(script.contains("document.readyState==='complete'&&hasContent()&&call"));
         assertTrue(script.contains("cap.nativePromise('CapacitorUpdater','notifyAppReady',{})"));
+        // Visible text still counts; media and form elements only count when rendered.
+        assertTrue(script.contains("String(b.innerText||'').trim().length>0"));
+        assertTrue(script.contains("getBoundingClientRect()"));
+        assertTrue(script.contains("s.display!=='none'&&s.visibility!=='hidden'"));
+        assertTrue(script.contains("if(shown(els[i])){return true;}"));
+        assertFalse(script.contains("return !!b.querySelector("));
     }
 
     @Test
@@ -964,5 +1016,241 @@ public class WebsiteModeUpdaterTest {
     public void websiteModeKeepsUrlPathAfterReloadByDefault() {
         assertTrue(WebsiteModeUpdater.defaultKeepUrlPathAfterReload(true));
         assertFalse(WebsiteModeUpdater.defaultKeepUrlPathAfterReload(false));
+    }
+
+    // ---- Review fixes ----
+
+    @Test
+    public void effectiveBaseUrlHonorsOnlySameOriginBase() throws Exception {
+        final URL root = new URL("https://app.example.com/");
+        assertEquals(root, WebsiteModeUpdater.effectiveBaseUrl("<html><img src=a.png></html>", root, root));
+        assertEquals(
+            "https://app.example.com/static/",
+            WebsiteModeUpdater.effectiveBaseUrl("<head><base href=\"/static/\"></head>", root, root).toString()
+        );
+        assertEquals(
+            "https://app.example.com/v2/",
+            WebsiteModeUpdater.effectiveBaseUrl("<BASE target=_self HREF='https://app.example.com/v2/#x'>", root, root).toString()
+        );
+        // Another origin (or a scheme downgrade) is ignored: the crawler never fetches from it.
+        assertEquals(root, WebsiteModeUpdater.effectiveBaseUrl("<base href=\"https://cdn.evil.com/\">", root, root));
+        assertEquals(root, WebsiteModeUpdater.effectiveBaseUrl("<base href=\"http://app.example.com/x/\">", root, root));
+        assertEquals(root, WebsiteModeUpdater.effectiveBaseUrl("<base target=_blank>", root, root));
+    }
+
+    @Test
+    public void downloadResolvesEntryAssetsAgainstBaseHref() throws Exception {
+        final FakeSite site = new FakeSite();
+        site.put("https://app.example.com/static/app.js", "export{}", "text/javascript");
+        site.put("https://app.example.com/static/logo.png", "PNG", "image/png");
+        final String html =
+            "<html><head><base href=\"https://app.example.com/static/\"></head>" +
+            "<script src=\"app.js\"></script><img src=\"logo.png\"></html>";
+        final File dir = tmp.newFolder("base");
+        new WebsiteModeUpdater(null, site, new MemoryStore()).downloadWebsite(
+            html.getBytes(StandardCharsets.UTF_8),
+            new URL("https://app.example.com/"),
+            null,
+            dir
+        );
+        assertTrue(new File(dir, "static/app.js").isFile());
+        assertTrue(new File(dir, "static/logo.png").isFile());
+        assertFalse(site.requested.contains("https://app.example.com/app.js"));
+        // The installed base keeps relative refs resolving to the same bundle paths.
+        assertEquals(
+            "<html><head><base href=\"/static/\"></head><script src=\"app.js\"></script><img src=\"logo.png\"></html>",
+            new String(Files.readAllBytes(new File(dir, "index.html").toPath()), StandardCharsets.UTF_8)
+        );
+    }
+
+    @Test
+    public void downloadIgnoresCrossOriginBaseHref() throws Exception {
+        final FakeSite site = new FakeSite();
+        site.put("https://app.example.com/app.js", "export{}", "text/javascript");
+        final String html = "<base href=\"https://cdn.evil.com/\"><script src=\"app.js\"></script>";
+        final File dir = tmp.newFolder("evilbase");
+        new WebsiteModeUpdater(null, site, new MemoryStore()).downloadWebsite(
+            html.getBytes(StandardCharsets.UTF_8),
+            new URL("https://app.example.com/"),
+            null,
+            dir
+        );
+        assertTrue(new File(dir, "app.js").isFile());
+        for (String url : site.requested) {
+            assertTrue(url, url.startsWith("https://app.example.com/"));
+        }
+        assertEquals(html, new String(Files.readAllBytes(new File(dir, "index.html").toPath()), StandardCharsets.UTF_8));
+    }
+
+    @Test
+    public void downloadChargesBytesOfFailedOptionalTransfers() throws Exception {
+        final FakeSite site = new FakeSite();
+        site.errors.put("https://app.example.com/a.png", new WebsiteModeUpdater.TransferException("Asset too large", 40));
+        site.errors.put("https://app.example.com/b.png", new WebsiteModeUpdater.TransferException("connection reset", 40));
+        final byte[] html = "<img src=\"/a.png\"><img src=\"/b.png\">".getBytes(StandardCharsets.UTF_8);
+        final WebsiteModeUpdater updater = new WebsiteModeUpdater(null, site, new MemoryStore());
+        updater.maxTotalBytes = html.length + 60;
+        final IOException error = assertThrows(IOException.class, () ->
+            updater.downloadWebsite(html, new URL("https://app.example.com/"), null, tmp.newFolder("chargefail"))
+        );
+        assertTrue(error.getMessage().contains("budget"));
+
+        // A rejection that read no body (declared size, network error) charges nothing.
+        final FakeSite declared = new FakeSite();
+        declared.errors.put("https://app.example.com/a.png", new IOException("Asset too large"));
+        declared.errors.put("https://app.example.com/b.png", new WebsiteModeUpdater.TransferException("Asset too large", 0));
+        final WebsiteModeUpdater zero = new WebsiteModeUpdater(null, declared, new MemoryStore());
+        zero.maxTotalBytes = html.length;
+        assertEquals(1, zero.downloadWebsite(html, new URL("https://app.example.com/"), null, tmp.newFolder("chargezero")).fileCount);
+    }
+
+    @Test
+    public void readLimitedReportsReceivedBytesOnFailure() throws Exception {
+        final URL url = new URL("https://app.example.com/a.bin");
+        final WebsiteModeUpdater.TransferException tooLarge = assertThrows(WebsiteModeUpdater.TransferException.class, () ->
+            WebsiteModeUpdater.readLimited(new java.io.ByteArrayInputStream(new byte[100]), url, 50)
+        );
+        assertEquals(100L, tooLarge.receivedBytes);
+        assertTrue(tooLarge.getMessage().contains("Asset too large"));
+
+        final java.io.InputStream broken = new java.io.InputStream() {
+            int served = 0;
+
+            @Override
+            public int read() throws IOException {
+                if (served >= 30) {
+                    throw new IOException("connection reset");
+                }
+                served++;
+                return 1;
+            }
+        };
+        final WebsiteModeUpdater.TransferException reset = assertThrows(WebsiteModeUpdater.TransferException.class, () ->
+            WebsiteModeUpdater.readLimited(broken, url, 50)
+        );
+        assertEquals(30L, reset.receivedBytes);
+        assertEquals(3, WebsiteModeUpdater.readLimited(new java.io.ByteArrayInputStream(new byte[3]), url, 50).length);
+    }
+
+    @Test
+    public void savedPathChecksAreCaseSensitive() throws Exception {
+        // Only assets/chunk-a.js exists; the required chunk ./Chunk-A.js is not that file.
+        final FakeSite site = new FakeSite();
+        site.put("https://app.example.com/assets/index.js", "import('./Chunk-A.js')", "text/javascript");
+        site.put("https://app.example.com/assets/chunk-a.js", "export{}", "text/javascript");
+        final byte[] html = "<script src=\"/assets/index.js\"></script><link rel=modulepreload href=\"/assets/chunk-a.js\">".getBytes(
+            StandardCharsets.UTF_8
+        );
+        final IOException error = assertThrows(IOException.class, () ->
+            new WebsiteModeUpdater(null, site, new MemoryStore()).downloadWebsite(
+                html,
+                new URL("https://app.example.com/"),
+                null,
+                tmp.newFolder("case")
+            )
+        );
+        assertTrue(error.getMessage().contains("Chunk-A.js"));
+
+        // An absolute URL whose case differs from every written path is not rewritten into the bundle.
+        final FakeSite rewrite = new FakeSite();
+        rewrite.put("https://app.example.com/assets/index.js", "const a='https://app.example.com/assets/Logo.png'", "text/javascript");
+        rewrite.put("https://app.example.com/assets/logo.png", "PNG", "image/png");
+        final File dir = tmp.newFolder("caserewrite");
+        new WebsiteModeUpdater(null, rewrite, new MemoryStore()).downloadWebsite(
+            "<script src=\"/assets/index.js\"></script><img src=\"/assets/logo.png\">".getBytes(StandardCharsets.UTF_8),
+            new URL("https://app.example.com/"),
+            null,
+            dir
+        );
+        assertEquals(
+            "const a='https://app.example.com/assets/Logo.png'",
+            new String(Files.readAllBytes(new File(dir, "assets/index.js").toPath()), StandardCharsets.UTF_8)
+        );
+    }
+
+    @Test
+    public void relativeMediaRefsStayOnTheWebsiteOrigin() throws Exception {
+        final URL root = new URL("https://app.example.com/");
+        final URL page = new URL("https://app.example.com/docs/page.html");
+        assertEquals(
+            "<video src=\"https://app.example.com/docs/intro.mp4#t=5\"></video><audio src='https://app.example.com/a.mp3'>" +
+                "<video src=\"https://cdn.other.com/v.mp4\"></video><img src=\"logo.png\">",
+            WebsiteModeUpdater.rewriteAbsoluteAssetUrls(
+                "<video src=\"intro.mp4#t=5\"></video><audio src='/a.mp3'>" +
+                    "<video src=\"https://cdn.other.com/v.mp4\"></video><img src=\"logo.png\">",
+                page,
+                root
+            )
+        );
+        // Only rewritten to an HTTPS website origin.
+        final URL local = new URL("http://localhost:8080/");
+        assertEquals("<video src=\"/a.mp4\">", WebsiteModeUpdater.rewriteAbsoluteAssetUrls("<video src=\"/a.mp4\">", local, local));
+
+        final FakeSite site = new FakeSite();
+        final File dir = tmp.newFolder("media");
+        new WebsiteModeUpdater(null, site, new MemoryStore()).downloadWebsite(
+            "<base href=\"/m/\"><video src=\"intro.webm\"></video>".getBytes(StandardCharsets.UTF_8),
+            root,
+            null,
+            dir
+        );
+        assertEquals(
+            "<base href=\"/m/\"><video src=\"https://app.example.com/m/intro.webm\"></video>",
+            new String(Files.readAllBytes(new File(dir, "index.html").toPath()), StandardCharsets.UTF_8)
+        );
+        assertTrue(site.requested.isEmpty());
+    }
+
+    @Test
+    public void discoveryFeedsAssetsIncrementally() throws Exception {
+        final URL root = new URL("https://app.example.com/");
+        final StringBuilder html = new StringBuilder();
+        for (int index = 0; index < 50; index++) {
+            html.append("<img src=\"/a").append(index).append(".png\">");
+        }
+        final List<String> seen = new ArrayList<>();
+        final IOException stop = assertThrows(IOException.class, () ->
+            WebsiteModeUpdater.discoverMarkupAssets(html.toString(), root, root, false, (asset) -> {
+                seen.add(asset.url.toString());
+                if (seen.size() == 3) {
+                    throw new IOException("limit");
+                }
+            })
+        );
+        assertEquals("limit", stop.getMessage());
+        assertEquals(3, seen.size());
+
+        // Duplicates do not count toward the limit: 1000 unique assets referenced twice still download.
+        final FakeSite site = new FakeSite();
+        final StringBuilder many = new StringBuilder();
+        for (int index = 0; index < 1000; index++) {
+            final String path = "/a" + index + ".png";
+            many.append("<img src=\"").append(path).append("\"><img src=\"").append(path).append("\">");
+            site.put("https://app.example.com" + path, "p", "image/png");
+        }
+        assertEquals(
+            1001,
+            new WebsiteModeUpdater(null, site, new MemoryStore())
+                .downloadWebsite(many.toString().getBytes(StandardCharsets.UTF_8), root, null, tmp.newFolder("dupes"))
+                .fileCount
+        );
+    }
+
+    @Test
+    public void sameOriginUrlKeepsEncodedPathAndQuery() throws Exception {
+        final URL root = new URL("https://app.example.com/");
+        assertEquals(
+            "https://app.example.com/assets/a%20b.js?q=a%26b&x=%2F",
+            WebsiteModeUpdater.sameOriginUrl("https://user:pw@app.example.com/assets/a%20b.js?q=a%26b&x=%2F#frag", root, root).toString()
+        );
+        assertEquals(
+            "https://app.example.com:8443/x.css?v=%3D1",
+            WebsiteModeUpdater.sameOriginUrl(
+                "/x.css?v=%3D1",
+                new URL("https://app.example.com:8443/"),
+                new URL("https://app.example.com:8443/")
+            ).toString()
+        );
+        assertThrows(IOException.class, () -> WebsiteModeUpdater.localPath(WebsiteModeUpdater.sameOriginUrl("/a%2F..%2Fb.js", root, root)));
     }
 }

@@ -25,6 +25,7 @@ final class WebsiteModeUpdaterTests: XCTestCase {
         var requested: [String] = []
         var bypassCache: [String: Bool] = [:]
         var errors: [String: String] = [:]
+        var transferErrors: [String: (String, Int)] = [:]
 
         func put(_ url: String, _ body: String, _ contentType: String, status: Int = 200) {
             responses[url] = WebsiteModeUpdater.FetchResponse(statusCode: status, data: Data(body.utf8), contentType: contentType)
@@ -35,6 +36,9 @@ final class WebsiteModeUpdaterTests: XCTestCase {
             bypassCache[url.absoluteString] = bypass
             if let message = errors[url.absoluteString] {
                 throw WebsiteModeUpdater.WebsiteModeError.failed(message)
+            }
+            if let (message, received) = transferErrors[url.absoluteString] {
+                throw WebsiteModeUpdater.WebsiteModeError.transferFailed(message, receivedBytes: received)
             }
             return responses[url.absoluteString] ?? WebsiteModeUpdater.FetchResponse(statusCode: 404, data: Data(), contentType: "text/plain")
         }
@@ -128,10 +132,10 @@ final class WebsiteModeUpdaterTests: XCTestCase {
     func testVersionIdHashesWebsiteUrlAndEntryHtml() {
         let site = URL(string: "https://app.example.com/")!
         let html = Data("<html></html>".utf8)
-        let entryDigest = WebsiteModeUpdater.sha256Hex(html)
+        let entryDigest = WebsiteModeUpdater.fileRecord(path: "index.html", sha256: WebsiteModeUpdater.sha256Hex(html))
         let version = WebsiteModeUpdater.versionForWebsite(site, entryHtml: html, fileDigests: [entryDigest])
-        // sha256("https://app.example.com/\n<html></html>\n" + sha256(entry)), identical on Android.
-        XCTAssertEqual(version, "web-a3d99df0cc7d")
+        // sha256("https://app.example.com/\n<html></html>\nindex.html\0" + sha256(entry)), identical on Android.
+        XCTAssertEqual(version, "web-732fc17f7df6")
         XCTAssertEqual(
             version,
             WebsiteModeUpdater.versionForWebsite(URL(string: "HTTPS://App.Example.com:443")!, entryHtml: html, fileDigests: [entryDigest])
@@ -139,7 +143,11 @@ final class WebsiteModeUpdaterTests: XCTestCase {
         let spaced = Data("<html> </html>".utf8)
         XCTAssertNotEqual(
             version,
-            WebsiteModeUpdater.versionForWebsite(site, entryHtml: spaced, fileDigests: [WebsiteModeUpdater.sha256Hex(spaced)])
+            WebsiteModeUpdater.versionForWebsite(
+                site,
+                entryHtml: spaced,
+                fileDigests: [WebsiteModeUpdater.fileRecord(path: "index.html", sha256: WebsiteModeUpdater.sha256Hex(spaced))]
+            )
         )
         XCTAssertNotEqual(version, WebsiteModeUpdater.versionForWebsite(URL(string: "https://new.example.com/")!, entryHtml: html, fileDigests: [entryDigest]))
         XCTAssertEqual(
@@ -151,12 +159,37 @@ final class WebsiteModeUpdaterTests: XCTestCase {
     func testVersionChangesWhenAssetBytesChange() {
         let site = URL(string: "https://app.example.com/")!
         let html = Data("<html><img src=\"/a.png\"></html>".utf8)
-        let entryDigest = WebsiteModeUpdater.sha256Hex(html)
-        let assetA = WebsiteModeUpdater.sha256Hex(Data("PNG-A".utf8))
-        let assetB = WebsiteModeUpdater.sha256Hex(Data("PNG-B".utf8))
-        let base = WebsiteModeUpdater.versionForWebsite(site, entryHtml: html, fileDigests: [entryDigest, assetA].sorted())
-        let changed = WebsiteModeUpdater.versionForWebsite(site, entryHtml: html, fileDigests: [entryDigest, assetB].sorted())
+        let entryDigest = WebsiteModeUpdater.fileRecord(path: "index.html", sha256: WebsiteModeUpdater.sha256Hex(html))
+        let pngA = WebsiteModeUpdater.sha256Hex(Data("PNG-A".utf8))
+        let assetA = WebsiteModeUpdater.fileRecord(path: "a.png", sha256: pngA)
+        let assetB = WebsiteModeUpdater.fileRecord(path: "a.png", sha256: WebsiteModeUpdater.sha256Hex(Data("PNG-B".utf8)))
+        let base = WebsiteModeUpdater.versionForWebsite(site, entryHtml: html, fileDigests: [entryDigest, assetA])
+        let changed = WebsiteModeUpdater.versionForWebsite(site, entryHtml: html, fileDigests: [entryDigest, assetB])
         XCTAssertNotEqual(base, changed)
+        // Same bytes under another path is another bundle.
+        let moved = WebsiteModeUpdater.fileRecord(path: "b.png", sha256: pngA)
+        XCTAssertNotEqual(base, WebsiteModeUpdater.versionForWebsite(site, entryHtml: html, fileDigests: [entryDigest, moved]))
+        // Record order (crawl order) does not matter.
+        XCTAssertEqual(base, WebsiteModeUpdater.versionForWebsite(site, entryHtml: html, fileDigests: [assetA, entryDigest]))
+    }
+
+    func testDownloadResultRecordsEveryWrittenPathWithItsDigest() throws {
+        let site = FakeSite()
+        site.put("https://app.example.com/b.png", "B", "image/png")
+        site.put("https://app.example.com/assets/logo.png", "PNG", "image/png")
+        let html = #"<img src="/assets/logo.png"><img src="/b.png">"#
+        let result = try makeUpdater(site).downloadWebsite(
+            entryHtml: Data(html.utf8),
+            websiteUrl: URL(string: "https://app.example.com/")!,
+            downloadBase: nil,
+            targetDir: tempRoot.appendingPathComponent("records", isDirectory: true)
+        )
+        XCTAssertEqual(result.fileDigests, [
+            WebsiteModeUpdater.fileRecord(path: "assets/logo.png", sha256: WebsiteModeUpdater.sha256Hex(Data("PNG".utf8))),
+            WebsiteModeUpdater.fileRecord(path: "b.png", sha256: WebsiteModeUpdater.sha256Hex(Data("B".utf8))),
+            WebsiteModeUpdater.fileRecord(path: "index.html", sha256: WebsiteModeUpdater.sha256Hex(Data(html.utf8)))
+        ])
+        XCTAssertEqual(result.fileCount, 3)
     }
 
     // MARK: - Asset discovery
@@ -709,6 +742,12 @@ final class WebsiteModeUpdaterTests: XCTestCase {
         XCTAssertTrue(script.contains("document.readyState==='complete'&&hasContent()&&call"))
         XCTAssertTrue(script.contains("cap.nativePromise('CapacitorUpdater','notifyAppReady',{})"))
         XCTAssertFalse(script.contains("\n"))
+        // Visible text still counts; media and form elements only count when rendered.
+        XCTAssertTrue(script.contains("String(b.innerText||'').trim().length>0"))
+        XCTAssertTrue(script.contains("getBoundingClientRect()"))
+        XCTAssertTrue(script.contains("s.display!=='none'&&s.visibility!=='hidden'"))
+        XCTAssertTrue(script.contains("if(shown(els[i])){return true;}"))
+        XCTAssertFalse(script.contains("return !!b.querySelector("))
     }
 
     // MARK: - Gaps ported from the website updater
@@ -796,5 +835,165 @@ final class WebsiteModeUpdaterTests: XCTestCase {
     func testWebsiteModeKeepsUrlPathAfterReloadByDefault() {
         XCTAssertTrue(WebsiteModeUpdater.defaultKeepUrlPathAfterReload(websiteMode: true))
         XCTAssertFalse(WebsiteModeUpdater.defaultKeepUrlPathAfterReload(websiteMode: false))
+    }
+
+    // MARK: - Review fixes
+
+    func testEffectiveBaseUrlHonorsOnlySameOriginBase() {
+        let root = URL(string: "https://app.example.com/")!
+        func base(_ html: String) -> String {
+            WebsiteModeUpdater.effectiveBaseUrl(html, documentUrl: root, rootUrl: root).absoluteString
+        }
+        XCTAssertEqual(base("<html><img src=a.png></html>"), "https://app.example.com/")
+        XCTAssertEqual(base(#"<head><base href="/static/"></head>"#), "https://app.example.com/static/")
+        XCTAssertEqual(base("<BASE target=_self HREF='https://app.example.com/v2/#x'>"), "https://app.example.com/v2/")
+        // Another origin (or a scheme downgrade) is ignored: the crawler never fetches from it.
+        XCTAssertEqual(base(#"<base href="https://cdn.evil.com/">"#), "https://app.example.com/")
+        XCTAssertEqual(base(#"<base href="http://app.example.com/x/">"#), "https://app.example.com/")
+        XCTAssertEqual(base("<base target=_blank>"), "https://app.example.com/")
+    }
+
+    func testDownloadResolvesEntryAssetsAgainstBaseHref() throws {
+        let site = FakeSite()
+        site.put("https://app.example.com/static/app.js", "export{}", "text/javascript")
+        site.put("https://app.example.com/static/logo.png", "PNG", "image/png")
+        let html = #"<html><head><base href="https://app.example.com/static/"></head>"#
+            + #"<script src="app.js"></script><img src="logo.png"></html>"#
+        let dir = try download(site, html, "base")
+        XCTAssertTrue(exists(dir, "static/app.js"))
+        XCTAssertTrue(exists(dir, "static/logo.png"))
+        XCTAssertFalse(site.requested.contains("https://app.example.com/app.js"))
+        // The installed base keeps relative refs resolving to the same bundle paths.
+        XCTAssertEqual(
+            try String(contentsOf: dir.appendingPathComponent("index.html"), encoding: .utf8),
+            #"<html><head><base href="/static/"></head><script src="app.js"></script><img src="logo.png"></html>"#
+        )
+    }
+
+    func testDownloadIgnoresCrossOriginBaseHref() throws {
+        let site = FakeSite()
+        site.put("https://app.example.com/app.js", "export{}", "text/javascript")
+        let html = #"<base href="https://cdn.evil.com/"><script src="app.js"></script>"#
+        let dir = try download(site, html, "evilbase")
+        XCTAssertTrue(exists(dir, "app.js"))
+        XCTAssertTrue(site.requested.allSatisfy { $0.hasPrefix("https://app.example.com/") }, "\(site.requested)")
+        XCTAssertEqual(try String(contentsOf: dir.appendingPathComponent("index.html"), encoding: .utf8), html)
+    }
+
+    func testDownloadChargesBytesOfFailedOptionalTransfers() throws {
+        let html = #"<img src="/a.png"><img src="/b.png">"#
+        let site = FakeSite()
+        site.transferErrors["https://app.example.com/a.png"] = ("Asset too large", 40)
+        site.transferErrors["https://app.example.com/b.png"] = ("connection reset", 40)
+        let updater = makeUpdater(site)
+        updater.totalBytesBudget = html.utf8.count + 60
+        XCTAssertThrowsError(try download(site, html, "chargefail", updater: updater)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("budget"), error.localizedDescription)
+        }
+
+        // A rejection that read no body (declared size, network error) charges nothing.
+        let declared = FakeSite()
+        declared.errors["https://app.example.com/a.png"] = "Asset too large"
+        declared.transferErrors["https://app.example.com/b.png"] = ("Asset too large", 0)
+        let zero = makeUpdater(declared)
+        zero.totalBytesBudget = html.utf8.count
+        let result = try zero.downloadWebsite(
+            entryHtml: Data(html.utf8),
+            websiteUrl: URL(string: "https://app.example.com/")!,
+            downloadBase: nil,
+            targetDir: tempRoot.appendingPathComponent("chargezero", isDirectory: true)
+        )
+        XCTAssertEqual(result.fileCount, 1)
+    }
+
+    func testSavedPathChecksAreCaseSensitive() throws {
+        // Only assets/chunk-a.js exists; the required chunk ./Chunk-A.js is not that file.
+        let site = FakeSite()
+        site.put("https://app.example.com/assets/index.js", "import('./Chunk-A.js')", "text/javascript")
+        site.put("https://app.example.com/assets/chunk-a.js", "export{}", "text/javascript")
+        let html = #"<script src="/assets/index.js"></script><link rel=modulepreload href="/assets/chunk-a.js">"#
+        XCTAssertThrowsError(try download(site, html, "case")) { error in
+            XCTAssertTrue(error.localizedDescription.contains("Chunk-A.js"), error.localizedDescription)
+        }
+
+        // An absolute URL whose case differs from every written path is not rewritten into the bundle.
+        let rewrite = FakeSite()
+        rewrite.put("https://app.example.com/assets/index.js", "const a='https://app.example.com/assets/Logo.png'", "text/javascript")
+        rewrite.put("https://app.example.com/assets/logo.png", "PNG", "image/png")
+        let dir = try download(rewrite, #"<script src="/assets/index.js"></script><img src="/assets/logo.png">"#, "caserewrite")
+        XCTAssertEqual(
+            try String(contentsOf: dir.appendingPathComponent("assets/index.js"), encoding: .utf8),
+            "const a='https://app.example.com/assets/Logo.png'"
+        )
+    }
+
+    func testRelativeMediaRefsStayOnTheWebsiteOrigin() throws {
+        let root = URL(string: "https://app.example.com/")!
+        let page = URL(string: "https://app.example.com/docs/page.html")!
+        XCTAssertEqual(
+            WebsiteModeUpdater.rewriteAbsoluteAssetUrls(
+                #"<video src="intro.mp4#t=5"></video><audio src='/a.mp3'>"#
+                    + #"<video src="https://cdn.other.com/v.mp4"></video><img src="logo.png">"#,
+                baseUrl: page,
+                rootUrl: root
+            ),
+            #"<video src="https://app.example.com/docs/intro.mp4#t=5"></video><audio src='https://app.example.com/a.mp3'>"#
+                + #"<video src="https://cdn.other.com/v.mp4"></video><img src="logo.png">"#
+        )
+        // Only rewritten to an HTTPS website origin.
+        let local = URL(string: "http://localhost:8080/")!
+        XCTAssertEqual(
+            WebsiteModeUpdater.rewriteAbsoluteAssetUrls(#"<video src="/a.mp4">"#, baseUrl: local, rootUrl: local),
+            #"<video src="/a.mp4">"#
+        )
+
+        let site = FakeSite()
+        let dir = try download(site, #"<base href="/m/"><video src="intro.webm"></video>"#, "media")
+        XCTAssertEqual(
+            try String(contentsOf: dir.appendingPathComponent("index.html"), encoding: .utf8),
+            #"<base href="/m/"><video src="https://app.example.com/m/intro.webm"></video>"#
+        )
+        XCTAssertTrue(site.requested.isEmpty)
+    }
+
+    func testDiscoveryFeedsAssetsIncrementally() throws {
+        struct Limit: Error {}
+        let root = URL(string: "https://app.example.com/")!
+        let html = (0..<50).map { #"<img src="/a\#($0).png">"# }.joined()
+        var seen: [String] = []
+        XCTAssertThrowsError(
+            try WebsiteModeUpdater.discoverMarkupAssets(html, baseUrl: root, rootUrl: root, fromEntryHtml: false) { asset in
+                seen.append(asset.url.absoluteString)
+                if seen.count == 3 {
+                    throw Limit()
+                }
+            }
+        )
+        XCTAssertEqual(seen, ["https://app.example.com/a0.png", "https://app.example.com/a1.png", "https://app.example.com/a2.png"])
+
+        // Duplicates do not count toward the limit: 1000 unique assets referenced twice still download.
+        let site = FakeSite()
+        var many = ""
+        for index in 0..<1000 {
+            let path = "/a\(index).png"
+            many += #"<img src="\#(path)"><img src="\#(path)">"#
+            site.put("https://app.example.com\(path)", "p", "image/png")
+        }
+        let result = try makeUpdater(site).downloadWebsite(
+            entryHtml: Data(many.utf8),
+            websiteUrl: root,
+            downloadBase: nil,
+            targetDir: tempRoot.appendingPathComponent("dupes", isDirectory: true)
+        )
+        XCTAssertEqual(result.fileCount, 1001)
+    }
+
+    func testSameOriginUrlKeepsEncodedPathAndQuery() {
+        let root = URL(string: "https://app.example.com/")!
+        XCTAssertEqual(
+            WebsiteModeUpdater.sameOriginUrl("https://user:pw@app.example.com/assets/a%20b.js?q=a%26b&x=%2F#frag", baseUrl: root, rootUrl: root)?
+                .absoluteString,
+            "https://app.example.com/assets/a%20b.js?q=a%26b&x=%2F"
+        )
     }
 }

@@ -2402,6 +2402,8 @@ public class CapgoUpdater {
         }
         final BundleInfo info = new BundleInfo(id, version, BundleStatus.PENDING, new Date(System.currentTimeMillis()), "");
         if (!this.saveBundleInfo(id, info)) {
+            // commit() can fail after the value is visible in memory: drop both the record and the folder.
+            this.removeBundleInfo(id);
             this.safeDelete(target);
             throw new IOException("Unable to persist website bundle info");
         }

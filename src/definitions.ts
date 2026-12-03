@@ -102,7 +102,7 @@ declare module '@capacitor/cli' {
        * Only available for Android and iOS.
        *
        * @default https://plugin.capgo.app/updates
-       * @example https://example.com/api/auto_update
+       * @example "https://example.com/api/auto_update"
        */
       updateUrl?: string;
 
@@ -112,7 +112,7 @@ declare module '@capacitor/cli' {
        * Only available for Android and iOS.
        *
        * @default https://plugin.capgo.app/channel_self
-       * @example https://example.com/api/channel
+       * @example "https://example.com/api/channel"
        */
       channelUrl?: string;
 
@@ -132,7 +132,7 @@ declare module '@capacitor/cli' {
        * Self-hosted Capgo backends must allow the `update_check_error` stats action.
        *
        * @default https://plugin.capgo.app/stats
-       * @example https://example.com/api/stats
+       * @example "https://example.com/api/stats"
        */
       statsUrl?: string;
 
@@ -147,10 +147,14 @@ declare module '@capacitor/cli' {
        * keep loading from the network). Each file is capped at 100 MB, the whole website download at 300 MB, and a
        * website that references more than 1,000 assets fails the update.
        *
-       * The bundle version is `web-<first 12 hex of sha256(normalized website URL + "\n" + entry HTML bytes + "\n" + sorted SHA-256 hex digests of every file saved by the crawl, including index.html)>`. The normalized URL
+       * The bundle version is `web-<first 12 hex of sha256(normalized website URL + "\n" + entry HTML bytes + one
+       * "\n" + relative path + "\0" + SHA-256 hex of the fetched bytes record per file written by the crawl, including
+       * index.html, sorted by UTF-8 bytes)>`. The normalized URL
        * lowercases scheme and host, drops the default port, uses `/` for an empty path, keeps the query and drops the fragment.
-       * A new version is applied immediately
-       * (like `directUpdate: 'always'`). The website does not need to call `notifyAppReady()`: with
+       * A new version is applied immediately (like `directUpdate: 'always'`) when nothing defers it: an active delay
+       * condition (`setMultiDelay`) or a splashscreen timeout during the check queues it for the next app background
+       * instead, and `autoUpdate: "onlyDownload"` only downloads it (an `updateAvailable` event is emitted and the app
+       * decides when to call `set()`). A preview session is never replaced. The website does not need to call `notifyAppReady()`: with
        * `websiteAutoNotifyReady` (default `true`) the plugin calls it once the page loaded and shows content. If the
        * bundle is not marked ready within `appReadyTimeout` (failed or blank load), the plugin rolls back to the
        * previous bundle and skips that `web-*` version for 24 hours.
@@ -180,7 +184,7 @@ declare module '@capacitor/cli' {
        * Only available for Android and iOS. Ignored unless `websiteMode` is `true`.
        *
        * @default https://plugin.capgo.app/website_live
-       * @example https://example.com/api/website_live
+       * @example "https://example.com/api/website_live"
        * @since 8.55.0
        */
       websiteLiveUrl?: string;

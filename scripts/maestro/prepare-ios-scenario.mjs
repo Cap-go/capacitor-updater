@@ -15,7 +15,8 @@ if (scenario.mode === 'website') {
   await ensureWebsiteFixtures();
 }
 
-const websiteDeviceHttpsBase = process.env.CAPGO_MAESTRO_DEVICE_HTTPS_BASE ?? 'https://127.0.0.1:3193';
+const websiteTlsPort = process.env.CAPGO_MAESTRO_TLS_PORT?.trim() || '3193';
+const websiteDeviceHttpsBase = process.env.CAPGO_MAESTRO_DEVICE_HTTPS_BASE ?? `https://127.0.0.1:${websiteTlsPort}`;
 
 const env = {
   ...createBuildEnv({

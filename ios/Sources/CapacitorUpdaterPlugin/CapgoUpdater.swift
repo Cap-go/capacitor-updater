@@ -3508,6 +3508,8 @@ import UIKit
         }
         let info = BundleInfo(id: id, version: version, status: BundleStatus.PENDING, downloaded: Date(), checksum: "")
         guard saveBundleInfo(id: id, bundle: info) else {
+            // Drop both the record and the folder so list() never shows a bundle without files.
+            removeBundleInfo(id: id)
             try? fileManager.removeItem(at: target)
             throw NSError(domain: "WebsiteMode", code: 3, userInfo: [NSLocalizedDescriptionKey: "Unable to persist website bundle info"])
         }

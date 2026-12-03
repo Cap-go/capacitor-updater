@@ -94,6 +94,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
     deinit {
         websiteLoadingObservation?.invalidate()
+        // The session retains its delegate until invalidated; never create one just to tear it down.
+        websiteSessionLock.lock()
+        let websiteSession = websiteSessionStorage
+        websiteSessionStorage = nil
+        websiteSessionLock.unlock()
+        websiteSession?.invalidateAndCancel()
         implementation.shutdown()
     }
     private let pluginVersion: String = "8.54.2"
@@ -221,6 +227,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private let downloadLock = NSLock()
     private let onLaunchDirectUpdateStateLock = NSLock()
     private var downloadInProgress = false
+    /// Identifies the website check that owns `downloadInProgress`; guarded by `downloadLock`.
+    private var websiteCheckAttempt: UInt64 = 0
     private var downloadStartTime: Date?
     private let downloadTimeout: TimeInterval = 600 // 10 minute timeout
 
@@ -4914,15 +4922,24 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     /// The shared updater session and its redirect policy are left untouched.
     /// No URL cache: the live check always reaches the network (the edge may cache it),
     /// and website files are always fetched fresh. Cache headers are set per request in `websiteFetch`.
-    private lazy var websiteSession: URLSession = {
+    private var websiteSessionStorage: URLSession?
+    private let websiteSessionLock = NSLock()
+    private var websiteSession: URLSession {
+        websiteSessionLock.lock()
+        defer { websiteSessionLock.unlock() }
+        if let session = websiteSessionStorage {
+            return session
+        }
         let configuration = URLSessionConfiguration.ephemeral
         configuration.urlCache = nil
         configuration.requestCachePolicy = .useProtocolCachePolicy
         configuration.httpCookieAcceptPolicy = .never
         configuration.httpShouldSetCookies = false
         configuration.timeoutIntervalForRequest = implementation.timeout
-        return URLSession(configuration: configuration, delegate: websiteFetchDelegate, delegateQueue: nil)
-    }()
+        let session = URLSession(configuration: configuration, delegate: websiteFetchDelegate, delegateQueue: nil)
+        websiteSessionStorage = session
+        return session
+    }
     private let websiteFetchDelegate = WebsiteFetchDelegate(maxBytes: WebsiteModeUpdater.maxAssetBytes)
 
     /// Plain GET (no cookies, same-origin redirects only). Website files send no-cache; the live check
@@ -4995,36 +5012,82 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         downloadInProgress = true
         downloadStartTime = Date()
+        websiteCheckAttempt &+= 1
+        // The splashscreen timeout generation is captured at admission, so a crawl that outlives
+        // the timeout stays deferred even if a later lifecycle event resets the timeout flag.
+        let check = WebsiteCheck(attempt: websiteCheckAttempt, timeoutGeneration: self.getSplashscreenTimeoutGeneration())
         downloadLock.unlock()
         self.runBackgroundDownloadWork {
             self.beginDownloadBackgroundTask()
-            self.runWebsiteCheck()
+            self.runWebsiteCheck(check)
         }
     }
 
-    private func runWebsiteCheck() {
+    private struct WebsiteCheck {
+        let attempt: UInt64
+        let timeoutGeneration: Int
+    }
+
+    /// True while `check` still owns the in-progress state. A crawl that outlived the download timeout
+    /// was replaced by a newer check and must not clear or report over that check's state.
+    private func ownsWebsiteCheck(_ check: WebsiteCheck) -> Bool {
+        downloadLock.lock()
+        defer { downloadLock.unlock() }
+        return downloadInProgress && websiteCheckAttempt == check.attempt
+    }
+
+    private func endWebsiteCheck(
+        _ check: WebsiteCheck,
+        msg: String,
+        latestVersionName: String,
+        current: BundleInfo,
+        error: Bool
+    ) {
+        guard self.ownsWebsiteCheck(check) else {
+            logger.info("Website check result ignored, a newer check owns the update state: \(msg)")
+            return
+        }
+        self.endBackGroundTaskWithNotif(
+            msg: msg,
+            latestVersionName: latestVersionName,
+            current: current,
+            error: error,
+            plannedDirectUpdate: true
+        )
+    }
+
+    private func releaseWebsiteCheck(_ check: WebsiteCheck) {
+        guard self.ownsWebsiteCheck(check) else {
+            return
+        }
+        self.clearDownloadInProgressState()
+        self.endBackGroundTask()
+    }
+
+    private func runWebsiteCheck(_ check: WebsiteCheck) {
         let current = self.implementation.getCurrentBundle()
         guard let updater = self.websiteModeUpdater, !self.shouldBlockAutoUpdateForPreviewSession() else {
-            self.clearDownloadInProgressState()
-            self.endBackGroundTask()
+            self.releaseWebsiteCheck(check)
             return
         }
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         if updater.isThrottled(nowMs: nowMs) {
             // Apps moved to full Capgo keep their classic checks between live checks.
             if updater.lastKnownModeIsCapgo {
-                self.clearDownloadInProgressState()
-                self.endBackGroundTask()
+                guard self.ownsWebsiteCheck(check) else {
+                    return
+                }
+                self.releaseWebsiteCheck(check)
                 self.classicBackgroundDownload()
                 return
             }
             logger.info("Website check skipped: check_interval_seconds not elapsed")
-            self.endBackGroundTaskWithNotif(
+            self.endWebsiteCheck(
+                check,
                 msg: "Website check throttled",
                 latestVersionName: current.getVersionName(),
                 current: current,
-                error: false,
-                plannedDirectUpdate: true
+                error: false
             )
             return
         }
@@ -5034,12 +5097,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             live = try updater.fetchLiveResponse(appId: implementation.appId)
         } catch {
             logger.error("Website live check failed: \(error.localizedDescription)")
-            self.endBackGroundTaskWithNotif(
+            self.endWebsiteCheck(
+                check,
                 msg: "Website live check failed",
                 latestVersionName: current.getVersionName(),
                 current: current,
-                error: false,
-                plannedDirectUpdate: true
+                error: false
             )
             return
         }
@@ -5048,8 +5111,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         if live.isCapgoMode {
             logger.info("Website live check: app uses full Capgo, running classic update check")
             self.applyWebsiteModeTelemetry(capgoMode: true)
-            self.clearDownloadInProgressState()
-            self.endBackGroundTask()
+            guard self.ownsWebsiteCheck(check) else {
+                return
+            }
+            self.releaseWebsiteCheck(check)
             self.classicBackgroundDownload()
             return
         }
@@ -5059,23 +5124,23 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
            let candidate = WebsiteModeUpdater.parseHttpsUrl(live.websiteUrl),
            !WebsiteModeUpdater.isRootWebsiteUrl(candidate) {
             logger.error("Website mode needs a website served from its root, got: \(candidate.absoluteString)")
-            self.endBackGroundTaskWithNotif(
+            self.endWebsiteCheck(
+                check,
                 msg: "Website URL must be served from its root",
                 latestVersionName: current.getVersionName(),
                 current: current,
-                error: false,
-                plannedDirectUpdate: true
+                error: false
             )
             return
         }
         guard live.isWebsiteUpdateAllowed, let websiteUrl = WebsiteModeUpdater.parseHttpsUrl(live.websiteUrl) else {
             logger.info("Website update not allowed: \(live.reason.isEmpty ? "no reason" : live.reason)")
-            self.endBackGroundTaskWithNotif(
+            self.endWebsiteCheck(
+                check,
                 msg: "Website update not allowed",
                 latestVersionName: current.getVersionName(),
                 current: current,
-                error: false,
-                plannedDirectUpdate: true
+                error: false
             )
             return
         }
@@ -5083,21 +5148,21 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         if !live.downloadBaseUrl.isEmpty {
             guard let base = WebsiteModeUpdater.parseHttpsUrl(live.downloadBaseUrl) else {
                 logger.error("Website live check returned an invalid download_base_url")
-                self.endBackGroundTaskWithNotif(
+                self.endWebsiteCheck(
+                    check,
                     msg: "Invalid download_base_url",
                     latestVersionName: current.getVersionName(),
                     current: current,
-                    error: false,
-                    plannedDirectUpdate: true
+                    error: false
                 )
                 return
             }
             downloadBase = base
         }
-        self.downloadAndApplyWebsite(updater: updater, websiteUrl: websiteUrl, downloadBase: downloadBase, current: current)
+        self.downloadAndApplyWebsite(check, updater: updater, websiteUrl: websiteUrl, downloadBase: downloadBase, current: current)
     }
 
-    private func downloadAndApplyWebsite(updater: WebsiteModeUpdater, websiteUrl: URL, downloadBase: URL?, current: BundleInfo) {
+    private func downloadAndApplyWebsite(_ check: WebsiteCheck, updater: WebsiteModeUpdater, websiteUrl: URL, downloadBase: URL?, current: BundleInfo) {
         var version = current.getVersionName()
         var tempDir: URL?
         do {
@@ -5127,29 +5192,16 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 }
             )
             version = WebsiteModeUpdater.versionForWebsite(websiteUrl, entryHtml: entryHtml, fileDigests: crawl.fileDigests)
-            if version == current.getVersionName() {
-                logger.info("Website is up to date: \(version)")
-                self.implementation.discardWebsiteTempDir(temp)
-                tempDir = nil
-                self.endBackGroundTaskWithNotif(
-                    msg: "No need to update",
-                    latestVersionName: version,
-                    current: current,
-                    error: false,
-                    plannedDirectUpdate: true
-                )
-                return
-            }
             if updater.isFailedVersion(version) {
                 logger.info("Website version previously failed, skipping: \(version)")
                 self.implementation.discardWebsiteTempDir(temp)
                 tempDir = nil
-                self.endBackGroundTaskWithNotif(
+                self.endWebsiteCheck(
+                    check,
                     msg: "Website version previously failed",
                     latestVersionName: version,
                     current: current,
-                    error: false,
-                    plannedDirectUpdate: true
+                    error: false
                 )
                 return
             }
@@ -5159,12 +5211,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 logger.info("Website is up to date: \(version)")
                 self.implementation.discardWebsiteTempDir(temp)
                 tempDir = nil
-                self.endBackGroundTaskWithNotif(
+                self.endWebsiteCheck(
+                    check,
                     msg: "No need to update",
                     latestVersionName: version,
                     current: active,
-                    error: false,
-                    plannedDirectUpdate: true
+                    error: false
                 )
                 return
             }
@@ -5186,18 +5238,18 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 throw WebsiteModeUpdater.WebsiteModeError.failed("Website bundle missing after download")
             }
             self.notifyListenersOnMain("downloadComplete", data: ["bundle": bundle.toJSON()])
-            self.applyWebsiteBundle(bundle, current: active)
+            self.applyWebsiteBundle(check, bundle, current: active)
         } catch {
             logger.error("Website download failed: \(error.localizedDescription)")
             if let tempDir {
                 self.implementation.discardWebsiteTempDir(tempDir)
             }
-            self.endBackGroundTaskWithNotif(
+            self.endWebsiteCheck(
+                check,
                 msg: "Website download failed",
                 latestVersionName: version,
                 current: current,
-                error: true,
-                plannedDirectUpdate: true
+                error: true
             )
         }
     }
@@ -5206,48 +5258,76 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         self.notifyListenersOnMain("download", data: ["percent": percent, "bundle": bundle.toJSON()])
     }
 
-    /// Website mode always applies updates directly, through the regular set/reload path.
-    private func applyWebsiteBundle(_ target: BundleInfo, current: BundleInfo) {
+    /// Website mode applies updates directly through the regular set/reload path, with the classic
+    /// post-download rules: preview sessions, delay conditions, the splashscreen timeout captured when the
+    /// check started, and `autoUpdate: "onlyDownload"`.
+    private func applyWebsiteBundle(_ check: WebsiteCheck, _ target: BundleInfo, current: BundleInfo) {
         let version = target.getVersionName()
-        let delayUpdatePreferences = UserDefaults.standard.string(forKey: DelayUpdateUtils.DELAY_CONDITION_PREFERENCES) ?? "[]"
-        let delayConditionList = DelayUpdateUtils.parseDelayConditions(json: delayUpdatePreferences)
-        if !delayConditionList.isEmpty || self.autoSplashscreenTimedOut {
-            logger.info("Website update cannot be applied now, it will install on next background")
-            if self.queueBundleForNextBackgroundInstall(target) {
-                self.notifyListenersOnMain("updateAvailable", data: ["bundle": target.toJSON()])
-            }
-            self.endBackGroundTaskWithNotif(
-                msg: "Website update will install next background",
+        guard self.ownsWebsiteCheck(check) else {
+            logger.info("Website update not applied, a newer check owns the update state: \(version)")
+            return
+        }
+        if self.shouldBlockAutoUpdateForPreviewSession() {
+            logger.info("Website update not applied while preview session state is active")
+            self.releaseWebsiteCheck(check)
+            return
+        }
+        if !self.shouldAutoSetNextBundle() {
+            // onlyDownload: keep the downloaded bundle and let the app decide when to set it.
+            logger.info("Website update downloaded, autoUpdate onlyDownload leaves it to the app: \(version)")
+            self.notifyListenersOnMain("updateAvailable", data: ["bundle": target.toJSON()])
+            self.endWebsiteCheck(
+                check,
+                msg: "Website update downloaded and made available",
                 latestVersionName: version,
                 current: current,
-                error: false,
-                plannedDirectUpdate: true
+                error: false
             )
+            return
+        }
+        let delayUpdatePreferences = UserDefaults.standard.string(forKey: DelayUpdateUtils.DELAY_CONDITION_PREFERENCES) ?? "[]"
+        let delayConditionList = DelayUpdateUtils.parseDelayConditions(json: delayUpdatePreferences)
+        if !delayConditionList.isEmpty || !self.isDirectUpdateAllowedAfterDownload(timeoutGeneration: check.timeoutGeneration) {
+            logger.info("Website update cannot be applied now, it will install on next background")
+            self.queueWebsiteBundle(check, target, current: current)
             return
         }
         if self.applyDownloadedBundleForDirectUpdate(target) {
             self.notifyBundleSet(target)
-            self.endBackGroundTaskWithNotif(
+            self.endWebsiteCheck(
+                check,
                 msg: "Update installed",
                 latestVersionName: version,
                 current: target,
-                error: false,
-                plannedDirectUpdate: true
+                error: false
             )
             return
         }
         // Staging or reload failed before the bundle ran: retry it at the next
         // background instead of blacklisting it. notifyAppReady failures are
         // handled (and marked failed) by checkRevert.
-        if self.queueBundleForNextBackgroundInstall(target) {
-            self.notifyListenersOnMain("updateAvailable", data: ["bundle": target.toJSON()])
+        self.queueWebsiteBundle(check, target, current: self.implementation.getCurrentBundle())
+    }
+
+    private func queueWebsiteBundle(_ check: WebsiteCheck, _ target: BundleInfo, current: BundleInfo) {
+        let version = target.getVersionName()
+        guard self.queueBundleForNextBackgroundInstall(target) else {
+            self.endWebsiteCheck(
+                check,
+                msg: "Website update downloaded, but next bundle could not be queued",
+                latestVersionName: version,
+                current: current,
+                error: true
+            )
+            return
         }
-        self.endBackGroundTaskWithNotif(
+        self.notifyListenersOnMain("updateAvailable", data: ["bundle": target.toJSON()])
+        self.endWebsiteCheck(
+            check,
             msg: "Website update will install next background",
             latestVersionName: version,
-            current: self.implementation.getCurrentBundle(),
-            error: false,
-            plannedDirectUpdate: true
+            current: current,
+            error: false
         )
     }
 
@@ -5724,7 +5804,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         if periodCheckDelay == 0 || !self._isAutoUpdateEnabled() {
             return
         }
-        guard let url = URL(string: self.updateUrl) else {
+        // Website checks use websiteLiveUrl: only the classic path needs a valid updateUrl.
+        let url = URL(string: self.updateUrl)
+        if url == nil && !self.websiteMode {
             logger.error("Error no url or wrong format")
             return
         }
@@ -5744,7 +5826,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         RunLoop.current.add(periodicUpdateTimer!, forMode: .default)
     }
 
-    func runPeriodicUpdateCheck(url: URL) {
+    func runPeriodicUpdateCheck(url: URL?) {
         if self.shouldBlockAutoUpdateForPreviewSession() {
             return
         }
@@ -5752,6 +5834,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             if !self.isDownloadStuckOrTimedOut() {
                 self.backgroundDownload()
             }
+            return
+        }
+        guard let url else {
+            logger.error("Error no url or wrong format")
             return
         }
         let res = self.implementation.getLatest(url: url, channel: nil)

@@ -101,6 +101,7 @@ function createScenarioDebugState() {
     statsActionCounts: {},
     statsActions: [],
     updateFaults: 0,
+    websiteAssetFailures: 0,
   };
 }
 
@@ -931,6 +932,11 @@ async function handleWebsiteLive(requestUrl, method) {
 
 async function serveWebsiteVariantFile(variant, relativeFile, method) {
   if (variant === 'fail' && relativeFile === 'app.js') {
+    const debugState = scenarioDebugState.get('website-fail');
+    if (debugState) {
+      debugState.websiteAssetFailures += 1;
+    }
+    console.log(`[fake-capgo] ${method} website/fail/${relativeFile} -> 404 (intentional missing asset)`);
     return new Response('missing required asset', { headers: baseHeaders, status: 404 });
   }
 

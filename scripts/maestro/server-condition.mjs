@@ -13,6 +13,7 @@ const conditions = new Map([
   ['downloads.served >= 1', () => downloads.served >= 1],
   ['downloads.started === 0', () => downloads.started === 0],
   ['debug.updateFaults >= 1', () => debug.updateFaults >= 1],
+  ['debug.websiteAssetFailures >= 1', () => debug.websiteAssetFailures >= 1],
   ['(stats.checksum_fail ?? 0) >= 1', () => (stats.checksum_fail ?? 0) >= 1],
   ['(stats.update_check_error ?? 0) >= 1', () => (stats.update_check_error ?? 0) >= 1],
 ]);

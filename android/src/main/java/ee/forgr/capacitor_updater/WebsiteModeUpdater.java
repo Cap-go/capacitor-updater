@@ -29,7 +29,6 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -101,6 +100,11 @@ final class WebsiteModeUpdater {
      */
     static final Pattern PAGE_LINK_PATTERN = Pattern.compile(
         "<a(?:rea)?\\b[^>]*?\\bhref\\s*=\\s*[\"']([^\"']+)[\"']",
+        Pattern.CASE_INSENSITIVE
+    );
+    /** First {@code <base href>} of an HTML document (see {@link #effectiveBaseUrl}). */
+    private static final Pattern BASE_HREF_PATTERN = Pattern.compile(
+        "<base\\b[^>]*?\\bhref\\s*=\\s*[\"']([^\"']+)[\"']",
         Pattern.CASE_INSENSITIVE
     );
     private static final Pattern PAGE_EXTENSION = Pattern.compile("\\.html?$", Pattern.CASE_INSENSITIVE);
@@ -250,6 +254,20 @@ final class WebsiteModeUpdater {
         void info(String message);
     }
 
+    /**
+     * A transfer that failed after part of the body was received (too large while streaming, connection
+     * lost). The crawl charges {@link #receivedBytes} to its byte budget even though the asset is skipped.
+     */
+    static final class TransferException extends IOException {
+
+        final long receivedBytes;
+
+        TransferException(final String message, final long receivedBytes) {
+            super(message);
+            this.receivedBytes = receivedBytes;
+        }
+    }
+
     static Fetcher okHttpFetcher() {
         return (url, bypassCache) -> {
             // Redirects are followed by hand so every hop can be checked against
@@ -290,10 +308,11 @@ final class WebsiteModeUpdater {
                     }
                     final long declared = body.contentLength();
                     if (declared > MAX_ASSET_BYTES) {
+                        // Rejected from the declared size: no body read, nothing charged to the budget.
                         throw new IOException("Asset too large: " + url);
                     }
                     try (InputStream stream = body.byteStream()) {
-                        return new FetchResponse(response.code(), readLimited(stream, url), contentType);
+                        return new FetchResponse(response.code(), readLimited(stream, url, MAX_ASSET_BYTES), contentType);
                     }
                 }
             }
@@ -301,15 +320,24 @@ final class WebsiteModeUpdater {
         };
     }
 
-    private static byte[] readLimited(final InputStream stream, final URL url) throws IOException {
+    /** Reads at most {@code maxBytes}; any failure reports the bytes already received as a {@link TransferException}. */
+    static byte[] readLimited(final InputStream stream, final URL url, final long maxBytes) throws IOException {
         final java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
         final byte[] buffer = new byte[16 * 1024];
         long total = 0;
         int read;
-        while ((read = stream.read(buffer)) != -1) {
+        while (true) {
+            try {
+                read = stream.read(buffer);
+            } catch (IOException e) {
+                throw new TransferException(e.getMessage() == null ? "Transfer failed: " + url : e.getMessage(), total);
+            }
+            if (read == -1) {
+                break;
+            }
             total += read;
-            if (total > MAX_ASSET_BYTES) {
-                throw new IOException("Asset too large: " + url);
+            if (total > maxBytes) {
+                throw new TransferException("Asset too large: " + url, total);
             }
             out.write(buffer, 0, read);
         }
@@ -519,9 +547,15 @@ final class WebsiteModeUpdater {
         "if(window.__capgoWebsiteAutoReady){return;}" +
         "window.__capgoWebsiteAutoReady=true;" +
         "var tries=0;" +
+        // Media and form elements only count when rendered: in the DOM but hidden (display:none,
+        // visibility:hidden, opacity 0, zero size) is still a blank page.
+        "function shown(e){var r=e.getBoundingClientRect();if(!(r.width>0&&r.height>0)){return false;}" +
+        "var s=window.getComputedStyle(e);" +
+        "return s.display!=='none'&&s.visibility!=='hidden'&&s.visibility!=='collapse'&&parseFloat(s.opacity)!==0;}" +
         "function hasContent(){var b=document.body;if(!b){return false;}" +
         "if(String(b.innerText||'').trim().length>0){return true;}" +
-        "return !!b.querySelector('img,svg,canvas,video,picture,iframe,input,button,textarea,select');}" +
+        "var els=b.querySelectorAll('img,svg,canvas,video,picture,iframe,input,button,textarea,select');" +
+        "for(var i=0;i<els.length;i++){if(shown(els[i])){return true;}}return false;}" +
         "function tick(){try{var cap=window.Capacitor;var p=cap&&cap.Plugins&&cap.Plugins.CapacitorUpdater;" +
         "var call=p&&typeof p.notifyAppReady==='function'?function(){return p.notifyAppReady();}:" +
         "(cap&&typeof cap.nativePromise==='function'?function(){return cap.nativePromise('CapacitorUpdater','notifyAppReady',{});}:null);" +
@@ -593,9 +627,10 @@ final class WebsiteModeUpdater {
 
         final int fileCount;
         /**
-         * Sorted SHA-256 hex digests of the fetched bytes of each unique saved file (including
-         * {@code index.html}). Digests are taken before any rewrite; on-disk bytes differ only when a
-         * successful UTF-8 rewrite changes the file.
+         * One record per written file (including {@code index.html} and every written path case variant):
+         * {@link #fileRecord(String, String) relative path + NUL + SHA-256 hex} of the fetched bytes, sorted by
+         * UTF-8 bytes. Digests are taken before any rewrite; on-disk bytes differ only when a successful UTF-8
+         * rewrite changes the file.
          */
         final List<String> fileDigests;
 
@@ -605,14 +640,35 @@ final class WebsiteModeUpdater {
         }
     }
 
+    /** Version hash record of one written file: relative bundle path, NUL (never part of a path), SHA-256 hex. */
+    static String fileRecord(final String relativePath, final String sha256) {
+        return relativePath + "\u0000" + sha256;
+    }
+
+    /** Orders records by their UTF-8 bytes (unsigned), the same order on iOS and Android. */
+    private static int compareUtf8(final String a, final String b) {
+        final byte[] x = a.getBytes(StandardCharsets.UTF_8);
+        final byte[] y = b.getBytes(StandardCharsets.UTF_8);
+        final int length = Math.min(x.length, y.length);
+        for (int i = 0; i < length; i++) {
+            final int diff = (x[i] & 0xff) - (y[i] & 0xff);
+            if (diff != 0) {
+                return diff;
+            }
+        }
+        return x.length - y.length;
+    }
+
     /**
      * Deterministic bundle version: {@code web-}&lt;first 12 hex of sha256(normalized URL + "\n" + entry HTML +
-     * "\n" + sorted file digests…)&gt;. The URL is part of the hash so moving the app to another domain also
+     * for each file record sorted by UTF-8 bytes: "\n" + relative path + NUL + sha256 hex of the fetched bytes)&gt;.
+     * Records cover every written file (index.html included), so renaming or moving a file changes the version
+     * and the crawl order does not. The URL is part of the hash so moving the app to another domain also
      * produces a new version.
      */
     static String versionForWebsite(final URL websiteUrl, final byte[] html, final List<String> fileDigests) {
         final List<String> sorted = new ArrayList<>(fileDigests == null ? Collections.emptyList() : fileDigests);
-        Collections.sort(sorted);
+        sorted.sort(WebsiteModeUpdater::compareUtf8);
         final byte[] prefix = (normalizedWebsiteUrl(websiteUrl) + "\n").getBytes(StandardCharsets.UTF_8);
         int extra = 0;
         for (String digest : sorted) {
@@ -695,7 +751,7 @@ final class WebsiteModeUpdater {
      * Required assets (scripts and stylesheets of the entry HTML, JS code chunks) fail the update when
      * missing; every other asset is skipped on any failure.
      *
-     * @return crawl result (file count and sorted per-file digests)
+     * @return crawl result (file count and sorted per-file path + digest records)
      */
     WebsiteDownloadResult downloadWebsite(final byte[] entryHtml, final URL websiteUrl, final URL downloadBase, final File targetDir)
         throws IOException {
@@ -723,21 +779,23 @@ final class WebsiteModeUpdater {
         }
         final String entryText = new String(entryHtml, StandardCharsets.UTF_8);
         save(entryHtml, new File(targetDir, "index.html"), targetDir);
-        // Keyed by lowercased path: iOS file systems are case-insensitive.
+        // Keyed by lowercased path to detect case collisions (case-insensitive file systems).
         final Map<String, SavedFile> saved = new HashMap<>();
-        final Set<String> writtenPaths = new LinkedHashSet<>();
+        // Exact written path (case kept) to the SHA-256 of its fetched bytes.
+        final Map<String, String> writtenPaths = new LinkedHashMap<>();
         final List<TextFile> textFiles = new ArrayList<>();
         saved.put("index.html", new SavedFile("index.html", websiteUrl, sha256Hex(entryHtml)));
-        writtenPaths.add("index.html");
-        textFiles.add(new TextFile("index.html", websiteUrl, false));
+        writtenPaths.put("index.html", sha256Hex(entryHtml));
+        // Relative refs of an HTML document resolve against its same-origin <base href>, if any.
+        final URL entryBase = effectiveBaseUrl(entryText, websiteUrl, websiteUrl);
+        textFiles.add(new TextFile("index.html", entryBase, false));
         long totalBytes = entryHtml.length;
 
         final ArrayDeque<Asset> queue = new ArrayDeque<>();
         final Set<String> queued = new HashSet<>();
         final Map<String, List<URL>> requiredReferences = new LinkedHashMap<>();
-        for (Asset asset : discoverMarkupAssets(entryText, websiteUrl, websiteUrl, true)) {
-            enqueue(asset, queue, queued);
-        }
+        final AssetSink enqueueAsset = (asset) -> enqueue(asset, queue, queued);
+        discoverMarkupAssets(entryText, entryBase, websiteUrl, true, enqueueAsset);
 
         int processed = 0;
         int lastPercent = 0;
@@ -770,6 +828,10 @@ final class WebsiteModeUpdater {
             try {
                 response = this.fetcher.fetch(rebase(asset.url, downloadBase), true);
                 failure = null;
+            } catch (TransferException e) {
+                // Bytes received before the transfer failed still count, even when the asset is skipped.
+                failure = e.getMessage();
+                totalBytes = chargeBudget(totalBytes, e.receivedBytes);
             } catch (IOException e) {
                 failure = e.getMessage();
             }
@@ -777,10 +839,7 @@ final class WebsiteModeUpdater {
                 if (response.data.length > this.maxAssetBytes) {
                     throw new IOException("Asset too large");
                 }
-                totalBytes += response.data.length;
-                if (totalBytes > this.maxTotalBytes) {
-                    throw new IOException("Website is larger than the " + this.maxTotalBytes + " bytes download budget");
-                }
+                totalBytes = chargeBudget(totalBytes, response.data.length);
                 if (!response.isSuccess()) {
                     failure = "HTTP " + response.statusCode;
                 } else if (isHtmlFallback(asset.url, response)) {
@@ -813,7 +872,7 @@ final class WebsiteModeUpdater {
                 }
                 // Same bytes: nothing new for the exact path. A path differing only by case is still written
                 // because Android file systems are case-sensitive (iOS skips it: there it is the same file).
-                if (writtenPaths.contains(relativePath)) {
+                if (writtenPaths.containsKey(relativePath)) {
                     continue;
                 }
             }
@@ -830,37 +889,36 @@ final class WebsiteModeUpdater {
             if (existing == null) {
                 saved.put(key, new SavedFile(relativePath, asset.url, hash));
             }
-            writtenPaths.add(relativePath);
+            writtenPaths.put(relativePath, hash);
 
+            // References are queued as they are found, so the asset limit stops discovery early.
             if (isCss(asset.url, response.contentType)) {
                 textFiles.add(new TextFile(relativePath, asset.url, false));
                 final String text = new String(response.data, StandardCharsets.UTF_8);
-                for (Asset child : discoverMarkupAssets(text, asset.url, websiteUrl, false)) {
-                    enqueue(child, queue, queued);
-                }
+                discoverMarkupAssets(text, asset.url, websiteUrl, false, enqueueAsset);
             } else if (isJavaScript(asset.url, response.contentType)) {
                 textFiles.add(new TextFile(relativePath, asset.url, true));
                 final String text = new String(response.data, StandardCharsets.UTF_8);
-                for (Asset child : discoverJavaScriptAssets(text, asset.url, websiteUrl)) {
+                discoverJavaScriptAssets(text, asset.url, websiteUrl, (child) -> {
                     if (!child.requiredCandidates.isEmpty()) {
                         requiredReferences.put(candidatesKey(child.requiredCandidates), child.requiredCandidates);
                     }
                     enqueue(child, queue, queued);
-                }
+                });
             } else if (isPage(asset.url)) {
-                textFiles.add(new TextFile(relativePath, asset.url, false));
                 final String text = new String(response.data, StandardCharsets.UTF_8);
-                for (Asset child : discoverMarkupAssets(text, asset.url, websiteUrl, false)) {
-                    enqueue(child, queue, queued);
-                }
+                final URL pageBase = effectiveBaseUrl(text, asset.url, websiteUrl);
+                textFiles.add(new TextFile(relativePath, pageBase, false));
+                discoverMarkupAssets(text, pageBase, websiteUrl, false, enqueueAsset);
             }
         }
 
         // A code chunk referenced from JS must exist under at least one of its candidate paths,
         // otherwise the bundle would break when the chunk is lazily loaded (e.g. deploy race).
+        // Exact (case-sensitive) match: a differently cased URL is only saved if that exact path was written.
         final Predicate<URL> isSaved = (url) -> {
             try {
-                return saved.containsKey(localPath(url).toLowerCase(Locale.ROOT));
+                return writtenPaths.containsKey(localPath(url));
             } catch (IOException e) {
                 return false;
             }
@@ -894,12 +952,21 @@ final class WebsiteModeUpdater {
                 save(rewritten.getBytes(StandardCharsets.UTF_8), file, targetDir);
             }
         }
-        final List<String> digests = new ArrayList<>();
-        for (SavedFile file : saved.values()) {
-            digests.add(file.sha256);
+        final List<String> records = new ArrayList<>();
+        for (Map.Entry<String, String> file : writtenPaths.entrySet()) {
+            records.add(fileRecord(file.getKey(), file.getValue()));
         }
-        Collections.sort(digests);
-        return new WebsiteDownloadResult(writtenPaths.size(), digests);
+        records.sort(WebsiteModeUpdater::compareUtf8);
+        return new WebsiteDownloadResult(writtenPaths.size(), records);
+    }
+
+    /** Adds received bytes to the crawl total; fails once the crawl-wide budget is exceeded. */
+    private long chargeBudget(final long totalBytes, final long receivedBytes) throws IOException {
+        final long total = totalBytes + Math.max(0L, receivedBytes);
+        if (total > this.maxTotalBytes) {
+            throw new IOException("Website is larger than the " + this.maxTotalBytes + " bytes download budget");
+        }
+        return total;
     }
 
     /**
@@ -951,10 +1018,16 @@ final class WebsiteModeUpdater {
         String result = text;
         for (Pattern pattern : COMPILED_MARKUP_PATTERNS) {
             final boolean srcset = pattern == SRCSET_PATTERN;
-            result = rewriteMatches(result, pattern, (value) ->
-                srcset ? rewriteSrcset(value, baseUrl, rootUrl, accept) : rewriteAbsoluteValue(value, baseUrl, rootUrl, accept)
-            );
+            result = rewriteMatches(result, pattern, (value) -> {
+                if (srcset) {
+                    return rewriteSrcset(value, baseUrl, rootUrl, accept);
+                }
+                final String rewritten = rewriteAbsoluteValue(value, baseUrl, rootUrl, accept);
+                return rewritten != null ? rewritten : absoluteMediaValue(value, baseUrl, rootUrl);
+            });
         }
+        // A same-origin absolute <base href> becomes root-relative so relative refs keep resolving into the bundle.
+        result = rewriteMatches(result, BASE_HREF_PATTERN, (value) -> rewriteAbsoluteValue(value, baseUrl, rootUrl, (url) -> true));
         // Links only point into the bundle for pages that were saved; other links stay as they are.
         result = rewriteMatches(result, PAGE_LINK_PATTERN, (value) ->
             rewriteAbsoluteValue(value, baseUrl, rootUrl, (url) -> isPage(url) && accept.test(url))
@@ -1012,6 +1085,28 @@ final class WebsiteModeUpdater {
         return path + query + (hash >= 0 ? trimmed.substring(hash) : "");
     }
 
+    /**
+     * Media is never bundled, so a relative media ref (resolved against the document base) is made absolute on
+     * the website's own HTTPS origin: inside the app it would otherwise point at the bundle, where it does not
+     * exist. Absolute media URLs, other origins and non-HTTPS sites are left untouched.
+     */
+    private static String absoluteMediaValue(final String value, final URL baseUrl, final URL rootUrl) {
+        final String trimmed = value.trim();
+        final String lower = trimmed.toLowerCase(Locale.ROOT);
+        if (lower.startsWith("https://") || lower.startsWith("http://") || lower.startsWith("//")) {
+            return null;
+        }
+        if (!"https".equalsIgnoreCase(rootUrl.getProtocol())) {
+            return null;
+        }
+        final URL url = sameOriginUrl(trimmed, baseUrl, rootUrl);
+        if (url == null || !isMedia(url)) {
+            return null;
+        }
+        final int hash = trimmed.indexOf('#');
+        return url.toString() + (hash >= 0 ? trimmed.substring(hash) : "");
+    }
+
     private static String rewriteSrcset(final String value, final URL baseUrl, final URL rootUrl, final Predicate<URL> accept) {
         final String[] items = value.split(",", -1);
         boolean changed = false;
@@ -1027,6 +1122,11 @@ final class WebsiteModeUpdater {
             }
         }
         return changed ? String.join(",", items) : null;
+    }
+
+    /** Receives assets as they are discovered. */
+    interface AssetSink {
+        void accept(Asset asset) throws IOException;
     }
 
     /** Fails as soon as more unique assets are queued than can ever be processed, so one huge file cannot grow the queue unbounded. */
@@ -1068,8 +1168,24 @@ final class WebsiteModeUpdater {
      */
     static List<Asset> discoverMarkupAssets(final String text, final URL baseUrl, final URL rootUrl, final boolean fromEntryHtml) {
         final List<Asset> result = new ArrayList<>();
+        try {
+            discoverMarkupAssets(text, baseUrl, rootUrl, fromEntryHtml, result::add);
+        } catch (IOException e) {
+            throw new java.io.UncheckedIOException(e);
+        }
+        return result;
+    }
+
+    /** Same as {@link #discoverMarkupAssets(String, URL, URL, boolean)}, feeding each asset to {@code sink} as it is found. */
+    static void discoverMarkupAssets(
+        final String text,
+        final URL baseUrl,
+        final URL rootUrl,
+        final boolean fromEntryHtml,
+        final AssetSink sink
+    ) throws IOException {
         if (text == null) {
-            return result;
+            return;
         }
         for (Pattern pattern : COMPILED_MARKUP_PATTERNS) {
             final Matcher matcher = pattern.matcher(text);
@@ -1080,7 +1196,7 @@ final class WebsiteModeUpdater {
                     final URL url = sameOriginUrl(candidate, baseUrl, rootUrl);
                     if (url != null && !isMedia(url)) {
                         final boolean required = fromEntryHtml && REQUIRED_EXTENSION.matcher(url.getPath()).find();
-                        result.add(new Asset(url, required));
+                        sink.accept(new Asset(url, required));
                     }
                 }
             }
@@ -1091,11 +1207,27 @@ final class WebsiteModeUpdater {
             while (matcher.find()) {
                 final URL url = sameOriginUrl(matcher.group(1), baseUrl, rootUrl);
                 if (url != null && isPage(url)) {
-                    result.add(new Asset(url, false));
+                    sink.accept(new Asset(url, false));
                 }
             }
         }
-        return result;
+    }
+
+    /**
+     * Base URL relative refs of an HTML document resolve against: its first {@code <base href>} when it is on the
+     * website origin, otherwise the document URL. A cross-origin base is ignored so it can never make the crawler
+     * fetch from another origin.
+     */
+    static URL effectiveBaseUrl(final String html, final URL documentUrl, final URL rootUrl) {
+        if (html == null) {
+            return documentUrl;
+        }
+        final Matcher matcher = BASE_HREF_PATTERN.matcher(html);
+        if (!matcher.find()) {
+            return documentUrl;
+        }
+        final URL base = sameOriginUrl(matcher.group(1), documentUrl, rootUrl);
+        return base != null ? base : documentUrl;
     }
 
     /** A static HTML page (.html/.htm) other than the entry. */
@@ -1111,8 +1243,18 @@ final class WebsiteModeUpdater {
      */
     static List<Asset> discoverJavaScriptAssets(final String text, final URL baseUrl, final URL rootUrl) {
         final List<Asset> result = new ArrayList<>();
+        try {
+            discoverJavaScriptAssets(text, baseUrl, rootUrl, result::add);
+        } catch (IOException e) {
+            throw new java.io.UncheckedIOException(e);
+        }
+        return result;
+    }
+
+    /** Same as {@link #discoverJavaScriptAssets(String, URL, URL)}, feeding each asset to {@code sink} as it is found. */
+    static void discoverJavaScriptAssets(final String text, final URL baseUrl, final URL rootUrl, final AssetSink sink) throws IOException {
         if (text == null) {
-            return result;
+            return;
         }
         final Matcher matcher = JS_ASSET_PATTERN.matcher(text);
         while (matcher.find()) {
@@ -1139,10 +1281,9 @@ final class WebsiteModeUpdater {
             final boolean code = explicit && REQUIRED_EXTENSION.matcher(candidates.get(0).getPath()).find();
             final List<URL> required = code ? Collections.unmodifiableList(candidates) : Collections.emptyList();
             for (URL candidate : candidates) {
-                result.add(new Asset(candidate, false, required));
+                sink.accept(new Asset(candidate, false, required));
             }
         }
-        return result;
     }
 
     static URL sameOriginUrl(final String value, final URL baseUrl, final URL rootUrl) {
@@ -1171,8 +1312,13 @@ final class WebsiteModeUpdater {
             ) {
                 return null;
             }
+            // Rebuilt from the raw (still percent-encoded) path and query: decoding them would change their
+            // meaning (e.g. %26 in a query value). Credentials and the fragment are dropped.
             final URI uri = url.toURI();
-            return new URI(uri.getScheme(), null, uri.getHost(), uri.getPort(), uri.getPath(), uri.getQuery(), null).toURL();
+            final String rawPath = uri.getRawPath() == null ? "" : uri.getRawPath();
+            final String rawQuery = uri.getRawQuery() == null ? "" : "?" + uri.getRawQuery();
+            final String port = uri.getPort() == -1 ? "" : ":" + uri.getPort();
+            return new URL(uri.getScheme() + "://" + uri.getHost() + port + rawPath + rawQuery);
         } catch (Exception e) {
             return null;
         }

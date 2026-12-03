@@ -187,14 +187,20 @@ final class WebsiteModeUpdater {
     /// website: it never imports the updater, so nothing calls notifyAppReady(). This script calls it
     /// through the native plugin proxy (so the readiness generation guard still applies) once the
     /// document is complete and shows content. A blank page never calls it, so the rollback still runs.
+    /// Media and form elements only count when rendered: in the DOM but hidden (display:none,
+    /// visibility:hidden, opacity 0, zero size) is still a blank page.
     static let autoReadyScript = """
     (function(){\
     if(window.__capgoWebsiteAutoReady){return;}\
     window.__capgoWebsiteAutoReady=true;\
     var tries=0;\
+    function shown(e){var r=e.getBoundingClientRect();if(!(r.width>0&&r.height>0)){return false;}\
+    var s=window.getComputedStyle(e);\
+    return s.display!=='none'&&s.visibility!=='hidden'&&s.visibility!=='collapse'&&parseFloat(s.opacity)!==0;}\
     function hasContent(){var b=document.body;if(!b){return false;}\
     if(String(b.innerText||'').trim().length>0){return true;}\
-    return !!b.querySelector('img,svg,canvas,video,picture,iframe,input,button,textarea,select');}\
+    var els=b.querySelectorAll('img,svg,canvas,video,picture,iframe,input,button,textarea,select');\
+    for(var i=0;i<els.length;i++){if(shown(els[i])){return true;}}return false;}\
     function tick(){try{var cap=window.Capacitor;var p=cap&&cap.Plugins&&cap.Plugins.CapacitorUpdater;\
     var call=p&&typeof p.notifyAppReady==='function'?function(){return p.notifyAppReady();}:\
     (cap&&typeof cap.nativePromise==='function'?function(){return cap.nativePromise('CapacitorUpdater','notifyAppReady',{});}:null);\
@@ -248,13 +254,26 @@ final class WebsiteModeUpdater {
 
     // MARK: - Website download
 
+    /// Version hash record of one written file: relative bundle path, NUL (never part of a path), SHA-256 hex.
+    static func fileRecord(path: String, sha256: String) -> String {
+        path + "\u{0}" + sha256
+    }
+
+    /// Orders records by their UTF-8 bytes, the same order on iOS and Android.
+    static func sortedRecords(_ records: [String]) -> [String] {
+        records.sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) }
+    }
+
     /// Deterministic bundle version:
-    /// `web-<first 12 hex of sha256(normalized URL + "\n" + entry HTML + "\n" + sorted file digests…)`.
-    /// The URL is part of the hash so moving the app to another domain also produces a new version.
+    /// `web-<first 12 hex of sha256(normalized URL + "\n" + entry HTML + for each file record sorted by UTF-8 bytes:
+    /// "\n" + relative path + NUL + sha256 hex of the fetched bytes)>`.
+    /// Records cover every written file (index.html included), so renaming or moving a file changes the version
+    /// and the crawl order does not. The URL is part of the hash so moving the app to another domain also
+    /// produces a new version.
     static func versionForWebsite(_ websiteUrl: URL, entryHtml: Data, fileDigests: [String]) -> String {
         var input = Data((normalizedWebsiteUrl(websiteUrl) + "\n").utf8)
         input.append(entryHtml)
-        for digest in fileDigests.sorted() {
+        for digest in sortedRecords(fileDigests) {
             input.append(Data("\n".utf8))
             input.append(Data(digest.utf8))
         }
@@ -301,19 +320,29 @@ final class WebsiteModeUpdater {
 
     /// Mutable state of one crawl.
     private struct Crawl {
-        /// Keyed by lowercased path: iOS file systems are case-insensitive.
+        /// Keyed by lowercased path to detect case collisions (case-insensitive file systems).
         var saved: [String: (path: String, url: URL, sha256: String)] = [:]
-        var writtenPaths: Set<String> = []
+        /// Exact written path (case kept) to the SHA-256 of its fetched bytes.
+        var writtenPaths: [String: String] = [:]
         var textFiles: [TextFile] = []
         var requiredReferences: [String: [URL]] = [:]
         var requiredOrder: [String] = []
         var totalBytes = 0
 
+        /// Exact (case-sensitive) match: a differently cased URL is only saved if that exact path was written.
         func isSaved(_ url: URL) -> Bool {
             guard let path = try? WebsiteModeUpdater.localPath(for: url) else {
                 return false
             }
-            return saved[path.lowercased()] != nil
+            return writtenPaths[path] != nil
+        }
+
+        /// Adds received bytes to the crawl total; fails once the crawl-wide budget is exceeded.
+        mutating func charge(_ bytes: Int, budget: Int) throws {
+            totalBytes += max(0, bytes)
+            if totalBytes > budget {
+                throw WebsiteModeError.failed("Website is larger than the \(budget) bytes download budget")
+            }
         }
 
         mutating func addRequired(_ candidates: [URL]) {
@@ -346,24 +375,28 @@ final class WebsiteModeUpdater {
         try Self.save(entryHtml, relativePath: "index.html", root: targetDir)
         var crawl = Crawl()
         crawl.saved["index.html"] = ("index.html", websiteUrl, Self.sha256Hex(entryHtml))
-        crawl.writtenPaths.insert("index.html")
-        crawl.textFiles.append(TextFile(path: "index.html", baseUrl: websiteUrl, isJavaScript: false))
+        crawl.writtenPaths["index.html"] = Self.sha256Hex(entryHtml)
         crawl.totalBytes = entryHtml.count
 
         var queue: [Asset] = []
         var queued = Set<String>()
         // Fails as soon as more unique assets are queued than can ever be processed,
         // so one huge file cannot grow the queue unbounded.
-        func enqueue(_ assets: [Asset]) throws {
-            for asset in assets where queued.insert(asset.url.absoluteString).inserted {
-                if queued.count > Self.maxAssetCount {
-                    throw WebsiteModeError.failed("Website references more than \(Self.maxAssetCount) assets")
-                }
-                queue.append(asset)
+        // References are queued as they are found, so the asset limit stops discovery early.
+        func enqueue(_ asset: Asset) throws {
+            guard queued.insert(asset.url.absoluteString).inserted else {
+                return
             }
+            if queued.count > Self.maxAssetCount {
+                throw WebsiteModeError.failed("Website references more than \(Self.maxAssetCount) assets")
+            }
+            queue.append(asset)
         }
         let entryText = Self.text(entryHtml)
-        try enqueue(Self.discoverMarkupAssets(entryText, baseUrl: websiteUrl, rootUrl: websiteUrl, fromEntryHtml: true))
+        // Relative refs of an HTML document resolve against its same-origin <base href>, if any.
+        let entryBase = Self.effectiveBaseUrl(entryText, documentUrl: websiteUrl, rootUrl: websiteUrl)
+        crawl.textFiles.append(TextFile(path: "index.html", baseUrl: entryBase, isJavaScript: false))
+        try Self.discoverMarkupAssets(entryText, baseUrl: entryBase, rootUrl: websiteUrl, fromEntryHtml: true, onAsset: enqueue)
 
         var index = 0
         var lastPercent = 0
@@ -387,19 +420,21 @@ final class WebsiteModeUpdater {
             if Self.isCss(asset.url, contentType: response.contentType) {
                 crawl.textFiles.append(TextFile(path: relativePath, baseUrl: asset.url, isJavaScript: false))
                 let css = Self.text(response.data)
-                try enqueue(Self.discoverMarkupAssets(css, baseUrl: asset.url, rootUrl: websiteUrl, fromEntryHtml: false))
+                try Self.discoverMarkupAssets(css, baseUrl: asset.url, rootUrl: websiteUrl, fromEntryHtml: false, onAsset: enqueue)
             } else if Self.isJavaScript(asset.url, contentType: response.contentType) {
                 crawl.textFiles.append(TextFile(path: relativePath, baseUrl: asset.url, isJavaScript: true))
                 let jsText = Self.text(response.data)
-                let children = Self.discoverJavaScriptAssets(jsText, baseUrl: asset.url, rootUrl: websiteUrl)
-                for child in children where !child.requiredCandidates.isEmpty {
-                    crawl.addRequired(child.requiredCandidates)
+                try Self.discoverJavaScriptAssets(jsText, baseUrl: asset.url, rootUrl: websiteUrl) { child in
+                    if !child.requiredCandidates.isEmpty {
+                        crawl.addRequired(child.requiredCandidates)
+                    }
+                    try enqueue(child)
                 }
-                try enqueue(children)
             } else if Self.isPage(asset.url) {
-                crawl.textFiles.append(TextFile(path: relativePath, baseUrl: asset.url, isJavaScript: false))
                 let html = Self.text(response.data)
-                try enqueue(Self.discoverMarkupAssets(html, baseUrl: asset.url, rootUrl: websiteUrl, fromEntryHtml: false))
+                let pageBase = Self.effectiveBaseUrl(html, documentUrl: asset.url, rootUrl: websiteUrl)
+                crawl.textFiles.append(TextFile(path: relativePath, baseUrl: pageBase, isJavaScript: false))
+                try Self.discoverMarkupAssets(html, baseUrl: pageBase, rootUrl: websiteUrl, fromEntryHtml: false, onAsset: enqueue)
             }
         }
 
@@ -412,8 +447,8 @@ final class WebsiteModeUpdater {
             }
         }
         try rewriteSavedTextFiles(crawl, websiteUrl: websiteUrl, root: targetDir)
-        let digests = crawl.saved.values.map(\.sha256).sorted()
-        return WebsiteDownloadResult(fileCount: crawl.writtenPaths.count, fileDigests: digests)
+        let records = Self.sortedRecords(crawl.writtenPaths.map { Self.fileRecord(path: $0.key, sha256: $0.value) })
+        return WebsiteDownloadResult(fileCount: crawl.writtenPaths.count, fileDigests: records)
     }
 
     /// Fetches one asset. Returns nil when an optional asset failed (logged and skipped).
@@ -424,15 +459,16 @@ final class WebsiteModeUpdater {
             response = try fetcher(Self.rebase(asset.url, downloadBase: downloadBase), true)
         } catch {
             failure = error.localizedDescription
+            // Bytes received before the transfer failed still count, even when the asset is skipped.
+            if case WebsiteModeError.transferFailed(_, let receivedBytes)? = error as? WebsiteModeError {
+                try crawl.charge(receivedBytes, budget: totalBytesBudget)
+            }
         }
         if let response {
             if response.data.count > maxAssetBytes {
                 throw WebsiteModeError.failed("Asset too large")
             }
-            crawl.totalBytes += response.data.count
-            if crawl.totalBytes > totalBytesBudget {
-                throw WebsiteModeError.failed("Website is larger than the \(totalBytesBudget) bytes download budget")
-            }
+            try crawl.charge(response.data.count, budget: totalBytesBudget)
             if !response.isSuccess {
                 failure = "HTTP \(response.statusCode)"
             } else if Self.isHtmlFallback(asset.url, response: response) {
@@ -483,7 +519,7 @@ final class WebsiteModeUpdater {
             }
             // Same bytes: nothing new for the exact path. A case variant is still written because
             // device file systems can be case-sensitive; a case-insensitive one already holds it.
-            if crawl.writtenPaths.contains(relativePath) {
+            if crawl.writtenPaths[relativePath] != nil {
                 return false
             }
         }
@@ -503,7 +539,7 @@ final class WebsiteModeUpdater {
         if !isCaseVariant {
             crawl.saved[key] = (relativePath, asset.url, hash)
         }
-        crawl.writtenPaths.insert(relativePath)
+        crawl.writtenPaths[relativePath] = hash
         return true
     }
 
@@ -561,6 +597,8 @@ extension WebsiteModeUpdater {
     /// `<a href>`/`<area href>` of the entry HTML: same-origin static pages (.html/.htm) are bundled
     /// best effort so multi-page sites keep working offline. SPA routes (no extension) are not files.
     private static let pageLinkPattern = #"<a(?:rea)?\b[^>]*?\bhref\s*=\s*["']([^"']+)["']"#
+    /// First `<base href>` of an HTML document (see `effectiveBaseUrl`).
+    private static let baseHrefPattern = #"<base\b[^>]*?\bhref\s*=\s*["']([^"']+)["']"#
     private static let pageExtensions: Set<String> = ["html", "htm"]
 
     /// A static HTML page (.html/.htm) other than the entry.
@@ -584,27 +622,49 @@ extension WebsiteModeUpdater {
     /// Video and audio are never bundled.
     static func discoverMarkupAssets(_ text: String, baseUrl: URL, rootUrl: URL, fromEntryHtml: Bool) -> [Asset] {
         var result: [Asset] = []
+        discoverMarkupAssets(text, baseUrl: baseUrl, rootUrl: rootUrl, fromEntryHtml: fromEntryHtml) { result.append($0) }
+        return result
+    }
+
+    /// Same as `discoverMarkupAssets(_:baseUrl:rootUrl:fromEntryHtml:)`, feeding each asset to `onAsset` as it is found.
+    static func discoverMarkupAssets(
+        _ text: String,
+        baseUrl: URL,
+        rootUrl: URL,
+        fromEntryHtml: Bool,
+        onAsset: (Asset) throws -> Void
+    ) rethrows {
         for (pattern, isSrcset) in markupPatterns {
-            for value in regexCaptures(pattern: pattern, text: text) {
+            try forEachCapture(pattern: pattern, text: text) { value in
                 let candidates = isSrcset ? srcsetCandidates(value) : [value]
                 for candidate in candidates {
                     if let url = sameOriginUrl(candidate, baseUrl: baseUrl, rootUrl: rootUrl), !isMedia(url) {
                         let ext = url.pathExtension.lowercased()
                         let required = fromEntryHtml && ["js", "mjs", "css"].contains(ext)
-                        result.append(Asset(url: url, required: required))
+                        try onAsset(Asset(url: url, required: required))
                     }
                 }
             }
         }
         if fromEntryHtml {
             // Linked static pages, one level deep (their own assets are crawled, their links are not).
-            for value in regexCaptures(pattern: pageLinkPattern, text: text) {
+            try forEachCapture(pattern: pageLinkPattern, text: text) { value in
                 if let url = sameOriginUrl(value, baseUrl: baseUrl, rootUrl: rootUrl), isPage(url) {
-                    result.append(Asset(url: url, required: false))
+                    try onAsset(Asset(url: url, required: false))
                 }
             }
         }
-        return result
+    }
+
+    /// Base URL relative refs of an HTML document resolve against: its first `<base href>` when it is on the
+    /// website origin, otherwise the document URL. A cross-origin base is ignored so it can never make the
+    /// crawler fetch from another origin.
+    static func effectiveBaseUrl(_ html: String, documentUrl: URL, rootUrl: URL) -> URL {
+        var base: URL?
+        forEachCapture(pattern: baseHrefPattern, text: html, limit: 1) { value in
+            base = sameOriginUrl(value, baseUrl: documentUrl, rootUrl: rootUrl)
+        }
+        return base ?? documentUrl
     }
 
     /// Heuristic string refs inside JS bundles. Bundlers emit both module-relative refs ("./chunk.js")
@@ -613,7 +673,18 @@ extension WebsiteModeUpdater {
     /// absolute URL) of code (.js/.mjs/.css) must resolve; bare names ("pdf.worker.js") are best effort.
     static func discoverJavaScriptAssets(_ text: String, baseUrl: URL, rootUrl: URL) -> [Asset] {
         var result: [Asset] = []
-        for value in regexCaptures(pattern: javaScriptAssetPattern, text: text) {
+        discoverJavaScriptAssets(text, baseUrl: baseUrl, rootUrl: rootUrl) { result.append($0) }
+        return result
+    }
+
+    /// Same as `discoverJavaScriptAssets(_:baseUrl:rootUrl:)`, feeding each asset to `onAsset` as it is found.
+    static func discoverJavaScriptAssets(
+        _ text: String,
+        baseUrl: URL,
+        rootUrl: URL,
+        onAsset: (Asset) throws -> Void
+    ) rethrows {
+        try forEachCapture(pattern: javaScriptAssetPattern, text: text) { value in
             let lower = value.lowercased()
             let absolute = lower.hasPrefix("https://") || lower.hasPrefix("http://")
             let explicit = absolute || value.hasPrefix("/") || value.hasPrefix("./") || value.hasPrefix("../")
@@ -628,14 +699,13 @@ extension WebsiteModeUpdater {
                 candidates.append(relativeToRoot)
             }
             guard let first = candidates.first, !isMedia(first) else {
-                continue
+                return
             }
             let isCode = explicit && ["js", "mjs", "css"].contains(first.pathExtension.lowercased())
             for candidate in candidates {
-                result.append(Asset(url: candidate, required: false, requiredCandidates: isCode ? candidates : []))
+                try onAsset(Asset(url: candidate, required: false, requiredCandidates: isCode ? candidates : []))
             }
         }
-        return result
     }
 
     /// HTML/CSS: discovered same-origin absolute asset URLs (https://app.example.com/assets/a.js) become
@@ -653,7 +723,12 @@ extension WebsiteModeUpdater {
                 isSrcset
                     ? rewriteSrcset(value, baseUrl: baseUrl, rootUrl: rootUrl, accept: accept)
                     : rewriteAbsoluteValue(value, baseUrl: baseUrl, rootUrl: rootUrl, accept: accept)
+                    ?? absoluteMediaValue(value, baseUrl: baseUrl, rootUrl: rootUrl)
             }
+        }
+        // A same-origin absolute <base href> becomes root-relative so relative refs keep resolving into the bundle.
+        result = rewriteMatches(result, pattern: baseHrefPattern) { value in
+            rewriteAbsoluteValue(value, baseUrl: baseUrl, rootUrl: rootUrl) { _ in true }
         }
         // Links only point into the bundle for pages that were saved; other links stay as they are.
         result = rewriteMatches(result, pattern: pageLinkPattern) { value in
@@ -715,6 +790,21 @@ extension WebsiteModeUpdater {
         let query = components.percentEncodedQuery.map { "?" + $0 } ?? ""
         let fragment = trimmed.firstIndex(of: "#").map { String(trimmed[$0...]) } ?? ""
         return path + query + fragment
+    }
+
+    /// Media is never bundled, so a relative media ref (resolved against the document base) is made absolute on
+    /// the website's own HTTPS origin: inside the app it would otherwise point at the bundle, where it does not
+    /// exist. Absolute media URLs, other origins and non-HTTPS sites are left untouched.
+    private static func absoluteMediaValue(_ value: String, baseUrl: URL, rootUrl: URL) -> String? {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        guard !lower.hasPrefix("https://"), !lower.hasPrefix("http://"), !lower.hasPrefix("//"),
+              rootUrl.scheme?.lowercased() == "https",
+              let url = sameOriginUrl(trimmed, baseUrl: baseUrl, rootUrl: rootUrl), isMedia(url) else {
+            return nil
+        }
+        let fragment = trimmed.firstIndex(of: "#").map { String(trimmed[$0...]) } ?? ""
+        return url.absoluteString + fragment
     }
 
     private static func rewriteSrcset(_ value: String, baseUrl: URL, rootUrl: URL, accept: (URL) -> Bool) -> String? {
@@ -844,16 +934,31 @@ extension WebsiteModeUpdater {
         return url.scheme?.lowercased() == "http" ? 80 : 443
     }
 
-    private static func regexCaptures(pattern: String, text: String) -> [String] {
+    /// Calls `body` with capture group 1 of each match, one match at a time (no list of all matches is built),
+    /// so a throwing `body` stops scanning at once.
+    private static func forEachCapture(
+        pattern: String,
+        text: String,
+        limit: Int = Int.max,
+        body: (String) throws -> Void
+    ) rethrows {
         guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
-            return []
+            return
         }
-        let range = NSRange(text.startIndex..<text.endIndex, in: text)
-        return regex.matches(in: text, options: [], range: range).compactMap { match in
-            guard match.numberOfRanges > 1, let swiftRange = Range(match.range(at: 1), in: text) else {
-                return nil
+        let length = (text as NSString).length
+        var location = 0
+        var count = 0
+        while count < limit, location <= length,
+              let match = regex.firstMatch(
+                in: text,
+                options: [.withTransparentBounds, .withoutAnchoringBounds],
+                range: NSRange(location: location, length: length - location)
+              ) {
+            location = max(match.range.location + match.range.length, match.range.location + 1)
+            count += 1
+            if match.numberOfRanges > 1, let swiftRange = Range(match.range(at: 1), in: text) {
+                try body(String(text[swiftRange]))
             }
-            return String(text[swiftRange])
         }
     }
 

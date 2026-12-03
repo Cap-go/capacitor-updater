@@ -73,6 +73,34 @@ final class WebsiteFetchDelegateTests: XCTestCase {
         XCTAssertNotNil(error)
     }
 
+    private func receivedBytes(_ error: Error?) -> Int? {
+        if case .transferFailed(_, let received)? = error as? WebsiteModeUpdater.WebsiteModeError {
+            return received
+        }
+        return nil
+    }
+
+    func testReportsReceivedBytesWhenStreamingBodyIsTooLarge() {
+        StubProtocol.handler = { request in
+            (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(count: 512 * 1024))
+        }
+        let (data, error) = fetch(URL(string: "https://app.example.com/big.js")!, maxBytes: 100 * 1024)
+        XCTAssertNil(data)
+        XCTAssertEqual(error?.localizedDescription, "Asset too large")
+        // The bytes streamed before the cancel are reported so the crawl can charge its budget.
+        XCTAssertGreaterThan(receivedBytes(error) ?? 0, 100 * 1024)
+    }
+
+    func testDeclaredTooLargeReportsNoReceivedBytes() {
+        StubProtocol.handler = { request in
+            let headers = ["Content-Length": String(512 * 1024)]
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: headers)!, Data(count: 512 * 1024))
+        }
+        let (data, error) = fetch(URL(string: "https://app.example.com/big.js")!, maxBytes: 100 * 1024)
+        XCTAssertNil(data)
+        XCTAssertEqual(receivedBytes(error), 0)
+    }
+
     func testBlocksCrossOriginRedirect() {
         StubProtocol.handler = { request in
             if request.url?.host == "app.example.com" {

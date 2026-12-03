@@ -9,10 +9,15 @@ import Foundation
 extension WebsiteModeUpdater {
     enum WebsiteModeError: LocalizedError {
         case failed(String)
+        /// A transfer that failed after part of the body was received (too large while streaming,
+        /// connection lost). The crawl charges `receivedBytes` to its byte budget even though the asset is skipped.
+        case transferFailed(String, receivedBytes: Int)
 
         var errorDescription: String? {
-            if case .failed(let message) = self { return message }
-            return nil
+            switch self {
+            case .failed(let message), .transferFailed(let message, _):
+                return message
+            }
         }
     }
 
@@ -81,7 +86,8 @@ extension WebsiteModeUpdater {
     /// Result of crawling a website into a bundle directory.
     struct WebsiteDownloadResult: Equatable {
         let fileCount: Int
-        /// Sorted SHA-256 hex digests of the fetched bytes of each unique saved file (including `index.html`).
+        /// One record per written file (including `index.html` and every written path case variant):
+        /// `fileRecord(path:sha256:)` (relative path + NUL + SHA-256 hex of the fetched bytes), sorted by UTF-8 bytes.
         /// Digests are taken before any rewrite; on-disk bytes differ only when a successful UTF-8 rewrite changes the file.
         let fileDigests: [String]
     }
@@ -97,6 +103,8 @@ final class WebsiteFetchDelegate: NSObject, URLSessionDataDelegate {
 
     private struct TaskState {
         var data = Data()
+        /// Body bytes received so far, including any dropped once the body was too large.
+        var receivedBytes = 0
         var response: URLResponse?
         var tooLarge = false
         var crossOriginRejected = false
@@ -167,6 +175,7 @@ final class WebsiteFetchDelegate: NSObject, URLSessionDataDelegate {
             guard !state.tooLarge else {
                 return
             }
+            state.receivedBytes += data.count
             if state.data.count + data.count > maxBytes {
                 state.tooLarge = true
                 state.data = Data()
@@ -187,12 +196,23 @@ final class WebsiteFetchDelegate: NSObject, URLSessionDataDelegate {
         guard let state else {
             return
         }
+        // Failures report the body bytes already received so the crawl can charge them to its budget.
+        // A declared-size rejection cancels before any body arrives, so it reports 0 bytes.
         if state.tooLarge {
-            state.completion(nil, state.response, WebsiteModeUpdater.WebsiteModeError.failed("Asset too large"))
+            let error = WebsiteModeUpdater.WebsiteModeError.transferFailed("Asset too large", receivedBytes: state.receivedBytes)
+            state.completion(nil, state.response, error)
             return
         }
         if state.crossOriginRejected {
             state.completion(nil, state.response, WebsiteModeUpdater.WebsiteModeError.failed("Cross-origin redirect"))
+            return
+        }
+        if let error, state.receivedBytes > 0 {
+            let failure = WebsiteModeUpdater.WebsiteModeError.transferFailed(
+                error.localizedDescription,
+                receivedBytes: state.receivedBytes
+            )
+            state.completion(nil, state.response ?? task.response, failure)
             return
         }
         state.completion(error == nil ? state.data : nil, state.response ?? task.response, error)

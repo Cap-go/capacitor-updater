@@ -6263,17 +6263,26 @@ public class CapacitorUpdaterPlugin extends Plugin {
             logger.info("Website check already in progress, skipping duplicate request");
             return this.backgroundDownloadTask;
         }
-        final Thread newTask = startNewThread(this::runWebsiteCheck);
+        // Same ownership model as classic checks: the splashscreen timeout generation is captured at
+        // admission, and a crawl that outlives the download timeout cannot clear a newer check's state.
+        final CapgoUpdater.BackgroundDownloadContext downloadContext = new CapgoUpdater.BackgroundDownloadContext(
+            this.getSplashscreenTimeoutGeneration(),
+            true,
+            ++this.backgroundCheckSequence
+        );
+        this.backgroundDownloadContext = downloadContext;
+        this.backgroundReadyState = new BackgroundReadyState(this.backgroundReadyState.waitPhase);
+        final Thread newTask = startNewThread(() -> this.runWebsiteCheck(downloadContext));
         this.backgroundDownloadTask = newTask;
         this.downloadStartTimeMs = System.currentTimeMillis();
         return newTask;
     }
 
-    private void runWebsiteCheck() {
+    private void runWebsiteCheck(final CapgoUpdater.BackgroundDownloadContext downloadContext) {
         final WebsiteModeUpdater updater = this.websiteModeUpdater;
         final BundleInfo current = this.implementation.getCurrentBundle();
         if (this.shouldBlockAutoUpdateForPreviewSession()) {
-            this.clearBackgroundDownloadState();
+            this.clearBackgroundDownloadState(downloadContext);
             return;
         }
         final long now = System.currentTimeMillis();
@@ -6281,13 +6290,15 @@ public class CapacitorUpdaterPlugin extends Plugin {
             // Apps moved to full Capgo keep their classic checks between live checks.
             if (updater.lastKnownModeIsCapgo()) {
                 synchronized (this) {
-                    this.clearBackgroundDownloadState();
-                    this.classicBackgroundDownload();
+                    if (this.ownsBackgroundDownload(downloadContext)) {
+                        this.clearBackgroundDownloadState();
+                        this.classicBackgroundDownload();
+                    }
                 }
                 return;
             }
             logger.info("Website check skipped: check_interval_seconds not elapsed");
-            this.endBackGroundTaskWithNotif("Website check throttled", current.getVersionName(), current, false, true);
+            this.endBackGroundTaskWithNotif("Website check throttled", current.getVersionName(), current, false, true, downloadContext);
             return;
         }
 
@@ -6296,7 +6307,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             live = updater.fetchLiveResponse(this.implementation.appId);
         } catch (final Exception e) {
             logger.error("Website live check failed: " + e.getMessage());
-            this.endBackGroundTaskWithNotif("Website live check failed", current.getVersionName(), current, false, true);
+            this.endBackGroundTaskWithNotif("Website live check failed", current.getVersionName(), current, false, true, downloadContext);
             return;
         }
         updater.recordCheck(now, live);
@@ -6305,8 +6316,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
             logger.info("Website live check: app uses full Capgo, running classic update check");
             this.applyWebsiteModeTelemetry(true);
             synchronized (this) {
-                this.clearBackgroundDownloadState();
-                this.classicBackgroundDownload();
+                if (this.ownsBackgroundDownload(downloadContext)) {
+                    this.clearBackgroundDownloadState();
+                    this.classicBackgroundDownload();
+                }
             }
             return;
         }
@@ -6314,20 +6327,27 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
         if (!live.isWebsiteUpdateAllowed()) {
             logger.info("Website update not allowed: " + (live.reason.isEmpty() ? "no reason" : live.reason));
-            this.endBackGroundTaskWithNotif("Website update not allowed", current.getVersionName(), current, false, true);
+            this.endBackGroundTaskWithNotif("Website update not allowed", current.getVersionName(), current, false, true, downloadContext);
             return;
         }
 
         final URL websiteUrl = WebsiteModeUpdater.parseHttpsUrl(live.websiteUrl);
         if (websiteUrl != null && !WebsiteModeUpdater.isRootWebsiteUrl(websiteUrl)) {
             logger.error("Website mode needs a website served from its root, got: " + websiteUrl);
-            this.endBackGroundTaskWithNotif("Website URL must be served from its root", current.getVersionName(), current, false, true);
+            this.endBackGroundTaskWithNotif(
+                "Website URL must be served from its root",
+                current.getVersionName(),
+                current,
+                false,
+                true,
+                downloadContext
+            );
             return;
         }
         final URL downloadBase = live.downloadBaseUrl.isEmpty() ? null : WebsiteModeUpdater.parseHttpsUrl(live.downloadBaseUrl);
         if (!live.downloadBaseUrl.isEmpty() && downloadBase == null) {
             logger.error("Website live check returned an invalid download_base_url");
-            this.endBackGroundTaskWithNotif("Invalid download_base_url", current.getVersionName(), current, false, true);
+            this.endBackGroundTaskWithNotif("Invalid download_base_url", current.getVersionName(), current, false, true, downloadContext);
             return;
         }
 
@@ -6357,18 +6377,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 (percent) -> this.notifyWebsiteDownload(downloading, percent)
             );
             version = WebsiteModeUpdater.versionForWebsite(websiteUrl, entryHtml, crawl.fileDigests);
-            if (version.equals(current.getVersionName())) {
-                logger.info("Website is up to date: " + version);
-                this.implementation.discardWebsiteTempDir(tempDir);
-                tempDir = null;
-                this.endBackGroundTaskWithNotif("No need to update", version, current, false, true);
-                return;
-            }
             if (updater.isFailedVersion(version)) {
                 logger.info("Website version previously failed, skipping: " + version);
                 this.implementation.discardWebsiteTempDir(tempDir);
                 tempDir = null;
-                this.endBackGroundTaskWithNotif("Website version previously failed", version, current, false, true);
+                this.endBackGroundTaskWithNotif("Website version previously failed", version, current, false, true, downloadContext);
                 return;
             }
             this.waitForCleanupIfNeeded();
@@ -6378,7 +6391,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 logger.info("Website is up to date: " + version);
                 this.implementation.discardWebsiteTempDir(tempDir);
                 tempDir = null;
-                this.endBackGroundTaskWithNotif("No need to update", version, active, false, true);
+                this.endBackGroundTaskWithNotif("No need to update", version, active, false, true, downloadContext);
                 return;
             }
 
@@ -6397,7 +6410,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             final JSObject downloaded = new JSObject();
             downloaded.put("bundle", InternalUtils.mapToJSObject(target.toJSONMap()));
             this.notifyListeners("downloadComplete", downloaded, false);
-            this.applyWebsiteBundle(target, active);
+            this.applyWebsiteBundle(target, active, downloadContext);
         } catch (final Exception | OutOfMemoryError e) {
             // OutOfMemoryError: a site with very large assets must fail this check (and drop the
             // temp folder) instead of killing the app on every live check.
@@ -6405,7 +6418,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             if (tempDir != null) {
                 this.implementation.discardWebsiteTempDir(tempDir);
             }
-            this.endBackGroundTaskWithNotif("Website download failed", version, current, true, true);
+            this.endBackGroundTaskWithNotif("Website download failed", version, current, true, true, downloadContext);
         }
     }
 
@@ -6416,43 +6429,92 @@ public class CapacitorUpdaterPlugin extends Plugin {
         this.notifyListeners("download", ret, false);
     }
 
-    /** Website mode always applies updates directly, through the regular set/reload path. */
-    private void applyWebsiteBundle(final BundleInfo target, final BundleInfo current) {
+    /**
+     * Website mode applies updates directly through the regular set/reload path, with the same admission
+     * rules as a classic direct update: preview sessions, delay conditions, the splashscreen timeout captured
+     * when the check started, exclusive automatic-install admission, and {@code autoUpdate: "onlyDownload"}.
+     */
+    private void applyWebsiteBundle(
+        final BundleInfo target,
+        final BundleInfo current,
+        final CapgoUpdater.BackgroundDownloadContext downloadContext
+    ) {
         final String version = target.getVersionName();
+        final Thread downloadTask = Thread.currentThread();
+        if (this.shouldBlockAutoUpdateForPreviewSession()) {
+            logger.info("Website update not applied while preview session state is active");
+            this.clearDirectUpdateDownloadState(downloadTask, downloadContext);
+            return;
+        }
+        if (!this.shouldAutoSetNextBundle()) {
+            // onlyDownload: keep the downloaded bundle and let the app decide when to set it.
+            logger.info("Website update downloaded, autoUpdate onlyDownload leaves it to the app: " + version);
+            if (!this.clearDirectUpdateDownloadState(downloadTask, downloadContext)) {
+                return;
+            }
+            this.notifyWebsiteUpdateAvailable(target);
+            this.sendReadyToJs(current, "Website update downloaded and made available", false, downloadContext);
+            return;
+        }
         final ArrayList<DelayCondition> delayConditionList = this.delayUpdateUtils.parseDelayConditions(
             this.prefs.getString(DelayUpdateUtils.DELAY_CONDITION_PREFERENCES, "[]")
         );
-        final long timeoutGeneration = this.getSplashscreenTimeoutGeneration();
-        if (!delayConditionList.isEmpty() || !this.isDirectUpdateCurrentlyAllowed(true, timeoutGeneration)) {
+        boolean installAdmitted = false;
+        if (delayConditionList.isEmpty()) {
+            synchronized (this) {
+                installAdmitted =
+                    this.ownsBackgroundDownload(downloadContext) &&
+                    this.backgroundDownloadTask == downloadTask &&
+                    this.claimDirectUpdateInstall(downloadContext.timeoutGeneration, target);
+            }
+        }
+        if (!installAdmitted) {
+            if (!this.queueDeferredDirectUpdate(target, downloadTask, downloadContext)) {
+                return;
+            }
             logger.info("Website update cannot be applied now, it will install on next background");
-            this.implementation.setNextBundle(target.getId());
-            final JSObject ret = new JSObject();
-            ret.put("bundle", InternalUtils.mapToJSObject(target.toJSONMap()));
-            this.notifyListeners("updateAvailable", ret, false);
-            this.endBackGroundTaskWithNotif("Website update will install next background", version, current, false, true);
+            this.notifyWebsiteUpdateAvailable(target);
+            this.sendReadyToJs(current, "Website update will install next background", true, downloadContext);
+            this.installNextIfInBackground();
             return;
         }
-        if (this.applyDownloadedBundleForDirectUpdate(target)) {
-            this.implementation.setNextBundle(null);
-            this.notifyBundleSet(target);
-            this.endBackGroundTaskWithNotif("Update installed", version, target, false, true);
-            return;
+        boolean installed = false;
+        try {
+            installed = this.applyDownloadedBundleForDirectUpdate(target);
+            if (installed) {
+                this.implementation.clearNextBundleIfMatches(target.getId());
+                this.notifyBundleSet(target);
+                this.endBackGroundTaskWithNotif("Update installed", version, target, false, true, downloadContext);
+                return;
+            }
+            // Staging or reload failed before the bundle ran: retry it at the next background instead of
+            // blacklisting it. A reload rejected by the notifyAppReady timeout or superseded by another page
+            // is not queued again; the rollback check marks that website version as failed.
+            final boolean queued =
+                !CapacitorUpdaterPlugin.reloadFailedDueToAppReadyTimeout.get() &&
+                !this.reloadSupersededByPageReplacement.get() &&
+                this.implementation.setNextBundleIfEmpty(target.getId());
+            if (queued) {
+                this.notifyWebsiteUpdateAvailable(target);
+            }
+            this.endBackGroundTaskWithNotif(
+                queued ? "Website update will install next background" : "Website update could not be applied",
+                version,
+                this.implementation.getCurrentBundle(),
+                false,
+                true,
+                downloadContext
+            );
+        } finally {
+            this.releaseAutomaticInstall();
+            this.installNextIfInBackground(installed ? null : target.getId());
         }
-        // Staging or reload failed before the bundle ran: retry it at the next
-        // background instead of blacklisting it. notifyAppReady failures are
-        // handled (and marked failed) by the rollback check.
-        logger.info("Website update could not be applied now, it will install on next background");
-        this.implementation.setNextBundle(target.getId());
+    }
+
+    private void notifyWebsiteUpdateAvailable(final BundleInfo target) {
         final JSObject ret = new JSObject();
         ret.put("bundle", InternalUtils.mapToJSObject(target.toJSONMap()));
         this.notifyListeners("updateAvailable", ret, false);
-        this.endBackGroundTaskWithNotif(
-            "Website update will install next background",
-            version,
-            this.implementation.getCurrentBundle(),
-            false,
-            true
-        );
     }
 
     private synchronized Thread backgroundDownload() {

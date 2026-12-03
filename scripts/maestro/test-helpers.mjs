@@ -89,6 +89,7 @@ try {
     ['downloads.served >= 1', { bundleDownloads: { served: 1 } }],
     ['downloads.started === 0', { bundleDownloads: { started: 0 } }],
     ['debug.updateFaults >= 1', { updateFaults: 1 }],
+    ['debug.websiteAssetFailures >= 1', { websiteAssetFailures: 1 }],
     ['(stats.checksum_fail ?? 0) >= 1', { statsActionCounts: { checksum_fail: 1 } }],
     ['(stats.update_check_error ?? 0) >= 1', { statsActionCounts: { update_check_error: 1 } }],
   ]);

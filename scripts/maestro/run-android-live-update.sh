@@ -1124,6 +1124,8 @@ if (failures.length) {
       control_server reset website-fail
       prepare_scenario website-fail
       run_flow website-mode-fail.yaml
+      wait_for_website_asset_failure
+      run_flow website-mode-fail-relaunch.yaml
       ;;
     *)
       echo "Unknown Maestro scenario selection: $scenario_id" >&2
@@ -1308,6 +1310,26 @@ control_server() {
   local scenario="$2"
   curl --silent --show-error --fail -X POST "$HOST_SERVER_URL/api/control/$action?scenario=$scenario" >/dev/null
   return 0
+}
+
+wait_for_website_asset_failure() {
+  local deadline=$((SECONDS + 90))
+  local server_state=""
+
+  echo "Waiting for the fake server to serve the failing website asset"
+  while ((SECONDS < deadline)); do
+    server_state="$(curl --silent --show-error --fail "$HOST_SERVER_URL/api/control/state?scenario=website-fail" || true)"
+    if [[ -n "$server_state" ]] && bun "$ROOT_DIR/scripts/maestro/server-condition.mjs" "$server_state" \
+      'debug.websiteAssetFailures >= 1' >/dev/null 2>&1; then
+      echo "Verified the website crawl requested the missing asset and received a 404"
+      return 0
+    fi
+    sleep 1
+  done
+
+  echo "Timed out waiting for the failing website asset request" >&2
+  echo "Last fake server state: ${server_state}" >&2
+  return 1
 }
 
 assert_server_debug_state() {
