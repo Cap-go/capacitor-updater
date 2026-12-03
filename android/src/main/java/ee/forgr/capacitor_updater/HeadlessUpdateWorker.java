@@ -228,10 +228,17 @@ public class HeadlessUpdateWorker extends Worker {
                     }
                     // Persist the retry before deleting the record that proves it (survives process death).
                     updater.reserveIncompleteDownloadRetry(version);
+                    boolean deleted = false;
                     try {
-                        updater.delete(existing.getId(), true);
+                        deleted = Boolean.TRUE.equals(updater.delete(existing.getId(), true));
                     } catch (final IOException e) {
                         logger.error("Failed to delete incomplete bundle: " + version + " " + e.getMessage());
+                    }
+                    if (!deleted) {
+                        // A pending deletion of the old record can cancel same-version work when it resumes;
+                        // do not start a replacement until it is gone (the reservation keeps the retry charged).
+                        logger.error("Incomplete bundle still pending deletion, skipping replacement: " + version);
+                        return "skipped";
                     }
                     existing = updater.getBundleInfoByName(version);
                     if (existing == null) {

@@ -2877,7 +2877,13 @@ public class CapacitorUpdaterPlugin extends Plugin {
         ) {
             return false;
         }
-        if (bundle != null && bundle.isDownloaded() && BundleStatus.DOWNLOADING != bundle.getStatus() && !bundle.isErrorStatus()) {
+        if (
+            bundle != null &&
+            bundle.isDownloaded() &&
+            BundleStatus.DOWNLOADING != bundle.getStatus() &&
+            !bundle.isErrorStatus() &&
+            this.implementation.isBundleOnDisk(bundle.getId())
+        ) {
             return false;
         }
         if (bundle != null && (bundle.isDeleted() || bundle.isDeleting())) {
@@ -2895,7 +2901,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             }
             if (
                 !this.implementation.isInterruptedDownloadBundle(bundle.getId()) &&
-                CapgoUpdater.incompleteDownloadRetryCount(this.prefs, latestVersionName) == 0
+                this.implementation.incompleteDownloadRetryCount(latestVersionName) == 0
             ) {
                 return false;
             }
@@ -2910,7 +2916,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         return CapgoUpdater.shouldRetryDownloadForExistingBundle(
             bundle,
             bundle != null && this.implementation.isBundleOnDisk(bundle.getId()),
-            CapgoUpdater.incompleteDownloadRetryCount(this.prefs, latestVersionName),
+            this.implementation.incompleteDownloadRetryCount(latestVersionName),
             this.implementation.isIntegrityBlockedVersion(latestVersionName),
             interrupted,
             isCurrent,
@@ -6487,12 +6493,16 @@ public class CapacitorUpdaterPlugin extends Plugin {
                                     !CapacitorUpdaterPlugin.this.shouldRetryIncompleteDownload(latest, latestVersionName, current)
                                 ) {
                                     logger.error("Latest bundle is in error state after incomplete retries. Aborting update.");
+                                    // No transfer starts here, so no new download_fail is reported.
                                     CapacitorUpdaterPlugin.this.endBackGroundTaskWithNotif(
                                         "Latest version is in error state. Aborting update.",
                                         latestVersionName,
                                         current,
                                         true,
                                         plannedDirectUpdate,
+                                        "download_fail",
+                                        "downloadFailed",
+                                        false,
                                         downloadContext
                                     );
                                     return;
@@ -6504,6 +6514,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                                     latest.isDownloaded() &&
                                     !latest.isErrorStatus() &&
                                     BundleStatus.DOWNLOADING != latest.getStatus() &&
+                                    CapacitorUpdaterPlugin.this.implementation.isBundleOnDisk(latest.getId()) &&
                                     (CapacitorUpdaterPlugin.this.implementation.publicKey.isEmpty() ||
                                         CryptoCipher.isValidSessionKey(latestSessionKey))
                                 ) {
@@ -6681,16 +6692,20 @@ public class CapacitorUpdaterPlugin extends Plugin {
                                 return;
                             }
                             if (
-                                CapgoUpdater.incompleteDownloadRetryCount(CapacitorUpdaterPlugin.this.prefs, latestVersionName) >=
+                                CapacitorUpdaterPlugin.this.implementation.incompleteDownloadRetryCount(latestVersionName) >=
                                 CapgoUpdater.MAX_INCOMPLETE_DOWNLOAD_RETRIES
                             ) {
                                 logger.error("Latest bundle exceeded incomplete download retries. Aborting update.");
+                                // No transfer starts here, so no new download_fail is reported.
                                 CapacitorUpdaterPlugin.this.endBackGroundTaskWithNotif(
                                     "Latest version is in error state. Aborting update.",
                                     latestVersionName,
                                     current,
                                     true,
                                     plannedDirectUpdate,
+                                    "download_fail",
+                                    "downloadFailed",
+                                    false,
                                     downloadContext
                                 );
                                 return;
@@ -6715,7 +6730,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                             }
                             if (
                                 latest == null &&
-                                (CapgoUpdater.incompleteDownloadRetryCount(CapacitorUpdaterPlugin.this.prefs, latestVersionName) > 0 ||
+                                (CapacitorUpdaterPlugin.this.implementation.incompleteDownloadRetryCount(latestVersionName) > 0 ||
                                     CapacitorUpdaterPlugin.this.implementation.isIntegrityBlockedVersion(latestVersionName))
                             ) {
                                 retryDownloadSlot = true;

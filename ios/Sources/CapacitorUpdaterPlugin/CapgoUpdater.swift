@@ -2218,7 +2218,9 @@ import UIKit
             )
             // Update bundle status to ERROR if download failed
             let errorBundle = bundleInfo.setStatus(status: BundleStatus.ERROR.storedValue)
-            let checksumFailure = hasChecksumError.value || (resolvedError as NSError).domain == "ChecksumError"
+            let checksumFailure = hasChecksumError.value
+                || (resolvedError as NSError).domain == "ChecksumError"
+                || self.isIntegrityBlockedVersion(version: version)
             if checksumFailure {
                 self.markIntegrityBlockedVersion(version: version)
             } else {
@@ -2427,6 +2429,8 @@ import UIKit
                     try? FileManager.default.removeItem(at: partialURL)
                     if resumed { throw Self.resumeVerificationError(error, fileName: fileName) }
                     self.sendStats(action: "decrypt_fail", versionName: version)
+                    // A fresh file that cannot be decrypted is an integrity failure, not an interruption.
+                    self.markIntegrityBlockedVersion(version: version)
                     throw error
                 }
                 source = work
@@ -3543,7 +3547,7 @@ import UIKit
         guard !version.isEmpty else {
             return 0
         }
-        return max(0, UserDefaults.standard.integer(forKey: incompleteRetryCountPrefix + version))
+        return max(0, UserDefaults.standard.integer(forKey: incompleteRetryCountPrefix + self.retryScopedVersion(version)))
     }
 
     func incrementIncompleteDownloadRetryCount(version: String) {
@@ -3551,7 +3555,7 @@ import UIKit
             return
         }
         let next = self.incompleteDownloadRetryCount(version: version) + 1
-        UserDefaults.standard.set(next, forKey: incompleteRetryCountPrefix + version)
+        UserDefaults.standard.set(next, forKey: incompleteRetryCountPrefix + self.retryScopedVersion(version))
         UserDefaults.standard.synchronize()
     }
 
@@ -3559,8 +3563,8 @@ import UIKit
         guard !version.isEmpty else {
             return
         }
-        UserDefaults.standard.removeObject(forKey: incompleteRetryCountPrefix + version)
-        UserDefaults.standard.removeObject(forKey: incompleteRetryReservationPrefix + version)
+        UserDefaults.standard.removeObject(forKey: incompleteRetryCountPrefix + self.retryScopedVersion(version))
+        UserDefaults.standard.removeObject(forKey: incompleteRetryReservationPrefix + self.retryScopedVersion(version))
         UserDefaults.standard.removeObject(forKey: self.integrityBlockedVersionKey(version: version))
         UserDefaults.standard.synchronize()
     }
@@ -3571,12 +3575,12 @@ import UIKit
         guard !version.isEmpty else {
             return
         }
-        UserDefaults.standard.set(true, forKey: incompleteRetryReservationPrefix + version)
+        UserDefaults.standard.set(true, forKey: incompleteRetryReservationPrefix + self.retryScopedVersion(version))
         UserDefaults.standard.synchronize()
     }
 
     func hasIncompleteDownloadRetryReservation(version: String) -> Bool {
-        !version.isEmpty && UserDefaults.standard.bool(forKey: incompleteRetryReservationPrefix + version)
+        !version.isEmpty && UserDefaults.standard.bool(forKey: incompleteRetryReservationPrefix + self.retryScopedVersion(version))
     }
 
     /// Charge one retry slot right before a replacement download starts and consume the reservation.
@@ -3586,9 +3590,14 @@ import UIKit
             return
         }
         let next = self.incompleteDownloadRetryCount(version: version) + 1
-        UserDefaults.standard.set(next, forKey: incompleteRetryCountPrefix + version)
-        UserDefaults.standard.removeObject(forKey: incompleteRetryReservationPrefix + version)
+        UserDefaults.standard.set(next, forKey: incompleteRetryCountPrefix + self.retryScopedVersion(version))
+        UserDefaults.standard.removeObject(forKey: incompleteRetryReservationPrefix + self.retryScopedVersion(version))
         UserDefaults.standard.synchronize()
+    }
+
+    /// Preview sessions keep their own retry budget and reservation (same scope as the integrity block).
+    private func retryScopedVersion(_ version: String) -> String {
+        (self.previewSession ? "preview:" : "") + version
     }
 
     private func integrityBlockedVersionKey(version: String) -> String {

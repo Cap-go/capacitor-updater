@@ -472,23 +472,24 @@ public class CapgoUpdater {
     private static final String INTERRUPTED_DOWNLOAD_BUNDLE_PREFIX = "capgo_interrupted_download_bundle_";
     private static final String INCOMPLETE_RETRY_RESERVATION_PREFIX = "capgo_incomplete_retry_reserved_";
 
-    static int incompleteDownloadRetryCount(final SharedPreferences prefs, final String version) {
-        if (prefs == null || version == null || version.isEmpty()) {
-            return 0;
-        }
-        return Math.max(0, prefs.getInt(INCOMPLETE_RETRY_COUNT_PREFIX + version, 0));
+    /** Preview sessions keep their own retry budget, reservation and integrity block (same scope as the block). */
+    private String retryScopedVersion(final String version) {
+        return (Boolean.TRUE.equals(this.previewSession) ? "preview:" : "") + version;
     }
 
     int incompleteDownloadRetryCount(final String version) {
-        return incompleteDownloadRetryCount(this.prefs, version);
+        if (this.prefs == null || version == null || version.isEmpty()) {
+            return 0;
+        }
+        return Math.max(0, this.prefs.getInt(INCOMPLETE_RETRY_COUNT_PREFIX + this.retryScopedVersion(version), 0));
     }
 
     void incrementIncompleteDownloadRetryCount(final String version) {
         if (this.editor == null || version == null || version.isEmpty()) {
             return;
         }
-        final int next = incompleteDownloadRetryCount(this.prefs, version) + 1;
-        this.editor.putInt(INCOMPLETE_RETRY_COUNT_PREFIX + version, next);
+        final int next = this.incompleteDownloadRetryCount(version) + 1;
+        this.editor.putInt(INCOMPLETE_RETRY_COUNT_PREFIX + this.retryScopedVersion(version), next);
         this.editor.commit();
     }
 
@@ -496,8 +497,8 @@ public class CapgoUpdater {
         if (this.editor == null || version == null || version.isEmpty()) {
             return;
         }
-        this.editor.remove(INCOMPLETE_RETRY_COUNT_PREFIX + version);
-        this.editor.remove(INCOMPLETE_RETRY_RESERVATION_PREFIX + version);
+        this.editor.remove(INCOMPLETE_RETRY_COUNT_PREFIX + this.retryScopedVersion(version));
+        this.editor.remove(INCOMPLETE_RETRY_RESERVATION_PREFIX + this.retryScopedVersion(version));
         this.editor.remove(this.integrityBlockedVersionKey(version));
         this.editor.commit();
     }
@@ -510,7 +511,7 @@ public class CapgoUpdater {
         if (this.editor == null || version == null || version.isEmpty()) {
             return;
         }
-        this.editor.putBoolean(INCOMPLETE_RETRY_RESERVATION_PREFIX + version, true);
+        this.editor.putBoolean(INCOMPLETE_RETRY_RESERVATION_PREFIX + this.retryScopedVersion(version), true);
         this.editor.commit();
     }
 
@@ -519,7 +520,7 @@ public class CapgoUpdater {
             this.prefs != null &&
             version != null &&
             !version.isEmpty() &&
-            this.prefs.getBoolean(INCOMPLETE_RETRY_RESERVATION_PREFIX + version, false)
+            this.prefs.getBoolean(INCOMPLETE_RETRY_RESERVATION_PREFIX + this.retryScopedVersion(version), false)
         );
     }
 
@@ -547,15 +548,15 @@ public class CapgoUpdater {
             return;
         }
         if (!started) {
-            final int refunded = Math.max(0, incompleteDownloadRetryCount(this.prefs, version) - 1);
+            final int refunded = Math.max(0, this.incompleteDownloadRetryCount(version) - 1);
             if (refunded == 0) {
-                this.editor.remove(INCOMPLETE_RETRY_COUNT_PREFIX + version);
+                this.editor.remove(INCOMPLETE_RETRY_COUNT_PREFIX + this.retryScopedVersion(version));
             } else {
-                this.editor.putInt(INCOMPLETE_RETRY_COUNT_PREFIX + version, refunded);
+                this.editor.putInt(INCOMPLETE_RETRY_COUNT_PREFIX + this.retryScopedVersion(version), refunded);
             }
         }
         if (started || reused) {
-            this.editor.remove(INCOMPLETE_RETRY_RESERVATION_PREFIX + version);
+            this.editor.remove(INCOMPLETE_RETRY_RESERVATION_PREFIX + this.retryScopedVersion(version));
         }
         this.editor.commit();
     }
@@ -704,21 +705,11 @@ public class CapgoUpdater {
             if (this.isVersionDownloadObservedInThisProcess(version)) {
                 continue;
             }
-            synchronized (this.deleteLock) {
-                if (this.hasPendingDownloadFinalizationForBundleId(info.getId())) {
-                    continue;
-                }
-            }
             final String reportedKey = INCOMPLETE_FAIL_REPORTED_PREFIX + info.getId();
-            if (this.prefs != null && !this.prefs.getBoolean(reportedKey, false)) {
-                this.sendStats("download_fail", version);
-                if (this.editor != null) {
-                    this.editor.putBoolean(reportedKey, true);
-                    this.editor.commit();
-                }
-            }
-            // A headless download registers its finalization under deleteLock, possibly after the first check.
-            // Recheck under the same lock before touching its staging, worker or row.
+            boolean reportFailure = false;
+            // A headless download registers its finalization under deleteLock, possibly after a lock-free check.
+            // Claim the stale row (and its one download_fail report) under that lock before touching its staging,
+            // worker or row; the report is sent outside the lock.
             synchronized (this.deleteLock) {
                 final BundleInfo currentInfo = this.getBundleInfo(info.getId());
                 if (
@@ -737,6 +728,16 @@ public class CapgoUpdater {
                 }
                 this.markInterruptedDownloadBundle(info.getId());
                 this.saveBundleInfo(info.getId(), info.setStatus(BundleStatus.ERROR));
+                if (this.prefs != null && !this.prefs.getBoolean(reportedKey, false)) {
+                    reportFailure = true;
+                    if (this.editor != null) {
+                        this.editor.putBoolean(reportedKey, true);
+                        this.editor.commit();
+                    }
+                }
+            }
+            if (reportFailure) {
+                this.sendStats("download_fail", version);
             }
         }
     }
@@ -2110,8 +2111,14 @@ public class CapgoUpdater {
                 this.requireBundleChecksum(expectedChecksum);
 
                 if (CryptoCipher.isValidSessionKey(sessionKey)) {
-                    CryptoCipher.decryptFile(downloaded, publicKey, sessionKey);
-                    expectedChecksum = CryptoCipher.decryptChecksum(checksumRes, publicKey);
+                    try {
+                        CryptoCipher.decryptFile(downloaded, publicKey, sessionKey);
+                        expectedChecksum = CryptoCipher.decryptChecksum(checksumRes, publicKey);
+                    } catch (final Exception decryptError) {
+                        // Record the integrity failure before cleanup drops the row, so the next check charges a retry.
+                        this.markIntegrityBlockedVersion(version);
+                        throw decryptError;
+                    }
                 }
                 checksum = CryptoCipher.calcChecksum(downloaded);
                 CryptoCipher.logChecksumInfo("Calculated checksum", checksum);

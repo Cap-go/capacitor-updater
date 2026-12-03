@@ -4901,8 +4901,17 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         if self.shouldBlockAutoUpdateForPreviewSession() {
             return
         }
-        // Set download in progress flag (thread-safe)
+        // Test and set the in-progress flag in one lock section so two checks cannot both start
+        // (and both charge a retry for) the same version.
         downloadLock.lock()
+        if downloadInProgress {
+            let timedOut = downloadStartTime.map { Date().timeIntervalSince($0) > downloadTimeout } ?? false
+            if !timedOut {
+                downloadLock.unlock()
+                logger.info("Auto-update download already in progress, skipping this check")
+                return
+            }
+        }
         downloadInProgress = true
         downloadStartTime = Date()
         downloadLock.unlock()
@@ -5056,6 +5065,20 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     if !needsDownload, let existing = nextImpl {
                         nextImpl = self.preferredAutoUpdateBundle(existing: existing, latestVersionName: latestVersionName)
                     }
+                    if !needsDownload, let active = nextImpl, active.isDownloading() {
+                        // Another download still owns this row: it is neither verified nor reusable yet.
+                        self.logger.info("Latest bundle is still downloading elsewhere, skipping reuse.")
+                        self.endBackGroundTaskWithNotif(
+                            msg: "Latest version is already downloading.",
+                            latestVersionName: latestVersionName,
+                            current: current,
+                            error: false,
+                            plannedDirectUpdate: plannedDirectUpdate,
+                            sendStats: false,
+                            notifyNoNeedUpdate: false
+                        )
+                        return
+                    }
                     if needsDownload {
                         if self.implementation.incompleteDownloadRetryCount(version: latestVersionName) >= CapgoUpdater.maxIncompleteDownloadRetries {
                             self.logger.error("Latest bundle exceeded incomplete download retries. Aborting update.")
@@ -5094,7 +5117,13 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         // Consume the retry slot before the (synchronous) download starts so a
                         // restart that throws still counts toward maxIncompleteDownloadRetries.
                         let consumeRetrySlotOnStart = retryDownloadSlot
-                        if res.manifest != nil {
+                        if let manifest = res.manifest {
+                            // Transport preflight (httpsOnly) before charging: a refused offer starts no transfer.
+                            for entry in manifest {
+                                if let rawUrl = entry.download_url, let entryUrl = URL(string: rawUrl) {
+                                    try self.implementation.assertAllowedScheme(entryUrl)
+                                }
+                            }
                             self.implementation.chargeIncompleteDownloadRetry(version: latestVersionName, admittedRetry: consumeRetrySlotOnStart)
                             nextImpl = try self.implementation.downloadManifest(manifest: res.manifest!, version: latestVersionName, sessionKey: sessionKey, link: res.link, comment: res.comment)
                         } else {
@@ -5109,6 +5138,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                 )
                                 return
                             }
+                            try self.implementation.assertAllowedScheme(downloadUrl)
                             self.implementation.chargeIncompleteDownloadRetry(version: latestVersionName, admittedRetry: consumeRetrySlotOnStart)
                             nextImpl = try self.implementation.downloadVerified(
                                 url: downloadUrl,

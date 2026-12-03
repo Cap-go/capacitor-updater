@@ -610,12 +610,21 @@ class CapacitorUpdaterTests: XCTestCase {
         super.setUp()
         plugin = TestableCapacitorUpdaterPlugin()
         implementation = CapgoUpdater()
+        // Retry budgets persist in UserDefaults until a successful install; start every test from a clean one.
+        resetRetryState()
     }
 
     override func tearDown() {
+        resetRetryState()
         plugin = nil
         implementation = nil
         super.tearDown()
+    }
+
+    private func resetRetryState() {
+        for version in ["1.0.0", "2.0.0", "3.0.0"] {
+            implementation?.resetIncompleteDownloadRetryCount(version: version)
+        }
     }
 
     private func makeOnlyDownloadBundle(
