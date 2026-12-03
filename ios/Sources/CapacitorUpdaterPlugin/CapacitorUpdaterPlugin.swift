@@ -5092,8 +5092,13 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         self.downloadActiveVersionName = latestVersionName
                         self.downloadLock.unlock()
                         self.consumeOnLaunchDirectUpdateAttempt(plannedDirectUpdate: plannedDirectUpdate)
+                        // Consume the retry slot before the (synchronous) download starts so a
+                        // restart that throws still counts toward maxIncompleteDownloadRetries.
                         let consumeRetrySlotOnStart = retryDownloadSlot
                         if res.manifest != nil {
+                            if consumeRetrySlotOnStart {
+                                self.implementation.incrementIncompleteDownloadRetryCount(version: latestVersionName)
+                            }
                             nextImpl = try self.implementation.downloadManifest(manifest: res.manifest!, version: latestVersionName, sessionKey: sessionKey, link: res.link, comment: res.comment)
                         } else {
                             if res.checksum.isEmpty {
@@ -5107,6 +5112,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                 )
                                 return
                             }
+                            if consumeRetrySlotOnStart {
+                                self.implementation.incrementIncompleteDownloadRetryCount(version: latestVersionName)
+                            }
                             nextImpl = try self.implementation.downloadVerified(
                                 url: downloadUrl,
                                 version: latestVersionName,
@@ -5115,9 +5123,6 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                 link: res.link,
                                 comment: res.comment
                             )
-                        }
-                        if consumeRetrySlotOnStart {
-                            self.implementation.incrementIncompleteDownloadRetryCount(version: latestVersionName)
                         }
                     }
                     if nextImpl == nil && !needsDownload {
