@@ -19,6 +19,10 @@ import UIKit
     private let INFO_SUFFIX: String = "_info"
     private let FALLBACK_VERSION: String = "pastVersion"
     private let NEXT_VERSION: String = "nextVersion"
+    // Provenance of a next bundle queued automatically by Website Live: the queued id and the app ID whose live check
+    // allowed it. Only valid while NEXT_VERSION still holds that id; any other non-nil next write clears it.
+    private let nextVersionWebsiteIdKey: String = "nextVersionWebsiteId"
+    private let nextVersionWebsiteAppIdKey: String = "nextVersionWebsiteAppId"
     private let PREVIEW_FALLBACK_VERSION: String = "previewFallbackVersion"
     private let PENDING_DELETE_IDS: String = "pendingDeleteIds"
     private var unzipPercent = 0
@@ -29,6 +33,9 @@ import UIKit
     private static let emptySha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     private let deletePaceSeconds: TimeInterval = 0.075
     private let deleteLock = NSLock()
+    /// Makes the website up-to-date queue cleanup and an automatic install's "still queued" check plus its staging
+    /// atomic. Leaf lock: held bodies never take `deleteLock`, the plugin's locks or wait on the main thread.
+    private let websiteQueueLock = NSLock()
 
     // Add this line to declare cacheFolder
     private let cacheFolder: URL = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!.appendingPathComponent("capgo_downloads")
@@ -4558,18 +4565,71 @@ import UIKit
         return true
     }
 
-    /// Clears the queued next bundle when it is a website-mode bundle (`web-*`) other than `keepId`: the website now
-    /// serves the running version, so an older crawl queued behind a delay condition must not install later.
-    /// Manually queued (non-website) bundles are preserved.
+    /// Clears the queued next bundle when Website Live queued it (whatever its version name) and it is not `keepId`:
+    /// the website now serves the running version, so an older crawl queued behind a delay condition must not install
+    /// later. Bundles queued through `next`, `set` or the classic flow are preserved.
     @discardableResult
     func clearQueuedWebsiteBundle(except keepId: String) -> Bool {
+        websiteQueueLock.lock()
+        defer { websiteQueueLock.unlock() }
         guard let next = self.getNextBundle(), !next.isUnknown(), next.getId() != keepId,
-              WebsiteModeUpdater.isWebsiteVersion(next.getVersionName()) else {
+              self.getQueuedWebsiteAppId(id: next.getId()) != nil else {
             return false
         }
-        logger?.info("Queued website bundle \(next.getId()) is outdated, the website serves the running version. Clearing next.")
+        logger.info("Queued website bundle \(next.getId()) is outdated, the website serves the running version. Clearing next.")
         _ = self.setNextBundle(next: Optional<String>.none)
         return true
+    }
+
+    /// App ID whose website live check queued `id` as the next bundle, or nil when the stored next bundle is not `id`
+    /// or was not queued by Website Live.
+    func getQueuedWebsiteAppId(id: String?) -> String? {
+        guard let id,
+              UserDefaults.standard.string(forKey: self.NEXT_VERSION) == id,
+              UserDefaults.standard.string(forKey: self.nextVersionWebsiteIdKey) == id else {
+            return nil
+        }
+        return UserDefaults.standard.string(forKey: self.nextVersionWebsiteAppIdKey) ?? ""
+    }
+
+    /// Queues `next` on behalf of Website Live, bound to `appId`, the app ID whose live check allowed it.
+    func setWebsiteNextBundle(next: String, appId: String) -> Bool {
+        guard self.setNextBundle(next: next) else {
+            return false
+        }
+        UserDefaults.standard.set(next, forKey: self.nextVersionWebsiteIdKey)
+        UserDefaults.standard.set(appId, forKey: self.nextVersionWebsiteAppIdKey)
+        UserDefaults.standard.synchronize()
+        return true
+    }
+
+    /// Drops a next bundle that Website Live queued for an app ID other than `appId`: it was only authorized for that
+    /// app. Same-app website queues and bundles queued any other way are kept.
+    @discardableResult
+    func discardForeignWebsiteNextBundle(appId: String) -> Bool {
+        websiteQueueLock.lock()
+        defer { websiteQueueLock.unlock() }
+        guard let next = self.getNextBundle(), !next.isUnknown(),
+              let queuedFor = self.getQueuedWebsiteAppId(id: next.getId()), queuedFor != appId else {
+            return false
+        }
+        logger.info("Queued website bundle was checked for another app ID, discarding it")
+        _ = self.setNextBundle(next: Optional<String>.none)
+        return true
+    }
+
+    /// Runs `stage` only while `id` is still the stored next bundle and may install for `appId`, atomically with
+    /// `clearQueuedWebsiteBundle(except:)`. Returns false without running it otherwise.
+    func stageQueuedBundle(id: String, appId: String, _ stage: () -> Bool) -> Bool {
+        websiteQueueLock.lock()
+        defer { websiteQueueLock.unlock() }
+        guard let next = self.getNextBundle(), !next.isUnknown(), next.getId() == id else {
+            return false
+        }
+        if let queuedFor = self.getQueuedWebsiteAppId(id: id), queuedFor != appId {
+            return false
+        }
+        return stage()
     }
 
     public func getPreviewFallbackBundle() -> BundleInfo? {
@@ -4610,6 +4670,9 @@ import UIKit
             return false
         }
         UserDefaults.standard.set(nextId, forKey: self.NEXT_VERSION)
+        // next(), set() and classic queues are never treated as Website Live queues.
+        UserDefaults.standard.removeObject(forKey: self.nextVersionWebsiteIdKey)
+        UserDefaults.standard.removeObject(forKey: self.nextVersionWebsiteAppIdKey)
         UserDefaults.standard.synchronize()
         self.setBundleStatus(id: nextId, status: BundleStatus.PENDING)
         self.sendStats(action: "set_next", versionName: newBundle.getVersionName(), oldVersionName: self.getCurrentBundle().getVersionName())

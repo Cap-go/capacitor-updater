@@ -86,7 +86,7 @@ public class WebsiteBundleActivationTest {
         bundle(updater, "webF000001", "web-ffffffffffff", BundleStatus.PENDING, true);
         bundle(updater, "manual0001", "1.2.3", BundleStatus.PENDING, true);
 
-        assertTrue(updater.setNextBundle("webF000001"));
+        assertTrue(updater.setWebsiteNextBundle("webF000001", false, "app.a"));
         // The running bundle itself stays queued.
         assertFalse(updater.clearQueuedWebsiteBundleExcept("webF000001"));
         assertEquals("webF000001", updater.getNextBundle().getId());
@@ -96,6 +96,54 @@ public class WebsiteBundleActivationTest {
         assertTrue(updater.setNextBundle("manual0001"));
         assertFalse(updater.clearQueuedWebsiteBundleExcept("webG000001"));
         assertEquals("manual0001", updater.getNextBundle().getId());
+    }
+
+    @Test
+    public void manualNextOfAWebsiteVersionIsNeverTreatedAsAWebsiteQueue() throws Exception {
+        final CapgoUpdater updater = updater(new ConcurrentHashMap<>());
+        bundle(updater, "webH000001", "web-hhhhhhhhhhhh", BundleStatus.PENDING, true);
+
+        // Provenance, not the version prefix, identifies a Website Live queue.
+        assertTrue(updater.setNextBundle("webH000001"));
+        assertNull(updater.getQueuedWebsiteAppId("webH000001"));
+        assertFalse(updater.clearQueuedWebsiteBundleExcept("webG000001"));
+        assertFalse(updater.discardForeignWebsiteNextBundle("app.b"));
+        assertEquals("webH000001", updater.getNextBundle().getId());
+
+        // A manual next() of the same id also drops an earlier Website Live marker.
+        assertTrue(updater.setWebsiteNextBundle("webH000001", false, "app.a"));
+        assertEquals("app.a", updater.getQueuedWebsiteAppId("webH000001"));
+        assertTrue(updater.setNextBundle("webH000001"));
+        assertNull(updater.getQueuedWebsiteAppId("webH000001"));
+        assertFalse(updater.clearQueuedWebsiteBundleExcept("webG000001"));
+        assertEquals("webH000001", updater.getNextBundle().getId());
+    }
+
+    @Test
+    public void websiteQueueIsBoundToTheAppIdThatAllowedIt() throws Exception {
+        final CapgoUpdater updater = updater(new ConcurrentHashMap<>());
+        bundle(updater, "webI000001", "web-iiiiiiiiiiii", BundleStatus.PENDING, true);
+
+        assertTrue(updater.setWebsiteNextBundle("webI000001", false, "app.a"));
+        // Same app ID: kept and installable.
+        assertFalse(updater.discardForeignWebsiteNextBundle("app.a"));
+        assertTrue(updater.shouldStageClaimedBundle("webI000001", "app.a"));
+        assertFalse(updater.shouldStageClaimedBundle("webI000001", "app.b"));
+
+        // After setAppId("app.b") the queued crawl of app.a is discarded instead of installed.
+        assertTrue(updater.discardForeignWebsiteNextBundle("app.b"));
+        assertNull(updater.getNextBundle());
+        // A claimed bundle that left the queue (discarded or dropped by the up-to-date path) is not staged.
+        assertFalse(updater.shouldStageClaimedBundle("webI000001", "app.a"));
+
+        // An only-if-empty website queue does not replace a manual entry.
+        bundle(updater, "manual0002", "1.2.4", BundleStatus.PENDING, true);
+        assertTrue(updater.setNextBundle("manual0002"));
+        assertFalse(updater.setWebsiteNextBundle("webI000001", true, "app.a"));
+        assertEquals("manual0002", updater.getNextBundle().getId());
+        assertTrue(updater.shouldStageClaimedBundle("manual0002", "app.b"));
+        // A newer queue entry does not cancel a claimed install; the newer bundle installs afterwards.
+        assertTrue(updater.shouldStageClaimedBundle("webI000001", "app.b"));
     }
 
     @Test

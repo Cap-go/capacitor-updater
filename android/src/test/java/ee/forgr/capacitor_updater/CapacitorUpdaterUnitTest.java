@@ -6628,6 +6628,59 @@ public class CapacitorUpdaterUnitTest {
     }
 
     @Test
+    public void testBackgroundInstallSkipsWebsiteBundleClearedAfterClaim() throws Exception {
+        try (MockedStatic<Looper> looperMock = mockStatic(Looper.class)) {
+            looperMock.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+            final CapgoUpdater updater = persistentQueuedInstallUpdater();
+            updater.appId = "app.a";
+            assertTrue(updater.set("bundleA001"));
+            assertTrue(updater.setWebsiteNextBundle("bundleB002", false, "app.a"));
+            final QueuedInstallPlugin plugin = queuedInstallPlugin(updater, new ArrayList<>());
+            plugin.appMovedToBackground();
+            assertEquals(1, plugin.workers.size());
+            final Runnable worker = plugin.workers.remove(0);
+            // The website now serves the running version: the up-to-date path drops the claimed crawl.
+            assertTrue(updater.clearQueuedWebsiteBundleExcept("bundleA001"));
+            worker.run();
+            assertEquals("bundleA001", updater.getCurrentBundle().getId());
+            assertNull(updater.getNextBundle());
+            assertEquals(0, plugin.reloadCalls);
+            assertTrue(plugin.workers.isEmpty());
+            // Admission was released: a later queue installs normally.
+            assertTrue(updater.setNextBundle("bundleB002"));
+            plugin.installNextIfInBackground();
+            assertEquals(1, plugin.workers.size());
+            plugin.workers.remove(0).run();
+            assertEquals("bundleB002", updater.getCurrentBundle().getId());
+        }
+    }
+
+    @Test
+    public void testBackgroundInstallDiscardsWebsiteBundleQueuedForAnotherAppId() throws Exception {
+        try (MockedStatic<Looper> looperMock = mockStatic(Looper.class)) {
+            looperMock.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+            final CapgoUpdater updater = persistentQueuedInstallUpdater();
+            updater.appId = "app.a";
+            assertTrue(updater.set("bundleA001"));
+            assertTrue(updater.setWebsiteNextBundle("bundleB002", false, "app.a"));
+            final QueuedInstallPlugin plugin = queuedInstallPlugin(updater, new ArrayList<>());
+            // setAppId("app.b") after the app.a crawl was queued behind a delay condition.
+            updater.appId = "app.b";
+            plugin.appMovedToBackground();
+            assertTrue(plugin.workers.isEmpty());
+            assertNull(updater.getNextBundle());
+            assertEquals("bundleA001", updater.getCurrentBundle().getId());
+
+            // A website queue for the active app ID still installs.
+            assertTrue(updater.setWebsiteNextBundle("bundleB002", false, "app.b"));
+            plugin.appMovedToBackground();
+            assertEquals(1, plugin.workers.size());
+            plugin.workers.remove(0).run();
+            assertEquals("bundleB002", updater.getCurrentBundle().getId());
+        }
+    }
+
+    @Test
     public void testStaleBuiltinResponseAfterCleanupPreservesNewerCheck() throws Exception {
         assertStaleResponseAfterCleanupPreservesNewerCheck(true);
     }

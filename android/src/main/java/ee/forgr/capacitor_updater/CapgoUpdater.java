@@ -79,6 +79,10 @@ public class CapgoUpdater {
 
     private static final String FALLBACK_VERSION = "pastVersion";
     private static final String NEXT_VERSION = "nextVersion";
+    // Provenance of a next bundle queued automatically by Website Live: the queued id and the app ID whose live check
+    // allowed it. Only valid while NEXT_VERSION still holds that id; any other next() write clears it.
+    private static final String NEXT_VERSION_WEBSITE_ID = "nextVersionWebsiteId";
+    private static final String NEXT_VERSION_WEBSITE_APP_ID = "nextVersionWebsiteAppId";
     private static final Object nextBundleLock = new Object();
     private static final String PREVIEW_FALLBACK_VERSION = "previewFallbackVersion";
     private static final String PENDING_DELETE_IDS = "pendingDeleteIds";
@@ -5094,22 +5098,76 @@ public class CapgoUpdater {
     }
 
     /**
-     * Clears the queued next bundle when it is a website-mode bundle ({@code web-*}) other than {@code keepId}:
-     * the website now serves the running version, so an older crawl queued behind a delay condition must not
-     * install later. Manually queued (non-website) bundles are preserved.
+     * Clears the queued next bundle when Website Live queued it (whatever its version name) and it is not
+     * {@code keepId}: the website now serves the running version, so an older crawl queued behind a delay condition
+     * must not install later. Bundles queued through next(), set() or the classic flow are preserved.
      */
     boolean clearQueuedWebsiteBundleExcept(final String keepId) {
         synchronized (nextBundleLock) {
             final BundleInfo next = this.getNextBundle();
-            if (
-                next == null ||
-                next.getId() == null ||
-                next.getId().equals(keepId) ||
-                !WebsiteModeUpdater.isWebsiteVersion(next.getVersionName())
-            ) {
+            if (next == null || next.getId() == null || next.getId().equals(keepId) || this.getQueuedWebsiteAppId(next.getId()) == null) {
                 return false;
             }
             return this.setNextBundle(null);
+        }
+    }
+
+    /**
+     * App ID whose website live check queued {@code bundleId} as the next bundle, or null when the stored next
+     * bundle is not {@code bundleId} or was not queued by Website Live.
+     */
+    String getQueuedWebsiteAppId(final String bundleId) {
+        if (bundleId == null || this.prefs == null) {
+            return null;
+        }
+        synchronized (nextBundleLock) {
+            if (
+                !bundleId.equals(this.prefs.getString(NEXT_VERSION, null)) ||
+                !bundleId.equals(this.prefs.getString(NEXT_VERSION_WEBSITE_ID, null))
+            ) {
+                return null;
+            }
+            return this.prefs.getString(NEXT_VERSION_WEBSITE_APP_ID, "");
+        }
+    }
+
+    /**
+     * Drops a next bundle that Website Live queued for an app ID other than {@code appId}: it was only authorized
+     * for that app. Same-app website queues and bundles queued any other way are kept.
+     */
+    boolean discardForeignWebsiteNextBundle(final String appId) {
+        synchronized (nextBundleLock) {
+            final BundleInfo next = this.getNextBundle();
+            final String queuedFor = next == null ? null : this.getQueuedWebsiteAppId(next.getId());
+            if (queuedFor == null || queuedFor.equals(appId)) {
+                return false;
+            }
+            logger.info("Queued website bundle was checked for another app ID, discarding it");
+            this.setNextBundle(null);
+            return true;
+        }
+    }
+
+    /**
+     * Whether an automatic install that claimed {@code bundleId} may still stage it. False once the queue was emptied
+     * after the claim (the website up-to-date path dropped an outdated crawl, or a direct install superseded it), or
+     * when the claimed entry is a Website Live queue for an app ID other than {@code appId}. A newer bundle queued
+     * since the claim does not cancel it: that bundle stays queued and installs afterwards.
+     */
+    boolean shouldStageClaimedBundle(final String bundleId, final String appId) {
+        if (bundleId == null) {
+            return false;
+        }
+        synchronized (nextBundleLock) {
+            final BundleInfo next = this.getNextBundle();
+            if (next == null) {
+                return false;
+            }
+            if (!bundleId.equals(next.getId())) {
+                return true;
+            }
+            final String queuedFor = this.getQueuedWebsiteAppId(bundleId);
+            return queuedFor == null || queuedFor.equals(appId);
         }
     }
 
@@ -5158,10 +5216,19 @@ public class CapgoUpdater {
     }
 
     boolean setNextBundleIfEmpty(final String next) {
-        return this.setNextBundle(next, true);
+        return this.setNextBundle(next, true, null);
+    }
+
+    /** Queues a bundle on behalf of Website Live, bound to {@code websiteAppId}, the app ID whose live check allowed it. */
+    boolean setWebsiteNextBundle(final String next, final boolean onlyIfEmpty, final String websiteAppId) {
+        return this.setNextBundle(next, onlyIfEmpty, websiteAppId);
     }
 
     private boolean setNextBundle(final String next, final boolean onlyIfEmpty) {
+        return this.setNextBundle(next, onlyIfEmpty, null);
+    }
+
+    private boolean setNextBundle(final String next, final boolean onlyIfEmpty, final String websiteAppId) {
         BundleInfo bundleToNotify = null;
         synchronized (nextBundleLock) {
             if (onlyIfEmpty && this.getNextBundle() != null) {
@@ -5179,6 +5246,14 @@ public class CapgoUpdater {
                     return true;
                 }
                 this.editor.putString(NEXT_VERSION, next);
+                if (websiteAppId != null) {
+                    this.editor.putString(NEXT_VERSION_WEBSITE_ID, next);
+                    this.editor.putString(NEXT_VERSION_WEBSITE_APP_ID, websiteAppId);
+                } else {
+                    // next(), set() and classic queues are never treated as Website Live queues.
+                    this.editor.remove(NEXT_VERSION_WEBSITE_ID);
+                    this.editor.remove(NEXT_VERSION_WEBSITE_APP_ID);
+                }
                 this.setBundleStatus(next, BundleStatus.PENDING);
                 bundleToNotify = newBundle;
             }

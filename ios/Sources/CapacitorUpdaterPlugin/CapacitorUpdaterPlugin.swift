@@ -2035,8 +2035,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
-    private func queueBundleForNextBackgroundInstall(_ next: BundleInfo) -> Bool {
-        guard self.implementation.setNextBundle(next: next.getId()) else {
+    /// `websiteAppId`: app ID whose website live check allowed `next`; nil for classic updates. A website queue is
+    /// bound to it, so it never installs after `setAppId` moved to another app.
+    private func queueBundleForNextBackgroundInstall(_ next: BundleInfo, websiteAppId: String? = nil) -> Bool {
+        let queued = websiteAppId.map { self.implementation.setWebsiteNextBundle(next: next.getId(), appId: $0) }
+            ?? self.implementation.setNextBundle(next: next.getId())
+        guard queued else {
             self.logger.error("Failed to queue downloaded bundle as next: \(next.toString())")
             return false
         }
@@ -3604,18 +3608,23 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     /// generation: a notifyAppReady from a document loaded before the change (even one that was never stamped) can no
     /// longer mark the staged bundle successful. When staging fails no document was dispatched, so the previous
     /// generation is restored and the live page can still report ready. Same as Android `stageBundleForReload`.
+    ///
+    /// `readyGuardLock` stays held while `stage` runs, so a notifyAppReady accepted before the invalidation finishes its
+    /// setSuccess first, and none is accepted while the stored bundle changes. `stage` must therefore stay short and
+    /// never take `readyGuardLock`, wait on the main thread or call `_reload()` (stage closures only update stored
+    /// bundle state; the reload runs after this returns).
     func stageBundleForReload(_ stage: () -> Bool) -> Bool {
         readyGuardLock.lock()
+        defer { readyGuardLock.unlock() }
         let previousGeneration = self.readyGeneration
         let previousGuardArmed = self.readyGuardArmed
         let invalidatedGeneration = previousGeneration + 1
         self.readyGeneration = invalidatedGeneration
         self.readyGuardArmed = true
         self.undispatchedReadyGuard = (invalidatedGeneration, previousGeneration, previousGuardArmed)
-        readyGuardLock.unlock()
         let staged = stage()
         if !staged {
-            self.restoreUndispatchedReadyGuard()
+            self.restoreUndispatchedReadyGuardLocked()
         }
         return staged
     }
@@ -3626,6 +3635,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     func restoreUndispatchedReadyGuard() {
         readyGuardLock.lock()
         defer { readyGuardLock.unlock() }
+        self.restoreUndispatchedReadyGuardLocked()
+    }
+
+    /// Callers hold `readyGuardLock`.
+    private func restoreUndispatchedReadyGuardLocked() {
         guard let pending = self.undispatchedReadyGuard else {
             return
         }
@@ -3641,6 +3655,16 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         readyGuardLock.lock()
         defer { readyGuardLock.unlock() }
         return CapacitorUpdaterPlugin.shouldAcceptReadyCall(
+            guardArmed: self.readyGuardArmed,
+            expectedGeneration: self.readyGeneration,
+            reportedGeneration: reportedGeneration
+        )
+    }
+
+    /// Test hook for code running inside a `stageBundleForReload` closure, which already holds `readyGuardLock`
+    /// (NSLock is not recursive, so `acceptsReadyGenerationForTesting` would deadlock there).
+    func acceptsReadyGenerationWhileStagingForTesting(_ reportedGeneration: Int?) -> Bool {
+        CapacitorUpdaterPlugin.shouldAcceptReadyCall(
             guardArmed: self.readyGuardArmed,
             expectedGeneration: self.readyGeneration,
             reportedGeneration: reportedGeneration
@@ -5287,7 +5311,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             logger.info("Website check lost the download slot before the classic update check")
             return
         }
-        self.classicBackgroundDownload(slotAlreadyClaimed: true)
+        self.classicBackgroundDownload(slotAlreadyClaimed: true, authorizedAppId: check.appId)
     }
 
     /// True while `check` still owns the in-progress state. A crawl that outlived the download timeout
@@ -5625,6 +5649,13 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
+    /// `setAppId` writes the app ID under `downloadLock`.
+    private func currentAppIdUnderDownloadLock() -> String {
+        downloadLock.lock()
+        defer { downloadLock.unlock() }
+        return implementation.appId
+    }
+
     /// True once `setAppId` moved away from the app ID this check's live response was for.
     private func websiteCheckAppIdChanged(_ check: WebsiteCheck) -> Bool {
         implementation.appId != check.appId
@@ -5736,7 +5767,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         if self.websiteCheckWasSuperseded(check, version) {
             return
         }
-        guard self.queueBundleForNextBackgroundInstall(target) else {
+        guard self.queueBundleForNextBackgroundInstall(target, websiteAppId: check.appId) else {
             self.endWebsiteCheck(
                 check,
                 msg: "Website update downloaded, but next bundle could not be queued",
@@ -5770,7 +5801,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     /// `slotAlreadyClaimed`: a website check handed its download slot over (see `handOffWebsiteCheckToClassic`).
-    func classicBackgroundDownload(slotAlreadyClaimed: Bool = false) {
+    /// `authorizedAppId`: the app ID whose live response chose Capgo mode for that handoff. When `setAppId` changed it
+    /// since, the handoff ends before a request is built for the other app.
+    func classicBackgroundDownload(slotAlreadyClaimed: Bool = false, authorizedAppId: String? = nil) {
         if self.shouldBlockAutoUpdateForPreviewSession() {
             if slotAlreadyClaimed {
                 self.clearDownloadInProgressState()
@@ -5824,6 +5857,19 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 attemptTask.begin()
             } else {
                 self.beginDownloadBackgroundTask()
+            }
+            if let authorizedAppId, self.currentAppIdUnderDownloadLock() != authorizedAppId {
+                self.logger.info("Classic check handed over by Website Live ignored, the app ID changed")
+                let current = self.implementation.getCurrentBundle()
+                _ = self.endBackGroundTaskWithNotif(
+                    msg: "Website check app ID changed",
+                    latestVersionName: current.getVersionName(),
+                    current: current,
+                    error: false,
+                    plannedDirectUpdate: plannedDirectUpdate,
+                    ownerAttempt: classicOwner
+                )
+                return
             }
             self.logger.info("Check for update via \(self.updateUrl)")
             let res = self.implementation.getLatest(url: url, channel: nil)
@@ -6212,14 +6258,30 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             logger.info("Update delayed until delay conditions met")
             return false
         }
+        // A bundle Website Live queued for another app ID (setAppId changed it since) must not install.
+        self.implementation.discardForeignWebsiteNextBundle(appId: self.implementation.appId)
         let current: BundleInfo = self.implementation.getCurrentBundle()
         let next: BundleInfo? = self.implementation.getNextBundle()
 
         if next != nil && !next!.isErrorStatus() && next!.getVersionName() != current.getVersionName() {
             logger.info("Next bundle is: \(next!.toString())")
             let resetState = self.implementation.captureResetState()
-            guard let nextBundle = next, self.stageBundleForReload({ self.implementation.set(bundle: nextBundle) }) else {
-                logger.error("Update to bundle: \(next!.toString()) Failed!")
+            let appId = self.implementation.appId
+            var stillQueued = false
+            // The website up-to-date path may drop the bundle from the queue after it was read: stage it only while it
+            // is still queued (atomically with that cleanup) and authorized for the current app ID.
+            guard let nextBundle = next, self.stageBundleForReload({
+                self.implementation.stageQueuedBundle(id: nextBundle.getId(), appId: appId) {
+                    stillQueued = true
+                    return self.implementation.set(bundle: nextBundle)
+                }
+            }) else {
+                let description = next?.toString() ?? ""
+                if stillQueued {
+                    logger.error("Update to bundle: \(description) Failed!")
+                } else {
+                    logger.info("Next bundle \(description) is no longer queued, skipping install")
+                }
                 return false
             }
             guard self._reload() else {
@@ -6464,11 +6526,16 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             call.reject("setAppId called without appId")
             return
         }
+        // Same lock as the website live-response commit: a check for the previous app ID either applies its telemetry
+        // decision before this change (and it is replaced below) or sees the new app ID and skips it.
+        // applyWebsiteModeTelemetry and isLastKnownModeCapgo never take downloadLock.
+        downloadLock.lock()
         implementation.appId = appId
         if let updater = self.websiteModeUpdater {
             // The remembered website/capgo mode belongs to the previous app ID.
             self.applyWebsiteModeTelemetry(capgoMode: updater.isLastKnownModeCapgo(appId: appId))
         }
+        downloadLock.unlock()
         call.resolve()
     }
 

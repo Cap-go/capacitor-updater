@@ -3851,8 +3851,17 @@ class CapacitorUpdaterTests: XCTestCase {
         // Launch document: no generation stamp, guard not armed yet, so it may report ready.
         XCTAssertTrue(plugin.acceptsReadyGenerationForTesting(nil))
         let previous = plugin.readyGenerationForTesting
-        // Staging changes the stored current bundle before the reload: the old document must be rejected from now on.
-        XCTAssertTrue(plugin.stageBundleForReload { true })
+        // Staging changes the stored current bundle before the reload: the old document must be rejected from now on,
+        // already while the stored bundle changes. The staging closure runs with readyGuardLock held, so it uses the
+        // lock-free hook.
+        var checkedWhileStaging = false
+        XCTAssertTrue(plugin.stageBundleForReload {
+            XCTAssertFalse(self.plugin.acceptsReadyGenerationWhileStagingForTesting(nil))
+            XCTAssertFalse(self.plugin.acceptsReadyGenerationWhileStagingForTesting(previous))
+            checkedWhileStaging = true
+            return true
+        })
+        XCTAssertTrue(checkedWhileStaging)
         XCTAssertFalse(plugin.acceptsReadyGenerationForTesting(nil))
         XCTAssertFalse(plugin.acceptsReadyGenerationForTesting(previous))
         XCTAssertGreaterThan(plugin.readyGenerationForTesting, previous)
@@ -3950,7 +3959,7 @@ class CapacitorUpdaterTests: XCTestCase {
         try saveWebsiteBundle("webTestF01", version: "web-ffffffffffff", status: .PENDING, files: true)
         try saveWebsiteBundle("manualT001", version: "1.2.3", status: .PENDING, files: true)
 
-        XCTAssertTrue(implementation.setNextBundle(next: "webTestF01"))
+        XCTAssertTrue(implementation.setWebsiteNextBundle(next: "webTestF01", appId: "app.a"))
         XCTAssertFalse(implementation.clearQueuedWebsiteBundle(except: "webTestF01"))
         XCTAssertEqual(implementation.getNextBundle()?.getId(), "webTestF01")
         XCTAssertTrue(implementation.clearQueuedWebsiteBundle(except: "webTestG01"))
@@ -3959,6 +3968,69 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertTrue(implementation.setNextBundle(next: "manualT001"))
         XCTAssertFalse(implementation.clearQueuedWebsiteBundle(except: "webTestG01"))
         XCTAssertEqual(implementation.getNextBundle()?.getId(), "manualT001")
+    }
+
+    func testManualNextOfAWebsiteVersionIsNeverTreatedAsAWebsiteQueue() throws {
+        let ids = ["webTestH01"]
+        let previousNext = implementation.getNextBundle()
+        removeWebsiteBundles(ids)
+        defer {
+            _ = implementation.setNextBundle(next: Optional<String>.none)
+            removeWebsiteBundles(ids)
+            if let previousNext, !previousNext.isUnknown() {
+                _ = implementation.setNextBundle(next: previousNext.getId())
+            }
+        }
+        try saveWebsiteBundle("webTestH01", version: "web-hhhhhhhhhhhh", status: .PENDING, files: true)
+
+        // Provenance, not the version prefix, identifies a Website Live queue.
+        XCTAssertTrue(implementation.setNextBundle(next: "webTestH01"))
+        XCTAssertNil(implementation.getQueuedWebsiteAppId(id: "webTestH01"))
+        XCTAssertFalse(implementation.clearQueuedWebsiteBundle(except: "webTestG01"))
+        XCTAssertFalse(implementation.discardForeignWebsiteNextBundle(appId: "app.b"))
+        XCTAssertEqual(implementation.getNextBundle()?.getId(), "webTestH01")
+
+        // A manual next() of the same id also drops an earlier Website Live marker.
+        XCTAssertTrue(implementation.setWebsiteNextBundle(next: "webTestH01", appId: "app.a"))
+        XCTAssertEqual(implementation.getQueuedWebsiteAppId(id: "webTestH01"), "app.a")
+        XCTAssertTrue(implementation.setNextBundle(next: "webTestH01"))
+        XCTAssertNil(implementation.getQueuedWebsiteAppId(id: "webTestH01"))
+        XCTAssertFalse(implementation.clearQueuedWebsiteBundle(except: "webTestG01"))
+        XCTAssertEqual(implementation.getNextBundle()?.getId(), "webTestH01")
+    }
+
+    func testWebsiteQueueIsBoundToTheAppIdThatAllowedIt() throws {
+        let ids = ["webTestI01", "manualT002"]
+        let previousNext = implementation.getNextBundle()
+        removeWebsiteBundles(ids)
+        defer {
+            _ = implementation.setNextBundle(next: Optional<String>.none)
+            removeWebsiteBundles(ids)
+            if let previousNext, !previousNext.isUnknown() {
+                _ = implementation.setNextBundle(next: previousNext.getId())
+            }
+        }
+        try saveWebsiteBundle("webTestI01", version: "web-iiiiiiiiiiii", status: .PENDING, files: true)
+        try saveWebsiteBundle("manualT002", version: "1.2.4", status: .PENDING, files: true)
+
+        XCTAssertTrue(implementation.setWebsiteNextBundle(next: "webTestI01", appId: "app.a"))
+        XCTAssertFalse(implementation.discardForeignWebsiteNextBundle(appId: "app.a"))
+        var staged = 0
+        XCTAssertTrue(implementation.stageQueuedBundle(id: "webTestI01", appId: "app.a") { staged += 1; return true })
+        XCTAssertFalse(implementation.stageQueuedBundle(id: "webTestI01", appId: "app.b") { staged += 1; return true })
+        XCTAssertEqual(staged, 1)
+
+        // After setAppId("app.b") the queued crawl of app.a is discarded instead of installed.
+        XCTAssertTrue(implementation.discardForeignWebsiteNextBundle(appId: "app.b"))
+        XCTAssertNil(UserDefaults.standard.string(forKey: "nextVersion"))
+        // A bundle that left the queue (discarded, or dropped by the up-to-date path) is not staged.
+        XCTAssertFalse(implementation.stageQueuedBundle(id: "webTestI01", appId: "app.a") { staged += 1; return true })
+        XCTAssertEqual(staged, 1)
+
+        // Bundles queued manually install whatever the app ID.
+        XCTAssertTrue(implementation.setNextBundle(next: "manualT002"))
+        XCTAssertTrue(implementation.stageQueuedBundle(id: "manualT002", appId: "app.b") { staged += 1; return true })
+        XCTAssertEqual(staged, 2)
     }
 
 }
