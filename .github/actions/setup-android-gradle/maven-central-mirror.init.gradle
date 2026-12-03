@@ -1,0 +1,27 @@
+// CI only: installed into ~/.gradle/init.d by the setup-android-gradle action.
+// Parallel Android jobs fetching from repo.maven.apache.org get HTTP 429 (Too Many Requests).
+// Google's Maven Central mirror serves the same artifacts without that rate limit. The repository
+// order stays the same; only the Maven Central URL changes, so the plugin's own Gradle files are untouched.
+def mirrorUrl = 'https://maven-central.storage-download.googleapis.com/maven2/'
+def centralHosts = ['repo.maven.apache.org', 'repo1.maven.org'] as Set
+
+def useMirror = { RepositoryHandler repositories ->
+    repositories.withType(MavenArtifactRepository).configureEach { repository ->
+        if (repository.url != null && centralHosts.contains(repository.url.host)) {
+            repository.url = mirrorUrl
+        }
+    }
+}
+
+gradle.beforeSettings { settings ->
+    useMirror(settings.buildscript.repositories)
+    useMirror(settings.pluginManagement.repositories)
+    useMirror(settings.dependencyResolutionManagement.repositories)
+}
+
+logger.lifecycle("Capgo CI: Maven Central requests go to ${mirrorUrl}")
+
+gradle.allprojects { project ->
+    useMirror(project.buildscript.repositories)
+    useMirror(project.repositories)
+}
