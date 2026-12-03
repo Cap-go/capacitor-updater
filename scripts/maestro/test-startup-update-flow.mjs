@@ -71,6 +71,7 @@ function exercise(
     retryHelperSkipsLaunchStop = false,
     releaseOffers = 0,
     copySelector = null,
+    wrapSummary = true,
   } = {},
 ) {
   const env = environments.get(scenario);
@@ -100,9 +101,10 @@ function exercise(
   let processAlive = true;
   let copiedText = '';
   const output = {};
-  /** The e2e summary as the example app renders it. */
+  /** The e2e summary as the example app renders it; on iOS the WebView text keeps the line wrap after the label. */
   function screen() {
-    return `${states[state]} | Web session: ${webSessionToken ?? String(webSession).padStart(32, '0')} | Last error: none`;
+    const separator = wrapSummary ? '\n' : ' ';
+    return `${states[state]} | Web session:${separator}${webSessionToken ?? String(webSession).padStart(32, '0')} | Last error: none`;
   }
   function startNewProcess() {
     webSession += 1;
@@ -124,7 +126,8 @@ function exercise(
       return env[name];
     });
     const regex = new RegExp(`^(?:${pattern})$`);
-    return elements().find((element) => regex.test(element));
+    // Like Maestro, a text selector also matches the element text with line breaks read as spaces.
+    return elements().find((element) => regex.test(element) || regex.test(element.replaceAll('\n', ' ')));
   }
   function visible(template) {
     return matchingElement(template) !== undefined;
@@ -263,6 +266,13 @@ for (const scenario of environments.keys()) {
   assert.deepEqual(exercise(scenario, 'applied'), { state: 'applied', coldLaunches: 1, resumes: 0, backgrounds: 0 });
   // The queued release must apply when the same process resumes, never through a cold relaunch.
   assert.deepEqual(exercise(scenario, 'queued'), { state: 'applied', coldLaunches: 1, resumes: 1, backgrounds: 1 });
+  // The same session extraction works when the summary is not wrapped.
+  assert.deepEqual(exercise(scenario, 'queued', 'failed', 'applied', { wrapSummary: false }), {
+    state: 'applied',
+    coldLaunches: 1,
+    resumes: 1,
+    backgrounds: 1,
+  });
   assert.deepEqual(exercise(scenario, 'failed', 'queued'), { state: 'applied', coldLaunches: 2, resumes: 1, backgrounds: 1 });
   assert.deepEqual(exercise(scenario, 'failed', 'applied'), { state: 'applied', coldLaunches: 2, resumes: 0, backgrounds: 0 });
   // Without sessionStorage the app shows a constant fallback; the text selector only matches a 32-hex token, so the flow fails.
