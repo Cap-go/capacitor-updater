@@ -134,31 +134,9 @@ jobs:
         run: bun run check:wiring
       - name: Check Cap 9 deprecated APIs
         run: bun run check:cap9-deprecated
-      - name: Setup java
-        uses: actions/setup-java@v6
-        with:
-          distribution: 'zulu'
-          java-version: '21'
-          cache: gradle
-          # Keep full test runtimes separate from compile-only jobs' immutable cache entries.
-          cache-dependency-path: |
-            **/*.gradle*
-            **/gradle.properties
-            **/gradle-wrapper.properties
-            buildSrc/**/Versions.kt
-            buildSrc/**/Dependencies.kt
-            gradle/*.versions.toml
-            **/versions.properties
-            .github/workflows/test.yml
-      - name: Cache Robolectric Android runtimes
-        # Robolectric downloads its android-all jars into ~/.m2 at test time, outside the Gradle cache. Re-downloading
-        # them on every run hits Maven Central rate limits (HTTP 429) and fails the job.
-        uses: actions/cache@v6
-        with:
-          path: ~/.m2/repository/org/robolectric
-          key: ${{ runner.os }}-robolectric-${{ hashFiles('android/build.gradle', 'android/src/test/**/robolectric.properties') }}
-          restore-keys: |
-            ${{ runner.os }}-robolectric-
+      - name: Setup Java and Gradle dependency cache
+        id: android_gradle
+        uses: ./.github/actions/setup-android-gradle
       - name: Build plugin bundle
         run: bun run build
       - name: Build and test Android plugin
@@ -167,6 +145,23 @@ jobs:
       - name: Verify packed package in example app (Android)
         shell: bash
         run: CAPGO_VERIFY_PACKED_SKIP_BUILD=1 CAPGO_VERIFY_PACKED_RELEASE_ANDROID=1 bash ./.github/scripts/verify-packed-example.sh android
+      # This job resolves the plugin and the example app (build, test, release), so its Gradle home covers
+      # every Android job. Only main saves; pull requests restore main's entry read-only.
+      - name: Stop Gradle daemons before caching
+        if: github.ref == 'refs/heads/main' && steps.android_gradle.outputs.cache-hit != 'true'
+        working-directory: android
+        run: ./gradlew --stop
+      - name: Save Gradle dependency cache
+        if: github.ref == 'refs/heads/main' && steps.android_gradle.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            !~/.gradle/caches/modules-2/*.lock
+            !~/.gradle/caches/modules-2/gc.properties
+            ~/.gradle/wrapper/dists
+            ~/.m2/repository/org/robolectric
+          key: ${{ steps.android_gradle.outputs.cache-key }}
       - name: Decrypt bundles freshly encrypted by the latest Capgo CLI
         # The committed fixtures ran above; also check compatibility with the current CLI release.
         run: |
@@ -196,12 +191,9 @@ jobs:
         run: |
           bun add --no-save @capacitor/android@next
           node -p "'@capacitor/android ' + require('@capacitor/android/package.json').version"
-      - name: Setup java
-        uses: actions/setup-java@v6
-        with:
-          distribution: 'zulu'
-          java-version: '21'
-          cache: gradle
+      - name: Setup Java and Gradle dependency cache
+        id: android_gradle
+        uses: ./.github/actions/setup-android-gradle
       - name: Install the Android platform that Capacitor next compiles against
         # AGP does not see a platform that it downloads in the same run, so install it first.
         run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" > /dev/null
@@ -578,12 +570,9 @@ jobs:
             node_modules
             example-app/node_modules
           install-example: 'true'
-      - name: Setup java
-        uses: actions/setup-java@v6
-        with:
-          distribution: 'zulu'
-          java-version: '21'
-          cache: gradle
+      - name: Setup Java and Gradle dependency cache
+        id: android_gradle
+        uses: ./.github/actions/setup-android-gradle
       - name: Download reusable Maestro web assets (attempt 1)
         id: download_maestro_web_assets_1
         continue-on-error: true
@@ -865,7 +854,6 @@ jobs:
         with:
           distribution: 'zulu'
           java-version: '21'
-          cache: gradle
       - name: Setup Maestro
         uses: ./.github/actions/setup-maestro
         with:
