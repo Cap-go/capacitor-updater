@@ -219,7 +219,10 @@ public class HeadlessUpdateWorker extends Worker {
                     isCurrent,
                     isQueuedNext
                 );
-                final boolean versionDownloadActive = updater.isVersionDownloadActive(version);
+                // A finished worker whose bundle is still being finalized owns this row too: deleting it now would
+                // cancel the finalization and discard a completed transfer.
+                final boolean versionDownloadActive =
+                    updater.isVersionDownloadActive(version) || updater.hasPendingDownloadFinalizationForBundleId(existing.getId());
                 if (replaceExisting && BundleStatus.DOWNLOADING != existing.getStatus() && versionDownloadActive) {
                     // Another live attempt (e.g. a manual download()) owns this version: deleting the older row
                     // would cancel its work by version. Defer to it.
@@ -258,9 +261,24 @@ public class HeadlessUpdateWorker extends Worker {
                         logger.error("Incomplete bundle still pending deletion, skipping replacement: " + version);
                         return "skipped";
                     }
+                    final String deletedId = existing.getId();
                     existing = updater.getBundleInfoByName(version);
                     if (existing == null) {
                         existing = updater.findRegistryBundleByVersionName(version);
+                    }
+                    if (existing != null && !deletedId.equals(existing.getId()) && existing.isErrorStatus()) {
+                        // Another failed row of this version surfaced: run the eligibility decision again for it.
+                        final boolean refreshedEligible = CapgoUpdater.shouldRetryDownloadForExistingBundle(
+                            existing,
+                            updater.isBundleOnDisk(existing.getId()),
+                            updater.incompleteDownloadRetryCount(version),
+                            updater.isIntegrityBlockedVersion(version),
+                            updater.isInterruptedDownloadBundle(existing.getId()),
+                            false,
+                            next != null && existing.getId().equals(next.getId())
+                        );
+                        // Eligible rows are replaced by the next check (the reservation keeps that retry charged).
+                        return refreshedEligible ? "skipped" : "failed";
                     }
                 }
             }
@@ -282,12 +300,17 @@ public class HeadlessUpdateWorker extends Worker {
                 ) {
                     return "failed";
                 }
-                if (updater.isVersionDownloadActive(version)) {
+                if (updater.isVersionDownloadActive(version) || updater.hasPendingDownloadFinalizationForBundleId(existing.getId())) {
                     if (CapacitorUpdaterPlugin.isInstanceLoaded()) {
                         updater.handOverPendingStats();
                         return "handed_over";
                     }
                     return "skipped";
+                }
+                // The owner may have finished between the checks: reread so a finalized PENDING bundle is reused.
+                final BundleInfo reread = updater.getBundleInfo(existing.getId());
+                if (reread != null && BundleStatus.DOWNLOADING != reread.getStatus()) {
+                    existing = reread;
                 }
                 // The stale DOWNLOADING row's owner has ended: what follows replaces that attempt, so charge it.
                 retryDownloadSlot = true;

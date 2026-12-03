@@ -6661,6 +6661,17 @@ public class CapacitorUpdaterPlugin extends Plugin {
                                     if (!CapacitorUpdaterPlugin.this.ownsBackgroundDownload(downloadContext)) {
                                         return;
                                     }
+                                    // An interrupted tombstone can be the only record linking this version to a failed
+                                    // download: persist the retry before removing it. A plain retired tombstone has no
+                                    // retry history, so the next transfer stays an uncharged first download.
+                                    if (
+                                        CapacitorUpdaterPlugin.this.implementation.isInterruptedDownloadBundle(latest.getId()) ||
+                                        CapacitorUpdaterPlugin.this.implementation.incompleteDownloadRetryCount(latestVersionName) > 0 ||
+                                        CapacitorUpdaterPlugin.this.implementation.isIntegrityBlockedVersion(latestVersionName)
+                                    ) {
+                                        CapacitorUpdaterPlugin.this.implementation.reserveIncompleteDownloadRetry(latestVersionName);
+                                        retryDownloadSlot = true;
+                                    }
                                     try {
                                         final boolean deleted = CapacitorUpdaterPlugin.this.implementation.deleteDeletedBundle(
                                             latest.getId()

@@ -29,6 +29,8 @@ import UIKit
     private static let emptySha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     private let deletePaceSeconds: TimeInterval = 0.075
     private let deleteLock = NSLock()
+    /// Guards every write of the stored next bundle so a compare-and-clear cannot drop a concurrent `next(B)`.
+    private let nextBundleLock = NSRecursiveLock()
     private static let retryAccountingLock = NSLock()
     private let decryptFailureLock = NSLock()
     /// Bundle IDs whose current manifest attempt hit a file decryption failure (attempt-local classification).
@@ -1930,15 +1932,26 @@ import UIKit
         try beforeDownload?()
     }
 
-    /// `beforeTransfer` runs once every admission check has passed, right before the first byte is requested;
-    /// throwing from it aborts the attempt without starting a transfer.
+    public func downloadManifest(manifest: [ManifestEntry], version: String, sessionKey: String, link: String? = nil, comment: String? = nil) throws -> BundleInfo {
+        return try self.downloadManifest(
+            manifest: manifest,
+            version: version,
+            sessionKey: sessionKey,
+            link: link,
+            comment: comment,
+            beforeTransfer: nil
+        )
+    }
+
+    /// `beforeTransfer` runs once every admission check and entry validation has passed, right before the first
+    /// file operation is submitted; throwing from it aborts the attempt without starting a transfer.
     public func downloadManifest(
         manifest: [ManifestEntry],
         version: String,
         sessionKey: String,
-        link: String? = nil,
-        comment: String? = nil,
-        beforeTransfer: (() throws -> Void)? = nil
+        link: String?,
+        comment: String?,
+        beforeTransfer: (() throws -> Void)?
     ) throws -> BundleInfo {
         let id = self.randomString(length: 10)
         let totalFiles = manifest.count
@@ -2014,13 +2027,6 @@ import UIKit
             reportFailure(error)
             throw error
         }
-        do {
-            try beforeTransfer?()
-        } catch {
-            removePartialManifestBundleDirectory(destFolder)
-            throw error
-        }
-
         // Create and save BundleInfo before starting the download process
         let bundleInfo = BundleInfo(id: id, version: version, status: BundleStatus.DOWNLOADING, downloaded: Date(), checksum: "", link: link, comment: comment)
         self.saveBundleInfo(id: id, bundle: bundleInfo)
@@ -2156,6 +2162,16 @@ import UIKit
             throw resolvedError
         }
 
+        // Every entry is valid and the destination is prepared: admit the transfer (an automatic retry is charged
+        // here). A refusal leaves no record behind and starts no file operation.
+        do {
+            try beforeTransfer?()
+        } catch {
+            self.saveBundleInfo(id: id, bundle: nil)
+            removePartialManifestBundleDirectory(destFolder)
+            throw error
+        }
+
         var operations: [Operation] = []
 
         for task in tasks {
@@ -2215,8 +2231,10 @@ import UIKit
                     failureStage = "process_file"
                     failedFiles += 1
                     let nsError = error as NSError
-                    if nsError.domain == "ChecksumError" ||
-                        (nsError.userInfo[NSUnderlyingErrorKey] as? NSError)?.domain == "ChecksumError" {
+                    // A rejected resume wraps its checksum error: it discarded resumed bytes, which is not a fresh
+                    // response failing verification, so it must not set the version integrity block.
+                    if nsError.domain != Self.manifestResumeErrorDomain && (nsError.domain == "ChecksumError" ||
+                                                                                (nsError.userInfo[NSUnderlyingErrorKey] as? NSError)?.domain == "ChecksumError") {
                         hasChecksumError.value = true
                     }
                     if downloadError == nil {
@@ -3581,12 +3599,14 @@ import UIKit
 
         self.setCurrentBundle(bundle: currentBundlePath)
         UserDefaults.standard.set(fallbackBundleId, forKey: self.FALLBACK_VERSION)
+        nextBundleLock.lock()
         if let nextBundleId = state.nextBundleId, !nextBundleId.isEmpty {
             UserDefaults.standard.set(nextBundleId, forKey: self.NEXT_VERSION)
         } else {
             UserDefaults.standard.removeObject(forKey: self.NEXT_VERSION)
         }
         UserDefaults.standard.synchronize()
+        nextBundleLock.unlock()
     }
 
     func prepareResetStateForTransition() {
@@ -3656,15 +3676,22 @@ import UIKit
     func chargeIncompleteDownloadRetry(version: String, admittedRetry: Bool) -> Bool {
         CapgoUpdater.retryAccountingLock.lock()
         defer { CapgoUpdater.retryAccountingLock.unlock() }
-        guard !version.isEmpty, admittedRetry || self.hasIncompleteDownloadRetryReservation(version: version) else {
+        guard !version.isEmpty else {
             return true
         }
-        let count = self.incompleteDownloadRetryCount(version: version)
+        // Derive the preview/production scope once so the read, the write and the reservation use one key.
+        let scoped = self.retryScopedVersion(version)
+        let countKey = incompleteRetryCountPrefix + scoped
+        let reservationKey = incompleteRetryReservationPrefix + scoped
+        guard admittedRetry || UserDefaults.standard.bool(forKey: reservationKey) else {
+            return true
+        }
+        let count = UserDefaults.standard.integer(forKey: countKey)
         if count >= CapgoUpdater.maxIncompleteDownloadRetries {
             return false
         }
-        UserDefaults.standard.set(count + 1, forKey: incompleteRetryCountPrefix + self.retryScopedVersion(version))
-        UserDefaults.standard.removeObject(forKey: incompleteRetryReservationPrefix + self.retryScopedVersion(version))
+        UserDefaults.standard.set(count + 1, forKey: countKey)
+        UserDefaults.standard.removeObject(forKey: reservationKey)
         UserDefaults.standard.synchronize()
         return true
     }
@@ -4875,18 +4902,35 @@ import UIKit
         return true
     }
 
+    /// Clears the stored next bundle only while it still refers to `bundleId` (atomic with `setNextBundle`).
+    @discardableResult
+    func clearNextBundleIfMatches(bundleId: String) -> Bool {
+        nextBundleLock.lock()
+        defer { nextBundleLock.unlock() }
+        guard !bundleId.isEmpty, UserDefaults.standard.string(forKey: self.NEXT_VERSION) == bundleId else {
+            return false
+        }
+        UserDefaults.standard.removeObject(forKey: self.NEXT_VERSION)
+        UserDefaults.standard.synchronize()
+        return true
+    }
+
     public func setNextBundle(next: String?) -> Bool {
         guard let nextId: String = next else {
+            nextBundleLock.lock()
             UserDefaults.standard.removeObject(forKey: self.NEXT_VERSION)
             UserDefaults.standard.synchronize()
+            nextBundleLock.unlock()
             return false
         }
         let newBundle: BundleInfo = self.getBundleInfo(id: nextId)
         if !newBundle.isBuiltin() && !self.bundleExists(id: nextId) {
             return false
         }
+        nextBundleLock.lock()
         UserDefaults.standard.set(nextId, forKey: self.NEXT_VERSION)
         UserDefaults.standard.synchronize()
+        nextBundleLock.unlock()
         self.setBundleStatus(id: nextId, status: BundleStatus.PENDING)
         self.sendStats(action: "set_next", versionName: newBundle.getVersionName(), oldVersionName: self.getCurrentBundle().getVersionName())
         self.notifyListeners("setNext", ["bundle": newBundle.toJSON()])

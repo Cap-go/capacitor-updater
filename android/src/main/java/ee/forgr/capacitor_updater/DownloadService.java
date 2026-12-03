@@ -131,6 +131,17 @@ public class DownloadService extends Worker {
     public static final String PERCENT = "percent";
     public static final String FILEDEST = "filendest";
     public static final String DOCDIR = "docdir";
+    /** Output flag: the worker refused before requesting any byte (the attempt never transferred). */
+    public static final String PRE_REQUEST_REFUSAL = "pre_request_refusal";
+
+    /** A refusal raised before the HTTP request is made. */
+    static final class PreRequestRefusalException extends RuntimeException {
+
+        PreRequestRefusalException(final String message) {
+            super(message);
+        }
+    }
+
     /** Minimum free space before a ZIP request: twice the 50MB default size estimate. */
     static final long MIN_ZIP_FREE_BYTES = 2L * 50 * 1024 * 1024;
     public static final String ERROR = "error";
@@ -345,7 +356,14 @@ public class DownloadService extends Worker {
     }
 
     private Result createFailureResult(String error, String version, String dest, boolean isManifest) {
+        return createFailureResult(error, version, dest, isManifest, false);
+    }
+
+    private Result createFailureResult(String error, String version, String dest, boolean isManifest, boolean preRequestRefusal) {
         Data.Builder builder = new Data.Builder().putString(ERROR, error);
+        if (preRequestRefusal) {
+            builder.putBoolean(PRE_REQUEST_REFUSAL, true);
+        }
         if (version != null) {
             builder.putString(VERSION, version);
         }
@@ -777,7 +795,7 @@ public class DownloadService extends Worker {
             if (isManifest) {
                 CapgoUpdater.deleteManifestStagingFolderAt(documentsDir != null ? new File(documentsDir) : null, dest, logger);
             }
-            return createFailureResult(e.getMessage(), version, dest, isManifest);
+            return createFailureResult(e.getMessage(), version, dest, isManifest, e instanceof PreRequestRefusalException);
         }
     }
 
@@ -1143,7 +1161,7 @@ public class DownloadService extends Worker {
         // Check available disk space before starting
         long availableSpace = target.getParentFile().getUsableSpace();
         if (availableSpace < MIN_ZIP_FREE_BYTES) {
-            throw new RuntimeException("insufficient_disk_space");
+            throw new PreRequestRefusalException("insufficient_disk_space");
         }
 
         Response response = null;

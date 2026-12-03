@@ -4443,12 +4443,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 return false
             }
         }
-        if let next = self.implementation.getNextBundle(),
-           bundle.isDeleted() || bundle.isDeleting(),
-           latestVersionName == next.getVersionName(),
-           bundle.getId() != next.getId(),
-           !next.isDeleted(),
-           !next.isDeleting() {
+        // A usable queued bundle of this version takes precedence over a tombstone; an unusable one must not veto it.
+        if bundle.isDeleted() || bundle.isDeleting(),
+           self.usableQueuedBundle(latestVersionName: latestVersionName, excluding: bundle.getId()) != nil {
             return false
         }
         let bundleOnDisk = self.implementation.isBundleOnDisk(id: bundle.getId())
@@ -4474,19 +4471,28 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return self.implementation.incompleteDownloadRetryCount(version: latestVersionName) < CapgoUpdater.maxIncompleteDownloadRetries
     }
 
+    /// The queued next bundle of this version when it is installable (stored, on disk, not failed or deleted).
+    private func usableQueuedBundle(latestVersionName: String, excluding bundleId: String) -> BundleInfo? {
+        guard let queued = self.implementation.getNextBundle(),
+              latestVersionName == queued.getVersionName(),
+              bundleId != queued.getId(),
+              !queued.isDeleted(),
+              !queued.isDeleting(),
+              !queued.isErrorStatus(),
+              !queued.isDownloading(),
+              self.implementation.isBundleOnDisk(id: queued.getId()) else {
+            return nil
+        }
+        return queued
+    }
+
     private func preferredAutoUpdateBundle(existing: BundleInfo?, latestVersionName: String) -> BundleInfo? {
         guard let existing else {
             return nil
         }
-        if let queued = self.implementation.getNextBundle(),
-           latestVersionName == queued.getVersionName(),
-           existing.getId() != queued.getId(),
-           !queued.isDeleted(),
-           !queued.isDeleting(),
-           !queued.isErrorStatus(),
-           self.implementation.isBundleOnDisk(id: queued.getId()) {
-            // Prefer the queued bundle only when it is usable; an errored or missing queued bundle must not
-            // displace a usable lookup result.
+        // Prefer the queued bundle only when it is usable; an errored or missing queued bundle must not
+        // displace a usable lookup result.
+        if let queued = self.usableQueuedBundle(latestVersionName: latestVersionName, excluding: existing.getId()) {
             return queued
         }
         if existing.isDeleted() || existing.isDeleting() {
@@ -5076,9 +5082,33 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         )
                         return
                     }
-                    var nextImpl =
-                        self.implementation.getBundleInfoByVersionName(version: latestVersionName)
-                        ?? self.implementation.findRegistryBundleByVersionName(version: latestVersionName)
+                    let diskMatch = self.implementation.getBundleInfoByVersionName(version: latestVersionName)
+                    var nextImpl = diskMatch ?? self.implementation.findRegistryBundleByVersionName(version: latestVersionName)
+                    // A registry-only DOWNLOADING row (no bundle directory yet) may be a live manual download(), which
+                    // the auto check does not track: only launch reconciliation's interruption marker proves it is
+                    // abandoned, so leave it alone otherwise.
+                    if diskMatch == nil, let registryRow = nextImpl, registryRow.isDownloading(),
+                       !self.implementation.isInterruptedDownloadBundle(bundleId: registryRow.getId()) {
+                        self.logger.info("Latest version has a download in progress, skipping this check.")
+                        self.endBackGroundTaskWithNotif(
+                            msg: "Latest version is already downloading.",
+                            latestVersionName: latestVersionName,
+                            current: current,
+                            error: false,
+                            plannedDirectUpdate: plannedDirectUpdate,
+                            sendStats: false,
+                            notifyNoNeedUpdate: false
+                        )
+                        return
+                    }
+                    // The lookup returns the first same-version row: a usable queued bundle beats a failed or
+                    // interrupted row, so no retry is charged when an installable bundle already exists.
+                    if let found = nextImpl,
+                       found.isErrorStatus() || found.isDeleted() || found.isDeleting() || found.isDownloading()
+                        || !self.implementation.isBundleOnDisk(id: found.getId()),
+                       let queued = self.usableQueuedBundle(latestVersionName: latestVersionName, excluding: found.getId()) {
+                        nextImpl = queued
+                    }
                     let needsDownload = nextImpl.map {
                         self.shouldRetryDownloadForExistingBundle($0, latestVersionName: latestVersionName, current: current)
                     } ?? self.shouldRetryDownloadForMissingBundle(latestVersionName: latestVersionName)
@@ -5116,9 +5146,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                             self.logger.info("Latest bundle already exists in incomplete state (\(existing.getStatus())) and will be deleted, download will overwrite it.")
                             // Every replacement of a stored record for this version consumes a retry slot.
                             retryDownloadSlot = true
-                            if self.implementation.getNextBundle()?.getId() == existing.getId() {
-                                _ = self.implementation.setNextBundle(next: Optional<String>.none)
-                            }
+                            // Compare-and-clear under the next-bundle lock so a concurrent next(B) is preserved.
+                            self.implementation.clearNextBundleIfMatches(bundleId: existing.getId())
                             // Persist the retry before deleting the record that proves it (survives process death).
                             self.implementation.reserveIncompleteDownloadRetry(version: latestVersionName)
                             let deleted = self.implementation.delete(id: existing.getId(), removeInfo: true)

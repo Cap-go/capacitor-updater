@@ -501,6 +501,7 @@ public class CapgoUpdater {
         }
         this.editor.remove(INCOMPLETE_RETRY_COUNT_PREFIX + this.retryScopedVersion(version));
         this.editor.remove(INCOMPLETE_RETRY_RESERVATION_PREFIX + this.retryScopedVersion(version));
+        this.editor.remove(RETRY_CHARGE_PENDING_PREFIX + this.retryScopedVersion(version));
         this.editor.remove(this.integrityBlockedVersionKey(version));
         this.editor.commit();
     }
@@ -535,6 +536,7 @@ public class CapgoUpdater {
     /** The retry cap was reached (for example by a concurrent charge): the replacement must not start. */
     static final int RETRY_REFUSED = 2;
     private static final Object RETRY_ACCOUNTING_LOCK = new Object();
+    private static final String RETRY_CHARGE_PENDING_PREFIX = "capgo_incomplete_retry_charge_pending_";
 
     /**
      * Same minimum free-space admission {@link DownloadService} applies before a ZIP request (twice the 50MB estimate),
@@ -561,8 +563,55 @@ public class CapgoUpdater {
                 return RETRY_REFUSED;
             }
             this.incrementIncompleteDownloadRetryCount(version);
+            // The charge consumes the reservation; settling a not-started attempt restores it.
+            if (this.editor != null) {
+                this.editor.remove(INCOMPLETE_RETRY_RESERVATION_PREFIX + this.retryScopedVersion(version));
+                this.editor.commit();
+            }
+            // Remember the charge until the attempt's worker reports: a confirmed pre-request refusal refunds it once.
+            if (this.editor != null) {
+                this.editor.putBoolean(RETRY_CHARGE_PENDING_PREFIX + this.retryScopedVersion(version), true);
+                this.editor.commit();
+            }
             return RETRY_CHARGED;
         }
+    }
+
+    /**
+     * Ends the pending charge of the version's attempt once its worker reported. {@code refund} is true only for a
+     * confirmed pre-request refusal (no byte requested): the slot is returned and the reservation restored, once.
+     * Any other outcome keeps the charge.
+     */
+    void retireChargedRetryAttempt(final String version, final boolean refund) {
+        if (this.editor == null || this.prefs == null || version == null || version.isEmpty()) {
+            return;
+        }
+        synchronized (RETRY_ACCOUNTING_LOCK) {
+            final String pendingKey = RETRY_CHARGE_PENDING_PREFIX + this.retryScopedVersion(version);
+            if (!this.prefs.getBoolean(pendingKey, false)) {
+                return;
+            }
+            this.editor.remove(pendingKey);
+            if (refund) {
+                final int refunded = Math.max(0, this.incompleteDownloadRetryCount(version) - 1);
+                if (refunded == 0) {
+                    this.editor.remove(INCOMPLETE_RETRY_COUNT_PREFIX + this.retryScopedVersion(version));
+                } else {
+                    this.editor.putInt(INCOMPLETE_RETRY_COUNT_PREFIX + this.retryScopedVersion(version), refunded);
+                }
+                this.editor.putBoolean(INCOMPLETE_RETRY_RESERVATION_PREFIX + this.retryScopedVersion(version), true);
+            }
+            this.editor.commit();
+        }
+    }
+
+    boolean hasPendingRetryCharge(final String version) {
+        return (
+            this.prefs != null &&
+            version != null &&
+            !version.isEmpty() &&
+            this.prefs.getBoolean(RETRY_CHARGE_PENDING_PREFIX + this.retryScopedVersion(version), false)
+        );
     }
 
     /**
@@ -579,6 +628,10 @@ public class CapgoUpdater {
     }
 
     private void settleChargedRetry(final String version, final boolean started, final boolean reused) {
+        if (!started || reused) {
+            // Nothing was enqueued: no worker will report for this charge.
+            this.editor.remove(RETRY_CHARGE_PENDING_PREFIX + this.retryScopedVersion(version));
+        }
         if (!started) {
             final int refunded = Math.max(0, this.incompleteDownloadRetryCount(version) - 1);
             if (refunded == 0) {
@@ -586,9 +639,10 @@ public class CapgoUpdater {
             } else {
                 this.editor.putInt(INCOMPLETE_RETRY_COUNT_PREFIX + this.retryScopedVersion(version), refunded);
             }
-        }
-        if (started || reused) {
-            this.editor.remove(INCOMPLETE_RETRY_RESERVATION_PREFIX + this.retryScopedVersion(version));
+            if (!reused) {
+                // Refused before starting: the replacement is still owed, so the next start is charged again.
+                this.editor.putBoolean(INCOMPLETE_RETRY_RESERVATION_PREFIX + this.retryScopedVersion(version), true);
+            }
         }
         this.editor.commit();
     }
@@ -653,7 +707,7 @@ public class CapgoUpdater {
         );
     }
 
-    private boolean hasPendingDownloadFinalizationForBundleId(final String id) {
+    boolean hasPendingDownloadFinalizationForBundleId(final String id) {
         if (id == null || id.isEmpty()) {
             return false;
         }
@@ -782,6 +836,7 @@ public class CapgoUpdater {
                 this.sendStats("download_fail", version);
             }
         }
+        this.sweepAbandonedZips();
     }
 
     private void removeCappedInterruptedBundleFiles(final String id, final String version) {
@@ -791,11 +846,6 @@ public class CapgoUpdater {
                 this.hasPendingDownloadFinalizationForBundleId(id) || currentInfo == null || currentInfo.getStatus() != BundleStatus.ERROR
             ) {
                 return;
-            }
-            // A ZIP renamed by an abandoned attempt is retried until it is gone (the record is kept until then).
-            if (this.prefs != null && this.prefs.contains(id + ZIP_DEST_SUFFIX) && this.removeAbandonedZip(id) && this.editor != null) {
-                this.editor.remove(id + ZIP_DEST_SUFFIX);
-                this.editor.commit();
             }
             this.removeCappedInterruptedBundleFilesLocked(id, version);
         }
@@ -909,7 +959,11 @@ public class CapgoUpdater {
             return;
         }
         this.editor.remove(bundleId + MANIFEST_DEST_SUFFIX);
-        this.editor.remove(bundleId + ZIP_DEST_SUFFIX);
+        // The renamed ZIP is only temporary: retire its record once the archive is confirmed gone, otherwise keep it
+        // for the launch sweep.
+        if (this.removeAbandonedZip(bundleId)) {
+            this.editor.remove(bundleId + ZIP_DEST_SUFFIX);
+        }
         this.editor.commit();
     }
 
@@ -952,12 +1006,36 @@ public class CapgoUpdater {
     void cleanupManifestStagingAfterDownloadCancelled(final String bundleId) {
         final String cancelledDest = this.prefs != null ? this.prefs.getString(bundleId + MANIFEST_DEST_SUFFIX, null) : null;
         this.deleteManifestStagingFolder(cancelledDest);
-        if (this.removeAbandonedZip(bundleId)) {
-            this.clearManifestStagingDest(bundleId);
-        } else if (this.editor != null) {
-            // Keep the ZIP record so a later launch retries the removal.
-            this.editor.remove(bundleId + MANIFEST_DEST_SUFFIX);
-            this.editor.commit();
+        this.clearManifestStagingDest(bundleId);
+    }
+
+    /** Launch sweep: retries removal of every recorded ZIP whose attempt is no longer downloading. */
+    private void sweepAbandonedZips() {
+        if (this.prefs == null || this.editor == null) {
+            return;
+        }
+        for (final String key : new ArrayList<>(this.prefs.getAll().keySet())) {
+            if (!key.endsWith(ZIP_DEST_SUFFIX)) {
+                continue;
+            }
+            final String id = key.substring(0, key.length() - ZIP_DEST_SUFFIX.length());
+            if (id.isEmpty()) {
+                continue;
+            }
+            synchronized (this.deleteLock) {
+                final BundleInfo info = this.getBundleInfo(id);
+                if (
+                    this.hasPendingDownloadFinalizationForBundleId(id) ||
+                    (info != null && BundleStatus.DOWNLOADING == info.getStatus()) ||
+                    (info != null && this.isVersionDownloadObservedInThisProcess(info.getVersionName()))
+                ) {
+                    continue;
+                }
+                if (this.removeAbandonedZip(id)) {
+                    this.editor.remove(key);
+                    this.editor.commit();
+                }
+            }
         }
     }
 
@@ -1994,6 +2072,7 @@ public class CapgoUpdater {
                                 }
 
                                 CapgoUpdater.this.clearManifestStagingDest(id);
+                                CapgoUpdater.this.retireChargedRetryAttempt(version, false);
 
                                 // Complete the future if it exists. download() waits on it.
                                 // downloadBackground does not, so the launch check must emit appReady here.
@@ -2019,6 +2098,7 @@ public class CapgoUpdater {
                             },
                             () -> {
                                 cleanupIncompleteDownload(id, dest, isManifest);
+                                CapgoUpdater.this.retireChargedRetryAttempt(observedVersion, false);
                                 cancelled.run();
                             }
                         );
@@ -2034,6 +2114,11 @@ public class CapgoUpdater {
                         String failedVersion = failedData.getString(DownloadService.VERSION);
                         final String failedDest = failedData.getString(DownloadService.FILEDEST);
                         final boolean failedManifest = failedData.getBoolean(DownloadService.IS_MANIFEST, false);
+                        // A confirmed pre-request refusal never transferred: refund that attempt's retry charge once.
+                        CapgoUpdater.this.retireChargedRetryAttempt(
+                            observedVersion,
+                            failedData.getBoolean(DownloadService.PRE_REQUEST_REFUSAL, false)
+                        );
 
                         dispatchDownloadFinalization(
                             finalization,
@@ -2089,6 +2174,7 @@ public class CapgoUpdater {
                         DataManager.getInstance().clearManifest(id);
                         retireDownloadFinalization(finalization);
                         io.execute(() -> this.cleanupManifestStagingAfterDownloadCancelled(id));
+                        this.retireChargedRetryAttempt(observedVersion, false);
                         cancelled.run();
                         break;
                 }
