@@ -3235,6 +3235,47 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertNil(implementation.getNextBundle())
     }
 
+    func testDirectUpdateIsSupersededByJsReloadDuringItsReload() throws {
+        let (testPlugin, implementation) = try makeSplashTimeoutPlugin()
+        implementation.setLogger(Logger(withTag: "TestLogger", options: Logger.Options(level: .silent)))
+        let savedResetState = implementation.captureResetState()
+        defer {
+            testPlugin.onReload = nil
+            implementation.restoreResetState(savedResetState)
+            clearDelayStorage()
+        }
+        let directVersion = try XCTUnwrap(implementation.downloadedBundleValue?.getVersionName())
+        var jsReloadStarted = false
+        var jsReloadResolved = false
+        testPlugin.onReload = {
+            guard !jsReloadStarted else {
+                return
+            }
+            jsReloadStarted = true
+            // While the direct update reloads, JS queues the builtin bundle and calls reload(), which activates it.
+            _ = implementation.setNextBundle(next: BundleInfo.ID_BUILTIN)
+            let call = CAPPluginCall(
+                callbackId: "reload-during-direct-update",
+                options: [:],
+                success: { _, _ in jsReloadResolved = true },
+                error: { _ in XCTFail("reload() should apply the queued bundle") }
+            )
+            if let call {
+                testPlugin.reload(call)
+            }
+        }
+
+        testPlugin.backgroundDownload()
+
+        XCTAssertTrue(jsReloadResolved)
+        let setBundleVersions = testPlugin.notifiedEvents
+            .filter { $0.name == "set" }
+            .compactMap { ($0.data?["bundle"] as? [String: Any])?["version"] as? String }
+        // Only reload() publishes its activation; the superseded direct update must not emit set(2.0.0) after it.
+        XCTAssertFalse(setBundleVersions.contains(directVersion))
+        XCTAssertEqual(setBundleVersions.count, 1)
+    }
+
     func testDirectUpdateIgnoresRejectedNextDuringReload() throws {
         let (testPlugin, implementation) = try makeSplashTimeoutPlugin()
         defer { testPlugin.onReload = nil; clearDelayStorage() }

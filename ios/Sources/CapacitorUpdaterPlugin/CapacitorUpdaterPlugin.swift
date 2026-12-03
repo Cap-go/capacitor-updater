@@ -1928,8 +1928,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         guard needsLink || needsComment else {
             return bundle
         }
-        // Persist only into a record that still exists (ordered with delete()); never resurrect a deleted bundle.
-        if let stored = self.implementation.fillStoredBundleMetadataIfPresent(id: bundle.getId(), link: link, comment: comment) {
+        // Persist only into a record that still exists (ordered with delete() by deleteLock), and hold
+        // nextBundleLock so the read-modify-write cannot overwrite a concurrent setBundleError/notifyAppReady status.
+        self.nextBundleLock.lock()
+        let stored = self.implementation.fillStoredBundleMetadataIfPresent(id: bundle.getId(), link: link, comment: comment)
+        self.nextBundleLock.unlock()
+        if let stored {
             return stored
         }
         var updated = bundle
@@ -2369,6 +2373,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     @objc func reload(_ call: CAPPluginCall) {
+        // Decide and stage under nextBundleLock, like set() and the direct update, so a concurrent direct update
+        // sees this activation through activeBundleGeneration.
+        self.nextBundleLock.lock()
         let current: BundleInfo = self.implementation.getCurrentBundle()
         let next: BundleInfo? = self.implementation.getNextBundle()
 
@@ -2377,7 +2384,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
            !next.isErrorStatus(),
            next.getId() != current.getId() {
             let previousState = self.implementation.captureResetState()
-            let previousBundleName = self.implementation.getCurrentBundle().getVersionName()
+            let previousBundleName = current.getVersionName()
             logger.info("Applying pending bundle before reload: \(next.toString())")
             let didApplyPendingBundle: Bool
             if next.isBuiltin() {
@@ -2386,6 +2393,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             } else {
                 didApplyPendingBundle = self.implementation.stagePendingReload(bundle: next)
             }
+            if didApplyPendingBundle {
+                self.activeBundleGeneration &+= 1
+            }
+            self.nextBundleLock.unlock()
             if didApplyPendingBundle && self._reload() {
                 if next.isBuiltin() {
                     self.implementation.finalizeResetTransition(previousBundleName: previousBundleName, isInternal: false)
@@ -2404,6 +2415,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             call.reject("Reload failed after applying pending bundle")
             return
         }
+        self.nextBundleLock.unlock()
 
         if self._reload() {
             self.showPreviewSessionNoticeIfNeeded()
