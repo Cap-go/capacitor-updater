@@ -141,6 +141,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private let previewPreviousShakeMenuDefaultsKey = "CapacitorUpdater.previewPreviousShakeMenu"
     private let previewPreviousShakeChannelSelectorDefaultsKey = "CapacitorUpdater.previewPreviousShakeChannelSelector"
     private let previewPreviousNextBundleDefaultsKey = "CapacitorUpdater.previewPreviousNextBundle"
+    /// App ID a Website Live queue entry saved above was bound to; absent for any other queue.
+    private let previewPreviousNextWebsiteAppIdDefaultsKey = "CapacitorUpdater.previewPreviousNextWebsiteAppId"
     private let previewPreviousAppIdDefaultsKey = "CapacitorUpdater.previewPreviousAppId"
     private let previewPreviousDefaultChannelDefaultsKey = "CapacitorUpdater.previewPreviousDefaultChannel"
     private let previewPreviousDefaultChannelWasSetDefaultsKey = "CapacitorUpdater.previewPreviousDefaultChannelWasSet"
@@ -2174,10 +2176,15 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return false
         }
 
+        UserDefaults.standard.removeObject(forKey: self.previewPreviousNextWebsiteAppIdDefaultsKey)
         if let previousNext = self.implementation.getNextBundle(),
            !previousNext.isDeleted(),
            !previousNext.isErrorStatus() {
             UserDefaults.standard.set(previousNext.getId(), forKey: self.previewPreviousNextBundleDefaultsKey)
+            // Keep a Website Live queue bound to its app ID across the preview session.
+            if let websiteAppId = self.implementation.getQueuedWebsiteAppId(id: previousNext.getId()) {
+                UserDefaults.standard.set(websiteAppId, forKey: self.previewPreviousNextWebsiteAppIdDefaultsKey)
+            }
         } else {
             UserDefaults.standard.removeObject(forKey: self.previewPreviousNextBundleDefaultsKey)
         }
@@ -2709,6 +2716,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         UserDefaults.standard.removeObject(forKey: self.previewPreviousShakeMenuDefaultsKey)
         UserDefaults.standard.removeObject(forKey: self.previewPreviousShakeChannelSelectorDefaultsKey)
         UserDefaults.standard.removeObject(forKey: self.previewPreviousNextBundleDefaultsKey)
+        UserDefaults.standard.removeObject(forKey: self.previewPreviousNextWebsiteAppIdDefaultsKey)
         UserDefaults.standard.removeObject(forKey: self.previewPreviousAppIdDefaultsKey)
         if !keepDefaultChannelSnapshotFallback {
             UserDefaults.standard.removeObject(forKey: self.previewPreviousDefaultChannelDefaultsKey)
@@ -3016,7 +3024,13 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             _ = self.implementation.setNextBundle(next: Optional<String>.none)
             return
         }
-        if !self.implementation.setNextBundle(next: previousNextBundleId) {
+        let restored: Bool
+        if let websiteAppId = UserDefaults.standard.string(forKey: self.previewPreviousNextWebsiteAppIdDefaultsKey) {
+            restored = self.implementation.setWebsiteNextBundle(next: previousNextBundleId, appId: websiteAppId)
+        } else {
+            restored = self.implementation.setNextBundle(next: previousNextBundleId)
+        }
+        if !restored {
             logger.warn("Could not restore pre-preview next bundle: \(previousNextBundleId)")
             _ = self.implementation.setNextBundle(next: Optional<String>.none)
         }

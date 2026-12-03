@@ -123,6 +123,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private static final String PREVIEW_PREVIOUS_SHAKE_MENU_PREF_KEY = "CapacitorUpdater.previewPreviousShakeMenu";
     private static final String PREVIEW_PREVIOUS_SHAKE_CHANNEL_SELECTOR_PREF_KEY = "CapacitorUpdater.previewPreviousShakeChannelSelector";
     private static final String PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY = "CapacitorUpdater.previewPreviousNextBundle";
+    // App ID a Website Live queue entry saved above was bound to; absent for any other queue.
+    private static final String PREVIEW_PREVIOUS_NEXT_WEBSITE_APP_ID_PREF_KEY = "CapacitorUpdater.previewPreviousNextWebsiteAppId";
     private static final String PREVIEW_PREVIOUS_APP_ID_PREF_KEY = "CapacitorUpdater.previewPreviousAppId";
     private static final String PREVIEW_PREVIOUS_DEFAULT_CHANNEL_PREF_KEY = "CapacitorUpdater.previewPreviousDefaultChannel";
     private static final String PREVIEW_PREVIOUS_DEFAULT_CHANNEL_WAS_SET_PREF_KEY = "CapacitorUpdater.previewPreviousDefaultChannelWasSet";
@@ -288,6 +290,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
     // page cannot call notifyAppReady until the next foreground, which arms a fresh rollback check.
     private volatile boolean appInBackground = false;
     private final Object automaticInstallLock = new Object();
+    // App ID the claimed automatic install was queued for by Website Live (null for other queues), guarded by
+    // automaticInstallLock and valid while automaticInstallInProgress belongs to that claim.
+    private String automaticInstallWebsiteAppId;
     private boolean automaticInstallInProgress = false;
     private int automaticInstallPageGeneration = -1;
     private boolean watchdogRollbackInProgress = false;
@@ -4052,10 +4057,16 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
 
         final BundleInfo previousNext = this.implementation.getNextBundle();
+        this.editor.remove(PREVIEW_PREVIOUS_NEXT_WEBSITE_APP_ID_PREF_KEY);
         if (previousNext == null || previousNext.isDeleted() || previousNext.isErrorStatus()) {
             this.editor.remove(PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY);
         } else {
             this.editor.putString(PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY, previousNext.getId());
+            // Keep a Website Live queue bound to its app ID across the preview session.
+            final String websiteAppId = this.implementation.getQueuedWebsiteAppId(previousNext.getId());
+            if (websiteAppId != null) {
+                this.editor.putString(PREVIEW_PREVIOUS_NEXT_WEBSITE_APP_ID_PREF_KEY, websiteAppId);
+            }
         }
 
         this.editor.putString(PREVIEW_PREVIOUS_APP_ID_PREF_KEY, this.implementation.appId);
@@ -4614,6 +4625,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         this.editor.remove(PREVIEW_PREVIOUS_SHAKE_MENU_PREF_KEY);
         this.editor.remove(PREVIEW_PREVIOUS_SHAKE_CHANNEL_SELECTOR_PREF_KEY);
         this.editor.remove(PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY);
+        this.editor.remove(PREVIEW_PREVIOUS_NEXT_WEBSITE_APP_ID_PREF_KEY);
         this.editor.remove(PREVIEW_PREVIOUS_APP_ID_PREF_KEY);
         this.editor.remove(PREVIEW_PREVIOUS_DEFAULT_CHANNEL_PREF_KEY);
         this.editor.remove(PREVIEW_PREVIOUS_DEFAULT_CHANNEL_WAS_SET_PREF_KEY);
@@ -4864,7 +4876,12 @@ public class CapacitorUpdaterPlugin extends Plugin {
             this.implementation.setNextBundle(null);
             return;
         }
-        if (!this.implementation.setNextBundle(previousNextBundleId)) {
+        final String websiteAppId = this.prefs.getString(PREVIEW_PREVIOUS_NEXT_WEBSITE_APP_ID_PREF_KEY, null);
+        final boolean restored =
+            websiteAppId == null
+                ? this.implementation.setNextBundle(previousNextBundleId)
+                : this.implementation.setWebsiteNextBundle(previousNextBundleId, false, websiteAppId);
+        if (!restored) {
             logger.warn("Could not restore pre-preview next bundle: " + previousNextBundleId);
             this.implementation.setNextBundle(null);
         }
@@ -6139,23 +6156,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
         this.sendReadyToJs(current, "Error downloading file", plannedDirectUpdate, downloadContext);
     }
 
-    private boolean queueDeferredDirectUpdate(
-        final BundleInfo latest,
-        final Thread downloadTask,
-        final CapgoUpdater.BackgroundDownloadContext downloadContext
-    ) {
-        return this.queueDeferredDirectUpdate(latest, downloadTask, downloadContext, null);
-    }
-
-    /**
-     * @param websiteAppId app ID whose website live check allowed {@code latest}; null for classic updates. A website
-     *     queue is bound to it, so it never installs after setAppId() moved to another app.
-     */
     private synchronized boolean queueDeferredDirectUpdate(
         final BundleInfo latest,
         final Thread downloadTask,
-        final CapgoUpdater.BackgroundDownloadContext downloadContext,
-        final String websiteAppId
+        final CapgoUpdater.BackgroundDownloadContext downloadContext
     ) {
         if (!this.ownsBackgroundDownload(downloadContext)) {
             // A pending or failed check does not supersede accepted work. Preserve its result,
@@ -6163,20 +6167,50 @@ public class CapacitorUpdaterPlugin extends Plugin {
             return (
                 downloadContext != null &&
                 this.backgroundUpdateContext == downloadContext &&
-                (websiteAppId == null
-                    ? this.implementation.setNextBundleIfEmpty(latest.getId())
-                    : this.implementation.setWebsiteNextBundle(latest.getId(), true, websiteAppId))
+                this.implementation.setNextBundleIfEmpty(latest.getId())
             );
         }
         if (!this.clearDirectUpdateDownloadState(downloadTask, downloadContext)) {
             return false;
         }
-        if (websiteAppId == null) {
-            this.implementation.setNextBundle(latest.getId());
-        } else {
-            this.implementation.setWebsiteNextBundle(latest.getId(), false, websiteAppId);
-        }
+        this.implementation.setNextBundle(latest.getId());
         return true;
+    }
+
+    /** Outcome of {@link #queueDeferredWebsiteUpdate}. */
+    enum DeferredQueueResult {
+        /** The bundle is queued (its completion events are skipped when a newer check owns the download state). */
+        QUEUED,
+        /** This check no longer owns the download state; its completion belongs to a newer check. */
+        NOT_OWNER,
+        /** This check owns its completion but the bundle could not be queued (deleted or failed since the crawl). */
+        REJECTED
+    }
+
+    /**
+     * Website counterpart of {@link #queueDeferredDirectUpdate}: the queue entry is bound to {@code websiteAppId}, the
+     * app ID whose website live check allowed {@code latest}, so it never installs after setAppId() moved to another app.
+     */
+    private synchronized DeferredQueueResult queueDeferredWebsiteUpdate(
+        final BundleInfo latest,
+        final Thread downloadTask,
+        final CapgoUpdater.BackgroundDownloadContext downloadContext,
+        final String websiteAppId
+    ) {
+        if (!this.ownsBackgroundDownload(downloadContext)) {
+            // Same as the classic path: an accepted result is preserved only if nothing newer is queued.
+            return downloadContext != null &&
+                this.backgroundUpdateContext == downloadContext &&
+                this.implementation.setWebsiteNextBundle(latest.getId(), true, websiteAppId)
+                ? DeferredQueueResult.QUEUED
+                : DeferredQueueResult.NOT_OWNER;
+        }
+        if (!this.clearDirectUpdateDownloadState(downloadTask, downloadContext)) {
+            return DeferredQueueResult.NOT_OWNER;
+        }
+        return this.implementation.setWebsiteNextBundle(latest.getId(), false, websiteAppId)
+            ? DeferredQueueResult.QUEUED
+            : DeferredQueueResult.REJECTED;
     }
 
     private synchronized boolean clearDirectUpdateDownloadState(
@@ -6665,7 +6699,21 @@ public class CapacitorUpdaterPlugin extends Plugin {
             }
         }
         if (!installAdmitted) {
-            if (!this.queueDeferredDirectUpdate(target, downloadTask, downloadContext, appId)) {
+            final DeferredQueueResult queueResult = this.queueDeferredWebsiteUpdate(target, downloadTask, downloadContext, appId);
+            if (queueResult == DeferredQueueResult.NOT_OWNER) {
+                return;
+            }
+            if (queueResult == DeferredQueueResult.REJECTED) {
+                // Deleted or failed since the crawl: nothing will install, so do not announce an update.
+                logger.info("Website bundle could not be queued, update not applied: " + version);
+                this.endBackGroundTaskWithNotif(
+                    "Website update could not be applied",
+                    version,
+                    this.implementation.getCurrentBundle(),
+                    false,
+                    true,
+                    downloadContext
+                );
                 return;
             }
             logger.info("Website update cannot be applied now, it will install on next background");
@@ -7258,6 +7306,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             if (next == null || next.isErrorStatus() || next.getId().equals(current.getId()) || next.getId().equals(excludedBundleId)) {
                 return null;
             }
+            final String claimedWebsiteAppId = this.implementation.getQueuedWebsiteAppId(next.getId());
             if (
                 next.isBuiltin() &&
                 !this.implementation.admitBuiltinInstall(() -> {
@@ -7269,6 +7318,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             }
             this.automaticInstallInProgress = true;
             this.automaticInstallPageGeneration = -1;
+            this.automaticInstallWebsiteAppId = claimedWebsiteAppId;
             return next;
         }
     }
@@ -7277,6 +7327,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         synchronized (this.automaticInstallLock) {
             this.automaticInstallInProgress = false;
             this.automaticInstallPageGeneration = -1;
+            this.automaticInstallWebsiteAppId = null;
         }
     }
 
@@ -7289,6 +7340,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
             final BundleInfo next = this.claimNextBundleInstall(excludedBundleId);
             if (next == null) {
                 return;
+            }
+            final String claimedWebsiteAppId;
+            synchronized (this.automaticInstallLock) {
+                claimedWebsiteAppId = this.automaticInstallWebsiteAppId;
             }
             boolean dispatched = false;
             try {
@@ -7309,7 +7364,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
                         synchronized (this) {
                             // The website up-to-date path (same monitor) may have dropped the claimed bundle from
                             // the queue, or setAppId() may have moved away from the app it was queued for.
-                            if (!this.implementation.shouldStageClaimedBundle(next.getId(), this.implementation.appId)) {
+                            if (
+                                !this.implementation.shouldStageClaimedBundle(next.getId(), claimedWebsiteAppId, this.implementation.appId)
+                            ) {
                                 logger.info("Claimed bundle is no longer queued, skipping install: " + next.getVersionName());
                                 noLongerQueued = true;
                                 return;

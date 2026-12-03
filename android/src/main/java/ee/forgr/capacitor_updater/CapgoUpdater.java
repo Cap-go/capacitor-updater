@@ -5153,9 +5153,13 @@ public class CapgoUpdater {
      * after the claim (the website up-to-date path dropped an outdated crawl, or a direct install superseded it), or
      * when the claimed entry is a Website Live queue for an app ID other than {@code appId}. A newer bundle queued
      * since the claim does not cancel it: that bundle stays queued and installs afterwards.
+     *
+     * @param claimedWebsiteAppId app ID the claimed entry was queued for by Website Live when it was claimed
+     *     ({@link #getQueuedWebsiteAppId}), or null for any other queue. It still binds the claim once a newer bundle
+     *     took the queue slot.
      */
-    boolean shouldStageClaimedBundle(final String bundleId, final String appId) {
-        if (bundleId == null) {
+    boolean shouldStageClaimedBundle(final String bundleId, final String claimedWebsiteAppId, final String appId) {
+        if (bundleId == null || (claimedWebsiteAppId != null && !claimedWebsiteAppId.equals(appId))) {
             return false;
         }
         synchronized (nextBundleLock) {

@@ -6681,6 +6681,27 @@ public class CapacitorUpdaterUnitTest {
     }
 
     @Test
+    public void testClaimedWebsiteBundleKeepsItsAppIdAfterANewerBundleIsQueued() throws Exception {
+        try (MockedStatic<Looper> looperMock = mockStatic(Looper.class)) {
+            looperMock.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+            final CapgoUpdater updater = persistentQueuedInstallUpdater();
+            updater.appId = "app.a";
+            assertTrue(updater.set("bundleA001"));
+            assertTrue(updater.setWebsiteNextBundle("bundleB002", false, "app.a"));
+            final QueuedInstallPlugin plugin = queuedInstallPlugin(updater, new ArrayList<>());
+            plugin.appMovedToBackground();
+            assertEquals(1, plugin.workers.size());
+            // setAppId("app.b") and a newer manual queue entry arrive while the app.a crawl is claimed.
+            updater.appId = "app.b";
+            assertTrue(updater.setNextBundle("builtin"));
+            plugin.workers.remove(0).run();
+            // The claimed crawl was only authorized for app.a: it is not staged, the newer entry stays queued.
+            assertEquals("bundleA001", updater.getCurrentBundle().getId());
+            assertEquals("builtin", updater.getNextBundle().getId());
+        }
+    }
+
+    @Test
     public void testStaleBuiltinResponseAfterCleanupPreservesNewerCheck() throws Exception {
         assertStaleResponseAfterCleanupPreservesNewerCheck(true);
     }

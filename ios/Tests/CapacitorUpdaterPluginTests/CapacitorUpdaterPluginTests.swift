@@ -4033,4 +4033,49 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertEqual(staged, 2)
     }
 
+    func testWebsiteQueueIsNeverStagedWithoutItsProvenance() throws {
+        let ids = ["webTestJ01"]
+        let previousNext = implementation.getNextBundle()
+        removeWebsiteBundles(ids)
+        defer {
+            _ = implementation.setNextBundle(next: Optional<String>.none)
+            removeWebsiteBundles(ids)
+            if let previousNext, !previousNext.isUnknown() {
+                _ = implementation.setNextBundle(next: previousNext.getId())
+            }
+        }
+        try saveWebsiteBundle("webTestJ01", version: "web-jjjjjjjjjjjj", status: .PENDING, files: true)
+
+        // The id and its app ID are published together: an install for another app ID never sees the entry as a
+        // manual queue between the two writes.
+        let publisher = expectation(description: "publisher")
+        let stagedForOtherApp = NSLock()
+        var unauthorizedStages = 0
+        DispatchQueue.global().async {
+            for _ in 0..<200 {
+                _ = self.implementation.setWebsiteNextBundle(next: "webTestJ01", appId: "app.a")
+                _ = self.implementation.setNextBundle(next: Optional<String>.none)
+            }
+            publisher.fulfill()
+        }
+        for _ in 0..<2000 {
+            _ = implementation.stageQueuedBundle(id: "webTestJ01", appId: "app.b") {
+                stagedForOtherApp.lock()
+                unauthorizedStages += 1
+                stagedForOtherApp.unlock()
+                return true
+            }
+        }
+        wait(for: [publisher], timeout: 60)
+        XCTAssertEqual(unauthorizedStages, 0)
+
+        // Staging may clear the queue from inside the held body (built-in reset) without deadlocking.
+        XCTAssertTrue(implementation.setWebsiteNextBundle(next: "webTestJ01", appId: "app.a"))
+        XCTAssertTrue(implementation.stageQueuedBundle(id: "webTestJ01", appId: "app.a") {
+            _ = self.implementation.setNextBundle(next: Optional<String>.none)
+            return true
+        })
+        XCTAssertNil(UserDefaults.standard.string(forKey: "nextVersion"))
+    }
+
 }

@@ -33,9 +33,11 @@ import UIKit
     private static let emptySha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     private let deletePaceSeconds: TimeInterval = 0.075
     private let deleteLock = NSLock()
-    /// Makes the website up-to-date queue cleanup and an automatic install's "still queued" check plus its staging
-    /// atomic. Leaf lock: held bodies never take `deleteLock`, the plugin's locks or wait on the main thread.
-    private let websiteQueueLock = NSLock()
+    /// Serializes every next-bundle queue write (`setNextBundle`, Website Live publication with its provenance, reset
+    /// restoration), the website up-to-date cleanup and an automatic install's "still queued" check plus its staging.
+    /// Recursive because staging a built-in bundle clears the queue from inside the held body. Leaf lock: held bodies
+    /// never take `deleteLock`, the plugin's locks or wait on the main thread; listeners and stats run after release.
+    private let websiteQueueLock = NSRecursiveLock()
 
     // Add this line to declare cacheFolder
     private let cacheFolder: URL = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!.appendingPathComponent("capgo_downloads")
@@ -3567,12 +3569,14 @@ import UIKit
 
         self.setCurrentBundle(bundle: currentBundlePath)
         UserDefaults.standard.set(fallbackBundleId, forKey: self.FALLBACK_VERSION)
+        websiteQueueLock.lock()
         if let nextBundleId = state.nextBundleId, !nextBundleId.isEmpty {
             UserDefaults.standard.set(nextBundleId, forKey: self.NEXT_VERSION)
         } else {
             UserDefaults.standard.removeObject(forKey: self.NEXT_VERSION)
         }
         UserDefaults.standard.synchronize()
+        websiteQueueLock.unlock()
     }
 
     func prepareResetStateForTransition() {
@@ -4592,15 +4596,10 @@ import UIKit
         return UserDefaults.standard.string(forKey: self.nextVersionWebsiteAppIdKey) ?? ""
     }
 
-    /// Queues `next` on behalf of Website Live, bound to `appId`, the app ID whose live check allowed it.
+    /// Queues `next` on behalf of Website Live, bound to `appId`, the app ID whose live check allowed it. The id and its
+    /// provenance are stored together, so staging never sees this entry without its app ID.
     func setWebsiteNextBundle(next: String, appId: String) -> Bool {
-        guard self.setNextBundle(next: next) else {
-            return false
-        }
-        UserDefaults.standard.set(next, forKey: self.nextVersionWebsiteIdKey)
-        UserDefaults.standard.set(appId, forKey: self.nextVersionWebsiteAppIdKey)
-        UserDefaults.standard.synchronize()
-        return true
+        return self.storeNextBundle(next: next, websiteAppId: appId)
     }
 
     /// Drops a next bundle that Website Live queued for an app ID other than `appId`: it was only authorized for that
@@ -4660,20 +4659,34 @@ import UIKit
     }
 
     public func setNextBundle(next: String?) -> Bool {
+        return self.storeNextBundle(next: next, websiteAppId: nil)
+    }
+
+    /// - Parameter websiteAppId: app ID whose website live check allowed `next`; nil for `next()`, `set()`, Shake Menu
+    ///   and classic queues, which are never treated as Website Live queues.
+    private func storeNextBundle(next: String?, websiteAppId: String?) -> Bool {
         guard let nextId: String = next else {
+            websiteQueueLock.lock()
             UserDefaults.standard.removeObject(forKey: self.NEXT_VERSION)
             UserDefaults.standard.synchronize()
+            websiteQueueLock.unlock()
             return false
         }
         let newBundle: BundleInfo = self.getBundleInfo(id: nextId)
         if !newBundle.isBuiltin() && !self.bundleExists(id: nextId) {
             return false
         }
+        websiteQueueLock.lock()
         UserDefaults.standard.set(nextId, forKey: self.NEXT_VERSION)
-        // next(), set() and classic queues are never treated as Website Live queues.
-        UserDefaults.standard.removeObject(forKey: self.nextVersionWebsiteIdKey)
-        UserDefaults.standard.removeObject(forKey: self.nextVersionWebsiteAppIdKey)
+        if let websiteAppId {
+            UserDefaults.standard.set(nextId, forKey: self.nextVersionWebsiteIdKey)
+            UserDefaults.standard.set(websiteAppId, forKey: self.nextVersionWebsiteAppIdKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: self.nextVersionWebsiteIdKey)
+            UserDefaults.standard.removeObject(forKey: self.nextVersionWebsiteAppIdKey)
+        }
         UserDefaults.standard.synchronize()
+        websiteQueueLock.unlock()
         self.setBundleStatus(id: nextId, status: BundleStatus.PENDING)
         self.sendStats(action: "set_next", versionName: newBundle.getVersionName(), oldVersionName: self.getCurrentBundle().getVersionName())
         self.notifyListeners("setNext", ["bundle": newBundle.toJSON()])

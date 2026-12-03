@@ -127,23 +127,27 @@ public class WebsiteBundleActivationTest {
         assertTrue(updater.setWebsiteNextBundle("webI000001", false, "app.a"));
         // Same app ID: kept and installable.
         assertFalse(updater.discardForeignWebsiteNextBundle("app.a"));
-        assertTrue(updater.shouldStageClaimedBundle("webI000001", "app.a"));
-        assertFalse(updater.shouldStageClaimedBundle("webI000001", "app.b"));
+        assertEquals("app.a", updater.getQueuedWebsiteAppId("webI000001"));
+        assertTrue(updater.shouldStageClaimedBundle("webI000001", "app.a", "app.a"));
+        assertFalse(updater.shouldStageClaimedBundle("webI000001", "app.a", "app.b"));
 
         // After setAppId("app.b") the queued crawl of app.a is discarded instead of installed.
         assertTrue(updater.discardForeignWebsiteNextBundle("app.b"));
         assertNull(updater.getNextBundle());
         // A claimed bundle that left the queue (discarded or dropped by the up-to-date path) is not staged.
-        assertFalse(updater.shouldStageClaimedBundle("webI000001", "app.a"));
+        assertFalse(updater.shouldStageClaimedBundle("webI000001", "app.a", "app.a"));
 
         // An only-if-empty website queue does not replace a manual entry.
         bundle(updater, "manual0002", "1.2.4", BundleStatus.PENDING, true);
         assertTrue(updater.setNextBundle("manual0002"));
         assertFalse(updater.setWebsiteNextBundle("webI000001", true, "app.a"));
         assertEquals("manual0002", updater.getNextBundle().getId());
-        assertTrue(updater.shouldStageClaimedBundle("manual0002", "app.b"));
+        assertTrue(updater.shouldStageClaimedBundle("manual0002", null, "app.b"));
         // A newer queue entry does not cancel a claimed install; the newer bundle installs afterwards.
-        assertTrue(updater.shouldStageClaimedBundle("webI000001", "app.b"));
+        assertTrue(updater.shouldStageClaimedBundle("webI000001", "app.a", "app.a"));
+        // A claim keeps its website provenance once a newer bundle took the queue slot: after setAppId("app.b") the
+        // claimed app.a crawl is not staged.
+        assertFalse(updater.shouldStageClaimedBundle("webI000001", "app.a", "app.b"));
     }
 
     @Test
