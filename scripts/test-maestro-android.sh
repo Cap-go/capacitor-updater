@@ -351,7 +351,7 @@ install_apk_with_retries() {
 
     if [[ $status -ne 0 ]]; then
       :
-    elif adb install -r "$APK_PATH"; then
+    elif adb install -r -g "$APK_PATH"; then
       return 0
     else
       status=$?

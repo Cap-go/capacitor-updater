@@ -500,6 +500,8 @@ public class DownloadService extends Worker {
 
         final String fileName;
         final String finalFileHash;
+        /** SHA-256 of the encrypted bytes from the signed file_hash; {@code null} for unencrypted manifests. */
+        final String ciphertextHash;
         final String downloadUrl;
         final boolean isBrotli;
         final File targetFile;
@@ -510,6 +512,7 @@ public class DownloadService extends Worker {
         ManifestDownloadTask(
             final String fileName,
             final String finalFileHash,
+            final String ciphertextHash,
             final String downloadUrl,
             final boolean isBrotli,
             final File targetFile,
@@ -519,6 +522,7 @@ public class DownloadService extends Worker {
         ) {
             this.fileName = fileName;
             this.finalFileHash = finalFileHash;
+            this.ciphertextHash = ciphertextHash;
             this.downloadUrl = downloadUrl;
             this.isBrotli = isBrotli;
             this.targetFile = targetFile;
@@ -923,6 +927,7 @@ public class DownloadService extends Worker {
                 String fileName = entry.getString("file_name");
                 String fileHash = entry.optString("file_hash", "");
                 String downloadUrl = entry.getString("download_url");
+                String ciphertextHash = null;
 
                 if (fileHash.isEmpty()) {
                     logger.error("Missing file_hash for manifest entry: " + fileName);
@@ -946,7 +951,9 @@ public class DownloadService extends Worker {
                         continue;
                     }
                     try {
-                        fileHash = CryptoCipher.decryptChecksum(fileHash, publicKey);
+                        final CryptoCipher.BundleChecksum signed = CryptoCipher.decryptBundleChecksum(fileHash, publicKey);
+                        fileHash = signed.plain;
+                        ciphertextHash = signed.ciphertext;
                     } catch (Exception e) {
                         logger.error("Error decrypting checksum for " + fileName + "fileHash: " + fileHash);
                         recordManifestFileFailure(summary, failedFiles, fileName, "prepare_or_schedule", e);
@@ -997,6 +1004,7 @@ public class DownloadService extends Worker {
                     new ManifestDownloadTask(
                         fileName,
                         finalFileHash,
+                        ciphertextHash,
                         downloadUrl,
                         isBrotli,
                         targetFile,
@@ -1040,6 +1048,7 @@ public class DownloadService extends Worker {
                                 task.targetFile,
                                 task.cacheFile,
                                 task.finalFileHash,
+                                task.ciphertextHash,
                                 decryptionSession,
                                 task.isBrotli,
                                 task.fileName
@@ -1180,6 +1189,7 @@ public class DownloadService extends Worker {
 
             // Reading progress file (if exist)
             long downloadedBytes = 0;
+            boolean allowEngine = true;
 
             if (infoFile.exists() && tempFile.exists()) {
                 try {
@@ -1189,6 +1199,9 @@ public class DownloadService extends Worker {
                         clearDownloadData(documentsDir, id);
                     } else {
                         downloadedBytes = tempFile.length();
+                        // An earlier attempt's engine body failed: resume this download on OkHttp, even after the
+                        // process-wide cooldown expired, so the retry cannot hit the same engine failure again.
+                        allowEngine = !ZIP_OKHTTP_FALLBACK.equals(reader.readLine());
                     }
                 } finally {
                     if (reader != null) {
@@ -1205,7 +1218,7 @@ public class DownloadService extends Worker {
                 throw new DownloadRetryException("download_stopped");
             }
 
-            response = executeZipRequest(zipUrl, downloadedBytes);
+            response = executeZipRequest(zipUrl, downloadedBytes, allowEngine);
             int responseCode = response.code();
 
             if (responseCode == HttpURLConnection.HTTP_OK || responseCode == HttpURLConnection.HTTP_PARTIAL) {
@@ -1229,7 +1242,7 @@ public class DownloadService extends Worker {
                 try {
                     inputStream = responseBody.byteStream();
 
-                    if (writePlan.writeOffset == 0 && downloadedBytes == 0) {
+                    if (allowEngine && writePlan.writeOffset == 0 && downloadedBytes == 0) {
                         writer = new BufferedWriter(new FileWriter(infoFile));
                         writer.write(String.valueOf(version));
                         writer.close();
@@ -1276,6 +1289,11 @@ public class DownloadService extends Worker {
 
                     // Send stats for zip download complete
                     sendStatsAsync("download_zip_complete", version, java.util.Collections.singletonMap("attempt_id", id));
+                } catch (DownloadRetryException e) {
+                    if (Http3.servedByEngine(response)) {
+                        markZipOkHttpFallback(infoFile, version);
+                    }
+                    throw e;
                 } catch (OutOfMemoryError e) {
                     logger.error("Out of memory during download: " + e.getMessage());
                     // Try to free some memory
@@ -1284,6 +1302,9 @@ public class DownloadService extends Worker {
                 } catch (IOException e) {
                     if ("download_stopped".equals(e.getMessage())) {
                         throw new DownloadRetryException("download_stopped", e);
+                    }
+                    if (Http3.servedByEngine(response)) {
+                        markZipOkHttpFallback(infoFile, version);
                     }
                     throw new DownloadRetryException(e.getMessage(), e);
                 } finally {
@@ -1340,6 +1361,11 @@ public class DownloadService extends Worker {
      * {@code downloadedBytes} with a Range header. The caller closes the response.
      */
     static Response executeZipRequest(HttpUrl url, long downloadedBytes) throws IOException {
+        return executeZipRequest(url, downloadedBytes, true);
+    }
+
+    /** Same request; {@code allowEngine} false keeps it on OkHttp (a retry after an engine body failed). */
+    static Response executeZipRequest(HttpUrl url, long downloadedBytes, boolean allowEngine) throws IOException {
         // Zip can stall longer than a JSON API call; keep a floor so
         // responseTimeout cannot shrink large-bundle downloads.
         int zipTimeoutMs = Math.max(httpTimeoutMs, 60_000);
@@ -1349,11 +1375,34 @@ public class DownloadService extends Worker {
             .readTimeout(zipTimeoutMs, TimeUnit.MILLISECONDS)
             .writeTimeout(zipTimeoutMs, TimeUnit.MILLISECONDS)
             .build();
-        Request.Builder builder = Http3.markDownload(new Request.Builder().url(url));
+        return zipClient.newCall(zipRequest(url, downloadedBytes, allowEngine)).execute();
+    }
+
+    static Request zipRequest(HttpUrl url, long downloadedBytes, boolean allowEngine) {
+        Request.Builder builder = new Request.Builder().url(url);
+        if (allowEngine) {
+            Http3.markDownload(builder);
+        }
         if (downloadedBytes > 0) {
             builder.header("Range", "bytes=" + downloadedBytes + "-");
         }
-        return zipClient.newCall(builder.build()).execute();
+        return builder.build();
+    }
+
+    /** Progress-file line that sends this download's later attempts to OkHttp. */
+    static final String ZIP_OKHTTP_FALLBACK = "okhttp";
+
+    /** Records, next to the partial ZIP, that its retries must skip the engine. Best effort: a failed write keeps the engine. */
+    static void markZipOkHttpFallback(File infoFile, String version) {
+        try (BufferedWriter out = new BufferedWriter(new FileWriter(infoFile))) {
+            out.write(String.valueOf(version));
+            out.newLine();
+            out.write(ZIP_OKHTTP_FALLBACK);
+        } catch (IOException e) {
+            if (logger != null) {
+                logger.debug("Cannot record the OkHttp fallback for the zip retry: " + e.getMessage());
+            }
+        }
     }
 
     static boolean isRetryableHttpStatus(int responseCode) {
@@ -1543,6 +1592,7 @@ public class DownloadService extends Worker {
         File targetFile,
         File cacheFile,
         String expectedHash,
+        String expectedCiphertextHash,
         CryptoCipher.DecryptionSession decryptionSession,
         boolean isBrotli,
         String relativeName
@@ -1550,7 +1600,16 @@ public class DownloadService extends Worker {
         for (int attempt = 1; ; attempt++) {
             if (isStopped()) throw new IOException("download_stopped");
             try {
-                downloadAndVerifyOnce(downloadUrl, targetFile, cacheFile, expectedHash, decryptionSession, isBrotli, relativeName);
+                downloadAndVerifyOnce(
+                    downloadUrl,
+                    targetFile,
+                    cacheFile,
+                    expectedHash,
+                    expectedCiphertextHash,
+                    decryptionSession,
+                    isBrotli,
+                    relativeName
+                );
                 return;
             } catch (Exception error) {
                 if (attempt >= 3 || !isRetryableManifestError(error)) throw error;
@@ -1582,6 +1641,7 @@ public class DownloadService extends Worker {
         File targetFile,
         File cacheFile,
         String expectedHash,
+        String expectedCiphertextHash,
         CryptoCipher.DecryptionSession decryptionSession,
         boolean isBrotli,
         String relativeName
@@ -1650,11 +1710,17 @@ public class DownloadService extends Worker {
                 copyFile(partial, workFile);
                 try {
                     logger.debug("Decrypting file " + targetFile.getName());
-                    decryptionSession.decryptFile(workFile);
+                    decryptionSession.decryptFile(workFile, expectedCiphertextHash);
                     source = workFile;
                 } catch (Exception e) {
                     keepPartial = false;
                     if (resumed) throw new DownloadRetryException("resumed_partial_failed_decryption", e);
+                    if (CryptoCipher.CIPHERTEXT_CHECKSUM_MISMATCH.equals(e.getMessage())) {
+                        sendStatsAsync(
+                            "download_manifest_checksum_fail",
+                            getInputData().getString(VERSION) + ":" + finalTargetFile.getName()
+                        );
+                    }
                     throw e;
                 }
             }

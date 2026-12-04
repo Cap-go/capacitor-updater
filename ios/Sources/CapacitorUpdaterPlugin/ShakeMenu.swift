@@ -358,7 +358,12 @@ extension UIWindow {
             }
             if !next.isBuiltin() {
                 plugin.logger.info("Resetting to: \(next.toString())")
-                _ = updater.set(bundle: next)
+                // A pending bundle below the native version floor is rejected: never load it, fall back to builtin.
+                guard updater.set(bundle: next) else {
+                    plugin.logger.warn("Cannot activate \(next.toString()), resetting to builtin")
+                    resetBuiltin()
+                    return
+                }
                 guard let destHot = try? updater.getBundleDirectory(id: next.getId()) else {
                     resetBuiltin()
                     return
@@ -801,7 +806,7 @@ extension UIWindow {
                                         bridge: bridge,
                                         onReload: {
                                             _ = updater.set(bundle: bundle)
-                                            _ = plugin._reload()
+                                            _ = plugin.reloadCurrentBundle()
                                         }
                                     )
                                 }

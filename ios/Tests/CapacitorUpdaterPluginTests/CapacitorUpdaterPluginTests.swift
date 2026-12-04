@@ -2,6 +2,15 @@ import XCTest
 @testable import CapacitorUpdaterPlugin
 import Capacitor
 
+/// Since 9.0.0 the plugin emits every event as `updaterEvent` with `{ type, data }`. Test doubles
+/// record the inner type and payload so assertions keep naming the event (`download`, `appReady`, ...).
+func decodeUpdaterEvent(_ eventName: String, data: [String: Any]?) -> (name: String, data: [String: Any]?) {
+    guard eventName == CapacitorUpdaterPlugin.updaterEvent, let type = data?["type"] as? String else {
+        return (eventName, data)
+    }
+    return (type, data?["data"] as? [String: Any])
+}
+
 private let channelSelfTestURLString = "https://example.com/channel"
 
 private func channelSelfTestURL() throws -> URL {
@@ -19,14 +28,17 @@ private class TestableCapacitorUpdaterPlugin: CapacitorUpdaterPlugin {
     private(set) var notifiedEventNames: [String] = []
     private(set) var notifiedEventPayloads: [String: [String: Any]] = [:]
     private(set) var notifiedEventRetainValues: [String: Bool] = [:]
+    /// Raw bridge calls, before decoding the `updaterEvent` envelope.
     private(set) var notifiedEvents: [(name: String, data: [String: Any]?, retain: Bool)] = []
 
+    /// Records the decoded updaterEvent type and payload; `notifiedEvents` keeps the raw bridge call.
     override func notifyListeners(_ eventName: String, data: [String: Any]?, retainUntilConsumed retain: Bool) {
-        notifiedEventNames.append(eventName)
         notifiedEvents.append((name: eventName, data: data, retain: retain))
-        notifiedEventRetainValues[eventName] = retain
-        if let data {
-            notifiedEventPayloads[eventName] = data
+        let event = decodeUpdaterEvent(eventName, data: data)
+        notifiedEventNames.append(event.name)
+        notifiedEventRetainValues[event.name] = retain
+        if let payload = event.data {
+            notifiedEventPayloads[event.name] = payload
         }
     }
 
@@ -54,6 +66,14 @@ private final class RealSendReadyCapacitorUpdaterPlugin: CapacitorUpdaterPlugin 
     private var _appReadyNotifiedAt: Date?
     private var _appReadyNotifiedOnMainThread: Bool?
     private var _appReadyRetainUntilConsumed: Bool?
+    private var recordedAppReadyRawEventName: String?
+
+    /// The bridge event name the appReady notification went out under (v9: `updaterEvent`).
+    var appReadyRawEventName: String? {
+        eventLock.lock()
+        defer { eventLock.unlock() }
+        return recordedAppReadyRawEventName
+    }
 
     var appReadyNotifiedOnMainThread: Bool? {
         eventLock.lock()
@@ -85,16 +105,19 @@ private final class RealSendReadyCapacitorUpdaterPlugin: CapacitorUpdaterPlugin 
         return _notifiedEventPayloads
     }
 
+    /// Records the decoded updaterEvent type and payload; `notifiedEvents` keeps the raw bridge call.
     override func notifyListeners(_ eventName: String, data: [String: Any]?, retainUntilConsumed retain: Bool) {
+        let event = decodeUpdaterEvent(eventName, data: data)
         eventLock.lock()
-        _notifiedEventNames.append(eventName)
-        if eventName == "appReady" {
+        _notifiedEventNames.append(event.name)
+        if event.name == "appReady" {
             _appReadyNotifiedAt = Date()
             _appReadyNotifiedOnMainThread = Thread.isMainThread
             _appReadyRetainUntilConsumed = retain
+            recordedAppReadyRawEventName = eventName
         }
-        if let data {
-            _notifiedEventPayloads[eventName] = data
+        if let payload = event.data {
+            _notifiedEventPayloads[event.name] = payload
         }
         eventLock.unlock()
     }
@@ -318,10 +341,10 @@ private final class SplashTimeoutCapacitorUpdaterPlugin: TestableCapacitorUpdate
     override func checkAppReady() {}
 
     var onReload: (() -> Void)?
-    /// Result of the n-th `_reload()` call (1-based); nil means success.
+    /// Result of the n-th `reloadCurrentBundle()` call (1-based); nil means success.
     var reloadResult: ((Int) -> Bool)?
 
-    override func _reload() -> Bool {
+    override func reloadCurrentBundle() -> Bool {
         reloadCalls += 1
         let call = reloadCalls
         onReload?()
@@ -581,7 +604,7 @@ private final class ResetTestableCapacitorUpdaterPlugin: TestableCapacitorUpdate
         true
     }
 
-    override func _reload() -> Bool {
+    override func reloadCurrentBundle() -> Bool {
         true
     }
 
@@ -591,7 +614,7 @@ private final class ResetTestableCapacitorUpdaterPlugin: TestableCapacitorUpdate
 }
 
 private final class ReloadBypassCapacitorUpdaterPlugin: TestableCapacitorUpdaterPlugin {
-    override func _reload() -> Bool {
+    override func reloadCurrentBundle() -> Bool {
         true
     }
 
@@ -607,7 +630,7 @@ private final class ReloadFailureCapacitorUpdaterPlugin: TestableCapacitorUpdate
         true
     }
 
-    override func _reload() -> Bool {
+    override func reloadCurrentBundle() -> Bool {
         false
     }
 
@@ -629,7 +652,7 @@ private final class SequenceReloadCapacitorUpdaterPlugin: TestableCapacitorUpdat
         true
     }
 
-    override func _reload() -> Bool {
+    override func reloadCurrentBundle() -> Bool {
         let resultIndex = min(reloadCallCount, reloadResults.count - 1)
         reloadCallCount += 1
         return reloadResults[resultIndex]
@@ -683,6 +706,50 @@ class CapacitorUpdaterTests: XCTestCase {
         plugin = nil
         implementation = nil
         super.tearDown()
+    }
+
+    /// Clearing a session-only ID must also remove an ID saved before persistence was disabled.
+    func testSetCustomIdClearsStoredValueRegardlessOfPersistence() throws {
+        let defaults = UserDefaults.standard
+        let key = "CapacitorUpdater.customId"
+        let previousValue = defaults.object(forKey: key)
+        defer {
+            defaults.set(previousValue, forKey: key)
+            defaults.synchronize()
+        }
+        for persistAfterSaving in [false, true] {
+            let testPlugin = CapacitorUpdaterPlugin()
+            // The plugin's own updater persists its stats queue on shutdown (deinit): keep it off the real
+            // capgo_pending_stats.json. The teardown block removes the directory after every plugin is gone.
+            let statsDirectory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("CustomIdTests-\(UUID().uuidString)", isDirectory: true)
+            testPlugin.implementation.pendingStatsDirectoryOverride = statsDirectory
+            addTeardownBlock {
+                try? FileManager.default.removeItem(at: statsDirectory)
+            }
+            var resolved = 0
+            for customId in ["alice", "bob", ""] {
+                if customId != "alice" {
+                    testPlugin.persistCustomId = persistAfterSaving
+                }
+                let call = try XCTUnwrap(CAPPluginCall(
+                    callbackId: "custom-id-test",
+                    options: ["customId": customId],
+                    success: { _, _ in resolved += 1 },
+                    error: { _ in XCTFail("setCustomId should resolve") }
+                ))
+                testPlugin.setCustomId(call)
+                XCTAssertEqual(testPlugin.implementation.customId, customId)
+                if customId.isEmpty {
+                    testPlugin.persistCustomId = true
+                    XCTAssertNil(defaults.string(forKey: key))
+                } else {
+                    let expected = persistAfterSaving || customId == "alice" ? customId : "alice"
+                    XCTAssertEqual(defaults.string(forKey: key), expected)
+                }
+            }
+            XCTAssertEqual(resolved, 3)
+        }
     }
 
     private func resetRetryState() {
@@ -2354,6 +2421,36 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertEqual(resetImplementation.restoreResetStateCalls, 0)
     }
 
+    func testResetToLastSuccessfulBelowNativeFloorFallsBackToBuiltin() {
+        let resetPlugin = ResetTestableCapacitorUpdaterPlugin()
+        let resetImplementation = ResetTrackingCapgoUpdater()
+        // A native upgrade to 2.0.0 left a 1.5.0 last successful bundle behind.
+        resetImplementation.versionBuild = "2.0.0"
+        resetImplementation.fallbackBundleValue = BundleInfo(
+            id: "fallback-id",
+            version: "1.5.0",
+            status: .SUCCESS,
+            downloaded: Date(),
+            checksum: "fallback"
+        )
+        // Both the replaced default updater and the test updater write pending stats; keep them out of the real file.
+        let statsDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ResetFloorTests-\(UUID().uuidString)", isDirectory: true)
+        resetPlugin.implementation.pendingStatsDirectoryOverride = statsDirectory
+        resetImplementation.pendingStatsDirectoryOverride = statsDirectory
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: statsDirectory)
+        }
+
+        resetPlugin.implementation = resetImplementation
+
+        XCTAssertTrue(resetPlugin._reset(toLastSuccessful: true, usePendingBundle: false))
+        XCTAssertEqual(resetImplementation.setCalls, 0)
+        XCTAssertTrue(resetImplementation.prepareResetStateForTransitionCalled)
+        XCTAssertTrue(resetImplementation.finalizeResetTransitionCalled)
+        XCTAssertEqual(resetImplementation.restoreResetStateCalls, 0)
+    }
+
     func testResetToLastSuccessfulRestoresStateWhenSwitchFails() {
         let resetPlugin = ResetTestableCapacitorUpdaterPlugin()
         let resetImplementation = ResetTrackingCapgoUpdater()
@@ -2759,6 +2856,8 @@ class CapacitorUpdaterTests: XCTestCase {
         testPlugin.backgroundDownload()
 
         XCTAssertTrue(testPlugin.notifiedEventNames.contains("noNeedUpdate"))
+        // Retained like updateAvailable and appReady, so a listener attached after the check still sees it.
+        XCTAssertEqual(testPlugin.notifiedEventRetainValues["noNeedUpdate"], true)
         XCTAssertTrue(testPlugin.notifiedEventNames.contains("updateCheckResult"))
         XCTAssertFalse(testPlugin.notifiedEventNames.contains("downloadFailed"))
         XCTAssertFalse(noUpdateImplementation.sentStatsActions.contains("download_fail"))
@@ -2885,9 +2984,8 @@ class CapacitorUpdaterTests: XCTestCase {
         wait(for: [rejected], timeout: 10)
 
         XCTAssertTrue(testPlugin.notifiedEventNames.contains("breakingAvailable"))
-        XCTAssertTrue(testPlugin.notifiedEventNames.contains("majorAvailable"))
+        XCTAssertFalse(testPlugin.notifiedEventNames.contains("majorAvailable"))
         XCTAssertEqual(testPlugin.notifiedEventPayloads["breakingAvailable"]?["version"] as? String, "2.0.0")
-        XCTAssertEqual(testPlugin.notifiedEventPayloads["majorAvailable"]?["version"] as? String, "2.0.0")
     }
 
     func testGetLatestBreakingResponseWithoutVersionNotifiesCurrentBundleVersion() throws {
@@ -2928,9 +3026,8 @@ class CapacitorUpdaterTests: XCTestCase {
         wait(for: [resolved], timeout: 10)
 
         XCTAssertTrue(testPlugin.notifiedEventNames.contains("breakingAvailable"))
-        XCTAssertTrue(testPlugin.notifiedEventNames.contains("majorAvailable"))
+        XCTAssertFalse(testPlugin.notifiedEventNames.contains("majorAvailable"))
         XCTAssertEqual(testPlugin.notifiedEventPayloads["breakingAvailable"]?["version"] as? String, "1.0.0")
-        XCTAssertEqual(testPlugin.notifiedEventPayloads["majorAvailable"]?["version"] as? String, "1.0.0")
     }
 
     func testBlockedUpdateCheckDoesNotNotifyDownloadFailed() {
@@ -2961,9 +3058,8 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertTrue(testPlugin.notifiedEventNames.contains("noNeedUpdate"))
         XCTAssertTrue(testPlugin.notifiedEventNames.contains("updateCheckResult"))
         XCTAssertTrue(testPlugin.notifiedEventNames.contains("breakingAvailable"))
-        XCTAssertTrue(testPlugin.notifiedEventNames.contains("majorAvailable"))
+        XCTAssertFalse(testPlugin.notifiedEventNames.contains("majorAvailable"))
         XCTAssertEqual(testPlugin.notifiedEventPayloads["breakingAvailable"]?["version"] as? String, "2.0.0")
-        XCTAssertEqual(testPlugin.notifiedEventPayloads["majorAvailable"]?["version"] as? String, "2.0.0")
         XCTAssertFalse(testPlugin.notifiedEventNames.contains("downloadFailed"))
         XCTAssertFalse(blockedImplementation.sentStatsActions.contains("download_fail"))
     }
@@ -2993,9 +3089,8 @@ class CapacitorUpdaterTests: XCTestCase {
         testPlugin.backgroundDownload()
 
         XCTAssertTrue(testPlugin.notifiedEventNames.contains("breakingAvailable"))
-        XCTAssertTrue(testPlugin.notifiedEventNames.contains("majorAvailable"))
+        XCTAssertFalse(testPlugin.notifiedEventNames.contains("majorAvailable"))
         XCTAssertEqual(testPlugin.notifiedEventPayloads["breakingAvailable"]?["version"] as? String, "2.0.0")
-        XCTAssertEqual(testPlugin.notifiedEventPayloads["majorAvailable"]?["version"] as? String, "2.0.0")
         XCTAssertTrue(testPlugin.notifiedEventNames.contains("downloadFailed"))
         XCTAssertTrue(breakingImplementation.sentStatsActions.contains("download_fail"))
     }
@@ -3034,29 +3129,30 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertEqual(failedImplementation.lastStatsMetadata?["status_code"], "500")
     }
 
-    func testEveryEventIsForwardedToUpdaterEvent() {
+    func testEveryEventIsDeliveredOnlyAsUpdaterEvent() {
         let testPlugin = TestableCapacitorUpdaterPlugin()
         testPlugin.notifyListenersOnMainForTesting("download", data: ["percent": 10], retainUntilConsumed: false)
         testPlugin.notifyListenersOnMainForTesting("appReady", data: ["status": "ok"], retainUntilConsumed: true)
-        testPlugin.notifyListenersOnMainForTesting("majorAvailable", data: ["version": "2.0.0"], retainUntilConsumed: false)
 
-        let forwarded = testPlugin.notifiedEvents.filter { $0.name == "updaterEvent" }
-        XCTAssertEqual(forwarded.count, 2)
-        XCTAssertEqual(forwarded[0].data?["type"] as? String, "download")
-        XCTAssertEqual((forwarded[0].data?["data"] as? [String: Any])?["percent"] as? Int, 10)
-        XCTAssertFalse(forwarded[0].retain)
-        XCTAssertEqual(forwarded[1].data?["type"] as? String, "appReady")
-        XCTAssertEqual((forwarded[1].data?["data"] as? [String: Any])?["status"] as? String, "ok")
-        XCTAssertTrue(forwarded[1].retain)
+        // Per-event listeners were removed in 9.0.0: one bridge call per event, always as updaterEvent.
+        XCTAssertEqual(testPlugin.notifiedEvents.map { $0.name }, ["updaterEvent", "updaterEvent"])
+        let events = testPlugin.notifiedEvents
+        guard events.count == 2 else {
+            XCTFail("Expected exactly two bridge events, got \(events.count)")
+            return
+        }
+        XCTAssertEqual(events[0].data?["type"] as? String, "download")
+        XCTAssertEqual((events[0].data?["data"] as? [String: Any])?["percent"] as? Int, 10)
+        XCTAssertFalse(events[0].retain)
+        XCTAssertEqual(events[1].data?["type"] as? String, "appReady")
+        XCTAssertEqual((events[1].data?["data"] as? [String: Any])?["status"] as? String, "ok")
+        XCTAssertTrue(events[1].retain)
     }
 
     func testUpdaterEventPayloadHelpers() {
         let payload = CapacitorUpdaterPlugin.updaterEventPayload(eventName: "appReloaded", data: nil)
         XCTAssertEqual(payload["type"] as? String, "appReloaded")
         XCTAssertTrue((payload["data"] as? [String: Any])?.isEmpty ?? false)
-        XCTAssertFalse(CapacitorUpdaterPlugin.shouldForwardToUpdaterEvent("updaterEvent"))
-        XCTAssertFalse(CapacitorUpdaterPlugin.shouldForwardToUpdaterEvent("majorAvailable"))
-        XCTAssertTrue(CapacitorUpdaterPlugin.shouldForwardToUpdaterEvent("breakingAvailable"))
         XCTAssertEqual(CapacitorUpdaterPlugin.updateCheckErrorMetadata(error: "", statusCode: 0), ["error": "unknown"])
     }
 
@@ -3334,6 +3430,14 @@ class CapacitorUpdaterTests: XCTestCase {
         implementation.latestResponse = makeOnlyDownloadLatest()
         implementation.downloadedBundleValue = makeOnlyDownloadBundle()
         let testPlugin = SplashTimeoutCapacitorUpdaterPlugin()
+        // Both the replaced default updater and the test updater write pending stats; keep them out of the real file.
+        let statsDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SplashTimeoutTests-\(UUID().uuidString)", isDirectory: true)
+        testPlugin.implementation.pendingStatsDirectoryOverride = statsDirectory
+        implementation.pendingStatsDirectoryOverride = statsDirectory
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: statsDirectory)
+        }
         testPlugin.implementation = implementation
         testPlugin.configureDirectUpdateModeForTesting(mode)
         testPlugin.configureAutoSplashscreenForTesting(enabled: true, timeoutMs: 5000)
@@ -3386,6 +3490,32 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertEqual(implementation.currentBundleValue.getVersionName(), "1.0.0")
         XCTAssertEqual(implementation.lastSetNextBundleId, "downloaded-id")
         assertDeferredBundleInstallsOnNextBackground(plugin: testPlugin, implementation: implementation, expectedBundleId: "downloaded-id")
+    }
+
+    func testExpiredAlwaysDownloadInstallsOnNextBackground() throws {
+        let (testPlugin, implementation) = try makeSplashTimeoutPlugin(mode: "always")
+        defer { implementation.onDownloadStart = nil; clearDelayStorage() }
+        implementation.onDownloadStart = { testPlugin.fireSplashscreenTimeoutForTesting() }
+
+        testPlugin.backgroundDownload()
+
+        XCTAssertEqual(testPlugin.reloadCalls, 0)
+        XCTAssertEqual(implementation.currentBundleValue.getVersionName(), "1.0.0")
+        assertDeferredBundleInstallsOnNextBackground(plugin: testPlugin, implementation: implementation, expectedBundleId: "downloaded-id")
+    }
+
+    /// Control for the expired case: without a splash timeout, `always` installs the download immediately.
+    func testUnexpiredAlwaysDownloadInstallsImmediately() throws {
+        let (testPlugin, implementation) = try makeSplashTimeoutPlugin(mode: "always")
+        defer { clearDelayStorage() }
+
+        testPlugin.backgroundDownload()
+
+        XCTAssertEqual(implementation.downloadCalls, 1)
+        XCTAssertEqual(implementation.stagePendingReloadCalls, 1)
+        XCTAssertEqual(testPlugin.reloadCalls, 1)
+        XCTAssertEqual(implementation.currentBundleValue.getVersionName(), "2.0.0")
+        XCTAssertNil(implementation.lastSetNextBundleId)
     }
 
     func testExpiredLaunchCachedBundleStaysDeferredAfterBackgroundAndForeground() throws {
@@ -3532,6 +3662,7 @@ class CapacitorUpdaterTests: XCTestCase {
 
         XCTAssertTrue(jsReloadResolved)
         let setBundleVersions = testPlugin.notifiedEvents
+            .map { decodeUpdaterEvent($0.name, data: $0.data) }
             .filter { $0.name == "set" }
             .compactMap { ($0.data?["bundle"] as? [String: Any])?["version"] as? String }
         // Only reload() publishes its activation; the superseded direct update must not emit set(2.0.0) after it.
@@ -3568,6 +3699,7 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertTrue(backgroundInstalled)
         XCTAssertEqual(implementation.currentBundleValue.getId(), builtin.getId())
         let setBundleVersions = testPlugin.notifiedEvents
+            .map { decodeUpdaterEvent($0.name, data: $0.data) }
             .filter { $0.name == "set" }
             .compactMap { ($0.data?["bundle"] as? [String: Any])?["version"] as? String }
         XCTAssertFalse(setBundleVersions.contains(directVersion))
@@ -3609,6 +3741,7 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertTrue(jsReloadResolved)
         XCTAssertTrue(implementation.getCurrentBundle().isBuiltin())
         let setBundleVersions = testPlugin.notifiedEvents
+            .map { decodeUpdaterEvent($0.name, data: $0.data) }
             .filter { $0.name == "set" }
             .compactMap { ($0.data?["bundle"] as? [String: Any])?["version"] as? String }
         // Only reload() publishes its activation; the superseded install must not emit a stale set event after it.
@@ -3651,6 +3784,7 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertTrue(jsReloadResolved)
         XCTAssertTrue(implementation.currentBundleValue.isBuiltin())
         let setBundleVersions = testPlugin.notifiedEvents
+            .map { decodeUpdaterEvent($0.name, data: $0.data) }
             .filter { $0.name == "set" }
             .compactMap { ($0.data?["bundle"] as? [String: Any])?["version"] as? String }
         // Only the background install publishes its activation; the superseded reload must not emit set(2.0.0) after it.
@@ -4411,6 +4545,7 @@ class CapacitorUpdaterTests: XCTestCase {
         wait(for: [expectation], timeout: 2.0)
         XCTAssertEqual(testPlugin.appReadyNotifiedOnMainThread, true)
         XCTAssertEqual(testPlugin.appReadyRetainUntilConsumed, true)
+        XCTAssertEqual(testPlugin.appReadyRawEventName, CapacitorUpdaterPlugin.updaterEvent)
     }
 
     func testSendReadyToJsWaitsOnlyWhenArmed() {
@@ -5290,19 +5425,14 @@ class CapacitorUpdaterTests: XCTestCase {
 
         // 2. Undecodable sessionKey fails immediately even when a valid encrypted download is in flight.
         do {
-            let publicKeyPem = "-----BEGIN RSA PUBLIC KEY-----\nMIIBCgKCAQEAqJikYizowR4jGct5Uv8NdTjc+oXdnSp+I/P27huEx/eHTP+UQRIR\nv6cYq2d9wOCU5qZpyf4P7u5qibvfWM+Db2L9FS6zjLrFxaKIVk4bnixHEkzFEwJ4\nlIWq2cuwyVpdwriXvKRTen1bxslJHDKSkRAZX/u2rS+lbfs5k//2FBnVXK2aNGIv\nI3Kl9bHl4xhnwe1CAahX+5j4mB50jrGJEYU/Ocp9gGHwwm4+smJhJRw8d6060dRY\nSmoGQ34X4J4jO16Wln26TGNaSA0iBPVJt82MvO1FJJJFMAuIJDQfbysIKYFBWlBA\n2OCmylv7cVls7DdUCiDIWbzNefCZa3RyBwIDAQAB\n-----END RSA PUBLIC KEY-----"
-            let encryptedChecksumHex = "05d6d98e02793a420054175330ffdad7bf0bbf64459829341663ca59c9ee2ef278ab8291b6d094410fbdd25d4bf40528d965d8b4fad590daf212b0d309602f895b3bbcd492e7fd42783fbfe23afa70370afa9e6c6a0a606dc12ecbc2c14c6d7bde8e008b378c9dbe4d269626ecb2475c6ab86e8f9ea183352bad4439fd561273b8fa75799382b4dc99d16172793ac200c5f885c9f5e91527afe2b95b0d0c6a9bcd8ce12897a7aff0c4901551f444396ba059d9adf4805719a86529ccc77cbaae58f6456eeeb44b936443b37a40e3b86ec883e4d58b16fb5dc1059171d4149568d42cda2ba474dcea82d706a8d89b55620c5fbac3d719922ee6753ff05f0d2bc8"
-            let expectedDecryptedChecksum = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-            let encryptedSessionKeyHex = "371cabdcb9827ffbc75fa978701d4bb5751fbdbddc0f46b6670c10f4529a0d212ecebd1460b5aecda16fe3a13f14cfbc48da3768db978b93acc1e707fa7eab54ffc13062601eb2bce6a8f17bd0faa042cc44660f8f7235451c96860977abb57bfe031e01a21787d21fcc2f9bdf9f9fba07a8ab089db417bd0443633accbdad56d4a8ec0a1d3d35c7aafd163bd5f1b96fd94791911b2fe7f4561038dd9350ad703839281da43f07b06c78418e6af3530dc78d1fb9d4467ab2c83d745f01f051431cfbd70c8cad6db2f3153759e5bed6045a7e1b316d18a6aa06a1af38277e1daca559c5f1dc887268c1ff19b51199a51e948fcc9cb9de8be0a05d2fd90c1d1988"
-            var encryptedKeyBytes = Data()
-            var hexIndex = encryptedSessionKeyHex.startIndex
-            while hexIndex < encryptedSessionKeyHex.endIndex {
-                let nextIndex = encryptedSessionKeyHex.index(hexIndex, offsetBy: 2)
-                let byte = try XCTUnwrap(UInt8(encryptedSessionKeyHex[hexIndex..<nextIndex], radix: 16))
-                encryptedKeyBytes.append(byte)
-                hexIndex = nextIndex
-            }
-            let validSessionKey = "\(Data(repeating: 0x11, count: 16).base64EncodedString()):\(encryptedKeyBytes.base64EncodedString())"
+            let directory = try XCTUnwrap(CliCryptoFixtureTests.fixtureDirectories().first)
+            let json = try Data(contentsOf: directory.appendingPathComponent("cli-crypto.json"))
+            let fixture = try XCTUnwrap(try JSONSerialization.jsonObject(with: json) as? [String: Any])
+            let publicKeyPem = try XCTUnwrap(fixture["publicKey"] as? String)
+            let bundle = try XCTUnwrap((fixture["bundles"] as? [[String: Any]])?.first)
+            let encryptedChecksumHex = try XCTUnwrap(bundle["checksum"] as? String)
+            let expectedDecryptedChecksum = try XCTUnwrap(bundle["sha256"] as? String)
+            let validSessionKey = try XCTUnwrap(bundle["ivSessionKey"] as? String)
 
             let downloadEntered = OnceSignal()
             let allowFinish = OnceSignal()
@@ -6388,7 +6518,8 @@ private final class ConcurrentDownloadCapacitorUpdaterPlugin: CapacitorUpdaterPl
     override func beginDownloadBackgroundTask() {}
     override func endBackGroundTask() {}
     override func notifyListeners(_ eventName: String, data: [String: Any]?, retainUntilConsumed retain: Bool) {
-        guard eventName == "updateAvailable", let bundle = data?["bundle"] as? [String: Any] else {
+        let event = decodeUpdaterEvent(eventName, data: data)
+        guard event.name == "updateAvailable", let bundle = event.data?["bundle"] as? [String: Any] else {
             return
         }
         eventsLock.lock()

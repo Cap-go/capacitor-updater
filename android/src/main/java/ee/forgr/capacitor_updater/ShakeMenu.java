@@ -416,7 +416,11 @@ public class ShakeMenu implements ShakeDetector.Listener, ThreeFingerPinchDetect
 
                                 if (next != null && !next.isBuiltin()) {
                                     logger.info("Setting bundle to: " + next.toString());
-                                    updater.set(next);
+                                    // A pending bundle below the native version floor is rejected: fall back to builtin.
+                                    if (!Boolean.TRUE.equals(updater.set(next))) {
+                                        logger.warn("Cannot activate " + next.toString() + ", resetting to builtin");
+                                        updater.reset();
+                                    }
                                     String path = updater.getCurrentBundlePath();
                                     logger.info("Setting server path: " + path);
                                     if (updater.isUsingBuiltin()) {

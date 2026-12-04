@@ -140,3 +140,5 @@ Canonical researcher policy: https://github.com/Cap-go/.github/blob/main/SECURIT
 - Bundle `id` values used by `delete` / `set` / `next` must stay constrained to the updater sandbox. No path traversal via id.
 - Signature / checksum / encryption gates are security boundaries. Do not weaken them for convenience without an explicit product decision and tests.
 - Report plugin security issues via private advisories: https://github.com/Cap-go/capacitor-updater/security/advisories/new
+
+Changes shipped from `v8` must declare a fresh Capacitor 8 package version and matching native versions. The release workflow tags that version and rejects reuse of an earlier release tag.

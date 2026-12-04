@@ -314,19 +314,9 @@ public class HeadlessUpdateWorker extends Worker {
                 // The stale DOWNLOADING row's owner has ended: what follows replaces that attempt, so charge it.
                 retryDownloadSlot = true;
             }
-            if (
-                existing != null && existing.isDownloaded() && BundleStatus.DOWNLOADING != existing.getStatus() && updater.canSet(existing)
-            ) {
-                if (builtinMinimumBlocksExistingBundle(updater, version, logger)) {
-                    if (CapacitorUpdaterPlugin.isInstanceLoaded()) {
-                        updater.handOverPendingStats();
-                    }
-                    return "skipped";
-                }
-                if (setNext && updater.setNextBundle(existing.getId())) {
-                    return applyIfNoUi(updater, existing, logger) ? "installed" : "queued";
-                }
-                return "downloaded";
+            final String reused = reuseDownloadedBundle(updater, existing, version, setNext, logger);
+            if (reused != null) {
+                return reused;
             }
 
             if (existing != null && existing.isDeleting()) {
@@ -446,7 +436,7 @@ public class HeadlessUpdateWorker extends Worker {
         try {
             updater.requireVersionNotBelowBuiltin(bundleVersion);
             return false;
-        } catch (final java.io.IOException e) {
+        } catch (final IOException e) {
             logger.error(e.getMessage() == null ? "Download blocked" : e.getMessage());
             return true;
         }
@@ -483,7 +473,36 @@ public class HeadlessUpdateWorker extends Worker {
         return packageManager.getPackageInfo(context.getPackageName(), 0);
     }
 
-    /** Mirrors the identity and URL setup of CapacitorUpdaterPlugin#load. */
+    /**
+     * Reuses a bundle already downloaded for {@code version}: queues it, and installs it when no UI runs, after
+     * the same builtinMinimum gate a fresh download goes through. Returns null when there is nothing to reuse.
+     */
+    static String reuseDownloadedBundle(
+        final CapgoUpdater updater,
+        final BundleInfo existing,
+        final String version,
+        final boolean setNext,
+        final Logger logger
+    ) {
+        if (existing == null || !existing.isDownloaded() || BundleStatus.DOWNLOADING == existing.getStatus()) {
+            return null;
+        }
+        if (builtinMinimumBlocksExistingBundle(updater, version, logger)) {
+            if (CapacitorUpdaterPlugin.isInstanceLoaded()) {
+                updater.handOverPendingStats();
+            }
+            return "skipped";
+        }
+        if (!updater.canSet(existing)) {
+            return null;
+        }
+        if (setNext && updater.setNextBundle(existing.getId())) {
+            return applyIfNoUi(updater, existing, logger) ? "installed" : "queued";
+        }
+        return "downloaded";
+    }
+
+    /** Mirrors the identity, URL and builtinMinimum setup of CapacitorUpdaterPlugin#load. */
     private static void configure(
         final CapgoUpdater updater,
         final Context context,
@@ -510,13 +529,14 @@ public class HeadlessUpdateWorker extends Worker {
         appId = InternalUtils.getRootConfigString(context, "appId", appId);
         updater.appId = config.getString("appId", appId);
         updater.setPublicKey(config.getString("publicKey", ""));
+        // Same default as CapacitorUpdaterPlugin#load: on unless the app opts out.
+        updater.builtinMinimum = config.getBoolean("builtinMinimum", true);
 
         DownloadService.setAllowHttpsToHttpRedirect(config.getBoolean("allowHttpsToHttpRedirect", false));
         Http3.setEnabled(config.getBoolean("http3", true));
         final boolean httpsOnly = config.getBoolean("httpsOnly", true);
         updater.httpsOnly = httpsOnly;
         DownloadService.setHttpsOnly(httpsOnly);
-        updater.builtinMinimum = config.getBoolean("builtinMinimum", false);
         DownloadService.setLoggerIfAbsent(headlessLogger);
         DownloadWorkerManager.setLoggerIfAbsent(headlessLogger);
 
@@ -532,7 +552,7 @@ public class HeadlessUpdateWorker extends Worker {
         updater.defaultChannel =
             storedDefaultChannel != null && !storedDefaultChannel.isEmpty() ? storedDefaultChannel : config.getString("defaultChannel", "");
 
-        if (config.getBoolean("persistCustomId", false)) {
+        if (config.getBoolean("persistCustomId", true)) {
             final String storedCustomId = prefs.getString(CapacitorUpdaterPlugin.CUSTOM_ID_PREF_KEY, "");
             if (storedCustomId != null && !storedCustomId.isEmpty()) {
                 updater.customId = storedCustomId;

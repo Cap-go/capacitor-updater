@@ -102,8 +102,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     // Single listener that receives every plugin event as { type, data }.
     static final String UPDATER_EVENT = "updaterEvent";
-    // Deprecated alias emitted next to breakingAvailable; not forwarded to avoid duplicates.
-    private static final String DEPRECATED_MAJOR_AVAILABLE_EVENT = "majorAvailable";
+    // Config key removed in 9.0.0. Still read once at load to warn apps that kept it.
+    static final String REMOVED_DIRECT_UPDATE_CONFIG_KEY = "directUpdate";
+    static final String REMOVED_DIRECT_UPDATE_CONFIG_MESSAGE =
+        "The directUpdate config option was removed in 9.0.0 and is ignored. Use autoUpdate: \"atInstall\", \"onLaunch\" or \"always\" instead.";
 
     private Logger logger;
 
@@ -132,7 +134,6 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private static final String PREVIEW_SOURCE_PREF_KEY = "CapacitorUpdater.previewSource";
     private static final String PREVIEW_SESSIONS_PREF_KEY = "CapacitorUpdater.previewSessions";
     private static final String PREVIEW_SESSION_ALERT_PENDING_PREF_KEY = "CapacitorUpdater.previewSessionAlertPending";
-    private static final String[] BREAKING_EVENT_NAMES = { "breakingAvailable", "majorAvailable" };
     private static final String LAST_FAILED_BUNDLE_PREF_KEY = "CapacitorUpdater.lastFailedBundle";
     private static final String LAST_REPORTED_APP_EXIT_TIMESTAMP_PREF_KEY = "CapacitorUpdater.lastReportedAppExitTimestamp";
     private static final String LAST_WEBVIEW_RENDER_PROCESS_GONE_PREF_KEY = "CapacitorUpdater.lastWebViewRenderProcessGone";
@@ -158,7 +159,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
     static final int APPLICATION_EXIT_REASON_USER_REQUESTED = 10;
     static final int APPLICATION_EXIT_REASON_DEPENDENCY_DIED = 12;
 
-    static final String PLUGIN_VERSION = "8.52.1";
+    static final String PLUGIN_VERSION = "9.0.0";
     // Set while a plugin instance (with its bridge) runs in this process. The headless update
     // check then leaves installing to that instance instead of swapping bundles under it.
     static final Object INSTANCE_LOADED_LOCK = new Object();
@@ -177,7 +178,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private SharedPreferences prefs;
     private final Object previewSessionsLock = new Object();
     protected CapgoUpdater implementation;
-    private Boolean persistCustomId = false;
+    private Boolean persistCustomId = true;
     private Boolean persistModifyUrl = false;
     private Boolean persistDefaultChannelOnReinstall = true;
 
@@ -398,15 +399,14 @@ public class CapacitorUpdaterPlugin extends Plugin {
         return Long.toString(PackageInfoCompat.getLongVersionCode(packageInfo));
     }
 
+    /** Emits the breakingAvailable updater event for {@code version}. Empty versions are skipped. */
     private void notifyBreakingEvents(final String version) {
         if (version == null || version.isEmpty()) {
             return;
         }
-        for (final String eventName : BREAKING_EVENT_NAMES) {
-            final JSObject payload = new JSObject();
-            payload.put("version", version);
-            CapacitorUpdaterPlugin.this.notifyListeners(eventName, payload, false);
-        }
+        final JSObject payload = new JSObject();
+        payload.put("version", version);
+        CapacitorUpdaterPlugin.this.notifyListeners("breakingAvailable", payload, false);
     }
 
     private boolean shouldNotifyBreakingEvents(final JSObject response) {
@@ -778,26 +778,30 @@ public class CapacitorUpdaterPlugin extends Plugin {
         return payload;
     }
 
-    static boolean shouldForwardToUpdaterEvent(final String eventName) {
-        return !UPDATER_EVENT.equals(eventName) && !DEPRECATED_MAJOR_AVAILABLE_EVENT.equals(eventName);
-    }
-
-    // Capacitor replays retained events through this overload when a listener attaches. They were
-    // already forwarded to updaterEvent when emitted, so skip forwarding here. Plugin code must emit
-    // through the three-argument overload.
+    /** Emits {@code eventName} as an updaterEvent without retaining it. See the three-argument overload. */
     @Override
     protected void notifyListeners(final String eventName, final JSObject data) {
-        super.notifyListeners(eventName, data, false);
+        this.notifyListeners(eventName, data, false);
     }
 
+    /**
+     * Every plugin event reaches JavaScript as a single updaterEvent with { type, data }. eventName is the
+     * event type (download, appReady, ...). The per-event listeners were removed in 9.0.0.
+     */
     @Override
     protected void notifyListeners(final String eventName, final JSObject data, final boolean retainUntilConsumed) {
-        super.notifyListeners(eventName, data, retainUntilConsumed);
-        if (shouldForwardToUpdaterEvent(eventName)) {
-            super.notifyListeners(UPDATER_EVENT, updaterEventPayload(eventName, data), retainUntilConsumed);
+        if (UPDATER_EVENT.equals(eventName)) {
+            // Already wrapped: Capacitor replays retained updaterEvent payloads through this path.
+            super.notifyListeners(eventName, data, retainUntilConsumed);
+            return;
         }
+        super.notifyListeners(UPDATER_EVENT, updaterEventPayload(eventName, data), retainUntilConsumed);
     }
 
+    /**
+     * Reads the plugin config, applies its defaults (httpsOnly, builtinMinimum and persistCustomId are on unless
+     * the app opts out) and starts the updater.
+     */
     @Override
     public void load() {
         super.load();
@@ -872,9 +876,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 @Override
                 public void notifyListeners(final String id, final Map<String, Object> res) {
                     if (activity != null) {
-                        activity.runOnUiThread(() -> {
-                            CapacitorUpdaterPlugin.this.notifyListeners(id, InternalUtils.mapToJSObject(res), false);
-                        });
+                        activity.runOnUiThread(() -> CapacitorUpdaterPlugin.this.emitCoreEvent(id, res));
                     } else {
                         logger.warn("notifyListeners: Activity is null, skipping notification for event: " + id);
                     }
@@ -924,7 +926,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         this.allowPreview = this.getConfig().getBoolean("allowPreview", false);
         logger.info("appId: " + implementation.appId);
 
-        this.persistCustomId = this.getConfig().getBoolean("persistCustomId", false);
+        this.persistCustomId = this.getConfig().getBoolean("persistCustomId", true);
         this.persistModifyUrl = this.getConfig().getBoolean("persistModifyUrl", false);
         this.persistDefaultChannelOnReinstall = this.getConfig().getBoolean("persistDefaultChannelOnReinstall", true);
         this.allowSetDefaultChannel = this.getConfig().getBoolean("allowSetDefaultChannel", true);
@@ -1050,7 +1052,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         final boolean httpsOnly = this.getConfig().getBoolean("httpsOnly", true);
         this.implementation.httpsOnly = httpsOnly;
         DownloadService.setHttpsOnly(httpsOnly);
-        this.implementation.builtinMinimum = this.getConfig().getBoolean("builtinMinimum", false);
+        this.implementation.builtinMinimum = this.getConfig().getBoolean("builtinMinimum", true);
         // Do not crash at load: requests to a non-https URL fail later with the same message.
         this.warnIfNotHttps("updateUrl", this.updateUrl);
         this.warnIfNotHttps("statsUrl", this.implementation.statsUrl);
@@ -2627,8 +2629,12 @@ public class CapacitorUpdaterPlugin extends Plugin {
         this.implementation.directUpdate = isDirectUpdateMode(this.directUpdateMode);
     }
 
-    /** Resolves autoUpdate (and the legacy directUpdate) from the plugin config. Shared with the headless update check. */
+    /** Resolves autoUpdate from the plugin config. Shared with the headless update check. */
     static String autoUpdateModeFromConfig(final PluginConfig pluginConfig, final Logger logger) {
+        final JSONObject rawConfig = pluginConfig.getConfigJSON();
+        if (logger != null && rawConfig != null && rawConfig.has(REMOVED_DIRECT_UPDATE_CONFIG_KEY)) {
+            logger.error(REMOVED_DIRECT_UPDATE_CONFIG_MESSAGE);
+        }
         final String configuredMode = pluginConfig.getString("autoUpdate", null);
         if (configuredMode != null && !configuredMode.isEmpty() && !"true".equals(configuredMode) && !"false".equals(configuredMode)) {
             final String mode = normalizedAutoUpdateMode(configuredMode);
@@ -2643,31 +2649,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
         final boolean enabled =
             configuredMode != null ? "true".equals(configuredMode) : Boolean.TRUE.equals(pluginConfig.getBoolean("autoUpdate", true));
-        return enabled
-            ? autoUpdateModeForLegacyDirectUpdateMode(resolveLegacyDirectUpdateModeFromConfig(pluginConfig, logger))
-            : AUTO_UPDATE_MODE_OFF;
-    }
-
-    private static String resolveLegacyDirectUpdateModeFromConfig(final PluginConfig pluginConfig, final Logger logger) {
-        final String directUpdateConfig = pluginConfig.getString("directUpdate", null);
-        if (directUpdateConfig != null) {
-            if ("true".equals(directUpdateConfig)) {
-                return AUTO_UPDATE_MODE_ALWAYS;
-            }
-            if ("false".equals(directUpdateConfig) || isDirectUpdateMode(directUpdateConfig)) {
-                return directUpdateConfig;
-            }
-            if (logger != null) {
-                logger.error(
-                    "Invalid directUpdate value: \"" +
-                        directUpdateConfig +
-                        "\". Supported values are: false, true, \"always\", \"atInstall\", \"onLaunch\". Defaulting to \"false\"."
-                );
-            }
-            return "false";
-        }
-
-        return Boolean.TRUE.equals(pluginConfig.getBoolean("directUpdate", false)) ? AUTO_UPDATE_MODE_ALWAYS : "false";
+        return enabled ? AUTO_UPDATE_MODE_BACKGROUND : AUTO_UPDATE_MODE_OFF;
     }
 
     static String normalizedAutoUpdateMode(final String value) {
@@ -2713,16 +2695,18 @@ public class CapacitorUpdaterPlugin extends Plugin {
         return SHAKE_MENU_GESTURE_SHAKE.equals(normalized) || SHAKE_MENU_GESTURE_THREE_FINGER_PINCH.equals(normalized);
     }
 
-    static String autoUpdateModeForLegacyDirectUpdateMode(final String directUpdateMode) {
-        switch (directUpdateMode) {
-            case AUTO_UPDATE_MODE_INSTALL:
-            case AUTO_UPDATE_MODE_LAUNCH:
-            case AUTO_UPDATE_MODE_ALWAYS:
-                return directUpdateMode;
-            case "false":
-            default:
-                return AUTO_UPDATE_MODE_BACKGROUND;
-        }
+    /**
+     * Events from the updater core that wait for a listener. In onlyDownload mode the app applies a fresh download
+     * itself, so its updateAvailable must reach a listener that attaches later (as on iOS and the already-downloaded
+     * path). Every other core event is delivered only to current listeners.
+     */
+    /** Forwards an event raised by {@link CapgoUpdater}, retaining it when {@link #retainsUpdaterEvent} says so. */
+    void emitCoreEvent(final String eventName, final Map<String, Object> res) {
+        this.notifyListeners(eventName, InternalUtils.mapToJSObject(res), this.retainsUpdaterEvent(eventName));
+    }
+
+    boolean retainsUpdaterEvent(final String eventName) {
+        return "updateAvailable".equals(eventName) && AUTO_UPDATE_MODE_ONLY_DOWNLOAD.equals(this.autoUpdateMode);
     }
 
     static String directUpdateModeForAutoUpdateMode(final String autoUpdateMode) {
@@ -2790,9 +2774,13 @@ public class CapacitorUpdaterPlugin extends Plugin {
         this.onLaunchDirectUpdateUsed = true;
     }
 
+    /**
+     * Test hook: sets an instant apply mode ("false", "always", "atInstall", "onLaunch") and the matching
+     * autoUpdate mode, as if it came from the config.
+     */
     void configureDirectUpdateModeForTesting(final String directUpdateMode, final boolean onLaunchDirectUpdateUsed) {
         this.directUpdateMode = directUpdateMode;
-        this.autoUpdateMode = autoUpdateModeForLegacyDirectUpdateMode(directUpdateMode);
+        this.autoUpdateMode = isDirectUpdateMode(directUpdateMode) ? directUpdateMode : AUTO_UPDATE_MODE_BACKGROUND;
         this.autoUpdate = isAutoUpdateModeEnabled(this.autoUpdateMode);
         if (this.implementation != null) {
             this.implementation.directUpdate = isDirectUpdateMode(this.directUpdateMode);
@@ -2966,6 +2954,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             this.clearPreviewSessionForNativeBuildChange();
         }
         this.leavePreviewSessionForLaunchIntentIfNeeded();
+        this.implementation.enforceStartupVersionFloor();
         this.reportAppLaunchStart();
     }
 
@@ -3488,12 +3477,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
             return;
         }
         this.implementation.customId = customId;
-        if (Boolean.TRUE.equals(this.persistCustomId)) {
-            if (customId.isEmpty()) {
-                this.editor.remove(CUSTOM_ID_PREF_KEY);
-            } else {
-                this.editor.putString(CUSTOM_ID_PREF_KEY, customId);
-            }
+        if (customId.isEmpty()) {
+            this.editor.remove(CUSTOM_ID_PREF_KEY);
+            this.editor.apply();
+        } else if (Boolean.TRUE.equals(this.persistCustomId)) {
+            this.editor.putString(CUSTOM_ID_PREF_KEY, customId);
             this.editor.apply();
         }
         call.resolve();
@@ -3949,6 +3937,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         return true;
     }
 
+    /** Reloads the app, rejecting an incompatible pending bundle with VERSION_BELOW_NATIVE before changing state. */
     @PluginMethod
     public void reload(final PluginCall call) {
         startNewThread(() -> {
@@ -3957,6 +3946,14 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 final BundleInfo next = this.implementation.getNextBundle();
 
                 if (!this.isPreviewSessionStateActive() && next != null && !next.isErrorStatus() && !next.getId().equals(current.getId())) {
+                    if (!next.isBuiltin()) {
+                        try {
+                            this.implementation.requireVersionNotBelowBuiltin(next.getVersionName());
+                        } catch (IOException e) {
+                            call.reject(e.getMessage(), "VERSION_BELOW_NATIVE", e);
+                            return;
+                        }
+                    }
                     final CapgoUpdater.ResetState previousState = this.implementation.captureResetState();
                     final String previousBundleName = this.implementation.getCurrentBundle().getVersionName();
                     logger.info("Applying pending bundle before reload: " + next.getVersionName());
@@ -4045,6 +4042,15 @@ public class CapacitorUpdaterPlugin extends Plugin {
             try {
                 logger.info("Setting active bundle " + id);
                 if (!this.implementation.set(id)) {
+                    final BundleInfo bundle = this.implementation.getBundleInfo(id);
+                    if (!bundle.isBuiltin() && this.implementation.bundleExists(id)) {
+                        try {
+                            this.implementation.requireVersionNotBelowBuiltin(bundle.getVersionName());
+                        } catch (IOException e) {
+                            call.reject(e.getMessage(), "VERSION_BELOW_NATIVE", e);
+                            return;
+                        }
+                    }
                     logger.info("No such bundle " + id);
                     call.reject("Update failed, id " + id + " does not exist.");
                     return;
@@ -4514,7 +4520,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
     }
 
     private boolean leavePreviewSessionWithoutReload(final boolean keepPreviewGuard) {
-        final BundleInfo previewFallbackBundle = this.resolvePreviewFallbackBundle("preview deeplink launch");
+        // Launch-time routing: the startup version floor runs afterwards and reports a below-native fallback.
+        final BundleInfo previewFallbackBundle = this.resolvePreviewFallbackBundle("preview deeplink launch", false);
         if (previewFallbackBundle == null) {
             return false;
         }
@@ -4567,8 +4574,15 @@ public class CapacitorUpdaterPlugin extends Plugin {
     }
 
     private BundleInfo resolvePreviewFallbackBundle(final String reason) {
+        return this.resolvePreviewFallbackBundle(reason, true);
+    }
+
+    private BundleInfo resolvePreviewFallbackBundle(final String reason, final boolean enforceVersionFloor) {
         final BundleInfo fallback = this.implementation.getPreviewFallbackBundle();
-        if (fallback != null && !fallback.isErrorStatus() && this.implementation.canSet(fallback)) {
+        final boolean usable = fallback != null && !fallback.isErrorStatus() && this.implementation.canSet(fallback);
+        // A native upgrade during preview can leave the fallback below the version floor; never reactivate it.
+        final boolean meetsFloor = usable && (!enforceVersionFloor || this.fallbackMeetsVersionFloor(fallback));
+        if (meetsFloor) {
             return fallback;
         }
 
@@ -4576,6 +4590,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
             logger.warn("No preview fallback bundle available for " + reason + ". Falling back to builtin bundle.");
         } else if (fallback.isErrorStatus()) {
             logger.warn("Preview fallback bundle is in error state for " + reason + ". Falling back to builtin bundle.");
+        } else if (usable) {
+            logger.warn("Preview fallback bundle is below the native version for " + reason + ". Falling back to builtin bundle.");
         } else {
             logger.warn("Preview fallback bundle is not installable for " + reason + ". Falling back to builtin bundle.");
         }
@@ -4587,6 +4603,18 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
         logger.error("Builtin bundle is not available to leave preview for " + reason);
         return null;
+    }
+
+    boolean fallbackMeetsVersionFloor(final BundleInfo fallback) {
+        if (fallback.isBuiltin()) {
+            return true;
+        }
+        try {
+            this.implementation.requireVersionNotBelowBuiltin(fallback.getVersionName());
+            return true;
+        } catch (IOException e) {
+            return false;
+        }
     }
 
     private void endPreviewSession() {
@@ -5233,6 +5261,14 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 logger.error("Pending bundle is not installable");
                 return false;
             }
+            if (!pending.isBuiltin()) {
+                try {
+                    this.implementation.requireVersionNotBelowBuiltin(pending.getVersionName());
+                } catch (IOException e) {
+                    logger.error(e.getMessage());
+                    return false;
+                }
+            }
             this.implementation.prepareResetStateForTransition();
             logger.info("Resetting to pending bundle: " + pending.getVersionName());
             final boolean didApplyPendingBundle;
@@ -5270,7 +5306,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
 
         if (Boolean.TRUE.equals(toLastSuccessful) && !fallback.isBuiltin()) {
-            if (this.implementation.canSet(fallback)) {
+            // A last successful bundle below the native version floor cannot be activated: use builtin instead.
+            if (this.implementation.canSet(fallback) && this.fallbackMeetsVersionFloor(fallback)) {
                 this.implementation.prepareResetStateForTransition();
                 logger.info("Resetting to: " + fallback);
                 if (this.implementation.set(fallback)) {
@@ -6029,8 +6066,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
         if (!this.ownsBackgroundDownload(downloadContext)) {
             return false;
         }
-        // Admit delivery before another thread can replace this check's ownership.
-        this.notifyListeners(event, data, false);
+        // Admit delivery before another thread can replace this check's ownership. noNeedUpdate is retained like
+        // updateAvailable/appReady: the check can finish before the JS listener attaches.
+        this.notifyListeners(event, data, "noNeedUpdate".equals(event));
         return true;
     }
 
@@ -6467,7 +6505,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
                                     if (!CapacitorUpdaterPlugin.this.ownsBackgroundDownload(downloadContext)) {
                                         return;
                                     }
-                                    CapacitorUpdaterPlugin.this.notifyListeners("updateAvailable", ret, false);
+                                    // Retained as on iOS: in onlyDownload mode the app applies this bundle itself, so a late listener must see it.
+                                    CapacitorUpdaterPlugin.this.notifyListeners("updateAvailable", ret, true);
                                 }
                                 CapacitorUpdaterPlugin.this.endBackGroundTaskWithNotif(
                                     "Latest version is builtin, autoUpdate onlyDownload",
@@ -6704,7 +6743,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
                                         if (!CapacitorUpdaterPlugin.this.ownsBackgroundDownload(downloadContext)) {
                                             return;
                                         }
-                                        CapacitorUpdaterPlugin.this.notifyListeners("updateAvailable", ret, false);
+                                        // Retained as on iOS: in onlyDownload mode the app applies this bundle itself, so a late listener must see it.
+                                        CapacitorUpdaterPlugin.this.notifyListeners("updateAvailable", ret, true);
                                         CapacitorUpdaterPlugin.this.endBackGroundTaskWithNotif(
                                             "update downloaded, autoUpdate onlyDownload",
                                             latestVersionName,
@@ -7345,12 +7385,12 @@ public class CapacitorUpdaterPlugin extends Plugin {
             if (!this.shouldUseDirectUpdate()) {
                 if ("false".equals(this.directUpdateMode)) {
                     logger.warn(
-                        "autoSplashscreen is enabled but directUpdate is not configured for immediate updates. Set directUpdate to 'always' or disable autoSplashscreen."
+                        "autoSplashscreen is enabled but autoUpdate is not configured for immediate updates. Set autoUpdate to 'always' or disable autoSplashscreen."
                     );
                 } else if ("atInstall".equals(this.directUpdateMode) || "onLaunch".equals(this.directUpdateMode)) {
                     logger.info(
-                        "autoSplashscreen is enabled but directUpdate is set to \"" +
-                            this.directUpdateMode +
+                        "autoSplashscreen is enabled but autoUpdate is set to \"" +
+                            this.autoUpdateMode +
                             "\". This is normal. Skipping autoSplashscreen logic."
                     );
                 }

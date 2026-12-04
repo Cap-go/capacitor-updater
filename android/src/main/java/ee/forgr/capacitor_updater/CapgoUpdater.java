@@ -150,8 +150,9 @@ public class CapgoUpdater {
     public String publicKey = "";
     public String deviceID = "";
     public int timeout = 20000;
-    /** Refuse bundles whose version is below the native app version (versionBuild). Config builtinMinimum, default false. */
-    public volatile boolean builtinMinimum = false;
+    /** Refuse bundles whose version is below the native app version (versionBuild). Config builtinMinimum, default true. */
+    public volatile boolean builtinMinimum = true;
+    private String lastVersionFloorRejection;
     /**
      * Require https for every URL the updater downloads from. Config httpsOnly, default true. Mirrors
      * DownloadService.httpsOnly (the OkHttp interceptor); this field gates URLs before any network IO.
@@ -1351,18 +1352,29 @@ public class CapgoUpdater {
     }
 
     /** Parses major, minor, patch as arbitrary-precision integers; returns null when the core is not numeric. */
+    private static boolean isAsciiDigit(final char c) {
+        return c >= '0' && c <= '9';
+    }
+
     static BigInteger[] parseCoreVersionComponents(final String version) {
-        final String core = stripBuildMetadata(version);
-        if (core == null || core.isEmpty() || !Character.isDigit(core.charAt(0))) {
+        final String withoutBuild = stripBuildMetadata(version);
+        if (withoutBuild == null) {
             return null;
         }
-        final String[] tokens = core.replaceAll("\\s", "").split("\\.");
+        // Same order as iOS: drop whitespace first, so " 2.0.0" is read as 2.0.0 on both platforms.
+        final String core = withoutBuild.replaceAll("\\s", "");
+        if (core.isEmpty() || !isAsciiDigit(core.charAt(0))) {
+            return null;
+        }
+        // Cut the prerelease before splitting, so "1.2-rc.7" reads as 1.2.0, not 1.2.7.
+        final String numeric = core.split("-", 2)[0];
+        final String[] tokens = numeric.split("\\.");
         final BigInteger[] components = new BigInteger[3];
         for (int i = 0; i < 3; i++) {
             if (i < tokens.length) {
                 final String token = tokens[i];
                 int end = 0;
-                while (end < token.length() && Character.isDigit(token.charAt(end))) {
+                while (end < token.length() && isAsciiDigit(token.charAt(end))) {
                     end++;
                 }
                 if (end == 0) {
@@ -1406,14 +1418,17 @@ public class CapgoUpdater {
 
     /**
      * builtinMinimum gate: a bundle may never roll the app below its native version. Skipped (debug log) when
-     * either version string does not parse, so unversioned bundles keep working.
+     * either version string does not parse, so unversioned bundles keep working. Consecutive identical
+     * rejections report one stat per updater instance; every attempt still validates and throws.
      */
-    void requireVersionNotBelowBuiltin(final String version) throws IOException {
+    synchronized void requireVersionNotBelowBuiltin(final String version) throws IOException {
         if (!this.builtinMinimum) {
+            this.lastVersionFloorRejection = null;
             return;
         }
         final int cmp = compareCoreVersionStrings(version, this.versionBuild);
         if (cmp == Integer.MIN_VALUE) {
+            this.lastVersionFloorRejection = null;
             logBuiltinMinimumParseSkipped(version);
             return;
         }
@@ -1421,9 +1436,14 @@ public class CapgoUpdater {
         if (cmp < 0) {
             final String message = "Bundle version " + version + " is below native version " + this.versionBuild + " (builtinMinimum)";
             logger.error(message);
-            this.sendStats("version_below_native", version);
+            // Latch only a stat that will be queued, so a rejection dropped by preview or a missing stats URL
+            // is still reported once stats become available.
+            if (!message.equals(this.lastVersionFloorRejection) && this.enqueueStats("version_below_native", version, "", null, null)) {
+                this.lastVersionFloorRejection = message;
+            }
             throw new IOException(message);
         }
+        this.lastVersionFloorRejection = null;
     }
 
     /** Pre-network download gates shared by every entry point: httpsOnly and builtinMinimum. */
@@ -2371,10 +2391,14 @@ public class CapgoUpdater {
 
                 if (CryptoCipher.isValidSessionKey(sessionKey)) {
                     try {
-                        CryptoCipher.decryptFile(downloaded, publicKey, sessionKey);
-                        expectedChecksum = CryptoCipher.decryptChecksum(checksumRes, publicKey);
+                        final CryptoCipher.BundleChecksum signed = CryptoCipher.decryptBundleChecksum(checksumRes, publicKey);
+                        CryptoCipher.decryptFile(downloaded, publicKey, sessionKey, signed.ciphertext);
+                        expectedChecksum = signed.plain;
                     } catch (final Exception decryptError) {
                         // Record the integrity failure before cleanup drops the row, so the next check charges a retry.
+                        if (CryptoCipher.CIPHERTEXT_CHECKSUM_MISMATCH.equals(decryptError.getMessage())) {
+                            this.sendStats("checksum_fail");
+                        }
                         this.markIntegrityBlockedVersion(version);
                         throw decryptError;
                     }
@@ -3511,7 +3535,7 @@ public class CapgoUpdater {
         }
     }
 
-    private boolean bundleExists(final String id) {
+    boolean bundleExists(final String id) {
         if (id != null && this.isBundleBeingDeleted(id)) {
             return false;
         }
@@ -3627,6 +3651,7 @@ public class CapgoUpdater {
         return bundle != null && !bundle.isErrorStatus() && (bundle.isBuiltin() || this.bundleExists(bundle.getId()));
     }
 
+    /** Activates a stored bundle through the same version-floor checks as activation by id. */
     public Boolean set(final BundleInfo bundle) {
         return this.set(bundle.getId());
     }
@@ -3640,6 +3665,7 @@ public class CapgoUpdater {
         return true;
     }
 
+    /** Activates a stored bundle only when its version satisfies builtinMinimum; builtin reset remains available. */
     public Boolean set(final String id) {
         synchronized (deleteLock) {
             final BundleInfo newBundle = this.getBundleInfo(id);
@@ -3662,6 +3688,11 @@ public class CapgoUpdater {
             }
             logger.info("Setting next active bundle: " + id);
             if (this.bundleExists(id)) {
+                try {
+                    this.requireVersionNotBelowBuiltin(newBundle.getVersionName());
+                } catch (IOException e) {
+                    return false;
+                }
                 var currentBundleName = this.getCurrentBundle().getVersionName();
                 this.setCurrentBundle(bundle);
                 this.setBundleStatus(id, BundleStatus.PENDING);
@@ -3674,12 +3705,14 @@ public class CapgoUpdater {
         }
     }
 
+    /** Stages an installable pending bundle without mutating state when the native version floor rejects it. */
     boolean stagePendingReload(final BundleInfo bundle) {
         synchronized (deleteLock) {
             if (bundle == null || bundle.isBuiltin() || !this.bundleExists(bundle.getId())) {
                 return false;
             }
             try {
+                this.requireVersionNotBelowBuiltin(bundle.getVersionName());
                 this.setCurrentBundle(this.getBundleDirectory(bundle.getId()));
                 return true;
             } catch (IOException e) {
@@ -3716,13 +3749,30 @@ public class CapgoUpdater {
         this.sendStats("set", bundle.getVersionName(), previousBundleName);
     }
 
-    @Deprecated
-    public void autoReset() {
-        this.autoReset(this.versionCode == null ? "" : this.versionCode);
-    }
-
     public void autoReset(final String currentNativeBuildVersion) {
         this.autoReset(currentNativeBuildVersion, true);
+    }
+
+    /** Enforces the floor on the final restored startup bundle without deleting retained bundle files or metadata. */
+    void enforceStartupVersionFloor() {
+        // Same lock as set(): a headless worker that installs a compatible bundle waits for this check and fallback,
+        // so the fallback can never overwrite a bundle that became current after the read below.
+        synchronized (deleteLock) {
+            final BundleInfo currentBundle = this.getCurrentBundle();
+            if (currentBundle.isBuiltin()) {
+                return;
+            }
+            try {
+                this.requireVersionNotBelowBuiltin(currentBundle.getVersionName());
+            } catch (IOException e) {
+                logger.info("Stored startup bundle is below the native version. Falling back to builtin.");
+                // Like reset(), but a distinct queued update stays pending (its activation runs its own floor check) and
+                // downloads keep running: only an explicit reset cancels unrelated work. The reset stat is still sent.
+                this.clearNextBundleIfMatches(currentBundle.getId());
+                this.prepareBuiltinTransition();
+                this.finalizeBuiltinUpdate(currentBundle.getVersionName());
+            }
+        }
     }
 
     public void autoReset(final String currentNativeBuildVersion, final boolean resetWhenNativeVersionChanged) {
@@ -4022,6 +4072,11 @@ public class CapgoUpdater {
         }
     }
 
+    /** Whether sendStats would queue an event right now (not stopped, not previewing, stats URL set). */
+    boolean canQueueStats() {
+        return !this.statsStopped.get() && !this.previewSession && this.hasStatsUrl();
+    }
+
     private boolean hasStatsUrl() {
         final String url = this.statsUrl;
         return url != null && !url.isEmpty();
@@ -4314,16 +4369,6 @@ public class CapgoUpdater {
         final SharedPreferences.Editor editor,
         final String defaultChannelKey,
         final boolean allowSetDefaultChannel,
-        final Callback callback
-    ) {
-        this.setChannel(channel, editor, defaultChannelKey, allowSetDefaultChannel, "", callback);
-    }
-
-    public void setChannel(
-        final String channel,
-        final SharedPreferences.Editor editor,
-        final String defaultChannelKey,
-        final boolean allowSetDefaultChannel,
         final String configDefaultChannel,
         final Callback callback
     ) {
@@ -4391,13 +4436,6 @@ public class CapgoUpdater {
                 callback.callback(res);
             }
         });
-    }
-
-    /**
-     * Legacy entry point. Does not persist or clear channel state because editor and preference keys are null.
-     */
-    public void getChannel(final Callback callback) {
-        this.getChannel(callback, null, null, null, null);
     }
 
     public void getChannel(
@@ -4775,20 +4813,30 @@ public class CapgoUpdater {
         final Map<String, String> metadata,
         final Runnable onSent
     ) {
+        this.enqueueStats(action, versionName, oldVersionName, metadata, onSent);
+    }
+
+    boolean enqueueStats(
+        final String action,
+        final String versionName,
+        final String oldVersionName,
+        final Map<String, String> metadata,
+        final Runnable onSent
+    ) {
         if (statsStopped.get()) {
-            return;
+            return false;
         }
 
         if (this.previewSession) {
             if (logger != null) {
                 logger.debug("Skipping sendStats during preview session.");
             }
-            return;
+            return false;
         }
 
         String statsUrl = this.statsUrl;
         if (statsUrl == null || statsUrl.isEmpty()) {
-            return;
+            return false;
         }
 
         JSONObject json;
@@ -4806,12 +4854,12 @@ public class CapgoUpdater {
                 logger.error("Error preparing stats");
                 logger.debug("JSONException: " + e.getMessage());
             }
-            return;
+            return false;
         }
 
         synchronized (statsQueue) {
-            if (statsStopped.get()) {
-                return;
+            if (!canQueueStats()) {
+                return false;
             }
             while (statsQueue.size() >= MAX_PENDING_STATS) {
                 statsQueue.remove(0);
@@ -4819,6 +4867,7 @@ public class CapgoUpdater {
             statsQueue.add(new QueuedStatsEvent(json, onSent));
         }
         ensureStatsTimerStarted();
+        return true;
     }
 
     public void restorePendingStats() {
