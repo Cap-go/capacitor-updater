@@ -74,58 +74,10 @@ if [[ "$ACTION" != "build-for-testing" && -n "${CI:-}" && "${CAPGO_IOS_RUN_PERF:
   EXTRA_ARGS+=(-skip-testing:CapacitorUpdaterPluginTests/InstallPerfTests)
 fi
 
-# On CI, boot the simulator and wait until it reports boot finished (data migration included) before
-# xcodebuild starts the tests. Otherwise xcodebuild boots it and starts the shard right away, so the
-# tests share the 3-core runner with the simulator's first-boot work. The wait is bounded.
-wait_for_simulator_boot() {
-  local started=$SECONDS
-  xcrun simctl boot "$SIMULATOR_ID" >/dev/null 2>&1 || true
-  xcrun simctl bootstatus "$SIMULATOR_ID" -b >/dev/null 2>&1 &
-  local status_pid=$!
-  local limit="${CAPGO_IOS_BOOT_WAIT_SECONDS:-180}"
-  while kill -0 "$status_pid" 2>/dev/null; do
-    if (( SECONDS - started >= limit )); then
-      kill "$status_pid" 2>/dev/null || true
-      echo "Simulator $SIMULATOR_ID did not finish booting within ${limit}s; xcodebuild will continue the boot" >&2
-      return 0
-    fi
-    sleep 1
-  done
-  wait "$status_pid" || echo "simctl bootstatus failed for $SIMULATOR_ID; xcodebuild will continue the boot" >&2
-  echo "Simulator $SIMULATOR_ID booted in $((SECONDS - started))s (load average: $(sysctl -n vm.loadavg))"
-}
-
-# bootstatus returns while the simulator's first-boot services still saturate the runner (load average
-# about 300 on 3 cores in CI logs), which stalled the test process and timed out unrelated XCTest waits.
-# Wait, bounded, until the CPU is mostly idle for two consecutive samples before starting the tests.
-cpu_idle_percent() {
-  # The first top sample covers the time since boot; the second covers the last second.
-  top -l 2 -s 1 -n 0 2>/dev/null | awk '/CPU usage/ { idle = $(NF - 1) } END { sub(/%/, "", idle); printf "%d", idle + 0 }'
-}
-
-wait_for_runner_to_settle() {
-  local started=$SECONDS
-  local limit="${CAPGO_IOS_SETTLE_SECONDS:-45}"
-  local threshold="${CAPGO_IOS_SETTLE_IDLE_PERCENT:-60}"
-  local calm=0 idle=0
-  while (( SECONDS - started < limit )); do
-    idle="$(cpu_idle_percent)"
-    if (( idle >= threshold )); then
-      calm=$((calm + 1))
-      if (( calm >= 2 )); then
-        echo "Runner settled in $((SECONDS - started))s (CPU idle ${idle}%, load average: $(sysctl -n vm.loadavg))"
-        return 0
-      fi
-    else
-      calm=0
-    fi
-  done
-  echo "Runner still busy after ${limit}s (CPU idle ${idle}%, load average: $(sysctl -n vm.loadavg)); starting the tests anyway"
-}
-
+# Diagnostic only: the simulator's first boot keeps CI runners saturated for minutes (load average
+# 300-500 on 3 cores), longer than a 5 minute shard can wait out, so log the load the tests start under.
 if [[ "$ACTION" != "build-for-testing" && -n "${CI:-}" ]]; then
-  wait_for_simulator_boot
-  wait_for_runner_to_settle
+  echo "Load average before xcodebuild: $(sysctl -n vm.loadavg)"
 fi
 
 xcodebuild "$ACTION" \
