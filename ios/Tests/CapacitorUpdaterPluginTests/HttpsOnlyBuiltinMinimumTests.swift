@@ -19,7 +19,7 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         }
     }
 
-    private func makeUpdater(statsUrl: String = "https://stats.example.invalid") -> StatsTrackingCapgoUpdater {
+    private func makeUpdater(statsUrl: String = "captured-by-test-double") -> StatsTrackingCapgoUpdater {
         let updater = StatsTrackingCapgoUpdater()
         // Stats are captured by the overrides above; a configured URL lets the floor queue its stat.
         updater.statsUrl = statsUrl
