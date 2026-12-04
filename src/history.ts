@@ -149,6 +149,21 @@ if (isBrowser) {
       writeStored(stack, index);
     };
 
+    const finalizeRestoreNavigation = (shouldDispatchPopstate: boolean, pendingOffset: number) => {
+      if (shouldDispatchPopstate) {
+        window.dispatchEvent(new PopStateEvent('popstate'));
+        return;
+      }
+      if (pendingOffset !== 0) {
+        ignoreNextRestorePopstate = true;
+        try {
+          history.go(pendingOffset);
+        } catch {
+          ignoreNextRestorePopstate = false;
+        }
+      }
+    };
+
     const restoreHistory = () => {
       if (!featureActive || isRestoring || hasRestored) {
         return;
@@ -196,16 +211,7 @@ if (isBrowser) {
       } finally {
         isRestoring = false;
       }
-      if (shouldDispatchPopstate) {
-        window.dispatchEvent(new PopStateEvent('popstate'));
-      } else if (pendingOffset !== 0) {
-        ignoreNextRestorePopstate = true;
-        try {
-          history.go(pendingOffset);
-        } catch {
-          ignoreNextRestorePopstate = false;
-        }
-      }
+      finalizeRestoreNavigation(shouldDispatchPopstate, pendingOffset);
     };
 
     const scheduleRestore = () => {
