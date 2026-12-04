@@ -1613,6 +1613,31 @@ final class UpdateLifecycleTests: XCTestCase {
         XCTAssertEqual(updater.downloadCalls, 4)
         XCTAssertEqual(plugin.reloadCalls, reloadCallsBeforeDirect + 1)
         XCTAssertEqual(updater.nextBundleValue?.getId(), appQueuedBundle.getId())
+
+        // 5. If the app selects a bundle below the native version floor while another bundle downloads,
+        // do not preserve the unactivatable below-floor selection; queue the downloaded bundle instead.
+        let belowFloorBundle = BundleInfo(id: "bundle-below-floor", version: "1.5.0", status: .PENDING, downloaded: Date(), checksum: "bf")
+        let downloadedBundle5 = BundleInfo(id: "bundle-2e", version: "2.1.0", status: .PENDING, downloaded: Date(), checksum: "abc")
+        updater.versionBuild = "2.0.0"
+        updater.builtinMinimum = true
+        updater.bundlesById[belowFloorBundle.getId()] = belowFloorBundle
+        updater.latestResponse = latest(version: "2.1.0")
+        updater.downloadedBundleValue = downloadedBundle5
+        plugin.configureDirectUpdateModeForTesting("false")
+        updater.nextBundleValue = nil
+        updater.onDownloadTransfer = {
+            if let nextCall = CAPPluginCall(
+                callbackId: "next-below-floor-during-bg-download",
+                options: ["id": belowFloorBundle.getId()],
+                success: { _, _ in /* Expected next() success */ },
+                error: { error in XCTFail("Unexpected next error: \(error?.message ?? "unknown")") }
+            ) {
+                self.plugin.next(nextCall)
+            }
+        }
+        plugin.backgroundDownload()
+        XCTAssertEqual(updater.downloadCalls, 5)
+        XCTAssertEqual(updater.nextBundleValue?.getId(), downloadedBundle5.getId())
     }
 
     func testNativeUpdatePromptReleasesReservationAfterNonActionDismissal() throws {

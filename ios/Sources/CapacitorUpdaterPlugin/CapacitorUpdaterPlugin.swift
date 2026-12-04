@@ -2762,6 +2762,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 && !bundle.isDeleted()
                 && !bundle.isDeleting()
                 && self.implementation.canSet(bundle: bundle)
+                && (try? self.implementation.requireVersionNotBelowBuiltin(bundle.getVersionName())) != nil
         )
     }
 
