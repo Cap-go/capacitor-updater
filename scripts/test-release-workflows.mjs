@@ -1,0 +1,139 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+const root = new URL('../', import.meta.url);
+const bump = Bun.YAML.parse(readFileSync(new URL('.github/workflows/bump_version.yml', root), 'utf8'));
+const publish = Bun.YAML.parse(readFileSync(new URL('.github/workflows/build.yml', root), 'utf8'));
+const tagStep = bump.jobs['bump-version'].steps.find((step) => step.name === 'Tag existing version on versioned branches');
+const route = publish.jobs.deploy.steps.find((step) => step.id === 'route');
+const versionGuard = publish.jobs.deploy.steps.find((step) => step.name === 'Require release tag to match package version');
+const release = publish.jobs.deploy.steps.find((step) => step.id === 'create_release');
+const stablePublish = publish.jobs.deploy.steps.find((step) => step.name === 'Stage publish to npm');
+const pkg = JSON.parse(readFileSync(new URL('package.json', root), 'utf8'));
+const version = pkg.version;
+const capacitorMajor = pkg.peerDependencies['@capacitor/core'].replace(/^\D*/, '').split('.')[0];
+
+// The plugin major follows the Capacitor major it declares (9 on main, 5-8 on LTS branches). build.yml runs this
+// test before publishing, so it must accept the stable, -alpha.N and -beta.N versions the dist-tag step publishes.
+assert.match(version, /^(?:(?:0|[1-9]\d*)\.){2}(?:0|[1-9]\d*)(-(alpha|beta)\.(0|[1-9]\d*))?$/);
+assert.equal(version.split('.')[0], capacitorMajor, `package version ${version} must match the Capacitor ${capacitorMajor} peer`);
+for (const [file, declaration] of [
+  ['ios/Sources/CapacitorUpdaterPlugin/CapacitorUpdaterPlugin.swift', /private let pluginVersion: String = "([^"]+)"/],
+  ['android/src/main/java/ee/forgr/capacitor_updater/CapacitorUpdaterPlugin.java', /static final String PLUGIN_VERSION = "([^"]+)"/],
+]) {
+  assert.equal(readFileSync(new URL(file, root), 'utf8').match(declaration)?.[1], version, `${file} must match the package version`);
+}
+assert.ok(tagStep.if.includes("github.ref == 'refs/heads/v8'"));
+assert.ok(!tagStep.if.includes("github.ref == 'refs/heads/v9'"));
+assert.equal(release.with.prerelease, "${{ steps.route.outputs.prerelease == 'true' }}");
+assert.equal(release.with.make_latest, '${{ steps.route.outputs.make_latest }}');
+assert.equal(stablePublish.env.DIST_TAG, '${{ steps.route.outputs.dist_tag }}');
+assert.match(stablePublish.run, /npm stage publish --tag "\$DIST_TAG" /);
+assert.equal(publish.jobs.deploy.steps.filter((step) => /npm stage publish/.test(step.run ?? '')).length, 1, 'Exactly one npm publish step');
+assert.ok(publish.jobs.deploy.steps.indexOf(route) < publish.jobs.deploy.steps.indexOf(stablePublish));
+assert.ok(publish.jobs.deploy.steps.findIndex((step) => step.uses?.startsWith('actions/checkout@')) < publish.jobs.deploy.steps.indexOf(versionGuard));
+assert.ok(publish.jobs.deploy.steps.indexOf(versionGuard) < publish.jobs.deploy.steps.findIndex((step) => step.id === 'install_code'));
+
+const fixture = mkdtempSync(path.join(os.tmpdir(), 'capgo-release-test-'));
+try {
+  /** Run a workflow boundary in an isolated repository without remotes or publishing credentials. */
+  function run(command, args, extraEnv = {}) {
+    return spawnSync(command, args, {
+      cwd: fixture,
+      // Resolve git and bash from PATH (Git for Windows provides both); Windows also needs its system root to spawn.
+      env: {
+        PATH: process.env.PATH ?? process.env.Path,
+        ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+        ...extraEnv,
+      },
+      encoding: 'utf8',
+      timeout: 5000,
+    });
+  }
+  /** Use real Git refs so tag creation and repeat execution are checked end to end. */
+  function git(...args) {
+    const result = run('git', args);
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  }
+  git('init', '--quiet');
+  git('config', 'user.name', 'Release test');
+  git('config', 'user.email', 'release-test@example.invalid');
+  writeFileSync(path.join(fixture, 'fixture.txt'), 'release fixture\n');
+  git('add', 'fixture.txt');
+  git('commit', '--quiet', '-m', 'feat!: migration must release the declared version');
+  const head = git('rev-parse', 'HEAD');
+
+  for (const candidate of ['8.54.3', '8.55.0', '8.60.12']) {
+    writeFileSync(path.join(fixture, 'package.json'), JSON.stringify({ version: candidate }));
+    const env = { GITHUB_REF: 'refs/heads/v8', GITHUB_SHA: head };
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const result = run('bash', ['-c', tagStep.run], env);
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(git('rev-parse', `refs/tags/${candidate}`), head);
+      assert.equal(JSON.parse(readFileSync(path.join(fixture, 'package.json'), 'utf8')).version, candidate);
+    }
+    for (const tag of [candidate, `v${candidate}`]) {
+      const versionResult = run('bash', ['-c', versionGuard.run], { GITHUB_REF_NAME: tag });
+      assert.equal(versionResult.status, 0, versionResult.stderr);
+    }
+  }
+  const tags = git('tag', '--list');
+  for (const [tag, declared] of [
+    ['9.0.1', '9.0.0'],
+    ['v9.0.1', '9.0.0'],
+    ['9.0.0', '9.0.1'],
+    ['9.0.0', '9.0.0-beta.0'],
+    ['9.0.0', '8.49.0'],
+  ]) {
+    writeFileSync(path.join(fixture, 'package.json'), JSON.stringify({ version: declared }));
+    const result = run('bash', ['-c', versionGuard.run], { GITHUB_REF_NAME: tag });
+    assert.equal(result.status, 1, `${tag} must reject package version ${declared}`);
+    assert.ok(result.stdout.includes(`package.json declares ${declared}`));
+    assert.equal(JSON.parse(readFileSync(path.join(fixture, 'package.json'), 'utf8')).version, declared);
+    assert.equal(git('tag', '--list'), tags, 'Mismatched releases must not change tags');
+  }
+  /** Run the dist-tag step and read the outputs it writes. */
+  function routeFor(tag) {
+    const output = path.join(fixture, 'route-output');
+    writeFileSync(output, '');
+    const result = run('bash', ['-c', route.run], { GITHUB_REF_NAME: tag, GITHUB_OUTPUT: output });
+    return { status: result.status, outputs: Object.fromEntries(readFileSync(output, 'utf8').trim().split('\n').filter(Boolean).map((line) => line.split('='))) };
+  }
+  for (const [tag, dist_tag, make_latest, prerelease] of [
+    ['9.0.0', 'latest', 'true', 'false'],
+    ['v9.0.1', 'latest', 'true', 'false'],
+    ['9.12.3', 'latest', 'true', 'false'],
+    ['10.0.0', 'latest', 'true', 'false'],
+    ['9.1.0-alpha.1', 'next', 'false', 'true'],
+    ['9.1.0-beta.0', 'beta', 'false', 'true'],
+    ['8.54.3', 'lts-v8', 'false', 'false'],
+    ['v8.54.3', 'lts-v8', 'false', 'false'],
+    ['7.54.3', 'lts-v7', 'false', 'false'],
+    ['6.53.1', 'lts-v6', 'false', 'false'],
+    ['5.51.24', 'lts-v5', 'false', 'false'],
+  ]) {
+    const { status, outputs } = routeFor(tag);
+    assert.equal(status, 0, tag);
+    assert.deepEqual(outputs, { dist_tag, make_latest, prerelease }, tag);
+  }
+  for (const tag of ['4.43.6', '8.55.0-beta.0', '7.54.0-alpha.1', '9.0.0-rc.1', '9.00.0', '9.1000.0.1', 'unexpected/9.0.0', 'latest']) {
+    assert.equal(routeFor(tag).status, 1, `${tag} must not publish`);
+  }
+  for (const [ref, candidate] of [['refs/heads/v8', '9.0.0'], ['refs/heads/v8', '7.54.3'], ['refs/heads/v7', '8.54.3']]) {
+    writeFileSync(path.join(fixture, 'package.json'), JSON.stringify({ version: candidate }));
+    assert.equal(run('bash', ['-c', tagStep.run], { GITHUB_REF: ref }).status, 1, `${ref} must not tag ${candidate}`);
+    assert.equal(git('tag', '--list'), tags, 'Rejected releases must not create tags');
+  }
+  assert.equal(git('rev-parse', 'HEAD'), head, 'Release tagging must not bump the declared version');
+  writeFileSync(path.join(fixture, 'package.json'), JSON.stringify({ version: '8.54.3' }));
+  git('commit', '--allow-empty', '-m', 'fix: later LTS change without a version bump');
+  const staleVersion = run('bash', ['-c', tagStep.run], { GITHUB_REF: 'refs/heads/v8', GITHUB_SHA: git('rev-parse', 'HEAD') });
+  assert.equal(staleVersion.status, 1, 'a later v8 change must not silently reuse the release tag');
+  console.log('Release regressions passed: exact/idempotent LTS tags, tag/package mismatches, npm dist-tag routing (latest, next, beta, lts-vN), refused tags, native metadata, and GitHub release flags.');
+} finally {
+  rmSync(fixture, { recursive: true, force: true });
+}

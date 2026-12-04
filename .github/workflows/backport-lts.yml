@@ -22,6 +22,7 @@ on:
           - v5
           - v6
           - v7
+          - v8
 
 jobs:
   matrix:
@@ -38,7 +39,7 @@ jobs:
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ github.event.inputs.branch }}" != "all" ] && [ -n "${{ github.event.inputs.branch }}" ]; then
             echo 'branches=["${{ github.event.inputs.branch }}"]' >> "$GITHUB_OUTPUT"
           else
-            echo 'branches=["v5","v6","v7"]' >> "$GITHUB_OUTPUT"
+            echo 'branches=["v5","v6","v7","v8"]' >> "$GITHUB_OUTPUT"
           fi
 
   backport:

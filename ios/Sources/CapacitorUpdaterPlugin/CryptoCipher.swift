@@ -31,38 +31,51 @@ public struct CryptoCipher {
         return str.unicodeScalars.allSatisfy { hexCharacterSet.contains($0) }
     }
 
-    public static func decryptChecksum(checksum: String, publicKey: String) throws -> String {
+    /// Plaintext and ciphertext SHA-256 digests recovered from a signed bundle checksum, as lowercase hex.
+    public struct BundleChecksum {
+        /// SHA-256 of the decrypted bundle or file, compared after decryption.
+        public let plain: String
+        /// SHA-256 of the encrypted bytes as served, checked before decryption. `nil` without a public key.
+        public let ciphertext: String?
+    }
+
+    /// Size of the signed checksum payload: SHA-256 of the plaintext followed by SHA-256 of the ciphertext.
+    static let signedChecksumPayloadBytes = 64
+
+    /// Thrown when encrypted bytes do not match the signed ciphertext checksum. Nothing was decrypted.
+    enum CiphertextChecksumError: Error, LocalizedError {
+        case missing
+        case mismatch
+
+        var errorDescription: String? {
+            switch self {
+            case .missing:
+                return "Encrypted bundle has no signed ciphertext checksum. Re-upload the bundle with a current Capgo CLI."
+            case .mismatch:
+                return "Checksum verification failed: encrypted bytes do not match the signed checksum"
+            }
+        }
+    }
+
+    /// Decrypts the RSA encrypted bundle checksum. Since 9.0.0 the signed payload is 64 bytes: the SHA-256 of the
+    /// plaintext followed by the SHA-256 of the encrypted bytes (Capgo CLI "V4" checksum). Returns `checksum` as the
+    /// plain digest when no public key is configured. Throws for anything that is not an even-length hex string of
+    /// 256 bytes signed with the matching private key, and for the 32-byte payload of older CLIs.
+    public static func decryptBundleChecksum(checksum: String, publicKey: String) throws -> BundleChecksum {
         if publicKey.isEmpty {
             logger.info("No encryption set (public key) ignored")
-            return checksum
+            return BundleChecksum(plain: checksum, ciphertext: nil)
         }
         do {
-            // Determine if input is hex or base64 encoded
-            // Hex strings only contain 0-9 and a-f, while base64 contains other characters
-            let checksumBytes: Data
-            let detectedFormat: String
-            if isHexString(checksum) {
-                // Hex encoded (new format from CLI for plugin versions >= 5.30.0, 6.30.0, 7.30.0)
-                guard let hexData = hexStringToData(checksum) else {
-                    logger.error("Cannot decode checksum as hex")
-                    logger.debug("Checksum value: \(checksum)")
-                    throw CustomError.cannotDecode
-                }
-                checksumBytes = hexData
-                detectedFormat = "hex"
-            } else {
-                // TODO: remove backwards compatibility
-                // Base64 encoded (old format for backwards compatibility)
-                guard let base64Data = Data(base64Encoded: checksum) else {
-                    logger.error("Cannot decode checksum as base64")
-                    logger.debug("Checksum value: \(checksum)")
-                    throw CustomError.cannotDecode
-                }
-                checksumBytes = base64Data
-                detectedFormat = "base64"
+            // The encrypted checksum is hex encoded. The base64 format of CLI uploads made for plugin
+            // versions older than 5.30.0 / 6.30.0 / 7.30.0 is no longer accepted since 9.0.0.
+            // An odd length is rejected too: hexStringToData would silently drop the last digit.
+            guard checksum.count.isMultiple(of: 2), isHexString(checksum), let checksumBytes = hexStringToData(checksum) else {
+                logger.error("Cannot decode checksum as hex. Re-upload the bundle with a current Capgo CLI.")
+                logger.debug("Checksum value: \(checksum)")
+                throw CustomError.cannotDecode
             }
-            // swiftlint:disable:next line_length
-            logger.debug("Received checksum format: \(detectedFormat) (length: \(checksum.count) chars, \(checksumBytes.count) bytes)")
+            logger.debug("Received checksum format: hex (length: \(checksum.count) chars, \(checksumBytes.count) bytes)")
 
             if checksumBytes.isEmpty {
                 logger.error("Decoded checksum is empty")
@@ -87,24 +100,15 @@ public struct CryptoCipher {
                 throw NSError(domain: "Failed to decrypt session key data", code: 2, userInfo: nil)
             }
 
-            // Return as hex string to match calcChecksum output format
-            let result = decryptedChecksum.map { String(format: "%02x", $0) }.joined()
-
-            // Detect checksum algorithm based on length
-            let detectedAlgorithm: String
-            if decryptedChecksum.count == 32 {
-                detectedAlgorithm = "SHA-256"
-            } else if decryptedChecksum.count == 4 {
-                detectedAlgorithm = "CRC32 (deprecated)"
-                logger.error("CRC32 checksum detected - deprecated algorithm")
-            } else {
-                detectedAlgorithm = "unknown (\(decryptedChecksum.count) bytes)"
-                logger.error("Unknown checksum algorithm detected")
-                logger.debug("Byte count: \(decryptedChecksum.count), Expected: 32 (SHA-256)")
+            guard decryptedChecksum.count == signedChecksumPayloadBytes else {
+                logger.error("Signed checksum has no ciphertext digest. Re-upload the bundle with a Capgo CLI that supports updater 9.")
+                logger.debug("Decrypted checksum bytes: \(decryptedChecksum.count), expected: \(signedChecksumPayloadBytes)")
+                throw CustomError.cannotDecode
             }
-            // swiftlint:disable:next line_length
-            logger.debug("Decrypted checksum: \(detectedAlgorithm) hex format (length: \(result.count) chars, \(decryptedChecksum.count) bytes)")
-            return result
+
+            let hex = decryptedChecksum.map { String(format: "%02x", $0) }.joined()
+            logger.debug("Decrypted checksum: SHA-256 of plaintext and ciphertext (64 bytes)")
+            return BundleChecksum(plain: String(hex.prefix(64)), ciphertext: String(hex.suffix(64)))
         } catch {
             logger.error("Checksum decryption failed")
             logger.debug("Error: \(error.localizedDescription)")
@@ -112,9 +116,28 @@ public struct CryptoCipher {
         }
     }
 
+    /// Returns the SHA-256 of the plaintext from the signed bundle checksum, or `checksum` unchanged when no public
+    /// key is configured. See `decryptBundleChecksum(checksum:publicKey:)`.
+    public static func decryptChecksum(checksum: String, publicKey: String) throws -> String {
+        try decryptBundleChecksum(checksum: checksum, publicKey: publicKey).plain
+    }
+
+    /// Rejects `filePath` unless its SHA-256 equals the signed ciphertext checksum. Runs before decryption, so
+    /// CBC padding is only ever checked on signed ciphertext.
+    static func verifyCiphertextChecksum(filePath: URL, expectedCiphertextSha256: String?) throws {
+        guard let expected = expectedCiphertextSha256, expected.count == 64, isHexString(expected) else {
+            throw CiphertextChecksumError.missing
+        }
+        let actual = try calcChecksumOrThrow(filePath: filePath)
+        if actual.lowercased() != expected.lowercased() {
+            logger.error("Encrypted file checksum mismatch, refusing to decrypt")
+            logger.debug("Expected: \(expected), Got: \(actual)")
+            throw CiphertextChecksumError.mismatch
+        }
+    }
+
     /// Detect checksum algorithm based on hex string length.
-    /// SHA-256 = 64 hex chars (32 bytes)
-    /// CRC32 = 8 hex chars (4 bytes)
+    /// SHA-256 = 64 hex chars (32 bytes). It is the only supported algorithm.
     public static func detectChecksumAlgorithm(_ hexChecksum: String) -> String {
         if hexChecksum.isEmpty {
             return "empty"
@@ -122,20 +145,16 @@ public struct CryptoCipher {
         let len = hexChecksum.count
         if len == 64 {
             return "SHA-256"
-        } else if len == 8 {
-            return "CRC32 (deprecated)"
         } else {
             return "unknown (\(len) hex chars)"
         }
     }
 
-    /// Log checksum info and warn if deprecated algorithm detected.
+    /// Log checksum info and warn if the checksum is not SHA-256.
     public static func logChecksumInfo(label: String, hexChecksum: String) {
         let algorithm = detectChecksumAlgorithm(hexChecksum)
         logger.debug("\(label): \(algorithm) hex format (length: \(hexChecksum.count) chars)")
-        if algorithm.contains("CRC32") {
-            logger.error("CRC32 checksum detected - deprecated algorithm")
-        } else if algorithm.contains("unknown") {
+        if algorithm.contains("unknown") {
             logger.error("Unknown checksum algorithm detected")
             logger.debug("Char count: \(hexChecksum.count), Expected: 64 (SHA-256)")
         }
@@ -215,12 +234,24 @@ public struct CryptoCipher {
         return sessionKeyParts.count == 2 && !sessionKeyParts[0].isEmpty && !sessionKeyParts[1].isEmpty
     }
 
-    public static func decryptFile(filePath: URL, publicKey: String, sessionKey: String, version: String) throws {
+    static func validateDecryptionKey(publicKey: String, sessionKey: String) throws {
+        guard !publicKey.isEmpty else {
+            return
+        }
+        _ = try prepareDecryptionKey(publicKey: publicKey, sessionKey: sessionKey)
+    }
+
+    /// Decrypts `filePath` in place. `expectedCiphertextSha256` is `BundleChecksum.ciphertext`: the file is hashed
+    /// and rejected before any AES work when it does not match.
+    public static func decryptFile(
+        filePath: URL, publicKey: String, sessionKey: String, version _: String, expectedCiphertextSha256: String?
+    ) throws {
         if publicKey.isEmpty || !isValidSessionKey(sessionKey) {
             logger.info("Encryption not set, no public key or session, ignored")
             return
         }
-        try DecryptionSession(publicKey: publicKey, sessionKey: sessionKey).decryptFile(filePath: filePath)
+        try DecryptionSession(publicKey: publicKey, sessionKey: sessionKey)
+            .decryptFile(filePath: filePath, expectedCiphertextSha256: expectedCiphertextSha256)
     }
 
     // Scoped to one manifest. Key material is immutable; CBC state stays local to each file.
@@ -248,11 +279,13 @@ public struct CryptoCipher {
             !publicKey.isEmpty
         }
 
-        func decryptFile(filePath: URL) throws {
+        func decryptFile(filePath: URL, expectedCiphertextSha256: String?) throws {
             guard isEncrypted else {
                 CryptoCipher.logger.info("Encryption not set, no public key or session, ignored")
                 return
             }
+            // Authenticate the encrypted bytes first: tampered ciphertext never reaches the cipher.
+            try CryptoCipher.verifyCiphertextChecksum(filePath: filePath, expectedCiphertextSha256: expectedCiphertextSha256)
             try CryptoCipher.decryptPreparedFile(filePath: filePath, aesPrivateKey: key())
         }
     }

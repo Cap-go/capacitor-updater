@@ -29,6 +29,12 @@ import UIKit
     private static let emptySha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     private let deletePaceSeconds: TimeInterval = 0.075
     private let deleteLock = NSLock()
+    /// Guards every write of the stored next bundle so a compare-and-clear cannot drop a concurrent `next(B)`.
+    private let nextBundleLock = NSRecursiveLock()
+    private static let retryAccountingLock = NSLock()
+    private let decryptFailureLock = NSLock()
+    /// Bundle IDs whose current manifest attempt hit a file decryption failure (attempt-local classification).
+    private var decryptFailedBundleIds = Set<String>()
 
     // Add this line to declare cacheFolder
     private let cacheFolder: URL = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!.appendingPathComponent("capgo_downloads")
@@ -54,8 +60,10 @@ import UIKit
     public var httpsOnly: Bool = true {
         didSet { redirectPolicy.httpsOnly = httpsOnly }
     }
-    /// When true a bundle whose version is lower than the native app version is refused. Config `builtinMinimum`.
-    public var builtinMinimum: Bool = false
+    /// When true (default) a bundle whose version is lower than the native app version is refused. Config `builtinMinimum`.
+    public var builtinMinimum: Bool = true
+    private let versionFloorRejectionLock = NSLock()
+    private var lastVersionFloorRejection: String?
     /// Error raised when `httpsOnly` is set and a URL is not https.
     public static func httpsOnlyError(_ url: URL) -> NSError {
         return NSError(
@@ -224,6 +232,8 @@ import UIKit
         let fileName: String
         let downloadUrl: String
         let finalFileHash: String
+        /// SHA-256 of the encrypted bytes from the signed file_hash; `nil` for unencrypted manifests.
+        let ciphertextHash: String?
         let isBrotli: Bool
         let destFileName: String
         let destFilePath: URL
@@ -341,16 +351,21 @@ import UIKit
     /// Runs a data task and reports `(data, response, error)` like Alamofire's `responseData` did:
     /// `data` is nil when no bytes were received, transport errors are wrapped, and an empty body is an error
     /// unless the status code is 204/205 (or the request is HEAD).
+    /// `completionQueue` nil runs `completion` inline on the session delegate queue (or the caller, for a scheme error).
     @discardableResult
     private func startDataTask(
         _ request: URLRequest,
-        completionQueue: DispatchQueue,
+        completionQueue: DispatchQueue?,
         completion: @escaping (Data?, HTTPURLResponse?, Error?) -> Void
     ) -> URLSessionDataTask {
         if let schemeError = checkAllowedScheme(request.url) {
             // Never resumed: the session will not call back, so the completion runs exactly once.
             let idle = self.urlSession.dataTask(with: request) { _, _, _ in }
-            completionQueue.async {
+            if let completionQueue {
+                completionQueue.async {
+                    completion(nil, nil, schemeError)
+                }
+            } else {
                 completion(nil, nil, schemeError)
             }
             return idle
@@ -370,7 +385,11 @@ import UIKit
             } else {
                 resultError = Self.emptyResponseError(data: body, response: httpResponse, method: request.httpMethod)
             }
-            completionQueue.async {
+            if let completionQueue {
+                completionQueue.async {
+                    completion(body, httpResponse, resultError)
+                }
+            } else {
                 completion(body, httpResponse, resultError)
             }
         }
@@ -412,16 +431,42 @@ import UIKit
             }
         }
     }
-    /// Completion hop for callers that block on a semaphore until the response arrives. It runs at the
-    /// waiting thread's QoS: a fixed utility hop queues behind busier higher QoS work while a user initiated
-    /// caller waits on it, because a semaphore does not donate priority (Xcode flags it as a priority inversion).
-    func networkResponseQueue() -> DispatchQueue {
-        let callerClass = DispatchQoS.QoSClass(rawValue: qos_class_self()) ?? .unspecified
-        let qosClass: DispatchQoS.QoSClass = callerClass == .unspecified ? .utility : callerClass
-        return DispatchQueue(
-            label: "ee.forgr.capacitor-updater.network-response",
-            qos: DispatchQoS(qosClass: qosClass, relativePriority: 0)
-        )
+    /// Result slot shared by a blocking request and its URLSession completion handler.
+    ///
+    /// The completion stores the result and signals the waiter directly on the session delegate queue. Hopping
+    /// through a low-QoS queue first is a priority inversion: a semaphore does not donate the blocked caller's
+    /// priority, so under CPU pressure the hop could be starved for seconds after the bytes arrived and trip
+    /// the request timeout even though the server already answered.
+    private final class BlockingResult<Value> {
+        private let lock = NSLock()
+        private let semaphore = DispatchSemaphore(value: 0)
+        private var stored: Value?
+
+        func complete(_ value: Value) {
+            lock.lock()
+            let first = stored == nil
+            if first {
+                stored = value
+            }
+            lock.unlock()
+            if first {
+                semaphore.signal()
+            }
+        }
+
+        /// Returns the stored value, or nil when `timeout` elapsed first.
+        func wait(timeout: TimeInterval) -> Value? {
+            guard semaphore.wait(timeout: .now() + timeout) == .success else {
+                return nil
+            }
+            lock.lock()
+            defer { lock.unlock() }
+            return stored
+        }
+
+        deinit {
+            // SwiftLint required_deinit; no owned resources to release.
+        }
     }
 
     public var notifyDownloadRaw: (String, Int, Bool, BundleInfo?) -> Void = { _, _, _, _  in }
@@ -475,22 +520,15 @@ import UIKit
 
     func performRequest(_ request: URLRequest, label: String) -> RequestResult {
         let waitTimeout = max(self.timeout + 5, 10)
-        let semaphore = DispatchSemaphore(value: 0)
-        var responseData: Data?
-        var httpResponse: HTTPURLResponse?
-        var requestError: Error?
-        let responseQueue = self.networkResponseQueue()
-        let dataTask = self.startDataTask(request, completionQueue: responseQueue) { data, response, error in
-            responseData = data
-            httpResponse = response
-            requestError = error
-            semaphore.signal()
+        let outcome = BlockingResult<(data: Data?, response: HTTPURLResponse?, error: Error?)>()
+        let dataTask = self.startDataTask(request, completionQueue: nil) { data, response, error in
+            outcome.complete((data, response, error))
         }
 
-        if semaphore.wait(timeout: .now() + waitTimeout) == .timedOut {
+        guard let (responseData, httpResponse, requestError) = outcome.wait(timeout: waitTimeout) else {
             dataTask.cancel()
             logger.error("\(label) timed out after \(Int(waitTimeout))s")
-            return RequestResult(data: responseData, response: httpResponse, error: requestError, timedOut: true)
+            return RequestResult(data: nil, response: nil, error: nil, timedOut: true)
         }
 
         // URLSession can report its own timeout (NSURLErrorTimedOut) before the semaphore deadline.
@@ -531,13 +569,8 @@ import UIKit
             return DownloadRequestResult(fileURL: nil, response: nil, error: schemeError, timedOut: false)
         }
         let waitTimeout = max(self.timeout + 5, 10)
-        let semaphore = DispatchSemaphore(value: 0)
-        var tempFileURL: URL?
-        var httpResponse: HTTPURLResponse?
-        var requestError: Error?
-        var interruptedResumeData: Data?
+        let outcome = BlockingResult<DownloadRequestResult>()
         let temporaryDownloadURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        let responseQueue = self.networkResponseQueue()
         let completion: (URL?, URLResponse?, Error?) -> Void = { location, response, error in
             // URLSession deletes `location` once this handler returns, so move it synchronously here.
             var movedFileURL: URL?
@@ -561,14 +594,10 @@ import UIKit
                     resultError = NetworkError.downloadedFileMoveFailed(error, source: location, destination: temporaryDownloadURL)
                 }
             }
-            let taskResponse = response as? HTTPURLResponse
-            responseQueue.async {
-                tempFileURL = movedFileURL
-                httpResponse = taskResponse
-                requestError = resultError
-                interruptedResumeData = resultResumeData
-                semaphore.signal()
-            }
+            outcome.complete(DownloadRequestResult(
+                fileURL: movedFileURL, response: response as? HTTPURLResponse, error: resultError,
+                timedOut: false, resumeData: resultResumeData
+            ))
         }
         // Plain http keeps exactly the previous path: no HTTP/3 hint and no metrics delegate.
         let secureDownload = Self.isHTTPS(request.url)
@@ -623,27 +652,28 @@ import UIKit
         }
         downloadTask.resume()
 
-        if semaphore.wait(timeout: .now() + waitTimeout) == .timedOut {
+        guard let completed = outcome.wait(timeout: waitTimeout) else {
             downloadTask.cancel()
             logger.error("\(label) timed out after \(Int(waitTimeout))s")
             return DownloadRequestResult(
-                fileURL: existingDownloadFileURL(tempFileURL, fallback: temporaryDownloadURL),
-                response: httpResponse,
-                error: requestError,
+                fileURL: existingDownloadFileURL(nil, fallback: temporaryDownloadURL),
+                response: nil,
+                error: nil,
                 timedOut: true
             )
         }
 
-        if isTimedOutError(requestError) {
+        let timedOut = isTimedOutError(completed.error)
+        if timedOut {
             logger.error("\(label) timed out after \(Int(waitTimeout))s")
         }
 
         return DownloadRequestResult(
-            fileURL: existingDownloadFileURL(tempFileURL, fallback: temporaryDownloadURL),
-            response: httpResponse,
-            error: requestError,
-            timedOut: isTimedOutError(requestError),
-            resumeData: interruptedResumeData
+            fileURL: existingDownloadFileURL(completed.fileURL, fallback: temporaryDownloadURL),
+            response: completed.response,
+            error: completed.error,
+            timedOut: timedOut,
+            resumeData: completed.resumeData
         )
     }
 
@@ -801,30 +831,48 @@ import UIKit
 
     /// `builtinMinimum`: refuse any bundle version lower than the native app version (`versionBuild`).
     /// Versions that do not parse as semver skip the check so odd native version strings never block updates.
+    /// Consecutive identical rejections report one stat per updater instance; every attempt still validates and throws.
     func requireVersionNotBelowBuiltin(_ version: String) throws {
         guard self.builtinMinimum else {
-            return
-        }
-        // Build metadata (+...) never takes part in ordering, and may contain dots the parser rejects.
-        let bundleCore = String(version.split(separator: "+", maxSplits: 1).first ?? "")
-        let nativeCore = String(self.versionBuild.split(separator: "+", maxSplits: 1).first ?? "")
-        guard let parsedBundle = try? CapgoSemanticVersion(bundleCore),
-              let parsedNative = try? CapgoSemanticVersion(nativeCore) else {
-            logger?.debug("builtinMinimum skipped: cannot parse bundle version \(version) or native version \(self.versionBuild)")
+            _ = self.recordVersionFloorRejection(nil)
             return
         }
         // Only major.minor.patch matter: a prerelease bundle at the native version is not a rollback.
-        let bundleVersion = CapgoSemanticVersion(major: parsedBundle.major, minor: parsedBundle.minor, patch: parsedBundle.patch)
-        let nativeVersion = CapgoSemanticVersion(major: parsedNative.major, minor: parsedNative.minor, patch: parsedNative.patch)
-        if bundleVersion < nativeVersion {
-            logger?.error("Bundle version \(version) is below native version \(self.versionBuild) (builtinMinimum)")
-            self.sendStats(action: "version_below_native", versionName: version)
+        // Components are compared without an Int limit, like Android.
+        guard let order = CapgoSemanticVersion.compareNumericCore(version, self.versionBuild) else {
+            _ = self.recordVersionFloorRejection(nil)
+            logger?.debug("builtinMinimum skipped: cannot parse bundle version \(version) or native version \(self.versionBuild)")
+            return
+        }
+        if order == .orderedAscending {
+            let message = "Bundle version \(version) is below native version \(self.versionBuild) (builtinMinimum)"
+            logger?.error(message)
+            // Latch only a stat that will be queued, so a rejection dropped by preview or a missing stats URL
+            // is still reported once stats become available.
+            if self.canQueueStats() && self.recordVersionFloorRejection(message) {
+                self.sendStats(action: "version_below_native", versionName: version)
+            }
             throw NSError(
                 domain: "CapgoUpdater",
                 code: 8,
-                userInfo: [NSLocalizedDescriptionKey: "Bundle version \(version) is below native version \(self.versionBuild) (builtinMinimum)"]
+                userInfo: [NSLocalizedDescriptionKey: message]
             )
         }
+        _ = self.recordVersionFloorRejection(nil)
+    }
+
+    /// Whether `sendStats` would queue an event right now (not stopped, not previewing, stats URL set).
+    func canQueueStats() -> Bool {
+        return !statsStopped && !previewSession && !statsUrl.isEmpty
+    }
+
+    /// Records the latest rejection atomically and returns whether it needs a stat. Nil clears the last rejection.
+    private func recordVersionFloorRejection(_ message: String?) -> Bool {
+        versionFloorRejectionLock.lock()
+        defer { versionFloorRejectionLock.unlock() }
+        let shouldReport = message != nil && lastVersionFloorRejection != message
+        lastVersionFloorRejection = message
+        return shouldReport
     }
 
     public func setPublicKey(_ publicKey: String) {
@@ -881,6 +929,11 @@ import UIKit
      * Matches Android behavior: 2x safety margin, throws "insufficient_disk_space"
      * - Parameter estimatedSize: The estimated size of the download in bytes. Defaults to 50MB.
      */
+    /// 100KB per file, minimum 50MB.
+    static func manifestDiskEstimate(fileCount: Int) -> Int64 {
+        Int64(max(fileCount * 100 * 1024, 50 * 1024 * 1024))
+    }
+
     private func checkDiskSpace(estimatedSize: Int64 = 50 * 1024 * 1024) throws {
         let fileManager = FileManager.default
         guard let documentDirectory = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first else {
@@ -1934,6 +1987,27 @@ import UIKit
     }
 
     public func downloadManifest(manifest: [ManifestEntry], version: String, sessionKey: String, link: String? = nil, comment: String? = nil) throws -> BundleInfo {
+        return try self.downloadManifestWithTransferHook(
+            manifest: manifest,
+            version: version,
+            sessionKey: sessionKey,
+            link: link,
+            comment: comment,
+            beforeTransfer: nil
+        )
+    }
+
+    /// `beforeTransfer` runs once every admission check and entry validation has passed, right before the first
+    /// file operation is submitted; throwing from it aborts the attempt without starting a transfer.
+    /// A distinct name (not an overload) keeps bare references to `downloadManifest` unambiguous.
+    public func downloadManifestWithTransferHook(
+        manifest: [ManifestEntry],
+        version: String,
+        sessionKey: String,
+        link: String?,
+        comment: String?,
+        beforeTransfer: (() throws -> Void)?
+    ) throws -> BundleInfo {
         let id = self.randomString(length: 10)
         let totalFiles = manifest.count
 
@@ -1942,6 +2016,10 @@ import UIKit
         var completedFiles = 0
         var lastProgressPercent = -1
         let hasError = AtomicBool(initialValue: false)
+        let hasChecksumError = AtomicBool(initialValue: false)
+        // Classify this attempt on its own: a block left by an earlier (or concurrent) attempt must not turn a
+        // connection loss into an integrity failure. File decryption failures are recorded per bundle ID.
+        self.takeDecryptFailure(bundleId: id)
         var downloadError: Error?
         var firstFile: String?
         var failedFiles = 0
@@ -1995,8 +2073,7 @@ import UIKit
             destFolder = try self.getBundleDirectory(id: id)
 
             // Check disk space before starting manifest download (estimate 100KB per file, minimum 50MB)
-            let estimatedSize = Int64(max(manifest.count * 100 * 1024, 50 * 1024 * 1024))
-            try checkDiskSpace(estimatedSize: estimatedSize)
+            try checkDiskSpace(estimatedSize: Self.manifestDiskEstimate(fileCount: manifest.count))
 
             try FileManager.default.createDirectory(at: cacheFolder, withIntermediateDirectories: true, attributes: nil)
             cleanupOldManifestPartials()
@@ -2005,7 +2082,6 @@ import UIKit
             reportFailure(error)
             throw error
         }
-
         // Create and save BundleInfo before starting the download process
         let bundleInfo = BundleInfo(id: id, version: version, status: BundleStatus.DOWNLOADING, downloaded: Date(), checksum: "", link: link, comment: comment)
         self.saveBundleInfo(id: id, bundle: bundleInfo)
@@ -2049,6 +2125,7 @@ import UIKit
                 continue
             }
             var fileHash = entryFileHash
+            var ciphertextHash: String?
 
             // Decrypt checksum if needed (done before creating operation)
             if !self.publicKey.isEmpty {
@@ -2064,7 +2141,9 @@ import UIKit
                     continue
                 }
                 do {
-                    fileHash = try CryptoCipher.decryptChecksum(checksum: fileHash, publicKey: self.publicKey)
+                    let signed = try CryptoCipher.decryptBundleChecksum(checksum: fileHash, publicKey: self.publicKey)
+                    fileHash = signed.plain
+                    ciphertextHash = signed.ciphertext
                 } catch {
                     recordInvalidEntry(error, entry.file_name)
                     logger.error("Checksum decryption failed")
@@ -2115,6 +2194,7 @@ import UIKit
                     fileName: fileName,
                     downloadUrl: downloadUrl,
                     finalFileHash: finalFileHash,
+                    ciphertextHash: ciphertextHash,
                     isBrotli: isBrotli,
                     destFileName: destFileName,
                     destFilePath: destFilePath,
@@ -2132,14 +2212,19 @@ import UIKit
                 userInfo: [NSLocalizedDescriptionKey: "Manifest download failed due to invalid or missing entries"]
             )
             let errorBundle = bundleInfo.setStatus(status: BundleStatus.ERROR.storedValue)
+            // Invalid entries (bad path, undecryptable checksum) fail before any transfer: an artifact
+            // problem, not an interruption, so it uses the integrity retry budget.
+            self.markIntegrityBlockedVersion(version: version)
+            // An automatic replacement of an invalid manifest still spends a retry slot (a refusal at the cap ends
+            // the same way), so repeated invalid offers of this version stay bounded by the retry budget.
+            try? beforeTransfer?()
             self.saveBundleInfo(id: id, bundle: errorBundle)
             removePartialManifestBundleDirectory(destFolder)
             reportFailure(resolvedError)
             throw resolvedError
         }
 
-        var operations: [Operation] = []
-
+        // Prepare every parent directory first: a failure here submits no file operation and charges no retry.
         for task in tasks {
             do {
                 try FileManager.default.createDirectory(
@@ -2149,6 +2234,7 @@ import UIKit
                 )
             } catch {
                 let errorBundle = bundleInfo.setStatus(status: BundleStatus.ERROR.storedValue)
+                self.markInterruptedDownloadBundle(bundleId: id)
                 self.saveBundleInfo(id: id, bundle: errorBundle)
                 removePartialManifestBundleDirectory(destFolder)
                 self.notifyDownload(id: id, percent: 0, bundle: errorBundle)
@@ -2156,7 +2242,21 @@ import UIKit
                 reportFailure(error)
                 throw error
             }
+        }
 
+        // Every entry is valid and the destination is prepared: admit the transfer (an automatic retry is charged
+        // here), right before the first file operation. A refusal leaves no record behind and starts no operation.
+        do {
+            try beforeTransfer?()
+        } catch {
+            self.saveBundleInfo(id: id, bundle: nil)
+            removePartialManifestBundleDirectory(destFolder)
+            throw error
+        }
+
+        var operations: [Operation] = []
+
+        for task in tasks {
             let operation = BlockOperation { [weak self] in
                 guard let self = self else { return }
                 guard !hasError.value else { return } // Skip if error already occurred
@@ -2195,6 +2295,13 @@ import UIKit
                     errorLock.lock()
                     failureStage = "process_file"
                     failedFiles += 1
+                    let nsError = error as NSError
+                    // A rejected resume wraps its checksum error: it discarded resumed bytes, which is not a fresh
+                    // response failing verification, so it must not set the version integrity block.
+                    if nsError.domain != Self.manifestResumeErrorDomain && (nsError.domain == "ChecksumError" ||
+                                                                                (nsError.userInfo[NSUnderlyingErrorKey] as? NSError)?.domain == "ChecksumError") {
+                        hasChecksumError.value = true
+                    }
                     if downloadError == nil {
                         downloadError = error
                         firstFile = task.fileName
@@ -2220,6 +2327,15 @@ import UIKit
             )
             // Update bundle status to ERROR if download failed
             let errorBundle = bundleInfo.setStatus(status: BundleStatus.ERROR.storedValue)
+            let decryptFailed = self.takeDecryptFailure(bundleId: id)
+            let checksumFailure = hasChecksumError.value
+                || (resolvedError as NSError).domain == "ChecksumError"
+                || decryptFailed
+            if checksumFailure {
+                self.markIntegrityBlockedVersion(version: version)
+            } else {
+                self.markInterruptedDownloadBundle(bundleId: id)
+            }
             self.saveBundleInfo(id: id, bundle: errorBundle)
             removePartialManifestBundleDirectory(destFolder)
             reportFailure(resolvedError)
@@ -2236,6 +2352,7 @@ import UIKit
             oldVersionName: "", metadata: ["attempt_id": id]
         )
 
+        self.takeDecryptFailure(bundleId: id)
         self.notifyDownload(id: id, percent: 100, bundle: updatedBundle)
         logger.info("downloadManifest done \(id)")
         return updatedBundle
@@ -2418,11 +2535,18 @@ import UIKit
                 try FileManager.default.copyItem(at: partialURL, to: work)
                 workURL = work
                 do {
-                    try decryptionSession.decryptFile(filePath: work)
+                    try decryptionSession.decryptFile(filePath: work, expectedCiphertextSha256: task.ciphertextHash)
                 } catch {
                     try? FileManager.default.removeItem(at: partialURL)
                     if resumed { throw Self.resumeVerificationError(error, fileName: fileName) }
-                    self.sendStats(action: "decrypt_fail", versionName: version)
+                    if case CryptoCipher.CiphertextChecksumError.mismatch = error {
+                        self.sendStats(action: "download_manifest_checksum_fail", versionName: "\(version):\(destFileName)")
+                    } else {
+                        self.sendStats(action: "decrypt_fail", versionName: version)
+                    }
+                    // A fresh file that cannot be decrypted is an integrity failure, not an interruption.
+                    self.markIntegrityBlockedVersion(version: version)
+                    self.recordDecryptFailure(bundleId: bundleId)
                     throw error
                 }
                 source = work
@@ -2764,17 +2888,19 @@ import UIKit
         return hasher.hex()
     }
 
-    /// Resolves the checksum a zip bundle must match: required, and RSA-decrypted when a public key is set.
-    func resolveExpectedBundleChecksum(_ checksum: String, versionName: String) throws -> String {
+    /// Resolves the checksums a zip bundle must match: required, and RSA-decrypted when a public key is set
+    /// (`ciphertext` is then the signed SHA-256 of the encrypted zip, checked before decrypting).
+    func resolveExpectedBundleChecksum(_ checksum: String, versionName: String) throws -> CryptoCipher.BundleChecksum {
         if checksum.isEmpty {
             logger.error("No checksum provided")
             self.sendStats(action: "checksum_required", versionName: versionName)
             throw NSError(domain: "ChecksumError", code: 2, userInfo: [NSLocalizedDescriptionKey: "Checksum required"])
         }
-        return try CryptoCipher.decryptChecksum(checksum: checksum, publicKey: self.publicKey)
+        return try CryptoCipher.decryptBundleChecksum(checksum: checksum, publicKey: self.publicKey)
     }
 
     /// Downloads and extracts a zip bundle without checking its checksum; the caller must verify it.
+    /// Encrypted bundles always fail here: decrypting needs the signed ciphertext checksum (`downloadVerified`).
     /// Prefer `downloadVerified`, which rejects a bad archive before extracting it.
     public func download(url: URL, version: String, sessionKey: String, link: String? = nil, comment: String? = nil) throws -> BundleInfo {
         return try self.downloadZip(url: url, version: version, sessionKey: sessionKey, link: link, comment: comment, expectedChecksum: nil)
@@ -2792,7 +2918,38 @@ import UIKit
         link: String? = nil,
         comment: String? = nil
     ) throws -> BundleInfo {
-        return try self.downloadZip(url: url, version: version, sessionKey: sessionKey, link: link, comment: comment, expectedChecksum: expectedChecksum)
+        return try self.downloadVerifiedWithTransferHook(
+            url: url,
+            version: version,
+            sessionKey: sessionKey,
+            expectedChecksum: expectedChecksum,
+            link: link,
+            comment: comment,
+            beforeTransfer: nil
+        )
+    }
+
+    /// `beforeTransfer` runs once every admission check has passed, right before the ZIP is requested;
+    /// throwing from it aborts the attempt without starting a transfer.
+    /// A distinct name (not an overload) keeps bare references to `downloadVerified` unambiguous.
+    public func downloadVerifiedWithTransferHook(
+        url: URL,
+        version: String,
+        sessionKey: String,
+        expectedChecksum: String,
+        link: String?,
+        comment: String?,
+        beforeTransfer: (() throws -> Void)?
+    ) throws -> BundleInfo {
+        return try self.downloadZip(
+            url: url,
+            version: version,
+            sessionKey: sessionKey,
+            link: link,
+            comment: comment,
+            expectedChecksum: expectedChecksum,
+            beforeTransfer: beforeTransfer
+        )
     }
 
     /// Downloads, verifies, and extracts a zip bundle while emitting progress from 0% to 100%.
@@ -2802,12 +2959,23 @@ import UIKit
         sessionKey: String,
         link: String?,
         comment: String?,
-        expectedChecksum: String?
+        expectedChecksum: String?,
+        beforeTransfer: (() throws -> Void)? = nil
     ) throws -> BundleInfo {
         try self.requireSessionKeyForEncryptedUpdate(sessionKey: sessionKey, versionName: version)
         try self.requireVersionNotBelowBuiltin(version)
         try self.assertAllowedScheme(url)
-        let expectedHash = try expectedChecksum.map { try self.resolveExpectedBundleChecksum($0, versionName: version) }
+        if expectedChecksum == nil && !self.publicKey.isEmpty && CryptoCipher.isValidSessionKey(sessionKey) {
+            // Decrypting needs the signed ciphertext checksum: fail before any download state or network I/O.
+            logger.error("Encrypted bundle download needs its signed checksum, use downloadVerified")
+            throw NSError(
+                domain: "ChecksumError",
+                code: 2,
+                userInfo: [NSLocalizedDescriptionKey: "Checksum required: download encrypted bundles with downloadVerified"]
+            )
+        }
+        let expectedChecksums = try expectedChecksum.map { try self.resolveExpectedBundleChecksum($0, versionName: version) }
+        let expectedHash = expectedChecksums?.plain
         try self.runBeforeDownload()
         let id: String = self.randomString(length: 10)
         // Each download uses its own temp files keyed by bundle ID to prevent collisions
@@ -2819,6 +2987,12 @@ import UIKit
 
         // Check disk space before starting download (matches Android behavior)
         try checkDiskSpace()
+        do {
+            try beforeTransfer?()
+        } catch {
+            cleanDownloadData(for: id)
+            throw error
+        }
 
         var checksum = ""
         var lastSentProgress = 0
@@ -2840,6 +3014,7 @@ import UIKit
         var mainError: NSError?
 
         guard var request = createRequest(url: url, method: "GET") else {
+            self.markInterruptedDownloadBundle(bundleId: id)
             self.saveBundleInfo(id: id, bundle: BundleInfo(id: id, version: version, status: BundleStatus.ERROR, downloaded: Date(), checksum: checksum, link: link, comment: comment))
             throw NSError(
                 domain: "DownloadError",
@@ -2916,17 +3091,48 @@ import UIKit
         if mainError != nil {
             logger.error("Failed to download bundle")
             logger.debug("Error: \(String(describing: mainError))")
+            self.markInterruptedDownloadBundle(bundleId: id)
             self.saveBundleInfo(id: id, bundle: BundleInfo(id: id, version: version, status: BundleStatus.ERROR, downloaded: Date(), checksum: checksum, link: link, comment: comment))
             throw mainError!
         }
 
         let finalPath = tempPath.deletingLastPathComponent().appendingPathComponent("\(id)")
         do {
-            try CryptoCipher.decryptFile(filePath: tempPath, publicKey: self.publicKey, sessionKey: sessionKey, version: version)
-            try FileManager.default.moveItem(at: tempPath, to: finalPath)
+            // The encrypted zip is hashed and checked against the signed digest before decrypting.
+            try CryptoCipher.decryptFile(
+                filePath: tempPath,
+                publicKey: self.publicKey,
+                sessionKey: sessionKey,
+                version: version,
+                expectedCiphertextSha256: expectedChecksums?.ciphertext
+            )
         } catch {
+            let ciphertextMismatch: Bool
+            if case CryptoCipher.CiphertextChecksumError.mismatch = error {
+                ciphertextMismatch = true
+                self.sendStats(action: "checksum_fail", versionName: version)
+            } else {
+                ciphertextMismatch = false
+            }
             logger.error("Failed to decrypt file")
             logger.debug("Error: \(error)")
+            self.markIntegrityBlockedVersion(version: version)
+            self.saveBundleInfo(id: id, bundle: BundleInfo(id: id, version: version, status: BundleStatus.ERROR, downloaded: Date(), checksum: checksum, link: link, comment: comment))
+            cleanDownloadData(for: id)
+            // Callers see the same checksum error whether the encrypted or the decrypted bytes mismatch.
+            if ciphertextMismatch {
+                // Drop the ERROR record like the plaintext mismatch does, so the next update check downloads it again.
+                _ = self.delete(id: id)
+                throw ObjectSavableError.checksum
+            }
+            throw error
+        }
+        do {
+            try FileManager.default.moveItem(at: tempPath, to: finalPath)
+        } catch {
+            logger.error("Failed to move downloaded file")
+            logger.debug("Error: \(error)")
+            self.markInterruptedDownloadBundle(bundleId: id)
             self.saveBundleInfo(id: id, bundle: BundleInfo(id: id, version: version, status: BundleStatus.ERROR, downloaded: Date(), checksum: checksum, link: link, comment: comment))
             cleanDownloadData(for: id)
             throw error
@@ -2939,6 +3145,7 @@ import UIKit
             logger.error("Checksum mismatch, bundle rejected before extraction")
             CryptoCipher.logChecksumInfo(label: "Expected checksum", hexChecksum: expectedHash)
             self.sendStats(action: "checksum_fail", versionName: version)
+            self.markIntegrityBlockedVersion(version: version)
             try? FileManager.default.removeItem(at: finalPath)
             self.saveBundleInfo(id: id, bundle: BundleInfo(id: id, version: version, status: BundleStatus.ERROR, downloaded: Date(), checksum: checksum, link: link, comment: comment))
             cleanDownloadData(for: id)
@@ -2955,6 +3162,7 @@ import UIKit
         } catch {
             logger.error("Failed to unzip file")
             logger.debug("Error: \(error)")
+            self.markInterruptedDownloadBundle(bundleId: id)
             self.saveBundleInfo(id: id, bundle: BundleInfo(id: id, version: version, status: BundleStatus.ERROR, downloaded: Date(), checksum: checksum, link: link, comment: comment))
             // Best-effort cleanup of the decrypted zip file when unzip fails
             do {
@@ -3492,12 +3700,14 @@ import UIKit
 
         self.setCurrentBundle(bundle: currentBundlePath)
         UserDefaults.standard.set(fallbackBundleId, forKey: self.FALLBACK_VERSION)
+        nextBundleLock.lock()
         if let nextBundleId = state.nextBundleId, !nextBundleId.isEmpty {
             UserDefaults.standard.set(nextBundleId, forKey: self.NEXT_VERSION)
         } else {
             UserDefaults.standard.removeObject(forKey: self.NEXT_VERSION)
         }
         UserDefaults.standard.synchronize()
+        nextBundleLock.unlock()
     }
 
     func prepareResetStateForTransition() {
@@ -3506,9 +3716,276 @@ import UIKit
         _ = self.setNextBundle(next: Optional<String>.none)
     }
 
+    /// Startup floor fallback: an internal reset to builtin that keeps a distinct queued update pending,
+    /// because activating that update runs its own floor check.
+    func resetRejectedStartupBundle() {
+        self.clearNextBundleIfCurrent()
+        self.setCurrentBundle(bundle: "")
+        self.setFallbackBundle(fallback: Optional<BundleInfo>.none)
+    }
+
     func finalizeResetTransition(previousBundleName: String, isInternal: Bool) {
         if !isInternal {
             self.sendStats(action: "reset", versionName: self.getCurrentBundle().getVersionName(), oldVersionName: previousBundleName)
+        }
+    }
+
+    /// Retries for interrupted downloads only. Checksum/signature blocks use `markIntegrityBlockedVersion(version:)`.
+    public static let maxIncompleteDownloadRetries = 3
+    private let incompleteRetryCountPrefix = "capgo_incomplete_retry_count_"
+    private let incompleteFailReportedPrefix = "capgo_incomplete_fail_reported_"
+    private let integrityBlockedVersionPrefix = "capgo_integrity_blocked_version_"
+    private let interruptedDownloadBundlePrefix = "capgo_interrupted_download_bundle_"
+    private let incompleteRetryReservationPrefix = "capgo_incomplete_retry_reserved_"
+
+    func incompleteDownloadRetryCount(version: String) -> Int {
+        guard !version.isEmpty else {
+            return 0
+        }
+        return max(0, UserDefaults.standard.integer(forKey: incompleteRetryCountPrefix + self.retryScopedVersion(version)))
+    }
+
+    func incrementIncompleteDownloadRetryCount(version: String) {
+        guard !version.isEmpty else {
+            return
+        }
+        let next = self.incompleteDownloadRetryCount(version: version) + 1
+        UserDefaults.standard.set(next, forKey: incompleteRetryCountPrefix + self.retryScopedVersion(version))
+        UserDefaults.standard.synchronize()
+    }
+
+    func resetIncompleteDownloadRetryCount(version: String) {
+        guard !version.isEmpty else {
+            return
+        }
+        UserDefaults.standard.removeObject(forKey: incompleteRetryCountPrefix + self.retryScopedVersion(version))
+        UserDefaults.standard.removeObject(forKey: incompleteRetryReservationPrefix + self.retryScopedVersion(version))
+        UserDefaults.standard.removeObject(forKey: self.integrityBlockedVersionKey(version: version))
+        UserDefaults.standard.synchronize()
+    }
+
+    /// Persist that the next download of `version` replaces a failed or interrupted attempt, before the old
+    /// record is deleted, so process death between the delete and the download start cannot skip the charge.
+    func reserveIncompleteDownloadRetry(version: String) {
+        guard !version.isEmpty else {
+            return
+        }
+        UserDefaults.standard.set(true, forKey: incompleteRetryReservationPrefix + self.retryScopedVersion(version))
+        UserDefaults.standard.synchronize()
+    }
+
+    func hasIncompleteDownloadRetryReservation(version: String) -> Bool {
+        !version.isEmpty && UserDefaults.standard.bool(forKey: incompleteRetryReservationPrefix + self.retryScopedVersion(version))
+    }
+
+    /// Charge one retry slot right before a replacement download starts and consume the reservation.
+    /// Downloads on iOS run synchronously, so a started attempt keeps its charge even if it throws.
+    /// The cap check and the charge are atomic: returns false (refused, nothing charged) once the cap is reached.
+    @discardableResult
+    func chargeIncompleteDownloadRetry(version: String, admittedRetry: Bool) -> Bool {
+        CapgoUpdater.retryAccountingLock.lock()
+        defer { CapgoUpdater.retryAccountingLock.unlock() }
+        guard !version.isEmpty else {
+            return true
+        }
+        // Derive the preview/production scope once so the read, the write and the reservation use one key.
+        let scoped = self.retryScopedVersion(version)
+        let countKey = incompleteRetryCountPrefix + scoped
+        let reservationKey = incompleteRetryReservationPrefix + scoped
+        guard admittedRetry || UserDefaults.standard.bool(forKey: reservationKey) else {
+            return true
+        }
+        let count = UserDefaults.standard.integer(forKey: countKey)
+        if count >= CapgoUpdater.maxIncompleteDownloadRetries {
+            return false
+        }
+        UserDefaults.standard.set(count + 1, forKey: countKey)
+        UserDefaults.standard.removeObject(forKey: reservationKey)
+        UserDefaults.standard.synchronize()
+        return true
+    }
+
+    /// A transfer-start hook that refuses the download because the retry cap is already reached.
+    struct IncompleteRetryRefusedError: Error {}
+
+    /// The slot owner could not delete an incomplete stored record before replacing it.
+    struct IncompleteBundleDeletionPendingError: Error {}
+
+    /// Preview sessions keep their own retry budget and reservation (same scope as the integrity block).
+    private func retryScopedVersion(_ version: String) -> String {
+        (self.previewSession ? "preview:" : "") + version
+    }
+
+    private func integrityBlockedVersionKey(version: String) -> String {
+        let scope = self.previewSession ? "preview:" : ""
+        return integrityBlockedVersionPrefix + scope + version
+    }
+
+    func markIntegrityBlockedVersion(version: String) {
+        guard !version.isEmpty else {
+            return
+        }
+        UserDefaults.standard.set(true, forKey: self.integrityBlockedVersionKey(version: version))
+        UserDefaults.standard.synchronize()
+    }
+
+    func isIntegrityBlockedVersion(version: String) -> Bool {
+        !version.isEmpty && UserDefaults.standard.bool(forKey: self.integrityBlockedVersionKey(version: version))
+    }
+
+    func markInterruptedDownloadBundle(bundleId: String) {
+        guard !bundleId.isEmpty else {
+            return
+        }
+        UserDefaults.standard.set(true, forKey: interruptedDownloadBundlePrefix + bundleId)
+        UserDefaults.standard.synchronize()
+    }
+
+    func isInterruptedDownloadBundle(bundleId: String) -> Bool {
+        !bundleId.isEmpty && UserDefaults.standard.bool(forKey: interruptedDownloadBundlePrefix + bundleId)
+    }
+
+    func clearInterruptedDownloadBundle(bundleId: String) {
+        guard !bundleId.isEmpty else {
+            return
+        }
+        UserDefaults.standard.removeObject(forKey: interruptedDownloadBundlePrefix + bundleId)
+        UserDefaults.standard.synchronize()
+    }
+
+    static func shouldRetryDownloadForExistingBundle(
+        _ bundle: BundleInfo,
+        bundleOnDisk: Bool,
+        incompleteRetryCount: Int,
+        integrityBlocked: Bool,
+        interruptedDownloadFailure: Bool,
+        isCurrentBundle: Bool,
+        isQueuedNext: Bool
+    ) -> Bool {
+        if incompleteRetryCount >= CapgoUpdater.maxIncompleteDownloadRetries {
+            return false
+        }
+        // An integrity block (left by an earlier attempt) stops on-disk rows from being reused, but a later attempt
+        // that was interrupted is still a retry candidate: its files are deleted and the replacement is verified again.
+        if integrityBlocked, !(bundle.isErrorStatus() && (!bundleOnDisk || interruptedDownloadFailure)) {
+            return false
+        }
+        if bundle.isDeleted() || bundle.isDeleting() || bundle.isDownloading() {
+            return incompleteRetryCount < CapgoUpdater.maxIncompleteDownloadRetries
+        }
+        if bundle.isErrorStatus() {
+            if !bundleOnDisk {
+                return incompleteRetryCount < CapgoUpdater.maxIncompleteDownloadRetries
+            }
+            return interruptedDownloadFailure
+        }
+        if bundle.getStatus() == BundleStatus.SUCCESS.storedValue {
+            if isCurrentBundle || bundleOnDisk {
+                return false
+            }
+            return incompleteRetryCount < CapgoUpdater.maxIncompleteDownloadRetries
+        }
+        if bundle.getStatus() == BundleStatus.PENDING.storedValue {
+            if bundleOnDisk {
+                return false
+            }
+            return true
+        }
+        return false
+    }
+
+    private func recordDecryptFailure(bundleId: String) {
+        decryptFailureLock.lock()
+        decryptFailedBundleIds.insert(bundleId)
+        decryptFailureLock.unlock()
+    }
+
+    @discardableResult
+    private func takeDecryptFailure(bundleId: String) -> Bool {
+        decryptFailureLock.lock()
+        defer { decryptFailureLock.unlock() }
+        return decryptFailedBundleIds.remove(bundleId) != nil
+    }
+
+    func isBundleOnDisk(id: String) -> Bool {
+        self.bundleExists(id: id)
+    }
+
+    /// Interrupted `downloading` records (e.g. process kill) emit `download_fail` once on the next launch, then move to `error`.
+    func reconcileInterruptedDownloadsOnLaunch() {
+        for info in self.list(raw: true) {
+            if info.isBuiltin() || info.getId().isEmpty {
+                continue
+            }
+            if info.getId() == self.getCurrentBundleId() {
+                continue
+            }
+            let version = info.getVersionName()
+            if info.isErrorStatus() {
+                // Recoverable capped cleanup: a previous launch may have died after the ERROR write, or failed to
+                // remove the files. Retry on every launch until they are gone.
+                self.deleteLock.lock()
+                if self.getBundleInfo(id: info.getId()).isErrorStatus() {
+                    self.removeCappedInterruptedBundleFilesLocked(id: info.getId(), version: version)
+                }
+                self.deleteLock.unlock()
+                continue
+            }
+            if !info.isDownloading() {
+                continue
+            }
+            let reportedKey = incompleteFailReportedPrefix + info.getId()
+            // Claim the row under deleteLock so a concurrent delete/replacement cannot interleave between the
+            // reread and the ERROR write. The stat is sent outside the lock.
+            var shouldReport = false
+            self.deleteLock.lock()
+            let currentInfo = self.getBundleInfo(id: info.getId())
+            if !currentInfo.isDeleted() && !currentInfo.isDeleting() && currentInfo.isDownloading() {
+                self.markInterruptedDownloadBundle(bundleId: info.getId())
+                _ = self.saveBundleInfo(id: info.getId(), bundle: currentInfo.setStatus(status: BundleStatus.ERROR.storedValue))
+                // The decrypted ZIP renamed to Documents/<id> before extraction is not covered by cleanDownloadData,
+                // and no later attempt reuses this id: drop it for every stale attempt.
+                let renamedZip = tempDataPath(for: info.getId()).deletingLastPathComponent().appendingPathComponent(info.getId())
+                let partialDir = try? self.getBundleDirectory(id: info.getId())
+                if FileManager.default.fileExists(atPath: renamedZip.path), renamedZip.path != partialDir?.path {
+                    try? FileManager.default.removeItem(at: renamedZip)
+                }
+                self.removeCappedInterruptedBundleFilesLocked(id: info.getId(), version: version)
+                if !UserDefaults.standard.bool(forKey: reportedKey) {
+                    UserDefaults.standard.set(true, forKey: reportedKey)
+                    UserDefaults.standard.synchronize()
+                    shouldReport = true
+                }
+            }
+            self.deleteLock.unlock()
+            if shouldReport {
+                self.sendStats(action: "download_fail", versionName: version)
+            }
+        }
+    }
+
+    /// No retry will replace a capped interrupted bundle, and cleanup protects every non-deleted record: drop its
+    /// partial files. The record and interruption marker stay for retry accounting. Caller holds `deleteLock`.
+    private func removeCappedInterruptedBundleFilesLocked(id: String, version: String) {
+        guard self.isInterruptedDownloadBundle(bundleId: id),
+              self.incompleteDownloadRetryCount(version: version) >= CapgoUpdater.maxIncompleteDownloadRetries,
+              let partialDir = try? self.getBundleDirectory(id: id) else {
+            return
+        }
+        removePartialManifestBundleDirectory(partialDir)
+        cleanDownloadData(for: id)
+        self.removeManifestPartials(ownedBy: id)
+    }
+
+    /// Removes manifest partial files owned by one download ID (see `manifestPartialURL`). Verified cache files
+    /// and partials owned by other downloads are kept.
+    private func removeManifestPartials(ownedBy id: String) {
+        let prefix = "partial_\(CryptoCipher.shortPathKey(id))_"
+        guard let files = try? FileManager.default.contentsOfDirectory(at: cacheFolder, includingPropertiesForKeys: nil) else {
+            return
+        }
+        for url in files where url.lastPathComponent.hasPrefix(prefix) && url.lastPathComponent.hasSuffix(".tmp") {
+            try? FileManager.default.removeItem(at: url)
         }
     }
 
@@ -3520,7 +3997,12 @@ import UIKit
         return self.set(id: bundle.getId())
     }
 
-    private func bundleExists(id: String) -> Bool {
+    /// True when `id` still has a stored record and an installed folder (not deleted or being deleted).
+    func hasStoredDownloadedBundle(id: String) -> Bool {
+        self.hasStoredBundleInfo(id: id) && self.bundleExists(id: id)
+    }
+
+    func bundleExists(id: String) -> Bool {
         let destPersist: URL
         do {
             destPersist = try self.getBundleDirectory(id: id)
@@ -3541,6 +4023,7 @@ import UIKit
         return false
     }
 
+    /// Activates a stored bundle only if it meets the native version floor. Builtin reset is always allowed.
     public func set(id: String) -> Bool {
         let newBundle: BundleInfo = self.getBundleInfo(id: id)
         if newBundle.isBuiltin() {
@@ -3548,6 +4031,11 @@ import UIKit
             return true
         }
         if bundleExists(id: id) {
+            do {
+                try self.requireVersionNotBelowBuiltin(newBundle.getVersionName())
+            } catch {
+                return false
+            }
             let currentBundleName = self.getCurrentBundle().getVersionName()
             guard let bundleDir = try? self.getBundleDirectory(id: id) else {
                 self.setBundleStatus(id: id, status: BundleStatus.ERROR)
@@ -3564,15 +4052,19 @@ import UIKit
         return false
     }
 
+    /// Stages a pending bundle without finalizing it, checking the version floor before changing the active path.
     func stagePendingReload(bundle: BundleInfo) -> Bool {
         guard !bundle.isBuiltin(), bundleExists(id: bundle.getId()) else {
             return false
         }
-        guard let bundleDir = try? self.getBundleDirectory(id: bundle.getId()) else {
+        do {
+            try self.requireVersionNotBelowBuiltin(bundle.getVersionName())
+            let bundleDir = try self.getBundleDirectory(id: bundle.getId())
+            self.setCurrentBundle(bundle: bundleDir.path)
+            return true
+        } catch {
             return false
         }
-        self.setCurrentBundle(bundle: bundleDir.path)
-        return true
     }
 
     /// Points the current bundle back at `bundle` without sending stats, after an
@@ -3580,8 +4072,9 @@ import UIKit
     func restoreCurrentBundle(_ bundle: BundleInfo) {
         if bundle.isBuiltin() {
             self.setCurrentBundle(bundle: "")
-        } else {
-            _ = self.stagePendingReload(bundle: bundle)
+        } else if bundleExists(id: bundle.getId()),
+                  let bundleDir = try? self.getBundleDirectory(id: bundle.getId()) {
+            self.setCurrentBundle(bundle: bundleDir.path)
         }
     }
 
@@ -3641,6 +4134,11 @@ import UIKit
 
     public func setSuccess(bundle: BundleInfo, autoDeletePrevious: Bool) {
         self.setBundleStatus(id: bundle.getId(), status: BundleStatus.SUCCESS)
+        let versionName = bundle.getVersionName()
+        if !versionName.isEmpty {
+            self.resetIncompleteDownloadRetryCount(version: versionName)
+        }
+        self.clearInterruptedDownloadBundle(bundleId: bundle.getId())
         let fallback: BundleInfo = self.getFallbackBundle()
         let previewFallback = self.getPreviewFallbackBundle()
         let fallbackIsPreviewFallback = previewFallback?.getId() == fallback.getId()
@@ -4397,6 +4895,38 @@ import UIKit
         return result
     }
 
+    /// Fills a missing link/comment on the stored record of `id` and returns it, or returns nil without writing
+    /// when the record or its folder no longer exists. Runs under `deleteLock` so it cannot race `delete`.
+    func fillStoredBundleMetadataIfPresent(id: String, link: String?, comment: String?) -> BundleInfo? {
+        self.deleteLock.lock()
+        defer { self.deleteLock.unlock() }
+        guard self.hasStoredBundleInfo(id: id), self.bundleExists(id: id) else {
+            return nil
+        }
+        var stored = self.getBundleInfo(id: id)
+        guard stored.getId() == id else {
+            return nil
+        }
+        var changed = false
+        if let link, stored.getLink() == nil {
+            stored = stored.setLink(link: link)
+            changed = true
+        }
+        if let comment, stored.getComment() == nil {
+            stored = stored.setComment(comment: comment)
+            changed = true
+        }
+        if changed {
+            self.saveBundleInfo(id: id, bundle: stored)
+        }
+        return stored
+    }
+
+    /// Every stored bundle whose version name matches `version`, in `list()` order.
+    public func getBundleInfosByVersionName(version: String) -> [BundleInfo] {
+        self.list().filter { $0.getVersionName() == version }
+    }
+
     public func getBundleInfoByVersionName(version: String) -> BundleInfo? {
         let installed: [BundleInfo] = self.list()
         for i in installed {
@@ -4405,6 +4935,26 @@ import UIKit
             }
         }
         return nil
+    }
+
+    /// Includes deleted or incomplete registry entries omitted from the default non-raw list.
+    func findRegistryBundleByVersionName(version: String) -> BundleInfo? {
+        guard !version.isEmpty else {
+            return nil
+        }
+        var tombstoneMatch: BundleInfo?
+        for i in self.list(raw: true) {
+            if i.isBuiltin() || i.isUnknown() || i.getVersionName() != version {
+                continue
+            }
+            if !i.isDeleted() && !i.isDeleting() {
+                return i
+            }
+            if tombstoneMatch == nil {
+                tombstoneMatch = i
+            }
+        }
+        return tombstoneMatch
     }
 
     private func removeBundleInfo(id: String) {
@@ -4512,18 +5062,35 @@ import UIKit
         return true
     }
 
+    /// Clears the stored next bundle only while it still refers to `bundleId` (atomic with `setNextBundle`).
+    @discardableResult
+    func clearNextBundleIfMatches(bundleId: String) -> Bool {
+        nextBundleLock.lock()
+        defer { nextBundleLock.unlock() }
+        guard !bundleId.isEmpty, UserDefaults.standard.string(forKey: self.NEXT_VERSION) == bundleId else {
+            return false
+        }
+        UserDefaults.standard.removeObject(forKey: self.NEXT_VERSION)
+        UserDefaults.standard.synchronize()
+        return true
+    }
+
     public func setNextBundle(next: String?) -> Bool {
         guard let nextId: String = next else {
+            nextBundleLock.lock()
             UserDefaults.standard.removeObject(forKey: self.NEXT_VERSION)
             UserDefaults.standard.synchronize()
+            nextBundleLock.unlock()
             return false
         }
         let newBundle: BundleInfo = self.getBundleInfo(id: nextId)
         if !newBundle.isBuiltin() && !self.bundleExists(id: nextId) {
             return false
         }
+        nextBundleLock.lock()
         UserDefaults.standard.set(nextId, forKey: self.NEXT_VERSION)
         UserDefaults.standard.synchronize()
+        nextBundleLock.unlock()
         self.setBundleStatus(id: nextId, status: BundleStatus.PENDING)
         self.sendStats(action: "set_next", versionName: newBundle.getVersionName(), oldVersionName: self.getCurrentBundle().getVersionName())
         self.notifyListeners("setNext", ["bundle": newBundle.toJSON()])

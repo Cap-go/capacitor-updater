@@ -6,7 +6,7 @@ set -euo pipefail
 
 TARGET="${1:-}"
 if [ -z "$TARGET" ]; then
-  echo "Usage: backport-lts.sh v5|v6|v7"
+  echo "Usage: backport-lts.sh v5|v6|v7|v8"
   exit 1
 fi
 
@@ -30,19 +30,40 @@ fi
 TARGET_BRANCH="$(jq -r --arg target "$TARGET" '.targets[$target].branch' "$SCRIPT_STASH/lts-backport.json")"
 DROP_UISCENE="$(jq -r --arg target "$TARGET" '.targets[$target].dropUiScene' "$SCRIPT_STASH/lts-backport.json")"
 NPM_TAG="$(jq -r --arg target "$TARGET" '.targets[$target].npmTag' "$SCRIPT_STASH/lts-backport.json")"
+KEEP_NATIVE_PROJECTS="$(jq -r --arg target "$TARGET" '.targets[$target].keepNativeProjects // false' "$SCRIPT_STASH/lts-backport.json")"
 SYNC_BRANCH="backport/main-to-${TARGET_BRANCH}"
 
 git fetch origin main "$TARGET_BRANCH"
+
+# mainUntil caps what a backport may take from main (see lts-backport.json): commits after it change
+# runtime behavior that LTS patch releases must keep.
+MAIN_REF="origin/main"
+MAIN_UNTIL="$(jq -r '.mainUntil // empty' "$SCRIPT_STASH/lts-backport.json")"
+if [[ -n "$MAIN_UNTIL" ]]; then
+  if ! git merge-base --is-ancestor "$MAIN_UNTIL" origin/main; then
+    echo "mainUntil $MAIN_UNTIL is not a commit on origin/main"
+    exit 1
+  fi
+  MAIN_REF="$MAIN_UNTIL"
+fi
+
+# Each backport merges main into the LTS branch, so the merge source being an ancestor means nothing is new.
+# Stop here: the constraint restore would otherwise bump the LTS patch on every scheduled run.
+if git merge-base --is-ancestor "$MAIN_REF" "origin/${TARGET_BRANCH}"; then
+  echo "No backport needed for ${TARGET_BRANCH}; ${MAIN_REF} is already merged"
+  exit 0
+fi
+
 git checkout -B "$SYNC_BRANCH" "origin/${TARGET_BRANCH}"
 
-MAIN_VERSION="$(git show origin/main:package.json | node -e "let s='';process.stdin.on('data',d=>s+=d);process.stdin.on('end',()=>console.log(JSON.parse(s).version))")"
+MAIN_VERSION="$(git show "${MAIN_REF}:package.json" | node -e "let s='';process.stdin.on('data',d=>s+=d);process.stdin.on('end',()=>console.log(JSON.parse(s).version))")"
 TARGET_VERSION="$(node -p "require('./package.json').version")"
 echo "main=$MAIN_VERSION ${TARGET_BRANCH}=$TARGET_VERSION"
 
 COMMIT_MESSAGE="chore: backport ${MAIN_VERSION} onto ${TARGET_BRANCH}"
 USED_PREFERRED_MERGE="false"
 
-if merge_main_preferred "$COMMIT_MESSAGE"; then
+if merge_main_preferred "$COMMIT_MESSAGE" "$MAIN_REF"; then
   USED_PREFERRED_MERGE="true"
 else
   git merge --abort || git reset --hard "origin/${TARGET_BRANCH}"
@@ -59,16 +80,29 @@ if [ -n "$UNMERGED" ] || [ "$USED_PREFERRED_MERGE" != "true" ]; then
   exit 1
 fi
 
-# The example app builds against main's Android SDK and AGP. A merge keeps older LTS values when the branch
-# changed them, so take them from main before the restore (which leaves the example app alone).
-git checkout origin/main -- example-app/android/variables.gradle
-MAIN_EXAMPLE_AGP="$(git show origin/main:example-app/android/build.gradle | sed -n "s/.*classpath 'com\.android\.tools\.build:gradle:\([^']*\)'.*/\1/p" | head -1)"
-if [ -n "$MAIN_EXAMPLE_AGP" ]; then
-  sed -i.bak "s/classpath 'com\.android\.tools\.build:gradle:[^']*'/classpath 'com.android.tools.build:gradle:${MAIN_EXAMPLE_AGP}'/" example-app/android/build.gradle
-  rm -f example-app/android/build.gradle.bak
+if [[ "$KEEP_NATIVE_PROJECTS" == "true" ]]; then
+  # main's native projects follow a newer Capacitor template and toolchain (Capacitor 9: AGP 9, Gradle 9,
+  # iOS 16) that older Capacitor majors do not build with. Keep the LTS branch's own native example
+  # projects and Gradle wrappers; the plugin source, web example app and tests still come from main.
+  for path in example-app/android example-app/ios android/gradle android/gradlew android/gradlew.bat; do
+    git rm -r -q --ignore-unmatch -- "$path"
+    rm -rf "$path"
+    if git cat-file -e "origin/${TARGET_BRANCH}:${path}" 2>/dev/null; then
+      git checkout "origin/${TARGET_BRANCH}" -- "$path"
+    fi
+  done
+else
+  # The example app builds against main's Android SDK and AGP. A merge keeps older LTS values when the branch
+  # changed them, so take them from main before the restore (which leaves the example app alone).
+  git checkout "$MAIN_REF" -- example-app/android/variables.gradle
+  MAIN_EXAMPLE_AGP="$(git show "${MAIN_REF}:example-app/android/build.gradle" | sed -n "s/.*classpath 'com\.android\.tools\.build:gradle:\([^']*\)'.*/\1/p" | head -1)"
+  if [ -n "$MAIN_EXAMPLE_AGP" ]; then
+    sed -i.bak "s/classpath 'com\.android\.tools\.build:gradle:[^']*'/classpath 'com.android.tools.build:gradle:${MAIN_EXAMPLE_AGP}'/" example-app/android/build.gradle
+    rm -f example-app/android/build.gradle.bak
+  fi
 fi
 
-node "$RESTORE" --target "$TARGET" --repo-root "$ROOT" --config "$SCRIPT_STASH/lts-backport.json"
+node "$RESTORE" --target "$TARGET" --repo-root "$ROOT" --config "$SCRIPT_STASH/lts-backport.json" --current-version "$TARGET_VERSION"
 
 if command -v bun >/dev/null 2>&1; then
   bun install
@@ -181,5 +215,6 @@ else
     EXISTING_PR="$(create_pr_and_capture_number "${GITHUB_REPOSITORY}" "$TARGET_BRANCH" "$SYNC_BRANCH" "chore: backport ${MAIN_VERSION} to ${TARGET_BRANCH}" "$PR_BODY")"
   fi
   add_labels_to_pr "${GITHUB_REPOSITORY}" "$EXISTING_PR" lts-backport automated || true
-  gh pr merge "$EXISTING_PR" --repo "${GITHUB_REPOSITORY}" --squash --auto >/dev/null 2>&1 || true
+  # A merge commit keeps the merged main commit as an ancestor, so the next run's "already merged" check skips it.
+  gh pr merge "$EXISTING_PR" --repo "${GITHUB_REPOSITORY}" --merge --auto >/dev/null 2>&1 || true
 fi

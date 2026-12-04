@@ -218,6 +218,7 @@ public class ManifestNetworkReliabilityTest {
                 File.class,
                 File.class,
                 String.class,
+                String.class,
                 CryptoCipher.DecryptionSession.class,
                 boolean.class,
                 String.class
@@ -243,6 +244,7 @@ public class ManifestNetworkReliabilityTest {
                     target,
                     null,
                     hash,
+                    null,
                     new CryptoCipher.DecryptionSession("", ""),
                     false,
                     "index.html"

@@ -18,15 +18,17 @@ final class ChecksumRequiredTests: XCTestCase {
             super.init()
         }
 
-        override func downloadVerified(
+        override func downloadVerifiedWithTransferHook(
             url _: URL,
             version _: String,
             sessionKey _: String,
             expectedChecksum _: String,
-            link _: String? = nil,
-            comment _: String? = nil
+            link _: String?,
+            comment _: String?,
+            beforeTransfer: (() throws -> Void)?
         ) throws -> BundleInfo {
-            downloadedBundle
+            try beforeTransfer?()
+            return downloadedBundle
         }
     }
 
@@ -62,9 +64,12 @@ final class ChecksumRequiredTests: XCTestCase {
         implementation = StatsTrackingCapgoUpdater()
         implementation.setLogger(Logger(withTag: "ChecksumRequiredTests", options: Logger.Options(level: .silent)))
         implementation.setPublicKey("")
+        implementation.resetIncompleteDownloadRetryCount(version: "2.0.0")
     }
 
     override func tearDown() {
+        // Checksum failures leave a persisted integrity block and retry budget for the version.
+        implementation.resetIncompleteDownloadRetryCount(version: "2.0.0")
         implementation.shutdown()
         implementation = nil
         super.tearDown()
