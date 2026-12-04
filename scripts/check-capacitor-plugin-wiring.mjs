@@ -208,13 +208,46 @@ function advanceSwiftBlockComment(src, start) {
   return { nextIndex: i, text: newlines };
 }
 
+function advanceSwiftInterpolation(src, openParenIndex) {
+  let i = openParenIndex + 1;
+  let depth = 1;
+  while (i < src.length && depth > 0) {
+    const ch = src[i];
+    const next = src[i + 1];
+    if (ch === '"' || ch === "#") {
+      const lit = tryAdvanceSwiftString(src, i);
+      if (lit) {
+        i = lit.nextIndex;
+        continue;
+      }
+    }
+    if (ch === "/" && next === "/") {
+      const nl = src.indexOf("\n", i + 2);
+      i = nl === -1 ? src.length : nl + 1;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i = advanceSwiftBlockComment(src, i).nextIndex;
+      continue;
+    }
+    if (ch === "(") depth += 1;
+    else if (ch === ")") depth -= 1;
+    i += 1;
+  }
+  return i;
+}
+
 function advanceSwiftMultilineString(src, start, hashCount) {
   const closeDelim = '"""' + "#".repeat(hashCount);
   const escapePrefix = "\\" + "#".repeat(hashCount);
   let i = start + hashCount + 3;
   while (i < src.length) {
     if (src.startsWith(escapePrefix, i) && i + escapePrefix.length < src.length) {
-      i += escapePrefix.length + 1;
+      if (src[i + escapePrefix.length] === "(") {
+        i = advanceSwiftInterpolation(src, i + escapePrefix.length);
+      } else {
+        i += escapePrefix.length + 1;
+      }
       continue;
     }
     if (src.startsWith(closeDelim, i)) {
@@ -223,25 +256,35 @@ function advanceSwiftMultilineString(src, start, hashCount) {
     }
     i += 1;
   }
-  return { nextIndex: i, text: src.slice(start, i) };
+  return { nextIndex: i, value: null };
 }
 
 function advanceSwiftSingleLineString(src, start, hashCount) {
   const closeDelim = '"' + "#".repeat(hashCount);
   const escapePrefix = "\\" + "#".repeat(hashCount);
-  let i = start + hashCount + 1;
+  const contentStart = start + hashCount + 1;
+  let i = contentStart;
+  let hasInterpolation = false;
+  let closed = false;
   while (i < src.length) {
     if (src.startsWith(escapePrefix, i) && i + escapePrefix.length < src.length) {
-      i += escapePrefix.length + 1;
+      if (src[i + escapePrefix.length] === "(") {
+        hasInterpolation = true;
+        i = advanceSwiftInterpolation(src, i + escapePrefix.length);
+      } else {
+        i += escapePrefix.length + 1;
+      }
       continue;
     }
     if (src.startsWith(closeDelim, i)) {
+      const value = hasInterpolation ? null : src.slice(contentStart, i);
       i += closeDelim.length;
-      break;
+      closed = true;
+      return { nextIndex: i, value };
     }
     i += 1;
   }
-  return { nextIndex: i, text: src.slice(start, i) };
+  return { nextIndex: i, value: closed ? "" : null };
 }
 
 function tryAdvanceSwiftString(src, start) {
@@ -255,8 +298,9 @@ function tryAdvanceSwiftString(src, start) {
   return advanceSwiftSingleLineString(src, start, hashCount);
 }
 
-function stripSwiftComments(src) {
+function tokenizeSwiftManifest(src) {
   let out = "";
+  const strings = [];
   let i = 0;
   while (i < src.length) {
     const ch = src[i];
@@ -264,7 +308,9 @@ function stripSwiftComments(src) {
     if (ch === '"' || ch === "#") {
       const lit = tryAdvanceSwiftString(src, i);
       if (lit) {
-        out += lit.text;
+        const idx = strings.length;
+        strings.push(lit.value);
+        out += `"\0${idx}\0"`;
         i = lit.nextIndex;
         continue;
       }
@@ -281,17 +327,21 @@ function stripSwiftComments(src) {
       i += 1;
     }
   }
-  return out;
+  return { code: out, strings };
 }
 
 function parseSpmNames(packageSwiftPath) {
-  const txt = stripSwiftComments(readText(packageSwiftPath));
-  const pkg = /Package\(\s*name\s*:\s*"([^"]+)"/.exec(txt)?.[1] || "";
-  const hasLibraryProduct = /\.library\s*\(/.test(txt);
+  const { code, strings } = tokenizeSwiftManifest(readText(packageSwiftPath));
+  const pkgMatch = /Package\(\s*name\s*:\s*"\0(\d+)\0"/.exec(code);
+  const pkg = pkgMatch ? strings[Number(pkgMatch[1])] || "" : "";
+  const hasLibraryProduct = /\.library\s*\(/.test(code);
   const libs = [];
-  const reLib = /\.library\(\s*name\s*:\s*"([^"]+)"/g;
+  const reLib = /\.library\(\s*name\s*:\s*"\0(\d+)\0"/g;
   let m;
-  while ((m = reLib.exec(txt))) libs.push(m[1]);
+  while ((m = reLib.exec(code))) {
+    const value = strings[Number(m[1])];
+    if (value) libs.push(value);
+  }
   return { pkgName: pkg, libNames: uniq(libs), hasLibraryProduct };
 }
 

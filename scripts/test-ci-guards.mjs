@@ -170,12 +170,32 @@ try {
     `wiring: expected missing .library error for commented products, got: ${commentedLibRes.stderr}`,
   );
 
-  // 8. Adding matching .library(name: "TestPlugin") makes it pass (including with multiline strings containing quotes/comment openers)
+  // 7c. String literals containing ".library(" or fake .library(...) must not satisfy validation
   writeFile(
     path.join(missingLibDir, 'Package.swift'),
     [
+      'let note = #".library("#',
+      'let fake = ".library(name: \\"TestPlugin\\", targets: [\\"TestPlugin\\"])"',
+      'let package = Package(name: "TestPlugin", products: [])',
+      '',
+    ].join('\n'),
+  );
+  const stringLibRes = runNode(wiringScript, ['--dir', missingLibDir]);
+  assert(stringLibRes.status !== 0, 'wiring: must fail when .library( only appears in string literals');
+  assert(
+    stringLibRes.stderr.includes('SPM: missing .library(name: "...") product in Package.swift'),
+    `wiring: expected missing .library error for string-only .library, got: ${stringLibRes.stderr}`,
+  );
+
+  // 8. Adding matching .library(name: "TestPlugin") makes it pass (including multiline strings and string interpolation)
+  writeFile(
+    path.join(missingLibDir, 'Package.swift'),
+    [
+      'let escaped = "hello \\" /* not a comment"',
+      'let interpolated = "\\("/*")"',
+      'let rawInterpolated = #"prefix \\#("/*") suffix"#',
       'let note = """',
-      '" /* not a comment',
+      '" /* not a comment \\("/*")',
       '"""',
       '/* outer /* nested */ comment */',
       'let package = Package(name: "TestPlugin", products: [.library(name: "TestPlugin", targets: ["TestPlugin"])])',
