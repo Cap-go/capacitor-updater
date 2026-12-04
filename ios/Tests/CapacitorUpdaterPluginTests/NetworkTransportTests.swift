@@ -1359,10 +1359,12 @@ final class NetworkTransportTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: target), body)
     }
 
-    func testManifestCancelsSiblingDownloadsWhenOneFileFails() {
+    func testManifestCancelsSiblingDownloadsWhenOneFileFails() throws {
         let updater = ProgressObservingCapgoUpdater()
         _ = makeUpdater(updater)
         updater.timeout = 12
+        updater.statsUrl = server.baseURL.appendingPathComponent("stats").absoluteString
+        let statsFile = try XCTUnwrap(updater.pendingStatsDirectoryOverride).appendingPathComponent("capgo_pending_stats.json")
         defer { releaseUpdater(updater) }
         CryptoCipher.setLogger(Logger(withTag: "sibling-cancel-test", options: Logger.Options(level: .silent)))
 
@@ -1370,6 +1372,9 @@ final class NetworkTransportTests: XCTestCase {
         // so didWriteData reliably reports partialDownloadBytes > 0 before the body gate stalls.
         let bigBody = Data(repeating: 0x33, count: 256_000)
         server.respond { req in
+            if req.path.hasSuffix("stats") {
+                return .init(status: 200, body: Data("ok".utf8))
+            }
             if req.path.hasSuffix("missing.js") {
                 // Wait nonblockingly until the sibling download has confirmed active data transfer before returning 404.
                 var notFound = LoopbackHTTPServer.Response(status: 404, body: Data("not found".utf8))
@@ -1411,6 +1416,11 @@ final class NetworkTransportTests: XCTestCase {
             "sibling download must have actively started receiving data before the 404 triggered cancellation"
         )
         XCTAssertLessThan(elapsed, 6.0, "sibling download must be cancelled promptly instead of waiting for full 12s timeout")
+
+        updater.persistPendingStats()
+        let persistedEvents = try JSONDecoder().decode([StatsEvent].self, from: Data(contentsOf: statsFile))
+        let failureEvent = try XCTUnwrap(persistedEvents.first(where: { $0.action == "download_manifest_file_fail" }))
+        XCTAssertEqual(failureEvent.metadata?["files_failed"], "1", "cancelled sibling download must not increment files_failed")
     }
 
     private func readPersistedStatsActions(from fileURL: URL) throws -> [String?] {
@@ -1422,7 +1432,7 @@ final class NetworkTransportTests: XCTestCase {
         _ expected: [String?],
         from fileURL: URL,
         timeout: TimeInterval
-    ) -> [String?]? {
+    ) -> [String?] {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             if let actions = try? readPersistedStatsActions(from: fileURL), actions == expected {
@@ -1430,7 +1440,7 @@ final class NetworkTransportTests: XCTestCase {
             }
             RunLoop.current.run(until: Date().addingTimeInterval(0.025))
         }
-        return try? readPersistedStatsActions(from: fileURL)
+        return (try? readPersistedStatsActions(from: fileURL)) ?? []
     }
 
     func testStatsQueueTimeoutBoundsWaitAndRequeuesWithoutBlockingMainThread() throws {

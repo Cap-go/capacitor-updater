@@ -2658,7 +2658,11 @@ import UIKit
                 } catch {
                     errorLock.lock()
                     failureStage = "process_file"
-                    failedFiles += 1
+                    let cause = Self.manifestFailureCause(error)
+                    let isSiblingCancel = hasError.value && cause.domain == NSURLErrorDomain && cause.code == NSURLErrorCancelled
+                    if !isSiblingCancel {
+                        failedFiles += 1
+                    }
                     let nsError = error as NSError
                     // A rejected resume wraps its checksum error: it discarded resumed bytes, which is not a fresh
                     // response failing verification, so it must not set the version integrity block.
@@ -2670,8 +2674,8 @@ import UIKit
                         downloadError = error
                         firstFile = task.fileName
                     }
-                    errorLock.unlock()
                     hasError.value = true
+                    errorLock.unlock()
                     taskTracker.cancelAll()
                     self.logger.error("Manifest file download failed: \(task.fileName)")
                     self.logger.debug("Bundle: \(id), File: \(task.fileName), Error: \(error.localizedDescription)")
