@@ -19,10 +19,10 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         }
     }
 
-    private func makeUpdater() -> StatsTrackingCapgoUpdater {
+    private func makeUpdater(statsUrl: String = "https://stats.example.invalid") -> StatsTrackingCapgoUpdater {
         let updater = StatsTrackingCapgoUpdater()
         // Stats are captured by the overrides above; a configured URL lets the floor queue its stat.
-        updater.statsUrl = "https://stats.example.invalid"
+        updater.statsUrl = statsUrl
         isolatePendingStats(updater)
         updater.setLogger(Logger(withTag: "HttpsOnlyBuiltinMinimumTests", options: Logger.Options(level: .silent)))
         return updater
@@ -191,12 +191,11 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9.9"))
         XCTAssertEqual(updater.sentStatsActions, ["version_below_native"])
 
-        let withoutStatsUrl = makeUpdater()
+        let withoutStatsUrl = makeUpdater(statsUrl: "")
         withoutStatsUrl.versionBuild = "2.0.0"
-        withoutStatsUrl.statsUrl = ""
         XCTAssertThrowsError(try withoutStatsUrl.requireVersionNotBelowBuiltin("1.9.9"))
         XCTAssertEqual(withoutStatsUrl.sentStatsActions, [])
-        withoutStatsUrl.statsUrl = "https://stats.example.invalid"
+        withoutStatsUrl.statsUrl = updater.statsUrl
         XCTAssertThrowsError(try withoutStatsUrl.requireVersionNotBelowBuiltin("1.9.9"))
         XCTAssertEqual(withoutStatsUrl.sentStatsActions, ["version_below_native"])
     }

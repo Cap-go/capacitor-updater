@@ -284,11 +284,11 @@ function tweakReadmeHeadings() {
   md = md.replace(/<docgen-api>[\s\S]*?<\/docgen-api>/, (block) =>
     block.replace(/^```[^\n]*\n[\s\S]*?^```/gm, (fence) =>
       fence
-        .replace(/&lt;/g, '<')
-        .replace(/&gt;/g, '>')
-        .replace(/&quot;/g, '"')
-        .replace(/&#39;/g, "'")
-        .replace(/&amp;/g, '&'),
+        .replaceAll('&lt;', '<')
+        .replaceAll('&gt;', '>')
+        .replaceAll('&quot;', '"')
+        .replaceAll('&#39;', "'")
+        .replaceAll('&amp;', '&'),
     ),
   );
   writeFileSync(README, md);

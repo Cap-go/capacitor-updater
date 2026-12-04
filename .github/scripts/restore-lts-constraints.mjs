@@ -168,7 +168,7 @@ export function patchPackageSwift(src, target) {
     `.package(url: "https://github.com/ionic-team/capacitor-swift-pm.git", from: "${target.swiftPm}")`,
   );
   out = out.replace(
-    /^(\s*)\.product\(name: "Capacitor", package: "capacitor"\)/m,
+    /^([ \t]*)\.product\(name: "Capacitor", package: "capacitor"\)/m,
     '$1.product(name: "Capacitor", package: "capacitor-swift-pm"),\n$1.product(name: "Cordova", package: "capacitor-swift-pm")',
   );
   out = out.replace(/platforms:\s*\[\.iOS\([^)]+\)\]/, `platforms: [.iOS(${iosPlatformExpr(target.iosPlatform)})]`);

@@ -39,7 +39,7 @@ git fetch origin main "$TARGET_BRANCH"
 # runtime behavior that LTS patch releases must keep.
 MAIN_REF="origin/main"
 MAIN_UNTIL="$(jq -r '.mainUntil // empty' "$SCRIPT_STASH/lts-backport.json")"
-if [ -n "$MAIN_UNTIL" ]; then
+if [[ -n "$MAIN_UNTIL" ]]; then
   if ! git merge-base --is-ancestor "$MAIN_UNTIL" origin/main; then
     echo "mainUntil $MAIN_UNTIL is not a commit on origin/main"
     exit 1
@@ -80,7 +80,7 @@ if [ -n "$UNMERGED" ] || [ "$USED_PREFERRED_MERGE" != "true" ]; then
   exit 1
 fi
 
-if [ "$KEEP_NATIVE_PROJECTS" = "true" ]; then
+if [[ "$KEEP_NATIVE_PROJECTS" == "true" ]]; then
   # main's native projects follow a newer Capacitor template and toolchain (Capacitor 9: AGP 9, Gradle 9,
   # iOS 16) that older Capacitor majors do not build with. Keep the LTS branch's own native example
   # projects and Gradle wrappers; the plugin source, web example app and tests still come from main.

@@ -14,11 +14,11 @@ const release = publish.jobs.deploy.steps.find((step) => step.id === 'create_rel
 const stablePublish = publish.jobs.deploy.steps.find((step) => step.name === 'Stage publish to npm');
 const pkg = JSON.parse(readFileSync(new URL('package.json', root), 'utf8'));
 const version = pkg.version;
-const capacitorMajor = pkg.peerDependencies['@capacitor/core'].replace(/^[^0-9]*/, '').split('.')[0];
+const capacitorMajor = pkg.peerDependencies['@capacitor/core'].replace(/^\D*/, '').split('.')[0];
 
 // The plugin major follows the Capacitor major it declares (9 on main, 5-8 on LTS branches). build.yml runs this
 // test before publishing, so it must accept the stable, -alpha.N and -beta.N versions the dist-tag step publishes.
-assert.match(version, /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-(alpha|beta)\.(0|[1-9]\d*))?$/);
+assert.match(version, /^(?:(?:0|[1-9]\d*)\.){2}(?:0|[1-9]\d*)(-(alpha|beta)\.(0|[1-9]\d*))?$/);
 assert.equal(version.split('.')[0], capacitorMajor, `package version ${version} must match the Capacitor ${capacitorMajor} peer`);
 for (const [file, declaration] of [
   ['ios/Sources/CapacitorUpdaterPlugin/CapacitorUpdaterPlugin.swift', /private let pluginVersion: String = "([^"]+)"/],

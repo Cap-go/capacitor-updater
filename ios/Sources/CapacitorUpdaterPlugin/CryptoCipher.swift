@@ -244,7 +244,7 @@ public struct CryptoCipher {
     /// Decrypts `filePath` in place. `expectedCiphertextSha256` is `BundleChecksum.ciphertext`: the file is hashed
     /// and rejected before any AES work when it does not match.
     public static func decryptFile(
-        filePath: URL, publicKey: String, sessionKey: String, version: String, expectedCiphertextSha256: String?
+        filePath: URL, publicKey: String, sessionKey: String, version _: String, expectedCiphertextSha256: String?
     ) throws {
         if publicKey.isEmpty || !isValidSessionKey(sessionKey) {
             logger.info("Encryption not set, no public key or session, ignored")

@@ -129,10 +129,21 @@ try {
       .slice(logsBeforeStaleUpdate)
       .split('\n')
       .some((line) => line.includes('update request arrived #') && line.endsWith(arrivedUrl));
-  const arrivalDeadline = Date.now() + 3000;
-  while (!hasArrived()) {
-    assert.ok(Date.now() < arrivalDeadline, `The stale update request never reached the server\n${logs}`);
-    await new Promise((resolve) => setTimeout(resolve, 10));
+  if (!hasArrived()) {
+    await new Promise((resolve, reject) => {
+      const onOutput = () => {
+        if (hasArrived()) {
+          clearTimeout(timeout);
+          server.stdout.off('data', onOutput);
+          resolve();
+        }
+      };
+      const timeout = setTimeout(() => {
+        server.stdout.off('data', onOutput);
+        reject(new Error(`The stale update request never reached the server\n${logs}`));
+      }, 3000);
+      server.stdout.on('data', onOutput);
+    });
   }
   await request('/api/control/clear-release-offers?scenario=manual-manifest', { method: 'POST' });
   finishBody();

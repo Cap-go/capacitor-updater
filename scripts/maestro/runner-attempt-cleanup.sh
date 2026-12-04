@@ -17,7 +17,8 @@ canonical_path() {
 }
 
 mark_runner_attempt_dir() {
-  : >"$1/$RUNNER_ATTEMPT_MARKER"
+  local attempt_dir="$1"
+  : >"$attempt_dir/$RUNNER_ATTEMPT_MARKER"
 }
 
 # Removes marked attempt folders under $1, except one that contains $2 (the app this run installs).

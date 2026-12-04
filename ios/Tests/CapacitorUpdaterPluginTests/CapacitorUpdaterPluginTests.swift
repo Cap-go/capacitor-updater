@@ -66,13 +66,13 @@ private final class RealSendReadyCapacitorUpdaterPlugin: CapacitorUpdaterPlugin 
     private var _appReadyNotifiedAt: Date?
     private var _appReadyNotifiedOnMainThread: Bool?
     private var _appReadyRetainUntilConsumed: Bool?
-    private var _appReadyRawEventName: String?
+    private var recordedAppReadyRawEventName: String?
 
     /// The bridge event name the appReady notification went out under (v9: `updaterEvent`).
     var appReadyRawEventName: String? {
         eventLock.lock()
         defer { eventLock.unlock() }
-        return _appReadyRawEventName
+        return recordedAppReadyRawEventName
     }
 
     var appReadyNotifiedOnMainThread: Bool? {
@@ -114,7 +114,7 @@ private final class RealSendReadyCapacitorUpdaterPlugin: CapacitorUpdaterPlugin 
             _appReadyNotifiedAt = Date()
             _appReadyNotifiedOnMainThread = Thread.isMainThread
             _appReadyRetainUntilConsumed = retain
-            _appReadyRawEventName = eventName
+            recordedAppReadyRawEventName = eventName
         }
         if let payload = event.data {
             _notifiedEventPayloads[event.name] = payload

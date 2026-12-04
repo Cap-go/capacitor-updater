@@ -623,9 +623,8 @@ run_startup_update_assert() {
     'Last completed download: none' \
     "No need update event: $builtin_version")"
 
-  # Read by run_flow (dynamic scope): each attempt starts with no recorded release offers.
-  local release_offers_scenario="$scenario_id"
-  run_flow \
+  # Scoped to this run_flow invocation: each attempt starts with no recorded release offers.
+  release_offers_scenario="$scenario_id" run_flow \
     "${scenario_id}-first-release" \
     "$ROOT_DIR/.maestro/ios/live-update-startup.yaml" \
     "APPLIED_PATTERN=$applied_pattern" \
