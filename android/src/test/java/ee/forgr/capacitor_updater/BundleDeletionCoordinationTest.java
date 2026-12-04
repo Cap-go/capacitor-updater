@@ -671,7 +671,7 @@ public class BundleDeletionCoordinationTest {
             return inv.callRealMethod();
         })
             .when(downloader)
-            .saveBundleInfo(eq(ID), isNull());
+            .saveBundleInfo(eq(ID), any(BundleInfo.class));
         doAnswer((inv) -> {
             assertTrue(deletionFinished.await(5, TimeUnit.SECONDS));
             return null;

@@ -149,6 +149,8 @@ public class DownloadService extends Worker {
     public static final String DOCDIR = "docdir";
     /** Output flag: the worker refused before requesting any byte (the attempt never transferred). */
     public static final String PRE_REQUEST_REFUSAL = "pre_request_refusal";
+    /** Output flag: manifest worker tasks did not finish draining before shutdown timeout; defer staging cleanup. */
+    public static final String INCOMPLETE_DRAIN = "incomplete_drain";
 
     /** A refusal raised before the HTTP request is made. */
     static final class PreRequestRefusalException extends RuntimeException {
@@ -552,9 +554,23 @@ public class DownloadService extends Worker {
     }
 
     private Result createFailureResult(String error, String version, String dest, boolean isManifest, boolean preRequestRefusal) {
+        return createFailureResult(error, version, dest, isManifest, preRequestRefusal, false);
+    }
+
+    private Result createFailureResult(
+        String error,
+        String version,
+        String dest,
+        boolean isManifest,
+        boolean preRequestRefusal,
+        boolean incompleteDrain
+    ) {
         Data.Builder builder = new Data.Builder().putString(ERROR, error);
         if (preRequestRefusal) {
             builder.putBoolean(PRE_REQUEST_REFUSAL, true);
+        }
+        if (incompleteDrain) {
+            builder.putBoolean(INCOMPLETE_DRAIN, true);
         }
         if (version != null) {
             builder.putString(VERSION, version);
@@ -1058,8 +1074,9 @@ public class DownloadService extends Worker {
             }
             return Result.retry();
         } catch (Exception e) {
+            final boolean incompleteDrain = isManifest && e instanceof IncompleteShutdownException;
             if (isManifest) {
-                if (!(e instanceof IncompleteShutdownException)) {
+                if (!incompleteDrain) {
                     CapgoUpdater.deleteManifestStagingFolderAt(documentsDir != null ? new File(documentsDir) : null, dest, logger);
                 } else if (logger != null) {
                     logger.warn("Deferring manifest staging cleanup because worker tasks are still stopping");
@@ -1070,7 +1087,7 @@ public class DownloadService extends Worker {
             // Only the first run of this work request is a confirmed pre-request refusal: a WorkManager retry run
             // follows a run that already passed this check and sent the ZIP request, so its charge is kept.
             final boolean preRequestRefusal = e instanceof PreRequestRefusalException && getRunAttemptCount() == 0;
-            return createFailureResult(e.getMessage(), version, dest, isManifest, preRequestRefusal);
+            return createFailureResult(e.getMessage(), version, dest, isManifest, preRequestRefusal, incompleteDrain);
         }
     }
 
@@ -2046,12 +2063,19 @@ public class DownloadService extends Worker {
 
     // Only updater-owned verified bundle/cache files, which are never rewritten in place.
     static void linkOrCopyImmutableFile(File source, File dest) throws IOException {
-        linkOrCopyImmutableFile(source, dest, null);
+        linkOrCopyImmutableFile(source, dest, MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES, null);
     }
 
     static void linkOrCopyImmutableFile(File source, File dest, BooleanSupplier shouldStop) throws IOException {
+        linkOrCopyImmutableFile(source, dest, MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES, shouldStop);
+    }
+
+    static void linkOrCopyImmutableFile(File source, File dest, long maxBytes, BooleanSupplier shouldStop) throws IOException {
         if (shouldStopTransfer(shouldStop)) {
             throw new IOException(DOWNLOAD_STOPPED_ERROR);
+        }
+        if (maxBytes > 0 && source.length() > maxBytes) {
+            throw new IOException("File exceeds maximum uncompressed size (" + maxBytes + " bytes)");
         }
         File parent = dest.getParentFile();
         if (parent != null && !parent.isDirectory() && !parent.mkdirs()) throw new IOException("Cannot create cache directory");
@@ -2062,7 +2086,7 @@ public class DownloadService extends Worker {
                 android.system.Os.link(source.getCanonicalPath(), temp.getAbsolutePath());
             } catch (Exception unsupported) {
                 try (FileInputStream input = new FileInputStream(source)) {
-                    writeFileAtomic(dest, input, null, MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES, shouldStop);
+                    writeFileAtomic(dest, input, null, maxBytes, shouldStop);
                 }
                 return;
             }
@@ -2301,6 +2325,24 @@ public class DownloadService extends Worker {
         );
     }
 
+    /**
+     * Maximum wire bytes permitted for a manifest file transfer before writing to disk.
+     * Uncompressed unencrypted files are bounded directly by {@code maxUncompressedBytes};
+     * uncompressed encrypted files (AES/CBC/PKCS5Padding, 16-byte blocks, IV carried in sessionKey)
+     * are bounded by {@code maxUncompressedBytes} rounded up for 1..16 bytes of PKCS5 padding.
+     * Brotli-compressed files keep wire-byte accounting separate from decoded-byte accounting.
+     */
+    static long maxManifestTransferBytes(final boolean isBrotli, final boolean isEncrypted, final long maxUncompressedBytes) {
+        if (isBrotli || maxUncompressedBytes <= 0) {
+            return -1L;
+        }
+        if (!isEncrypted) {
+            return maxUncompressedBytes;
+        }
+        final long padding = 16L - (maxUncompressedBytes % 16L);
+        return maxUncompressedBytes > Long.MAX_VALUE - padding ? Long.MAX_VALUE : maxUncompressedBytes + padding;
+    }
+
     private void downloadAndVerifyOnce(
         String downloadUrl,
         File targetFile,
@@ -2326,15 +2368,12 @@ public class DownloadService extends Worker {
         boolean keepPartial = partial.isFile();
         // True while the bytes on disk come from more than one response; a bad result then earns a clean GET.
         boolean resumed = false;
-        // For unencrypted, non-Brotli files, wire bytes equal decoded bytes so enforce the cap during transfer.
-        // Keep wire-byte accounting separate from decoded-byte accounting for compressed or encrypted files.
-        final boolean enforceTransferSizeLimit = !isBrotli && !decryptionSession.isEncrypted() && maxUncompressedBytes > 0;
-        final long transferMaxBytes = enforceTransferSizeLimit ? maxUncompressedBytes : -1L;
+        final long transferMaxBytes = maxManifestTransferBytes(isBrotli, decryptionSession.isEncrypted(), maxUncompressedBytes);
         try {
             long existing = partial.isFile() ? partial.length() : 0;
-            if (enforceTransferSizeLimit && existing > maxUncompressedBytes) {
+            if (transferMaxBytes > 0 && existing > transferMaxBytes) {
                 keepPartial = false;
-                throw new IOException("File exceeds maximum uncompressed size (" + maxUncompressedBytes + " bytes)");
+                throw new IOException("File exceeds maximum uncompressed size (" + transferMaxBytes + " bytes)");
             }
             Request.Builder builder = Http3.markDownload(new Request.Builder().url(downloadUrl));
             if (isBrotli || decryptionSession.isEncrypted()) {
