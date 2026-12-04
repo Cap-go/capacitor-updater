@@ -234,6 +234,13 @@ public struct CryptoCipher {
         return sessionKeyParts.count == 2 && !sessionKeyParts[0].isEmpty && !sessionKeyParts[1].isEmpty
     }
 
+    static func validateDecryptionKey(publicKey: String, sessionKey: String) throws {
+        guard !publicKey.isEmpty else {
+            return
+        }
+        _ = try prepareDecryptionKey(publicKey: publicKey, sessionKey: sessionKey)
+    }
+
     /// Decrypts `filePath` in place. `expectedCiphertextSha256` is `BundleChecksum.ciphertext`: the file is hashed
     /// and rejected before any AES work when it does not match.
     public static func decryptFile(

@@ -87,6 +87,10 @@ final class SessionKeyRequiredTests: XCTestCase {
             }
             return nil
         }
+
+        override func getBundleInfosByVersionName(version: String) -> [BundleInfo] {
+            getBundleInfoByVersionName(version: version).map { [$0] } ?? []
+        }
     }
 
     private final class TestableCapacitorUpdaterPlugin: CapacitorUpdaterPlugin {

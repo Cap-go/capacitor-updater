@@ -405,7 +405,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Download compiled iOS tests
+      - name: Download iOS test build and CLI fresh fixtures
         uses: actions/download-artifact@v8
         with:
           name: ios-native-test-products
