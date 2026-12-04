@@ -6072,8 +6072,13 @@ public class CapacitorUpdaterUnitTest {
                 }
             });
             try {
-                // The load is not posted while the plugin thread has not reached the barrier.
-                Thread.sleep(300);
+                // Wait until the reload queued its barrier behind the earlier call and waits for its
+                // dispatch. The load must not be posted while the plugin thread has not reached the barrier.
+                final long readyBy = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (pluginQueue.size() < 2 || worker.getState() != Thread.State.TIMED_WAITING) {
+                    assertTrue("the reload did not reach its dispatch wait", System.nanoTime() < readyBy);
+                    Thread.sleep(10);
+                }
                 assertFalse(order.contains("post"));
                 pluginThread.start();
                 final Runnable dispatch = mainQueue.poll(2, TimeUnit.SECONDS);

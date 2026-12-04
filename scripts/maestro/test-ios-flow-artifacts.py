@@ -297,12 +297,23 @@ sleep() { :; }
 
     def test_ios_maestro_path_hides_android_sdk(self):
         result = self.run_shell(runner_function('ios_maestro_path') + r'''
-unset ANDROID_SDK_ROOT
+IOS_MAESTRO_ANDROID_SDK_VARS=(ANDROID_HOME ANDROID_SDK_ROOT ANDROID_SDK_HOME ANDROID_SDK ANDROID)
+unset ANDROID_SDK_ROOT ANDROID_SDK_HOME ANDROID_SDK ANDROID
 filtered="$(ANDROID_HOME=/sdk PATH=/sdk/platform-tools:/usr/bin:/sdk:/sdk-extra/bin:/sdk/emulator:/opt/tools/platform-tools:/bin ios_maestro_path)"
 echo "$filtered"
 ''')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, '/usr/bin:/sdk-extra/bin:/bin\n')
+
+    def test_ios_maestro_path_hides_every_android_sdk_variable(self):
+        result = self.run_shell(runner_function('ios_maestro_path') + r'''
+IOS_MAESTRO_ANDROID_SDK_VARS=(ANDROID_HOME ANDROID_SDK_ROOT ANDROID_SDK_HOME ANDROID_SDK ANDROID)
+unset ANDROID_HOME ANDROID_SDK_ROOT
+filtered="$(ANDROID_SDK_HOME=/a ANDROID_SDK=/b ANDROID=/c PATH=/a/tools:/usr/bin:/b:/c/emulator:/bin ios_maestro_path)"
+echo "$filtered"
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, '/usr/bin:/bin\n')
 
     def test_maestro_xcrun_reports_no_physical_devices(self):
         result = self.run_shell(runner_function('write_ios_maestro_xcrun') + f'''

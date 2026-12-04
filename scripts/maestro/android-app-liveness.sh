@@ -8,6 +8,7 @@
 android_app_exited() {
   local check=1
   local pid=""
+  local pid_status=0
   local state=""
 
   # adb itself failing says nothing about the app: leave device recovery to the relaunch path.
@@ -17,8 +18,15 @@ android_app_exited() {
   fi
 
   for check in 1 2; do
-    pid="$(run_adb_command "$ADB_COMMAND_TIMEOUT_SECONDS" shell pidof "$APP_ID" 2>/dev/null | tr -d '\r' || true)"
+    pid_status=0
+    pid="$(run_adb_command "$ADB_COMMAND_TIMEOUT_SECONDS" shell pidof "$APP_ID" 2>/dev/null)" || pid_status=$?
+    pid="${pid//$'\r'/}"
     if [[ -n "${pid//[[:space:]]/}" ]]; then
+      return 1
+    fi
+    # pidof exits 1 when no process matches. Any other failure (a timeout, adb losing the device or
+    # its shell) says nothing about the app, so it is not read as an exit.
+    if ((pid_status != 0 && pid_status != 1)); then
       return 1
     fi
     # No pid output can also mean adb dropped mid-check: only an online device confirms the app is gone.

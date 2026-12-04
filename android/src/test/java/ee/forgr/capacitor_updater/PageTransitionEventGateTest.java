@@ -163,7 +163,7 @@ public class PageTransitionEventGateTest {
     }
 
     @Test
-    public void takeoverKeepsTheFirstTaskParkedUntilTheLatestPageStarts() throws Exception {
+    public void takeoverKeepsTheFirstTaskParkedUntilAPageStarts() throws Exception {
         final PageTransitionEventGate<String> gate = new PageTransitionEventGate<>();
         final long first = gate.hold();
         final boolean[] opened = new boolean[1];
@@ -171,14 +171,116 @@ public class PageTransitionEventGateTest {
         parked.start();
         gate.markDispatched(first);
         final long second = gate.hold();
-        assertEquals(PageTransitionEventGate.NO_HOLD, gate.pageStarted());
         parked.join(200);
-        assertTrue(parked.isAlive());
-        gate.markDispatched(second);
-        assertEquals(second, gate.pageStarted());
+        assertTrue("the outgoing page of the first reload is still there", parked.isAlive());
+        // The first reload's page starts before the second reload dispatched.
+        assertEquals(PageTransitionEventGate.NO_HOLD, gate.pageStarted());
         parked.join(10_000);
         assertFalse(parked.isAlive());
         assertTrue(opened[0]);
+        assertTrue("the hold stays until the second page starts", gate.isHolding());
+        gate.markDispatched(second);
+        assertEquals(second, gate.pageStarted());
+    }
+
+    @Test
+    public void startedPageOfATakenOverReloadDoesNotUnparkTheNewerReload() throws Exception {
+        final PageTransitionEventGate<String> gate = new PageTransitionEventGate<>();
+        final long first = gate.hold(10_000);
+        gate.markDispatched(first);
+        final long second = gate.hold(10_000);
+        // The newer reload's task is queued behind the first one, so it only parks after the page start.
+        final CountDownLatch firstOpened = new CountDownLatch(1);
+        final Thread firstTask = new Thread(() -> {
+            if (gate.awaitPluginThreadRelease(first, 10_000)) {
+                firstOpened.countDown();
+            }
+        });
+        firstTask.start();
+        assertEquals(PageTransitionEventGate.NO_HOLD, gate.pageStarted());
+        assertTrue("the first task opens well before the newer reload's deadline", firstOpened.await(2, TimeUnit.SECONDS));
+        assertFalse("the newer reload still parks its own task", gate.awaitPluginThreadRelease(second, 100));
+        final boolean[] opened = new boolean[1];
+        final Thread secondTask = new Thread(() -> opened[0] = gate.awaitPluginThreadRelease(second, 10_000));
+        secondTask.start();
+        secondTask.join(200);
+        assertTrue(secondTask.isAlive());
+        gate.markDispatched(second);
+        assertEquals(second, gate.pageStarted());
+        secondTask.join(10_000);
+        assertFalse(secondTask.isAlive());
+        assertTrue(opened[0]);
+    }
+
+    @Test
+    public void taskParkedBeforeAnEarlierPageStartKeepsWaitingForItsOwnPage() throws Exception {
+        final PageTransitionEventGate<String> gate = new PageTransitionEventGate<>();
+        final long first = gate.hold(10_000);
+        gate.markDispatched(first);
+        final long second = gate.hold(10_000);
+        final boolean[] opened = new boolean[1];
+        final CountDownLatch waiting = new CountDownLatch(1);
+        final Thread secondTask = new Thread(() -> {
+            waiting.countDown();
+            opened[0] = gate.awaitPluginThreadRelease(second, 10_000);
+        });
+        secondTask.start();
+        assertTrue(waiting.await(5, TimeUnit.SECONDS));
+        Thread.sleep(100);
+        // Releasing the first reload swaps the latch the newer task may already wait on.
+        assertEquals(PageTransitionEventGate.NO_HOLD, gate.pageStarted());
+        secondTask.join(300);
+        assertTrue("still parked until its own page starts", secondTask.isAlive());
+        gate.markDispatched(second);
+        assertEquals(second, gate.pageStarted());
+        secondTask.join(10_000);
+        assertFalse(secondTask.isAlive());
+        assertTrue(opened[0]);
+    }
+
+    @Test
+    public void offerOrDeliverDeliversWithoutAHoldAndHoldsDuringOne() {
+        final PageTransitionEventGate<String> gate = new PageTransitionEventGate<>();
+        final List<String> delivered = new ArrayList<>();
+        assertFalse(gate.offerOrDeliver("download", delivered::add));
+        assertEquals(Collections.singletonList("download"), delivered);
+        final long hold = gate.hold();
+        assertTrue(gate.offerOrDeliver("set", delivered::add));
+        assertEquals(Collections.singletonList("download"), delivered);
+        gate.release(hold, delivered::add);
+        assertEquals(Arrays.asList("download", "set"), delivered);
+    }
+
+    @Test
+    public void holdWaitsForAnImmediateDeliveryInProgress() throws Exception {
+        final PageTransitionEventGate<String> gate = new PageTransitionEventGate<>();
+        final List<String> order = Collections.synchronizedList(new ArrayList<>());
+        final CountDownLatch delivering = new CountDownLatch(1);
+        final CountDownLatch finishDelivery = new CountDownLatch(1);
+        final Thread producer = new Thread(() ->
+            gate.offerOrDeliver("appReady", (event) -> {
+                delivering.countDown();
+                try {
+                    finishDelivery.await(5, TimeUnit.SECONDS);
+                } catch (final InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                order.add("delivered " + event);
+            })
+        );
+        producer.start();
+        assertTrue(delivering.await(5, TimeUnit.SECONDS));
+        final Thread reload = new Thread(() -> {
+            gate.hold();
+            order.add("hold");
+        });
+        reload.start();
+        reload.join(200);
+        assertTrue("the hold waits for the delivery that found no hold", reload.isAlive());
+        finishDelivery.countDown();
+        reload.join(5_000);
+        producer.join(5_000);
+        assertEquals(Arrays.asList("delivered appReady", "hold"), order);
     }
 
     @Test

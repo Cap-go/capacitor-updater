@@ -805,10 +805,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
     protected void notifyListeners(final String eventName, final JSObject data) {
         // A replay held during a page transition goes back to the retained queue, so the next
         // page's listener receives it instead of the page being replaced.
-        if (this.pageTransitionEvents.offer(new HeldPluginEvent(eventName, data, true))) {
-            return;
-        }
-        this.deliverPluginEvent(eventName, data, false);
+        this.pageTransitionEvents.offerOrDeliver(new HeldPluginEvent(eventName, data, true), (event) ->
+            this.deliverPluginEvent(eventName, data, false)
+        );
     }
 
     /**
@@ -817,10 +816,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
      */
     @Override
     protected void notifyListeners(final String eventName, final JSObject data, final boolean retainUntilConsumed) {
-        if (this.pageTransitionEvents.offer(new HeldPluginEvent(eventName, data, retainUntilConsumed))) {
-            return;
-        }
-        this.deliverPluginEvent(eventName, data, retainUntilConsumed);
+        // Holding or delivering in one gate step keeps a reload from starting its hold, and then its
+        // load, between the check and the delivery of an event sent from a background thread.
+        this.pageTransitionEvents.offerOrDeliver(new HeldPluginEvent(eventName, data, retainUntilConsumed), this::deliverHeldPluginEvent);
     }
 
     private void deliverPluginEvent(final String eventName, final JSObject data, final boolean retainUntilConsumed) {

@@ -39,6 +39,10 @@ run_adb_command() {
       call="$(pidof_calls)"
       echo "$*" >>"$PIDOF_CALLS_FILE"
       local result="${PIDOF_RESULTS[$call]:-}"
+      if [[ "$result" == "TIMEOUT" ]]; then
+        # What run_with_timeout returns when the command runs out of time.
+        return 124
+      fi
       if [[ -z "$result" ]]; then
         return 1
       fi
@@ -76,6 +80,12 @@ android_app_exited || fail "an app with no pid on both checks was not reported a
 
 reset_case "" "4242"
 if android_app_exited; then fail "a cold start without a pid yet was reported as exited"; fi
+
+reset_case "TIMEOUT" "TIMEOUT"
+if android_app_exited; then fail "pidof timing out on an online device was reported as an exited app"; fi
+
+reset_case "" "TIMEOUT"
+if android_app_exited; then fail "a pidof timeout on the second check was reported as an exited app"; fi
 
 reset_case "" ""
 ADB_STATE="offline"
