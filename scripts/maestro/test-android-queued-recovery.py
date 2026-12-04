@@ -296,7 +296,7 @@ dump_ui_hierarchy() {
   if remaining="$(remaining_operation_seconds 20)"; then echo "DUMP $remaining"; else echo 'DUMP skipped'; fi
 }
 if [[ -n "$INHERITED_DEADLINE" ]]; then android_recovery_deadline=$INHERITED_DEADLINE; else unset android_recovery_deadline; fi
-wait_for_ui_state_with_timeout scan "$SCAN_WINDOW" 'never shown' || true
+wait_for_ui_state_with_timeout scan "$SCAN_WINDOW" 'never shown'
 '''
         script = '\n'.join([
             HARNESS, budget_functions(), shell_function('hierarchy_contains_all_fragments'),
@@ -308,7 +308,8 @@ wait_for_ui_state_with_timeout scan "$SCAN_WINDOW" 'never shown' || true
             'INHERITED_DEADLINE': '' if inherited is None else str(inherited),
         }
         run = subprocess.run(['/bin/bash'], input=script, text=True, capture_output=True, env=env, timeout=10)
-        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.returncode, 1, run.stderr)
+        self.assertIn("Timed out waiting for UI state: scan", run.stderr)
         # The scan must time out because 'never shown' is absent, not because a helper is missing.
         self.assertNotIn('command not found', run.stderr)
         return run.stderr.strip().splitlines()[-1]

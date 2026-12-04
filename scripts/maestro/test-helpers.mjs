@@ -93,8 +93,11 @@ try {
   assert.equal(clearedState.faults.bundle, 'corrupt');
   await request(manifestFaultRoute + 'none', { method: 'POST' });
   assert.equal(await releaseOffers('edge-deferred'), 2, 'Clearing offers is per scenario');
+  await request('/api/updates/manual-manifest', { method: 'POST', body: JSON.stringify({ version_name: '1.0' }) });
+  assert.equal(await releaseOffers('manual-manifest'), 1);
   await request('/api/control/reset?scenario=edge-deferred', { method: 'POST' });
   assert.equal(await releaseOffers('edge-deferred'), 0);
+  assert.equal(await releaseOffers('manual-manifest'), 1, 'Resetting offers is per scenario');
   await request('/api/control/fault?scenario=edge-deferred&target=update&mode=http-500', { method: 'POST' });
   const failedCheck = await fetch(`${base}/api/updates/edge-deferred`, {
     method: 'POST',
@@ -125,7 +128,8 @@ try {
     method: 'POST',
     body: staleBody,
     duplex: 'half',
-    signal: AbortSignal.timeout(3000),
+    // Allow three seconds each for arrival, the clear request, and the final response.
+    signal: AbortSignal.timeout(9000),
   });
   async function clearAfterArrival() {
     // Clear only once the server has registered the request's arrival (logged before its body is read).

@@ -201,6 +201,7 @@ function exercise(
       },
     );
     // Maestro fails the flow when the script throws.
+    if (value.file.endsWith('assert-update-check-failed.js')) assert.equal(coldLaunches, 0, 'The guard must run before the retry launches');
     assert.equal(result.status, 0, `runScript ${value.file} failed: ${result.stderr}`);
   }
   function pressHome(value) {
@@ -337,7 +338,7 @@ const liveUpdateJob = workflow.slice(jobStart, nextJob < 0 ? undefined : jobStar
 const wrapperSeconds = Number(/CAPGO_MAESTRO_TIMEOUT_SECONDS=(\d+)/.exec(liveUpdateJob)?.[1]);
 assert.ok(wrapperSeconds > 0, 'maestro_ios_live_update must set CAPGO_MAESTRO_TIMEOUT_SECONDS');
 const jobMinutes = Number(/^ {4}timeout-minutes: (\d+)$/m.exec(liveUpdateJob)?.[1]);
-const attempts = Number(/CAPGO_MAESTRO_TEST_RETRIES=(\d+)/.exec(liveUpdateJob)?.[1]);
+const attempts = Number(/^[ \t]*CAPGO_MAESTRO_TEST_RETRIES=(\d+)[ \t]+\\$/m.exec(liveUpdateJob)?.[1]);
 assert.ok(attempts > 0, 'missing Maestro attempt count');
 const setupAllowanceSeconds = 180;
 assert.ok(
