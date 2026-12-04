@@ -147,6 +147,14 @@ function isFile(p) {
   }
 }
 
+function canonicalizeExisting(p) {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return null;
+  }
+}
+
 function isWithinRoot(candidate, root) {
   const normalizedRoot = path.resolve(root);
   const normalizedCandidate = path.resolve(candidate);
@@ -156,6 +164,11 @@ function isWithinRoot(candidate, root) {
 function resolveSubPath(baseDir, ...segments) {
   const target = path.resolve(baseDir, ...segments);
   if (!isWithinRoot(target, baseDir)) {
+    return null;
+  }
+  const canonicalBase = canonicalizeExisting(baseDir);
+  const canonicalTarget = canonicalizeExisting(target);
+  if (canonicalBase && canonicalTarget && !isWithinRoot(canonicalTarget, canonicalBase)) {
     return null;
   }
   return target;
@@ -189,10 +202,11 @@ function parseArgs(argv, allowedRoots) {
 
 function walkFiles(rootDir, exts) {
   const out = [];
-  const stack = [rootDir];
+  const canonicalRoot = canonicalizeExisting(rootDir) || path.resolve(rootDir);
+  const stack = [canonicalRoot];
   while (stack.length) {
     const dir = stack.pop();
-    if (!isWithinRoot(dir, rootDir)) {
+    if (!isWithinRoot(dir, canonicalRoot)) {
       continue;
     }
     let entries;
@@ -202,6 +216,7 @@ function walkFiles(rootDir, exts) {
       continue;
     }
     for (const e of entries) {
+      if (e.isSymbolicLink()) continue;
       const nextPath = resolveSubPath(dir, e.name);
       if (!nextPath) continue;
       if (e.isDirectory()) {

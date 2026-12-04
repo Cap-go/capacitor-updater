@@ -951,7 +951,6 @@ import UIKit
 
             if freeSpace < requiredSpace {
                 logger.error("Insufficient disk space. Available: \(freeSpace), Required: \(requiredSpace)")
-                self.sendStats(action: "insufficient_disk_space")
                 throw CustomError.insufficientDiskSpace
             }
         } catch let error as CustomError {

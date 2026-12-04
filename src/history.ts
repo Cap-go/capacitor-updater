@@ -176,6 +176,7 @@ if (isBrowser) {
       const replaceState = originalReplaceState ?? history.replaceState;
       const pushState = originalPushState ?? history.pushState;
       let pendingOffset = 0;
+      let shouldDispatchPopstate = false;
       isRestoring = true;
       try {
         replaceState.call(history, history.state, document.title, firstEntry);
@@ -186,7 +187,7 @@ if (isBrowser) {
         const offset = targetIndex - currentIndex;
         if (offset === 0) {
           replaceState.call(history, history.state, document.title, stored.stack[targetIndex]);
-          window.dispatchEvent(new PopStateEvent('popstate'));
+          shouldDispatchPopstate = true;
         } else {
           pendingOffset = offset;
         }
@@ -195,7 +196,9 @@ if (isBrowser) {
       } finally {
         isRestoring = false;
       }
-      if (pendingOffset !== 0) {
+      if (shouldDispatchPopstate) {
+        window.dispatchEvent(new PopStateEvent('popstate'));
+      } else if (pendingOffset !== 0) {
         ignoreNextRestorePopstate = true;
         try {
           history.go(pendingOffset);
@@ -284,8 +287,10 @@ if (isBrowser) {
       featureActive = enabled;
       if (featureActive) {
         patchHistory();
+        ensureCurrentTracked();
         scheduleRestore();
       } else {
+        hasRestored = false;
         ignoreNextRestorePopstate = false;
         unpatchHistory();
         clearStored();

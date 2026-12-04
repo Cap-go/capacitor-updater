@@ -351,6 +351,69 @@ describe('src/history.ts', () => {
     expect(stored.stack).toEqual(['/a', '/b', '/c']);
     expect(stored.index).toBe(2);
   });
+
+  it('records listener-driven replaceState during restoration popstate dispatch', async () => {
+    const env = installMockBrowser({
+      initialPath: '/b',
+      readyState: 'loading',
+      keepFlag: true,
+      stored: { stack: ['/a', '/b'], index: 1 },
+    });
+
+    await loadHistoryFresh();
+
+    (env.window.addEventListener as (type: string, fn: Listener) => void)('popstate', () => {
+      env.history.replaceState(null, '', '/b?tab=2');
+    });
+
+    env.document.readyState = 'interactive';
+    env.dispatchWindowEvent(new MockEvent('DOMContentLoaded'));
+
+    const stored = JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}');
+    expect(stored).toEqual({ stack: ['/a', '/b?tab=2'], index: 1 });
+  });
+
+  it('resets restoration state when disabled and re-enabled so initial URL is seeded again', async () => {
+    const env = installMockBrowser({
+      initialPath: '/a',
+      readyState: 'complete',
+      keepFlag: true,
+      stored: { stack: ['/x', '/a'], index: 1 },
+    });
+
+    await loadHistoryFresh();
+
+    env.dispatchWindowEvent(
+      new MockCustomEvent('CapacitorUpdaterKeepUrlPathAfterReload', { detail: { enabled: false } }),
+    );
+    expect(env.sessionStorage.getItem('__capgo_history_stack__')).toBeNull();
+
+    env.dispatchWindowEvent(
+      new MockCustomEvent('CapacitorUpdaterKeepUrlPathAfterReload', { detail: { enabled: true } }),
+    );
+    env.history.pushState(null, '', '/b');
+
+    const stored = JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}');
+    expect(stored).toEqual({ stack: ['/a', '/b'], index: 1 });
+  });
+
+  it('seeds empty storage before DOMContentLoaded so early pushState keeps initial URL', async () => {
+    const env = installMockBrowser({
+      initialPath: '/start',
+      readyState: 'loading',
+      keepFlag: true,
+      stored: null,
+    });
+
+    await loadHistoryFresh();
+
+    env.history.pushState(null, '', '/next');
+    env.document.readyState = 'interactive';
+    env.dispatchWindowEvent(new MockEvent('DOMContentLoaded'));
+
+    const stored = JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}');
+    expect(stored).toEqual({ stack: ['/start', '/next'], index: 1 });
+  });
 });
 
 describe('src/web.ts', () => {

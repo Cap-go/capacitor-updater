@@ -192,11 +192,12 @@ function parsePodspecName(podspecPath) {
 function parseSpmNames(packageSwiftPath) {
   const txt = readText(packageSwiftPath);
   const pkg = /Package\(\s*name\s*:\s*"([^"]+)"/.exec(txt)?.[1] || "";
+  const hasLibraryProduct = /\.library\s*\(/.test(txt);
   const libs = [];
   const reLib = /\.library\(\s*name\s*:\s*"([^"]+)"/g;
   let m;
   while ((m = reLib.exec(txt))) libs.push(m[1]);
-  return { pkgName: pkg, libNames: uniq(libs) };
+  return { pkgName: pkg, libNames: uniq(libs), hasLibraryProduct };
 }
 
 // ---------------- Validate ----------------
@@ -232,15 +233,15 @@ if (supportsIos) {
     errors.push("iOS: missing Package.swift at plugin root");
   } else if (podspecs.length) {
     const podName = parsePodspecName(podspecs[0]);
-    const { pkgName, libNames } = parseSpmNames(pkgSwift);
+    const { pkgName, libNames, hasLibraryProduct } = parseSpmNames(pkgSwift);
     if (!podName) errors.push("Podspec: missing s.name = '...'");
     if (!pkgName) errors.push('SPM: missing Package(name: "...")');
     if (podName && pkgName && podName !== pkgName) {
       errors.push(`Podspec: s.name=${podName} != Package(name)=${pkgName}`);
     }
-    if (!libNames.length) {
+    if (!hasLibraryProduct) {
       errors.push('SPM: missing .library(name: "...") product in Package.swift');
-    } else if (pkgName && !libNames.includes(pkgName)) {
+    } else if (pkgName && libNames.length && !libNames.includes(pkgName)) {
       errors.push(`SPM: Package(name)=${pkgName} not present in .library(name) list ${JSON.stringify(libNames)}`);
     }
   }

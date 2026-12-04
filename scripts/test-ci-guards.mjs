@@ -107,6 +107,23 @@ try {
   const validCap9Res = runNode(cap9Script, ['--dir', validCap9Dir]);
   assert(validCap9Res.status === 0, `cap9: valid plugin must pass, stderr=${validCap9Res.stderr}`);
 
+  // 6b. Symlinked ios/Sources escaping plugin root must be rejected
+  const symlinkCap9Dir = path.join(tmp, 'cap9-symlink-escape');
+  const outsideIosDir = path.join(tmp, 'outside-ios-sources');
+  writeFile(
+    path.join(symlinkCap9Dir, 'package.json'),
+    JSON.stringify({ name: 'test-plugin', capacitor: { ios: { src: 'ios' } } }),
+  );
+  writeFile(path.join(outsideIosDir, 'Outside.swift'), 'class Outside {}\n');
+  fs.mkdirSync(path.join(symlinkCap9Dir, 'ios'), { recursive: true });
+  fs.symlinkSync(outsideIosDir, path.join(symlinkCap9Dir, 'ios', 'Sources'), 'dir');
+  const symlinkCap9Res = runNode(cap9Script, ['--dir', symlinkCap9Dir]);
+  assert(symlinkCap9Res.status !== 0, 'cap9: must reject symlinked ios/Sources escaping plugin root');
+  assert(
+    symlinkCap9Res.stderr.includes('escapes plugin directory'),
+    `cap9: expected escape error for symlinked ios/Sources, got: ${symlinkCap9Res.stderr}`,
+  );
+
   // ---------------- check-capacitor-plugin-wiring.mjs ----------------
 
   // 7. Missing .library(name: "...") in Package.swift must fail (not vacuously pass)
@@ -139,6 +156,17 @@ try {
   );
   const validWiringRes = runNode(wiringScript, ['--dir', missingLibDir]);
   assert(validWiringRes.status === 0, `wiring: valid plugin must pass, stderr=${validWiringRes.stderr}`);
+
+  // 8b. A .library product whose name uses a Swift constant must not be rejected as missing
+  writeFile(
+    path.join(missingLibDir, 'Package.swift'),
+    'let productName = "TestPlugin"\nlet package = Package(name: "TestPlugin", products: [.library(name: productName, targets: ["TestPlugin"])])\n',
+  );
+  const constantLibWiringRes = runNode(wiringScript, ['--dir', missingLibDir]);
+  assert(
+    constantLibWiringRes.status === 0,
+    `wiring: .library with Swift constant name must pass, stderr=${constantLibWiringRes.stderr}`,
+  );
 
   // ---------------- check-ios-test-shards.mjs ----------------
 
