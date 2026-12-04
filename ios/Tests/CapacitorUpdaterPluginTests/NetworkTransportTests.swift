@@ -751,9 +751,6 @@ final class NetworkTransportTests: XCTestCase {
         return request
     }
 
-    /// performRequest and performDownloadRequest block their caller until the URLSession completion hops to
-    /// this queue. The hop is submitted from a URLSession thread, so it must still run at the waiting caller's
-    /// QoS: at utility it starved behind busy higher QoS work and pushed downloads past their wait budget.
     func testPerformRequestReturnsBodyStatusAndSendsUserAgent() throws {
         server.respond { _ in .init(status: 200, body: Data("{\"ok\":true}".utf8), headers: ["Content-Type": "application/json"]) }
         let updater = makeUpdater()

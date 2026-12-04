@@ -241,10 +241,11 @@ public class PageTransitionEventGateTest {
             waiting.countDown();
             opened[0] = gate.awaitPluginThreadRelease(second, 10_000);
         });
+        secondTask.setDaemon(true);
         secondTask.start();
         assertTrue(waiting.await(5, TimeUnit.SECONDS));
-        Thread.sleep(100);
-        // Releasing the first reload swaps the latch the newer task may already wait on.
+        // The newer task is inside its latch wait, on the latch the earlier page start replaces.
+        awaitThreadState(secondTask, Thread.State.TIMED_WAITING);
         assertEquals(PageTransitionEventGate.NO_HOLD, gate.pageStarted());
         secondTask.join(300);
         assertTrue("still parked until its own page starts", secondTask.isAlive());
@@ -375,6 +376,9 @@ public class PageTransitionEventGateTest {
                 // A stuck offer must not keep the test JVM alive.
                 other[0].setDaemon(true);
                 other[0].start();
+                // The offer has reached the gate and waits on its lock while the held event is
+                // delivered. An offer that could complete here would be delivered first.
+                awaitThreadState(other[0], Thread.State.BLOCKED);
             }
             delivered.add(event);
         });
@@ -446,5 +450,46 @@ public class PageTransitionEventGateTest {
         assertTrue("no other page is on its way", gate.releaseUndispatched(second, delivered::add));
         assertFalse(gate.isHolding());
         assertEquals(Collections.singletonList("set"), delivered);
+    }
+
+    @Test
+    public void takenOverDispatchAfterANewerPageStartHoldsAgain() {
+        final PageTransitionEventGate<String> gate = new PageTransitionEventGate<>();
+        final long first = gate.hold(10_000);
+        final long second = gate.hold(10_000);
+        gate.markDispatched(second);
+        // The newer reload's page starts before the first reload's queued dispatch runs.
+        assertEquals(second, gate.pageStarted());
+        assertFalse("a load after a newer page start must hold again", gate.markDispatched(first));
+        final long again = gate.hold(10_000);
+        assertTrue(gate.markDispatched(again));
+        final List<String> delivered = new ArrayList<>();
+        assertTrue(gate.offer("set"));
+        // The newer page's cleanup can no longer end the hold while the later load is on its way.
+        assertFalse(gate.release(second, delivered::add));
+        assertTrue(gate.isHolding());
+        assertTrue(delivered.isEmpty());
+        assertEquals(again, gate.pageStarted());
+        assertTrue(gate.release(again, delivered::add));
+        assertEquals(Collections.singletonList("set"), delivered);
+    }
+
+    @Test
+    public void takenOverDispatchBeforeAnyLaterPageStartKeepsTheHoldForItsPage() {
+        final PageTransitionEventGate<String> gate = new PageTransitionEventGate<>();
+        final long first = gate.hold(10_000);
+        final long second = gate.hold(10_000);
+        assertTrue("no page started since the takeover", gate.markDispatched(first));
+        gate.markDispatched(second);
+        assertEquals(second, gate.pageStarted());
+    }
+
+    /** Waits up to 5 s for {@code thread} to reach {@code state}, failing the test otherwise. */
+    private static void awaitThreadState(final Thread thread, final Thread.State state) {
+        final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (thread.getState() != state) {
+            assertTrue("thread did not reach " + state + ", it is " + thread.getState(), System.nanoTime() < deadline);
+            Thread.onSpinWait();
+        }
     }
 }

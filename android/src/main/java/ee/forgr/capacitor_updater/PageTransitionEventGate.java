@@ -125,7 +125,10 @@ final class PageTransitionEventGate<T> {
      * Call right before the reload with this id dispatches its page load. A reload that was taken
      * over in this hold records that its page is on its way, without becoming the owner. Returns
      * false, and records nothing, when the hold of this id already ended: the caller must hold
-     * again before it loads, or the load would run without a hold.
+     * again before it loads, or the load would run without a hold. It also returns false for a
+     * taken-over reload when a page started after it was taken over. That load is newer than the
+     * page that started, whose cleanup would otherwise end the hold before this load's page starts,
+     * so the caller holds again and its own page start ends the hold.
      */
     boolean markDispatched(final long id) {
         synchronized (lock) {
@@ -134,6 +137,8 @@ final class PageTransitionEventGate<T> {
             }
             if (holdId == id) {
                 ownerDispatched = true;
+            } else if (id < releasedBelowId) {
+                return false;
             } else {
                 supersededDispatchPending = true;
             }
