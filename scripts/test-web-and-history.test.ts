@@ -257,7 +257,7 @@ describe('src/history.ts', () => {
 
     expect(env.browserStack).toEqual(['/home', '/items?filter=active#top']);
     expect((env.window.location as { href: string }).href).toBe('https://app.local/items?filter=active#top');
-    expect(env.popstateEvents.length).toBe(1);
+    expect(env.popstateEvents).toHaveLength(1);
     const afterRestore = JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}');
     expect(afterRestore).toEqual({
       stack: ['/home', '/items?filter=active#top'],
@@ -302,8 +302,8 @@ describe('src/history.ts', () => {
       new MockCustomEvent('CapacitorUpdaterKeepUrlPathAfterReload', { detail: { enabled: true } }),
     );
 
-    expect(env.originalReplaceCalls.length).toBe(replaceCallsAfterFirst);
-    expect(env.originalPushCalls.length).toBe(pushCallsAfterFirst);
+    expect(env.originalReplaceCalls).toHaveLength(replaceCallsAfterFirst);
+    expect(env.originalPushCalls).toHaveLength(pushCallsAfterFirst);
     expect(env.browserStack).toEqual(['/a', '/b']);
   });
 

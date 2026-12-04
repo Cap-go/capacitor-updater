@@ -28,8 +28,52 @@ export function walkSwiftFiles(dir) {
       }
     }
   }
-  out.sort();
+  out.sort((a, b) => a.localeCompare(b));
   return out;
+}
+
+function verifyCoreShardCoverage(testsDir, coreShards, shardScriptPath) {
+  const source = fs.readFileSync(path.join(testsDir, "CapacitorUpdaterPluginTests.swift"), "utf8");
+  const prefix = "-only-testing:CapacitorUpdaterPluginTests/CapacitorUpdaterTests/";
+  const expected = new Set([...source.matchAll(/func\s+(test\w+)/g)].map((match) => prefix + match[1]));
+  if (expected.size === 0) {
+    throw new Error("No CapacitorUpdaterTests methods discovered in CapacitorUpdaterPluginTests.swift");
+  }
+  const counts = new Map();
+  for (const shard of coreShards) {
+    const output = execFileSync(shardScriptPath, [shard], {
+      encoding: "utf8",
+    });
+    for (const test of output.trim().split("\n").filter(Boolean)) {
+      counts.set(test, (counts.get(test) ?? 0) + 1);
+    }
+  }
+  if (counts.size !== expected.size || [...expected].some((test) => counts.get(test) !== 1)) {
+    throw new Error("Core CI shards must select every CapacitorUpdaterTests method exactly once.");
+  }
+  console.log(`Core shard coverage OK (${expected.size} tests across ${coreShards.length} shards).`);
+}
+
+function collectTestClassCoverage(testsDir, listed, hasCoreShards) {
+  const classRe = /(?:final\s+)?class\s+(\w+)\s*:\s*XCTestCase/g;
+  const missing = [];
+  let discoveredClasses = 0;
+
+  for (const filePath of walkSwiftFiles(testsDir)) {
+    const text = fs.readFileSync(filePath, "utf8");
+    for (const match of text.matchAll(classRe)) {
+      discoveredClasses += 1;
+      const name = match[1];
+      if (EXCLUDED.has(name) || (name === "CapacitorUpdaterTests" && hasCoreShards)) {
+        continue;
+      }
+      if (!listed.has(name)) {
+        missing.push(name);
+      }
+    }
+  }
+
+  return { discoveredClasses, missing };
 }
 
 export function checkIosTestShards({
@@ -38,9 +82,9 @@ export function checkIosTestShards({
   workflowPath = path.join(root, ".github/workflows/test.yml"),
   shardScriptPath = path.join(root, "scripts/ci/ios-capacitor-updater-core-shard-args.sh"),
 } = {}) {
-  const workflow = fs.readFileSync(workflowPath, "utf8").replace(/\r\n/g, "\n");
+  const workflow = fs.readFileSync(workflowPath, "utf8").replaceAll("\r\n", "\n");
   const testIosBlock =
-    workflow.match(/^  test_ios:[\s\S]*?(?=^  [a-zA-Z0-9_-]+:|$(?!\n))/m)?.[0] ?? "";
+    workflow.match(/^ {2}test_ios:[\s\S]*?(?=^ {2}[a-zA-Z0-9_-]+:|$(?!\n))/m)?.[0] ?? "";
   if (!testIosBlock) {
     throw new Error(`Missing test_ios job block in ${workflowPath}`);
   }
@@ -65,46 +109,9 @@ export function checkIosTestShards({
     throw new Error(`No core iOS test shards discovered in test_ios job in ${workflowPath}`);
   }
 
-  const source = fs.readFileSync(path.join(testsDir, "CapacitorUpdaterPluginTests.swift"), "utf8");
-  const prefix = "-only-testing:CapacitorUpdaterPluginTests/CapacitorUpdaterTests/";
-  const expected = new Set([...source.matchAll(/func\s+(test\w+)/g)].map((match) => prefix + match[1]));
-  if (expected.size === 0) {
-    throw new Error("No CapacitorUpdaterTests methods discovered in CapacitorUpdaterPluginTests.swift");
-  }
-  const counts = new Map();
-  for (const shard of coreShards) {
-    const output = execFileSync(shardScriptPath, [shard], {
-      encoding: "utf8",
-    });
-    for (const test of output.trim().split("\n").filter(Boolean)) {
-      counts.set(test, (counts.get(test) ?? 0) + 1);
-    }
-  }
-  if (counts.size !== expected.size || [...expected].some((test) => counts.get(test) !== 1)) {
-    throw new Error("Core CI shards must select every CapacitorUpdaterTests method exactly once.");
-  }
-  console.log(`Core shard coverage OK (${expected.size} tests across ${coreShards.length} shards).`);
+  verifyCoreShardCoverage(testsDir, coreShards, shardScriptPath);
 
-  const classRe = /(?:final\s+)?class\s+(\w+)\s*:\s*XCTestCase/g;
-  const missing = [];
-  let discoveredClasses = 0;
-
-  for (const filePath of walkSwiftFiles(testsDir)) {
-    const text = fs.readFileSync(filePath, "utf8");
-    for (const match of text.matchAll(classRe)) {
-      discoveredClasses += 1;
-      const name = match[1];
-      if (EXCLUDED.has(name)) {
-        continue;
-      }
-      if (name === "CapacitorUpdaterTests" && coreShards.length > 0) {
-        continue;
-      }
-      if (!listed.has(name)) {
-        missing.push(name);
-      }
-    }
-  }
+  const { discoveredClasses, missing } = collectTestClassCoverage(testsDir, listed, coreShards.length > 0);
 
   if (discoveredClasses === 0) {
     throw new Error(`No XCTestCase classes discovered under ${testsDir}`);

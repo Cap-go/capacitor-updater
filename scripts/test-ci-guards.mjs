@@ -153,7 +153,7 @@ try {
       shardScriptPath,
       `#!/bin/sh\ncat <<'EOF'\n${shardOutput}\nEOF\n`,
     );
-    fs.chmodSync(shardScriptPath, 0o755);
+    fs.chmodSync(shardScriptPath, 0o700);
     for (const [relPath, content] of Object.entries(files)) {
       writeFile(path.join(testsDir, relPath), content);
     }

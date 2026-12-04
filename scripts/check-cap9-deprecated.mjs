@@ -12,6 +12,7 @@
  */
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -146,7 +147,31 @@ function isFile(p) {
   }
 }
 
-function parseArgs(argv) {
+function isWithinRoot(candidate, root) {
+  const normalizedRoot = path.resolve(root);
+  const normalizedCandidate = path.resolve(candidate);
+  return normalizedCandidate === normalizedRoot || normalizedCandidate.startsWith(normalizedRoot + path.sep);
+}
+
+function resolveSubPath(baseDir, ...segments) {
+  const target = path.resolve(baseDir, ...segments);
+  if (!isWithinRoot(target, baseDir)) {
+    return null;
+  }
+  return target;
+}
+
+function resolveCliDir(rawDir, allowedRoots) {
+  const candidate = path.resolve(rawDir || ".");
+  for (const root of allowedRoots) {
+    if (isWithinRoot(candidate, root)) {
+      return candidate;
+    }
+  }
+  throw new Error(`Refusing to scan directory outside allowed workspace/temp roots: ${candidate}`);
+}
+
+function parseArgs(argv, allowedRoots) {
   const out = { dir: process.cwd(), workspace: false };
   for (let i = 2; i < argv.length; i++) {
     const a = argv[i];
@@ -155,7 +180,7 @@ function parseArgs(argv) {
       continue;
     }
     if (a === "--dir" || a === "--pluginDir") {
-      out.dir = path.resolve(argv[++i] || ".");
+      out.dir = resolveCliDir(argv[++i] || ".", allowedRoots);
       continue;
     }
   }
@@ -167,6 +192,9 @@ function walkFiles(rootDir, exts) {
   const stack = [rootDir];
   while (stack.length) {
     const dir = stack.pop();
+    if (!isWithinRoot(dir, rootDir)) {
+      continue;
+    }
     let entries;
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -174,22 +202,74 @@ function walkFiles(rootDir, exts) {
       continue;
     }
     for (const e of entries) {
+      const nextPath = resolveSubPath(dir, e.name);
+      if (!nextPath) continue;
       if (e.isDirectory()) {
         if (SKIP_DIRS.has(e.name)) continue;
-        stack.push(path.join(dir, e.name));
+        stack.push(nextPath);
         continue;
       }
       if (!e.isFile()) continue;
-      for (const ext of exts) {
-        if (e.name.endsWith(ext)) {
-          out.push(path.join(dir, e.name));
-          break;
-        }
+      if (exts.some((ext) => e.name.endsWith(ext))) {
+        out.push(nextPath);
       }
     }
   }
-  out.sort();
+  out.sort((a, b) => a.localeCompare(b));
   return out;
+}
+
+function collectAndroidFiles(pluginDir, androidConfig) {
+  const androidSrc = typeof androidConfig === "object" && androidConfig.src ? androidConfig.src : "android";
+  const androidMain = resolveSubPath(pluginDir, androidSrc, "src", "main");
+  if (!androidMain) {
+    return { files: [], error: `Android: source path escapes plugin directory (${androidSrc})` };
+  }
+  if (!isDirectory(androidMain)) {
+    return { files: [], error: `Android: missing source directory ${path.relative(pluginDir, androidMain)}` };
+  }
+  const androidFiles = walkFiles(androidMain, [".java", ".kt"]);
+  if (!androidFiles.length) {
+    return {
+      files: [],
+      error: `Android: 0 native source files (.java/.kt) found under ${path.relative(pluginDir, androidMain)}`,
+    };
+  }
+  return { files: androidFiles, error: null };
+}
+
+function resolveIosRoot(pluginDir, iosSrc) {
+  const iosSources = resolveSubPath(pluginDir, iosSrc, "Sources");
+  const iosDir = resolveSubPath(pluginDir, iosSrc);
+  if (!iosSources || !iosDir) {
+    return { root: null, error: `iOS: source path escapes plugin directory (${iosSrc})` };
+  }
+  if (isDirectory(iosSources)) {
+    return { root: iosSources, error: null };
+  }
+  if (isDirectory(iosDir)) {
+    return { root: iosDir, error: null };
+  }
+  return {
+    root: null,
+    error: `iOS: missing source directory ${path.relative(pluginDir, iosSources)} (or ${path.relative(pluginDir, iosDir)})`,
+  };
+}
+
+function collectIosFiles(pluginDir, iosConfig) {
+  const iosSrc = typeof iosConfig === "object" && iosConfig.src ? iosConfig.src : "ios";
+  const { root: iosRoot, error } = resolveIosRoot(pluginDir, iosSrc);
+  if (error || !iosRoot) {
+    return { files: [], error };
+  }
+  const iosFiles = walkFiles(iosRoot, [".swift"]).filter((f) => path.basename(f) !== "Package.swift");
+  if (!iosFiles.length) {
+    return {
+      files: [],
+      error: `iOS: 0 native source files (.swift excluding Package.swift) found under ${path.relative(pluginDir, iosRoot)}`,
+    };
+  }
+  return { files: iosFiles, error: null };
 }
 
 function collectPlatformFiles(pluginDir, cap) {
@@ -197,43 +277,19 @@ function collectPlatformFiles(pluginDir, cap) {
   const errors = [];
 
   if (cap.android) {
-    const androidSrc = typeof cap.android === "object" && cap.android.src ? cap.android.src : "android";
-    const androidMain = path.join(pluginDir, androidSrc, "src", "main");
-    if (!isDirectory(androidMain)) {
-      errors.push(`Android: missing source directory ${path.relative(pluginDir, androidMain)}`);
-    } else {
-      const androidFiles = walkFiles(androidMain, [".java", ".kt"]);
-      if (!androidFiles.length) {
-        errors.push(`Android: 0 native source files (.java/.kt) found under ${path.relative(pluginDir, androidMain)}`);
-      } else {
-        files.push(...androidFiles);
-      }
-    }
+    const androidResult = collectAndroidFiles(pluginDir, cap.android);
+    if (androidResult.error) errors.push(androidResult.error);
+    else files.push(...androidResult.files);
   }
 
   if (cap.ios) {
-    const iosSrc = typeof cap.ios === "object" && cap.ios.src ? cap.ios.src : "ios";
-    const iosSources = path.join(pluginDir, iosSrc, "Sources");
-    const iosDir = path.join(pluginDir, iosSrc);
-    const iosRoot = isDirectory(iosSources) ? iosSources : isDirectory(iosDir) ? iosDir : null;
-    if (!iosRoot) {
-      errors.push(
-        `iOS: missing source directory ${path.relative(pluginDir, iosSources)} (or ${path.relative(pluginDir, iosDir)})`,
-      );
-    } else {
-      const iosFiles = walkFiles(iosRoot, [".swift"]).filter((f) => path.basename(f) !== "Package.swift");
-      if (!iosFiles.length) {
-        errors.push(
-          `iOS: 0 native source files (.swift excluding Package.swift) found under ${path.relative(pluginDir, iosRoot)}`,
-        );
-      } else {
-        files.push(...iosFiles);
-      }
-    }
+    const iosResult = collectIosFiles(pluginDir, cap.ios);
+    if (iosResult.error) errors.push(iosResult.error);
+    else files.push(...iosResult.files);
   }
 
-  const packageSwift = path.join(pluginDir, "Package.swift");
-  if (isFile(packageSwift)) {
+  const packageSwift = resolveSubPath(pluginDir, "Package.swift");
+  if (packageSwift && isFile(packageSwift)) {
     files.push(packageSwift);
   }
 
@@ -285,13 +341,41 @@ function listWorkspacePluginDirs(repoRoot) {
     .sort();
 }
 
+function collectViolations(pluginDir, files) {
+  const violations = [];
+  for (const file of files) {
+    for (const rule of RULES) {
+      for (const hit of scanFile(file, rule)) {
+        violations.push({
+          rule: rule.id,
+          file: path.relative(pluginDir, file),
+          line: hit.line,
+          text: hit.text,
+        });
+      }
+    }
+  }
+  return violations;
+}
+
+function reportPluginFailures(pluginDir, setupErrors, violations) {
+  const relDir = path.relative(process.cwd(), pluginDir) || ".";
+  console.error(`[cap9-deprecated] FAIL in ${relDir}`);
+  for (const err of setupErrors) {
+    console.error(`- ${err}`);
+  }
+  for (const v of violations) {
+    console.error(`- ${v.rule}: ${v.file}:${v.line}: ${v.text}`);
+  }
+}
+
 /**
  * @returns {boolean} true when the plugin passes
  */
 function checkPluginDir(pluginDir, { requirePlatform = true } = {}) {
-  const pkgPath = path.join(pluginDir, "package.json");
+  const pkgPath = resolveSubPath(pluginDir, "package.json");
 
-  if (!exists(pkgPath)) {
+  if (!pkgPath || !exists(pkgPath)) {
     console.error(`[cap9-deprecated] ERROR: missing package.json in ${pluginDir}`);
     return false;
   }
@@ -306,42 +390,21 @@ function checkPluginDir(pluginDir, { requirePlatform = true } = {}) {
 
   const cap = typeof pkg.capacitor === "object" && pkg.capacitor ? pkg.capacitor : {};
   if (!cap.android && !cap.ios) {
-    if (requirePlatform) {
-      const relDir = path.relative(process.cwd(), pluginDir) || ".";
-      console.error(
-        `[cap9-deprecated] ERROR: no Capacitor native platforms (capacitor.android or capacitor.ios) declared in ${relDir}/package.json`,
-      );
-      return false;
+    if (!requirePlatform) {
+      return true;
     }
-    return true;
+    const relDir = path.relative(process.cwd(), pluginDir) || ".";
+    console.error(
+      `[cap9-deprecated] ERROR: no Capacitor native platforms (capacitor.android or capacitor.ios) declared in ${relDir}/package.json`,
+    );
+    return false;
   }
 
   const { files, errors: setupErrors } = collectPlatformFiles(pluginDir, cap);
-
-  const violations = [];
-  for (const file of files) {
-    for (const rule of RULES) {
-      const hits = scanFile(file, rule);
-      for (const hit of hits) {
-        violations.push({
-          rule: rule.id,
-          file: path.relative(pluginDir, file),
-          line: hit.line,
-          text: hit.text,
-        });
-      }
-    }
-  }
+  const violations = collectViolations(pluginDir, files);
 
   if (setupErrors.length || violations.length) {
-    const relDir = path.relative(process.cwd(), pluginDir) || ".";
-    console.error(`[cap9-deprecated] FAIL in ${relDir}`);
-    for (const err of setupErrors) {
-      console.error(`- ${err}`);
-    }
-    for (const v of violations) {
-      console.error(`- ${v.rule}: ${v.file}:${v.line}: ${v.text}`);
-    }
+    reportPluginFailures(pluginDir, setupErrors, violations);
     return false;
   }
 
@@ -349,7 +412,13 @@ function checkPluginDir(pluginDir, { requirePlatform = true } = {}) {
 }
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const args = parseArgs(process.argv);
+const allowedCliRoots = [process.cwd(), repoRoot, os.tmpdir()];
+try {
+  allowedCliRoots.push(fs.realpathSync(os.tmpdir()));
+} catch {
+  // Ignore if tmpdir realpath is unavailable.
+}
+const args = parseArgs(process.argv, allowedCliRoots);
 
 if (args.workspace) {
   const pluginDirs = listWorkspacePluginDirs(repoRoot);
