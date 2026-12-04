@@ -381,27 +381,49 @@ echo 'UNREACHABLE'
                     if name == 'wait_for_ui_state_with_timeout':
                         self.assertEqual(run.stderr.strip().splitlines()[-1], 'DUMP 20')
 
-    def run_app_exit_scan(self, failing_down=False):
-        """Run the UI wait with the app already gone; record scrolls and the crash log."""
+    def run_app_exit_scan(self, failing_down=False, caller_deadline=None):
+        """Run the UI wait against the real liveness helper and a fake adb; record scrolls and adb calls.
+
+        By default the app is already gone. With failing_down, it dies during a scroll that fails at the
+        scan deadline, so only the check after the scan can report it.
+        """
         fixtures = r'''
+APP_ID=app.capgo.updater
+ADB_COMMAND_TIMEOUT_SECONDS=5
+CAPGO_MAESTRO_APP_EXIT_RECHECK_SECONDS=0
+app_dead=$APP_DEAD_AT_START
+adb() {
+  echo "ADB $*" >&2
+  case "$1" in
+    get-state) printf 'device\r\n' ;;
+    shell) if ((app_dead)); then return 1; fi; printf '4242\r\n' ;;
+    logcat) printf 'F libc    : Fatal signal 11 (SIGSEGV)\r\n' ;;
+    *) return 1 ;;
+  esac
+}
 tap_android_anr_wait_button_if_present() { return 1; }
 dump_ui_hierarchy() { echo 'launcher'; }
 scroll_page_to_top() { echo 'SCROLL top'; }
-scroll_page_down() { echo 'SCROLL down'; if [[ "$FAILING_DOWN" == 1 ]]; then SECONDS=$((SECONDS + 11)); return 1; fi; }
-android_app_exited() { [[ "$APP_GONE_FROM" -le "$((++liveness_checks))" ]]; }
-print_android_app_crash_log() { echo "CRASH LOG $1"; }
-liveness_checks=0
+scroll_page_down() {
+  echo 'SCROLL down'
+  if [[ "$FAILING_DOWN" == 1 ]]; then app_dead=1; SECONDS=$((SECONDS + 11)); return 1; fi
+}
 UI_WAIT_RETURN_ON_APP_EXIT=1
-unset android_recovery_deadline
+if [[ -n "$CALLER_DEADLINE" ]]; then android_recovery_deadline=$CALLER_DEADLINE; else unset android_recovery_deadline; fi
 result=0
 wait_for_ui_state_with_timeout scan 10 'never shown' || result=$?
 echo "TRACE $result"
 '''
+        liveness = (pathlib.Path(__file__).parent / 'android-app-liveness.sh').read_text()
         script = '\n'.join([
-            HARNESS, budget_functions(), shell_function('hierarchy_contains_all_fragments'),
-            shell_function('ui_wait_app_exited'), shell_function('wait_for_ui_state_with_timeout'), fixtures,
+            HARNESS, budget_functions(), liveness, shell_function('run_adb_command'),
+            shell_function('hierarchy_contains_all_fragments'), shell_function('ui_wait_app_exited'),
+            shell_function('wait_for_ui_state_with_timeout'), fixtures,
         ])
-        env = {**os.environ, 'FAILING_DOWN': '1' if failing_down else '0', 'APP_GONE_FROM': '2' if failing_down else '1'}
+        env = {
+            **os.environ, 'FAILING_DOWN': '1' if failing_down else '0', 'APP_DEAD_AT_START': '0' if failing_down else '1',
+            'CALLER_DEADLINE': '' if caller_deadline is None else str(caller_deadline),
+        }
         return subprocess.run(['/bin/bash'], input=script, text=True, capture_output=True, env=env, timeout=10)
 
     def test_dead_app_ends_the_ui_wait_before_any_scroll(self):
@@ -409,16 +431,25 @@ echo "TRACE $result"
         run = self.run_app_exit_scan()
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertIn('TRACE 3', run.stdout)
-        self.assertIn('CRASH LOG scan', run.stdout)
+        self.assertIn('Fatal signal 11', run.stderr)
         self.assertNotIn('SCROLL', run.stdout)
 
     def test_dead_app_is_reported_when_a_scroll_ends_the_scan(self):
-        """A scroll failing at the deadline (break 2) still checks the app and prints the crash log."""
-        run = self.run_app_exit_scan(failing_down=True)
+        """A scroll failing at the deadline (break 2) still checks the app through adb and logs the crash."""
+        for caller_deadline in [None, 60]:
+            with self.subTest(caller_deadline=caller_deadline):
+                run = self.run_app_exit_scan(failing_down=True, caller_deadline=caller_deadline)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertIn('TRACE 3', run.stdout)
+                self.assertIn('Fatal signal 11', run.stderr)
+                self.assertNotIn('Timed out waiting for UI state', run.stderr)
+
+    def test_expired_caller_deadline_skips_the_final_app_check(self):
+        """With no time left for the caller either, the final check runs no adb and the wait times out."""
+        run = self.run_app_exit_scan(failing_down=True, caller_deadline=8)
         self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertIn('TRACE 3', run.stdout)
-        self.assertIn('CRASH LOG scan', run.stdout)
-        self.assertNotIn('Timed out waiting for UI state', run.stderr)
+        self.assertIn('TRACE 1', run.stdout)
+        self.assertIn('Timed out waiting for UI state', run.stderr)
 
     def run_initial_queue_scan_case(self, budget, scroll_early):
         """Run the edge case with the real scanner and matcher; the queue only shows after the first scroll."""

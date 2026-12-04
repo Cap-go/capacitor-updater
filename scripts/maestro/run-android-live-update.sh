@@ -443,6 +443,8 @@ wait_for_ui_state_with_timeout() {
   done
 
   # A scan cut short by its deadline (a stalled dump or swipe) still reports a dead app with its crash log.
+  # The scan window is spent, so this check runs under the caller's deadline, like the timeout dump below.
+  android_recovery_deadline="$caller_deadline"
   if ui_wait_app_exited "$description"; then return 3; fi
 
   echo "Timed out waiting for UI state: ${description}" >&2
