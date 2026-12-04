@@ -3190,10 +3190,19 @@ public class AndroidCoreHardeningTest {
             );
 
             // 5. Even when downloadFuture already completed with the published bundle, deletion must prevent
-            // resolveFinalizedBundleOnInterrupt from returning the deleted bundle ID.
+            // both interrupt and timeout fallbacks (even with remaining deadline) from returning the deleted bundle ID.
             final CompletableFuture<BundleInfo> completedFuture = CompletableFuture.completedFuture(committed);
             assertThrows(IOException.class, () ->
                 updater.resolveFinalizedBundleOnInterrupt(id, completedFuture, finalized, new InterruptedException("interrupted"))
+            );
+            assertThrows(IOException.class, () ->
+                updater.resolveFinalizedBundleWithinDeadline(
+                    id,
+                    completedFuture,
+                    System.nanoTime() + TimeUnit.SECONDS.toNanos(1L),
+                    finalized,
+                    new java.util.concurrent.TimeoutException("timed out")
+                )
             );
 
             // 6. markDownloadErrorUnlessDeleted must not block the waiter when deleteLock is contended past deadline / on interrupt.

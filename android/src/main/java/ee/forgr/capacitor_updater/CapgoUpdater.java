@@ -3849,10 +3849,7 @@ public class CapgoUpdater {
             try {
                 final BundleInfo result = downloadFuture.get(remainingNanos, TimeUnit.NANOSECONDS);
                 downloadFutures.remove(id, downloadFuture);
-                if (result != null && !result.isErrorStatus()) {
-                    return result;
-                }
-                if (result != null) {
+                if (result != null && result.isErrorStatus()) {
                     if (unreportedDownloadFailures.remove(id)) {
                         throw new IOException("Download failed with status: " + result.getStatus());
                     }
