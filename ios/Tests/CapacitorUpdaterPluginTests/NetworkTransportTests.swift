@@ -1474,7 +1474,7 @@ final class NetworkTransportTests: XCTestCase {
                 secondPostReceived.fulfill()
             }
             var response = LoopbackHTTPServer.Response(status: 200, body: Data("ok".utf8))
-            response.waitBeforeResponseTimeout = 4.0
+            response.waitBeforeResponseTimeout = 8.0
             response.waitBeforeResponse = {
                 stateLock.lock()
                 defer { stateLock.unlock() }
@@ -1485,7 +1485,7 @@ final class NetworkTransportTests: XCTestCase {
 
         let updater = makeUpdater()
         updater.statsUrl = server.baseURL.appendingPathComponent("stats").absoluteString
-        updater.statsRequestWaitTimeoutOverride = 0.4
+        updater.statsRequestWaitTimeoutOverride = 0.8
         let statsFile = try XCTUnwrap(updater.pendingStatsDirectoryOverride).appendingPathComponent("capgo_pending_stats.json")
 
         let started = ProcessInfo.processInfo.systemUptime

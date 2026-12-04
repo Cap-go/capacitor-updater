@@ -128,7 +128,7 @@ import UIKit
     private var statsInFlight: [QueuedStatsEvent] = []
     private let statsQueueLock = NSLock()
     private let statsPersistLock = NSLock()
-    private let statsPersistQueue = DispatchQueue(label: "com.capgo.statsPersist", qos: .utility)
+    private let statsPersistQueue = DispatchQueue(label: "com.capgo.statsPersist", qos: .default)
     private var statsFlushTimer: Timer?
     private var statsStopped = false
     private static let statsFlushInterval: TimeInterval = 1.0
