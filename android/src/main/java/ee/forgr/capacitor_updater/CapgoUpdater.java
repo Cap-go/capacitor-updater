@@ -3857,11 +3857,11 @@ public class CapgoUpdater {
     }
 
     BundleInfo readCommittedBundleInfo(final String id, final AtomicReference<DownloadTerminalDecision> terminalDecision) {
+        if (terminalDecision != null && terminalDecision.get() != DownloadTerminalDecision.FINALIZED) {
+            return null;
+        }
         final BundleInfo committed;
         synchronized (deleteLock) {
-            if (terminalDecision != null && terminalDecision.get() != DownloadTerminalDecision.FINALIZED) {
-                return null;
-            }
             if (!this.hasStoredBundleInfo(id)) {
                 return null;
             }

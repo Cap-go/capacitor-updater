@@ -3048,19 +3048,21 @@ public class AndroidCoreHardeningTest {
 
                 waiterThread.start();
                 assertTrue(fallbackStarted.await(5, TimeUnit.SECONDS));
-                // Give waiterThread a moment to block on deleteLock inside readCommittedBundleInfo.
-                Thread.sleep(30L);
-                releaseCommit.countDown();
-
-                publisherThread.join(5_000);
-                waiterThread.join(5_000);
-
-                assertEquals(Boolean.FALSE, finishOk.get());
+                // Waiter MUST finish promptly while finishDownload() is still stalled inside commit() holding deleteLock,
+                // proving neither timeout nor interruption blocks on deleteLock past the deadline.
+                waiterThread.join(2_000);
+                assertFalse("Fallback must not block on deleteLock while commit() is stalled (" + suffix + ")", waiterThread.isAlive());
                 assertNull("Fallback must NOT return uncommitted PENDING bundle (" + suffix + ")", fallbackResult.get());
                 assertTrue(
-                    "Fallback must throw IOException when commit fails (" + suffix + "), got: " + fallbackError.get(),
+                    "Fallback must throw IOException when commit has not finalized (" + suffix + "), got: " + fallbackError.get(),
                     fallbackError.get() instanceof IOException
                 );
+
+                // Now let commit() fail and verify finishDownload() aborts publication and cleans bundleDir.
+                releaseCommit.countDown();
+                publisherThread.join(5_000);
+
+                assertEquals(Boolean.FALSE, finishOk.get());
                 assertFalse(
                     "bundleDir must be deleted after aborted publication (" + suffix + ")",
                     new File(new File(docs, "versions"), id).exists()
