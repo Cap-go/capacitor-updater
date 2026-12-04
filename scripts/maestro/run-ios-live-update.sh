@@ -112,8 +112,11 @@ maestro_runtime_js() {
 # Maestro lists every Android device before each iOS run (avdmanager list avd, adb start-server,
 # emulator -list-avds) whenever it can reach an Android SDK. On macOS CI runners that cold probe
 # took 30-90 s of every iOS job, so iOS runs hide the Android SDK from Maestro.
-# Every variable Maestro 2.4.0 reads an Android SDK location from.
+# Every variable Maestro 2.4.0 reads an Android SDK location from. All are unset for Maestro.
 IOS_MAESTRO_ANDROID_SDK_VARS=(ANDROID_HOME ANDROID_SDK_ROOT ANDROID_SDK_HOME ANDROID_SDK ANDROID)
+# The ones that name an SDK install root, whose tree is also removed from PATH. ANDROID_SDK_HOME
+# names the parent of .android and can be $HOME, which holds Maestro itself (~/.maestro/bin).
+IOS_MAESTRO_ANDROID_SDK_ROOT_VARS=(ANDROID_HOME ANDROID_SDK_ROOT ANDROID_SDK ANDROID)
 
 ios_maestro_path() {
   local entry=""
@@ -129,7 +132,7 @@ ios_maestro_path() {
   IFS=':' read -r -a entries <<< "$PATH:"
   for entry in "${entries[@]}"; do
     hidden=0
-    for sdk_var in "${IOS_MAESTRO_ANDROID_SDK_VARS[@]}"; do
+    for sdk_var in "${IOS_MAESTRO_ANDROID_SDK_ROOT_VARS[@]}"; do
       sdk_dir="${!sdk_var:-}"
       if [[ -n "$sdk_dir" && ( "$entry" == "${sdk_dir%/}" || "$entry" == "${sdk_dir%/}/"* ) ]]; then
         hidden=1

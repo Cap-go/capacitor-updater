@@ -5,6 +5,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import process from 'node:process';
 
 const runner = readFileSync(new URL('run-ios-live-update.sh', import.meta.url), 'utf8');
+const appSource = readFileSync(new URL('../../example-app/src/main.js', import.meta.url), 'utf8');
 const repoRoot = new URL('../../', import.meta.url);
 const nodeExecutable = Bun.which('node');
 assert.ok(nodeExecutable, 'The startup guard fixture requires Node');
@@ -311,6 +312,10 @@ for (const scenario of environments.keys()) {
     () => exercise(scenario, 'applied', 'failed', 'applied', { webSessionLast: true }),
     /evalScript found no match/,
   );
+  // The simulated summary above puts the token first like the example app does; keep the app on that order.
+  const appSummary = /elements\.e2eSummary\.textContent =\s*`([^`]*)`/.exec(appSource);
+  assert.ok(appSummary, 'the example app no longer sets e2eSummary as expected');
+  assert.match(appSummary[1], /^Web session: \$\{webSessionId\} \| $/, 'the e2e summary must start with the web session token');
   // A token that survives a real termination would make the resume check meaningless; the control step catches it.
   assert.throws(
     () => exercise(scenario, 'applied', 'failed', 'applied', { webSessionToken: '0123456789abcdef0123456789abcdef' }),

@@ -3903,40 +3903,51 @@ public class CapacitorUpdaterPlugin extends Plugin {
         final FutureTask<Void> dispatch = new FutureTask<>(() -> {
             final long hold = pageTransitionHold.get();
             if (hold != PageTransitionEventGate.NO_HOLD && !this.pageTransitionEvents.markDispatched(hold)) {
-                // Its plugin thread task stopped waiting at the deadline, so loading now would let
-                // replies reach the outgoing page. The reload fails instead and can be retried.
+                // Its plugin thread task stopped waiting at the deadline, or (only for a dispatch run
+                // synchronously on the main thread, which cannot wait) another load is still on its
+                // way. Loading now would let replies reach an outgoing page, so the reload fails
+                // instead and can be retried.
                 dispatchSkipped.set(true);
-                throw new IllegalStateException("page transition hold expired before the dispatch ran");
+                throw new IllegalStateException("page transition hold refused the dispatch");
             }
-            final boolean guardArmed = this.stampReadyGenerationBeforeReload(generation);
-            String targetUrl = this.bridge.getAppUrl();
-            if (this.keepUrlPathAfterReload) {
-                this.syncKeepUrlPathFlag(true);
-                try {
-                    final String currentUrl = webView.getUrl();
-                    if (currentUrl != null) {
-                        final URL appUrl = new URL(targetUrl);
-                        targetUrl = new URL(
-                            appUrl.getProtocol(),
-                            appUrl.getHost(),
-                            appUrl.getPort(),
-                            new URL(currentUrl).getPath()
-                        ).toString();
+            final boolean guardArmed;
+            try {
+                guardArmed = this.stampReadyGenerationBeforeReload(generation);
+                String targetUrl = this.bridge.getAppUrl();
+                if (this.keepUrlPathAfterReload) {
+                    this.syncKeepUrlPathFlag(true);
+                    try {
+                        final String currentUrl = webView.getUrl();
+                        if (currentUrl != null) {
+                            final URL appUrl = new URL(targetUrl);
+                            targetUrl = new URL(
+                                appUrl.getProtocol(),
+                                appUrl.getHost(),
+                                appUrl.getPort(),
+                                new URL(currentUrl).getPath()
+                            ).toString();
+                        }
+                    } catch (final MalformedURLException e) {
+                        logger.warn("Cannot preserve the current URL path: " + e.getMessage());
                     }
-                } catch (final MalformedURLException e) {
-                    logger.warn("Cannot preserve the current URL path: " + e.getMessage());
+                }
+                logger.info("Reloading: " + path);
+                // Bridge.setServer*Path posts another load. Keep hosting and loadUrl in this dispatch
+                // so automatic-install admission cannot be released between them.
+                if (usingBuiltin) {
+                    this.bridge.getLocalServer().hostAssets(path);
+                } else {
+                    this.bridge.getLocalServer().hostFiles(path);
+                }
+                webView.loadUrl(targetUrl);
+                pageLoadDispatched.set(true);
+            } finally {
+                // A dispatch that fails before its navigation starts ends its load here; a later
+                // failure (such as clearHistory) leaves it to its page start.
+                if (!pageLoadDispatched.get() && hold != PageTransitionEventGate.NO_HOLD) {
+                    this.pageTransitionEvents.dispatchFailed(hold, this::deliverHeldPluginEvent);
                 }
             }
-            logger.info("Reloading: " + path);
-            // Bridge.setServer*Path posts another load. Keep hosting and loadUrl in this dispatch
-            // so automatic-install admission cannot be released between them.
-            if (usingBuiltin) {
-                this.bridge.getLocalServer().hostAssets(path);
-            } else {
-                this.bridge.getLocalServer().hostFiles(path);
-            }
-            webView.loadUrl(targetUrl);
-            pageLoadDispatched.set(true);
             synchronized (this.readyGuardLock) {
                 this.liveReadyPage = new ReadyPageState(path, generation, guardArmed);
             }

@@ -25,12 +25,15 @@ import java.util.function.Consumer;
  * Every reload gets an id and its load moves PENDING (not dispatched yet), then DISPATCHED (its
  * page is on its way), then DONE. The rules:
  *
- * 1. A page start makes every DISPATCHED load DONE. onPageStarted carries no navigation id, and a
- *    load that a newer load replaces before it commits never reports a page start, so a page start
- *    stands for every load dispatched before it. To keep that to one load, the plugin posts a
- *    dispatch again while {@link #isLoadOnItsWay} (only a dispatch run synchronously on the main
- *    thread cannot wait).
- * 2. A load that gives up before dispatching, or whose plugin thread task times out, is DONE.
+ * 1. At most one load is DISPATCHED: {@link #markDispatched} refuses while another load is, and
+ *    the plugin posts its dispatch again until {@link #isLoadOnItsWay} is false. A page start then
+ *    makes that load DONE. onPageStarted carries no navigation id, so this keeps a page start from
+ *    standing for more than one load.
+ * 2. A load that gives up before dispatching, whose dispatch fails before its navigation starts, or
+ *    whose plugin thread task reaches its deadline, is DONE. The deadline is {@code timeoutMs} from
+ *    {@link #hold}, and restarts at {@link #markDispatched} under the same lock, so a dispatched load
+ *    only times out when its page has not started {@code timeoutMs} after its dispatch began: the
+ *    same fallback as a page that never starts.
  * 3. A reload's plugin thread task parks while its own load is PENDING or any load is DISPATCHED,
  *    until its deadline at most.
  * 4. The hold ends once every load is DONE and no page start cleanup is queued. Events then go out
@@ -51,10 +54,12 @@ final class PageTransitionEventGate<T> {
     private static final class Load {
 
         State state = State.PENDING;
-        final long deadlineNanos;
+        final long timeoutNanos;
+        long deadlineNanos;
 
-        Load(final long deadlineNanos) {
-            this.deadlineNanos = deadlineNanos;
+        Load(final long timeoutNanos) {
+            this.timeoutNanos = timeoutNanos;
+            this.deadlineNanos = System.nanoTime() + timeoutNanos;
         }
     }
 
@@ -70,7 +75,7 @@ final class PageTransitionEventGate<T> {
     long hold(final long timeoutMs) {
         synchronized (lock) {
             final long id = ++lastId;
-            loads.put(id, new Load(System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(0L, timeoutMs))));
+            loads.put(id, new Load(TimeUnit.MILLISECONDS.toNanos(Math.max(0L, timeoutMs))));
             return id;
         }
     }
@@ -108,16 +113,29 @@ final class PageTransitionEventGate<T> {
 
     /**
      * Call right before reload {@code id} dispatches its load. Returns false when its load is no
-     * longer PENDING (it timed out, or its hold ended): the caller must not load then.
+     * longer PENDING (it timed out, or its hold ended), or while another load is on its way: the
+     * caller must not load then.
      */
     boolean markDispatched(final long id) {
         synchronized (lock) {
             final Load load = loads.get(id);
-            if (load == null || load.state != State.PENDING) {
+            if (load == null || load.state != State.PENDING || anyDispatchedLocked()) {
                 return false;
             }
             load.state = State.DISPATCHED;
+            load.deadlineNanos = System.nanoTime() + load.timeoutNanos;
             return true;
+        }
+    }
+
+    /** Called when reload {@code id} marked its load dispatched but its navigation did not start. */
+    void dispatchFailed(final long id, final Consumer<T> deliver) {
+        synchronized (lock) {
+            final Load load = loads.get(id);
+            if (load != null && load.state == State.DISPATCHED) {
+                load.state = State.DONE;
+                settleLocked(deliver);
+            }
         }
     }
 
