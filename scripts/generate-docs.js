@@ -275,21 +275,20 @@ function tweakReadmeHeadings() {
     }
     return lines.join('\n');
   });
-  // Docgen copies CRLF line endings from type text into the README. Normalize first so
-  // the fence matching below also sees fences that used CR-only line endings.
-  md = md.replace(/\r\n?/g, '\n');
   // Docgen HTML-escapes JSDoc example code, but fenced Markdown code is shown
   // literally, so `=>` would read as `=&gt;`. Restore the characters in generated
   // fences only: handwritten examples outside <docgen-api> are left as authored.
   md = md.replace(/<docgen-api>[\s\S]*?<\/docgen-api>/, (block) =>
-    block.replace(/^```[^\n]*\n[\s\S]*?^```/gm, (fence) =>
-      fence
-        .replaceAll('&lt;', '<')
-        .replaceAll('&gt;', '>')
-        .replaceAll('&quot;', '"')
-        .replaceAll('&#39;', "'")
-        .replaceAll('&amp;', '&'),
-    ),
+    block
+      .replace(/\r\n?/g, '\n')
+      .replace(/^```[^\n]*\n[\s\S]*?^```/gm, (fence) =>
+        fence
+          .replaceAll('&lt;', '<')
+          .replaceAll('&gt;', '>')
+          .replaceAll('&quot;', '"')
+          .replaceAll('&#39;', "'")
+          .replaceAll('&amp;', '&'),
+      ),
   );
   writeFileSync(README, md);
   log('ok', 'README polished (headings + index)');

@@ -304,7 +304,7 @@ final class Http3 {
                 Response response = chain.proceed(request);
                 logProtocol("OkHttp", response.protocol().toString(), request.url(), response.code());
                 return response;
-            } catch (EngineHeaderTimeoutException timeout) {
+            } catch (SocketTimeoutException timeout) {
                 // Same recovery for a cold host that never answered, without suspending HTTP/3 for other downloads.
                 Logger logger = DownloadService.logger();
                 if (logger != null) {

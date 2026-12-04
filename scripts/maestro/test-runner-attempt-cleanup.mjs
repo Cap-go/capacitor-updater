@@ -43,7 +43,7 @@ assert.deepEqual(
 );
 // Relative results path, absolute app path, and ./.. segments.
 assert.deepEqual(
-  cleanup({ resultsArg: () => './results', keepArg: (root) => path.join(root, 'results/../results/attempt-2/App.app') }),
+  cleanup({ resultsArg: () => './results', keepArg: (root) => root + '/results/../results/attempt-2/App.app' }),
   { 'attempt-1': false, 'attempt-2': true, 'attempt-prebuilt': true },
 );
 // The app reached through a symlinked results path.

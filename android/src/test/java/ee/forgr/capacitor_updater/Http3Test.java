@@ -1104,7 +1104,7 @@ public class Http3Test {
         AtomicInteger engineCalls = new AtomicInteger();
         Http3.init(context, null, 34, 0, (ctx, logger) -> (request, connectTimeoutMs, readTimeoutMs, call) -> {
             engineCalls.incrementAndGet();
-            throw new Http3.EngineHeaderTimeoutException("no headers");
+            throw HttpEngineTransport.networkError(android.net.http.NetworkException.ERROR_CONNECTION_TIMED_OUT, "no headers", null);
         });
         AtomicInteger okHttp = new AtomicInteger();
         Response first = intercept(download(FILE_URL), okHttp);
