@@ -78,6 +78,7 @@ function exercise(
     copySelector = null,
     wrapSummary = true,
     copyText = (element) => element,
+    sessionLast = false,
   } = {},
 ) {
   const env = environments.get(scenario);
@@ -111,7 +112,14 @@ function exercise(
   /** The e2e summary as the example app renders it; on iOS the WebView text keeps the line wrap after the label. */
   function screen() {
     const separator = wrapSummary ? '\n' : ' ';
-    return `${states[state]} | Web session:${separator}${webSessionToken ?? String(webSession).padStart(32, '0')} | Last error: none`;
+    const session = `Web session:${separator}${webSessionToken ?? String(webSession).padStart(32, '0')}`;
+    // The app renders more fields than these states pin; pad to its real length so the copy limit applies.
+    const events = 'Smoke sequence: idle | Action marker: none | M:none';
+    const tail = 'Download event: none | Update failed event: none | Failed update: none';
+    const fields = sessionLast
+      ? [events, states[state], tail, session, 'Last error: none']
+      : [session, events, states[state], tail, 'Last error: none'];
+    return fields.join(' | ');
   }
   function startNewProcess() {
     webSession += 1;
@@ -243,7 +251,8 @@ function exercise(
           // Maestro copies the text of the element that matched, and fails the step when none matches.
           const element = matchingElement(copySelector ?? value.text);
           assert.ok(element !== undefined, `Unmatched state: ${state} (copyTextFrom found no element)`);
-          copiedText = copyText(element);
+          // Maestro's iOS copyTextFrom keeps only the first 512 characters of the element text (seen on CI).
+          copiedText = copyText(element).slice(0, 512);
         }
         break;
       case 'runScript':
@@ -312,6 +321,11 @@ for (const scenario of environments.keys()) {
   assert.throws(
     () => exercise(scenario, 'applied', 'failed', 'applied', { webSessionToken: 'unavailable' }),
     /Unmatched state: applied \(waited for .*Web session: \[a-f0-9\]\{32\}/,
+  );
+  // A session token rendered after the first 512 characters is cut from the copy: the flow fails clearly.
+  assert.throws(
+    () => exercise(scenario, 'queued', 'failed', 'applied', { sessionLast: true }),
+    /No 32-character web session token after "Web session:" in the copied text/,
   );
   // A copy without a token fails with the copied text instead of a null regex match.
   assert.throws(
