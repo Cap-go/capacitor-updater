@@ -5,10 +5,21 @@ final class NativeUpdatePromptCoordinator {
     static let lastNativeVersionDefaultsKey = "CapacitorUpdater.nativeUpdatePromptLastNativeVersion"
     static let lastShownMsDefaultsKey = "CapacitorUpdater.nativeUpdatePromptLastShownMs"
 
+    private static let stateLock = NSLock()
     private static var sessionShownNativeVersions = Set<String>()
+    private static var isPresentationInFlight = false
 
     static func resetSessionStateForTesting() {
+        stateLock.lock()
         sessionShownNativeVersions.removeAll()
+        isPresentationInFlight = false
+        stateLock.unlock()
+    }
+
+    private static func clearPresentationInFlight() {
+        stateLock.lock()
+        isPresentationInFlight = false
+        stateLock.unlock()
     }
 
     private let enabled: Bool
@@ -99,16 +110,32 @@ final class NativeUpdatePromptCoordinator {
         guard !nativeVersion.isEmpty else {
             return
         }
-        guard shouldShowForNativeVersion(nativeVersion) else {
+        Self.stateLock.lock()
+        let canSchedule = !Self.isPresentationInFlight && shouldShowForNativeVersionLocked(nativeVersion)
+        if canSchedule {
+            Self.isPresentationInFlight = true
+        }
+        Self.stateLock.unlock()
+        guard canSchedule else {
             return
         }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(600)) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(600)) { [weak self] in
+            guard let self else {
+                Self.clearPresentationInFlight()
+                return
+            }
             self.showDialog(nativeVersion: nativeVersion)
         }
     }
 
     func shouldShowForNativeVersion(_ nativeVersion: String) -> Bool {
+        Self.stateLock.lock()
+        defer { Self.stateLock.unlock() }
+        return shouldShowForNativeVersionLocked(nativeVersion)
+    }
+
+    private func shouldShowForNativeVersionLocked(_ nativeVersion: String) -> Bool {
         if Self.sessionShownNativeVersions.contains(nativeVersion) {
             return false
         }
@@ -116,7 +143,7 @@ final class NativeUpdatePromptCoordinator {
         let lastShown = UserDefaults.standard.double(forKey: Self.lastShownMsDefaultsKey)
         if nativeVersion == lastVersion, lastShown > 0 {
             let elapsed = Date().timeIntervalSince1970 - lastShown
-            if elapsed < cooldownMs {
+            if elapsed >= 0 && elapsed < cooldownMs {
                 return false
             }
         }
@@ -138,37 +165,69 @@ final class NativeUpdatePromptCoordinator {
             .contains(normalizedDevice)
     }
 
-    private func showDialog(nativeVersion: String) {
-        guard let plugin = plugin else {
-            return
-        }
-        if let topVC = UIApplication.topViewController(plugin.bridge?.viewController),
-           topVC.isKind(of: UIAlertController.self) {
-            return
-        }
+    struct DialogCopy: Equatable {
+        let title: String
+        let message: String
+        let updateButton: String
+        let laterButton: String
+    }
 
-        let dialogTitle = (title?.isEmpty == false ? title : nil) ?? "Update available"
-        let dialogMessage = (message?.isEmpty == false ? message : nil)
+    func resolvedDialogCopy() -> DialogCopy {
+        let dialogTitle = Self.trimmedNonEmpty(title) ?? "Update available"
+        let dialogMessage = Self.trimmedNonEmpty(message)
             ?? "A new version of this app is available in the store. Update now to continue receiving live updates."
-        let positive = (updateButton?.isEmpty == false ? updateButton : nil) ?? "Update"
-        let negative = (laterButton?.isEmpty == false ? laterButton : nil) ?? "Not now"
+        let positive = Self.trimmedNonEmpty(updateButton) ?? "Update"
+        let negative = Self.trimmedNonEmpty(laterButton) ?? "Not now"
+        return DialogCopy(
+            title: dialogTitle,
+            message: dialogMessage,
+            updateButton: positive,
+            laterButton: negative
+        )
+    }
 
-        let alert = UIAlertController(title: dialogTitle, message: dialogMessage, preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: negative, style: .cancel) { _ in
-            self.recordShown(nativeVersion: nativeVersion)
+    private static func trimmedNonEmpty(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private func showDialog(nativeVersion: String) {
+        guard shouldShowForNativeVersion(nativeVersion),
+              let plugin = plugin else {
+            Self.clearPresentationInFlight()
+            return
+        }
+        guard let topVC = UIApplication.topViewController(plugin.bridge?.viewController),
+              !topVC.isKind(of: UIAlertController.self) else {
+            Self.clearPresentationInFlight()
+            return
+        }
+
+        let copy = resolvedDialogCopy()
+        let alert = UIAlertController(title: copy.title, message: copy.message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: copy.laterButton, style: .cancel) { [weak self] _ in
+            Self.clearPresentationInFlight()
+            self?.recordShown(nativeVersion: nativeVersion)
         })
-        alert.addAction(UIAlertAction(title: positive, style: .default) { _ in
-            self.recordShown(nativeVersion: nativeVersion)
+        alert.addAction(UIAlertAction(title: copy.updateButton, style: .default) { [weak self] _ in
+            Self.clearPresentationInFlight()
+            self?.recordShown(nativeVersion: nativeVersion)
             plugin.openAppStoreFromNativeUpdatePrompt()
         })
 
-        if let topVC = UIApplication.topViewController(plugin.bridge?.viewController) {
-            topVC.present(alert, animated: true)
+        topVC.present(alert, animated: true) {
+            if alert.presentingViewController == nil {
+                Self.clearPresentationInFlight()
+            }
         }
     }
 
     func recordShown(nativeVersion: String) {
+        Self.stateLock.lock()
         Self.sessionShownNativeVersions.insert(nativeVersion)
+        Self.stateLock.unlock()
         UserDefaults.standard.set(nativeVersion, forKey: Self.lastNativeVersionDefaultsKey)
         UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.lastShownMsDefaultsKey)
         UserDefaults.standard.synchronize()
