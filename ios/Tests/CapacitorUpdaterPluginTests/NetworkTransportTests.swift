@@ -257,29 +257,46 @@ private final class LoopbackHTTPServer {
                 return
             }
             if end < body.count {
-                self.queue.asyncAfter(deadline: .now() + delay) {
-                    let proceed = {
-                        self.sendChunks(
-                            of: body, offset: end, chunkSize: chunkSize, delay: delay,
-                            waitBeforeContinuingBody: waitBeforeContinuingBody, waitTimeout: waitTimeout,
-                            on: connection
-                        )
-                    }
-                    if let wait = waitBeforeContinuingBody {
-                        self.waitThenContinue(
-                            condition: wait,
-                            deadline: Date().addingTimeInterval(waitTimeout),
-                            on: connection,
-                            then: proceed
-                        )
-                    } else {
-                        proceed()
-                    }
-                }
+                self.scheduleNextChunk(
+                    of: body, offset: end, chunkSize: chunkSize, delay: delay,
+                    waitBeforeContinuingBody: waitBeforeContinuingBody, waitTimeout: waitTimeout,
+                    on: connection
+                )
             } else {
                 connection.cancel()
             }
         })
+    }
+
+    private func scheduleNextChunk(
+        of body: Data, offset: Int, chunkSize: Int, delay: TimeInterval,
+        waitBeforeContinuingBody: (() -> Bool)?, waitTimeout: TimeInterval, on connection: NWConnection
+    ) {
+        self.queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self else {
+                connection.cancel()
+                return
+            }
+            if let wait = waitBeforeContinuingBody {
+                self.waitThenContinue(
+                    condition: wait,
+                    deadline: Date().addingTimeInterval(waitTimeout),
+                    on: connection
+                ) { [weak self] in
+                    self?.sendChunks(
+                        of: body, offset: offset, chunkSize: chunkSize, delay: delay,
+                        waitBeforeContinuingBody: waitBeforeContinuingBody, waitTimeout: waitTimeout,
+                        on: connection
+                    )
+                }
+            } else {
+                self.sendChunks(
+                    of: body, offset: offset, chunkSize: chunkSize, delay: delay,
+                    waitBeforeContinuingBody: waitBeforeContinuingBody, waitTimeout: waitTimeout,
+                    on: connection
+                )
+            }
+        }
     }
 }
 
