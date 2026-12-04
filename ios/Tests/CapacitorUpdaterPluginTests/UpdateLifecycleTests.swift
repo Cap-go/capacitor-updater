@@ -226,6 +226,58 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
         )
     }
 
+    var rawDataTaskResponseData: Data?
+    var simulateChannelCommit = false
+    var onChannelBeforeCommit: ((String) -> Void)?
+
+    override func startRawDataTask(_ request: URLRequest, completion: @escaping (Data?, URLResponse?, Error?) -> Void) -> URLSessionDataTask {
+        let task = URLSession(configuration: .ephemeral).dataTask(with: request) { _, _, _ in
+            // Dummy unresumed task for stubbed preview payload responses.
+        }
+        if let rawDataTaskResponseData, let url = request.url {
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)
+            completion(rawDataTaskResponseData, response, nil)
+        } else {
+            completion(nil, nil, NSError(domain: "UpdateLifecycleTests", code: 2))
+        }
+        return task
+    }
+
+    override func setChannel(
+        channel: String,
+        defaultChannelKey: String,
+        defaultChannelFromSetChannelKey: String,
+        allowSetDefaultChannel: Bool,
+        configDefaultChannel: String = "",
+        commitLocalChange: ((() -> Void) -> Bool)? = nil
+    ) -> SetChannel {
+        guard simulateChannelCommit else {
+            return super.setChannel(
+                channel: channel,
+                defaultChannelKey: defaultChannelKey,
+                defaultChannelFromSetChannelKey: defaultChannelFromSetChannelKey,
+                allowSetDefaultChannel: allowSetDefaultChannel,
+                configDefaultChannel: configDefaultChannel,
+                commitLocalChange: commitLocalChange
+            )
+        }
+        onChannelBeforeCommit?(channel)
+        let response = SetChannel()
+        response.status = "ok"
+        let applyLocalChange = {
+            self.defaultChannel = channel
+            UserDefaults.standard.set(channel, forKey: defaultChannelKey)
+            UserDefaults.standard.set(true, forKey: defaultChannelFromSetChannelKey)
+            UserDefaults.standard.synchronize()
+        }
+        if let commitLocalChange {
+            _ = commitLocalChange(applyLocalChange)
+        } else {
+            applyLocalChange()
+        }
+        return response
+    }
+
     override func downloadVerifiedWithTransferHook(
         url _: URL,
         version _: String,
@@ -1509,5 +1561,166 @@ final class UpdateLifecycleTests: XCTestCase {
         updater.downloadError = NSError(domain: "UpdateLifecycleTests", code: 42)
         plugin.backgroundDownload()
         XCTAssertEqual(updater.statCount("download_fail"), 1)
+    }
+
+    func testSupersededUpdatePreviewRejectsWhenActiveBundleHasNoPreviewRecord() throws {
+        let previewSessionsKey = "CapacitorUpdater.previewSessions"
+        let previousSessions = UserDefaults.standard.object(forKey: previewSessionsKey)
+        defer {
+            if let previousSessions {
+                UserDefaults.standard.set(previousSessions, forKey: previewSessionsKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: previewSessionsKey)
+            }
+            UserDefaults.standard.synchronize()
+        }
+
+        let payloadUrl = Self.makeTestUrl(pathSegments: ["preview-payload.json"]).absoluteString
+        let preview1 = BundleInfo(id: "preview-1", version: "1.0.0", status: .SUCCESS, downloaded: Date(), checksum: "p1")
+        let preview2 = BundleInfo(id: "preview-2", version: "2.0.0", status: .PENDING, downloaded: Date(), checksum: "abc")
+        let concurrentBundle = BundleInfo(id: "concurrent-no-preview", version: "3.0.0", status: .SUCCESS, downloaded: Date(), checksum: "c3")
+        updater.currentBundleValue = preview1
+        updater.downloadedBundleValue = preview2
+        updater.bundlesById[preview1.getId()] = preview1
+        updater.bundlesById[preview2.getId()] = preview2
+        updater.bundlesById[concurrentBundle.getId()] = concurrentBundle
+
+        let payloadDict: [String: Any] = ["version": "2.0.0", "url": testZipUrlString(), "checksum": "abc"]
+        updater.rawDataTaskResponseData = try JSONSerialization.data(withJSONObject: payloadDict)
+
+        let storedPreview: [String: [String: Any]] = [
+            preview1.getId(): ["id": preview1.getId(), "version": "1.0.0", "payloadUrl": payloadUrl]
+        ]
+        UserDefaults.standard.set(storedPreview, forKey: previewSessionsKey)
+        UserDefaults.standard.synchronize()
+        plugin.setAllowPreviewForTesting(true)
+        plugin.previewSessionEnabled = true
+
+        // While updatePreview reloads preview-2, a concurrent set() activates concurrent-no-preview (no preview record).
+        plugin.onReload = { attempt in
+            if attempt == 1 {
+                self.plugin.previewSessionEnabled = false
+                if let setCall = CAPPluginCall(
+                    callbackId: "concurrent-set-no-preview",
+                    options: ["id": concurrentBundle.getId()],
+                    success: { _, _ in /* Expected concurrent set() success */ },
+                    error: { error in XCTFail("Unexpected set error: \(error?.message ?? "unknown")") }
+                ) {
+                    self.plugin.set(setCall)
+                }
+            }
+            return true
+        }
+
+        let rejected = expectation(description: "superseded updatePreview rejected")
+        var rejectedMessage: String?
+        let supersededCall = try XCTUnwrap(CAPPluginCall(
+            callbackId: "update-preview-superseded",
+            options: ["id": preview1.getId()],
+            success: { _, _ in XCTFail("Expected superseded updatePreview to reject instead of returning mismatched data") },
+            error: { error in
+                rejectedMessage = error?.message
+                rejected.fulfill()
+            }
+        ))
+        plugin.updatePreview(supersededCall)
+        wait(for: [rejected], timeout: 5.0)
+
+        XCTAssertEqual(rejectedMessage, "Preview update was superseded by another activation")
+        XCTAssertEqual(updater.currentBundleValue.getId(), concurrentBundle.getId())
+        let sessionsAfter = UserDefaults.standard.dictionary(forKey: previewSessionsKey)
+        XCTAssertNil(sessionsAfter?[preview2.getId()])
+
+        // Uncontested active updatePreview still resolves with updated: true and matching bundle/preview IDs.
+        updater.currentBundleValue = preview1
+        plugin.previewSessionEnabled = true
+        plugin.onReload = nil
+        plugin.reloadResult = true
+        let resolved = expectation(description: "uncontested updatePreview resolved")
+        var resultData: [String: Any]?
+        let uncontestedCall = try XCTUnwrap(CAPPluginCall(
+            callbackId: "update-preview-uncontested",
+            options: ["id": preview1.getId()],
+            success: { result, _ in
+                resultData = result?.data
+                resolved.fulfill()
+            },
+            error: { error in XCTFail("Unexpected updatePreview error: \(error?.message ?? "unknown")") }
+        ))
+        plugin.updatePreview(uncontestedCall)
+        wait(for: [resolved], timeout: 5.0)
+        XCTAssertEqual(resultData?["updated"] as? Bool, true)
+        XCTAssertEqual((resultData?["bundle"] as? [String: Any])?["id"] as? String, preview2.getId())
+        XCTAssertEqual((resultData?["preview"] as? [String: Any])?["id"] as? String, preview2.getId())
+    }
+
+    func testConcurrentJsAndShakeMenuChannelUpdatesStayConsistent() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("UpdateLifecycleTests.\(UUID().uuidString)", isDirectory: true)
+        let stateFile = directory.appendingPathComponent("state")
+        let unwritableDir = directory.appendingPathComponent("readonly", isDirectory: true)
+        let failingStateFile = unwritableDir.appendingPathComponent("state")
+        let defaultChannelKey = "CapacitorUpdater.defaultChannel"
+        let fromSetChannelKey = CapacitorUpdaterPlugin.defaultChannelFromSetChannelStorageKey
+        defer {
+            plugin.defaultChannelStateFileOverrideForTesting = nil
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: unwritableDir.path)
+            try? FileManager.default.removeItem(at: directory)
+            UserDefaults.standard.removeObject(forKey: defaultChannelKey)
+            UserDefaults.standard.removeObject(forKey: fromSetChannelKey)
+        }
+
+        updater.simulateChannelCommit = true
+        plugin.defaultChannelStateFileOverrideForTesting = stateFile
+
+        let allDone = expectation(description: "all concurrent JS and shake-menu channel updates finish")
+        allDone.expectedFulfillmentCount = 40
+        let queue = DispatchQueue.global(qos: .userInitiated)
+        for index in 0..<20 {
+            let jsChannel = "gamma-\(index)"
+            let jsCall = try XCTUnwrap(CAPPluginCall(
+                callbackId: "js-channel-\(index)",
+                options: ["channel": jsChannel],
+                success: { _, _ in allDone.fulfill() },
+                error: { error in
+                    XCTFail("Unexpected JS setChannel error: \(error?.message ?? "unknown")")
+                    allDone.fulfill()
+                }
+            ))
+            plugin.setChannel(jsCall)
+
+            queue.async {
+                let (result, persisted) = UIWindow.commitShakeMenuChannelSelection(
+                    name: "beta-\(index)",
+                    plugin: self.plugin
+                )
+                XCTAssertTrue(result.error.isEmpty)
+                XCTAssertTrue(persisted)
+                allDone.fulfill()
+            }
+        }
+        wait(for: [allDone], timeout: 10.0)
+
+        let finalMemory = updater.defaultChannel
+        let finalDefaults = UserDefaults.standard.string(forKey: defaultChannelKey)
+        let finalState = plugin.defaultChannelState(file: stateFile).channel
+        XCTAssertFalse(finalMemory.isEmpty)
+        XCTAssertEqual(finalMemory, finalDefaults)
+        XCTAssertEqual(finalMemory, finalState)
+
+        // Shake menu persistence failure rolls back atomically so memory, defaults, and state file still match.
+        try FileManager.default.createDirectory(at: unwritableDir, withIntermediateDirectories: true)
+        try Data(finalMemory.utf8).write(to: failingStateFile)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: unwritableDir.path)
+
+        let (_, persistedOnFailure) = UIWindow.commitShakeMenuChannelSelection(
+            name: "should-rollback",
+            plugin: plugin,
+            stateFile: failingStateFile
+        )
+        XCTAssertFalse(persistedOnFailure)
+        XCTAssertEqual(updater.defaultChannel, finalMemory)
+        XCTAssertEqual(UserDefaults.standard.string(forKey: defaultChannelKey), finalMemory)
+        XCTAssertEqual(plugin.defaultChannelState(file: failingStateFile).channel, finalMemory)
     }
 }

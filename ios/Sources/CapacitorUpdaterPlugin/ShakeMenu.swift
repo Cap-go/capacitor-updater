@@ -663,6 +663,14 @@ extension UIWindow {
         }
     }
 
+    static func commitShakeMenuChannelSelection(
+        name: String,
+        plugin: CapacitorUpdaterPlugin,
+        stateFile: URL? = nil
+    ) -> (result: SetChannel, persisted: Bool) {
+        plugin.setChannelWithLockedPersistence(channel: name, stateFile: stateFile)
+    }
+
     private func selectChannel(name: String, plugin: CapacitorUpdaterPlugin, bridge: CAPBridgeProtocol) {
         let updater = plugin.implementation
 
@@ -682,17 +690,8 @@ extension UIWindow {
             if let topVC = self.menuHostViewController {
                 topVC.present(progressAlert, animated: true) {
                     DispatchQueue.global(qos: .userInitiated).async {
-                        let previousChannelState = plugin.captureDefaultChannelStateSnapshot()
-                        let configDefaultChannel = (plugin.getConfig().getString("defaultChannel", "") ?? "")
-                            .trimmingCharacters(in: .whitespacesAndNewlines)
-                        // Set the channel - respect plugin's allowSetDefaultChannel config
-                        let setResult = updater.setChannel(
-                            channel: name,
-                            defaultChannelKey: "CapacitorUpdater.defaultChannel",
-                            defaultChannelFromSetChannelKey: CapacitorUpdaterPlugin.defaultChannelFromSetChannelStorageKey,
-                            allowSetDefaultChannel: plugin.allowSetDefaultChannel,
-                            configDefaultChannel: configDefaultChannel
-                        )
+                        // Set the channel and persist atomically under defaultChannelStateLock.
+                        let (setResult, persisted) = Self.commitShakeMenuChannelSelection(name: name, plugin: plugin)
 
                         if !setResult.error.isEmpty {
                             DispatchQueue.main.async {
@@ -702,8 +701,7 @@ extension UIWindow {
                             }
                             return
                         }
-                        guard plugin.persistDefaultChannelStateFromDefaults() else {
-                            plugin.restoreDefaultChannelStateSnapshot(previousChannelState)
+                        guard persisted else {
                             DispatchQueue.main.async {
                                 progressAlert.dismiss(animated: true) {
                                     self.showError(message: "Channel set to \(name), but local persistence failed.", plugin: plugin)
