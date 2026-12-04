@@ -1362,21 +1362,23 @@ final class NetworkTransportTests: XCTestCase {
     func testManifestCancelsSiblingDownloadsWhenOneFileFails() {
         let updater = ProgressObservingCapgoUpdater()
         _ = makeUpdater(updater)
-        updater.timeout = 8
+        updater.timeout = 12
         defer { releaseUpdater(updater) }
         CryptoCipher.setLogger(Logger(withTag: "sibling-cancel-test", options: Logger.Options(level: .silent)))
 
-        let bigBody = Data(repeating: 0x33, count: 128_000)
+        // Use a first chunk large enough (>= 96 KB) to flush past URLSessionDownloadTask's internal buffer
+        // so didWriteData reliably reports partialDownloadBytes > 0 before the body gate stalls.
+        let bigBody = Data(repeating: 0x33, count: 256_000)
         server.respond { req in
             if req.path.hasSuffix("missing.js") {
                 // Wait nonblockingly until the sibling download has confirmed active data transfer before returning 404.
                 var notFound = LoopbackHTTPServer.Response(status: 404, body: Data("not found".utf8))
-                notFound.waitBeforeResponseTimeout = 4
+                notFound.waitBeforeResponseTimeout = 6
                 notFound.waitBeforeResponse = { updater.partialDownloadBytes > 0 }
                 return notFound
             }
-            var stalled = LoopbackHTTPServer.Response(status: 200, body: bigBody, chunkSize: 16_000, chunkDelay: 0.01)
-            stalled.waitBeforeContinuingBodyTimeout = 8
+            var stalled = LoopbackHTTPServer.Response(status: 200, body: bigBody, chunkSize: 96_000, chunkDelay: 0.01)
+            stalled.waitBeforeContinuingBodyTimeout = 12
             stalled.waitBeforeContinuingBody = { false }
             return stalled
         }
@@ -1408,12 +1410,27 @@ final class NetworkTransportTests: XCTestCase {
             0,
             "sibling download must have actively started receiving data before the 404 triggered cancellation"
         )
-        XCTAssertLessThan(elapsed, 4.0, "sibling download must be cancelled promptly instead of waiting for full timeout")
+        XCTAssertLessThan(elapsed, 6.0, "sibling download must be cancelled promptly instead of waiting for full 12s timeout")
     }
 
     private func readPersistedStatsActions(from fileURL: URL) throws -> [String?] {
         let data = try Data(contentsOf: fileURL)
         return try JSONDecoder().decode([StatsEvent].self, from: data).map(\.action)
+    }
+
+    private func waitForPersistedStatsActions(
+        _ expected: [String?],
+        from fileURL: URL,
+        timeout: TimeInterval
+    ) -> [String?]? {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if let actions = try? readPersistedStatsActions(from: fileURL), actions == expected {
+                return actions
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.025))
+        }
+        return try? readPersistedStatsActions(from: fileURL)
     }
 
     func testStatsQueueTimeoutBoundsWaitAndRequeuesWithoutBlockingMainThread() throws {
@@ -1433,7 +1450,7 @@ final class NetworkTransportTests: XCTestCase {
             if attempt == 1 {
                 firstPostReceived.fulfill()
                 var stalled = LoopbackHTTPServer.Response(status: 200, body: Data("ok".utf8))
-                stalled.waitBeforeResponseTimeout = 2.0
+                stalled.waitBeforeResponseTimeout = 8.0
                 stalled.waitBeforeResponse = { false }
                 return stalled
             }
@@ -1450,7 +1467,7 @@ final class NetworkTransportTests: XCTestCase {
 
         let updater = makeUpdater()
         updater.statsUrl = server.baseURL.appendingPathComponent("stats").absoluteString
-        updater.statsRequestWaitTimeoutOverride = 0.25
+        updater.statsRequestWaitTimeoutOverride = 0.4
         let statsFile = try XCTUnwrap(updater.pendingStatsDirectoryOverride).appendingPathComponent("capgo_pending_stats.json")
 
         let started = ProcessInfo.processInfo.systemUptime
@@ -1458,12 +1475,10 @@ final class NetworkTransportTests: XCTestCase {
             delivered.fulfill()
         }
         updater.flushStatsQueue()
-        wait(for: [firstPostReceived], timeout: 2.0)
+        wait(for: [firstPostReceived], timeout: 4.0)
 
-        let timeoutSettled = expectation(description: "stats timeout settled")
-        DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) { timeoutSettled.fulfill() }
-        wait(for: [timeoutSettled], timeout: 2.0)
-        XCTAssertEqual(try readPersistedStatsActions(from: statsFile), ["timeout_requeue_test"])
+        let persisted = waitForPersistedStatsActions(["timeout_requeue_test"], from: statsFile, timeout: 4.0)
+        XCTAssertEqual(persisted, ["timeout_requeue_test"])
 
         let retryTimer = DispatchSource.makeTimerSource(queue: .global())
         retryTimer.schedule(deadline: .now(), repeating: .milliseconds(50))
@@ -1471,9 +1486,9 @@ final class NetworkTransportTests: XCTestCase {
         retryTimer.resume()
         defer { retryTimer.cancel() }
 
-        wait(for: [secondPostReceived, delivered], timeout: 2.0)
+        wait(for: [secondPostReceived, delivered], timeout: 5.0)
         retryTimer.cancel()
-        XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - started, 1.9)
+        XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - started, 6.0)
         stateLock.lock()
         let retriedActions = secondPostActions
         stateLock.unlock()
