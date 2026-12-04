@@ -368,15 +368,16 @@ wait_for_ui_state_with_timeout() {
 
   echo "Waiting for UI state: ${description}"
 
-  ((SECONDS < scan_deadline)) || return 1
-  # Read the current viewport first: a short window may not leave time for the scroll settles.
-  hierarchy="$(dump_ui_hierarchy)"
-  observed_at=$SECONDS
-  if ((observed_at < android_recovery_deadline)); then
-    tap_android_anr_wait_button_if_present "$hierarchy" || true
-    if hierarchy_contains_all_fragments "$hierarchy" "${fragments[@]}"; then
-      echo "Verified UI state: ${description}"
-      return 0
+  if ((SECONDS < scan_deadline)); then
+    # Read the current viewport first: a short window may not leave time for the scroll settles.
+    hierarchy="$(dump_ui_hierarchy)"
+    observed_at=$SECONDS
+    if ((observed_at < android_recovery_deadline)); then
+      tap_android_anr_wait_button_if_present "$hierarchy" || true
+      if hierarchy_contains_all_fragments "$hierarchy" "${fragments[@]}"; then
+        echo "Verified UI state: ${description}"
+        return 0
+      fi
     fi
   fi
 

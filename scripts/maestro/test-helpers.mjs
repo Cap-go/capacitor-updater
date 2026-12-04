@@ -85,8 +85,13 @@ try {
     (await (await request(`/api/control/state?scenario=${scenario}`)).json()).debug.releaseOffers;
   assert.equal(await releaseOffers('edge-deferred'), 2);
   assert.equal(await releaseOffers('manual-manifest'), 1);
+  const manifestFaultRoute = '/api/control/fault?scenario=manual-manifest&target=bundle&mode=';
+  await request(manifestFaultRoute + 'corrupt', { method: 'POST' });
   await request('/api/control/clear-release-offers?scenario=manual-manifest', { method: 'POST' });
   assert.equal(await releaseOffers('manual-manifest'), 0);
+  const clearedState = await (await request('/api/control/state?scenario=manual-manifest')).json();
+  assert.equal(clearedState.faults.bundle, 'corrupt');
+  await request(manifestFaultRoute + 'none', { method: 'POST' });
   assert.equal(await releaseOffers('edge-deferred'), 2, 'Clearing offers is per scenario');
   await request('/api/control/reset?scenario=edge-deferred', { method: 'POST' });
   assert.equal(await releaseOffers('edge-deferred'), 0);

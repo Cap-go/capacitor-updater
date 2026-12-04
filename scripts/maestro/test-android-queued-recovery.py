@@ -1,5 +1,6 @@
 import os
 import pathlib
+import re
 import subprocess
 import tempfile
 import unittest
@@ -10,7 +11,10 @@ SOURCE = (pathlib.Path(__file__).parent / 'run-android-live-update.sh').read_tex
 
 def shell_function(name):
     """Read a complete top-level function from the checked-in runner."""
-    start = SOURCE.index(f'{name}() {{')
+    declaration = re.search(rf'^{re.escape(name)}\(\) \{{$', SOURCE, re.MULTILINE)
+    if declaration is None:
+        raise ValueError(f'Missing shell function: {name}')
+    start = declaration.start()
     end = SOURCE.index('\n}\n', start) + 3
     return SOURCE[start:end]
 
@@ -281,7 +285,7 @@ echo "TRACE $result"
             with self.subTest(helper=name):
                 self.assertEqual(self.run_scan_case(name, 88, 3, 90, 1), 0)
 
-    def run_timeout_dump_case(self, inherited):
+    def run_timeout_dump_case(self, inherited, window=10):
         """Let the real scanner time out with the opt-in dump enabled; report the budget the final dump received."""
         fixtures = r'''
 scroll_page_to_top() { :; }
@@ -292,7 +296,7 @@ dump_ui_hierarchy() {
   if remaining="$(remaining_operation_seconds 20)"; then echo "DUMP $remaining"; else echo 'DUMP skipped'; fi
 }
 if [[ -n "$INHERITED_DEADLINE" ]]; then android_recovery_deadline=$INHERITED_DEADLINE; else unset android_recovery_deadline; fi
-wait_for_ui_state_with_timeout scan 10 'never shown' || true
+wait_for_ui_state_with_timeout scan "$SCAN_WINDOW" 'never shown' || true
 '''
         script = '\n'.join([
             HARNESS, budget_functions(), shell_function('hierarchy_contains_all_fragments'),
@@ -300,6 +304,7 @@ wait_for_ui_state_with_timeout scan 10 'never shown' || true
         ])
         env = {
             **os.environ, 'CAPGO_MAESTRO_SKIP_UI_HIERARCHY_DUMP_ON_TIMEOUT': '0',
+            'SCAN_WINDOW': str(window),
             'INHERITED_DEADLINE': '' if inherited is None else str(inherited),
         }
         run = subprocess.run(['/bin/bash'], input=script, text=True, capture_output=True, env=env, timeout=10)
@@ -307,6 +312,9 @@ wait_for_ui_state_with_timeout scan 10 'never shown' || true
         # The scan must time out because 'never shown' is absent, not because a helper is missing.
         self.assertNotIn('command not found', run.stderr)
         return run.stderr.strip().splitlines()[-1]
+
+    def test_zero_window_still_reports_timeout_and_dumps(self):
+        self.assertEqual(self.run_timeout_dump_case(None, window=0), 'DUMP 20')
 
     def test_opt_in_timeout_dump_runs_after_ordinary_scan(self):
         """Without a caller deadline the diagnostic dump keeps the ordinary ADB timeout."""
