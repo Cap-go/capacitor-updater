@@ -73,6 +73,17 @@ run_bootstrap() {
   unset GITHUB_PATH GITHUB_ENV
   trap 'echo "failed:$CURRENT_STAGE" > "$STATUS_FILE.tmp" && mv "$STATUS_FILE.tmp" "$STATUS_FILE"' ERR
 
+  # Every maestro run lists physical iOS devices through devicectl (CoreDevice) before it picks the
+  # simulator, and CI spent 45-54s in that phase. Start CoreDevice now, while the simulator is picked
+  # and boots, and log how long that first call takes.
+  (
+    trap - ERR
+    set +e
+    started_at="$SECONDS"
+    run_with_timeout 120 xcrun devicectl list devices >/dev/null 2>&1
+    echo "[bootstrap] devicectl warm-up: exit $? after $((SECONDS - started_at))s"
+  ) &
+
   # Selecting (or creating) the simulator takes 40-90s on slow runners; doing it here lets the
   # foreground Maestro cache restore start right after checkout.
   stage_started "simulator select"
@@ -108,8 +119,13 @@ run_bootstrap() {
     -p ios \
     --device "$simulator_id" \
     --no-reinstall-driver \
+    --debug-output "$STATE_DIR/prewarm-debug" \
+    --flatten-debug-output \
     "$PREWARM_FLOW"
   stage_done
+  # Where the driver start spent its time (device discovery, XCTest runner start, first command).
+  grep -hE 'Selected device|Install XCUITest runner|Running flow' "$STATE_DIR/prewarm-debug/maestro.log" 2>/dev/null |
+    cut -c1-160 | sed 's/^/[bootstrap] prewarm: /' || true
 
   echo ok > "$STATUS_FILE.tmp"
   mv "$STATUS_FILE.tmp" "$STATUS_FILE"
