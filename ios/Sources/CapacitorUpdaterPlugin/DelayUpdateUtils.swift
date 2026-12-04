@@ -322,8 +322,16 @@ public class DelayUpdateUtils {
 
     static func isValidDelayCondition(kind: String, value: String?) -> Bool {
         switch kind {
-        case "background", "kill":
+        case "kill":
             return true
+        case "background":
+            guard let value, !value.isEmpty else {
+                return true
+            }
+            guard let milliseconds = Int64(value) else {
+                return false
+            }
+            return milliseconds >= 0
         case "date":
             guard let value, !value.isEmpty else {
                 return false

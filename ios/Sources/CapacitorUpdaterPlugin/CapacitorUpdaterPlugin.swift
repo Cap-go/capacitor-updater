@@ -2754,6 +2754,17 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
+    private func isQueuedBundleInstallable(_ bundle: BundleInfo) -> Bool {
+        bundle.isBuiltin() || (
+            !bundle.isUnknown()
+                && !bundle.getId().isEmpty
+                && !bundle.isErrorStatus()
+                && !bundle.isDeleted()
+                && !bundle.isDeleting()
+                && self.implementation.canSet(bundle: bundle)
+        )
+    }
+
     private func queueBundleForNextBackgroundInstall(
         _ next: BundleInfo,
         preservingAppQueueSince expectedQueueGeneration: UInt64? = nil
@@ -2777,9 +2788,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
            !queued.isUnknown(),
            !queued.getId().isEmpty,
            queued.getId() != next.getId() {
-            self.nextBundleLock.unlock()
-            self.logger.info("Keeping next bundle \(queued.getId()) queued by the app while \(next.getId()) was downloading.")
-            return .keptAppQueue
+            let latestQueued = queued.isBuiltin() ? queued : self.implementation.getBundleInfo(id: queued.getId())
+            if self.isQueuedBundleInstallable(latestQueued) {
+                self.nextBundleLock.unlock()
+                self.logger.info("Keeping next bundle \(latestQueued.getId()) queued by the app while \(next.getId()) was downloading.")
+                return .keptAppQueue
+            }
         }
         let didSetNext = self.implementation.setNextBundle(next: next.getId())
         if didSetNext {
@@ -4487,11 +4501,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         configDefaultChannel: String? = nil,
         stateFile: URL? = nil
     ) -> (result: SetChannel, persisted: Bool) {
+        let trimmedChannel = channel.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedConfigDefault = (configDefaultChannel ?? self.configuredDefaultChannel())
             .trimmingCharacters(in: .whitespacesAndNewlines)
         var localPersistenceFailed = false
         let result = self.implementation.setChannel(
-            channel: channel,
+            channel: trimmedChannel,
             defaultChannelKey: self.defaultChannelDefaultsKey,
             defaultChannelFromSetChannelKey: self.defaultChannelFromSetChannelDefaultsKey,
             allowSetDefaultChannel: self.allowSetDefaultChannel,
@@ -4828,34 +4843,18 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             }
         }
 
-        let preservedQueueBundle: BundleInfo?
+        let preservedQueueId: String?
         if appChangedQueueDuringFallbackReload,
            let nextId = self.implementation.captureResetState().nextBundleId,
            !nextId.isEmpty {
             let candidate = self.implementation.getBundleInfo(id: nextId)
-            let isInstallable = candidate.isBuiltin() || (
-                !candidate.isUnknown()
-                    && !candidate.isErrorStatus()
-                    && !candidate.isDeleted()
-                    && !candidate.isDeleting()
-                    && self.implementation.canSet(bundle: candidate)
-            )
-            preservedQueueBundle = isInstallable ? candidate : nil
+            preservedQueueId = self.isQueuedBundleInstallable(candidate) ? candidate.getId() : nil
         } else {
-            preservedQueueBundle = nil
+            preservedQueueId = nil
         }
         self.implementation.prepareResetStateForTransition()
-        if let preservedQueueBundle {
-            let previousQueuedStatus = preservedQueueBundle.getStatus()
-            let didPreserve = self.implementation.setNextBundle(next: preservedQueueBundle.getId())
-            if didPreserve,
-               !preservedQueueBundle.isBuiltin(),
-               previousQueuedStatus != BundleStatus.PENDING.storedValue {
-                _ = self.implementation.saveBundleInfo(
-                    id: preservedQueueBundle.getId(),
-                    bundle: preservedQueueBundle.setStatus(status: previousQueuedStatus)
-                )
-            }
+        if let preservedQueueId {
+            self.implementation.preserveNextBundleId(preservedQueueId)
         }
         self.activeBundleGeneration &+= 1
         let stagedActiveGeneration = self.activeBundleGeneration
@@ -6266,6 +6265,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
     func setAllowPreviewForTesting(_ enabled: Bool) {
         self.allowPreview = enabled
+    }
+
+    func setAllowManualBundleErrorForTesting(_ enabled: Bool) {
+        self.allowManualBundleError = enabled
     }
 
     func hasSplashscreenRetryScheduledForTesting() -> Bool {

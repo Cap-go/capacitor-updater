@@ -50,7 +50,7 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
 
     override func getNextBundle() -> BundleInfo? {
         if let nextBundleValue {
-            return nextBundleValue
+            return knownBundle(id: nextBundleValue.getId()) ?? nextBundleValue
         }
         if returnUnknownForEmptyNextBundle {
             return BundleInfo(
@@ -106,6 +106,45 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
         bundle.isBuiltin() || knownBundle(id: bundle.getId()) != nil
     }
 
+    override func bundleExists(id: String) -> Bool {
+        knownBundle(id: id) != nil
+    }
+
+    override func list(raw _: Bool = false) -> [BundleInfo] {
+        var bundles = bundlesById
+        if !currentBundleValue.isBuiltin() && bundles[currentBundleValue.getId()] == nil {
+            bundles[currentBundleValue.getId()] = currentBundleValue
+        }
+        if let nextBundleValue, !nextBundleValue.isBuiltin() && bundles[nextBundleValue.getId()] == nil {
+            bundles[nextBundleValue.getId()] = nextBundleValue
+        }
+        if let downloadedBundleValue, !downloadedBundleValue.isBuiltin() && bundles[downloadedBundleValue.getId()] == nil {
+            bundles[downloadedBundleValue.getId()] = downloadedBundleValue
+        }
+        return Array(bundles.values)
+    }
+
+    override func stagePendingReload(bundle: BundleInfo) -> Bool {
+        guard !bundle.isBuiltin(), bundleExists(id: bundle.getId()) else {
+            return false
+        }
+        currentBundleValue = bundle
+        return true
+    }
+
+    override func restoreCurrentBundle(_ bundle: BundleInfo) {
+        currentBundleValue = bundle
+    }
+
+    override func finalizePendingReload(bundle: BundleInfo, previousBundleName _: String) {
+        guard !bundle.isBuiltin() else {
+            return
+        }
+        let staged = bundle.setStatus(status: BundleStatus.PENDING.storedValue)
+        bundlesById[bundle.getId()] = staged
+        currentBundleValue = staged
+    }
+
     override func isBundleOnDisk(id: String) -> Bool {
         onDiskBundleIds.contains(id) || bundlesById[id] != nil
     }
@@ -113,7 +152,9 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
     override func setNextBundle(next: String?) -> Bool {
         if let next {
             if let known = knownBundle(id: next) {
+                let target: BundleInfo
                 if known.isBuiltin() {
+                    target = known
                     nextBundleValue = known
                 } else {
                     let pending = known.setStatus(status: BundleStatus.PENDING.storedValue)
@@ -122,7 +163,10 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
                         currentBundleValue = pending
                     }
                     nextBundleValue = pending
+                    target = pending
                 }
+                self.sendStats(action: "set_next", versionName: target.getVersionName(), oldVersionName: currentBundleValue.getVersionName())
+                self.notifyListeners("setNext", ["bundle": target.toJSON()])
             } else {
                 return false
             }
@@ -130,6 +174,14 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
             nextBundleValue = nil
         }
         return true
+    }
+
+    override func preserveNextBundleId(_ nextId: String?) {
+        if let nextId, !nextId.isEmpty {
+            nextBundleValue = knownBundle(id: nextId)
+        } else {
+            nextBundleValue = nil
+        }
     }
 
     override func set(bundle: BundleInfo) -> Bool {
@@ -452,6 +504,9 @@ final class UpdateLifecycleTests: XCTestCase {
         updater.setLogger(testLogger)
         plugin = LifecyclePlugin()
         plugin.implementation = updater
+        updater.notifyListeners = { [weak plugin] eventName, data in
+            plugin?.notifyListenersOnMainForTesting(eventName, data: data, retainUntilConsumed: false)
+        }
         plugin.setUpdateUrlForTesting(updateUrl.absoluteString)
         plugin.setDelayUpdateUtilsForTesting(
             DelayUpdateUtils(currentVersionNative: try CapgoSemanticVersion("1.0.0"), logger: Logger(withTag: "UpdateLifecycleTests"))
@@ -1294,6 +1349,10 @@ final class UpdateLifecycleTests: XCTestCase {
         XCTAssertEqual(updater.currentBundleValue.getId(), BundleInfo.ID_BUILTIN)
         XCTAssertEqual(updater.nextBundleValue?.getId(), appQueuedBundle.getId())
         XCTAssertEqual(updater.getBundleInfo(id: fallbackBundle.getId()).getStatus(), BundleStatus.SUCCESS.storedValue)
+        // Builtin retry must preserve Q without emitting a second setNext event/stat or rewriting Q's status.
+        XCTAssertEqual(plugin.events.filter { $0 == "setNext" }.count, 1)
+        XCTAssertEqual(updater.statCount("set_next"), 1)
+        XCTAssertTrue(updater.savedBundleInfoCalls.filter { $0.id == appQueuedBundle.getId() }.isEmpty)
     }
 
     func testInternalResetDiscardsErroredAppQueuedBundleAcrossBuiltinRetry() {
@@ -1335,6 +1394,8 @@ final class UpdateLifecycleTests: XCTestCase {
             [["value": "0"]],
             [["kind": "unknownKind", "value": "1"]],
             [["kind": "background", "value": 123]],
+            [["kind": "background", "value": "abc"]],
+            [["kind": "background", "value": "-5"]],
             [["kind": "date"]],
             [["kind": "date", "value": ""]],
             [["kind": "date", "value": "not-a-valid-date"]],
@@ -1356,9 +1417,11 @@ final class UpdateLifecycleTests: XCTestCase {
             XCTAssertEqual(UserDefaults.standard.string(forKey: delayPreferencesKey), savedConditions)
         }
 
-        // Valid background/kill without value and valid date/nativeVersion values must be accepted.
+        // Valid background (absent, empty, 0, positive ms), kill, date, and nativeVersion values must be accepted.
         let validPayloads: [[String: String]] = [
             ["kind": "background"],
+            ["kind": "background", "value": "0"],
+            ["kind": "background", "value": "5000"],
             ["kind": "kill"],
             ["kind": "date", "value": "2030-01-01T00:00:00Z"],
             ["kind": "nativeVersion", "value": "2.0.0"]
@@ -1376,7 +1439,7 @@ final class UpdateLifecycleTests: XCTestCase {
         let stored = try XCTUnwrap(UserDefaults.standard.string(forKey: delayPreferencesKey))
         XCTAssertEqual(
             DelayUpdateUtils.parseDelayConditions(json: stored).map { $0.getKind() },
-            ["background", "kill", "date", "nativeVersion"]
+            ["background", "background", "background", "kill", "date", "nativeVersion"]
         )
     }
 
@@ -1453,12 +1516,12 @@ final class UpdateLifecycleTests: XCTestCase {
     func testAtBackgroundAndEmptyUnknownQueueHandleAppQueueChangesDuringDownload() {
         plugin.setAutoUpdateModeForTesting("atBackground")
         let appQueuedBundle = BundleInfo(id: "bundle-bg-a", version: "2.1.0", status: .PENDING, downloaded: Date(), checksum: "aaa")
-        let downloadedBundle = pendingBundle()
+        let downloadedBundle1 = BundleInfo(id: "bundle-2", version: "2.0.0", status: .PENDING, downloaded: Date(), checksum: "abc")
         updater.bundlesById[appQueuedBundle.getId()] = appQueuedBundle
         updater.latestResponse = latest(version: "2.0.0")
-        updater.downloadedBundleValue = downloadedBundle
+        updater.downloadedBundleValue = downloadedBundle1
 
-        // In atBackground mode, a real bundle queued by the app during download is preserved.
+        // 1. In atBackground mode, a real bundle queued by the app during download is preserved.
         updater.onDownloadTransfer = {
             if let nextCall = CAPPluginCall(
                 callbackId: "next-during-bg-download",
@@ -1470,10 +1533,14 @@ final class UpdateLifecycleTests: XCTestCase {
             }
         }
         plugin.backgroundDownload()
+        XCTAssertEqual(updater.downloadCalls, 1)
         XCTAssertEqual(updater.nextBundleValue?.getId(), appQueuedBundle.getId())
 
-        // If the app queues A and then clears the queue (so production getNextBundle returns an unknown bundle),
+        // 2. If the app queues A and then clears the queue (so production getNextBundle returns an unknown bundle),
         // the newly downloaded bundle B must still be queued instead of treating unknown as an app selection.
+        let downloadedBundle2 = BundleInfo(id: "bundle-2b", version: "2.0.1", status: .PENDING, downloaded: Date(), checksum: "abc")
+        updater.latestResponse = latest(version: "2.0.1")
+        updater.downloadedBundleValue = downloadedBundle2
         updater.nextBundleValue = nil
         updater.returnUnknownForEmptyNextBundle = true
         updater.onDownloadTransfer = {
@@ -1488,8 +1555,45 @@ final class UpdateLifecycleTests: XCTestCase {
             self.updater.nextBundleValue = nil
         }
         plugin.backgroundDownload()
-        XCTAssertEqual(updater.nextBundleValue?.getId(), downloadedBundle.getId())
-        // Failed direct reload fallback path must also preserve an app-queued bundle selected during transfer.
+        XCTAssertEqual(updater.downloadCalls, 2)
+        XCTAssertEqual(updater.nextBundleValue?.getId(), downloadedBundle2.getId())
+
+        // 3. If the app queues A and then marks A as ERROR while B downloads, B must be queued instead of keeping errored A.
+        let downloadedBundle3 = BundleInfo(id: "bundle-2c", version: "2.0.2", status: .PENDING, downloaded: Date(), checksum: "abc")
+        plugin.setAllowManualBundleErrorForTesting(true)
+        updater.latestResponse = latest(version: "2.0.2")
+        updater.downloadedBundleValue = downloadedBundle3
+        updater.nextBundleValue = nil
+        updater.returnUnknownForEmptyNextBundle = false
+        updater.onDownloadTransfer = {
+            if let nextCall = CAPPluginCall(
+                callbackId: "next-then-error-during-bg-download",
+                options: ["id": appQueuedBundle.getId()],
+                success: { _, _ in /* Expected next() success */ },
+                error: { error in XCTFail("Unexpected next error: \(error?.message ?? "unknown")") }
+            ) {
+                self.plugin.next(nextCall)
+            }
+            if let errorCall = CAPPluginCall(
+                callbackId: "error-queued-during-bg-download",
+                options: ["id": appQueuedBundle.getId()],
+                success: { _, _ in /* Expected setBundleError() success */ },
+                error: { error in XCTFail("Unexpected setBundleError error: \(error?.message ?? "unknown")") }
+            ) {
+                self.plugin.setBundleError(errorCall)
+            }
+        }
+        plugin.backgroundDownload()
+        XCTAssertEqual(updater.downloadCalls, 3)
+        XCTAssertEqual(updater.getBundleInfo(id: appQueuedBundle.getId()).getStatus(), BundleStatus.ERROR.storedValue)
+        XCTAssertEqual(updater.nextBundleValue?.getId(), downloadedBundle3.getId())
+
+        // 4. Restore appQueuedBundle as healthy and verify failed direct reload reaches reloadCurrentBundle()
+        // and preserves the app-queued bundle selected during transfer.
+        let downloadedBundle4 = BundleInfo(id: "bundle-2d", version: "2.0.3", status: .PENDING, downloaded: Date(), checksum: "abc")
+        updater.bundlesById[appQueuedBundle.getId()] = appQueuedBundle
+        updater.latestResponse = latest(version: "2.0.3")
+        updater.downloadedBundleValue = downloadedBundle4
         plugin.configureDirectUpdateModeForTesting("always")
         plugin.reloadResult = false
         updater.returnUnknownForEmptyNextBundle = false
@@ -1504,7 +1608,10 @@ final class UpdateLifecycleTests: XCTestCase {
                 self.plugin.next(nextCall)
             }
         }
+        let reloadCallsBeforeDirect = plugin.reloadCalls
         plugin.backgroundDownload()
+        XCTAssertEqual(updater.downloadCalls, 4)
+        XCTAssertEqual(plugin.reloadCalls, reloadCallsBeforeDirect + 1)
         XCTAssertEqual(updater.nextBundleValue?.getId(), appQueuedBundle.getId())
     }
 
@@ -1708,9 +1815,21 @@ final class UpdateLifecycleTests: XCTestCase {
         XCTAssertEqual(finalMemory, finalDefaults)
         XCTAssertEqual(finalMemory, finalState)
 
+        // Shake menu channel selection trims whitespace before committing to memory, defaults, and state file.
+        let (trimmedResult, trimmedPersisted) = UIWindow.commitShakeMenuChannelSelection(
+            name: "  trimmed-beta  ",
+            plugin: plugin,
+            stateFile: stateFile
+        )
+        XCTAssertTrue(trimmedResult.error.isEmpty)
+        XCTAssertTrue(trimmedPersisted)
+        XCTAssertEqual(updater.defaultChannel, "trimmed-beta")
+        XCTAssertEqual(UserDefaults.standard.string(forKey: defaultChannelKey), "trimmed-beta")
+        XCTAssertEqual(plugin.defaultChannelState(file: stateFile).channel, "trimmed-beta")
+
         // Shake menu persistence failure rolls back atomically so memory, defaults, and state file still match.
         try FileManager.default.createDirectory(at: unwritableDir, withIntermediateDirectories: true)
-        try Data(finalMemory.utf8).write(to: failingStateFile)
+        try Data("trimmed-beta".utf8).write(to: failingStateFile)
         try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: unwritableDir.path)
 
         let (_, persistedOnFailure) = UIWindow.commitShakeMenuChannelSelection(
@@ -1719,8 +1838,8 @@ final class UpdateLifecycleTests: XCTestCase {
             stateFile: failingStateFile
         )
         XCTAssertFalse(persistedOnFailure)
-        XCTAssertEqual(updater.defaultChannel, finalMemory)
-        XCTAssertEqual(UserDefaults.standard.string(forKey: defaultChannelKey), finalMemory)
-        XCTAssertEqual(plugin.defaultChannelState(file: failingStateFile).channel, finalMemory)
+        XCTAssertEqual(updater.defaultChannel, "trimmed-beta")
+        XCTAssertEqual(UserDefaults.standard.string(forKey: defaultChannelKey), "trimmed-beta")
+        XCTAssertEqual(plugin.defaultChannelState(file: failingStateFile).channel, "trimmed-beta")
     }
 }

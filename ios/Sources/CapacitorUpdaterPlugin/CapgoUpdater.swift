@@ -3716,6 +3716,19 @@ import UIKit
         _ = self.setNextBundle(next: Optional<String>.none)
     }
 
+    /// Persists (or clears) the queued next-bundle ID without emitting `setNext` events,
+    /// sending `set_next` stats, or rewriting the bundle's stored status.
+    func preserveNextBundleId(_ nextId: String?) {
+        nextBundleLock.lock()
+        if let nextId, !nextId.isEmpty {
+            UserDefaults.standard.set(nextId, forKey: self.NEXT_VERSION)
+        } else {
+            UserDefaults.standard.removeObject(forKey: self.NEXT_VERSION)
+        }
+        UserDefaults.standard.synchronize()
+        nextBundleLock.unlock()
+    }
+
     /// Startup floor fallback: an internal reset to builtin that keeps a distinct queued update pending,
     /// because activating that update runs its own floor check.
     func resetRejectedStartupBundle() {
