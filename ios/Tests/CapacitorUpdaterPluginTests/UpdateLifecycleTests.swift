@@ -144,7 +144,9 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
         nextBundleValue = nil
     }
 
-    override func finalizeResetTransition(previousBundleName _: String, isInternal _: Bool) {}
+    override func finalizeResetTransition(previousBundleName _: String, isInternal _: Bool) {
+        // No-op in lifecycle test double.
+    }
 
     override func captureResetState() -> ResetState {
         if bundlesById[currentBundleValue.getId()] == nil && !currentBundleValue.isBuiltin() {
@@ -304,8 +306,8 @@ private final class LifecyclePlugin: CapacitorUpdaterPlugin {
     }
 
     override func beginPlatformBackgroundTask(
-        withName name: String,
-        expirationHandler: @escaping () -> Void
+        withName _: String,
+        expirationHandler _: @escaping () -> Void
     ) -> UIBackgroundTaskIdentifier {
         let taskId = UIBackgroundTaskIdentifier(rawValue: nextPlatformBackgroundTaskId)
         nextPlatformBackgroundTaskId += 1
@@ -1072,7 +1074,7 @@ final class UpdateLifecycleTests: XCTestCase {
             guard let nextCall = CAPPluginCall(
                 callbackId: "next-during-reload",
                 options: ["id": queuedDuringReload.getId()],
-                success: { _, _ in },
+                success: { _, _ in /* Expected next() success */ },
                 error: { error in XCTFail("Unexpected next error: \(error?.message ?? "unknown")") }
             ) else {
                 XCTFail("Failed to construct CAPPluginCall")
@@ -1161,7 +1163,7 @@ final class UpdateLifecycleTests: XCTestCase {
                 if let nextCall = CAPPluginCall(
                     callbackId: "next-during-fallback-reset",
                     options: ["id": appQueuedBundle.getId()],
-                    success: { _, _ in },
+                    success: { _, _ in /* Expected next() success */ },
                     error: { error in XCTFail("Unexpected next error: \(error?.message ?? "unknown")") }
                 ) {
                     self.plugin.next(nextCall)
@@ -1281,7 +1283,7 @@ final class UpdateLifecycleTests: XCTestCase {
             if let nextCall = CAPPluginCall(
                 callbackId: "next-during-delayed-download",
                 options: ["id": appQueuedBundle.getId()],
-                success: { _, _ in },
+                success: { _, _ in /* Expected next() success */ },
                 error: { error in XCTFail("Unexpected next error: \(error?.message ?? "unknown")") }
             ) {
                 self.plugin.next(nextCall)

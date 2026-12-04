@@ -299,7 +299,7 @@ final class NativeUpdatePromptCoordinator {
             nativeVersion: nativeVersion,
             presentationToken: presentationToken,
             animated: false,
-            onUpdate: {}
+            onUpdate: { /* Test helper omits store redirect */ }
         )
     }
 
