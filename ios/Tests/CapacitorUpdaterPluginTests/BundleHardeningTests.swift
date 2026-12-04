@@ -31,8 +31,20 @@ final class BundleHardeningTests: XCTestCase {
         var downloadRequests = 0
         var extractionCalls = 0
         var sentStatsActions: [String] = []
+        var freeDiskSpaceOverride: Int64?
+
+        override func availableDiskSpaceBytes(for path: String) throws -> Int64? {
+            if let freeDiskSpaceOverride {
+                return freeDiskSpaceOverride
+            }
+            return try super.availableDiskSpaceBytes(for: path)
+        }
 
         override func sendStats(action: String, versionName _: String? = nil, oldVersionName _: String? = "") {
+            sentStatsActions.append(action)
+        }
+
+        override func sendStats(action: String, versionName _: String?, oldVersionName _: String?, metadata _: [String: String]) {
             sentStatsActions.append(action)
         }
 
@@ -288,5 +300,42 @@ final class BundleHardeningTests: XCTestCase {
             )
         )
         XCTAssertEqual(try Data(contentsOf: file), ciphertext)
+    }
+
+    func testInsufficientDiskSpaceDoesNotSendOffDeviceStatsForZipOrManifest() throws {
+        let updater = makeDownloadUpdater(payload: try bundleZipData())
+        defer { updater.shutdown() }
+        updater.freeDiskSpaceOverride = 0
+
+        let zipUrl = root.appendingPathComponent("low-disk.zip")
+        XCTAssertThrowsError(
+            try updater.downloadVerified(url: zipUrl, version: "9.9.9-low-disk-zip", sessionKey: "", expectedChecksum: String(repeating: "a", count: 64))
+        ) { error in
+            if case CustomError.insufficientDiskSpace = error {
+                // Expected local insufficient disk space error.
+            } else {
+                XCTFail("Expected CustomError.insufficientDiskSpace, got \(error)")
+            }
+        }
+
+        let manifestEntry = ManifestEntry(
+            file_name: "index.html",
+            file_hash: String(repeating: "b", count: 64),
+            download_url: root.appendingPathComponent("index.html").absoluteString
+        )
+        XCTAssertThrowsError(
+            try updater.downloadManifest(manifest: [manifestEntry], version: "9.9.9-low-disk-manifest", sessionKey: "", link: nil, comment: nil)
+        ) { error in
+            if case CustomError.insufficientDiskSpace = error {
+                // Expected local insufficient disk space error.
+            } else {
+                XCTFail("Expected CustomError.insufficientDiskSpace, got \(error)")
+            }
+        }
+
+        XCTAssertTrue(
+            updater.sentStatsActions.isEmpty,
+            "E174.1 prohibits sending disk-space-derived telemetry off-device; saw \(updater.sentStatsActions)"
+        )
     }
 }
