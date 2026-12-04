@@ -119,9 +119,6 @@ final class HttpEngineTransport implements Http3.Transport {
         for (int i = 0; i < headers.size(); i++) {
             builder.addHeader(headers.name(i), headers.value(i));
         }
-        if (Http3.shouldForceIdentityEncoding(request)) {
-            builder.addHeader("Accept-Encoding", "identity");
-        }
         UrlRequest urlRequest = builder.build();
         engineCall.start(urlRequest);
         // OkHttp: connect timeout for the connection, then read timeout for the response headers.

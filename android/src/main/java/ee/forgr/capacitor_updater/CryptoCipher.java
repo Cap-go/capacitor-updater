@@ -26,6 +26,7 @@ import java.security.NoSuchAlgorithmException;
 import java.security.PublicKey;
 import java.security.spec.InvalidKeySpecException;
 import java.security.spec.X509EncodedKeySpec;
+import java.util.function.BooleanSupplier;
 import javax.crypto.BadPaddingException;
 import javax.crypto.Cipher;
 import javax.crypto.IllegalBlockSizeException;
@@ -38,6 +39,7 @@ public class CryptoCipher {
 
     private static volatile Logger logger;
     private static final Object LOGGER_LOCK = new Object();
+    private static final String DOWNLOAD_STOPPED_ERROR = "download_stopped";
 
     public static void setLogger(Logger loggerInstance) {
         synchronized (LOGGER_LOCK) {
@@ -247,19 +249,40 @@ public class CryptoCipher {
         }
 
         void decryptManifestFile(File sourceFile, File targetFile, String expectedCiphertextSha256) throws IOException {
-            decryptFile(sourceFile, targetFile, expectedCiphertextSha256, true);
+            decryptFile(sourceFile, targetFile, expectedCiphertextSha256, true, null);
+        }
+
+        void decryptManifestFile(File sourceFile, File targetFile, String expectedCiphertextSha256, BooleanSupplier shouldStop)
+            throws IOException {
+            decryptFile(sourceFile, targetFile, expectedCiphertextSha256, true, shouldStop);
         }
 
         void decryptFile(File sourceFile, File targetFile, String expectedCiphertextSha256, boolean allowEmptyOutput) throws IOException {
+            decryptFile(sourceFile, targetFile, expectedCiphertextSha256, allowEmptyOutput, null);
+        }
+
+        void decryptFile(
+            File sourceFile,
+            File targetFile,
+            String expectedCiphertextSha256,
+            boolean allowEmptyOutput,
+            BooleanSupplier shouldStop
+        ) throws IOException {
             if (!isEncrypted()) {
                 final Logger log = logger;
                 if (log != null) log.info("Encryption not set, no public key or session, ignored");
                 return;
             }
+            if (Thread.currentThread().isInterrupted() || (shouldStop != null && shouldStop.getAsBoolean())) {
+                throw new IOException(DOWNLOAD_STOPPED_ERROR);
+            }
             // Authenticate the encrypted bytes first: CBC padding is only ever checked on signed ciphertext.
             verifyCiphertextChecksum(sourceFile, expectedCiphertextSha256);
+            if (Thread.currentThread().isInterrupted() || (shouldStop != null && shouldStop.getAsBoolean())) {
+                throw new IOException(DOWNLOAD_STOPPED_ERROR);
+            }
             PreparedKey key = key();
-            decryptAesFile(sourceFile, targetFile, key.key, key.iv, allowEmptyOutput);
+            decryptAesFile(sourceFile, targetFile, key.key, key.iv, allowEmptyOutput, shouldStop);
         }
     }
 
@@ -316,6 +339,17 @@ public class CryptoCipher {
     }
 
     static void decryptAesFile(File inputFile, File outputFile, SecretKey key, byte[] iv, boolean allowEmptyOutput) throws IOException {
+        decryptAesFile(inputFile, outputFile, key, iv, allowEmptyOutput, null);
+    }
+
+    static void decryptAesFile(
+        File inputFile,
+        File outputFile,
+        SecretKey key,
+        byte[] iv,
+        boolean allowEmptyOutput,
+        BooleanSupplier shouldStop
+    ) throws IOException {
         if (key == null) {
             throw new IOException("AES file decryption failed: missing session key");
         }
@@ -332,6 +366,9 @@ public class CryptoCipher {
         if (inputFile == null || inputFile.length() == 0) {
             throw new IOException("Empty encrypted data");
         }
+        if (Thread.currentThread().isInterrupted() || (shouldStop != null && shouldStop.getAsBoolean())) {
+            throw new IOException(DOWNLOAD_STOPPED_ERROR);
+        }
         File target = outputFile != null ? outputFile : inputFile;
         File parent = target.getAbsoluteFile().getParentFile();
         if (parent == null) {
@@ -347,10 +384,16 @@ public class CryptoCipher {
             try (FileInputStream fis = new FileInputStream(inputFile); FileOutputStream fos = new FileOutputStream(tempFile)) {
                 int n;
                 while ((n = fis.read(inBuf)) != -1) {
+                    if (Thread.currentThread().isInterrupted() || (shouldStop != null && shouldStop.getAsBoolean())) {
+                        throw new IOException(DOWNLOAD_STOPPED_ERROR);
+                    }
                     int outLen = cipher.update(inBuf, 0, n, outBuf, 0);
                     if (outLen > 0) {
                         fos.write(outBuf, 0, outLen);
                     }
+                }
+                if (Thread.currentThread().isInterrupted() || (shouldStop != null && shouldStop.getAsBoolean())) {
+                    throw new IOException(DOWNLOAD_STOPPED_ERROR);
                 }
                 int last = cipher.doFinal(outBuf, 0);
                 if (last > 0) {

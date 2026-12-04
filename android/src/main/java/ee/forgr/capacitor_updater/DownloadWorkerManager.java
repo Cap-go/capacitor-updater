@@ -65,28 +65,45 @@ public class DownloadWorkerManager {
         }
     }
 
-    public static boolean isVersionDownloading(Context context, String version) {
+    public enum ActiveDownloadState {
+        ACTIVE,
+        INACTIVE,
+        UNKNOWN
+    }
+
+    public static ActiveDownloadState getVersionDownloadState(Context context, String version) {
         initializeIfNeeded(context.getApplicationContext());
         try {
-            return WorkManager.getInstance(context)
+            boolean active = WorkManager.getInstance(context)
                 .getWorkInfosByTag(version)
                 .get(WORK_QUERY_TIMEOUT_SECONDS, TimeUnit.SECONDS)
                 .stream()
                 .anyMatch((workInfo) -> !workInfo.getState().isFinished());
+            return active ? ActiveDownloadState.ACTIVE : ActiveDownloadState.INACTIVE;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             final Logger log = logger;
             if (log != null) {
                 log.error("Interrupted checking download status: " + e.getMessage());
             }
-            return false;
+            return ActiveDownloadState.UNKNOWN;
+        } catch (TimeoutException e) {
+            final Logger log = logger;
+            if (log != null) {
+                log.error("Timed out checking download status: " + e.getMessage());
+            }
+            return ActiveDownloadState.UNKNOWN;
         } catch (Exception e) {
             final Logger log = logger;
             if (log != null) {
                 log.error("Error checking download status: " + e.getMessage());
             }
-            return false;
+            return ActiveDownloadState.UNKNOWN;
         }
+    }
+
+    public static boolean isVersionDownloading(Context context, String version) {
+        return getVersionDownloadState(context, version) == ActiveDownloadState.ACTIVE;
     }
 
     public static void enqueueDownload(
