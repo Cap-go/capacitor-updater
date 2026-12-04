@@ -5780,9 +5780,22 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     } else if nextImpl == nil {
                         nextImpl = versionSnapshot.existing
                     }
-                    let prNeedsDownload = nextImpl.map {
+                    var prNeedsDownload = nextImpl.map {
                         self.shouldRetryDownloadForExistingBundle($0, latestVersionName: latestVersionName, current: current)
                     } ?? self.shouldRetryDownloadForMissingBundle(latestVersionName: latestVersionName)
+                    // A copy whose recorded in-process manifest matches this request is complete, even when a
+                    // disk lookup does not see that later same-version row. Do not take a download slot for it.
+                    if let nextImpl,
+                       let requestedManifestEntries,
+                       !nextImpl.isErrorStatus(),
+                       !Self.shouldRetryDownloadForExistingBundle(nextImpl) {
+                        self.downloadLock.lock()
+                        let nextImplRecordedFingerprint = self.completedDownloadFingerprintsByBundleId[nextImpl.getId()]
+                        self.downloadLock.unlock()
+                        if nextImplRecordedFingerprint == .manifest(requestedManifestEntries) {
+                            prNeedsDownload = false
+                        }
+                    }
                     // A copy completed in this process for a manifest request must carry the same manifest; a ZIP
                     // or a different manifest is a mismatch. A copy with no record predates this process and keeps
                     // the legacy version-name reuse.
