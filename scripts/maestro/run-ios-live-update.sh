@@ -449,6 +449,15 @@ read_app_marketing_version() {
   return 0
 }
 
+# In CI the bootstrap may still be starting the Maestro driver when this script begins: the app install
+# and fault setup do not need it, so wait for it only right before the first Maestro command.
+await_ios_bootstrap_driver() {
+  if [[ "${CAPGO_MAESTRO_IOS_DRIVER_PENDING:-0}" == "1" ]]; then
+    "$ROOT_DIR/scripts/maestro/ios-ci-bootstrap.sh" wait "${CAPGO_MAESTRO_IOS_DRIVER_WAIT_SECONDS:-300}" || return 1
+    CAPGO_MAESTRO_IOS_DRIVER_PENDING=0
+  fi
+}
+
 run_flow() {
   local label="$1"
   local flow_path="$2"
@@ -468,6 +477,7 @@ run_flow() {
   done
 
   mkdir -p "$flow_results_root"
+  await_ios_bootstrap_driver || return 1
   while [[ $attempt -le $MAESTRO_TEST_RETRIES ]]; do
     # Keep earlier failures even when a retry or an outer edge-case attempt is cancelled.
     flow_results_dir="$(mktemp -d "$flow_results_root/attempt-${attempt}.XXXXXX")"

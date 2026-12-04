@@ -932,8 +932,8 @@ jobs:
           MAESTRO_APP_SCENARIO: ${{ matrix.scenario }}
         run: |
           tar -xzf "$MAESTRO_APP_SCENARIO.tar.gz" -C .
-      - name: Wait for iOS simulator and Maestro driver
-        run: ./scripts/maestro/ios-ci-bootstrap.sh wait 300
+      - name: Wait for the iOS simulator to boot (the Maestro driver keeps starting)
+        run: ./scripts/maestro/ios-ci-bootstrap.sh wait-boot 300
       - name: Run Maestro smoke tests
         run: >-
           CAPGO_MAESTRO_SKIP_BUILD=1
@@ -998,8 +998,8 @@ jobs:
           MAESTRO_APP_SCENARIO: ${{ matrix.scenario }}
         run: |
           tar -xzf "$MAESTRO_APP_SCENARIO.tar.gz" -C .
-      - name: Wait for iOS simulator and Maestro driver
-        run: ./scripts/maestro/ios-ci-bootstrap.sh wait 300
+      - name: Wait for the iOS simulator to boot (the Maestro driver keeps starting)
+        run: ./scripts/maestro/ios-ci-bootstrap.sh wait-boot 300
       - name: Run live update Maestro flows
         run: |
           set -euo pipefail
@@ -1153,8 +1153,8 @@ jobs:
           APP_SCENARIO: ${{ matrix.app }}
         run: |
           tar -xzf "maestro-ios-edge-apps/$APP_SCENARIO.tar.gz" -C .
-      - name: Wait for iOS simulator and Maestro driver
-        run: ./scripts/maestro/ios-ci-bootstrap.sh wait 300
+      - name: Wait for the iOS simulator to boot (the Maestro driver keeps starting)
+        run: ./scripts/maestro/ios-ci-bootstrap.sh wait-boot 300
       - name: Run edge case Maestro flows
         run: |
           set -euo pipefail

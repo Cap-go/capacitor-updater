@@ -7,6 +7,10 @@
 #   ios-ci-bootstrap.sh start            Pick the simulator and start the background bootstrap.
 #   ios-ci-bootstrap.sh maestro-ready    Tell the bootstrap that Maestro is installed.
 #   ios-ci-bootstrap.sh wait [seconds]   Wait until the bootstrap finishes (default 300s).
+#   ios-ci-bootstrap.sh wait-boot [secs] Wait only until the simulator has booted. The app install and
+#                                        fault setup do not need the driver, so the runners call
+#                                        `wait` just before their first Maestro command
+#                                        (CAPGO_MAESTRO_IOS_DRIVER_PENDING=1).
 set -Eeuo pipefail
 
 # Maestro probes the Android SDK on every run, even with `-p ios`: it starts avdmanager several
@@ -166,6 +170,42 @@ wait_for_bootstrap() {
   return 1
 }
 
+wait_for_simulator_boot() {
+  local max_seconds="${1:-300}"
+  local started="$SECONDS"
+  local stage=""
+
+  while :; do
+    if [[ -f "$STATUS_FILE" ]]; then
+      # The bootstrap already finished (or failed): report it like a full wait.
+      wait_for_bootstrap "$max_seconds"
+      return $?
+    fi
+    stage="$(cat "$STAGE_FILE" 2>/dev/null || true)"
+    if [[ "$stage" == "maestro install" || "$stage" == "maestro driver" ]]; then
+      break
+    fi
+    if ! kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null && [[ ! -f "$STATUS_FILE" ]]; then
+      cat "$LOG_FILE" >&2 || true
+      echo "iOS Maestro bootstrap exited without a status." >&2
+      return 1
+    fi
+    if ((SECONDS - started >= max_seconds)); then
+      cat "$LOG_FILE" >&2 || true
+      echo "iOS simulator did not boot within ${max_seconds}s." >&2
+      return 1
+    fi
+    sleep 1
+  done
+
+  cat "$LOG_FILE" || true
+  echo "iOS simulator booted after waiting $((SECONDS - started))s; the Maestro driver keeps starting in the background."
+  if [[ -n "${GITHUB_ENV:-}" ]]; then
+    echo "CAPGO_MAESTRO_IOS_BOOTSTRAPPED=1" >> "$GITHUB_ENV"
+    echo "CAPGO_MAESTRO_IOS_DRIVER_PENDING=1" >> "$GITHUB_ENV"
+  fi
+}
+
 case "${1:-}" in
   start)
     start_bootstrap
@@ -180,8 +220,11 @@ case "${1:-}" in
   wait)
     wait_for_bootstrap "${2:-300}"
     ;;
+  wait-boot)
+    wait_for_simulator_boot "${2:-300}"
+    ;;
   *)
-    echo "Usage: $0 start | maestro-ready | wait [seconds]" >&2
+    echo "Usage: $0 start | maestro-ready | wait [seconds] | wait-boot [seconds]" >&2
     exit 64
     ;;
 esac
