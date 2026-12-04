@@ -33,10 +33,7 @@ function assertThrows(fn, expectedSubstring, label) {
   } catch (err) {
     threw = true;
     const msg = String(err?.message || err);
-    assert(
-      msg.includes(expectedSubstring),
-      `${label}: expected error containing "${expectedSubstring}", got "${msg}"`,
-    );
+    assert(msg.includes(expectedSubstring), `${label}: expected error containing "${expectedSubstring}", got "${msg}"`);
   }
   assert(threw, `${label}: expected function to throw`);
 }
@@ -138,10 +135,7 @@ try {
   writeFile(path.join(missingLibDir, 'src/index.ts'), "registerPlugin('TestPlugin');\n");
   writeFile(path.join(missingLibDir, 'ios/Sources/TestPlugin.swift'), 'public let jsName = "TestPlugin"\n');
   writeFile(path.join(missingLibDir, 'TestPlugin.podspec'), "Pod::Spec.new { |s| s.name = 'TestPlugin' }\n");
-  writeFile(
-    path.join(missingLibDir, 'Package.swift'),
-    'let package = Package(name: "TestPlugin", products: [])\n',
-  );
+  writeFile(path.join(missingLibDir, 'Package.swift'), 'let package = Package(name: "TestPlugin", products: [])\n');
   const missingLibRes = runNode(wiringScript, ['--dir', missingLibDir]);
   assert(missingLibRes.status !== 0, 'wiring: must fail when Package.swift has no .library product');
   assert(
@@ -194,6 +188,9 @@ try {
     [
       'let pattern = #/"/#',
       'let barePattern = /"/',
+      'let balancedParenRegex = /(foo|bar)\\//',
+      'let charClassParenRegex = /[)]/',
+      'let value = [2, 4].reduce(64, /); let slash = "/"',
       'let interpolatedBareRegex = "\\(/"/)"',
       'let escaped = "hello \\" /* not a comment"',
       'let interpolated = "\\("/*")"',
@@ -208,6 +205,29 @@ try {
   );
   const validWiringRes = runNode(wiringScript, ['--dir', missingLibDir]);
   assert(validWiringRes.status === 0, `wiring: valid plugin must pass, stderr=${validWiringRes.stderr}`);
+
+  // 8a. Spaced .library (name: ...) calls are still resolved and checked for mismatch
+  writeFile(
+    path.join(missingLibDir, 'Package.swift'),
+    [
+      'let package = Package (',
+      '  name: "TestPlugin",',
+      '  products: [',
+      '    .library (name: "Other", targets: ["TestPlugin"]),',
+      '    .library(name: "Wrong", targets: ["TestPlugin"])',
+      '  ]',
+      ')',
+      '',
+    ].join('\n'),
+  );
+  const spacedMismatchRes = runNode(wiringScript, ['--dir', missingLibDir]);
+  assert(spacedMismatchRes.status !== 0, 'wiring: spaced .library(name: ...) mismatch must fail');
+  assert(
+    spacedMismatchRes.stderr.includes(
+      'SPM: Package(name)=TestPlugin not present in .library(name) list ["Other","Wrong"]',
+    ),
+    `wiring: expected SPM mismatch error for spaced .library calls, got: ${spacedMismatchRes.stderr}`,
+  );
 
   // 8b. A .library product whose name uses a Swift constant or escaped literal must not be rejected as mismatched
   writeFile(
@@ -248,10 +268,7 @@ try {
     const shardScriptPath = path.join(fixtureRoot, 'scripts/ci/ios-capacitor-updater-core-shard-args.sh');
     fs.mkdirSync(testsDir, { recursive: true });
     writeFile(workflowPath, workflow);
-    writeFile(
-      shardScriptPath,
-      `#!/bin/sh\ncat <<'EOF'\n${shardOutput}\nEOF\n`,
-    );
+    writeFile(shardScriptPath, `#!/bin/sh\ncat <<'EOF'\n${shardOutput}\nEOF\n`);
     fs.chmodSync(shardScriptPath, 0o700);
     for (const [relPath, content] of Object.entries(files)) {
       writeFile(path.join(testsDir, relPath), content);

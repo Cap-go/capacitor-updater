@@ -349,6 +349,7 @@ function tryAdvanceSwiftBareRegex(src, start, prevNonWs) {
   }
   let i = start + 1;
   let inCharClass = false;
+  let parenDepth = 0;
   while (i < src.length) {
     const ch = src[i];
     if (ch === "\n" || ch === "\r") return null;
@@ -356,10 +357,18 @@ function tryAdvanceSwiftBareRegex(src, start, prevNonWs) {
       i += 2;
       continue;
     }
-    if (ch === "[") inCharClass = true;
-    else if (ch === "]") inCharClass = false;
-    else if (ch === "/" && !inCharClass) {
+    if (inCharClass) {
+      if (ch === "]") inCharClass = false;
+    } else if (ch === "[") {
+      inCharClass = true;
+    } else if (ch === "(") {
+      parenDepth += 1;
+    } else if (ch === ")") {
+      if (parenDepth === 0) return null;
+      parenDepth -= 1;
+    } else if (ch === "/") {
       if (src[i - 1] === " " || src[i - 1] === "\t") return null;
+      if (parenDepth !== 0) return null;
       return { nextIndex: i + 1, text: " " };
     }
     i += 1;
@@ -426,13 +435,13 @@ function tokenizeSwiftManifest(src) {
 
 function parseSpmNames(packageSwiftPath) {
   const { code, strings } = tokenizeSwiftManifest(readText(packageSwiftPath));
-  const pkgMatch = /Package\(\s*name\s*:\s*"\0(\d+)\0"/.exec(code);
+  const pkgMatch = /Package\s*\(\s*name\s*:\s*"\0(\d+)\0"/.exec(code);
   const pkg = pkgMatch ? strings[Number(pkgMatch[1])] || "" : "";
   const totalLibraryProducts = (code.match(/\.library\s*\(/g) || []).length;
   const hasLibraryProduct = totalLibraryProducts > 0;
   const libs = [];
   let resolvedLibraryProducts = 0;
-  const reLib = /\.library\(\s*name\s*:\s*"\0(\d+)\0"/g;
+  const reLib = /\.library\s*\(\s*name\s*:\s*"\0(\d+)\0"/g;
   let m;
   while ((m = reLib.exec(code))) {
     const value = strings[Number(m[1])];
