@@ -334,7 +334,7 @@ const nextJob = workflow.slice(jobStart + 1).search(/\n {2}[\w-]+:\n/);
 const liveUpdateJob = workflow.slice(jobStart, nextJob < 0 ? undefined : jobStart + 1 + nextJob);
 const wrapperSeconds = Number(/CAPGO_MAESTRO_TIMEOUT_SECONDS=(\d+)/.exec(liveUpdateJob)?.[1]);
 assert.ok(wrapperSeconds > 0, 'maestro_ios_live_update must set CAPGO_MAESTRO_TIMEOUT_SECONDS');
-const jobMinutes = Number(/^    timeout-minutes: (\d+)$/m.exec(liveUpdateJob)?.[1]);
+const jobMinutes = Number(/^ {4}timeout-minutes: (\d+)$/m.exec(liveUpdateJob)?.[1]);
 const setupAllowanceSeconds = 180;
 assert.ok(
   wrapperSeconds + setupAllowanceSeconds <= jobMinutes * 60,
