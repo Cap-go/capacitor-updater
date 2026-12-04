@@ -3032,8 +3032,12 @@ public class CapgoUpdater {
             return false;
         }
         if (!isManifest) {
-            safeDelete(extractedDir);
-            safeDelete(downloaded);
+            try {
+                safeDelete(extractedDir);
+                safeDelete(downloaded);
+            } catch (Exception | OutOfMemoryError e) {
+                logger.error("Failed to clean temporary download files after publication: " + e.getMessage());
+            }
         }
         // Post-publication notifications and scheduling: bundleDir and PENDING status are already committed,
         // so notification failures must never delete bundleDir, roll back publication, or skip install settlement.
@@ -3071,6 +3075,8 @@ public class CapgoUpdater {
                             logger.info("directUpdate: " + this.directUpdate);
                             if (this.setNextBundle(next.getId())) {
                                 this.nextBundleReady(next);
+                            } else {
+                                throw new IllegalStateException("Failed to persist next bundle: " + next.getId());
                             }
                         }
                     });
@@ -3795,7 +3801,7 @@ public class CapgoUpdater {
                     DownloadWorkerManager.cancelBundleDownload(ctx, id, version);
                 }
                 logger.error(manifest != null ? "Timed out waiting for manifest download" : "Timed out waiting for download");
-                this.markDownloadErrorUnlessDeleted(id, version);
+                this.markDownloadErrorUnlessDeleted(id, version, deadlineNanos, false);
                 throw new IOException("Timed out waiting for download after " + DOWNLOAD_FUTURE_TIMEOUT_MINUTES + " minutes", e);
             }
             return this.resolveFinalizedBundleWithinDeadline(id, downloadFuture, deadlineNanos, terminalDecision, e);
@@ -3808,7 +3814,7 @@ public class CapgoUpdater {
                     DownloadWorkerManager.cancelBundleDownload(ctx, id, version);
                 }
                 logger.error(manifest != null ? "Interrupted waiting for manifest download" : "Interrupted waiting for download");
-                this.markDownloadErrorUnlessDeleted(id, version);
+                this.markDownloadErrorUnlessDeleted(id, version, null, true);
                 throw new IOException("Interrupted waiting for download: " + e.getMessage(), e);
             }
             return this.resolveFinalizedBundleOnInterrupt(id, downloadFuture, terminalDecision, e);
@@ -3818,7 +3824,7 @@ public class CapgoUpdater {
             logger.error("Error waiting for download");
             logger.debug("Error: " + e.getMessage());
             if (terminalDecision.compareAndSet(DownloadTerminalDecision.IN_PROGRESS, DownloadTerminalDecision.TIMED_OUT)) {
-                this.markDownloadErrorUnlessDeleted(id, version);
+                this.markDownloadErrorUnlessDeleted(id, version, deadlineNanos, false);
             }
             if (e instanceof IOException) {
                 throw (IOException) e;
@@ -3860,8 +3866,11 @@ public class CapgoUpdater {
         }
         downloadFutures.remove(id, downloadFuture);
         final BundleInfo ready = getFutureResultNonBlocking(downloadFuture);
-        if (ready != null && !ready.isErrorStatus()) {
-            return ready;
+        if (ready != null && ready.isErrorStatus()) {
+            if (unreportedDownloadFailures.remove(id)) {
+                throw new IOException("Download failed with status: " + ready.getStatus());
+            }
+            throw new ReportedDownloadFailureException("Download failed with status: " + ready.getStatus());
         }
         final BundleInfo committed = this.readCommittedBundleInfo(id, terminalDecision, deadlineNanos, false);
         if (committed != null) {
@@ -3878,8 +3887,11 @@ public class CapgoUpdater {
     ) throws IOException {
         downloadFutures.remove(id, downloadFuture);
         final BundleInfo ready = getFutureResultNonBlocking(downloadFuture);
-        if (ready != null && !ready.isErrorStatus()) {
-            return ready;
+        if (ready != null && ready.isErrorStatus()) {
+            if (unreportedDownloadFailures.remove(id)) {
+                throw new IOException("Download failed with status: " + ready.getStatus());
+            }
+            throw new ReportedDownloadFailureException("Download failed with status: " + ready.getStatus());
         }
         final BundleInfo committed = this.readCommittedBundleInfo(id, terminalDecision, null, true);
         if (committed != null) {
@@ -3954,10 +3966,50 @@ public class CapgoUpdater {
     }
 
     private void markDownloadErrorUnlessDeleted(final String id, final String version) {
-        deleteLock.lock();
+        this.markDownloadErrorUnlessDeleted(id, version, null, false);
+    }
+
+    void markDownloadErrorUnlessDeleted(final String id, final String version, final Long deadlineNanos, final boolean nonBlockingOnly) {
+        final boolean acquired;
+        if (nonBlockingOnly) {
+            acquired = deleteLock.tryLock();
+        } else if (deadlineNanos != null) {
+            final long remainingNanos = deadlineNanos - System.nanoTime();
+            if (remainingNanos <= 0L) {
+                acquired = deleteLock.tryLock();
+            } else {
+                boolean locked;
+                try {
+                    locked = deleteLock.tryLock(remainingNanos, TimeUnit.NANOSECONDS);
+                } catch (final InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    locked = false;
+                }
+                acquired = locked;
+            }
+        } else {
+            deleteLock.lock();
+            acquired = true;
+        }
+        if (!acquired) {
+            // Defer recording off the waiter thread so timeout/interruption is never blocked on deleteLock.
+            try {
+                this.io.execute(() -> this.markDownloadErrorUnlessDeleted(id, version, null, false));
+            } catch (final RejectedExecutionException ignored) {
+                // Updater is shutting down; skip deferred error write.
+            }
+            return;
+        }
         try {
             final BundleInfo info = this.getBundleInfo(id);
-            if (this.hasStoredBundleInfo(id) && !this.isBundleBeingDeleted(id) && !info.isDeleting() && !info.isDeleted()) {
+            if (
+                this.hasStoredBundleInfo(id) &&
+                !this.isBundleBeingDeleted(id) &&
+                !info.isDeleting() &&
+                !info.isDeleted() &&
+                BundleStatus.PENDING != info.getStatus() &&
+                BundleStatus.SUCCESS != info.getStatus()
+            ) {
                 this.markInterruptedDownloadBundle(id);
                 this.saveBundleInfo(id, new BundleInfo(id, version, BundleStatus.ERROR, new Date(System.currentTimeMillis()), ""));
             }

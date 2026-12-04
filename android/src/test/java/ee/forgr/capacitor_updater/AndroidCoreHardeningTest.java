@@ -3188,11 +3188,106 @@ public class AndroidCoreHardeningTest {
             assertThrows(IOException.class, () ->
                 updater.resolveFinalizedBundleOnInterrupt(id, incompleteFuture, finalized, new InterruptedException("interrupted"))
             );
+
+            // 5. Even when downloadFuture already completed with the published bundle, deletion must prevent
+            // resolveFinalizedBundleOnInterrupt from returning the deleted bundle ID.
+            final CompletableFuture<BundleInfo> completedFuture = CompletableFuture.completedFuture(committed);
+            assertThrows(IOException.class, () ->
+                updater.resolveFinalizedBundleOnInterrupt(id, completedFuture, finalized, new InterruptedException("interrupted"))
+            );
+
+            // 6. markDownloadErrorUnlessDeleted must not block the waiter when deleteLock is contended past deadline / on interrupt.
+            final String errId = "errlock001";
+            updater.saveBundleInfo(errId, new BundleInfo(errId, "1.0.0", BundleStatus.DOWNLOADING, new Date(), ""));
+            final CountDownLatch errLockHeld = new CountDownLatch(1);
+            final CountDownLatch errLockRelease = new CountDownLatch(1);
+            final Thread errLockHolder = new Thread(() -> {
+                CapgoUpdater.deleteLock.lock();
+                try {
+                    errLockHeld.countDown();
+                    errLockRelease.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                } finally {
+                    CapgoUpdater.deleteLock.unlock();
+                }
+            });
+            try {
+                errLockHolder.start();
+                assertTrue(errLockHeld.await(5, TimeUnit.SECONDS));
+                final Thread nonBlockingMarker = new Thread(() ->
+                    updater.markDownloadErrorUnlessDeleted(errId, "1.0.0", System.nanoTime() - 1L, false)
+                );
+                nonBlockingMarker.start();
+                nonBlockingMarker.join(2_000);
+                assertFalse(
+                    "markDownloadErrorUnlessDeleted must not block past deadline on contended deleteLock",
+                    nonBlockingMarker.isAlive()
+                );
+            } finally {
+                errLockRelease.countDown();
+                errLockHolder.join(5_000);
+            }
         } finally {
             releaseLock.countDown();
             lockHolder.join(5_000);
             updater.shutdown(false);
         }
+    }
+
+    @Test
+    public void failedSetNextBundleCommitRecordsInstallDispatchFailureWhilePreservingBundle() throws Exception {
+        File docs = temporary.newFolder("docs-setnext-fail");
+        File zipFile = new File(docs, "setnext.zip");
+        writeSimpleZip(zipFile, "index.html", "setnext-content");
+        String checksum = CryptoCipher.calcChecksum(zipFile);
+
+        CapgoUpdater updater = spy(new CapgoUpdater(new Logger("test")));
+        updater.documentsDir = docs;
+        updater.prefs = RuntimeEnvironment.getApplication().getSharedPreferences("setnext-fail-prefs", Context.MODE_PRIVATE);
+        updater.prefs.edit().clear().commit();
+        updater.editor = updater.prefs.edit();
+        updater.directUpdate = false;
+        updater.saveBundleInfo("snfail0001", new BundleInfo("snfail0001", "1.0.0", BundleStatus.DOWNLOADING, new Date(), ""));
+        doReturn(false).when(updater).setNextBundle("snfail0001");
+
+        Method register = CapgoUpdater.class.getDeclaredMethod("registerDownloadFinalization", String.class, boolean.class);
+        register.setAccessible(true);
+        Object finalization = register.invoke(updater, "snfail0001", false);
+
+        Method finishMethod = CapgoUpdater.class.getDeclaredMethod(
+            "finishDownload",
+            String.class,
+            String.class,
+            String.class,
+            String.class,
+            String.class,
+            Boolean.class,
+            Boolean.class,
+            CapgoUpdater.BackgroundDownloadContext.class,
+            finalization.getClass()
+        );
+        finishMethod.setAccessible(true);
+
+        Boolean ok = (Boolean) finishMethod.invoke(
+            updater,
+            "snfail0001",
+            "setnext.zip",
+            "1.0.0",
+            "",
+            checksum,
+            true,
+            false,
+            null,
+            finalization
+        );
+        assertTrue("Published bundle remains successful even when setNextBundle commit fails", ok);
+        Field failedField = finalization.getClass().getDeclaredField("installDispatchFailed");
+        failedField.setAccessible(true);
+        assertTrue("installDispatchFailed must be true when setNextBundle returns false", failedField.getBoolean(finalization));
+        assertTrue("Published bundleDir must be preserved", new File(new File(docs, "versions"), "snfail0001").isDirectory());
+        assertEquals(BundleStatus.PENDING, updater.getBundleInfo("snfail0001").getStatus());
+        updater.shutdown(false);
     }
 
     @Test
