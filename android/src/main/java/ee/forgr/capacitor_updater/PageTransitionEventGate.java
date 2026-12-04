@@ -27,7 +27,9 @@ import java.util.function.Consumer;
  *
  * 1. A page start makes every DISPATCHED load DONE. onPageStarted carries no navigation id, and a
  *    load that a newer load replaces before it commits never reports a page start, so a page start
- *    stands for every load dispatched before it.
+ *    stands for every load dispatched before it. To keep that to one load, the plugin posts a
+ *    dispatch again while {@link #isLoadOnItsWay} (only a dispatch run synchronously on the main
+ *    thread cannot wait).
  * 2. A load that gives up before dispatching, or whose plugin thread task times out, is DONE.
  * 3. A reload's plugin thread task parks while its own load is PENDING or any load is DISPATCHED,
  *    until its deadline at most.
@@ -116,6 +118,13 @@ final class PageTransitionEventGate<T> {
             }
             load.state = State.DISPATCHED;
             return true;
+        }
+    }
+
+    /** Whether a dispatched load's page has not started yet. */
+    boolean isLoadOnItsWay() {
+        synchronized (lock) {
+            return anyDispatchedLocked();
         }
     }
 

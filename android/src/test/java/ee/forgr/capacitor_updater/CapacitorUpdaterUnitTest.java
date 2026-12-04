@@ -6170,6 +6170,91 @@ public class CapacitorUpdaterUnitTest {
     }
 
     @Test
+    public void testReloadDispatchWaitsForAnEarlierLoadOnItsWay() throws Exception {
+        try (MockedStatic<Looper> loopers = mockStatic(Looper.class)) {
+            final Looper main = mock(Looper.class);
+            loopers.when(Looper::getMainLooper).thenReturn(main);
+            final NoOpThreadCapacitorUpdaterPlugin plugin = new NoOpThreadCapacitorUpdaterPlugin();
+            final Bridge bridge = mock(Bridge.class);
+            final WebView webView = mock(WebView.class);
+            final com.getcapacitor.WebViewLocalServer server = mock(com.getcapacitor.WebViewLocalServer.class);
+            when(bridge.getWebView()).thenReturn(webView);
+            when(bridge.getLocalServer()).thenReturn(server);
+            when(bridge.getAppUrl()).thenReturn("https://local-app-domain.com");
+            plugin.implementation = new FixedPathCapgoUpdater("/tmp/capgo-bundle", false);
+            plugin.setLoggerForTesting(mock(Logger.class));
+            plugin.setBridge(bridge);
+            setPrivateField(plugin, "appInBackground", false);
+            setPrivateField(plugin, "pageTransitionListenerInstalled", true);
+            @SuppressWarnings("unchecked")
+            final PageTransitionEventGate<Object> gate = (PageTransitionEventGate<Object>) getPrivateField(plugin, "pageTransitionEvents");
+            // An earlier reload's load is on its way.
+            final long earlier = gate.hold(10_000);
+            assertTrue(gate.markDispatched(earlier));
+            final java.util.concurrent.BlockingQueue<Runnable> pluginQueue = new java.util.concurrent.LinkedBlockingQueue<>();
+            final java.util.concurrent.BlockingQueue<Runnable> mainQueue = new java.util.concurrent.LinkedBlockingQueue<>();
+            doAnswer((inv) -> {
+                pluginQueue.add(inv.getArgument(0));
+                return null;
+            })
+                .when(bridge)
+                .execute(any(Runnable.class));
+            when(webView.post(any())).thenAnswer((inv) -> {
+                mainQueue.add(inv.getArgument(0));
+                return true;
+            });
+            when(webView.postDelayed(any(), anyLong())).thenAnswer((inv) -> {
+                mainQueue.add(inv.getArgument(0));
+                return true;
+            });
+            final Thread worker = new Thread(() -> {
+                try (
+                    MockedStatic<Looper> workerLoopers = mockStatic(Looper.class);
+                    MockedStatic<android.os.SystemClock> clock = mockStatic(android.os.SystemClock.class)
+                ) {
+                    workerLoopers.when(Looper::getMainLooper).thenReturn(main);
+                    clock.when(android.os.SystemClock::uptimeMillis).thenAnswer((inv) -> System.nanoTime() / 1_000_000L);
+                    plugin._reload();
+                }
+            });
+            worker.setDaemon(true);
+            worker.start();
+            final Thread pluginThread = new Thread(() -> {
+                try {
+                    pluginQueue.take().run();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            pluginThread.setDaemon(true);
+            try {
+                pluginThread.start();
+                // This thread stands in for the main thread.
+                loopers.when(Looper::myLooper).thenReturn(main);
+                final Runnable first = mainQueue.poll(5, TimeUnit.SECONDS);
+                assertNotNull("the barrier posted the dispatch", first);
+                first.run();
+                verify(webView, never()).loadUrl(anyString());
+                verify(server, never()).hostAssets(anyString());
+                verify(server, never()).hostFiles(anyString());
+                final Runnable retry = mainQueue.poll(5, TimeUnit.SECONDS);
+                assertNotNull("the dispatch posted itself again", retry);
+
+                // The earlier load's page starts, so this one can go.
+                assertTrue(gate.pageStarted());
+                retry.run();
+                verify(webView).loadUrl(anyString());
+                assertTrue("the new load is on its way", gate.isLoadOnItsWay());
+            } finally {
+                worker.interrupt();
+                worker.join(2000);
+                pluginThread.interrupt();
+                pluginThread.join(2000);
+            }
+        }
+    }
+
+    @Test
     public void testReloadDispatchSkipsTheLoadWhenItsHoldExpiredFirst() throws Exception {
         try (MockedStatic<Looper> loopers = mockStatic(Looper.class)) {
             final Looper main = mock(Looper.class);

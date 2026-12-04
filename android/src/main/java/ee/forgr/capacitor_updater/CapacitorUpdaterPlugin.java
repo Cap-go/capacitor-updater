@@ -354,6 +354,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private final PageTransitionEventGate<HeldPluginEvent> pageTransitionEvents = new PageTransitionEventGate<>();
     // Matches the reload dispatch wait. Only reached when the next page never starts.
     private static final long PAGE_TRANSITION_PLUGIN_THREAD_HOLD_MS = 10000;
+    // How often a posted reload dispatch checks again while an earlier load is still on its way.
+    private static final long PAGE_TRANSITION_DISPATCH_RETRY_MS = 16;
     // Name of Capacitor's plugin HandlerThread (Bridge). A reload started on it cannot wait for its own barrier.
     private static final String CAPACITOR_PLUGIN_THREAD_NAME = "CapacitorPlugins";
     private volatile boolean pageTransitionListenerInstalled = false;
@@ -3944,18 +3946,34 @@ public class CapacitorUpdaterPlugin extends Plugin {
             return null;
         });
         final AtomicBoolean dispatchRejected = new AtomicBoolean(false);
-        final Runnable postDispatch = () -> {
+        final Runnable rejectDispatch = () -> {
+            dispatchRejected.set(true);
+            synchronized (dispatchLock) {
+                dispatch.cancel(false);
+            }
+        };
+        final Runnable[] runPostedDispatch = new Runnable[1];
+        runPostedDispatch[0] = () -> {
+            // One load on its way at a time, so a page start stands for exactly that load (see
+            // PageTransitionEventGate). This only waits for the earlier load's page start, or
+            // for that load's deadline, and stops once this dispatch was cancelled.
             if (
-                !webView.post(() -> {
-                    synchronized (dispatchLock) {
-                        dispatch.run();
-                    }
-                })
+                !dispatch.isDone() &&
+                pageTransitionHold.get() != PageTransitionEventGate.NO_HOLD &&
+                this.pageTransitionEvents.isLoadOnItsWay()
             ) {
-                dispatchRejected.set(true);
-                synchronized (dispatchLock) {
-                    dispatch.cancel(false);
+                if (!webView.postDelayed(runPostedDispatch[0], PAGE_TRANSITION_DISPATCH_RETRY_MS)) {
+                    rejectDispatch.run();
                 }
+                return;
+            }
+            synchronized (dispatchLock) {
+                dispatch.run();
+            }
+        };
+        final Runnable postDispatch = () -> {
+            if (!webView.post(runPostedDispatch[0])) {
+                rejectDispatch.run();
             }
         };
         final boolean onMainThread = Looper.myLooper() == Looper.getMainLooper();

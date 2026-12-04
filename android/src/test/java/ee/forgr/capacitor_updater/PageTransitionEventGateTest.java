@@ -91,6 +91,16 @@ public class PageTransitionEventGateTest {
     }
 
     @Test
+    public void loadIsOnItsWayFromItsDispatchUntilAPageStarts() {
+        final long reload = gate.hold(LONG_MS);
+        assertFalse(gate.isLoadOnItsWay());
+        assertTrue(gate.markDispatched(reload));
+        assertTrue(gate.isLoadOnItsWay());
+        assertTrue(gate.pageStarted());
+        assertFalse(gate.isLoadOnItsWay());
+    }
+
+    @Test
     public void deadlineEndsTheHoldAndALateDispatchIsRefused() {
         final long reload = gate.hold(SHORT_MS);
         assertTrue(gate.offerOrDeliver("set", deliver));
