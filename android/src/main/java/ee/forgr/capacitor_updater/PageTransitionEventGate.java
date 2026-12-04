@@ -221,11 +221,12 @@ final class PageTransitionEventGate<T> {
                         return !expired;
                     }
                     final Load onItsWay = loadOnItsWayLocked();
-                    final long waitNanos;
-                    if (onItsWay != null && onItsWay.state == State.DISPATCHING) {
-                        // Only its dispatch ends it: wait without a deadline.
-                        waitNanos = onItsWay.timeoutNanos;
-                    } else {
+                    try {
+                        if (onItsWay != null && onItsWay.state == State.DISPATCHING) {
+                            // Only its dispatch ends it, and both its exits notify: wait untimed.
+                            lock.wait();
+                            continue;
+                        }
                         final Load waitedOn = onItsWay != null ? onItsWay : own;
                         final long remainingNanos = waitedOn.deadlineNanos - System.nanoTime();
                         if (remainingNanos <= 0 || (interrupted && onItsWay == null)) {
@@ -234,10 +235,8 @@ final class PageTransitionEventGate<T> {
                             settleLocked(deliver);
                             continue;
                         }
-                        waitNanos = remainingNanos;
-                    }
-                    try {
-                        TimeUnit.NANOSECONDS.timedWait(lock, waitNanos);
+                        // Always positive here, so the wait releases the lock.
+                        TimeUnit.NANOSECONDS.timedWait(lock, remainingNanos);
                     } catch (final InterruptedException e) {
                         interrupted = true;
                     }

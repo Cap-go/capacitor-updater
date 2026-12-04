@@ -202,21 +202,34 @@ public class PageTransitionEventGateTest {
     public void interruptDoesNotEndADispatchedLoad() throws Exception {
         final long reload = gate.hold(LONG_MS);
         assertTrue(dispatch(reload));
-        final Thread task = Thread.currentThread();
-        // Parked again after taking the interrupt: only the page start releases it.
-        final Thread pageStart = daemon(() -> {
-            awaitThreadState(task, Thread.State.TIMED_WAITING);
-            pageStartsAndItsCleanupRuns();
+        final boolean[] result = new boolean[2];
+        final Thread task = daemon(() -> {
+            Thread.currentThread().interrupt();
+            result[0] = gate.awaitPluginThreadRelease(reload, deliver);
+            result[1] = Thread.currentThread().isInterrupted();
         });
-        pageStart.start();
-        Thread.currentThread().interrupt();
-        try {
-            assertTrue("released by the page start", gate.awaitPluginThreadRelease(reload, deliver));
-            assertTrue(Thread.currentThread().isInterrupted());
-        } finally {
-            Thread.interrupted();
-        }
-        joinOrFail(pageStart);
+        task.start();
+        // The interrupt was pending when it entered, so this is its wait after taking it.
+        awaitThreadState(task, Thread.State.TIMED_WAITING);
+        pageStartsAndItsCleanupRuns();
+        joinOrFail(task);
+        assertTrue("released by the page start", result[0]);
+        assertTrue("the interrupt is kept", result[1]);
+        assertFalse(gate.isHolding());
+    }
+
+    @Test
+    public void zeroTimeoutTaskReleasesTheLockWhileADispatchRuns() throws Exception {
+        final long reload = gate.hold(0);
+        assertTrue(gate.markDispatched(reload));
+        final boolean[] result = { true };
+        final Thread task = daemon(() -> result[0] = gate.awaitPluginThreadRelease(reload, deliver));
+        task.start();
+        // Untimed wait: it holds no lock, so the dispatch can end its DISPATCHING state.
+        awaitThreadState(task, Thread.State.WAITING);
+        gate.navigationStarted(reload);
+        joinOrFail(task);
+        assertFalse("a zero timeout ends the dispatched load at once", result[0]);
         assertFalse(gate.isHolding());
     }
 
@@ -329,8 +342,9 @@ public class PageTransitionEventGateTest {
     @Test
     public void cancelledReloadKeepsParkingUntilTheLoadOnItsWayEnds() {
         final long dispatched = gate.hold(SHORT_MS);
-        assertTrue(dispatch(dispatched));
+        // Taken before the dispatch arms the deadline, so it is a lower bound of it.
         final long dispatchedDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(SHORT_MS);
+        assertTrue(dispatch(dispatched));
         final long cancelled = gate.hold(LONG_MS);
         gate.releaseUndispatched(cancelled, deliver);
         assertTrue(gate.isHolding());

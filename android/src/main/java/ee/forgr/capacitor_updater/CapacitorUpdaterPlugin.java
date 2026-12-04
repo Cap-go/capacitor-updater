@@ -359,6 +359,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
     // Name of Capacitor's plugin HandlerThread (Bridge). A reload started on it cannot wait for its own barrier.
     private static final String CAPACITOR_PLUGIN_THREAD_NAME = "CapacitorPlugins";
     private volatile boolean pageTransitionListenerInstalled = false;
+    // Set by load() when it posts the listener install. Every main thread task posted after that
+    // runs after the install, so a reload dispatch, which installs it too, never loads unwatched.
+    private volatile boolean pageTransitionListenerPosted = false;
 
     private static final class HeldPluginEvent {
 
@@ -844,8 +847,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
      * returns. It does not run when NO_HOLD is returned.
      */
     private long holdPluginTrafficForPageTransition(final LongConsumer onBarrierReached) {
-        // Without the onPageStarted listener nothing would end the hold early.
-        if (!this.pageTransitionListenerInstalled || this.bridge == null) {
+        // Without the onPageStarted listener nothing would end the hold early. Its install is
+        // posted by load(), and the dispatch installs it before loading if it has not run yet.
+        if ((!this.pageTransitionListenerInstalled && !this.pageTransitionListenerPosted) || this.bridge == null) {
             return PageTransitionEventGate.NO_HOLD;
         }
         final long hold = this.pageTransitionEvents.hold(PAGE_TRANSITION_PLUGIN_THREAD_HOLD_MS);
@@ -1223,6 +1227,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         this.installWebViewStatsReporter();
         // Bridge.Builder replaces the WebView listener list after plugins load, so a listener
         // added here would be lost. Add it once the bridge is built.
+        this.pageTransitionListenerPosted = true;
         new Handler(Looper.getMainLooper()).post(this::installPageTransitionEventRelease);
         // Downloads (including shake-menu / CapgoUpdater entry points) wait on this gate.
         this.implementation.downloadGate = this::waitForCleanupIfNeeded;
@@ -3902,6 +3907,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
         final Object dispatchLock = new Object();
         final FutureTask<Void> dispatch = new FutureTask<>(() -> {
             final long hold = pageTransitionHold.get();
+            if (hold != PageTransitionEventGate.NO_HOLD) {
+                // Main thread: a no-op once the install posted by load() has run.
+                this.installPageTransitionEventRelease();
+            }
             if (hold != PageTransitionEventGate.NO_HOLD && !this.pageTransitionEvents.markDispatched(hold)) {
                 // Its plugin thread task stopped waiting at the deadline, or (only for a dispatch run
                 // synchronously on the main thread, which cannot wait) another load is still on its

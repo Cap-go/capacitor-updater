@@ -6121,6 +6121,7 @@ public class CapacitorUpdaterUnitTest {
             });
             // The plugin thread reaches the barrier at once, and the main thread runs the posted
             // dispatch before the reload thread returns from starting its hold.
+            final CountDownLatch dispatchRan = new CountDownLatch(1);
             doAnswer((inv) -> {
                 final Runnable barrier = inv.getArgument(0);
                 final Thread pluginThread = new Thread(() -> {
@@ -6134,6 +6135,7 @@ public class CapacitorUpdaterUnitTest {
                 final Runnable dispatch = mainQueue.poll(5, TimeUnit.SECONDS);
                 assertNotNull("the barrier posted the dispatch", dispatch);
                 dispatch.run();
+                dispatchRan.countDown();
                 return null;
             })
                 .when(bridge)
@@ -6156,7 +6158,8 @@ public class CapacitorUpdaterUnitTest {
                     plugin,
                     "pageTransitionEvents"
                 );
-                // The load ran with its hold marked dispatched, so its page start opens the barrier.
+                // The whole dispatch ran, navigationStarted included, so its page start opens the barrier.
+                assertTrue("the dispatch finished", dispatchRan.await(5, TimeUnit.SECONDS));
                 assertTrue(gate.pageStarted());
                 for (final Thread pluginThread : pluginThreads) {
                     pluginThread.join(5_000);
@@ -6282,6 +6285,38 @@ public class CapacitorUpdaterUnitTest {
             verify(server).hostFiles(anyString());
             verify(webView, never()).loadUrl(anyString());
             assertFalse("no page start will come, so the hold ended with the failed dispatch", gate.isHolding());
+        }
+    }
+
+    @Test
+    public void testReloadBeforeThePostedListenerInstallRanIsStillHeld() throws Exception {
+        try (MockedStatic<Looper> loopers = mockStatic(Looper.class)) {
+            final Looper main = mock(Looper.class);
+            loopers.when(Looper::getMainLooper).thenReturn(main);
+            // Runs on this thread as the main thread, so the dispatch runs synchronously.
+            loopers.when(Looper::myLooper).thenReturn(main);
+            final NoOpThreadCapacitorUpdaterPlugin plugin = new NoOpThreadCapacitorUpdaterPlugin();
+            final Bridge bridge = mock(Bridge.class);
+            final WebView webView = mock(WebView.class);
+            final com.getcapacitor.WebViewLocalServer server = mock(com.getcapacitor.WebViewLocalServer.class);
+            when(bridge.getWebView()).thenReturn(webView);
+            when(bridge.getLocalServer()).thenReturn(server);
+            when(bridge.getAppUrl()).thenReturn("https://local-app-domain.com");
+            plugin.implementation = new FixedPathCapgoUpdater("/tmp/capgo-bundle", false);
+            plugin.setLoggerForTesting(mock(Logger.class));
+            plugin.setBridge(bridge);
+            setPrivateField(plugin, "appInBackground", false);
+            // load() posted the listener install, which has not run yet.
+            setPrivateField(plugin, "pageTransitionListenerPosted", true);
+            @SuppressWarnings("unchecked")
+            final PageTransitionEventGate<Object> gate = (PageTransitionEventGate<Object>) getPrivateField(plugin, "pageTransitionEvents");
+
+            assertTrue(plugin.reloadWithoutWaitingForAppReady());
+            verify(webView).loadUrl(anyString());
+            // The dispatch installed the listener itself before loading, and the load is held.
+            verify(bridge).addWebViewListener(any());
+            assertTrue(gate.isHolding());
+            assertTrue(gate.isLoadOnItsWay());
         }
     }
 
