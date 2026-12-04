@@ -1,0 +1,1086 @@
+package ee.forgr.capacitor_updater;
+
+import static org.junit.Assert.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.*;
+
+import android.app.Activity;
+import android.app.Dialog;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.hardware.Sensor;
+import android.hardware.SensorEvent;
+import android.net.Uri;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.util.ArrayMap;
+import android.webkit.WebView;
+import androidx.lifecycle.Lifecycle;
+import androidx.lifecycle.LifecycleOwner;
+import androidx.lifecycle.ProcessLifecycleInitializer;
+import androidx.lifecycle.ProcessLifecycleOwner;
+import androidx.startup.AppInitializer;
+import com.getcapacitor.Bridge;
+import com.getcapacitor.BridgeActivity;
+import com.getcapacitor.CapConfig;
+import com.getcapacitor.JSObject;
+import com.getcapacitor.PluginCall;
+import com.getcapacitor.PluginConfig;
+import com.getcapacitor.PluginHandle;
+import com.getcapacitor.WebViewListener;
+import com.google.android.play.core.appupdate.AppUpdateInfo;
+import com.google.android.play.core.appupdate.AppUpdateManager;
+import com.google.android.play.core.appupdate.AppUpdateOptions;
+import com.google.android.play.core.install.InstallStateUpdatedListener;
+import com.google.android.play.core.install.model.AppUpdateType;
+import com.google.android.play.core.install.model.UpdateAvailability;
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Date;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Timer;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.json.JSONArray;
+import org.json.JSONObject;
+import org.junit.Test;
+import org.mockito.ArgumentCaptor;
+import org.mockito.MockedConstruction;
+import org.mockito.MockedStatic;
+
+public class AndroidPluginHardeningTest {
+
+    private static final class HardeningTestPlugin extends CapacitorUpdaterPlugin {
+
+        Activity testActivity;
+        Context testContext;
+        PluginConfig testConfig;
+        boolean reloadResult = true;
+        boolean reloadWithoutWaitResult = true;
+        int restoreLiveBundleCalls = 0;
+        final List<String> notifiedEvents = new ArrayList<>();
+        boolean runThreadsSynchronously = true;
+
+        @Override
+        public androidx.appcompat.app.AppCompatActivity getActivity() {
+            return testActivity instanceof androidx.appcompat.app.AppCompatActivity
+                ? (androidx.appcompat.app.AppCompatActivity) testActivity
+                : null;
+        }
+
+        @Override
+        public Context getContext() {
+            if (testContext != null) {
+                return testContext;
+            }
+            return super.getContext();
+        }
+
+        @Override
+        public PluginConfig getConfig() {
+            if (testConfig != null) {
+                return testConfig;
+            }
+            return super.getConfig();
+        }
+
+        @Override
+        public Thread startNewThread(final Runnable function, final Number waitTime) {
+            if (runThreadsSynchronously) {
+                function.run();
+                return new Thread();
+            }
+            return super.startNewThread(function, waitTime);
+        }
+
+        @Override
+        protected boolean _reload() {
+            return reloadResult;
+        }
+
+        @Override
+        protected boolean reloadWithoutWaitingForAppReady() {
+            return reloadWithoutWaitResult;
+        }
+
+        @Override
+        protected void restoreLiveBundleStateAfterFailedReload() {
+            restoreLiveBundleCalls++;
+        }
+
+        @Override
+        protected void notifyListeners(final String eventName, final JSObject data, final boolean retainUntilConsumed) {
+            notifiedEvents.add(eventName);
+        }
+    }
+
+    public static final class FakeScriptHandler {
+
+        final AtomicInteger removeCalls = new AtomicInteger();
+
+        public void remove() {
+            removeCalls.incrementAndGet();
+        }
+    }
+
+    private static void setField(final Object target, final String fieldName, final Object value) throws Exception {
+        Class<?> clazz = target.getClass();
+        while (clazz != null) {
+            try {
+                final Field field = clazz.getDeclaredField(fieldName);
+                field.setAccessible(true);
+                field.set(target, value);
+                return;
+            } catch (NoSuchFieldException ignored) {
+                clazz = clazz.getSuperclass();
+            }
+        }
+        throw new NoSuchFieldException(fieldName);
+    }
+
+    private static Object getField(final Object target, final String fieldName) throws Exception {
+        Class<?> clazz = target.getClass();
+        while (clazz != null) {
+            try {
+                final Field field = clazz.getDeclaredField(fieldName);
+                field.setAccessible(true);
+                return field.get(target);
+            } catch (NoSuchFieldException ignored) {
+                clazz = clazz.getSuperclass();
+            }
+        }
+        throw new NoSuchFieldException(fieldName);
+    }
+
+    private static Object invokePrivate(final Object target, final String methodName, final Class<?>[] types, final Object... args)
+        throws Exception {
+        Class<?> clazz = target.getClass();
+        while (clazz != null) {
+            try {
+                final Method method = clazz.getDeclaredMethod(methodName, types);
+                method.setAccessible(true);
+                return method.invoke(target, args);
+            } catch (NoSuchMethodException ignored) {
+                clazz = clazz.getSuperclass();
+            }
+        }
+        throw new NoSuchMethodException(methodName);
+    }
+
+    // =========================================================================
+    // Fix 1: Download deduplication & timeout recovery
+    // =========================================================================
+
+    @Test
+    public void downloadDeduplication_tracksActiveAsyncCheckEvenAfterThreadExits() throws Exception {
+        try (
+            MockedStatic<Looper> loopers = mockStatic(Looper.class);
+            MockedConstruction<Handler> handlers = mockConstruction(Handler.class)
+        ) {
+            loopers.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+
+            final HardeningTestPlugin plugin = new HardeningTestPlugin();
+            final CapgoUpdater updater = mock(CapgoUpdater.class);
+            final Bridge bridge = mock(Bridge.class);
+            final CapConfig capConfig = mock(CapConfig.class);
+            when(bridge.getConfig()).thenReturn(capConfig);
+            when(capConfig.getServerUrl()).thenReturn(null);
+
+            plugin.implementation = updater;
+            plugin.setBridge(bridge);
+            plugin.setLoggerForTesting(mock(Logger.class));
+            plugin.setAutoUpdateModeForTesting("atBackground");
+            setField(plugin, "updateUrl", "https://plugin.capgo.app/updates");
+
+            // Simulate async OkHttp enqueue: getLatest returns without invoking callback yet.
+            final AtomicInteger getLatestCalls = new AtomicInteger();
+            doAnswer((inv) -> {
+                getLatestCalls.incrementAndGet();
+                return null;
+            })
+                .when(updater)
+                .getLatest(anyString(), isNull(), any(Callback.class));
+
+            assertEquals("queued", plugin.triggerBackgroundUpdateCheck());
+            assertEquals(1, getLatestCalls.get());
+
+            // The worker thread is already dead (not alive), yet the async check is still in flight.
+            final Thread firstTask = (Thread) getField(plugin, "backgroundDownloadTask");
+            assertNotNull(firstTask);
+            assertFalse(firstTask.isAlive());
+            assertTrue((Boolean) invokePrivate(plugin, "isDownloadStuckOrTimedOut", new Class<?>[0]));
+
+            // Second trigger must deduplicate as already_running rather than launching a duplicate request.
+            assertEquals("already_running", plugin.triggerBackgroundUpdateCheck());
+            assertEquals(1, getLatestCalls.get());
+
+            // Once timeout elapses, stuck state is cleared and a new check can proceed.
+            setField(plugin, "downloadStartTimeMs", System.currentTimeMillis() - 600_001L);
+            assertFalse((Boolean) invokePrivate(plugin, "isDownloadStuckOrTimedOut", new Class<?>[0]));
+            assertEquals("queued", plugin.triggerBackgroundUpdateCheck());
+            assertEquals(2, getLatestCalls.get());
+        }
+    }
+
+    // =========================================================================
+    // Fix 2: Per-call fresh SharedPreferences.Editor & no leaked preview fallback edits
+    // =========================================================================
+
+    @Test
+    public void sharedPreferencesUpdates_obtainFreshEditorPerCallInsteadOfSharedEditor() throws Exception {
+        try (
+            MockedStatic<Looper> loopers = mockStatic(Looper.class);
+            MockedConstruction<Handler> handlers = mockConstruction(Handler.class)
+        ) {
+            loopers.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+
+            final HardeningTestPlugin plugin = new HardeningTestPlugin();
+            final CapgoUpdater updater = mock(CapgoUpdater.class);
+            final SharedPreferences prefs = mock(SharedPreferences.class);
+            final SharedPreferences.Editor staleSharedEditor = mock(SharedPreferences.Editor.class, RETURNS_SELF);
+            final SharedPreferences.Editor freshEditor1 = mock(SharedPreferences.Editor.class, RETURNS_SELF);
+            final SharedPreferences.Editor freshEditor2 = mock(SharedPreferences.Editor.class, RETURNS_SELF);
+            when(prefs.edit()).thenReturn(freshEditor1, freshEditor2);
+
+            plugin.implementation = updater;
+            plugin.setLoggerForTesting(mock(Logger.class));
+            setField(plugin, "prefs", prefs);
+            setField(plugin, "editor", staleSharedEditor);
+            setField(plugin, "persistCustomId", true);
+            setField(plugin, "currentBuildVersion", "42");
+
+            final PluginCall call = mock(PluginCall.class);
+            when(call.getString("customId")).thenReturn("  user-123  ");
+            plugin.setCustomId(call);
+            plugin.persistCurrentNativeBuildVersion();
+
+            verify(freshEditor1).putString(CapacitorUpdaterPlugin.CUSTOM_ID_PREF_KEY, "user-123");
+            verify(freshEditor1).apply();
+            verify(freshEditor2).putString("LatestNativeBuildVersion", "42");
+            verify(freshEditor2).apply();
+            verifyNoInteractions(staleSharedEditor);
+        }
+    }
+
+    @Test
+    public void setPreview_doesNotPersistOrLeakFallbackKeysWhenSetFails() throws Exception {
+        try (
+            MockedStatic<Looper> loopers = mockStatic(Looper.class);
+            MockedConstruction<Handler> handlers = mockConstruction(Handler.class)
+        ) {
+            loopers.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+
+            final HardeningTestPlugin plugin = new HardeningTestPlugin();
+            final CapgoUpdater updater = mock(CapgoUpdater.class);
+            final SharedPreferences prefs = mock(SharedPreferences.class);
+            final SharedPreferences.Editor sharedEditor = mock(SharedPreferences.Editor.class, RETURNS_SELF);
+            final SharedPreferences.Editor freshEditor = mock(SharedPreferences.Editor.class, RETURNS_SELF);
+            when(prefs.edit()).thenReturn(freshEditor);
+
+            final BundleInfo current = new BundleInfo(BundleInfo.ID_BUILTIN, "1.0.0", BundleStatus.SUCCESS, new Date(), "");
+            final BundleInfo previewBundle = new BundleInfo("prev-1", "2.0.0", BundleStatus.SUCCESS, new Date(), "sum");
+            final String sessionsJson = new JSONObject().put("prev-1", new JSONObject().put("name", "Preview 1")).toString();
+            when(prefs.getString("CapacitorUpdater.previewSessions", null)).thenReturn(sessionsJson);
+            when(updater.getCurrentBundle()).thenReturn(current);
+            when(updater.getBundleInfo("prev-1")).thenReturn(previewBundle);
+            when(updater.list(false)).thenReturn(List.of(previewBundle));
+            when(updater.set("prev-1")).thenReturn(false);
+
+            plugin.implementation = updater;
+            plugin.setLoggerForTesting(mock(Logger.class));
+            setField(plugin, "prefs", prefs);
+            setField(plugin, "editor", sharedEditor);
+            setField(plugin, "allowPreview", true);
+
+            final PluginCall call = mock(PluginCall.class);
+            when(call.getString("id")).thenReturn("prev-1");
+            plugin.setPreview(call);
+
+            verify(call).reject("Preview prev-1 cannot be applied");
+            verify(updater, never()).setPreviewFallbackBundle(anyString());
+            verify(freshEditor, never()).putString(anyString(), anyString());
+            verify(freshEditor, never()).putBoolean(anyString(), anyBoolean());
+            verifyNoInteractions(sharedEditor);
+            assertFalse(plugin.hasActivePreviewSession());
+        }
+    }
+
+    // =========================================================================
+    // Fix 3: readyGenerationScript() setter trap & ScriptHandler cleanup
+    // =========================================================================
+
+    @Test
+    public void readyGenerationScript_includesSetterTrapAndReturnsTrueWhenAlreadyArmed() {
+        final String script = CapacitorUpdaterPlugin.readyGenerationScript(7);
+        assertTrue(script.contains("window.__CAPGO_READY_GEN=7"));
+        assertTrue(script.contains("if(cap.__capgoNativePromise){window.__capgoReadyBridge=true;stop();return true;}"));
+        assertTrue(script.contains("Object.defineProperty(window,'Capacitor'"));
+        assertTrue(script.contains("Object.defineProperty(cap,'nativePromise'"));
+        assertTrue(script.contains("setInterval("));
+    }
+
+    @Test
+    public void handleOnDestroyInternal_removesDocumentStartScriptHandlers() throws Exception {
+        try (
+            MockedStatic<Looper> loopers = mockStatic(Looper.class);
+            MockedConstruction<Handler> handlers = mockConstruction(Handler.class)
+        ) {
+            loopers.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+
+            final HardeningTestPlugin plugin = new HardeningTestPlugin();
+            final FakeScriptHandler readyHandler = new FakeScriptHandler();
+            final FakeScriptHandler statsHandler = new FakeScriptHandler();
+            plugin.setLoggerForTesting(mock(Logger.class));
+            setField(plugin, "readyGenerationScriptHandler", readyHandler);
+            setField(plugin, "webViewStatsScriptHandler", statsHandler);
+
+            invokePrivate(plugin, "handleOnDestroyInternal", new Class<?>[0]);
+
+            assertEquals(1, readyHandler.removeCalls.get());
+            assertEquals(1, statsHandler.removeCalls.get());
+            assertNull(getField(plugin, "readyGenerationScriptHandler"));
+            assertNull(getField(plugin, "webViewStatsScriptHandler"));
+        }
+    }
+
+    // =========================================================================
+    // Fix 4: Play Core performImmediateUpdate / startFlexibleUpdate permanent wedge
+    // =========================================================================
+
+    @Test
+    public void performImmediateUpdate_clearsPendingCallOnFalseStartOrException() throws Exception {
+        try (
+            MockedStatic<Looper> loopers = mockStatic(Looper.class);
+            MockedConstruction<Handler> handlers = mockConstruction(Handler.class)
+        ) {
+            loopers.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+
+            final HardeningTestPlugin plugin = new HardeningTestPlugin();
+            plugin.testActivity = mock(androidx.appcompat.app.AppCompatActivity.class);
+            plugin.setLoggerForTesting(mock(Logger.class));
+
+            final AppUpdateManager manager = mock(AppUpdateManager.class);
+            final AppUpdateInfo info = mock(AppUpdateInfo.class);
+            when(info.updateAvailability()).thenReturn(UpdateAvailability.UPDATE_AVAILABLE);
+            when(info.isUpdateTypeAllowed(AppUpdateType.IMMEDIATE)).thenReturn(true);
+            setField(plugin, "appUpdateManager", manager);
+            setField(plugin, "cachedAppUpdateInfo", info);
+
+            // Case 1: startUpdateFlowForResult returns false
+            when(manager.startUpdateFlowForResult(eq(info), any(Activity.class), any(AppUpdateOptions.class), anyInt())).thenReturn(false);
+            final PluginCall call1 = mock(PluginCall.class);
+            plugin.performImmediateUpdate(call1);
+
+            verify(call1).setKeepAlive(true);
+            verify(call1).setKeepAlive(false);
+            ArgumentCaptor<JSObject> res1 = ArgumentCaptor.forClass(JSObject.class);
+            verify(call1).resolve(res1.capture());
+            assertEquals(2, res1.getValue().getInt("code"));
+            assertNull(getField(plugin, "pendingAppUpdateCall"));
+
+            // Case 2: startUpdateFlowForResult throws — must still clear pending call and resolve RESULT_FAILED
+            when(manager.startUpdateFlowForResult(eq(info), any(Activity.class), any(AppUpdateOptions.class), anyInt())).thenThrow(
+                new RuntimeException("boom")
+            );
+            final PluginCall call2 = mock(PluginCall.class);
+            plugin.performImmediateUpdate(call2);
+
+            verify(call2).setKeepAlive(false);
+            ArgumentCaptor<JSObject> res2 = ArgumentCaptor.forClass(JSObject.class);
+            verify(call2).resolve(res2.capture());
+            assertEquals(2, res2.getValue().getInt("code"));
+            assertNull(getField(plugin, "pendingAppUpdateCall"));
+        }
+    }
+
+    @Test
+    public void startFlexibleUpdate_preservesActiveListenerWhenAlreadyInProgressAndCleansUpOnFailure() throws Exception {
+        try (
+            MockedStatic<Looper> loopers = mockStatic(Looper.class);
+            MockedConstruction<Handler> handlers = mockConstruction(Handler.class)
+        ) {
+            loopers.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+
+            final HardeningTestPlugin plugin = new HardeningTestPlugin();
+            plugin.testActivity = mock(androidx.appcompat.app.AppCompatActivity.class);
+            plugin.setLoggerForTesting(mock(Logger.class));
+
+            final AppUpdateManager manager = mock(AppUpdateManager.class);
+            final AppUpdateInfo info = mock(AppUpdateInfo.class);
+            when(info.updateAvailability()).thenReturn(UpdateAvailability.UPDATE_AVAILABLE);
+            when(info.isUpdateTypeAllowed(AppUpdateType.FLEXIBLE)).thenReturn(true);
+            final InstallStateUpdatedListener activeListener = mock(InstallStateUpdatedListener.class);
+            final PluginCall existingCall = mock(PluginCall.class);
+
+            setField(plugin, "appUpdateManager", manager);
+            setField(plugin, "cachedAppUpdateInfo", info);
+            setField(plugin, "installStateUpdatedListener", activeListener);
+            setField(plugin, "pendingAppUpdateCall", existingCall);
+
+            // Concurrent call must reject WITHOUT unregistering/replacing activeListener
+            final PluginCall concurrentCall = mock(PluginCall.class);
+            plugin.startFlexibleUpdate(concurrentCall);
+
+            verify(concurrentCall).reject("An app update flow is already in progress");
+            verify(manager, never()).unregisterListener(any());
+            verify(manager, never()).registerListener(any());
+            assertSame(activeListener, getField(plugin, "installStateUpdatedListener"));
+
+            // Clear pending call, now simulate startUpdateFlowForResult returning false
+            setField(plugin, "pendingAppUpdateCall", null);
+            when(manager.startUpdateFlowForResult(eq(info), any(Activity.class), any(AppUpdateOptions.class), anyInt())).thenReturn(false);
+            final PluginCall failingCall = mock(PluginCall.class);
+            plugin.startFlexibleUpdate(failingCall);
+
+            verify(failingCall).setKeepAlive(false);
+            verify(manager, times(2)).unregisterListener(any());
+            assertNull(getField(plugin, "pendingAppUpdateCall"));
+            assertNull(getField(plugin, "installStateUpdatedListener"));
+            ArgumentCaptor<JSObject> res = ArgumentCaptor.forClass(JSObject.class);
+            verify(failingCall).resolve(res.capture());
+            assertEquals(2, res.getValue().getInt("code"));
+        }
+    }
+
+    // =========================================================================
+    // Fix 5: set(), preview setters, and ShakeMenu reload rollback consistency
+    // =========================================================================
+
+    @Test
+    public void set_restoresPreviousStateAndSkipsSetEventWhenReloadFails() throws Exception {
+        try (
+            MockedStatic<Looper> loopers = mockStatic(Looper.class);
+            MockedConstruction<Handler> handlers = mockConstruction(Handler.class)
+        ) {
+            loopers.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+
+            final HardeningTestPlugin plugin = new HardeningTestPlugin();
+            final CapgoUpdater updater = mock(CapgoUpdater.class);
+            final CapgoUpdater.ResetState previousState = mock(CapgoUpdater.ResetState.class);
+            final BundleInfo target = new BundleInfo("bundle-2", "2.0.0", BundleStatus.PENDING, new Date(), "sum");
+
+            when(updater.captureResetState()).thenReturn(previousState);
+            when(updater.set("bundle-2")).thenReturn(true);
+            when(updater.getBundleInfo("bundle-2")).thenReturn(target);
+            when(updater.getCurrentBundle()).thenReturn(target);
+
+            plugin.implementation = updater;
+            plugin.setLoggerForTesting(mock(Logger.class));
+            plugin.reloadResult = false;
+
+            final PluginCall call = mock(PluginCall.class);
+            when(call.getString("id")).thenReturn("  bundle-2  ");
+            plugin.set(call);
+
+            verify(updater).restoreResetState(previousState);
+            assertEquals(1, plugin.restoreLiveBundleCalls);
+            assertFalse(plugin.notifiedEvents.contains("set"));
+            verify(call).reject("Reload failed after setting bundle bundle-2");
+        }
+    }
+
+    @Test
+    public void setPreview_restoresPreviousStateWhenReloadFails() throws Exception {
+        try (
+            MockedStatic<Looper> loopers = mockStatic(Looper.class);
+            MockedConstruction<Handler> handlers = mockConstruction(Handler.class)
+        ) {
+            loopers.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+
+            final HardeningTestPlugin plugin = new HardeningTestPlugin();
+            final CapgoUpdater updater = mock(CapgoUpdater.class);
+            final CapgoUpdater.ResetState previousState = mock(CapgoUpdater.ResetState.class);
+            final SharedPreferences prefs = mock(SharedPreferences.class);
+            final BundleInfo current = new BundleInfo(BundleInfo.ID_BUILTIN, "1.0.0", BundleStatus.SUCCESS, new Date(), "");
+            final BundleInfo previewBundle = new BundleInfo("prev-2", "2.0.0", BundleStatus.SUCCESS, new Date(), "sum");
+            final String sessionsJson = new JSONObject().put("prev-2", new JSONObject().put("name", "Preview 2")).toString();
+
+            when(prefs.getString("CapacitorUpdater.previewSessions", null)).thenReturn(sessionsJson);
+            when(updater.getCurrentBundle()).thenReturn(current);
+            when(updater.captureResetState()).thenReturn(previousState);
+            when(updater.getBundleInfo("prev-2")).thenReturn(previewBundle);
+            when(updater.list(false)).thenReturn(List.of(previewBundle));
+            when(updater.set("prev-2")).thenReturn(true);
+
+            plugin.implementation = updater;
+            plugin.setLoggerForTesting(mock(Logger.class));
+            plugin.reloadWithoutWaitResult = false;
+            setField(plugin, "prefs", prefs);
+            setField(plugin, "allowPreview", true);
+
+            final PluginCall call = mock(PluginCall.class);
+            when(call.getString("id")).thenReturn("prev-2");
+            plugin.setPreview(call);
+
+            verify(updater).restoreResetState(previousState);
+            assertEquals(1, plugin.restoreLiveBundleCalls);
+            assertFalse(plugin.hasActivePreviewSession());
+            assertFalse(plugin.notifiedEvents.contains("set"));
+            verify(call).reject("Reload failed after setting preview prev-2");
+        }
+    }
+
+    @Test
+    public void applyBundleFromShakeMenu_rollsBackOnFailureAndClearsNextOnSuccess() throws Exception {
+        try (
+            MockedStatic<Looper> loopers = mockStatic(Looper.class);
+            MockedConstruction<Handler> handlers = mockConstruction(Handler.class)
+        ) {
+            loopers.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+
+            final HardeningTestPlugin plugin = new HardeningTestPlugin();
+            final CapgoUpdater updater = mock(CapgoUpdater.class);
+            final CapgoUpdater.ResetState previousState = mock(CapgoUpdater.ResetState.class);
+            final BundleInfo target = new BundleInfo("shake-1", "3.0.0", BundleStatus.PENDING, new Date(), "sum");
+
+            when(updater.captureResetState()).thenReturn(previousState);
+            when(updater.set(target)).thenReturn(true);
+            plugin.implementation = updater;
+            plugin.setLoggerForTesting(mock(Logger.class));
+
+            plugin.reloadWithoutWaitResult = false;
+            assertFalse(plugin.applyBundleFromShakeMenu(target));
+            verify(updater).restoreResetState(previousState);
+            verify(updater, never()).clearNextBundleIfMatches(anyString());
+            assertFalse(plugin.notifiedEvents.contains("set"));
+
+            plugin.reloadWithoutWaitResult = true;
+            assertTrue(plugin.applyBundleFromShakeMenu(target));
+            verify(updater).clearNextBundleIfMatches("shake-1");
+            assertTrue(plugin.notifiedEvents.contains("set"));
+        }
+    }
+
+    // =========================================================================
+    // Fix 6: DelayUpdateUtils vacuous background delay & .apply() writes
+    // =========================================================================
+
+    @Test
+    public void delayUpdateUtils_keepsBackgroundDelayWhenNoTimestampRecordedAndUsesApply() throws Exception {
+        final SharedPreferences prefs = mock(SharedPreferences.class);
+        final SharedPreferences.Editor staleEditor = mock(SharedPreferences.Editor.class, RETURNS_SELF);
+        final SharedPreferences.Editor freshEditor = mock(SharedPreferences.Editor.class, RETURNS_SELF);
+        when(prefs.edit()).thenReturn(freshEditor);
+
+        final JSONArray stored = new JSONArray().put(new JSONObject().put("kind", "background").put("value", "5000"));
+        when(prefs.getString(eq(DelayUpdateUtils.DELAY_CONDITION_PREFERENCES), anyString())).thenReturn(stored.toString());
+        when(prefs.getString(eq(DelayUpdateUtils.DELAY_CONDITION_MODE_PREFERENCES), anyString())).thenReturn(
+            DelayUpdateUtils.DELAY_CONDITION_MODE_AND
+        );
+        when(prefs.getLong(eq(DelayUpdateUtils.BACKGROUND_TIMESTAMP_KEY), anyLong())).thenReturn(0L);
+
+        final DelayUpdateUtils utils = new DelayUpdateUtils(prefs, staleEditor, new Version("1.0.0"), mock(Logger.class));
+        utils.checkCancelDelay(DelayUpdateUtils.CancelDelaySource.FOREGROUND);
+
+        final ArgumentCaptor<String> saved = ArgumentCaptor.forClass(String.class);
+        verify(freshEditor).putString(eq(DelayUpdateUtils.DELAY_CONDITION_PREFERENCES), saved.capture());
+        verify(freshEditor).apply();
+        verify(freshEditor, never()).commit();
+        verifyNoInteractions(staleEditor);
+
+        final JSONArray remaining = new JSONArray(saved.getValue());
+        assertEquals(1, remaining.length());
+        assertEquals("background", remaining.getJSONObject(0).getString("kind"));
+
+        utils.setBackgroundTimestamp(123456L);
+        utils.unsetBackgroundTimestamp();
+        verify(freshEditor).putLong(DelayUpdateUtils.BACKGROUND_TIMESTAMP_KEY, 123456L);
+        verify(freshEditor).remove(DelayUpdateUtils.BACKGROUND_TIMESTAMP_KEY);
+        verify(freshEditor, times(3)).apply();
+        verify(freshEditor, never()).commit();
+    }
+
+    // =========================================================================
+    // Fix 7: autoSplashscreen background guard & side-effect-free background check
+    // =========================================================================
+
+    @Test
+    public void autoSplashscreen_doesNotScheduleInBackgroundAndPreservesAtInstallFlag() throws Exception {
+        try (
+            MockedStatic<Looper> loopers = mockStatic(Looper.class);
+            MockedConstruction<Handler> handlers = mockConstruction(Handler.class)
+        ) {
+            loopers.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+
+            final HardeningTestPlugin plugin = new HardeningTestPlugin();
+            final CapgoUpdater updater = mock(CapgoUpdater.class);
+            final Bridge bridge = mock(Bridge.class);
+            final CapConfig capConfig = mock(CapConfig.class);
+            final DelayUpdateUtils delayUtils = mock(DelayUpdateUtils.class);
+            final SharedPreferences prefs = mock(SharedPreferences.class);
+            final BundleInfo builtin = new BundleInfo(BundleInfo.ID_BUILTIN, "1.0.0", BundleStatus.SUCCESS, new Date(), "");
+
+            when(bridge.getConfig()).thenReturn(capConfig);
+            when(capConfig.getServerUrl()).thenReturn(null);
+            when(updater.getCurrentBundle()).thenReturn(builtin);
+            when(prefs.getString(eq(DelayUpdateUtils.DELAY_CONDITION_PREFERENCES), anyString())).thenReturn("[]");
+            when(delayUtils.parseDelayConditions(anyString())).thenReturn(new ArrayList<>());
+
+            plugin.implementation = updater;
+            plugin.setBridge(bridge);
+            plugin.setLoggerForTesting(mock(Logger.class));
+            plugin.setAutoUpdateModeForTesting("atInstall");
+            setField(plugin, "prefs", prefs);
+            setField(plugin, "delayUpdateUtils", delayUtils);
+            setField(plugin, "updateUrl", "https://plugin.capgo.app/updates");
+            setField(plugin, "autoSplashscreen", true);
+            setField(plugin, "autoSplashscreenTimeout", 5000);
+            setField(plugin, "wasRecentlyInstalledOrUpdated", true);
+
+            // Moving to background must NOT consume wasRecentlyInstalledOrUpdated and must NOT arm timeout.
+            plugin.appMovedToBackground();
+            assertTrue((Boolean) getField(plugin, "wasRecentlyInstalledOrUpdated"));
+            assertFalse(plugin.hasSplashscreenTimeoutScheduledForTesting());
+
+            // Simulate stale timeout flag and return to foreground: must reset flag and arm timeout.
+            setField(plugin, "autoSplashscreenTimedOut", true);
+            doNothing().when(updater).getLatest(anyString(), isNull(), any(Callback.class));
+            plugin.appMovedToForeground();
+
+            assertFalse((Boolean) getField(plugin, "autoSplashscreenTimedOut"));
+            assertTrue(plugin.hasSplashscreenTimeoutScheduledForTesting());
+            // backgroundDownload() consumed atInstall on foreground, proving it was preserved across backgrounding.
+            assertFalse((Boolean) getField(plugin, "wasRecentlyInstalledOrUpdated"));
+        }
+    }
+
+    // =========================================================================
+    // Fix 8: Bridge config, periodicCheckTimer, handleOnDestroyInternal, Logger
+    // =========================================================================
+
+    @Test
+    public void autoUpdateChecks_useBridgeConfigWithoutActivityAndDoNotCallLoadDefault() throws Exception {
+        try (
+            MockedStatic<Looper> loopers = mockStatic(Looper.class);
+            MockedConstruction<Handler> handlers = mockConstruction(Handler.class);
+            MockedStatic<CapConfig> capConfigStatic = mockStatic(CapConfig.class)
+        ) {
+            loopers.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+            capConfigStatic.when(() -> CapConfig.loadDefault(any())).thenThrow(new AssertionError("Should not call CapConfig.loadDefault"));
+
+            final HardeningTestPlugin plugin = new HardeningTestPlugin();
+            final Bridge bridge = mock(Bridge.class);
+            final CapConfig capConfig = mock(CapConfig.class);
+            when(bridge.getConfig()).thenReturn(capConfig);
+            when(capConfig.getServerUrl()).thenReturn(null);
+
+            plugin.setBridge(bridge);
+            plugin.setLoggerForTesting(mock(Logger.class));
+            plugin.setAutoUpdateModeForTesting("atBackground");
+            setField(plugin, "updateUrl", "https://plugin.capgo.app/updates");
+
+            final PluginCall enabledCall = mock(PluginCall.class);
+            plugin.isAutoUpdateEnabled(enabledCall);
+            final ArgumentCaptor<JSObject> enabledRes = ArgumentCaptor.forClass(JSObject.class);
+            verify(enabledCall).resolve(enabledRes.capture());
+            assertTrue(enabledRes.getValue().getBoolean("enabled"));
+
+            final PluginCall availCall = mock(PluginCall.class);
+            plugin.isAutoUpdateAvailable(availCall);
+            final ArgumentCaptor<JSObject> availRes = ArgumentCaptor.forClass(JSObject.class);
+            verify(availCall).resolve(availRes.capture());
+            assertTrue(availRes.getValue().getBoolean("available"));
+        }
+    }
+
+    @Test
+    public void handleOnDestroyInternal_isolatesFailuresCancelsTimerAndReleasesResources() throws Exception {
+        try (
+            MockedStatic<Looper> loopers = mockStatic(Looper.class);
+            MockedConstruction<Handler> handlers = mockConstruction(Handler.class)
+        ) {
+            loopers.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+
+            final HardeningTestPlugin plugin = new HardeningTestPlugin();
+            final CapgoUpdater updater = mock(CapgoUpdater.class);
+            final Logger logger = mock(Logger.class);
+            final Bridge bridge = mock(Bridge.class);
+            final CapConfig capConfig = mock(CapConfig.class);
+            final DelayUpdateUtils delayUtils = mock(DelayUpdateUtils.class);
+            final ShakeMenu shakeMenu = mock(ShakeMenu.class);
+            final WebViewListener statsListener = mock(WebViewListener.class);
+            final WebViewListener renderGoneListener = mock(WebViewListener.class);
+            final PluginCall pendingUpdateCall = mock(PluginCall.class);
+
+            when(bridge.getConfig()).thenReturn(capConfig);
+            when(capConfig.getServerUrl()).thenReturn(null);
+            doThrow(new RuntimeException("delay boom")).when(delayUtils).checkCancelDelay(any());
+            doThrow(new RuntimeException("shake boom")).when(shakeMenu).stop();
+
+            updater.activity = mock(Activity.class);
+            plugin.implementation = updater;
+            plugin.setBridge(bridge);
+            plugin.setLoggerForTesting(logger);
+            plugin.setAutoUpdateModeForTesting("atBackground");
+            setField(plugin, "updateUrl", "https://plugin.capgo.app/updates");
+            setField(plugin, "periodCheckDelay", 600_000);
+            setField(plugin, "delayUpdateUtils", delayUtils);
+            setField(plugin, "shakeMenu", shakeMenu);
+            setField(plugin, "webViewStatsListener", statsListener);
+            setField(plugin, "webViewRenderProcessGoneListener", renderGoneListener);
+            setField(plugin, "pendingAppUpdateCall", pendingUpdateCall);
+
+            plugin.checkForUpdateAfterDelay();
+            final Timer firstTimer = (Timer) getField(plugin, "periodicCheckTimer");
+            assertNotNull(firstTimer);
+
+            plugin.checkForUpdateAfterDelay();
+            final Timer secondTimer = (Timer) getField(plugin, "periodicCheckTimer");
+            assertNotNull(secondTimer);
+            assertNotSame(firstTimer, secondTimer);
+
+            // Destroy with null getActivity() and throwing cleanup steps
+            plugin.testActivity = null;
+            invokePrivate(plugin, "handleOnDestroyInternal", new Class<?>[0]);
+
+            assertNull(getField(plugin, "periodicCheckTimer"));
+            assertNull(getField(plugin, "pendingAppUpdateCall"));
+            assertNull(updater.activity);
+            verify(pendingUpdateCall).setKeepAlive(false);
+            verify(pendingUpdateCall).reject(anyString());
+            verify(bridge).removeWebViewListener(statsListener);
+            verify(bridge).removeWebViewListener(renderGoneListener);
+            verify(logger).setBridge(null);
+            verify(updater).releaseStatsOwnership();
+            verify(updater).shutdown();
+            final Handler mainHandler = (Handler) getField(plugin, "mainHandler");
+            verify(mainHandler).removeCallbacksAndMessages(null);
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void logger_handlesSilentLevelAndBridgeEvalFailureWithoutThrowing() {
+        final Map<Object, Object> backing = new HashMap<>();
+        try (
+            MockedConstruction<ArrayMap> arrayMaps = mockConstruction(ArrayMap.class, (mock, ctx) -> {
+                doAnswer((inv) -> {
+                    backing.putAll(inv.getArgument(0));
+                    return null;
+                })
+                    .when(mock)
+                    .putAll(any(Map.class));
+                when(mock.get(any())).thenAnswer((inv) -> backing.get(inv.getArgument(0)));
+                when(mock.put(any(), any())).thenAnswer((inv) -> backing.put(inv.getArgument(0), inv.getArgument(1)));
+            })
+        ) {
+            final Bridge bridge = mock(Bridge.class);
+            final WebView webView = mock(WebView.class);
+            when(bridge.getWebView()).thenReturn(webView);
+            doThrow(new RuntimeException("webview destroyed")).when(bridge).eval(anyString(), isNull());
+
+            final Logger logger = new Logger("CapgoUpdater", new Logger.Options(Logger.LogLevel.debug, null, false));
+            logger.setBridge(bridge);
+
+            // Must not throw StringIndexOutOfBoundsException on empty silent label
+            logger.logWithTagAtLevel(Logger.LogLevel.silent, "", "CapgoUpdater", "silent msg");
+            // Must swallow bridge.eval exception cleanly
+            logger.info("info msg");
+            verify(bridge).eval(anyString(), isNull());
+        }
+    }
+
+    // =========================================================================
+    // Fix 9: ShakeMenu safety helpers & truncation hint
+    // =========================================================================
+
+    @Test
+    public void shakeMenu_activityValiditySafeDismissAndTruncationHint() {
+        final BridgeActivity activity = mock(BridgeActivity.class);
+        when(activity.getSystemService(Activity.SENSOR_SERVICE)).thenReturn(null);
+        final CapacitorUpdaterPlugin plugin = mock(CapacitorUpdaterPlugin.class);
+        final Logger logger = mock(Logger.class);
+
+        final ShakeMenu menu = new ShakeMenu(plugin, activity, logger, CapacitorUpdaterPlugin.SHAKE_MENU_GESTURE_SHAKE);
+
+        when(activity.isFinishing()).thenReturn(false);
+        when(activity.isDestroyed()).thenReturn(false);
+        assertTrue(menu.isActivityValid());
+
+        when(activity.isFinishing()).thenReturn(true);
+        assertFalse(menu.isActivityValid());
+
+        when(activity.isFinishing()).thenReturn(false);
+        when(activity.isDestroyed()).thenReturn(true);
+        assertFalse(menu.isActivityValid());
+
+        // safeDismiss guards null, non-showing, and throwing dialogs
+        menu.safeDismiss(null);
+        final Dialog hiddenDialog = mock(Dialog.class);
+        when(hiddenDialog.isShowing()).thenReturn(false);
+        menu.safeDismiss(hiddenDialog);
+        verify(hiddenDialog, never()).dismiss();
+
+        final Dialog throwingDialog = mock(Dialog.class);
+        when(throwingDialog.isShowing()).thenReturn(true);
+        doThrow(new IllegalArgumentException("not attached")).when(throwingDialog).dismiss();
+        menu.safeDismiss(throwingDialog);
+        verify(throwingDialog).dismiss();
+
+        assertNull(ShakeMenu.formatTruncationHint(5, 5));
+        assertEquals("Showing 5 of 12 — type to filter", ShakeMenu.formatTruncationHint(5, 12));
+    }
+
+    // =========================================================================
+    // Fix 10: Version, AppLifecycleObserver, NativeUpdatePrompt, DeviceIdHelper,
+    //         readResponseBody, parsePreviewPayloadResponse, waitForCleanup,
+    //         ShakeDetector monotonic clock, Coyote Time trimming
+    // =========================================================================
+
+    @Test
+    public void version_safeParseLongClampsOverflowing19DigitNumber() {
+        final Version huge = new Version("9999999999999999999.2.3");
+        assertEquals(Long.MAX_VALUE, huge.getMajor());
+        assertEquals(2L, huge.getMinor());
+        assertEquals(3L, huge.getPatch());
+    }
+
+    @Test
+    public void appLifecycleObserver_setsRegisteredBeforeAddObserverAndRevertsOnFailure() {
+        final Context context = mock(Context.class);
+        when(context.getApplicationContext()).thenReturn(context);
+        final AppInitializer initializer = mock(AppInitializer.class);
+        final LifecycleOwner owner = mock(LifecycleOwner.class);
+        final Lifecycle lifecycle = mock(Lifecycle.class);
+        when(owner.getLifecycle()).thenReturn(lifecycle);
+
+        try (
+            MockedStatic<AppInitializer> appInit = mockStatic(AppInitializer.class);
+            MockedStatic<ProcessLifecycleOwner> processOwner = mockStatic(ProcessLifecycleOwner.class)
+        ) {
+            appInit.when(() -> AppInitializer.getInstance(context)).thenReturn(initializer);
+            processOwner.when(ProcessLifecycleOwner::get).thenReturn(owner);
+
+            final AtomicBoolean registeredDuringSyncOnStart = new AtomicBoolean(false);
+            final AppLifecycleObserver[] holder = new AppLifecycleObserver[1];
+            holder[0] = new AppLifecycleObserver(
+                new AppLifecycleObserver.AppLifecycleListener() {
+                    @Override
+                    public void onAppMovedToForeground() {
+                        registeredDuringSyncOnStart.set(holder[0].isRegistered());
+                    }
+
+                    @Override
+                    public void onAppMovedToBackground() {}
+                },
+                mock(Logger.class)
+            );
+            doAnswer((inv) -> {
+                holder[0].onStart(owner);
+                return null;
+            })
+                .when(lifecycle)
+                .addObserver(holder[0]);
+
+            holder[0].register(context);
+            assertTrue(registeredDuringSyncOnStart.get());
+            assertTrue(holder[0].isRegistered());
+
+            // Failure during addObserver reverts isRegistered back to false
+            final AppLifecycleObserver failing = new AppLifecycleObserver(null, mock(Logger.class));
+            doThrow(new IllegalStateException("main thread required")).when(lifecycle).addObserver(failing);
+            failing.register(context);
+            assertFalse(failing.isRegistered());
+        }
+    }
+
+    @Test
+    public void nativeUpdatePrompt_handlesBackwardClockJumpAndBlankFallbackStrings() {
+        try (
+            MockedStatic<Looper> loopers = mockStatic(Looper.class);
+            MockedConstruction<Handler> handlers = mockConstruction(Handler.class)
+        ) {
+            loopers.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+            NativeUpdatePrompt.resetSessionStateForTesting();
+
+            final PluginConfig config = mock(PluginConfig.class);
+            when(config.getBoolean("nativeUpdatePrompt", false)).thenReturn(true);
+            when(config.getInt("nativeUpdatePromptCooldownHours", 24)).thenReturn(24);
+
+            final SharedPreferences prefs = mock(SharedPreferences.class);
+            when(prefs.getString(NativeUpdatePrompt.PREF_LAST_NATIVE_VERSION, "")).thenReturn("10");
+            // Simulate a future timestamp (device clock jumped backward)
+            when(prefs.getLong(NativeUpdatePrompt.PREF_LAST_SHOWN_MS, 0L)).thenReturn(System.currentTimeMillis() + 60_000L);
+
+            final NativeUpdatePrompt prompt = new NativeUpdatePrompt(
+                config,
+                prefs,
+                mock(Logger.class),
+                mock(NativeUpdatePrompt.NativeUpdatePromptHost.class)
+            );
+            assertTrue(prompt.shouldShowForNativeVersion("10"));
+
+            assertEquals("Update", NativeUpdatePrompt.nonBlankOrDefault("   ", "Update"));
+            assertEquals("Custom Title", NativeUpdatePrompt.nonBlankOrDefault("  Custom Title  ", "Update"));
+        }
+    }
+
+    @Test
+    public void deviceIdHelper_skipsRedundantLegacyWriteAndUsesApply() {
+        final Context context = mock(Context.class);
+        when(context.getSharedPreferences(anyString(), anyInt())).thenThrow(new RuntimeException("no keystore in JVM test"));
+
+        final SharedPreferences legacyPrefs = mock(SharedPreferences.class);
+        final SharedPreferences.Editor editor = mock(SharedPreferences.Editor.class, RETURNS_SELF);
+        when(legacyPrefs.edit()).thenReturn(editor);
+
+        // First call: no existing ID -> generates UUID and saves with apply() (never commit())
+        when(legacyPrefs.getString("appUUID", null)).thenReturn(null);
+        final String generated = DeviceIdHelper.getOrCreateDeviceId(context, legacyPrefs);
+        assertNotNull(generated);
+        assertFalse(generated.isEmpty());
+        verify(editor).putString("appUUID", generated);
+        verify(editor).apply();
+        verify(editor, never()).commit();
+
+        // Second call: same lowercase ID already stored -> skips redundant edit/apply completely
+        reset(editor);
+        when(legacyPrefs.getString("appUUID", null)).thenReturn(generated);
+        assertEquals(generated, DeviceIdHelper.getOrCreateDeviceId(context, legacyPrefs));
+        verifyNoInteractions(editor);
+    }
+
+    @Test
+    public void previewPayload_capsResponseBodyAt2MBAndChecksHttpStatusBeforeJsonParse() throws Exception {
+        try (
+            MockedStatic<Looper> loopers = mockStatic(Looper.class);
+            MockedConstruction<Handler> handlers = mockConstruction(Handler.class)
+        ) {
+            loopers.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+            final HardeningTestPlugin plugin = new HardeningTestPlugin();
+
+            final byte[] oversized = new byte[2 * 1024 * 1024 + 1];
+            final IOException sizeError = assertThrows(IOException.class, () ->
+                plugin.readResponseBody(new ByteArrayInputStream(oversized))
+            );
+            assertTrue(sizeError.getMessage().contains("exceeds maximum allowed size"));
+
+            final IOException httpError = assertThrows(IOException.class, () ->
+                CapacitorUpdaterPlugin.parsePreviewPayloadResponse(502, "<html><body>Bad Gateway</body></html>")
+            );
+            assertEquals("Preview payload request failed with HTTP 502", httpError.getMessage());
+
+            final JSONObject ok = CapacitorUpdaterPlugin.parsePreviewPayloadResponse(200, "{\"version\":\"1.2.3\"}");
+            assertEquals("1.2.3", ok.getString("version"));
+        }
+    }
+
+    @Test
+    public void waitForCleanupIfNeeded_returnsFalseOnBoundedTimeout() throws Exception {
+        try (
+            MockedStatic<Looper> loopers = mockStatic(Looper.class);
+            MockedConstruction<Handler> handlers = mockConstruction(Handler.class)
+        ) {
+            loopers.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+            final HardeningTestPlugin plugin = new HardeningTestPlugin();
+            plugin.setLoggerForTesting(mock(Logger.class));
+            setField(plugin, "cleanupComplete", false);
+            setField(plugin, "cleanupLatch", new CountDownLatch(1));
+
+            assertFalse(plugin.waitForCleanupIfNeeded(50L, TimeUnit.MILLISECONDS));
+        }
+    }
+
+    @Test
+    public void coyoteTime_trimsUserInputsAndEncodesPackageNameInOpenAppStore() throws Exception {
+        try (
+            MockedStatic<Looper> loopers = mockStatic(Looper.class);
+            MockedConstruction<Handler> handlers = mockConstruction(Handler.class);
+            MockedStatic<Uri> uriMock = mockStatic(Uri.class);
+            MockedConstruction<Intent> intentMock = mockConstruction(Intent.class)
+        ) {
+            loopers.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+            uriMock.when(() -> Uri.encode(anyString())).thenAnswer((inv) -> "ENCODED_" + inv.getArgument(0));
+            uriMock.when(() -> Uri.parse(anyString())).thenReturn(mock(Uri.class));
+
+            final HardeningTestPlugin plugin = new HardeningTestPlugin();
+            final CapgoUpdater updater = mock(CapgoUpdater.class);
+            final PluginConfig config = mock(PluginConfig.class);
+            final Context context = mock(Context.class);
+
+            when(config.getBoolean("allowModifyUrl", false)).thenReturn(true);
+            when(config.getBoolean("allowModifyAppId", false)).thenReturn(true);
+            when(updater.setNextBundle("b1")).thenReturn(true);
+            when(updater.getBundleInfo("b1")).thenReturn(new BundleInfo("b1", "1.0.0", BundleStatus.SUCCESS, new Date(), "sum"));
+
+            plugin.implementation = updater;
+            plugin.testConfig = config;
+            plugin.testContext = context;
+            plugin.setLoggerForTesting(mock(Logger.class));
+
+            final PluginCall urlCall = mock(PluginCall.class);
+            when(urlCall.getString("url")).thenReturn("  https://example.com/updates  ");
+            plugin.setUpdateUrl(urlCall);
+            assertEquals("https://example.com/updates", plugin.getUpdateUrl());
+            verify(urlCall).resolve();
+
+            final PluginCall appIdCall = mock(PluginCall.class);
+            when(appIdCall.getString("appId")).thenReturn("  com.example.app  ");
+            plugin.setAppId(appIdCall);
+            assertEquals("com.example.app", updater.appId);
+            verify(appIdCall).resolve();
+
+            final PluginCall nextCall = mock(PluginCall.class);
+            when(nextCall.getString("id")).thenReturn("  b1  ");
+            plugin.next(nextCall);
+            verify(updater).setNextBundle("b1");
+            verify(nextCall).resolve(any(JSObject.class));
+
+            final PluginCall storeCall = mock(PluginCall.class);
+            when(storeCall.getString("packageName")).thenReturn("  com.example.app&x=1  ");
+            plugin.openAppStore(storeCall);
+            uriMock.verify(() -> Uri.encode("com.example.app&x=1"));
+            uriMock.verify(() -> Uri.parse("market://details?id=ENCODED_com.example.app&x=1"));
+            verify(storeCall).resolve();
+        }
+    }
+
+    @Test
+    public void shakeDetector_usesMonotonicElapsedRealtimeForDebounce() throws Exception {
+        try (MockedStatic<SystemClock> clock = mockStatic(SystemClock.class)) {
+            final AtomicInteger shakes = new AtomicInteger();
+            final ShakeDetector detector = new ShakeDetector(shakes::incrementAndGet);
+
+            final Sensor sensor = mock(Sensor.class);
+            when(sensor.getType()).thenReturn(Sensor.TYPE_ACCELEROMETER);
+
+            final SensorEvent event = mock(SensorEvent.class);
+            final Field sensorField = SensorEvent.class.getField("sensor");
+            sensorField.setAccessible(true);
+            sensorField.set(event, sensor);
+            final Field valuesField = SensorEvent.class.getField("values");
+            valuesField.setAccessible(true);
+            valuesField.set(event, new float[] { 40.0f, 0.0f, 0.0f });
+
+            clock.when(SystemClock::elapsedRealtime).thenReturn(100L);
+            detector.onSensorChanged(event);
+            assertEquals(1, shakes.get());
+
+            // Within 1000ms debounce window -> ignored
+            clock.when(SystemClock::elapsedRealtime).thenReturn(900L);
+            detector.onSensorChanged(event);
+            assertEquals(1, shakes.get());
+
+            // Past 1000ms debounce window -> fires again
+            clock.when(SystemClock::elapsedRealtime).thenReturn(1200L);
+            detector.onSensorChanged(event);
+            assertEquals(2, shakes.get());
+        }
+    }
+}

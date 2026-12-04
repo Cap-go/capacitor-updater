@@ -278,7 +278,11 @@ public class Version implements Comparable<Version> {
         if (numbers.length() > 19) {
             numbers = numbers.substring(0, 19);
         }
-        return Long.parseLong(numbers);
+        try {
+            return Long.parseLong(numbers);
+        } catch (NumberFormatException e) {
+            return Long.MAX_VALUE;
+        }
     }
 
     private static boolean isNumeric(@NonNull final CharSequence cs) {

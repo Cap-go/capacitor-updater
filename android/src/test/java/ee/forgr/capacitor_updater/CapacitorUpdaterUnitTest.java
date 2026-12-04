@@ -1370,6 +1370,11 @@ public class CapacitorUpdaterUnitTest {
         backgroundDownload.invoke(plugin);
     }
 
+    private static void invokeSupersedingBackgroundDownload(final CapacitorUpdaterPlugin plugin) throws Exception {
+        setPrivateField(plugin, "downloadStartTimeMs", System.currentTimeMillis() - 600_001L);
+        invokeBackgroundDownload(plugin);
+    }
+
     private static FreshDownloadCapgoUpdater configureOnlyDownloadBackgroundDownload(final ImmediateThreadCapacitorUpdaterPlugin plugin) {
         final FreshDownloadCapgoUpdater updater = new FreshDownloadCapgoUpdater();
 
@@ -7009,16 +7014,16 @@ public class CapacitorUpdaterUnitTest {
             final AtomicReference<Object> newerTask = new AtomicReference<>();
             final AtomicReference<Object> newerContext = new AtomicReference<>();
             doAnswer((inv) -> {
-                invokeBackgroundDownload(plugin);
+                invokeSupersedingBackgroundDownload(plugin);
                 plugin.workers.remove(0).run();
                 newerTask.set(getPrivateField(plugin, "backgroundDownloadTask"));
                 newerContext.set(getPrivateField(plugin, "backgroundDownloadContext"));
                 assertTrue(updater.setNextBundle("bundleB002"));
                 setPrivateField(plugin, "cleanupComplete", true);
-                return null;
+                return true;
             })
                 .when(cleanup)
-                .await();
+                .await(anyLong(), any(TimeUnit.class));
             setPrivateField(plugin, "cleanupLatch", cleanup);
             setPrivateField(plugin, "cleanupComplete", false);
             final Map<String, Object> response = new HashMap<>();
@@ -7027,7 +7032,7 @@ public class CapacitorUpdaterUnitTest {
             response.put("checksum", "checksum");
             responses.get(0).callback(response);
 
-            verify(cleanup).await();
+            verify(cleanup).await(60L, TimeUnit.SECONDS);
             assertEquals(2, responses.size());
             assertEquals("bundleB002", updater.getNextBundle().getId());
             assertSame(newerTask.get(), getPrivateField(plugin, "backgroundDownloadTask"));
@@ -8002,7 +8007,7 @@ public class CapacitorUpdaterUnitTest {
             final AtomicReference<Object> newerContext = new AtomicReference<>();
             final Runnable replace = () -> {
                 try {
-                    invokeBackgroundDownload(plugin);
+                    invokeSupersedingBackgroundDownload(plugin);
                     plugin.workers.remove(0).run();
                     newerTask.set(getPrivateField(plugin, "backgroundDownloadTask"));
                     newerContext.set(getPrivateField(plugin, "backgroundDownloadContext"));
@@ -9428,7 +9433,7 @@ public class CapacitorUpdaterUnitTest {
             plugin.workers.remove(0).run();
             final Object originalContext = getPrivateField(plugin, "backgroundDownloadContext");
 
-            invokeBackgroundDownload(plugin);
+            invokeSupersedingBackgroundDownload(plugin);
             plugin.workers.remove(0).run();
             if (waitForReady) {
                 invokePrivateVoidMethod(plugin, "armPendingNotifyAppReadyWait");
@@ -9442,7 +9447,7 @@ public class CapacitorUpdaterUnitTest {
             downloads.when(() -> DownloadWorkerManager.isVersionDownloading(context, "retrying-download")).thenReturn(true);
             response.get().callback(payload);
             if (reuseWhileWaiting) {
-                invokeBackgroundDownload(plugin);
+                invokeSupersedingBackgroundDownload(plugin);
                 plugin.workers.remove(plugin.workers.size() - 1).run();
                 response.get().callback(payload);
             }
@@ -9603,7 +9608,7 @@ public class CapacitorUpdaterUnitTest {
                 updater.downloadGate = () -> {
                     if (replaceCheck) {
                         try {
-                            invokeBackgroundDownload(plugin);
+                            invokeSupersedingBackgroundDownload(plugin);
                             plugin.workers.remove(0).run();
                             newerContext.set(getPrivateField(plugin, "backgroundDownloadContext"));
                             newerTask.set(getPrivateField(plugin, "backgroundDownloadTask"));
@@ -9978,7 +9983,7 @@ public class CapacitorUpdaterUnitTest {
                 .getCurrentBundle();
             final Runnable replaceCheck = () -> {
                 try {
-                    invokeBackgroundDownload(plugin);
+                    invokeSupersedingBackgroundDownload(plugin);
                     plugin.workers.remove(0).run();
                     newerTask.set(getPrivateField(plugin, "backgroundDownloadTask"));
                     newerContext.set(getPrivateField(plugin, "backgroundDownloadContext"));
@@ -10302,7 +10307,7 @@ public class CapacitorUpdaterUnitTest {
             doAnswer((inv) -> {
                 if (checkDuringRegistration) {
                     // WorkManager has accepted A, but the plugin has not received its acceptance yet.
-                    invokeBackgroundDownload(plugin);
+                    invokeSupersedingBackgroundDownload(plugin);
                     plugin.workers.remove(0).run();
                     if (replacement) {
                         final BundleInfo cached = updater.getBundleInfo(replacementId);
@@ -10344,7 +10349,7 @@ public class CapacitorUpdaterUnitTest {
                 doAnswer((inv) -> {
                     if (firstStart.getAndSet(false)) {
                         // A passed its worker ownership check, but has not registered its observer yet.
-                        invokeBackgroundDownload(plugin);
+                        invokeSupersedingBackgroundDownload(plugin);
                         plugin.workers.remove(0).run();
                         responses.remove(0).callback(response);
                         assertEquals("B missed reuse and queued its own download worker", 1, plugin.workers.size());
@@ -10374,7 +10379,7 @@ public class CapacitorUpdaterUnitTest {
             if (failedFollowUp) {
                 plugin.scheduleLaunchSplashscreenTimeoutIfNeededForTesting();
                 if (!checkAfterDispatch && !checkDuringRegistration) {
-                    invokeBackgroundDownload(plugin);
+                    invokeSupersedingBackgroundDownload(plugin);
                     plugin.workers.remove(0).run();
                 }
                 if (rejectedReplacement) {
@@ -10412,7 +10417,7 @@ public class CapacitorUpdaterUnitTest {
                 final BundleInfo replacementBundle = updater.getBundleInfo(replacementId);
                 doReturn(replacementBundle).when(updater).getBundleInfoByName(replacementBundle.getVersionName());
                 if (!checkDuringRegistration) {
-                    invokeBackgroundDownload(plugin);
+                    invokeSupersedingBackgroundDownload(plugin);
                     plugin.workers.remove(0).run();
                     response.put("version", replacementBundle.getVersionName());
                     // Builtin cancellation needs a real application context and is covered separately.
@@ -10424,7 +10429,7 @@ public class CapacitorUpdaterUnitTest {
             } else if (newer) {
                 plugin.scheduleLaunchSplashscreenTimeoutIfNeededForTesting();
                 if (!lateRegistration) {
-                    invokeBackgroundDownload(plugin);
+                    invokeSupersedingBackgroundDownload(plugin);
                     plugin.workers.remove(0).run();
                 }
                 if (retryDuringCheck) {
@@ -10503,7 +10508,7 @@ public class CapacitorUpdaterUnitTest {
             observers.get(0).onChanged(List.of(work));
             if (checkAfterDispatch) {
                 assertEquals(1, plugin.workers.size());
-                invokeBackgroundDownload(plugin);
+                invokeSupersedingBackgroundDownload(plugin);
                 // Keep the completion worker pending while the follow-up check starts.
                 plugin.workers.remove(1).run();
                 owningTask = getPrivateField(plugin, "backgroundDownloadTask");
@@ -11134,7 +11139,7 @@ public class CapacitorUpdaterUnitTest {
             assertEquals(1, delayed.size());
             final Runnable retry = delayed.remove(0);
             if (replaceCheck) {
-                invokeBackgroundDownload(plugin);
+                invokeSupersedingBackgroundDownload(plugin);
                 plugin.workers.remove(0).run();
             }
             final Object latestContext = getPrivateField(plugin, "backgroundDownloadContext");

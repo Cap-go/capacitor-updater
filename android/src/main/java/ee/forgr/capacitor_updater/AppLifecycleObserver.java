@@ -37,7 +37,7 @@ public class AppLifecycleObserver implements DefaultLifecycleObserver {
 
     private final AppLifecycleListener listener;
     private final Logger logger;
-    private boolean isRegistered = false;
+    private volatile boolean isRegistered = false;
 
     public AppLifecycleObserver(AppLifecycleListener listener, Logger logger) {
         this.listener = listener;
@@ -71,11 +71,12 @@ public class AppLifecycleObserver implements DefaultLifecycleObserver {
 
     private boolean addObserver() {
         try {
-            ProcessLifecycleOwner.get().getLifecycle().addObserver(this);
             isRegistered = true;
+            ProcessLifecycleOwner.get().getLifecycle().addObserver(this);
             logger.info("AppLifecycleObserver registered with ProcessLifecycleOwner");
             return true;
         } catch (Exception e) {
+            isRegistered = false;
             logger.error("Failed to add AppLifecycleObserver: " + e.getMessage());
             return false;
         }

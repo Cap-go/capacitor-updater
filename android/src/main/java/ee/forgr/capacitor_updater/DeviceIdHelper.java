@@ -18,6 +18,7 @@ import java.security.NoSuchAlgorithmException;
 import java.security.NoSuchProviderException;
 import java.security.UnrecoverableEntryException;
 import java.security.cert.CertificateException;
+import java.util.Locale;
 import java.util.UUID;
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
@@ -54,19 +55,19 @@ public class DeviceIdHelper {
      * @param legacyPrefs Legacy SharedPreferences (for migration)
      * @return Device ID as a lowercase UUID string
      */
-    public static String getOrCreateDeviceId(Context context, SharedPreferences legacyPrefs) {
+    public static synchronized String getOrCreateDeviceId(Context context, SharedPreferences legacyPrefs) {
         try {
             // Try to get device ID from Keystore storage
             String deviceId = getDeviceIdFromKeystore(context);
 
             if (deviceId != null && !deviceId.isEmpty()) {
-                deviceId = deviceId.toLowerCase();
+                deviceId = deviceId.toLowerCase(Locale.ROOT);
                 saveLegacyDeviceId(legacyPrefs, deviceId);
                 return deviceId;
             }
 
             // Migration: Check legacy SharedPreferences for existing device ID
-            deviceId = legacyPrefs.getString(LEGACY_PREFS_KEY, null);
+            deviceId = legacyPrefs != null ? legacyPrefs.getString(LEGACY_PREFS_KEY, null) : null;
 
             if (deviceId == null || deviceId.isEmpty()) {
                 // Generate new device ID if none exists
@@ -74,11 +75,15 @@ public class DeviceIdHelper {
             }
 
             // Ensure lowercase for consistency
-            deviceId = deviceId.toLowerCase();
+            deviceId = deviceId.toLowerCase(Locale.ROOT);
 
             // Save to backup-restorable preferences and Keystore storage
             saveLegacyDeviceId(legacyPrefs, deviceId);
-            saveDeviceIdToKeystore(context, deviceId);
+            try {
+                saveDeviceIdToKeystore(context, deviceId);
+            } catch (Exception ignored) {
+                // Keystore unavailable; legacyPrefs already mirrors deviceId.
+            }
 
             return deviceId;
         } catch (Exception e) {
@@ -210,14 +215,17 @@ public class DeviceIdHelper {
      * @return Device ID string
      */
     private static String getFallbackDeviceId(SharedPreferences legacyPrefs) {
-        String deviceId = legacyPrefs.getString(LEGACY_PREFS_KEY, null);
+        String deviceId = legacyPrefs != null ? legacyPrefs.getString(LEGACY_PREFS_KEY, null) : null;
 
         if (deviceId == null || deviceId.isEmpty()) {
-            deviceId = UUID.randomUUID().toString();
+            deviceId = UUID.randomUUID().toString().toLowerCase(Locale.ROOT);
             saveLegacyDeviceId(legacyPrefs, deviceId);
+            return deviceId;
         }
 
-        return deviceId.toLowerCase();
+        String normalized = deviceId.toLowerCase(Locale.ROOT);
+        saveLegacyDeviceId(legacyPrefs, normalized);
+        return normalized;
     }
 
     private static void saveLegacyDeviceId(SharedPreferences legacyPrefs, String deviceId) {
@@ -225,6 +233,10 @@ public class DeviceIdHelper {
             return;
         }
 
-        legacyPrefs.edit().putString(LEGACY_PREFS_KEY, deviceId).commit();
+        if (deviceId.equals(legacyPrefs.getString(LEGACY_PREFS_KEY, null))) {
+            return;
+        }
+
+        legacyPrefs.edit().putString(LEGACY_PREFS_KEY, deviceId).apply();
     }
 }
