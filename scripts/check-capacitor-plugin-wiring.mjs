@@ -434,25 +434,49 @@ function tokenizeSwiftManifest(src) {
   return { code: out, strings };
 }
 
+function resolveSwiftStringExpr(expr, strings) {
+  const parts = expr.split("+").map((p) => p.trim());
+  if (!parts.length) return null;
+  let out = "";
+  for (const part of parts) {
+    const match = /^"\0(\d+)\0"$/.exec(part);
+    if (!match) return null;
+    const val = strings[Number(match[1])];
+    if (typeof val !== "string") return null;
+    out += val;
+  }
+  return out;
+}
+
 function parseSpmNames(packageSwiftPath) {
   const { code, strings } = tokenizeSwiftManifest(readText(packageSwiftPath));
-  const pkgMatch = /Package\s*\(\s*name\s*:\s*"\0(\d+)\0"\s*(?=[,)])/.exec(code);
-  const pkg = pkgMatch ? strings[Number(pkgMatch[1])] || "" : "";
+  const hasPackageDecl = /\bPackage\s*\(\s*name\s*:/.test(code);
+  const pkgExprMatch = /\bPackage\s*\(\s*name\s*:\s*([^,)]+)\s*(?=[,)])/.exec(code);
+  const resolvedPkg = pkgExprMatch ? resolveSwiftStringExpr(pkgExprMatch[1].trim(), strings) : null;
+  const pkg = resolvedPkg ?? "";
+  const hasUnresolvedPkgName = hasPackageDecl && resolvedPkg === null;
   const totalLibraryProducts = (code.match(/\.library\s*\(/g) || []).length;
   const hasLibraryProduct = totalLibraryProducts > 0;
   const libs = [];
   let resolvedLibraryProducts = 0;
-  const reLib = /\.library\s*\(\s*name\s*:\s*"\0(\d+)\0"\s*(?=[,)])/g;
+  const reLib = /\.library\s*\(\s*name\s*:\s*([^,)]+)\s*(?=[,)])/g;
   let m;
   while ((m = reLib.exec(code))) {
-    const value = strings[Number(m[1])];
-    if (value) {
+    const value = resolveSwiftStringExpr(m[1].trim(), strings);
+    if (value !== null) {
       resolvedLibraryProducts += 1;
       libs.push(value);
     }
   }
   const hasUnresolvedLibraryName = resolvedLibraryProducts < totalLibraryProducts;
-  return { pkgName: pkg, libNames: uniq(libs), hasLibraryProduct, hasUnresolvedLibraryName };
+  return {
+    pkgName: pkg,
+    hasPackageDecl,
+    hasUnresolvedPkgName,
+    libNames: uniq(libs),
+    hasLibraryProduct,
+    hasUnresolvedLibraryName,
+  };
 }
 
 // ---------------- Validate ----------------
@@ -488,9 +512,18 @@ if (supportsIos) {
     errors.push("iOS: missing Package.swift at plugin root");
   } else if (podspecs.length) {
     const podName = parsePodspecName(podspecs[0]);
-    const { pkgName, libNames, hasLibraryProduct, hasUnresolvedLibraryName } = parseSpmNames(pkgSwift);
+    const {
+      pkgName,
+      hasPackageDecl,
+      hasUnresolvedPkgName,
+      libNames,
+      hasLibraryProduct,
+      hasUnresolvedLibraryName,
+    } = parseSpmNames(pkgSwift);
     if (!podName) errors.push("Podspec: missing s.name = '...'");
-    if (!pkgName) errors.push('SPM: missing Package(name: "...")');
+    if (!hasPackageDecl || (!hasUnresolvedPkgName && !pkgName)) {
+      errors.push('SPM: missing Package(name: "...")');
+    }
     if (podName && pkgName && podName !== pkgName) {
       errors.push(`Podspec: s.name=${podName} != Package(name)=${pkgName}`);
     }

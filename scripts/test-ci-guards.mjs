@@ -260,12 +260,12 @@ try {
     `wiring: .library with escaped Swift literal alongside another product must pass, stderr=${escapedLibWiringRes.stderr}`,
   );
 
-  // 8c. Concatenated string expression in .library(name: ...) is treated as unresolved rather than matching only its first literal
+  // 8c. Concatenated string expressions in Package(name:) and .library(name:) resolve cleanly and still detect mismatches
   writeFile(
     path.join(missingLibDir, 'Package.swift'),
     [
       'let package = Package(',
-      '  name: "TestPlugin",',
+      '  name: "TestPlugin" + "",',
       '  products: [',
       '    .library (name: "Test" + "Plugin", targets: ["TestPlugin"])',
       '  ]',
@@ -276,7 +276,45 @@ try {
   const concatLibWiringRes = runNode(wiringScript, ['--dir', missingLibDir]);
   assert(
     concatLibWiringRes.status === 0,
-    `wiring: .library with concatenated string expression must pass, stderr=${concatLibWiringRes.stderr}`,
+    `wiring: concatenated Package(name:) and .library(name:) must pass, stderr=${concatLibWiringRes.stderr}`,
+  );
+
+  writeFile(
+    path.join(missingLibDir, 'Package.swift'),
+    [
+      'let package = Package(',
+      '  name: "Test" + "Wrong",',
+      '  products: [',
+      '    .library(name: "TestPlugin", targets: ["TestPlugin"])',
+      '  ]',
+      ')',
+      '',
+    ].join('\n'),
+  );
+  const concatMismatchRes = runNode(wiringScript, ['--dir', missingLibDir]);
+  assert(concatMismatchRes.status !== 0, 'wiring: mismatched concatenated Package(name:) must fail');
+  assert(
+    concatMismatchRes.stderr.includes('Podspec: s.name=TestPlugin != Package(name)=TestWrong'),
+    `wiring: expected podspec/package mismatch for concatenated name, got: ${concatMismatchRes.stderr}`,
+  );
+
+  writeFile(
+    path.join(missingLibDir, 'Package.swift'),
+    [
+      'let packageName = "TestPlugin"',
+      'let package = Package(',
+      '  name: packageName,',
+      '  products: [',
+      '    .library(name: "TestPlugin", targets: ["TestPlugin"])',
+      '  ]',
+      ')',
+      '',
+    ].join('\n'),
+  );
+  const unresolvedPkgWiringRes = runNode(wiringScript, ['--dir', missingLibDir]);
+  assert(
+    unresolvedPkgWiringRes.status === 0,
+    `wiring: Package(name:) with Swift constant must not be reported as missing, stderr=${unresolvedPkgWiringRes.stderr}`,
   );
 
   // ---------------- check-ios-test-shards.mjs ----------------
