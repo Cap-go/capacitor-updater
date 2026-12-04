@@ -59,6 +59,7 @@ jobs:
           python3 scripts/maestro/test-device-animations.py
           python3 scripts/maestro/test-ios-flow-artifacts.py
           python3 scripts/maestro/test-android-queued-recovery.py
+          python3 scripts/ci/test-strip-ios-runtime-perf-checker.py
       - name: Check plugin wiring (Windows)
         if: runner.os == 'Windows'
         shell: bash

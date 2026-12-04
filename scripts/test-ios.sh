@@ -33,7 +33,15 @@ if [[ -n "${CAPGO_IOS_XCTESTRUN:-}" ]]; then
     echo "iOS test configuration not found: $CAPGO_IOS_XCTESTRUN" >&2
     exit 1
   fi
-  BUILD_SELECTION=(-xctestrun "$CAPGO_IOS_XCTESTRUN")
+  XCTESTRUN_PATH="$CAPGO_IOS_XCTESTRUN"
+  # CI runs a copy without Xcode's injected Thread Performance Checker: each diagnostic it captured
+  # stalled the test process for 10-20s on CI runners and timed out unrelated XCTest waits. The
+  # checker never fails a test. Set CAPGO_IOS_KEEP_PERF_CHECKER=1 to keep it.
+  if [[ -n "${CI:-}" && "${CAPGO_IOS_KEEP_PERF_CHECKER:-0}" != "1" ]]; then
+    XCTESTRUN_PATH="${CAPGO_IOS_XCTESTRUN%.xctestrun}.ci.xctestrun"
+    python3 -I "$ROOT_DIR/scripts/ci/strip-ios-runtime-perf-checker.py" "$CAPGO_IOS_XCTESTRUN" "$XCTESTRUN_PATH"
+  fi
+  BUILD_SELECTION=(-xctestrun "$XCTESTRUN_PATH")
 fi
 
 EXTRA_ARGS=()
@@ -59,6 +67,31 @@ fi
 # CI skips it by default; set CAPGO_IOS_RUN_PERF=1 to run it anyway.
 if [[ "$ACTION" != "build-for-testing" && -n "${CI:-}" && "${CAPGO_IOS_RUN_PERF:-0}" != "1" ]]; then
   EXTRA_ARGS+=(-skip-testing:CapacitorUpdaterPluginTests/InstallPerfTests)
+fi
+
+# On CI, boot the simulator and wait until it reports boot finished (data migration included) before
+# xcodebuild starts the tests. Otherwise xcodebuild boots it and starts the shard right away, so the
+# tests share the 3-core runner with the simulator's first-boot work. The wait is bounded.
+wait_for_simulator_boot() {
+  local started=$SECONDS
+  xcrun simctl boot "$SIMULATOR_ID" >/dev/null 2>&1 || true
+  xcrun simctl bootstatus "$SIMULATOR_ID" -b >/dev/null 2>&1 &
+  local status_pid=$!
+  local limit="${CAPGO_IOS_BOOT_WAIT_SECONDS:-180}"
+  while kill -0 "$status_pid" 2>/dev/null; do
+    if (( SECONDS - started >= limit )); then
+      kill "$status_pid" 2>/dev/null || true
+      echo "Simulator $SIMULATOR_ID did not finish booting within ${limit}s; xcodebuild will continue the boot" >&2
+      return 0
+    fi
+    sleep 1
+  done
+  wait "$status_pid" || echo "simctl bootstatus failed for $SIMULATOR_ID; xcodebuild will continue the boot" >&2
+  echo "Simulator $SIMULATOR_ID booted in $((SECONDS - started))s (load average: $(sysctl -n vm.loadavg))"
+}
+
+if [[ "$ACTION" != "build-for-testing" && -n "${CI:-}" ]]; then
+  wait_for_simulator_boot
 fi
 
 xcodebuild "$ACTION" \
