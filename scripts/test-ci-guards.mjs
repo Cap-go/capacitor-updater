@@ -190,6 +190,7 @@ try {
       'let barePattern = /"/',
       'let balancedParenRegex = /(foo|bar)\\//',
       'let charClassParenRegex = /[)]/',
+      'let nestedCharClassRegex = /[[a])"]/',
       'let value = [2, 4].reduce(64, /); let slash = "/"',
       'let interpolatedBareRegex = "\\(/"/)"',
       'let escaped = "hello \\" /* not a comment"',
@@ -257,6 +258,25 @@ try {
   assert(
     escapedLibWiringRes.status === 0,
     `wiring: .library with escaped Swift literal alongside another product must pass, stderr=${escapedLibWiringRes.stderr}`,
+  );
+
+  // 8c. Concatenated string expression in .library(name: ...) is treated as unresolved rather than matching only its first literal
+  writeFile(
+    path.join(missingLibDir, 'Package.swift'),
+    [
+      'let package = Package(',
+      '  name: "TestPlugin",',
+      '  products: [',
+      '    .library (name: "Test" + "Plugin", targets: ["TestPlugin"])',
+      '  ]',
+      ')',
+      '',
+    ].join('\n'),
+  );
+  const concatLibWiringRes = runNode(wiringScript, ['--dir', missingLibDir]);
+  assert(
+    concatLibWiringRes.status === 0,
+    `wiring: .library with concatenated string expression must pass, stderr=${concatLibWiringRes.stderr}`,
   );
 
   // ---------------- check-ios-test-shards.mjs ----------------
