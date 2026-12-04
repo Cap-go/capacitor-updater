@@ -855,11 +855,13 @@ public class BundleDeletionCoordinationTest {
         while (System.nanoTime() < deadline) {
             if (finished.getCount() == 0) return;
             final Object info = getInfo.invoke(threads, contender.threadId());
-            if (
-                info != null &&
-                infoClass.getMethod("getThreadState").invoke(info) == Thread.State.BLOCKED &&
-                (long) infoClass.getMethod("getLockOwnerId").invoke(info) == owner.threadId()
-            ) return;
+            if (info != null) {
+                final Object state = infoClass.getMethod("getThreadState").invoke(info);
+                if (
+                    (state == Thread.State.BLOCKED || state == Thread.State.WAITING) &&
+                    (long) infoClass.getMethod("getLockOwnerId").invoke(info) == owner.threadId()
+                ) return;
+            }
             java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1));
         }
         fail("Competing operation neither completed nor reached the paused operation's monitor");

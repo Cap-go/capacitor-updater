@@ -1976,7 +1976,7 @@ public class AndroidCoreHardeningTest {
                 return inv.callRealMethod();
             })
                 .when(spyUpdater)
-                .readCommittedBundleInfo(org.mockito.ArgumentMatchers.eq(wonId), any());
+                .readCommittedBundleInfo(org.mockito.ArgumentMatchers.eq(wonId), any(), any(), anyBoolean());
 
             dwmStatic
                 .when(() ->
@@ -3073,6 +3073,120 @@ public class AndroidCoreHardeningTest {
                 waiterThread.join(5_000);
                 updater.shutdown(false);
             }
+        }
+    }
+
+    @Test
+    public void finalizedFallbackRespectsDeadlineAndInterruptionWhenAnotherThreadHoldsDeleteLock() throws Exception {
+        Context appContext = RuntimeEnvironment.getApplication();
+        File docs = temporary.newFolder("docs-finalized-lock-contention");
+        CapgoUpdater updater = new CapgoUpdater(new Logger("test"));
+        updater.appContext = appContext;
+        updater.documentsDir = docs;
+        updater.prefs = appContext.getSharedPreferences("finalized-lock-contention-prefs", Context.MODE_PRIVATE);
+        updater.prefs.edit().clear().commit();
+        updater.editor = updater.prefs.edit();
+        final String id = "finlock001";
+        updater.saveBundleInfo(id, new BundleInfo(id, "1.0.0", BundleStatus.PENDING, new Date(), "abc"));
+
+        final AtomicReference<CapgoUpdater.DownloadTerminalDecision> finalized = new AtomicReference<>(
+            CapgoUpdater.DownloadTerminalDecision.FINALIZED
+        );
+        final CompletableFuture<BundleInfo> incompleteFuture = new CompletableFuture<>();
+        final CountDownLatch lockAcquired = new CountDownLatch(1);
+        final CountDownLatch releaseLock = new CountDownLatch(1);
+        final Thread lockHolder = new Thread(() -> {
+            CapgoUpdater.deleteLock.lock();
+            try {
+                lockAcquired.countDown();
+                releaseLock.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            } finally {
+                CapgoUpdater.deleteLock.unlock();
+            }
+        });
+
+        try {
+            lockHolder.start();
+            assertTrue("Contending thread must acquire deleteLock", lockAcquired.await(5, TimeUnit.SECONDS));
+
+            // 1. Timeout fallback with expired deadline must not block on deleteLock.
+            final AtomicReference<Throwable> timeoutErr = new AtomicReference<>();
+            final Thread timeoutWaiter = new Thread(() -> {
+                try {
+                    updater.resolveFinalizedBundleWithinDeadline(
+                        id,
+                        incompleteFuture,
+                        System.nanoTime() - 1L,
+                        finalized,
+                        new java.util.concurrent.TimeoutException("timed out")
+                    );
+                } catch (Throwable t) {
+                    timeoutErr.set(t);
+                }
+            });
+            timeoutWaiter.start();
+            timeoutWaiter.join(2_000);
+            assertFalse("Timeout fallback must not block on contended deleteLock", timeoutWaiter.isAlive());
+            assertTrue("Timeout fallback must throw IOException", timeoutErr.get() instanceof IOException);
+
+            // 2. Timeout fallback with short remaining deadline must stop at deadline instead of blocking indefinitely.
+            final AtomicReference<Throwable> boundedErr = new AtomicReference<>();
+            final Thread boundedWaiter = new Thread(() -> {
+                try {
+                    updater.resolveFinalizedBundleWithinDeadline(
+                        id,
+                        incompleteFuture,
+                        System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(40L),
+                        finalized,
+                        new java.util.concurrent.TimeoutException("timed out")
+                    );
+                } catch (Throwable t) {
+                    boundedErr.set(t);
+                }
+            });
+            boundedWaiter.start();
+            boundedWaiter.join(2_000);
+            assertFalse("Bounded timeout fallback must stop at deadline on contended deleteLock", boundedWaiter.isAlive());
+            assertTrue("Bounded timeout fallback must throw IOException", boundedErr.get() instanceof IOException);
+
+            // 3. Interrupt fallback must return immediately without blocking on contended deleteLock.
+            final AtomicReference<Throwable> interruptErr = new AtomicReference<>();
+            final Thread interruptWaiter = new Thread(() -> {
+                try {
+                    updater.resolveFinalizedBundleOnInterrupt(id, incompleteFuture, finalized, new InterruptedException("interrupted"));
+                } catch (Throwable t) {
+                    interruptErr.set(t);
+                }
+            });
+            interruptWaiter.start();
+            interruptWaiter.join(2_000);
+            assertFalse("Interrupt fallback must not block on contended deleteLock", interruptWaiter.isAlive());
+            assertTrue("Interrupt fallback must throw IOException", interruptErr.get() instanceof IOException);
+
+            // 4. Once deleteLock is released, FINALIZED fallback returns the committed PENDING bundle,
+            // and after deletion returns null (throwing IOException).
+            releaseLock.countDown();
+            lockHolder.join(5_000);
+            final BundleInfo committed = updater.resolveFinalizedBundleWithinDeadline(
+                id,
+                incompleteFuture,
+                System.nanoTime() - 1L,
+                finalized,
+                new java.util.concurrent.TimeoutException("timed out")
+            );
+            assertNotNull("Uncontended FINALIZED fallback must return committed bundle", committed);
+            assertEquals(BundleStatus.PENDING, committed.getStatus());
+
+            updater.saveBundleInfo(id, null);
+            assertThrows(IOException.class, () ->
+                updater.resolveFinalizedBundleOnInterrupt(id, incompleteFuture, finalized, new InterruptedException("interrupted"))
+            );
+        } finally {
+            releaseLock.countDown();
+            lockHolder.join(5_000);
+            updater.shutdown(false);
         }
     }
 

@@ -66,6 +66,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 import okhttp3.*;
@@ -101,7 +102,7 @@ public class CapgoUpdater {
     static final String ZIP_DEST_SUFFIX = "_zip_dest";
     private static final String LEGACY_MANIFEST_STAGING_FOLDER_PATTERN = "^[0-9A-Za-z]{10}$";
     private static final long DELETE_PACE_MS = 75L;
-    private static final Object deleteLock = new Object();
+    static final ReentrantLock deleteLock = new ReentrantLock();
     private static final Set<File> activeBundleDeletes = ConcurrentHashMap.newKeySet();
     // Plugin and headless observers share storage, including work queued before handover.
     private static final Map<File, Set<DownloadFinalization>> downloadFinalizations = new HashMap<>();
@@ -827,7 +828,8 @@ public class CapgoUpdater {
         if (id == null || id.isEmpty()) {
             return false;
         }
-        synchronized (this.deleteLock) {
+        deleteLock.lock();
+        try {
             try {
                 final File bundleDir = this.getBundleDirectory(id);
                 final Set<DownloadFinalization> pending = downloadFinalizations.get(bundleDir);
@@ -835,6 +837,8 @@ public class CapgoUpdater {
             } catch (final IOException e) {
                 return false;
             }
+        } finally {
+            deleteLock.unlock();
         }
     }
 
@@ -920,7 +924,8 @@ public class CapgoUpdater {
             // A headless download registers its finalization under deleteLock, possibly after a lock-free check.
             // Claim the stale row (and its one download_fail report) under that lock before touching its staging,
             // worker or row; the report is sent outside the lock.
-            synchronized (this.deleteLock) {
+            deleteLock.lock();
+            try {
                 final BundleInfo currentInfo = this.getBundleInfo(info.getId());
                 if (
                     this.hasPendingDownloadFinalizationForBundleId(info.getId()) ||
@@ -948,6 +953,8 @@ public class CapgoUpdater {
                         prefsEditor.commit();
                     }
                 }
+            } finally {
+                deleteLock.unlock();
             }
             if (reportFailure) {
                 this.sendStats("download_fail", version);
@@ -957,7 +964,8 @@ public class CapgoUpdater {
     }
 
     private void removeCappedInterruptedBundleFiles(final String id, final String version) {
-        synchronized (this.deleteLock) {
+        deleteLock.lock();
+        try {
             final BundleInfo currentInfo = this.getBundleInfo(id);
             if (
                 this.hasPendingDownloadFinalizationForBundleId(id) || currentInfo == null || currentInfo.getStatus() != BundleStatus.ERROR
@@ -965,6 +973,8 @@ public class CapgoUpdater {
                 return;
             }
             this.removeCappedInterruptedBundleFilesLocked(id, version);
+        } finally {
+            deleteLock.unlock();
         }
     }
 
@@ -1155,7 +1165,8 @@ public class CapgoUpdater {
                     continue;
                 }
                 final String id = key.substring(0, key.length() - ZIP_DEST_SUFFIX.length());
-                synchronized (this.deleteLock) {
+                deleteLock.lock();
+                try {
                     final BundleInfo info = this.getBundleInfo(id);
                     if (
                         this.hasPendingDownloadFinalizationForBundleId(id) ||
@@ -1171,6 +1182,8 @@ public class CapgoUpdater {
                             prefsEditor.commit();
                         }
                     }
+                } finally {
+                    deleteLock.unlock();
                 }
             }
         }
@@ -1208,7 +1221,8 @@ public class CapgoUpdater {
             if (id == null) {
                 continue;
             }
-            synchronized (this.deleteLock) {
+            deleteLock.lock();
+            try {
                 final BundleInfo info = this.prefs != null ? this.getBundleInfo(id) : null;
                 if (
                     this.hasPendingDownloadFinalizationForBundleId(id) ||
@@ -1219,6 +1233,8 @@ public class CapgoUpdater {
                     continue;
                 }
                 this.safeDelete(entry);
+            } finally {
+                deleteLock.unlock();
             }
         }
     }
@@ -2097,7 +2113,8 @@ public class CapgoUpdater {
         } catch (IOException e) {
             throw new IllegalArgumentException("Invalid download bundle id", e);
         }
-        synchronized (deleteLock) {
+        deleteLock.lock();
+        try {
             final DownloadFinalization finalization = new DownloadFinalization(bundle, headless, downloadTerminalDecisions.get(id));
             final BundleInfo info = this.getBundleInfo(id);
             finalization.cancelled =
@@ -2106,11 +2123,14 @@ public class CapgoUpdater {
                 downloadFinalizations.computeIfAbsent(bundle, (unused) -> new HashSet<>()).add(finalization);
             }
             return finalization;
+        } finally {
+            deleteLock.unlock();
         }
     }
 
     private static void retireDownloadFinalization(final DownloadFinalization finalization) {
-        synchronized (deleteLock) {
+        deleteLock.lock();
+        try {
             final Set<DownloadFinalization> pending = downloadFinalizations.get(finalization.bundle);
             if (pending != null) {
                 pending.remove(finalization);
@@ -2120,6 +2140,8 @@ public class CapgoUpdater {
             }
             finalization.running = null;
             finalization.finished.countDown();
+        } finally {
+            deleteLock.unlock();
         }
     }
 
@@ -2131,7 +2153,8 @@ public class CapgoUpdater {
             logger.error("Cannot resolve builtin install storage");
             return false;
         }
-        synchronized (deleteLock) {
+        deleteLock.lock();
+        try {
             synchronized (nextBundleLock) {
                 if (!admitInstall.getAsBoolean()) {
                     return false;
@@ -2147,6 +2170,8 @@ public class CapgoUpdater {
                 }
                 return true;
             }
+        } finally {
+            deleteLock.unlock();
         }
     }
 
@@ -2156,10 +2181,13 @@ public class CapgoUpdater {
             return;
         }
         // Serialize queue publication and headless installation with builtin admission across instances.
-        synchronized (deleteLock) {
+        deleteLock.lock();
+        try {
             if (!finalization.cancelled && finalization.automaticInstallAllowed) {
                 completion.run();
             }
+        } finally {
+            deleteLock.unlock();
         }
     }
 
@@ -2170,11 +2198,14 @@ public class CapgoUpdater {
     ) {
         io.execute(() -> {
             final boolean admitted;
-            synchronized (deleteLock) {
+            deleteLock.lock();
+            try {
                 admitted = !finalization.cancelled;
                 if (admitted) {
                     finalization.running = Thread.currentThread();
                 }
+            } finally {
+                deleteLock.unlock();
             }
             boolean threw = false;
             try {
@@ -2306,11 +2337,14 @@ public class CapgoUpdater {
                 // instead of cancelling finalization and leaving the bundle row stuck in DOWNLOADING.
                 return;
             }
-            synchronized (deleteLock) {
+            deleteLock.lock();
+            try {
                 finalization.cancelled = true;
                 if (finalization.running == null) {
                     retireDownloadFinalization(finalization);
                 }
+            } finally {
+                deleteLock.unlock();
             }
             observedDownloadVersions.remove(observedVersion);
             // Cancel the in-flight WorkManager attempt and mark it recoverable/interrupted so no download
@@ -2600,9 +2634,12 @@ public class CapgoUpdater {
                                         new Date(System.currentTimeMillis()),
                                         ""
                                     );
-                                    synchronized (CapgoUpdater.this.deleteLock) {
+                                    deleteLock.lock();
+                                    try {
                                         CapgoUpdater.this.markInterruptedDownloadBundle(id);
                                         saveBundleInfo(id, failedBundle);
+                                    } finally {
+                                        deleteLock.unlock();
                                     }
                                     // Cleanup download tracking for failed downloads
                                     DownloadWorkerManager.cancelBundleDownload(context, id, failedVersion);
@@ -2812,11 +2849,14 @@ public class CapgoUpdater {
         } catch (final RuntimeException e) {
             DataManager.getInstance().clearManifest(id);
             if (finalization != null) {
-                synchronized (deleteLock) {
+                deleteLock.lock();
+                try {
                     finalization.cancelled = true;
                     if (finalization.running == null) {
                         retireDownloadFinalization(finalization);
                     }
+                } finally {
+                    deleteLock.unlock();
                 }
             }
             observedDownloadVersions.remove(version);
@@ -2933,7 +2973,8 @@ public class CapgoUpdater {
                 downloaded.delete();
             }
             next = new BundleInfo(id, version, BundleStatus.PENDING, new Date(System.currentTimeMillis()), checksum);
-            synchronized (deleteLock) {
+            deleteLock.lock();
+            try {
                 if (finalization != null && (finalization.cancelled || !finalization.tryBeginPublishing())) {
                     if (movedToBundleDir && !activeBundleDeletes.contains(bundleDir)) {
                         safeDelete(bundleDir);
@@ -2964,15 +3005,20 @@ public class CapgoUpdater {
                 if (finalization != null) {
                     finalization.markFinalized();
                 }
+            } finally {
+                deleteLock.unlock();
             }
         } catch (Exception | OutOfMemoryError e) {
             safeDelete(extractedDir);
             safeDelete(downloaded);
             if (movedToBundleDir && bundleDir != null) {
-                synchronized (deleteLock) {
+                deleteLock.lock();
+                try {
                     if (!activeBundleDeletes.contains(bundleDir)) {
                         safeDelete(bundleDir);
                     }
+                } finally {
+                    deleteLock.unlock();
                 }
             }
             if (finalization != null && finalization.isTimedOut()) {
@@ -3816,7 +3862,7 @@ public class CapgoUpdater {
         if (ready != null && !ready.isErrorStatus()) {
             return ready;
         }
-        final BundleInfo committed = this.readCommittedBundleInfo(id, terminalDecision);
+        final BundleInfo committed = this.readCommittedBundleInfo(id, terminalDecision, deadlineNanos, false);
         if (committed != null) {
             return committed;
         }
@@ -3834,7 +3880,7 @@ public class CapgoUpdater {
         if (ready != null && !ready.isErrorStatus()) {
             return ready;
         }
-        final BundleInfo committed = this.readCommittedBundleInfo(id, terminalDecision);
+        final BundleInfo committed = this.readCommittedBundleInfo(id, terminalDecision, null, true);
         if (committed != null) {
             return committed;
         }
@@ -3853,19 +3899,48 @@ public class CapgoUpdater {
     }
 
     BundleInfo readCommittedBundleInfo(final String id) {
-        return this.readCommittedBundleInfo(id, null);
+        return this.readCommittedBundleInfo(id, null, null, false);
     }
 
-    BundleInfo readCommittedBundleInfo(final String id, final AtomicReference<DownloadTerminalDecision> terminalDecision) {
+    BundleInfo readCommittedBundleInfo(
+        final String id,
+        final AtomicReference<DownloadTerminalDecision> terminalDecision,
+        final Long deadlineNanos,
+        final boolean nonBlockingOnly
+    ) {
         if (terminalDecision != null && terminalDecision.get() != DownloadTerminalDecision.FINALIZED) {
             return null;
         }
+        final boolean acquired;
+        if (nonBlockingOnly) {
+            acquired = deleteLock.tryLock();
+        } else if (deadlineNanos != null) {
+            final long remainingNanos = deadlineNanos - System.nanoTime();
+            if (remainingNanos <= 0L) {
+                acquired = deleteLock.tryLock();
+            } else {
+                try {
+                    acquired = deleteLock.tryLock(remainingNanos, TimeUnit.NANOSECONDS);
+                } catch (final InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    return null;
+                }
+            }
+        } else {
+            deleteLock.lock();
+            acquired = true;
+        }
+        if (!acquired) {
+            return null;
+        }
         final BundleInfo committed;
-        synchronized (deleteLock) {
+        try {
             if (!this.hasStoredBundleInfo(id)) {
                 return null;
             }
             committed = this.getBundleInfo(id);
+        } finally {
+            deleteLock.unlock();
         }
         if (
             committed != null &&
@@ -3878,12 +3953,15 @@ public class CapgoUpdater {
     }
 
     private void markDownloadErrorUnlessDeleted(final String id, final String version) {
-        synchronized (deleteLock) {
+        deleteLock.lock();
+        try {
             final BundleInfo info = this.getBundleInfo(id);
             if (this.hasStoredBundleInfo(id) && !this.isBundleBeingDeleted(id) && !info.isDeleting() && !info.isDeleted()) {
                 this.markInterruptedDownloadBundle(id);
                 this.saveBundleInfo(id, new BundleInfo(id, version, BundleStatus.ERROR, new Date(System.currentTimeMillis()), ""));
             }
+        } finally {
+            deleteLock.unlock();
         }
     }
 
@@ -3940,7 +4018,8 @@ public class CapgoUpdater {
         final BundleInfo deleted;
         final boolean shouldCancelDownload;
         final List<DownloadFinalization> runningFinalizations = new ArrayList<>();
-        synchronized (deleteLock) {
+        deleteLock.lock();
+        try {
             try {
                 bundle = this.getBundleDirectory(id);
             } catch (IOException e) {
@@ -4028,6 +4107,8 @@ public class CapgoUpdater {
                     }
                 }
             }
+        } finally {
+            deleteLock.unlock();
         }
 
         boolean completed = false;
@@ -4072,7 +4153,8 @@ public class CapgoUpdater {
                 return false;
             }
 
-            synchronized (deleteLock) {
+            deleteLock.lock();
+            try {
                 final boolean finalized;
                 if (Boolean.FALSE.equals(removeInfo)) {
                     finalized = this.saveBundleInfo(id, deleted.setStatus(BundleStatus.DELETED));
@@ -4090,13 +4172,16 @@ public class CapgoUpdater {
                     logger.error("Failed to retire pending deletion, will retry later");
                     return false;
                 }
+            } finally {
+                deleteLock.unlock();
             }
             this.sendStats("delete", deleted.getVersionName());
             logger.info("Bundle deleted and confirmed gone");
             logger.debug("Bundle ID: " + id);
             return true;
         } finally {
-            synchronized (deleteLock) {
+            deleteLock.lock();
+            try {
                 try {
                     if (!completed && !this.getBundleInfo(id).isDeleting()) {
                         // A download callback may have updated its registry while cancellation waited.
@@ -4105,6 +4190,8 @@ public class CapgoUpdater {
                 } finally {
                     activeBundleDeletes.remove(bundle);
                 }
+            } finally {
+                deleteLock.unlock();
             }
         }
     }
@@ -4296,7 +4383,8 @@ public class CapgoUpdater {
     }
 
     void restoreResetStatePreservingNextBundle(final ResetState state) {
-        synchronized (deleteLock) {
+        deleteLock.lock();
+        try {
             final String previousPath = state.currentBundlePath;
             final boolean builtin = previousPath == null || previousPath.trim().isEmpty() || previousPath.equals("public");
             final boolean targetAvailable = builtin || this.bundleExists(previousPath.substring(previousPath.lastIndexOf('/') + 1));
@@ -4307,6 +4395,8 @@ public class CapgoUpdater {
                     new ResetState(target.currentBundlePath, target.fallbackBundleId, next == null ? null : next.getId())
                 );
             }
+        } finally {
+            deleteLock.unlock();
         }
     }
 
@@ -4383,7 +4473,8 @@ public class CapgoUpdater {
 
     /** Activates a stored bundle only when its version satisfies builtinMinimum; builtin reset remains available. */
     public Boolean set(final String id) {
-        synchronized (deleteLock) {
+        deleteLock.lock();
+        try {
             final BundleInfo newBundle = this.getBundleInfo(id);
             if ((id != null && this.isBundleBeingDeleted(id)) || newBundle.isDeleting()) {
                 return false;
@@ -4418,12 +4509,15 @@ public class CapgoUpdater {
             this.setBundleStatus(id, BundleStatus.ERROR);
             this.sendStats("set_fail", newBundle.getVersionName());
             return false;
+        } finally {
+            deleteLock.unlock();
         }
     }
 
     /** Stages an installable pending bundle without mutating state when the native version floor rejects it. */
     boolean stagePendingReload(final BundleInfo bundle) {
-        synchronized (deleteLock) {
+        deleteLock.lock();
+        try {
             if (bundle == null || bundle.isBuiltin() || !this.bundleExists(bundle.getId())) {
                 return false;
             }
@@ -4434,11 +4528,14 @@ public class CapgoUpdater {
             } catch (IOException e) {
                 return false;
             }
+        } finally {
+            deleteLock.unlock();
         }
     }
 
     boolean stagePreviewFallbackReload(final BundleInfo bundle) {
-        synchronized (deleteLock) {
+        deleteLock.lock();
+        try {
             if (bundle == null || bundle.isErrorStatus()) {
                 return false;
             }
@@ -4455,6 +4552,8 @@ public class CapgoUpdater {
             } catch (IOException e) {
                 return false;
             }
+        } finally {
+            deleteLock.unlock();
         }
     }
 
@@ -4473,7 +4572,8 @@ public class CapgoUpdater {
     void enforceStartupVersionFloor() {
         // Same lock as set(): a headless worker that installs a compatible bundle waits for this check and fallback,
         // so the fallback can never overwrite a bundle that became current after the read below.
-        synchronized (deleteLock) {
+        deleteLock.lock();
+        try {
             final BundleInfo currentBundle = this.getCurrentBundle();
             if (currentBundle.isBuiltin()) {
                 return;
@@ -4488,6 +4588,8 @@ public class CapgoUpdater {
                 this.prepareBuiltinTransition();
                 this.finalizeBuiltinUpdate(currentBundle.getVersionName());
             }
+        } finally {
+            deleteLock.unlock();
         }
     }
 
@@ -6487,7 +6589,8 @@ public class CapgoUpdater {
     }
 
     boolean clearNextBundleForDirectInstall(final BundleInfo candidate, final java.util.function.BooleanSupplier admitInstall) {
-        synchronized (deleteLock) {
+        deleteLock.lock();
+        try {
             if (candidate == null || (!candidate.isBuiltin() && !this.bundleExists(candidate.getId()))) {
                 return false;
             }
@@ -6498,6 +6601,8 @@ public class CapgoUpdater {
                 // Supersede the old queue only after validating the candidate under deletion admission.
                 return this.setNextBundle(null);
             }
+        } finally {
+            deleteLock.unlock();
         }
     }
 
