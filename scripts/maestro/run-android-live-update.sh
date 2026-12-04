@@ -356,6 +356,17 @@ wait_for_example_app_ui() {
   return 1
 }
 # Scan only until the deadline; a timely snapshot remains valid if processing finishes later.
+# 0, after printing the crash buffer, when a UI wait that returns on app exit finds the app gone.
+ui_wait_app_exited() {
+  local description="$1"
+
+  if [[ "${UI_WAIT_RETURN_ON_APP_EXIT:-0}" != "1" ]] || ! android_app_exited; then
+    return 1
+  fi
+  print_android_app_crash_log "$description"
+  return 0
+}
+
 wait_for_ui_state_with_timeout() {
   local description="$1"
   local scan_deadline
@@ -385,6 +396,8 @@ wait_for_ui_state_with_timeout() {
         return 0
       fi
     fi
+    # A dead app leaves the launcher on screen: stop before spending the window on scrolls.
+    if ui_wait_app_exited "$description"; then return 3; fi
   fi
 
   while ((SECONDS < android_recovery_deadline)); do
@@ -419,17 +432,18 @@ wait_for_ui_state_with_timeout() {
       fi
 
       if ((SECONDS >= android_recovery_deadline)); then break; fi
+      if ui_wait_app_exited "$description"; then return 3; fi
       scroll_page_down || break 2
     done
 
-    if [[ "${UI_WAIT_RETURN_ON_APP_EXIT:-0}" == "1" ]] && android_app_exited; then
-      print_android_app_crash_log "$description"
-      return 3
-    fi
+    if ui_wait_app_exited "$description"; then return 3; fi
 
     if ((SECONDS >= android_recovery_deadline)); then break; fi
     sleep_with_deadline 2 || break
   done
+
+  # A scan cut short by its deadline (a stalled dump or swipe) still reports a dead app with its crash log.
+  if ui_wait_app_exited "$description"; then return 3; fi
 
   echo "Timed out waiting for UI state: ${description}" >&2
   printf 'Last captured UI hierarchy:\n%s\n' "$hierarchy" >&2

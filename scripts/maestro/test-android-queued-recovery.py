@@ -229,6 +229,7 @@ echo "TRACE $result"
             HARNESS,
             budget_functions(),
             shell_function('hierarchy_contains_all_fragments'),
+            shell_function('ui_wait_app_exited'),
             shell_function(name),
             fixtures,
         ])
@@ -300,7 +301,7 @@ wait_for_ui_state_with_timeout scan "$SCAN_WINDOW" 'never shown'
 '''
         script = '\n'.join([
             HARNESS, budget_functions(), shell_function('hierarchy_contains_all_fragments'),
-            shell_function('wait_for_ui_state_with_timeout'), fixtures,
+            shell_function('ui_wait_app_exited'), shell_function('wait_for_ui_state_with_timeout'), fixtures,
         ])
         env = {
             **os.environ, 'CAPGO_MAESTRO_SKIP_UI_HIERARCHY_DUMP_ON_TIMEOUT': '0',
@@ -357,7 +358,8 @@ fi
 echo 'UNREACHABLE'
 '''
         script = '\n'.join([
-            HARNESS, budget_functions(), shell_function('hierarchy_contains_all_fragments'), shell_function(name), fixtures,
+            HARNESS, budget_functions(), shell_function('hierarchy_contains_all_fragments'),
+            shell_function('ui_wait_app_exited'), shell_function(name), fixtures,
         ])
         env = {
             **os.environ, 'CAPGO_MAESTRO_SKIP_UI_HIERARCHY_DUMP_ON_TIMEOUT': '0', 'FAILING': failing, 'SCAN_FUNCTION': name,
@@ -378,6 +380,45 @@ echo 'UNREACHABLE'
                     self.assertIn(report, run.stderr)
                     if name == 'wait_for_ui_state_with_timeout':
                         self.assertEqual(run.stderr.strip().splitlines()[-1], 'DUMP 20')
+
+    def run_app_exit_scan(self, failing_down=False):
+        """Run the UI wait with the app already gone; record scrolls and the crash log."""
+        fixtures = r'''
+tap_android_anr_wait_button_if_present() { return 1; }
+dump_ui_hierarchy() { echo 'launcher'; }
+scroll_page_to_top() { echo 'SCROLL top'; }
+scroll_page_down() { echo 'SCROLL down'; if [[ "$FAILING_DOWN" == 1 ]]; then SECONDS=$((SECONDS + 11)); return 1; fi; }
+android_app_exited() { [[ "$APP_GONE_FROM" -le "$((++liveness_checks))" ]]; }
+print_android_app_crash_log() { echo "CRASH LOG $1"; }
+liveness_checks=0
+UI_WAIT_RETURN_ON_APP_EXIT=1
+unset android_recovery_deadline
+result=0
+wait_for_ui_state_with_timeout scan 10 'never shown' || result=$?
+echo "TRACE $result"
+'''
+        script = '\n'.join([
+            HARNESS, budget_functions(), shell_function('hierarchy_contains_all_fragments'),
+            shell_function('ui_wait_app_exited'), shell_function('wait_for_ui_state_with_timeout'), fixtures,
+        ])
+        env = {**os.environ, 'FAILING_DOWN': '1' if failing_down else '0', 'APP_GONE_FROM': '2' if failing_down else '1'}
+        return subprocess.run(['/bin/bash'], input=script, text=True, capture_output=True, env=env, timeout=10)
+
+    def test_dead_app_ends_the_ui_wait_before_any_scroll(self):
+        """A launcher-only first viewport with the app gone returns 3 at once, with the crash log."""
+        run = self.run_app_exit_scan()
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn('TRACE 3', run.stdout)
+        self.assertIn('CRASH LOG scan', run.stdout)
+        self.assertNotIn('SCROLL', run.stdout)
+
+    def test_dead_app_is_reported_when_a_scroll_ends_the_scan(self):
+        """A scroll failing at the deadline (break 2) still checks the app and prints the crash log."""
+        run = self.run_app_exit_scan(failing_down=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn('TRACE 3', run.stdout)
+        self.assertIn('CRASH LOG scan', run.stdout)
+        self.assertNotIn('Timed out waiting for UI state', run.stderr)
 
     def run_initial_queue_scan_case(self, budget, scroll_early):
         """Run the edge case with the real scanner and matcher; the queue only shows after the first scroll."""
@@ -416,7 +457,8 @@ echo "TRACE $result $backgrounds $successes $queue_accepted"
             'wait_for_ui_state_with_timeout()', 'scan_ui_state()', 1,
         )
         script = '\n'.join([
-            HARNESS, budget_functions(), shell_function('hierarchy_contains_all_fragments'), scanner,
+            HARNESS, budget_functions(), shell_function('hierarchy_contains_all_fragments'),
+            shell_function('ui_wait_app_exited'), scanner,
             shell_function('wait_for_activated_or_queued_ui_state'), shell_function('wait_for_edge_queued_recovery'),
             shell_function('run_edge_case_once'), fixtures,
         ])

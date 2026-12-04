@@ -6097,6 +6097,79 @@ public class CapacitorUpdaterUnitTest {
     }
 
     @Test
+    public void testReloadDispatchFromAnEarlyBarrierMarksItsHoldDispatched() throws Exception {
+        try (MockedStatic<Looper> loopers = mockStatic(Looper.class)) {
+            final Looper main = mock(Looper.class);
+            loopers.when(Looper::getMainLooper).thenReturn(main);
+            final NoOpThreadCapacitorUpdaterPlugin plugin = new NoOpThreadCapacitorUpdaterPlugin();
+            final Bridge bridge = mock(Bridge.class);
+            final WebView webView = mock(WebView.class);
+            final com.getcapacitor.WebViewLocalServer server = mock(com.getcapacitor.WebViewLocalServer.class);
+            when(bridge.getWebView()).thenReturn(webView);
+            when(bridge.getLocalServer()).thenReturn(server);
+            when(bridge.getAppUrl()).thenReturn("https://local-app-domain.com");
+            plugin.implementation = new FixedPathCapgoUpdater("/tmp/capgo-bundle", false);
+            plugin.setLoggerForTesting(mock(Logger.class));
+            plugin.setBridge(bridge);
+            setPrivateField(plugin, "appInBackground", false);
+            setPrivateField(plugin, "pageTransitionListenerInstalled", true);
+            final java.util.concurrent.BlockingQueue<Runnable> mainQueue = new java.util.concurrent.LinkedBlockingQueue<>();
+            final List<Thread> pluginThreads = java.util.Collections.synchronizedList(new ArrayList<>());
+            when(webView.post(any())).thenAnswer((inv) -> {
+                mainQueue.add(inv.getArgument(0));
+                return true;
+            });
+            // The plugin thread reaches the barrier at once, and the main thread runs the posted
+            // dispatch before the reload thread returns from starting its hold.
+            doAnswer((inv) -> {
+                final Runnable barrier = inv.getArgument(0);
+                final Thread pluginThread = new Thread(() -> {
+                    try (MockedStatic<android.os.SystemClock> clock = mockStatic(android.os.SystemClock.class)) {
+                        clock.when(android.os.SystemClock::uptimeMillis).thenAnswer((call) -> System.nanoTime() / 1_000_000L);
+                        barrier.run();
+                    }
+                });
+                pluginThreads.add(pluginThread);
+                pluginThread.start();
+                final Runnable dispatch = mainQueue.poll(5, TimeUnit.SECONDS);
+                assertNotNull("the barrier posted the dispatch", dispatch);
+                dispatch.run();
+                return null;
+            })
+                .when(bridge)
+                .execute(any(Runnable.class));
+            final Thread worker = new Thread(() -> {
+                try (
+                    MockedStatic<Looper> workerLoopers = mockStatic(Looper.class);
+                    MockedStatic<android.os.SystemClock> clock = mockStatic(android.os.SystemClock.class)
+                ) {
+                    workerLoopers.when(Looper::getMainLooper).thenReturn(main);
+                    clock.when(android.os.SystemClock::uptimeMillis).thenAnswer((inv) -> System.nanoTime() / 1_000_000L);
+                    plugin._reload();
+                }
+            });
+            worker.start();
+            try {
+                verify(webView, timeout(5_000)).loadUrl(anyString());
+                @SuppressWarnings("unchecked")
+                final PageTransitionEventGate<Object> gate = (PageTransitionEventGate<Object>) getPrivateField(
+                    plugin,
+                    "pageTransitionEvents"
+                );
+                // The load ran with its hold marked dispatched, so its page start ends the hold.
+                assertNotEquals(PageTransitionEventGate.NO_HOLD, gate.pageStarted());
+                for (final Thread pluginThread : pluginThreads) {
+                    pluginThread.join(5_000);
+                    assertFalse("the barrier opened with the page start", pluginThread.isAlive());
+                }
+            } finally {
+                worker.interrupt();
+                worker.join(2000);
+            }
+        }
+    }
+
+    @Test
     public void testRejectedReloadRetainsLastDispatchedPageGuard() throws Exception {
         try (MockedStatic<Looper> loopers = mockStatic(Looper.class)) {
             loopers.when(Looper::getMainLooper).thenReturn(mock(Looper.class));

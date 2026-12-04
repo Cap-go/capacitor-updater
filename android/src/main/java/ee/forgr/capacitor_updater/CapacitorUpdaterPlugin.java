@@ -77,6 +77,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongConsumer;
 import okhttp3.HttpUrl;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
@@ -845,10 +846,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
     /**
      * Returns the id of the hold this reload owns, or NO_HOLD when it holds nothing. A reload that
      * starts while another one holds takes the hold over, so it stays until this reload's page starts.
-     * {@code onBarrierReached} runs on the plugin thread once the work queued before the hold has
-     * finished, right before the plugin thread parks. It does not run when NO_HOLD is returned.
+     * {@code onBarrierReached} runs on the plugin thread with the hold id once the work queued before
+     * the hold has finished, right before the plugin thread parks. It can run before this method
+     * returns. It does not run when NO_HOLD is returned.
      */
-    private long holdPluginTrafficForPageTransition(final Runnable onBarrierReached) {
+    private long holdPluginTrafficForPageTransition(final LongConsumer onBarrierReached) {
         // Without the onPageStarted listener nothing would end the hold early.
         if (!this.pageTransitionListenerInstalled || this.bridge == null) {
             return PageTransitionEventGate.NO_HOLD;
@@ -859,7 +861,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         // thread, so they are answered only after that page's frame is gone.
         this.bridge.execute(() -> {
             if (onBarrierReached != null) {
-                onBarrierReached.run();
+                onBarrierReached.accept(hold);
             }
             if (!this.pageTransitionEvents.awaitPluginThreadRelease(hold, deadline - SystemClock.uptimeMillis())) {
                 logger.warn("Next page did not start in time, resuming plugin calls");
@@ -3903,7 +3905,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
         // Reject the previous document while the main-thread reload is still queued.
         final int generation = this.armReloadReadyGuard();
-        // Set below, before the dispatch can run.
+        // Set by the hold below, or by its barrier when that posts the dispatch first.
         final AtomicLong pageTransitionHold = new AtomicLong(PageTransitionEventGate.NO_HOLD);
         final AtomicBoolean pageLoadDispatched = new AtomicBoolean(false);
         final Object dispatchLock = new Object();
@@ -3976,8 +3978,17 @@ public class CapacitorUpdaterPlugin extends Plugin {
         // main and plugin threads, dispatch the load from that barrier, so those calls are answered
         // before the outgoing page starts going away. The wait stays on this thread.
         final boolean dispatchFromBarrier = !onMainThread && !CAPACITOR_PLUGIN_THREAD_NAME.equals(Thread.currentThread().getName());
+        // The barrier can post the dispatch before the hold call below returns, so it publishes the
+        // hold id first. Neither store replaces a hold the dispatch took again (see markDispatched).
+        final LongConsumer dispatchFromHoldBarrier = (hold) -> {
+            pageTransitionHold.compareAndSet(PageTransitionEventGate.NO_HOLD, hold);
+            postDispatch.run();
+        };
         // Plugin traffic from here until the next page starts would go to the outgoing page.
-        pageTransitionHold.set(this.holdPluginTrafficForPageTransition(dispatchFromBarrier ? postDispatch : null));
+        pageTransitionHold.compareAndSet(
+            PageTransitionEventGate.NO_HOLD,
+            this.holdPluginTrafficForPageTransition(dispatchFromBarrier ? dispatchFromHoldBarrier : null)
+        );
         try {
             if (onMainThread) {
                 dispatch.run();
