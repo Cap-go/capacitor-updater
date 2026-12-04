@@ -415,7 +415,7 @@ describe('src/history.ts', () => {
     expect(stored).toEqual({ stack: ['/start', '/next'], index: 1 });
   });
 
-  it('keeps stored stack and allows retry when pushState throws during restore', async () => {
+  it('keeps stored stack and resumes partial browser stack without duplicates when a later pushState throws', async () => {
     const env = installMockBrowser({
       initialPath: '/',
       readyState: 'complete',
@@ -424,30 +424,33 @@ describe('src/history.ts', () => {
     });
 
     const originalPush = env.history.pushState.bind(env.history);
-    let shouldFail = true;
+    let pushAttempts = 0;
     env.history.pushState = (data: unknown, unused: string, url?: string | URL | null) => {
-      if (shouldFail) {
-        shouldFail = false;
-        throw new Error('transient pushState failure');
+      pushAttempts += 1;
+      // Let the first push ('/two') succeed and fail on the second push ('/three').
+      if (pushAttempts === 2) {
+        throw new Error('transient pushState failure after partial rebuild');
       }
       originalPush(data, unused, url);
     };
 
     await loadHistoryFresh();
 
-    // Stored stack is preserved on failure and restore did not permanently mark hasRestored = true.
+    // Stored stack is preserved on failure, partial browser stack is ['/one', '/two'], and retry stays eligible.
     expect(JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}')).toEqual({
       stack: ['/one', '/two', '/three'],
       index: 2,
     });
-    expect(env.browserStack[env.browserIndex]).toBe('/one');
+    expect(env.browserStack).toEqual(['/one', '/two']);
+    expect(env.browserStack[env.browserIndex]).toBe('/two');
     expect(env.popstateEvents.length).toBe(0);
 
-    // A later restore trigger retries and completes the rebuild.
+    // A later restore trigger resumes from the partial browser stack without duplicating '/one' or '/two'.
     env.dispatchWindowEvent(
       new MockCustomEvent('CapacitorUpdaterKeepUrlPathAfterReload', { detail: { enabled: true } }),
     );
 
+    expect(env.browserStack).toEqual(['/one', '/two', '/three']);
     expect(env.browserStack[env.browserIndex]).toBe('/three');
     expect(env.popstateEvents.length).toBe(1);
   });

@@ -98,6 +98,7 @@ if (isBrowser) {
     let isRestoring = false;
     let hasRestored = false;
     let restoreScheduled = false;
+    let restoredEntryCount = 0;
     let ignoreNextRestorePopstate = false;
     let originalPushState: typeof history.pushState | null = null;
     let originalReplaceState: typeof history.replaceState | null = null;
@@ -122,6 +123,7 @@ if (isBrowser) {
       if (!featureActive || isRestoring) {
         return;
       }
+      restoredEntryCount = 0;
       const normalized = normalize(url);
       if (!normalized) {
         return;
@@ -164,6 +166,28 @@ if (isBrowser) {
       }
     };
 
+    const rebuildHistoryEntries = (
+      stack: string[],
+      normalizedCurrent: string | null,
+      replaceState: typeof history.replaceState,
+      pushState: typeof history.pushState,
+    ) => {
+      const canResume =
+        restoredEntryCount > 0 &&
+        restoredEntryCount <= stack.length &&
+        normalizedCurrent === stack[restoredEntryCount - 1];
+      let startIndex = canResume ? restoredEntryCount : 0;
+      if (startIndex === 0) {
+        replaceState.call(history, history.state, document.title, stack[0]);
+        restoredEntryCount = 1;
+        startIndex = 1;
+      }
+      for (let i = startIndex; i < stack.length; i += 1) {
+        pushState.call(history, history.state, document.title, stack[i]);
+        restoredEntryCount = i + 1;
+      }
+    };
+
     const restoreHistory = () => {
       if (!featureActive || isRestoring || hasRestored) {
         return;
@@ -171,6 +195,7 @@ if (isBrowser) {
       const stored = readStored();
       if (stored.stack.length === 0) {
         hasRestored = true;
+        restoredEntryCount = 0;
         ensureCurrentTracked();
         return;
       }
@@ -182,11 +207,12 @@ if (isBrowser) {
       const normalizedCurrent = normalize();
       if (stored.stack.length === 1 && normalizedCurrent === stored.stack[0]) {
         hasRestored = true;
+        restoredEntryCount = 0;
         return;
       }
-      const firstEntry = stored.stack[0];
-      if (!firstEntry) {
+      if (!stored.stack[0]) {
         hasRestored = true;
+        restoredEntryCount = 0;
         return;
       }
       const replaceState = originalReplaceState ?? history.replaceState;
@@ -195,12 +221,8 @@ if (isBrowser) {
       let shouldDispatchPopstate = false;
       isRestoring = true;
       try {
-        replaceState.call(history, history.state, document.title, firstEntry);
-        for (let i = 1; i < stored.stack.length; i += 1) {
-          pushState.call(history, history.state, document.title, stored.stack[i]);
-        }
-        const currentIndex = stored.stack.length - 1;
-        const offset = targetIndex - currentIndex;
+        rebuildHistoryEntries(stored.stack, normalizedCurrent, replaceState, pushState);
+        const offset = targetIndex - (stored.stack.length - 1);
         if (offset === 0) {
           replaceState.call(history, history.state, document.title, stored.stack[targetIndex]);
           shouldDispatchPopstate = true;
@@ -208,6 +230,7 @@ if (isBrowser) {
           pendingOffset = offset;
         }
         hasRestored = true;
+        restoredEntryCount = 0;
       } catch {
         return;
       } finally {
@@ -235,6 +258,7 @@ if (isBrowser) {
         ignoreNextRestorePopstate = false;
         return;
       }
+      restoredEntryCount = 0;
       const normalized = normalize();
       if (!normalized) {
         return;
@@ -299,6 +323,7 @@ if (isBrowser) {
         scheduleRestore();
       } else {
         hasRestored = false;
+        restoredEntryCount = 0;
         ignoreNextRestorePopstate = false;
         unpatchHistory();
         clearStored();
