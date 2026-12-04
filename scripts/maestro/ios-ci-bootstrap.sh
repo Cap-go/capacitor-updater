@@ -54,6 +54,60 @@ except subprocess.TimeoutExpired:
 PY
 }
 
+# First-boot iOS simulator daemons that the Maestro flows never use. On the 3-core macOS runners
+# healthd, fitnessintelligenced, apsd, icloudmailagent and the photo/media/Siri/Spotlight indexers
+# kept the load above 300 for minutes after `simctl boot` and starved the boot, the driver and the
+# flows. Booting them out of launchd_sim right after `simctl boot` also stops launchd relaunching
+# them. diagnosticd, nsurlsessiond, installd and the WebKit services are left alone.
+TRIMMED_SIMULATOR_DAEMONS=(
+  com.apple.healthd
+  com.apple.healthappd
+  com.apple.healthrecordsd
+  com.apple.fitnessintelligenced
+  com.apple.fitnesscoachingd
+  com.apple.finhealthd
+  com.apple.apsd
+  com.apple.icloudmailagent
+  com.apple.photoanalysisd
+  com.apple.mediaanalysisd
+  com.apple.suggestd
+  com.apple.spotlightknowledged
+  com.apple.spotlightknowledged.updater
+  com.apple.knowledgeconstructiond
+  com.apple.siriknowledged
+  com.apple.triald
+  com.apple.parsecd
+)
+DAEMON_BOOTOUT_TIMEOUT_SECONDS=15
+
+trim_simulator_daemons() {
+  local simulator_id="$1"
+  local label=""
+  local pid=""
+  local booted_out=0
+  local started_at=$SECONDS
+  local -a pids=()
+
+  if [[ "${CAPGO_MAESTRO_IOS_KEEP_DAEMONS:-0}" == "1" ]]; then
+    echo "[bootstrap] simulator daemons kept (CAPGO_MAESTRO_IOS_KEEP_DAEMONS=1)"
+    return 0
+  fi
+
+  # `launchctl` only reaches launchd_sim as its own `simctl spawn`, so each label is one spawn; they
+  # run in parallel and each is capped, so a slow spawn cannot hold the boot stage.
+  for label in "${TRIMMED_SIMULATOR_DAEMONS[@]}"; do
+    run_with_timeout "$DAEMON_BOOTOUT_TIMEOUT_SECONDS" \
+      xcrun simctl spawn "$simulator_id" launchctl bootout "system/$label" >/dev/null 2>&1 &
+    pids+=("$!")
+  done
+  for pid in "${pids[@]}"; do
+    if wait "$pid"; then
+      booted_out=$((booted_out + 1))
+    fi
+  done
+  echo "[bootstrap] booted out $booted_out/${#TRIMMED_SIMULATOR_DAEMONS[@]} simulator daemons in $((SECONDS - started_at))s"
+}
+
 stage_started() {
   CURRENT_STAGE="$1"
   echo "$CURRENT_STAGE" > "$STAGE_FILE"
@@ -95,6 +149,7 @@ run_bootstrap() {
 
   stage_started "simulator boot"
   xcrun simctl boot "$simulator_id" >/dev/null 2>&1 || true
+  trim_simulator_daemons "$simulator_id"
   run_with_timeout "$BOOT_TIMEOUT_SECONDS" xcrun simctl bootstatus "$simulator_id" -b >/dev/null
   # Diagnostic: what keeps the runner busy right after the boot (load averages of 300-500 were logged).
   echo "[bootstrap] load after boot: $(sysctl -n vm.loadavg)"
