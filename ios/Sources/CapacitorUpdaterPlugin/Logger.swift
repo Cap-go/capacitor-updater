@@ -105,17 +105,17 @@ public class Logger {
         }
     }
 
-    private var _level = LogLevel.info
+    private var storedLevel = LogLevel.info
 
     public var level: LogLevel {
         get {
             stateLock.lock()
             defer { stateLock.unlock() }
-            return _level
+            return storedLevel
         }
         set {
             stateLock.lock()
-            _level = newValue
+            storedLevel = newValue
             stateLock.unlock()
         }
     }
@@ -150,29 +150,29 @@ public class Logger {
 
     private let kDefaultTimerLabel = "default"
     private var timers: [String: Date] = [:]
-    private var _useSyslog = false
+    private var storedUseSyslog = false
     public var useSyslog: Bool {
         get {
             stateLock.lock()
             defer { stateLock.unlock() }
-            return _useSyslog
+            return storedUseSyslog
         }
         set {
             stateLock.lock()
-            _useSyslog = newValue
+            storedUseSyslog = newValue
             stateLock.unlock()
         }
     }
-    private weak var _webView: WKWebView?
+    private weak var storedWebView: WKWebView?
     public var webView: WKWebView? {
         get {
             stateLock.lock()
             defer { stateLock.unlock() }
-            return _webView
+            return storedWebView
         }
         set {
             stateLock.lock()
-            _webView = newValue
+            storedWebView = newValue
             stateLock.unlock()
         }
     }
@@ -248,11 +248,11 @@ public class Logger {
 
     public func log(atLevel level: LogLevel, message: String) {
         stateLock.lock()
-        let allowed = _level.rawValue >= level.rawValue
+        let allowed = storedLevel.rawValue >= level.rawValue
         let label = _labels[level]
         let currentTag = _tag
-        let currentUseSyslog = _useSyslog
-        let currentWebView = _webView
+        let currentUseSyslog = storedUseSyslog
+        let currentWebView = storedWebView
         stateLock.unlock()
 
         guard allowed, let label else {
@@ -269,9 +269,9 @@ public class Logger {
 
     public func log(atLevel level: LogLevel, label: String?, tag: String, message: String) {
         stateLock.lock()
-        let allowed = _level.rawValue >= level.rawValue
+        let allowed = storedLevel.rawValue >= level.rawValue
         let resolvedLabel = label ?? _labels[level]
-        let currentUseSyslog = _useSyslog
+        let currentUseSyslog = storedUseSyslog
         stateLock.unlock()
 
         guard allowed, let resolvedLabel else {

@@ -303,7 +303,7 @@ extension BundleHardeningTests {
             "a/b",
             "a\\b",
             "a\0b",
-            "/etc/passwd"
+            "/absolute/bundle"
         ]
         for invalidId in invalidIds {
             XCTAssertThrowsError(
@@ -356,26 +356,11 @@ extension BundleHardeningTests {
     }
 
     func testAesFileDecryptionSupportsZeroBytePlaintext() throws {
-        // A 0-byte plaintext under AES-CBC + PKCS#7 is a single 16-byte block of 0x10 bytes.
-        let blockSize = kCCBlockSizeAES128
-        let fullPaddingBlock = [UInt8](repeating: UInt8(blockSize), count: blockSize)
-        var encrypted = [UInt8](repeating: 0, count: blockSize)
-        var encryptedLength: size_t = 0
-        let status = CCCrypt(
-            CCOperation(kCCEncrypt),
-            CCAlgorithm(kCCAlgorithmAES),
-            CCOptions(0),
-            [UInt8](key),
-            key.count,
-            [UInt8](iv),
-            fullPaddingBlock,
-            blockSize,
-            &encrypted,
-            blockSize,
-            &encryptedLength
-        )
-        XCTAssertEqual(status, CCCryptorStatus(kCCSuccess))
-        XCTAssertEqual(encryptedLength, blockSize)
+        // Precomputed AES-128-CBC + PKCS#7 ciphertext of 0-byte plaintext for test `key` and `iv`.
+        let encrypted: [UInt8] = [
+            0xa4, 0x46, 0x81, 0xd6, 0x21, 0x95, 0x98, 0x14,
+            0x66, 0xe0, 0x3c, 0x0a, 0xc8, 0x9c, 0xe1, 0x56
+        ]
 
         let file = root.appendingPathComponent("empty-encrypted.bin")
         try Data(encrypted).write(to: file)

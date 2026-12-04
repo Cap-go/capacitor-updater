@@ -1176,10 +1176,10 @@ final class NetworkTransportTests: XCTestCase {
             var targetURL: URL!
 
             override func performDownloadRequest(
-                _ request: URLRequest,
-                label: String,
+                _ _: URLRequest,
+                label _: String,
                 resumeData: Data? = nil,
-                onProgress: ((Int64, Int64) -> Void)? = nil
+                onProgress _: ((Int64, Int64) -> Void)? = nil
             ) -> DownloadRequestResult {
                 calls.append(resumeData != nil)
                 switch calls.count {

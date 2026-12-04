@@ -804,10 +804,8 @@ import UIKit
             }
         }
 
-        if completedResult == nil {
-            if !outcome.markTimedOut(), let value = outcome.currentValue() {
-                completedResult = value
-            }
+        if completedResult == nil, !outcome.markTimedOut(), let value = outcome.currentValue() {
+            completedResult = value
         }
 
         guard let completed = completedResult else {
@@ -3151,8 +3149,6 @@ import UIKit
         let hasher = CryptoCipher.RunningChecksum()
 
         let chunkSize = max(CryptoCipher.ioBufferBytes(), 65536)
-        var inputBuffer = [UInt8](repeating: 0, count: chunkSize)
-        var outputBuffer = [UInt8](repeating: 0, count: chunkSize)
 
         let streamPointer = UnsafeMutablePointer<compression_stream>.allocate(capacity: 1)
         defer {
@@ -3171,67 +3167,65 @@ import UIKit
         let maxDecodedBytes = maxBrotliDecompressedBytesOverride ?? Self.maxBrotliDecompressedBytes
         var totalDecodedBytes: UInt64 = 0
 
-        try inputBuffer.withUnsafeMutableBufferPointer { inBuf in
-            try outputBuffer.withUnsafeMutableBufferPointer { outBuf in
-                guard let inBase = inBuf.baseAddress, let outBase = outBuf.baseAddress else {
-                    throw NSError(domain: "BrotliDecompressionError", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to get buffer address for \(fileName)"])
+        let inBase = UnsafeMutablePointer<UInt8>.allocate(capacity: chunkSize)
+        defer { inBase.deallocate() }
+        let outBase = UnsafeMutablePointer<UInt8>.allocate(capacity: chunkSize)
+        defer { outBase.deallocate() }
+
+        streamPointer.pointee.src_size = 0
+        streamPointer.pointee.dst_ptr = outBase
+        streamPointer.pointee.dst_size = chunkSize
+
+        var flags: Int32 = 0
+        var inputExhausted = false
+        while true {
+            let finished: Bool = try autoreleasepool {
+                if streamPointer.pointee.src_size == 0 && !inputExhausted {
+                    let chunk = try handle.read(upToCount: chunkSize) ?? Data()
+                    if chunk.isEmpty {
+                        inputExhausted = true
+                        flags = Int32(bitPattern: COMPRESSION_STREAM_FINALIZE.rawValue)
+                    } else {
+                        chunk.copyBytes(to: inBase, count: chunk.count)
+                        streamPointer.pointee.src_ptr = UnsafePointer(inBase)
+                        streamPointer.pointee.src_size = chunk.count
+                    }
                 }
-                streamPointer.pointee.src_size = 0
+
+                status = compression_stream_process(streamPointer, flags)
+                let have = chunkSize - streamPointer.pointee.dst_size
+                if have > 0 {
+                    let (nextTotal, overflow) = totalDecodedBytes.addingReportingOverflow(UInt64(have))
+                    guard !overflow, nextTotal <= maxDecodedBytes else {
+                        logger.error("Brotli decompressed output exceeds size limit")
+                        logger.debug("File: \(fileName), Limit: \(maxDecodedBytes)")
+                        throw NSError(domain: "BrotliDecompressionError", code: 2, userInfo: [NSLocalizedDescriptionKey: "Brotli output exceeded maximum allowed size for \(fileName)"])
+                    }
+                    totalDecodedBytes = nextTotal
+                    let decoded = Data(bytes: outBase, count: have)
+                    hasher.update(decoded)
+                    try output.write(contentsOf: decoded)
+                }
                 streamPointer.pointee.dst_ptr = outBase
                 streamPointer.pointee.dst_size = chunkSize
 
-                var flags: Int32 = 0
-                var inputExhausted = false
-                while true {
-                    let finished: Bool = try autoreleasepool {
-                        if streamPointer.pointee.src_size == 0 && !inputExhausted {
-                            let chunk = try handle.read(upToCount: chunkSize) ?? Data()
-                            if chunk.isEmpty {
-                                inputExhausted = true
-                                flags = Int32(bitPattern: COMPRESSION_STREAM_FINALIZE.rawValue)
-                            } else {
-                                chunk.copyBytes(to: inBase, count: chunk.count)
-                                streamPointer.pointee.src_ptr = UnsafePointer(inBase)
-                                streamPointer.pointee.src_size = chunk.count
-                            }
-                        }
-
-                        status = compression_stream_process(streamPointer, flags)
-                        let have = chunkSize - streamPointer.pointee.dst_size
-                        if have > 0 {
-                            let (nextTotal, overflow) = totalDecodedBytes.addingReportingOverflow(UInt64(have))
-                            guard !overflow, nextTotal <= maxDecodedBytes else {
-                                logger.error("Brotli decompressed output exceeds size limit")
-                                logger.debug("File: \(fileName), Limit: \(maxDecodedBytes)")
-                                throw NSError(domain: "BrotliDecompressionError", code: 2, userInfo: [NSLocalizedDescriptionKey: "Brotli output exceeded maximum allowed size for \(fileName)"])
-                            }
-                            totalDecodedBytes = nextTotal
-                            let decoded = Data(bytes: outBase, count: have)
-                            hasher.update(decoded)
-                            try output.write(contentsOf: decoded)
-                        }
-                        streamPointer.pointee.dst_ptr = outBase
-                        streamPointer.pointee.dst_size = chunkSize
-
-                        if status == COMPRESSION_STATUS_END {
-                            return true
-                        }
-                        if status == COMPRESSION_STATUS_ERROR {
-                            logger.error("Brotli process failed")
-                            logger.debug("File: \(fileName), Status: \(status)")
-                            throw NSError(domain: "BrotliDecompressionError", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to decompress Brotli data for file \(fileName)"])
-                        }
-                        if inputExhausted && streamPointer.pointee.src_size == 0 && have == 0 {
-                            logger.error("Brotli decompression stalled")
-                            logger.debug("File: \(fileName)")
-                            throw NSError(domain: "BrotliDecompressionError", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to decompress Brotli data for file \(fileName)"])
-                        }
-                        return false
-                    }
-                    if finished {
-                        break
-                    }
+                if status == COMPRESSION_STATUS_END {
+                    return true
                 }
+                if status == COMPRESSION_STATUS_ERROR {
+                    logger.error("Brotli process failed")
+                    logger.debug("File: \(fileName), Status: \(status)")
+                    throw NSError(domain: "BrotliDecompressionError", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to decompress Brotli data for file \(fileName)"])
+                }
+                if inputExhausted && streamPointer.pointee.src_size == 0 && have == 0 {
+                    logger.error("Brotli decompression stalled")
+                    logger.debug("File: \(fileName)")
+                    throw NSError(domain: "BrotliDecompressionError", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to decompress Brotli data for file \(fileName)"])
+                }
+                return false
+            }
+            if finished {
+                break
             }
         }
 
