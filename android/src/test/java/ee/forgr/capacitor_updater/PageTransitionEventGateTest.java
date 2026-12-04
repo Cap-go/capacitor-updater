@@ -138,21 +138,19 @@ public class PageTransitionEventGateTest {
         final long reload = gate.hold(SHORT_MS);
         assertTrue(gate.markDispatched(reload));
         assertTrue(gate.offerOrDeliver("set", deliver));
-        final boolean[] holdingAfterTheDeadline = new boolean[1];
+        final boolean[] result = new boolean[1];
+        final Thread task = daemon(() -> result[0] = gate.awaitPluginThreadRelease(reload, deliver));
+        task.start();
+        // Only the wait on a DISPATCHING load is untimed: the task is in it.
+        awaitThreadState(task, Thread.State.WAITING);
         // The main thread stalls between the mark and loadUrl until well past the deadline.
-        final Thread dispatch = daemon(() -> {
-            final long pastTheDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(5 * SHORT_MS);
-            while (System.nanoTime() <= pastTheDeadline) {
-                Thread.onSpinWait();
-            }
-            holdingAfterTheDeadline[0] = gate.isHolding();
-            gate.navigationStarted(reload);
-            pageStartsAndItsCleanupRuns();
-        });
-        dispatch.start();
-        assertTrue("released by the page start, not the deadline", gate.awaitPluginThreadRelease(reload, deliver));
-        joinOrFail(dispatch);
-        assertTrue("the hold outlived the deadline while the dispatch ran", holdingAfterTheDeadline[0]);
+        spinFor(5 * SHORT_MS);
+        assertTrue("the hold outlived the deadline while the dispatch ran", gate.isHolding());
+        assertEquals(Thread.State.WAITING, task.getState());
+        gate.navigationStarted(reload);
+        pageStartsAndItsCleanupRuns();
+        joinOrFail(task);
+        assertTrue("released by the page start, not the deadline", result[0]);
         assertFalse(gate.isHolding());
         assertEquals(Collections.singletonList("set"), delivered);
     }
@@ -162,36 +160,43 @@ public class PageTransitionEventGateTest {
         final long first = gate.hold(SHORT_MS);
         final long second = gate.hold(LONG_MS);
         assertTrue(gate.markDispatched(second));
-        final AtomicBoolean pageStarting = new AtomicBoolean();
-        // The second dispatch stalls before loadUrl, then its page takes a while to start: both well
-        // past the first task's deadline.
-        final Thread dispatch = daemon(() -> {
-            spinFor(5 * SHORT_MS);
-            gate.navigationStarted(second);
-            spinFor(5 * SHORT_MS);
-            pageStarting.set(true);
-            pageStartsAndItsCleanupRuns();
-        });
-        dispatch.start();
-        // Its own deadline has passed once the second page starts, so it stops there, not earlier.
-        assertFalse(gate.awaitPluginThreadRelease(first, deliver));
-        assertTrue("the first task left before the second load's page started", pageStarting.get());
-        joinOrFail(dispatch);
+        final boolean[] result = { true };
+        final Thread task = daemon(() -> result[0] = gate.awaitPluginThreadRelease(first, deliver));
+        task.start();
+        // In the untimed wait on the second load's dispatch.
+        awaitThreadState(task, Thread.State.WAITING);
+        // The second dispatch stalls before loadUrl, well past the first task's deadline.
+        spinFor(5 * SHORT_MS);
+        assertEquals(Thread.State.WAITING, task.getState());
+        gate.navigationStarted(second);
+        // Now in the timed wait on the second load's page start, its own deadline long gone.
+        awaitThreadState(task, Thread.State.TIMED_WAITING);
+        spinFor(5 * SHORT_MS);
+        assertEquals("it waits for the second page", Thread.State.TIMED_WAITING, task.getState());
+        pageStartsAndItsCleanupRuns();
+        joinOrFail(task);
+        assertFalse("its own deadline had passed once the second page started", result[0]);
         assertFalse(gate.isHolding());
     }
 
     @Test
     public void deadlineOfTheLoadOnItsWayBoundsAnOverlappedTask() throws Exception {
+        final long secondTimeoutMs = 1_000;
         final long first = gate.hold(LONG_MS);
-        final long second = gate.hold(SHORT_MS);
+        final long second = gate.hold(secondTimeoutMs);
+        // Taken before the dispatch arms it, so a lower bound of the second load's deadline.
+        final long secondDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(secondTimeoutMs);
         assertTrue(dispatch(second));
         final ParkedTask task = ParkedTask.start(gate, first, deliver);
-        // The second page never starts: the parked task ends that load at its deadline.
-        final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        // Parked on the second load, which it has not ended before that load's deadline.
+        assertTrue("the second load ended before its deadline", gate.isLoadOnItsWay() || System.nanoTime() >= secondDeadline);
+        // The second page never starts: the parked task ends that load at its deadline, not before.
+        final long giveUp = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
         while (gate.isLoadOnItsWay()) {
-            assertTrue("the load on its way outlived its deadline", System.nanoTime() < deadline);
+            assertTrue("the load on its way outlived its deadline", System.nanoTime() < giveUp);
             Thread.onSpinWait();
         }
+        assertTrue("the second load ended before its deadline", System.nanoTime() >= secondDeadline);
         assertTrue("the first load is still pending and can dispatch now", dispatch(first));
         pageStartsAndItsCleanupRuns();
         assertTrue("released by its own page start", task.result());

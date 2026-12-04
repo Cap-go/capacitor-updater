@@ -6333,7 +6333,8 @@ public class CapacitorUpdaterUnitTest {
             when(bridge.getLocalServer()).thenReturn(server);
             when(bridge.getAppUrl()).thenReturn("https://local-app-domain.com");
             plugin.implementation = new FixedPathCapgoUpdater("/tmp/capgo-bundle", false);
-            plugin.setLoggerForTesting(mock(Logger.class));
+            final Logger logger = mock(Logger.class);
+            plugin.setLoggerForTesting(logger);
             plugin.setBridge(bridge);
             setPrivateField(plugin, "appInBackground", false);
             setPrivateField(plugin, "pageTransitionListenerInstalled", true);
@@ -6385,6 +6386,7 @@ public class CapacitorUpdaterUnitTest {
                 verify(webView, never()).loadUrl(anyString());
                 verify(server, never()).hostAssets(anyString());
                 verify(server, never()).hostFiles(anyString());
+                verify(logger).warn("Page transition wait interrupted before the next page started, resuming plugin calls");
             } finally {
                 worker.interrupt();
                 worker.join(2000);

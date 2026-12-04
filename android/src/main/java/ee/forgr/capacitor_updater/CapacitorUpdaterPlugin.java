@@ -860,7 +860,12 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 onBarrierReached.accept(hold);
             }
             if (!this.pageTransitionEvents.awaitPluginThreadRelease(hold, this::deliverHeldPluginEvent)) {
-                logger.warn("Next page did not start in time, resuming plugin calls");
+                // False also when an interrupt cut short the wait of a PENDING load (flag kept).
+                logger.warn(
+                    Thread.currentThread().isInterrupted()
+                        ? "Page transition wait interrupted before the next page started, resuming plugin calls"
+                        : "Next page did not start in time, resuming plugin calls"
+                );
             }
         });
         return hold;

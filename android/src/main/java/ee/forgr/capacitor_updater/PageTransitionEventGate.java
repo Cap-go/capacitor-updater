@@ -206,9 +206,11 @@ final class PageTransitionEventGate<T> {
      * Parks the plugin thread task of reload {@code id} while its load is PENDING or any load is on
      * its way. While a load is on its way, the task waits on that load: for as long as it is
      * DISPATCHING, then until its page starts or its own deadline passes (it is then DONE). Once no
-     * load is on its way, a PENDING load of its own ends at its deadline. Returns false when the
-     * deadline of its own load ended the wait, else true. An interrupt only cuts short the wait of a PENDING load
-     * with no load on its way; it is kept and set again on return.
+     * load is on its way, a PENDING load of its own ends at its deadline. Returns false when its own
+     * load ended without its page starting: at its deadline, or because an interrupt cut short the
+     * wait of its PENDING load with no load on its way. The interrupt is then set again, so the
+     * caller can tell the two apart. Otherwise returns true. An interrupt never ends a load on its
+     * way: the task keeps waiting and the interrupt is set again on return.
      */
     boolean awaitPluginThreadRelease(final long id, final Consumer<T> deliver) {
         boolean interrupted = false;
