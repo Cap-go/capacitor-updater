@@ -1,6 +1,6 @@
 import { runCommand } from './command.mjs';
 import { ensureWebsiteFixtures } from './build-website-fixtures.mjs';
-import { purgeLocalPluginCopy } from './purge-local-plugin-copy.mjs';
+import { detachLocalPluginManifest, purgeLocalPluginCopy } from './purge-local-plugin-copy.mjs';
 import { createBuildEnv, exampleAppDir, getScenario, resolveAppScenarioId } from './scenarios.mjs';
 
 const scenarioId = process.argv[2];
@@ -38,6 +38,8 @@ await runCommand('bun', ['install'], {
   cwd: exampleAppDir,
   env,
 });
+
+detachLocalPluginManifest();
 
 await runCommand('bun', ['run', 'build'], {
   cwd: exampleAppDir,

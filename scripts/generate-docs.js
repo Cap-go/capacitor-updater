@@ -275,6 +275,21 @@ function tweakReadmeHeadings() {
     }
     return lines.join('\n');
   });
+  // Docgen HTML-escapes JSDoc example code, but fenced Markdown code is shown
+  // literally, so `=>` would read as `=&gt;`. Restore the characters in generated
+  // fences only: handwritten examples outside <docgen-api> are left as authored.
+  md = md.replace(/<docgen-api>[\s\S]*?<\/docgen-api>/, (block) =>
+    block
+      .replace(/\r\n?/g, '\n')
+      .replace(/^```[^\n]*\n[\s\S]*?^```/gm, (fence) =>
+        fence
+          .replaceAll('&lt;', '<')
+          .replaceAll('&gt;', '>')
+          .replaceAll('&quot;', '"')
+          .replaceAll('&#39;', "'")
+          .replaceAll('&amp;', '&'),
+      ),
+  );
   writeFileSync(README, md);
   log('ok', 'README polished (headings + index)');
 }

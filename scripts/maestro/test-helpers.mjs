@@ -80,6 +80,96 @@ try {
   ).json();
   assert.equal(manifestUpdate.manifest[0].file_name, 'index.html');
   assert.equal(await (await request('/manifest/manual-manifest-v1/index.html')).text(), 'manifest fixture');
+  // The iOS startup retry reads releaseOffers: ZIP and manifest offers count, injected update failures do not.
+  const releaseOffers = async (scenario) =>
+    (await (await request(`/api/control/state?scenario=${scenario}`)).json()).debug.releaseOffers;
+  assert.equal(await releaseOffers('edge-deferred'), 2);
+  assert.equal(await releaseOffers('manual-manifest'), 1);
+  const manifestFaultRoute = '/api/control/fault?scenario=manual-manifest&target=bundle&mode=';
+  await request(manifestFaultRoute + 'corrupt', { method: 'POST' });
+  await request('/api/control/clear-release-offers?scenario=manual-manifest', { method: 'POST' });
+  assert.equal(await releaseOffers('manual-manifest'), 0);
+  const clearedState = await (await request('/api/control/state?scenario=manual-manifest')).json();
+  assert.equal(clearedState.faults.bundle, 'corrupt');
+  await request(manifestFaultRoute + 'none', { method: 'POST' });
+  assert.equal(await releaseOffers('edge-deferred'), 2, 'Clearing offers is per scenario');
+  await request('/api/updates/manual-manifest', { method: 'POST', body: JSON.stringify({ version_name: '1.0' }) });
+  assert.equal(await releaseOffers('manual-manifest'), 1);
+  await request('/api/control/reset?scenario=edge-deferred', { method: 'POST' });
+  assert.equal(await releaseOffers('edge-deferred'), 0);
+  assert.equal(await releaseOffers('manual-manifest'), 1, 'Resetting offers is per scenario');
+  await request('/api/control/fault?scenario=edge-deferred&target=update&mode=http-500', { method: 'POST' });
+  const failedCheck = await fetch(`${base}/api/updates/edge-deferred`, {
+    method: 'POST',
+    body: JSON.stringify({ version_name: '1.0' }),
+    signal: AbortSignal.timeout(3000),
+  });
+  assert.equal(failedCheck.status, 500);
+  assert.equal(await releaseOffers('edge-deferred'), 0);
+  await request('/api/control/fault?scenario=edge-deferred&target=update&mode=none', { method: 'POST' });
+  // An update request from an earlier attempt that is still in flight when the next attempt clears the count
+  // must not count its offer afterwards. Hold its body open across the clear, then let it finish.
+  let finishBody;
+  const bodyDone = new Promise((resolve) => {
+    finishBody = resolve;
+  });
+  const staleBody = new ReadableStream({
+    async start(controller) {
+      controller.enqueue(new TextEncoder().encode('{"version_name":'));
+      await bodyDone;
+      controller.enqueue(new TextEncoder().encode('"1.0"}'));
+      controller.close();
+    },
+  });
+  const logsBeforeStaleUpdate = logs.length;
+  // A unique tag tells this request's arrival apart from earlier requests to the same route.
+  const staleTag = `stale-${Date.now()}`;
+  const staleUpdate = fetch(`${base}/api/updates/manual-manifest?attempt=${staleTag}`, {
+    method: 'POST',
+    body: staleBody,
+    duplex: 'half',
+    // Allow three seconds each for arrival, the clear request, and the final response.
+    signal: AbortSignal.timeout(9000),
+  });
+  async function clearAfterArrival() {
+    // Clear only once the server has registered the request's arrival (logged before its body is read).
+    const arrivedUrl = `/api/updates/manual-manifest?attempt=${staleTag}`;
+    const hasArrived = () =>
+      logs
+        .slice(logsBeforeStaleUpdate)
+        .split('\n')
+        .some((line) => line.includes('update request arrived #') && line.endsWith(arrivedUrl));
+    if (!hasArrived()) {
+      await new Promise((resolve, reject) => {
+        const onOutput = () => {
+          if (hasArrived()) {
+            clearTimeout(timeout);
+            server.stdout.off('data', onOutput);
+            resolve();
+          }
+        };
+        const timeout = setTimeout(() => {
+          server.stdout.off('data', onOutput);
+          reject(new Error(`The stale update request never reached the server\n${logs}`));
+        }, 3000);
+        server.stdout.on('data', onOutput);
+      });
+    }
+    await request('/api/control/clear-release-offers?scenario=manual-manifest', { method: 'POST' });
+  }
+  async function clearAndFinishBody() {
+    try {
+      await clearAfterArrival();
+    } finally {
+      finishBody();
+    }
+  }
+  const [staleResponse] = await Promise.all([staleUpdate, clearAndFinishBody()]);
+  assert.equal(staleResponse.status, 200);
+  assert.deepEqual(await staleResponse.json(), manifestUpdate);
+  assert.equal(await releaseOffers('manual-manifest'), 0, 'An offer from a request before the clear must not count');
+  await request('/api/updates/manual-manifest', { method: 'POST', body: JSON.stringify({ version_name: '1.0' }) });
+  assert.equal(await releaseOffers('manual-manifest'), 1, 'A request after the clear still counts');
   const conditions = new Map([
     ['downloads.aborted >= 1', { bundleDownloads: { aborted: 1 } }],
     ['downloads.ranged >= 1', { bundleDownloads: { ranged: 1 } }],

@@ -98,6 +98,8 @@ function createScenarioDebugState() {
       update: 0,
     },
     manifestFiles: [],
+    // Update responses that offered a release; the iOS startup flow retries only while this is zero.
+    releaseOffers: 0,
     statsActionCounts: {},
     statsActions: [],
     updateFaults: 0,
@@ -193,7 +195,24 @@ async function readJsonPayload(request) {
   }
 }
 
+// Every HTTP request gets an arrival number before its body is read. A reset or release-offer clear records the
+// latest arrival, and an update request counts an offer only if it arrived after that, so a request from an
+// earlier attempt that finishes late (or whose body arrives late) cannot count in the current attempt.
+let requestArrivalCounter = 0;
+const requestArrivals = new WeakMap();
+const releaseOfferClearedAt = new Map();
+
+function startReleaseOfferGeneration(scenarioId) {
+  releaseOfferClearedAt.set(scenarioId, requestArrivalCounter);
+}
+
+function arrivedAfterReleaseOfferClear(request, scenarioId) {
+  const arrival = requestArrivals.get(request) ?? requestArrivalCounter + 1;
+  return arrival > (releaseOfferClearedAt.get(scenarioId) ?? 0);
+}
+
 function resetScenarioDebugState(scenarioId) {
+  startReleaseOfferGeneration(scenarioId);
   scenarioDebugState.set(scenarioId, createScenarioDebugState());
 }
 
@@ -357,6 +376,22 @@ function handleControlFault(requestUrl) {
 // Upper bound for one long-poll of the control state, kept below HTTP client read timeouts.
 const MAX_STATE_WAIT_MS = 5000;
 
+// Starts a fresh retry window for the iOS startup guard without resetting the scenario or its faults.
+function handleControlClearReleaseOffers(requestUrl) {
+  const scenario = getScenarioFromRequest(requestUrl);
+
+  if (scenario instanceof Response) {
+    return scenario;
+  }
+
+  startReleaseOfferGeneration(scenario.id);
+  const debugState = scenarioDebugState.get(scenario.id);
+  if (debugState) {
+    debugState.releaseOffers = 0;
+  }
+  return jsonResponse(getScenarioStatePayload(scenario));
+}
+
 async function handleControlState(requestUrl) {
   const scenario = getScenarioFromRequest(requestUrl);
 
@@ -475,6 +510,15 @@ async function handleUpdate(request, scenarioId) {
   }
 
   console.log(`[fake-capgo] scenario=${scenario.id} current=${currentVersion} active=${activeRelease.version}`);
+  const countReleaseOffer = (response) => {
+    const debugState = scenarioDebugState.get(scenario.id);
+    if (debugState && arrivedAfterReleaseOfferClear(request, scenario.id)) {
+      debugState.releaseOffers += 1;
+    } else if (debugState) {
+      console.log(`[fake-capgo] scenario=${scenario.id} ignoring a release offer from a request before the last clear`);
+    }
+    return response;
+  };
 
   if (scenario.delivery === 'manifest') {
     const manifestEntries = await loadManifestEntries(activeRelease.version);
@@ -489,11 +533,13 @@ async function handleUpdate(request, scenarioId) {
       );
     }
 
-    return jsonResponse({
-      manifest: manifestEntries,
-      url: `${defaultDeviceBaseUrl}/bundles/${activeRelease.version}.zip`,
-      version: activeRelease.version,
-    });
+    return countReleaseOffer(
+      jsonResponse({
+        manifest: manifestEntries,
+        url: `${defaultDeviceBaseUrl}/bundles/${activeRelease.version}.zip`,
+        version: activeRelease.version,
+      }),
+    );
   }
 
   const zipPath = getBundleZipPath(activeRelease.version);
@@ -519,11 +565,13 @@ async function handleUpdate(request, scenarioId) {
     );
   }
 
-  return jsonResponse({
-    checksum,
-    url: `${defaultDeviceBaseUrl}/bundles/${activeRelease.version}.zip`,
-    version: activeRelease.version,
-  });
+  return countReleaseOffer(
+    jsonResponse({
+      checksum,
+      url: `${defaultDeviceBaseUrl}/bundles/${activeRelease.version}.zip`,
+      version: activeRelease.version,
+    }),
+  );
 }
 
 // Marks a response that must die midway. Bun.serve cannot guarantee that (some versions drop
@@ -918,6 +966,10 @@ async function handleExactRoute(request, requestUrl, method, pathname) {
       logRequest(requestUrl, method);
       return handleControlFault(requestUrl);
     },
+    'POST /api/control/clear-release-offers': async () => {
+      logRequest(requestUrl, method);
+      return handleControlClearReleaseOffers(requestUrl);
+    },
     'GET /api/control/state': async () => {
       logRequest(requestUrl, method);
       return handleControlState(requestUrl);
@@ -1083,6 +1135,14 @@ function trackConnection(req) {
 
 const server = http.createServer(async (req, res) => {
   const connection = trackConnection(req);
+  requestArrivalCounter += 1;
+  const arrival = requestArrivalCounter;
+  if (req.method === 'POST' && req.url?.startsWith('/api/updates/')) {
+    // Logged before the body is read: tests wait for it to order a request before a control call.
+    // Keep only URL-safe characters so a request cannot forge log lines.
+    const safeUrl = req.url.replace(/[^\w/?=&.-]/g, '_');
+    console.log(`[fake-capgo] update request arrived #${arrival} ${safeUrl}`);
+  }
 
   try {
     const chunks = [];
@@ -1101,6 +1161,7 @@ const server = http.createServer(async (req, res) => {
       headers: toRequestHeaders(req.headers),
       body: hasBody ? Buffer.concat(chunks) : undefined,
     });
+    requestArrivals.set(request, arrival);
     const response = await handleRequest(request);
 
     if (response instanceof InterruptedResponse) {

@@ -66,6 +66,7 @@ public class CapacitorUpdaterUnitTest {
 
         private final List<String> notifiedEventNames = new java.util.concurrent.CopyOnWriteArrayList<>();
         private final Map<String, JSObject> notifiedEventPayloads = new java.util.concurrent.ConcurrentHashMap<>();
+        private final List<String> retainedEventNames = new java.util.concurrent.CopyOnWriteArrayList<>();
 
         @Override
         public void notifyListeners(String eventName, JSObject data) {
@@ -77,10 +78,17 @@ public class CapacitorUpdaterUnitTest {
         public void notifyListeners(String eventName, JSObject data, boolean retainUntilConsumed) {
             this.notifiedEventNames.add(eventName);
             this.notifiedEventPayloads.put(eventName, data);
+            if (retainUntilConsumed) {
+                this.retainedEventNames.add(eventName);
+            }
         }
 
         boolean hasNotifiedEvent(final String eventName) {
             return this.notifiedEventNames.contains(eventName);
+        }
+
+        boolean hasRetainedEvent(final String eventName) {
+            return this.retainedEventNames.contains(eventName);
         }
 
         JSObject getNotifiedEventPayload(final String eventName) {
@@ -107,6 +115,10 @@ public class CapacitorUpdaterUnitTest {
         @Override
         boolean isVersionDownloadInProgress(final String version) {
             return this.versionDownloadInProgress;
+        }
+
+        void setVersionDownloadInProgressForTesting(final boolean inProgress) {
+            this.versionDownloadInProgress = inProgress;
         }
     }
 
@@ -351,7 +363,8 @@ public class CapacitorUpdaterUnitTest {
         private java.util.function.Consumer<String> updateAvailableNotifier = (version) -> {};
 
         FreshDownloadCapgoUpdater() {
-            super(null);
+            // builtinMinimum is on by default since 9.0.0 and logs when it skips an unparseable native version.
+            super(mock(Logger.class));
         }
 
         @Override
@@ -371,6 +384,35 @@ public class CapacitorUpdaterUnitTest {
         @Override
         public BundleInfo getBundleInfoByName(final String version) {
             return this.existingLatestBundle;
+        }
+
+        @Override
+        public BundleInfo findRegistryBundleByVersionName(final String versionName) {
+            return null;
+        }
+
+        @Override
+        public boolean canSet(final BundleInfo bundle) {
+            if (bundle != null && bundle.isErrorStatus()) {
+                return false;
+            }
+            if (
+                this.existingLatestBundle != null &&
+                bundle != null &&
+                this.existingLatestBundle.getId().equals(bundle.getId()) &&
+                this.existingLatestBundle.isDownloaded()
+            ) {
+                return true;
+            }
+            return super.canSet(bundle);
+        }
+
+        @Override
+        boolean isBundleOnDisk(final String id) {
+            if (this.existingLatestBundle != null && this.existingLatestBundle.getId().equals(id)) {
+                return this.existingLatestBundle.isDownloaded();
+            }
+            return super.isBundleOnDisk(id);
         }
 
         @Override
@@ -660,8 +702,9 @@ public class CapacitorUpdaterUnitTest {
         private ResetState restoredState;
         private ResetState restoredRollbackTargets;
 
+        /** Provides a logger for shared validation while transition side effects remain stubbed. */
         ResetTrackingCapgoUpdater() {
-            super(null);
+            super(mock(Logger.class));
         }
 
         @Override
@@ -857,7 +900,8 @@ public class CapacitorUpdaterUnitTest {
         final List<BundleStatus> savedStatuses = new ArrayList<>();
 
         RevertStatusCapgoUpdater() {
-            super(null);
+            // Reset now checks the version floor, which logs unparseable native versions.
+            super(mock(Logger.class));
         }
 
         @Override
@@ -1459,6 +1503,48 @@ public class CapacitorUpdaterUnitTest {
             }
         }
         throw new NoSuchFieldException(fieldName);
+    }
+
+    /** Clearing a session-only ID must also remove an ID saved before persistence was disabled. */
+    @Test
+    public void testSetCustomIdClearsStoredValueRegardlessOfPersistence() throws Exception {
+        try (MockedStatic<Looper> looperMock = mockStatic(Looper.class)) {
+            looperMock.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+            for (final boolean persistAfterSaving : new boolean[] { false, true }) {
+                final CapacitorUpdaterPlugin plugin = new CapacitorUpdaterPlugin();
+                plugin.implementation = new CapgoUpdater(mock(Logger.class));
+                final SharedPreferences.Editor editor = mock(SharedPreferences.Editor.class);
+                final Map<String, String> storedValues = new HashMap<>();
+                when(editor.putString(anyString(), anyString())).thenAnswer((invocation) -> {
+                    storedValues.put(invocation.getArgument(0), invocation.getArgument(1));
+                    return editor;
+                });
+                when(editor.remove(anyString())).thenAnswer((invocation) -> {
+                    storedValues.remove(invocation.getArgument(0));
+                    return editor;
+                });
+                setPrivateField(plugin, "editor", editor);
+                final PluginCall call = mock(PluginCall.class);
+                when(call.getString("customId")).thenReturn("alice");
+                plugin.setCustomId(call);
+                assertEquals("alice", plugin.implementation.customId);
+                assertEquals("alice", storedValues.get(CapacitorUpdaterPlugin.CUSTOM_ID_PREF_KEY));
+
+                setPrivateField(plugin, "persistCustomId", persistAfterSaving);
+                when(call.getString("customId")).thenReturn("bob");
+                plugin.setCustomId(call);
+                assertEquals("bob", plugin.implementation.customId);
+                assertEquals(persistAfterSaving ? "bob" : "alice", storedValues.get(CapacitorUpdaterPlugin.CUSTOM_ID_PREF_KEY));
+
+                when(call.getString("customId")).thenReturn("");
+                plugin.setCustomId(call);
+                setPrivateField(plugin, "persistCustomId", true);
+                assertEquals("", plugin.implementation.customId);
+                assertFalse(storedValues.containsKey(CapacitorUpdaterPlugin.CUSTOM_ID_PREF_KEY));
+                verify(editor, times(persistAfterSaving ? 3 : 2)).apply();
+                verify(call, times(3)).resolve();
+            }
+        }
     }
 
     @Test
@@ -2183,6 +2269,100 @@ public class CapacitorUpdaterUnitTest {
     }
 
     @Test
+    public void testShouldRetryDownloadForIncompleteExistingBundles() {
+        final BundleInfo pendingQueued = new BundleInfo("pending-id", "2.0.0", BundleStatus.PENDING, new Date(), "abc123");
+        final BundleInfo pendingStale = new BundleInfo("pending-stale", "2.0.0", BundleStatus.PENDING, new Date(), "abc123");
+        final BundleInfo downloading = new BundleInfo("downloading-id", "2.0.0", BundleStatus.DOWNLOADING, new Date(), "");
+        final BundleInfo deleting = new BundleInfo("deleting-id", "2.0.0", BundleStatus.DELETING, new Date(), "");
+        final BundleInfo deleted = new BundleInfo("deleted-id", "2.0.0", BundleStatus.DELETED, new Date(), "");
+        final BundleInfo interruptedError = new BundleInfo("error-id", "2.0.0", BundleStatus.ERROR, new Date(), "");
+
+        assertFalse(CapgoUpdater.shouldRetryDownloadForExistingBundle(pendingQueued, true, 0, false, false, false, true));
+        assertFalse(CapgoUpdater.shouldRetryDownloadForExistingBundle(pendingStale, true, 0, false, false, false, false));
+        assertTrue(CapgoUpdater.shouldRetryDownloadForExistingBundle(pendingStale, false, 0, false, false, false, false));
+        assertTrue(CapgoUpdater.shouldRetryDownloadForExistingBundle(downloading, false, 0, false, false, false, false));
+        assertTrue(CapgoUpdater.shouldRetryDownloadForExistingBundle(deleting, false, 0, false, false, false, false));
+        assertTrue(CapgoUpdater.shouldRetryDownloadForExistingBundle(deleted, false, 0, false, false, false, false));
+        assertFalse(
+            CapgoUpdater.shouldRetryDownloadForExistingBundle(
+                downloading,
+                false,
+                CapgoUpdater.MAX_INCOMPLETE_DOWNLOAD_RETRIES,
+                false,
+                false,
+                false,
+                false
+            )
+        );
+        assertTrue(CapgoUpdater.shouldRetryDownloadForExistingBundle(interruptedError, false, 0, false, false, false, false));
+        assertTrue(CapgoUpdater.shouldRetryDownloadForExistingBundle(interruptedError, false, 0, true, false, false, false));
+        assertTrue(CapgoUpdater.shouldRetryDownloadForExistingBundle(interruptedError, false, 0, false, true, false, false));
+        assertFalse(
+            CapgoUpdater.shouldRetryDownloadForExistingBundle(
+                interruptedError,
+                false,
+                CapgoUpdater.MAX_INCOMPLETE_DOWNLOAD_RETRIES,
+                false,
+                true,
+                false,
+                false
+            )
+        );
+        assertTrue(CapgoUpdater.shouldRetryDownloadForExistingBundle(interruptedError, false, 0, true, true, false, false));
+        // A later attempt interrupted after its files landed stays retryable despite an older integrity block,
+        // while an on-disk ERROR row without an interruption marker stays blocked.
+        assertTrue(CapgoUpdater.shouldRetryDownloadForExistingBundle(interruptedError, true, 1, true, true, false, false));
+        assertFalse(CapgoUpdater.shouldRetryDownloadForExistingBundle(interruptedError, true, 1, true, false, false, false));
+    }
+
+    @Test
+    public void testInterruptedDownloadingBundleRetriesDespiteVersionInProgress() throws Exception {
+        try (
+            MockedStatic<Looper> looperMock = mockStatic(Looper.class);
+            MockedConstruction<Handler> ignored = mockConstruction(Handler.class)
+        ) {
+            looperMock.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+
+            final ImmediateThreadCapacitorUpdaterPlugin plugin = new ImmediateThreadCapacitorUpdaterPlugin();
+            plugin.setVersionDownloadInProgressForTesting(true);
+            plugin.setLoggerForTesting(mock(Logger.class));
+
+            final CapgoUpdater updater = new CapgoUpdater(mock(Logger.class));
+            final SharedPreferences prefs = mock(SharedPreferences.class);
+            final SharedPreferences.Editor editor = mock(SharedPreferences.Editor.class, RETURNS_SELF);
+            final Map<String, Boolean> boolStore = new HashMap<>();
+            updater.prefs = prefs;
+            updater.editor = editor;
+            when(prefs.getString(anyString(), nullable(String.class))).thenAnswer((inv) -> inv.getArgument(1));
+            when(prefs.getInt(anyString(), anyInt())).thenAnswer((inv) -> inv.getArgument(1));
+            when(prefs.getBoolean(anyString(), anyBoolean())).thenAnswer((inv) ->
+                boolStore.getOrDefault(inv.getArgument(0), (Boolean) inv.getArgument(1))
+            );
+            when(editor.putBoolean(anyString(), anyBoolean())).thenAnswer((inv) -> {
+                boolStore.put(inv.getArgument(0), inv.getArgument(1));
+                return editor;
+            });
+            when(editor.commit()).thenReturn(true);
+
+            final Field prefsField = CapacitorUpdaterPlugin.class.getDeclaredField("prefs");
+            prefsField.setAccessible(true);
+            prefsField.set(plugin, prefs);
+
+            plugin.implementation = updater;
+            final String bundleId = "downloading-id";
+            updater.markInterruptedDownloadBundle(bundleId);
+
+            final BundleInfo downloading = new BundleInfo(bundleId, "2.0.0", BundleStatus.DOWNLOADING, new Date(), "");
+            final BundleInfo current = new BundleInfo("current-id", "1.0.0", BundleStatus.SUCCESS, new Date(), "abc123");
+
+            assertTrue(plugin.shouldRetryIncompleteDownloadForTesting(downloading, "2.0.0", current));
+
+            final BundleInfo otherDownloading = new BundleInfo("other-id", "2.0.0", BundleStatus.DOWNLOADING, new Date(), "");
+            assertFalse(plugin.shouldRetryIncompleteDownloadForTesting(otherDownloading, "2.0.0", current));
+        }
+    }
+
+    @Test
     public void testRetryingDirectLaunchDownloadReleasesTheLaunch() {
         assertTrue(CapgoUpdater.shouldReleaseLaunchWhileRetrying(false, true, true, false));
     }
@@ -2807,6 +2987,33 @@ public class CapacitorUpdaterUnitTest {
             assertTrue(updater.finalizeResetTransitionCalled);
             assertEquals("1.0.0", updater.finalizeResetTransitionPreviousBundleName);
             assertFalse(updater.finalizeResetTransitionInternal);
+            assertEquals(0, updater.restoreResetStateCalls);
+        }
+    }
+
+    @Test
+    public void testResetToLastSuccessfulBelowNativeFloorFallsBackToBuiltin() throws Exception {
+        try (
+            MockedStatic<Looper> looperMock = mockStatic(Looper.class);
+            MockedConstruction<Handler> ignored = mockConstruction(Handler.class)
+        ) {
+            looperMock.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+
+            final ReloadBypassCapacitorUpdaterPlugin plugin = new ReloadBypassCapacitorUpdaterPlugin();
+            final ResetTrackingCapgoUpdater updater = new ResetTrackingCapgoUpdater();
+            // A native upgrade to 2.0.0 left a 1.5.0 last successful bundle behind.
+            updater.versionBuild = "2.0.0";
+            updater.fallbackBundle = new BundleInfo("fallback-id", "1.5.0", BundleStatus.SUCCESS, new Date(), "fallback");
+
+            plugin.implementation = updater;
+            plugin.setLoggerForTesting(mock(Logger.class));
+
+            final boolean result = invokePrivateResetMethod(plugin, true, false);
+
+            assertTrue(result);
+            assertEquals(0, updater.setCalls);
+            assertTrue(updater.prepareResetStateForTransitionCalled);
+            assertTrue(updater.finalizeResetTransitionCalled);
             assertEquals(0, updater.restoreResetStateCalls);
         }
     }
@@ -8419,7 +8626,39 @@ public class CapacitorUpdaterUnitTest {
             final JSObject updatePayload = plugin.getNotifiedEventPayload("updateAvailable");
             final JSONObject updateBundle = updatePayload.getJSONObject("bundle");
             assertEquals(BundleInfo.ID_BUILTIN, updateBundle.getString("id"));
+            // The app applies onlyDownload updates itself, so the event waits for a listener that attaches later.
+            assertTrue(plugin.hasRetainedEvent("updateAvailable"));
             assertFalse(plugin.hasNotifiedEvent("noNeedUpdate"));
+        }
+    }
+
+    @Test
+    public void testFreshDownloadUpdateAvailableIsRetainedOnlyInOnlyDownloadMode() {
+        try (
+            MockedStatic<Looper> looperMock = mockStatic(Looper.class);
+            MockedConstruction<Handler> ignored = mockConstruction(Handler.class)
+        ) {
+            looperMock.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+            final Map<String, Object> res = new HashMap<>();
+            res.put("version", "1.2.3");
+
+            // The app applies onlyDownload bundles itself, so a fresh download must reach a listener that attaches later.
+            final TestableCapacitorUpdaterPlugin onlyDownload = new TestableCapacitorUpdaterPlugin();
+            onlyDownload.setAutoUpdateModeForTesting("onlyDownload");
+            onlyDownload.emitCoreEvent("updateAvailable", res);
+            onlyDownload.emitCoreEvent("downloadComplete", res);
+            assertTrue(onlyDownload.hasRetainedEvent("updateAvailable"));
+            assertEquals("1.2.3", onlyDownload.getNotifiedEventPayload("updateAvailable").getString("version"));
+            assertTrue(onlyDownload.hasNotifiedEvent("downloadComplete"));
+            assertFalse(onlyDownload.hasRetainedEvent("downloadComplete"));
+
+            for (final String mode : new String[] { "atBackground", "always", "off" }) {
+                final TestableCapacitorUpdaterPlugin control = new TestableCapacitorUpdaterPlugin();
+                control.setAutoUpdateModeForTesting(mode);
+                control.emitCoreEvent("updateAvailable", res);
+                assertTrue(mode + " still notifies", control.hasNotifiedEvent("updateAvailable"));
+                assertFalse(mode + " queues the bundle itself", control.hasRetainedEvent("updateAvailable"));
+            }
         }
     }
 
@@ -8471,6 +8710,8 @@ public class CapacitorUpdaterUnitTest {
             invokeBackgroundDownload(plugin);
 
             assertTrue(plugin.hasNotifiedEvent("noNeedUpdate"));
+            // Retained like updateAvailable and appReady, so a listener attached after the check still sees it.
+            assertTrue(plugin.hasRetainedEvent("noNeedUpdate"));
             assertTrue(plugin.hasNotifiedEvent("updateCheckResult"));
             JSObject payload = plugin.getNotifiedEventPayload("updateCheckResult");
             assertNotNull(payload);
@@ -8548,9 +8789,8 @@ public class CapacitorUpdaterUnitTest {
             invokeBackgroundDownload(plugin);
 
             assertTrue(plugin.hasNotifiedEvent("breakingAvailable"));
-            assertTrue(plugin.hasNotifiedEvent("majorAvailable"));
+            assertFalse(plugin.hasNotifiedEvent("majorAvailable"));
             assertEquals("1.0.17", plugin.getNotifiedEventPayload("breakingAvailable").getString("version"));
-            assertEquals("1.0.17", plugin.getNotifiedEventPayload("majorAvailable").getString("version"));
             assertTrue(plugin.hasNotifiedEvent("downloadFailed"));
             assertTrue(updater.downloadFailStatsCalled);
         }
@@ -8573,9 +8813,8 @@ public class CapacitorUpdaterUnitTest {
             plugin.getLatest(call);
 
             assertTrue(plugin.hasNotifiedEvent("breakingAvailable"));
-            assertTrue(plugin.hasNotifiedEvent("majorAvailable"));
+            assertFalse(plugin.hasNotifiedEvent("majorAvailable"));
             assertEquals("1.0.17", plugin.getNotifiedEventPayload("breakingAvailable").getString("version"));
-            assertEquals("1.0.17", plugin.getNotifiedEventPayload("majorAvailable").getString("version"));
             verify(call).reject("store_update_required");
         }
     }
@@ -8613,7 +8852,7 @@ public class CapacitorUpdaterUnitTest {
     }
 
     @Test
-    public void testEveryEventIsForwardedToUpdaterEvent() {
+    public void testEveryEventIsDeliveredOnlyAsUpdaterEvent() {
         try (
             MockedStatic<com.getcapacitor.Logger> ignored = mockStatic(com.getcapacitor.Logger.class);
             MockedStatic<Looper> looperMock = mockStatic(Looper.class);
@@ -8624,16 +8863,22 @@ public class CapacitorUpdaterUnitTest {
             PluginCall listener = mock(PluginCall.class);
             when(listener.getString("eventName")).thenReturn(CapacitorUpdaterPlugin.UPDATER_EVENT);
             plugin.addListener(listener);
+            // Per-event listeners were removed in 9.0.0: nothing is emitted under the legacy name.
+            PluginCall legacyListener = mock(PluginCall.class);
+            when(legacyListener.getString("eventName")).thenReturn("download");
+            plugin.addListener(legacyListener);
 
             JSObject data = new JSObject();
             data.put("percent", 10);
             plugin.notifyListeners("download", data, false);
-            plugin.notifyListeners("majorAvailable", new JSObject(), false);
+            plugin.notifyListeners("appReloaded", new JSObject());
 
             ArgumentCaptor<JSObject> captor = ArgumentCaptor.forClass(JSObject.class);
-            verify(listener, times(1)).resolve(captor.capture());
-            assertEquals("download", captor.getValue().getString("type"));
-            assertEquals(10, captor.getValue().getJSObject("data").getInteger("percent").intValue());
+            verify(listener, times(2)).resolve(captor.capture());
+            assertEquals("download", captor.getAllValues().get(0).getString("type"));
+            assertEquals(10, captor.getAllValues().get(0).getJSObject("data").getInteger("percent").intValue());
+            assertEquals("appReloaded", captor.getAllValues().get(1).getString("type"));
+            verify(legacyListener, never()).resolve(any(JSObject.class));
         }
     }
 
@@ -8662,7 +8907,7 @@ public class CapacitorUpdaterUnitTest {
     }
 
     @Test
-    public void testRetainedEventReplayIsNotForwardedTwice() {
+    public void testRetainedEventReplayIsDeliveredOnce() {
         try (
             MockedStatic<com.getcapacitor.Logger> ignored = mockStatic(com.getcapacitor.Logger.class);
             MockedStatic<Looper> looperMock = mockStatic(Looper.class);
@@ -8671,17 +8916,27 @@ public class CapacitorUpdaterUnitTest {
             looperMock.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
             CapacitorUpdaterPlugin plugin = new CapacitorUpdaterPlugin();
             plugin.notifyListeners("set", new JSObject(), true);
-
-            PluginCall updaterListener = mock(PluginCall.class);
-            when(updaterListener.getString("eventName")).thenReturn(CapacitorUpdaterPlugin.UPDATER_EVENT);
-            plugin.addListener(updaterListener);
+            plugin.notifyListeners("appReady", new JSObject(), true);
 
             PluginCall setListener = mock(PluginCall.class);
             when(setListener.getString("eventName")).thenReturn("set");
             plugin.addListener(setListener);
 
-            verify(updaterListener, times(1)).resolve(any(JSObject.class));
-            verify(setListener, times(1)).resolve(any(JSObject.class));
+            PluginCall updaterListener = mock(PluginCall.class);
+            when(updaterListener.getString("eventName")).thenReturn(CapacitorUpdaterPlugin.UPDATER_EVENT);
+            plugin.addListener(updaterListener);
+
+            PluginCall lateUpdaterListener = mock(PluginCall.class);
+            when(lateUpdaterListener.getString("eventName")).thenReturn(CapacitorUpdaterPlugin.UPDATER_EVENT);
+            plugin.addListener(lateUpdaterListener);
+
+            ArgumentCaptor<JSObject> captor = ArgumentCaptor.forClass(JSObject.class);
+            verify(updaterListener, times(2)).resolve(captor.capture());
+            assertEquals("set", captor.getAllValues().get(0).getString("type"));
+            assertEquals("appReady", captor.getAllValues().get(1).getString("type"));
+            // Replay consumed the retained events: neither a later listener nor a legacy name gets them again.
+            verify(lateUpdaterListener, never()).resolve(any(JSObject.class));
+            verify(setListener, never()).resolve(any(JSObject.class));
         }
     }
 
@@ -12960,7 +13215,7 @@ public class CapacitorUpdaterUnitTest {
         Arrays.fill(cipherBytes, (byte) 7);
         Files.write(file.toPath(), cipherBytes);
         try {
-            CryptoCipher.decryptFile(file, "not-a-public-key", "aXY=:c2Vzc2lvbg==");
+            CryptoCipher.decryptFile(file, "not-a-public-key", "aXY=:c2Vzc2lvbg==", CryptoCipher.calcChecksum(file));
             fail("an unusable public key must not leave the bundle encrypted silently");
         } catch (IOException e) {
             assertTrue(e.getMessage().contains("AES file decryption failed"));

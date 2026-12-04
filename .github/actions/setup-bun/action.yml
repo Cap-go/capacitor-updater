@@ -1,12 +1,12 @@
 name: Setup Bun
 description: Install cached Bun and optionally install Bun dependencies.
 inputs:
+  setup-node:
+    description: Install Node.js for build tools. Disable for prebuilt Bun-only runners.
+    default: 'true'
   bun-version:
     description: Bun version to install.
     default: 1.4.2
-  setup-node:
-    description: Install Node.js for build tools that require it.
-    default: 'true'
   dependency-cache-key:
     description: Cache key for dependency directories.
     default: ''

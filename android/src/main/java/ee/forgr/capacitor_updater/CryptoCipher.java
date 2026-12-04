@@ -143,12 +143,43 @@ public class CryptoCipher {
         return sessionKeyParts.length == 2 && !sessionKeyParts[0].isEmpty() && !sessionKeyParts[1].isEmpty();
     }
 
-    public static void decryptFile(final File file, final String publicKey, final String ivSessionKey) throws IOException {
+    /**
+     * Decrypts {@code file} in place. {@code expectedCiphertextSha256} is the SHA-256 of the encrypted bytes taken from
+     * the signed checksum ({@link BundleChecksum#ciphertext}): the file is hashed and rejected before any AES work when
+     * it does not match, so tampered ciphertext never reaches the cipher.
+     */
+    public static void decryptFile(
+        final File file,
+        final String publicKey,
+        final String ivSessionKey,
+        final String expectedCiphertextSha256
+    ) throws IOException {
         if (publicKey.isEmpty() || !isValidSessionKey(ivSessionKey)) {
             if (logger != null) logger.info("Encryption not set, no public key or session, ignored");
             return;
         }
-        new DecryptionSession(publicKey, ivSessionKey).decryptFile(file);
+        new DecryptionSession(publicKey, ivSessionKey).decryptFile(file, expectedCiphertextSha256);
+    }
+
+    static final String CIPHERTEXT_CHECKSUM_MISMATCH = "Checksum verification failed: encrypted bytes do not match the signed checksum";
+
+    /** Rejects {@code file} unless its SHA-256 equals the signed ciphertext checksum. Runs before decryption. */
+    static void verifyCiphertextChecksum(final File file, final String expectedCiphertextSha256) throws IOException {
+        if (!isSha256Hex(expectedCiphertextSha256)) {
+            throw new IOException("Encrypted bundle has no signed ciphertext checksum. Re-upload the bundle with a current Capgo CLI.");
+        }
+        final String actual = calcChecksumOrThrow(file);
+        if (!expectedCiphertextSha256.equalsIgnoreCase(actual)) {
+            if (logger != null) {
+                logger.error("Encrypted file checksum mismatch, refusing to decrypt");
+                logger.debug("Expected: " + expectedCiphertextSha256 + ", Got: " + actual);
+            }
+            throw new IOException(CIPHERTEXT_CHECKSUM_MISMATCH);
+        }
+    }
+
+    static boolean isSha256Hex(final String value) {
+        return value != null && value.length() == 64 && value.matches("^[0-9a-fA-F]+$");
     }
 
     // A manifest shares key setup, while each file still creates its own CBC cipher.
@@ -185,11 +216,13 @@ public class CryptoCipher {
             return publicKey != null && !publicKey.isEmpty();
         }
 
-        void decryptFile(File file) throws IOException {
+        void decryptFile(File file, String expectedCiphertextSha256) throws IOException {
             if (!isEncrypted()) {
                 if (logger != null) logger.info("Encryption not set, no public key or session, ignored");
                 return;
             }
+            // Authenticate the encrypted bytes first: CBC padding is only ever checked on signed ciphertext.
+            verifyCiphertextChecksum(file, expectedCiphertextSha256);
             PreparedKey key = key();
             decryptAesFile(file, key.key, key.iv);
         }
@@ -311,36 +344,44 @@ public class CryptoCipher {
         return data;
     }
 
-    public static String decryptChecksum(String checksum, String publicKey) throws IOException {
+    /** Plaintext and ciphertext SHA-256 digests recovered from a signed bundle checksum, as lowercase hex. */
+    public static final class BundleChecksum {
+
+        /** SHA-256 of the decrypted bundle or file, the value compared after decryption. */
+        public final String plain;
+        /** SHA-256 of the encrypted bytes as served, checked before decryption. {@code null} without a public key. */
+        public final String ciphertext;
+
+        BundleChecksum(final String plain, final String ciphertext) {
+            this.plain = plain;
+            this.ciphertext = ciphertext;
+        }
+    }
+
+    /** Size of the signed checksum payload: SHA-256 of the plaintext followed by SHA-256 of the ciphertext. */
+    static final int SIGNED_CHECKSUM_PAYLOAD_BYTES = 64;
+
+    /**
+     * Decrypts the RSA encrypted bundle checksum. Since 9.0.0 the signed payload is 64 bytes: the SHA-256 of the
+     * plaintext followed by the SHA-256 of the encrypted bytes (Capgo CLI "V4" checksum). Returns {@code checksum}
+     * as the plain digest when no public key is configured. Throws for anything that is not an even-length hex
+     * string of 256 bytes signed with the matching private key, and for the 32-byte payload of older CLIs.
+     */
+    public static BundleChecksum decryptBundleChecksum(String checksum, String publicKey) throws IOException {
         if (publicKey.isEmpty()) {
             logger.error("No encryption set (public key) ignored");
-            return checksum;
+            return new BundleChecksum(checksum, null);
         }
         try {
-            // TODO: remove this in a month or two
-            // Determine if input is hex or base64 encoded
-            // Hex strings only contain 0-9 and a-f, while base64 contains other characters
-            byte[] checksumBytes;
-            String detectedFormat;
-            if (checksum.matches("^[0-9a-fA-F]+$")) {
-                // Hex encoded (new format from CLI for plugin versions >= 5.30.0, 6.30.0, 7.30.0)
-                checksumBytes = hexStringToByteArray(checksum);
-                detectedFormat = "hex";
-            } else {
-                // TODO: remove backwards compatibility
-                // Base64 encoded (old format for backwards compatibility)
-                checksumBytes = Base64.decode(checksum, Base64.DEFAULT);
-                detectedFormat = "base64";
+            // The encrypted checksum is hex encoded. The base64 format of CLI uploads made for plugin
+            // versions older than 5.30.0 / 6.30.0 / 7.30.0 is no longer accepted since 9.0.0.
+            // An odd length is rejected too: hexStringToByteArray would read past the last digit.
+            if (checksum.length() % 2 != 0 || !checksum.matches("^[0-9a-fA-F]+$")) {
+                logger.error("Cannot decode checksum as hex. Re-upload the bundle with a current Capgo CLI.");
+                throw new IOException("Bundle checksum is not hex encoded. Re-upload the bundle with a current Capgo CLI.");
             }
-            logger.debug(
-                "Received checksum format: " +
-                    detectedFormat +
-                    " (length: " +
-                    checksum.length() +
-                    " chars, " +
-                    checksumBytes.length +
-                    " bytes)"
-            );
+            final byte[] checksumBytes = hexStringToByteArray(checksum);
+            logger.debug("Received checksum format: hex (length: " + checksum.length() + " chars, " + checksumBytes.length + " bytes)");
 
             // RSA-2048 encrypted data must be exactly 256 bytes
             // If the checksum is not 256 bytes, the bundle was not encrypted properly
@@ -355,36 +396,19 @@ public class CryptoCipher {
 
             PublicKey pKey = CryptoCipher.stringToPublicKey(publicKey);
             byte[] decryptedChecksum = CryptoCipher.decryptRSA(checksumBytes, pKey);
-            // Return as hex string to match calcChecksum output format
-            StringBuilder hexString = new StringBuilder();
-            for (byte b : decryptedChecksum) {
-                String hex = Integer.toHexString(0xff & b);
-                if (hex.length() == 1) hexString.append('0');
-                hexString.append(hex);
+            if (decryptedChecksum == null || decryptedChecksum.length != SIGNED_CHECKSUM_PAYLOAD_BYTES) {
+                int size = decryptedChecksum == null ? 0 : decryptedChecksum.length;
+                logger.error("Signed checksum has no ciphertext digest. Re-upload the bundle with a Capgo CLI that supports updater 9.");
+                logger.debug("Decrypted checksum bytes: " + size + ", expected: " + SIGNED_CHECKSUM_PAYLOAD_BYTES);
+                throw new IOException(
+                    "Bundle checksum has no signed ciphertext digest (" +
+                        size +
+                        " bytes). Re-upload the bundle with a Capgo CLI that supports updater 9."
+                );
             }
-            String result = hexString.toString();
-
-            // Detect checksum algorithm based on length
-            String detectedAlgorithm;
-            if (decryptedChecksum.length == 32) {
-                detectedAlgorithm = "SHA-256";
-            } else if (decryptedChecksum.length == 4) {
-                detectedAlgorithm = "CRC32 (deprecated)";
-                logger.error("CRC32 checksum detected - deprecated algorithm");
-            } else {
-                detectedAlgorithm = "unknown (" + decryptedChecksum.length + " bytes)";
-                logger.error("Unknown checksum algorithm detected");
-                logger.debug("Byte count: " + decryptedChecksum.length + ", Expected: 32 (SHA-256)");
-            }
-            logger.debug(
-                "Decrypted checksum: " +
-                    detectedAlgorithm +
-                    " hex format (length: " +
-                    result.length() +
-                    " chars, " +
-                    decryptedChecksum.length +
-                    " bytes)"
-            );
+            final String hex = bytesToHex(decryptedChecksum);
+            final BundleChecksum result = new BundleChecksum(hex.substring(0, 64), hex.substring(64));
+            logger.debug("Decrypted checksum: SHA-256 of plaintext and ciphertext (64 bytes)");
             return result;
         } catch (GeneralSecurityException e) {
             logger.error("Checksum decryption failed");
@@ -394,9 +418,26 @@ public class CryptoCipher {
     }
 
     /**
+     * Returns the SHA-256 of the plaintext from the signed bundle checksum, or {@code checksum} unchanged when no
+     * public key is configured. See {@link #decryptBundleChecksum(String, String)}.
+     */
+    public static String decryptChecksum(String checksum, String publicKey) throws IOException {
+        return decryptBundleChecksum(checksum, publicKey).plain;
+    }
+
+    private static String bytesToHex(final byte[] bytes) {
+        StringBuilder hexString = new StringBuilder(bytes.length * 2);
+        for (byte b : bytes) {
+            String hex = Integer.toHexString(0xff & b);
+            if (hex.length() == 1) hexString.append('0');
+            hexString.append(hex);
+        }
+        return hexString.toString();
+    }
+
+    /**
      * Detect checksum algorithm based on hex string length.
-     * SHA-256 = 64 hex chars (32 bytes)
-     * CRC32 = 8 hex chars (4 bytes)
+     * SHA-256 = 64 hex chars (32 bytes). It is the only supported algorithm.
      */
     public static String detectChecksumAlgorithm(String hexChecksum) {
         if (hexChecksum == null || hexChecksum.isEmpty()) {
@@ -405,22 +446,18 @@ public class CryptoCipher {
         int len = hexChecksum.length();
         if (len == 64) {
             return "SHA-256";
-        } else if (len == 8) {
-            return "CRC32 (deprecated)";
         } else {
             return "unknown (" + len + " hex chars)";
         }
     }
 
     /**
-     * Log checksum info and warn if deprecated algorithm detected.
+     * Log checksum info and warn if the checksum is not SHA-256.
      */
     public static void logChecksumInfo(String label, String hexChecksum) {
         String algorithm = detectChecksumAlgorithm(hexChecksum);
         logger.debug(label + ": " + algorithm + " hex format (length: " + hexChecksum.length() + " chars)");
-        if (algorithm.contains("CRC32")) {
-            logger.error("CRC32 checksum detected - deprecated algorithm");
-        } else if (algorithm.contains("unknown")) {
+        if (algorithm.contains("unknown")) {
             logger.error("Unknown checksum algorithm detected");
             logger.debug("Char count: " + hexChecksum.length() + ", Expected: 64 (SHA-256)");
         }

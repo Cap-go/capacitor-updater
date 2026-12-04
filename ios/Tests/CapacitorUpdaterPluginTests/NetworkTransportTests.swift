@@ -482,6 +482,7 @@ final class NetworkTransportTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: target), body)
     }
 
+    /// Verifies recovery and exact installed content after two dropped connections, allowing internal URLSession retries.
     func testManifestRetriesDroppedConnections() throws {
         let body = Data("<html>reconnected \(UUID().uuidString)</html>".utf8)
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -518,6 +519,7 @@ final class NetworkTransportTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: target), body)
     }
 
+    /// Verifies the resumed offset and assembled content while allowing URLSession's internal request retries.
     func testManifestResumesInterruptedTransferInsteadOfRestarting() throws {
         var body = Data()
         for index in 0..<4096 {
@@ -587,8 +589,9 @@ final class NetworkTransportTests: XCTestCase {
         let didReceiveChunkBeforeDrop = receivedChunkBeforeDrop
         lock.unlock()
         XCTAssertTrue(didReceiveChunkBeforeDrop, "fixture disconnected before the client received a partial download")
-        XCTAssertEqual(attemptCount, 2)
-        // The retry continued the interrupted transfer rather than fetching from byte 0.
+        // URLSession can retry a request internally, so the wire count is not the plugin retry count.
+        XCTAssertGreaterThanOrEqual(attemptCount, 2)
+        // The final retry continued the interrupted transfer rather than fetching from byte 0.
         let start = Int(range?.dropFirst("bytes=".count).split(separator: "-").first ?? "") ?? 0
         XCTAssertGreaterThan(start, 0, "retry did not resume: \(range ?? "no Range header")")
         let target = try updater.getBundleDirectory(id: installed.getId()).appendingPathComponent("app.js")
@@ -792,6 +795,7 @@ final class NetworkTransportTests: XCTestCase {
     func testPerformRequestWrapsTransportErrors() throws {
         let port = server.baseURL.port
         server.stop()
+        server.drain(timeout: 0.5)
         var request = URLRequest(url: try XCTUnwrap(URL(string: "http://127.0.0.1:\(port ?? 1)/closed")))
         request.timeoutInterval = 5
 
@@ -805,16 +809,16 @@ final class NetworkTransportTests: XCTestCase {
 
     func testPerformRequestClassifiesURLSessionTimeouts() {
         server.respond { _ in
-            Thread.sleep(forTimeInterval: 3)
+            Thread.sleep(forTimeInterval: 2)
             return .init(status: 200, body: Data("late".utf8))
         }
         var slowRequest = request("slow")
-        slowRequest.timeoutInterval = 1
+        slowRequest.timeoutInterval = 0.2
 
         let result = makeUpdater().performRequest(slowRequest, label: "test")
 
         XCTAssertTrue(result.timedOut, "a wrapped NSURLErrorTimedOut must be reported as a timeout")
-        XCTAssertNotNil(result.error)
+        XCTAssertNotNil(result.error, "a timed-out request must still carry its error")
     }
 
     func testPerformDownloadRequestMovesBodyToTemporaryFile() throws {
@@ -871,7 +875,11 @@ final class NetworkTransportTests: XCTestCase {
 
         let lock = NSLock()
         var samples: [(Int64, Int64)] = []
-        let result = makeUpdater().performDownloadRequest(request("missing.zip"), label: "test") { received, expected in
+        var errorRequest = request("missing.zip")
+        errorRequest.timeoutInterval = 30
+        let updater = makeUpdater()
+        updater.timeout = 30
+        let result = updater.performDownloadRequest(errorRequest, label: "test") { received, expected in
             lock.lock()
             samples.append((received, expected))
             lock.unlock()
@@ -955,7 +963,8 @@ final class NetworkTransportTests: XCTestCase {
         let flowLock = NSLock()
         var resumeBody = false
         server.respond { _ in
-            var response = LoopbackHTTPServer.Response(status: 206, body: tail, chunkSize: 5_000, chunkDelay: 0.02)
+            var response = LoopbackHTTPServer.Response(status: 206, body: tail, chunkSize: 5_000, chunkDelay: 0.01)
+            response.waitBeforeContinuingBodyTimeout = 8
             response.waitBeforeContinuingBody = {
                 flowLock.lock()
                 let go = resumeBody
@@ -966,13 +975,16 @@ final class NetworkTransportTests: XCTestCase {
         }
         var rangeRequest = request("partial.zip")
         rangeRequest.setValue("bytes=10-", forHTTPHeaderField: "Range")
+        rangeRequest.timeoutInterval = 45
 
+        let updater = makeUpdater()
+        updater.timeout = 45
         let sampleLock = NSLock()
         var partialSamples: [(Int64, Int64)] = []
-        let result = makeUpdater().performDownloadRequest(rangeRequest, label: "test") { received, expected in
+        let result = updater.performDownloadRequest(rangeRequest, label: "test") { received, expected in
             sampleLock.lock()
             partialSamples.append((received, expected))
-            if received > 10 {
+            if received > 0 {
                 flowLock.lock()
                 resumeBody = true
                 flowLock.unlock()
@@ -982,6 +994,7 @@ final class NetworkTransportTests: XCTestCase {
         if let fileURL = result.fileURL {
             try? FileManager.default.removeItem(at: fileURL)
         }
+        releaseUpdater(updater)
 
         XCTAssertEqual(result.response?.statusCode, 206)
         XCTAssertEqual(server.requests.first?.headers["range"], "bytes=10-")
@@ -998,7 +1011,10 @@ final class NetworkTransportTests: XCTestCase {
 
         server.respond { _ in .init(status: 200, body: tail, chunkSize: 50_000, chunkDelay: 0.01) }
         var fullSamples: [(Int64, Int64)] = []
-        let fullResult = makeUpdater().performDownloadRequest(rangeRequest, label: "test") { received, expected in
+        let fullUpdater = makeUpdater()
+        fullUpdater.timeout = 45
+        rangeRequest.timeoutInterval = 45
+        let fullResult = fullUpdater.performDownloadRequest(rangeRequest, label: "test") { received, expected in
             sampleLock.lock()
             fullSamples.append((received, expected))
             sampleLock.unlock()
@@ -1006,6 +1022,7 @@ final class NetworkTransportTests: XCTestCase {
         if let fileURL = fullResult.fileURL {
             try? FileManager.default.removeItem(at: fileURL)
         }
+        releaseUpdater(fullUpdater)
         XCTAssertFalse(fullSamples.isEmpty)
         if let lastFull = fullSamples.last {
             XCTAssertEqual(lastFull.1, Int64(tail.count))

@@ -92,6 +92,8 @@ public class CapgoUpdater {
     private static final String TEMP_UNZIP_PREFIX = "capgo_unzip_";
     static final String MANIFEST_STAGING_PREFIX = "capgo_manifest_";
     static final String MANIFEST_DEST_SUFFIX = "_manifest_dest";
+    /** ZIP archive name (under documentsDir) a background download renames its temp file to before unzip. */
+    static final String ZIP_DEST_SUFFIX = "_zip_dest";
     private static final String LEGACY_MANIFEST_STAGING_FOLDER_PATTERN = "^[0-9A-Za-z]{10}$";
     private static final long DELETE_PACE_MS = 75L;
     private static final Object deleteLock = new Object();
@@ -152,8 +154,9 @@ public class CapgoUpdater {
     public String publicKey = "";
     public String deviceID = "";
     public int timeout = 20000;
-    /** Refuse bundles whose version is below the native app version (versionBuild). Config builtinMinimum, default false. */
-    public volatile boolean builtinMinimum = false;
+    /** Refuse bundles whose version is below the native app version (versionBuild). Config builtinMinimum, default true. */
+    public volatile boolean builtinMinimum = true;
+    private String lastVersionFloorRejection;
     /**
      * Require https for every URL the updater downloads from. Config httpsOnly, default true. Mirrors
      * DownloadService.httpsOnly (the OkHttp interceptor); this field gates URLs before any network IO.
@@ -468,6 +471,451 @@ public class CapgoUpdater {
         return !observedByThisProcess;
     }
 
+    /** Retries for interrupted downloads only. Checksum/signature blocks use {@link #markIntegrityBlockedVersion}. */
+    public static final int MAX_INCOMPLETE_DOWNLOAD_RETRIES = 3;
+    private static final String INCOMPLETE_RETRY_COUNT_PREFIX = "capgo_incomplete_retry_count_";
+    private static final String INCOMPLETE_FAIL_REPORTED_PREFIX = "capgo_incomplete_fail_reported_";
+    private static final String INTEGRITY_BLOCKED_VERSION_PREFIX = "capgo_integrity_blocked_version_";
+    private static final String INTERRUPTED_DOWNLOAD_BUNDLE_PREFIX = "capgo_interrupted_download_bundle_";
+    private static final String INCOMPLETE_RETRY_RESERVATION_PREFIX = "capgo_incomplete_retry_reserved_";
+
+    /** Preview sessions keep their own retry budget, reservation and integrity block (same scope as the block). */
+    private String retryScopedVersion(final String version) {
+        return (Boolean.TRUE.equals(this.previewSession) ? "preview:" : "") + version;
+    }
+
+    int incompleteDownloadRetryCount(final String version) {
+        if (this.prefs == null || version == null || version.isEmpty()) {
+            return 0;
+        }
+        return Math.max(0, this.prefs.getInt(INCOMPLETE_RETRY_COUNT_PREFIX + this.retryScopedVersion(version), 0));
+    }
+
+    void incrementIncompleteDownloadRetryCount(final String version) {
+        if (this.editor == null || version == null || version.isEmpty()) {
+            return;
+        }
+        final int next = this.incompleteDownloadRetryCount(version) + 1;
+        this.editor.putInt(INCOMPLETE_RETRY_COUNT_PREFIX + this.retryScopedVersion(version), next);
+        this.editor.commit();
+    }
+
+    void resetIncompleteDownloadRetryCount(final String version) {
+        if (this.editor == null || version == null || version.isEmpty()) {
+            return;
+        }
+        this.editor.remove(INCOMPLETE_RETRY_COUNT_PREFIX + this.retryScopedVersion(version));
+        this.editor.remove(INCOMPLETE_RETRY_RESERVATION_PREFIX + this.retryScopedVersion(version));
+        this.editor.remove(RETRY_CHARGE_PENDING_PREFIX + this.retryScopedVersion(version));
+        this.editor.remove(this.integrityBlockedVersionKey(version));
+        this.editor.commit();
+    }
+
+    /**
+     * Persist that the next download of {@code version} replaces a failed or interrupted attempt, before the
+     * old record is deleted. The reservation survives process death, so the replacement is still charged.
+     */
+    void reserveIncompleteDownloadRetry(final String version) {
+        if (this.editor == null || version == null || version.isEmpty()) {
+            return;
+        }
+        this.editor.putBoolean(INCOMPLETE_RETRY_RESERVATION_PREFIX + this.retryScopedVersion(version), true);
+        this.editor.commit();
+    }
+
+    boolean hasIncompleteDownloadRetryReservation(final String version) {
+        return (
+            this.prefs != null &&
+            version != null &&
+            !version.isEmpty() &&
+            this.prefs.getBoolean(INCOMPLETE_RETRY_RESERVATION_PREFIX + this.retryScopedVersion(version), false)
+        );
+    }
+
+    /**
+     * Charge one retry slot before a replacement download starts. Returns whether a slot was charged so the
+     * caller can settle it with {@link #settleIncompleteDownloadRetry} once it knows whether work started.
+     */
+    static final int RETRY_NOT_CHARGED = 0;
+    static final int RETRY_CHARGED = 1;
+    /** The retry cap was reached (for example by a concurrent charge): the replacement must not start. */
+    static final int RETRY_REFUSED = 2;
+    private static final Object RETRY_ACCOUNTING_LOCK = new Object();
+    /**
+     * Pending charge of a version: "" until the charging thread enqueues its attempt, then that attempt's bundle id.
+     * Only the worker of that attempt can retire (or refund) it, never another same-version attempt.
+     */
+    private static final String RETRY_CHARGE_PENDING_PREFIX = "capgo_incomplete_retry_charge_attempt_";
+    /** Scoped version charged on this thread and not yet bound to the attempt this thread enqueues. */
+    private static final ThreadLocal<String> CHARGE_AWAITING_ATTEMPT = new ThreadLocal<>();
+
+    /**
+     * Same minimum free-space admission {@link DownloadService} applies before a ZIP request (twice the 50MB estimate),
+     * so a retry is not charged for a worker that would refuse to start.
+     */
+    boolean hasDiskSpaceForZipDownload() {
+        // getUsableSpace() is 0 for a missing path: unknown space is admitted and the worker still checks it.
+        if (this.documentsDir == null || !this.documentsDir.exists()) {
+            return true;
+        }
+        return this.documentsDir.getUsableSpace() >= DownloadService.MIN_ZIP_FREE_BYTES;
+    }
+
+    int chargeIncompleteDownloadRetry(final String version, final boolean admittedRetry) {
+        if (version == null || version.isEmpty()) {
+            return RETRY_NOT_CHARGED;
+        }
+        synchronized (RETRY_ACCOUNTING_LOCK) {
+            if (!admittedRetry && !this.hasIncompleteDownloadRetryReservation(version)) {
+                return RETRY_NOT_CHARGED;
+            }
+            // Check and charge in one step so concurrent plugin/headless checks cannot exceed the cap.
+            if (this.incompleteDownloadRetryCount(version) >= MAX_INCOMPLETE_DOWNLOAD_RETRIES) {
+                return RETRY_REFUSED;
+            }
+            this.incrementIncompleteDownloadRetryCount(version);
+            // The charge consumes the reservation; settling a not-started attempt restores it.
+            if (this.editor != null) {
+                this.editor.remove(INCOMPLETE_RETRY_RESERVATION_PREFIX + this.retryScopedVersion(version));
+                this.editor.commit();
+            }
+            // Remember the charge until the attempt's worker reports: a confirmed pre-request refusal refunds it once.
+            // It is bound to the attempt this thread enqueues next (bindChargedRetryAttempt).
+            if (this.editor != null) {
+                this.editor.putString(RETRY_CHARGE_PENDING_PREFIX + this.retryScopedVersion(version), "");
+                this.editor.commit();
+            }
+            CHARGE_AWAITING_ATTEMPT.set(this.retryScopedVersion(version));
+            return RETRY_CHARGED;
+        }
+    }
+
+    /**
+     * Ends the pending charge of the version's attempt once its worker reported. {@code refund} is true only for a
+     * confirmed pre-request refusal (no byte requested): the slot is returned and the reservation restored, once.
+     * Any other outcome keeps the charge.
+     */
+    void retireChargedRetryAttempt(final String version, final String attemptId, final boolean refund) {
+        if (this.editor == null || this.prefs == null || version == null || version.isEmpty() || attemptId == null) {
+            return;
+        }
+        synchronized (RETRY_ACCOUNTING_LOCK) {
+            final String pendingKey = RETRY_CHARGE_PENDING_PREFIX + this.retryScopedVersion(version);
+            if (attemptId.isEmpty() || !attemptId.equals(this.pendingRetryChargeAttempt(version))) {
+                // Not the charged attempt (another same-version download): its outcome does not settle the charge.
+                return;
+            }
+            this.editor.remove(pendingKey);
+            if (refund) {
+                final int refunded = Math.max(0, this.incompleteDownloadRetryCount(version) - 1);
+                if (refunded == 0) {
+                    this.editor.remove(INCOMPLETE_RETRY_COUNT_PREFIX + this.retryScopedVersion(version));
+                } else {
+                    this.editor.putInt(INCOMPLETE_RETRY_COUNT_PREFIX + this.retryScopedVersion(version), refunded);
+                }
+                this.editor.putBoolean(INCOMPLETE_RETRY_RESERVATION_PREFIX + this.retryScopedVersion(version), true);
+            }
+            this.editor.commit();
+        }
+    }
+
+    boolean hasPendingRetryCharge(final String version) {
+        return this.pendingRetryChargeAttempt(version) != null;
+    }
+
+    /** The attempt id bound to the version's pending charge ("" while unbound), or null when none is pending. */
+    String pendingRetryChargeAttempt(final String version) {
+        if (this.prefs == null || version == null || version.isEmpty()) {
+            return null;
+        }
+        try {
+            return this.prefs.getString(RETRY_CHARGE_PENDING_PREFIX + this.retryScopedVersion(version), null);
+        } catch (final ClassCastException e) {
+            return null;
+        }
+    }
+
+    /**
+     * Binds the charge taken on this thread to the attempt it is enqueuing, before the attempt's observer exists.
+     * Attempts enqueued from other threads (for example a manual download of the same version) stay unbound.
+     */
+    void bindChargedRetryAttempt(final String version, final String attemptId) {
+        final String awaiting = CHARGE_AWAITING_ATTEMPT.get();
+        if (awaiting == null || this.editor == null || version == null || !awaiting.equals(this.retryScopedVersion(version))) {
+            return;
+        }
+        CHARGE_AWAITING_ATTEMPT.remove();
+        synchronized (RETRY_ACCOUNTING_LOCK) {
+            if (this.pendingRetryChargeAttempt(version) != null) {
+                this.editor.putString(RETRY_CHARGE_PENDING_PREFIX + this.retryScopedVersion(version), attemptId);
+                this.editor.commit();
+            }
+        }
+    }
+
+    /**
+     * A started replacement keeps its charge and consumes the reservation. A download that did not start
+     * (refused, or an existing bundle was reused) is refunded; only a reuse clears the reservation.
+     */
+    void settleIncompleteDownloadRetry(final String version, final boolean charged, final boolean started, final boolean reused) {
+        if (charged) {
+            // Whatever happened, this thread's charge no longer waits for an attempt to bind to.
+            CHARGE_AWAITING_ATTEMPT.remove();
+        }
+        if (this.editor == null || version == null || version.isEmpty() || !charged) {
+            return;
+        }
+        synchronized (RETRY_ACCOUNTING_LOCK) {
+            this.settleChargedRetry(version, started, reused);
+        }
+    }
+
+    private void settleChargedRetry(final String version, final boolean started, final boolean reused) {
+        if (!started || reused) {
+            // Nothing was enqueued: no worker will report for this charge.
+            this.editor.remove(RETRY_CHARGE_PENDING_PREFIX + this.retryScopedVersion(version));
+        }
+        if (!started) {
+            final int refunded = Math.max(0, this.incompleteDownloadRetryCount(version) - 1);
+            if (refunded == 0) {
+                this.editor.remove(INCOMPLETE_RETRY_COUNT_PREFIX + this.retryScopedVersion(version));
+            } else {
+                this.editor.putInt(INCOMPLETE_RETRY_COUNT_PREFIX + this.retryScopedVersion(version), refunded);
+            }
+            if (!reused) {
+                // Refused before starting: the replacement is still owed, so the next start is charged again.
+                this.editor.putBoolean(INCOMPLETE_RETRY_RESERVATION_PREFIX + this.retryScopedVersion(version), true);
+            }
+        }
+        this.editor.commit();
+    }
+
+    private String integrityBlockedVersionKey(final String version) {
+        if (version == null || version.isEmpty()) {
+            return INTEGRITY_BLOCKED_VERSION_PREFIX;
+        }
+        return INTEGRITY_BLOCKED_VERSION_PREFIX + (Boolean.TRUE.equals(this.previewSession) ? "preview:" : "") + version;
+    }
+
+    void markIntegrityBlockedVersion(final String version) {
+        if (this.editor == null || version == null || version.isEmpty()) {
+            return;
+        }
+        this.editor.putBoolean(this.integrityBlockedVersionKey(version), true);
+        this.editor.commit();
+    }
+
+    boolean isIntegrityBlockedVersion(final String version) {
+        return (
+            this.prefs != null &&
+            version != null &&
+            !version.isEmpty() &&
+            this.prefs.getBoolean(this.integrityBlockedVersionKey(version), false)
+        );
+    }
+
+    void markInterruptedDownloadBundle(final String bundleId) {
+        if (this.editor == null || bundleId == null || bundleId.isEmpty()) {
+            return;
+        }
+        this.editor.putBoolean(INTERRUPTED_DOWNLOAD_BUNDLE_PREFIX + bundleId, true);
+        this.editor.commit();
+    }
+
+    boolean isInterruptedDownloadBundle(final String bundleId) {
+        return (
+            this.prefs != null &&
+            bundleId != null &&
+            !bundleId.isEmpty() &&
+            this.prefs.getBoolean(INTERRUPTED_DOWNLOAD_BUNDLE_PREFIX + bundleId, false)
+        );
+    }
+
+    void clearInterruptedDownloadBundle(final String bundleId) {
+        if (this.editor == null || bundleId == null || bundleId.isEmpty()) {
+            return;
+        }
+        this.editor.remove(INTERRUPTED_DOWNLOAD_BUNDLE_PREFIX + bundleId);
+        this.editor.commit();
+    }
+
+    boolean isVersionDownloadObservedInThisProcess(final String version) {
+        return version != null && !version.isEmpty() && this.observedDownloadVersions.contains(version);
+    }
+
+    boolean isVersionDownloadActive(final String version) {
+        return (
+            this.isVersionDownloadObservedInThisProcess(version) ||
+            (this.context() != null && DownloadWorkerManager.isVersionDownloading(this.context(), version))
+        );
+    }
+
+    boolean hasPendingDownloadFinalizationForBundleId(final String id) {
+        if (id == null || id.isEmpty()) {
+            return false;
+        }
+        synchronized (this.deleteLock) {
+            try {
+                final File bundleDir = this.getBundleDirectory(id);
+                final Set<DownloadFinalization> pending = downloadFinalizations.get(bundleDir);
+                return pending != null && !pending.isEmpty();
+            } catch (final IOException e) {
+                return false;
+            }
+        }
+    }
+
+    /**
+     * True when a stored bundle for the offered version must be removed and downloaded again.
+     * Integrity blocks retries only while a failed bundle is still on disk.
+     */
+    public static boolean shouldRetryDownloadForExistingBundle(
+        final BundleInfo bundle,
+        final boolean bundleOnDisk,
+        final int incompleteRetryCount,
+        final boolean integrityBlocked,
+        final boolean interruptedDownloadFailure,
+        final boolean isCurrentBundle,
+        final boolean isQueuedNext
+    ) {
+        if (incompleteRetryCount >= MAX_INCOMPLETE_DOWNLOAD_RETRIES) {
+            return false;
+        }
+        if (bundle == null) {
+            return true;
+        }
+        // An integrity block (left by an earlier attempt) stops on-disk rows from being reused, but a later attempt
+        // that was interrupted is still a retry candidate: its files are deleted and the replacement is verified again.
+        if (integrityBlocked && !(bundle.isErrorStatus() && (!bundleOnDisk || interruptedDownloadFailure))) {
+            return false;
+        }
+        if (bundle.isDeleted() || bundle.isDeleting() || BundleStatus.DOWNLOADING == bundle.getStatus()) {
+            return incompleteRetryCount < MAX_INCOMPLETE_DOWNLOAD_RETRIES;
+        }
+        if (bundle.isErrorStatus()) {
+            if (!bundleOnDisk) {
+                return incompleteRetryCount < MAX_INCOMPLETE_DOWNLOAD_RETRIES;
+            }
+            return interruptedDownloadFailure;
+        }
+        if (BundleStatus.SUCCESS == bundle.getStatus()) {
+            if (isCurrentBundle || bundleOnDisk) {
+                return false;
+            }
+            return incompleteRetryCount < MAX_INCOMPLETE_DOWNLOAD_RETRIES;
+        }
+        if (BundleStatus.PENDING == bundle.getStatus()) {
+            if (bundleOnDisk) {
+                return false;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    boolean isBundleOnDisk(final String id) {
+        return id != null && !id.isEmpty() && this.bundleExists(id);
+    }
+
+    /**
+     * Interrupted {@link BundleStatus#DOWNLOADING} records (e.g. process kill) emit {@code download_fail}
+     * once on the next launch, then move to ERROR so a later update check can retry.
+     */
+    public void reconcileInterruptedDownloadsOnLaunch() {
+        for (final BundleInfo info : this.list(true)) {
+            if (info == null || info.isBuiltin() || info.getId() == null || info.getId().isEmpty()) {
+                continue;
+            }
+            if (info.getId().equals(this.getCurrentBundleId())) {
+                continue;
+            }
+            final String version = info.getVersionName();
+            if (this.isVersionDownloadObservedInThisProcess(version)) {
+                continue;
+            }
+            if (info.getStatus() == BundleStatus.ERROR) {
+                // Recoverable capped cleanup: a previous launch may have died after the ERROR write, or failed to
+                // remove the directory. Retry on every launch until the files are gone.
+                this.removeCappedInterruptedBundleFiles(info.getId(), version);
+                continue;
+            }
+            if (info.getStatus() != BundleStatus.DOWNLOADING) {
+                continue;
+            }
+            final String reportedKey = INCOMPLETE_FAIL_REPORTED_PREFIX + info.getId();
+            boolean reportFailure = false;
+            // A headless download registers its finalization under deleteLock, possibly after a lock-free check.
+            // Claim the stale row (and its one download_fail report) under that lock before touching its staging,
+            // worker or row; the report is sent outside the lock.
+            synchronized (this.deleteLock) {
+                final BundleInfo currentInfo = this.getBundleInfo(info.getId());
+                if (
+                    this.hasPendingDownloadFinalizationForBundleId(info.getId()) ||
+                    this.isVersionDownloadObservedInThisProcess(version) ||
+                    currentInfo == null ||
+                    currentInfo.isDeleted() ||
+                    currentInfo.isDeleting() ||
+                    BundleStatus.DOWNLOADING != currentInfo.getStatus()
+                ) {
+                    continue;
+                }
+                this.cleanupManifestStagingAfterDownloadCancelled(info.getId());
+                if (this.context() != null) {
+                    // Cancel only the stale bundle's unique work, never a newer same-version download.
+                    DownloadWorkerManager.cancelBundleDownload(this.context(), info.getId(), version);
+                }
+                this.markInterruptedDownloadBundle(info.getId());
+                this.saveBundleInfo(info.getId(), info.setStatus(BundleStatus.ERROR));
+                this.removeCappedInterruptedBundleFilesLocked(info.getId(), version);
+                if (this.prefs != null && !this.prefs.getBoolean(reportedKey, false)) {
+                    reportFailure = true;
+                    if (this.editor != null) {
+                        this.editor.putBoolean(reportedKey, true);
+                        this.editor.commit();
+                    }
+                }
+            }
+            if (reportFailure) {
+                this.sendStats("download_fail", version);
+            }
+        }
+        this.sweepAbandonedZips();
+    }
+
+    private void removeCappedInterruptedBundleFiles(final String id, final String version) {
+        synchronized (this.deleteLock) {
+            final BundleInfo currentInfo = this.getBundleInfo(id);
+            if (
+                this.hasPendingDownloadFinalizationForBundleId(id) || currentInfo == null || currentInfo.getStatus() != BundleStatus.ERROR
+            ) {
+                return;
+            }
+            this.removeCappedInterruptedBundleFilesLocked(id, version);
+        }
+    }
+
+    /**
+     * No retry will replace a capped interrupted bundle and cleanup protects every non-deleted row: drop its
+     * abandoned files (sandboxed bundle dir). The row and marker stay for retry accounting. Caller holds deleteLock.
+     */
+    private void removeCappedInterruptedBundleFilesLocked(final String id, final String version) {
+        if (!this.isInterruptedDownloadBundle(id) || this.incompleteDownloadRetryCount(version) < MAX_INCOMPLETE_DOWNLOAD_RETRIES) {
+            return;
+        }
+        try {
+            final File bundleDir = this.getBundleDirectory(id);
+            if (!bundleDir.exists()) {
+                return;
+            }
+            this.safeDelete(bundleDir);
+            if (bundleDir.exists()) {
+                logger.error("Failed to remove abandoned bundle directory, will retry next launch: " + id);
+            }
+        } catch (final IOException e) {
+            logger.error("Failed to remove abandoned bundle directory: " + id);
+        }
+    }
+
     static boolean shouldReleaseLaunchWhileRetrying(
         final boolean awaitedByCaller,
         final boolean setNext,
@@ -554,7 +1002,48 @@ public class CapgoUpdater {
             return;
         }
         this.editor.remove(bundleId + MANIFEST_DEST_SUFFIX);
+        // The renamed ZIP is only temporary: retire its record once the archive is confirmed gone and the attempt's
+        // worker has finished (a cancelled worker may still rename it), otherwise keep it for the launch sweep.
+        if (this.removeAbandonedZip(bundleId) && !this.isBundleWorkUnfinished(bundleId)) {
+            this.editor.remove(bundleId + ZIP_DEST_SUFFIX);
+        }
         this.editor.commit();
+    }
+
+    void saveZipDest(final String bundleId, final String dest) {
+        if (this.editor == null || bundleId == null || dest == null || dest.isEmpty()) {
+            return;
+        }
+        this.editor.putString(bundleId + ZIP_DEST_SUFFIX, dest);
+        this.editor.commit();
+    }
+
+    /**
+     * Removes the renamed ZIP an abandoned attempt may have left at {@code documentsDir/<dest>} (sandboxed).
+     * Returns false while the archive still exists, so the caller keeps the cleanup record.
+     */
+    private boolean removeAbandonedZip(final String bundleId) {
+        String zipDest = null;
+        try {
+            zipDest = this.prefs != null ? this.prefs.getString(bundleId + ZIP_DEST_SUFFIX, null) : null;
+        } catch (final ClassCastException e) {
+            // Not an archive record: leave the preference alone.
+            logger.warn("Ignoring non-string abandoned download record");
+            return false;
+        }
+        if (zipDest == null || zipDest.isEmpty() || this.documentsDir == null) {
+            return true;
+        }
+        try {
+            final File archive = resolvePathInsideDirectory(this.documentsDir, zipDest);
+            if (archive.isFile()) {
+                this.safeDelete(archive);
+            }
+            return !archive.exists();
+        } catch (final IOException e) {
+            logger.warn("Ignoring invalid abandoned download destination");
+            return true;
+        }
     }
 
     void cleanupManifestStagingAfterDownloadFailed(final String bundleId, final String failedDest, final boolean failedManifest) {
@@ -568,6 +1057,44 @@ public class CapgoUpdater {
         final String cancelledDest = this.prefs != null ? this.prefs.getString(bundleId + MANIFEST_DEST_SUFFIX, null) : null;
         this.deleteManifestStagingFolder(cancelledDest);
         this.clearManifestStagingDest(bundleId);
+    }
+
+    private boolean isBundleWorkUnfinished(final String bundleId) {
+        final Context context = this.context();
+        return context != null && DownloadWorkerManager.isBundleWorkUnfinished(context, bundleId);
+    }
+
+    static boolean isZipDestKey(final String key) {
+        return key != null && key.matches("[A-Za-z0-9]{10}" + ZIP_DEST_SUFFIX);
+    }
+
+    /** Launch sweep: retries removal of every recorded ZIP whose attempt is no longer downloading. */
+    private void sweepAbandonedZips() {
+        if (this.prefs == null || this.editor == null) {
+            return;
+        }
+        for (final String key : new ArrayList<>(this.prefs.getAll().keySet())) {
+            if (!isZipDestKey(key)) {
+                // Only keys written by saveZipDest (ten-character bundle id + suffix): other preferences such as
+                // retry counters of a version named "x_zip_dest" share the suffix but are not archive records.
+                continue;
+            }
+            final String id = key.substring(0, key.length() - ZIP_DEST_SUFFIX.length());
+            synchronized (this.deleteLock) {
+                final BundleInfo info = this.getBundleInfo(id);
+                if (
+                    this.hasPendingDownloadFinalizationForBundleId(id) ||
+                    (info != null && BundleStatus.DOWNLOADING == info.getStatus()) ||
+                    (info != null && this.isVersionDownloadObservedInThisProcess(info.getVersionName()))
+                ) {
+                    continue;
+                }
+                if (this.removeAbandonedZip(id) && !this.isBundleWorkUnfinished(id)) {
+                    this.editor.remove(key);
+                    this.editor.commit();
+                }
+            }
+        }
     }
 
     Set<String> activeManifestStagingDests() {
@@ -829,18 +1356,29 @@ public class CapgoUpdater {
     }
 
     /** Parses major, minor, patch as arbitrary-precision integers; returns null when the core is not numeric. */
+    private static boolean isAsciiDigit(final char c) {
+        return c >= '0' && c <= '9';
+    }
+
     static BigInteger[] parseCoreVersionComponents(final String version) {
-        final String core = stripBuildMetadata(version);
-        if (core == null || core.isEmpty() || !Character.isDigit(core.charAt(0))) {
+        final String withoutBuild = stripBuildMetadata(version);
+        if (withoutBuild == null) {
             return null;
         }
-        final String[] tokens = core.replaceAll("\\s", "").split("\\.");
+        // Same order as iOS: drop whitespace first, so " 2.0.0" is read as 2.0.0 on both platforms.
+        final String core = withoutBuild.replaceAll("\\s", "");
+        if (core.isEmpty() || !isAsciiDigit(core.charAt(0))) {
+            return null;
+        }
+        // Cut the prerelease before splitting, so "1.2-rc.7" reads as 1.2.0, not 1.2.7.
+        final String numeric = core.split("-", 2)[0];
+        final String[] tokens = numeric.split("\\.");
         final BigInteger[] components = new BigInteger[3];
         for (int i = 0; i < 3; i++) {
             if (i < tokens.length) {
                 final String token = tokens[i];
                 int end = 0;
-                while (end < token.length() && Character.isDigit(token.charAt(end))) {
+                while (end < token.length() && isAsciiDigit(token.charAt(end))) {
                     end++;
                 }
                 if (end == 0) {
@@ -884,14 +1422,17 @@ public class CapgoUpdater {
 
     /**
      * builtinMinimum gate: a bundle may never roll the app below its native version. Skipped (debug log) when
-     * either version string does not parse, so unversioned bundles keep working.
+     * either version string does not parse, so unversioned bundles keep working. Consecutive identical
+     * rejections report one stat per updater instance; every attempt still validates and throws.
      */
-    void requireVersionNotBelowBuiltin(final String version) throws IOException {
+    synchronized void requireVersionNotBelowBuiltin(final String version) throws IOException {
         if (!this.builtinMinimum) {
+            this.lastVersionFloorRejection = null;
             return;
         }
         final int cmp = compareCoreVersionStrings(version, this.versionBuild);
         if (cmp == Integer.MIN_VALUE) {
+            this.lastVersionFloorRejection = null;
             logBuiltinMinimumParseSkipped(version);
             return;
         }
@@ -899,9 +1440,14 @@ public class CapgoUpdater {
         if (cmp < 0) {
             final String message = "Bundle version " + version + " is below native version " + this.versionBuild + " (builtinMinimum)";
             logger.error(message);
-            this.sendStats("version_below_native", version);
+            // Latch only a stat that will be queued, so a rejection dropped by preview or a missing stats URL
+            // is still reported once stats become available.
+            if (!message.equals(this.lastVersionFloorRejection) && this.enqueueStats("version_below_native", version, "", null, null)) {
+                this.lastVersionFloorRejection = message;
+            }
             throw new IOException(message);
         }
+        this.lastVersionFloorRejection = null;
     }
 
     /** Pre-network download gates shared by every entry point: httpsOnly and builtinMinimum. */
@@ -1603,6 +2149,7 @@ public class CapgoUpdater {
                                 }
 
                                 CapgoUpdater.this.clearManifestStagingDest(id);
+                                CapgoUpdater.this.retireChargedRetryAttempt(version, id, false);
 
                                 // Complete the future if it exists. download() waits on it.
                                 // downloadBackground does not, so the launch check must emit appReady here.
@@ -1628,6 +2175,7 @@ public class CapgoUpdater {
                             },
                             () -> {
                                 cleanupIncompleteDownload(id, dest, isManifest);
+                                CapgoUpdater.this.retireChargedRetryAttempt(observedVersion, id, false);
                                 cancelled.run();
                             }
                         );
@@ -1643,6 +2191,12 @@ public class CapgoUpdater {
                         String failedVersion = failedData.getString(DownloadService.VERSION);
                         final String failedDest = failedData.getString(DownloadService.FILEDEST);
                         final boolean failedManifest = failedData.getBoolean(DownloadService.IS_MANIFEST, false);
+                        // A confirmed pre-request refusal never transferred: refund that attempt's retry charge once.
+                        CapgoUpdater.this.retireChargedRetryAttempt(
+                            observedVersion,
+                            id,
+                            failedData.getBoolean(DownloadService.PRE_REQUEST_REFUSAL, false)
+                        );
 
                         dispatchDownloadFinalization(
                             finalization,
@@ -1655,7 +2209,10 @@ public class CapgoUpdater {
                                     new Date(System.currentTimeMillis()),
                                     ""
                                 );
-                                saveBundleInfo(id, failedBundle);
+                                synchronized (CapgoUpdater.this.deleteLock) {
+                                    CapgoUpdater.this.markInterruptedDownloadBundle(id);
+                                    saveBundleInfo(id, failedBundle);
+                                }
                                 // Cleanup download tracking for failed downloads
                                 DownloadWorkerManager.cancelBundleDownload(context, id, failedVersion);
                                 Map<String, Object> ret = new HashMap<>();
@@ -1695,6 +2252,7 @@ public class CapgoUpdater {
                         DataManager.getInstance().clearManifest(id);
                         retireDownloadFinalization(finalization);
                         io.execute(() -> this.cleanupManifestStagingAfterDownloadCancelled(id));
+                        this.retireChargedRetryAttempt(observedVersion, id, false);
                         cancelled.run();
                         break;
                 }
@@ -1753,6 +2311,8 @@ public class CapgoUpdater {
             if (manifest != null) {
                 DataManager.getInstance().setManifest(id, manifest);
                 this.saveManifestStagingDest(id, dest);
+            } else {
+                this.saveZipDest(id, dest);
             }
 
             DownloadWorkerManager.enqueueDownload(
@@ -1834,8 +2394,18 @@ public class CapgoUpdater {
                 this.requireBundleChecksum(expectedChecksum);
 
                 if (CryptoCipher.isValidSessionKey(sessionKey)) {
-                    CryptoCipher.decryptFile(downloaded, publicKey, sessionKey);
-                    expectedChecksum = CryptoCipher.decryptChecksum(checksumRes, publicKey);
+                    try {
+                        final CryptoCipher.BundleChecksum signed = CryptoCipher.decryptBundleChecksum(checksumRes, publicKey);
+                        CryptoCipher.decryptFile(downloaded, publicKey, sessionKey, signed.ciphertext);
+                        expectedChecksum = signed.plain;
+                    } catch (final Exception decryptError) {
+                        // Record the integrity failure before cleanup drops the row, so the next check charges a retry.
+                        if (CryptoCipher.CIPHERTEXT_CHECKSUM_MISMATCH.equals(decryptError.getMessage())) {
+                            this.sendStats("checksum_fail");
+                        }
+                        this.markIntegrityBlockedVersion(version);
+                        throw decryptError;
+                    }
                 }
                 checksum = CryptoCipher.calcChecksum(downloaded);
                 CryptoCipher.logChecksumInfo("Calculated checksum", checksum);
@@ -1844,6 +2414,7 @@ public class CapgoUpdater {
                     logger.error("Checksum mismatch");
                     logger.debug("Expected: " + expectedChecksum + ", Got: " + checksum);
                     this.sendStats("checksum_fail");
+                    this.markIntegrityBlockedVersion(version);
                     throw new IOException("Checksum failed: " + id);
                 }
             }
@@ -2443,6 +3014,10 @@ public class CapgoUpdater {
         return info;
     }
 
+    boolean hasStoredBundleInfoForRetry(final String id) {
+        return this.hasStoredBundleInfo(id);
+    }
+
     private boolean hasStoredBundleInfo(final String id) {
         return (
             id != null &&
@@ -2565,6 +3140,7 @@ public class CapgoUpdater {
                 }
                 if (orphanedBundle != null) {
                     this.cleanupManifestStagingAfterDownloadCancelled(orphanedBundle.getId());
+                    this.markInterruptedDownloadBundle(orphanedBundle.getId());
                     this.saveBundleInfo(orphanedBundle.getId(), orphanedBundle.setStatus(BundleStatus.ERROR));
                 }
                 logger.info("Restarting download orphaned by a previous process for version: " + version);
@@ -2579,6 +3155,7 @@ public class CapgoUpdater {
         this.notifyDownload(id, 5);
 
         final String dest = manifest != null ? this.manifestStagingDest() : this.randomString();
+        this.bindChargedRetryAttempt(version, id);
         if (downloadContext == null) {
             this.download(id, url, dest, version, sessionKey, checksum, manifest, setNext, null);
         } else {
@@ -2700,6 +3277,7 @@ public class CapgoUpdater {
         synchronized (deleteLock) {
             final BundleInfo info = this.getBundleInfo(id);
             if (this.hasStoredBundleInfo(id) && !this.isBundleBeingDeleted(id) && !info.isDeleting() && !info.isDeleted()) {
+                this.markInterruptedDownloadBundle(id);
                 this.saveBundleInfo(id, new BundleInfo(id, version, BundleStatus.ERROR, new Date(System.currentTimeMillis()), ""));
             }
         }
@@ -3047,7 +3625,7 @@ public class CapgoUpdater {
         }
     }
 
-    private boolean bundleExists(final String id) {
+    boolean bundleExists(final String id) {
         if (id != null && this.isBundleBeingDeleted(id)) {
             return false;
         }
@@ -3207,6 +3785,7 @@ public class CapgoUpdater {
         return bundle != null && !bundle.isErrorStatus() && (bundle.isBuiltin() || this.bundleExists(bundle.getId()));
     }
 
+    /** Activates a stored bundle through the same version-floor checks as activation by id. */
     public Boolean set(final BundleInfo bundle) {
         return this.set(bundle.getId());
     }
@@ -3220,6 +3799,7 @@ public class CapgoUpdater {
         return true;
     }
 
+    /** Activates a stored bundle only when its version satisfies builtinMinimum; builtin reset remains available. */
     public Boolean set(final String id) {
         synchronized (deleteLock) {
             final BundleInfo newBundle = this.getBundleInfo(id);
@@ -3242,6 +3822,11 @@ public class CapgoUpdater {
             }
             logger.info("Setting next active bundle: " + id);
             if (this.bundleExists(id)) {
+                try {
+                    this.requireVersionNotBelowBuiltin(newBundle.getVersionName());
+                } catch (IOException e) {
+                    return false;
+                }
                 var currentBundleName = this.getCurrentBundle().getVersionName();
                 this.setCurrentBundle(bundle);
                 this.setBundleStatus(id, BundleStatus.PENDING);
@@ -3254,12 +3839,14 @@ public class CapgoUpdater {
         }
     }
 
+    /** Stages an installable pending bundle without mutating state when the native version floor rejects it. */
     boolean stagePendingReload(final BundleInfo bundle) {
         synchronized (deleteLock) {
             if (bundle == null || bundle.isBuiltin() || !this.bundleExists(bundle.getId())) {
                 return false;
             }
             try {
+                this.requireVersionNotBelowBuiltin(bundle.getVersionName());
                 this.setCurrentBundle(this.getBundleDirectory(bundle.getId()));
                 return true;
             } catch (IOException e) {
@@ -3296,13 +3883,30 @@ public class CapgoUpdater {
         this.sendStats("set", bundle.getVersionName(), previousBundleName);
     }
 
-    @Deprecated
-    public void autoReset() {
-        this.autoReset(this.versionCode == null ? "" : this.versionCode);
-    }
-
     public void autoReset(final String currentNativeBuildVersion) {
         this.autoReset(currentNativeBuildVersion, true);
+    }
+
+    /** Enforces the floor on the final restored startup bundle without deleting retained bundle files or metadata. */
+    void enforceStartupVersionFloor() {
+        // Same lock as set(): a headless worker that installs a compatible bundle waits for this check and fallback,
+        // so the fallback can never overwrite a bundle that became current after the read below.
+        synchronized (deleteLock) {
+            final BundleInfo currentBundle = this.getCurrentBundle();
+            if (currentBundle.isBuiltin()) {
+                return;
+            }
+            try {
+                this.requireVersionNotBelowBuiltin(currentBundle.getVersionName());
+            } catch (IOException e) {
+                logger.info("Stored startup bundle is below the native version. Falling back to builtin.");
+                // Like reset(), but a distinct queued update stays pending (its activation runs its own floor check) and
+                // downloads keep running: only an explicit reset cancels unrelated work. The reset stat is still sent.
+                this.clearNextBundleIfMatches(currentBundle.getId());
+                this.prepareBuiltinTransition();
+                this.finalizeBuiltinUpdate(currentBundle.getVersionName());
+            }
+        }
     }
 
     public void autoReset(final String currentNativeBuildVersion, final boolean resetWhenNativeVersionChanged) {
@@ -3354,6 +3958,11 @@ public class CapgoUpdater {
 
     public void setSuccess(final BundleInfo bundle, Boolean autoDeletePrevious) {
         this.setBundleStatus(bundle.getId(), BundleStatus.SUCCESS);
+        final String versionName = bundle.getVersionName();
+        if (versionName != null && !versionName.isEmpty()) {
+            this.resetIncompleteDownloadRetryCount(versionName);
+        }
+        this.clearInterruptedDownloadBundle(bundle.getId());
         final BundleInfo fallback = this.getFallbackBundle();
         final BundleInfo previewFallback = this.getPreviewFallbackBundle();
         final boolean fallbackIsPreviewFallback = previewFallback != null && previewFallback.getId().equals(fallback.getId());
@@ -3595,6 +4204,11 @@ public class CapgoUpdater {
         synchronized (rateLimitStateLock) {
             rateLimitStatisticSent = false;
         }
+    }
+
+    /** Whether sendStats would queue an event right now (not stopped, not previewing, stats URL set). */
+    boolean canQueueStats() {
+        return !this.statsStopped.get() && !this.previewSession && this.hasStatsUrl();
     }
 
     private boolean hasStatsUrl() {
@@ -3889,16 +4503,6 @@ public class CapgoUpdater {
         final SharedPreferences.Editor editor,
         final String defaultChannelKey,
         final boolean allowSetDefaultChannel,
-        final Callback callback
-    ) {
-        this.setChannel(channel, editor, defaultChannelKey, allowSetDefaultChannel, "", callback);
-    }
-
-    public void setChannel(
-        final String channel,
-        final SharedPreferences.Editor editor,
-        final String defaultChannelKey,
-        final boolean allowSetDefaultChannel,
         final String configDefaultChannel,
         final Callback callback
     ) {
@@ -3966,13 +4570,6 @@ public class CapgoUpdater {
                 callback.callback(res);
             }
         });
-    }
-
-    /**
-     * Legacy entry point. Does not persist or clear channel state because editor and preference keys are null.
-     */
-    public void getChannel(final Callback callback) {
-        this.getChannel(callback, null, null, null, null);
     }
 
     public void getChannel(
@@ -4350,20 +4947,30 @@ public class CapgoUpdater {
         final Map<String, String> metadata,
         final Runnable onSent
     ) {
+        this.enqueueStats(action, versionName, oldVersionName, metadata, onSent);
+    }
+
+    boolean enqueueStats(
+        final String action,
+        final String versionName,
+        final String oldVersionName,
+        final Map<String, String> metadata,
+        final Runnable onSent
+    ) {
         if (statsStopped.get()) {
-            return;
+            return false;
         }
 
         if (this.previewSession) {
             if (logger != null) {
                 logger.debug("Skipping sendStats during preview session.");
             }
-            return;
+            return false;
         }
 
         String statsUrl = this.statsUrl;
         if (statsUrl == null || statsUrl.isEmpty()) {
-            return;
+            return false;
         }
 
         JSONObject json;
@@ -4381,12 +4988,12 @@ public class CapgoUpdater {
                 logger.error("Error preparing stats");
                 logger.debug("JSONException: " + e.getMessage());
             }
-            return;
+            return false;
         }
 
         synchronized (statsQueue) {
-            if (statsStopped.get()) {
-                return;
+            if (!canQueueStats()) {
+                return false;
             }
             while (statsQueue.size() >= MAX_PENDING_STATS) {
                 statsQueue.remove(0);
@@ -4394,6 +5001,7 @@ public class CapgoUpdater {
             statsQueue.add(new QueuedStatsEvent(json, onSent));
         }
         ensureStatsTimerStarted();
+        return true;
     }
 
     public void restorePendingStats() {
@@ -5054,6 +5662,57 @@ public class CapgoUpdater {
             }
         }
         return null;
+    }
+
+    /** A same-version bundle that is fully stored and installable, regardless of directory listing order. */
+    BundleInfo findReusableBundleByVersionName(final String versionName) {
+        return this.findReusableBundleByVersionName(versionName, null);
+    }
+
+    /** First installable same-version bundle that {@code accept} also admits (all of them are examined). */
+    BundleInfo findReusableBundleByVersionName(final String versionName, final java.util.function.Predicate<BundleInfo> accept) {
+        if (versionName == null || versionName.isEmpty() || this.documentsDir == null) {
+            return null;
+        }
+        for (final BundleInfo i : this.list(false)) {
+            if (
+                i != null &&
+                versionName.equals(i.getVersionName()) &&
+                i.isDownloaded() &&
+                !i.isErrorStatus() &&
+                !i.isDeleted() &&
+                !i.isDeleting() &&
+                BundleStatus.DOWNLOADING != i.getStatus() &&
+                this.isBundleOnDisk(i.getId()) &&
+                (accept == null || accept.test(i))
+            ) {
+                return i;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Finds a same-version registry record only when {@link #getBundleInfoByName(String)} returned null,
+     * typically a deleted tombstone or other incomplete state kept in prefs.
+     */
+    public BundleInfo findRegistryBundleByVersionName(final String versionName) {
+        if (versionName == null || versionName.isEmpty() || this.prefs == null) {
+            return null;
+        }
+        BundleInfo tombstoneMatch = null;
+        for (final BundleInfo i : this.list(true)) {
+            if (i == null || i.isBuiltin() || i.isUnknown() || !versionName.equals(i.getVersionName())) {
+                continue;
+            }
+            if (!i.isDeleted() && !i.isDeleting()) {
+                return i;
+            }
+            if (tombstoneMatch == null) {
+                tombstoneMatch = i;
+            }
+        }
+        return tombstoneMatch;
     }
 
     private void removeBundleInfo(final String id) {

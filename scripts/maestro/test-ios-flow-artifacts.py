@@ -42,6 +42,12 @@ run_with_timeout() {
   if [[ "$attempt" == 1 ]]; then
     printf 'failed hierarchy\n' > "$debug/commands.json"
     printf 'failed screenshot\n' > "$debug/failure.png"
+    if [[ "$TEST_END" == *-timeout ]]; then echo "1/1 Flow Passed"; fi
+    if [[ "$TEST_END" == pass-timeout ]]; then return 124; fi
+    if [[ "$TEST_END" == guard-timeout ]]; then
+      echo 'The update check succeeded (1 release offers), but nothing was applied or queued' >> "$debug/maestro.log"
+      return 124
+    fi
     return 7
   fi
   [[ "$TEST_END" == pass ]] || return 9
@@ -75,7 +81,7 @@ class IOSFlowArtifactTests(unittest.TestCase):
 
     def run_flow(self, ending='pass', count=1):
         return self.run_shell(
-            FLOW_FIXTURE + runner_function('run_flow')
+            FLOW_FIXTURE + pathlib.Path(__file__).with_name('maestro-cli-pass.sh').read_text() + runner_function('run_flow')
             + '\nrun_flow legacy-true-first-release fake-flow\n' * count,
             ending,
         )
@@ -89,6 +95,18 @@ class IOSFlowArtifactTests(unittest.TestCase):
             self.assertEqual((debug / 'commands.json').read_text(), 'failed hierarchy\n')
             self.assertIn('attempt-1', (debug.parent / 'junit.xml').read_text())
             self.assertEqual((debug.parent / 'console.log').read_text(), 'output attempt 1\n')
+
+    def test_pass_summary_survives_teardown_timeout(self):
+        result = self.run_flow('pass-timeout')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('CLI teardown exceeded', result.stderr)
+        self.assertEqual(len(list(self.results.rglob('junit.xml'))), 1)
+
+    def test_guard_rejection_survives_teardown_timeout(self):
+        result = self.run_flow('guard-timeout')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('Startup guard failed', result.stderr)
+        self.assertEqual(len(list(self.results.rglob('junit.xml'))), 1)
 
     def test_successful_retry_keeps_first_failure(self):
         result = self.run_flow()
