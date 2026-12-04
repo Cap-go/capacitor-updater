@@ -102,8 +102,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     // Single listener that receives every plugin event as { type, data }.
     static final String UPDATER_EVENT = "updaterEvent";
-    // Deprecated alias emitted next to breakingAvailable; not forwarded to avoid duplicates.
-    private static final String DEPRECATED_MAJOR_AVAILABLE_EVENT = "majorAvailable";
+    // Config key removed in 9.0.0. Still read once at load to warn apps that kept it.
+    static final String REMOVED_DIRECT_UPDATE_CONFIG_KEY = "directUpdate";
+    static final String REMOVED_DIRECT_UPDATE_CONFIG_MESSAGE =
+        "The directUpdate config option was removed in 9.0.0 and is ignored. Use autoUpdate: \"atInstall\", \"onLaunch\" or \"always\" instead.";
 
     private Logger logger;
 
@@ -132,7 +134,6 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private static final String PREVIEW_SOURCE_PREF_KEY = "CapacitorUpdater.previewSource";
     private static final String PREVIEW_SESSIONS_PREF_KEY = "CapacitorUpdater.previewSessions";
     private static final String PREVIEW_SESSION_ALERT_PENDING_PREF_KEY = "CapacitorUpdater.previewSessionAlertPending";
-    private static final String[] BREAKING_EVENT_NAMES = { "breakingAvailable", "majorAvailable" };
     private static final String LAST_FAILED_BUNDLE_PREF_KEY = "CapacitorUpdater.lastFailedBundle";
     private static final String LAST_REPORTED_APP_EXIT_TIMESTAMP_PREF_KEY = "CapacitorUpdater.lastReportedAppExitTimestamp";
     private static final String LAST_WEBVIEW_RENDER_PROCESS_GONE_PREF_KEY = "CapacitorUpdater.lastWebViewRenderProcessGone";
@@ -158,7 +159,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
     static final int APPLICATION_EXIT_REASON_USER_REQUESTED = 10;
     static final int APPLICATION_EXIT_REASON_DEPENDENCY_DIED = 12;
 
-    static final String PLUGIN_VERSION = "8.52.1";
+    static final String PLUGIN_VERSION = "9.0.0";
     // Set while a plugin instance (with its bridge) runs in this process. The headless update
     // check then leaves installing to that instance instead of swapping bundles under it.
     static final Object INSTANCE_LOADED_LOCK = new Object();
@@ -177,7 +178,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private SharedPreferences prefs;
     private final Object previewSessionsLock = new Object();
     protected CapgoUpdater implementation;
-    private Boolean persistCustomId = false;
+    private Boolean persistCustomId = true;
     private Boolean persistModifyUrl = false;
     private Boolean persistDefaultChannelOnReinstall = true;
 
@@ -398,15 +399,14 @@ public class CapacitorUpdaterPlugin extends Plugin {
         return Long.toString(PackageInfoCompat.getLongVersionCode(packageInfo));
     }
 
+    /** Emits the breakingAvailable updater event for {@code version}. Empty versions are skipped. */
     private void notifyBreakingEvents(final String version) {
         if (version == null || version.isEmpty()) {
             return;
         }
-        for (final String eventName : BREAKING_EVENT_NAMES) {
-            final JSObject payload = new JSObject();
-            payload.put("version", version);
-            CapacitorUpdaterPlugin.this.notifyListeners(eventName, payload, false);
-        }
+        final JSObject payload = new JSObject();
+        payload.put("version", version);
+        CapacitorUpdaterPlugin.this.notifyListeners("breakingAvailable", payload, false);
     }
 
     private boolean shouldNotifyBreakingEvents(final JSObject response) {
@@ -778,26 +778,30 @@ public class CapacitorUpdaterPlugin extends Plugin {
         return payload;
     }
 
-    static boolean shouldForwardToUpdaterEvent(final String eventName) {
-        return !UPDATER_EVENT.equals(eventName) && !DEPRECATED_MAJOR_AVAILABLE_EVENT.equals(eventName);
-    }
-
-    // Capacitor replays retained events through this overload when a listener attaches. They were
-    // already forwarded to updaterEvent when emitted, so skip forwarding here. Plugin code must emit
-    // through the three-argument overload.
+    /** Emits {@code eventName} as an updaterEvent without retaining it. See the three-argument overload. */
     @Override
     protected void notifyListeners(final String eventName, final JSObject data) {
-        super.notifyListeners(eventName, data, false);
+        this.notifyListeners(eventName, data, false);
     }
 
+    /**
+     * Every plugin event reaches JavaScript as a single updaterEvent with { type, data }. eventName is the
+     * event type (download, appReady, ...). The per-event listeners were removed in 9.0.0.
+     */
     @Override
     protected void notifyListeners(final String eventName, final JSObject data, final boolean retainUntilConsumed) {
-        super.notifyListeners(eventName, data, retainUntilConsumed);
-        if (shouldForwardToUpdaterEvent(eventName)) {
-            super.notifyListeners(UPDATER_EVENT, updaterEventPayload(eventName, data), retainUntilConsumed);
+        if (UPDATER_EVENT.equals(eventName)) {
+            // Already wrapped: Capacitor replays retained updaterEvent payloads through this path.
+            super.notifyListeners(eventName, data, retainUntilConsumed);
+            return;
         }
+        super.notifyListeners(UPDATER_EVENT, updaterEventPayload(eventName, data), retainUntilConsumed);
     }
 
+    /**
+     * Reads the plugin config, applies its defaults (httpsOnly, builtinMinimum and persistCustomId are on unless
+     * the app opts out) and starts the updater.
+     */
     @Override
     public void load() {
         super.load();
@@ -872,9 +876,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 @Override
                 public void notifyListeners(final String id, final Map<String, Object> res) {
                     if (activity != null) {
-                        activity.runOnUiThread(() -> {
-                            CapacitorUpdaterPlugin.this.notifyListeners(id, InternalUtils.mapToJSObject(res), false);
-                        });
+                        activity.runOnUiThread(() -> CapacitorUpdaterPlugin.this.emitCoreEvent(id, res));
                     } else {
                         logger.warn("notifyListeners: Activity is null, skipping notification for event: " + id);
                     }
@@ -924,7 +926,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         this.allowPreview = this.getConfig().getBoolean("allowPreview", false);
         logger.info("appId: " + implementation.appId);
 
-        this.persistCustomId = this.getConfig().getBoolean("persistCustomId", false);
+        this.persistCustomId = this.getConfig().getBoolean("persistCustomId", true);
         this.persistModifyUrl = this.getConfig().getBoolean("persistModifyUrl", false);
         this.persistDefaultChannelOnReinstall = this.getConfig().getBoolean("persistDefaultChannelOnReinstall", true);
         this.allowSetDefaultChannel = this.getConfig().getBoolean("allowSetDefaultChannel", true);
@@ -1050,7 +1052,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         final boolean httpsOnly = this.getConfig().getBoolean("httpsOnly", true);
         this.implementation.httpsOnly = httpsOnly;
         DownloadService.setHttpsOnly(httpsOnly);
-        this.implementation.builtinMinimum = this.getConfig().getBoolean("builtinMinimum", false);
+        this.implementation.builtinMinimum = this.getConfig().getBoolean("builtinMinimum", true);
         // Do not crash at load: requests to a non-https URL fail later with the same message.
         this.warnIfNotHttps("updateUrl", this.updateUrl);
         this.warnIfNotHttps("statsUrl", this.implementation.statsUrl);
@@ -2627,8 +2629,12 @@ public class CapacitorUpdaterPlugin extends Plugin {
         this.implementation.directUpdate = isDirectUpdateMode(this.directUpdateMode);
     }
 
-    /** Resolves autoUpdate (and the legacy directUpdate) from the plugin config. Shared with the headless update check. */
+    /** Resolves autoUpdate from the plugin config. Shared with the headless update check. */
     static String autoUpdateModeFromConfig(final PluginConfig pluginConfig, final Logger logger) {
+        final JSONObject rawConfig = pluginConfig.getConfigJSON();
+        if (logger != null && rawConfig != null && rawConfig.has(REMOVED_DIRECT_UPDATE_CONFIG_KEY)) {
+            logger.error(REMOVED_DIRECT_UPDATE_CONFIG_MESSAGE);
+        }
         final String configuredMode = pluginConfig.getString("autoUpdate", null);
         if (configuredMode != null && !configuredMode.isEmpty() && !"true".equals(configuredMode) && !"false".equals(configuredMode)) {
             final String mode = normalizedAutoUpdateMode(configuredMode);
@@ -2643,31 +2649,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
         final boolean enabled =
             configuredMode != null ? "true".equals(configuredMode) : Boolean.TRUE.equals(pluginConfig.getBoolean("autoUpdate", true));
-        return enabled
-            ? autoUpdateModeForLegacyDirectUpdateMode(resolveLegacyDirectUpdateModeFromConfig(pluginConfig, logger))
-            : AUTO_UPDATE_MODE_OFF;
-    }
-
-    private static String resolveLegacyDirectUpdateModeFromConfig(final PluginConfig pluginConfig, final Logger logger) {
-        final String directUpdateConfig = pluginConfig.getString("directUpdate", null);
-        if (directUpdateConfig != null) {
-            if ("true".equals(directUpdateConfig)) {
-                return AUTO_UPDATE_MODE_ALWAYS;
-            }
-            if ("false".equals(directUpdateConfig) || isDirectUpdateMode(directUpdateConfig)) {
-                return directUpdateConfig;
-            }
-            if (logger != null) {
-                logger.error(
-                    "Invalid directUpdate value: \"" +
-                        directUpdateConfig +
-                        "\". Supported values are: false, true, \"always\", \"atInstall\", \"onLaunch\". Defaulting to \"false\"."
-                );
-            }
-            return "false";
-        }
-
-        return Boolean.TRUE.equals(pluginConfig.getBoolean("directUpdate", false)) ? AUTO_UPDATE_MODE_ALWAYS : "false";
+        return enabled ? AUTO_UPDATE_MODE_BACKGROUND : AUTO_UPDATE_MODE_OFF;
     }
 
     static String normalizedAutoUpdateMode(final String value) {
@@ -2713,16 +2695,18 @@ public class CapacitorUpdaterPlugin extends Plugin {
         return SHAKE_MENU_GESTURE_SHAKE.equals(normalized) || SHAKE_MENU_GESTURE_THREE_FINGER_PINCH.equals(normalized);
     }
 
-    static String autoUpdateModeForLegacyDirectUpdateMode(final String directUpdateMode) {
-        switch (directUpdateMode) {
-            case AUTO_UPDATE_MODE_INSTALL:
-            case AUTO_UPDATE_MODE_LAUNCH:
-            case AUTO_UPDATE_MODE_ALWAYS:
-                return directUpdateMode;
-            case "false":
-            default:
-                return AUTO_UPDATE_MODE_BACKGROUND;
-        }
+    /**
+     * Events from the updater core that wait for a listener. In onlyDownload mode the app applies a fresh download
+     * itself, so its updateAvailable must reach a listener that attaches later (as on iOS and the already-downloaded
+     * path). Every other core event is delivered only to current listeners.
+     */
+    /** Forwards an event raised by {@link CapgoUpdater}, retaining it when {@link #retainsUpdaterEvent} says so. */
+    void emitCoreEvent(final String eventName, final Map<String, Object> res) {
+        this.notifyListeners(eventName, InternalUtils.mapToJSObject(res), this.retainsUpdaterEvent(eventName));
+    }
+
+    boolean retainsUpdaterEvent(final String eventName) {
+        return "updateAvailable".equals(eventName) && AUTO_UPDATE_MODE_ONLY_DOWNLOAD.equals(this.autoUpdateMode);
     }
 
     static String directUpdateModeForAutoUpdateMode(final String autoUpdateMode) {
@@ -2790,9 +2774,13 @@ public class CapacitorUpdaterPlugin extends Plugin {
         this.onLaunchDirectUpdateUsed = true;
     }
 
+    /**
+     * Test hook: sets an instant apply mode ("false", "always", "atInstall", "onLaunch") and the matching
+     * autoUpdate mode, as if it came from the config.
+     */
     void configureDirectUpdateModeForTesting(final String directUpdateMode, final boolean onLaunchDirectUpdateUsed) {
         this.directUpdateMode = directUpdateMode;
-        this.autoUpdateMode = autoUpdateModeForLegacyDirectUpdateMode(directUpdateMode);
+        this.autoUpdateMode = isDirectUpdateMode(directUpdateMode) ? directUpdateMode : AUTO_UPDATE_MODE_BACKGROUND;
         this.autoUpdate = isAutoUpdateModeEnabled(this.autoUpdateMode);
         if (this.implementation != null) {
             this.implementation.directUpdate = isDirectUpdateMode(this.directUpdateMode);
@@ -2817,6 +2805,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
         return this.onLaunchDirectUpdateUsed;
     }
 
+    boolean shouldRetryIncompleteDownloadForTesting(final BundleInfo bundle, final String latestVersionName, final BundleInfo current) {
+        return this.shouldRetryIncompleteDownload(bundle, latestVersionName, current);
+    }
+
     boolean isVersionDownloadInProgress(final String version) {
         return (
             version != null &&
@@ -2824,6 +2816,119 @@ public class CapacitorUpdaterPlugin extends Plugin {
             this.implementation != null &&
             this.implementation.activity != null &&
             DownloadWorkerManager.isVersionDownloading(this.implementation.activity, version)
+        );
+    }
+
+    private BundleInfo preferredAutoUpdateBundle(final BundleInfo existing, final String latestVersionName) {
+        if (existing == null) {
+            return null;
+        }
+        final BundleInfo queued = this.implementation.getNextBundle();
+        if (
+            queued != null &&
+            latestVersionName.equals(queued.getVersionName()) &&
+            !existing.getId().equals(queued.getId()) &&
+            !queued.isDeleted() &&
+            !queued.isDeleting() &&
+            (!existing.isErrorStatus() || this.isInstallableBundle(queued))
+        ) {
+            // A failed row keeps its ERROR stop unless the queued same-version bundle is itself installable.
+            return queued;
+        }
+        if (existing.isDeleted() || existing.isDeleting()) {
+            return null;
+        }
+        return existing;
+    }
+
+    private boolean isInstallableBundle(final BundleInfo bundle) {
+        return (
+            bundle.isDownloaded() &&
+            !bundle.isErrorStatus() &&
+            BundleStatus.DOWNLOADING != bundle.getStatus() &&
+            this.implementation.isBundleOnDisk(bundle.getId())
+        );
+    }
+
+    private boolean shouldRetryIncompleteDownload(final BundleInfo bundle, final String latestVersionName, final BundleInfo current) {
+        if (
+            bundle != null &&
+            BundleStatus.DOWNLOADING != bundle.getStatus() &&
+            this.implementation.isVersionDownloadActive(latestVersionName)
+        ) {
+            // Another live download (e.g. a manual download()) owns this version: deleting the old row would
+            // run a version-wide cancel and kill it.
+            return false;
+        }
+        if (
+            bundle != null &&
+            BundleStatus.DOWNLOADING == bundle.getStatus() &&
+            this.isVersionDownloadInProgress(latestVersionName) &&
+            !this.implementation.isInterruptedDownloadBundle(bundle.getId())
+        ) {
+            return false;
+        }
+        if (bundle != null && BundleStatus.DOWNLOADING == bundle.getStatus()) {
+            if (!this.implementation.isInterruptedDownloadBundle(bundle.getId())) {
+                return false;
+            }
+        }
+        final BundleInfo next = this.implementation.getNextBundle();
+        if (
+            bundle != null &&
+            (bundle.isDeleted() || bundle.isDeleting()) &&
+            next != null &&
+            latestVersionName.equals(next.getVersionName()) &&
+            !bundle.getId().equals(next.getId()) &&
+            !next.isDeleted() &&
+            !next.isDeleting()
+        ) {
+            return false;
+        }
+        if (
+            bundle != null &&
+            bundle.isDownloaded() &&
+            BundleStatus.DOWNLOADING != bundle.getStatus() &&
+            !bundle.isErrorStatus() &&
+            this.implementation.isBundleOnDisk(bundle.getId())
+        ) {
+            return false;
+        }
+        if (bundle != null && (bundle.isDeleted() || bundle.isDeleting())) {
+            if (this.isVersionDownloadInProgress(latestVersionName)) {
+                return false;
+            }
+            final BundleInfo liveSameVersion = this.implementation.findRegistryBundleByVersionName(latestVersionName);
+            if (
+                liveSameVersion != null &&
+                !liveSameVersion.getId().equals(bundle.getId()) &&
+                !liveSameVersion.isDeleted() &&
+                !liveSameVersion.isDeleting()
+            ) {
+                return false;
+            }
+            if (
+                !this.implementation.isInterruptedDownloadBundle(bundle.getId()) &&
+                this.implementation.incompleteDownloadRetryCount(latestVersionName) == 0
+            ) {
+                return false;
+            }
+        }
+        final boolean isQueuedNext = bundle != null && next != null && bundle.getId().equals(next.getId());
+        final boolean isCurrent =
+            bundle != null &&
+            bundle.getId().equals(current.getId()) &&
+            BundleStatus.SUCCESS == current.getStatus() &&
+            latestVersionName.equals(current.getVersionName());
+        final boolean interrupted = bundle != null && this.implementation.isInterruptedDownloadBundle(bundle.getId());
+        return CapgoUpdater.shouldRetryDownloadForExistingBundle(
+            bundle,
+            bundle != null && this.implementation.isBundleOnDisk(bundle.getId()),
+            this.implementation.incompleteDownloadRetryCount(latestVersionName),
+            this.implementation.isIntegrityBlockedVersion(latestVersionName),
+            interrupted,
+            isCurrent,
+            isQueuedNext
         );
     }
 
@@ -2849,6 +2954,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             this.clearPreviewSessionForNativeBuildChange();
         }
         this.leavePreviewSessionForLaunchIntentIfNeeded();
+        this.implementation.enforceStartupVersionFloor();
         this.reportAppLaunchStart();
     }
 
@@ -3145,6 +3251,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
                         this.implementation.cleanupOrphanedManifestStagingFolders(null);
 
                         this.persistCurrentNativeBuildVersion();
+                        if (this.implementation != null) {
+                            this.implementation.reconcileInterruptedDownloadsOnLaunch();
+                        }
                     } catch (Exception e) {
                         logger.error("Error during cleanupObsoleteVersions: " + e.getMessage());
                     } finally {
@@ -3368,12 +3477,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
             return;
         }
         this.implementation.customId = customId;
-        if (Boolean.TRUE.equals(this.persistCustomId)) {
-            if (customId.isEmpty()) {
-                this.editor.remove(CUSTOM_ID_PREF_KEY);
-            } else {
-                this.editor.putString(CUSTOM_ID_PREF_KEY, customId);
-            }
+        if (customId.isEmpty()) {
+            this.editor.remove(CUSTOM_ID_PREF_KEY);
+            this.editor.apply();
+        } else if (Boolean.TRUE.equals(this.persistCustomId)) {
+            this.editor.putString(CUSTOM_ID_PREF_KEY, customId);
             this.editor.apply();
         }
         call.resolve();
@@ -3829,6 +3937,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         return true;
     }
 
+    /** Reloads the app, rejecting an incompatible pending bundle with VERSION_BELOW_NATIVE before changing state. */
     @PluginMethod
     public void reload(final PluginCall call) {
         startNewThread(() -> {
@@ -3837,6 +3946,14 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 final BundleInfo next = this.implementation.getNextBundle();
 
                 if (!this.isPreviewSessionStateActive() && next != null && !next.isErrorStatus() && !next.getId().equals(current.getId())) {
+                    if (!next.isBuiltin()) {
+                        try {
+                            this.implementation.requireVersionNotBelowBuiltin(next.getVersionName());
+                        } catch (IOException e) {
+                            call.reject(e.getMessage(), "VERSION_BELOW_NATIVE", e);
+                            return;
+                        }
+                    }
                     final CapgoUpdater.ResetState previousState = this.implementation.captureResetState();
                     final String previousBundleName = this.implementation.getCurrentBundle().getVersionName();
                     logger.info("Applying pending bundle before reload: " + next.getVersionName());
@@ -3925,6 +4042,15 @@ public class CapacitorUpdaterPlugin extends Plugin {
             try {
                 logger.info("Setting active bundle " + id);
                 if (!this.implementation.set(id)) {
+                    final BundleInfo bundle = this.implementation.getBundleInfo(id);
+                    if (!bundle.isBuiltin() && this.implementation.bundleExists(id)) {
+                        try {
+                            this.implementation.requireVersionNotBelowBuiltin(bundle.getVersionName());
+                        } catch (IOException e) {
+                            call.reject(e.getMessage(), "VERSION_BELOW_NATIVE", e);
+                            return;
+                        }
+                    }
                     logger.info("No such bundle " + id);
                     call.reject("Update failed, id " + id + " does not exist.");
                     return;
@@ -4394,7 +4520,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
     }
 
     private boolean leavePreviewSessionWithoutReload(final boolean keepPreviewGuard) {
-        final BundleInfo previewFallbackBundle = this.resolvePreviewFallbackBundle("preview deeplink launch");
+        // Launch-time routing: the startup version floor runs afterwards and reports a below-native fallback.
+        final BundleInfo previewFallbackBundle = this.resolvePreviewFallbackBundle("preview deeplink launch", false);
         if (previewFallbackBundle == null) {
             return false;
         }
@@ -4447,8 +4574,15 @@ public class CapacitorUpdaterPlugin extends Plugin {
     }
 
     private BundleInfo resolvePreviewFallbackBundle(final String reason) {
+        return this.resolvePreviewFallbackBundle(reason, true);
+    }
+
+    private BundleInfo resolvePreviewFallbackBundle(final String reason, final boolean enforceVersionFloor) {
         final BundleInfo fallback = this.implementation.getPreviewFallbackBundle();
-        if (fallback != null && !fallback.isErrorStatus() && this.implementation.canSet(fallback)) {
+        final boolean usable = fallback != null && !fallback.isErrorStatus() && this.implementation.canSet(fallback);
+        // A native upgrade during preview can leave the fallback below the version floor; never reactivate it.
+        final boolean meetsFloor = usable && (!enforceVersionFloor || this.fallbackMeetsVersionFloor(fallback));
+        if (meetsFloor) {
             return fallback;
         }
 
@@ -4456,6 +4590,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
             logger.warn("No preview fallback bundle available for " + reason + ". Falling back to builtin bundle.");
         } else if (fallback.isErrorStatus()) {
             logger.warn("Preview fallback bundle is in error state for " + reason + ". Falling back to builtin bundle.");
+        } else if (usable) {
+            logger.warn("Preview fallback bundle is below the native version for " + reason + ". Falling back to builtin bundle.");
         } else {
             logger.warn("Preview fallback bundle is not installable for " + reason + ". Falling back to builtin bundle.");
         }
@@ -4467,6 +4603,18 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
         logger.error("Builtin bundle is not available to leave preview for " + reason);
         return null;
+    }
+
+    boolean fallbackMeetsVersionFloor(final BundleInfo fallback) {
+        if (fallback.isBuiltin()) {
+            return true;
+        }
+        try {
+            this.implementation.requireVersionNotBelowBuiltin(fallback.getVersionName());
+            return true;
+        } catch (IOException e) {
+            return false;
+        }
     }
 
     private void endPreviewSession() {
@@ -5113,6 +5261,14 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 logger.error("Pending bundle is not installable");
                 return false;
             }
+            if (!pending.isBuiltin()) {
+                try {
+                    this.implementation.requireVersionNotBelowBuiltin(pending.getVersionName());
+                } catch (IOException e) {
+                    logger.error(e.getMessage());
+                    return false;
+                }
+            }
             this.implementation.prepareResetStateForTransition();
             logger.info("Resetting to pending bundle: " + pending.getVersionName());
             final boolean didApplyPendingBundle;
@@ -5150,7 +5306,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
 
         if (Boolean.TRUE.equals(toLastSuccessful) && !fallback.isBuiltin()) {
-            if (this.implementation.canSet(fallback)) {
+            // A last successful bundle below the native version floor cannot be activated: use builtin instead.
+            if (this.implementation.canSet(fallback) && this.fallbackMeetsVersionFloor(fallback)) {
                 this.implementation.prepareResetStateForTransition();
                 logger.info("Resetting to: " + fallback);
                 if (this.implementation.set(fallback)) {
@@ -5909,8 +6066,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
         if (!this.ownsBackgroundDownload(downloadContext)) {
             return false;
         }
-        // Admit delivery before another thread can replace this check's ownership.
-        this.notifyListeners(event, data, false);
+        // Admit delivery before another thread can replace this check's ownership. noNeedUpdate is retained like
+        // updateAvailable/appReady: the check can finish before the JS listener attaches.
+        this.notifyListeners(event, data, "noNeedUpdate".equals(event));
         return true;
     }
 
@@ -6113,10 +6271,44 @@ public class CapacitorUpdaterPlugin extends Plugin {
     }
 
     /**
-     * Security gates of an auto-update download, checked before it starts. Returns the cycle status
-     * when the download must not start (after sending its stat), or null.
+     * The checksum a ZIP offer expects of the bundle, decrypted the way the download path does; null for a manifest
+     * offer or when it cannot be resolved (then no same-version substitute is accepted on checksum grounds).
      */
-    private String autoUpdateDownloadBlockedReason(final JSObject latest, final String latestVersionName) {
+    String offeredZipChecksum(final JSObject latest) {
+        if (latest == null || latest.optJSONArray("manifest") != null) {
+            return null;
+        }
+        final String checksum = latest.optString("checksum", "");
+        if (checksum.isEmpty()) {
+            return "";
+        }
+        final String sessionKey = latest.optString("sessionKey", "");
+        if (!CryptoCipher.isValidSessionKey(sessionKey)) {
+            return checksum;
+        }
+        try {
+            return CryptoCipher.decryptChecksum(checksum, this.implementation.publicKey);
+        } catch (final Exception e) {
+            return "";
+        }
+    }
+
+    /**
+     * A same-version bundle substituted for a failed row is reused only when its stored checksum is the one the ZIP
+     * offer expects; a manifest offer (null) leaves the decision to the manifest and session gates.
+     */
+    static boolean matchesOfferedChecksum(final BundleInfo candidate, final String offeredZipChecksum) {
+        if (offeredZipChecksum == null) {
+            return true;
+        }
+        final String stored = candidate.getChecksum();
+        return !offeredZipChecksum.isEmpty() && stored != null && stored.equalsIgnoreCase(offeredZipChecksum);
+    }
+
+    /**
+     * Session/checksum checks before reusing an on-device bundle (does not re-run transport gates).
+     */
+    private String autoUpdateReuseBlockedReason(final JSObject latest, final String latestVersionName) {
         final String sessionKey = latest.getString("sessionKey", "");
         if (!this.implementation.publicKey.isEmpty() && !CryptoCipher.isValidSessionKey(sessionKey)) {
             logger.error("Public key present but no valid session key provided");
@@ -6124,10 +6316,22 @@ public class CapacitorUpdaterPlugin extends Plugin {
             return "Session key required when public key is present";
         }
         final String checksum = latest.getString("checksum", "");
-        if (!latest.has("manifest") && (checksum == null || checksum.isEmpty())) {
+        if (latest.optJSONArray("manifest") == null && (checksum == null || checksum.isEmpty())) {
             logger.error("No checksum provided");
             this.implementation.sendStats("checksum_required", latestVersionName);
             return "Checksum required";
+        }
+        return null;
+    }
+
+    /**
+     * Security gates of an auto-update download, checked before it starts. Returns the cycle status
+     * when the download must not start (after sending its stat), or null.
+     */
+    private String autoUpdateDownloadBlockedReason(final JSObject latest, final String latestVersionName) {
+        final String reuseBlockedReason = this.autoUpdateReuseBlockedReason(latest, latestVersionName);
+        if (reuseBlockedReason != null) {
+            return reuseBlockedReason;
         }
         try {
             this.implementation.runPreDownloadSecurityGates(
@@ -6301,7 +6505,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
                                     if (!CapacitorUpdaterPlugin.this.ownsBackgroundDownload(downloadContext)) {
                                         return;
                                     }
-                                    CapacitorUpdaterPlugin.this.notifyListeners("updateAvailable", ret, false);
+                                    // Retained as on iOS: in onlyDownload mode the app applies this bundle itself, so a late listener must see it.
+                                    CapacitorUpdaterPlugin.this.notifyListeners("updateAvailable", ret, true);
                                 }
                                 CapacitorUpdaterPlugin.this.endBackGroundTaskWithNotif(
                                     "Latest version is builtin, autoUpdate onlyDownload",
@@ -6355,26 +6560,119 @@ public class CapacitorUpdaterPlugin extends Plugin {
                                 logger.info("Reusing automatic download for version: " + latestVersionName);
                                 return;
                             }
-                            final BundleInfo latest = CapacitorUpdaterPlugin.this.implementation.getBundleInfoByName(latestVersionName);
+                            BundleInfo latest = CapacitorUpdaterPlugin.this.implementation.getBundleInfoByName(latestVersionName);
+                            if (latest == null) {
+                                latest = CapacitorUpdaterPlugin.this.implementation.findRegistryBundleByVersionName(latestVersionName);
+                            } else if (latest.isDeleted() || latest.isDeleting()) {
+                                final BundleInfo liveSameVersion =
+                                    CapacitorUpdaterPlugin.this.implementation.findRegistryBundleByVersionName(latestVersionName);
+                                if (liveSameVersion != null && !liveSameVersion.isDeleted() && !liveSameVersion.isDeleting()) {
+                                    latest = liveSameVersion;
+                                }
+                            }
+                            boolean retryDownloadSlot = false;
+                            boolean substitutedCandidate = false;
+                            final String offeredZipChecksum = CapacitorUpdaterPlugin.this.offeredZipChecksum(jsRes);
                             if (latest != null) {
-                                final JSObject ret = new JSObject();
-                                ret.put("bundle", InternalUtils.mapToJSObject(latest.toJSONMap()));
-                                if (latest.isErrorStatus()) {
-                                    logger.error("Latest bundle already exists, and is in error state. Aborting update.");
+                                if (latest.isDeleted() || latest.isDeleting() || latest.isErrorStatus()) {
+                                    final BundleInfo preferredBeforeRetry = CapacitorUpdaterPlugin.this.preferredAutoUpdateBundle(
+                                        latest,
+                                        latestVersionName
+                                    );
+                                    if (
+                                        preferredBeforeRetry != null &&
+                                        (preferredBeforeRetry.getId() == null ||
+                                            preferredBeforeRetry.getId().equals(latest.getId()) ||
+                                            CapacitorUpdaterPlugin.matchesOfferedChecksum(preferredBeforeRetry, offeredZipChecksum))
+                                    ) {
+                                        substitutedCandidate =
+                                            preferredBeforeRetry.getId() != null && !preferredBeforeRetry.getId().equals(latest.getId());
+                                        latest = preferredBeforeRetry;
+                                    }
+                                }
+                                if (
+                                    latest != null &&
+                                    (!latest.isDownloaded() ||
+                                        latest.isErrorStatus() ||
+                                        latest.isDeleted() ||
+                                        latest.isDeleting() ||
+                                        BundleStatus.DOWNLOADING == latest.getStatus() ||
+                                        !CapacitorUpdaterPlugin.this.implementation.isBundleOnDisk(latest.getId()))
+                                ) {
+                                    // The disk lookup returns the first matching directory: prefer an installable same-version
+                                    // bundle over a failed one so it goes through the reuse gates instead of a charged retry.
+                                    final String failedId = latest.getId();
+                                    // Examine every installable same-version bundle: the first one whose checksum
+                                    // matches the offer is reused, a non-matching one does not end the search.
+                                    final BundleInfo reusable = CapacitorUpdaterPlugin.this.implementation.findReusableBundleByVersionName(
+                                        latestVersionName,
+                                        (candidate) ->
+                                            candidate.getId() != null &&
+                                            !candidate.getId().equals(failedId) &&
+                                            CapacitorUpdaterPlugin.matchesOfferedChecksum(candidate, offeredZipChecksum)
+                                    );
+                                    if (
+                                        reusable != null &&
+                                        reusable.getId() != null &&
+                                        !reusable.getId().equals(latest.getId()) &&
+                                        CapacitorUpdaterPlugin.matchesOfferedChecksum(reusable, offeredZipChecksum)
+                                    ) {
+                                        latest = reusable;
+                                        substitutedCandidate = true;
+                                    }
+                                }
+                                if (
+                                    latest != null &&
+                                    latest.isErrorStatus() &&
+                                    !CapacitorUpdaterPlugin.this.shouldRetryIncompleteDownload(latest, latestVersionName, current)
+                                ) {
+                                    logger.error("Latest bundle is in error state after incomplete retries. Aborting update.");
+                                    // No transfer starts here, so no new download_fail is reported.
                                     CapacitorUpdaterPlugin.this.endBackGroundTaskWithNotif(
-                                        "Latest bundle already exists, and is in error state. Aborting update.",
+                                        "Latest version is in error state. Aborting update.",
                                         latestVersionName,
                                         current,
                                         true,
                                         plannedDirectUpdate,
+                                        "download_fail",
+                                        "downloadFailed",
+                                        false,
                                         downloadContext
                                     );
                                     return;
                                 }
+                                final JSObject ret = new JSObject();
+                                ret.put("bundle", InternalUtils.mapToJSObject(latest.toJSONMap()));
                                 final String latestSessionKey = jsRes.has("sessionKey") ? jsRes.getString("sessionKey") : "";
+                                final boolean reusableOnDisk =
+                                    latest.isDownloaded() &&
+                                    !latest.isErrorStatus() &&
+                                    BundleStatus.DOWNLOADING != latest.getStatus() &&
+                                    CapacitorUpdaterPlugin.this.implementation.isBundleOnDisk(latest.getId());
+                                if (reusableOnDisk && substitutedCandidate) {
+                                    // A queued bundle substituted for a failed row must pass the session/checksum gates
+                                    // before reuse; previously the failed row aborted this check.
+                                    final String reuseBlockedReason = CapacitorUpdaterPlugin.this.autoUpdateReuseBlockedReason(
+                                        jsRes,
+                                        latestVersionName
+                                    );
+                                    if (reuseBlockedReason != null) {
+                                        CapacitorUpdaterPlugin.this.endBackGroundTaskWithNotif(
+                                            reuseBlockedReason,
+                                            latestVersionName,
+                                            current,
+                                            true,
+                                            plannedDirectUpdate,
+                                            downloadContext
+                                        );
+                                        return;
+                                    }
+                                }
                                 if (
                                     latest.isDownloaded() &&
+                                    !latest.isErrorStatus() &&
                                     BundleStatus.DOWNLOADING != latest.getStatus() &&
+                                    CapacitorUpdaterPlugin.this.implementation.isBundleOnDisk(latest.getId()) &&
                                     (CapacitorUpdaterPlugin.this.implementation.publicKey.isEmpty() ||
                                         CryptoCipher.isValidSessionKey(latestSessionKey))
                                 ) {
@@ -6390,6 +6688,16 @@ public class CapacitorUpdaterPlugin extends Plugin {
                                         );
                                         if (!delayConditionList.isEmpty()) {
                                             logger.info("Update delayed until delay conditions met");
+                                            if (
+                                                CapacitorUpdaterPlugin.this.shouldAutoSetNextBundle() &&
+                                                CapacitorUpdaterPlugin.this.ownsBackgroundDownload(downloadContext)
+                                            ) {
+                                                CapacitorUpdaterPlugin.this.queueBackgroundUpdateResponse(
+                                                    latest.getId(),
+                                                    plannedDirectUpdate,
+                                                    downloadContext
+                                                );
+                                            }
                                             CapacitorUpdaterPlugin.this.endBackGroundTaskWithNotif(
                                                 "Update delayed until delay conditions met",
                                                 latestVersionName,
@@ -6435,7 +6743,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
                                         if (!CapacitorUpdaterPlugin.this.ownsBackgroundDownload(downloadContext)) {
                                             return;
                                         }
-                                        CapacitorUpdaterPlugin.this.notifyListeners("updateAvailable", ret, false);
+                                        // Retained as on iOS: in onlyDownload mode the app applies this bundle itself, so a late listener must see it.
+                                        CapacitorUpdaterPlugin.this.notifyListeners("updateAvailable", ret, true);
                                         CapacitorUpdaterPlugin.this.endBackGroundTaskWithNotif(
                                             "update downloaded, autoUpdate onlyDownload",
                                             latestVersionName,
@@ -6456,6 +6765,17 @@ public class CapacitorUpdaterPlugin extends Plugin {
                                     if (!CapacitorUpdaterPlugin.this.ownsBackgroundDownload(downloadContext)) {
                                         return;
                                     }
+                                    // An interrupted tombstone can be the only record linking this version to a failed
+                                    // download: persist the retry before removing it. A plain retired tombstone has no
+                                    // retry history, so the next transfer stays an uncharged first download.
+                                    if (
+                                        CapacitorUpdaterPlugin.this.implementation.isInterruptedDownloadBundle(latest.getId()) ||
+                                        CapacitorUpdaterPlugin.this.implementation.incompleteDownloadRetryCount(latestVersionName) > 0 ||
+                                        CapacitorUpdaterPlugin.this.implementation.isIntegrityBlockedVersion(latestVersionName)
+                                    ) {
+                                        CapacitorUpdaterPlugin.this.implementation.reserveIncompleteDownloadRetry(latestVersionName);
+                                        retryDownloadSlot = true;
+                                    }
                                     try {
                                         final boolean deleted = CapacitorUpdaterPlugin.this.implementation.deleteDeletedBundle(
                                             latest.getId()
@@ -6468,6 +6788,86 @@ public class CapacitorUpdaterPlugin extends Plugin {
                                     }
                                     if (!CapacitorUpdaterPlugin.this.ownsBackgroundDownload(downloadContext)) {
                                         return;
+                                    }
+                                }
+                                if (
+                                    latest != null &&
+                                    (!latest.isDownloaded() ||
+                                        !CapacitorUpdaterPlugin.this.implementation.isBundleOnDisk(latest.getId()) ||
+                                        BundleStatus.DOWNLOADING == latest.getStatus() ||
+                                        latest.isErrorStatus() ||
+                                        latest.isDeleted() ||
+                                        latest.isDeleting()) &&
+                                    CapacitorUpdaterPlugin.this.shouldRetryIncompleteDownload(latest, latestVersionName, current)
+                                ) {
+                                    logger.info(
+                                        "Latest bundle already exists in incomplete state (" +
+                                            latest.getStatus() +
+                                            ") and will be deleted, download will overwrite it."
+                                    );
+                                    // Every replacement of a stored record for this version consumes a retry slot.
+                                    retryDownloadSlot = true;
+                                    synchronized (CapacitorUpdaterPlugin.this) {
+                                        if (!CapacitorUpdaterPlugin.this.ownsBackgroundDownload(downloadContext)) {
+                                            return;
+                                        }
+                                        // Compare and clear under nextBundleLock so a concurrent next(B) is preserved.
+                                        if (latest.getId() != null) {
+                                            CapacitorUpdaterPlugin.this.implementation.clearNextBundleIfMatches(latest.getId());
+                                        }
+                                    }
+                                    if (!CapacitorUpdaterPlugin.this.ownsBackgroundDownload(downloadContext)) {
+                                        return;
+                                    }
+                                    // Persist the retry before deleting the record that proves it, so process death
+                                    // between the delete and the download start cannot hand out a free retry.
+                                    CapacitorUpdaterPlugin.this.implementation.reserveIncompleteDownloadRetry(latestVersionName);
+                                    boolean incompleteDeleted = false;
+                                    try {
+                                        incompleteDeleted = Boolean.TRUE.equals(
+                                            CapacitorUpdaterPlugin.this.implementation.delete(latest.getId(), true)
+                                        );
+                                        if (incompleteDeleted) {
+                                            logger.info("Incomplete bundle deleted: " + latest.toString());
+                                        } else {
+                                            logger.error("Failed to delete incomplete bundle: " + latest.toString());
+                                        }
+                                    } catch (final IOException e) {
+                                        logger.error(
+                                            "Failed to delete incomplete bundle: " + latest.getVersionName() + " " + e.getMessage()
+                                        );
+                                    }
+                                    if (
+                                        !incompleteDeleted &&
+                                        !CapacitorUpdaterPlugin.this.implementation.hasStoredBundleInfoForRetry(latest.getId())
+                                    ) {
+                                        // Already removed in this check (e.g. a DELETED tombstone cleaned just above).
+                                        incompleteDeleted = true;
+                                    }
+                                    if (!incompleteDeleted) {
+                                        // A pending deletion resumes with a version-wide cancel and would kill the
+                                        // replacement. End this cycle; the reservation keeps the retry charged.
+                                        CapacitorUpdaterPlugin.this.endBackGroundTaskWithNotif(
+                                            "Incomplete bundle deletion is still pending. Retrying later.",
+                                            latestVersionName,
+                                            current,
+                                            true,
+                                            plannedDirectUpdate,
+                                            "download_fail",
+                                            "downloadFailed",
+                                            false,
+                                            downloadContext
+                                        );
+                                        return;
+                                    }
+                                    if (!CapacitorUpdaterPlugin.this.ownsBackgroundDownload(downloadContext)) {
+                                        return;
+                                    }
+                                    latest = CapacitorUpdaterPlugin.this.implementation.getBundleInfoByName(latestVersionName);
+                                    if (latest == null) {
+                                        latest = CapacitorUpdaterPlugin.this.implementation.findRegistryBundleByVersionName(
+                                            latestVersionName
+                                        );
                                     }
                                 }
                             }
@@ -6484,6 +6884,25 @@ public class CapacitorUpdaterPlugin extends Plugin {
                                     current,
                                     true,
                                     plannedDirectUpdate,
+                                    downloadContext
+                                );
+                                return;
+                            }
+                            if (
+                                CapacitorUpdaterPlugin.this.implementation.incompleteDownloadRetryCount(latestVersionName) >=
+                                CapgoUpdater.MAX_INCOMPLETE_DOWNLOAD_RETRIES
+                            ) {
+                                logger.error("Latest bundle exceeded incomplete download retries. Aborting update.");
+                                // No transfer starts here, so no new download_fail is reported.
+                                CapacitorUpdaterPlugin.this.endBackGroundTaskWithNotif(
+                                    "Latest version is in error state. Aborting update.",
+                                    latestVersionName,
+                                    current,
+                                    true,
+                                    plannedDirectUpdate,
+                                    "download_fail",
+                                    "downloadFailed",
+                                    false,
                                     downloadContext
                                 );
                                 return;
@@ -6506,7 +6925,17 @@ public class CapacitorUpdaterPlugin extends Plugin {
                                       directUpdateStillAllowed
                                     : directUpdateStillAllowed;
                             }
+                            // Any download after an earlier failed attempt of this version is a charged retry,
+                            // whether or not a stored row was left behind.
+                            if (
+                                CapacitorUpdaterPlugin.this.implementation.incompleteDownloadRetryCount(latestVersionName) > 0 ||
+                                CapacitorUpdaterPlugin.this.implementation.isIntegrityBlockedVersion(latestVersionName)
+                            ) {
+                                retryDownloadSlot = true;
+                            }
+                            final boolean consumeRetrySlotOnStart = retryDownloadSlot;
                             startNewThread(() -> {
+                                boolean retryCharged = false;
                                 try {
                                     if (!CapacitorUpdaterPlugin.this.ownsBackgroundDownload(downloadContext)) {
                                         return;
@@ -6529,6 +6958,50 @@ public class CapacitorUpdaterPlugin extends Plugin {
                                     final String checksum = jsRes.has("checksum") ? jsRes.getString("checksum") : "";
 
                                     final JSONArray manifest = jsRes.has("manifest") ? jsRes.getJSONArray("manifest") : null;
+                                    if (
+                                        manifest == null &&
+                                        (consumeRetrySlotOnStart ||
+                                            CapacitorUpdaterPlugin.this.implementation.hasIncompleteDownloadRetryReservation(
+                                                latestVersionName
+                                            )) &&
+                                        !CapacitorUpdaterPlugin.this.implementation.hasDiskSpaceForZipDownload()
+                                    ) {
+                                        // The ZIP worker would refuse before any request: do not spend a retry slot on it.
+                                        logger.error("Insufficient disk space for retry download of " + latestVersionName);
+                                        CapacitorUpdaterPlugin.this.implementation.sendStats("insufficient_disk_space", latestVersionName);
+                                        CapacitorUpdaterPlugin.this.endBackGroundTaskWithNotif(
+                                            "Insufficient disk space. Retrying later.",
+                                            latestVersionName,
+                                            current,
+                                            true,
+                                            plannedDirectUpdate,
+                                            "download_fail",
+                                            "downloadFailed",
+                                            false,
+                                            downloadContext
+                                        );
+                                        return;
+                                    }
+                                    final int retryCharge = CapacitorUpdaterPlugin.this.implementation.chargeIncompleteDownloadRetry(
+                                        latestVersionName,
+                                        consumeRetrySlotOnStart
+                                    );
+                                    if (retryCharge == CapgoUpdater.RETRY_REFUSED) {
+                                        logger.error("Latest bundle exceeded incomplete download retries. Aborting update.");
+                                        CapacitorUpdaterPlugin.this.endBackGroundTaskWithNotif(
+                                            "Latest version is in error state. Aborting update.",
+                                            latestVersionName,
+                                            current,
+                                            true,
+                                            plannedDirectUpdate,
+                                            "download_fail",
+                                            "downloadFailed",
+                                            false,
+                                            downloadContext
+                                        );
+                                        return;
+                                    }
+                                    retryCharged = retryCharge == CapgoUpdater.RETRY_CHARGED;
                                     final CapgoUpdater.BackgroundDownloadResult result =
                                         CapacitorUpdaterPlugin.this.implementation.downloadBackground(
                                             url,
@@ -6539,6 +7012,13 @@ public class CapacitorUpdaterPlugin extends Plugin {
                                             CapacitorUpdaterPlugin.this.shouldAutoSetNextBundle(),
                                             downloadContext
                                         );
+                                    CapacitorUpdaterPlugin.this.implementation.settleIncompleteDownloadRetry(
+                                        latestVersionName,
+                                        retryCharged,
+                                        result.status == CapgoUpdater.BackgroundDownloadResult.Status.STARTED,
+                                        result.status == CapgoUpdater.BackgroundDownloadResult.Status.REUSED
+                                    );
+                                    retryCharged = false;
                                     if (result.status == CapgoUpdater.BackgroundDownloadResult.Status.NOT_STARTED) {
                                         CapacitorUpdaterPlugin.this.endFailedBackgroundDownload(
                                             latestVersionName,
@@ -6548,6 +7028,12 @@ public class CapacitorUpdaterPlugin extends Plugin {
                                     }
                                 } catch (final Exception e) {
                                     logger.error("error downloading file " + e.getMessage());
+                                    CapacitorUpdaterPlugin.this.implementation.settleIncompleteDownloadRetry(
+                                        latestVersionName,
+                                        retryCharged,
+                                        false,
+                                        false
+                                    );
                                     CapacitorUpdaterPlugin.this.endFailedBackgroundDownload(
                                         latestVersionName,
                                         plannedDirectUpdate,
@@ -6899,12 +7385,12 @@ public class CapacitorUpdaterPlugin extends Plugin {
             if (!this.shouldUseDirectUpdate()) {
                 if ("false".equals(this.directUpdateMode)) {
                     logger.warn(
-                        "autoSplashscreen is enabled but directUpdate is not configured for immediate updates. Set directUpdate to 'always' or disable autoSplashscreen."
+                        "autoSplashscreen is enabled but autoUpdate is not configured for immediate updates. Set autoUpdate to 'always' or disable autoSplashscreen."
                     );
                 } else if ("atInstall".equals(this.directUpdateMode) || "onLaunch".equals(this.directUpdateMode)) {
                     logger.info(
-                        "autoSplashscreen is enabled but directUpdate is set to \"" +
-                            this.directUpdateMode +
+                        "autoSplashscreen is enabled but autoUpdate is set to \"" +
+                            this.autoUpdateMode +
                             "\". This is normal. Skipping autoSplashscreen logic."
                     );
                 }

@@ -7,8 +7,10 @@ MAESTRO_WORKSPACE_CONFIG="$ROOT_DIR/.maestro/config.yaml"
 source "$ROOT_DIR/scripts/maestro/start-fake-server.sh"
 # shellcheck source=scripts/maestro/maestro-cli-pass.sh
 source "$ROOT_DIR/scripts/maestro/maestro-cli-pass.sh"
+source "$ROOT_DIR/scripts/maestro/runner-attempt-cleanup.sh"
 EXAMPLE_DIR="$ROOT_DIR/example-app"
 RESULTS_DIR="${CAPGO_MAESTRO_RESULTS_DIR:-$ROOT_DIR/maestro-results-ios}"
+SERVER_LOG_PATH="$RESULTS_DIR/fake-capgo-server-ios-smoke.log"
 SKIP_BUILD="${CAPGO_MAESTRO_SKIP_BUILD:-0}"
 SKIP_BUNDLE_BUILD="${CAPGO_MAESTRO_SKIP_BUNDLE_BUILD:-0}"
 RUN_NATIVE_RESET="${CAPGO_MAESTRO_RUN_NATIVE_RESET:-0}"
@@ -72,12 +74,9 @@ maestro_runtime_js() {
   node "$@"
 }
 
+# Release runner-owned resources on exit while retaining attempt reports and
+# caller-supplied build products for later inspection or reuse.
 cleanup() {
-  if [[ -f "$ARTIFACT_DIR/fake-capgo-server-ios-smoke.log" ]]; then
-    mkdir -p "$RESULTS_DIR"
-    cp "$ARTIFACT_DIR/fake-capgo-server-ios-smoke.log" "$RESULTS_DIR/fake-capgo-server-ios-smoke.log" 2>/dev/null || true
-  fi
-
   if [[ -n "$SERVER_PID" ]] && kill -0 "$SERVER_PID" >/dev/null 2>&1; then
     kill "$SERVER_PID" >/dev/null 2>&1 || true
     wait "$SERVER_PID" 2>/dev/null || true
@@ -193,8 +192,8 @@ assert_fake_server_process_alive() {
 }
 
 start_fake_server() {
-  mkdir -p "$ARTIFACT_DIR"
-  start_fake_capgo_server "$ARTIFACT_DIR/fake-capgo-server-ios-smoke.log"
+  mkdir -p "$RESULTS_DIR"
+  start_fake_capgo_server "$SERVER_LOG_PATH"
 
   wait_for_server
   sleep 1
@@ -252,6 +251,8 @@ wait_for_queued_boot_verification() {
   return 1
 }
 
+# Check observed traffic after relaunch against each scenario's persistence and
+# config-guard contract, failing on missing requests or leaked runtime overrides.
 assert_smoke_server_state() {
   local server_state=""
 
@@ -262,7 +263,7 @@ assert_smoke_server_state() {
   case "$SCENARIO_ID" in
     manual-zip-no-persist)
       if ! grep -Eq "/api/channel\\?scenario=${SCENARIO_ID}.*app_id=app\\.capgo\\.updater\\.e2e" \
-        "$ARTIFACT_DIR/fake-capgo-server-ios-smoke.log"; then
+        "$SERVER_LOG_PATH"; then
         echo "Smoke server assertions failed:" >&2
         echo "- missing runtime app ID override in channel request log" >&2
         exit 1
@@ -270,7 +271,7 @@ assert_smoke_server_state() {
       ;;
     manual-zip-config-guards)
       if grep -Eq "/api/channel\\?scenario=${SCENARIO_ID}.*app_id=app\\.capgo\\.updater\\.e2e" \
-        "$ARTIFACT_DIR/fake-capgo-server-ios-smoke.log"; then
+        "$SERVER_LOG_PATH"; then
         echo "Smoke server assertions failed:" >&2
         echo "- guarded config unexpectedly accepted the runtime app ID override" >&2
         exit 1
@@ -318,12 +319,20 @@ if [[ -z "${APP_PATH:-}" ]]; then
   exit 1
 fi
 
+cd "$ROOT_DIR"
+
+# Clear only what this runner wrote: a caller may stage files here, such as the app
+# bundle used with CAPGO_MAESTRO_SKIP_BUILD=1, even in a folder named attempt-*. Never
+# delete the app this run installs, even from a folder an earlier run used.
 mkdir -p "$ARTIFACT_DIR" "$RESULTS_DIR"
+if [[ -d "$APP_PATH" ]]; then
+  APP_PATH="$(canonical_path "$APP_PATH")"
+fi
+clear_runner_attempt_dirs "$RESULTS_DIR" "$APP_PATH"
+rm -f "$SERVER_LOG_PATH" "$RESULTS_DIR/runner-metadata.txt"
 printf 'scenario=%s\n' "$SCENARIO_ID" >"$RESULTS_DIR/runner-metadata.txt"
 
 xcrun simctl boot "$SIMULATOR_ID" >/dev/null 2>&1 || true
-
-cd "$ROOT_DIR"
 
 if [[ "$SKIP_BUILD" != "1" ]]; then
   if [[ ! -d node_modules ]]; then
@@ -382,9 +391,9 @@ install_example_app
 
 attempt=1
 while (( attempt <= MAESTRO_TEST_RETRIES )); do
-  rm -rf "$RESULTS_DIR"
-  mkdir -p "$RESULTS_DIR"
-  output_file="$(mktemp)"
+  attempt_results_dir="$(mktemp -d "$RESULTS_DIR/attempt-$attempt.XXXXXX")"
+  mark_runner_attempt_dir "$attempt_results_dir"
+  output_file="$attempt_results_dir/console.log"
 
   echo "Running iOS Maestro smoke flow (attempt ${attempt}/${MAESTRO_TEST_RETRIES})"
 
@@ -396,22 +405,20 @@ while (( attempt <= MAESTRO_TEST_RETRIES )); do
     --no-reinstall-driver \
     "$FLOW_PATH" \
     --format junit \
-    --output "$RESULTS_DIR/junit.xml" \
-    --debug-output "$RESULTS_DIR/debug" \
+    --output "$attempt_results_dir/junit.xml" \
+    --debug-output "$attempt_results_dir/debug" \
     --flatten-debug-output \
-    --test-output-dir "$RESULTS_DIR/artifacts" 2>&1 | tee "$output_file"
+    --test-output-dir "$attempt_results_dir/artifacts" 2>&1 | tee "$output_file"
   status=${PIPESTATUS[0]}
   set -e
 
   if [[ $status -eq 0 ]]; then
-    rm -f "$output_file"
     break
   fi
 
   if [[ $status -eq 124 ]] && maestro_cli_reported_pass "$output_file"; then
     echo "Maestro flow passed but CLI teardown exceeded ${MAESTRO_TIMEOUT_SECONDS}s; resetting iOS driver." >&2
     reset_ios_maestro_driver
-    rm -f "$output_file"
     break
   fi
 
@@ -421,7 +428,6 @@ while (( attempt <= MAESTRO_TEST_RETRIES )); do
 
   if (( attempt < MAESTRO_TEST_RETRIES )) && { [[ $status -eq 124 ]] || grep -Eq "$FLOW_RETRY_PATTERN" "$output_file"; }; then
     echo "Retrying iOS Maestro smoke flow after simulator/XCTest instability." >&2
-    rm -f "$output_file"
     run_cleanup_command 10 xcrun simctl terminate "$SIMULATOR_ID" "$APP_ID"
     reset_ios_maestro_driver
     run_with_timeout "$SIMULATOR_BOOT_TIMEOUT_SECONDS" xcrun simctl bootstatus "$SIMULATOR_ID" -b || true
@@ -435,7 +441,6 @@ while (( attempt <= MAESTRO_TEST_RETRIES )); do
     continue
   fi
 
-  rm -f "$output_file"
   exit "$status"
 done
 

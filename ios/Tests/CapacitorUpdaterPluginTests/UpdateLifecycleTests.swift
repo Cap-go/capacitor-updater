@@ -83,6 +83,10 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
         nil
     }
 
+    override func getBundleInfosByVersionName(version: String) -> [BundleInfo] {
+        []
+    }
+
     override func download(url: URL, version: String, sessionKey: String, link: String? = nil, comment: String? = nil) throws -> BundleInfo {
         try downloadVerified(
             url: url,
@@ -94,14 +98,16 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
         )
     }
 
-    override func downloadVerified(
+    override func downloadVerifiedWithTransferHook(
         url _: URL,
         version _: String,
         sessionKey _: String,
         expectedChecksum _: String,
-        link _: String? = nil,
-        comment _: String? = nil
+        link _: String?,
+        comment _: String?,
+        beforeTransfer: (() throws -> Void)?
     ) throws -> BundleInfo {
+        try beforeTransfer?()
         downloadCalls += 1
         guard let downloadedBundleValue else {
             throw NSError(domain: "UpdateLifecycleTests", code: 1)
@@ -144,14 +150,16 @@ private final class LifecyclePlugin: CapacitorUpdaterPlugin {
     // Matches the real plugin without a bridge: reloads fail unless a test opts in.
     var reloadResult = false
 
-    override func _reload() -> Bool {
+    override func reloadCurrentBundle() -> Bool {
         reloadResult
     }
 
+    /// Records the decoded updaterEvent type and payload.
     override func notifyListeners(_ eventName: String, data: [String: Any]?, retainUntilConsumed retain: Bool) {
-        events.append(eventName)
-        if let data {
-            payloads[eventName] = data
+        let event = decodeUpdaterEvent(eventName, data: data)
+        events.append(event.name)
+        if let payload = event.data {
+            payloads[event.name] = payload
         }
     }
 
@@ -194,13 +202,23 @@ final class UpdateLifecycleTests: XCTestCase {
         )
         UserDefaults.standard.removeObject(forKey: delayPreferencesKey)
         UserDefaults.standard.removeObject(forKey: delayConditionModeKey)
+        resetRetryState()
     }
 
     override func tearDown() {
         UserDefaults.standard.removeObject(forKey: delayPreferencesKey)
         UserDefaults.standard.removeObject(forKey: delayConditionModeKey)
         UserDefaults.standard.removeObject(forKey: lastFailedBundleKey)
+        resetRetryState()
         super.tearDown()
+    }
+
+    /// Retry budgets and integrity blocks persist in UserDefaults until a successful install; other suites
+    /// (checksum failures, invalid manifests) use the same versions, so start each test from a clean budget.
+    private func resetRetryState() {
+        for version in ["1.0.0", "2.0.0", "3.0.0"] {
+            updater.resetIncompleteDownloadRetryCount(version: version)
+        }
     }
 
     private func pendingBundle() -> BundleInfo {

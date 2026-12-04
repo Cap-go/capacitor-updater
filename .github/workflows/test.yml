@@ -9,7 +9,7 @@ on:
     branches:
       - renovate/**
   pull_request:
-    branches: [main, v5, v6, v7]
+    branches: [main, v5, v6, v7, v8]
   workflow_dispatch:
   workflow_call: # Allow this workflow to be called by other workflows
 
@@ -58,10 +58,21 @@ jobs:
           bash scripts/maestro/test-server-lifecycle.sh
           python3 scripts/maestro/test-device-animations.py
           python3 scripts/maestro/test-ios-flow-artifacts.py
+          python3 scripts/maestro/test-android-queued-recovery.py
       - name: Check plugin wiring (Windows)
         if: runner.os == 'Windows'
         shell: bash
         run: node scripts/check-capacitor-plugin-wiring.mjs && node scripts/test-builtin-hashes-hook.mjs
+      - name: Setup Bun (Windows)
+        if: runner.os == 'Windows'
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - name: Check release workflows (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        # The release test spawns git and bash from PATH; Git for Windows provides both here.
+        run: bun scripts/test-release-workflows.mjs
 
   guard_swiftpm_version:
     permissions:
@@ -74,14 +85,33 @@ jobs:
         uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Enforce capacitor-swift-pm version
+      - name: Enforce Capacitor SwiftPM dependency
         run: |
           set -euo pipefail
-          MAJOR=$(awk -F'"' '/"version":/{print $4; exit}' package.json | cut -d. -f1)
-          if ! grep -Eq "https://github.com/ionic-team/capacitor-swift-pm\\.git\"[[:space:]]*,[[:space:]]*from:[[:space:]]*\"${MAJOR}\\.0\\.0\"" Package.swift; then
-            echo "Expected capacitor-swift-pm to be pinned to ${MAJOR}.0.0 in Package.swift"
+          # LTS branches run this file after a backport, so follow the Capacitor major the package declares
+          # (the @capacitor/core peer range, which is already 9 before the 9.0.0 release commit).
+          # Capacitor 9+: plugins depend on ionic-team/capacitor.git; older majors use capacitor-swift-pm.
+          MAJOR=$(node -p "require('./package.json').peerDependencies['@capacitor/core'].replace(/^[^0-9]*/, '').split('.')[0]")
+          files=$(git ls-files 'Package.swift' '*/Package.swift' | grep -v -E '(^|/)example-app/' || true)
+          if [ -z "$files" ]; then
+            echo "No Package.swift found"
             exit 1
           fi
+          for f in $files; do
+            if [ "$MAJOR" -ge 9 ]; then
+              if grep -q 'capacitor-swift-pm' "$f"; then
+                echo "$f still depends on capacitor-swift-pm (Capacitor 8 or older)"
+                exit 1
+              fi
+              if ! grep -Eq "https://github.com/ionic-team/capacitor\\.git\"[[:space:]]*,[[:space:]]*from:[[:space:]]*\"${MAJOR}\\." "$f"; then
+                echo "Expected ionic-team/capacitor.git from ${MAJOR}.x in $f"
+                exit 1
+              fi
+            elif ! grep -Eq "https://github.com/ionic-team/capacitor-swift-pm\\.git\"[[:space:]]*,[[:space:]]*from:[[:space:]]*\"${MAJOR}\\.0\\.0\"" "$f"; then
+              echo "Expected capacitor-swift-pm to be pinned to ${MAJOR}.0.0 in $f"
+              exit 1
+            fi
+          done
 
   build_android:
     permissions:
@@ -104,12 +134,9 @@ jobs:
         run: bun run check:wiring
       - name: Check Cap 9 deprecated APIs
         run: bun run check:cap9-deprecated
-      - name: Setup java
-        uses: actions/setup-java@v6
-        with:
-          distribution: 'zulu'
-          java-version: '21'
-          cache: gradle
+      - name: Setup Java and Gradle dependency cache
+        id: android_gradle
+        uses: ./.github/actions/setup-android-gradle
       - name: Build plugin bundle
         run: bun run build
       - name: Build and test Android plugin
@@ -118,6 +145,23 @@ jobs:
       - name: Verify packed package in example app (Android)
         shell: bash
         run: CAPGO_VERIFY_PACKED_SKIP_BUILD=1 CAPGO_VERIFY_PACKED_RELEASE_ANDROID=1 bash ./.github/scripts/verify-packed-example.sh android
+      # This job resolves the plugin and the example app (build, test, release), so its Gradle home covers
+      # every Android job. Only main saves; pull requests restore main's entry read-only.
+      - name: Stop Gradle daemons before caching
+        if: github.ref == 'refs/heads/main' && steps.android_gradle.outputs.cache-hit != 'true'
+        working-directory: android
+        run: ./gradlew --stop
+      - name: Save Gradle dependency cache
+        if: github.ref == 'refs/heads/main' && steps.android_gradle.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            !~/.gradle/caches/modules-2/*.lock
+            !~/.gradle/caches/modules-2/gc.properties
+            ~/.gradle/wrapper/dists
+            ~/.m2/repository/org/robolectric
+          key: ${{ steps.android_gradle.outputs.cache-key }}
       - name: Decrypt bundles freshly encrypted by the latest Capgo CLI
         # The committed fixtures ran above; also check compatibility with the current CLI release.
         run: |
@@ -147,12 +191,9 @@ jobs:
         run: |
           bun add --no-save @capacitor/android@next
           node -p "'@capacitor/android ' + require('@capacitor/android/package.json').version"
-      - name: Setup java
-        uses: actions/setup-java@v6
-        with:
-          distribution: 'zulu'
-          java-version: '21'
-          cache: gradle
+      - name: Setup Java and Gradle dependency cache
+        id: android_gradle
+        uses: ./.github/actions/setup-android-gradle
       - name: Install the Android platform that Capacitor next compiles against
         # AGP does not see a platform that it downloads in the same run, so install it first.
         run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" > /dev/null
@@ -219,11 +260,13 @@ jobs:
         shell: bash
         run: CAPGO_VERIFY_PACKED_SKIP_BUILD=1 bash ./.github/scripts/verify-packed-example.sh ios
 
-  test_ios_setup:
+  test_ios_build:
     permissions:
       contents: read
-    timeout-minutes: 10
+    # Keep compilation separate from simulator startup and test teardown under the same hard cap.
+    timeout-minutes: 5
     runs-on: macOS-latest
+    name: Build iOS native tests
     env:
       CAPGO_IOS_DERIVED_DATA: ${{ github.workspace }}/.ci-ios-test-dd
     steps:
@@ -234,6 +277,7 @@ jobs:
       - name: Setup Bun
         uses: ./.github/actions/setup-bun
         with:
+          setup-node: 'false'
           bun-version: ${{ env.BUN_VERSION }}
           dependency-cache-key: ${{ runner.os }}-bun-deps-root-${{ hashFiles('bun.lock', 'package.json') }}
           dependency-cache-path: node_modules
@@ -245,43 +289,63 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-swiftpm-
       - name: Build iOS tests once
-        run: CAPGO_IOS_TEST_ACTION=build-for-testing ./scripts/test-ios.sh
+        run: |
+          xcodebuild -version > "$RUNNER_TEMP/ios-native-xcode-version.txt"
+          # Cached manifests may target an older SDK. Regenerate only the current build's test manifest.
+          rm -f "$CAPGO_IOS_DERIVED_DATA"/Build/Products/*.xctestrun
+          CAPGO_IOS_TEST_ACTION=build-for-testing ./scripts/test-ios.sh
       - name: Encrypt fresh bundles with the latest Capgo CLI
+        # The CLI contract shard checks committed and fresh fixtures without a second build.
         run: |
           bun add --no-save @capgo/cli@latest
           bunx --no-install capgo --version
           bun run generate:cli-crypto native-contract-tests/cli-fresh
-      - name: Upload iOS test build and CLI fresh fixtures (attempt 1)
+      - name: Archive compiled iOS tests
+        run: |
+          xctestrun_files=("$CAPGO_IOS_DERIVED_DATA"/Build/Products/*.xctestrun)
+          if [[ ${#xctestrun_files[@]} -ne 1 || ! -f "${xctestrun_files[0]}" ]]; then
+            echo "Expected exactly one compiled iOS test manifest" >&2
+            exit 1
+          fi
+          COPYFILE_DISABLE=1 tar -czf "$RUNNER_TEMP/ios-native-test-products.tar.gz" -C "$CAPGO_IOS_DERIVED_DATA/Build" Products
+      - name: Archive fresh Capgo CLI fixtures
+        run: COPYFILE_DISABLE=1 tar -czf "$RUNNER_TEMP/ios-native-cli-fixtures.tar.gz" -C "$GITHUB_WORKSPACE" native-contract-tests/cli-fresh
+      - name: Upload compiled iOS tests (attempt 1)
         id: upload_ios_test_build_1
         continue-on-error: true
         uses: actions/upload-artifact@v7
         with:
-          name: ios-test-build
+          name: ios-native-test-products
           path: |
-            .ci-ios-test-dd
-            native-contract-tests/cli-fresh
-          include-hidden-files: true
+            ${{ runner.temp }}/ios-native-test-products.tar.gz
+            ${{ runner.temp }}/ios-native-cli-fixtures.tar.gz
+            ${{ runner.temp }}/ios-native-xcode-version.txt
+          compression-level: 0
+          retention-days: 1
           if-no-files-found: error
       - name: Wait before retrying iOS test build upload
         if: steps.upload_ios_test_build_1.outcome == 'failure'
         run: sleep 15
-      - name: Upload iOS test build and CLI fresh fixtures (attempt 2)
+      - name: Upload compiled iOS tests (attempt 2)
         if: steps.upload_ios_test_build_1.outcome == 'failure'
         uses: actions/upload-artifact@v7
         with:
-          name: ios-test-build
+          name: ios-native-test-products
           overwrite: true
           path: |
-            .ci-ios-test-dd
-            native-contract-tests/cli-fresh
-          include-hidden-files: true
+            ${{ runner.temp }}/ios-native-test-products.tar.gz
+            ${{ runner.temp }}/ios-native-cli-fixtures.tar.gz
+            ${{ runner.temp }}/ios-native-xcode-version.txt
+          compression-level: 0
+          retention-days: 1
           if-no-files-found: error
 
   test_ios:
-    needs: test_ios_setup
     permissions:
       contents: read
+    needs: test_ios_build
     # Hard cap: keep every iOS job under 5 minutes. Never raise it; make the job faster instead.
+    # Diagnose timing with bun scripts/ci/report-ios-job-budget.mjs <run-id>.
     timeout-minutes: 5
     runs-on: macOS-latest
     name: test_ios / ${{ matrix.shard }}
@@ -341,24 +405,37 @@ jobs:
         uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Setup Bun
-        # Only the core shard selector invokes Node; other shards run prebuilt Swift tests directly.
-        if: matrix.select_cmd != ''
-        uses: ./.github/actions/setup-bun
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
-          setup-node: 'false'
-          install-dependencies: 'false'
       - name: Download iOS test build and CLI fresh fixtures
         uses: actions/download-artifact@v8
         with:
-          name: ios-test-build
-          path: .
-      - name: Cache SwiftPM
-        uses: actions/cache@v6
-        with:
-          path: ~/Library/Caches/org.swift.swiftpm
-          key: ${{ runner.os }}-swiftpm-${{ hashFiles('Package.swift', 'Package.resolved', 'ios/Sources/**', 'ios/Tests/**') }}
+          name: ios-native-test-products
+          path: ${{ runner.temp }}/ios-native-test-products
+      - name: Verify compiled iOS test Xcode version
+        run: |
+          producer_version_path="$RUNNER_TEMP/ios-native-test-products/ios-native-xcode-version.txt"
+          if [[ ! -f "$producer_version_path" ]]; then
+            echo "Missing Xcode version metadata for compiled iOS tests" >&2
+            exit 1
+          fi
+          producer_version="$(cat "$producer_version_path")"
+          current_version="$(xcodebuild -version)"
+          if [[ "$producer_version" != "$current_version" ]]; then
+            printf 'Xcode version mismatch for compiled iOS tests.\nProducer:\n%s\nConsumer:\n%s\n' "$producer_version" "$current_version" >&2
+            exit 1
+          fi
+      - name: Extract compiled iOS tests
+        run: |
+          mkdir -p "$CAPGO_IOS_DERIVED_DATA/Build"
+          tar -xzf "$RUNNER_TEMP/ios-native-test-products/ios-native-test-products.tar.gz" -C "$CAPGO_IOS_DERIVED_DATA/Build"
+          xctestrun_files=("$CAPGO_IOS_DERIVED_DATA"/Build/Products/*.xctestrun)
+          if [[ ${#xctestrun_files[@]} -ne 1 || ! -f "${xctestrun_files[0]}" ]]; then
+            echo "Expected exactly one compiled iOS test manifest" >&2
+            exit 1
+          fi
+          echo "CAPGO_IOS_XCTESTRUN=${xctestrun_files[0]}" >> "$GITHUB_ENV"
+      - name: Extract fresh Capgo CLI fixtures
+        if: matrix.shard == 'rest-b'
+        run: tar -xzf "$RUNNER_TEMP/ios-native-test-products/ios-native-cli-fixtures.tar.gz" -C "$GITHUB_WORKSPACE"
       - name: Run iOS native tests (${{ matrix.shard }})
         id: test_ios
         run: |
@@ -471,7 +548,6 @@ jobs:
         scenario:
           - deferred
           - always
-          - legacy-true
           - at-install
           - on-launch
           - manual-zip
@@ -494,12 +570,9 @@ jobs:
             node_modules
             example-app/node_modules
           install-example: 'true'
-      - name: Setup java
-        uses: actions/setup-java@v6
-        with:
-          distribution: 'zulu'
-          java-version: '21'
-          cache: gradle
+      - name: Setup Java and Gradle dependency cache
+        id: android_gradle
+        uses: ./.github/actions/setup-android-gradle
       - name: Download reusable Maestro web assets (attempt 1)
         id: download_maestro_web_assets_1
         continue-on-error: true
@@ -611,6 +684,15 @@ jobs:
         with:
           name: maestro-web-assets
           path: .
+      - name: Cache SwiftPM and DerivedData (Capacitor 9 builds from source)
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/Library/Caches/org.swift.swiftpm
+            ${{ runner.temp }}/maestro-ios-derived
+          key: ${{ runner.os }}-cap9-ios-${{ hashFiles('**/Package.swift', '**/Package.resolved', '**/*.podspec', '!**/node_modules/**') }}
+          restore-keys: |
+            ${{ runner.os }}-cap9-ios-
       - name: Build iOS apps
         run: |
           set -euo pipefail
@@ -620,14 +702,14 @@ jobs:
           # Keep in sync with the maestro_ios_example_app and maestro_ios_live_update matrices.
           scenarios=(
             always
-            legacy-true
             on-launch
             manual-zip
             manual-zip-no-persist
             manual-zip-config-guards
           )
 
-          rm -rf "$artifact_root" "$archive_root" "$derived_data_path"
+          # Keep derived data: the cache step restores it so Capacitor 9 SwiftPM sources are not rebuilt.
+          rm -rf "$artifact_root" "$archive_root"
           mkdir -p "$artifact_root" "$archive_root"
 
           for scenario in "${scenarios[@]}"; do
@@ -651,13 +733,6 @@ jobs:
         with:
           name: maestro-ios-app-always
           path: ${{ runner.temp }}/maestro-ios-archives/always.tar.gz
-          compression-level: 0
-          if-no-files-found: error
-      - name: Upload iOS app (legacy-true)
-        uses: actions/upload-artifact@v7
-        with:
-          name: maestro-ios-app-legacy-true
-          path: ${{ runner.temp }}/maestro-ios-archives/legacy-true.tar.gz
           compression-level: 0
           if-no-files-found: error
       - name: Upload iOS app (on-launch)
@@ -727,7 +802,6 @@ jobs:
         with:
           distribution: 'zulu'
           java-version: '21'
-          cache: gradle
       - name: Setup Maestro
         uses: ./.github/actions/setup-maestro
         with:
@@ -890,7 +964,6 @@ jobs:
       matrix:
         scenario:
           - always
-          - legacy-true
           - on-launch
     steps:
       - name: Check out
@@ -923,8 +996,8 @@ jobs:
           CAPGO_MAESTRO_IOS_ASSUME_CLEAN_INSTALL=1 \
           CAPGO_MAESTRO_IOS_APP_PATH=maestro-ios-apps/${{ matrix.scenario }}/App.app \
           CAPGO_MAESTRO_RESULTS_DIR=maestro-results-ios-live-update/${{ matrix.scenario }} \
-          CAPGO_MAESTRO_TIMEOUT_SECONDS=300 \
-          CAPGO_MAESTRO_TEST_RETRIES=2 \
+          CAPGO_MAESTRO_TIMEOUT_SECONDS=420 \
+          CAPGO_MAESTRO_TEST_RETRIES=1 \
           CAPGO_MAESTRO_IOS_BOOT_WAIT_SECONDS=45 \
           CAPGO_MAESTRO_FAST_SERVER_POLL=1 \
           MAESTRO_DRIVER_STARTUP_TIMEOUT=120000 \
@@ -964,6 +1037,15 @@ jobs:
         with:
           name: maestro-web-assets
           path: .
+      - name: Cache SwiftPM and DerivedData (Capacitor 9 builds from source)
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/Library/Caches/org.swift.swiftpm
+            ${{ runner.temp }}/maestro-ios-derived
+          key: ${{ runner.os }}-cap9-ios-${{ hashFiles('**/Package.swift', '**/Package.resolved', '**/*.podspec', '!**/node_modules/**') }}
+          restore-keys: |
+            ${{ runner.os }}-cap9-ios-
       - name: Build iOS apps
         run: |
           set -euo pipefail
@@ -974,14 +1056,9 @@ jobs:
             edge-direct
           )
 
-          rm -rf "$artifact_root" "$derived_data_path"
+          # Keep derived data: the cache step restores it so Capacitor 9 SwiftPM sources are not rebuilt.
+          rm -rf "$artifact_root"
           mkdir -p "$artifact_root"
-
-          # Reuse the build job's Bun so each edge job avoids a separate runtime cache restore.
-          mkdir -p "$artifact_root/runtime"
-          cp -L "$(command -v bun)" "$artifact_root/runtime/bun"
-          ln -s bun "$artifact_root/runtime/bunx"
-          tar -czf "$artifact_root/bun-runtime.tar.gz" -C "$artifact_root" runtime
 
           for scenario in "${scenarios[@]}"; do
             bun scripts/maestro/prepare-ios-scenario.mjs "$scenario"
@@ -1048,19 +1125,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           MAESTRO_DRIVER_STARTUP_TIMEOUT: '120000'
         run: ./scripts/maestro/ios-ci-bootstrap.sh start
-      - name: Download iOS apps and Bun runtime
+      - name: Download iOS apps and web assets
         uses: actions/download-artifact@v8
         with:
           name: maestro-ios-edge-apps
           path: maestro-ios-edge-apps
-      - name: Restore Bun runtime from app artifact
-        run: |
-          set -euo pipefail
-          tar -xzf maestro-ios-edge-apps/bun-runtime.tar.gz -C maestro-ios-edge-apps
-          runtime_bin="$GITHUB_WORKSPACE/maestro-ios-edge-apps/runtime"
-          test "$("$runtime_bin/bun" --version)" = "$BUN_VERSION"
-          echo "$runtime_bin" >> "$GITHUB_PATH"
-          "$runtime_bin/bun" --revision
       - name: Extract selected iOS app
         env:
           APP_SCENARIO: ${{ matrix.app }}
@@ -1141,7 +1210,6 @@ jobs:
         scenario:
           - deferred
           - always
-          - legacy-true
           - at-install
           - on-launch
           - manual-zip-config-guards
@@ -1167,17 +1235,13 @@ jobs:
         uses: ./.github/actions/setup-bun
         with:
           bun-version: ${{ env.BUN_VERSION }}
-          dependency-cache-key: ${{ runner.os }}-bun-deps-root-example-${{ hashFiles('bun.lock', 'package.json', 'example-app/bun.lock', 'example-app/package.json') }}
-          dependency-cache-path: |
-            node_modules
-            example-app/node_modules
-          install-example: 'true'
+          install-dependencies: 'false'
+          setup-node: 'false'
       - name: Setup java
         uses: actions/setup-java@v6
         with:
           distribution: 'zulu'
           java-version: '21'
-          cache: gradle
       - name: Setup Maestro
         uses: ./.github/actions/setup-maestro
         with:

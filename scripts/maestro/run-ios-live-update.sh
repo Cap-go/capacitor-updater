@@ -32,7 +32,7 @@ export MAESTRO_DRIVER_STARTUP_TIMEOUT="${MAESTRO_DRIVER_STARTUP_TIMEOUT:-600000}
 MAESTRO_TEST_RETRIES="${CAPGO_MAESTRO_TEST_RETRIES:-3}"
 FLOW_RETRY_PATTERN="iOS driver not ready in time|IOSDriverTimeoutException|Failed to connect to /127\\.0\\.0\\.1:[0-9]+|Connection refused|Broken pipe|No visible element found|Request for viewHierarchy failed, because of unknown reason|XCTestDriver request failed\\. Status code: 500, path: viewHierarchy|Application .* is not running|Detected app crash|App crashed or stopped|failed to terminate dev\\.mobile\\.maestro-driver-iosUITests\\.xctrunner|found nothing to terminate|Assertion is false: \"@capgo/capacitor-updater\" is visible|Assertion is false: \".*Harness: ready.*\" is visible|Marker: download:success|Marker: download-store:success"
 DEBUG_LOG_FAILURE_PATTERN="fail|Fail|failure|Failure|error|Error|Exception|CommandFailed|Assertion is false|crash|Crash"
-SCENARIO_SEQUENCE=(deferred always legacy-true at-install on-launch manual-zip manual-zip-config-guards manual-manifest)
+SCENARIO_SEQUENCE=(deferred always at-install on-launch manual-zip manual-zip-config-guards manual-manifest)
 EDGE_CASE_RETRIES="${CAPGO_MAESTRO_EDGE_CASE_RETRIES:-2}"
 
 # shellcheck source=scripts/maestro/edge-cases.sh
@@ -244,7 +244,7 @@ is_supported_scenario() {
   local scenario_id="$1"
 
   case "$scenario_id" in
-    deferred|always|legacy-true|at-install|on-launch|manual-zip|manual-zip-config-guards|manual-manifest)
+    deferred|always|at-install|on-launch|manual-zip|manual-zip-config-guards|manual-manifest)
       return 0
       ;;
   esac
@@ -378,7 +378,12 @@ reset_ios_maestro_driver() {
 control_server() {
   local action="$1"
   local scenario="$2"
-  curl --silent --show-error --fail -X POST "$HOST_SERVER_URL/api/control/$action?scenario=$scenario" >/dev/null
+  # Control calls are instant on a healthy fake server: bound them so a hung server fails the step instead of the job.
+  if ! curl --silent --show-error --fail --connect-timeout 5 --max-time 15 \
+    -X POST "$HOST_SERVER_URL/api/control/$action?scenario=$scenario" >/dev/null; then
+    echo "Fake server control request failed or timed out: $action ($scenario)" >&2
+    return 1
+  fi
 }
 
 assert_server_debug_state() {
@@ -470,6 +475,10 @@ run_flow() {
 
     echo "Running iOS Maestro flow: ${label} (attempt ${attempt}/${MAESTRO_TEST_RETRIES})"
     IOS_DRIVER_USED_BY_FLOW=1
+    # The startup guard must only see release offers made during this attempt, not before a reinstall.
+    if [[ -n "${release_offers_scenario:-}" ]]; then
+      control_server clear-release-offers "$release_offers_scenario" || return 1
+    fi
 
     set +e
     if ((${#maestro_args[@]} > 0)); then
@@ -505,6 +514,14 @@ run_flow() {
 
     if [[ $status -eq 0 ]]; then
       return 0
+    fi
+
+    local guard_failure='The update check succeeded \([0-9]+ release offers\), but nothing was applied or queued|Reading the fake server state failed with HTTP [0-9]+|assert-update-check-failed\.js.*FAILED'
+    if grep -Eiq "$guard_failure" "$output_file" || {
+      [[ -f "$flow_results_dir/debug/maestro.log" ]] && grep -Eiq "$guard_failure" "$flow_results_dir/debug/maestro.log"
+    }; then
+      echo "Startup guard failed; preserving this attempt." >&2
+      return 1
     fi
 
     if [[ $status -eq 124 ]] && maestro_cli_reported_pass "$output_file"; then
@@ -576,17 +593,21 @@ run_core_assert() {
     "SUMMARY_PATTERN=$summary_pattern"
 }
 
-run_on_launch_assert() {
-  local builtin_label="$1"
-  local builtin_version="$2"
-  local first_release="$3"
+# Assert instant-mode activation, including queued fallback and one completed-check retry.
+run_startup_update_assert() {
+  local scenario_id="$1"
+  local direct_update_mode="$2"
+  local builtin_label="$3"
+  local builtin_version="$4"
+  local first_release="$5"
   local applied_pattern=""
   local queued_pattern=""
+  local failed_check_pattern=""
 
   applied_pattern="$(edge_summary_pattern \
     "Build label: $first_release" \
-    'Scenario: on-launch' \
-    'Direct update mode: onLaunch' \
+    "Scenario: $scenario_id" \
+    "Direct update mode: $direct_update_mode" \
     "$ASSERT_AUTO_UPDATE_ENABLED" \
     "$ASSERT_AUTO_UPDATE_AVAILABLE" \
     "Notify app ready: ok ($first_release)" \
@@ -595,8 +616,8 @@ run_on_launch_assert() {
     'Next bundle version: none')"
   queued_pattern="$(edge_summary_pattern \
     "Build label: $builtin_label" \
-    'Scenario: on-launch' \
-    'Direct update mode: onLaunch' \
+    "Scenario: $scenario_id" \
+    "Direct update mode: $direct_update_mode" \
     "$ASSERT_AUTO_UPDATE_ENABLED" \
     "$ASSERT_AUTO_UPDATE_AVAILABLE" \
     "Notify app ready: ok ($builtin_version)" \
@@ -604,12 +625,28 @@ run_on_launch_assert() {
     "Current bundle version: $builtin_version" \
     "Next bundle version: $first_release" \
     "Last completed download: $first_release")"
+  failed_check_pattern="$(edge_summary_pattern \
+    "Build label: $builtin_label" \
+    "Scenario: $scenario_id" \
+    "Direct update mode: $direct_update_mode" \
+    "$ASSERT_AUTO_UPDATE_ENABLED" \
+    "$ASSERT_AUTO_UPDATE_AVAILABLE" \
+    "Notify app ready: ok ($builtin_version)" \
+    "$ASSERT_SOURCE_BUILTIN" \
+    "Current bundle version: $builtin_version" \
+    'Next bundle version: none' \
+    'Last completed download: none' \
+    "No need update event: $builtin_version")"
 
-  run_flow \
-    'on-launch-first-release' \
-    "$ROOT_DIR/.maestro/ios/live-update-on-launch.yaml" \
+  # Scoped to this run_flow invocation: each attempt starts with no recorded release offers.
+  release_offers_scenario="$scenario_id" run_flow \
+    "${scenario_id}-first-release" \
+    "$ROOT_DIR/.maestro/ios/live-update-startup.yaml" \
     "APPLIED_PATTERN=$applied_pattern" \
-    "QUEUED_PATTERN=$queued_pattern"
+    "QUEUED_PATTERN=$queued_pattern" \
+    "FAILED_CHECK_PATTERN=$failed_check_pattern" \
+    "HOST_SERVER_URL=$HOST_SERVER_URL" \
+    "SCENARIO_ID=$scenario_id"
 }
 
 run_download_assert() {
@@ -909,28 +946,7 @@ run_scenario() {
       run_combined_deferred_flow "$scenario_id" "$builtin_label" "$builtin_version" "$first_release"
       ;;
     always)
-      run_core_assert \
-        "${scenario_id}-first-release" \
-        "Build label: $first_release" \
-        'Scenario: always' \
-        'Direct update mode: always' \
-        "$ASSERT_AUTO_UPDATE_ENABLED" \
-        "$ASSERT_AUTO_UPDATE_AVAILABLE" \
-        "Notify app ready: ok ($first_release)" \
-        "$ASSERT_SOURCE_DOWNLOADED" \
-        "Current bundle version: $first_release"
-      ;;
-    legacy-true)
-      run_core_assert \
-        "${scenario_id}-first-release" \
-        "Build label: $first_release" \
-        'Scenario: legacy-true' \
-        'Direct update mode: true' \
-        "$ASSERT_AUTO_UPDATE_ENABLED" \
-        "$ASSERT_AUTO_UPDATE_AVAILABLE" \
-        "Notify app ready: ok ($first_release)" \
-        "$ASSERT_SOURCE_DOWNLOADED" \
-        "Current bundle version: $first_release"
+      run_startup_update_assert "$scenario_id" always "$builtin_label" "$builtin_version" "$first_release"
       ;;
     at-install)
       run_core_assert \
@@ -945,7 +961,7 @@ run_scenario() {
         "Current bundle version: $first_release"
       ;;
     on-launch)
-      run_on_launch_assert "$builtin_label" "$builtin_version" "$first_release"
+      run_startup_update_assert "$scenario_id" onLaunch "$builtin_label" "$builtin_version" "$first_release"
       ;;
     manual-zip)
       run_flow "${scenario_id}-flow" "$ROOT_DIR/.maestro/ios/manual-zip-flow.yaml"

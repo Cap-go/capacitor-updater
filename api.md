@@ -18,15 +18,14 @@ CapacitorUpdater can be configured with these options:
 | **`responseTimeout`** | `number` | Configure the number of seconds the native plugin should wait before considering an HTTP timeout. Applies to update checks and file downloads. On Android these are idle connect/read/write timeouts and do not cap total download time; on iOS the request timeout also bounds the total download duration. Only available for Android and iOS. | `20 // (20 second)` |  |
 | **`autoDeleteFailed`** | `boolean` | Configure whether the plugin should use automatically delete failed bundles. Only available for Android and iOS. | `true` |  |
 | **`autoDeletePrevious`** | `boolean` | Configure whether the plugin should use automatically delete previous bundles after a successful update. Only available for Android and iOS. | `true` |  |
-| **`autoUpdate`** | `boolean \| 'always' \| 'off' \| 'atBackground' \| 'atInstall' \| 'onLaunch' \| 'onlyDownload'` | Configure how the plugin checks for, downloads, and applies live updates. The plugin checks for updates when the app moves to the foreground. When {@link periodCheckDelay} is greater than 0, it also checks on a repeating timer while the app stays open. Boolean values keep their existing behavior: - `true`: Same as `"atBackground"`. - `false`: Same as `"off"`. String values merge the previous Auto Update and Direct Update configuration: - `"off"`: Disable automatic update checks. - `"atBackground"`: Check and download automatically on each foreground check, then apply the update the next time the app moves to background. - `"atInstall"`: Apply immediately only after a fresh install or native app store update; otherwise use `"atBackground"` behavior. - `"onLaunch"`: Apply immediately only when the app is brought to the foreground from a killed state (cold start). After that first check, fall back to `"atBackground"` behavior. - `"always"`: Check on every foreground transition and apply immediately whenever an update is available. - `"onlyDownload"`: Check and download automatically, emit `updateAvailable`, and never set the next bundle or apply an update automatically. Instant apply modes (`"atInstall"`, `"onLaunch"`, `"always"`) apply while the user is waiting. Upload with `npx @capgo/cli@latest bundle upload --delta` so only changed files download. A full zip upload slows the user experience. These modes require `autoSplashscreen: true` and `@capacitor/splash-screen` installed with `launchAutoHide: false`. Only available for Android and iOS. | `true` |  |
+| **`autoUpdate`** | `boolean \| 'always' \| 'off' \| 'atBackground' \| 'atInstall' \| 'onLaunch' \| 'onlyDownload'` | Configure how the plugin checks for, downloads, and applies live updates. The plugin checks for updates when the app moves to the foreground. When {@link periodCheckDelay} is greater than 0, it also checks on a repeating timer while the app stays open. Boolean values keep their existing behavior: - `true`: Same as `"atBackground"`. - `false`: Same as `"off"`. String values merge the previous Auto Update and Direct Update configuration: - `"off"`: Disable automatic update checks. - `"atBackground"`: Check and download automatically on each foreground check, then apply the update the next time the app moves to background. - `"atInstall"`: Apply immediately only after a fresh install or native app store update; otherwise use `"atBackground"` behavior. - `"onLaunch"`: Apply immediately only when the app is brought to the foreground from a killed state (cold start). After that first check, fall back to `"atBackground"` behavior. - `"always"`: Check on every foreground transition and apply immediately whenever an update is available. - `"onlyDownload"`: Check and download automatically, emit `updateAvailable`, and never set the next bundle or apply an update automatically. Instant apply modes (`"atInstall"`, `"onLaunch"`, `"always"`) apply while the user is waiting. Upload with `npx @capgo/cli@latest bundle upload --delta` so only changed files download. A full zip upload slows the user experience. They apply without `autoSplashscreen`, but `autoSplashscreen: true` (with `@capacitor/splash-screen` installed and `launchAutoHide: false`) is recommended so the splash screen covers the wait and hides itself afterwards. Only available for Android and iOS. | `true` |  |
 | **`resetWhenUpdate`** | `boolean` | Automatically delete previous downloaded bundles when a newer native app bundle is installed to the device. Setting this to false can broke the auto update flow if the user download from the store a native app bundle that is older than the current downloaded bundle. Upload will be prevented by channel setting downgrade_under_native. Only available for Android and iOS. | `true` |  |
 | **`updateUrl`** | `string` | Configure the URL / endpoint to which update checks are sent. Only available for Android and iOS. | `https://plugin.capgo.app/updates` |  |
 | **`channelUrl`** | `string` | Configure the URL / endpoint for channel operations. Only available for Android and iOS. | `https://plugin.capgo.app/channel_self` |  |
 | **`statsUrl`** | `string` | Configure the URL / endpoint to which update statistics are sent. Only available for Android and iOS. Set to "" to disable stats reporting. Native stats include update lifecycle events, app health signals such as crashes, Android ANRs, low-memory exits, iOS memory warnings, and WebView health signals such as JavaScript errors, unhandled promise rejections, resource load failures, WebView renderer exits, unclean WebView restarts, app launch readiness timing, and WebView load milestones when available. Failed background update checks that never start a download (network errors, timeouts, non-2xx responses, unreadable payloads) are reported as `update_check_error` with `metadata.error` and optional `metadata.status_code`, not as `download_fail`. Self-hosted Capgo backends must allow the `update_check_error` stats action. | `https://plugin.capgo.app/stats` |  |
 | **`publicKey`** | `string` | Configure the public key for end to end live update encryption Version 2. What it guarantees: a bundle can only be installed when its checksum and session key were produced with the matching private key. Capgo never holds that key, so Capgo cannot create, modify or decrypt an update for your app. It does NOT make the bundle unreadable to someone who has your app binary: the public key ships inside the app, and anyone holding the app can recover the session key and read the bundle. If you also need Capgo to be unable to find your app (and so its public key), use a Capgo app id that is not your store bundle id (`appId` in this plugin config) so the app is not identifiable from the dashboard. Only available for Android and iOS. | `undefined` | 6.2.0 |
 | **`version`** | `string` | Configure the current version of the app. This will be used for the first update request. If not set, the plugin will get the version from the native code. Only available for Android and iOS. | `undefined` | 4.17.48 |
-| **`directUpdate`** | `boolean \| 'always' \| 'atInstall' \| 'onLaunch'` | Configure when the plugin should direct install updates. Only for autoUpdate mode. Instant apply (`atInstall`, `onLaunch`, `always`) should be uploaded with `--delta` so the update does not slow the user experience. A full zip, especially over 10MB, is relatively slow for users. These modes require `autoSplashscreen: true` and `@capacitor/splash-screen` installed with `launchAutoHide: false`. This flag makes the CLI upload delta in CI and ask for confirmation in local uploads. - false: Never do direct updates - atInstall: Same as `"atInstall"` for {@link autoUpdate} - onLaunch: Same as `"onLaunch"` for {@link autoUpdate} - always: Same as `"always"` for {@link autoUpdate} - true: (deprecated) Same as "always" for backward compatibility | `false` | 5.1.0 |
-| **`autoSplashscreen`** | `boolean` | Automatically hide the splashscreen after instant apply updates finish, or when no update is needed. Required when using instant apply modes (`"atInstall"`, `"onLaunch"`, `"always"`), including the deprecated `directUpdate` values `"atInstall"`, `"onLaunch"`, `"always"`, and `true`. `@capacitor/splash-screen` must be installed and configured with `launchAutoHide: false`. This removes the need to manually listen for appReady events and call SplashScreen.hide(). Only available for Android and iOS. | `false` | 7.6.0 |
+| **`autoSplashscreen`** | `boolean` | Let the plugin handle the splashscreen: keep it up while an instant apply update runs, then hide it when the update finishes, when no update is needed, or after {@link autoSplashscreenTimeout}. It controls splash handling only, not whether an update applies immediately (that is {@link autoUpdate}); it is recommended with the instant apply modes (`"atInstall"`, `"onLaunch"`, `"always"`) so users do not see the app reload. `@capacitor/splash-screen` must be installed and configured with `launchAutoHide: false`. This removes the need to manually listen for appReady events and call SplashScreen.hide(). Only available for Android and iOS. | `false` | 7.6.0 |
 | **`autoSplashscreenLoader`** | `boolean` | Display a native loading indicator on top of the splashscreen while automatic direct updates are running. Only takes effect when {@link autoSplashscreen} is enabled. Requires the @capacitor/splash-screen plugin to be installed and configured with launchAutoHide: false. Only available for Android and iOS. | `false` | 7.19.0 |
 | **`autoSplashscreenTimeout`** | `number` | Automatically hide the splashscreen after the specified number of milliseconds when using automatic direct updates. If the timeout elapses, the update continues to download in the background while the splashscreen is dismissed. Set to `0` (zero) to disable the timeout. If installation has not started when the timeout fires, the downloaded bundle is installed on the next background/launch. If installation has already started, the splashscreen still hides at the deadline while the reload and app-ready checks finish. This can briefly expose the previous page while the new bundle loads. Requires {@link autoSplashscreen} to be enabled. Only available for Android and iOS. | `10000 // (10 seconds)` | 7.19.0 |
 | **`periodCheckDelay`** | `number` | Configure the interval in seconds for repeating update checks while the app stays open. Foreground checks still run when this is 0. Values below 600 are normalized to 600. Only available for Android and iOS. Cannot be less than 600 seconds (10 minutes). | `0 (disabled)` |  |
@@ -40,12 +39,12 @@ CapacitorUpdater can be configured with these options:
 | **`allowModifyUrl`** | `boolean` | Allow the plugin to modify the updateUrl, statsUrl and channelUrl dynamically from the JavaScript side. | `false` | 5.4.0 |
 | **`allowHttpsToHttpRedirect`** | `boolean` | Allow the plugin to follow redirects from HTTPS to plain HTTP for its own network requests (update checks, stats, channel calls, and bundle/manifest downloads). Blocked by default so a redirect can never downgrade updater traffic to an unencrypted connection. Only enable this if your self-hosted update server or CDN must redirect to an HTTP URL. `httpsOnly` (default `true`) rejects every non-https URL and redirect hop regardless of this setting, so an HTTP redirect also needs `httpsOnly: false`. Direct HTTP URLs (for example `localApi` during development) are only allowed with `httpsOnly: false` as well. Only available for Android and iOS. | `false` | 8.52.0 |
 | **`httpsOnly`** | `boolean` | Require https for every URL the plugin talks to: `updateUrl`, `statsUrl`, `channelUrl` (from config, persisted values and `setUpdateUrl` / `setStatsUrl` / `setChannelUrl`), bundle zip URLs, every manifest `download_url`, preview payload URLs and every redirect hop. When enabled it overrides `allowHttpsToHttpRedirect`. A non-https URL fails the call or download with `httpsOnly is enabled and <url> is not https`. Set to `false` only for local development servers (for example a plain-http `localApi` on loopback) or a self-hosted plain-http update server you control. Upgrading with a plain-http `updateUrl`, `statsUrl`, `channelUrl` or `allowHttpsToHttpRedirect: true` requires setting this to `false` explicitly. Only available for Android and iOS. | `true` | 8.54.0 |
-| **`http3`** | `boolean` | Let bundle and manifest downloads use HTTP/3 when the server advertises it. Android 14+ (and Android 12 or 13 with the S extension at level 7) sends https downloads through the platform `HttpEngine`, which keeps the server's HTTP/3 support across app launches and falls back to HTTP/2 on its own when QUIC is blocked. Older Android versions keep the current HTTP/2 client. iOS marks download requests as HTTP/3 capable, and URLSession falls back to HTTP/2 when QUIC fails. Update checks, stats and channel calls are not affected. Set to `false` to stop preferring HTTP/3. Android then keeps downloads on the previous OkHttp client (HTTP/2 or HTTP/1.1). iOS no longer marks downloads as HTTP/3 capable, but URLSession can still pick HTTP/3 on its own if it already learned the server supports it, so `false` is not a hard HTTP/2 guarantee there. Only available for Android and iOS. | `true` | 8.55.0 |
-| **`builtinMinimum`** | `boolean` | Refuse to download or install a bundle whose version is lower than the native app version (`version` config override, else `CFBundleShortVersionString` / `versionName`). This is the on-device counterpart of the Capgo channel setting "disable auto update under native" and protects against a replayed old update response rolling the app back below its store version. Only the numeric `major.minor.patch` part is compared (a `1.2.3-beta.1` bundle is accepted on native `1.2.3`), and versions that do not parse as semver skip the check. Rejections are reported as the `version_below_native` stat. Keep it off if you version web bundles independently of the native app (for example native `2.0.0` with bundle `1.4.7`). Future-major default candidate: `true`. Only available for Android and iOS. | `false` | 8.54.0 |
+| **`http3`** | `boolean` | Let bundle and manifest downloads use HTTP/3 when the server advertises it. Android 14+ (and Android 12 or 13 with the S extension at level 7) sends https downloads through the platform `HttpEngine`, which keeps the server's HTTP/3 support across app launches and falls back to HTTP/2 (or HTTP/1.1 when the server lacks HTTP/2) on its own when QUIC is blocked. Older Android versions keep the current OkHttp client (HTTP/2 or HTTP/1.1). iOS marks download requests as HTTP/3 capable, and URLSession falls back to HTTP/2 or HTTP/1.1 when QUIC fails or the server does not support HTTP/3. Update checks, stats and channel calls are not affected. Set to `false` to stop preferring HTTP/3. Android then keeps downloads on the previous OkHttp client (HTTP/2 or HTTP/1.1). iOS no longer marks downloads as HTTP/3 capable, but URLSession can still pick HTTP/3 on its own if it already learned the server supports it, so `false` is not a hard HTTP/2 guarantee there. Only available for Android and iOS. | `true` | 8.55.0 |
+| **`builtinMinimum`** | `boolean` | Refuse to download or install a bundle whose version is lower than the native app version (`version` config override, else `CFBundleShortVersionString` / `versionName`). This is the on-device counterpart of the Capgo channel setting "disable auto update under native" and protects against a replayed old update response rolling the app back below its store version. This is not strict semver validation: both versions are read as a numeric core, ignoring whitespace and `+build` metadata, cutting the prerelease at the first `-`, and taking the leading digits of the first three dot-separated parts (missing or non-numeric parts count as `0`, extra parts are ignored). So a `1.2.3-beta.1` bundle is accepted on native `1.2.3`, `1.2.preview` is read as `1.2.0`, and native `2.0.0.4` compares as `2.0.0`. Only a version that does not start with a digit (after whitespace is removed) skips the check. Rejections are reported as the `version_below_native` stat. Set it to `false` if you version web bundles independently of the native app (for example native `2.0.0` with bundle `1.4.7`). The default was `false` before 9.0.0. Only available for Android and iOS. | `true` | 8.54.0 |
 | **`allowModifyAppId`** | `boolean` | Allow the plugin to modify the appId dynamically from the JavaScript side. | `false` | 7.14.0 |
 | **`allowManualBundleError`** | `boolean` | Allow marking bundles as errored from JavaScript while using manual update flows. When enabled, {@link CapacitorUpdaterPlugin.setBundleError} can change a bundle status to `error`. | `false` | 7.20.0 |
 | **`allowPreview`** | `boolean` | Allow JavaScript to start a native preview session and temporarily request updates for another app id. This is intended for trusted container apps that implement Expo Go-style preview flows. Only available for Android and iOS. | `false` | 8.47.0 |
-| **`persistCustomId`** | `boolean` | Persist the customId set through {@link CapacitorUpdaterPlugin.setCustomId} across app restarts. Only available for Android and iOS. | `false (will be true by default in a future major release v8.x.x)` | 7.17.3 |
+| **`persistCustomId`** | `boolean` | Persist the customId set through {@link CapacitorUpdaterPlugin.setCustomId} across app restarts. Set it to `false` to keep the customId in memory only, so it resets on every app launch. Calling `setCustomId({ customId: '' })` clears the saved value even when persistence is disabled. The default was `false` before 9.0.0. Only available for Android and iOS. | `true` | 7.17.3 |
 | **`persistModifyUrl`** | `boolean` | Persist the updateUrl, statsUrl and channelUrl set through {@link CapacitorUpdaterPlugin.setUpdateUrl}, {@link CapacitorUpdaterPlugin.setStatsUrl} and {@link CapacitorUpdaterPlugin.setChannelUrl} across app restarts. Only available for Android and iOS. | `false` | 7.20.0 |
 | **`allowSetDefaultChannel`** | `boolean` | Allow or disallow the {@link CapacitorUpdaterPlugin.setChannel} method to modify the defaultChannel. When set to `false`, calling `setChannel()` will return an error with code `disabled_by_config`. | `true` | 7.34.0 |
 | **`persistDefaultChannelOnReinstall`** | `boolean` | Keep the default channel stored by {@link CapacitorUpdaterPlugin.setChannel} or refreshed by {@link CapacitorUpdaterPlugin.getChannel} when app data is restored into a new app install. `setChannel()` and a successful `getChannel()` still persist the selected channel across app restarts. When this option is `false`, native startup clears that persisted channel when it detects app data restored into a new installation. Native build cleanup clears the persisted channel only when `persistDefaultChannelOnReinstall` is `false`, `resetWhenUpdate` is `true`, and the native build version has changed. Only available for Android and iOS. | `true` | 8.51.0 |
@@ -57,7 +56,7 @@ CapacitorUpdater can be configured with these options:
 | **`shakeMenu`** | `boolean` | Enable the native preview menu gesture while a preview session is active. Outside preview sessions this preview menu is ignored, unless {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector} is enabled. | `false` | 7.5.0 |
 | **`shakeMenuGesture`** | `ShakeMenuGesture` | Choose which native gesture opens the preview/channel menu. This applies to both {@link PluginsConfig.CapacitorUpdater.shakeMenu} and {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector}. Only available for Android and iOS. | `'shake'` | 8.48.0 |
 | **`allowShakeChannelSelector`** | `boolean` | Enable the native menu gesture to show a channel selector menu for switching between update channels. If {@link PluginsConfig.CapacitorUpdater.shakeMenu} is also enabled while a preview session is active, the shake menu includes both preview actions and channel switching. The native gesture can be changed with {@link PluginsConfig.CapacitorUpdater.shakeMenuGesture}. Only available for Android and iOS. | `false` | 8.43.0 |
-| **`nativeUpdatePrompt`** | `boolean` | When enabled, show a native dialog prompting the user to install a newer native app from the App Store or Play Store. The prompt appears when a live update is blocked because the device native app is too old, including backend `disable_auto_update_*` responses, `store_update_required`, and `breakingAvailable` / `majorAvailable` flows. Only available for Android and iOS. No-op on web. | `false` | 8.53.0 |
+| **`nativeUpdatePrompt`** | `boolean` | When enabled, show a native dialog prompting the user to install a newer native app from the App Store or Play Store. The prompt appears when a live update is blocked because the device native app is too old, including backend `disable_auto_update_*` responses, `store_update_required`, and `breakingAvailable` flows. Only available for Android and iOS. No-op on web. | `false` | 8.53.0 |
 | **`nativeUpdatePromptTitle`** | `string` | Optional title for the native store update dialog shown when {@link PluginsConfig.CapacitorUpdater.nativeUpdatePrompt} is enabled. Only available for Android and iOS. | `"Update available"` | 8.53.0 |
 | **`nativeUpdatePromptMessage`** | `string` | Optional message body for the native store update dialog shown when {@link PluginsConfig.CapacitorUpdater.nativeUpdatePrompt} is enabled. Only available for Android and iOS. | `A short message explaining that a newer native app is available in the store.` | 8.53.0 |
 | **`nativeUpdatePromptUpdateButton`** | `string` | Optional label for the primary action button that opens the store or starts an in-app update on Android. Only available for Android and iOS. | `"Update"` | 8.53.0 |
@@ -111,21 +110,6 @@ CapacitorUpdater can be configured with these options:
 - [`isAutoUpdateEnabled`](#isautoupdateenabled)
 - [`removeAllListeners`](#removealllisteners)
 - [`addListener('updaterEvent')`](#addlistenerupdaterevent)
-- [`addListener('download')`](#addlistenerdownload)
-- [`addListener('noNeedUpdate')`](#addlistenernoneedupdate)
-- [`addListener('updateCheckResult')`](#addlistenerupdatecheckresult)
-- [`addListener('updateAvailable')`](#addlistenerupdateavailable)
-- [`addListener('downloadComplete')`](#addlistenerdownloadcomplete)
-- [`addListener('breakingAvailable')`](#addlistenerbreakingavailable)
-- [`addListener('majorAvailable')`](#addlistenermajoravailable)
-- [`addListener('updateFailed')`](#addlistenerupdatefailed)
-- [`addListener('set')`](#addlistenerset)
-- [`addListener('setNext')`](#addlistenersetnext)
-- [`addListener('downloadFailed')`](#addlistenerdownloadfailed)
-- [`addListener('appReloaded')`](#addlistenerappreloaded)
-- [`addListener('appReady')`](#addlistenerappready)
-- [`addListener('channelPrivate')`](#addlistenerchannelprivate)
-- [`addListener('onFlexibleUpdateStateChange')`](#addlisteneronflexibleupdatestatechange)
 - [`isAutoUpdateAvailable`](#isautoupdateavailable)
 - [`getNextBundle`](#getnextbundle)
 - [`getFailedUpdate`](#getfailedupdate)
@@ -810,6 +794,9 @@ Common use cases:
 - Testing update flows during development
 
 If no update is pending (no call to {@link next}), this simply reloads the current bundle.
+If `builtinMinimum` rejects a pending bundle below the native version, the promise rejects with
+code `VERSION_BELOW_NATIVE` and a message naming both versions. The current bundle and pending
+update remain unchanged, so you can reset to builtin or choose another bundle.
 
 **Returns**
 
@@ -936,9 +923,14 @@ such as a silent push notification asking the app to check for a Capgo
 bundle without reimplementing the update protocol in JavaScript.
 
 The promise resolves after the native background work has been queued, not
-after the update has been downloaded or installed. Listen to updater events
-such as `updateAvailable`, `downloadComplete`, `downloadFailed`, and
-`noNeedUpdate` for the final result.
+after the update has been downloaded or installed. Listen to `updaterEvent`:
+its `updateCheckResult` type reports classified responses (`kind` with the
+backend error or message), including blocked and up-to-date results, which
+both emit `noNeedUpdate`. A successful offer of a new bundle is not always
+classified: it can go straight to `download` and `updateAvailable` events
+without an `updateCheckResult`, so do not wait for one after every check.
+Use `updateAvailable`, `downloadComplete`, `downloadFailed`, and
+`noNeedUpdate` for download and activation progress.
 
 Native support is available on iOS and Android. On Web, this method returns
 a result with `status: 'unavailable'`. Native platforms also return
@@ -1130,13 +1122,15 @@ Only assignments created from the dashboard or the Public API are shown in the D
 **Important: Listen for the `channelPrivate` event**
 
 When a user attempts to set a channel that doesn't allow device self-assignment, the method will
-throw an error AND fire a {@link addListener}('channelPrivate') event. You should listen to this event
+throw an error AND emit a `channelPrivate` {@link UpdaterEvent}. You should listen to this event
 to provide appropriate feedback to users:
 
 ```typescript
-CapacitorUpdater.addListener('channelPrivate', (data) => {
-  console.warn(`Cannot access channel "${data.channel}": ${data.message}`);
-  // Show user-friendly message
+CapacitorUpdater.addListener('updaterEvent', (event) => {
+  if (event.type === 'channelPrivate') {
+    console.warn(`Cannot access channel "${event.data.channel}": ${event.data.message}`);
+    // Show user-friendly message
+  }
 });
 ```
 
@@ -1283,11 +1277,11 @@ to your update server and can be used for:
 - A/B testing or feature flagging
 
 **Persistence:**
-- When {@link PluginsConfig.CapacitorUpdater.persistCustomId} is `true`, the ID persists across app restarts
+- When {@link PluginsConfig.CapacitorUpdater.persistCustomId} is `true` (the default), the ID persists across app restarts
 - When `false`, the ID is only kept for the current session
 
 **Clearing the custom ID:**
-- Pass an empty string `""` to remove any stored custom ID
+- Pass an empty string `""` to remove any stored custom ID, even when persistence is disabled
 
 **Parameters**
 
@@ -1444,18 +1438,8 @@ removeAllListeners() => Promise<void>
 
 Remove all event listeners registered for this plugin.
 
-This unregisters all listeners added via {@link addListener} for all event types:
-- `updaterEvent`
-- `download`
-- `noNeedUpdate`
-- `updateCheckResult`
-- `updateAvailable`
-- `downloadComplete`
-- `downloadFailed`
-- `breakingAvailable` / `majorAvailable`
-- `updateFailed`
-- `appReloaded`
-- `appReady`
+This unregisters every listener added via {@link addListener}, including all
+`updaterEvent` listeners.
 
 Use this during cleanup (e.g., when unmounting components or closing screens)
 to prevent memory leaks from lingering event listeners.
@@ -1478,12 +1462,19 @@ addListener(eventName: 'updaterEvent', listenerFunc: (event: UpdaterEvent) => vo
 
 Listen for every updater event with a single listener.
 
-Each call receives `{ type, data }`: `type` is the event name (`download`, `updateAvailable`,
-`downloadFailed`, `appReady`, ...) and `data` is the payload the matching legacy listener receives.
-When the native layer retains an event until a listener attaches (for example `set` and `appReady`),
-`updaterEvent` gets the same retention.
+Each call receives `{ type, data }`: `type` is the event name and `data` is its payload
+(see {@link UpdaterEvent} for every type and its payload).
 
-The per-event listeners below are deprecated and will be removed in v9.
+Since 9.0.0 this is the only listener the plugin emits. The per-event listeners
+(`addListener('download', ...)`, `addListener('appReady', ...)`, ...) and the `majorAvailable`
+alias were removed: switch on `event.type` instead.
+
+Some events are retained natively until a listener attaches: `set`, `appReady`, `noNeedUpdate`, and
+`updateAvailable` from the automatic update when `autoUpdate` is `onlyDownload`. Do not rely on retention for an
+`updateAvailable` from a manual `download()` (iOS does not retain it): register the listener before calling it.
+The first `updaterEvent` listener receives every
+retained event in emission order, so these are still delivered after a reload or a fast update check
+even when the listener is registered later in app startup.
 
 ```typescript
 CapacitorUpdater.addListener('updaterEvent', (event) => {
@@ -1493,6 +1484,9 @@ CapacitorUpdater.addListener('updaterEvent', (event) => {
       break;
     case 'downloadFailed':
       console.warn('download failed', event.data.version);
+      break;
+    case 'channelPrivate':
+      console.warn(`Cannot access channel "${event.data.channel}": ${event.data.message}`);
       break;
   }
 });
@@ -1510,415 +1504,6 @@ CapacitorUpdater.addListener('updaterEvent', (event) => {
 `Promise<PluginListenerHandle>`
 
 **Since:** 8.53.0
-
-
---------------------
-
-
-### addListener('download')
-
-```typescript
-addListener(eventName: 'download', listenerFunc: (state: DownloadEvent) => void) => Promise<PluginListenerHandle>
-```
-
-Listen for bundle download event in the App. Fires once a download has started, during downloading and when finished.
-This will return you all download percent during the download
-
-**Parameters**
-
-| Name | Type | Description |
-| --- | --- | --- |
-| `eventName` | `'download'` |  |
-| `listenerFunc` | `(state: DownloadEvent) => void` |  |
-
-**Returns**
-
-`Promise<PluginListenerHandle>`
-
-**Since:** 2.0.11
-
-
---------------------
-
-
-### addListener('noNeedUpdate')
-
-```typescript
-addListener(eventName: 'noNeedUpdate', listenerFunc: (state: NoNeedEvent) => void) => Promise<PluginListenerHandle>
-```
-
-Listen for no need to update event, useful when you want force check every time the app is launched
-
-**Parameters**
-
-| Name | Type | Description |
-| --- | --- | --- |
-| `eventName` | `'noNeedUpdate'` |  |
-| `listenerFunc` | `(state: NoNeedEvent) => void` |  |
-
-**Returns**
-
-`Promise<PluginListenerHandle>`
-
-**Since:** 4.0.0
-
-
---------------------
-
-
-### addListener('updateCheckResult')
-
-```typescript
-addListener(eventName: 'updateCheckResult', listenerFunc: (state: UpdateCheckResultEvent) => void) => Promise<PluginListenerHandle>
-```
-
-Listen for update check results before the updater decides whether to download.
-The backend can classify the UpdateCheckResultEvent payload as `up_to_date`, `blocked`, or `failed`.
-
-This event is emitted alongside legacy events. For `up_to_date` and `blocked`, it is emitted before
-`noNeedUpdate` and does not emit `downloadFailed`. For `failed`, it is emitted before the legacy
-`downloadFailed` event; native code also sends an `update_check_error` stat (with error metadata)
-instead of `download_fail`, because no bundle download was attempted.
-
-**Parameters**
-
-| Name | Type | Description |
-| --- | --- | --- |
-| `eventName` | `'updateCheckResult'` |  |
-| `listenerFunc` | `(state: UpdateCheckResultEvent) => void` |  |
-
-**Returns**
-
-`Promise<PluginListenerHandle>`
-
-**Since:** 8.45.11
-
-
---------------------
-
-
-### addListener('updateAvailable')
-
-```typescript
-addListener(eventName: 'updateAvailable', listenerFunc: (state: UpdateAvailableEvent) => void) => Promise<PluginListenerHandle>
-```
-
-Listen for available update event, useful when you want to force check every time the app is launched
-
-**Parameters**
-
-| Name | Type | Description |
-| --- | --- | --- |
-| `eventName` | `'updateAvailable'` |  |
-| `listenerFunc` | `(state: UpdateAvailableEvent) => void` |  |
-
-**Returns**
-
-`Promise<PluginListenerHandle>`
-
-**Since:** 4.0.0
-
-
---------------------
-
-
-### addListener('downloadComplete')
-
-```typescript
-addListener(eventName: 'downloadComplete', listenerFunc: (state: DownloadCompleteEvent) => void) => Promise<PluginListenerHandle>
-```
-
-Listen for downloadComplete events.
-
-**Parameters**
-
-| Name | Type | Description |
-| --- | --- | --- |
-| `eventName` | `'downloadComplete'` |  |
-| `listenerFunc` | `(state: DownloadCompleteEvent) => void` |  |
-
-**Returns**
-
-`Promise<PluginListenerHandle>`
-
-**Since:** 4.0.0
-
-
---------------------
-
-
-### addListener('breakingAvailable')
-
-```typescript
-addListener(eventName: 'breakingAvailable', listenerFunc: (state: BreakingAvailableEvent) => void) => Promise<PluginListenerHandle>
-```
-
-Listen for breaking update events when the backend flags an update as incompatible with the current app.
-Emits the same payload as the legacy `majorAvailable` listener.
-
-**Parameters**
-
-| Name | Type | Description |
-| --- | --- | --- |
-| `eventName` | `'breakingAvailable'` |  |
-| `listenerFunc` | `(state: MajorAvailableEvent) => void` |  |
-
-**Returns**
-
-`Promise<PluginListenerHandle>`
-
-**Since:** 7.22.0
-
-
---------------------
-
-
-### addListener('majorAvailable')
-
-```typescript
-addListener(eventName: 'majorAvailable', listenerFunc: (state: MajorAvailableEvent) => void) => Promise<PluginListenerHandle>
-```
-
-Listen for Major update event in the App, let you know when major update is blocked by setting disableAutoUpdateBreaking
-
-**Parameters**
-
-| Name | Type | Description |
-| --- | --- | --- |
-| `eventName` | `'majorAvailable'` |  |
-| `listenerFunc` | `(state: MajorAvailableEvent) => void` |  |
-
-**Returns**
-
-`Promise<PluginListenerHandle>`
-
-**Since:** 2.3.0
-
-
---------------------
-
-
-### addListener('updateFailed')
-
-```typescript
-addListener(eventName: 'updateFailed', listenerFunc: (state: UpdateFailedEvent) => void) => Promise<PluginListenerHandle>
-```
-
-Listen for update fail event in the App, let you know when update has fail to install at next app start
-
-**Parameters**
-
-| Name | Type | Description |
-| --- | --- | --- |
-| `eventName` | `'updateFailed'` |  |
-| `listenerFunc` | `(state: UpdateFailedEvent) => void` |  |
-
-**Returns**
-
-`Promise<PluginListenerHandle>`
-
-**Since:** 2.3.0
-
-
---------------------
-
-
-### addListener('set')
-
-```typescript
-addListener(eventName: 'set', listenerFunc: (state: SetEvent) => void) => Promise<PluginListenerHandle>
-```
-
-Listen for set event in the App, let you know when a bundle has been applied successfully.
-This event is retained natively until JavaScript consumes it, so if the app reloads before your
-listener is attached, the last pending `set` event is delivered once the listener subscribes.
-
-**Parameters**
-
-| Name | Type | Description |
-| --- | --- | --- |
-| `eventName` | `'set'` |  |
-| `listenerFunc` | `(state: SetEvent) => void` |  |
-
-**Returns**
-
-`Promise<PluginListenerHandle>`
-
-**Since:** 8.43.12
-
-
---------------------
-
-
-### addListener('setNext')
-
-```typescript
-addListener(eventName: 'setNext', listenerFunc: (state: SetNextEvent) => void) => Promise<PluginListenerHandle>
-```
-
-Listen for set next event in the App, let you know when a bundle is queued as the next bundle to install.
-
-**Parameters**
-
-| Name | Type | Description |
-| --- | --- | --- |
-| `eventName` | `'setNext'` |  |
-| `listenerFunc` | `(state: SetNextEvent) => void` |  |
-
-**Returns**
-
-`Promise<PluginListenerHandle>`
-
-**Since:** 6.14.0
-
-
---------------------
-
-
-### addListener('downloadFailed')
-
-```typescript
-addListener(eventName: 'downloadFailed', listenerFunc: (state: DownloadFailedEvent) => void) => Promise<PluginListenerHandle>
-```
-
-Listen for download fail event in the App, let you know when a bundle download has failed
-
-**Parameters**
-
-| Name | Type | Description |
-| --- | --- | --- |
-| `eventName` | `'downloadFailed'` |  |
-| `listenerFunc` | `(state: DownloadFailedEvent) => void` |  |
-
-**Returns**
-
-`Promise<PluginListenerHandle>`
-
-**Since:** 4.0.0
-
-
---------------------
-
-
-### addListener('appReloaded')
-
-```typescript
-addListener(eventName: 'appReloaded', listenerFunc: () => void) => Promise<PluginListenerHandle>
-```
-
-Listen for reload event in the App, let you know when reload has happened
-
-**Parameters**
-
-| Name | Type | Description |
-| --- | --- | --- |
-| `eventName` | `'appReloaded'` |  |
-| `listenerFunc` | `() => void` |  |
-
-**Returns**
-
-`Promise<PluginListenerHandle>`
-
-**Since:** 4.3.0
-
-
---------------------
-
-
-### addListener('appReady')
-
-```typescript
-addListener(eventName: 'appReady', listenerFunc: (state: AppReadyEvent) => void) => Promise<PluginListenerHandle>
-```
-
-Listen for app ready event in the App, let you know when app is ready to use.
-This event is retained natively until JavaScript consumes it, so it can still be delivered after
-a reload even if the listener is attached later in app startup.
-
-**Parameters**
-
-| Name | Type | Description |
-| --- | --- | --- |
-| `eventName` | `'appReady'` |  |
-| `listenerFunc` | `(state: AppReadyEvent) => void` |  |
-
-**Returns**
-
-`Promise<PluginListenerHandle>`
-
-**Since:** 5.1.0
-
-
---------------------
-
-
-### addListener('channelPrivate')
-
-```typescript
-addListener(eventName: 'channelPrivate', listenerFunc: (state: ChannelPrivateEvent) => void) => Promise<PluginListenerHandle>
-```
-
-Listen for channel private event, fired when attempting to set a channel that doesn't allow device self-assignment.
-
-This event is useful for:
-- Informing users they don't have permission to switch to a specific channel
-- Implementing custom error handling for channel restrictions
-- Logging unauthorized channel access attempts
-
-**Parameters**
-
-| Name | Type | Description |
-| --- | --- | --- |
-| `eventName` | `'channelPrivate'` |  |
-| `listenerFunc` | `(state: ChannelPrivateEvent) => void` |  |
-
-**Returns**
-
-`Promise<PluginListenerHandle>`
-
-**Since:** 7.34.0
-
-
---------------------
-
-
-### addListener('onFlexibleUpdateStateChange')
-
-```typescript
-addListener(eventName: 'onFlexibleUpdateStateChange', listenerFunc: (state: FlexibleUpdateState) => void) => Promise<PluginListenerHandle>
-```
-
-Listen for flexible update state changes on Android.
-
-This event fires during the flexible update download process, providing:
-- Download progress (bytes downloaded / total bytes)
-- Installation status changes
-
-**Install status values:**
-- `UNKNOWN` (0): Unknown status
-- `PENDING` (1): Download pending
-- `DOWNLOADING` (2): Download in progress
-- `INSTALLING` (3): Installing the update
-- `INSTALLED` (4): Update installed (app restart needed)
-- `FAILED` (5): Update failed
-- `CANCELED` (6): Update was canceled
-- `DOWNLOADED` (11): Download complete, ready to install
-
-When status is `DOWNLOADED`, you should prompt the user and call
-{@link completeFlexibleUpdate} to finish the installation.
-
-**Parameters**
-
-| Name | Type | Description |
-| --- | --- | --- |
-| `eventName` | `'onFlexibleUpdateStateChange'` |  |
-| `listenerFunc` | `(state: FlexibleUpdateState) => void` |  |
-
-**Returns**
-
-`Promise<PluginListenerHandle>`
-
-**Since:** 8.0.0
 
 
 --------------------
@@ -2355,7 +1940,7 @@ This triggers Google Play's flexible update flow, which:
 3. Notifies when download is complete
 4. Requires calling {@link completeFlexibleUpdate} to install
 
-Monitor the download progress using the `onFlexibleUpdateStateChange` listener.
+Monitor the download progress with the `onFlexibleUpdateStateChange` type of `updaterEvent`.
 
 **Requirements:**
 - Android only (throws error on iOS)
@@ -2363,8 +1948,9 @@ Monitor the download progress using the `onFlexibleUpdateStateChange` listener.
 - The update must allow flexible updates (`flexibleUpdateAllowed: true`)
 
 **Typical flow:**
-1. Call `startFlexibleUpdate()` to begin download
-2. Listen to `onFlexibleUpdateStateChange` for progress
+1. Register `addListener('updaterEvent', ...)` and await it, handling `onFlexibleUpdateStateChange`
+   for progress, so no state change is missed
+2. Call `startFlexibleUpdate()` to begin download
 3. When status is `DOWNLOADED`, prompt user to restart
 4. Call `completeFlexibleUpdate()` to install and restart
 
