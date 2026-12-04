@@ -545,7 +545,11 @@ public class DownloadService extends Worker {
     private static final String DOWNLOAD_STOPPED_ERROR = "download_stopped";
 
     private Response executeTrackedCall(Call call) throws IOException {
-        if (isStopped()) {
+        return executeTrackedCall(call, () -> false);
+    }
+
+    private Response executeTrackedCall(Call call, BooleanSupplier shouldStop) throws IOException {
+        if (isStopped() || shouldStop.getAsBoolean()) {
             call.cancel();
             throw new IOException(DOWNLOAD_STOPPED_ERROR);
         }
@@ -555,7 +559,7 @@ public class DownloadService extends Worker {
         boolean shouldCloseResponse = false;
         Response response = null;
         try {
-            if (isStopped()) {
+            if (isStopped() || shouldStop.getAsBoolean()) {
                 call.cancel();
                 throw new IOException(DOWNLOAD_STOPPED_ERROR);
             }
@@ -2437,7 +2441,7 @@ public class DownloadService extends Worker {
             if (existing > 0) {
                 builder.header("Range", "bytes=" + existing + "-");
             }
-            try (Response response = executeTrackedCall(sharedClient.newCall(builder.build()))) {
+            try (Response response = executeTrackedCall(sharedClient.newCall(builder.build()), shouldStop)) {
                 int code = response.code();
                 if (code == 416 && existing > 0) {
                     if (logger != null) logger.debug("Range not satisfiable, using existing partial " + partial.getName());

@@ -3032,6 +3032,7 @@ public class CapgoUpdater {
             return false;
         }
         if (!isManifest) {
+            safeDelete(extractedDir);
             safeDelete(downloaded);
         }
         // Post-publication notifications and scheduling: bundleDir and PENDING status are already committed,

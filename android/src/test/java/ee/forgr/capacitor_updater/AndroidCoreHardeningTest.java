@@ -2428,11 +2428,10 @@ public class AndroidCoreHardeningTest {
                 @Override
                 public int read(byte[] b, int off, int len) {
                     taskEntered.countDown();
-                    // Simulate a task that remains active past the shutdown grace period
-                    long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-                    while (releaseStuckTask.getCount() > 0 && System.nanoTime() < end) {
+                    // Simulate a task that remains active past the shutdown grace period until the test releases it.
+                    while (releaseStuckTask.getCount() > 0) {
                         try {
-                            releaseStuckTask.await(20, TimeUnit.MILLISECONDS);
+                            releaseStuckTask.await();
                         } catch (InterruptedException ignored) {
                             // Deliberately ignore interrupt to simulate an uninterruptible blocking call
                         }
@@ -2792,6 +2791,12 @@ public class AndroidCoreHardeningTest {
 
         updater.saveBundleInfo("err0000001", new BundleInfo("err0000001", "1.0.0", BundleStatus.ERROR, new Date(), ""));
         assertNull(updater.readCommittedBundleInfo("err0000001"));
+
+        updater.saveBundleInfo("delg000001", new BundleInfo("delg000001", "1.0.0", BundleStatus.DELETING, new Date(), ""));
+        assertNull(updater.readCommittedBundleInfo("delg000001"));
+
+        updater.saveBundleInfo("deld000001", new BundleInfo("deld000001", "1.0.0", BundleStatus.DELETED, new Date(), ""));
+        assertNull(updater.readCommittedBundleInfo("deld000001"));
 
         // PENDING and SUCCESS return the committed bundle
         updater.saveBundleInfo("pend000001", new BundleInfo("pend000001", "1.0.0", BundleStatus.PENDING, new Date(), ""));
@@ -3257,6 +3262,18 @@ public class AndroidCoreHardeningTest {
             wmStatic.when(() -> WorkManager.getInstance(any(Context.class))).thenReturn(mockWm);
 
             // Case 1: Cleanup throws BEFORE observer emits downloadFailed -> caller gets plain IOException (NOT ReportedDownloadFailureException)
+            // Bound downloadFuture.get() to a short test deadline so missing observer settlement fails promptly instead of waiting 10 minutes.
+            org.mockito.Mockito.doAnswer((inv) ->
+                new CompletableFuture<BundleInfo>() {
+                    @Override
+                    public BundleInfo get(long timeout, TimeUnit unit)
+                        throws InterruptedException, java.util.concurrent.ExecutionException, java.util.concurrent.TimeoutException {
+                        return super.get(Math.min(unit.toMillis(timeout), 2_000L), TimeUnit.MILLISECONDS);
+                    }
+                }
+            )
+                .when(updater)
+                .newDownloadFuture();
             String idUnreported = "unrep00001";
             updater.saveBundleInfo(idUnreported, new BundleInfo(idUnreported, "9.0.0", BundleStatus.DOWNLOADING, new Date(), ""));
             doThrow(new RuntimeException("cleanup threw before reporting"))
@@ -3330,6 +3347,11 @@ public class AndroidCoreHardeningTest {
                 "Unreported fallback failure must NOT throw ReportedDownloadFailureException",
                 ex1.getCause() instanceof CapgoUpdater.ReportedDownloadFailureException
             );
+            assertFalse(
+                "Unreported fallback failure must be settled by the FAILED observer, not a timeout",
+                ex1.getCause().getCause() instanceof java.util.concurrent.TimeoutException
+            );
+            assertEquals("Download failed with status: error", ex1.getCause().getMessage());
 
             // Case 2: Normal FAILED observer emits downloadFailed -> caller gets ReportedDownloadFailureException
             String idReported = "rep0000002";
