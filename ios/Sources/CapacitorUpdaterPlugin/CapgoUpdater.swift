@@ -3540,6 +3540,11 @@ import UIKit
         return self.set(id: bundle.getId())
     }
 
+    /// True when `id` still has a stored record and an installed folder (not deleted or being deleted).
+    func hasStoredDownloadedBundle(id: String) -> Bool {
+        self.hasStoredBundleInfo(id: id) && self.bundleExists(id: id)
+    }
+
     private func bundleExists(id: String) -> Bool {
         let destPersist: URL
         do {
@@ -4415,6 +4420,38 @@ import UIKit
             }
         }
         return result
+    }
+
+    /// Fills a missing link/comment on the stored record of `id` and returns it, or returns nil without writing
+    /// when the record or its folder no longer exists. Runs under `deleteLock` so it cannot race `delete`.
+    func fillStoredBundleMetadataIfPresent(id: String, link: String?, comment: String?) -> BundleInfo? {
+        self.deleteLock.lock()
+        defer { self.deleteLock.unlock() }
+        guard self.hasStoredBundleInfo(id: id), self.bundleExists(id: id) else {
+            return nil
+        }
+        var stored = self.getBundleInfo(id: id)
+        guard stored.getId() == id else {
+            return nil
+        }
+        var changed = false
+        if let link, stored.getLink() == nil {
+            stored = stored.setLink(link: link)
+            changed = true
+        }
+        if let comment, stored.getComment() == nil {
+            stored = stored.setComment(comment: comment)
+            changed = true
+        }
+        if changed {
+            self.saveBundleInfo(id: id, bundle: stored)
+        }
+        return stored
+    }
+
+    /// Every stored bundle whose version name matches `version`, in `list()` order.
+    public func getBundleInfosByVersionName(version: String) -> [BundleInfo] {
+        self.list().filter { $0.getVersionName() == version }
     }
 
     public func getBundleInfoByVersionName(version: String) -> BundleInfo? {
