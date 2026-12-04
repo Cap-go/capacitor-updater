@@ -68,8 +68,45 @@ private final class LoopbackHTTPServer {
         lock.unlock()
     }
 
+    /// Cancels the listener and waits until it reports `.cancelled`. NWListener.cancel() is asynchronous, so
+    /// the listening socket can otherwise still accept a connection that will never get a reply.
     func stop() {
+        guard listener.state != .cancelled else {
+            return
+        }
+        let cancelled = DispatchSemaphore(value: 0)
+        listener.stateUpdateHandler = { state in
+            if case .cancelled = state {
+                cancelled.signal()
+            }
+        }
         listener.cancel()
+        _ = cancelled.wait(timeout: .now() + 2)
+    }
+
+    /// A loopback port with nothing listening on it: bind a socket to an ephemeral port, then close it.
+    /// Connecting to it is refused at once instead of reaching a listener that is still shutting down.
+    static func closedLoopbackPort() throws -> UInt16 {
+        let socketFD = socket(AF_INET, SOCK_STREAM, 0)
+        guard socketFD >= 0 else {
+            throw NSError(domain: "LoopbackHTTPServer", code: Int(errno))
+        }
+        defer { close(socketFD) }
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        address.sin_port = 0
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let bound = withUnsafeMutablePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { socketAddress in
+                bind(socketFD, socketAddress, length) == 0 && getsockname(socketFD, socketAddress, &length) == 0
+            }
+        }
+        guard bound else {
+            throw NSError(domain: "LoopbackHTTPServer", code: Int(errno))
+        }
+        return UInt16(bigEndian: address.sin_port)
     }
 
     /// Waits until accepted connections finish or `timeout` elapses (stray URLSession tasks after invalidate).
@@ -793,10 +830,10 @@ final class NetworkTransportTests: XCTestCase {
     }
 
     func testPerformRequestWrapsTransportErrors() throws {
-        let port = server.baseURL.port
-        server.stop()
-        server.drain(timeout: 0.5)
-        var request = URLRequest(url: try XCTUnwrap(URL(string: "http://127.0.0.1:\(port ?? 1)/closed")))
+        // A port that was never listening refuses the connection at once. Reusing the test server's port after
+        // stop() could still reach the listener while it shuts down, and that connection never gets a reply.
+        let port = try LoopbackHTTPServer.closedLoopbackPort()
+        var request = URLRequest(url: try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/closed")))
         request.timeoutInterval = 5
 
         let result = makeUpdater().performRequest(request, label: "test")
