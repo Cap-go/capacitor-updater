@@ -136,17 +136,17 @@ final class HttpEngineTransport implements Http3.Transport {
             } catch (NumberFormatException ignored) {}
         }
         String message = info.getHttpStatusText();
-        Request finalRequest = request;
+        Request.Builder finalRequest = request.newBuilder().tag(Http3.ServedByEngine.class, Http3.ServedByEngine.TAG);
         String finalUrl = info.getUrl();
         if (finalUrl != null && !finalUrl.equals(request.url().toString())) {
             okhttp3.HttpUrl parsed = okhttp3.HttpUrl.parse(finalUrl);
             if (parsed != null) {
-                finalRequest = request.newBuilder().url(parsed).build();
+                finalRequest.url(parsed);
             }
         }
         InputStream body = engineCall.bodyStream(readTimeoutMs);
         return new Response.Builder()
-            .request(finalRequest)
+            .request(finalRequest.build())
             .protocol(Http3.protocolFor(negotiated))
             .code(info.getHttpStatusCode())
             .message(message != null ? message : "")
@@ -222,7 +222,7 @@ final class HttpEngineTransport implements Http3.Transport {
 
     /**
      * Last time any request on the shared engine got a callback (one engine, one picture of whether it is alive),
-     * and the last time per host, which tells a request on a warm connection from one still setting up a new one.
+     * and the last time per connection (scheme, host, port), which tells a request on a warm connection from one still setting up a new one.
      */
     static final class Liveness {
 
@@ -303,7 +303,8 @@ final class HttpEngineTransport implements Http3.Transport {
 
         private volatile UrlRequest request;
         private volatile String currentUrl;
-        private volatile String currentHost;
+        // Warmth key of the current hop (scheme, host, port); see Http3.connectionKey.
+        private volatile String currentConnection;
         // When the current hop started: set on each followed redirect, so a redirect target is judged warm or cold
         // from the redirect, not from the start of the whole header wait. Guarded by the liveness monitor.
         private long hopStartNanos;
@@ -325,7 +326,7 @@ final class HttpEngineTransport implements Http3.Transport {
         EngineCall(String url, @Nullable Call call, @NonNull Liveness liveness, long stallMs) {
             this.url = url;
             this.currentUrl = url;
-            this.currentHost = Http3.safeHost(url);
+            this.currentConnection = Http3.connectionKey(url);
             this.call = call;
             this.liveness = liveness;
             this.stallNanos = TimeUnit.MILLISECONDS.toNanos(stallMs);
@@ -340,7 +341,7 @@ final class HttpEngineTransport implements Http3.Transport {
         public void onRedirectReceived(@NonNull UrlRequest urlRequest, @NonNull UrlResponseInfo info, @NonNull String newLocationUrl) {
             // Same monitor as the stall check, so it never sees a host mark without the matching global mark.
             synchronized (liveness) {
-                liveness.mark(currentHost);
+                liveness.mark(currentConnection);
             }
             IOException error = Http3.redirectError(currentUrl, newLocationUrl);
             if (error != null) {
@@ -350,7 +351,7 @@ final class HttpEngineTransport implements Http3.Transport {
             }
             currentUrl = newLocationUrl;
             synchronized (liveness) {
-                currentHost = Http3.safeHost(newLocationUrl);
+                currentConnection = Http3.connectionKey(newLocationUrl);
                 hopStartNanos = liveness.clock.nanoTime();
                 redirected = true;
                 // Decide now, before the target can answer: only activity before the redirect counts.
@@ -391,7 +392,7 @@ final class HttpEngineTransport implements Http3.Transport {
          */
         private void publish(@NonNull Object event) {
             synchronized (liveness) {
-                liveness.mark(currentHost);
+                liveness.mark(currentConnection);
                 events.offer(event);
             }
         }
@@ -490,9 +491,9 @@ final class HttpEngineTransport implements Http3.Transport {
             throw new Http3.EngineStalledException("HttpEngine made no progress for " + silentMs + " ms on " + Http3.safeHost(url));
         }
 
-        /** Caller holds the liveness monitor. Warm only for activity on currentHost within the stall window before hopStart. */
+        /** Caller holds the liveness monitor. Warm only for activity on currentConnection within the stall window before hopStart. */
         private void decideHopWarmth(long hopStart) {
-            Long hostLast = liveness.lastNanos(currentHost);
+            Long hostLast = liveness.lastNanos(currentConnection);
             hopWarm = hostLast != null && hostLast - (hopStart - stallNanos) >= 0 && hopStart - hostLast >= 0;
             warmHopStart = hopStart;
             warmDecided = true;

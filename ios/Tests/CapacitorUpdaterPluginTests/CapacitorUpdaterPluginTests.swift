@@ -2215,6 +2215,14 @@ class CapacitorUpdaterTests: XCTestCase {
             downloaded: Date(),
             checksum: "fallback"
         )
+        // Both the replaced default updater and the test updater write pending stats; keep them out of the real file.
+        let statsDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ResetFloorTests-\(UUID().uuidString)", isDirectory: true)
+        resetPlugin.implementation.pendingStatsDirectoryOverride = statsDirectory
+        resetImplementation.pendingStatsDirectoryOverride = statsDirectory
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: statsDirectory)
+        }
 
         resetPlugin.implementation = resetImplementation
 

@@ -47,6 +47,18 @@ final class Http3 {
         private Download() {}
     }
 
+    /** Request tag on responses HttpEngine served, so a caller can tell an engine body from an OkHttp one. */
+    static final class ServedByEngine {
+
+        static final ServedByEngine TAG = new ServedByEngine();
+
+        private ServedByEngine() {}
+    }
+
+    static boolean servedByEngine(@Nullable Response response) {
+        return response != null && response.request().tag(ServedByEngine.class) != null;
+    }
+
     /** Runs one tagged download outside OkHttp's network stack. */
     interface Transport {
         @NonNull
@@ -99,6 +111,8 @@ final class Http3 {
     // arms early cancellation of bodies already streaming; an ordinary body read timeout just reroutes new requests.
     private static volatile long stallConfirmedUntilNanos;
     private static volatile boolean stallConfirmedOnce;
+    // Serializes cooldown writes so a delayed writer never replaces a later deadline with an earlier one.
+    private static final Object COOLDOWN_LOCK = new Object();
     // True once the plugin or the headless worker applied the http3 config in this process.
     private static volatile boolean configured;
     // Guards the configured check plus the enabled write, kept apart from init() so it never waits on engine setup.
@@ -192,9 +206,14 @@ final class Http3 {
 
     /** Called when the engine stalled: downloads use OkHttp for {@link #STALL_COOLDOWN_MS}. */
     static void suspendAfterStall(long nowNanos) {
-        suspendAfterBodyTimeout(nowNanos);
-        stallConfirmedUntilNanos = nowNanos + TimeUnit.MILLISECONDS.toNanos(STALL_COOLDOWN_MS);
-        stallConfirmedOnce = true;
+        long until = nowNanos + TimeUnit.MILLISECONDS.toNanos(STALL_COOLDOWN_MS);
+        synchronized (COOLDOWN_LOCK) {
+            extendSuspension(until);
+            if (!stallConfirmedOnce || until - stallConfirmedUntilNanos > 0) {
+                stallConfirmedUntilNanos = until;
+            }
+            stallConfirmedOnce = true;
+        }
     }
 
     /**
@@ -202,7 +221,17 @@ final class Http3 {
      * streaming on the engine keep their normal read timeout, because one slow response does not prove the engine stalled.
      */
     static void suspendAfterBodyTimeout(long nowNanos) {
-        suspendedUntilNanos = nowNanos + TimeUnit.MILLISECONDS.toNanos(STALL_COOLDOWN_MS);
+        long until = nowNanos + TimeUnit.MILLISECONDS.toNanos(STALL_COOLDOWN_MS);
+        synchronized (COOLDOWN_LOCK) {
+            extendSuspension(until);
+        }
+    }
+
+    /** Keeps the later reroute deadline; callers hold {@link #COOLDOWN_LOCK}. */
+    private static void extendSuspension(long untilNanos) {
+        if (!stalledOnce || untilNanos - suspendedUntilNanos > 0) {
+            suspendedUntilNanos = untilNanos;
+        }
         stalledOnce = true;
     }
 
@@ -349,6 +378,15 @@ final class Http3 {
     static String safeHost(@Nullable String url) {
         HttpUrl parsed = url == null ? null : HttpUrl.parse(url);
         return parsed != null ? parsed.host() : "unknown host";
+    }
+
+    /**
+     * Connection identity for warmth tracking: scheme, host and effective port, so a redirect to another port of the
+     * same host is judged as a new connection. Logs keep {@link #safeHost(String)}.
+     */
+    static String connectionKey(@Nullable String url) {
+        HttpUrl parsed = url == null ? null : HttpUrl.parse(url);
+        return parsed != null ? parsed.scheme() + "://" + parsed.host() + ":" + parsed.port() : "unknown";
     }
 
     /** Same policy as the shared client's network interceptor, for redirects the engine follows itself. */
