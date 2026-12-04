@@ -143,6 +143,7 @@ public class HeadlessUpdateTest {
     public void reusedBundleAllowedByTheGateIsQueuedAndInstalled() throws Exception {
         final CapgoUpdater updater = updaterWithDelays("[]");
         final BundleInfo existing = new BundleInfo("id1", "2.0.0", BundleStatus.SUCCESS, new Date(), "");
+        when(updater.canSet(existing)).thenReturn(true);
         when(updater.setNextBundle("id1")).thenReturn(true);
         when(updater.set(existing)).thenReturn(true);
 

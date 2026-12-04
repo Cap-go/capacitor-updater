@@ -131,6 +131,19 @@ public class DownloadService extends Worker {
     public static final String PERCENT = "percent";
     public static final String FILEDEST = "filendest";
     public static final String DOCDIR = "docdir";
+    /** Output flag: the worker refused before requesting any byte (the attempt never transferred). */
+    public static final String PRE_REQUEST_REFUSAL = "pre_request_refusal";
+
+    /** A refusal raised before the HTTP request is made. */
+    static final class PreRequestRefusalException extends RuntimeException {
+
+        PreRequestRefusalException(final String message) {
+            super(message);
+        }
+    }
+
+    /** Minimum free space before a ZIP request: twice the 50MB default size estimate. */
+    static final long MIN_ZIP_FREE_BYTES = 2L * 50 * 1024 * 1024;
     public static final String ERROR = "error";
     public static final String VERSION = "version";
     public static final String SESSIONKEY = "sessionkey";
@@ -343,7 +356,14 @@ public class DownloadService extends Worker {
     }
 
     private Result createFailureResult(String error, String version, String dest, boolean isManifest) {
+        return createFailureResult(error, version, dest, isManifest, false);
+    }
+
+    private Result createFailureResult(String error, String version, String dest, boolean isManifest, boolean preRequestRefusal) {
         Data.Builder builder = new Data.Builder().putString(ERROR, error);
+        if (preRequestRefusal) {
+            builder.putBoolean(PRE_REQUEST_REFUSAL, true);
+        }
         if (version != null) {
             builder.putString(VERSION, version);
         }
@@ -779,7 +799,10 @@ public class DownloadService extends Worker {
             if (isManifest) {
                 CapgoUpdater.deleteManifestStagingFolderAt(documentsDir != null ? new File(documentsDir) : null, dest, logger);
             }
-            return createFailureResult(e.getMessage(), version, dest, isManifest);
+            // Only the first run of this work request is a confirmed pre-request refusal: a WorkManager retry run
+            // follows a run that already passed this check and sent the ZIP request, so its charge is kept.
+            final boolean preRequestRefusal = e instanceof PreRequestRefusalException && getRunAttemptCount() == 0;
+            return createFailureResult(e.getMessage(), version, dest, isManifest, preRequestRefusal);
         }
     }
 
@@ -1149,9 +1172,8 @@ public class DownloadService extends Worker {
 
         // Check available disk space before starting
         long availableSpace = target.getParentFile().getUsableSpace();
-        long estimatedSize = 50 * 1024 * 1024; // 50MB default estimate
-        if (availableSpace < estimatedSize * 2) {
-            throw new RuntimeException("insufficient_disk_space");
+        if (availableSpace < MIN_ZIP_FREE_BYTES) {
+            throw new PreRequestRefusalException("insufficient_disk_space");
         }
 
         Response response = null;
@@ -1249,9 +1271,19 @@ public class DownloadService extends Worker {
                         responseBodyLength
                     );
 
-                    // Rename the temp file with the final name (dest)
-                    if (!tempFile.renameTo(new File(documentsDir, dest))) {
+                    // Rename the temp file with the final name (dest), never after a stop request: cleanup of a
+                    // cancelled attempt may already have checked that no archive exists.
+                    if (isStopped()) {
+                        throw new IOException("download_stopped");
+                    }
+                    final File finalArchive = new File(documentsDir, dest);
+                    if (!tempFile.renameTo(finalArchive)) {
                         throw new RuntimeException("Failed to rename temp file to final destination");
+                    }
+                    if (isStopped()) {
+                        // Stopped during the rename: remove the archive this cancelled attempt just produced.
+                        finalArchive.delete();
+                        throw new IOException("download_stopped");
                     }
                     infoFile.delete();
 

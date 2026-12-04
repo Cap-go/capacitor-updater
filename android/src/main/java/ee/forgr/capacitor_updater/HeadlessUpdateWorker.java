@@ -179,18 +179,183 @@ public class HeadlessUpdateWorker extends Worker {
             final String sessionKey = latest.get("sessionKey") instanceof String ? (String) latest.get("sessionKey") : "";
             final String checksum = latest.get("checksum") instanceof String ? (String) latest.get("checksum") : "";
 
-            final BundleInfo existing = updater.getBundleInfoByName(version);
-            if (existing != null && existing.isErrorStatus()) {
-                return "failed";
+            BundleInfo existing = updater.getBundleInfoByName(version);
+            if (existing == null) {
+                existing = updater.findRegistryBundleByVersionName(version);
+            }
+            boolean retryDownloadSlot = false;
+            final BundleInfo next = updater.getNextBundle();
+            final boolean isQueuedNext = existing != null && next != null && existing.getId().equals(next.getId());
+            final boolean isCurrent =
+                existing != null &&
+                existing.getId().equals(current.getId()) &&
+                BundleStatus.SUCCESS == current.getStatus() &&
+                version.equals(current.getVersionName());
+            if (existing != null) {
+                final boolean interrupted = updater.isInterruptedDownloadBundle(existing.getId());
+                final int retryCount = updater.incompleteDownloadRetryCount(version);
+                final boolean integrityBlocked = updater.isIntegrityBlockedVersion(version);
+                final boolean bundleOnDisk = updater.isBundleOnDisk(existing.getId());
+                if (
+                    existing.isErrorStatus() &&
+                    !CapgoUpdater.shouldRetryDownloadForExistingBundle(
+                        existing,
+                        bundleOnDisk,
+                        retryCount,
+                        integrityBlocked,
+                        interrupted,
+                        isCurrent,
+                        isQueuedNext
+                    )
+                ) {
+                    return "failed";
+                }
+                final boolean replaceExisting = CapgoUpdater.shouldRetryDownloadForExistingBundle(
+                    existing,
+                    bundleOnDisk,
+                    retryCount,
+                    integrityBlocked,
+                    interrupted,
+                    isCurrent,
+                    isQueuedNext
+                );
+                // A finished worker whose bundle is still being finalized owns this row too: deleting it now would
+                // cancel the finalization and discard a completed transfer.
+                final boolean versionDownloadActive = hasLiveDownloadOwner(updater, version, existing.getId());
+                if (replaceExisting && BundleStatus.DOWNLOADING != existing.getStatus() && versionDownloadActive) {
+                    // Another live attempt (e.g. a manual download()) owns this version: deleting the older row
+                    // would cancel its work by version. Defer to it.
+                    if (CapacitorUpdaterPlugin.isInstanceLoaded()) {
+                        updater.handOverPendingStats();
+                        return "handed_over";
+                    }
+                    return "skipped";
+                }
+                if (replaceExisting && !(BundleStatus.DOWNLOADING == existing.getStatus() && versionDownloadActive)) {
+                    // An ordinary deletion tombstone (a retired bundle) carries no retry history: removing it is
+                    // cleanup, and the next transfer is a first download. Anything else is a charged retry.
+                    final boolean retryHistory =
+                        !(existing.isDeleted() || existing.isDeleting()) ||
+                        interrupted ||
+                        retryCount > 0 ||
+                        integrityBlocked ||
+                        updater.hasIncompleteDownloadRetryReservation(version);
+                    retryDownloadSlot = retryHistory;
+                    if (isQueuedNext) {
+                        updater.clearNextBundleIfMatches(existing.getId());
+                    }
+                    if (retryHistory) {
+                        // Persist the retry before deleting the record that proves it (survives process death).
+                        updater.reserveIncompleteDownloadRetry(version);
+                    }
+                    boolean deleted = false;
+                    try {
+                        deleted = Boolean.TRUE.equals(updater.delete(existing.getId(), true));
+                    } catch (final IOException e) {
+                        logger.error("Failed to delete incomplete bundle: " + version + " " + e.getMessage());
+                    }
+                    if (!deleted) {
+                        // A pending deletion of the old record can cancel same-version work when it resumes;
+                        // do not start a replacement until it is gone (the reservation keeps the retry charged).
+                        logger.error("Incomplete bundle still pending deletion, skipping replacement: " + version);
+                        return "skipped";
+                    }
+                    final String deletedId = existing.getId();
+                    existing = updater.getBundleInfoByName(version);
+                    if (existing == null) {
+                        existing = updater.findRegistryBundleByVersionName(version);
+                    }
+                    if (existing != null && !deletedId.equals(existing.getId()) && existing.isErrorStatus()) {
+                        // Another failed row of this version surfaced: run the eligibility decision again for it.
+                        final boolean refreshedEligible = CapgoUpdater.shouldRetryDownloadForExistingBundle(
+                            existing,
+                            updater.isBundleOnDisk(existing.getId()),
+                            updater.incompleteDownloadRetryCount(version),
+                            updater.isIntegrityBlockedVersion(version),
+                            updater.isInterruptedDownloadBundle(existing.getId()),
+                            false,
+                            next != null && existing.getId().equals(next.getId())
+                        );
+                        // Eligible rows are replaced by the next check (the reservation keeps that retry charged).
+                        return refreshedEligible ? "skipped" : "failed";
+                    }
+                }
+            }
+            if (existing != null && BundleStatus.DOWNLOADING == existing.getStatus()) {
+                final int retryCount = updater.incompleteDownloadRetryCount(version);
+                final boolean interrupted = updater.isInterruptedDownloadBundle(existing.getId());
+                final boolean integrityBlocked = updater.isIntegrityBlockedVersion(version);
+                final boolean bundleOnDisk = updater.isBundleOnDisk(existing.getId());
+                if (
+                    !CapgoUpdater.shouldRetryDownloadForExistingBundle(
+                        existing,
+                        bundleOnDisk,
+                        retryCount,
+                        integrityBlocked,
+                        interrupted,
+                        isCurrent,
+                        isQueuedNext
+                    )
+                ) {
+                    return "failed";
+                }
+                if (hasLiveDownloadOwner(updater, version, existing.getId())) {
+                    if (CapacitorUpdaterPlugin.isInstanceLoaded()) {
+                        updater.handOverPendingStats();
+                        return "handed_over";
+                    }
+                    return "skipped";
+                }
+                // The owner may have finished between the checks: reread so a finalized PENDING bundle is reused.
+                final BundleInfo reread = updater.getBundleInfo(existing.getId());
+                if (reread != null && BundleStatus.DOWNLOADING != reread.getStatus()) {
+                    existing = reread;
+                }
+                // The stale DOWNLOADING row's owner has ended: what follows replaces that attempt, so charge it.
+                retryDownloadSlot = true;
             }
             final String reused = reuseDownloadedBundle(updater, existing, version, setNext, logger);
             if (reused != null) {
                 return reused;
             }
 
+            if (existing != null && existing.isDeleting()) {
+                // The old row's deletion has not finished: when it resumes it cancels same-version work, so do
+                // not start (or charge) a replacement yet. Any reservation keeps the retry charged.
+                logger.info("Bundle still pending deletion, skipping replacement: " + version);
+                return "skipped";
+            }
             // downloadBackground returns null when it refuses the download (blocked encryption, gate,
             // version already downloading): only wait for a download it started.
-            final String startedId = updater.downloadBackground((String) url, version, sessionKey, checksum, manifestOf(latest), setNext);
+            if (updater.incompleteDownloadRetryCount(version) >= CapgoUpdater.MAX_INCOMPLETE_DOWNLOAD_RETRIES) {
+                return "failed";
+            }
+            if (updater.incompleteDownloadRetryCount(version) > 0 || updater.isIntegrityBlockedVersion(version)) {
+                retryDownloadSlot = true;
+            }
+            final JSONArray manifest = manifestOf(latest);
+            if (
+                manifest == null &&
+                (retryDownloadSlot || updater.hasIncompleteDownloadRetryReservation(version)) &&
+                !updater.hasDiskSpaceForZipDownload()
+            ) {
+                // The ZIP worker would refuse before any request: do not spend a retry slot on it.
+                updater.sendStats("insufficient_disk_space", version);
+                return "failed";
+            }
+            final int retryCharge = updater.chargeIncompleteDownloadRetry(version, retryDownloadSlot);
+            if (retryCharge == CapgoUpdater.RETRY_REFUSED) {
+                return "failed";
+            }
+            final boolean retryCharged = retryCharge == CapgoUpdater.RETRY_CHARGED;
+            final String startedId;
+            try {
+                startedId = updater.downloadBackground((String) url, version, sessionKey, checksum, manifest, setNext);
+            } catch (final RuntimeException e) {
+                updater.settleIncompleteDownloadRetry(version, retryCharged, false, false);
+                throw e;
+            }
+            updater.settleIncompleteDownloadRetry(version, retryCharged, startedId != null, false);
             if (startedId == null) {
                 return "skipped";
             }
@@ -224,6 +389,22 @@ public class HeadlessUpdateWorker extends Worker {
                 }
             }
         }
+    }
+
+    /**
+     * Whether a live owner will finish the version's download: a pending finalization, work observed by this
+     * process, or (with a plugin instance loaded) persisted work the plugin owns or restarts itself. Persisted
+     * WorkManager work that nothing in this process observes was left by a killed process: nobody would verify,
+     * extract or queue its result, so the headless check recovers it (downloadBackground restarts orphaned work).
+     */
+    static boolean hasLiveDownloadOwner(final CapgoUpdater updater, final String version, final String bundleId) {
+        if (updater.hasPendingDownloadFinalizationForBundleId(bundleId)) {
+            return true;
+        }
+        if (!updater.isVersionDownloadActive(version)) {
+            return false;
+        }
+        return CapacitorUpdaterPlugin.isInstanceLoaded() || updater.isVersionDownloadObservedInThisProcess(version);
     }
 
     /**
@@ -311,6 +492,9 @@ public class HeadlessUpdateWorker extends Worker {
                 updater.handOverPendingStats();
             }
             return "skipped";
+        }
+        if (!updater.canSet(existing)) {
+            return null;
         }
         if (setNext && updater.setNextBundle(existing.getId())) {
             return applyIfNoUi(updater, existing, logger) ? "installed" : "queued";
