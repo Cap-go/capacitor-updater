@@ -219,6 +219,19 @@ keep_xctest_runner_logs() {
   return 0
 }
 
+# The attempt whose Maestro run is in progress, so a cancellation can still keep its runner logs.
+ACTIVE_FLOW_RESULTS_DIR=""
+
+# TERM handler of run_flow: keeps the active attempt's XCTest driver logs, then ends the script
+# with TERM as before.
+stop_flow_on_term() {
+  if [[ -n "$ACTIVE_FLOW_RESULTS_DIR" ]]; then
+    keep_xctest_runner_logs "$ACTIVE_FLOW_RESULTS_DIR/.maestro-started" "$ACTIVE_FLOW_RESULTS_DIR/debug"
+  fi
+  trap - TERM
+  kill -TERM "$$"
+}
+
 # Prints when Maestro's XCTest driver reached each startup step, counted from the xcodebuild start
 # (the log file name), so a driver that is not ready in time shows where it stopped.
 report_xctest_runner_startup() {
@@ -612,6 +625,7 @@ run_flow() {
   done
 
   mkdir -p "$flow_results_root"
+  trap stop_flow_on_term TERM
   while [[ $attempt -le $MAESTRO_TEST_RETRIES ]]; do
     # Keep earlier failures even when a retry or an outer edge-case attempt is cancelled.
     flow_results_dir="$(mktemp -d "$flow_results_root/attempt-${attempt}.XXXXXX")"
@@ -619,6 +633,7 @@ run_flow() {
 
     echo "Running iOS Maestro flow: ${label} (attempt ${attempt}/${MAESTRO_TEST_RETRIES})"
     touch "$flow_results_dir/.maestro-started"
+    ACTIVE_FLOW_RESULTS_DIR="$flow_results_dir"
     # The startup guard must only see release offers made during this attempt, not before a reinstall.
     if [[ -n "${release_offers_scenario:-}" ]]; then
       control_server clear-release-offers "$release_offers_scenario" || return 1
@@ -657,6 +672,7 @@ run_flow() {
     set -e
     report_maestro_startup "$flow_results_dir/debug/maestro.log"
     keep_xctest_runner_logs "$flow_results_dir/.maestro-started" "$flow_results_dir/debug"
+    ACTIVE_FLOW_RESULTS_DIR=""
 
     if [[ $status -eq 0 ]]; then
       return 0

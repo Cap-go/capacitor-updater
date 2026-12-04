@@ -55,6 +55,16 @@ final class PageTransitionEventGate<T> {
         DONE
     }
 
+    /** Why a plugin thread task stopped waiting in {@link #awaitRelease}. */
+    enum Release {
+        /** No load of its own is pending and no load is on its way. */
+        RELEASED,
+        /** A deadline ended its own load before its page started. */
+        DEADLINE,
+        /** An interrupt cut short the wait of its own PENDING load, with no load on its way. */
+        INTERRUPTED
+    }
+
     private static final class Load {
 
         State state = State.PENDING;
@@ -206,21 +216,19 @@ final class PageTransitionEventGate<T> {
      * Parks the plugin thread task of reload {@code id} while its load is PENDING or any load is on
      * its way. While a load is on its way, the task waits on that load: for as long as it is
      * DISPATCHING, then until its page starts or its own deadline passes (it is then DONE). Once no
-     * load is on its way, a PENDING load of its own ends at its deadline. Returns false when its own
-     * load ended without its page starting: at its deadline, or because an interrupt cut short the
-     * wait of its PENDING load with no load on its way. The interrupt is then set again, so the
-     * caller can tell the two apart. Otherwise returns true. An interrupt never ends a load on its
-     * way: the task keeps waiting and the interrupt is set again on return.
+     * load is on its way, a PENDING load of its own ends at its deadline. An interrupt only cuts
+     * short that last wait, never the wait on a load on its way. Returns why it stopped waiting.
+     * The interrupt, if any was taken, is set again on return, whatever the outcome.
      */
-    boolean awaitPluginThreadRelease(final long id, final Consumer<T> deliver) {
+    Release awaitRelease(final long id, final Consumer<T> deliver) {
         boolean interrupted = false;
-        boolean expired = false;
+        Release ended = Release.RELEASED;
         try {
             synchronized (lock) {
                 while (true) {
                     final Load own = loads.get(id);
                     if (own == null || (own.state != State.PENDING && !anyOnItsWayLocked())) {
-                        return !expired;
+                        return ended;
                     }
                     final Load onItsWay = loadOnItsWayLocked();
                     try {
@@ -233,7 +241,9 @@ final class PageTransitionEventGate<T> {
                         final long remainingNanos = waitedOn.deadlineNanos - System.nanoTime();
                         if (remainingNanos <= 0 || (interrupted && onItsWay == null)) {
                             waitedOn.state = State.DONE;
-                            expired |= waitedOn == own;
+                            if (waitedOn == own) {
+                                ended = remainingNanos <= 0 ? Release.DEADLINE : Release.INTERRUPTED;
+                            }
                             settleLocked(deliver);
                             continue;
                         }
@@ -249,6 +259,11 @@ final class PageTransitionEventGate<T> {
                 Thread.currentThread().interrupt();
             }
         }
+    }
+
+    /** {@link #awaitRelease}, true when it returned {@link Release#RELEASED}. */
+    boolean awaitPluginThreadRelease(final long id, final Consumer<T> deliver) {
+        return awaitRelease(id, deliver) == Release.RELEASED;
     }
 
     // At most one load is on its way (rule 1).

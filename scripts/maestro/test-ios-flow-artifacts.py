@@ -117,9 +117,16 @@ class IOSFlowArtifactTests(unittest.TestCase):
         return self.run_shell(
             FLOW_FIXTURE + pathlib.Path(__file__).with_name('maestro-cli-pass.sh').read_text()
             + runner_function('report_maestro_startup') + runner_function('report_xctest_runner_startup')
-            + runner_function('keep_xctest_runner_logs') + runner_function('run_flow')
+            + runner_function('keep_xctest_runner_logs') + 'ACTIVE_FLOW_RESULTS_DIR=""\n'
+            + runner_function('stop_flow_on_term') + runner_function('run_flow')
             + '\nrun_flow legacy-true-first-release fake-flow\n' * count,
             ending,
+        )
+
+    def runner_logs(self):
+        return sorted(
+            (path.parent.parent.name.split('.')[0], path.read_text())
+            for path in self.results.rglob('xctest_runner_*.log')
         )
 
     def assert_failed_evidence(self, count=1):
@@ -149,11 +156,7 @@ class IOSFlowArtifactTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assert_failed_evidence()
         self.assertEqual(len(list(self.results.rglob('junit.xml'))), 2)
-        runner_logs = sorted(
-            (path.parent.parent.name.split('.')[0], path.read_text())
-            for path in self.results.rglob('xctest_runner_*.log')
-        )
-        self.assertEqual(runner_logs, [('attempt-1', 'runner attempt 1\n'), ('attempt-2', 'runner attempt 2\n')])
+        self.assertEqual(self.runner_logs(), [('attempt-1', 'runner attempt 1\n'), ('attempt-2', 'runner attempt 2\n')])
 
     def test_xctest_runner_report_shows_where_the_driver_stopped(self):
         log = self.root / 'xctest_runner_2026-11-29_190932.log'
@@ -259,6 +262,8 @@ keep_xctest_runner_logs "{self.root}/missing-marker" "{self.root}/debug-missing"
         self.assert_failed_evidence()
         logs = sorted(path.read_text() for path in self.results.rglob('maestro.log'))
         self.assertEqual(logs, ['attempt 1\n', 'attempt 2\n'])
+        # The cancelled attempt keeps its driver log too.
+        self.assertEqual(self.runner_logs(), [('attempt-1', 'runner attempt 1\n'), ('attempt-2', 'runner attempt 2\n')])
 
     def test_exhausted_retries_keep_failure_status_and_reports(self):
         result = self.run_flow('fail')

@@ -135,7 +135,10 @@ public class PageTransitionEventGateTest {
 
     @Test
     public void deadlineDoesNotEndALoadWhileItsDispatchRuns() throws Exception {
-        final long reload = gate.hold(SHORT_MS);
+        // Long enough that the page start after navigationStarted (which restarts the deadline) is
+        // never late on a slow CI thread.
+        final long timeoutMs = 2_000;
+        final long reload = gate.hold(timeoutMs);
         assertTrue(gate.markDispatched(reload));
         assertTrue(gate.offerOrDeliver("set", deliver));
         final boolean[] result = new boolean[1];
@@ -144,7 +147,7 @@ public class PageTransitionEventGateTest {
         // Only the wait on a DISPATCHING load is untimed: the task is in it.
         awaitThreadState(task, Thread.State.WAITING);
         // The main thread stalls between the mark and loadUrl until well past the deadline.
-        spinFor(5 * SHORT_MS);
+        spinFor(timeoutMs + 500);
         assertTrue("the hold outlived the deadline while the dispatch ran", gate.isHolding());
         assertEquals(Thread.State.WAITING, task.getState());
         gate.navigationStarted(reload);
@@ -235,6 +238,34 @@ public class PageTransitionEventGateTest {
         gate.navigationStarted(reload);
         joinOrFail(task);
         assertFalse("a zero timeout ends the dispatched load at once", result[0]);
+        assertFalse(gate.isHolding());
+    }
+
+    @Test
+    public void releaseOutcomeTellsADeadlineFromAnInterrupt() {
+        final long missed = gate.hold(SHORT_MS);
+        assertEquals(PageTransitionEventGate.Release.DEADLINE, gate.awaitRelease(missed, deliver));
+        final long interrupted = gate.hold(LONG_MS);
+        Thread.currentThread().interrupt();
+        try {
+            assertEquals(PageTransitionEventGate.Release.INTERRUPTED, gate.awaitRelease(interrupted, deliver));
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
+    public void interruptedTaskOfADispatchedLoadWhosePageNeverStartsReportsTheDeadline() {
+        final long reload = gate.hold(SHORT_MS);
+        assertTrue(dispatch(reload));
+        Thread.currentThread().interrupt();
+        try {
+            assertEquals(PageTransitionEventGate.Release.DEADLINE, gate.awaitRelease(reload, deliver));
+            assertTrue("the interrupt is kept", Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
         assertFalse(gate.isHolding());
     }
 
