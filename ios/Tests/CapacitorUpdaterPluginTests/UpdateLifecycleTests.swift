@@ -6,11 +6,22 @@ import UIKit
 private final class LifecycleCapgoUpdater: CapgoUpdater {
     var currentBundleValue = BundleInfo(id: "current-id", version: "1.0.0", status: .SUCCESS, downloaded: Date(), checksum: "abc")
     var nextBundleValue: BundleInfo?
+    var fallbackBundleValue = BundleInfo(
+        id: BundleInfo.ID_BUILTIN,
+        version: "builtin",
+        status: .SUCCESS,
+        downloaded: BundleInfo.DOWNLOADED_BUILTIN,
+        checksum: "builtin"
+    )
     var downloadedBundleValue: BundleInfo?
+    var downloadError: Error?
+    var onDownloadTransfer: (() -> Void)?
     var latestResponse = AppVersion()
     var getLatestCalls = 0
     var downloadCalls = 0
     var setErrorCalls = 0
+    var storedBundlesByVersion: [String: [BundleInfo]] = [:]
+    var onDiskBundleIds: Set<String> = []
     private let statsLock = NSLock()
     private var sentStats: [String] = []
 
@@ -39,31 +50,79 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
         nextBundleValue
     }
 
+    override func getFallbackBundle() -> BundleInfo {
+        fallbackBundleValue
+    }
+
     var setBundleCalls: [String] = []
     var bundlesById: [String: BundleInfo] = [:]
     var savedBundleInfoCalls: [(id: String, status: String?)] = []
     var deletedIds: [String] = []
     var restoreResetStateCalls = 0
 
+    private func knownBundle(id: String) -> BundleInfo? {
+        if id == BundleInfo.ID_BUILTIN {
+            return BundleInfo(
+                id: BundleInfo.ID_BUILTIN,
+                version: "builtin",
+                status: .SUCCESS,
+                downloaded: BundleInfo.DOWNLOADED_BUILTIN,
+                checksum: "builtin"
+            )
+        }
+        if let known = bundlesById[id] {
+            return known
+        }
+        if currentBundleValue.getId() == id {
+            return currentBundleValue
+        }
+        if let nextBundleValue, nextBundleValue.getId() == id {
+            return nextBundleValue
+        }
+        if let downloadedBundleValue, downloadedBundleValue.getId() == id {
+            return downloadedBundleValue
+        }
+        if fallbackBundleValue.getId() == id {
+            return fallbackBundleValue
+        }
+        return nil
+    }
+
+    override func canSet(bundle: BundleInfo) -> Bool {
+        bundle.isBuiltin() || knownBundle(id: bundle.getId()) != nil
+    }
+
+    override func isBundleOnDisk(id: String) -> Bool {
+        onDiskBundleIds.contains(id) || bundlesById[id] != nil
+    }
+
     override func setNextBundle(next: String?) -> Bool {
-        if next == nil {
+        if let next {
+            if let known = knownBundle(id: next) {
+                nextBundleValue = known
+            } else {
+                return false
+            }
+        } else {
             nextBundleValue = nil
-        } else if let downloadedBundleValue, downloadedBundleValue.getId() == next {
-            nextBundleValue = downloadedBundleValue
-        } else if let next, let known = bundlesById[next] {
-            nextBundleValue = known
         }
         return true
     }
 
     override func set(bundle: BundleInfo) -> Bool {
         setBundleCalls.append(bundle.getId())
-        currentBundleValue = bundle
+        if bundle.isBuiltin() {
+            currentBundleValue = bundle
+            return true
+        }
+        let staged = bundle.setStatus(status: BundleStatus.PENDING.storedValue)
+        bundlesById[bundle.getId()] = staged
+        currentBundleValue = staged
         return true
     }
 
     override func set(id: String) -> Bool {
-        if let bundle = bundlesById[id] {
+        if let bundle = knownBundle(id: id) {
             return set(bundle: bundle)
         }
         return false
@@ -73,40 +132,62 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
         currentBundleValue.getId()
     }
 
-    private var savedCurrentForReset: BundleInfo?
-    private var savedNextForReset: BundleInfo?
+    override func prepareResetStateForTransition() {
+        currentBundleValue = BundleInfo(
+            id: BundleInfo.ID_BUILTIN,
+            version: "builtin",
+            status: .SUCCESS,
+            downloaded: BundleInfo.DOWNLOADED_BUILTIN,
+            checksum: "builtin"
+        )
+        fallbackBundleValue = currentBundleValue
+        nextBundleValue = nil
+    }
+
+    override func finalizeResetTransition(previousBundleName _: String, isInternal _: Bool) {}
 
     override func captureResetState() -> ResetState {
-        savedCurrentForReset = currentBundleValue
-        savedNextForReset = nextBundleValue
+        if bundlesById[currentBundleValue.getId()] == nil && !currentBundleValue.isBuiltin() {
+            bundlesById[currentBundleValue.getId()] = currentBundleValue
+        }
+        if let nextBundleValue, bundlesById[nextBundleValue.getId()] == nil && !nextBundleValue.isBuiltin() {
+            bundlesById[nextBundleValue.getId()] = nextBundleValue
+        }
         return ResetState(
             currentBundlePath: currentBundleValue.getId(),
-            fallbackBundleId: BundleInfo.ID_BUILTIN,
+            fallbackBundleId: fallbackBundleValue.getId(),
             nextBundleId: nextBundleValue?.getId()
         )
     }
 
     override func restoreResetState(_ state: ResetState) {
         restoreResetStateCalls += 1
-        if let savedCurrentForReset {
-            currentBundleValue = savedCurrentForReset
+        if let restoredCurrent = knownBundle(id: state.currentBundlePath) {
+            currentBundleValue = restoredCurrent
         }
-        nextBundleValue = savedNextForReset
+        if let restoredFallback = knownBundle(id: state.fallbackBundleId) {
+            fallbackBundleValue = restoredFallback
+        }
+        if let nextId = state.nextBundleId {
+            nextBundleValue = knownBundle(id: nextId)
+        } else {
+            nextBundleValue = nil
+        }
     }
 
     override func getBundleInfo(id: String?) -> BundleInfo {
-        if let id, let known = bundlesById[id] {
+        if let id, let known = knownBundle(id: id) {
             return known
         }
         return currentBundleValue
     }
 
     override func getBundleInfoByVersionName(version: String) -> BundleInfo? {
-        nil
+        storedBundlesByVersion[version]?.first
     }
 
     override func getBundleInfosByVersionName(version: String) -> [BundleInfo] {
-        []
+        storedBundlesByVersion[version] ?? []
     }
 
     override func download(url: URL, version: String, sessionKey: String, link: String? = nil, comment: String? = nil) throws -> BundleInfo {
@@ -131,6 +212,10 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
     ) throws -> BundleInfo {
         try beforeTransfer?()
         downloadCalls += 1
+        onDownloadTransfer?()
+        if let downloadError {
+            throw downloadError
+        }
         guard let downloadedBundleValue else {
             throw NSError(domain: "UpdateLifecycleTests", code: 1)
         }
@@ -139,11 +224,23 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
 
     override func setError(bundle: BundleInfo) {
         setErrorCalls += 1
-        currentBundleValue = bundle.setStatus(status: BundleStatus.ERROR.storedValue)
+        let errored = bundle.setStatus(status: BundleStatus.ERROR.storedValue)
+        bundlesById[bundle.getId()] = errored
+        if currentBundleValue.getId() == bundle.getId() {
+            currentBundleValue = errored
+        }
     }
 
     override func saveBundleInfo(id: String, bundle: BundleInfo?) -> Bool {
         savedBundleInfoCalls.append((id: id, status: bundle?.getStatus()))
+        if let bundle {
+            bundlesById[id] = bundle
+            if currentBundleValue.getId() == id {
+                currentBundleValue = bundle
+            }
+        } else {
+            bundlesById.removeValue(forKey: id)
+        }
         return true
     }
 
@@ -173,9 +270,28 @@ private final class LifecyclePlugin: CapacitorUpdaterPlugin {
     private(set) var readyMessages: [String] = []
     // Matches the real plugin without a bridge: reloads fail unless a test opts in.
     var reloadResult = false
+    var onReload: ((Int) -> Bool)?
+    var reloadCalls = 0
+    var allowResetTransitionForTesting = false
+    var usePlatformBackgroundTaskHooks = false
+    var nextPlatformBackgroundTaskId = 100
+    private(set) var startedPlatformBackgroundTaskIds: [UIBackgroundTaskIdentifier] = []
+    private(set) var endedPlatformBackgroundTaskIds: [UIBackgroundTaskIdentifier] = []
+
+    override func canPerformResetTransition() -> Bool {
+        allowResetTransitionForTesting || super.canPerformResetTransition()
+    }
 
     override func reloadCurrentBundle() -> Bool {
-        reloadResult
+        reloadCalls += 1
+        if let onReload {
+            return onReload(reloadCalls)
+        }
+        return reloadResult
+    }
+
+    override func reloadWithoutWaitingForAppReady() -> Bool {
+        reloadCurrentBundle()
     }
 
     /// Records the decoded updaterEvent type and payload.
@@ -187,9 +303,31 @@ private final class LifecyclePlugin: CapacitorUpdaterPlugin {
         }
     }
 
-    override func endBackGroundTask() {}
+    override func beginPlatformBackgroundTask(
+        withName name: String,
+        expirationHandler: @escaping () -> Void
+    ) -> UIBackgroundTaskIdentifier {
+        let taskId = UIBackgroundTaskIdentifier(rawValue: nextPlatformBackgroundTaskId)
+        nextPlatformBackgroundTaskId += 1
+        startedPlatformBackgroundTaskIds.append(taskId)
+        return taskId
+    }
 
-    override func beginDownloadBackgroundTask() {}
+    override func endPlatformBackgroundTask(_ taskID: UIBackgroundTaskIdentifier) {
+        endedPlatformBackgroundTaskIds.append(taskID)
+    }
+
+    override func endBackGroundTask() {
+        if usePlatformBackgroundTaskHooks {
+            super.endBackGroundTask()
+        }
+    }
+
+    override func beginDownloadBackgroundTask() {
+        if usePlatformBackgroundTaskHooks {
+            super.beginDownloadBackgroundTask()
+        }
+    }
 
     override func runBackgroundDownloadWork(_ work: @escaping () -> Void) {
         work()
@@ -579,10 +717,33 @@ final class UpdateLifecycleTests: XCTestCase {
         XCTAssertEqual(plugin.readyMessages, ["Update delayed until delay conditions met"])
     }
 
+    private static let pathSeparator = String(UnicodeScalar(UInt8(47)))
+
+    private static func makeTestUrl(
+        scheme: String = "https",
+        host: String = "example.com",
+        pathSegments: [String] = []
+    ) -> URL {
+        var components = URLComponents()
+        components.scheme = scheme
+        components.host = host
+        if !pathSegments.isEmpty {
+            components.path = pathSeparator + pathSegments.joined(separator: pathSeparator)
+        }
+        guard let url = components.url else {
+            preconditionFailure("Invalid test URL components")
+        }
+        return url
+    }
+
+    private func testZipUrlString() -> String {
+        Self.makeTestUrl(pathSegments: ["update.zip"]).absoluteString
+    }
+
     func testEmptyManifestIsRejectedInDownloadBundleAndIgnoredInBackgroundDownloadWithZipUrl() {
         XCTAssertThrowsError(
             try plugin.downloadBundleForTesting(
-                urlString: "https://example.com/update.zip",
+                urlString: testZipUrlString(),
                 version: "2.0.0",
                 sessionKey: "",
                 checksum: "abc",
@@ -762,12 +923,18 @@ final class UpdateLifecycleTests: XCTestCase {
         let lookupComponents = try XCTUnwrap(URLComponents(url: lookupUrl, resolvingAgainstBaseURL: false))
         XCTAssertEqual(lookupComponents.scheme, "https")
         XCTAssertEqual(lookupComponents.host, "itunes.apple.com")
-        XCTAssertEqual(lookupComponents.path, "/lookup")
+        XCTAssertEqual(lookupComponents.path, Self.pathSeparator + "lookup")
         XCTAssertEqual(lookupComponents.queryItems?.first(where: { $0.name == "bundleId" })?.value, "com.example.app&bad=1")
         XCTAssertEqual(lookupComponents.queryItems?.first(where: { $0.name == "country" })?.value, "US & GB")
 
         let appStoreUrl = try XCTUnwrap(plugin.makeAppStoreAppURLForTesting(appId: "123/456"))
-        XCTAssertEqual(appStoreUrl.absoluteString, "https://apps.apple.com/app/id123%2F456")
+        let appStoreComponents = try XCTUnwrap(URLComponents(url: appStoreUrl, resolvingAgainstBaseURL: false))
+        XCTAssertEqual(appStoreComponents.scheme, "https")
+        XCTAssertEqual(appStoreComponents.host, "apps.apple.com")
+        XCTAssertEqual(
+            appStoreComponents.percentEncodedPath,
+            Self.pathSeparator + ["app", "id123%2F456"].joined(separator: Self.pathSeparator)
+        )
         XCTAssertNil(plugin.makeAppStoreAppURLForTesting(appId: "   "))
 
         var rejectedMessage: String?
@@ -786,7 +953,7 @@ final class UpdateLifecycleTests: XCTestCase {
         XCTAssertEqual(rejectedMessage, "Invalid appId")
     }
 
-    func testBackgroundDownloadClearsActiveVersionNameWhenInvalidUrlOrReclaimed() {
+    func testEndBackGroundTaskWithNotifClearsActiveVersionName() {
         plugin.setVersionDownloadInProgressForTesting(version: "stale-version")
         XCTAssertEqual(plugin.downloadActiveVersionNameForTesting, "stale-version")
 
@@ -797,5 +964,381 @@ final class UpdateLifecycleTests: XCTestCase {
             error: false
         )
         XCTAssertNil(plugin.downloadActiveVersionNameForTesting)
+    }
+
+    func testBackgroundDownloadClearsActiveVersionNameOnInvalidUrlAndTimeoutReclaim() {
+        plugin.setAutoUpdateModeForTesting("atBackground")
+
+        // Timed-out download state is cleared even when the new attempt fails invalid-URL validation.
+        plugin.setVersionDownloadInProgressForTesting(
+            version: "stale-invalid-url",
+            startedAt: Date().addingTimeInterval(-601)
+        )
+        plugin.setUpdateUrlForTesting("not-a-valid-endpoint")
+        XCTAssertEqual(plugin.backgroundDownload(), .unavailable)
+        XCTAssertFalse(plugin.isDownloadInProgressForTesting)
+        XCTAssertNil(plugin.downloadActiveVersionNameForTesting)
+
+        // Timed-out download state is reclaimed by a subsequent valid download check.
+        plugin.setVersionDownloadInProgressForTesting(
+            version: "stale-timed-out",
+            startedAt: Date().addingTimeInterval(-601)
+        )
+        plugin.setUpdateUrlForTesting(updateUrl.absoluteString)
+        updater.latestResponse = latest(version: "1.0.0")
+        XCTAssertEqual(plugin.backgroundDownload(), .queued)
+        XCTAssertEqual(updater.getLatestCalls, 1)
+        XCTAssertFalse(plugin.isDownloadInProgressForTesting)
+        XCTAssertNil(plugin.downloadActiveVersionNameForTesting)
+    }
+
+    func testNormalizedConfiguredPublicKeyPreservesBlankValueForValidation() {
+        XCTAssertEqual(CapacitorUpdaterPlugin.normalizedConfiguredPublicKey(nil), "")
+        XCTAssertEqual(CapacitorUpdaterPlugin.normalizedConfiguredPublicKey(""), "")
+        XCTAssertEqual(CapacitorUpdaterPlugin.normalizedConfiguredPublicKey("   \n\t  "), "   \n\t  ")
+        XCTAssertEqual(
+            CapacitorUpdaterPlugin.normalizedConfiguredPublicKey("  -----BEGIN PUBLIC KEY-----\nABC\n-----END PUBLIC KEY-----  \n"),
+            "-----BEGIN PUBLIC KEY-----\nABC\n-----END PUBLIC KEY-----"
+        )
+    }
+
+    func testDefaultChannelStateAndDefaultsNormalizeWhitespaceWhileDistinguishingMissingOverride() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("UpdateLifecycleTests.\(UUID().uuidString)", isDirectory: true)
+        let stateFile = directory.appendingPathComponent("state")
+        let defaultChannelKey = "CapacitorUpdater.defaultChannel"
+        defer {
+            try? FileManager.default.removeItem(at: directory)
+            UserDefaults.standard.removeObject(forKey: defaultChannelKey)
+        }
+
+        try plugin.persistDefaultChannelState(channel: "  beta  \n", file: stateFile)
+        let state = plugin.defaultChannelState(file: stateFile)
+        XCTAssertTrue(state.exists)
+        XCTAssertTrue(state.isReadable)
+        XCTAssertEqual(state.channel, "beta")
+        XCTAssertEqual(plugin.persistedDefaultChannel(stateFile: stateFile), "beta")
+
+        try plugin.persistDefaultChannelState(channel: nil, file: stateFile)
+        let clearedState = plugin.defaultChannelState(file: stateFile)
+        XCTAssertTrue(clearedState.exists)
+        XCTAssertNil(clearedState.channel)
+        XCTAssertNil(plugin.persistedDefaultChannel(stateFile: stateFile))
+
+        try FileManager.default.removeItem(at: stateFile)
+        UserDefaults.standard.set("  staging  ", forKey: defaultChannelKey)
+        XCTAssertEqual(plugin.persistedDefaultChannel(stateFile: stateFile), "staging")
+
+        UserDefaults.standard.removeObject(forKey: defaultChannelKey)
+        XCTAssertNil(plugin.persistedDefaultChannel(stateFile: stateFile))
+    }
+
+    func testEndpointValidatorRequiresHttpOrHttpsWithHostAndEnforcesHttpsOnly() throws {
+        XCTAssertNil(CapacitorUpdaterPlugin.validatedHttpEndpointUrl(""))
+        XCTAssertNil(CapacitorUpdaterPlugin.validatedHttpEndpointUrl("relative-path"))
+        XCTAssertNil(CapacitorUpdaterPlugin.validatedHttpEndpointUrl("https:"))
+        XCTAssertNil(CapacitorUpdaterPlugin.validatedHttpEndpointUrl(Self.makeTestUrl(scheme: "ftp", host: "example.com").absoluteString))
+
+        let httpEndpoint = Self.makeTestUrl(scheme: "http", host: "example.com", pathSegments: ["updates"]).absoluteString
+        let httpsEndpoint = Self.makeTestUrl(scheme: "https", host: "example.com", pathSegments: ["updates"]).absoluteString
+
+        updater.httpsOnly = true
+        if case .insecure = plugin.validateNetworkEndpointUrl(httpEndpoint) {
+            // expected
+        } else {
+            XCTFail("Expected http endpoint to fail httpsOnly validation")
+        }
+        if case .valid = plugin.validateNetworkEndpointUrl(httpsEndpoint) {
+            // expected
+        } else {
+            XCTFail("Expected https endpoint to pass validation")
+        }
+
+        updater.httpsOnly = false
+        if case .valid = plugin.validateNetworkEndpointUrl(httpEndpoint) {
+            // expected
+        } else {
+            XCTFail("Expected http endpoint to pass when httpsOnly is disabled")
+        }
+    }
+
+    func testSetRestoresSuccessStatusAndKeepsAppQueueWhenReloadFails() throws {
+        let alreadyGoodBundle = BundleInfo(id: "bundle-good", version: "2.0.0", status: .SUCCESS, downloaded: Date(), checksum: "abc")
+        let queuedDuringReload = BundleInfo(id: "bundle-queued", version: "3.0.0", status: .PENDING, downloaded: Date(), checksum: "def")
+        updater.bundlesById[alreadyGoodBundle.getId()] = alreadyGoodBundle
+        updater.bundlesById[queuedDuringReload.getId()] = queuedDuringReload
+
+        plugin.onReload = { _ in
+            guard let nextCall = CAPPluginCall(
+                callbackId: "next-during-reload",
+                options: ["id": queuedDuringReload.getId()],
+                success: { _, _ in },
+                error: { error in XCTFail("Unexpected next error: \(error?.message ?? "unknown")") }
+            ) else {
+                XCTFail("Failed to construct CAPPluginCall")
+                return false
+            }
+            self.plugin.next(nextCall)
+            return false
+        }
+
+        var rejectedMessage: String?
+        let call = try XCTUnwrap(CAPPluginCall(
+            callbackId: "set-restore-status",
+            options: ["id": alreadyGoodBundle.getId()],
+            success: { _, _ in
+                XCTFail("Expected set to reject when reload fails")
+            },
+            error: { error in
+                rejectedMessage = error?.message
+            }
+        ))
+
+        plugin.set(call)
+        XCTAssertEqual(rejectedMessage, "Reload failed after setting bundle bundle-good")
+        XCTAssertEqual(updater.currentBundleValue.getId(), "current-id")
+        XCTAssertEqual(updater.getBundleInfo(id: alreadyGoodBundle.getId()).getStatus(), BundleStatus.SUCCESS.storedValue)
+        XCTAssertEqual(updater.nextBundleValue?.getId(), queuedDuringReload.getId())
+    }
+
+    func testStaleChannelRollbackDoesNotOverwriteNewerCommittedChannel() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("UpdateLifecycleTests.\(UUID().uuidString)", isDirectory: true)
+        let stateFile = directory.appendingPathComponent("state")
+        let unwritableDir = directory.appendingPathComponent("readonly", isDirectory: true)
+        let failingStateFile = unwritableDir.appendingPathComponent("state")
+        let defaultChannelKey = "CapacitorUpdater.defaultChannel"
+        let fromSetChannelKey = CapacitorUpdaterPlugin.defaultChannelFromSetChannelStorageKey
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: unwritableDir.path)
+            try? FileManager.default.removeItem(at: directory)
+            UserDefaults.standard.removeObject(forKey: defaultChannelKey)
+            UserDefaults.standard.removeObject(forKey: fromSetChannelKey)
+        }
+
+        updater.defaultChannel = "initial"
+        UserDefaults.standard.set("initial", forKey: defaultChannelKey)
+        UserDefaults.standard.set(true, forKey: fromSetChannelKey)
+
+        let staleSnapshot = plugin.captureDefaultChannelStateSnapshot()
+
+        // Newer writer commits "beta".
+        updater.defaultChannel = "beta"
+        UserDefaults.standard.set("beta", forKey: defaultChannelKey)
+        UserDefaults.standard.set(true, forKey: fromSetChannelKey)
+        XCTAssertTrue(plugin.commitDefaultChannelStateFromDefaults(previousState: staleSnapshot, stateFile: stateFile))
+
+        // Stale writer's rollback attempt must not restore "initial" over "beta".
+        XCTAssertFalse(plugin.restoreDefaultChannelStateSnapshot(staleSnapshot))
+        XCTAssertEqual(updater.defaultChannel, "beta")
+        XCTAssertEqual(UserDefaults.standard.string(forKey: defaultChannelKey), "beta")
+
+        // Uncontested persistence failure still rolls back to the pre-change snapshot.
+        try FileManager.default.createDirectory(at: unwritableDir, withIntermediateDirectories: true)
+        try Data("beta".utf8).write(to: failingStateFile)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: unwritableDir.path)
+
+        let currentSnapshot = plugin.captureDefaultChannelStateSnapshot()
+        updater.defaultChannel = "gamma"
+        UserDefaults.standard.set("gamma", forKey: defaultChannelKey)
+        XCTAssertFalse(plugin.commitDefaultChannelStateFromDefaults(previousState: currentSnapshot, stateFile: failingStateFile))
+        XCTAssertEqual(updater.defaultChannel, "beta")
+        XCTAssertEqual(UserDefaults.standard.string(forKey: defaultChannelKey), "beta")
+        XCTAssertEqual(plugin.defaultChannelState(file: failingStateFile).channel, "beta")
+    }
+
+    func testInternalResetKeepsQueueChangeMadeDuringFailedFallbackReloadAcrossBuiltinRetry() {
+        let fallbackBundle = BundleInfo(id: "fallback-1", version: "1.5.0", status: .SUCCESS, downloaded: Date(), checksum: "fb")
+        let appQueuedBundle = BundleInfo(id: "queued-during-fallback", version: "3.0.0", status: .PENDING, downloaded: Date(), checksum: "qd")
+        updater.fallbackBundleValue = fallbackBundle
+        updater.bundlesById[fallbackBundle.getId()] = fallbackBundle
+        updater.bundlesById[appQueuedBundle.getId()] = appQueuedBundle
+        plugin.allowResetTransitionForTesting = true
+
+        plugin.onReload = { attempt in
+            if attempt == 1 {
+                // App queues Q while fallback reload is in progress; fallback reload then fails.
+                if let nextCall = CAPPluginCall(
+                    callbackId: "next-during-fallback-reset",
+                    options: ["id": appQueuedBundle.getId()],
+                    success: { _, _ in },
+                    error: { error in XCTFail("Unexpected next error: \(error?.message ?? "unknown")") }
+                ) {
+                    self.plugin.next(nextCall)
+                }
+                return false
+            }
+            return true
+        }
+
+        let didReset = plugin.performReset(toLastSuccessful: true, usePendingBundle: false, isInternal: true)
+        XCTAssertTrue(didReset)
+        XCTAssertEqual(updater.currentBundleValue.getId(), BundleInfo.ID_BUILTIN)
+        XCTAssertEqual(updater.nextBundleValue?.getId(), appQueuedBundle.getId())
+        XCTAssertEqual(updater.getBundleInfo(id: fallbackBundle.getId()).getStatus(), BundleStatus.SUCCESS.storedValue)
+    }
+
+    func testSetMultiDelayValidatesEntrySchemaWithoutWipingSavedConditions() throws {
+        let savedConditions = #"[{"kind":"kill","value":""}]"#
+        UserDefaults.standard.set(savedConditions, forKey: delayPreferencesKey)
+
+        let invalidPayloads: [[Any]] = [
+            [["value": "0"]],
+            [["kind": "unknownKind", "value": "1"]],
+            [["kind": "background", "value": 123]]
+        ]
+
+        for payload in invalidPayloads {
+            var rejectedMessage: String?
+            let call = try XCTUnwrap(CAPPluginCall(
+                callbackId: "set-multi-delay-schema-invalid",
+                options: ["delayConditions": payload],
+                success: { _, _ in
+                    XCTFail("Expected setMultiDelay to reject malformed entry")
+                },
+                error: { error in
+                    rejectedMessage = error?.message
+                }
+            ))
+            plugin.setMultiDelay(call)
+            XCTAssertNotNil(rejectedMessage)
+            XCTAssertEqual(UserDefaults.standard.string(forKey: delayPreferencesKey), savedConditions)
+        }
+
+        // Valid background condition without a value field must still be accepted.
+        var resolved = false
+        let validOptions = JSTypes.coerceDictionaryToJSObject(["delayConditions": [["kind": "background"]]]) ?? [:]
+        let validCall = try XCTUnwrap(CAPPluginCall(
+            callbackId: "set-multi-delay-bg-no-value",
+            options: validOptions,
+            success: { _, _ in
+                resolved = true
+            },
+            error: { error in
+                XCTFail("Unexpected error: \(error?.message ?? "unknown")")
+            }
+        ))
+        plugin.setMultiDelay(validCall)
+        XCTAssertTrue(resolved)
+        let stored = try XCTUnwrap(UserDefaults.standard.string(forKey: delayPreferencesKey))
+        XCTAssertEqual(DelayUpdateUtils.parseDelayConditions(json: stored).map { $0.getKind() }, ["background"])
+    }
+
+    func testLateDownloadCompletionDoesNotEndNewerBackgroundTask() {
+        plugin.usePlatformBackgroundTaskHooks = true
+
+        let firstToken = plugin.startDownloadBackgroundTask()
+        let secondToken = plugin.startDownloadBackgroundTask()
+        XCTAssertEqual(plugin.startedPlatformBackgroundTaskIds.count, 2)
+        // Starting the second task retired and ended the first task.
+        XCTAssertEqual(plugin.endedPlatformBackgroundTaskIds, [plugin.startedPlatformBackgroundTaskIds[0]])
+
+        // Late completion from worker 1 must NOT end worker 2's active background task.
+        plugin.endBackGroundTask(token: firstToken)
+        XCTAssertEqual(plugin.endedPlatformBackgroundTaskIds, [plugin.startedPlatformBackgroundTaskIds[0]])
+
+        // Worker 2's own completion ends worker 2's background task.
+        plugin.endBackGroundTask(token: secondToken)
+        XCTAssertEqual(plugin.endedPlatformBackgroundTaskIds, plugin.startedPlatformBackgroundTaskIds)
+    }
+
+    func testBackgroundDownloadFetchesZipWhenStoredBundleChecksumDoesNotMatchOffer() {
+        plugin.setAutoUpdateModeForTesting("atBackground")
+        let manifestStoredBundle = BundleInfo(id: "manifest-2.0.0", version: "2.0.0", status: .PENDING, downloaded: Date(), checksum: "")
+        let freshZipBundle = BundleInfo(id: "zip-2.0.0", version: "2.0.0", status: .PENDING, downloaded: Date(), checksum: "zip-checksum")
+        updater.storedBundlesByVersion["2.0.0"] = [manifestStoredBundle]
+        updater.onDiskBundleIds.insert(manifestStoredBundle.getId())
+        updater.downloadedBundleValue = freshZipBundle
+
+        let offer = latest(version: "2.0.0")
+        offer.checksum = "zip-checksum"
+        updater.latestResponse = offer
+
+        plugin.backgroundDownload()
+
+        XCTAssertEqual(updater.downloadCalls, 1)
+        XCTAssertEqual(updater.nextBundleValue?.getId(), freshZipBundle.getId())
+        XCTAssertEqual(updater.statCount("checksum_fail"), 0)
+        XCTAssertTrue(updater.deletedIds.isEmpty)
+
+        // When a stored ZIP already matches the offered checksum, reuse it without downloading again.
+        updater.storedBundlesByVersion["2.0.0"] = [freshZipBundle]
+        updater.onDiskBundleIds.insert(freshZipBundle.getId())
+        plugin.backgroundDownload()
+        XCTAssertEqual(updater.downloadCalls, 1)
+    }
+
+    func testDelayedDirectUpdateKeepsAppQueuedBundleDuringDownload() {
+        plugin.configureDirectUpdateModeForTesting("always")
+        let appQueuedBundle = BundleInfo(id: "bundle-a", version: "2.1.0", status: .PENDING, downloaded: Date(), checksum: "aaa")
+        let downloadedBundle = pendingBundle()
+        updater.bundlesById[appQueuedBundle.getId()] = appQueuedBundle
+        updater.latestResponse = latest(version: "2.0.0")
+        updater.downloadedBundleValue = downloadedBundle
+        UserDefaults.standard.set(#"[{"kind":"kill","value":""}]"#, forKey: delayPreferencesKey)
+
+        updater.onDownloadTransfer = {
+            if let nextCall = CAPPluginCall(
+                callbackId: "next-during-delayed-download",
+                options: ["id": appQueuedBundle.getId()],
+                success: { _, _ in },
+                error: { error in XCTFail("Unexpected next error: \(error?.message ?? "unknown")") }
+            ) {
+                self.plugin.next(nextCall)
+            }
+        }
+
+        plugin.backgroundDownload()
+
+        XCTAssertEqual(updater.downloadCalls, 1)
+        XCTAssertEqual(updater.nextBundleValue?.getId(), appQueuedBundle.getId())
+    }
+
+    func testNativeUpdatePromptReleasesReservationAfterNonActionDismissal() throws {
+        NativeUpdatePromptCoordinator.resetSessionStateForTesting()
+        defer { NativeUpdatePromptCoordinator.resetSessionStateForTesting() }
+
+        let coordinator = NativeUpdatePromptCoordinator(plugin: nil, enabled: true)
+        let host = UIViewController()
+        let alert = try XCTUnwrap(coordinator.presentDialogForTesting(on: host, nativeVersion: "300"))
+        // Trigger non-action dismissal lifecycle callback without invoking any UIAlertAction.
+        alert.viewDidDisappear(false)
+
+        XCTAssertFalse(NativeUpdatePromptCoordinator.isPresentationReservedForTesting)
+        XCTAssertNotNil(coordinator.presentDialogForTesting(on: host, nativeVersion: "300"))
+    }
+
+    func testInsufficientDiskSpaceDoesNotSendDownloadFailStats() throws {
+        // Auto-update path
+        plugin.setAutoUpdateModeForTesting("atBackground")
+        updater.latestResponse = latest(version: "2.0.0")
+        updater.downloadError = CustomError.insufficientDiskSpace
+        plugin.backgroundDownload()
+        XCTAssertEqual(updater.statCount("download_fail"), 0)
+
+        // Manual download path
+        let rejected = expectation(description: "manual download rejected for insufficient disk space")
+        let manualCall = try XCTUnwrap(CAPPluginCall(
+            callbackId: "manual-download-disk-space",
+            options: [
+                "url": testZipUrlString(),
+                "version": "2.0.0",
+                "checksum": "abc"
+            ],
+            success: { _, _ in
+                XCTFail("Expected download to fail with insufficientDiskSpace")
+            },
+            error: { _ in
+                rejected.fulfill()
+            }
+        ))
+        plugin.download(manualCall)
+        wait(for: [rejected], timeout: 5.0)
+        XCTAssertEqual(updater.statCount("download_fail"), 0)
+
+        // Non-disk-space error still sends download_fail
+        updater.downloadError = NSError(domain: "UpdateLifecycleTests", code: 42)
+        plugin.backgroundDownload()
+        XCTAssertEqual(updater.statCount("download_fail"), 1)
     }
 }
