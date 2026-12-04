@@ -74,6 +74,7 @@ function exercise(
     releaseOffers = 0,
     copySelector = null,
     wrapSummary = true,
+    webSessionLast = false,
   } = {},
 ) {
   const env = environments.get(scenario);
@@ -92,6 +93,10 @@ function exercise(
     appliedNotReady: applied.replace(`Notify app ready: ok (${scenario}-v1)`, 'Notify app ready: pending'),
     appliedWrongVersion: applied.replace(`Current bundle version: ${scenario}-v1`, 'Current bundle version: wrong-v1'),
   };
+  // The event fields the app renders after the bundle state, which push a trailing token past the copy limit.
+  const summaryEvents =
+    'Download event: none | Download complete event: none | Update available event: none | Set next event: none | ' +
+    'Update failed event: none | Failed update: none';
   let state = initial;
   let launched = false;
   let coldLaunches = 0;
@@ -107,7 +112,9 @@ function exercise(
   /** The e2e summary as the example app renders it; on iOS the WebView text keeps the line wrap after the label. */
   function screen() {
     const separator = wrapSummary ? '\n' : ' ';
-    return `${states[state]} | Web session:${separator}${webSessionToken ?? String(webSession).padStart(32, '0')} | Last error: none`;
+    const token = `Web session:${separator}${webSessionToken ?? String(webSession).padStart(32, '0')}`;
+    const fields = `Smoke sequence: idle | Action marker: none | M:none | ${states[state]} | ${summaryEvents}`;
+    return webSessionLast ? `${fields} | ${token} | Last error: none` : `${token} | ${fields} | Last error: none`;
   }
   function startNewProcess() {
     webSession += 1;
@@ -234,7 +241,8 @@ function exercise(
           // Maestro copies the text of the element that matched, and fails the step when none matches.
           const element = matchingElement(copySelector ?? value.text);
           assert.ok(element !== undefined, `Unmatched state: ${state} (copyTextFrom found no element)`);
-          copiedText = element;
+          // XCUITest reports at most 512 characters of an element's value, and Maestro copies that value.
+          copiedText = element.slice(0, 512);
         }
         break;
       case 'evalScript':
@@ -296,6 +304,11 @@ for (const scenario of environments.keys()) {
   // in the flow (the control above) does.
   assert.throws(
     () => exercise(scenario, 'applied', 'failed', 'applied', { copySelector: '@capgo/capacitor-updater' }),
+    /evalScript found no match/,
+  );
+  // A token after the first 512 characters of the summary is cut from the copied value (seen on CI).
+  assert.throws(
+    () => exercise(scenario, 'applied', 'failed', 'applied', { webSessionLast: true }),
     /evalScript found no match/,
   );
   // A token that survives a real termination would make the resume check meaningless; the control step catches it.

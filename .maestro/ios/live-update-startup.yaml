@@ -35,6 +35,7 @@ appId: app.capgo.updater
       # Select the summary by its text: WKWebView does not expose HTML ids to XCUITest, so an id selector never matches.
       # The copied text keeps the WebView's line wraps (selectors match them as spaces), and how the wrap is encoded in
       # the copied text varies, so extract across any non-word separator and do not require one after the token.
+      # Maestro copies the element's value, which XCUITest cuts at 512 characters, so the app renders the token first.
       # When no token is found, the error carries the copied text so a CI failure shows what Maestro read.
       - copyTextFrom:
           text: '.*Web session: [a-f0-9]{32} .*'

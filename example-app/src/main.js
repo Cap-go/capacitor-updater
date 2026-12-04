@@ -929,7 +929,9 @@ function renderState() {
   elements.demoLastDownload.textContent = `Last download: ${state.lastDownload}`;
   renderDemoActionButtons();
 
+  // Web session leads: XCUITest reports at most 512 characters of an element's value, and Maestro copies that value.
   elements.e2eSummary.textContent =
+    `Web session: ${webSessionId} | ` +
     `Smoke sequence: ${smokeSequenceStatus} | ` +
     `Action marker: ${state.lastActionMarker} | ` +
     `M:${state.lastActionMarker} | ` +
@@ -951,7 +953,6 @@ function renderState() {
     `No need update event: ${state.eventMarkers.noNeedUpdate} | ` +
     `Update failed event: ${state.eventMarkers.updateFailed} | ` +
     `Failed update: ${getBundleVersion(state.failedUpdate?.bundle ?? state.failedUpdate)} | ` +
-    `Web session: ${webSessionId} | ` +
     `Last error: ${state.lastError ?? 'none'}`;
   elements.debugOutput.textContent = JSON.stringify(
     {
