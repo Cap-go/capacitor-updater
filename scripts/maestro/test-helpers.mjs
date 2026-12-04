@@ -157,6 +157,7 @@ try {
   }
   const [staleResponse] = await Promise.all([staleUpdate, clearAndFinishBody()]);
   assert.equal(staleResponse.status, 200);
+  assert.deepEqual(await staleResponse.json(), manifestUpdate);
   assert.equal(await releaseOffers('manual-manifest'), 0, 'An offer from a request before the clear must not count');
   await request('/api/updates/manual-manifest', { method: 'POST', body: JSON.stringify({ version_name: '1.0' }) });
   assert.equal(await releaseOffers('manual-manifest'), 1, 'A request after the clear still counts');

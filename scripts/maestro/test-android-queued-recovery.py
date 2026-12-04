@@ -53,7 +53,9 @@ edge_case_app_scenario() { echo edge-deferred; }
 load_scenario_config() { printf 'builtin\t2.0.0\t2.1.0\t2.2.0\n'; }
 control_server() { resets=$((resets + 1)); }
 apply_edge_case_fault() { :; }
-prepare_scenario() { :; }
+prepare_scenario() { install_apk; }
+installs=0
+install_apk() { installs=$((installs + 1)); }
 configure_server_routing() { :; }
 launch_android_app() { :; }
 wait_for_edge_case_fault_hit() { :; }
@@ -120,7 +122,7 @@ class AndroidQueuedRecoveryTests(unittest.TestCase):
             shell_function('run_edge_case_once'),
             'result=0',
             'run_edge_case_once "$SCENARIO" || result=$?',
-            'echo "TRACE $result $SECONDS $backgrounds $resets $successes"',
+            'echo "TRACE $result $SECONDS $backgrounds $resets $successes $installs"',
         ])
         env = {
             **os.environ,
@@ -136,7 +138,9 @@ class AndroidQueuedRecoveryTests(unittest.TestCase):
         run = subprocess.run(['/bin/bash'], input=script, text=True, capture_output=True, env=env, timeout=10)
         self.assertEqual(run.returncode, 0, run.stderr)
         trace = next(line for line in run.stdout.splitlines() if line.startswith('TRACE '))
-        return [int(value) for value in trace.split()[1:]]
+        *result, installs = map(int, trace.split()[1:])
+        self.assertEqual(installs, 1, trace)
+        return result
 
     def test_lost_home_retries_transition_without_reinstalling(self):
         result, elapsed, backgrounds, resets, successes = self.run_case()

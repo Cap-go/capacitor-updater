@@ -6,6 +6,8 @@ import process from 'node:process';
 
 const runner = readFileSync(new URL('run-ios-live-update.sh', import.meta.url), 'utf8');
 const repoRoot = new URL('../../', import.meta.url);
+const nodeExecutable = Bun.which('node');
+assert.ok(nodeExecutable, 'The startup guard fixture requires Node');
 const scriptHost = new URL('maestro-script-host.mjs', import.meta.url).href;
 
 /** Execute real scenario dispatch and pattern builders with provisioning and Maestro mocked. */
@@ -186,7 +188,7 @@ function exercise(
     const stateUrl = `${env.HOST_SERVER_URL}/api/control/state?scenario=${scenario}`;
     const responses = { [stateUrl]: { status: 200, body: JSON.stringify({ debug: { releaseOffers } }) } };
     const result = spawnSync(
-      process.execPath,
+      nodeExecutable,
       ['--import', scriptHost, fileURLToPath(new URL(value.file, file))],
       {
         encoding: 'utf8',
@@ -335,9 +337,11 @@ const liveUpdateJob = workflow.slice(jobStart, nextJob < 0 ? undefined : jobStar
 const wrapperSeconds = Number(/CAPGO_MAESTRO_TIMEOUT_SECONDS=(\d+)/.exec(liveUpdateJob)?.[1]);
 assert.ok(wrapperSeconds > 0, 'maestro_ios_live_update must set CAPGO_MAESTRO_TIMEOUT_SECONDS');
 const jobMinutes = Number(/^ {4}timeout-minutes: (\d+)$/m.exec(liveUpdateJob)?.[1]);
+const attempts = Number(/CAPGO_MAESTRO_TEST_RETRIES=(\d+)/.exec(liveUpdateJob)?.[1]);
+assert.ok(attempts > 0, 'missing Maestro attempt count');
 const setupAllowanceSeconds = 180;
 assert.ok(
-  wrapperSeconds + setupAllowanceSeconds <= jobMinutes * 60,
+  attempts * wrapperSeconds + setupAllowanceSeconds <= jobMinutes * 60,
   'The iOS job timeout must cover setup and the full Maestro wrapper timeout',
 );
 const driverStartupMs = Number(/MAESTRO_DRIVER_STARTUP_TIMEOUT=(\d+)/.exec(liveUpdateJob)?.[1]);
