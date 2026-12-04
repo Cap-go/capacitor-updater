@@ -190,6 +190,59 @@ public class DownloadService extends Worker {
     static final long MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES = 512L * 1024L * 1024L;
     private static final int SHARED_MAX_REQUESTS = 64;
     private static final String UPDATE_FILE = "update.dat";
+    private static final ConcurrentHashMap<String, Set<ExecutorService>> ACTIVE_MANIFEST_EXECUTORS = new ConcurrentHashMap<>();
+
+    static void registerManifestExecutor(final String dest, final ExecutorService executor) {
+        if (dest == null || dest.isEmpty() || executor == null) {
+            return;
+        }
+        ACTIVE_MANIFEST_EXECUTORS.compute(dest, (key, existing) -> {
+            final Set<ExecutorService> executors = existing != null ? existing : ConcurrentHashMap.newKeySet();
+            executors.add(executor);
+            return executors;
+        });
+    }
+
+    static void unregisterManifestExecutorIfTerminated(final String dest, final ExecutorService executor) {
+        if (dest == null || dest.isEmpty() || executor == null || !executor.isTerminated()) {
+            return;
+        }
+        ACTIVE_MANIFEST_EXECUTORS.computeIfPresent(dest, (key, existing) -> {
+            existing.remove(executor);
+            return existing.isEmpty() ? null : existing;
+        });
+    }
+
+    static Set<String> getActiveManifestStagingDests() {
+        final Set<String> activeDests = new HashSet<>();
+        for (final String dest : new ArrayList<>(ACTIVE_MANIFEST_EXECUTORS.keySet())) {
+            ACTIVE_MANIFEST_EXECUTORS.computeIfPresent(dest, (key, existing) -> {
+                existing.removeIf(ExecutorService::isTerminated);
+                if (!existing.isEmpty()) {
+                    activeDests.add(key);
+                    return existing;
+                }
+                return null;
+            });
+        }
+        return activeDests;
+    }
+
+    static boolean hasActiveManifestStagingDest(final String dest) {
+        if (dest == null || dest.isEmpty()) {
+            return false;
+        }
+        final AtomicBoolean active = new AtomicBoolean(false);
+        ACTIVE_MANIFEST_EXECUTORS.computeIfPresent(dest, (key, existing) -> {
+            existing.removeIf(ExecutorService::isTerminated);
+            if (!existing.isEmpty()) {
+                active.set(true);
+                return existing;
+            }
+            return null;
+        });
+        return active.get();
+    }
 
     // Shared OkHttpClient to prevent resource leaks
     protected static volatile OkHttpClient sharedClient;
@@ -1342,6 +1395,7 @@ public class DownloadService extends Worker {
             final AtomicBoolean runCancelled = new AtomicBoolean(false);
             final BooleanSupplier shouldStop = () -> isStopped() || runCancelled.get();
             ExecutorService executor = Executors.newFixedThreadPool(Math.min(maxConcurrent, Math.max(1, totalFiles)));
+            registerManifestExecutor(dest, executor);
             List<Future<?>> futures = new ArrayList<>();
             try {
                 for (final ManifestDownloadTask task : tasks) {
@@ -1435,6 +1489,7 @@ public class DownloadService extends Worker {
                     executor.shutdownNow();
                     executorTerminated = awaitExecutorTermination(executor, manifestShutdownGraceTimeoutMs);
                 }
+                unregisterManifestExecutorIfTerminated(dest, executor);
             }
 
             if (!executorTerminated) {

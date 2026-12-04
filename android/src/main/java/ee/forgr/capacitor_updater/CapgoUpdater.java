@@ -1224,7 +1224,7 @@ public class CapgoUpdater {
     }
 
     Set<String> activeManifestStagingDests() {
-        final Set<String> activeDests = new HashSet<>();
+        final Set<String> activeDests = new HashSet<>(DownloadService.getActiveManifestStagingDests());
         if (this.prefs == null) {
             return activeDests;
         }
@@ -1245,6 +1245,10 @@ public class CapgoUpdater {
 
     public void deleteManifestStagingFolder(final String dest) {
         if (this.documentsDir == null || dest == null || dest.isEmpty() || !isManifestStagingFolderName(dest)) {
+            return;
+        }
+        if (DownloadService.hasActiveManifestStagingDest(dest)) {
+            logger.warn("Deferring manifest staging deletion because worker tasks are still stopping");
             return;
         }
         final File folder = new File(this.documentsDir, dest);
@@ -1672,75 +1676,77 @@ public class CapgoUpdater {
     ) throws IOException {
         final File targetDirectory = resolvePathInsideDirectory(this.documentsDir, dest);
         boolean succeeded = false;
-        try (
-            final BufferedInputStream bis = new BufferedInputStream(new FileInputStream(zipFile));
-            final ZipInputStream zis = new ZipInputStream(bis)
-        ) {
-            int count;
-            final byte[] buffer = new byte[bufferSize];
-            final long lengthTotal = zipFile.length();
-            long lengthRead = 0;
-            long totalUncompressedBytes = 0;
-            int entryCount = 0;
-            int percent = 0;
-            this.notifyDownload(id, 75);
+        try {
+            try (
+                final BufferedInputStream bis = new BufferedInputStream(new FileInputStream(zipFile));
+                final ZipInputStream zis = new ZipInputStream(bis)
+            ) {
+                int count;
+                final byte[] buffer = new byte[bufferSize];
+                final long lengthTotal = zipFile.length();
+                long lengthRead = 0;
+                long totalUncompressedBytes = 0;
+                int entryCount = 0;
+                int percent = 0;
+                this.notifyDownload(id, 75);
 
-            ZipEntry entry;
-            while ((entry = zis.getNextEntry()) != null) {
-                entryCount++;
-                if (maxUnzipEntries > 0 && entryCount > maxUnzipEntries) {
-                    throw new IOException("Zip archive exceeds maximum entry count (" + maxUnzipEntries + ")");
-                }
-                final File file;
-                try {
-                    file = resolvePathInsideDirectory(targetDirectory, entry.getName());
-                } catch (IOException e) {
-                    if (entry.getName().contains("\\")) {
-                        logger.error("Unzip failed: Windows path not supported");
-                        logger.debug("Invalid path: " + entry.getName());
-                        this.sendStats("windows_path_fail");
-                    } else {
-                        this.sendStats("canonical_path_fail");
+                ZipEntry entry;
+                while ((entry = zis.getNextEntry()) != null) {
+                    entryCount++;
+                    if (maxUnzipEntries > 0 && entryCount > maxUnzipEntries) {
+                        throw new IOException("Zip archive exceeds maximum entry count (" + maxUnzipEntries + ")");
                     }
-                    throw e;
-                }
-                final File dir = entry.isDirectory() ? file : file.getParentFile();
+                    final File file;
+                    try {
+                        file = resolvePathInsideDirectory(targetDirectory, entry.getName());
+                    } catch (IOException e) {
+                        if (entry.getName().contains("\\")) {
+                            logger.error("Unzip failed: Windows path not supported");
+                            logger.debug("Invalid path: " + entry.getName());
+                            this.sendStats("windows_path_fail");
+                        } else {
+                            this.sendStats("canonical_path_fail");
+                        }
+                        throw e;
+                    }
+                    final File dir = entry.isDirectory() ? file : file.getParentFile();
 
-                assert dir != null;
-                if (!dir.isDirectory() && !dir.mkdirs()) {
-                    this.sendStats("directory_path_fail");
-                    throw new FileNotFoundException("Failed to ensure directory: " + dir.getAbsolutePath());
-                }
+                    assert dir != null;
+                    if (!dir.isDirectory() && !dir.mkdirs()) {
+                        this.sendStats("directory_path_fail");
+                        throw new FileNotFoundException("Failed to ensure directory: " + dir.getAbsolutePath());
+                    }
 
-                if (entry.isDirectory()) {
-                    while ((count = zis.read(buffer)) != -1) {
-                        totalUncompressedBytes += count;
-                        if (maxUnzipBytes > 0 && totalUncompressedBytes > maxUnzipBytes) {
-                            throw new IOException("Zip archive exceeds maximum uncompressed size (" + maxUnzipBytes + " bytes)");
+                    if (entry.isDirectory()) {
+                        while ((count = zis.read(buffer)) != -1) {
+                            totalUncompressedBytes += count;
+                            if (maxUnzipBytes > 0 && totalUncompressedBytes > maxUnzipBytes) {
+                                throw new IOException("Zip archive exceeds maximum uncompressed size (" + maxUnzipBytes + " bytes)");
+                            }
+                        }
+                        continue;
+                    }
+
+                    try (final FileOutputStream outputStream = new FileOutputStream(file)) {
+                        while ((count = zis.read(buffer)) != -1) {
+                            totalUncompressedBytes += count;
+                            if (maxUnzipBytes > 0 && totalUncompressedBytes > maxUnzipBytes) {
+                                throw new IOException("Zip archive exceeds maximum uncompressed size (" + maxUnzipBytes + " bytes)");
+                            }
+                            outputStream.write(buffer, 0, count);
                         }
                     }
-                    continue;
-                }
 
-                try (final FileOutputStream outputStream = new FileOutputStream(file)) {
-                    while ((count = zis.read(buffer)) != -1) {
-                        totalUncompressedBytes += count;
-                        if (maxUnzipBytes > 0 && totalUncompressedBytes > maxUnzipBytes) {
-                            throw new IOException("Zip archive exceeds maximum uncompressed size (" + maxUnzipBytes + " bytes)");
-                        }
-                        outputStream.write(buffer, 0, count);
+                    final long compressedSize = entry.getCompressedSize();
+                    if (compressedSize > 0) {
+                        lengthRead += compressedSize;
                     }
-                }
-
-                final long compressedSize = entry.getCompressedSize();
-                if (compressedSize > 0) {
-                    lengthRead += compressedSize;
-                }
-                if (lengthTotal > 0) {
-                    final int newPercent = Math.max(0, Math.min(100, (int) ((lengthRead * 100L) / lengthTotal)));
-                    if (newPercent != percent) {
-                        percent = newPercent;
-                        this.notifyDownload(id, this.calcTotalPercent(percent, 75, 90));
+                    if (lengthTotal > 0) {
+                        final int newPercent = Math.max(0, Math.min(100, (int) ((lengthRead * 100L) / lengthTotal)));
+                        if (newPercent != percent) {
+                            percent = newPercent;
+                            this.notifyDownload(id, this.calcTotalPercent(percent, 75, 90));
+                        }
                     }
                 }
             }
@@ -3745,7 +3751,7 @@ public class CapgoUpdater {
                 this.markDownloadErrorUnlessDeleted(id, version);
                 throw new IOException("Timed out waiting for download after " + DOWNLOAD_FUTURE_TIMEOUT_MINUTES + " minutes", e);
             }
-            return this.resolveFinalizedBundleWithinDeadline(id, downloadFuture, deadlineNanos, e);
+            return this.resolveFinalizedBundleWithinDeadline(id, downloadFuture, deadlineNanos, terminalDecision, e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             if (terminalDecision.compareAndSet(DownloadTerminalDecision.IN_PROGRESS, DownloadTerminalDecision.TIMED_OUT)) {
@@ -3758,7 +3764,7 @@ public class CapgoUpdater {
                 this.markDownloadErrorUnlessDeleted(id, version);
                 throw new IOException("Interrupted waiting for download: " + e.getMessage(), e);
             }
-            return this.resolveFinalizedBundleOnInterrupt(id, downloadFuture, e);
+            return this.resolveFinalizedBundleOnInterrupt(id, downloadFuture, terminalDecision, e);
         } catch (Exception e) {
             // Clean up on failure
             downloadFutures.remove(id, downloadFuture);
@@ -3777,10 +3783,11 @@ public class CapgoUpdater {
         }
     }
 
-    private BundleInfo resolveFinalizedBundleWithinDeadline(
+    BundleInfo resolveFinalizedBundleWithinDeadline(
         final String id,
         final CompletableFuture<BundleInfo> downloadFuture,
         final long deadlineNanos,
+        final AtomicReference<DownloadTerminalDecision> terminalDecision,
         final TimeoutException originalTimeout
     ) throws IOException {
         // Stay strictly within the single deadlineNanos budget (never extend past 10 minutes).
@@ -3809,16 +3816,17 @@ public class CapgoUpdater {
         if (ready != null && !ready.isErrorStatus()) {
             return ready;
         }
-        final BundleInfo committed = this.readCommittedBundleInfo(id);
+        final BundleInfo committed = this.readCommittedBundleInfo(id, terminalDecision);
         if (committed != null) {
             return committed;
         }
         throw new IOException("Timed out waiting for download after " + DOWNLOAD_FUTURE_TIMEOUT_MINUTES + " minutes", originalTimeout);
     }
 
-    private BundleInfo resolveFinalizedBundleOnInterrupt(
+    BundleInfo resolveFinalizedBundleOnInterrupt(
         final String id,
         final CompletableFuture<BundleInfo> downloadFuture,
+        final AtomicReference<DownloadTerminalDecision> terminalDecision,
         final InterruptedException originalInterrupt
     ) throws IOException {
         downloadFutures.remove(id, downloadFuture);
@@ -3826,7 +3834,7 @@ public class CapgoUpdater {
         if (ready != null && !ready.isErrorStatus()) {
             return ready;
         }
-        final BundleInfo committed = this.readCommittedBundleInfo(id);
+        final BundleInfo committed = this.readCommittedBundleInfo(id, terminalDecision);
         if (committed != null) {
             return committed;
         }
@@ -3845,8 +3853,15 @@ public class CapgoUpdater {
     }
 
     BundleInfo readCommittedBundleInfo(final String id) {
+        return this.readCommittedBundleInfo(id, null);
+    }
+
+    BundleInfo readCommittedBundleInfo(final String id, final AtomicReference<DownloadTerminalDecision> terminalDecision) {
         final BundleInfo committed;
         synchronized (deleteLock) {
+            if (terminalDecision != null && terminalDecision.get() != DownloadTerminalDecision.FINALIZED) {
+                return null;
+            }
             if (!this.hasStoredBundleInfo(id)) {
                 return null;
             }

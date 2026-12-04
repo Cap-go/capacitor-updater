@@ -1976,7 +1976,7 @@ public class AndroidCoreHardeningTest {
                 return inv.callRealMethod();
             })
                 .when(spyUpdater)
-                .readCommittedBundleInfo(wonId);
+                .readCommittedBundleInfo(org.mockito.ArgumentMatchers.eq(wonId), any());
 
             dwmStatic
                 .when(() ->
@@ -2411,7 +2411,7 @@ public class AndroidCoreHardeningTest {
         DownloadService.setLogger(new Logger("test"));
         File docs = temporary.newFolder("docs-stuck-task");
         String id = "stuck00001";
-        String dest = "capgo_manifest_stuck01";
+        String dest = "capgo_manifest_stuck00001";
         File stagingDir = new File(docs, dest);
 
         CountDownLatch taskEntered = new CountDownLatch(1);
@@ -2498,6 +2498,45 @@ public class AndroidCoreHardeningTest {
                 "Staging folder must NOT be deleted while a worker task is still active past shutdown timeout",
                 stagingDir.isDirectory()
             );
+
+            // Simulate FAILED observer marking the bundle ERROR, then running the launch orphan sweep
+            // while the blocked manifest task is still active: the sweep must preserve staging.
+            CapgoUpdater updater = new CapgoUpdater(new Logger("test"));
+            updater.documentsDir = docs;
+            updater.prefs = baseContext.getSharedPreferences("incomplete-drain-sweep-" + id, Context.MODE_PRIVATE);
+            updater.prefs.edit().clear().commit();
+            updater.editor = updater.prefs.edit();
+            updater.saveBundleInfo(id, new BundleInfo(id, "8.0.0", BundleStatus.ERROR, new Date(), ""));
+            updater.prefs
+                .edit()
+                .putString(id + CapgoUpdater.MANIFEST_DEST_SUFFIX, dest)
+                .commit();
+            try {
+                assertTrue(
+                    "Draining manifest dest must be tracked as active before blocked task exits",
+                    DownloadService.hasActiveManifestStagingDest(dest)
+                );
+                updater.cleanupOrphanedManifestStagingFolders(null);
+                assertTrue(
+                    "Orphan sweep must preserve staging folder while blocked manifest task is still active even if bundle is ERROR",
+                    stagingDir.isDirectory()
+                );
+
+                // Unblock the stuck task and wait for its executor to terminate; a subsequent sweep must clean staging.
+                releaseStuckTask.countDown();
+                final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (DownloadService.hasActiveManifestStagingDest(dest) && System.nanoTime() < deadline) {
+                    Thread.sleep(10L);
+                }
+                assertFalse(
+                    "Draining manifest dest must clear once blocked task exits",
+                    DownloadService.hasActiveManifestStagingDest(dest)
+                );
+                updater.cleanupOrphanedManifestStagingFolders(null);
+                assertFalse("Orphan sweep must delete staging folder after blocked manifest task exits", stagingDir.exists());
+            } finally {
+                updater.shutdown(false);
+            }
         } finally {
             releaseStuckTask.countDown();
             workerThread.join(5_000);
@@ -2871,6 +2910,168 @@ public class AndroidCoreHardeningTest {
         );
         assertFalse("bundleDir must be cleaned up when metadata commit fails", new File(new File(docs, "versions"), "metafail01").exists());
         updater.shutdown(false);
+    }
+
+    @Test
+    public void manualDownloadFallbackDoesNotReturnUncommittedPendingOnFailedCommitDuringTimeoutOrInterrupt() throws Exception {
+        for (final boolean interruptCase : new boolean[] { false, true }) {
+            final String suffix = interruptCase ? "interrupt" : "timeout";
+            final String id = "pubrace" + (interruptCase ? "02" : "01");
+            final File docs = temporary.newFolder("docs-pub-race-" + suffix);
+            final File zipFile = new File(docs, "race.zip");
+            writeSimpleZip(zipFile, "index.html", "race-content-" + suffix);
+            final String checksum = CryptoCipher.calcChecksum(zipFile);
+
+            // Simulate AOSP SharedPreferencesImpl behavior: commit() updates in-memory reads before returning false.
+            final java.util.concurrent.ConcurrentHashMap<String, String> backingMap = new java.util.concurrent.ConcurrentHashMap<>();
+            backingMap.put(id + "_info", new BundleInfo(id, "1.0.0", BundleStatus.DOWNLOADING, new Date(), "").toString());
+            final CountDownLatch commitEntered = new CountDownLatch(1);
+            final CountDownLatch releaseCommit = new CountDownLatch(1);
+
+            final SharedPreferences prefs = mock(SharedPreferences.class);
+            when(prefs.contains(anyString())).thenAnswer((inv) -> backingMap.containsKey(inv.getArgument(0)));
+            when(prefs.getString(anyString(), anyString())).thenAnswer((inv) -> {
+                final String val = backingMap.get(inv.getArgument(0));
+                return val != null ? val : inv.getArgument(1);
+            });
+            when(prefs.edit()).thenAnswer((inv) -> {
+                final java.util.Map<String, String> pendingWrites = new java.util.HashMap<>();
+                final java.util.Set<String> pendingRemovals = new java.util.HashSet<>();
+                final SharedPreferences.Editor ed = mock(SharedPreferences.Editor.class);
+                when(ed.putString(anyString(), anyString())).thenAnswer((putInv) -> {
+                    final String k = putInv.getArgument(0);
+                    final String v = putInv.getArgument(1);
+                    pendingWrites.put(k, v);
+                    pendingRemovals.remove(k);
+                    return ed;
+                });
+                when(ed.remove(anyString())).thenAnswer((rmInv) -> {
+                    final String k = rmInv.getArgument(0);
+                    pendingRemovals.add(k);
+                    pendingWrites.remove(k);
+                    return ed;
+                });
+                when(ed.commit()).thenAnswer((cInv) -> {
+                    for (final String k : pendingRemovals) {
+                        backingMap.remove(k);
+                    }
+                    backingMap.putAll(pendingWrites);
+                    if (pendingWrites.containsKey(id + "_info")) {
+                        commitEntered.countDown();
+                        releaseCommit.await(5, TimeUnit.SECONDS);
+                        return false;
+                    }
+                    return true;
+                });
+                return ed;
+            });
+
+            final CapgoUpdater updater = new CapgoUpdater(new Logger("test"));
+            updater.documentsDir = docs;
+            updater.prefs = prefs;
+            updater.editor = prefs.edit();
+
+            final Field decisionsField = CapgoUpdater.class.getDeclaredField("downloadTerminalDecisions");
+            decisionsField.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            final Map<String, AtomicReference<CapgoUpdater.DownloadTerminalDecision>> decisions = (Map<
+                String,
+                AtomicReference<CapgoUpdater.DownloadTerminalDecision>
+            >) decisionsField.get(updater);
+            final AtomicReference<CapgoUpdater.DownloadTerminalDecision> decision = new AtomicReference<>(
+                CapgoUpdater.DownloadTerminalDecision.IN_PROGRESS
+            );
+            decisions.put(id, decision);
+
+            final Method register = CapgoUpdater.class.getDeclaredMethod("registerDownloadFinalization", String.class, boolean.class);
+            register.setAccessible(true);
+            final Object finalization = register.invoke(updater, id, false);
+
+            final Method finishMethod = CapgoUpdater.class.getDeclaredMethod(
+                "finishDownload",
+                String.class,
+                String.class,
+                String.class,
+                String.class,
+                String.class,
+                Boolean.class,
+                Boolean.class,
+                CapgoUpdater.BackgroundDownloadContext.class,
+                finalization.getClass()
+            );
+            finishMethod.setAccessible(true);
+
+            final AtomicReference<Boolean> finishOk = new AtomicReference<>();
+            final Thread publisherThread = new Thread(() -> {
+                try {
+                    finishOk.set(
+                        (Boolean) finishMethod.invoke(updater, id, "race.zip", "1.0.0", "", checksum, false, false, null, finalization)
+                    );
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            });
+
+            final CompletableFuture<BundleInfo> pendingFuture = new CompletableFuture<>();
+            final AtomicReference<BundleInfo> fallbackResult = new AtomicReference<>();
+            final AtomicReference<Throwable> fallbackError = new AtomicReference<>();
+            final CountDownLatch fallbackStarted = new CountDownLatch(1);
+            final Thread waiterThread = new Thread(() -> {
+                fallbackStarted.countDown();
+                try {
+                    if (interruptCase) {
+                        fallbackResult.set(
+                            updater.resolveFinalizedBundleOnInterrupt(id, pendingFuture, decision, new InterruptedException("interrupted"))
+                        );
+                    } else {
+                        fallbackResult.set(
+                            updater.resolveFinalizedBundleWithinDeadline(
+                                id,
+                                pendingFuture,
+                                System.nanoTime() - 1L,
+                                decision,
+                                new java.util.concurrent.TimeoutException("timed out")
+                            )
+                        );
+                    }
+                } catch (Throwable t) {
+                    fallbackError.set(t);
+                }
+            });
+
+            try {
+                publisherThread.start();
+                assertTrue("finishDownload must reach SharedPreferences.commit()", commitEntered.await(5, TimeUnit.SECONDS));
+                // Verify in-memory prefs ALREADY expose PENDING while state is PUBLISHING before commit() returns false.
+                assertEquals(CapgoUpdater.DownloadTerminalDecision.PUBLISHING, decision.get());
+                assertEquals(BundleStatus.PENDING, updater.getBundleInfo(id).getStatus());
+
+                waiterThread.start();
+                assertTrue(fallbackStarted.await(5, TimeUnit.SECONDS));
+                // Give waiterThread a moment to block on deleteLock inside readCommittedBundleInfo.
+                Thread.sleep(30L);
+                releaseCommit.countDown();
+
+                publisherThread.join(5_000);
+                waiterThread.join(5_000);
+
+                assertEquals(Boolean.FALSE, finishOk.get());
+                assertNull("Fallback must NOT return uncommitted PENDING bundle (" + suffix + ")", fallbackResult.get());
+                assertTrue(
+                    "Fallback must throw IOException when commit fails (" + suffix + "), got: " + fallbackError.get(),
+                    fallbackError.get() instanceof IOException
+                );
+                assertFalse(
+                    "bundleDir must be deleted after aborted publication (" + suffix + ")",
+                    new File(new File(docs, "versions"), id).exists()
+                );
+            } finally {
+                releaseCommit.countDown();
+                publisherThread.join(5_000);
+                waiterThread.join(5_000);
+                updater.shutdown(false);
+            }
+        }
     }
 
     @Test
