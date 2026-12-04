@@ -76,6 +76,13 @@ public class HttpsOnlyBuiltinMinimumTest {
         }
 
         @Override
+        boolean enqueueStats(String action, String versionName, String oldVersionName, Map<String, String> metadata, Runnable onSent) {
+            if (!canQueueStats()) return false;
+            sendStats(action, versionName);
+            return true;
+        }
+
+        @Override
         public void sendStats(final String action, final String versionName) {
             this.stats.add(action + ":" + versionName);
             this.startupEvents.add(action + ":" + versionName);

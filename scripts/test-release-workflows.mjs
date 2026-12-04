@@ -69,7 +69,7 @@ try {
 
   for (const candidate of ['8.54.3', '8.55.0', '8.60.12']) {
     writeFileSync(path.join(fixture, 'package.json'), JSON.stringify({ version: candidate }));
-    const env = { GITHUB_REF: 'refs/heads/v8' };
+    const env = { GITHUB_REF: 'refs/heads/v8', GITHUB_SHA: head };
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const result = run('bash', ['-c', tagStep.run], env);
       assert.equal(result.status, 0, result.stderr);
@@ -129,6 +129,10 @@ try {
     assert.equal(git('tag', '--list'), tags, 'Rejected releases must not create tags');
   }
   assert.equal(git('rev-parse', 'HEAD'), head, 'Release tagging must not bump the declared version');
+  writeFileSync(path.join(fixture, 'package.json'), JSON.stringify({ version: '8.54.3' }));
+  git('commit', '--allow-empty', '-m', 'fix: later LTS change without a version bump');
+  const staleVersion = run('bash', ['-c', tagStep.run], { GITHUB_REF: 'refs/heads/v8', GITHUB_SHA: git('rev-parse', 'HEAD') });
+  assert.equal(staleVersion.status, 1, 'a later v8 change must not silently reuse the release tag');
   console.log('Release regressions passed: exact/idempotent LTS tags, tag/package mismatches, npm dist-tag routing (latest, next, beta, lts-vN), refused tags, native metadata, and GitHub release flags.');
 } finally {
   rmSync(fixture, { recursive: true, force: true });

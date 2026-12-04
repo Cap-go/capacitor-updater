@@ -388,20 +388,23 @@ wait_for_ui_state_with_timeout() {
   if [[ "$1" == *'is queued'* ]]; then
     # The relative argument was evaluated before this scheduler pause.
     SECONDS=$((SECONDS + 1))
-    scan_ui_state "$@"
+    scan_ui_state "$@" || return 1
+    queue_accepted=1
   else
     return 0
   fi
 }
+queue_accepted=0
 result=0
 run_edge_case_once edge-network-drop || result=$?
-echo "TRACE $result $backgrounds $successes"
+echo "TRACE $result $backgrounds $successes $queue_accepted"
 '''
         scanner = shell_function('wait_for_ui_state_with_timeout').replace(
             'wait_for_ui_state_with_timeout()', 'scan_ui_state()', 1,
         )
         script = '\n'.join([
             HARNESS, budget_functions(), shell_function('hierarchy_contains_all_fragments'), scanner,
+            shell_function('wait_for_activated_or_queued_ui_state'), shell_function('wait_for_edge_queued_recovery'),
             shell_function('run_edge_case_once'), fixtures,
         ])
         run = subprocess.run(
@@ -418,14 +421,14 @@ echo "TRACE $result $backgrounds $successes"
         """The scenario must reject a queue first observed at the deadline before attempting a lifecycle transition."""
         for budget in [30, 90]:
             with self.subTest(budget=budget):
-                self.assertEqual(self.run_initial_queue_scan_case(budget, 0), ['1', '0', '0'])
+                self.assertEqual(self.run_initial_queue_scan_case(budget, 0), ['1', '0', '0', '0'])
 
     def test_initial_queue_scan_accepts_a_queue_seen_just_before_the_deadline(self):
-        """Control: the same queue seen one second earlier is accepted and the runner sends the app HOME."""
+        """Check last-second queue acceptance separately from a successful background and activation with time remaining."""
         for budget in [30, 90]:
             with self.subTest(budget=budget):
-                result, backgrounds, _ = self.run_initial_queue_scan_case(budget, 1)
-                self.assertGreaterEqual(int(backgrounds), 1, (result, backgrounds))
+                self.assertEqual(self.run_initial_queue_scan_case(budget, 1)[3], '1')
+                self.assertEqual(self.run_initial_queue_scan_case(budget, 8), ['0', '1', '1', '1'])
 
     def run_lifecycle_case(self, deadline, home=0, start=0, ready=True, fail_start=False, cold=False,
                            routing_device_state=None):

@@ -163,6 +163,13 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
     }
 
     /// Numeric components larger than Int still take part in the floor, matching Android.
+    func testBuiltinMinimumSkipsEmptyNumericCore() {
+        let updater = makeUpdater()
+        updater.versionBuild = "+2.0.0"
+        XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("1.9.9"))
+        XCTAssertTrue(updater.sentStatsActions.isEmpty)
+    }
+
     func testBuiltinMinimumComparesComponentsBeyondIntRange() {
         let updater = makeUpdater()
         updater.versionBuild = "2.0.0"

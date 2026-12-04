@@ -368,6 +368,7 @@ wait_for_ui_state_with_timeout() {
 
   echo "Waiting for UI state: ${description}"
 
+  ((SECONDS < scan_deadline)) || return 1
   # Read the current viewport first: a short window may not leave time for the scroll settles.
   hierarchy="$(dump_ui_hierarchy)"
   observed_at=$SECONDS
@@ -457,6 +458,7 @@ wait_for_activated_or_queued_ui_state() {
 
   echo "Waiting for activated or queued UI state: ${description}"
 
+  ((SECONDS < scan_deadline)) || return 1
   # Read the current viewport first: a short window may not leave time for the scroll settles.
   hierarchy="$(dump_ui_hierarchy)"
   observed_at=$SECONDS

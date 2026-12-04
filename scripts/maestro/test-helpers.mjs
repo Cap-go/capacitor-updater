@@ -122,6 +122,8 @@ try {
     duplex: 'half',
     signal: AbortSignal.timeout(3000),
   });
+  // Observe rejection immediately while the control request is in flight; awaiting below still propagates it.
+  void staleUpdate.catch(() => {});
   // Clear only once the server has registered the request's arrival (logged before its body is read).
   const arrivedUrl = `/api/updates/manual-manifest?attempt=${staleTag}`;
   const hasArrived = () =>

@@ -5261,6 +5261,14 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 logger.error("Pending bundle is not installable");
                 return false;
             }
+            if (!pending.isBuiltin()) {
+                try {
+                    this.implementation.requireVersionNotBelowBuiltin(pending.getVersionName());
+                } catch (IOException e) {
+                    logger.error(e.getMessage());
+                    return false;
+                }
+            }
             this.implementation.prepareResetStateForTransition();
             logger.info("Resetting to pending bundle: " + pending.getVersionName());
             final boolean didApplyPendingBundle;

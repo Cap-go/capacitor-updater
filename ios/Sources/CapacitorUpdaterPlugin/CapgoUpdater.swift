@@ -837,12 +837,9 @@ import UIKit
             _ = self.recordVersionFloorRejection(nil)
             return
         }
-        // Build metadata (+...) never takes part in ordering, and may contain dots the parser rejects.
-        let bundleCore = String(version.split(separator: "+", maxSplits: 1).first ?? "")
-        let nativeCore = String(self.versionBuild.split(separator: "+", maxSplits: 1).first ?? "")
         // Only major.minor.patch matter: a prerelease bundle at the native version is not a rollback.
         // Components are compared without an Int limit, like Android.
-        guard let order = CapgoSemanticVersion.compareNumericCore(bundleCore, nativeCore) else {
+        guard let order = CapgoSemanticVersion.compareNumericCore(version, self.versionBuild) else {
             _ = self.recordVersionFloorRejection(nil)
             logger?.debug("builtinMinimum skipped: cannot parse bundle version \(version) or native version \(self.versionBuild)")
             return

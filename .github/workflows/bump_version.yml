@@ -75,6 +75,11 @@ jobs:
             exit 1
           fi
           if git rev-parse --verify "refs/tags/$VERSION" >/dev/null 2>&1; then
+            # A rerun of the tagged v8 release is safe. A later change must carry a fresh v8 version.
+            if [[ "$GITHUB_REF" == refs/heads/v8 ]] && ! git merge-base --is-ancestor "${GITHUB_SHA:-HEAD}" "refs/tags/$VERSION"; then
+              echo "::error::Version $VERSION is already released. Bump the v8 package and native versions before publishing."
+              exit 1
+            fi
             echo "Tag $VERSION already exists"
             exit 0
           fi

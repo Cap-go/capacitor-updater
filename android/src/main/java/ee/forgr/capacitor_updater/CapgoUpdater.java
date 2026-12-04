@@ -60,7 +60,6 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 import okhttp3.*;
@@ -153,7 +152,7 @@ public class CapgoUpdater {
     public int timeout = 20000;
     /** Refuse bundles whose version is below the native app version (versionBuild). Config builtinMinimum, default true. */
     public volatile boolean builtinMinimum = true;
-    private final AtomicReference<String> lastVersionFloorRejection = new AtomicReference<>();
+    private String lastVersionFloorRejection;
     /**
      * Require https for every URL the updater downloads from. Config httpsOnly, default true. Mirrors
      * DownloadService.httpsOnly (the OkHttp interceptor); this field gates URLs before any network IO.
@@ -1422,14 +1421,14 @@ public class CapgoUpdater {
      * either version string does not parse, so unversioned bundles keep working. Consecutive identical
      * rejections report one stat per updater instance; every attempt still validates and throws.
      */
-    void requireVersionNotBelowBuiltin(final String version) throws IOException {
+    synchronized void requireVersionNotBelowBuiltin(final String version) throws IOException {
         if (!this.builtinMinimum) {
-            this.lastVersionFloorRejection.set(null);
+            this.lastVersionFloorRejection = null;
             return;
         }
         final int cmp = compareCoreVersionStrings(version, this.versionBuild);
         if (cmp == Integer.MIN_VALUE) {
-            this.lastVersionFloorRejection.set(null);
+            this.lastVersionFloorRejection = null;
             logBuiltinMinimumParseSkipped(version);
             return;
         }
@@ -1439,12 +1438,12 @@ public class CapgoUpdater {
             logger.error(message);
             // Latch only a stat that will be queued, so a rejection dropped by preview or a missing stats URL
             // is still reported once stats become available.
-            if (this.canQueueStats() && !message.equals(this.lastVersionFloorRejection.getAndSet(message))) {
-                this.sendStats("version_below_native", version);
+            if (!message.equals(this.lastVersionFloorRejection) && this.enqueueStats("version_below_native", version, "", null, null)) {
+                this.lastVersionFloorRejection = message;
             }
             throw new IOException(message);
         }
-        this.lastVersionFloorRejection.set(null);
+        this.lastVersionFloorRejection = null;
     }
 
     /** Pre-network download gates shared by every entry point: httpsOnly and builtinMinimum. */
@@ -4814,20 +4813,30 @@ public class CapgoUpdater {
         final Map<String, String> metadata,
         final Runnable onSent
     ) {
+        this.enqueueStats(action, versionName, oldVersionName, metadata, onSent);
+    }
+
+    boolean enqueueStats(
+        final String action,
+        final String versionName,
+        final String oldVersionName,
+        final Map<String, String> metadata,
+        final Runnable onSent
+    ) {
         if (statsStopped.get()) {
-            return;
+            return false;
         }
 
         if (this.previewSession) {
             if (logger != null) {
                 logger.debug("Skipping sendStats during preview session.");
             }
-            return;
+            return false;
         }
 
         String statsUrl = this.statsUrl;
         if (statsUrl == null || statsUrl.isEmpty()) {
-            return;
+            return false;
         }
 
         JSONObject json;
@@ -4845,12 +4854,12 @@ public class CapgoUpdater {
                 logger.error("Error preparing stats");
                 logger.debug("JSONException: " + e.getMessage());
             }
-            return;
+            return false;
         }
 
         synchronized (statsQueue) {
-            if (statsStopped.get()) {
-                return;
+            if (!canQueueStats()) {
+                return false;
             }
             while (statsQueue.size() >= MAX_PENDING_STATS) {
                 statsQueue.remove(0);
@@ -4858,6 +4867,7 @@ public class CapgoUpdater {
             statsQueue.add(new QueuedStatsEvent(json, onSent));
         }
         ensureStatsTimerStarted();
+        return true;
     }
 
     public void restorePendingStats() {

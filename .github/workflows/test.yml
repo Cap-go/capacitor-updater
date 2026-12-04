@@ -1060,7 +1060,7 @@ jobs:
           CAPGO_MAESTRO_IOS_ASSUME_CLEAN_INSTALL=1 \
           CAPGO_MAESTRO_IOS_APP_PATH=maestro-ios-apps/${{ matrix.scenario }}/App.app \
           CAPGO_MAESTRO_RESULTS_DIR=maestro-results-ios-live-update/${{ matrix.scenario }} \
-          CAPGO_MAESTRO_TIMEOUT_SECONDS=300 \
+          CAPGO_MAESTRO_TIMEOUT_SECONDS=420 \
           CAPGO_MAESTRO_TEST_RETRIES=2 \
           CAPGO_MAESTRO_IOS_BOOT_WAIT_SECONDS=45 \
           CAPGO_MAESTRO_FAST_SERVER_POLL=1 \

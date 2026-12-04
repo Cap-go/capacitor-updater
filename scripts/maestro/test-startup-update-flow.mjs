@@ -95,6 +95,7 @@ function exercise(
   let coldLaunches = 0;
   let resumes = 0;
   let backgrounds = 0;
+  let foreground = false;
   let waitBudgetMs = 0;
   // A new process gets a new web session token; a resume, including the in-WebView bundle reload, keeps it.
   let webSession = 1;
@@ -112,7 +113,7 @@ function exercise(
   }
   /** The text elements Maestro can match: the e2e summary and the app title are separate elements. */
   function elements() {
-    return [screen(), '@capgo/capacitor-updater'];
+    return foreground ? [screen(), '@capgo/capacitor-updater'] : [];
   }
   /** The element whose whole text matches a production-supplied pattern, like Maestro's text selector. */
   function matchingElement(template) {
@@ -149,6 +150,7 @@ function exercise(
   }
   /** Maestro 2.4.0 stops a running app before launching it unless stopApp is false. */
   function launchApp(value) {
+    foreground = true;
     if (!launched) {
       launched = true;
     } else if (value?.stopApp === false && processAlive) {
@@ -201,6 +203,7 @@ function exercise(
   }
   function pressHome(value) {
     assert.equal(value, 'Home');
+    foreground = false;
     backgrounds += 1;
     if (state === 'queued') state = afterBackground;
     if (processDiesOnHome) processAlive = false;
@@ -210,6 +213,7 @@ function exercise(
     const [name, value] = typeof command === 'string' ? [command] : Object.entries(command)[0];
     switch (name) {
       case 'stopApp':
+        foreground = false;
         processAlive = false;
         break;
       case 'launchApp':
@@ -321,7 +325,7 @@ for (const scenario of environments.keys()) {
   assert.throws(() => exercise(scenario, 'queued', 'failed', 'applied', { processDiesOnHome: true }), /Unmatched state: applied/);
 }
 // The CI wrapper kills the whole Maestro run at CAPGO_MAESTRO_TIMEOUT_SECONDS. Keep the summed wait bounds of the
-// longest path under it, leaving at least a minute for driver startup and app launches.
+// longest path under it, leaving at least a minute for app launches after driver startup.
 const workflow = readFileSync(new URL('../../.github/workflows/test.yml', import.meta.url), 'utf8');
 const jobStart = workflow.indexOf('\n  maestro_ios_live_update:');
 assert.ok(jobStart >= 0, 'test.yml must define maestro_ios_live_update');
@@ -330,8 +334,10 @@ const nextJob = workflow.slice(jobStart + 1).search(/\n {2}[\w-]+:\n/);
 const liveUpdateJob = workflow.slice(jobStart, nextJob < 0 ? undefined : jobStart + 1 + nextJob);
 const wrapperSeconds = Number(/CAPGO_MAESTRO_TIMEOUT_SECONDS=(\d+)/.exec(liveUpdateJob)?.[1]);
 assert.ok(wrapperSeconds > 0, 'maestro_ios_live_update must set CAPGO_MAESTRO_TIMEOUT_SECONDS');
+const driverStartupMs = Number(/MAESTRO_DRIVER_STARTUP_TIMEOUT=(\d+)/.exec(liveUpdateJob)?.[1]);
+assert.ok(driverStartupMs > 0, 'missing driver startup allowance');
 assert.ok(
-  maxWaitBudgetMs + 60_000 <= wrapperSeconds * 1000,
+  maxWaitBudgetMs + driverStartupMs + 60_000 <= wrapperSeconds * 1000,
   `Longest startup path waits up to ${maxWaitBudgetMs} ms; the ${wrapperSeconds} s wrapper needs 60 s of headroom`,
 );
 console.log(

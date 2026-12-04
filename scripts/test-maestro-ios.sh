@@ -321,6 +321,9 @@ cd "$ROOT_DIR"
 # bundle used with CAPGO_MAESTRO_SKIP_BUILD=1, even in a folder named attempt-*. Never
 # delete the app this run installs, even from a folder an earlier run used.
 mkdir -p "$ARTIFACT_DIR" "$RESULTS_DIR"
+if [[ -d "$APP_PATH" ]]; then
+  APP_PATH="$(canonical_path "$APP_PATH")"
+fi
 clear_runner_attempt_dirs "$RESULTS_DIR" "$APP_PATH"
 rm -f "$SERVER_LOG_PATH" "$RESULTS_DIR/runner-metadata.txt"
 printf 'scenario=%s\n' "$SCENARIO_ID" >"$RESULTS_DIR/runner-metadata.txt"
@@ -384,8 +387,7 @@ install_example_app
 
 attempt=1
 while (( attempt <= MAESTRO_TEST_RETRIES )); do
-  attempt_results_dir="$RESULTS_DIR/attempt-$attempt"
-  mkdir -p "$attempt_results_dir"
+  attempt_results_dir="$(mktemp -d "$RESULTS_DIR/attempt-$attempt.XXXXXX")"
   mark_runner_attempt_dir "$attempt_results_dir"
   output_file="$attempt_results_dir/console.log"
 
