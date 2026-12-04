@@ -292,12 +292,17 @@ public class PageTransitionEventGateTest {
             gate.hold();
             order.add("hold");
         });
-        reload.start();
-        reload.join(200);
-        assertTrue("the hold waits for the delivery that found no hold", reload.isAlive());
-        finishDelivery.countDown();
+        reload.setDaemon(true);
+        try {
+            reload.start();
+            // The reload has reached the gate and waits for the delivery that found no hold.
+            awaitThreadState(reload, Thread.State.BLOCKED);
+        } finally {
+            finishDelivery.countDown();
+        }
         reload.join(5_000);
         producer.join(5_000);
+        assertFalse(reload.isAlive());
         assertEquals(Arrays.asList("delivered appReady", "hold"), order);
     }
 
@@ -482,6 +487,90 @@ public class PageTransitionEventGateTest {
         assertTrue("no page started since the takeover", gate.markDispatched(first));
         gate.markDispatched(second);
         assertEquals(second, gate.pageStarted());
+    }
+
+    @Test
+    public void takenOverReloadThatGivesUpStopsParkingSoTheNewerReloadCanDispatch() throws Exception {
+        final PageTransitionEventGate<String> gate = new PageTransitionEventGate<>();
+        final long first = gate.hold(10_000);
+        final boolean[] opened = new boolean[1];
+        final Thread firstTask = new Thread(() -> opened[0] = gate.awaitPluginThreadRelease(first, 10_000));
+        firstTask.setDaemon(true);
+        firstTask.start();
+        awaitThreadState(firstTask, Thread.State.TIMED_WAITING);
+        final long second = gate.hold(10_000);
+        assertTrue(gate.offer("set"));
+
+        assertFalse("the newer reload keeps the hold", gate.releaseUndispatched(first, (event) -> {}));
+        firstTask.join(5_000);
+        assertFalse("the task of the reload that gave up no longer parks", firstTask.isAlive());
+        assertTrue(opened[0]);
+        assertEquals(second, gate.activeHold());
+        assertFalse("the newer reload's task still parks", gate.awaitPluginThreadRelease(second, 100));
+
+        final List<String> delivered = new ArrayList<>();
+        gate.markDispatched(second);
+        assertEquals(second, gate.pageStarted());
+        assertTrue(gate.release(second, delivered::add));
+        assertEquals(Collections.singletonList("set"), delivered);
+    }
+
+    @Test
+    public void taskOfATakenOverReloadThatGaveUpDoesNotParkWhenItRunsLater() {
+        final PageTransitionEventGate<String> gate = new PageTransitionEventGate<>();
+        final long first = gate.hold(10_000);
+        final long second = gate.hold(10_000);
+        assertFalse(gate.releaseUndispatched(first, (event) -> {}));
+        final long started = System.nanoTime();
+        assertTrue(gate.awaitPluginThreadRelease(first, 5_000));
+        assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started) < 1_000);
+        assertEquals(second, gate.activeHold());
+    }
+
+    @Test
+    public void taskOfATakenOverReloadThatGaveUpKeepsParkingWhileADispatchedPageIsOnItsWay() throws Exception {
+        final PageTransitionEventGate<String> gate = new PageTransitionEventGate<>();
+        final long first = gate.hold(10_000);
+        final long second = gate.hold(10_000);
+        assertTrue(gate.markDispatched(second));
+        final boolean[] opened = new boolean[1];
+        final Thread firstTask = new Thread(() -> opened[0] = gate.awaitPluginThreadRelease(first, 10_000));
+        firstTask.setDaemon(true);
+        firstTask.start();
+        awaitThreadState(firstTask, Thread.State.TIMED_WAITING);
+
+        assertFalse(gate.releaseUndispatched(first, (event) -> {}));
+        firstTask.join(200);
+        assertTrue("the task keeps protecting the dispatched reload's outgoing page", firstTask.isAlive());
+
+        assertEquals(second, gate.pageStarted());
+        firstTask.join(5_000);
+        assertFalse(firstTask.isAlive());
+        assertTrue(opened[0]);
+    }
+
+    @Test
+    public void taskOfATakenOverReloadThatGaveUpKeepsParkingWhileATakenOverPageIsOnItsWay() throws Exception {
+        final PageTransitionEventGate<String> gate = new PageTransitionEventGate<>();
+        final long dispatched = gate.hold(10_000);
+        assertTrue(gate.markDispatched(dispatched));
+        final long cancelled = gate.hold(10_000);
+        final long latest = gate.hold(10_000);
+        final boolean[] opened = new boolean[1];
+        final Thread cancelledTask = new Thread(() -> opened[0] = gate.awaitPluginThreadRelease(cancelled, 10_000));
+        cancelledTask.setDaemon(true);
+        cancelledTask.start();
+        awaitThreadState(cancelledTask, Thread.State.TIMED_WAITING);
+
+        assertFalse(gate.releaseUndispatched(cancelled, (event) -> {}));
+        cancelledTask.join(200);
+        assertTrue("the task keeps protecting the taken-over reload's outgoing page", cancelledTask.isAlive());
+
+        assertEquals("the taken-over page does not end the hold", PageTransitionEventGate.NO_HOLD, gate.pageStarted());
+        cancelledTask.join(5_000);
+        assertFalse(cancelledTask.isAlive());
+        assertTrue(opened[0]);
+        assertEquals(latest, gate.activeHold());
     }
 
     /** Waits up to 5 s for {@code thread} to reach {@code state}, failing the test otherwise. */

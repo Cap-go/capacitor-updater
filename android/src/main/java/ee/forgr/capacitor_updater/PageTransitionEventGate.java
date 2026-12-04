@@ -1,7 +1,9 @@
 package ee.forgr.capacitor_updater;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
@@ -45,6 +47,9 @@ final class PageTransitionEventGate<T> {
     // Plugin thread tasks of reloads with a lower id stop parking: a page started after they dispatched.
     // Only a page start raises it within a hold, so a takeover never parks those tasks again.
     private long releasedBelowId = NO_HOLD;
+    // Taken-over reloads that gave up before dispatching their load. Their plugin thread tasks
+    // protect no page of their own and would hold back the newer reload's task queued behind them.
+    private final Set<Long> cancelledIds = new HashSet<>();
     private CountDownLatch pluginThreadRelease = new CountDownLatch(0);
 
     /** Never returned by {@link #hold}. Returned by {@link #activeHold} and {@link #pageStarted} when nothing ends. */
@@ -69,6 +74,7 @@ final class PageTransitionEventGate<T> {
                 firstHoldIdOfSession = lastHoldId + 1;
                 supersededDispatchPending = false;
                 releasedBelowId = NO_HOLD;
+                cancelledIds.clear();
             }
             holdId = ++lastHoldId;
             ownerDispatched = false;
@@ -158,7 +164,7 @@ final class PageTransitionEventGate<T> {
         while (true) {
             final CountDownLatch latch;
             synchronized (lock) {
-                if (!holding || id < firstHoldIdOfSession || id < releasedBelowId) {
+                if (isReleasedLocked(id)) {
                     return true;
                 }
                 latch = pluginThreadRelease;
@@ -172,7 +178,7 @@ final class PageTransitionEventGate<T> {
                 return false;
             }
             synchronized (lock) {
-                if (!holding || id < firstHoldIdOfSession || id < releasedBelowId) {
+                if (isReleasedLocked(id)) {
                     return true;
                 }
                 if (released) {
@@ -195,6 +201,18 @@ final class PageTransitionEventGate<T> {
                 waitMs = remainingMs;
             }
         }
+    }
+
+    /**
+     * Whether the plugin thread task of reload {@code id} stops parking. A taken-over reload that
+     * gave up before dispatching stops parking unless a dispatched load's page is still on its
+     * way: the task then keeps protecting that load's outgoing page until a page start opens it.
+     */
+    private boolean isReleasedLocked(final long id) {
+        if (!holding || id < firstHoldIdOfSession || id < releasedBelowId) {
+            return true;
+        }
+        return cancelledIds.contains(id) && !ownerDispatched && !supersededDispatchPending;
     }
 
     /**
@@ -230,11 +248,23 @@ final class PageTransitionEventGate<T> {
 
     /**
      * Called when reload {@code id} gives up before dispatching its load. Ends the hold, unless a
-     * taken-over reload's page is still on its way, in which case that page start ends it.
+     * taken-over reload's page is still on its way, in which case that page start ends it. When a
+     * newer reload took this one over, the hold stays, and this reload's plugin thread task stops
+     * parking unless a dispatched load's page is still on its way.
      */
     boolean releaseUndispatched(final long id, final Consumer<T> deliver) {
         synchronized (lock) {
-            if (!holding || holdId != id) {
+            if (!holding || id < firstHoldIdOfSession || id > holdId) {
+                return false;
+            }
+            if (holdId != id) {
+                cancelledIds.add(id);
+                if (!ownerDispatched && !supersededDispatchPending) {
+                    // Wake the parked tasks: this reload's task returns, the others park again.
+                    final CountDownLatch outgoing = pluginThreadRelease;
+                    pluginThreadRelease = new CountDownLatch(1);
+                    outgoing.countDown();
+                }
                 return false;
             }
             if (supersededDispatchPending) {
@@ -267,6 +297,7 @@ final class PageTransitionEventGate<T> {
         ownerPageStarted = false;
         supersededDispatchPending = false;
         releasedBelowId = NO_HOLD;
+        cancelledIds.clear();
         pluginThreadRelease.countDown();
         final List<T> pending = new ArrayList<>(held);
         held.clear();
