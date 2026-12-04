@@ -341,7 +341,15 @@ clear_runner_attempt_dirs "$RESULTS_DIR" "$APP_PATH"
 rm -f "$SERVER_LOG_PATH" "$RESULTS_DIR/runner-metadata.txt"
 printf 'scenario=%s\n' "$SCENARIO_ID" >"$RESULTS_DIR/runner-metadata.txt"
 
-xcrun simctl boot "$SIMULATOR_ID" >/dev/null 2>&1 || true
+# scripts/maestro/ios-ci-bootstrap.sh already booted this simulator; every extra simctl call
+# is slow on a runner the first boot saturates, so do not boot it again.
+simulator_already_bootstrapped() {
+  [[ "${CAPGO_MAESTRO_IOS_BOOTSTRAPPED:-0}" == "1" && "${CAPGO_MAESTRO_IOS_SIMULATOR_ID:-}" == "$SIMULATOR_ID" ]]
+}
+
+if ! simulator_already_bootstrapped; then
+  xcrun simctl boot "$SIMULATOR_ID" >/dev/null 2>&1 || true
+fi
 
 if [[ "$SKIP_BUILD" != "1" ]]; then
   if [[ ! -d node_modules ]]; then
@@ -381,8 +389,10 @@ ios_simulator_is_booted() {
   bash "$ROOT_DIR/scripts/maestro/ios-simulator-booted.sh" "$SIMULATOR_ID"
 }
 
-xcrun simctl boot "$SIMULATOR_ID" >/dev/null 2>&1 || true
-if [[ "${CAPGO_MAESTRO_IOS_SKIP_BOOT:-0}" != "1" ]]; then
+if ! simulator_already_bootstrapped; then
+  xcrun simctl boot "$SIMULATOR_ID" >/dev/null 2>&1 || true
+fi
+if [[ "${CAPGO_MAESTRO_IOS_SKIP_BOOT:-0}" != "1" ]] && ! simulator_already_bootstrapped; then
   if run_with_timeout "$SIMULATOR_BOOT_TIMEOUT_SECONDS" xcrun simctl bootstatus "$SIMULATOR_ID" -b; then
     :
   else

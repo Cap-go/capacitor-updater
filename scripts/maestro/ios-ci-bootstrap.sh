@@ -96,7 +96,6 @@ run_bootstrap() {
   stage_started "simulator boot"
   xcrun simctl boot "$simulator_id" >/dev/null 2>&1 || true
   run_with_timeout "$BOOT_TIMEOUT_SECONDS" xcrun simctl bootstatus "$simulator_id" -b >/dev/null
-  "$ROOT_DIR/scripts/maestro/disable-device-animations.sh" ios "$simulator_id"
   # Diagnostic: what keeps the runner busy right after the boot (load averages of 300-500 were logged).
   echo "[bootstrap] load after boot: $(sysctl -n vm.loadavg)"
   ps -Ao pcpu=,comm= | sort -rn | head -8 | sed 's/^/[bootstrap] top: /' || true
@@ -104,6 +103,10 @@ run_bootstrap() {
 
   # The foreground setup-maestro step restores Maestro from the cache while the simulator boots.
   stage_started "maestro install"
+  # Reduce Motion is set here, off the boot stage that wait-boot blocks on: right after bootstatus the
+  # simulator's first-boot services saturate the runner and `simctl spawn defaults write` timed out anyway.
+  # The foreground install overlaps it, and it is still done before the driver and any flow start.
+  "$ROOT_DIR/scripts/maestro/disable-device-animations.sh" ios "$simulator_id"
   local waited=0
   until [[ -f "$MAESTRO_READY_FILE" ]]; do
     if ((waited >= INSTALL_TIMEOUT_SECONDS)); then
