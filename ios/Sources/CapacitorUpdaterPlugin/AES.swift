@@ -38,7 +38,7 @@ func strictPkcs7PaddingLength(lastBlock: [UInt8]) -> Int? {
 public struct AES128Key {
     /// Initialization vector
     private let initVector: Data
-    private let logger: Logger
+    private let logger: Logger?
     private let aes128Key: Data
     #if DEBUG
     // swiftlint:disable:next identifier_name
@@ -47,7 +47,7 @@ public struct AES128Key {
     public var __debug_aes128Key: Data { aes128Key }
     #endif
     // swiftlint:disable:next identifier_name
-    init(iv: Data, aes128Key: Data, logger: Logger) {
+    init(iv: Data, aes128Key: Data, logger: Logger?) {
         self.initVector = iv
         self.aes128Key = aes128Key
         self.logger = logger
@@ -64,7 +64,7 @@ public struct AES128Key {
             return nil
         }
         guard let padding = strictPkcs7PaddingLength(lastBlock: Array(plain.suffix(AESConstants.blockSize))) else {
-            logger.error("AES decryption failed: invalid padding")
+            logger?.error("AES decryption failed: invalid padding")
             return nil
         }
         return plain.prefix(plain.count - padding)
@@ -73,7 +73,7 @@ public struct AES128Key {
     /// AES-CBC decryption of whole blocks, padding left in place. Nil when `data` is empty or not block aligned.
     func decryptBlocks(_ data: Data) -> Data? {
         guard !data.isEmpty, data.count % AESConstants.blockSize == 0 else {
-            logger.error("AES ciphertext is not block aligned")
+            logger?.error("AES ciphertext is not block aligned")
             return nil
         }
         var output = [UInt8](repeating: 0, count: data.count)
@@ -95,7 +95,7 @@ public struct AES128Key {
             &decryptedLength
         )
         guard status == kCCSuccess else {
-            logger.error("AES decryption failed with status: \(status)")
+            logger?.error("AES decryption failed with status: \(status)")
             return nil
         }
         return Data(output.prefix(decryptedLength))
@@ -106,7 +106,7 @@ public struct AES128Key {
         let attributes = try FileManager.default.attributesOfItem(atPath: source.path)
         let sourceSize = (attributes[.size] as? NSNumber)?.intValue ?? 0
         guard sourceSize > 0, sourceSize % AESConstants.blockSize == 0 else {
-            logger.error("AES ciphertext is not block aligned")
+            logger?.error("AES ciphertext is not block aligned")
             throw NSError(
                 domain: "AESDecryptError",
                 code: Int(kCCAlignmentError),
@@ -134,7 +134,7 @@ public struct AES128Key {
             }
         }
         guard createStatus == kCCSuccess, let cryptor else {
-            logger.error("Failed to create AES cryptor")
+            logger?.error("Failed to create AES cryptor")
             throw NSError(domain: "AESDecryptError", code: Int(createStatus), userInfo: nil)
         }
         return cryptor
@@ -210,7 +210,7 @@ public struct AES128Key {
                 }
             }
             guard status == kCCSuccess else {
-                logger.error("AES stream update failed")
+                logger?.error("AES stream update failed")
                 throw NSError(domain: "AESDecryptError", code: Int(status), userInfo: nil)
             }
             try emit(count: moved)
@@ -221,21 +221,16 @@ public struct AES128Key {
             CCCryptorFinal(cryptor, outRaw.baseAddress, outBufSize, &moved)
         }
         guard finalStatus == kCCSuccess else {
-            logger.error("AES stream finalize failed")
+            logger?.error("AES stream finalize failed")
             throw NSError(domain: "AESDecryptError", code: Int(finalStatus), userInfo: nil)
         }
         try emit(count: moved)
         guard let padding = strictPkcs7PaddingLength(lastBlock: heldBlock) else {
-            logger.error("AES decryption failed: invalid padding")
+            logger?.error("AES decryption failed: invalid padding")
             throw NSError(domain: "AESDecryptError", code: Int(kCCDecodeError), userInfo: [NSLocalizedDescriptionKey: "Invalid AES padding"])
         }
         try Self.writeAll(fd: outFd, buffer: &heldBlock, count: heldBlock.count - padding)
         try output.close()
-
-        let decryptedSize = (try fileManager.attributesOfItem(atPath: tempURL.path)[.size] as? NSNumber)?.uint64Value ?? 0
-        if decryptedSize == 0 {
-            throw NSError(domain: "Empty decrypted data", code: 7, userInfo: nil)
-        }
 
         do {
             _ = try fileManager.replaceItemAt(destination, withItemAt: tempURL)

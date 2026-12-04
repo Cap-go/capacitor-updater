@@ -290,3 +290,266 @@ final class BundleHardeningTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: file), ciphertext)
     }
 }
+
+extension BundleHardeningTests {
+    // MARK: - Bundle ID path-component bypass & APFS duplicate checks
+
+    func testResolveBundleDirectoryRejectsNestedPathComponentsAndSpecialNames() throws {
+        let invalidIds = [
+            "",
+            ".",
+            "..",
+            "bundle-1/index.html",
+            "a/b",
+            "a\\b",
+            "a\0b",
+            "/etc/passwd"
+        ]
+        for invalidId in invalidIds {
+            XCTAssertThrowsError(
+                try CapgoUpdater.resolveBundleDirectory(libraryDir: root, bundleId: invalidId),
+                "bundleId '\(invalidId)' must be rejected"
+            )
+        }
+    }
+
+    func testDeleteRejectsPathComponentInsideActiveBundle() throws {
+        let updater = makeUpdater()
+        defer { updater.shutdown() }
+        let bundleId = "active-\(UUID().uuidString)"
+        let bundleDir = try updater.getBundleDirectory(id: bundleId)
+        try FileManager.default.createDirectory(at: bundleDir, withIntermediateDirectories: true)
+        let indexFile = bundleDir.appendingPathComponent("index.html")
+        try Data("<html>active</html>".utf8).write(to: indexFile)
+        defer { try? FileManager.default.removeItem(at: bundleDir) }
+
+        let deleted = updater.delete(id: "\(bundleId)/index.html")
+        XCTAssertFalse(deleted)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: indexFile.path))
+    }
+
+    func testRememberManifestTargetIsCaseInsensitiveForAPFS() {
+        var seen = Set<String>()
+        let first = root.appendingPathComponent("Index.html")
+        let second = root.appendingPathComponent("index.html")
+        XCTAssertTrue(CapgoUpdater.rememberManifestTarget(&seen, targetFile: first))
+        XCTAssertFalse(CapgoUpdater.rememberManifestTarget(&seen, targetFile: second))
+    }
+
+    // MARK: - Crypto hardening: uppercase checksum, 0-byte AES file, nil logger, SPKI
+
+    func testDownloadAcceptsUppercaseExpectedZipChecksum() throws {
+        let zip = try bundleZipData()
+        let updater = makeDownloadUpdater(payload: zip)
+        defer { updater.shutdown() }
+        let url = root.appendingPathComponent("upper.zip")
+
+        let bundle = try updater.downloadVerified(
+            url: url,
+            version: "9.9.9-upper",
+            sessionKey: "",
+            expectedChecksum: sha256Hex(zip).uppercased()
+        )
+        defer { _ = updater.delete(id: bundle.getId()) }
+
+        XCTAssertEqual(updater.extractionCalls, 1)
+    }
+
+    func testAesFileDecryptionSupportsZeroBytePlaintext() throws {
+        // A 0-byte plaintext under AES-CBC + PKCS#7 is a single 16-byte block of 0x10 bytes.
+        let blockSize = kCCBlockSizeAES128
+        let fullPaddingBlock = [UInt8](repeating: UInt8(blockSize), count: blockSize)
+        var encrypted = [UInt8](repeating: 0, count: blockSize)
+        var encryptedLength: size_t = 0
+        let status = CCCrypt(
+            CCOperation(kCCEncrypt),
+            CCAlgorithm(kCCAlgorithmAES),
+            CCOptions(0),
+            [UInt8](key),
+            key.count,
+            [UInt8](iv),
+            fullPaddingBlock,
+            blockSize,
+            &encrypted,
+            blockSize,
+            &encryptedLength
+        )
+        XCTAssertEqual(status, CCCryptorStatus(kCCSuccess))
+        XCTAssertEqual(encryptedLength, blockSize)
+
+        let file = root.appendingPathComponent("empty-encrypted.bin")
+        try Data(encrypted).write(to: file)
+
+        try aesKey.decrypt(from: file, to: file)
+
+        let decrypted = try Data(contentsOf: file)
+        XCTAssertTrue(decrypted.isEmpty, "0-byte encrypted file must decrypt cleanly to 0 bytes")
+    }
+
+    func testCryptoCipherWorksSafelyWhenLoggerIsNil() throws {
+        CryptoCipher.setLoggerForTesting(nil)
+        defer { CryptoCipher.setLogger(Logger(withTag: "hardening-tests", options: Logger.Options(level: .silent))) }
+
+        let plain = try CryptoCipher.decryptBundleChecksum(checksum: "abc", publicKey: "")
+        XCTAssertEqual(plain.plain, "abc")
+        XCTAssertNil(plain.ciphertext)
+
+        CryptoCipher.logChecksumInfo(label: "test", hexChecksum: "short")
+        let missing = root.appendingPathComponent("does-not-exist.bin")
+        XCTAssertEqual(CryptoCipher.calcChecksum(filePath: missing), "")
+    }
+
+    func testCryptoCipherSupportsX509SpkiPublicKey() throws {
+        // Load RSA-2048 fixture PKCS#1 key and wrap it in an X.509 SPKI envelope.
+        var current = URL(fileURLWithPath: #filePath)
+        var contractURL: URL?
+        while current.path != "/" {
+            let candidate = current.appendingPathComponent("native-contract-tests/crypto-rsa.json")
+            if FileManager.default.fileExists(atPath: candidate.path) {
+                contractURL = candidate
+                break
+            }
+            current.deleteLastPathComponent()
+        }
+        let data = try Data(contentsOf: try XCTUnwrap(contractURL))
+        let contract = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let pkcs1Pem = try XCTUnwrap(contract["publicKeyPem"] as? String)
+        let pkcs1Base64 = pkcs1Pem
+            .replacingOccurrences(of: "-----BEGIN RSA PUBLIC KEY-----", with: "")
+            .replacingOccurrences(of: "-----END RSA PUBLIC KEY-----", with: "")
+            .components(separatedBy: .whitespacesAndNewlines).joined()
+        let pkcs1Der = try XCTUnwrap(Data(base64Encoded: pkcs1Base64))
+
+        // Standard ASN.1 X.509 SubjectPublicKeyInfo header for 2048-bit RSA (270-byte PKCS#1 DER).
+        let spkiPrefix: [UInt8] = [
+            0x30, 0x82, 0x01, 0x22,
+            0x30, 0x0d,
+            0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01,
+            0x05, 0x00,
+            0x03, 0x82, 0x01, 0x0f, 0x00
+        ]
+        var spkiDer = Data(spkiPrefix)
+        spkiDer.append(pkcs1Der)
+        let spkiPem = "-----BEGIN PUBLIC KEY-----\n\(spkiDer.base64EncodedString())\n-----END PUBLIC KEY-----"
+
+        let keyId = CryptoCipher.calcKeyId(publicKey: spkiPem)
+        XCTAssertEqual(keyId.count, 20)
+        XCTAssertFalse(keyId.contains("BEGIN"))
+        XCTAssertTrue(keyId.hasPrefix("MIIBIjANBgkq"))
+
+        let loaded = RSAPublicKey.load(rsaPublicKey: spkiPem)
+        XCTAssertNotNil(loaded, "SPKI RSA public key must load")
+
+        let cases = try XCTUnwrap(contract["decryptChecksum"] as? [[String: Any]])
+        let firstCase = try XCTUnwrap(cases.first)
+        let input = try XCTUnwrap(firstCase["input"] as? [String: Any])
+        let expect = try XCTUnwrap(firstCase["expect"] as? [String: Any])
+        let checksumHex = try XCTUnwrap(input["checksumHex"] as? String)
+        let decryptedHex = try XCTUnwrap(expect["decryptedHex"] as? String)
+        let ciphertextHex = try XCTUnwrap(expect["ciphertextHex"] as? String)
+
+        let signed = try CryptoCipher.decryptBundleChecksum(checksum: checksumHex, publicKey: spkiPem)
+        XCTAssertEqual(signed.plain, decryptedHex)
+        XCTAssertEqual(signed.ciphertext, ciphertextHex)
+
+        // Also validate that prepareDecryptionKey accepts SPKI without rejecting the PEM header.
+        let rsaCases = try XCTUnwrap(contract["rsaPublicDecrypt"] as? [[String: Any]])
+        let sessionCase = try XCTUnwrap(rsaCases.first)
+        let sessionInput = try XCTUnwrap(sessionCase["input"] as? [String: Any])
+        let sessionCipherHex = try XCTUnwrap(sessionInput["ciphertextHex"] as? String)
+        var sessionCipherBytes = Data()
+        var idx = sessionCipherHex.startIndex
+        while idx < sessionCipherHex.endIndex {
+            let next = sessionCipherHex.index(idx, offsetBy: 2)
+            sessionCipherBytes.append(try XCTUnwrap(UInt8(sessionCipherHex[idx..<next], radix: 16)))
+            idx = next
+        }
+        let sessionKey = "\(Data(repeating: 0x01, count: 16).base64EncodedString()):\(sessionCipherBytes.base64EncodedString())"
+        XCTAssertNoThrow(try CryptoCipher.validateDecryptionKey(publicKey: spkiPem, sessionKey: sessionKey))
+    }
+
+    // MARK: - Helper reliability: BundleInfo, DeviceIdHelper, DelayCondition/DelayUpdateUtils
+
+    func testBundleInfoSetStatusIgnoresInvalidStatusWithoutCrashing() {
+        let bundle = BundleInfo(id: "b1", version: "1.0.0", status: .PENDING, downloaded: Date(), checksum: "abc")
+        let unchanged = bundle.setStatus(status: "not-a-valid-status")
+        XCTAssertEqual(unchanged.getStatus(), BundleStatus.PENDING.storedValue)
+    }
+
+    func testDeviceIdHelperHandlesLockedKeychainAndFallbackPersistence() throws {
+        let suiteName = "capgo-device-id-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // 1. Keychain locked (errSecInteractionNotAllowed): never write to Keychain, fall back to UserDefaults.
+        defaults.set("EXISTING-LEGACY-ID", forKey: DeviceIdHelper.legacyDefaultsKey)
+        var saveCalled = false
+        let lockedExisting = DeviceIdHelper.getOrCreateDeviceId(
+            defaults: defaults,
+            readKeychain: { .interactionNotAllowed },
+            saveKeychain: { _ in
+                saveCalled = true
+                return true
+            }
+        )
+        XCTAssertEqual(lockedExisting, "existing-legacy-id")
+        XCTAssertFalse(saveCalled, "Keychain must not be overwritten when errSecInteractionNotAllowed")
+
+        // 2. Keychain locked with no legacy ID: generates and persists fallback in UserDefaults without writing Keychain.
+        defaults.removeObject(forKey: DeviceIdHelper.legacyDefaultsKey)
+        let lockedGenerated = DeviceIdHelper.getOrCreateDeviceId(
+            defaults: defaults,
+            readKeychain: { .interactionNotAllowed },
+            saveKeychain: { _ in
+                saveCalled = true
+                return true
+            }
+        )
+        XCTAssertFalse(lockedGenerated.isEmpty)
+        XCTAssertFalse(saveCalled)
+        XCTAssertEqual(defaults.string(forKey: DeviceIdHelper.legacyDefaultsKey), lockedGenerated)
+
+        // 3. Keychain not found and Keychain write fails: persists fallback UUID to UserDefaults.
+        defaults.removeObject(forKey: DeviceIdHelper.legacyDefaultsKey)
+        let writeFailedId = DeviceIdHelper.getOrCreateDeviceId(
+            defaults: defaults,
+            readKeychain: { .notFound },
+            saveKeychain: { _ in false }
+        )
+        XCTAssertFalse(writeFailedId.isEmpty)
+        XCTAssertEqual(defaults.string(forKey: DeviceIdHelper.legacyDefaultsKey), writeFailedId)
+    }
+
+    func testDelayConditionAndDelayUpdateUtilsHardenBackgroundAndUnknownKinds() throws {
+        XCTAssertNil(DelayCondition(validatedKind: "unknown_kind", value: "1"))
+        let rawUnknown = DelayCondition(kind: "unknown_kind", value: "1")
+        XCTAssertEqual(rawUnknown.getKind(), "unknown_kind", "unknown kind must not coerce to background")
+
+        let parsed = DelayUpdateUtils.parseDelayConditions(json: #"[{"kind":"bogus","value":"1"},{"kind":"kill","value":""}]"#)
+        XCTAssertEqual(parsed.map { $0.getKind() }, ["kill"])
+
+        let utils = DelayUpdateUtils(
+            currentVersionNative: try CapgoSemanticVersion("1.0.0"),
+            logger: Logger(withTag: "hardening-tests", options: Logger.Options(level: .silent))
+        )
+        defer {
+            _ = utils.cancelDelay(source: "test-cleanup")
+            utils.unsetBackgroundTimestamp()
+        }
+
+        // Missing background timestamp (<= 0) must keep the background condition instead of treating ~55 years as elapsed.
+        utils.unsetBackgroundTimestamp()
+        _ = utils.setMultiDelay(delayConditions: #"[{"kind":"background","value":"5000"}]"#)
+        utils.checkCancelDelay(source: .foreground)
+        let keptJson = try XCTUnwrap(UserDefaults.standard.string(forKey: DelayUpdateUtils.DELAY_CONDITION_PREFERENCES))
+        XCTAssertEqual(DelayUpdateUtils.parseDelayConditions(json: keptJson).map { $0.getKind() }, ["background"])
+
+        // Invalid non-numeric background value in OR mode must be rejected (not coerced to 0 / met) so valid kill remains.
+        utils.setBackgroundTimestamp(Int64(Date().timeIntervalSince1970 * 1000) - 10_000)
+        _ = utils.setConditionMode(DelayUpdateUtils.DELAY_CONDITION_MODE_OR)
+        _ = utils.setMultiDelay(delayConditions: #"[{"kind":"background","value":"not-a-number"},{"kind":"kill","value":""}]"#)
+        utils.checkCancelDelay(source: .foreground)
+        let remainingAfterInvalid = try XCTUnwrap(UserDefaults.standard.string(forKey: DelayUpdateUtils.DELAY_CONDITION_PREFERENCES))
+        XCTAssertEqual(DelayUpdateUtils.parseDelayConditions(json: remainingAfterInvalid).map { $0.getKind() }, ["kill"])
+    }
+}

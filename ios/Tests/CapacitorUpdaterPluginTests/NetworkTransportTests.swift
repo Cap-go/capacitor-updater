@@ -1106,4 +1106,235 @@ final class NetworkTransportTests: XCTestCase {
         let fileURL = try XCTUnwrap(result.fileURL)
         XCTAssertEqual(try Data(contentsOf: fileURL), Data("zip-bytes".utf8))
     }
+
+    func testPerformDownloadRequestInactivityTimeoutAllowsActiveSlowStream() throws {
+        // Stream 10 chunks with 0.1s delay (~1.0s total) while inactivity timeout is 0.45s.
+        let payload = Data((0..<200_000).map { UInt8($0 % 251) })
+        server.respond { _ in .init(status: 200, body: payload, chunkSize: 20_000, chunkDelay: 0.1) }
+
+        let updater = makeUpdater()
+        updater.downloadInactivityTimeoutOverride = 0.45
+        updater.downloadOverallTimeoutOverride = 10
+        defer { releaseUpdater(updater) }
+
+        var slowRequest = request("slow-stream.zip")
+        slowRequest.timeoutInterval = 10
+        let result = updater.performDownloadRequest(slowRequest, label: "slow-stream")
+        defer {
+            if let fileURL = result.fileURL {
+                try? FileManager.default.removeItem(at: fileURL)
+            }
+        }
+
+        XCTAssertFalse(result.timedOut, "actively streaming download must not be killed by wall-clock timeout")
+        XCTAssertNil(result.error)
+        let fileURL = try XCTUnwrap(result.fileURL)
+        XCTAssertEqual(try Data(contentsOf: fileURL), payload)
+    }
+
+    func testPerformDownloadRequestInactivityTimeoutCancelsStalledTransferWithoutTempLeak() throws {
+        let payload = Data(repeating: 0x55, count: 128_000)
+        server.respond { _ in
+            var response = LoopbackHTTPServer.Response(status: 200, body: payload, chunkSize: 16_000, chunkDelay: 0.01)
+            response.waitBeforeContinuingBodyTimeout = 3
+            response.waitBeforeContinuingBody = { false }
+            return response
+        }
+
+        let updater = makeUpdater()
+        updater.downloadInactivityTimeoutOverride = 0.35
+        updater.downloadOverallTimeoutOverride = 10
+        defer { releaseUpdater(updater) }
+
+        var stalledRequest = request("stalled.zip")
+        stalledRequest.timeoutInterval = 10
+        let result = updater.performDownloadRequest(stalledRequest, label: "stalled")
+
+        XCTAssertTrue(result.timedOut)
+        XCTAssertNil(result.fileURL, "timed-out download must not leave a temp file behind")
+    }
+
+    func testGetLatestHandles429RateLimitWithEmptyBody() {
+        defer { CapgoUpdater.resetRateLimitStateForTesting() }
+        CapgoUpdater.resetRateLimitStateForTesting()
+        server.respond { _ in
+            .init(status: 429, body: Data(), headers: ["Retry-After": "60"])
+        }
+
+        let updater = makeUpdater()
+        defer { releaseUpdater(updater) }
+        let latest = updater.getLatest(url: server.baseURL.appendingPathComponent("latest"), channel: nil)
+
+        XCTAssertEqual(latest.statusCode, 429)
+        XCTAssertEqual(latest.error, "too_many_requests", "empty-body 429 must be classified as rate limit, not response_error")
+    }
+
+    func testManifestFallsBackToCleanGetWhenResumeDataAttemptFails() throws {
+        final class ResumeFallbackUpdater: CapgoUpdater {
+            var calls: [Bool] = []
+            var payload = Data()
+            var targetURL: URL!
+
+            override func performDownloadRequest(
+                _ request: URLRequest,
+                label: String,
+                resumeData: Data? = nil,
+                onProgress: ((Int64, Int64) -> Void)? = nil
+            ) -> DownloadRequestResult {
+                calls.append(resumeData != nil)
+                switch calls.count {
+                case 1:
+                    // Attempt 1: interrupted transfer producing resumeData.
+                    return DownloadRequestResult(
+                        fileURL: nil,
+                        response: nil,
+                        error: NetworkError.sessionTaskFailed(URLError(.networkConnectionLost)),
+                        timedOut: false,
+                        resumeData: Data("stale-resume-data".utf8)
+                    )
+                case 2:
+                    // Attempt 2: resumed transfer fails with 416 Range Not Satisfiable (or NSURLErrorFileDoesNotExist).
+                    let resp = HTTPURLResponse(url: targetURL, statusCode: 416, httpVersion: "HTTP/1.1", headerFields: nil)
+                    return DownloadRequestResult(fileURL: nil, response: resp, error: nil, timedOut: false, resumeData: nil)
+                default:
+                    // Attempt 3: clean GET succeeds.
+                    let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent("clean-get-\(UUID().uuidString)")
+                    try? payload.write(to: fileURL)
+                    let resp = HTTPURLResponse(url: targetURL, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)
+                    return DownloadRequestResult(fileURL: fileURL, response: resp, error: nil, timedOut: false, resumeData: nil)
+                }
+            }
+
+            deinit {
+                // SwiftLint required_deinit; no owned resources to release.
+            }
+        }
+
+        let body = Data("<html>clean-get-recovery-\(UUID().uuidString)</html>".utf8)
+        let hashFile = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try body.write(to: hashFile)
+        defer { try? FileManager.default.removeItem(at: hashFile) }
+        let hash = CryptoCipher.calcChecksum(filePath: hashFile)
+
+        let updater = ResumeFallbackUpdater()
+        _ = makeUpdater(updater)
+        defer { releaseUpdater(updater) }
+        CryptoCipher.setLogger(Logger(withTag: "resume-fallback-test", options: Logger.Options(level: .silent)))
+        let url = server.baseURL.appendingPathComponent("resume-fallback.html")
+        updater.payload = body
+        updater.targetURL = url
+
+        let installed = try updater.downloadManifest(
+            manifest: [ManifestEntry(file_name: "index.html", file_hash: hash, download_url: url.absoluteString)],
+            version: UUID().uuidString,
+            sessionKey: ""
+        )
+        defer { _ = updater.delete(id: installed.getId()) }
+
+        XCTAssertEqual(updater.calls, [false, true, false], "attempt 3 must retry with clean GET (resumeData == nil)")
+        let target = try updater.getBundleDirectory(id: installed.getId()).appendingPathComponent("index.html")
+        XCTAssertEqual(try Data(contentsOf: target), body)
+    }
+
+    func testManifestCancelsSiblingDownloadsWhenOneFileFails() {
+        let bigBody = Data(repeating: 0x33, count: 128_000)
+        server.respond { req in
+            if req.path.hasSuffix("missing.js") {
+                return .init(status: 404, body: Data("not found".utf8))
+            }
+            var stalled = LoopbackHTTPServer.Response(status: 200, body: bigBody, chunkSize: 16_000, chunkDelay: 0.01)
+            stalled.waitBeforeContinuingBodyTimeout = 8
+            stalled.waitBeforeContinuingBody = { false }
+            return stalled
+        }
+
+        let updater = makeUpdater()
+        updater.timeout = 8
+        defer { releaseUpdater(updater) }
+        CryptoCipher.setLogger(Logger(withTag: "sibling-cancel-test", options: Logger.Options(level: .silent)))
+
+        let version = UUID().uuidString
+        defer {
+            for bundle in updater.list(raw: true) where bundle.getVersionName() == version {
+                _ = updater.delete(id: bundle.getId())
+            }
+        }
+        let started = ProcessInfo.processInfo.systemUptime
+        let manifest = [
+            ManifestEntry(
+                file_name: "missing.js",
+                file_hash: String(repeating: "a", count: 64),
+                download_url: server.baseURL.appendingPathComponent("missing.js").absoluteString
+            ),
+            ManifestEntry(
+                file_name: "stalled.js",
+                file_hash: String(repeating: "b", count: 64),
+                download_url: server.baseURL.appendingPathComponent("stalled.js").absoluteString
+            )
+        ]
+
+        XCTAssertThrowsError(try updater.downloadManifest(manifest: manifest, version: version, sessionKey: ""))
+        let elapsed = ProcessInfo.processInfo.systemUptime - started
+        XCTAssertLessThan(elapsed, 4.0, "sibling download must be cancelled promptly instead of waiting for full timeout")
+    }
+
+    func testStatsQueueTimeoutBoundsWaitAndRequeuesWithoutBlockingMainThread() throws {
+        server.respond { _ in
+            Thread.sleep(forTimeInterval: 2.0)
+            return .init(status: 200, body: Data("ok".utf8))
+        }
+
+        let updater = makeUpdater()
+        updater.statsUrl = server.baseURL.appendingPathComponent("stats").absoluteString
+        updater.statsRequestWaitTimeoutOverride = 0.25
+        let statsDir = try XCTUnwrap(updater.pendingStatsDirectoryOverride)
+
+        updater.sendStats(action: "timeout_requeue_test", versionName: "1.0.0")
+        updater.flushStatsQueue()
+
+        // Wait slightly longer than the 0.25s stats timeout, far shorter than the 2.0s server delay.
+        let settled = expectation(description: "stats timeout settled")
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.6) {
+            settled.fulfill()
+        }
+        wait(for: [settled], timeout: 2.0)
+
+        releaseUpdater(updater)
+        let persistedData = try Data(contentsOf: statsDir.appendingPathComponent("capgo_pending_stats.json"))
+        let events = try JSONDecoder().decode([StatsEvent].self, from: persistedData)
+        XCTAssertEqual(events.map(\.action), ["timeout_requeue_test"], "timed-out stats batch must be requeued and persisted")
+    }
+
+    func testStaleUpdaterTempFileClassificationAndZipFailureCleanup() {
+        XCTAssertTrue(CapgoUpdater.isStaleUpdaterTempFileName("package_abc123.tmp"))
+        XCTAssertTrue(CapgoUpdater.isStaleUpdaterTempFileName("update_abc123.dat"))
+        XCTAssertTrue(CapgoUpdater.isStaleUpdaterTempFileName("partial_owner_hash_tok.tmp"))
+        XCTAssertTrue(CapgoUpdater.isStaleUpdaterTempFileName("capgo-aes-1234.tmp"))
+        XCTAssertTrue(CapgoUpdater.isStaleUpdaterTempFileName("capgo-br-1234.tmp"))
+        XCTAssertTrue(CapgoUpdater.isStaleUpdaterTempFileName("capgo-link-1234.tmp"))
+        XCTAssertTrue(CapgoUpdater.isStaleUpdaterTempFileName("work_1234_index.html"))
+        XCTAssertFalse(CapgoUpdater.isStaleUpdaterTempFileName("\(String(repeating: "a", count: 64))_index.html"))
+
+        server.respond { _ in .init(status: 404, body: Data("missing".utf8)) }
+        let updater = makeUpdater()
+        defer { releaseUpdater(updater) }
+        let cacheFolder = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("capgo_downloads")
+        let beforeFiles = Set((try? FileManager.default.contentsOfDirectory(atPath: cacheFolder.path)) ?? [])
+
+        XCTAssertThrowsError(
+            try updater.downloadVerified(
+                url: server.baseURL.appendingPathComponent("404.zip"),
+                version: UUID().uuidString,
+                sessionKey: "",
+                expectedChecksum: String(repeating: "a", count: 64)
+            )
+        )
+
+        let afterFiles = Set((try? FileManager.default.contentsOfDirectory(atPath: cacheFolder.path)) ?? [])
+        let leaked = afterFiles.subtracting(beforeFiles).filter {
+            ($0.hasPrefix("package_") && $0.hasSuffix(".tmp")) || ($0.hasPrefix("update_") && $0.hasSuffix(".dat"))
+        }
+        XCTAssertTrue(leaked.isEmpty, "failed downloadZip must clean up package_*.tmp and update_*.dat, leaked: \(leaked)")
+    }
 }

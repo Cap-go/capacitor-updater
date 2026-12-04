@@ -15,11 +15,25 @@ public struct RSAPublicKey {
     private let key: SecKey
     private static let keyLock = NSLock()
     private static let log = OSLog(subsystem: "ee.forgr.capacitor_updater", category: "RSA")
+    private struct CachedKey {
+        let pem: String
+        let der: Data
+        let key: SecKey
+    }
+
     // One public key only: bounded storage, invalid/rotated keys never fall back
     // to a cached key with different material. SecKey is immutable after import.
-    private static var cachedKey: (der: Data, key: SecKey)?
+    private static var cachedKey: CachedKey?
 
     public static func load(rsaPublicKey: String) -> RSAPublicKey? {
+        keyLock.lock()
+        if let cached = cachedKey, cached.pem == rsaPublicKey {
+            let key = cached.key
+            keyLock.unlock()
+            return RSAPublicKey(key: key)
+        }
+        keyLock.unlock()
+
         guard let der = pemToDer(rsaPublicKey) else {
             os_log("RSA key import failed: invalid PEM/base64", log: Self.log, type: .error)
             return nil
@@ -53,7 +67,7 @@ public struct RSAPublicKey {
             )
             return nil
         }
-        cachedKey = (der, key)
+        cachedKey = CachedKey(pem: rsaPublicKey, der: der, key: key)
         return RSAPublicKey(key: key)
     }
 

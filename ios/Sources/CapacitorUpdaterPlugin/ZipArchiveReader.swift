@@ -220,10 +220,11 @@ final class ZipArchiveReader {
                 let status = compression_stream_process(stream, flags)
                 let produced = bufferSize - stream.pointee.dst_size
                 if produced > 0 {
-                    producedTotal += UInt64(produced)
-                    guard producedTotal <= expectedSize else {
+                    let (nextProduced, overflow) = producedTotal.addingReportingOverflow(UInt64(produced))
+                    guard !overflow, nextProduced <= expectedSize else {
                         throw ZipError.corruptedEntryData
                     }
+                    producedTotal = nextProduced
                     try consumer(Data(bytes: destinationBuffer, count: produced))
                 }
 
