@@ -31,13 +31,13 @@ import java.util.function.Consumer;
  *    that load DONE. onPageStarted carries no navigation id, so this keeps a page start from standing
  *    for more than one load.
  * 2. Only the dispatch ends a DISPATCHING load: {@link #navigationStarted} after loadUrl, or
- *    {@link #dispatchFailed} when navigation did not start. No deadline applies meanwhile, so a hold
- *    cannot end between the mark and loadUrl. A PENDING load is DONE when its reload gives up
+ *    {@link #dispatchFailed} when navigation did not start. No deadline applies to any load
+ *    meanwhile, so neither the hold nor any parked task ends between the mark and loadUrl. A PENDING load is DONE when its reload gives up
  *    ({@link #releaseUndispatched}) or its plugin thread task reaches its deadline. A DISPATCHED load
  *    is DONE at a page start, or at its deadline, which restarts at {@link #navigationStarted}: the
  *    fallback for a page that never starts.
  * 3. A reload's plugin thread task parks while its own load is PENDING or any load is on its way,
- *    until its deadline at most (a DISPATCHING load has none).
+ *    until its deadline at most. An interrupt only cuts short the wait of a PENDING load.
  * 4. The hold ends once every load is DONE and no page start cleanup is queued. Events then go out
  *    in order: first the ones Capacitor already retained and replayed during the hold, then the
  *    ones emitted during the hold.
@@ -203,38 +203,50 @@ final class PageTransitionEventGate<T> {
 
     /**
      * Parks the plugin thread task of reload {@code id} while its load is PENDING or any load is on
-     * its way. Returns false when it stopped at its deadline or was interrupted, else true. Its load
-     * is then DONE, unless it is DISPATCHING: that one is left to its dispatch.
+     * its way. Returns false when it stopped at its deadline (its load is then DONE), else true. No
+     * deadline applies while any load is DISPATCHING. An interrupt only cuts short the wait of a
+     * PENDING load; it is kept and set again on return.
      */
     boolean awaitPluginThreadRelease(final long id, final Consumer<T> deliver) {
-        synchronized (lock) {
-            while (true) {
-                final Load load = loads.get(id);
-                if (load == null || (load.state != State.PENDING && !anyOnItsWayLocked())) {
-                    return true;
+        boolean interrupted = false;
+        try {
+            synchronized (lock) {
+                while (true) {
+                    final Load load = loads.get(id);
+                    if (load == null || (load.state != State.PENDING && !anyOnItsWayLocked())) {
+                        return true;
+                    }
+                    long waitNanos = load.timeoutNanos;
+                    if (!anyDispatchingLocked()) {
+                        final long remainingNanos = load.deadlineNanos - System.nanoTime();
+                        if (remainingNanos <= 0 || (interrupted && load.state == State.PENDING)) {
+                            load.state = State.DONE;
+                            settleLocked(deliver);
+                            return false;
+                        }
+                        waitNanos = remainingNanos;
+                    }
+                    try {
+                        TimeUnit.NANOSECONDS.timedWait(lock, waitNanos);
+                    } catch (final InterruptedException e) {
+                        interrupted = true;
+                    }
                 }
-                // A DISPATCHING load has no deadline: wait for its dispatch to end it.
-                final long remainingNanos = load.state == State.DISPATCHING ? load.timeoutNanos : load.deadlineNanos - System.nanoTime();
-                if (remainingNanos <= 0) {
-                    expireLocked(load, deliver);
-                    return false;
-                }
-                try {
-                    TimeUnit.NANOSECONDS.timedWait(lock, Math.max(1L, remainingNanos));
-                } catch (final InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    expireLocked(load, deliver);
-                    return false;
-                }
+            }
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
             }
         }
     }
 
-    private void expireLocked(final Load load, final Consumer<T> deliver) {
-        if (load.state != State.DISPATCHING) {
-            load.state = State.DONE;
+    private boolean anyDispatchingLocked() {
+        for (final Load load : loads.values()) {
+            if (load.state == State.DISPATCHING) {
+                return true;
+            }
         }
-        settleLocked(deliver);
+        return false;
     }
 
     private boolean anyOnItsWayLocked() {

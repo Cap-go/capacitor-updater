@@ -10,6 +10,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import org.junit.Test;
 
@@ -154,6 +155,51 @@ public class PageTransitionEventGateTest {
         assertTrue("the hold outlived the deadline while the dispatch ran", holdingAfterTheDeadline[0]);
         assertFalse(gate.isHolding());
         assertEquals(Collections.singletonList("set"), delivered);
+    }
+
+    @Test
+    public void overlappedTaskStaysParkedPastItsDeadlineWhileAnotherLoadDispatches() throws Exception {
+        final long first = gate.hold(SHORT_MS);
+        final long second = gate.hold(LONG_MS);
+        assertTrue(gate.markDispatched(second));
+        final AtomicBoolean dispatchEnded = new AtomicBoolean();
+        // The second dispatch stalls before loadUrl until well past the first task's deadline.
+        final Thread dispatch = daemon(() -> {
+            final long pastTheDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(5 * SHORT_MS);
+            while (System.nanoTime() <= pastTheDeadline) {
+                Thread.onSpinWait();
+            }
+            dispatchEnded.set(true);
+            gate.navigationStarted(second);
+        });
+        dispatch.start();
+        // Its own deadline has passed once the dispatch ends, so it stops there, not earlier.
+        assertFalse(gate.awaitPluginThreadRelease(first, deliver));
+        assertTrue("the first task left before the second load's navigation started", dispatchEnded.get());
+        joinOrFail(dispatch);
+        assertTrue(gate.isLoadOnItsWay());
+    }
+
+    @Test
+    public void interruptDoesNotEndADispatchedLoad() throws Exception {
+        final long reload = gate.hold(LONG_MS);
+        assertTrue(dispatch(reload));
+        final Thread task = Thread.currentThread();
+        // Parked again after taking the interrupt: only the page start releases it.
+        final Thread pageStart = daemon(() -> {
+            awaitThreadState(task, Thread.State.TIMED_WAITING);
+            pageStartsAndItsCleanupRuns();
+        });
+        pageStart.start();
+        Thread.currentThread().interrupt();
+        try {
+            assertTrue("released by the page start", gate.awaitPluginThreadRelease(reload, deliver));
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+        joinOrFail(pageStart);
+        assertFalse(gate.isHolding());
     }
 
     @Test
