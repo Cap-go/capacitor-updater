@@ -1,33 +1,6 @@
 import Foundation
 import UIKit
 
-private final class TrackedNativeUpdateAlertController: UIAlertController {
-    private var onDismiss: (() -> Void)?
-
-    func setOnDismiss(_ handler: @escaping () -> Void) {
-        onDismiss = handler
-    }
-
-    private func notifyDismissedIfNeeded() {
-        guard let handler = onDismiss else {
-            return
-        }
-        onDismiss = nil
-        handler()
-    }
-
-    override func viewDidDisappear(_ animated: Bool) {
-        super.viewDidDisappear(animated)
-        if isBeingDismissed || presentingViewController == nil {
-            notifyDismissedIfNeeded()
-        }
-    }
-
-    deinit {
-        notifyDismissedIfNeeded()
-    }
-}
-
 final class NativeUpdatePromptCoordinator {
     static let lastNativeVersionDefaultsKey = "CapacitorUpdater.nativeUpdatePromptLastNativeVersion"
     static let lastShownMsDefaultsKey = "CapacitorUpdater.nativeUpdatePromptLastShownMs"
@@ -38,14 +11,24 @@ final class NativeUpdatePromptCoordinator {
     private static var isAwaitingPresentation = false
     private static weak var activeAlertController: UIAlertController?
 
+    static var isAlertPresentedCheck: (UIAlertController) -> Bool = { alert in
+        alert.presentingViewController != nil || alert.isBeingPresented
+    }
+
     static func resetSessionStateForTesting() {
         stateLock.lock()
         sessionShownNativeVersions.removeAll()
         clearPresentationLocked()
+        isAlertPresentedCheck = { alert in
+            alert.presentingViewController != nil || alert.isBeingPresented
+        }
         stateLock.unlock()
     }
 
     static var isPresentationReservedForTesting: Bool {
+        if Thread.isMainThread {
+            reconcileActiveAlertOnMain()
+        }
         stateLock.lock()
         defer { stateLock.unlock() }
         return isPresentationActiveLocked()
@@ -66,6 +49,26 @@ final class NativeUpdatePromptCoordinator {
         stateLock.unlock()
     }
 
+    private static func reconcileActiveAlertOnMain() {
+        dispatchPrecondition(condition: .onQueue(.main))
+        stateLock.lock()
+        let token = activePresentationToken
+        let awaiting = isAwaitingPresentation
+        let alert = activeAlertController
+        stateLock.unlock()
+
+        guard let token, !awaiting else {
+            return
+        }
+        guard let alert else {
+            clearPresentationInFlight(matching: token)
+            return
+        }
+        if !isAlertPresentedCheck(alert) {
+            clearPresentationInFlight(matching: token)
+        }
+    }
+
     private static func isPresentationActiveLocked() -> Bool {
         guard activePresentationToken != nil else {
             return false
@@ -73,11 +76,7 @@ final class NativeUpdatePromptCoordinator {
         if isAwaitingPresentation {
             return true
         }
-        if let alert = activeAlertController {
-            if Thread.isMainThread, alert.presentingViewController == nil && !alert.isBeingPresented {
-                clearPresentationLocked()
-                return false
-            }
+        if activeAlertController != nil {
             return true
         }
         clearPresentationLocked()
@@ -172,6 +171,20 @@ final class NativeUpdatePromptCoordinator {
         guard !nativeVersion.isEmpty else {
             return
         }
+        let reserveAndSchedule: () -> Void = { [weak self] in
+            self?.reserveAndScheduleOnMain(nativeVersion: nativeVersion)
+        }
+        if Thread.isMainThread {
+            reserveAndSchedule()
+        } else {
+            DispatchQueue.main.async(execute: reserveAndSchedule)
+        }
+    }
+
+    private func reserveAndScheduleOnMain(nativeVersion: String) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        Self.reconcileActiveAlertOnMain()
+
         let presentationToken = UUID()
         Self.stateLock.lock()
         let canSchedule = !Self.isPresentationActiveLocked() && shouldShowForNativeVersionLocked(nativeVersion)
@@ -282,6 +295,9 @@ final class NativeUpdatePromptCoordinator {
 
     @discardableResult
     func presentDialogForTesting(on host: UIViewController, nativeVersion: String) -> UIAlertController? {
+        dispatchPrecondition(condition: .onQueue(.main))
+        Self.reconcileActiveAlertOnMain()
+
         let presentationToken = UUID()
         Self.stateLock.lock()
         let canReserve = !Self.isPresentationActiveLocked() && shouldShowForNativeVersionLocked(nativeVersion)
@@ -312,10 +328,7 @@ final class NativeUpdatePromptCoordinator {
         onUpdate: @escaping () -> Void
     ) -> UIAlertController {
         let copy = resolvedDialogCopy()
-        let alert = TrackedNativeUpdateAlertController(title: copy.title, message: copy.message, preferredStyle: .alert)
-        alert.setOnDismiss {
-            Self.clearPresentationInFlight(matching: presentationToken)
-        }
+        let alert = UIAlertController(title: copy.title, message: copy.message, preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: copy.laterButton, style: .cancel) { [weak self] _ in
             Self.clearPresentationInFlight(matching: presentationToken)
             self?.recordShown(nativeVersion: nativeVersion)
@@ -334,7 +347,7 @@ final class NativeUpdatePromptCoordinator {
         Self.stateLock.unlock()
 
         host.present(alert, animated: animated) {
-            if alert.presentingViewController == nil {
+            if !Self.isAlertPresentedCheck(alert) {
                 Self.clearPresentationInFlight(matching: presentationToken)
             }
         }

@@ -2770,6 +2770,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         if let expectedQueueGeneration,
            self.queuedBundleGeneration != expectedQueueGeneration,
            let queued = self.implementation.getNextBundle(),
+           !queued.isUnknown(),
+           !queued.getId().isEmpty,
            queued.getId() != next.getId() {
             self.nextBundleLock.unlock()
             self.logger.info("Keeping next bundle \(queued.getId()) queued by the app while \(next.getId()) was downloading.")
@@ -3502,6 +3504,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
                 let savedPreview: [String: Any]
                 var shouldShowNotice = false
+                var didUpdate = true
+                var resolvedBundle = next
                 if let activeGen = stagedActiveGeneration {
                     self.nextBundleLock.lock()
                     let isCurrentGeneration = self.activeBundleGeneration == activeGen
@@ -3510,7 +3514,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         self.notifyBundleSet(next)
                         shouldShowNotice = true
                     } else {
-                        savedPreview = self.storedPreviewInfo(id: next.getId()) ?? self.storedPreviewInfo(id: id) ?? preview
+                        didUpdate = false
+                        let activeBundle = self.implementation.getCurrentBundle()
+                        resolvedBundle = activeBundle
+                        savedPreview = self.storedPreviewInfo(id: activeBundle.getId())
+                            ?? self.storedPreviewInfo(id: id)
+                            ?? preview
                     }
                     self.nextBundleLock.unlock()
                 } else {
@@ -3524,8 +3533,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     "preview": savedPreview,
                     "latestVersion": version,
                     "upToDate": false,
-                    "updated": true,
-                    "bundle": next.toJSON()
+                    "updated": didUpdate,
+                    "bundle": resolvedBundle.toJSON()
                 ])
             } catch {
                 self.logger.error("Could not update preview: \(error.localizedDescription)")
@@ -4443,22 +4452,53 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
+    /// Atomically captures the pre-change snapshot, applies the in-memory and UserDefaults
+    /// channel mutation, and persists the authoritative state file under `defaultChannelStateLock`.
+    /// On persistence failure, rolls back to the snapshot captured inside the same critical section.
+    @discardableResult
+    func performLockedDefaultChannelCommit(
+        _ applyLocalChange: () -> Void,
+        stateFile: URL? = nil
+    ) -> Bool {
+        defaultChannelStateLock.lock()
+        defer { defaultChannelStateLock.unlock() }
+        let previousState = self.captureDefaultChannelStateSnapshotWithoutLock()
+        applyLocalChange()
+        guard let targetFile = stateFile ?? self.defaultChannelStateFile() else {
+            logger.warn("Cannot locate default channel state file")
+            self.applyDefaultChannelStateSnapshotWithoutLock(previousState)
+            return false
+        }
+        guard self.persistDefaultChannelStateFromDefaultsWithoutLock(stateFile: targetFile) else {
+            self.applyDefaultChannelStateSnapshotWithoutLock(previousState)
+            return false
+        }
+        self.defaultChannelStateGeneration &+= 1
+        self.latestCommittedDefaultChannelSnapshot = self.captureDefaultChannelStateSnapshotWithoutLock()
+        return true
+    }
+
     @objc func unsetChannel(_ call: CAPPluginCall) {
         let triggerAutoUpdate = call.getBool("triggerAutoUpdate", false)
         self.saveCallForAsyncHandling(call)
         DispatchQueue.global(qos: .utility).async {
             let configDefaultChannel = (self.getConfig().getString("defaultChannel", "") ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            self.defaultChannelStateLock.lock()
-            let previousState = self.captureDefaultChannelStateSnapshotWithoutLock()
+            var localPersistenceFailed = false
             let res = self.implementation.unsetChannel(
                 defaultChannelKey: self.defaultChannelDefaultsKey,
                 defaultChannelFromSetChannelKey: self.defaultChannelFromSetChannelDefaultsKey,
                 configDefaultChannel: configDefaultChannel,
-                allowSetDefaultChannel: self.allowSetDefaultChannel
+                allowSetDefaultChannel: self.allowSetDefaultChannel,
+                commitLocalChange: { applyLocalChange in
+                    let committed = self.performLockedDefaultChannelCommit(applyLocalChange)
+                    if !committed {
+                        localPersistenceFailed = true
+                    }
+                    return committed
+                }
             )
             if res.error != "" {
-                self.defaultChannelStateLock.unlock()
                 let message = res.message.isEmpty ? res.error : res.message
                 self.rejectCall(call, message: message, code: "UNSETCHANNEL_FAILED", data: [
                     "message": message,
@@ -4466,22 +4506,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 ])
                 return
             }
-            let persisted: Bool
-            if let stateFile = self.defaultChannelStateFile() {
-                persisted = self.persistDefaultChannelStateFromDefaultsWithoutLock(stateFile: stateFile)
-            } else {
-                self.logger.warn("Cannot locate default channel state file")
-                persisted = false
-            }
-            if persisted {
-                self.defaultChannelStateGeneration &+= 1
-                self.latestCommittedDefaultChannelSnapshot = self.captureDefaultChannelStateSnapshotWithoutLock()
-            } else {
-                self.rollbackFailedDefaultChannelCommitWithoutLock(previousState: previousState)
-            }
-            self.defaultChannelStateLock.unlock()
-
-            guard persisted else {
+            guard !localPersistenceFailed else {
                 self.rejectCall(call, message: "Channel override removed but local persistence failed", code: "UNSETCHANNEL_PERSISTENCE_FAILED")
                 return
             }
@@ -4519,15 +4544,22 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         let triggerAutoUpdate = call.getBool("triggerAutoUpdate") ?? false
         self.saveCallForAsyncHandling(call)
         DispatchQueue.global(qos: .utility).async {
-            let previousState = self.captureDefaultChannelStateSnapshot()
             let configDefaultChannel = (self.getConfig().getString("defaultChannel", "") ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
+            var localPersistenceFailed = false
             let res = self.implementation.setChannel(
                 channel: channel,
                 defaultChannelKey: self.defaultChannelDefaultsKey,
                 defaultChannelFromSetChannelKey: self.defaultChannelFromSetChannelDefaultsKey,
                 allowSetDefaultChannel: self.allowSetDefaultChannel,
-                configDefaultChannel: configDefaultChannel
+                configDefaultChannel: configDefaultChannel,
+                commitLocalChange: { applyLocalChange in
+                    let committed = self.performLockedDefaultChannelCommit(applyLocalChange)
+                    if !committed {
+                        localPersistenceFailed = true
+                    }
+                    return committed
+                }
             )
             if res.error != "" {
                 // Fire channelPrivate event if channel doesn't allow self-assignment
@@ -4553,7 +4585,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     "error": errorCode
                 ])
             } else {
-                guard self.commitDefaultChannelStateFromDefaults(previousState: previousState) else {
+                guard !localPersistenceFailed else {
                     self.rejectCall(call, message: "Channel changed but local persistence failed", code: "SETCHANNEL_PERSISTENCE_FAILED")
                     return
                 }
@@ -4574,13 +4606,20 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     @objc func getChannel(_ call: CAPPluginCall) {
         self.saveCallForAsyncHandling(call)
         DispatchQueue.global(qos: .utility).async {
-            let previousState = self.captureDefaultChannelStateSnapshot()
             let configDefaultChannel = (self.getConfig().getString("defaultChannel", "") ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
+            var localPersistenceFailed = false
             let res = self.implementation.getChannel(
                 defaultChannelKey: self.defaultChannelDefaultsKey,
                 defaultChannelFromSetChannelKey: self.defaultChannelFromSetChannelDefaultsKey,
-                configDefaultChannel: configDefaultChannel
+                configDefaultChannel: configDefaultChannel,
+                commitLocalChange: { applyLocalChange in
+                    let committed = self.performLockedDefaultChannelCommit(applyLocalChange)
+                    if !committed {
+                        localPersistenceFailed = true
+                    }
+                    return committed
+                }
             )
             if res.error != "" {
                 self.rejectCall(call, message: res.error, code: "GETCHANNEL_FAILED", data: [
@@ -4588,7 +4627,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     "error": res.error.contains("Channel URL") ? "missing_config" : "request_failed"
                 ])
             } else {
-                guard self.commitDefaultChannelStateFromDefaults(previousState: previousState) else {
+                guard !localPersistenceFailed else {
                     self.rejectCall(call, message: "Channel synchronized but local persistence failed", code: "GETCHANNEL_PERSISTENCE_FAILED")
                     return
                 }
@@ -4775,12 +4814,34 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             }
         }
 
-        let preservedQueueId = appChangedQueueDuringFallbackReload
-            ? self.implementation.captureResetState().nextBundleId
-            : nil
+        let preservedQueueBundle: BundleInfo?
+        if appChangedQueueDuringFallbackReload,
+           let nextId = self.implementation.captureResetState().nextBundleId,
+           !nextId.isEmpty {
+            let candidate = self.implementation.getBundleInfo(id: nextId)
+            let isInstallable = candidate.isBuiltin() || (
+                !candidate.isUnknown()
+                    && !candidate.isErrorStatus()
+                    && !candidate.isDeleted()
+                    && !candidate.isDeleting()
+                    && self.implementation.canSet(bundle: candidate)
+            )
+            preservedQueueBundle = isInstallable ? candidate : nil
+        } else {
+            preservedQueueBundle = nil
+        }
         self.implementation.prepareResetStateForTransition()
-        if appChangedQueueDuringFallbackReload, let preservedQueueId {
-            _ = self.implementation.setNextBundle(next: preservedQueueId)
+        if let preservedQueueBundle {
+            let previousQueuedStatus = preservedQueueBundle.getStatus()
+            let didPreserve = self.implementation.setNextBundle(next: preservedQueueBundle.getId())
+            if didPreserve,
+               !preservedQueueBundle.isBuiltin(),
+               previousQueuedStatus != BundleStatus.PENDING.storedValue {
+                _ = self.implementation.saveBundleInfo(
+                    id: preservedQueueBundle.getId(),
+                    bundle: preservedQueueBundle.setStatus(status: previousQueuedStatus)
+                )
+            }
         }
         self.activeBundleGeneration &+= 1
         let stagedActiveGeneration = self.activeBundleGeneration
@@ -5004,6 +5065,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 call.reject("setMultiDelay called with invalid delayConditions")
                 return
             }
+            var normalizedValue: String?
             if let rawValue = modifiableList[index]["value"], !(rawValue is NSNull) {
                 guard let value = rawValue as? String else {
                     logger.error("setMultiDelay called with non-string delayConditions value")
@@ -5012,9 +5074,17 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 }
                 if kind == "background" && value.isEmpty {
                     modifiableList[index]["value"] = "0"
+                    normalizedValue = "0"
+                } else {
+                    normalizedValue = value
                 }
             } else if modifiableList[index]["value"] is NSNull {
                 modifiableList[index].removeValue(forKey: "value")
+            }
+            guard DelayUpdateUtils.isValidDelayCondition(kind: kind, value: normalizedValue) else {
+                logger.error("setMultiDelay called with invalid delayConditions value for kind \(kind)")
+                call.reject("setMultiDelay called with invalid delayConditions")
+                return
             }
         }
 
@@ -7397,7 +7467,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                 downloadAttemptId: downloadAttemptId
                             )
                         } else {
-                            switch self.queueBundleForNextBackgroundInstall(resolvedNext) {
+                            switch self.queueBundleForNextBackgroundInstall(
+                                resolvedNext,
+                                preservingAppQueueSince: initialQueuedBundleGeneration
+                            ) {
                             case .queued:
                                 self.notifyListenersOnMain("updateAvailable", data: ["bundle": resolvedNext.toJSON()])
                                 self.endBackGroundTaskWithNotif(
@@ -7454,7 +7527,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         if plannedDirectUpdate && !directUpdateAllowed {
                             self.logger.info("Direct update skipped because splashscreen timeout occurred. Update will install on next app background.")
                         }
-                        switch self.queueBundleForNextBackgroundInstall(resolvedNext) {
+                        switch self.queueBundleForNextBackgroundInstall(
+                            resolvedNext,
+                            preservingAppQueueSince: initialQueuedBundleGeneration
+                        ) {
                         case .queued:
                             self.notifyListenersOnMain("updateAvailable", data: ["bundle": resolvedNext.toJSON()])
                             let installed = self.installNextIfInBackground()

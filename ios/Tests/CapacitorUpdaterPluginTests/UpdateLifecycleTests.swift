@@ -46,8 +46,22 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
         currentBundleValue
     }
 
+    var returnUnknownForEmptyNextBundle = false
+
     override func getNextBundle() -> BundleInfo? {
-        nextBundleValue
+        if let nextBundleValue {
+            return nextBundleValue
+        }
+        if returnUnknownForEmptyNextBundle {
+            return BundleInfo(
+                id: BundleInfo.VERSION_UNKNOWN,
+                version: BundleInfo.VERSION_UNKNOWN,
+                status: .PENDING,
+                downloaded: Date(),
+                checksum: ""
+            )
+        }
+        return nil
     }
 
     override func getFallbackBundle() -> BundleInfo {
@@ -99,7 +113,16 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
     override func setNextBundle(next: String?) -> Bool {
         if let next {
             if let known = knownBundle(id: next) {
-                nextBundleValue = known
+                if known.isBuiltin() {
+                    nextBundleValue = known
+                } else {
+                    let pending = known.setStatus(status: BundleStatus.PENDING.storedValue)
+                    bundlesById[next] = pending
+                    if currentBundleValue.getId() == next {
+                        currentBundleValue = pending
+                    }
+                    nextBundleValue = pending
+                }
             } else {
                 return false
             }
@@ -333,6 +356,17 @@ private final class LifecyclePlugin: CapacitorUpdaterPlugin {
         }
     }
 
+    func takeNextDeferredBackgroundWork() -> (() -> Void)? {
+        guard !deferredBackgroundWork.isEmpty else {
+            return nil
+        }
+        return deferredBackgroundWork.removeFirst()
+    }
+
+    func clearDeferredBackgroundWork() {
+        deferredBackgroundWork.removeAll()
+    }
+
     override func runBackgroundDownloadWork(_ work: @escaping () -> Void) {
         if deferBackgroundWork {
             deferredBackgroundWork.append(work)
@@ -376,6 +410,9 @@ final class UpdateLifecycleTests: XCTestCase {
     }
 
     override func tearDown() {
+        plugin.clearDeferredBackgroundWork()
+        plugin.onReload = nil
+        updater.onDownloadTransfer = nil
         UserDefaults.standard.removeObject(forKey: delayPreferencesKey)
         UserDefaults.standard.removeObject(forKey: delayConditionModeKey)
         UserDefaults.standard.removeObject(forKey: lastFailedBundleKey)
@@ -992,8 +1029,10 @@ final class UpdateLifecycleTests: XCTestCase {
         XCTAssertTrue(plugin.isDownloadInProgressForTesting)
         XCTAssertNil(plugin.downloadActiveVersionNameForTesting)
 
-        // Running the deferred worker now completes cleanly.
-        let work = plugin.deferredBackgroundWork.first
+        // Running the deferred worker now completes cleanly and releases it from the fixture.
+        let work = plugin.takeNextDeferredBackgroundWork()
+        XCTAssertNotNil(work)
+        XCTAssertTrue(plugin.deferredBackgroundWork.isEmpty)
         work?()
         XCTAssertEqual(updater.getLatestCalls, 1)
         XCTAssertFalse(plugin.isDownloadInProgressForTesting)
@@ -1158,15 +1197,17 @@ final class UpdateLifecycleTests: XCTestCase {
         XCTAssertEqual(updater.defaultChannel, "beta")
         XCTAssertEqual(UserDefaults.standard.string(forKey: defaultChannelKey), "beta")
 
-        // Uncontested persistence failure still rolls back to the pre-change snapshot.
+        // Uncontested persistence failure via atomic locked commit rolls back to the latest committed state.
         try FileManager.default.createDirectory(at: unwritableDir, withIntermediateDirectories: true)
         try Data("beta".utf8).write(to: failingStateFile)
         try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: unwritableDir.path)
 
-        let currentSnapshot = plugin.captureDefaultChannelStateSnapshot()
-        updater.defaultChannel = "gamma"
-        UserDefaults.standard.set("gamma", forKey: defaultChannelKey)
-        XCTAssertFalse(plugin.commitDefaultChannelStateFromDefaults(previousState: currentSnapshot, stateFile: failingStateFile))
+        let committed = plugin.performLockedDefaultChannelCommit({
+            self.updater.defaultChannel = "gamma"
+            UserDefaults.standard.set("gamma", forKey: defaultChannelKey)
+            UserDefaults.standard.synchronize()
+        }, stateFile: failingStateFile)
+        XCTAssertFalse(committed)
         XCTAssertEqual(updater.defaultChannel, "beta")
         XCTAssertEqual(UserDefaults.standard.string(forKey: defaultChannelKey), "beta")
         XCTAssertEqual(plugin.defaultChannelState(file: failingStateFile).channel, "beta")
@@ -1203,6 +1244,37 @@ final class UpdateLifecycleTests: XCTestCase {
         XCTAssertEqual(updater.getBundleInfo(id: fallbackBundle.getId()).getStatus(), BundleStatus.SUCCESS.storedValue)
     }
 
+    func testInternalResetDiscardsErroredAppQueuedBundleAcrossBuiltinRetry() {
+        let fallbackBundle = BundleInfo(id: "fallback-2", version: "1.5.0", status: .SUCCESS, downloaded: Date(), checksum: "fb2")
+        let erroredQueueBundle = BundleInfo(id: "errored-during-fallback", version: "3.0.0", status: .PENDING, downloaded: Date(), checksum: "eq")
+        updater.fallbackBundleValue = fallbackBundle
+        updater.bundlesById[fallbackBundle.getId()] = fallbackBundle
+        updater.bundlesById[erroredQueueBundle.getId()] = erroredQueueBundle
+        plugin.allowResetTransitionForTesting = true
+
+        plugin.onReload = { attempt in
+            if attempt == 1 {
+                if let nextCall = CAPPluginCall(
+                    callbackId: "next-then-error-during-fallback",
+                    options: ["id": erroredQueueBundle.getId()],
+                    success: { _, _ in /* Expected next() success */ },
+                    error: { error in XCTFail("Unexpected next error: \(error?.message ?? "unknown")") }
+                ) {
+                    self.plugin.next(nextCall)
+                }
+                self.updater.setError(bundle: erroredQueueBundle)
+                return false
+            }
+            return true
+        }
+
+        let didReset = plugin.performReset(toLastSuccessful: true, usePendingBundle: false, isInternal: true)
+        XCTAssertTrue(didReset)
+        XCTAssertEqual(updater.currentBundleValue.getId(), BundleInfo.ID_BUILTIN)
+        XCTAssertNil(updater.nextBundleValue)
+        XCTAssertEqual(updater.getBundleInfo(id: erroredQueueBundle.getId()).getStatus(), BundleStatus.ERROR.storedValue)
+    }
+
     func testSetMultiDelayValidatesEntrySchemaWithoutWipingSavedConditions() throws {
         let savedConditions = #"[{"kind":"kill","value":""}]"#
         UserDefaults.standard.set(savedConditions, forKey: delayPreferencesKey)
@@ -1210,7 +1282,13 @@ final class UpdateLifecycleTests: XCTestCase {
         let invalidPayloads: [[Any]] = [
             [["value": "0"]],
             [["kind": "unknownKind", "value": "1"]],
-            [["kind": "background", "value": 123]]
+            [["kind": "background", "value": 123]],
+            [["kind": "date"]],
+            [["kind": "date", "value": ""]],
+            [["kind": "date", "value": "not-a-valid-date"]],
+            [["kind": "nativeVersion"]],
+            [["kind": "nativeVersion", "value": ""]],
+            [["kind": "nativeVersion", "value": "not-a-semver"]]
         ]
 
         for payload in invalidPayloads {
@@ -1218,35 +1296,36 @@ final class UpdateLifecycleTests: XCTestCase {
             let call = try XCTUnwrap(CAPPluginCall(
                 callbackId: "set-multi-delay-schema-invalid",
                 options: ["delayConditions": payload],
-                success: { _, _ in
-                    XCTFail("Expected setMultiDelay to reject malformed entry")
-                },
-                error: { error in
-                    rejectedMessage = error?.message
-                }
+                success: { _, _ in XCTFail("Expected setMultiDelay to reject malformed entry") },
+                error: { error in rejectedMessage = error?.message }
             ))
             plugin.setMultiDelay(call)
             XCTAssertNotNil(rejectedMessage)
             XCTAssertEqual(UserDefaults.standard.string(forKey: delayPreferencesKey), savedConditions)
         }
 
-        // Valid background condition without a value field must still be accepted.
+        // Valid background/kill without value and valid date/nativeVersion values must be accepted.
+        let validPayloads: [[String: String]] = [
+            ["kind": "background"],
+            ["kind": "kill"],
+            ["kind": "date", "value": "2030-01-01T00:00:00Z"],
+            ["kind": "nativeVersion", "value": "2.0.0"]
+        ]
         var resolved = false
-        let validOptions = JSTypes.coerceDictionaryToJSObject(["delayConditions": [["kind": "background"]]]) ?? [:]
+        let validOptions = JSTypes.coerceDictionaryToJSObject(["delayConditions": validPayloads]) ?? [:]
         let validCall = try XCTUnwrap(CAPPluginCall(
-            callbackId: "set-multi-delay-bg-no-value",
+            callbackId: "set-multi-delay-valid-all",
             options: validOptions,
-            success: { _, _ in
-                resolved = true
-            },
-            error: { error in
-                XCTFail("Unexpected error: \(error?.message ?? "unknown")")
-            }
+            success: { _, _ in resolved = true },
+            error: { error in XCTFail("Unexpected error: \(error?.message ?? "unknown")") }
         ))
         plugin.setMultiDelay(validCall)
         XCTAssertTrue(resolved)
         let stored = try XCTUnwrap(UserDefaults.standard.string(forKey: delayPreferencesKey))
-        XCTAssertEqual(DelayUpdateUtils.parseDelayConditions(json: stored).map { $0.getKind() }, ["background"])
+        XCTAssertEqual(
+            DelayUpdateUtils.parseDelayConditions(json: stored).map { $0.getKind() },
+            ["background", "kill", "date", "nativeVersion"]
+        )
     }
 
     func testLateDownloadCompletionDoesNotEndNewerBackgroundTask() {
@@ -1319,17 +1398,82 @@ final class UpdateLifecycleTests: XCTestCase {
         XCTAssertEqual(updater.nextBundleValue?.getId(), appQueuedBundle.getId())
     }
 
+    func testAtBackgroundAndEmptyUnknownQueueHandleAppQueueChangesDuringDownload() {
+        plugin.setAutoUpdateModeForTesting("atBackground")
+        let appQueuedBundle = BundleInfo(id: "bundle-bg-a", version: "2.1.0", status: .PENDING, downloaded: Date(), checksum: "aaa")
+        let downloadedBundle = pendingBundle()
+        updater.bundlesById[appQueuedBundle.getId()] = appQueuedBundle
+        updater.latestResponse = latest(version: "2.0.0")
+        updater.downloadedBundleValue = downloadedBundle
+
+        // In atBackground mode, a real bundle queued by the app during download is preserved.
+        updater.onDownloadTransfer = {
+            if let nextCall = CAPPluginCall(
+                callbackId: "next-during-bg-download",
+                options: ["id": appQueuedBundle.getId()],
+                success: { _, _ in /* Expected next() success */ },
+                error: { error in XCTFail("Unexpected next error: \(error?.message ?? "unknown")") }
+            ) {
+                self.plugin.next(nextCall)
+            }
+        }
+        plugin.backgroundDownload()
+        XCTAssertEqual(updater.nextBundleValue?.getId(), appQueuedBundle.getId())
+
+        // If the app queues A and then clears the queue (so production getNextBundle returns an unknown bundle),
+        // the newly downloaded bundle B must still be queued instead of treating unknown as an app selection.
+        updater.nextBundleValue = nil
+        updater.returnUnknownForEmptyNextBundle = true
+        updater.onDownloadTransfer = {
+            if let nextCall = CAPPluginCall(
+                callbackId: "next-then-clear-during-bg-download",
+                options: ["id": appQueuedBundle.getId()],
+                success: { _, _ in /* Expected next() success */ },
+                error: { error in XCTFail("Unexpected next error: \(error?.message ?? "unknown")") }
+            ) {
+                self.plugin.next(nextCall)
+            }
+            self.updater.nextBundleValue = nil
+        }
+        plugin.backgroundDownload()
+        XCTAssertEqual(updater.nextBundleValue?.getId(), downloadedBundle.getId())
+        // Failed direct reload fallback path must also preserve an app-queued bundle selected during transfer.
+        plugin.configureDirectUpdateModeForTesting("always")
+        plugin.reloadResult = false
+        updater.returnUnknownForEmptyNextBundle = false
+        updater.nextBundleValue = nil
+        updater.onDownloadTransfer = {
+            if let nextCall = CAPPluginCall(
+                callbackId: "next-during-failed-direct-download",
+                options: ["id": appQueuedBundle.getId()],
+                success: { _, _ in /* Expected next() success */ },
+                error: { error in XCTFail("Unexpected next error: \(error?.message ?? "unknown")") }
+            ) {
+                self.plugin.next(nextCall)
+            }
+        }
+        plugin.backgroundDownload()
+        XCTAssertEqual(updater.nextBundleValue?.getId(), appQueuedBundle.getId())
+    }
+
     func testNativeUpdatePromptReleasesReservationAfterNonActionDismissal() throws {
         NativeUpdatePromptCoordinator.resetSessionStateForTesting()
         defer { NativeUpdatePromptCoordinator.resetSessionStateForTesting() }
 
-        let coordinator = NativeUpdatePromptCoordinator(plugin: nil, enabled: true)
-        let host = UIViewController()
-        let alert = try XCTUnwrap(coordinator.presentDialogForTesting(on: host, nativeVersion: "300"))
-        // Trigger non-action dismissal lifecycle callback without invoking any UIAlertAction.
-        alert.viewDidDisappear(false)
+        var simulatedAlertPresented = true
+        NativeUpdatePromptCoordinator.isAlertPresentedCheck = { _ in simulatedAlertPresented }
 
+        let host = UIViewController()
+        let coordinator = NativeUpdatePromptCoordinator(plugin: nil, enabled: true)
+        let alert = try XCTUnwrap(coordinator.presentDialogForTesting(on: host, nativeVersion: "300"))
+        XCTAssertTrue(type(of: alert) == UIAlertController.self)
+        XCTAssertTrue(NativeUpdatePromptCoordinator.isPresentationReservedForTesting)
+        XCTAssertNil(coordinator.presentDialogForTesting(on: host, nativeVersion: "300"))
+
+        // Non-action dismissal (without invoking any UIAlertAction) releases the reservation on reconciliation.
+        simulatedAlertPresented = false
         XCTAssertFalse(NativeUpdatePromptCoordinator.isPresentationReservedForTesting)
+        simulatedAlertPresented = true
         XCTAssertNotNil(coordinator.presentDialogForTesting(on: host, nativeVersion: "300"))
     }
 
