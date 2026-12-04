@@ -38,8 +38,13 @@ if [[ -n "${CAPGO_IOS_XCTESTRUN:-}" ]]; then
   # stalled the test process for 10-20s on CI runners and timed out unrelated XCTest waits. The
   # checker never fails a test. Set CAPGO_IOS_KEEP_PERF_CHECKER=1 to keep it.
   if [[ -n "${CI:-}" && "${CAPGO_IOS_KEEP_PERF_CHECKER:-0}" != "1" ]]; then
-    XCTESTRUN_PATH="${CAPGO_IOS_XCTESTRUN%.xctestrun}.ci.xctestrun"
-    python3 -I "$ROOT_DIR/scripts/ci/strip-ios-runtime-perf-checker.py" "$CAPGO_IOS_XCTESTRUN" "$XCTESTRUN_PATH"
+    # The script finds the .xctestrun under $CAPGO_IOS_DERIVED_DATA/Build/Products itself and prints the copy.
+    XCTESTRUN_PATH="$(python3 -I "$ROOT_DIR/scripts/ci/strip-ios-runtime-perf-checker.py")"
+    if [[ "$(cd "$(dirname "$XCTESTRUN_PATH")" && pwd -P)/$(basename "$XCTESTRUN_PATH")" != \
+      "$(cd "$(dirname "$CAPGO_IOS_XCTESTRUN")" && pwd -P)/$(basename "${CAPGO_IOS_XCTESTRUN%.xctestrun}").ci.xctestrun" ]]; then
+      echo "The CI xctestrun copy ($XCTESTRUN_PATH) does not match CAPGO_IOS_XCTESTRUN ($CAPGO_IOS_XCTESTRUN)" >&2
+      exit 1
+    fi
   fi
   BUILD_SELECTION=(-xctestrun "$XCTESTRUN_PATH")
 fi
