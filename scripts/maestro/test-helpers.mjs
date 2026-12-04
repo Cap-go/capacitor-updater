@@ -122,34 +122,41 @@ try {
     duplex: 'half',
     signal: AbortSignal.timeout(3000),
   });
-  // Observe rejection immediately while the control request is in flight; awaiting below still propagates it.
-  void staleUpdate.catch(() => {});
-  // Clear only once the server has registered the request's arrival (logged before its body is read).
-  const arrivedUrl = `/api/updates/manual-manifest?attempt=${staleTag}`;
-  const hasArrived = () =>
-    logs
-      .slice(logsBeforeStaleUpdate)
-      .split('\n')
-      .some((line) => line.includes('update request arrived #') && line.endsWith(arrivedUrl));
-  if (!hasArrived()) {
-    await new Promise((resolve, reject) => {
-      const onOutput = () => {
-        if (hasArrived()) {
-          clearTimeout(timeout);
+  async function clearAfterArrival() {
+    // Clear only once the server has registered the request's arrival (logged before its body is read).
+    const arrivedUrl = `/api/updates/manual-manifest?attempt=${staleTag}`;
+    const hasArrived = () =>
+      logs
+        .slice(logsBeforeStaleUpdate)
+        .split('\n')
+        .some((line) => line.includes('update request arrived #') && line.endsWith(arrivedUrl));
+    if (!hasArrived()) {
+      await new Promise((resolve, reject) => {
+        const onOutput = () => {
+          if (hasArrived()) {
+            clearTimeout(timeout);
+            server.stdout.off('data', onOutput);
+            resolve();
+          }
+        };
+        const timeout = setTimeout(() => {
           server.stdout.off('data', onOutput);
-          resolve();
-        }
-      };
-      const timeout = setTimeout(() => {
-        server.stdout.off('data', onOutput);
-        reject(new Error(`The stale update request never reached the server\n${logs}`));
-      }, 3000);
-      server.stdout.on('data', onOutput);
-    });
+          reject(new Error(`The stale update request never reached the server\n${logs}`));
+        }, 3000);
+        server.stdout.on('data', onOutput);
+      });
+    }
+    await request('/api/control/clear-release-offers?scenario=manual-manifest', { method: 'POST' });
   }
-  await request('/api/control/clear-release-offers?scenario=manual-manifest', { method: 'POST' });
-  finishBody();
-  assert.equal((await staleUpdate).status, 200);
+  async function clearAndFinishBody() {
+    try {
+      await clearAfterArrival();
+    } finally {
+      finishBody();
+    }
+  }
+  const [staleResponse] = await Promise.all([staleUpdate, clearAndFinishBody()]);
+  assert.equal(staleResponse.status, 200);
   assert.equal(await releaseOffers('manual-manifest'), 0, 'An offer from a request before the clear must not count');
   await request('/api/updates/manual-manifest', { method: 'POST', body: JSON.stringify({ version_name: '1.0' }) });
   assert.equal(await releaseOffers('manual-manifest'), 1, 'A request after the clear still counts');
