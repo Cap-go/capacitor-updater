@@ -1150,6 +1150,11 @@ import UIKit
         Int64(max(fileCount * 100 * 1024, 50 * 1024 * 1024))
     }
 
+    internal func availableDiskSpaceBytes(for path: String) throws -> Int64? {
+        let attributes = try FileManager.default.attributesOfFileSystem(forPath: path)
+        return attributes[.systemFreeSize] as? Int64
+    }
+
     private func checkDiskSpace(estimatedSize: Int64 = 50 * 1024 * 1024) throws {
         let fileManager = FileManager.default
         guard let documentDirectory = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first else {
@@ -1157,8 +1162,7 @@ import UIKit
         }
 
         do {
-            let attributes = try fileManager.attributesOfFileSystem(forPath: documentDirectory.path)
-            guard let freeSpace = attributes[.systemFreeSize] as? Int64 else {
+            guard let freeSpace = try availableDiskSpaceBytes(for: documentDirectory.path) else {
                 logger.warn("Could not determine free disk space, proceeding with download")
                 return
             }
@@ -2363,6 +2367,9 @@ import UIKit
         var failureStage = "prepare_or_schedule"
         let started = ProcessInfo.processInfo.systemUptime
         func reportFailure(_ error: Error) {
+            if case CustomError.insufficientDiskSpace = error {
+                return
+            }
             let failure = Self.manifestFailureCause(error)
             var metadata = ["attempt_id": id, "files_completed": String(completedFiles), "files_total": String(totalFiles),
                             "files_failed": String(failedFiles), "error_type": failure.domain, "error_code": String(failure.code),
