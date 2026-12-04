@@ -1289,6 +1289,11 @@ public class DownloadService extends Worker {
 
                     // Send stats for zip download complete
                     sendStatsAsync("download_zip_complete", version, java.util.Collections.singletonMap("attempt_id", id));
+                } catch (DownloadRetryException e) {
+                    if (Http3.servedByEngine(response)) {
+                        markZipOkHttpFallback(infoFile, version);
+                    }
+                    throw e;
                 } catch (OutOfMemoryError e) {
                     logger.error("Out of memory during download: " + e.getMessage());
                     // Try to free some memory

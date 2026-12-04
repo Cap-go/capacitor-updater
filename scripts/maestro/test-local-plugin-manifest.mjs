@@ -24,7 +24,7 @@ try {
   const installed = path.join(pluginDir, 'Package.swift');
   writeFileSync(original, 'original manifest\n');
   linkSync(original, installed);
-  const postinstall = spawnSync(process.execPath, ['scripts/detach-plugin-manifest.mjs'], { cwd: copiedApp, encoding: 'utf8' });
+  const postinstall = spawnSync('node', ['scripts/detach-plugin-manifest.mjs'], { cwd: copiedApp, encoding: 'utf8' });
   assert.equal(postinstall.status, 0, postinstall.stderr);
   assert.notEqual(statSync(original).ino, statSync(installed).ino, 'The postinstall must detach the installed manifest');
   writeFileSync(installed, 'rewritten by cap sync\n');

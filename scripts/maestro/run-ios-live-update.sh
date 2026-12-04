@@ -509,6 +509,14 @@ run_flow() {
       return 0
     fi
 
+    local guard_failure='The update check succeeded \([0-9]+ release offers\), but nothing was applied or queued|Reading the fake server state failed with HTTP [0-9]+|assert-update-check-failed\.js.*FAILED'
+    if grep -Eiq "$guard_failure" "$output_file" || {
+      [[ -f "$flow_results_dir/debug/maestro.log" ]] && grep -Eiq "$guard_failure" "$flow_results_dir/debug/maestro.log"
+    }; then
+      echo "Startup guard failed; preserving this attempt." >&2
+      return 1
+    fi
+
     if [[ $status -eq 124 ]] && maestro_cli_reported_pass "$output_file"; then
       echo "Maestro flow passed but CLI teardown exceeded ${MAESTRO_TIMEOUT_SECONDS}s; resetting iOS driver." >&2
       reset_ios_maestro_driver

@@ -7,13 +7,13 @@ RUNNER_ATTEMPT_MARKER=".capgo-maestro-runner-attempt"
 canonical_path() {
   local target="$1"
   if [[ -d "$target" ]]; then
-    (cd "$target" && pwd -P)
+    (CDPATH= cd -P -- "$target" && pwd -P)
     return
   fi
   local parent
   parent="$(dirname "$target")"
   [[ -d "$parent" ]] || return 1
-  printf '%s/%s\n' "$(cd "$parent" && pwd -P)" "$(basename "$target")"
+  printf '%s/%s\n' "$(CDPATH= cd -P -- "$parent" && pwd -P)" "$(basename "$target")"
 }
 
 mark_runner_attempt_dir() {

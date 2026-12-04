@@ -42,6 +42,10 @@ run_with_timeout() {
   if [[ "$attempt" == 1 ]]; then
     printf 'failed hierarchy\n' > "$debug/commands.json"
     printf 'failed screenshot\n' > "$debug/failure.png"
+    if [[ "$TEST_END" == guard-timeout ]]; then
+      echo 'The update check succeeded (1 release offers), but nothing was applied or queued' >> "$debug/maestro.log"
+      return 124
+    fi
     return 7
   fi
   [[ "$TEST_END" == pass ]] || return 9
@@ -89,6 +93,12 @@ class IOSFlowArtifactTests(unittest.TestCase):
             self.assertEqual((debug / 'commands.json').read_text(), 'failed hierarchy\n')
             self.assertIn('attempt-1', (debug.parent / 'junit.xml').read_text())
             self.assertEqual((debug.parent / 'console.log').read_text(), 'output attempt 1\n')
+
+    def test_guard_rejection_survives_teardown_timeout(self):
+        result = self.run_flow('guard-timeout')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('Startup guard failed', result.stderr)
+        self.assertEqual(len(list(self.results.rglob('junit.xml'))), 1)
 
     def test_successful_retry_keeps_first_failure(self):
         result = self.run_flow()

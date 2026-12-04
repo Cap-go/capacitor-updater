@@ -18,6 +18,9 @@ function cleanup({ resultsArg, keepArg, cwd = 'root' }) {
     }
     writeFileSync(path.join(results, 'attempt-1', marker), '');
     writeFileSync(path.join(results, 'attempt-2', marker), '');
+    const subdir = path.join(results, 'attempt-1', 'subdir');
+    mkdirSync(subdir);
+    symlinkSync(subdir, path.join(root, 'alias'));
     symlinkSync(results, path.join(root, 'results-link'));
     const run = spawnSync(
       '/bin/bash',
@@ -46,6 +49,11 @@ assert.deepEqual(
 // The app reached through a symlinked results path.
 assert.deepEqual(
   cleanup({ resultsArg: (root) => path.join(root, 'results'), keepArg: () => 'results-link/attempt-1/App.app' }),
+  { 'attempt-1': true, 'attempt-2': false, 'attempt-prebuilt': true },
+);
+// The OS resolves the alias before traversing its parent.
+assert.deepEqual(
+  cleanup({ resultsArg: () => 'results', keepArg: () => 'alias/../App.app' }),
   { 'attempt-1': true, 'attempt-2': false, 'attempt-prebuilt': true },
 );
 // No app to keep: every marked attempt goes, the caller's unmarked folder stays.
