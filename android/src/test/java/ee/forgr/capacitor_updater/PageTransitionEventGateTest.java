@@ -158,26 +158,44 @@ public class PageTransitionEventGateTest {
     }
 
     @Test
-    public void overlappedTaskStaysParkedPastItsDeadlineWhileAnotherLoadDispatches() throws Exception {
+    public void overlappedTaskStaysParkedPastItsDeadlineUntilTheLoadOnItsWayEnds() throws Exception {
         final long first = gate.hold(SHORT_MS);
         final long second = gate.hold(LONG_MS);
         assertTrue(gate.markDispatched(second));
-        final AtomicBoolean dispatchEnded = new AtomicBoolean();
-        // The second dispatch stalls before loadUrl until well past the first task's deadline.
+        final AtomicBoolean pageStarting = new AtomicBoolean();
+        // The second dispatch stalls before loadUrl, then its page takes a while to start: both well
+        // past the first task's deadline.
         final Thread dispatch = daemon(() -> {
-            final long pastTheDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(5 * SHORT_MS);
-            while (System.nanoTime() <= pastTheDeadline) {
-                Thread.onSpinWait();
-            }
-            dispatchEnded.set(true);
+            spinFor(5 * SHORT_MS);
             gate.navigationStarted(second);
+            spinFor(5 * SHORT_MS);
+            pageStarting.set(true);
+            pageStartsAndItsCleanupRuns();
         });
         dispatch.start();
-        // Its own deadline has passed once the dispatch ends, so it stops there, not earlier.
+        // Its own deadline has passed once the second page starts, so it stops there, not earlier.
         assertFalse(gate.awaitPluginThreadRelease(first, deliver));
-        assertTrue("the first task left before the second load's navigation started", dispatchEnded.get());
+        assertTrue("the first task left before the second load's page started", pageStarting.get());
         joinOrFail(dispatch);
-        assertTrue(gate.isLoadOnItsWay());
+        assertFalse(gate.isHolding());
+    }
+
+    @Test
+    public void deadlineOfTheLoadOnItsWayBoundsAnOverlappedTask() throws Exception {
+        final long first = gate.hold(LONG_MS);
+        final long second = gate.hold(SHORT_MS);
+        assertTrue(dispatch(second));
+        final ParkedTask task = ParkedTask.start(gate, first, deliver);
+        // The second page never starts: the parked task ends that load at its deadline.
+        final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (gate.isLoadOnItsWay()) {
+            assertTrue("the load on its way outlived its deadline", System.nanoTime() < deadline);
+            Thread.onSpinWait();
+        }
+        assertTrue("the first load is still pending and can dispatch now", dispatch(first));
+        pageStartsAndItsCleanupRuns();
+        assertTrue("released by its own page start", task.result());
+        assertFalse(gate.isHolding());
     }
 
     @Test
@@ -309,14 +327,18 @@ public class PageTransitionEventGateTest {
     }
 
     @Test
-    public void cancelledReloadKeepsParkingWhileAnotherLoadIsOnItsWay() {
-        final long dispatched = gate.hold(LONG_MS);
+    public void cancelledReloadKeepsParkingUntilTheLoadOnItsWayEnds() {
+        final long dispatched = gate.hold(SHORT_MS);
         assertTrue(dispatch(dispatched));
-        final long cancelled = gate.hold(SHORT_MS);
+        final long dispatchedDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(SHORT_MS);
+        final long cancelled = gate.hold(LONG_MS);
         gate.releaseUndispatched(cancelled, deliver);
         assertTrue(gate.isHolding());
-        assertFalse("it keeps protecting the dispatched load's outgoing page", gate.awaitPluginThreadRelease(cancelled, deliver));
-        assertTrue("its deadline does not end the dispatched load", gate.isHolding());
+        // The dispatched page never starts: the task keeps protecting it until its deadline.
+        assertTrue(gate.awaitPluginThreadRelease(cancelled, deliver));
+        assertTrue("it left before the dispatched load's deadline", System.nanoTime() >= dispatchedDeadline);
+        assertFalse(gate.isLoadOnItsWay());
+        assertFalse(gate.isHolding());
     }
 
     @Test
@@ -417,6 +439,13 @@ public class PageTransitionEventGateTest {
         }
         gate.navigationStarted(id);
         return true;
+    }
+
+    private static void spinFor(final long millis) {
+        final long end = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(millis);
+        while (System.nanoTime() <= end) {
+            Thread.onSpinWait();
+        }
     }
 
     private void pageStartsAndItsCleanupRuns() {

@@ -32,12 +32,13 @@ import java.util.function.Consumer;
  *    for more than one load.
  * 2. Only the dispatch ends a DISPATCHING load: {@link #navigationStarted} after loadUrl, or
  *    {@link #dispatchFailed} when navigation did not start. No deadline applies to any load
- *    meanwhile, so neither the hold nor any parked task ends between the mark and loadUrl. A PENDING load is DONE when its reload gives up
- *    ({@link #releaseUndispatched}) or its plugin thread task reaches its deadline. A DISPATCHED load
- *    is DONE at a page start, or at its deadline, which restarts at {@link #navigationStarted}: the
- *    fallback for a page that never starts.
- * 3. A reload's plugin thread task parks while its own load is PENDING or any load is on its way,
- *    until its deadline at most. An interrupt only cuts short the wait of a PENDING load.
+ *    meanwhile. A DISPATCHED load is DONE at a page start, or once its deadline passes: the fallback
+ *    for a page that never starts. That deadline restarts at {@link #navigationStarted}. A PENDING
+ *    load is DONE when its reload gives up ({@link #releaseUndispatched}) or at its own deadline.
+ * 3. A reload's plugin thread task parks while its own load is PENDING or any load is on its way.
+ *    It waits on the load on its way: with no deadline while that load is DISPATCHING, then until
+ *    its page starts or its deadline passes. With no load on its way, it waits until its own PENDING
+ *    load's deadline at most. An interrupt only cuts short that last wait.
  * 4. The hold ends once every load is DONE and no page start cleanup is queued. Events then go out
  *    in order: first the ones Capacitor already retained and replayed during the hold, then the
  *    ones emitted during the hold.
@@ -203,26 +204,35 @@ final class PageTransitionEventGate<T> {
 
     /**
      * Parks the plugin thread task of reload {@code id} while its load is PENDING or any load is on
-     * its way. Returns false when it stopped at its deadline (its load is then DONE), else true. No
-     * deadline applies while any load is DISPATCHING. An interrupt only cuts short the wait of a
-     * PENDING load; it is kept and set again on return.
+     * its way. While a load is on its way, the task waits on that load: for as long as it is
+     * DISPATCHING, then until its page starts or its own deadline passes (it is then DONE). Once no
+     * load is on its way, a PENDING load of its own ends at its deadline. Returns false when the
+     * deadline of its own load ended the wait, else true. An interrupt only cuts short the wait of a PENDING load
+     * with no load on its way; it is kept and set again on return.
      */
     boolean awaitPluginThreadRelease(final long id, final Consumer<T> deliver) {
         boolean interrupted = false;
+        boolean expired = false;
         try {
             synchronized (lock) {
                 while (true) {
-                    final Load load = loads.get(id);
-                    if (load == null || (load.state != State.PENDING && !anyOnItsWayLocked())) {
-                        return true;
+                    final Load own = loads.get(id);
+                    if (own == null || (own.state != State.PENDING && !anyOnItsWayLocked())) {
+                        return !expired;
                     }
-                    long waitNanos = load.timeoutNanos;
-                    if (!anyDispatchingLocked()) {
-                        final long remainingNanos = load.deadlineNanos - System.nanoTime();
-                        if (remainingNanos <= 0 || (interrupted && load.state == State.PENDING)) {
-                            load.state = State.DONE;
+                    final Load onItsWay = loadOnItsWayLocked();
+                    final long waitNanos;
+                    if (onItsWay != null && onItsWay.state == State.DISPATCHING) {
+                        // Only its dispatch ends it: wait without a deadline.
+                        waitNanos = onItsWay.timeoutNanos;
+                    } else {
+                        final Load waitedOn = onItsWay != null ? onItsWay : own;
+                        final long remainingNanos = waitedOn.deadlineNanos - System.nanoTime();
+                        if (remainingNanos <= 0 || (interrupted && onItsWay == null)) {
+                            waitedOn.state = State.DONE;
+                            expired |= waitedOn == own;
                             settleLocked(deliver);
-                            return false;
+                            continue;
                         }
                         waitNanos = remainingNanos;
                     }
@@ -240,22 +250,18 @@ final class PageTransitionEventGate<T> {
         }
     }
 
-    private boolean anyDispatchingLocked() {
+    // At most one load is on its way (rule 1).
+    private Load loadOnItsWayLocked() {
         for (final Load load : loads.values()) {
-            if (load.state == State.DISPATCHING) {
-                return true;
+            if (load.state == State.DISPATCHING || load.state == State.DISPATCHED) {
+                return load;
             }
         }
-        return false;
+        return null;
     }
 
     private boolean anyOnItsWayLocked() {
-        for (final Load load : loads.values()) {
-            if (load.state == State.DISPATCHING || load.state == State.DISPATCHED) {
-                return true;
-            }
-        }
-        return false;
+        return loadOnItsWayLocked() != null;
     }
 
     // Wakes parked tasks so they re-check, and ends the hold once every load is DONE and no cleanup
