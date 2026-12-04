@@ -9,40 +9,74 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const testsDir = path.join(root, "ios/Tests/CapacitorUpdaterPluginTests");
-const workflowPath = path.join(root, ".github/workflows/test.yml");
+const defaultRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 /** Timing-only; scripts/test-ios.sh skips it in CI via -skip-testing. */
 const EXCLUDED = new Set(["InstallPerfTests"]);
 
-const workflow = fs.readFileSync(workflowPath, "utf8");
-const testIosBlock =
-  workflow.match(/^  test_ios:[\s\S]*?(?=^  [a-zA-Z0-9_]+:)/m)?.[0] ?? "";
-const activeTestIosLines = testIosBlock
-  .split("\n")
-  .filter((line) => {
-    const trimmed = line.trim();
-    return trimmed.length > 0 && !trimmed.startsWith("#");
-  })
-  .join("\n");
-const listed = new Set(
-  [...activeTestIosLines.matchAll(/-only-testing:CapacitorUpdaterPluginTests\/(\w+)/g)].map((m) => m[1])
-);
-const coreShards = [...activeTestIosLines.matchAll(
-  /select_cmd:\s*scripts\/ci\/ios-capacitor-updater-core-shard-args\.sh (\S+)/g
-)].map((match) => match[1]);
+export function walkSwiftFiles(dir) {
+  const out = [];
+  const stack = [dir];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+      const fullPath = path.join(current, entry.name);
+      if (entry.isDirectory()) {
+        stack.push(fullPath);
+      } else if (entry.isFile() && entry.name.endsWith(".swift")) {
+        out.push(fullPath);
+      }
+    }
+  }
+  out.sort();
+  return out;
+}
 
-function checkCoreShardCoverage() {
+export function checkIosTestShards({
+  root = defaultRoot,
+  testsDir = path.join(root, "ios/Tests/CapacitorUpdaterPluginTests"),
+  workflowPath = path.join(root, ".github/workflows/test.yml"),
+  shardScriptPath = path.join(root, "scripts/ci/ios-capacitor-updater-core-shard-args.sh"),
+} = {}) {
+  const workflow = fs.readFileSync(workflowPath, "utf8").replace(/\r\n/g, "\n");
+  const testIosBlock =
+    workflow.match(/^  test_ios:[\s\S]*?(?=^  [a-zA-Z0-9_-]+:|$(?!\n))/m)?.[0] ?? "";
+  if (!testIosBlock) {
+    throw new Error(`Missing test_ios job block in ${workflowPath}`);
+  }
+
+  const activeTestIosLines = testIosBlock
+    .split("\n")
+    .filter((line) => {
+      const trimmed = line.trim();
+      return trimmed.length > 0 && !trimmed.startsWith("#");
+    })
+    .join("\n");
+  const listed = new Set(
+    [...activeTestIosLines.matchAll(/-only-testing:CapacitorUpdaterPluginTests\/(\w+)/g)].map((m) => m[1])
+  );
+  const coreShards = [
+    ...activeTestIosLines.matchAll(
+      /select_cmd:\s*scripts\/ci\/ios-capacitor-updater-core-shard-args\.sh (\S+)/g
+    ),
+  ].map((match) => match[1]);
+
+  if (coreShards.length === 0) {
+    throw new Error(`No core iOS test shards discovered in test_ios job in ${workflowPath}`);
+  }
+
   const source = fs.readFileSync(path.join(testsDir, "CapacitorUpdaterPluginTests.swift"), "utf8");
   const prefix = "-only-testing:CapacitorUpdaterPluginTests/CapacitorUpdaterTests/";
   const expected = new Set([...source.matchAll(/func\s+(test\w+)/g)].map((match) => prefix + match[1]));
+  if (expected.size === 0) {
+    throw new Error("No CapacitorUpdaterTests methods discovered in CapacitorUpdaterPluginTests.swift");
+  }
   const counts = new Map();
   for (const shard of coreShards) {
-    const output = execFileSync(path.join(root, "scripts/ci/ios-capacitor-updater-core-shard-args.sh"), [shard], {
+    const output = execFileSync(shardScriptPath, [shard], {
       encoding: "utf8",
     });
-    for (const test of output.trim().split("\n")) {
+    for (const test of output.trim().split("\n").filter(Boolean)) {
       counts.set(test, (counts.get(test) ?? 0) + 1);
     }
   }
@@ -50,37 +84,57 @@ function checkCoreShardCoverage() {
     throw new Error("Core CI shards must select every CapacitorUpdaterTests method exactly once.");
   }
   console.log(`Core shard coverage OK (${expected.size} tests across ${coreShards.length} shards).`);
+
+  const classRe = /(?:final\s+)?class\s+(\w+)\s*:\s*XCTestCase/g;
+  const missing = [];
+  let discoveredClasses = 0;
+
+  for (const filePath of walkSwiftFiles(testsDir)) {
+    const text = fs.readFileSync(filePath, "utf8");
+    for (const match of text.matchAll(classRe)) {
+      discoveredClasses += 1;
+      const name = match[1];
+      if (EXCLUDED.has(name)) {
+        continue;
+      }
+      if (name === "CapacitorUpdaterTests" && coreShards.length > 0) {
+        continue;
+      }
+      if (!listed.has(name)) {
+        missing.push(name);
+      }
+    }
+  }
+
+  if (discoveredClasses === 0) {
+    throw new Error(`No XCTestCase classes discovered under ${testsDir}`);
+  }
+
+  if (missing.length > 0) {
+    throw new Error(
+      "iOS test classes missing from test.yml CI shards (add -only-testing or EXCLUDED if intentional):\n" +
+        missing.map((c) => `  - ${c}`).join("\n")
+    );
+  }
+
+  console.log(`iOS test shard coverage OK (${listed.size} -only-testing entries, ${EXCLUDED.size} excluded).`);
+  return { listed, coreShards, discoveredClasses };
 }
 
-if (coreShards.length > 0) {
-  checkCoreShardCoverage();
-}
-
-const classRe = /(?:final\s+)?class\s+(\w+)\s*:\s*XCTestCase/g;
-const missing = [];
-
-for (const file of fs.readdirSync(testsDir).filter((f) => f.endsWith(".swift"))) {
-  const text = fs.readFileSync(path.join(testsDir, file), "utf8");
-  for (const match of text.matchAll(classRe)) {
-    const name = match[1];
-    if (EXCLUDED.has(name)) {
-      continue;
-    }
-    if (name === "CapacitorUpdaterTests" && coreShards.length > 0) {
-      continue;
-    }
-    if (!listed.has(name)) {
-      missing.push(name);
-    }
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
   }
 }
 
-if (missing.length > 0) {
-  console.error(
-    "iOS test classes missing from test.yml CI shards (add -only-testing or EXCLUDED if intentional):\n" +
-      missing.map((c) => `  - ${c}`).join("\n")
-  );
-  process.exit(1);
+if (isMainModule()) {
+  try {
+    checkIosTestShards();
+  } catch (err) {
+    console.error(err?.message || err);
+    process.exit(1);
+  }
 }
-
-console.log(`iOS test shard coverage OK (${listed.size} -only-testing entries, ${EXCLUDED.size} excluded).`);

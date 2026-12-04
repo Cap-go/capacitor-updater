@@ -96,7 +96,11 @@ if (isBrowser) {
 
     let featureActive = false;
     let isRestoring = false;
+    let hasRestored = false;
     let restoreScheduled = false;
+    let ignoreNextRestorePopstate = false;
+    let originalPushState: typeof history.pushState | null = null;
+    let originalReplaceState: typeof history.replaceState | null = null;
 
     const ensureCurrentTracked = () => {
       if (!featureActive) {
@@ -110,14 +114,6 @@ if (isBrowser) {
       if (stored.stack.length === 0) {
         stored.stack.push(current);
         stored.index = 0;
-        writeStored(stored.stack, stored.index);
-        return;
-      }
-      if (stored.index < 0 || stored.index >= stored.stack.length) {
-        stored.index = stored.stack.length - 1;
-      }
-      if (stored.stack[stored.index] !== current) {
-        stored.stack[stored.index] = current;
         writeStored(stored.stack, stored.index);
       }
     };
@@ -154,16 +150,21 @@ if (isBrowser) {
     };
 
     const restoreHistory = () => {
-      if (!featureActive || isRestoring) {
+      if (!featureActive || isRestoring || hasRestored) {
         return;
       }
       const stored = readStored();
       if (stored.stack.length === 0) {
+        hasRestored = true;
         ensureCurrentTracked();
         return;
       }
+      hasRestored = true;
       const targetIndex =
         stored.index >= 0 && stored.index < stored.stack.length ? stored.index : stored.stack.length - 1;
+      if (stored.index !== targetIndex) {
+        writeStored(stored.stack, targetIndex);
+      }
       const normalizedCurrent = normalize();
       if (stored.stack.length === 1 && normalizedCurrent === stored.stack[0]) {
         return;
@@ -172,29 +173,40 @@ if (isBrowser) {
       if (!firstEntry) {
         return;
       }
+      const replaceState = originalReplaceState ?? history.replaceState;
+      const pushState = originalPushState ?? history.pushState;
+      let pendingOffset = 0;
       isRestoring = true;
       try {
-        history.replaceState(history.state, document.title, firstEntry);
+        replaceState.call(history, history.state, document.title, firstEntry);
         for (let i = 1; i < stored.stack.length; i += 1) {
-          history.pushState(history.state, document.title, stored.stack[i]);
+          pushState.call(history, history.state, document.title, stored.stack[i]);
+        }
+        const currentIndex = stored.stack.length - 1;
+        const offset = targetIndex - currentIndex;
+        if (offset === 0) {
+          replaceState.call(history, history.state, document.title, stored.stack[targetIndex]);
+          window.dispatchEvent(new PopStateEvent('popstate'));
+        } else {
+          pendingOffset = offset;
         }
       } catch {
-        isRestoring = false;
         return;
+      } finally {
+        isRestoring = false;
       }
-      isRestoring = false;
-      const currentIndex = stored.stack.length - 1;
-      const offset = targetIndex - currentIndex;
-      if (offset !== 0) {
-        history.go(offset);
-      } else {
-        history.replaceState(history.state, document.title, stored.stack[targetIndex]);
-        window.dispatchEvent(new PopStateEvent('popstate'));
+      if (pendingOffset !== 0) {
+        ignoreNextRestorePopstate = true;
+        try {
+          history.go(pendingOffset);
+        } catch {
+          ignoreNextRestorePopstate = false;
+        }
       }
     };
 
     const scheduleRestore = () => {
-      if (!featureActive || restoreScheduled) {
+      if (!featureActive || hasRestored || restoreScheduled) {
         return;
       }
       restoreScheduled = true;
@@ -204,11 +216,12 @@ if (isBrowser) {
       });
     };
 
-    let originalPushState: typeof history.pushState | null = null;
-    let originalReplaceState: typeof history.replaceState | null = null;
-
     const popstateHandler = () => {
       if (!featureActive || isRestoring) {
+        return;
+      }
+      if (ignoreNextRestorePopstate) {
+        ignoreNextRestorePopstate = false;
         return;
       }
       const normalized = normalize();
@@ -264,7 +277,6 @@ if (isBrowser) {
     const setFeatureActive = (enabled: boolean) => {
       if (featureActive === enabled) {
         if (featureActive) {
-          ensureCurrentTracked();
           scheduleRestore();
         }
         return;
@@ -272,9 +284,9 @@ if (isBrowser) {
       featureActive = enabled;
       if (featureActive) {
         patchHistory();
-        ensureCurrentTracked();
         scheduleRestore();
       } else {
+        ignoreNextRestorePopstate = false;
         unpatchHistory();
         clearStored();
       }

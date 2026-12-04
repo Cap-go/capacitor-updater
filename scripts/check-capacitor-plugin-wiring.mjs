@@ -238,7 +238,9 @@ if (supportsIos) {
     if (podName && pkgName && podName !== pkgName) {
       errors.push(`Podspec: s.name=${podName} != Package(name)=${pkgName}`);
     }
-    if (pkgName && libNames.length && !libNames.includes(pkgName)) {
+    if (!libNames.length) {
+      errors.push('SPM: missing .library(name: "...") product in Package.swift');
+    } else if (pkgName && !libNames.includes(pkgName)) {
       errors.push(`SPM: Package(name)=${pkgName} not present in .library(name) list ${JSON.stringify(libNames)}`);
     }
   }

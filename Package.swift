@@ -18,7 +18,11 @@ let package = Package(
             dependencies: [
                 .product(name: "Capacitor", package: "capacitor")
             ],
-            path: "ios/Sources/CapacitorUpdaterPlugin"),
+            path: "ios/Sources/CapacitorUpdaterPlugin",
+            exclude: ["Info.plist"],
+            resources: [
+                .copy("PrivacyInfo.xcprivacy")
+            ]),
         .testTarget(
             name: "CapacitorUpdaterPluginTests",
             dependencies: [
