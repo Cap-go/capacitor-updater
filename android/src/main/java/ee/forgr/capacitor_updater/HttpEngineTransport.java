@@ -119,40 +119,50 @@ final class HttpEngineTransport implements Http3.Transport {
         for (int i = 0; i < headers.size(); i++) {
             builder.addHeader(headers.name(i), headers.value(i));
         }
+        if (Http3.shouldForceIdentityEncoding(request)) {
+            builder.addHeader("Accept-Encoding", "identity");
+        }
         UrlRequest urlRequest = builder.build();
         engineCall.start(urlRequest);
         // OkHttp: connect timeout for the connection, then read timeout for the response headers.
         UrlResponseInfo info = engineCall.awaitResponse(headerWaitBudgetMs(connectTimeoutMs, readTimeoutMs));
-        String negotiated = info.getNegotiatedProtocol();
-        Http3.logProtocol("HttpEngine", negotiated, request.url(), info.getHttpStatusCode());
+        try {
+            String negotiated = info.getNegotiatedProtocol();
+            Http3.logProtocol("HttpEngine", negotiated, request.url(), info.getHttpStatusCode());
 
-        Headers responseHeaders = Http3.responseHeaders(info.getHeaders().getAsList());
-        String contentType = responseHeaders.get("Content-Type");
-        String contentLength = responseHeaders.get("Content-Length");
-        long length = -1;
-        if (contentLength != null) {
-            try {
-                length = Long.parseLong(contentLength.trim());
-            } catch (NumberFormatException ignored) {}
-        }
-        String message = info.getHttpStatusText();
-        Request.Builder finalRequest = request.newBuilder().tag(Http3.ServedByEngine.class, Http3.ServedByEngine.TAG);
-        String finalUrl = info.getUrl();
-        if (finalUrl != null && !finalUrl.equals(request.url().toString())) {
-            okhttp3.HttpUrl parsed = okhttp3.HttpUrl.parse(finalUrl);
-            if (parsed != null) {
-                finalRequest.url(parsed);
+            Headers responseHeaders = Http3.responseHeaders(info.getHeaders().getAsList());
+            String contentType = responseHeaders.get("Content-Type");
+            String contentLength = responseHeaders.get("Content-Length");
+            long length = -1;
+            if (contentLength != null) {
+                try {
+                    length = Long.parseLong(contentLength.trim());
+                } catch (NumberFormatException ignored) {}
             }
+            String message = info.getHttpStatusText();
+            Request.Builder finalRequest = request.newBuilder().tag(Http3.ServedByEngine.class, Http3.ServedByEngine.TAG);
+            String finalUrl = info.getUrl();
+            if (finalUrl != null && !finalUrl.equals(request.url().toString())) {
+                okhttp3.HttpUrl parsed = okhttp3.HttpUrl.parse(finalUrl);
+                if (parsed != null) {
+                    finalRequest.url(parsed);
+                }
+            }
+            InputStream body = engineCall.bodyStream(readTimeoutMs);
+            return new Response.Builder()
+                .request(finalRequest.build())
+                .protocol(Http3.protocolFor(negotiated))
+                .code(info.getHttpStatusCode())
+                .message(message != null ? message : "")
+                .headers(responseHeaders)
+                .body(
+                    ResponseBody.create(Okio.buffer(Okio.source(body)), contentType != null ? MediaType.parse(contentType) : null, length)
+                )
+                .build();
+        } catch (RuntimeException e) {
+            engineCall.cancel();
+            throw e;
         }
-        InputStream body = engineCall.bodyStream(readTimeoutMs);
-        return new Response.Builder()
-            .request(finalRequest.build())
-            .protocol(Http3.protocolFor(negotiated))
-            .code(info.getHttpStatusCode())
-            .message(message != null ? message : "")
-            .headers(responseHeaders)
-            .body(ResponseBody.create(Okio.buffer(Okio.source(body)), contentType != null ? MediaType.parse(contentType) : null, length))
-            .build();
     }
 
     static IOException translate(@NonNull HttpException error) {
@@ -554,9 +564,36 @@ final class HttpEngineTransport implements Http3.Transport {
                     if (done) {
                         return -1;
                     }
-                    buffer.clear();
-                    request.read(buffer);
-                    Object event = next(readTimeoutMs, false);
+                    // Drain any already-queued terminal/read event before calling request.read(),
+                    // which throws IllegalStateException if the request already completed/failed.
+                    Object event = events.poll();
+                    if (event == null) {
+                        buffer.clear();
+                        try {
+                            request.read(buffer);
+                        } catch (IllegalStateException e) {
+                            event = events.poll();
+                            if (event == null) {
+                                try {
+                                    event = liveness.clock.poll(events, POLL_MS);
+                                } catch (InterruptedException ie) {
+                                    Thread.currentThread().interrupt();
+                                    done = true;
+                                    buffer.limit(0);
+                                    cancel();
+                                    throw new InterruptedIOException("interrupted");
+                                }
+                            }
+                            if (event == null) {
+                                done = true;
+                                buffer.limit(0);
+                                throw new IOException("HttpEngine read failed: " + e.getMessage(), e);
+                            }
+                        }
+                        if (event == null) {
+                            event = next(readTimeoutMs, false);
+                        }
+                    }
                     if (event instanceof ReadDone) {
                         buffer.flip();
                     } else if (event == SUCCEEDED) {

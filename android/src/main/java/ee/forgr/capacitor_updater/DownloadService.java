@@ -5,6 +5,7 @@
  */
 package ee.forgr.capacitor_updater;
 
+import android.app.ActivityManager;
 import android.content.Context;
 import android.content.res.AssetManager;
 import androidx.annotation.NonNull;
@@ -17,6 +18,7 @@ import java.net.HttpURLConnection;
 import java.net.MalformedURLException;
 import java.nio.channels.FileChannel;
 import java.security.MessageDigest;
+import java.security.PublicKey;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -27,9 +29,11 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -167,6 +171,9 @@ public class DownloadService extends Worker {
     // capping by CPU count (8 on 4 cores) was 2-4x slower on emulators limited to 2, 4 and 8 cores.
     // Keep the global cap at 64 so API calls on another host are not starved by manifest downloads.
     static final int MANIFEST_MAX_CONCURRENT_FILES = 32;
+    static final int MANIFEST_LOW_RAM_CONCURRENT_FILES = 6;
+    static final int MAX_ZIP_WORK_RETRIES = 4;
+    static final long MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES = 512L * 1024L * 1024L;
     private static final int SHARED_MAX_REQUESTS = 64;
     private static final String UPDATE_FILE = "update.dat";
 
@@ -181,9 +188,9 @@ public class DownloadService extends Worker {
     // Config httpsOnly (default true): every request and every redirect hop through sharedClient must be https.
     // When true it overrides allowHttpsToHttpRedirect: an https -> http redirect is rejected even if that flag is set.
     static volatile boolean httpsOnly = true;
-    private static String currentAppId = "unknown";
-    private static String currentPluginVersion = "unknown";
-    private static String currentVersionOs = "unknown";
+    private static volatile String currentAppId = "unknown";
+    private static volatile String currentPluginVersion = "unknown";
+    private static volatile String currentVersionOs = "unknown";
 
     // Initialize shared client with User-Agent interceptor
     static {
@@ -294,6 +301,27 @@ public class DownloadService extends Worker {
         return MANIFEST_MAX_CONCURRENT_FILES;
     }
 
+    static int manifestMaxConcurrentFiles(boolean lowRamDevice) {
+        return lowRamDevice ? MANIFEST_LOW_RAM_CONCURRENT_FILES : MANIFEST_MAX_CONCURRENT_FILES;
+    }
+
+    static int manifestDecodePermits(int availableProcessors) {
+        return Math.min(4, Math.max(2, availableProcessors));
+    }
+
+    static boolean shouldRetryWorkAttempt(int runAttemptCount) {
+        return runAttemptCount < MAX_ZIP_WORK_RETRIES;
+    }
+
+    private boolean isLowRamDevice() {
+        try {
+            ActivityManager am = (ActivityManager) getApplicationContext().getSystemService(Context.ACTIVITY_SERVICE);
+            return am != null && am.isLowRamDevice();
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+    }
+
     static String buildUserAgent(String appId, String pluginVersion, String versionOs) {
         return (
             "CapacitorUpdater/" +
@@ -334,6 +362,7 @@ public class DownloadService extends Worker {
     }
 
     private int lastProgressPercent = -1;
+    private volatile Set<Call> activeCalls = ConcurrentHashMap.newKeySet();
 
     public DownloadService(@NonNull Context context, @NonNull WorkerParameters params) {
         super(context, params);
@@ -342,6 +371,53 @@ public class DownloadService extends Worker {
         // Clean up old temporary files on service initialization
         cleanupOldTempFiles(getApplicationContext().getCacheDir());
         cleanupOldTempFiles(new File(getApplicationContext().getCacheDir(), "capgo_downloads"));
+    }
+
+    private Set<Call> activeCalls() {
+        Set<Call> calls = activeCalls;
+        if (calls == null) {
+            synchronized (this) {
+                calls = activeCalls;
+                if (calls == null) {
+                    calls = ConcurrentHashMap.newKeySet();
+                    activeCalls = calls;
+                }
+            }
+        }
+        return calls;
+    }
+
+    @Override
+    public void onStopped() {
+        super.onStopped();
+        Set<Call> calls = activeCalls;
+        if (calls == null) {
+            return;
+        }
+        for (Call call : calls) {
+            try {
+                call.cancel();
+            } catch (Exception ignored) {}
+        }
+        calls.clear();
+    }
+
+    private Response executeTrackedCall(Call call) throws IOException {
+        if (isStopped()) {
+            call.cancel();
+            throw new IOException("download_stopped");
+        }
+        Set<Call> calls = activeCalls();
+        calls.add(call);
+        try {
+            if (isStopped()) {
+                call.cancel();
+                throw new IOException("download_stopped");
+            }
+            return call.execute();
+        } finally {
+            calls.remove(call);
+        }
     }
 
     private synchronized void setProgress(int percent) {
@@ -749,9 +825,11 @@ public class DownloadService extends Worker {
         if (logger == null) {
             setLoggerIfAbsent(new Logger("CapgoUpdater", new Logger.Options(true)));
         }
+        CryptoCipher.setLoggerIfAbsent(logger);
         final String documentsDir = getInputData().getString(DOCDIR);
         final String dest = getInputData().getString(FILEDEST);
         final String version = getInputData().getString(VERSION);
+        final String id = getInputData().getString(ID);
         final boolean isManifest = getInputData().getBoolean(IS_MANIFEST, false);
         // Every bundle download runs here, possibly in a fresh process where no config was loaded yet:
         // fall back to the http3 option saved with the job (absent on older jobs, keep the default), then
@@ -762,7 +840,6 @@ public class DownloadService extends Worker {
         Http3.init(getApplicationContext(), logger);
         try {
             String url = getInputData().getString(URL);
-            String id = getInputData().getString(ID);
             String sessionKey = getInputData().getString(SESSIONKEY);
             String checksum = getInputData().getString(CHECKSUM);
             String publicKey = getInputData().getString(PUBLIC_KEY);
@@ -772,9 +849,11 @@ public class DownloadService extends Worker {
             }
 
             if (isManifest) {
-                JSONArray manifest = DataManager.getInstance().getAndClearManifest(id);
+                // Peek so a retry or constraint stop does not lose the manifest; clear only on terminal completion.
+                JSONArray manifest = DataManager.getInstance().getManifest(id);
                 if (manifest != null) {
                     handleManifestDownload(id, documentsDir, dest, version, sessionKey, publicKey, manifest);
+                    DataManager.getInstance().clearManifest(id);
                     return createSuccessResult(dest, version, sessionKey, checksum, true);
                 } else if (isStopped()) {
                     CapgoUpdater.deleteManifestStagingFolderAt(documentsDir != null ? new File(documentsDir) : null, dest, logger);
@@ -791,13 +870,38 @@ public class DownloadService extends Worker {
                 return createSuccessResult(dest, version, sessionKey, checksum, false);
             }
         } catch (DownloadRetryException e) {
+            if (!shouldRetryWorkAttempt(getRunAttemptCount())) {
+                if (logger != null) {
+                    logger.error("Download exceeded max WorkManager retries (" + MAX_ZIP_WORK_RETRIES + "): " + e.getMessage());
+                }
+                if (isManifest) {
+                    if (!isStopped()) {
+                        DataManager.getInstance().clearManifest(id);
+                    }
+                    CapgoUpdater.deleteManifestStagingFolderAt(documentsDir != null ? new File(documentsDir) : null, dest, logger);
+                } else if (documentsDir != null && id != null && !isStopped()) {
+                    deleteZipTempFiles(new File(documentsDir, "temp_" + id + ".tmp"), new File(documentsDir, "update_" + id + ".dat"));
+                }
+                return createFailureResult(
+                    e.getMessage() != null ? e.getMessage() : "download_retry_exhausted",
+                    version,
+                    dest,
+                    isManifest,
+                    false
+                );
+            }
             if (logger != null) {
                 logger.debug("Download will retry: " + e.getMessage());
             }
             return Result.retry();
         } catch (Exception e) {
             if (isManifest) {
+                if (!isStopped()) {
+                    DataManager.getInstance().clearManifest(id);
+                }
                 CapgoUpdater.deleteManifestStagingFolderAt(documentsDir != null ? new File(documentsDir) : null, dest, logger);
+            } else if (documentsDir != null && id != null && !isStopped()) {
+                deleteZipTempFiles(new File(documentsDir, "temp_" + id + ".tmp"), new File(documentsDir, "update_" + id + ".dat"));
             }
             // Only the first run of this work request is a confirmed pre-request refusal: a WorkManager retry run
             // follows a run that already passed this check and sent the ZIP request, so its charge is kept.
@@ -892,12 +996,32 @@ public class DownloadService extends Worker {
         final Map<String, String> summary = new HashMap<>();
         summary.put("attempt_id", id);
         try {
-            logger.debug("handleManifestDownload");
+            if (logger != null) {
+                logger.debug("handleManifestDownload");
+            }
+
+            if (manifest == null || manifest.length() == 0) {
+                throw new IOException("Manifest is empty");
+            }
 
             if (publicKey != null && !publicKey.isEmpty() && !CryptoCipher.isValidSessionKey(sessionKey)) {
-                logger.error("Public key present but no valid session key provided");
+                if (logger != null) {
+                    logger.error("Public key present but no valid session key provided");
+                }
                 sendStatsAsync("session_key_required", version);
                 throw new IOException("Session key required when public key is present");
+            }
+
+            PublicKey parsedPublicKey = null;
+            if (publicKey != null && !publicKey.isEmpty()) {
+                try {
+                    parsedPublicKey = CryptoCipher.stringToPublicKey(publicKey);
+                } catch (Exception e) {
+                    if (logger != null) {
+                        logger.error("Invalid public key for manifest download: " + e.getMessage());
+                    }
+                    throw new IOException("Invalid public key: " + e.getMessage(), e);
+                }
             }
 
             // Send stats for manifest download start
@@ -938,7 +1062,9 @@ public class DownloadService extends Worker {
 
                 if (publicKey != null && !publicKey.isEmpty()) {
                     if (!CryptoCipher.isValidSessionKey(sessionKey)) {
-                        logger.error("Public key present but no valid session key provided");
+                        if (logger != null) {
+                            logger.error("Public key present but no valid session key provided");
+                        }
                         sendStatsAsync("session_key_required", version);
                         recordManifestFileFailure(
                             summary,
@@ -951,11 +1077,13 @@ public class DownloadService extends Worker {
                         continue;
                     }
                     try {
-                        final CryptoCipher.BundleChecksum signed = CryptoCipher.decryptBundleChecksum(fileHash, publicKey);
+                        final CryptoCipher.BundleChecksum signed = CryptoCipher.decryptBundleChecksum(fileHash, parsedPublicKey);
                         fileHash = signed.plain;
                         ciphertextHash = signed.ciphertext;
                     } catch (Exception e) {
-                        logger.error("Error decrypting checksum for " + fileName + "fileHash: " + fileHash);
+                        if (logger != null) {
+                            logger.error("Error decrypting checksum for " + fileName + "fileHash: " + fileHash);
+                        }
                         recordManifestFileFailure(summary, failedFiles, fileName, "prepare_or_schedule", e);
                         hasError.set(true);
                         continue;
@@ -1026,92 +1154,127 @@ public class DownloadService extends Worker {
                 }
             }
 
-            CryptoCipher.DecryptionSession decryptionSession = new CryptoCipher.DecryptionSession(publicKey, sessionKey);
-            ExecutorService executor = Executors.newFixedThreadPool(Math.min(MANIFEST_MAX_CONCURRENT_FILES, Math.max(1, totalFiles)));
+            CryptoCipher.DecryptionSession decryptionSession = new CryptoCipher.DecryptionSession(publicKey, sessionKey, parsedPublicKey);
+            final Semaphore decodeSemaphore = new Semaphore(manifestDecodePermits(Runtime.getRuntime().availableProcessors()));
+            final int maxConcurrent = manifestMaxConcurrentFiles(isLowRamDevice());
+            ExecutorService executor = Executors.newFixedThreadPool(Math.min(maxConcurrent, Math.max(1, totalFiles)));
             List<Future<?>> futures = new ArrayList<>();
-
-            for (final ManifestDownloadTask task : tasks) {
-                Future<?> future = executor.submit(() -> {
-                    try {
-                        if (tryCopyBuiltinAsset(assets, task.fileName, task.targetFile, task.finalFileHash)) {
-                            logger.debug("using builtin asset " + task.fileName);
-                        } else if (tryCopyBuiltinFile(task.builtinFile, task.targetFile, task.finalFileHash)) {
-                            logger.debug("using builtin file " + task.fileName);
-                        } else if (
-                            tryCopyFromCache(task.cacheFile, task.targetFile, task.finalFileHash) ||
-                            (task.legacyCacheFile != null && tryCopyFromCache(task.legacyCacheFile, task.targetFile, task.finalFileHash))
-                        ) {
-                            logger.debug("already cached " + task.fileName);
-                        } else {
-                            downloadAndVerify(
-                                task.downloadUrl,
-                                task.targetFile,
-                                task.cacheFile,
-                                task.finalFileHash,
-                                task.ciphertextHash,
-                                decryptionSession,
-                                task.isBrotli,
-                                task.fileName
-                            );
+            try {
+                for (final ManifestDownloadTask task : tasks) {
+                    if (isStopped() || hasError.get()) {
+                        break;
+                    }
+                    Future<?> future = executor.submit(() -> {
+                        if (isStopped()) {
+                            hasError.set(true);
+                            return;
                         }
+                        if (hasError.get()) {
+                            return;
+                        }
+                        try {
+                            if (tryCopyBuiltinAsset(assets, task.fileName, task.targetFile, task.finalFileHash)) {
+                                if (logger != null) logger.debug("using builtin asset " + task.fileName);
+                            } else if (tryCopyBuiltinFile(task.builtinFile, task.targetFile, task.finalFileHash)) {
+                                if (logger != null) logger.debug("using builtin file " + task.fileName);
+                            } else if (
+                                tryCopyFromCache(task.cacheFile, task.targetFile, task.finalFileHash) ||
+                                (task.legacyCacheFile != null &&
+                                    tryCopyFromCache(task.legacyCacheFile, task.targetFile, task.finalFileHash))
+                            ) {
+                                if (logger != null) logger.debug("already cached " + task.fileName);
+                            } else {
+                                downloadAndVerify(
+                                    task.downloadUrl,
+                                    task.targetFile,
+                                    task.cacheFile,
+                                    task.finalFileHash,
+                                    task.ciphertextHash,
+                                    decryptionSession,
+                                    task.isBrotli,
+                                    task.fileName,
+                                    decodeSemaphore
+                                );
+                            }
 
-                        long completed = completedFiles.incrementAndGet();
-                        int percent = calcTotalPercent(completed, totalFiles);
-                        setProgress(percent);
+                            long completed = completedFiles.incrementAndGet();
+                            int percent = calcTotalPercent(completed, totalFiles);
+                            setProgress(percent);
+                        } catch (Exception e) {
+                            if (logger != null) logger.error("Error processing file: " + task.fileName + " " + e.getMessage());
+                            recordManifestFileFailure(summary, failedFiles, task.fileName, "process_file", e);
+                            hasError.set(true);
+                        }
+                    });
+                    futures.add(future);
+                }
+
+                // Wait for all downloads to complete
+                for (int i = 0; i < futures.size(); i++) {
+                    Future<?> future = futures.get(i);
+                    try {
+                        future.get();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        for (int j = i; j < futures.size(); j++) {
+                            futures.get(j).cancel(true);
+                        }
+                        hasError.set(true);
+                        throw new IOException("download_stopped", e);
                     } catch (Exception e) {
-                        logger.error("Error processing file: " + task.fileName + " " + e.getMessage());
-                        recordManifestFileFailure(summary, failedFiles, task.fileName, "process_file", e);
+                        if (logger != null) logger.error("Error waiting for download " + e.getMessage());
                         hasError.set(true);
                     }
-                });
-                futures.add(future);
-            }
+                }
 
-            // Wait for all downloads to complete
-            for (Future<?> future : futures) {
+                executor.shutdown();
                 try {
-                    future.get();
-                } catch (Exception e) {
-                    logger.error("Error waiting for download " + e.getMessage());
+                    if (!executor.awaitTermination(60, TimeUnit.SECONDS)) {
+                        executor.shutdownNow();
+                    }
+                } catch (InterruptedException e) {
+                    executor.shutdownNow();
+                    Thread.currentThread().interrupt();
                     hasError.set(true);
                 }
+            } finally {
+                executor.shutdownNow();
             }
 
-            executor.shutdown();
-            try {
-                if (!executor.awaitTermination(60, TimeUnit.SECONDS)) {
-                    executor.shutdownNow();
-                }
-            } catch (InterruptedException e) {
-                executor.shutdownNow();
-                Thread.currentThread().interrupt();
+            if (isStopped()) {
+                throw new IOException("download_stopped");
             }
 
             if (hasError.get()) {
-                logger.error("One or more files failed to download");
+                if (logger != null) logger.error("One or more files failed to download");
                 throw new IOException("One or more files failed to download");
             }
 
             // Send stats for manifest download complete
             sendStatsAsync("download_manifest_complete", version, java.util.Collections.singletonMap("attempt_id", id));
         } catch (Exception e) {
+            int totalManifestEntries = manifest != null ? manifest.length() : 0;
             synchronized (summary) {
                 if (!summary.containsKey("error_type")) {
                     summary.put("failure_stage", "prepare_or_schedule");
                     recordManifestError(summary, e);
                 }
                 summary.put("files_completed", String.valueOf(completedFiles.get()));
-                summary.put("files_total", String.valueOf(manifest.length()));
+                summary.put("files_total", String.valueOf(totalManifestEntries));
                 summary.put(
                     "last_percent",
-                    String.valueOf(completedFiles.get() == 0 ? 0 : calcTotalPercent(completedFiles.get(), manifest.length()))
+                    String.valueOf(
+                        completedFiles.get() == 0 || totalManifestEntries == 0
+                            ? 0
+                            : calcTotalPercent(completedFiles.get(), totalManifestEntries)
+                    )
                 );
                 summary.put("files_failed", String.valueOf(failedFiles.get()));
                 summary.put("elapsed_ms", String.valueOf(android.os.SystemClock.elapsedRealtime() - started));
                 sendStatsAsync("download_manifest_file_fail", version, summary);
             }
-            logger.error("Error in handleManifestDownload " + e.getMessage());
-            throw new RuntimeException(e.getLocalizedMessage());
+            if (logger != null) logger.error("Error in handleManifestDownload " + e.getMessage());
+            throw new RuntimeException(e.getLocalizedMessage(), e);
         }
     }
 
@@ -1173,6 +1336,7 @@ public class DownloadService extends Worker {
         // Check available disk space before starting
         long availableSpace = target.getParentFile().getUsableSpace();
         if (availableSpace < MIN_ZIP_FREE_BYTES) {
+            deleteZipTempFiles(tempFile, infoFile);
             throw new PreRequestRefusalException("insufficient_disk_space");
         }
 
@@ -1180,6 +1344,8 @@ public class DownloadService extends Worker {
         InputStream inputStream = null;
         BufferedReader reader = null;
         BufferedWriter writer = null;
+        boolean completed = false;
+        boolean retryableFailure = false;
 
         try {
             HttpUrl zipUrl = url != null ? HttpUrl.parse(url) : null;
@@ -1214,144 +1380,195 @@ public class DownloadService extends Worker {
                 clearDownloadData(documentsDir, id);
             }
 
-            if (isStopped()) {
-                throw new DownloadRetryException("download_stopped");
-            }
-
-            response = executeZipRequest(zipUrl, downloadedBytes, allowEngine);
-            int responseCode = response.code();
-
-            if (responseCode == HttpURLConnection.HTTP_OK || responseCode == HttpURLConnection.HTTP_PARTIAL) {
-                ResponseBody responseBody = response.body();
-                if (responseBody == null) {
-                    throw new IOException("Response body is null");
-                }
-                ZipWritePlan writePlan = planZipResumeWrite(responseCode, downloadedBytes, response.header("Content-Range"));
-                long responseBodyLength = responseBody.contentLength();
-                long contentLength = shouldAppendHttpBody(writePlan.statusCode, writePlan.writeOffset)
-                    ? responseBodyLength >= 0
-                        ? responseBodyLength + writePlan.writeOffset
-                        : -1
-                    : responseBodyLength;
-
-                // Check if we have enough space for the actual file
-                if (contentLength > 0 && availableSpace < contentLength * 2) {
-                    throw new RuntimeException("insufficient_disk_space");
+            boolean retriedFromZeroAfter416 = false;
+            while (true) {
+                if (isStopped()) {
+                    throw new DownloadRetryException("download_stopped");
                 }
 
-                try {
-                    inputStream = responseBody.byteStream();
+                response = executeTrackedCall(newZipCall(zipUrl, downloadedBytes, allowEngine));
+                int responseCode = response.code();
 
-                    if (allowEngine && writePlan.writeOffset == 0 && downloadedBytes == 0) {
-                        writer = new BufferedWriter(new FileWriter(infoFile));
-                        writer.write(String.valueOf(version));
-                        writer.close();
-                        writer = null;
-                    }
-
-                    final int[] lastNotifiedPercent = { 0 };
-                    final long totalContentLength = contentLength;
-                    String contentRangeHeader = response.header("Content-Range");
-                    writeHttpBody(tempFile, inputStream, writePlan.statusCode, writePlan.writeOffset, this::isStopped, (written) -> {
-                        int percent = calcTotalPercent(written, totalContentLength);
-                        if (percent > lastNotifiedPercent[0]) {
-                            lastNotifiedPercent[0] = percent;
-                            setProgress(percent);
+                if (responseCode == 416 && downloadedBytes > 0) {
+                    long totalLength = parseUnsatisfiedContentRangeTotal(response.header("Content-Range"));
+                    if (totalLength >= 0 && downloadedBytes == totalLength && tempFile.length() == totalLength) {
+                        if (isStopped()) {
+                            throw new DownloadRetryException("download_stopped");
                         }
-                    });
-
-                    inputStream.close();
-                    inputStream = null;
-
-                    validateZipDownloadComplete(
-                        tempFile,
-                        writePlan.statusCode,
-                        contentRangeHeader,
-                        writePlan.writeOffset,
-                        responseBodyLength
-                    );
-
-                    // Rename the temp file with the final name (dest), never after a stop request: cleanup of a
-                    // cancelled attempt may already have checked that no archive exists.
-                    if (isStopped()) {
-                        throw new IOException("download_stopped");
+                        final File finalArchive = new File(documentsDir, dest);
+                        if (!tempFile.renameTo(finalArchive)) {
+                            throw new RuntimeException("Failed to rename temp file to final destination");
+                        }
+                        if (isStopped()) {
+                            finalArchive.delete();
+                            throw new DownloadRetryException("download_stopped");
+                        }
+                        infoFile.delete();
+                        completed = true;
+                        sendStatsAsync("download_zip_complete", version, java.util.Collections.singletonMap("attempt_id", id));
+                        return;
                     }
-                    final File finalArchive = new File(documentsDir, dest);
-                    if (!tempFile.renameTo(finalArchive)) {
-                        throw new RuntimeException("Failed to rename temp file to final destination");
+                    response.close();
+                    response = null;
+                    deleteZipTempFiles(tempFile, infoFile);
+                    if (!retriedFromZeroAfter416) {
+                        downloadedBytes = 0;
+                        retriedFromZeroAfter416 = true;
+                        continue;
                     }
-                    if (isStopped()) {
-                        // Stopped during the rename: remove the archive this cancelled attempt just produced.
-                        finalArchive.delete();
-                        throw new IOException("download_stopped");
-                    }
-                    infoFile.delete();
-
-                    // Send stats for zip download complete
-                    sendStatsAsync("download_zip_complete", version, java.util.Collections.singletonMap("attempt_id", id));
-                } catch (DownloadRetryException e) {
-                    if (Http3.servedByEngine(response)) {
-                        markZipOkHttpFallback(infoFile, version);
-                    }
-                    throw e;
-                } catch (OutOfMemoryError e) {
-                    logger.error("Out of memory during download: " + e.getMessage());
-                    // Try to free some memory
-                    System.gc();
-                    throw new RuntimeException("low_mem_fail");
-                } catch (IOException e) {
-                    if ("download_stopped".equals(e.getMessage())) {
-                        throw new DownloadRetryException("download_stopped", e);
-                    }
-                    if (Http3.servedByEngine(response)) {
-                        markZipOkHttpFallback(infoFile, version);
-                    }
-                    throw new DownloadRetryException(e.getMessage(), e);
-                } finally {
-                    if (inputStream != null) {
-                        try {
-                            inputStream.close();
-                        } catch (Exception ignored) {}
-                    }
-                    if (writer != null) {
-                        try {
-                            writer.close();
-                        } catch (Exception ignored) {}
-                    }
+                    throw new RuntimeException("HTTP error: 416");
                 }
-            } else if (isRetryableHttpStatus(responseCode)) {
-                throw new DownloadRetryException("HTTP error: " + responseCode);
-            } else {
-                infoFile.delete();
-                throw new RuntimeException("HTTP error: " + responseCode);
+
+                if (responseCode == HttpURLConnection.HTTP_OK || responseCode == HttpURLConnection.HTTP_PARTIAL) {
+                    ResponseBody responseBody = response.body();
+                    if (responseBody == null) {
+                        throw new IOException("Response body is null");
+                    }
+                    ZipWritePlan writePlan = planZipResumeWrite(responseCode, downloadedBytes, response.header("Content-Range"));
+                    long responseBodyLength = responseBody.contentLength();
+                    long contentLength = shouldAppendHttpBody(writePlan.statusCode, writePlan.writeOffset)
+                        ? responseBodyLength >= 0
+                            ? responseBodyLength + writePlan.writeOffset
+                            : -1
+                        : responseBodyLength;
+
+                    // Check if we have enough space for the actual file
+                    if (contentLength > 0 && availableSpace < contentLength * 2) {
+                        throw new RuntimeException("insufficient_disk_space");
+                    }
+
+                    try {
+                        inputStream = responseBody.byteStream();
+
+                        if (allowEngine && writePlan.writeOffset == 0 && downloadedBytes == 0) {
+                            writer = new BufferedWriter(new FileWriter(infoFile));
+                            writer.write(String.valueOf(version));
+                            writer.close();
+                            writer = null;
+                        }
+
+                        final int[] lastNotifiedPercent = { 0 };
+                        final long totalContentLength = contentLength;
+                        String contentRangeHeader = response.header("Content-Range");
+                        writeHttpBody(tempFile, inputStream, writePlan.statusCode, writePlan.writeOffset, this::isStopped, (written) -> {
+                            int percent = calcTotalPercent(written, totalContentLength);
+                            if (percent > lastNotifiedPercent[0]) {
+                                lastNotifiedPercent[0] = percent;
+                                setProgress(percent);
+                            }
+                        });
+
+                        inputStream.close();
+                        inputStream = null;
+
+                        validateZipDownloadComplete(
+                            tempFile,
+                            writePlan.statusCode,
+                            contentRangeHeader,
+                            writePlan.writeOffset,
+                            responseBodyLength
+                        );
+
+                        // Rename the temp file with the final name (dest), never after a stop request: cleanup of a
+                        // cancelled attempt may already have checked that no archive exists.
+                        if (isStopped()) {
+                            throw new IOException("download_stopped");
+                        }
+                        final File finalArchive = new File(documentsDir, dest);
+                        if (!tempFile.renameTo(finalArchive)) {
+                            throw new RuntimeException("Failed to rename temp file to final destination");
+                        }
+                        if (isStopped()) {
+                            // Stopped during the rename: remove the archive this cancelled attempt just produced.
+                            finalArchive.delete();
+                            throw new IOException("download_stopped");
+                        }
+                        infoFile.delete();
+                        completed = true;
+
+                        // Send stats for zip download complete
+                        sendStatsAsync("download_zip_complete", version, java.util.Collections.singletonMap("attempt_id", id));
+                        return;
+                    } catch (DownloadRetryException e) {
+                        if (Http3.servedByEngine(response)) {
+                            markZipOkHttpFallback(infoFile, version);
+                        }
+                        throw e;
+                    } catch (OutOfMemoryError e) {
+                        if (logger != null) logger.error("Out of memory during download: " + e.getMessage());
+                        // Try to free some memory
+                        System.gc();
+                        throw new RuntimeException("low_mem_fail");
+                    } catch (IOException e) {
+                        if ("download_stopped".equals(e.getMessage())) {
+                            throw new DownloadRetryException("download_stopped", e);
+                        }
+                        if (isPermanentZipIOException(e)) {
+                            if (isNoSpaceError(e)) {
+                                throw new RuntimeException("insufficient_disk_space", e);
+                            }
+                            throw new RuntimeException(e.getMessage(), e);
+                        }
+                        if (Http3.servedByEngine(response)) {
+                            markZipOkHttpFallback(infoFile, version);
+                        }
+                        throw new DownloadRetryException(e.getMessage(), e);
+                    } finally {
+                        if (inputStream != null) {
+                            try {
+                                inputStream.close();
+                            } catch (Exception ignored) {}
+                        }
+                        if (writer != null) {
+                            try {
+                                writer.close();
+                            } catch (Exception ignored) {}
+                        }
+                    }
+                } else if (isRetryableHttpStatus(responseCode)) {
+                    throw new DownloadRetryException("HTTP error: " + responseCode);
+                } else {
+                    throw new RuntimeException("HTTP error: " + responseCode);
+                }
             }
         } catch (DownloadRetryException e) {
+            retryableFailure = true;
             throw e;
         } catch (OutOfMemoryError e) {
-            logger.error("Critical memory error: " + e.getMessage());
+            if (logger != null) logger.error("Critical memory error: " + e.getMessage());
             System.gc(); // Suggest garbage collection
             throw new RuntimeException("low_mem_fail");
         } catch (SecurityException e) {
-            logger.error("Security error during download: " + e.getMessage());
+            if (logger != null) logger.error("Security error during download: " + e.getMessage());
             throw new RuntimeException("security_error: " + e.getMessage());
         } catch (MalformedURLException e) {
-            logger.error("Invalid download URL: " + e.getMessage());
+            if (logger != null) logger.error("Invalid download URL: " + e.getMessage());
             throw new RuntimeException("invalid_url: " + e.getMessage());
         } catch (BlockedRedirectException e) {
-            logger.error("Download error: " + e.getMessage());
+            if (logger != null) logger.error("Download error: " + e.getMessage());
             throw new RuntimeException("blocked_redirect: " + e.getMessage());
         } catch (IOException e) {
-            logger.error("Download error: " + e.getMessage());
+            if (logger != null) logger.error("Download error: " + e.getMessage());
+            if (isPermanentZipIOException(e)) {
+                if (isNoSpaceError(e)) {
+                    throw new RuntimeException("insufficient_disk_space", e);
+                }
+                throw new RuntimeException(e.getMessage(), e);
+            }
+            retryableFailure = true;
             throw new DownloadRetryException(e.getMessage(), e);
         } catch (Exception e) {
-            logger.error("Download error: " + e.getMessage());
-            throw new RuntimeException(e.getMessage());
+            if (logger != null) logger.error("Download error: " + e.getMessage());
+            throw new RuntimeException(e.getMessage(), e);
         } finally {
             // Ensure connection is closed
             if (response != null) {
                 try {
                     response.close();
                 } catch (Exception ignored) {}
+            }
+            if (!completed && !retryableFailure) {
+                deleteZipTempFiles(tempFile, infoFile);
             }
         }
     }
@@ -1366,6 +1583,10 @@ public class DownloadService extends Worker {
 
     /** Same request; {@code allowEngine} false keeps it on OkHttp (a retry after an engine body failed). */
     static Response executeZipRequest(HttpUrl url, long downloadedBytes, boolean allowEngine) throws IOException {
+        return newZipCall(url, downloadedBytes, allowEngine).execute();
+    }
+
+    static Call newZipCall(HttpUrl url, long downloadedBytes, boolean allowEngine) {
         // Zip can stall longer than a JSON API call; keep a floor so
         // responseTimeout cannot shrink large-bundle downloads.
         int zipTimeoutMs = Math.max(httpTimeoutMs, 60_000);
@@ -1375,7 +1596,81 @@ public class DownloadService extends Worker {
             .readTimeout(zipTimeoutMs, TimeUnit.MILLISECONDS)
             .writeTimeout(zipTimeoutMs, TimeUnit.MILLISECONDS)
             .build();
-        return zipClient.newCall(zipRequest(url, downloadedBytes, allowEngine)).execute();
+        return zipClient.newCall(zipRequest(url, downloadedBytes, allowEngine));
+    }
+
+    static long parseUnsatisfiedContentRangeTotal(String contentRange) {
+        if (contentRange == null || contentRange.isEmpty()) {
+            return -1;
+        }
+        String trimmed = contentRange.trim();
+        if (!trimmed.regionMatches(true, 0, "bytes */", 0, "bytes */".length())) {
+            return -1;
+        }
+        String totalPart = trimmed.substring("bytes */".length()).trim();
+        if (totalPart.isEmpty() || "*".equals(totalPart)) {
+            return -1;
+        }
+        try {
+            long total = Long.parseLong(totalPart);
+            return total >= 0 ? total : -1;
+        } catch (NumberFormatException e) {
+            return -1;
+        }
+    }
+
+    static boolean isNoSpaceError(Throwable error) {
+        Set<Throwable> seen = new HashSet<>();
+        for (Throwable cause = error; cause != null && seen.add(cause); cause = cause.getCause()) {
+            if (cause instanceof android.system.ErrnoException) {
+                if (((android.system.ErrnoException) cause).errno == android.system.OsConstants.ENOSPC) {
+                    return true;
+                }
+            }
+            String message = cause.getMessage();
+            if (message != null && (message.contains("No space left on device") || message.contains("ENOSPC"))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static boolean isPermanentZipIOException(Throwable error) {
+        Set<Throwable> seen = new HashSet<>();
+        for (Throwable cause = error; cause != null && seen.add(cause); cause = cause.getCause()) {
+            if (
+                cause instanceof BlockedRedirectException ||
+                cause instanceof javax.net.ssl.SSLException ||
+                cause instanceof MalformedURLException
+            ) {
+                return true;
+            }
+            if (cause instanceof android.system.ErrnoException) {
+                if (((android.system.ErrnoException) cause).errno == android.system.OsConstants.ENOSPC) {
+                    return true;
+                }
+            }
+            String message = cause.getMessage();
+            if (
+                message != null &&
+                (message.contains("httpsOnly is enabled") ||
+                    message.contains("Invalid redirect location") ||
+                    message.contains("No space left on device") ||
+                    message.contains("ENOSPC"))
+            ) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void deleteZipTempFiles(File tempFile, File infoFile) {
+        if (tempFile != null && tempFile.exists()) {
+            tempFile.delete();
+        }
+        if (infoFile != null && infoFile.exists()) {
+            infoFile.delete();
+        }
     }
 
     static Request zipRequest(HttpUrl url, long downloadedBytes, boolean allowEngine) {
@@ -1597,6 +1892,30 @@ public class DownloadService extends Worker {
         boolean isBrotli,
         String relativeName
     ) throws Exception {
+        downloadAndVerify(
+            downloadUrl,
+            targetFile,
+            cacheFile,
+            expectedHash,
+            expectedCiphertextHash,
+            decryptionSession,
+            isBrotli,
+            relativeName,
+            null
+        );
+    }
+
+    private void downloadAndVerify(
+        String downloadUrl,
+        File targetFile,
+        File cacheFile,
+        String expectedHash,
+        String expectedCiphertextHash,
+        CryptoCipher.DecryptionSession decryptionSession,
+        boolean isBrotli,
+        String relativeName,
+        Semaphore decodeSemaphore
+    ) throws Exception {
         for (int attempt = 1; ; attempt++) {
             if (isStopped()) throw new IOException("download_stopped");
             try {
@@ -1608,7 +1927,8 @@ public class DownloadService extends Worker {
                     expectedCiphertextHash,
                     decryptionSession,
                     isBrotli,
-                    relativeName
+                    relativeName,
+                    decodeSemaphore
                 );
                 return;
             } catch (Exception error) {
@@ -1646,7 +1966,31 @@ public class DownloadService extends Worker {
         boolean isBrotli,
         String relativeName
     ) throws Exception {
-        logger.debug("downloadAndVerify " + downloadUrl);
+        downloadAndVerifyOnce(
+            downloadUrl,
+            targetFile,
+            cacheFile,
+            expectedHash,
+            expectedCiphertextHash,
+            decryptionSession,
+            isBrotli,
+            relativeName,
+            null
+        );
+    }
+
+    private void downloadAndVerifyOnce(
+        String downloadUrl,
+        File targetFile,
+        File cacheFile,
+        String expectedHash,
+        String expectedCiphertextHash,
+        CryptoCipher.DecryptionSession decryptionSession,
+        boolean isBrotli,
+        String relativeName,
+        Semaphore decodeSemaphore
+    ) throws Exception {
+        if (logger != null) logger.debug("downloadAndVerify " + downloadUrl);
 
         File finalTargetFile = targetFile;
         File cacheFolder = new File(getApplicationContext().getCacheDir(), "capgo_downloads");
@@ -1661,13 +2005,16 @@ public class DownloadService extends Worker {
         try {
             long existing = partial.isFile() ? partial.length() : 0;
             Request.Builder builder = Http3.markDownload(new Request.Builder().url(downloadUrl));
+            if (isBrotli || decryptionSession.isEncrypted()) {
+                Http3.markIdentityEncoding(builder);
+            }
             if (existing > 0) {
                 builder.header("Range", "bytes=" + existing + "-");
             }
-            try (Response response = sharedClient.newCall(builder.build()).execute()) {
+            try (Response response = executeTrackedCall(sharedClient.newCall(builder.build()))) {
                 int code = response.code();
                 if (code == 416 && existing > 0) {
-                    logger.debug("Range not satisfiable, using existing partial " + partial.getName());
+                    if (logger != null) logger.debug("Range not satisfiable, using existing partial " + partial.getName());
                     keepPartial = true;
                     resumed = true;
                 } else if (code != HttpURLConnection.HTTP_OK && code != HttpURLConnection.HTTP_PARTIAL) {
@@ -1694,7 +2041,7 @@ public class DownloadService extends Worker {
                         }
                     }
                     try {
-                        writeHttpBody(partial, responseBody.byteStream(), writeCode, existing);
+                        writeHttpBody(partial, responseBody.byteStream(), writeCode, existing, this::isStopped, null);
                         keepPartial = true;
                     } catch (Exception e) {
                         keepPartial = true;
@@ -1703,53 +2050,81 @@ public class DownloadService extends Worker {
                 }
             }
 
-            boolean needDecrypt = decryptionSession.isEncrypted();
-            File source = partial;
-            if (needDecrypt) {
-                workFile = new File(cacheFolder, "work_" + UUID.randomUUID() + "_" + targetFile.getName() + ".tmp");
-                copyFile(partial, workFile);
+            if (isStopped()) {
+                throw new IOException("download_stopped");
+            }
+
+            boolean permitAcquired = false;
+            if (decodeSemaphore != null) {
                 try {
-                    logger.debug("Decrypting file " + targetFile.getName());
-                    decryptionSession.decryptFile(workFile, expectedCiphertextHash);
-                    source = workFile;
-                } catch (Exception e) {
-                    keepPartial = false;
-                    if (resumed) throw new DownloadRetryException("resumed_partial_failed_decryption", e);
-                    if (CryptoCipher.CIPHERTEXT_CHECKSUM_MISMATCH.equals(e.getMessage())) {
+                    decodeSemaphore.acquire();
+                    permitAcquired = true;
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("download_stopped", e);
+                }
+            }
+            try {
+                if (isStopped()) {
+                    throw new IOException("download_stopped");
+                }
+                boolean needDecrypt = decryptionSession.isEncrypted();
+                File source = partial;
+                if (needDecrypt) {
+                    workFile = new File(cacheFolder, "work_" + UUID.randomUUID() + "_" + targetFile.getName() + ".tmp");
+                    try {
+                        if (logger != null) logger.debug("Decrypting file " + targetFile.getName());
+                        decryptionSession.decryptManifestFile(partial, workFile, expectedCiphertextHash);
+                        source = workFile;
+                    } catch (Exception e) {
+                        keepPartial = false;
+                        if (resumed) throw new DownloadRetryException("resumed_partial_failed_decryption", e);
+                        if (CryptoCipher.CIPHERTEXT_CHECKSUM_MISMATCH.equals(e.getMessage())) {
+                            sendStatsAsync(
+                                "download_manifest_checksum_fail",
+                                getInputData().getString(VERSION) + ":" + finalTargetFile.getName()
+                            );
+                        }
+                        throw e;
+                    }
+                }
+
+                try {
+                    if (isBrotli) {
+                        decompressBrotli(source, finalTargetFile, targetFile.getName(), expectedHash, MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES);
+                    } else {
+                        try (FileInputStream fis = new FileInputStream(source)) {
+                            writeFileAtomic(finalTargetFile, fis, expectedHash, MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES);
+                        }
+                    }
+                } catch (IOException e) {
+                    String msg = e.getMessage();
+                    boolean checksumFailed = msg != null && msg.contains("Checksum verification failed");
+                    boolean brotliFailed = isBrotli && msg != null && msg.toLowerCase(java.util.Locale.US).contains("brotli");
+                    // Only bad bytes earn a clean GET; local storage errors stay permanent.
+                    if (resumed && (checksumFailed || brotliFailed)) {
+                        keepPartial = false;
+                        throw new DownloadRetryException("resumed_partial_failed_verification", e);
+                    }
+                    if (checksumFailed) {
                         sendStatsAsync(
                             "download_manifest_checksum_fail",
                             getInputData().getString(VERSION) + ":" + finalTargetFile.getName()
                         );
+                        keepPartial = false;
+                    } else if (brotliFailed) {
+                        sendStatsAsync(
+                            "download_manifest_brotli_fail",
+                            getInputData().getString(VERSION) + ":" + finalTargetFile.getName()
+                        );
+                        keepPartial = false;
                     }
                     throw e;
                 }
-            }
-
-            try {
-                if (isBrotli) {
-                    decompressBrotli(source, finalTargetFile, targetFile.getName(), expectedHash);
-                } else {
-                    try (FileInputStream fis = new FileInputStream(source)) {
-                        writeFileAtomic(finalTargetFile, fis, expectedHash);
-                    }
+            } finally {
+                if (permitAcquired) {
+                    decodeSemaphore.release();
                 }
-            } catch (IOException e) {
-                String msg = e.getMessage();
-                boolean checksumFailed = msg != null && msg.contains("Checksum verification failed");
-                boolean brotliFailed = isBrotli && msg != null && msg.toLowerCase(java.util.Locale.US).contains("brotli");
-                // Only bad bytes earn a clean GET; local storage errors stay permanent.
-                if (resumed && (checksumFailed || brotliFailed)) {
-                    keepPartial = false;
-                    throw new DownloadRetryException("resumed_partial_failed_verification", e);
-                }
-                if (checksumFailed) {
-                    sendStatsAsync("download_manifest_checksum_fail", getInputData().getString(VERSION) + ":" + finalTargetFile.getName());
-                    keepPartial = false;
-                } else if (brotliFailed) {
-                    sendStatsAsync("download_manifest_brotli_fail", getInputData().getString(VERSION) + ":" + finalTargetFile.getName());
-                    keepPartial = false;
-                }
-                throw e;
             }
 
             CryptoCipher.logChecksumInfo("Calculated checksum", expectedHash);
@@ -1759,7 +2134,7 @@ public class DownloadService extends Worker {
                 try {
                     linkOrCopyImmutableFile(finalTargetFile, cacheFile);
                 } catch (IOException error) {
-                    logger.debug("Delta cache write failed: " + error.getMessage());
+                    if (logger != null) logger.debug("Delta cache write failed: " + error.getMessage());
                 }
             }
             keepPartial = false;
@@ -1767,10 +2142,10 @@ public class DownloadService extends Worker {
             throw new IOException("Error in downloadAndVerify: " + e.getMessage(), e);
         } finally {
             if (workFile != null && workFile.exists() && !workFile.delete()) {
-                logger.debug("Failed to delete decrypt work file");
+                if (logger != null) logger.debug("Failed to delete decrypt work file");
             }
             if (!keepPartial && partial.exists() && !partial.delete()) {
-                logger.debug("Failed to delete manifest partial " + partial.getName());
+                if (logger != null) logger.debug("Failed to delete manifest partial " + partial.getName());
             }
         }
     }
@@ -1854,17 +2229,21 @@ public class DownloadService extends Worker {
     }
 
     static void decompressBrotli(File input, File output, String fileName) throws IOException {
-        decompressBrotli(input, output, fileName, null);
+        decompressBrotli(input, output, fileName, null, MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES);
     }
 
     static void decompressBrotli(File input, File output, String fileName, String expectedChecksum) throws IOException {
+        decompressBrotli(input, output, fileName, expectedChecksum, MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES);
+    }
+
+    static void decompressBrotli(File input, File output, String fileName, String expectedChecksum, long maxBytes) throws IOException {
         File parent = output.getParentFile();
         if (parent != null) {
             parent.mkdirs();
         }
         long length = input.length();
         if (length == 0) {
-            writeFileAtomic(output, new ByteArrayInputStream(new byte[0]), expectedChecksum);
+            writeFileAtomic(output, new ByteArrayInputStream(new byte[0]), expectedChecksum, maxBytes);
             return;
         }
 
@@ -1879,7 +2258,7 @@ public class DownloadService extends Worker {
         }
 
         if (length == 3 && head[0] == 0x1B && head[1] == 0x00 && head[2] == 0x06) {
-            writeFileAtomic(output, new ByteArrayInputStream(new byte[0]), expectedChecksum);
+            writeFileAtomic(output, new ByteArrayInputStream(new byte[0]), expectedChecksum, maxBytes);
             return;
         }
 
@@ -1896,26 +2275,39 @@ public class DownloadService extends Worker {
                         }
                         skipped += n;
                     }
-                    writeFileAtomic(output, new BoundedInputStream(fis, length - 4), expectedChecksum);
+                    writeFileAtomic(output, new BoundedInputStream(fis, length - 4), expectedChecksum, maxBytes);
                 }
                 return;
             }
         }
 
         try (FileInputStream fis = new FileInputStream(input); BrotliInputStream brotliInputStream = new BrotliInputStream(fis)) {
-            writeFileAtomic(output, brotliInputStream, expectedChecksum);
+            writeFileAtomic(output, brotliInputStream, expectedChecksum, maxBytes);
         } catch (IOException e) {
-            logger.error("Error: Brotli process failed for " + fileName + ". Status: " + e.getMessage());
-            StringBuilder hexDump = new StringBuilder();
-            try (FileInputStream peek = new FileInputStream(input)) {
-                byte[] prefix = new byte[(int) Math.min(32, length)];
-                int n = peek.read(prefix);
-                for (int i = 0; i < n; i++) {
-                    hexDump.append(String.format("%02x ", prefix[i]));
-                }
+            String msg = e.getMessage();
+            // Do not misclassify checksum, disk-full, or size-cap failures as Brotli decode errors.
+            if (
+                (msg != null && (msg.contains("Checksum verification failed") || msg.contains("exceeds maximum uncompressed size"))) ||
+                isNoSpaceError(e)
+            ) {
+                throw e;
             }
-            logger.error("Error: Raw data (" + fileName + "): " + hexDump);
-            throw new IOException("Brotli process failed for " + fileName + ": " + e.getMessage(), e);
+            final Logger log = logger;
+            if (log != null) {
+                log.error("Error: Brotli process failed for " + fileName + ". Status: " + msg);
+                StringBuilder hexDump = new StringBuilder();
+                try (FileInputStream peek = new FileInputStream(input)) {
+                    byte[] prefix = new byte[(int) Math.min(32, length)];
+                    int n = peek.read(prefix);
+                    for (int i = 0; i < n; i++) {
+                        hexDump.append(String.format("%02x ", prefix[i]));
+                    }
+                } catch (Exception ignored) {
+                    hexDump.append("<unreadable>");
+                }
+                log.error("Error: Raw data (" + fileName + "): " + hexDump);
+            }
+            throw new IOException("Brotli process failed for " + fileName + ": " + msg, e);
         }
     }
 
@@ -1959,6 +2351,10 @@ public class DownloadService extends Worker {
      * When expectedChecksum is set, SHA-256 is hashed during the write.
      */
     static void writeFileAtomic(File targetFile, InputStream inputStream, String expectedChecksum) throws IOException {
+        writeFileAtomic(targetFile, inputStream, expectedChecksum, MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES);
+    }
+
+    static void writeFileAtomic(File targetFile, InputStream inputStream, String expectedChecksum, long maxBytes) throws IOException {
         File tempFile = File.createTempFile("capgo-", ".tmp", targetFile.getParentFile());
 
         try {
@@ -1973,9 +2369,14 @@ public class DownloadService extends Worker {
                     throw new IOException("SHA-256 algorithm not available", e);
                 }
             }
+            long totalWritten = 0;
             try (FileOutputStream fos = new FileOutputStream(tempFile)) {
                 int n;
                 while ((n = inputStream.read(buffer)) != -1) {
+                    totalWritten += n;
+                    if (maxBytes > 0 && totalWritten > maxBytes) {
+                        throw new IOException("File exceeds maximum uncompressed size (" + maxBytes + " bytes)");
+                    }
                     if (digest != null) {
                         digest.update(buffer, 0, n);
                     }

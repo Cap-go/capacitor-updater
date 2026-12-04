@@ -36,10 +36,28 @@ import javax.crypto.spec.SecretKeySpec;
 
 public class CryptoCipher {
 
-    private static Logger logger;
+    private static volatile Logger logger;
+    private static final Object LOGGER_LOCK = new Object();
 
     public static void setLogger(Logger loggerInstance) {
-        logger = loggerInstance;
+        synchronized (LOGGER_LOCK) {
+            logger = loggerInstance;
+        }
+    }
+
+    public static void setLoggerIfAbsent(Logger loggerInstance) {
+        if (loggerInstance == null) {
+            return;
+        }
+        synchronized (LOGGER_LOCK) {
+            if (logger == null) {
+                logger = loggerInstance;
+            }
+        }
+    }
+
+    public static Logger getLogger() {
+        return logger;
     }
 
     public static byte[] decryptRSA(byte[] source, PublicKey publicKey)
@@ -154,8 +172,9 @@ public class CryptoCipher {
         final String ivSessionKey,
         final String expectedCiphertextSha256
     ) throws IOException {
-        if (publicKey.isEmpty() || !isValidSessionKey(ivSessionKey)) {
-            if (logger != null) logger.info("Encryption not set, no public key or session, ignored");
+        if (publicKey == null || publicKey.isEmpty()) {
+            final Logger log = logger;
+            if (log != null) log.info("Encryption not set, no public key, ignored");
             return;
         }
         new DecryptionSession(publicKey, ivSessionKey).decryptFile(file, expectedCiphertextSha256);
@@ -170,9 +189,10 @@ public class CryptoCipher {
         }
         final String actual = calcChecksumOrThrow(file);
         if (!expectedCiphertextSha256.equalsIgnoreCase(actual)) {
-            if (logger != null) {
-                logger.error("Encrypted file checksum mismatch, refusing to decrypt");
-                logger.debug("Expected: " + expectedCiphertextSha256 + ", Got: " + actual);
+            final Logger log = logger;
+            if (log != null) {
+                log.error("Encrypted file checksum mismatch, refusing to decrypt");
+                log.debug("Expected: " + expectedCiphertextSha256 + ", Got: " + actual);
             }
             throw new IOException(CIPHERTEXT_CHECKSUM_MISMATCH);
         }
@@ -187,19 +207,25 @@ public class CryptoCipher {
 
         private final String publicKey;
         private final String ivSessionKey;
+        private final PublicKey parsedPublicKey;
         private PreparedKey prepared;
         private IOException failure;
 
         DecryptionSession(String publicKey, String ivSessionKey) {
+            this(publicKey, ivSessionKey, null);
+        }
+
+        DecryptionSession(String publicKey, String ivSessionKey, PublicKey parsedPublicKey) {
             this.publicKey = publicKey;
             this.ivSessionKey = ivSessionKey;
+            this.parsedPublicKey = parsedPublicKey;
         }
 
         private synchronized PreparedKey key() throws IOException {
             if (failure != null) throw new IOException(failure.getMessage(), failure);
             if (prepared == null) {
                 try {
-                    prepared = prepareDecryptionKey(publicKey, ivSessionKey);
+                    prepared = prepareDecryptionKey(publicKey, ivSessionKey, parsedPublicKey);
                 } catch (IOException error) {
                     failure = error;
                     throw error;
@@ -217,14 +243,23 @@ public class CryptoCipher {
         }
 
         void decryptFile(File file, String expectedCiphertextSha256) throws IOException {
+            decryptFile(file, file, expectedCiphertextSha256, false);
+        }
+
+        void decryptManifestFile(File sourceFile, File targetFile, String expectedCiphertextSha256) throws IOException {
+            decryptFile(sourceFile, targetFile, expectedCiphertextSha256, true);
+        }
+
+        void decryptFile(File sourceFile, File targetFile, String expectedCiphertextSha256, boolean allowEmptyOutput) throws IOException {
             if (!isEncrypted()) {
-                if (logger != null) logger.info("Encryption not set, no public key or session, ignored");
+                final Logger log = logger;
+                if (log != null) log.info("Encryption not set, no public key or session, ignored");
                 return;
             }
             // Authenticate the encrypted bytes first: CBC padding is only ever checked on signed ciphertext.
-            verifyCiphertextChecksum(file, expectedCiphertextSha256);
+            verifyCiphertextChecksum(sourceFile, expectedCiphertextSha256);
             PreparedKey key = key();
-            decryptAesFile(file, key.key, key.iv);
+            decryptAesFile(sourceFile, targetFile, key.key, key.iv, allowEmptyOutput);
         }
     }
 
@@ -239,25 +274,27 @@ public class CryptoCipher {
         }
     }
 
-    private static PreparedKey prepareDecryptionKey(String publicKey, String ivSessionKey) throws IOException {
+    private static PreparedKey prepareDecryptionKey(String publicKey, String ivSessionKey, PublicKey parsedPublicKey) throws IOException {
         if (!isValidSessionKey(ivSessionKey)) throw new IOException("AES file decryption failed: session key is required");
         // The bundle is encrypted from here on: an unusable key must fail, never leave it encrypted.
-        if (!publicKey.startsWith("-----BEGIN RSA PUBLIC KEY-----")) {
-            if (logger != null) {
-                logger.error("The public key is not a valid RSA Public key");
+        if (parsedPublicKey == null && (publicKey == null || !publicKey.startsWith("-----BEGIN RSA PUBLIC KEY-----"))) {
+            final Logger log = logger;
+            if (log != null) {
+                log.error("The public key is not a valid RSA Public key");
             }
             throw new IOException("AES file decryption failed: the public key is not a valid RSA public key");
         }
 
         try {
-            String ivB64 = ivSessionKey.split(":")[0];
-            String sessionKeyB64 = ivSessionKey.split(":")[1];
+            String[] parts = ivSessionKey.split(":", -1);
+            String ivB64 = parts[0];
+            String sessionKeyB64 = parts[1];
             byte[] iv = Base64.decode(ivB64.getBytes(), Base64.DEFAULT);
             byte[] sessionKey = Base64.decode(sessionKeyB64.getBytes(), Base64.DEFAULT);
             if (iv.length != 16) {
                 throw new IOException("AES file decryption failed: IV must be 16 bytes");
             }
-            PublicKey pKey = CryptoCipher.stringToPublicKey(publicKey);
+            PublicKey pKey = parsedPublicKey != null ? parsedPublicKey : CryptoCipher.stringToPublicKey(publicKey);
             byte[] decryptedSessionKey = CryptoCipher.decryptRSA(sessionKey, pKey);
             if (decryptedSessionKey == null || decryptedSessionKey.length != 16) {
                 throw new IOException("AES file decryption failed: decrypted session key must be 16 bytes");
@@ -266,14 +303,19 @@ public class CryptoCipher {
             SecretKey sKey = CryptoCipher.byteToSessionKey(decryptedSessionKey);
             return new PreparedKey(sKey, iv);
         } catch (GeneralSecurityException e) {
-            if (logger != null) {
-                logger.info("decryptFile fail");
+            final Logger log = logger;
+            if (log != null) {
+                log.info("decryptFile fail");
             }
             throw new IOException("AES file decryption failed: " + e.getMessage(), e);
         }
     }
 
     static void decryptAesFile(File file, SecretKey key, byte[] iv) throws IOException {
+        decryptAesFile(file, file, key, iv, false);
+    }
+
+    static void decryptAesFile(File inputFile, File outputFile, SecretKey key, byte[] iv, boolean allowEmptyOutput) throws IOException {
         if (key == null) {
             throw new IOException("AES file decryption failed: missing session key");
         }
@@ -287,12 +329,13 @@ public class CryptoCipher {
         if (keyBytes == null || keyBytes.length != 16) {
             throw new IOException("AES file decryption failed: session key must be 16 bytes");
         }
-        if (file.length() == 0) {
+        if (inputFile == null || inputFile.length() == 0) {
             throw new IOException("Empty encrypted data");
         }
-        File parent = file.getAbsoluteFile().getParentFile();
+        File target = outputFile != null ? outputFile : inputFile;
+        File parent = target.getAbsoluteFile().getParentFile();
         if (parent == null) {
-            throw new IOException("Cannot create temp file for " + file.getAbsolutePath());
+            throw new IOException("Cannot create temp file for " + target.getAbsolutePath());
         }
         File tempFile = File.createTempFile("capgo-aes-", ".tmp", parent);
         try {
@@ -301,7 +344,7 @@ public class CryptoCipher {
             byte[] inBuf = new byte[ioBufferBytes()];
             // Reuse one output buffer. cipher.update(in) allocates a new byte[] per chunk.
             byte[] outBuf = new byte[inBuf.length + 16];
-            try (FileInputStream fis = new FileInputStream(file); FileOutputStream fos = new FileOutputStream(tempFile)) {
+            try (FileInputStream fis = new FileInputStream(inputFile); FileOutputStream fos = new FileOutputStream(tempFile)) {
                 int n;
                 while ((n = fis.read(inBuf)) != -1) {
                     int outLen = cipher.update(inBuf, 0, n, outBuf, 0);
@@ -314,10 +357,10 @@ public class CryptoCipher {
                     fos.write(outBuf, 0, last);
                 }
             }
-            if (tempFile.length() == 0) {
+            if (!allowEmptyOutput && tempFile.length() == 0) {
                 throw new IOException("Empty decrypted data");
             }
-            replaceFile(tempFile, file);
+            replaceFile(tempFile, target);
             tempFile = null;
         } catch (GeneralSecurityException e) {
             throw new IOException("AES file decryption failed: " + e.getMessage(), e);
@@ -368,38 +411,66 @@ public class CryptoCipher {
      * string of 256 bytes signed with the matching private key, and for the 32-byte payload of older CLIs.
      */
     public static BundleChecksum decryptBundleChecksum(String checksum, String publicKey) throws IOException {
-        if (publicKey.isEmpty()) {
-            logger.error("No encryption set (public key) ignored");
+        if (publicKey == null || publicKey.isEmpty()) {
+            final Logger log = logger;
+            if (log != null) {
+                log.error("No encryption set (public key) ignored");
+            }
             return new BundleChecksum(checksum, null);
         }
+        return decryptBundleChecksumInternal(checksum, publicKey, null);
+    }
+
+    static BundleChecksum decryptBundleChecksum(String checksum, PublicKey parsedPublicKey) throws IOException {
+        if (parsedPublicKey == null) {
+            final Logger log = logger;
+            if (log != null) {
+                log.error("No encryption set (public key) ignored");
+            }
+            return new BundleChecksum(checksum, null);
+        }
+        return decryptBundleChecksumInternal(checksum, null, parsedPublicKey);
+    }
+
+    private static BundleChecksum decryptBundleChecksumInternal(String checksum, String publicKey, PublicKey parsedPublicKey)
+        throws IOException {
+        final Logger log = logger;
         try {
             // The encrypted checksum is hex encoded. The base64 format of CLI uploads made for plugin
             // versions older than 5.30.0 / 6.30.0 / 7.30.0 is no longer accepted since 9.0.0.
             // An odd length is rejected too: hexStringToByteArray would read past the last digit.
-            if (checksum.length() % 2 != 0 || !checksum.matches("^[0-9a-fA-F]+$")) {
-                logger.error("Cannot decode checksum as hex. Re-upload the bundle with a current Capgo CLI.");
+            if (checksum == null || checksum.length() % 2 != 0 || !checksum.matches("^[0-9a-fA-F]+$")) {
+                if (log != null) {
+                    log.error("Cannot decode checksum as hex. Re-upload the bundle with a current Capgo CLI.");
+                }
                 throw new IOException("Bundle checksum is not hex encoded. Re-upload the bundle with a current Capgo CLI.");
             }
             final byte[] checksumBytes = hexStringToByteArray(checksum);
-            logger.debug("Received checksum format: hex (length: " + checksum.length() + " chars, " + checksumBytes.length + " bytes)");
+            if (log != null) {
+                log.debug("Received checksum format: hex (length: " + checksum.length() + " chars, " + checksumBytes.length + " bytes)");
+            }
 
             // RSA-2048 encrypted data must be exactly 256 bytes
             // If the checksum is not 256 bytes, the bundle was not encrypted properly
             if (checksumBytes.length != 256) {
-                logger.error(
-                    "Checksum is not RSA encrypted (size: " +
-                        checksumBytes.length +
-                        " bytes, expected 256 for RSA-2048). Bundle must be uploaded with encryption when public key is configured."
-                );
+                if (log != null) {
+                    log.error(
+                        "Checksum is not RSA encrypted (size: " +
+                            checksumBytes.length +
+                            " bytes, expected 256 for RSA-2048). Bundle must be uploaded with encryption when public key is configured."
+                    );
+                }
                 throw new IOException("Bundle checksum is not encrypted. Upload bundle with --key flag when encryption is configured.");
             }
 
-            PublicKey pKey = CryptoCipher.stringToPublicKey(publicKey);
+            PublicKey pKey = parsedPublicKey != null ? parsedPublicKey : CryptoCipher.stringToPublicKey(publicKey);
             byte[] decryptedChecksum = CryptoCipher.decryptRSA(checksumBytes, pKey);
             if (decryptedChecksum == null || decryptedChecksum.length != SIGNED_CHECKSUM_PAYLOAD_BYTES) {
                 int size = decryptedChecksum == null ? 0 : decryptedChecksum.length;
-                logger.error("Signed checksum has no ciphertext digest. Re-upload the bundle with a Capgo CLI that supports updater 9.");
-                logger.debug("Decrypted checksum bytes: " + size + ", expected: " + SIGNED_CHECKSUM_PAYLOAD_BYTES);
+                if (log != null) {
+                    log.error("Signed checksum has no ciphertext digest. Re-upload the bundle with a Capgo CLI that supports updater 9.");
+                    log.debug("Decrypted checksum bytes: " + size + ", expected: " + SIGNED_CHECKSUM_PAYLOAD_BYTES);
+                }
                 throw new IOException(
                     "Bundle checksum has no signed ciphertext digest (" +
                         size +
@@ -408,13 +479,21 @@ public class CryptoCipher {
             }
             final String hex = bytesToHex(decryptedChecksum);
             final BundleChecksum result = new BundleChecksum(hex.substring(0, 64), hex.substring(64));
-            logger.debug("Decrypted checksum: SHA-256 of plaintext and ciphertext (64 bytes)");
+            if (log != null) {
+                log.debug("Decrypted checksum: SHA-256 of plaintext and ciphertext (64 bytes)");
+            }
             return result;
         } catch (GeneralSecurityException e) {
-            logger.error("Checksum decryption failed");
-            logger.debug("Error: " + e.getMessage());
+            if (log != null) {
+                log.error("Checksum decryption failed");
+                log.debug("Error: " + e.getMessage());
+            }
             throw new IOException("Decryption failed: " + e.getMessage());
         }
+    }
+
+    static String decryptChecksum(String checksum, PublicKey parsedPublicKey) throws IOException {
+        return decryptBundleChecksum(checksum, parsedPublicKey).plain;
     }
 
     /**
@@ -455,11 +534,16 @@ public class CryptoCipher {
      * Log checksum info and warn if the checksum is not SHA-256.
      */
     public static void logChecksumInfo(String label, String hexChecksum) {
+        final Logger log = logger;
+        if (log == null) {
+            return;
+        }
         String algorithm = detectChecksumAlgorithm(hexChecksum);
-        logger.debug(label + ": " + algorithm + " hex format (length: " + hexChecksum.length() + " chars)");
+        int length = hexChecksum == null ? 0 : hexChecksum.length();
+        log.debug(label + ": " + algorithm + " hex format (length: " + length + " chars)");
         if (algorithm.contains("unknown")) {
-            logger.error("Unknown checksum algorithm detected");
-            logger.debug("Char count: " + hexChecksum.length() + ", Expected: 64 (SHA-256)");
+            log.error("Unknown checksum algorithm detected");
+            log.debug("Char count: " + length + ", Expected: 64 (SHA-256)");
         }
     }
 
@@ -483,8 +567,11 @@ public class CryptoCipher {
         try (FileInputStream fis = new FileInputStream(file)) {
             return calcChecksum(fis);
         } catch (IOException e) {
-            logger.error("Cannot calculate checksum");
-            logger.debug("Path: " + file.getPath() + ", Error: " + e.getMessage());
+            final Logger log = logger;
+            if (log != null) {
+                log.error("Cannot calculate checksum");
+                log.debug("Path: " + (file != null ? file.getPath() : "null") + ", Error: " + e.getMessage());
+            }
             return "";
         }
     }
@@ -493,8 +580,11 @@ public class CryptoCipher {
         try {
             return calcChecksumOrThrow(inputStream);
         } catch (IOException error) {
-            logger.error("Cannot calculate checksum");
-            logger.debug("Error: " + error.getMessage());
+            final Logger log = logger;
+            if (log != null) {
+                log.error("Cannot calculate checksum");
+                log.debug("Error: " + error.getMessage());
+            }
             return "";
         }
     }

@@ -479,7 +479,11 @@ public class BundleDeletionCoordinationTest {
             verify(updater, times(1)).notifyListeners(eq("downloadFailed"), anyMap());
             verify(updater, times(1)).sendStats("download_fail");
             verify(updater, times(1)).sendStats("finish_download_fail", VERSION);
-            verify(updater, times(1)).sendStats(invalidSessionKey ? "session_key_required" : "checksum_fail");
+            if (invalidSessionKey) {
+                verify(updater, times(1)).sendStats("session_key_required");
+            } else {
+                verify(updater, times(1)).sendStats("checksum_fail", VERSION);
+            }
             assertFalse("Failed verification must not restore deleted metadata", store.containsKey(ID + "_info"));
             assertFalse(Files.exists(root.resolve("versions").resolve(ID)));
             assertFalse("Failed verification must remove its temporary archive", Files.exists(root.resolve(dest)));

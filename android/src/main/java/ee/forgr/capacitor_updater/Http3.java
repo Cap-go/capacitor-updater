@@ -55,6 +55,14 @@ final class Http3 {
         private ServedByEngine() {}
     }
 
+    /** Request tag forcing {@code Accept-Encoding: identity} on HttpEngine (for .br / encrypted binary streams). */
+    static final class IdentityEncoding {
+
+        static final IdentityEncoding TAG = new IdentityEncoding();
+
+        private IdentityEncoding() {}
+    }
+
     static boolean servedByEngine(@Nullable Response response) {
         return response != null && response.request().tag(ServedByEngine.class) != null;
     }
@@ -260,6 +268,30 @@ final class Http3 {
     @NonNull
     static Request.Builder markDownload(@NonNull Request.Builder builder) {
         return builder.tag(Download.class, Download.TAG);
+    }
+
+    @NonNull
+    static Request.Builder markIdentityEncoding(@NonNull Request.Builder builder) {
+        return builder.tag(IdentityEncoding.class, IdentityEncoding.TAG);
+    }
+
+    /**
+     * HttpEngine automatically advertises gzip/br and transparently decodes bodies unless {@code Accept-Encoding: identity}
+     * is sent. Force {@code identity} for range requests, pre-compressed {@code .br} assets, and encrypted binary streams
+     * so Chromium does not corrupt byte offsets or double-decode payloads.
+     */
+    static boolean shouldForceIdentityEncoding(@NonNull Request request) {
+        if (request.header("Accept-Encoding") != null) {
+            return false;
+        }
+        if (request.header("Range") != null) {
+            return true;
+        }
+        if (request.tag(IdentityEncoding.class) != null) {
+            return true;
+        }
+        String path = request.url().encodedPath().toLowerCase(Locale.ROOT);
+        return path.endsWith(".br") || path.endsWith(".zip") || path.endsWith(".enc");
     }
 
     static boolean shouldUseEngine(@NonNull Request request) {

@@ -49,6 +49,7 @@ public class DownloadWorkerManager {
     }
 
     private static volatile boolean isInitialized = false;
+    private static final long WORK_QUERY_TIMEOUT_SECONDS = 10;
     private static final ExecutorService cancelExecutor = Executors.newSingleThreadExecutor();
 
     private static synchronized void initializeIfNeeded(Context context) {
@@ -58,7 +59,8 @@ public class DownloadWorkerManager {
                 WorkManager.initialize(context, config);
                 isInitialized = true;
             } catch (IllegalStateException e) {
-                // WorkManager was already initialized, ignore
+                // WorkManager was already initialized, mark initialized to avoid repeated exceptions
+                isInitialized = true;
             }
         }
     }
@@ -68,11 +70,21 @@ public class DownloadWorkerManager {
         try {
             return WorkManager.getInstance(context)
                 .getWorkInfosByTag(version)
-                .get()
+                .get(WORK_QUERY_TIMEOUT_SECONDS, TimeUnit.SECONDS)
                 .stream()
                 .anyMatch((workInfo) -> !workInfo.getState().isFinished());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            final Logger log = logger;
+            if (log != null) {
+                log.error("Interrupted checking download status: " + e.getMessage());
+            }
+            return false;
         } catch (Exception e) {
-            logger.error("Error checking download status: " + e.getMessage());
+            final Logger log = logger;
+            if (log != null) {
+                log.error("Error checking download status: " + e.getMessage());
+            }
             return false;
         }
     }
@@ -136,7 +148,10 @@ public class DownloadWorkerManager {
         // Create network constraints - be more lenient on emulators
         Constraints.Builder constraintsBuilder = new Constraints.Builder();
         if (isEmulator) {
-            logger.info("Emulator detected - using lenient network constraints");
+            final Logger log = logger;
+            if (log != null) {
+                log.info("Emulator detected - using lenient network constraints");
+            }
             // On emulators, use NOT_REQUIRED to avoid background network issues
             constraintsBuilder.setRequiredNetworkType(NetworkType.NOT_REQUIRED);
         } else {
@@ -189,10 +204,24 @@ public class DownloadWorkerManager {
             return true;
         } catch (TimeoutException e) {
             future.cancel(true);
-            logger.error("Timed out awaiting version download cancel");
+            final Logger log = logger;
+            if (log != null) {
+                log.error("Timed out awaiting version download cancel");
+            }
+            return false;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            future.cancel(true);
+            final Logger log = logger;
+            if (log != null) {
+                log.error("Interrupted awaiting version download cancel: " + e.getMessage());
+            }
             return false;
         } catch (Exception e) {
-            logger.error("Error awaiting version download cancel: " + e.getMessage());
+            final Logger log = logger;
+            if (log != null) {
+                log.error("Error awaiting version download cancel: " + e.getMessage());
+            }
             return false;
         }
     }
@@ -200,7 +229,7 @@ public class DownloadWorkerManager {
     private static Set<String> collectManifestIdsForVersion(WorkManager workManager, String version) {
         Set<String> downloadIds = new HashSet<>();
         try {
-            List<WorkInfo> workInfos = workManager.getWorkInfosByTag(version).get();
+            List<WorkInfo> workInfos = workManager.getWorkInfosByTag(version).get(WORK_QUERY_TIMEOUT_SECONDS, TimeUnit.SECONDS);
             for (WorkInfo workInfo : workInfos) {
                 for (String tag : workInfo.getTags()) {
                     if (!"capacitor_updater_download".equals(tag) && !version.equals(tag)) {
@@ -212,7 +241,10 @@ public class DownloadWorkerManager {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("Interrupted while collecting manifest ids before version cancel", e);
         } catch (Exception e) {
-            logger.error("Error collecting manifest ids before version cancel: " + e.getMessage());
+            final Logger log = logger;
+            if (log != null) {
+                log.error("Error collecting manifest ids before version cancel: " + e.getMessage());
+            }
         }
         return downloadIds;
     }
@@ -244,7 +276,7 @@ public class DownloadWorkerManager {
             try {
                 boolean anyActive = workManager
                     .getWorkInfosByTag(version)
-                    .get()
+                    .get(WORK_QUERY_TIMEOUT_SECONDS, TimeUnit.SECONDS)
                     .stream()
                     .anyMatch((workInfo) -> !workInfo.getState().isFinished());
                 if (!anyActive) {
@@ -273,12 +305,20 @@ public class DownloadWorkerManager {
         try {
             return WorkManager.getInstance(context)
                 .getWorkInfosByTag(id)
-                .get()
+                .get(WORK_QUERY_TIMEOUT_SECONDS, TimeUnit.SECONDS)
                 .stream()
                 .anyMatch((workInfo) -> !workInfo.getState().isFinished());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            final Logger log = logger;
+            if (log != null) {
+                log.error("Interrupted checking bundle work status: " + e.getMessage());
+            }
+            return true;
         } catch (Exception e) {
-            if (logger != null) {
-                logger.error("Error checking bundle work status: " + e.getMessage());
+            final Logger log = logger;
+            if (log != null) {
+                log.error("Error checking bundle work status: " + e.getMessage());
             }
             return true;
         }
