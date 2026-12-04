@@ -568,7 +568,9 @@ public class BundleDeletionCoordinationTest {
             while (!harness.tasks.isEmpty()) harness.tasks.remove(0).run();
             verify(updater, never()).backgroundDownloadSettled(any(), anyString(), any());
             if (state == WorkInfo.State.SUCCEEDED && !deleted) {
-                assertTrue(Files.exists(root.resolve("versions").resolve(ID).resolve("index.html")));
+                // Interrupted waiter claimed terminal decision before finalization: late SUCCEEDED aborts publication.
+                assertFalse(Files.exists(root.resolve("versions").resolve(ID).resolve("index.html")));
+                assertEquals(BundleStatus.ERROR, updater.getBundleInfo(ID).getStatus());
             }
         }
     }

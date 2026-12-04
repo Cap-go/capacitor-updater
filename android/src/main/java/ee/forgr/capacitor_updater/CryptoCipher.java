@@ -186,10 +186,15 @@ public class CryptoCipher {
 
     /** Rejects {@code file} unless its SHA-256 equals the signed ciphertext checksum. Runs before decryption. */
     static void verifyCiphertextChecksum(final File file, final String expectedCiphertextSha256) throws IOException {
+        verifyCiphertextChecksum(file, expectedCiphertextSha256, null);
+    }
+
+    static void verifyCiphertextChecksum(final File file, final String expectedCiphertextSha256, final BooleanSupplier shouldStop)
+        throws IOException {
         if (!isSha256Hex(expectedCiphertextSha256)) {
             throw new IOException("Encrypted bundle has no signed ciphertext checksum. Re-upload the bundle with a current Capgo CLI.");
         }
-        final String actual = calcChecksumOrThrow(file);
+        final String actual = calcChecksumOrThrow(file, shouldStop);
         if (!expectedCiphertextSha256.equalsIgnoreCase(actual)) {
             final Logger log = logger;
             if (log != null) {
@@ -277,7 +282,7 @@ public class CryptoCipher {
                 throw new IOException(DOWNLOAD_STOPPED_ERROR);
             }
             // Authenticate the encrypted bytes first: CBC padding is only ever checked on signed ciphertext.
-            verifyCiphertextChecksum(sourceFile, expectedCiphertextSha256);
+            verifyCiphertextChecksum(sourceFile, expectedCiphertextSha256, shouldStop);
             if (Thread.currentThread().isInterrupted() || (shouldStop != null && shouldStop.getAsBoolean())) {
                 throw new IOException(DOWNLOAD_STOPPED_ERROR);
             }
@@ -633,12 +638,26 @@ public class CryptoCipher {
     }
 
     static String calcChecksumOrThrow(File file) throws IOException {
+        return calcChecksumOrThrow(file, null);
+    }
+
+    static String calcChecksumOrThrow(File file, BooleanSupplier shouldStop) throws IOException {
+        if (Thread.currentThread().isInterrupted() || (shouldStop != null && shouldStop.getAsBoolean())) {
+            throw new IOException(DOWNLOAD_STOPPED_ERROR);
+        }
         try (FileInputStream input = new FileInputStream(file)) {
-            return calcChecksumOrThrow(input);
+            return calcChecksumOrThrow(input, shouldStop);
         }
     }
 
     static String calcChecksumOrThrow(InputStream input) throws IOException {
+        return calcChecksumOrThrow(input, null);
+    }
+
+    static String calcChecksumOrThrow(InputStream input, BooleanSupplier shouldStop) throws IOException {
+        if (Thread.currentThread().isInterrupted() || (shouldStop != null && shouldStop.getAsBoolean())) {
+            throw new IOException(DOWNLOAD_STOPPED_ERROR);
+        }
         final MessageDigest digest;
         try {
             digest = MessageDigest.getInstance("SHA-256");
@@ -647,7 +666,15 @@ public class CryptoCipher {
         }
         byte[] buffer = new byte[checksumBufferBytes()];
         int length;
-        while ((length = input.read(buffer)) != -1) digest.update(buffer, 0, length);
+        while ((length = input.read(buffer)) != -1) {
+            if (Thread.currentThread().isInterrupted() || (shouldStop != null && shouldStop.getAsBoolean())) {
+                throw new IOException(DOWNLOAD_STOPPED_ERROR);
+            }
+            digest.update(buffer, 0, length);
+        }
+        if (Thread.currentThread().isInterrupted() || (shouldStop != null && shouldStop.getAsBoolean())) {
+            throw new IOException(DOWNLOAD_STOPPED_ERROR);
+        }
         return digestToHex(digest);
     }
 
