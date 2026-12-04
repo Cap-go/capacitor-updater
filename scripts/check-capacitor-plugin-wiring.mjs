@@ -229,12 +229,14 @@ function tryAdvanceSwiftExtendedRegex(src, start) {
 function advanceSwiftInterpolation(src, openParenIndex) {
   let i = openParenIndex + 1;
   let depth = 1;
+  let prevNonWs = "(";
   while (i < src.length && depth > 0) {
     const ch = src[i];
     const next = src[i + 1];
     if (ch === "#") {
       const regex = tryAdvanceSwiftExtendedRegex(src, i);
       if (regex) {
+        prevNonWs = "/";
         i = regex.nextIndex;
         continue;
       }
@@ -242,6 +244,7 @@ function advanceSwiftInterpolation(src, openParenIndex) {
     if (ch === '"' || ch === "#") {
       const lit = tryAdvanceSwiftString(src, i);
       if (lit) {
+        prevNonWs = '"';
         i = lit.nextIndex;
         continue;
       }
@@ -255,8 +258,19 @@ function advanceSwiftInterpolation(src, openParenIndex) {
       i = advanceSwiftBlockComment(src, i).nextIndex;
       continue;
     }
+    if (ch === "/") {
+      const bareRegex = tryAdvanceSwiftBareRegex(src, i, prevNonWs);
+      if (bareRegex) {
+        prevNonWs = "/";
+        i = bareRegex.nextIndex;
+        continue;
+      }
+    }
     if (ch === "(") depth += 1;
     else if (ch === ")") depth -= 1;
+    if (ch !== " " && ch !== "\t" && ch !== "\n" && ch !== "\r") {
+      prevNonWs = ch;
+    }
     i += 1;
   }
   return i;
@@ -414,15 +428,21 @@ function parseSpmNames(packageSwiftPath) {
   const { code, strings } = tokenizeSwiftManifest(readText(packageSwiftPath));
   const pkgMatch = /Package\(\s*name\s*:\s*"\0(\d+)\0"/.exec(code);
   const pkg = pkgMatch ? strings[Number(pkgMatch[1])] || "" : "";
-  const hasLibraryProduct = /\.library\s*\(/.test(code);
+  const totalLibraryProducts = (code.match(/\.library\s*\(/g) || []).length;
+  const hasLibraryProduct = totalLibraryProducts > 0;
   const libs = [];
+  let resolvedLibraryProducts = 0;
   const reLib = /\.library\(\s*name\s*:\s*"\0(\d+)\0"/g;
   let m;
   while ((m = reLib.exec(code))) {
     const value = strings[Number(m[1])];
-    if (value) libs.push(value);
+    if (value) {
+      resolvedLibraryProducts += 1;
+      libs.push(value);
+    }
   }
-  return { pkgName: pkg, libNames: uniq(libs), hasLibraryProduct };
+  const hasUnresolvedLibraryName = resolvedLibraryProducts < totalLibraryProducts;
+  return { pkgName: pkg, libNames: uniq(libs), hasLibraryProduct, hasUnresolvedLibraryName };
 }
 
 // ---------------- Validate ----------------
@@ -458,7 +478,7 @@ if (supportsIos) {
     errors.push("iOS: missing Package.swift at plugin root");
   } else if (podspecs.length) {
     const podName = parsePodspecName(podspecs[0]);
-    const { pkgName, libNames, hasLibraryProduct } = parseSpmNames(pkgSwift);
+    const { pkgName, libNames, hasLibraryProduct, hasUnresolvedLibraryName } = parseSpmNames(pkgSwift);
     if (!podName) errors.push("Podspec: missing s.name = '...'");
     if (!pkgName) errors.push('SPM: missing Package(name: "...")');
     if (podName && pkgName && podName !== pkgName) {
@@ -466,7 +486,7 @@ if (supportsIos) {
     }
     if (!hasLibraryProduct) {
       errors.push('SPM: missing .library(name: "...") product in Package.swift');
-    } else if (pkgName && libNames.length && !libNames.includes(pkgName)) {
+    } else if (!hasUnresolvedLibraryName && pkgName && libNames.length && !libNames.includes(pkgName)) {
       errors.push(`SPM: Package(name)=${pkgName} not present in .library(name) list ${JSON.stringify(libNames)}`);
     }
   }

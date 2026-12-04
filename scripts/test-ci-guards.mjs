@@ -194,6 +194,7 @@ try {
     [
       'let pattern = #/"/#',
       'let barePattern = /"/',
+      'let interpolatedBareRegex = "\\(/"/)"',
       'let escaped = "hello \\" /* not a comment"',
       'let interpolated = "\\("/*")"',
       'let rawInterpolated = #"prefix \\#("/*") suffix"#',
@@ -221,12 +222,21 @@ try {
 
   writeFile(
     path.join(missingLibDir, 'Package.swift'),
-    'let package = Package(name: "TestPlugin", products: [.library(name: #"Test\\#u{50}lugin"#, targets: ["TestPlugin"])])\n',
+    [
+      'let package = Package(',
+      '  name: "TestPlugin",',
+      '  products: [',
+      '    .library(name: #"Test\\#u{50}lugin"#, targets: ["TestPlugin"]),',
+      '    .library(name: "Other", targets: ["TestPlugin"])',
+      '  ]',
+      ')',
+      '',
+    ].join('\n'),
   );
   const escapedLibWiringRes = runNode(wiringScript, ['--dir', missingLibDir]);
   assert(
     escapedLibWiringRes.status === 0,
-    `wiring: .library with escaped Swift literal name must remain unresolved and pass, stderr=${escapedLibWiringRes.stderr}`,
+    `wiring: .library with escaped Swift literal alongside another product must pass, stderr=${escapedLibWiringRes.stderr}`,
   );
 
   // ---------------- check-ios-test-shards.mjs ----------------
