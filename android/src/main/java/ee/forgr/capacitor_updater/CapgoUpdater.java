@@ -2474,7 +2474,7 @@ public class CapgoUpdater {
                                             new Date(System.currentTimeMillis()),
                                             ""
                                         );
-                                        markDownloadErrorUnlessDeleted(id, version);
+                                        markDownloadErrorUnlessDeleted(id, version, !finalization.isFinalized());
                                         // Cleanup download tracking
                                         DownloadWorkerManager.cancelBundleDownload(context, id, version);
                                         sendStats("finish_download_fail", version);
@@ -2518,7 +2518,8 @@ public class CapgoUpdater {
                                             try {
                                                 CapgoUpdater.this.markDownloadErrorUnlessDeleted(
                                                     id,
-                                                    version != null ? version : observedVersion
+                                                    version != null ? version : observedVersion,
+                                                    true
                                                 );
                                             } catch (Exception ignored) {
                                                 // Best-effort error recording before settling waiters.
@@ -2999,6 +3000,15 @@ public class CapgoUpdater {
                 if (!this.saveBundleInfo(id, next)) {
                     if (finalization != null) {
                         finalization.abortPublishing();
+                    }
+                    // AOSP SharedPreferencesImpl updates in-memory reads before commit() returns false;
+                    // replace or clear the uncommitted PENDING row before deleting bundleDir so
+                    // in-memory reads never observe PENDING without files.
+                    if (storedInfo != null) {
+                        this.markInterruptedDownloadBundle(id);
+                        this.saveBundleInfo(id, new BundleInfo(id, version, BundleStatus.ERROR, new Date(System.currentTimeMillis()), ""));
+                    } else {
+                        this.saveBundleInfo(id, null);
                     }
                     throw new IOException("Failed to persist bundle metadata: " + id);
                 }
@@ -3963,40 +3973,35 @@ public class CapgoUpdater {
     }
 
     private void markDownloadErrorUnlessDeleted(final String id, final String version) {
-        this.markDownloadErrorUnlessDeleted(id, version, null, false);
+        this.markDownloadErrorUnlessDeleted(id, version, null, false, false);
+    }
+
+    void markDownloadErrorUnlessDeleted(final String id, final String version, final boolean allowOverwriteUnpublishedPending) {
+        this.markDownloadErrorUnlessDeleted(id, version, null, false, allowOverwriteUnpublishedPending);
     }
 
     void markDownloadErrorUnlessDeleted(final String id, final String version, final Long deadlineNanos, final boolean nonBlockingOnly) {
-        final boolean acquired;
-        if (nonBlockingOnly) {
-            acquired = deleteLock.tryLock();
-        } else if (deadlineNanos != null) {
-            final long remainingNanos = deadlineNanos - System.nanoTime();
-            if (remainingNanos <= 0L) {
-                acquired = deleteLock.tryLock();
-            } else {
-                boolean locked;
-                try {
-                    locked = deleteLock.tryLock(remainingNanos, TimeUnit.NANOSECONDS);
-                } catch (final InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                    locked = false;
-                }
-                acquired = locked;
-            }
-        } else {
-            deleteLock.lock();
-            acquired = true;
-        }
-        if (!acquired) {
-            // Defer recording off the waiter thread so timeout/interruption is never blocked on deleteLock.
+        this.markDownloadErrorUnlessDeleted(id, version, deadlineNanos, nonBlockingOnly, false);
+    }
+
+    private void markDownloadErrorUnlessDeleted(
+        final String id,
+        final String version,
+        final Long deadlineNanos,
+        final boolean nonBlockingOnly,
+        final boolean allowOverwriteUnpublishedPending
+    ) {
+        if (nonBlockingOnly || deadlineNanos != null) {
+            // Defer lock acquisition and synchronous SharedPreferences.commit() off deadline-bound /
+            // interrupted waiter threads so stalled disk I/O or lock contention can never hold the caller past its deadline.
             try {
-                this.io.execute(() -> this.markDownloadErrorUnlessDeleted(id, version, null, false));
+                this.io.execute(() -> this.markDownloadErrorUnlessDeleted(id, version, null, false, allowOverwriteUnpublishedPending));
             } catch (final RejectedExecutionException ignored) {
                 // Updater is shutting down; skip deferred error write.
             }
             return;
         }
+        deleteLock.lock();
         try {
             final BundleInfo info = this.getBundleInfo(id);
             if (
@@ -4004,8 +4009,8 @@ public class CapgoUpdater {
                 !this.isBundleBeingDeleted(id) &&
                 !info.isDeleting() &&
                 !info.isDeleted() &&
-                BundleStatus.PENDING != info.getStatus() &&
-                BundleStatus.SUCCESS != info.getStatus()
+                BundleStatus.SUCCESS != info.getStatus() &&
+                (allowOverwriteUnpublishedPending || BundleStatus.PENDING != info.getStatus())
             ) {
                 this.markInterruptedDownloadBundle(id);
                 this.saveBundleInfo(id, new BundleInfo(id, version, BundleStatus.ERROR, new Date(System.currentTimeMillis()), ""));

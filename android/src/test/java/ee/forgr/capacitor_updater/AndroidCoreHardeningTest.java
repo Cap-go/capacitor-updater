@@ -1931,6 +1931,11 @@ public class AndroidCoreHardeningTest {
                 awaitManual.invoke(updater, timedOutId, "https://example.com/late.zip", "late.zip", "4.0.0", "", zipChecksum, null)
             );
             assertTrue(timeoutEx.getCause().getMessage().contains("Timed out waiting for download"));
+            // Error persistence is deferred onto the I/O executor so the deadline-bound waiter never blocks on commit().
+            final long waitDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L);
+            while (updater.getBundleInfo(timedOutId).getStatus() != BundleStatus.ERROR && System.nanoTime() < waitDeadline) {
+                Thread.sleep(10L);
+            }
             assertEquals(BundleStatus.ERROR, updater.getBundleInfo(timedOutId).getStatus());
             assertNotNull(capturedFinalization.get());
 
@@ -3072,6 +3077,11 @@ public class AndroidCoreHardeningTest {
                     "bundleDir must be deleted after aborted publication (" + suffix + ")",
                     new File(new File(docs, "versions"), id).exists()
                 );
+                assertEquals(
+                    "Failed publication must not leave an in-memory PENDING row with no bundle files (" + suffix + ")",
+                    BundleStatus.ERROR,
+                    updater.getBundleInfo(id).getStatus()
+                );
             } finally {
                 releaseCommit.countDown();
                 publisherThread.join(5_000);
@@ -3237,6 +3247,64 @@ public class AndroidCoreHardeningTest {
                 errLockRelease.countDown();
                 errLockHolder.join(5_000);
             }
+
+            // 7. Even when deleteLock is uncontended, a deadline-bound caller must defer SharedPreferences.commit()
+            // off the waiter thread so stalled disk I/O cannot hold the caller past its deadline.
+            final CountDownLatch stalledCommitEntered = new CountDownLatch(1);
+            final CountDownLatch stalledCommitRelease = new CountDownLatch(1);
+            final SharedPreferences stallingPrefs = mock(SharedPreferences.class);
+            when(stallingPrefs.contains(anyString())).thenReturn(true);
+            when(stallingPrefs.getString(anyString(), anyString())).thenAnswer((inv) ->
+                new BundleInfo("stall00001", "1.0.0", BundleStatus.DOWNLOADING, new Date(), "").toString()
+            );
+            when(stallingPrefs.edit()).thenAnswer((inv) -> {
+                final SharedPreferences.Editor ed = mock(SharedPreferences.Editor.class);
+                when(ed.putString(anyString(), anyString())).thenReturn(ed);
+                when(ed.remove(anyString())).thenReturn(ed);
+                when(ed.commit()).thenAnswer((cInv) -> {
+                    stalledCommitEntered.countDown();
+                    stalledCommitRelease.await(10, TimeUnit.SECONDS);
+                    return true;
+                });
+                return ed;
+            });
+            final CapgoUpdater stallingUpdater = new CapgoUpdater(new Logger("test"));
+            stallingUpdater.appContext = appContext;
+            stallingUpdater.documentsDir = docs;
+            stallingUpdater.prefs = stallingPrefs;
+            stallingUpdater.editor = stallingPrefs.edit();
+            try {
+                final Thread deadlineCaller = new Thread(() ->
+                    stallingUpdater.markDownloadErrorUnlessDeleted("stall00001", "1.0.0", System.nanoTime() - 1L, false)
+                );
+                deadlineCaller.start();
+                deadlineCaller.join(2_000);
+                assertFalse(
+                    "Deadline-bound markDownloadErrorUnlessDeleted must defer commit() even when deleteLock is free",
+                    deadlineCaller.isAlive()
+                );
+                assertTrue(
+                    "Deferred persistence task must run commit() on background I/O executor",
+                    stalledCommitEntered.await(5, TimeUnit.SECONDS)
+                );
+            } finally {
+                stalledCommitRelease.countDown();
+                stallingUpdater.shutdown(false);
+            }
+
+            // 8. Unpublished failed-publication PENDING row is replaced with ERROR when allowOverwriteUnpublishedPending=true,
+            // while a published PENDING row stays protected when allowOverwriteUnpublishedPending=false and DELETED stays protected always.
+            final String pubPendingId = "pubpend001";
+            updater.saveBundleInfo(pubPendingId, new BundleInfo(pubPendingId, "1.0.0", BundleStatus.PENDING, new Date(), "abc"));
+            updater.markDownloadErrorUnlessDeleted(pubPendingId, "1.0.0", false);
+            assertEquals(BundleStatus.PENDING, updater.getBundleInfo(pubPendingId).getStatus());
+            updater.markDownloadErrorUnlessDeleted(pubPendingId, "1.0.0", true);
+            assertEquals(BundleStatus.ERROR, updater.getBundleInfo(pubPendingId).getStatus());
+
+            final String deletedId = "pubdel0001";
+            updater.saveBundleInfo(deletedId, new BundleInfo(deletedId, "1.0.0", BundleStatus.DELETED, new Date(), ""));
+            updater.markDownloadErrorUnlessDeleted(deletedId, "1.0.0", true);
+            assertEquals(BundleStatus.DELETED, updater.getBundleInfo(deletedId).getStatus());
         } finally {
             releaseLock.countDown();
             lockHolder.join(5_000);
