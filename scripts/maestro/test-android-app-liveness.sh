@@ -47,6 +47,10 @@ run_adb_command() {
     logcat)
       printf -- '--------- beginning of crash\r\nF libc    : Fatal signal 11 (SIGSEGV) in tid 4242 (Chrome_InProcGp)\r\n'
       ;;
+    *)
+      echo "unexpected fake adb command: $*" >&2
+      return 1
+      ;;
   esac
 }
 

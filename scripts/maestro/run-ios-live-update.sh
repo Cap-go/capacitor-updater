@@ -194,7 +194,8 @@ keep_xctest_runner_logs() {
 # Prints when Maestro's XCTest driver reached each startup step, counted from the xcodebuild start
 # (the log file name), so a driver that is not ready in time shows where it stopped.
 report_xctest_runner_startup() {
-  python3 - "$1" <<'PY' || true
+  local runner_log="$1"
+  python3 - "$runner_log" <<'PY' || true
 import datetime
 import pathlib
 import re
