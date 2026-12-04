@@ -910,12 +910,18 @@ jobs:
         uses: actions/checkout@v7
         with:
           persist-credentials: false
-      # Boot the simulator, install Maestro and start its XCTest driver while the artifacts download.
+      # Boot the simulator and start the Maestro XCTest driver while Maestro and the artifacts download.
       - name: Start iOS simulator and Maestro driver in background
         env:
-          GH_TOKEN: ${{ github.token }}
           MAESTRO_DRIVER_STARTUP_TIMEOUT: '120000'
         run: ./scripts/maestro/ios-ci-bootstrap.sh start
+      # A cache restore is one tar extract; a fresh zip install was too slow next to the booting simulator.
+      - name: Setup Maestro
+        uses: ./.github/actions/setup-maestro
+        with:
+          maestro-version: ${{ env.MAESTRO_VERSION }}
+      - name: Start Maestro driver once the simulator is booted
+        run: ./scripts/maestro/ios-ci-bootstrap.sh maestro-ready
       - name: Download iOS app and web assets
         uses: actions/download-artifact@v8
         with:
@@ -970,12 +976,18 @@ jobs:
         uses: actions/checkout@v7
         with:
           persist-credentials: false
-      # Boot the simulator, install Maestro and start its XCTest driver while the artifacts download.
+      # Boot the simulator and start the Maestro XCTest driver while Maestro and the artifacts download.
       - name: Start iOS simulator and Maestro driver in background
         env:
-          GH_TOKEN: ${{ github.token }}
           MAESTRO_DRIVER_STARTUP_TIMEOUT: '120000'
         run: ./scripts/maestro/ios-ci-bootstrap.sh start
+      # A cache restore is one tar extract; a fresh zip install was too slow next to the booting simulator.
+      - name: Setup Maestro
+        uses: ./.github/actions/setup-maestro
+        with:
+          maestro-version: ${{ env.MAESTRO_VERSION }}
+      - name: Start Maestro driver once the simulator is booted
+        run: ./scripts/maestro/ios-ci-bootstrap.sh maestro-ready
       - name: Download iOS app and web assets
         uses: actions/download-artifact@v8
         with:
@@ -1119,12 +1131,18 @@ jobs:
         uses: actions/checkout@v7
         with:
           persist-credentials: false
-      # Boot the simulator, install Maestro and start its XCTest driver while the artifacts download.
+      # Boot the simulator and start the Maestro XCTest driver while Maestro and the artifacts download.
       - name: Start iOS simulator and Maestro driver in background
         env:
-          GH_TOKEN: ${{ github.token }}
           MAESTRO_DRIVER_STARTUP_TIMEOUT: '120000'
         run: ./scripts/maestro/ios-ci-bootstrap.sh start
+      # A cache restore is one tar extract; a fresh zip install was too slow next to the booting simulator.
+      - name: Setup Maestro
+        uses: ./.github/actions/setup-maestro
+        with:
+          maestro-version: ${{ env.MAESTRO_VERSION }}
+      - name: Start Maestro driver once the simulator is booted
+        run: ./scripts/maestro/ios-ci-bootstrap.sh maestro-ready
       - name: Download iOS apps and web assets
         uses: actions/download-artifact@v8
         with:

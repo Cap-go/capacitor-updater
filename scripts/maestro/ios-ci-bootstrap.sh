@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# Boots the iOS simulator, installs Maestro and starts its XCTest driver in the background, so CI
-# overlaps that work with the artifact download. The flows then reuse the running driver
-# (`--no-reinstall-driver`) instead of paying a cold driver start inside the 10 minute job cap.
+# Boots the iOS simulator and starts the Maestro XCTest driver in the background, so CI overlaps
+# that work with the Maestro cache restore and the artifact download. The flows then reuse the
+# running driver (`--no-reinstall-driver`) instead of paying a cold driver start inside the
+# 10 minute job cap.
 #
 #   ios-ci-bootstrap.sh start            Pick the simulator and start the background bootstrap.
+#   ios-ci-bootstrap.sh maestro-ready    Tell the bootstrap that Maestro is installed.
 #   ios-ci-bootstrap.sh wait [seconds]   Wait until the bootstrap finishes (default 300s).
 set -Eeuo pipefail
 
@@ -17,10 +19,12 @@ STATUS_FILE="$STATE_DIR/status"
 STAGE_FILE="$STATE_DIR/stage"
 PID_FILE="$STATE_DIR/pid"
 LOG_FILE="$STATE_DIR/bootstrap.log"
+MAESTRO_READY_FILE="$STATE_DIR/maestro-ready"
 PREWARM_FLOW="$ROOT_DIR/.maestro/ios/prewarm-driver.yaml"
 MAESTRO_BIN_DIR="$HOME/.maestro/bin"
 BOOT_TIMEOUT_SECONDS="${CAPGO_MAESTRO_IOS_BOOTSTRAP_BOOT_SECONDS:-240}"
-INSTALL_TIMEOUT_SECONDS="${CAPGO_MAESTRO_IOS_BOOTSTRAP_INSTALL_SECONDS:-240}"
+# Maestro comes from the cached setup-maestro step; this only bounds the background wait for it.
+INSTALL_TIMEOUT_SECONDS="${CAPGO_MAESTRO_IOS_BOOTSTRAP_INSTALL_SECONDS:-300}"
 DRIVER_TIMEOUT_SECONDS="${CAPGO_MAESTRO_IOS_BOOTSTRAP_DRIVER_SECONDS:-300}"
 
 run_with_timeout() {
@@ -64,29 +68,23 @@ run_bootstrap() {
   unset GITHUB_PATH GITHUB_ENV
   trap 'echo "failed:$CURRENT_STAGE" > "$STATUS_FILE.tmp" && mv "$STATUS_FILE.tmp" "$STATUS_FILE"' ERR
 
-  # The Maestro install does not need the simulator, so it runs while the simulator boots.
-  local install_log="$STATE_DIR/maestro-install.log"
-  local install_pid=""
-  local install_started="$SECONDS"
-  (
-    trap - ERR
-    run_with_timeout "$INSTALL_TIMEOUT_SECONDS" "$ROOT_DIR/scripts/ci/install-maestro.sh"
-  ) > "$install_log" 2>&1 &
-  install_pid=$!
-
   stage_started "simulator boot"
   xcrun simctl boot "$simulator_id" >/dev/null 2>&1 || true
   run_with_timeout "$BOOT_TIMEOUT_SECONDS" xcrun simctl bootstatus "$simulator_id" -b >/dev/null
   "$ROOT_DIR/scripts/maestro/disable-device-animations.sh" ios "$simulator_id"
   stage_done
 
+  # The foreground setup-maestro step restores Maestro from the cache while the simulator boots.
   stage_started "maestro install"
-  if ! wait "$install_pid"; then
-    cat "$install_log"
-    false
-  fi
-  cat "$install_log"
-  echo "[bootstrap] maestro install: finished $((SECONDS - install_started))s after it started in parallel"
+  local waited=0
+  until [[ -f "$MAESTRO_READY_FILE" ]]; do
+    if ((waited >= INSTALL_TIMEOUT_SECONDS)); then
+      echo "Maestro was not installed within ${INSTALL_TIMEOUT_SECONDS}s."
+      false
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
   stage_done
 
   stage_started "maestro driver"
@@ -175,11 +173,15 @@ case "${1:-}" in
   run)
     run_bootstrap "$2"
     ;;
+  maestro-ready)
+    test -x "$MAESTRO_BIN_DIR/maestro"
+    touch "$MAESTRO_READY_FILE"
+    ;;
   wait)
     wait_for_bootstrap "${2:-300}"
     ;;
   *)
-    echo "Usage: $0 start | wait [seconds]" >&2
+    echo "Usage: $0 start | maestro-ready | wait [seconds]" >&2
     exit 64
     ;;
 esac
