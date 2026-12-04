@@ -35,9 +35,10 @@ appId: app.capgo.updater
       # Select the summary by its text: WKWebView does not expose HTML ids to XCUITest, so an id selector never matches.
       # The copied text keeps the WebView's line wraps (selectors match them as spaces), and how the wrap is encoded in
       # the copied text varies, so extract across any non-word separator and do not require one after the token.
+      # When no token is found, the error carries the copied text so a CI failure shows what Maestro read.
       - copyTextFrom:
           text: '.*Web session: [a-f0-9]{32} .*'
-      - evalScript: '${output.webSession = /Web session:\W*([a-f0-9]{32})(?![a-f0-9])/.exec(maestro.copiedText)[1]}'
+      - evalScript: '${output.webSession = (function (m) { if (!m) { throw new Error("No web session token in the copied text: " + JSON.stringify(maestro.copiedText)); } return m[1]; })(/Web session:\W*([a-f0-9]{32})(?![a-f0-9])/.exec(maestro.copiedText))}'
       - pressKey: Home
       - launchApp:
           stopApp: false
@@ -52,7 +53,7 @@ appId: app.capgo.updater
 # so a matching token can only come from the same WebView (and process).
 - copyTextFrom:
     text: '.*Web session: [a-f0-9]{32} .*'
-- evalScript: '${output.webSession = /Web session:\W*([a-f0-9]{32})(?![a-f0-9])/.exec(maestro.copiedText)[1]}'
+- evalScript: '${output.webSession = (function (m) { if (!m) { throw new Error("No web session token in the copied text: " + JSON.stringify(maestro.copiedText)); } return m[1]; })(/Web session:\W*([a-f0-9]{32})(?![a-f0-9])/.exec(maestro.copiedText))}'
 - stopApp
 - launchApp
 - extendedWaitUntil:

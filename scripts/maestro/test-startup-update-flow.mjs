@@ -165,12 +165,16 @@ function exercise(
       if (!state.startsWith('applied')) state = afterRetry;
     }
   }
-  /** Interpret the one supported form instead of executing flow text: output.<name> = /<regex>/.exec(...)[1]. */
+  /**
+   * Interpret the one supported form instead of executing flow text: output.<name> = the first group of
+   * /<regex>/.exec(maestro.copiedText), through a function that throws (failing the flow) when it does not match.
+   */
   function evalScript(value) {
-    const parts = /^\$\{output\.(\w+) = \/(.+)\/\.exec\(maestro\.copiedText\)\[1\]\}$/.exec(value);
+    const parts =
+      /^\$\{output\.(\w+) = \(function \(m\) \{ if \(!m\) \{ throw new Error\("[^"]*" \+ JSON\.stringify\(maestro\.copiedText\)\); \} return m\[1\]; \}\)\(\/(.+)\/\.exec\(maestro\.copiedText\)\)\}$/.exec(value);
     assert.ok(parts, `Unsupported evalScript: ${value}`);
     const match = new RegExp(parts[2]).exec(copiedText);
-    // Maestro's script fails on a null match, which fails the flow.
+    // The script throws on a null match, which fails the flow.
     assert.ok(match, `Unmatched state: ${state} (evalScript found no match)`);
     output[parts[1]] = match[1];
   }
