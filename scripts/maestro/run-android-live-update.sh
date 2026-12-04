@@ -422,7 +422,7 @@ wait_for_ui_state_with_timeout() {
       scroll_page_down || break 2
     done
 
-    if [[ "$UI_WAIT_RETURN_ON_APP_EXIT" == "1" ]] && android_app_exited; then
+    if [[ "${UI_WAIT_RETURN_ON_APP_EXIT:-0}" == "1" ]] && android_app_exited; then
       print_android_app_crash_log "$description"
       return 3
     fi
