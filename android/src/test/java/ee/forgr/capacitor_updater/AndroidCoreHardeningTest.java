@@ -2251,20 +2251,26 @@ public class AndroidCoreHardeningTest {
         updater.prefs = RuntimeEnvironment.getApplication().getSharedPreferences("post-pub-prefs", Context.MODE_PRIVATE);
         updater.prefs.edit().clear().commit();
         updater.editor = updater.prefs.edit();
+        updater.CAP_SERVER_PATH = "serverBasePath";
 
+        // setNext = true: even when both notifyDownload(100) and notifyListeners("updateAvailable") throw,
+        // bundleDir must stay intact, PENDING must be preserved, and setNext must still queue & notify nextBundleReady.
         String id = "postpub001";
         updater.saveBundleInfo(id, new BundleInfo(id, "7.0.0", BundleStatus.DOWNLOADING, new Date(), ""));
         File zipFile = new File(docs, "postpub.zip");
         writeSimpleZip(zipFile, "index.html", "published-bundle");
         String checksum = CryptoCipher.calcChecksum(zipFile);
 
+        doThrow(new RuntimeException("progress boom"))
+            .when(updater)
+            .notifyDownload(org.mockito.ArgumentMatchers.eq(id), org.mockito.ArgumentMatchers.eq(100));
         doThrow(new RuntimeException("listener boom"))
             .when(updater)
             .notifyListeners(org.mockito.ArgumentMatchers.eq("updateAvailable"), org.mockito.ArgumentMatchers.anyMap());
 
         assertTrue(
             "Notification failure after publication must not roll back or fail finishDownload",
-            updater.finishDownload(id, "postpub.zip", "7.0.0", "", checksum, false, false)
+            updater.finishDownload(id, "postpub.zip", "7.0.0", "", checksum, true, false)
         );
         assertEquals(BundleStatus.PENDING, updater.getBundleInfo(id).getStatus());
         assertTrue(
@@ -2272,6 +2278,26 @@ public class AndroidCoreHardeningTest {
             new File(new File(new File(docs, "versions"), id), "index.html").isFile()
         );
         assertFalse("Downloaded archive should still be cleaned up", zipFile.exists());
+        BundleInfo queuedNext = updater.getNextBundle();
+        assertNotNull("setNext must still queue the bundle even when notifications throw", queuedNext);
+        assertEquals(id, queuedNext.getId());
+        verify(updater, times(1)).nextBundleReady(any(BundleInfo.class));
+
+        // Also verify directUpdate = true settlement still runs when notifications throw
+        String directId = "postpub002";
+        updater.directUpdate = true;
+        updater.saveBundleInfo(directId, new BundleInfo(directId, "7.1.0", BundleStatus.DOWNLOADING, new Date(), ""));
+        File directZip = new File(docs, "postpub-direct.zip");
+        writeSimpleZip(directZip, "index.html", "published-direct-bundle");
+        String directChecksum = CryptoCipher.calcChecksum(directZip);
+        doThrow(new RuntimeException("progress boom"))
+            .when(updater)
+            .notifyDownload(org.mockito.ArgumentMatchers.eq(directId), org.mockito.ArgumentMatchers.eq(100));
+
+        assertTrue(updater.finishDownload(directId, "postpub-direct.zip", "7.1.0", "", directChecksum, true, false));
+        assertEquals(BundleStatus.PENDING, updater.getBundleInfo(directId).getStatus());
+        assertTrue(new File(new File(new File(docs, "versions"), directId), "index.html").isFile());
+        verify(updater, times(1)).directUpdateFinish(any(BundleInfo.class));
         updater.shutdown(false);
     }
 
@@ -2339,6 +2365,101 @@ public class AndroidCoreHardeningTest {
         String[] leftovers = dir.list();
         assertNotNull(leftovers);
         assertEquals("Temp files must be cleaned up on stop", 0, leftovers.length);
+    }
+
+    @Test
+    public void interruptedManifestWaitWithActiveTaskPastGraceTimeoutPreservesStaging() throws Exception {
+        DownloadService.setHttpsOnly(false);
+        DownloadService.setLogger(new Logger("test"));
+        File docs = temporary.newFolder("docs-stuck-task");
+        String id = "stuck00001";
+        String dest = "capgo_manifest_stuck01";
+        File stagingDir = new File(docs, dest);
+
+        CountDownLatch taskEntered = new CountDownLatch(1);
+        CountDownLatch releaseStuckTask = new CountDownLatch(1);
+        android.content.res.AssetManager mockAssets = mock(android.content.res.AssetManager.class);
+        when(mockAssets.open(DownloadService.BUILTIN_HASHES_ASSET)).thenThrow(new IOException("no hashes"));
+        when(mockAssets.open("public/index.html")).thenReturn(
+            new InputStream() {
+                @Override
+                public int read() {
+                    return read(new byte[1], 0, 1);
+                }
+
+                @Override
+                public int read(byte[] b, int off, int len) {
+                    taskEntered.countDown();
+                    // Simulate a task that remains active past the shutdown grace period
+                    long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                    while (releaseStuckTask.getCount() > 0 && System.nanoTime() < end) {
+                        try {
+                            releaseStuckTask.await(20, TimeUnit.MILLISECONDS);
+                        } catch (InterruptedException ignored) {
+                            // Deliberately ignore interrupt to simulate an uninterruptible blocking call
+                        }
+                    }
+                    return -1;
+                }
+            }
+        );
+
+        Context baseContext = RuntimeEnvironment.getApplication();
+        Context wrappedContext = spy(baseContext);
+        when(wrappedContext.getAssets()).thenReturn(mockAssets);
+        when(wrappedContext.getApplicationContext()).thenReturn(wrappedContext);
+
+        JSONArray manifest = new JSONArray(
+            "[{\"file_name\":\"index.html\",\"file_hash\":\"" + "a".repeat(64) + "\",\"download_url\":\"http://127.0.0.1:1/index.html\"}]"
+        );
+        DataManager.getInstance().setManifest(id, manifest);
+
+        WorkerParameters params = mock(WorkerParameters.class);
+        when(params.getId()).thenReturn(UUID.randomUUID());
+        when(params.getProgressUpdater()).thenReturn(mock(androidx.work.ProgressUpdater.class));
+        when(params.getInputData()).thenReturn(
+            new Data.Builder()
+                .putString(DownloadService.ID, id)
+                .putString(DownloadService.DOCDIR, docs.getAbsolutePath())
+                .putString(DownloadService.FILEDEST, dest)
+                .putString(DownloadService.VERSION, "8.0.0")
+                .putString(DownloadService.SESSIONKEY, "")
+                .putString(DownloadService.CHECKSUM, "")
+                .putString(DownloadService.PUBLIC_KEY, "")
+                .putBoolean(DownloadService.IS_MANIFEST, true)
+                .putBoolean(DownloadService.HTTP3, false)
+                .build()
+        );
+
+        DownloadService worker = new DownloadService(wrappedContext, params);
+        worker.manifestShutdownGraceTimeoutMs = 50L;
+
+        AtomicReference<androidx.work.ListenableWorker.Result> workResultRef = new AtomicReference<>();
+        CountDownLatch workerDone = new CountDownLatch(1);
+        Thread workerThread = new Thread(() -> {
+            try {
+                workResultRef.set(worker.doWork());
+            } finally {
+                workerDone.countDown();
+            }
+        });
+        try {
+            workerThread.start();
+            assertTrue("Manifest worker task must enter blocking read", taskEntered.await(5, TimeUnit.SECONDS));
+
+            // Interrupt workerThread while blocked in future.get() and while task stays active past 50ms grace timeout
+            workerThread.interrupt();
+            assertTrue("doWork() must return once shutdown grace timeout elapses", workerDone.await(5, TimeUnit.SECONDS));
+            assertNotNull(workResultRef.get());
+            assertEquals(androidx.work.ListenableWorker.Result.Failure.class, workResultRef.get().getClass());
+            assertTrue(
+                "Staging folder must NOT be deleted while a worker task is still active past shutdown timeout",
+                stagingDir.isDirectory()
+            );
+        } finally {
+            releaseStuckTask.countDown();
+            workerThread.join(5_000);
+        }
     }
 
     @Test

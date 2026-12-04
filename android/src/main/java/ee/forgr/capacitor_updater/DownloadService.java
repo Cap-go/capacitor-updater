@@ -375,6 +375,7 @@ public class DownloadService extends Worker {
 
     private int lastProgressPercent = -1;
     private volatile Set<Call> activeCalls = ConcurrentHashMap.newKeySet();
+    long manifestShutdownGraceTimeoutMs = 10_000L;
 
     public DownloadService(@NonNull Context context, @NonNull WorkerParameters params) {
         super(context, params);
@@ -1158,6 +1159,7 @@ public class DownloadService extends Worker {
         final AtomicLong failedFiles = new AtomicLong(0);
         final Map<String, String> summary = new HashMap<>();
         summary.put("attempt_id", id);
+        boolean executorTerminated = true;
         try {
             if (logger != null) {
                 logger.debug("handleManifestDownload");
@@ -1324,7 +1326,6 @@ public class DownloadService extends Worker {
             final BooleanSupplier shouldStop = () -> isStopped() || runCancelled.get();
             ExecutorService executor = Executors.newFixedThreadPool(Math.min(maxConcurrent, Math.max(1, totalFiles)));
             List<Future<?>> futures = new ArrayList<>();
-            boolean executorTerminated = true;
             try {
                 for (final ManifestDownloadTask task : tasks) {
                     if (shouldStop.getAsBoolean() || hasError.get()) {
@@ -1408,14 +1409,14 @@ public class DownloadService extends Worker {
                     runCancelled.set(true);
                     cancelActiveCalls();
                     executor.shutdownNow();
-                    executorTerminated = awaitExecutorTermination(executor, 10_000L);
+                    executorTerminated = awaitExecutorTermination(executor, manifestShutdownGraceTimeoutMs);
                 }
             } finally {
                 if (!executor.isTerminated()) {
                     runCancelled.set(true);
                     cancelActiveCalls();
                     executor.shutdownNow();
-                    executorTerminated = awaitExecutorTermination(executor, 10_000L);
+                    executorTerminated = awaitExecutorTermination(executor, manifestShutdownGraceTimeoutMs);
                 }
             }
 
@@ -1462,6 +1463,9 @@ public class DownloadService extends Worker {
                 sendStatsAsync("download_manifest_file_fail", version, summary);
             }
             if (logger != null) logger.error("Error in handleManifestDownload " + e.getMessage());
+            if (!executorTerminated) {
+                throw new IncompleteShutdownException("Manifest download tasks did not terminate within shutdown grace period", e);
+            }
             throw new RuntimeException(e.getLocalizedMessage(), e);
         }
     }

@@ -2921,19 +2921,26 @@ public class CapgoUpdater {
             safeDelete(downloaded);
         }
         // Post-publication notifications and scheduling: bundleDir and PENDING status are already committed,
-        // so failures here must never delete bundleDir or roll back publication.
+        // so notification failures must never delete bundleDir, roll back publication, or skip install settlement.
         try {
             this.notifyDownload(id, 100);
-
+        } catch (Exception | OutOfMemoryError e) {
+            logger.error("Failed to notify download completion: " + e.getMessage());
+        }
+        try {
             final Map<String, Object> ret = new HashMap<>();
             ret.put("bundle", InternalUtils.mapToJSObject(next.toJSONMap()));
             logger.info("updateAvailable: " + ret);
             CapgoUpdater.this.notifyListeners("updateAvailable", ret);
-            logger.info("setNext: " + setNext);
-            if (setNext) {
-                if (finalization != null && finalization.cancelled) {
-                    return false;
-                }
+        } catch (Exception | OutOfMemoryError e) {
+            logger.error("Failed to emit updateAvailable notification: " + e.getMessage());
+        }
+        logger.info("setNext: " + setNext);
+        if (setNext) {
+            if (finalization != null && finalization.cancelled) {
+                return false;
+            }
+            try {
                 if (downloadContext != null) {
                     this.completeBackgroundDownload(version, downloadContext, () -> this.directUpdateFinish(next, downloadContext));
                 } else {
@@ -2953,9 +2960,9 @@ public class CapgoUpdater {
                         }
                     });
                 }
+            } catch (Exception | OutOfMemoryError e) {
+                logger.error("Failed during post-publication install settlement: " + e.getMessage());
             }
-        } catch (Exception | OutOfMemoryError e) {
-            logger.error("Failed during post-publication download notification: " + e.getMessage());
         }
         return true;
     }
