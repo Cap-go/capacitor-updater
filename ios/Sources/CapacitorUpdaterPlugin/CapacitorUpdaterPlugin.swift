@@ -2400,6 +2400,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 do {
                     try self.implementation.requireVersionNotBelowBuiltin(next.getVersionName())
                 } catch {
+                    self.nextBundleLock.unlock()
                     call.reject(error.localizedDescription, "VERSION_BELOW_NATIVE", error)
                     return
                 }

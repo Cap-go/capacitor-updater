@@ -48,7 +48,7 @@ final class CliCryptoFixtureTests: XCTestCase {
 
     private static let fixtureFolders = ["native-contract-tests/cli", "native-contract-tests/cli-fresh"]
 
-    private static func fixtureDirectories() throws -> [URL] {
+    static func fixtureDirectories() throws -> [URL] {
         let fileManager = FileManager.default
         for start in [URL(fileURLWithPath: fileManager.currentDirectoryPath), URL(fileURLWithPath: #filePath)] {
             var current = start
