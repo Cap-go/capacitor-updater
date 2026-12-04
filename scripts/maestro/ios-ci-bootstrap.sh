@@ -95,9 +95,14 @@ trim_simulator_daemons() {
 
   # `launchctl` only reaches launchd_sim as its own `simctl spawn`, so each label is one spawn; they
   # run in parallel and each is capped, so a slow spawn cannot hold the boot stage.
+  # A label missing from this runtime makes its bootout fail; each background subshell drops the
+  # inherited ERR trap so that failure cannot mark the whole boot stage as failed.
   for label in "${TRIMMED_SIMULATOR_DAEMONS[@]}"; do
-    run_with_timeout "$DAEMON_BOOTOUT_TIMEOUT_SECONDS" \
-      xcrun simctl spawn "$simulator_id" launchctl bootout "system/$label" >/dev/null 2>&1 &
+    (
+      trap - ERR
+      run_with_timeout "$DAEMON_BOOTOUT_TIMEOUT_SECONDS" \
+        xcrun simctl spawn "$simulator_id" launchctl bootout "system/$label" >/dev/null 2>&1
+    ) &
     pids+=("$!")
   done
   for pid in "${pids[@]}"; do
