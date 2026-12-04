@@ -4,7 +4,7 @@
 # running driver (`--no-reinstall-driver`) instead of paying a cold driver start inside the
 # 10 minute job cap.
 #
-#   ios-ci-bootstrap.sh start            Pick the simulator and start the background bootstrap.
+#   ios-ci-bootstrap.sh start            Start the background bootstrap (it also picks the simulator).
 #   ios-ci-bootstrap.sh maestro-ready    Tell the bootstrap that Maestro is installed.
 #   ios-ci-bootstrap.sh wait [seconds]   Wait until the bootstrap finishes (default 300s).
 #   ios-ci-bootstrap.sh wait-boot [secs] Wait only until the simulator has booted. The app install and
@@ -24,6 +24,7 @@ STAGE_FILE="$STATE_DIR/stage"
 PID_FILE="$STATE_DIR/pid"
 LOG_FILE="$STATE_DIR/bootstrap.log"
 MAESTRO_READY_FILE="$STATE_DIR/maestro-ready"
+SIMULATOR_ID_FILE="$STATE_DIR/simulator-id"
 PREWARM_FLOW="$ROOT_DIR/.maestro/ios/prewarm-driver.yaml"
 MAESTRO_BIN_DIR="$HOME/.maestro/bin"
 BOOT_TIMEOUT_SECONDS="${CAPGO_MAESTRO_IOS_BOOTSTRAP_BOOT_SECONDS:-240}"
@@ -65,12 +66,21 @@ stage_done() {
 }
 
 run_bootstrap() {
-  local simulator_id="$1"
+  local simulator_id=""
   CURRENT_STAGE="setup"
 
   # A background writer must not race the runner's step-file processing.
   unset GITHUB_PATH GITHUB_ENV
   trap 'echo "failed:$CURRENT_STAGE" > "$STATUS_FILE.tmp" && mv "$STATUS_FILE.tmp" "$STATUS_FILE"' ERR
+
+  # Selecting (or creating) the simulator takes 40-90s on slow runners; doing it here lets the
+  # foreground Maestro cache restore start right after checkout.
+  stage_started "simulator select"
+  simulator_id="$("$ROOT_DIR/scripts/maestro/select-ios-simulator.sh")"
+  echo "$simulator_id" > "$SIMULATOR_ID_FILE.tmp"
+  mv "$SIMULATOR_ID_FILE.tmp" "$SIMULATOR_ID_FILE"
+  echo "Selected iOS simulator: $simulator_id"
+  stage_done
 
   stage_started "simulator boot"
   xcrun simctl boot "$simulator_id" >/dev/null 2>&1 || true
@@ -106,20 +116,13 @@ run_bootstrap() {
 }
 
 start_bootstrap() {
-  local simulator_id=""
-
   rm -rf "$STATE_DIR"
   mkdir -p "$STATE_DIR"
-  simulator_id="$("$ROOT_DIR/scripts/maestro/select-ios-simulator.sh")"
-  echo "Selected iOS simulator: $simulator_id"
-  if [[ -n "${GITHUB_ENV:-}" ]]; then
-    echo "CAPGO_MAESTRO_IOS_SIMULATOR_ID=$simulator_id" >> "$GITHUB_ENV"
-  fi
   if [[ -n "${GITHUB_PATH:-}" ]]; then
     echo "$MAESTRO_BIN_DIR" >> "$GITHUB_PATH"
   fi
 
-  nohup bash "${BASH_SOURCE[0]}" run "$simulator_id" > "$LOG_FILE" 2>&1 < /dev/null &
+  nohup bash "${BASH_SOURCE[0]}" run > "$LOG_FILE" 2>&1 < /dev/null &
   echo "$!" > "$PID_FILE"
   echo "Started iOS Maestro bootstrap in the background (pid $!, log $LOG_FILE)."
 }
@@ -155,6 +158,7 @@ wait_for_bootstrap() {
 
   status="$(cat "$STATUS_FILE")"
   cat "$LOG_FILE" || true
+  export_simulator_id
   echo "iOS Maestro bootstrap finished after waiting $((SECONDS - started))s: $status"
   if [[ ( "$status" == "ok" || "$status" == "failed:maestro driver" ) && -n "${GITHUB_ENV:-}" ]]; then
     echo "CAPGO_MAESTRO_IOS_BOOTSTRAPPED=1" >> "$GITHUB_ENV"
@@ -168,6 +172,13 @@ wait_for_bootstrap() {
     return 0
   fi
   return 1
+}
+
+# Later steps and scripts read the simulator the background bootstrap selected.
+export_simulator_id() {
+  if [[ -s "$SIMULATOR_ID_FILE" && -n "${GITHUB_ENV:-}" ]]; then
+    echo "CAPGO_MAESTRO_IOS_SIMULATOR_ID=$(cat "$SIMULATOR_ID_FILE")" >> "$GITHUB_ENV"
+  fi
 }
 
 wait_for_simulator_boot() {
@@ -199,6 +210,7 @@ wait_for_simulator_boot() {
   done
 
   cat "$LOG_FILE" || true
+  export_simulator_id
   echo "iOS simulator booted after waiting $((SECONDS - started))s; the Maestro driver keeps starting in the background."
   if [[ -n "${GITHUB_ENV:-}" ]]; then
     echo "CAPGO_MAESTRO_IOS_BOOTSTRAPPED=1" >> "$GITHUB_ENV"
@@ -211,7 +223,7 @@ case "${1:-}" in
     start_bootstrap
     ;;
   run)
-    run_bootstrap "$2"
+    run_bootstrap
     ;;
   maestro-ready)
     test -x "$MAESTRO_BIN_DIR/maestro"
