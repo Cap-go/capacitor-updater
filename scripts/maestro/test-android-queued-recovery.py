@@ -494,7 +494,7 @@ echo "TRACE $result $SECONDS"
             'wait_for_example_app_ui', 'wait_for_package_manager', 'launch_android_app',
             'ensure_android_device', 'restart_adb_server',
             'configure_server_routing', 'force_kill_app', 'cold_launch_app',
-            'relaunch_android_app', 'background_and_resume_app',
+            'settle_after_ready', 'relaunch_android_app', 'background_and_resume_app',
         ]
         script = '\n'.join([HARNESS, budget_functions(), *(shell_function(n) for n in functions), fixtures])
         with tempfile.TemporaryDirectory() as directory:
@@ -555,6 +555,11 @@ echo "TRACE $result $SECONDS"
         self.assertNotEqual(result, 0)
         self.assertEqual(elapsed, 10)
         self.assertIn('monkey', operations[-1])
+
+    def test_ready_relaunch_leaves_last_safe_second_for_activation_check(self):
+        result, elapsed, operations = self.run_lifecycle_case(deadline=5)
+        self.assertEqual((result, elapsed), (0, 3))
+        self.assertFalse(any(line.endswith('sleep 2') for line in operations))
 
     def test_normal_lifecycle_path_is_preserved_with_sufficient_time(self):
         """Both ordinary and deadline-bound launches keep HOME, settle, routing, launch, and readiness."""

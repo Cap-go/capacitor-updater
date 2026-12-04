@@ -1341,6 +1341,15 @@ launch_android_app() {
   return 1
 }
 
+# Once the app is ready, reserve time for the caller to verify the active release.
+settle_after_ready() {
+  if ((android_recovery_deadline > 0 && android_recovery_deadline - SECONDS <= 3)); then
+    remaining_operation_seconds 0 >/dev/null
+    return
+  fi
+  sleep_with_deadline 2
+}
+
 # Relaunch and wait for readiness; shared-deadline recovery never re-enters unbounded device preparation.
 relaunch_android_app() {
   local android_recovery_deadline="${1:-${android_recovery_deadline:-0}}"
@@ -1354,8 +1363,8 @@ relaunch_android_app() {
   remaining_operation_seconds 0 >/dev/null || return 1
 
   if launch_android_app && wait_for_example_app_ui; then
-    sleep_with_deadline 2 || return 1
-    return 0
+    settle_after_ready
+    return
   fi
 
   remaining_operation_seconds 0 >/dev/null || return 1
@@ -1364,8 +1373,8 @@ relaunch_android_app() {
     wait_for_package_manager || return 1
     launch_android_app || return 1
     wait_for_example_app_ui || return 1
-    sleep_with_deadline 2 || return 1
-    return 0
+    settle_after_ready
+    return
   fi
   echo "Android relaunch failed; re-preparing the device before retrying." >&2
   prepare_device_for_maestro

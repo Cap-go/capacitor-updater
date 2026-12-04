@@ -320,7 +320,7 @@ These modes apply the update while the user is waiting. Upload with `--delta` so
 npx @capgo/cli@latest bundle upload --delta
 ```
 
-They also require `@capacitor/splash-screen` and `autoSplashscreen: true` with `SplashScreen.launchAutoHide: false`. See [Update Behavior](https://capgo.app/docs/live-updates/update-behavior/).
+We recommend showing a splash screen while an instant update applies. To enable automatic splash handling, install `@capacitor/splash-screen`, set `autoSplashscreen: true`, and set `SplashScreen.launchAutoHide: false`. See [Update Behavior](https://capgo.app/docs/live-updates/update-behavior/).
 
 On iOS, use at least `@capgo/capacitor-updater@8.51.22`. The same fix is in the LTS lines from `7.51.21`, `6.51.21`, and `5.51.21`. The Capacitor 4 line (`@lts-v4`) never shipped `autoSplashscreen`, so this rejection does not apply there.
 
