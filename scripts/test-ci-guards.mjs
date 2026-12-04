@@ -170,27 +170,30 @@ try {
     `wiring: expected missing .library error for commented products, got: ${commentedLibRes.stderr}`,
   );
 
-  // 7c. String literals containing ".library(" or fake .library(...) must not satisfy validation
+  // 7c. String and regex literals containing ".library(" or fake .library(...) must not satisfy validation
   writeFile(
     path.join(missingLibDir, 'Package.swift'),
     [
       'let note = #".library("#',
+      'let regex = #/.library(/#',
       'let fake = ".library(name: \\"TestPlugin\\", targets: [\\"TestPlugin\\"])"',
       'let package = Package(name: "TestPlugin", products: [])',
       '',
     ].join('\n'),
   );
   const stringLibRes = runNode(wiringScript, ['--dir', missingLibDir]);
-  assert(stringLibRes.status !== 0, 'wiring: must fail when .library( only appears in string literals');
+  assert(stringLibRes.status !== 0, 'wiring: must fail when .library( only appears in string/regex literals');
   assert(
     stringLibRes.stderr.includes('SPM: missing .library(name: "...") product in Package.swift'),
-    `wiring: expected missing .library error for string-only .library, got: ${stringLibRes.stderr}`,
+    `wiring: expected missing .library error for string/regex-only .library, got: ${stringLibRes.stderr}`,
   );
 
-  // 8. Adding matching .library(name: "TestPlugin") makes it pass (including multiline strings and string interpolation)
+  // 8. Adding matching .library(name: "TestPlugin") makes it pass (including regex, multiline strings, and interpolation)
   writeFile(
     path.join(missingLibDir, 'Package.swift'),
     [
+      'let pattern = #/"/#',
+      'let barePattern = /"/',
       'let escaped = "hello \\" /* not a comment"',
       'let interpolated = "\\("/*")"',
       'let rawInterpolated = #"prefix \\#("/*") suffix"#',
@@ -205,7 +208,7 @@ try {
   const validWiringRes = runNode(wiringScript, ['--dir', missingLibDir]);
   assert(validWiringRes.status === 0, `wiring: valid plugin must pass, stderr=${validWiringRes.stderr}`);
 
-  // 8b. A .library product whose name uses a Swift constant must not be rejected as missing
+  // 8b. A .library product whose name uses a Swift constant or escaped literal must not be rejected as mismatched
   writeFile(
     path.join(missingLibDir, 'Package.swift'),
     'let productName = "TestPlugin"\nlet package = Package(name: "TestPlugin", products: [.library(name: productName, targets: ["TestPlugin"])])\n',
@@ -214,6 +217,16 @@ try {
   assert(
     constantLibWiringRes.status === 0,
     `wiring: .library with Swift constant name must pass, stderr=${constantLibWiringRes.stderr}`,
+  );
+
+  writeFile(
+    path.join(missingLibDir, 'Package.swift'),
+    'let package = Package(name: "TestPlugin", products: [.library(name: #"Test\\#u{50}lugin"#, targets: ["TestPlugin"])])\n',
+  );
+  const escapedLibWiringRes = runNode(wiringScript, ['--dir', missingLibDir]);
+  assert(
+    escapedLibWiringRes.status === 0,
+    `wiring: .library with escaped Swift literal name must remain unresolved and pass, stderr=${escapedLibWiringRes.stderr}`,
   );
 
   // ---------------- check-ios-test-shards.mjs ----------------

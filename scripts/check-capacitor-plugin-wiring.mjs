@@ -208,12 +208,37 @@ function advanceSwiftBlockComment(src, start) {
   return { nextIndex: i, text: newlines };
 }
 
+function tryAdvanceSwiftExtendedRegex(src, start) {
+  let hashCount = 0;
+  while (src[start + hashCount] === "#") hashCount += 1;
+  if (hashCount === 0 || src[start + hashCount] !== "/") return null;
+  const closeDelim = "/" + "#".repeat(hashCount);
+  let i = start + hashCount + 1;
+  let newlines = "";
+  while (i < src.length) {
+    if (src.startsWith(closeDelim, i)) {
+      i += closeDelim.length;
+      break;
+    }
+    if (src[i] === "\n") newlines += "\n";
+    i += 1;
+  }
+  return { nextIndex: i, text: newlines || " " };
+}
+
 function advanceSwiftInterpolation(src, openParenIndex) {
   let i = openParenIndex + 1;
   let depth = 1;
   while (i < src.length && depth > 0) {
     const ch = src[i];
     const next = src[i + 1];
+    if (ch === "#") {
+      const regex = tryAdvanceSwiftExtendedRegex(src, i);
+      if (regex) {
+        i = regex.nextIndex;
+        continue;
+      }
+    }
     if (ch === '"' || ch === "#") {
       const lit = tryAdvanceSwiftString(src, i);
       if (lit) {
@@ -265,6 +290,7 @@ function advanceSwiftSingleLineString(src, start, hashCount) {
   const contentStart = start + hashCount + 1;
   let i = contentStart;
   let hasInterpolation = false;
+  let hasEscape = false;
   let closed = false;
   while (i < src.length) {
     if (src.startsWith(escapePrefix, i) && i + escapePrefix.length < src.length) {
@@ -272,12 +298,13 @@ function advanceSwiftSingleLineString(src, start, hashCount) {
         hasInterpolation = true;
         i = advanceSwiftInterpolation(src, i + escapePrefix.length);
       } else {
+        hasEscape = true;
         i += escapePrefix.length + 1;
       }
       continue;
     }
     if (src.startsWith(closeDelim, i)) {
-      const value = hasInterpolation ? null : src.slice(contentStart, i);
+      const value = hasInterpolation || hasEscape ? null : src.slice(contentStart, i);
       i += closeDelim.length;
       closed = true;
       return { nextIndex: i, value };
@@ -298,19 +325,58 @@ function tryAdvanceSwiftString(src, start) {
   return advanceSwiftSingleLineString(src, start, hashCount);
 }
 
+function tryAdvanceSwiftBareRegex(src, start, prevNonWs) {
+  const next = src[start + 1];
+  if (!next || next === "/" || next === "*" || next === " " || next === "\t" || next === "\n" || next === "\r") {
+    return null;
+  }
+  if (prevNonWs && !/[=([{:;,!?&|^+\-*~<>]/.test(prevNonWs)) {
+    return null;
+  }
+  let i = start + 1;
+  let inCharClass = false;
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === "\n" || ch === "\r") return null;
+    if (ch === "\\" && i + 1 < src.length) {
+      i += 2;
+      continue;
+    }
+    if (ch === "[") inCharClass = true;
+    else if (ch === "]") inCharClass = false;
+    else if (ch === "/" && !inCharClass) {
+      if (src[i - 1] === " " || src[i - 1] === "\t") return null;
+      return { nextIndex: i + 1, text: " " };
+    }
+    i += 1;
+  }
+  return null;
+}
+
 function tokenizeSwiftManifest(src) {
   let out = "";
   const strings = [];
+  let prevNonWs = "";
   let i = 0;
   while (i < src.length) {
     const ch = src[i];
     const next = src[i + 1];
+    if (ch === "#") {
+      const regex = tryAdvanceSwiftExtendedRegex(src, i);
+      if (regex) {
+        out += regex.text;
+        prevNonWs = "/";
+        i = regex.nextIndex;
+        continue;
+      }
+    }
     if (ch === '"' || ch === "#") {
       const lit = tryAdvanceSwiftString(src, i);
       if (lit) {
         const idx = strings.length;
         strings.push(lit.value);
         out += `"\0${idx}\0"`;
+        prevNonWs = '"';
         i = lit.nextIndex;
         continue;
       }
@@ -322,8 +388,22 @@ function tokenizeSwiftManifest(src) {
       const comment = advanceSwiftBlockComment(src, i);
       out += comment.text;
       i = comment.nextIndex;
+    } else if (ch === "/") {
+      const bareRegex = tryAdvanceSwiftBareRegex(src, i, prevNonWs);
+      if (bareRegex) {
+        out += bareRegex.text;
+        prevNonWs = "/";
+        i = bareRegex.nextIndex;
+        continue;
+      }
+      out += ch;
+      prevNonWs = ch;
+      i += 1;
     } else {
       out += ch;
+      if (ch !== " " && ch !== "\t" && ch !== "\n" && ch !== "\r") {
+        prevNonWs = ch;
+      }
       i += 1;
     }
   }
