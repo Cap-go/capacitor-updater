@@ -98,14 +98,16 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
         )
     }
 
-    override func downloadVerified(
+    override func downloadVerifiedWithTransferHook(
         url _: URL,
         version _: String,
         sessionKey _: String,
         expectedChecksum _: String,
-        link _: String? = nil,
-        comment _: String? = nil
+        link _: String?,
+        comment _: String?,
+        beforeTransfer: (() throws -> Void)?
     ) throws -> BundleInfo {
+        try beforeTransfer?()
         downloadCalls += 1
         guard let downloadedBundleValue else {
             throw NSError(domain: "UpdateLifecycleTests", code: 1)
@@ -198,13 +200,23 @@ final class UpdateLifecycleTests: XCTestCase {
         )
         UserDefaults.standard.removeObject(forKey: delayPreferencesKey)
         UserDefaults.standard.removeObject(forKey: delayConditionModeKey)
+        resetRetryState()
     }
 
     override func tearDown() {
         UserDefaults.standard.removeObject(forKey: delayPreferencesKey)
         UserDefaults.standard.removeObject(forKey: delayConditionModeKey)
         UserDefaults.standard.removeObject(forKey: lastFailedBundleKey)
+        resetRetryState()
         super.tearDown()
+    }
+
+    /// Retry budgets and integrity blocks persist in UserDefaults until a successful install; other suites
+    /// (checksum failures, invalid manifests) use the same versions, so start each test from a clean budget.
+    private func resetRetryState() {
+        for version in ["1.0.0", "2.0.0", "3.0.0"] {
+            updater.resetIncompleteDownloadRetryCount(version: version)
+        }
     }
 
     private func pendingBundle() -> BundleInfo {

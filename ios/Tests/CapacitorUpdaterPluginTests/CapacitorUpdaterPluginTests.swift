@@ -165,14 +165,16 @@ private class FreshDownloadCapgoUpdater: CapgoUpdater {
         return currentBundleValue
     }
 
-    override func downloadVerified(
+    override func downloadVerifiedWithTransferHook(
         url _: URL,
         version _: String,
         sessionKey _: String,
         expectedChecksum _: String,
-        link _: String? = nil,
-        comment _: String? = nil
+        link _: String?,
+        comment _: String?,
+        beforeTransfer: (() throws -> Void)?
     ) throws -> BundleInfo {
+        try beforeTransfer?()
         downloadCalls += 1
         onDownloadStart?()
         if let downloadedBundleValue {
@@ -188,6 +190,26 @@ private class FreshDownloadCapgoUpdater: CapgoUpdater {
             existingBundleValue = nil
         }
         return true
+    }
+
+    override func canSet(bundle: BundleInfo) -> Bool {
+        if let existingBundleValue, existingBundleValue.getId() == bundle.getId() {
+            return existingBundleValue.getStatus() == BundleStatus.PENDING.storedValue
+        }
+        if let downloadedBundleValue, downloadedBundleValue.getId() == bundle.getId() {
+            return downloadedBundleValue.getStatus() == BundleStatus.PENDING.storedValue
+        }
+        return super.canSet(bundle: bundle)
+    }
+
+    override func isBundleOnDisk(id: String) -> Bool {
+        if let existingBundleValue, existingBundleValue.getId() == id {
+            return self.canSet(bundle: existingBundleValue)
+        }
+        if let downloadedBundleValue, downloadedBundleValue.getId() == id {
+            return self.canSet(bundle: downloadedBundleValue)
+        }
+        return super.isBundleOnDisk(id: id)
     }
 
     override func setNextBundle(next: String?) -> Bool {
@@ -652,12 +674,21 @@ class CapacitorUpdaterTests: XCTestCase {
         super.setUp()
         plugin = TestableCapacitorUpdaterPlugin()
         implementation = CapgoUpdater()
+        // Retry budgets persist in UserDefaults until a successful install; start every test from a clean one.
+        resetRetryState()
     }
 
     override func tearDown() {
+        resetRetryState()
         plugin = nil
         implementation = nil
         super.tearDown()
+    }
+
+    private func resetRetryState() {
+        for version in ["1.0.0", "2.0.0", "3.0.0"] {
+            implementation?.resetIncompleteDownloadRetryCount(version: version)
+        }
     }
 
     private func makeOnlyDownloadBundle(
@@ -1031,8 +1062,15 @@ class CapacitorUpdaterTests: XCTestCase {
     }
 
     func testShouldRetryDownloadForIncompleteExistingBundles() {
-        let pending = BundleInfo(
+        let pendingOnDisk = BundleInfo(
             id: "pending-id",
+            version: "2.0.0",
+            status: .PENDING,
+            downloaded: Date(),
+            checksum: "abc123"
+        )
+        let pendingStale = BundleInfo(
+            id: "pending-stale",
             version: "2.0.0",
             status: .PENDING,
             downloaded: Date(),
@@ -1059,11 +1097,191 @@ class CapacitorUpdaterTests: XCTestCase {
             downloaded: Date(),
             checksum: "abc123"
         )
+        let interruptedError = BundleInfo(
+            id: "error-id",
+            version: "2.0.0",
+            status: .ERROR,
+            downloaded: Date(),
+            checksum: ""
+        )
 
-        XCTAssertFalse(CapacitorUpdaterPlugin.shouldRetryDownloadForExistingBundle(pending))
-        XCTAssertTrue(CapacitorUpdaterPlugin.shouldRetryDownloadForExistingBundle(downloading))
-        XCTAssertTrue(CapacitorUpdaterPlugin.shouldRetryDownloadForExistingBundle(deleting))
-        XCTAssertTrue(CapacitorUpdaterPlugin.shouldRetryDownloadForExistingBundle(deleted))
+        XCTAssertFalse(CapgoUpdater.shouldRetryDownloadForExistingBundle(
+            pendingOnDisk,
+            bundleOnDisk: true,
+            incompleteRetryCount: 0,
+            integrityBlocked: false,
+            interruptedDownloadFailure: false,
+            isCurrentBundle: false,
+            isQueuedNext: true
+        ))
+        XCTAssertFalse(CapgoUpdater.shouldRetryDownloadForExistingBundle(
+            pendingStale,
+            bundleOnDisk: true,
+            incompleteRetryCount: 0,
+            integrityBlocked: false,
+            interruptedDownloadFailure: false,
+            isCurrentBundle: false,
+            isQueuedNext: false
+        ))
+        XCTAssertTrue(CapgoUpdater.shouldRetryDownloadForExistingBundle(
+            pendingStale,
+            bundleOnDisk: false,
+            incompleteRetryCount: 0,
+            integrityBlocked: false,
+            interruptedDownloadFailure: false,
+            isCurrentBundle: false,
+            isQueuedNext: false
+        ))
+        XCTAssertTrue(CapgoUpdater.shouldRetryDownloadForExistingBundle(
+            downloading,
+            bundleOnDisk: false,
+            incompleteRetryCount: 0,
+            integrityBlocked: false,
+            interruptedDownloadFailure: false,
+            isCurrentBundle: false,
+            isQueuedNext: false
+        ))
+        XCTAssertTrue(CapgoUpdater.shouldRetryDownloadForExistingBundle(
+            deleting,
+            bundleOnDisk: true,
+            incompleteRetryCount: 0,
+            integrityBlocked: false,
+            interruptedDownloadFailure: false,
+            isCurrentBundle: false,
+            isQueuedNext: false
+        ))
+        XCTAssertTrue(CapgoUpdater.shouldRetryDownloadForExistingBundle(
+            deleted,
+            bundleOnDisk: false,
+            incompleteRetryCount: 0,
+            integrityBlocked: false,
+            interruptedDownloadFailure: false,
+            isCurrentBundle: false,
+            isQueuedNext: false
+        ))
+        XCTAssertTrue(CapgoUpdater.shouldRetryDownloadForExistingBundle(
+            interruptedError,
+            bundleOnDisk: false,
+            incompleteRetryCount: 0,
+            integrityBlocked: false,
+            interruptedDownloadFailure: false,
+            isCurrentBundle: false,
+            isQueuedNext: false
+        ))
+        XCTAssertTrue(CapgoUpdater.shouldRetryDownloadForExistingBundle(
+            interruptedError,
+            bundleOnDisk: false,
+            incompleteRetryCount: 0,
+            integrityBlocked: true,
+            interruptedDownloadFailure: false,
+            isCurrentBundle: false,
+            isQueuedNext: false
+        ))
+        XCTAssertTrue(CapgoUpdater.shouldRetryDownloadForExistingBundle(
+            interruptedError,
+            bundleOnDisk: false,
+            incompleteRetryCount: 0,
+            integrityBlocked: false,
+            interruptedDownloadFailure: true,
+            isCurrentBundle: false,
+            isQueuedNext: false
+        ))
+        XCTAssertFalse(CapgoUpdater.shouldRetryDownloadForExistingBundle(
+            interruptedError,
+            bundleOnDisk: false,
+            incompleteRetryCount: CapgoUpdater.maxIncompleteDownloadRetries,
+            integrityBlocked: false,
+            interruptedDownloadFailure: true,
+            isCurrentBundle: false,
+            isQueuedNext: false
+        ))
+        XCTAssertTrue(CapgoUpdater.shouldRetryDownloadForExistingBundle(
+            interruptedError,
+            bundleOnDisk: false,
+            incompleteRetryCount: 0,
+            integrityBlocked: true,
+            interruptedDownloadFailure: true,
+            isCurrentBundle: false,
+            isQueuedNext: false
+        ))
+    }
+
+    func testInterruptedDownloadingBundleRetriesDespiteVersionInProgress() {
+        let plugin = TestableCapacitorUpdaterPlugin()
+        let updater = CapgoUpdater()
+        updater.setLogger(Logger(withTag: "TestLogger"))
+        plugin.implementation = updater
+        plugin.setVersionDownloadInProgressForTesting(version: "2.0.0")
+
+        let bundleId = "downloading-id"
+        updater.markInterruptedDownloadBundle(bundleId: bundleId)
+        defer {
+            updater.clearInterruptedDownloadBundle(bundleId: bundleId)
+        }
+
+        let downloading = BundleInfo(
+            id: bundleId,
+            version: "2.0.0",
+            status: .DOWNLOADING,
+            downloaded: Date(),
+            checksum: ""
+        )
+        let current = BundleInfo(
+            id: "current-id",
+            version: "1.0.0",
+            status: .SUCCESS,
+            downloaded: Date(),
+            checksum: "abc123"
+        )
+
+        XCTAssertTrue(
+            plugin.shouldRetryDownloadForExistingBundleForTesting(downloading, latestVersionName: "2.0.0", current: current)
+        )
+
+        let otherDownloading = BundleInfo(
+            id: "other-id",
+            version: "2.0.0",
+            status: .DOWNLOADING,
+            downloaded: Date(),
+            checksum: ""
+        )
+        XCTAssertFalse(
+            plugin.shouldRetryDownloadForExistingBundleForTesting(otherDownloading, latestVersionName: "2.0.0", current: current)
+        )
+    }
+
+    func testIncompleteDownloadRetryReservationChargesNextStart() {
+        let updater = CapgoUpdater()
+        let version = "retry-accounting-\(UUID().uuidString)"
+        defer {
+            updater.resetIncompleteDownloadRetryCount(version: version)
+        }
+
+        // A first download with no admitted retry and no reservation is free.
+        updater.chargeIncompleteDownloadRetry(version: version, admittedRetry: false)
+        XCTAssertEqual(updater.incompleteDownloadRetryCount(version: version), 0)
+
+        // A reservation written before the old record is deleted survives process death and charges the restart.
+        updater.reserveIncompleteDownloadRetry(version: version)
+        XCTAssertTrue(updater.hasIncompleteDownloadRetryReservation(version: version))
+        updater.chargeIncompleteDownloadRetry(version: version, admittedRetry: false)
+        XCTAssertEqual(updater.incompleteDownloadRetryCount(version: version), 1)
+        XCTAssertFalse(updater.hasIncompleteDownloadRetryReservation(version: version))
+
+        // Integrity-blocked versions keep their block and count until a successful install resets them.
+        updater.markIntegrityBlockedVersion(version: version)
+        updater.chargeIncompleteDownloadRetry(version: version, admittedRetry: true)
+        XCTAssertEqual(updater.incompleteDownloadRetryCount(version: version), 2)
+        XCTAssertTrue(updater.isIntegrityBlockedVersion(version: version))
+
+        // The cap check and charge are atomic: the last slot is charged once, then admitted retries are refused.
+        XCTAssertTrue(updater.chargeIncompleteDownloadRetry(version: version, admittedRetry: true))
+        XCTAssertEqual(updater.incompleteDownloadRetryCount(version: version), CapgoUpdater.maxIncompleteDownloadRetries)
+        XCTAssertFalse(updater.chargeIncompleteDownloadRetry(version: version, admittedRetry: true))
+        XCTAssertEqual(updater.incompleteDownloadRetryCount(version: version), CapgoUpdater.maxIncompleteDownloadRetries)
+        updater.resetIncompleteDownloadRetryCount(version: version)
+        XCTAssertEqual(updater.incompleteDownloadRetryCount(version: version), 0)
+        XCTAssertFalse(updater.isIntegrityBlockedVersion(version: version))
     }
 
     func testBuildUserAgentStripsNonIsoCharacters() {
@@ -6052,6 +6270,44 @@ private final class CoalescingDownloadCapgoUpdater: FreshDownloadCapgoUpdater {
             super.existingBundleValue = newValue
             stateLock.unlock()
         }
+    }
+
+    override func downloadVerifiedWithTransferHook(
+        url: URL,
+        version: String,
+        sessionKey: String,
+        expectedChecksum: String,
+        link: String?,
+        comment: String?,
+        beforeTransfer: (() throws -> Void)?
+    ) throws -> BundleInfo {
+        try beforeTransfer?()
+        return try self.downloadVerified(
+            url: url,
+            version: version,
+            sessionKey: sessionKey,
+            expectedChecksum: expectedChecksum,
+            link: link,
+            comment: comment
+        )
+    }
+
+    override func downloadManifestWithTransferHook(
+        manifest: [ManifestEntry],
+        version: String,
+        sessionKey: String,
+        link: String?,
+        comment: String?,
+        beforeTransfer: (() throws -> Void)?
+    ) throws -> BundleInfo {
+        try beforeTransfer?()
+        return try self.downloadManifest(
+            manifest: manifest,
+            version: version,
+            sessionKey: sessionKey,
+            link: link,
+            comment: comment
+        )
     }
 
     override func downloadVerified(

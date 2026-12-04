@@ -273,6 +273,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     internal var onDownloadSlotAcquireAttemptForTesting: ((String) -> Void)?
     private let onLaunchDirectUpdateStateLock = NSLock()
     private var downloadInProgress = false
+    private var downloadActiveVersionName: String?
     private var downloadStartTime: Date?
     private let downloadTimeout: TimeInterval = 600 // 10 minute timeout
 
@@ -1264,6 +1265,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 return
             }
             self.implementation.cleanupOrphanedTempFolders(threadToCheck: Thread.current)
+
+            self.implementation.reconcileInterruptedDownloadsOnLaunch()
 
             if self.defaultChannelCleanupMustRetry {
                 self.logger.warn("Keeping the previous native build version so default channel cleanup retries")
@@ -3719,8 +3722,14 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             logger.info("Download already in progress, skipping duplicate download request")
             return "already_running"
         }
-        self.backgroundDownload()
-        return "queued"
+        switch self.backgroundDownload() {
+        case .queued:
+            return "queued"
+        case .alreadyRunning:
+            return "already_running"
+        case .unavailable:
+            return "unavailable"
+        }
     }
 
     @objc func triggerUpdateCheck(_ call: CAPPluginCall) {
@@ -5007,11 +5016,89 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         isAutoUpdateModeEnabled(autoUpdateMode) && autoUpdateMode != autoUpdateModeOnlyDownload
     }
 
-    /// Incomplete leftovers must be downloaded again. Android already skips
-    /// `DOWNLOADING` here; iOS used to treat them as ready, then `setNextBundle`
-    /// failed quietly and the update never applied.
+    /// Incomplete leftovers that coalescing may delete when no in-process download owns the version.
     static func shouldRetryDownloadForExistingBundle(_ bundle: BundleInfo) -> Bool {
         bundle.isDeleted() || bundle.isDeleting() || bundle.isDownloading()
+    }
+
+    private func shouldRetryDownloadForExistingBundle(
+        _ bundle: BundleInfo,
+        latestVersionName: String,
+        current: BundleInfo
+    ) -> Bool {
+        if bundle.isDownloaded() && !bundle.isDownloading() && !bundle.isErrorStatus()
+            && self.implementation.isBundleOnDisk(id: bundle.getId()) {
+            return false
+        }
+        if bundle.isDownloading() && self.isVersionDownloadInProgress(version: latestVersionName) {
+            if !self.implementation.isInterruptedDownloadBundle(bundleId: bundle.getId()) {
+                return false
+            }
+        }
+        // A usable queued bundle of this version takes precedence over a tombstone; an unusable one must not veto it.
+        if bundle.isDeleted() || bundle.isDeleting(),
+           self.usableQueuedBundle(latestVersionName: latestVersionName, excluding: bundle.getId()) != nil {
+            return false
+        }
+        let bundleOnDisk = self.implementation.isBundleOnDisk(id: bundle.getId())
+        let retryCount = self.implementation.incompleteDownloadRetryCount(version: latestVersionName)
+        let integrityBlocked = self.implementation.isIntegrityBlockedVersion(version: latestVersionName)
+        let isCurrent = current.getId() == bundle.getId()
+            && current.getVersionName() == latestVersionName
+            && current.getStatus() == BundleStatus.SUCCESS.storedValue
+        let isQueuedNext = self.implementation.getNextBundle()?.getId() == bundle.getId()
+        let interrupted = self.implementation.isInterruptedDownloadBundle(bundleId: bundle.getId())
+        return CapgoUpdater.shouldRetryDownloadForExistingBundle(
+            bundle,
+            bundleOnDisk: bundleOnDisk,
+            incompleteRetryCount: retryCount,
+            integrityBlocked: integrityBlocked,
+            interruptedDownloadFailure: interrupted,
+            isCurrentBundle: isCurrent,
+            isQueuedNext: isQueuedNext
+        )
+    }
+
+    private func shouldRetryDownloadForMissingBundle(latestVersionName: String) -> Bool {
+        return self.implementation.incompleteDownloadRetryCount(version: latestVersionName) < CapgoUpdater.maxIncompleteDownloadRetries
+    }
+
+    /// The queued next bundle of this version when it is installable (stored, on disk, not failed or deleted).
+    private func usableQueuedBundle(latestVersionName: String, excluding bundleId: String) -> BundleInfo? {
+        guard let queued = self.implementation.getNextBundle(),
+              latestVersionName == queued.getVersionName(),
+              bundleId != queued.getId(),
+              !queued.isDeleted(),
+              !queued.isDeleting(),
+              !queued.isErrorStatus(),
+              !queued.isDownloading(),
+              self.implementation.isBundleOnDisk(id: queued.getId()) else {
+            return nil
+        }
+        return queued
+    }
+
+    private func preferredAutoUpdateBundle(existing: BundleInfo?, latestVersionName: String, offeredZipChecksum: String? = nil) -> BundleInfo? {
+        guard let existing else {
+            return nil
+        }
+        // A usable lookup result whose ZIP checksum matches the offer is the right bundle: a queued same-version
+        // bundle with other content would only fail the checksum gate (which still runs before activation).
+        if let offeredZipChecksum, !offeredZipChecksum.isEmpty,
+           existing.getChecksum() == offeredZipChecksum,
+           !existing.isErrorStatus(), !existing.isDeleted(), !existing.isDeleting(), !existing.isDownloading(),
+           self.implementation.isBundleOnDisk(id: existing.getId()) {
+            return existing
+        }
+        // Prefer the queued bundle only when it is usable; an errored or missing queued bundle must not
+        // displace a usable lookup result.
+        if let queued = self.usableQueuedBundle(latestVersionName: latestVersionName, excluding: existing.getId()) {
+            return queued
+        }
+        if existing.isDeleted() || existing.isDeleting() {
+            return nil
+        }
+        return existing
     }
 
     static func isDirectUpdateMode(_ directUpdateMode: String) -> Bool {
@@ -5177,6 +5264,22 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         self.getOnLaunchDirectUpdateUsed()
     }
 
+    func setVersionDownloadInProgressForTesting(version: String) {
+        downloadLock.lock()
+        defer { downloadLock.unlock() }
+        downloadInProgress = true
+        downloadActiveVersionName = version
+        downloadStartTime = Date()
+    }
+
+    func shouldRetryDownloadForExistingBundleForTesting(
+        _ bundle: BundleInfo,
+        latestVersionName: String,
+        current: BundleInfo
+    ) -> Bool {
+        self.shouldRetryDownloadForExistingBundle(bundle, latestVersionName: latestVersionName, current: current)
+    }
+
     private func notifyBreakingEvents(version: String) {
         guard !version.isEmpty else {
             return
@@ -5332,6 +5435,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         downloadLock.lock()
         defer { downloadLock.unlock() }
         downloadInProgress = false
+        downloadActiveVersionName = nil
         downloadStartTime = nil
 
         self.consumeOnLaunchDirectUpdateAttempt(plannedDirectUpdate: plannedDirectUpdate)
@@ -5372,10 +5476,35 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return true
     }
 
+    private func isVersionDownloadInProgress(version: String) -> Bool {
+        downloadLock.lock()
+        defer { downloadLock.unlock() }
+
+        guard downloadInProgress, downloadActiveVersionName == version else {
+            return false
+        }
+
+        if let startTime = downloadStartTime {
+            let elapsed = Date().timeIntervalSince(startTime)
+            if elapsed > downloadTimeout {
+                self.logger.warn(
+                    "Download for \(version) exceeded timeout of \(downloadTimeout) seconds. Clearing stuck state."
+                )
+                downloadInProgress = false
+                downloadActiveVersionName = nil
+                downloadStartTime = nil
+                return false
+            }
+        }
+
+        return true
+    }
+
     private func clearDownloadInProgressState() {
         downloadLock.lock()
         defer { downloadLock.unlock() }
         downloadInProgress = false
+        downloadActiveVersionName = nil
         downloadStartTime = nil
     }
 
@@ -5405,12 +5534,30 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         DispatchQueue.global(qos: .userInitiated).async(execute: work)
     }
 
-    func backgroundDownload() {
+    enum BackgroundDownloadAdmission {
+        case queued
+        /// Another auto-update download already owns the in-progress flag.
+        case alreadyRunning
+        /// Nothing was scheduled (preview session, invalid update URL).
+        case unavailable
+    }
+
+    @discardableResult
+    func backgroundDownload() -> BackgroundDownloadAdmission {
         if self.shouldBlockAutoUpdateForPreviewSession() {
-            return
+            return .unavailable
         }
-        // Set download in progress flag (thread-safe)
+        // Test and set the in-progress flag in one lock section so two checks cannot both start
+        // (and both charge a retry for) the same version.
         downloadLock.lock()
+        if downloadInProgress {
+            let timedOut = downloadStartTime.map { Date().timeIntervalSince($0) > downloadTimeout } ?? false
+            if !timedOut {
+                downloadLock.unlock()
+                logger.info("Auto-update download already in progress, skipping this check")
+                return .alreadyRunning
+            }
+        }
         downloadInProgress = true
         downloadStartTime = Date()
         downloadLock.unlock()
@@ -5432,7 +5579,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             defer { downloadLock.unlock() }
             downloadInProgress = false
             downloadStartTime = nil
-            return
+            return .unavailable
         }
 
         self.runBackgroundDownloadWork {
@@ -5575,10 +5722,80 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         requestedManifest: requestedManifestEntries
                     )
                     let inFlightDownload = versionSnapshot.inFlight
-                    var nextImpl = versionSnapshot.retainedErrorBundle ?? versionSnapshot.existing
                     var didCoalesceDownload = false
                     var downloadedByThisCheck = false
                     var expectedZipChecksum: String?
+
+                    let diskMatch = self.implementation.getBundleInfoByVersionName(version: latestVersionName)
+                    var nextImpl = diskMatch ?? self.implementation.findRegistryBundleByVersionName(version: latestVersionName)
+                    // A registry-only DOWNLOADING row (no bundle directory yet) may be a live manual download(), which
+                    // the auto check does not track: only launch reconciliation's interruption marker proves it is
+                    // abandoned, so leave it alone otherwise. An in-process slot is joined through coalescing instead.
+                    if !inFlightDownload, diskMatch == nil, let registryRow = nextImpl, registryRow.isDownloading(),
+                       !self.implementation.isInterruptedDownloadBundle(bundleId: registryRow.getId()) {
+                        self.logger.info("Latest version has a download in progress, skipping this check.")
+                        self.endBackGroundTaskWithNotif(
+                            msg: "Latest version is already downloading.",
+                            latestVersionName: latestVersionName,
+                            current: current,
+                            error: false,
+                            plannedDirectUpdate: plannedDirectUpdate,
+                            sendStats: false,
+                            notifyNoNeedUpdate: false
+                        )
+                        return
+                    }
+                    // The lookup returns the first same-version row: a usable queued bundle beats a failed or
+                    // interrupted row, so no retry is charged when an installable bundle already exists.
+                    if let found = nextImpl,
+                       found.isErrorStatus() || found.isDeleted() || found.isDeleting() || found.isDownloading()
+                        || !self.implementation.isBundleOnDisk(id: found.getId()),
+                       let queued = self.usableQueuedBundle(latestVersionName: latestVersionName, excluding: found.getId()) {
+                        nextImpl = queued
+                    }
+                    // A retained ERROR copy blocks automatic updates unless it is an interrupted-download retry
+                    // that is still under the retry cap. Main's coalescing tests rely on that block, including when
+                    // the ERROR copy is listed after a newer same-version bundle.
+                    let retainedError = versionSnapshot.retainedErrorBundle
+                    let retainedErrorBlocksAutoUpdate: Bool
+                    if let retainedError {
+                        let interrupted = self.implementation.isInterruptedDownloadBundle(bundleId: retainedError.getId())
+                        let retryable = self.shouldRetryDownloadForExistingBundle(
+                            retainedError,
+                            latestVersionName: latestVersionName,
+                            current: current
+                        )
+                        retainedErrorBlocksAutoUpdate = !(interrupted && retryable)
+                    } else {
+                        retainedErrorBlocksAutoUpdate = false
+                    }
+                    if retainedErrorBlocksAutoUpdate, let retainedError {
+                        nextImpl = retainedError
+                    } else if let requestedManifestEntries,
+                              let snapshotExisting = versionSnapshot.existing,
+                              versionSnapshot.recordedFingerprint == .manifest(requestedManifestEntries) {
+                        // The snapshot prefers a complete copy whose recorded manifest matches this request,
+                        // even when an earlier same-version row is a different complete manifest.
+                        nextImpl = snapshotExisting
+                    } else if nextImpl == nil {
+                        nextImpl = versionSnapshot.existing
+                    }
+                    var prNeedsDownload = nextImpl.map {
+                        self.shouldRetryDownloadForExistingBundle($0, latestVersionName: latestVersionName, current: current)
+                    } ?? self.shouldRetryDownloadForMissingBundle(latestVersionName: latestVersionName)
+                    // A copy whose recorded in-process manifest matches this request is complete, even when a
+                    // disk lookup does not see that later same-version row. Do not take a download slot for it.
+                    if let nextImpl,
+                       let requestedManifestEntries,
+                       !nextImpl.isErrorStatus(),
+                       !Self.shouldRetryDownloadForExistingBundle(nextImpl) {
+                        self.downloadLock.lock()
+                        let nextImplRecordedFingerprint = self.completedDownloadFingerprintsByBundleId[nextImpl.getId()]
+                        self.downloadLock.unlock()
+                        if nextImplRecordedFingerprint == .manifest(requestedManifestEntries) {
+                            prNeedsDownload = false
+                        }
+                    }
                     // A copy completed in this process for a manifest request must carry the same manifest; a ZIP
                     // or a different manifest is a mismatch. A copy with no record predates this process and keeps
                     // the legacy version-name reuse.
@@ -5592,9 +5809,47 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     } else {
                         hasMismatchedManifestFingerprint = false
                     }
-                    let needsDownload = !(nextImpl?.isErrorStatus() ?? false)
-                        && (inFlightDownload || hasMismatchedManifestFingerprint || (nextImpl.map(Self.shouldRetryDownloadForExistingBundle) ?? true))
+                    let needsDownload = !retainedErrorBlocksAutoUpdate
+                        && (prNeedsDownload || inFlightDownload || hasMismatchedManifestFingerprint)
+                    if !needsDownload, !retainedErrorBlocksAutoUpdate, let existing = nextImpl {
+                        let offeredZipChecksum = res.manifest == nil
+                            ? try? CryptoCipher.decryptChecksum(checksum: res.checksum, publicKey: self.implementation.publicKey)
+                            : nil
+                        nextImpl = self.preferredAutoUpdateBundle(
+                            existing: existing,
+                            latestVersionName: latestVersionName,
+                            offeredZipChecksum: offeredZipChecksum
+                        )
+                    }
+                    if !needsDownload, !inFlightDownload, let active = nextImpl, active.isDownloading() {
+                        // Another download still owns this row: it is neither verified nor reusable yet.
+                        self.logger.info("Latest bundle is still downloading elsewhere, skipping reuse.")
+                        self.endBackGroundTaskWithNotif(
+                            msg: "Latest version is already downloading.",
+                            latestVersionName: latestVersionName,
+                            current: current,
+                            error: false,
+                            plannedDirectUpdate: plannedDirectUpdate,
+                            sendStats: false,
+                            notifyNoNeedUpdate: false
+                        )
+                        return
+                    }
+                    var retryDownloadSlot = false
                     if needsDownload {
+                        if prNeedsDownload,
+                           !inFlightDownload,
+                           self.implementation.incompleteDownloadRetryCount(version: latestVersionName) >= CapgoUpdater.maxIncompleteDownloadRetries {
+                            self.logger.error("Latest bundle exceeded incomplete download retries. Aborting update.")
+                            self.endBackGroundTaskWithNotif(
+                                msg: "Latest version is in error state. Aborting update.",
+                                latestVersionName: latestVersionName,
+                                current: current,
+                                plannedDirectUpdate: plannedDirectUpdate,
+                                sendStats: false
+                            )
+                            return
+                        }
                         if res.manifest == nil && res.checksum.isEmpty {
                             self.deleteStaleIncompleteBundleIfIdle(version: latestVersionName)
                             self.logger.error("No checksum provided")
@@ -5626,6 +5881,44 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                             descriptor: descriptor,
                             sourceIdentity: sourceIdentity
                         ) {
+                            let storedForVersion = self.implementation.getBundleInfosByVersionName(version: latestVersionName)
+                            let hasReusableStoredBundle = storedForVersion.contains { candidate in
+                                if Self.shouldRetryDownloadForExistingBundle(candidate) {
+                                    return false
+                                }
+                                if candidate.isErrorStatus() {
+                                    return false
+                                }
+                                if let expectedZipChecksum {
+                                    return !candidate.getChecksum().isEmpty && candidate.getChecksum() == expectedZipChecksum
+                                }
+                                if case let .manifest(requestedEntries, _) = descriptor {
+                                    self.downloadLock.lock()
+                                    let recorded = self.completedDownloadFingerprintsByBundleId[candidate.getId()]
+                                    self.downloadLock.unlock()
+                                    return recorded == .manifest(requestedEntries)
+                                }
+                                return false
+                            }
+                            // Reserve before deleting the record that proves the retry, and only when this slot owner
+                            // will replace an incomplete record rather than reuse a complete stored bundle.
+                            if !hasReusableStoredBundle {
+                                let replacesIncompleteRecord = storedForVersion.contains { candidate in
+                                    self.shouldRetryDownloadForExistingBundle(
+                                        candidate,
+                                        latestVersionName: latestVersionName,
+                                        current: current
+                                    )
+                                }
+                                if replacesIncompleteRecord {
+                                    retryDownloadSlot = true
+                                    self.implementation.reserveIncompleteDownloadRetry(version: latestVersionName)
+                                } else if storedForVersion.isEmpty
+                                            && (self.implementation.incompleteDownloadRetryCount(version: latestVersionName) > 0
+                                                || self.implementation.isIntegrityBlockedVersion(version: latestVersionName)) {
+                                    retryDownloadSlot = true
+                                }
+                            }
                             if let reusable = self.findReusableStoredBundle(
                                 version: latestVersionName,
                                 descriptor: descriptor,
@@ -5633,27 +5926,89 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                             ) {
                                 return reusable
                             }
+                            // Slot owner only: remove retryable incomplete leftovers, including interrupted ERROR rows,
+                            // before the replacement transfer. Do this after the reusable check so an in-process
+                            // download is not deleted by a coalesced waiter.
+                            for candidate in self.implementation.getBundleInfosByVersionName(version: latestVersionName) {
+                                guard self.shouldRetryDownloadForExistingBundle(
+                                    candidate,
+                                    latestVersionName: latestVersionName,
+                                    current: current
+                                ) else {
+                                    continue
+                                }
+                                self.logger.info("Latest bundle already exists in incomplete state (\(candidate.getStatus())) and will be deleted, download will overwrite it.")
+                                self.implementation.clearNextBundleIfMatches(bundleId: candidate.getId())
+                                let deleted = self.implementation.delete(id: candidate.getId(), removeInfo: true)
+                                if deleted {
+                                    self.logger.info("Incomplete bundle deleted: \(candidate.toString())")
+                                } else {
+                                    self.logger.error("Failed to delete incomplete bundle: \(candidate.toString())")
+                                    throw CapgoUpdater.IncompleteBundleDeletionPendingError()
+                                }
+                            }
+                            self.downloadLock.lock()
+                            self.downloadActiveVersionName = latestVersionName
+                            self.downloadLock.unlock()
                             downloadedByThisCheck = true
                             self.consumeOnLaunchDirectUpdateAttempt(plannedDirectUpdate: plannedDirectUpdate)
-                            if let manifest = res.manifest {
-                                return try self.implementation.downloadManifest(manifest: manifest, version: latestVersionName, sessionKey: sessionKey, link: res.link, comment: res.comment)
+                            // Charge the retry slot once every admission check (scheme, session key, checksum metadata,
+                            // disk space) has passed and right before the synchronous transfer starts, so a refused offer
+                            // costs nothing and a started attempt that throws still counts. The charge refuses at the cap.
+                            let consumeRetrySlotOnStart = retryDownloadSlot
+                            let chargeOnTransferStart: () throws -> Void = {
+                                if !self.implementation.chargeIncompleteDownloadRetry(version: latestVersionName, admittedRetry: consumeRetrySlotOnStart) {
+                                    throw CapgoUpdater.IncompleteRetryRefusedError()
+                                }
                             }
-                            return try self.implementation.downloadVerified(
+                            if let manifest = res.manifest {
+                                return try self.implementation.downloadManifestWithTransferHook(
+                                    manifest: manifest,
+                                    version: latestVersionName,
+                                    sessionKey: sessionKey,
+                                    link: res.link,
+                                    comment: res.comment,
+                                    beforeTransfer: chargeOnTransferStart
+                                )
+                            }
+                            return try self.implementation.downloadVerifiedWithTransferHook(
                                 url: downloadUrl,
                                 version: latestVersionName,
                                 sessionKey: sessionKey,
                                 expectedChecksum: res.checksum,
                                 link: res.link,
-                                comment: res.comment
+                                comment: res.comment,
+                                beforeTransfer: chargeOnTransferStart
                             )
                         }
                         nextImpl = resolvedBundle
                         didCoalesceDownload = coalesced
                         // A copy of this version may have been marked ERROR while this check waited on the slot.
+                        // An interrupted-download ERROR that is still a retry candidate must not override a
+                        // replacement this check just produced.
                         if let retainedError = self.implementation.getBundleInfosByVersionName(version: latestVersionName)
                             .first(where: { $0.isErrorStatus() }) {
-                            nextImpl = retainedError
+                            let interrupted = self.implementation.isInterruptedDownloadBundle(bundleId: retainedError.getId())
+                            let retryable = self.shouldRetryDownloadForExistingBundle(
+                                retainedError,
+                                latestVersionName: latestVersionName,
+                                current: current
+                            )
+                            if !(interrupted && retryable) {
+                                nextImpl = retainedError
+                            }
                         }
+                    }
+                    if nextImpl == nil && !needsDownload {
+                        self.logger.error("Latest bundle exceeded incomplete download retries. Aborting update.")
+                        self.endBackGroundTaskWithNotif(
+                            msg: "Latest version is in error state. Aborting update.",
+                            latestVersionName: latestVersionName,
+                            current: current,
+                            plannedDirectUpdate: plannedDirectUpdate,
+                            sendStats: false
+                        )
+                        return
                     }
                     guard let next = nextImpl else {
                         self.logger.error("Error downloading file")
@@ -5666,12 +6021,13 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         return
                     }
                     if next.isErrorStatus() {
-                        self.logger.error("Latest bundle already exists and is in error state. Aborting update.")
+                        self.logger.error("Latest bundle is in error state after download and exceeded incomplete retries. Aborting update.")
                         self.endBackGroundTaskWithNotif(
                             msg: "Latest version is in error state. Aborting update.",
                             latestVersionName: latestVersionName,
                             current: current,
-                            plannedDirectUpdate: plannedDirectUpdate
+                            plannedDirectUpdate: plannedDirectUpdate,
+                            sendStats: false
                         )
                         return
                     }
@@ -5690,6 +6046,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         if next.getChecksum() != res.checksum {
                             self.logger.error("Error checksum \(next.getChecksum()) \(res.checksum)")
                             self.implementation.sendStats(action: "checksum_fail", versionName: next.getVersionName())
+                            self.implementation.markIntegrityBlockedVersion(version: latestVersionName)
                             if !didCoalesceDownload {
                                 let id = next.getId()
                                 let resDel = self.implementation.delete(id: id)
@@ -5859,6 +6216,27 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         )
                     }
                     return
+                } catch is CapgoUpdater.IncompleteBundleDeletionPendingError {
+                    self.logger.error("Incomplete bundle deletion is still pending. Retrying later.")
+                    self.endBackGroundTaskWithNotif(
+                        msg: "Incomplete bundle deletion is still pending. Retrying later.",
+                        latestVersionName: latestVersionName,
+                        current: current,
+                        plannedDirectUpdate: plannedDirectUpdate,
+                        sendStats: false
+                    )
+                    return
+                } catch is CapgoUpdater.IncompleteRetryRefusedError {
+                    // A concurrent check used the last slot: no transfer started, so no download_fail.
+                    self.logger.error("Latest bundle exceeded incomplete download retries. Aborting update.")
+                    self.endBackGroundTaskWithNotif(
+                        msg: "Latest version is in error state. Aborting update.",
+                        latestVersionName: latestVersionName,
+                        current: self.implementation.getCurrentBundle(),
+                        plannedDirectUpdate: plannedDirectUpdate,
+                        sendStats: false
+                    )
+                    return
                 } catch {
                     self.logger.error("Error downloading file \(error.localizedDescription)")
                     let current: BundleInfo = self.implementation.getCurrentBundle()
@@ -5882,6 +6260,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 return
             }
         }
+        return .queued
     }
 
     /// A download that finishes while the app is in the background (silent push,
