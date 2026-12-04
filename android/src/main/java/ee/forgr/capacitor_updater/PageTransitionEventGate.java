@@ -1,10 +1,9 @@
 package ee.forgr.capacitor_updater;
 
 import java.util.ArrayList;
-import java.util.HashSet;
+import java.util.HashMap;
 import java.util.List;
-import java.util.Set;
-import java.util.concurrent.CountDownLatch;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
@@ -23,91 +22,60 @@ import java.util.function.Consumer;
  * download does. The page that made the call is waiting for that reply, and holding it would need
  * every such call to go through this gate.
  *
- * Every reload gets its own hold id. A reload that starts while another one holds takes the hold
- * over, so the hold lasts until the page of the latest reload starts. Only the latest reload's
- * id can end it, and a page start ends it only once that reload has dispatched its load.
+ * Every reload gets an id and its load moves PENDING (not dispatched yet), then DISPATCHED (its
+ * page is on its way), then DONE. The rules:
+ *
+ * 1. A page start makes every DISPATCHED load DONE. onPageStarted carries no navigation id, and a
+ *    load that a newer load replaces before it commits never reports a page start, so a page start
+ *    stands for every load dispatched before it.
+ * 2. A load that gives up before dispatching, or whose plugin thread task times out, is DONE.
+ * 3. A reload's plugin thread task parks while its own load is PENDING or any load is DISPATCHED,
+ *    until its deadline at most.
+ * 4. The hold ends once every load is DONE and no page start cleanup is queued. Events then go out
+ *    in order: first the ones Capacitor already retained and replayed during the hold, then the
+ *    ones emitted during the hold.
  */
 final class PageTransitionEventGate<T> {
 
-    private final Object lock = new Object();
-    private final List<T> held = new ArrayList<>();
-    private boolean holding = false;
-    private long holdId = NO_HOLD;
-    private long lastHoldId = NO_HOLD;
-    // First id of the current uninterrupted hold. Ids below it belong to a hold that already ended.
-    private long firstHoldIdOfSession = NO_HOLD;
-    // The active reload has dispatched its page load.
-    private boolean ownerDispatched = false;
-    // The page of the active reload has started.
-    private boolean ownerPageStarted = false;
-    // When the active reload stops parking the plugin thread (System.nanoTime).
-    private long holdDeadlineNanos = 0L;
-    // A reload that was taken over had dispatched a load whose page has not started yet.
-    private boolean supersededDispatchPending = false;
-    // Plugin thread tasks of reloads with a lower id stop parking: a page started after they dispatched.
-    // Only a page start raises it within a hold, so a takeover never parks those tasks again.
-    private long releasedBelowId = NO_HOLD;
-    // Taken-over reloads that gave up before dispatching their load. Their plugin thread tasks
-    // protect no page of their own and would hold back the newer reload's task queued behind them.
-    private final Set<Long> cancelledIds = new HashSet<>();
-    private CountDownLatch pluginThreadRelease = new CountDownLatch(0);
-
-    /** Never returned by {@link #hold}. Returned by {@link #activeHold} and {@link #pageStarted} when nothing ends. */
+    /** Never returned by {@link #hold}. */
     static final long NO_HOLD = 0L;
 
-    /** Starts a hold, or takes over the active one, and returns this reload's id. */
-    long hold() {
-        return hold(0L);
+    private enum State {
+        PENDING,
+        DISPATCHED,
+        DONE
     }
 
-    /**
-     * Starts a hold, or takes over the active one, and returns this reload's id. Plugin thread tasks
-     * of reloads this one takes over stay parked until {@code timeoutMs} from now at most.
-     */
+    private static final class Load {
+
+        State state = State.PENDING;
+        final long deadlineNanos;
+
+        Load(final long deadlineNanos) {
+            this.deadlineNanos = deadlineNanos;
+        }
+    }
+
+    private final Object lock = new Object();
+    // Loads of the current hold. The hold is active while this is not empty.
+    private final Map<Long, Load> loads = new HashMap<>();
+    private final List<T> replayed = new ArrayList<>();
+    private final List<T> held = new ArrayList<>();
+    private long lastId = NO_HOLD;
+    private int queuedCleanups = 0;
+
+    /** Starts a hold, or joins the active one, and returns this reload's id. Its plugin thread task parks for {@code timeoutMs} at most. */
     long hold(final long timeoutMs) {
         synchronized (lock) {
-            if (holding) {
-                // A taken-over page that already started is not on its way any more.
-                supersededDispatchPending = supersededDispatchPending || (ownerDispatched && !ownerPageStarted);
-            } else {
-                holding = true;
-                firstHoldIdOfSession = lastHoldId + 1;
-                supersededDispatchPending = false;
-                releasedBelowId = NO_HOLD;
-                cancelledIds.clear();
-            }
-            holdId = ++lastHoldId;
-            ownerDispatched = false;
-            ownerPageStarted = false;
-            holdDeadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(0L, timeoutMs));
-            if (pluginThreadRelease.getCount() == 0) {
-                pluginThreadRelease = new CountDownLatch(1);
-            }
-            return holdId;
+            final long id = ++lastId;
+            loads.put(id, new Load(System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(0L, timeoutMs))));
+            return id;
         }
     }
 
     boolean isHolding() {
         synchronized (lock) {
-            return holding;
-        }
-    }
-
-    /** The id of the active hold, or {@link #NO_HOLD}. */
-    long activeHold() {
-        synchronized (lock) {
-            return holding ? holdId : NO_HOLD;
-        }
-    }
-
-    /** Returns true when the event was held and must not be delivered by the caller. */
-    boolean offer(final T event) {
-        synchronized (lock) {
-            if (!holding) {
-                return false;
-            }
-            held.add(event);
-            return true;
+            return !loads.isEmpty();
         }
     }
 
@@ -117,9 +85,18 @@ final class PageTransitionEventGate<T> {
      * still being handed to the outgoing page. Returns true when the event was held.
      */
     boolean offerOrDeliver(final T event, final Consumer<T> deliver) {
+        return offer(held, event, deliver);
+    }
+
+    /** Like {@link #offerOrDeliver}, for an event Capacitor had retained: it goes out before events emitted during the hold. */
+    boolean offerReplayOrDeliver(final T event, final Consumer<T> deliver) {
+        return offer(replayed, event, deliver);
+    }
+
+    private boolean offer(final List<T> queue, final T event, final Consumer<T> deliver) {
         synchronized (lock) {
-            if (holding) {
-                held.add(event);
+            if (!loads.isEmpty()) {
+                queue.add(event);
                 return true;
             }
             deliver.accept(event);
@@ -128,182 +105,118 @@ final class PageTransitionEventGate<T> {
     }
 
     /**
-     * Call right before the reload with this id dispatches its page load. A reload that was taken
-     * over in this hold records that its page is on its way, without becoming the owner. Returns
-     * false, and records nothing, when the hold of this id already ended: the caller must hold
-     * again before it loads, or the load would run without a hold. It also returns false for a
-     * taken-over reload when a page started after it was taken over. That load is newer than the
-     * page that started, whose cleanup would otherwise end the hold before this load's page starts,
-     * so the caller holds again and its own page start ends the hold.
+     * Call right before reload {@code id} dispatches its load. Returns false when its load is no
+     * longer PENDING (it timed out, or its hold ended): the caller must not load then.
      */
     boolean markDispatched(final long id) {
         synchronized (lock) {
-            if (!holding || id < firstHoldIdOfSession || id > holdId) {
+            final Load load = loads.get(id);
+            if (load == null || load.state != State.PENDING) {
                 return false;
             }
-            if (holdId == id) {
-                ownerDispatched = true;
-            } else if (id < releasedBelowId) {
-                return false;
-            } else {
-                supersededDispatchPending = true;
-            }
+            load.state = State.DISPATCHED;
             return true;
         }
     }
 
-    /**
-     * Blocks the plugin thread task scheduled by reload {@code id} until the hold opens or the
-     * timeout passes. Returns at once when that reload's hold already ended, so a late task never
-     * waits on a later hold. When a newer reload took this hold over, the task stays parked until
-     * that reload's deadline, so calls queued behind it are not answered while the hold is still
-     * active. Returns true when it did not time out.
-     */
-    boolean awaitPluginThreadRelease(final long id, final long timeoutMs) {
-        long waitMs = Math.max(0L, timeoutMs);
-        while (true) {
-            final CountDownLatch latch;
-            synchronized (lock) {
-                if (isReleasedLocked(id)) {
-                    return true;
-                }
-                latch = pluginThreadRelease;
-            }
-            final long waitStarted = System.nanoTime();
-            final boolean released;
-            try {
-                released = latch.await(waitMs, TimeUnit.MILLISECONDS);
-            } catch (final InterruptedException e) {
-                Thread.currentThread().interrupt();
-                return false;
-            }
-            synchronized (lock) {
-                if (isReleasedLocked(id)) {
-                    return true;
-                }
-                if (released) {
-                    if (latch == pluginThreadRelease) {
-                        return true;
-                    }
-                    // The latch was swapped to release only older reloads: keep this task parked.
-                    waitMs -= TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - waitStarted);
-                    if (waitMs > 0) {
-                        continue;
-                    }
-                }
-                if (holdId == id) {
-                    return false;
-                }
-                final long remainingMs = TimeUnit.NANOSECONDS.toMillis(holdDeadlineNanos - System.nanoTime());
-                if (remainingMs <= 0) {
-                    return false;
-                }
-                waitMs = remainingMs;
+    /** Called when reload {@code id} gives up before dispatching its load. */
+    void releaseUndispatched(final long id, final Consumer<T> deliver) {
+        synchronized (lock) {
+            final Load load = loads.get(id);
+            if (load != null && load.state == State.PENDING) {
+                load.state = State.DONE;
+                settleLocked(deliver);
             }
         }
     }
 
     /**
-     * Whether the plugin thread task of reload {@code id} stops parking. A taken-over reload that
-     * gave up before dispatching stops parking unless a dispatched load's page is still on its
-     * way: the task then keeps protecting that load's outgoing page until a page start opens it.
+     * Called when a page starts. Returns true when a hold is active: the caller must then run its
+     * page start cleanup and call {@link #cleanupDone} after it, which can end the hold.
      */
-    private boolean isReleasedLocked(final long id) {
-        if (!holding || id < firstHoldIdOfSession || id < releasedBelowId) {
+    boolean pageStarted() {
+        synchronized (lock) {
+            if (loads.isEmpty()) {
+                return false;
+            }
+            for (final Load load : loads.values()) {
+                if (load.state == State.DISPATCHED) {
+                    load.state = State.DONE;
+                }
+            }
+            queuedCleanups++;
+            lock.notifyAll();
             return true;
         }
-        return cancelledIds.contains(id) && !ownerDispatched && !supersededDispatchPending;
     }
 
-    /**
-     * Called when a page starts. Returns the id of the hold this page ends and lets parked plugin
-     * threads continue, or returns {@link #NO_HOLD} when the latest reload has not dispatched yet.
-     * Held events stay held until {@link #release}.
-     */
-    long pageStarted() {
+    /** Called once the cleanup of a page start that {@link #pageStarted} reported has run. */
+    void cleanupDone(final Consumer<T> deliver) {
         synchronized (lock) {
-            if (!holding) {
-                return NO_HOLD;
+            if (queuedCleanups > 0) {
+                queuedCleanups--;
+                settleLocked(deliver);
             }
-            if (!ownerDispatched) {
-                // The page of a reload that was taken over. The latest reload is still coming, and
-                // its own plugin thread task still parks once it runs. The tasks of the reloads it
-                // took over stop parking: their outgoing page is gone, and the latest reload's task
-                // is queued behind them, so keeping them parked would hold back its load.
-                supersededDispatchPending = false;
-                releasedBelowId = Math.max(releasedBelowId, holdId);
-                final CountDownLatch outgoing = pluginThreadRelease;
-                pluginThreadRelease = new CountDownLatch(1);
-                outgoing.countDown();
-                return NO_HOLD;
-            }
-            ownerPageStarted = true;
-            // Kept across a takeover: a newer reload installs a new latch, and a task of this or an
-            // earlier reload that checks the gate afterwards must not park on it.
-            releasedBelowId = Math.max(releasedBelowId, holdId + 1);
-            pluginThreadRelease.countDown();
-            return holdId;
         }
     }
 
     /**
-     * Called when reload {@code id} gives up before dispatching its load. Ends the hold, unless a
-     * taken-over reload's page is still on its way, in which case that page start ends it. When a
-     * newer reload took this one over, the hold stays, and this reload's plugin thread task stops
-     * parking unless a dispatched load's page is still on its way.
+     * Parks the plugin thread task of reload {@code id} while its load is PENDING or any load is
+     * DISPATCHED. Returns false when it stopped at its deadline (its load is then DONE), else true.
      */
-    boolean releaseUndispatched(final long id, final Consumer<T> deliver) {
+    boolean awaitPluginThreadRelease(final long id, final Consumer<T> deliver) {
         synchronized (lock) {
-            if (!holding || id < firstHoldIdOfSession || id > holdId) {
-                return false;
-            }
-            if (holdId != id) {
-                cancelledIds.add(id);
-                if (!ownerDispatched && !supersededDispatchPending) {
-                    // Wake the parked tasks: this reload's task returns, the others park again.
-                    final CountDownLatch outgoing = pluginThreadRelease;
-                    pluginThreadRelease = new CountDownLatch(1);
-                    outgoing.countDown();
+            while (true) {
+                final Load load = loads.get(id);
+                if (load == null || (load.state != State.PENDING && !anyDispatchedLocked())) {
+                    return true;
                 }
-                return false;
+                final long remainingNanos = load.deadlineNanos - System.nanoTime();
+                if (remainingNanos <= 0) {
+                    load.state = State.DONE;
+                    settleLocked(deliver);
+                    return false;
+                }
+                try {
+                    TimeUnit.NANOSECONDS.timedWait(lock, remainingNanos);
+                } catch (final InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    load.state = State.DONE;
+                    settleLocked(deliver);
+                    return false;
+                }
             }
-            if (supersededDispatchPending) {
-                ownerDispatched = true;
-                supersededDispatchPending = false;
-                return false;
-            }
-            return endHoldLocked(deliver);
         }
     }
 
-    /**
-     * Ends the hold and delivers held events in order. Delivery runs under the lock so an event
-     * offered concurrently is delivered after the held ones. Does nothing unless {@code id} is the
-     * active hold, so a stale or foreign id cannot end a later hold. Returns true when it ended it.
-     */
-    boolean release(final long id, final Consumer<T> deliver) {
-        synchronized (lock) {
-            if (!holding || holdId != id) {
-                return false;
+    private boolean anyDispatchedLocked() {
+        for (final Load load : loads.values()) {
+            if (load.state == State.DISPATCHED) {
+                return true;
             }
-            return endHoldLocked(deliver);
         }
+        return false;
     }
 
-    private boolean endHoldLocked(final Consumer<T> deliver) {
-        holding = false;
-        holdId = NO_HOLD;
-        ownerDispatched = false;
-        ownerPageStarted = false;
-        supersededDispatchPending = false;
-        releasedBelowId = NO_HOLD;
-        cancelledIds.clear();
-        pluginThreadRelease.countDown();
-        final List<T> pending = new ArrayList<>(held);
+    // Wakes parked tasks so they re-check, and ends the hold once every load is DONE and no cleanup
+    // is queued. Delivery runs under the lock so an event offered concurrently goes out after these.
+    private void settleLocked(final Consumer<T> deliver) {
+        lock.notifyAll();
+        if (loads.isEmpty() || queuedCleanups > 0) {
+            return;
+        }
+        for (final Load load : loads.values()) {
+            if (load.state != State.DONE) {
+                return;
+            }
+        }
+        loads.clear();
+        final List<T> pending = new ArrayList<>(replayed);
+        pending.addAll(held);
+        replayed.clear();
         held.clear();
         for (final T event : pending) {
             deliver.accept(event);
         }
-        return true;
     }
 }

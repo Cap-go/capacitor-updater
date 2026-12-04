@@ -6156,12 +6156,84 @@ public class CapacitorUpdaterUnitTest {
                     plugin,
                     "pageTransitionEvents"
                 );
-                // The load ran with its hold marked dispatched, so its page start ends the hold.
-                assertNotEquals(PageTransitionEventGate.NO_HOLD, gate.pageStarted());
+                // The load ran with its hold marked dispatched, so its page start opens the barrier.
+                assertTrue(gate.pageStarted());
                 for (final Thread pluginThread : pluginThreads) {
                     pluginThread.join(5_000);
                     assertFalse("the barrier opened with the page start", pluginThread.isAlive());
                 }
+            } finally {
+                worker.interrupt();
+                worker.join(2000);
+            }
+        }
+    }
+
+    @Test
+    public void testReloadDispatchSkipsTheLoadWhenItsHoldExpiredFirst() throws Exception {
+        try (MockedStatic<Looper> loopers = mockStatic(Looper.class)) {
+            final Looper main = mock(Looper.class);
+            loopers.when(Looper::getMainLooper).thenReturn(main);
+            final NoOpThreadCapacitorUpdaterPlugin plugin = new NoOpThreadCapacitorUpdaterPlugin();
+            final Bridge bridge = mock(Bridge.class);
+            final WebView webView = mock(WebView.class);
+            final com.getcapacitor.WebViewLocalServer server = mock(com.getcapacitor.WebViewLocalServer.class);
+            when(bridge.getWebView()).thenReturn(webView);
+            when(bridge.getLocalServer()).thenReturn(server);
+            when(bridge.getAppUrl()).thenReturn("https://local-app-domain.com");
+            plugin.implementation = new FixedPathCapgoUpdater("/tmp/capgo-bundle", false);
+            plugin.setLoggerForTesting(mock(Logger.class));
+            plugin.setBridge(bridge);
+            setPrivateField(plugin, "appInBackground", false);
+            setPrivateField(plugin, "pageTransitionListenerInstalled", true);
+            final java.util.concurrent.BlockingQueue<Runnable> pluginQueue = new java.util.concurrent.LinkedBlockingQueue<>();
+            final java.util.concurrent.BlockingQueue<Runnable> mainQueue = new java.util.concurrent.LinkedBlockingQueue<>();
+            doAnswer((inv) -> {
+                pluginQueue.add(inv.getArgument(0));
+                return null;
+            })
+                .when(bridge)
+                .execute(any(Runnable.class));
+            when(webView.post(any())).thenAnswer((inv) -> {
+                mainQueue.add(inv.getArgument(0));
+                return true;
+            });
+            final java.util.concurrent.atomic.AtomicReference<Boolean> reloaded = new java.util.concurrent.atomic.AtomicReference<>();
+            final Thread worker = new Thread(() -> {
+                try (
+                    MockedStatic<Looper> workerLoopers = mockStatic(Looper.class);
+                    MockedStatic<android.os.SystemClock> clock = mockStatic(android.os.SystemClock.class)
+                ) {
+                    workerLoopers.when(Looper::getMainLooper).thenReturn(main);
+                    clock.when(android.os.SystemClock::uptimeMillis).thenAnswer((inv) -> System.nanoTime() / 1_000_000L);
+                    reloaded.set(plugin._reload());
+                }
+            });
+            worker.setDaemon(true);
+            worker.start();
+            try {
+                final Runnable barrier = pluginQueue.poll(5, TimeUnit.SECONDS);
+                assertNotNull("the reload queued its plugin thread barrier", barrier);
+                // An interrupted barrier stops waiting at once, like one that reached its deadline
+                // while the main thread was stalled. It posts the dispatch first.
+                final Thread pluginThread = new Thread(() -> {
+                    Thread.currentThread().interrupt();
+                    barrier.run();
+                });
+                pluginThread.start();
+                pluginThread.join(5_000);
+                assertFalse(pluginThread.isAlive());
+                final Runnable dispatch = mainQueue.poll(5, TimeUnit.SECONDS);
+                assertNotNull(dispatch);
+                // This thread stands in for the main thread.
+                loopers.when(Looper::myLooper).thenReturn(main);
+                dispatch.run();
+                worker.join(5_000);
+                assertFalse(worker.isAlive());
+                assertEquals(Boolean.FALSE, reloaded.get());
+                verify(webView, never()).loadUrl(anyString());
+                verify(server, never()).hostAssets(anyString());
+                verify(server, never()).hostFiles(anyString());
             } finally {
                 worker.interrupt();
                 worker.join(2000);

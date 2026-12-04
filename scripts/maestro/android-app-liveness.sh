@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Detects that the example app process died while a Maestro wait was watching its UI.
-# Sourced by run-android-live-update.sh, which provides APP_ID, ADB_COMMAND_TIMEOUT_SECONDS and run_adb_command.
+# Sourced by run-android-live-update.sh, which provides APP_ID, ADB_COMMAND_TIMEOUT_SECONDS, run_adb_command and
+# sleep_with_deadline.
 # A process that crashed while applying a direct update leaves the launcher on screen; polling the UI for
 # the rest of the settle window then only burns the step budget, so callers relaunch as soon as this says so.
 
@@ -34,8 +35,9 @@ android_app_exited() {
     if [[ "$state" != "device" ]]; then
       return 1
     fi
-    if [[ $check -eq 1 ]]; then
-      sleep "${CAPGO_MAESTRO_APP_EXIT_RECHECK_SECONDS:-1}"
+    # The recheck stays inside the caller's deadline; running out of time leaves the answer unknown.
+    if [[ $check -eq 1 ]] && ! sleep_with_deadline "${CAPGO_MAESTRO_APP_EXIT_RECHECK_SECONDS:-1}"; then
+      return 1
     fi
   done
 

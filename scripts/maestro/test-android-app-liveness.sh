@@ -58,6 +58,12 @@ run_adb_command() {
   esac
 }
 
+# The runner's deadline-aware sleep; SLEEP_FAILS stands for a caller deadline that has run out.
+SLEEP_FAILS=0
+sleep_with_deadline() {
+  ((SLEEP_FAILS == 0))
+}
+
 fail() {
   echo "FAIL: $1" >&2
   exit 1
@@ -66,6 +72,7 @@ fail() {
 reset_case() {
   ADB_STATE="device"
   OFFLINE_FROM_STATE_CALL=""
+  SLEEP_FAILS=0
   : >"$PIDOF_CALLS_FILE"
   : >"$STATE_CALLS_FILE"
   PIDOF_RESULTS=("$@")
@@ -86,6 +93,11 @@ if android_app_exited; then fail "pidof timing out on an online device was repor
 
 reset_case "" "TIMEOUT"
 if android_app_exited; then fail "a pidof timeout on the second check was reported as an exited app"; fi
+
+reset_case "" ""
+SLEEP_FAILS=1
+if android_app_exited; then fail "an app checked once before the caller deadline ran out was reported as exited"; fi
+[[ "$(pidof_calls)" -eq 1 ]] || fail "pidof was checked again after the caller deadline ran out"
 
 reset_case "" ""
 ADB_STATE="offline"

@@ -122,8 +122,11 @@ ios_maestro_path() {
   local sdk_dir=""
   local hidden=0
   local -a entries=()
+  local -a kept=()
 
-  IFS=':' read -r -a entries <<< "$PATH"
+  # The extra ':' keeps a trailing empty field, which read would otherwise drop. Empty fields
+  # (the working directory) are kept like any other entry.
+  IFS=':' read -r -a entries <<< "$PATH:"
   for entry in "${entries[@]}"; do
     hidden=0
     for sdk_var in "${IOS_MAESTRO_ANDROID_SDK_VARS[@]}"; do
@@ -136,8 +139,9 @@ ios_maestro_path() {
     if ((hidden)) || [[ "$entry" == */platform-tools || "$entry" == */platform-tools/ ]]; then
       continue
     fi
-    filtered="${filtered:+$filtered:}$entry"
+    kept+=("$entry")
   done
+  filtered="$(IFS=':'; printf '%s' "${kept[*]}")"
   printf '%s\n' "$filtered"
 }
 
@@ -177,13 +181,18 @@ report_maestro_startup() {
       split(stamp, parts, ":")
       return parts[1] * 3600 + parts[2] * 60 + parts[3]
     }
-    NR == 1 { start = seconds($1) }
-    !selected && /Selected device/ { selected = seconds($1) }
-    !flow && /Running flow/ { flow = seconds($1) }
+    # Seconds since the first line, across one midnight.
+    function since_start(stamp, elapsed) {
+      elapsed = seconds(stamp) - start
+      return elapsed < 0 ? elapsed + 86400 : elapsed
+    }
+    NR == 1 { start = seconds($1); has_start = 1 }
+    !has_selected && /Selected device/ { selected = since_start($1); has_selected = 1 }
+    !has_flow && /Running flow/ { flow = since_start($1); has_flow = 1 }
     END {
-      if (start && selected) {
-        printf "Maestro startup: device selection %.0fs", selected - start
-        if (flow) printf ", first flow step %.0fs", flow - start
+      if (has_start && has_selected) {
+        printf "Maestro startup: device selection %.0fs", selected
+        if (has_flow) printf ", first flow step %.0fs", flow
         printf "\n"
       }
     }

@@ -18,7 +18,6 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
-import android.os.SystemClock;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -804,9 +803,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
     /** Emits {@code eventName} as an updaterEvent without retaining it. See the three-argument overload. */
     @Override
     protected void notifyListeners(final String eventName, final JSObject data) {
-        // A replay held during a page transition goes back to the retained queue, so the next
-        // page's listener receives it instead of the page being replaced.
-        this.pageTransitionEvents.offerOrDeliver(new HeldPluginEvent(eventName, data, true), (event) ->
+        // Capacitor replays retained events through this overload. A replay held during a page
+        // transition goes back to the retained queue, ahead of events emitted during the hold, so
+        // the next page's listener receives them in their original order.
+        this.pageTransitionEvents.offerReplayOrDeliver(new HeldPluginEvent(eventName, data, true), (event) ->
             this.deliverPluginEvent(eventName, data, false)
         );
     }
@@ -835,18 +835,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
         this.deliverPluginEvent(event.eventName, event.data, event.retainUntilConsumed);
     }
 
-    private void releasePluginEventsHeldForPageTransition(final long hold) {
-        this.pageTransitionEvents.release(hold, this::deliverHeldPluginEvent);
-    }
-
-    private long holdPluginTrafficForPageTransition() {
-        return this.holdPluginTrafficForPageTransition(null);
-    }
-
     /**
-     * Returns the id of the hold this reload owns, or NO_HOLD when it holds nothing. A reload that
-     * starts while another one holds takes the hold over, so it stays until this reload's page starts.
-     * {@code onBarrierReached} runs on the plugin thread with the hold id once the work queued before
+     * Returns this reload's id in the page transition hold, or NO_HOLD when it holds nothing.
+     * {@code onBarrierReached} runs on the plugin thread with that id once the work queued before
      * the hold has finished, right before the plugin thread parks. It can run before this method
      * returns. It does not run when NO_HOLD is returned.
      */
@@ -856,16 +847,14 @@ public class CapacitorUpdaterPlugin extends Plugin {
             return PageTransitionEventGate.NO_HOLD;
         }
         final long hold = this.pageTransitionEvents.hold(PAGE_TRANSITION_PLUGIN_THREAD_HOLD_MS);
-        final long deadline = SystemClock.uptimeMillis() + PAGE_TRANSITION_PLUGIN_THREAD_HOLD_MS;
         // Calls the outgoing page makes from now on queue behind this task on Capacitor's plugin
         // thread, so they are answered only after that page's frame is gone.
         this.bridge.execute(() -> {
             if (onBarrierReached != null) {
                 onBarrierReached.accept(hold);
             }
-            if (!this.pageTransitionEvents.awaitPluginThreadRelease(hold, deadline - SystemClock.uptimeMillis())) {
+            if (!this.pageTransitionEvents.awaitPluginThreadRelease(hold, this::deliverHeldPluginEvent)) {
                 logger.warn("Next page did not start in time, resuming plugin calls");
-                this.releasePluginEventsHeldForPageTransition(hold);
             }
         });
         return hold;
@@ -873,20 +862,18 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     // Main thread, from onPageStarted. Capacitor has already dropped the outgoing page's listeners.
     private void finishPageTransition() {
-        // NO_HOLD also when this is the page of a reload that a newer reload took over.
-        final long hold = this.pageTransitionEvents.pageStarted();
-        if (hold == PageTransitionEventGate.NO_HOLD) {
+        if (!this.pageTransitionEvents.pageStarted()) {
             return;
         }
         if (this.bridge == null) {
-            this.releasePluginEventsHeldForPageTransition(hold);
+            this.pageTransitionEvents.cleanupDone(this::deliverHeldPluginEvent);
             return;
         }
         // This runs after the calls the outgoing page queued during the hold. Drop the listeners
         // they added, then deliver held events so retained ones wait for the next page.
         this.bridge.execute(() -> {
             this.bridge.reset();
-            this.releasePluginEventsHeldForPageTransition(hold);
+            this.pageTransitionEvents.cleanupDone(this::deliverHeldPluginEvent);
         });
     }
 
@@ -3908,8 +3895,17 @@ public class CapacitorUpdaterPlugin extends Plugin {
         // Set by the hold below, or by its barrier when that posts the dispatch first.
         final AtomicLong pageTransitionHold = new AtomicLong(PageTransitionEventGate.NO_HOLD);
         final AtomicBoolean pageLoadDispatched = new AtomicBoolean(false);
+        // Set when the dispatch ran but did not start the load.
+        final AtomicBoolean dispatchSkipped = new AtomicBoolean(false);
         final Object dispatchLock = new Object();
         final FutureTask<Void> dispatch = new FutureTask<>(() -> {
+            final long hold = pageTransitionHold.get();
+            if (hold != PageTransitionEventGate.NO_HOLD && !this.pageTransitionEvents.markDispatched(hold)) {
+                // Its plugin thread task stopped waiting at the deadline, so loading now would let
+                // replies reach the outgoing page. The reload fails instead and can be retried.
+                dispatchSkipped.set(true);
+                throw new IllegalStateException("page transition hold expired before the dispatch ran");
+            }
             final boolean guardArmed = this.stampReadyGenerationBeforeReload(generation);
             String targetUrl = this.bridge.getAppUrl();
             if (this.keepUrlPathAfterReload) {
@@ -3936,17 +3932,6 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 this.bridge.getLocalServer().hostAssets(path);
             } else {
                 this.bridge.getLocalServer().hostFiles(path);
-            }
-            final long heldForThisReload = pageTransitionHold.get();
-            if (heldForThisReload != PageTransitionEventGate.NO_HOLD && !this.pageTransitionEvents.markDispatched(heldForThisReload)) {
-                // The hold ended before this dispatch ran (timeout, or a newer reload's page
-                // started). Hold again so the outgoing page gets no replies during this load.
-                // Page starts run on this thread too, so none can end it before loadUrl.
-                final long newHold = this.holdPluginTrafficForPageTransition();
-                pageTransitionHold.set(newHold);
-                if (newHold != PageTransitionEventGate.NO_HOLD) {
-                    this.pageTransitionEvents.markDispatched(newHold);
-                }
             }
             webView.loadUrl(targetUrl);
             pageLoadDispatched.set(true);
@@ -3979,7 +3964,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         // before the outgoing page starts going away. The wait stays on this thread.
         final boolean dispatchFromBarrier = !onMainThread && !CAPACITOR_PLUGIN_THREAD_NAME.equals(Thread.currentThread().getName());
         // The barrier can post the dispatch before the hold call below returns, so it publishes the
-        // hold id first. Neither store replaces a hold the dispatch took again (see markDispatched).
+        // hold id first; the store below then leaves it as it is.
         final LongConsumer dispatchFromHoldBarrier = (hold) -> {
             pageTransitionHold.compareAndSet(PageTransitionEventGate.NO_HOLD, hold);
             postDispatch.run();
@@ -4011,15 +3996,15 @@ public class CapacitorUpdaterPlugin extends Plugin {
             // let its short native loadUrl call finish before another bundle can be staged.
             final boolean cancelled;
             synchronized (dispatchLock) {
-                // A rejected post already cancelled the dispatch before it could run.
-                cancelled = dispatch.cancel(false) || dispatchRejected.get();
+                // A rejected post already cancelled the dispatch before it could run, and a skipped
+                // dispatch left the page as it was.
+                cancelled = dispatch.cancel(false) || dispatchRejected.get() || dispatchSkipped.get();
             }
             if (cancelled) {
                 this.restoreUndispatchedReadyGuard(generation);
             }
             if (!pageLoadDispatched.get() && pageTransitionHold.get() != PageTransitionEventGate.NO_HOLD) {
-                // No page change is coming from this reload. End its hold, unless the page of a
-                // reload it took over is still on its way; that page start ends it instead.
+                // No page change is coming from this reload.
                 this.pageTransitionEvents.releaseUndispatched(pageTransitionHold.get(), this::deliverHeldPluginEvent);
             }
         }

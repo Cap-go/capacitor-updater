@@ -295,6 +295,37 @@ sleep() { :; }
         missing = self.run_shell(runner_function('report_maestro_startup') + 'report_maestro_startup /missing/maestro.log\n')
         self.assertEqual((missing.returncode, missing.stdout), (0, ''))
 
+    def test_maestro_startup_report_crosses_midnight(self):
+        log = self.root / 'maestro.log'
+        log.write_text(
+            '23:59:50.000 [ INFO] logSystemInfo: Debug output path\n'
+            '00:00:00.000 [ INFO] runShardSuite: [shard 1] Selected device fake using port 7001\n'
+            '00:00:10.000 [ INFO] runFlow:  Running flow fake-flow\n'
+        )
+        result = self.run_shell(runner_function('report_maestro_startup') + f'report_maestro_startup "{log}"\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, 'Maestro startup: device selection 10s, first flow step 20s\n')
+
+    def test_maestro_startup_report_starting_at_midnight(self):
+        log = self.root / 'maestro.log'
+        log.write_text(
+            '00:00:00.000 [ INFO] logSystemInfo: Debug output path\n'
+            '00:00:05.000 [ INFO] runShardSuite: [shard 1] Selected device fake using port 7001\n'
+        )
+        result = self.run_shell(runner_function('report_maestro_startup') + f'report_maestro_startup "{log}"\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, 'Maestro startup: device selection 5s\n')
+
+    def test_ios_maestro_path_keeps_empty_fields(self):
+        result = self.run_shell(runner_function('ios_maestro_path') + r'''
+IOS_MAESTRO_ANDROID_SDK_VARS=(ANDROID_HOME ANDROID_SDK_ROOT ANDROID_SDK_HOME ANDROID_SDK ANDROID)
+unset ANDROID_SDK_ROOT ANDROID_SDK_HOME ANDROID_SDK ANDROID
+echo "[$(ANDROID_HOME=/sdk PATH=:/usr/bin:/sdk/platform-tools::/bin ios_maestro_path)]"
+echo "[$(ANDROID_HOME=/sdk PATH=/usr/bin:/bin: ios_maestro_path)]"
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, '[:/usr/bin::/bin]\n[/usr/bin:/bin:]\n')
+
     def test_ios_maestro_path_hides_android_sdk(self):
         result = self.run_shell(runner_function('ios_maestro_path') + r'''
 IOS_MAESTRO_ANDROID_SDK_VARS=(ANDROID_HOME ANDROID_SDK_ROOT ANDROID_SDK_HOME ANDROID_SDK ANDROID)
