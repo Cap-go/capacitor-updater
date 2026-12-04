@@ -127,6 +127,7 @@ public class CapgoUpdater {
         final AtomicReference<DownloadTerminalDecision> terminalDecision;
         final CountDownLatch finished = new CountDownLatch(1);
         volatile boolean cancelled;
+        volatile boolean published;
         volatile boolean installDispatchFailed;
         boolean automaticInstallAllowed = true;
         Thread running;
@@ -142,7 +143,7 @@ public class CapgoUpdater {
         }
 
         boolean isFinalized() {
-            return terminalDecision != null && terminalDecision.get() == DownloadTerminalDecision.FINALIZED;
+            return published || (terminalDecision != null && terminalDecision.get() == DownloadTerminalDecision.FINALIZED);
         }
 
         boolean tryBeginPublishing() {
@@ -153,6 +154,7 @@ public class CapgoUpdater {
         }
 
         void markFinalized() {
+            published = true;
             if (terminalDecision != null) {
                 terminalDecision.compareAndSet(DownloadTerminalDecision.PUBLISHING, DownloadTerminalDecision.FINALIZED);
             }
@@ -2547,18 +2549,25 @@ public class CapgoUpdater {
                                     } finally {
                                         CompletableFuture<BundleInfo> future = downloadFutures.remove(id);
                                         if (future != null) {
-                                            if (!failureReported.get()) {
-                                                unreportedDownloadFailures.add(id);
+                                            final BundleInfo committed = finalization.isFinalized()
+                                                ? CapgoUpdater.this.readCommittedBundleInfo(id)
+                                                : null;
+                                            if (committed != null) {
+                                                future.complete(committed);
+                                            } else {
+                                                if (!failureReported.get()) {
+                                                    unreportedDownloadFailures.add(id);
+                                                }
+                                                future.complete(
+                                                    new BundleInfo(
+                                                        id,
+                                                        version != null ? version : observedVersion,
+                                                        BundleStatus.ERROR,
+                                                        new Date(System.currentTimeMillis()),
+                                                        ""
+                                                    )
+                                                );
                                             }
-                                            future.complete(
-                                                new BundleInfo(
-                                                    id,
-                                                    version != null ? version : observedVersion,
-                                                    BundleStatus.ERROR,
-                                                    new Date(System.currentTimeMillis()),
-                                                    ""
-                                                )
-                                            );
                                         }
                                         if (completionReported.compareAndSet(false, true)) {
                                             completeBackgroundDownload(observedVersion, downloadContext, () -> {

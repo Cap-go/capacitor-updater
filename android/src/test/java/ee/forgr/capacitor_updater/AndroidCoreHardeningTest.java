@@ -3709,6 +3709,117 @@ public class AndroidCoreHardeningTest {
     }
 
     @Test
+    public void backgroundPostPublicationExceptionPreservesPublishedPendingBundle() throws Exception {
+        Context appContext = RuntimeEnvironment.getApplication();
+        File docs = temporary.newFolder("docs-bg-post-pub");
+        File zipFile = new File(docs, "bgpost.zip");
+        writeSimpleZip(zipFile, "index.html", "bg-post-pub-content");
+        String checksum = CryptoCipher.calcChecksum(zipFile);
+
+        CapgoUpdater updater = spy(new CapgoUpdater(new Logger("test")));
+        updater.appContext = appContext;
+        updater.documentsDir = docs;
+        updater.prefs = appContext.getSharedPreferences("bg-post-pub-prefs", Context.MODE_PRIVATE);
+        updater.prefs.edit().clear().commit();
+        updater.editor = updater.prefs.edit();
+        updater.directUpdate = false;
+
+        Field ioField = CapgoUpdater.class.getDeclaredField("io");
+        ioField.setAccessible(true);
+        ioField.set(
+            updater,
+            new java.util.concurrent.AbstractExecutorService() {
+                @Override
+                public void shutdown() {}
+
+                @Override
+                public List<Runnable> shutdownNow() {
+                    return Collections.emptyList();
+                }
+
+                @Override
+                public boolean isShutdown() {
+                    return false;
+                }
+
+                @Override
+                public boolean isTerminated() {
+                    return false;
+                }
+
+                @Override
+                public boolean awaitTermination(long timeout, TimeUnit unit) {
+                    return true;
+                }
+
+                @Override
+                public void execute(Runnable command) {
+                    command.run();
+                }
+            }
+        );
+
+        final String id = "bgpost0001";
+        updater.saveBundleInfo(id, new BundleInfo(id, "10.1.0", BundleStatus.DOWNLOADING, new Date(), ""));
+        CapgoUpdater.BackgroundDownloadContext bgCtx = new CapgoUpdater.BackgroundDownloadContext(2L, false);
+
+        MutableLiveData<List<WorkInfo>> liveData = new MutableLiveData<>();
+        WorkManager mockWm = mock(WorkManager.class);
+        when(mockWm.getWorkInfosByTagLiveData(id)).thenReturn(liveData);
+
+        Method observe = CapgoUpdater.class.getDeclaredMethod(
+            "observeWorkProgress",
+            Context.class,
+            String.class,
+            String.class,
+            boolean.class,
+            CapgoUpdater.BackgroundDownloadContext.class
+        );
+        observe.setAccessible(true);
+
+        try (
+            org.mockito.MockedStatic<WorkManager> wmStatic = org.mockito.Mockito.mockStatic(WorkManager.class);
+            org.mockito.MockedStatic<DownloadWorkerManager> dwmStatic = org.mockito.Mockito.mockStatic(DownloadWorkerManager.class)
+        ) {
+            wmStatic.when(() -> WorkManager.getInstance(any(Context.class))).thenReturn(mockWm);
+            dwmStatic
+                .when(() ->
+                    DownloadWorkerManager.cancelBundleDownload(any(Context.class), org.mockito.ArgumentMatchers.eq(id), anyString())
+                )
+                .thenThrow(new RuntimeException("cancelBundleDownload failed after publication"));
+
+            observe.invoke(updater, appContext, id, "10.1.0", false, bgCtx);
+            org.robolectric.shadows.ShadowLooper.runUiThreadTasksIncludingDelayedTasks();
+
+            WorkInfo succeeded = mock(WorkInfo.class);
+            when(succeeded.getState()).thenReturn(WorkInfo.State.SUCCEEDED);
+            when(succeeded.getProgress()).thenReturn(Data.EMPTY);
+            when(succeeded.getOutputData()).thenReturn(
+                new Data.Builder()
+                    .putString(DownloadService.FILEDEST, "bgpost.zip")
+                    .putString(DownloadService.VERSION, "10.1.0")
+                    .putString(DownloadService.SESSIONKEY, "")
+                    .putString(DownloadService.CHECKSUM, checksum)
+                    .putBoolean(DownloadService.IS_MANIFEST, false)
+                    .build()
+            );
+            liveData.setValue(Collections.singletonList(succeeded));
+
+            // Background finalization has no terminalDecision, so DownloadFinalization must still track published=true
+            // and prevent the post-publication catch block from overwriting the committed PENDING row with ERROR.
+            assertEquals(BundleStatus.PENDING, updater.getBundleInfo(id).getStatus());
+            assertTrue(new File(new File(new File(docs, "versions"), id), "index.html").isFile());
+            verify(updater, times(1)).backgroundDownloadSettled(
+                org.mockito.ArgumentMatchers.eq(updater.getCurrentBundle()),
+                anyString(),
+                org.mockito.ArgumentMatchers.eq(bgCtx)
+            );
+        } finally {
+            updater.shutdown(false);
+        }
+    }
+
+    @Test
     public void failedObserverSkipsStagingCleanupWhenIncompleteDrainIsSet() throws Exception {
         Context appContext = RuntimeEnvironment.getApplication();
         File docs = temporary.newFolder("docs-inc-drain");
