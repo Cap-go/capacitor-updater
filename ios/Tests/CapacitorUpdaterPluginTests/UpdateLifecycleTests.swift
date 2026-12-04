@@ -83,6 +83,10 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
         nil
     }
 
+    override func getBundleInfosByVersionName(version: String) -> [BundleInfo] {
+        []
+    }
+
     override func download(url: URL, version: String, sessionKey: String, link: String? = nil, comment: String? = nil) throws -> BundleInfo {
         try downloadVerified(
             url: url,

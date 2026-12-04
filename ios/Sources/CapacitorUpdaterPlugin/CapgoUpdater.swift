@@ -347,16 +347,21 @@ import UIKit
     /// Runs a data task and reports `(data, response, error)` like Alamofire's `responseData` did:
     /// `data` is nil when no bytes were received, transport errors are wrapped, and an empty body is an error
     /// unless the status code is 204/205 (or the request is HEAD).
+    /// `completionQueue` nil runs `completion` inline on the session delegate queue (or the caller, for a scheme error).
     @discardableResult
     private func startDataTask(
         _ request: URLRequest,
-        completionQueue: DispatchQueue,
+        completionQueue: DispatchQueue?,
         completion: @escaping (Data?, HTTPURLResponse?, Error?) -> Void
     ) -> URLSessionDataTask {
         if let schemeError = checkAllowedScheme(request.url) {
             // Never resumed: the session will not call back, so the completion runs exactly once.
             let idle = self.urlSession.dataTask(with: request) { _, _, _ in }
-            completionQueue.async {
+            if let completionQueue {
+                completionQueue.async {
+                    completion(nil, nil, schemeError)
+                }
+            } else {
                 completion(nil, nil, schemeError)
             }
             return idle
@@ -376,7 +381,11 @@ import UIKit
             } else {
                 resultError = Self.emptyResponseError(data: body, response: httpResponse, method: request.httpMethod)
             }
-            completionQueue.async {
+            if let completionQueue {
+                completionQueue.async {
+                    completion(body, httpResponse, resultError)
+                }
+            } else {
                 completion(body, httpResponse, resultError)
             }
         }
@@ -418,7 +427,43 @@ import UIKit
             }
         }
     }
-    private let networkResponseQueue = DispatchQueue(label: "ee.forgr.capacitor-updater.network-response", qos: .utility)
+    /// Result slot shared by a blocking request and its URLSession completion handler.
+    ///
+    /// The completion stores the result and signals the waiter directly on the session delegate queue. Hopping
+    /// through a low-QoS queue first is a priority inversion: a semaphore does not donate the blocked caller's
+    /// priority, so under CPU pressure the hop could be starved for seconds after the bytes arrived and trip
+    /// the request timeout even though the server already answered.
+    private final class BlockingResult<Value> {
+        private let lock = NSLock()
+        private let semaphore = DispatchSemaphore(value: 0)
+        private var stored: Value?
+
+        func complete(_ value: Value) {
+            lock.lock()
+            let first = stored == nil
+            if first {
+                stored = value
+            }
+            lock.unlock()
+            if first {
+                semaphore.signal()
+            }
+        }
+
+        /// Returns the stored value, or nil when `timeout` elapsed first.
+        func wait(timeout: TimeInterval) -> Value? {
+            guard semaphore.wait(timeout: .now() + timeout) == .success else {
+                return nil
+            }
+            lock.lock()
+            defer { lock.unlock() }
+            return stored
+        }
+
+        deinit {
+            // SwiftLint required_deinit; no owned resources to release.
+        }
+    }
 
     public var notifyDownloadRaw: (String, Int, Bool, BundleInfo?) -> Void = { _, _, _, _  in }
     public func notifyDownload(id: String, percent: Int, ignoreMultipleOfTen: Bool = false, bundle: BundleInfo? = nil) {
@@ -471,21 +516,15 @@ import UIKit
 
     func performRequest(_ request: URLRequest, label: String) -> RequestResult {
         let waitTimeout = max(self.timeout + 5, 10)
-        let semaphore = DispatchSemaphore(value: 0)
-        var responseData: Data?
-        var httpResponse: HTTPURLResponse?
-        var requestError: Error?
-        let dataTask = self.startDataTask(request, completionQueue: self.networkResponseQueue) { data, response, error in
-            responseData = data
-            httpResponse = response
-            requestError = error
-            semaphore.signal()
+        let outcome = BlockingResult<(data: Data?, response: HTTPURLResponse?, error: Error?)>()
+        let dataTask = self.startDataTask(request, completionQueue: nil) { data, response, error in
+            outcome.complete((data, response, error))
         }
 
-        if semaphore.wait(timeout: .now() + waitTimeout) == .timedOut {
+        guard let (responseData, httpResponse, requestError) = outcome.wait(timeout: waitTimeout) else {
             dataTask.cancel()
             logger.error("\(label) timed out after \(Int(waitTimeout))s")
-            return RequestResult(data: responseData, response: httpResponse, error: requestError, timedOut: true)
+            return RequestResult(data: nil, response: nil, error: nil, timedOut: true)
         }
 
         // URLSession can report its own timeout (NSURLErrorTimedOut) before the semaphore deadline.
@@ -526,11 +565,7 @@ import UIKit
             return DownloadRequestResult(fileURL: nil, response: nil, error: schemeError, timedOut: false)
         }
         let waitTimeout = max(self.timeout + 5, 10)
-        let semaphore = DispatchSemaphore(value: 0)
-        var tempFileURL: URL?
-        var httpResponse: HTTPURLResponse?
-        var requestError: Error?
-        var interruptedResumeData: Data?
+        let outcome = BlockingResult<DownloadRequestResult>()
         let temporaryDownloadURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let completion: (URL?, URLResponse?, Error?) -> Void = { location, response, error in
             // URLSession deletes `location` once this handler returns, so move it synchronously here.
@@ -555,14 +590,10 @@ import UIKit
                     resultError = NetworkError.downloadedFileMoveFailed(error, source: location, destination: temporaryDownloadURL)
                 }
             }
-            let taskResponse = response as? HTTPURLResponse
-            self.networkResponseQueue.async {
-                tempFileURL = movedFileURL
-                httpResponse = taskResponse
-                requestError = resultError
-                interruptedResumeData = resultResumeData
-                semaphore.signal()
-            }
+            outcome.complete(DownloadRequestResult(
+                fileURL: movedFileURL, response: response as? HTTPURLResponse, error: resultError,
+                timedOut: false, resumeData: resultResumeData
+            ))
         }
         // Plain http keeps exactly the previous path: no HTTP/3 hint and no metrics delegate.
         let secureDownload = Self.isHTTPS(request.url)
@@ -617,27 +648,28 @@ import UIKit
         }
         downloadTask.resume()
 
-        if semaphore.wait(timeout: .now() + waitTimeout) == .timedOut {
+        guard let completed = outcome.wait(timeout: waitTimeout) else {
             downloadTask.cancel()
             logger.error("\(label) timed out after \(Int(waitTimeout))s")
             return DownloadRequestResult(
-                fileURL: existingDownloadFileURL(tempFileURL, fallback: temporaryDownloadURL),
-                response: httpResponse,
-                error: requestError,
+                fileURL: existingDownloadFileURL(nil, fallback: temporaryDownloadURL),
+                response: nil,
+                error: nil,
                 timedOut: true
             )
         }
 
-        if isTimedOutError(requestError) {
+        let timedOut = isTimedOutError(completed.error)
+        if timedOut {
             logger.error("\(label) timed out after \(Int(waitTimeout))s")
         }
 
         return DownloadRequestResult(
-            fileURL: existingDownloadFileURL(tempFileURL, fallback: temporaryDownloadURL),
-            response: httpResponse,
-            error: requestError,
-            timedOut: isTimedOutError(requestError),
-            resumeData: interruptedResumeData
+            fileURL: existingDownloadFileURL(completed.fileURL, fallback: temporaryDownloadURL),
+            response: completed.response,
+            error: completed.error,
+            timedOut: timedOut,
+            resumeData: completed.resumeData
         )
     }
 
@@ -3707,6 +3739,9 @@ import UIKit
     /// A transfer-start hook that refuses the download because the retry cap is already reached.
     struct IncompleteRetryRefusedError: Error {}
 
+    /// The slot owner could not delete an incomplete stored record before replacing it.
+    struct IncompleteBundleDeletionPendingError: Error {}
+
     /// Preview sessions keep their own retry budget and reservation (same scope as the integrity block).
     private func retryScopedVersion(_ version: String) -> String {
         (self.previewSession ? "preview:" : "") + version
@@ -3891,6 +3926,11 @@ import UIKit
 
     public func set(bundle: BundleInfo) -> Bool {
         return self.set(id: bundle.getId())
+    }
+
+    /// True when `id` still has a stored record and an installed folder (not deleted or being deleted).
+    func hasStoredDownloadedBundle(id: String) -> Bool {
+        self.hasStoredBundleInfo(id: id) && self.bundleExists(id: id)
     }
 
     private func bundleExists(id: String) -> Bool {
@@ -4773,6 +4813,38 @@ import UIKit
             }
         }
         return result
+    }
+
+    /// Fills a missing link/comment on the stored record of `id` and returns it, or returns nil without writing
+    /// when the record or its folder no longer exists. Runs under `deleteLock` so it cannot race `delete`.
+    func fillStoredBundleMetadataIfPresent(id: String, link: String?, comment: String?) -> BundleInfo? {
+        self.deleteLock.lock()
+        defer { self.deleteLock.unlock() }
+        guard self.hasStoredBundleInfo(id: id), self.bundleExists(id: id) else {
+            return nil
+        }
+        var stored = self.getBundleInfo(id: id)
+        guard stored.getId() == id else {
+            return nil
+        }
+        var changed = false
+        if let link, stored.getLink() == nil {
+            stored = stored.setLink(link: link)
+            changed = true
+        }
+        if let comment, stored.getComment() == nil {
+            stored = stored.setComment(comment: comment)
+            changed = true
+        }
+        if changed {
+            self.saveBundleInfo(id: id, bundle: stored)
+        }
+        return stored
+    }
+
+    /// Every stored bundle whose version name matches `version`, in `list()` order.
+    public func getBundleInfosByVersionName(version: String) -> [BundleInfo] {
+        self.list().filter { $0.getVersionName() == version }
     }
 
     public func getBundleInfoByVersionName(version: String) -> BundleInfo? {
