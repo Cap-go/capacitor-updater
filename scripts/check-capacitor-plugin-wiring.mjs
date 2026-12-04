@@ -189,8 +189,68 @@ function parsePodspecName(podspecPath) {
   return m ? m[1] : "";
 }
 
+function advanceSwiftBlockComment(src, start) {
+  let i = start + 2;
+  let depth = 1;
+  let newlines = "";
+  while (i < src.length && depth > 0) {
+    if (src[i] === "/" && src[i + 1] === "*") {
+      depth += 1;
+      i += 2;
+    } else if (src[i] === "*" && src[i + 1] === "/") {
+      depth -= 1;
+      i += 2;
+    } else {
+      if (src[i] === "\n") newlines += "\n";
+      i += 1;
+    }
+  }
+  return { nextIndex: i, text: newlines };
+}
+
+function advanceSwiftStringLiteral(src, start) {
+  let i = start + 1;
+  while (i < src.length) {
+    if (src[i] === "\\" && i + 1 < src.length) {
+      i += 2;
+      continue;
+    }
+    if (src[i] === '"') {
+      i += 1;
+      break;
+    }
+    i += 1;
+  }
+  return { nextIndex: i, text: src.slice(start, i) };
+}
+
+function stripSwiftComments(src) {
+  let out = "";
+  let i = 0;
+  while (i < src.length) {
+    const ch = src[i];
+    const next = src[i + 1];
+    if (ch === '"') {
+      const lit = advanceSwiftStringLiteral(src, i);
+      out += lit.text;
+      i = lit.nextIndex;
+    } else if (ch === "/" && next === "/") {
+      const nl = src.indexOf("\n", i + 2);
+      i = nl === -1 ? src.length : nl;
+    } else if (ch === "/" && next === "*") {
+      const comment = advanceSwiftBlockComment(src, i);
+      out += comment.text;
+      i = comment.nextIndex;
+    } else {
+      out += ch;
+      i += 1;
+    }
+  }
+  return out;
+}
+
 function parseSpmNames(packageSwiftPath) {
-  const txt = readText(packageSwiftPath);
+  const txt = stripSwiftComments(readText(packageSwiftPath));
   const pkg = /Package\(\s*name\s*:\s*"([^"]+)"/.exec(txt)?.[1] || "";
   const hasLibraryProduct = /\.library\s*\(/.test(txt);
   const libs = [];

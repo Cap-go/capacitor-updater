@@ -174,7 +174,6 @@ if (isBrowser) {
         ensureCurrentTracked();
         return;
       }
-      hasRestored = true;
       const targetIndex =
         stored.index >= 0 && stored.index < stored.stack.length ? stored.index : stored.stack.length - 1;
       if (stored.index !== targetIndex) {
@@ -182,10 +181,12 @@ if (isBrowser) {
       }
       const normalizedCurrent = normalize();
       if (stored.stack.length === 1 && normalizedCurrent === stored.stack[0]) {
+        hasRestored = true;
         return;
       }
       const firstEntry = stored.stack[0];
       if (!firstEntry) {
+        hasRestored = true;
         return;
       }
       const replaceState = originalReplaceState ?? history.replaceState;
@@ -206,6 +207,7 @@ if (isBrowser) {
         } else {
           pendingOffset = offset;
         }
+        hasRestored = true;
       } catch {
         return;
       } finally {

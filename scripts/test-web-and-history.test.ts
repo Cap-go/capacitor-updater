@@ -414,6 +414,43 @@ describe('src/history.ts', () => {
     const stored = JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}');
     expect(stored).toEqual({ stack: ['/start', '/next'], index: 1 });
   });
+
+  it('keeps stored stack and allows retry when pushState throws during restore', async () => {
+    const env = installMockBrowser({
+      initialPath: '/',
+      readyState: 'complete',
+      keepFlag: true,
+      stored: { stack: ['/one', '/two', '/three'], index: 2 },
+    });
+
+    const originalPush = env.history.pushState.bind(env.history);
+    let shouldFail = true;
+    env.history.pushState = (data: unknown, unused: string, url?: string | URL | null) => {
+      if (shouldFail) {
+        shouldFail = false;
+        throw new Error('transient pushState failure');
+      }
+      originalPush(data, unused, url);
+    };
+
+    await loadHistoryFresh();
+
+    // Stored stack is preserved on failure and restore did not permanently mark hasRestored = true.
+    expect(JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}')).toEqual({
+      stack: ['/one', '/two', '/three'],
+      index: 2,
+    });
+    expect(env.browserStack[env.browserIndex]).toBe('/one');
+    expect(env.popstateEvents.length).toBe(0);
+
+    // A later restore trigger retries and completes the rebuild.
+    env.dispatchWindowEvent(
+      new MockCustomEvent('CapacitorUpdaterKeepUrlPathAfterReload', { detail: { enabled: true } }),
+    );
+
+    expect(env.browserStack[env.browserIndex]).toBe('/three');
+    expect(env.popstateEvents.length).toBe(1);
+  });
 });
 
 describe('src/web.ts', () => {

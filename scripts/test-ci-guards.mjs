@@ -149,6 +149,27 @@ try {
     `wiring: expected missing .library error, got: ${missingLibRes.stderr}`,
   );
 
+  // 7b. Commented-out .library products must not satisfy validation
+  writeFile(
+    path.join(missingLibDir, 'Package.swift'),
+    [
+      'let package = Package(',
+      '  name: "TestPlugin",',
+      '  products: [',
+      '    // .library(name: "TestPlugin", targets: ["TestPlugin"])',
+      '    /* .library(name: "TestPlugin", targets: ["TestPlugin"]) */',
+      '  ]',
+      ')',
+      '',
+    ].join('\n'),
+  );
+  const commentedLibRes = runNode(wiringScript, ['--dir', missingLibDir]);
+  assert(commentedLibRes.status !== 0, 'wiring: must fail when .library products are only in comments');
+  assert(
+    commentedLibRes.stderr.includes('SPM: missing .library(name: "...") product in Package.swift'),
+    `wiring: expected missing .library error for commented products, got: ${commentedLibRes.stderr}`,
+  );
+
   // 8. Adding matching .library(name: "TestPlugin") makes it pass
   writeFile(
     path.join(missingLibDir, 'Package.swift'),
