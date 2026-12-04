@@ -1012,7 +1012,7 @@ jobs:
           CAPGO_MAESTRO_TEST_RETRIES=1 \
           CAPGO_MAESTRO_IOS_BOOT_WAIT_SECONDS=45 \
           CAPGO_MAESTRO_FAST_SERVER_POLL=1 \
-          MAESTRO_DRIVER_STARTUP_TIMEOUT=110000 \
+          MAESTRO_DRIVER_STARTUP_TIMEOUT=90000 \
           ./scripts/maestro/run-ios-live-update.sh "${{ matrix.scenario }}"
       - name: Upload live update Maestro artifacts
         if: failure() || cancelled()

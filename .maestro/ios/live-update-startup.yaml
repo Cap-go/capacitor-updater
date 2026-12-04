@@ -37,7 +37,7 @@ appId: app.capgo.updater
       # it finds no token, instead of failing on a null regex match.
       - extendedWaitUntil:
           visible: '.*Web session: [a-f0-9]{32} .*'
-          timeout: 5000
+          timeout: 3000
       - copyTextFrom:
           text: '.*Web session: [a-f0-9]{32} .*'
       - runScript:
@@ -56,7 +56,7 @@ appId: app.capgo.updater
 # so a matching token can only come from the same WebView (and process).
 - extendedWaitUntil:
     visible: '.*Web session: [a-f0-9]{32} .*'
-    timeout: 5000
+    timeout: 3000
 - copyTextFrom:
     text: '.*Web session: [a-f0-9]{32} .*'
 - runScript:

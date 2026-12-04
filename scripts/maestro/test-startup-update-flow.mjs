@@ -74,6 +74,7 @@ function exercise(
     webSessionToken = null,
     retryHelperSkipsLaunchStop = false,
     releaseOffers = 0,
+    unansweredUpdateChecks = 0,
     copySelector = null,
     wrapSummary = true,
     copyText = (element) => element,
@@ -179,13 +180,21 @@ function exercise(
         }),
       ]),
     );
-    const stateUrl = `${env.HOST_SERVER_URL}/api/control/state?scenario=${scenario}`;
-    const responses = { [stateUrl]: { status: 200, body: JSON.stringify({ debug: { releaseOffers } }) } };
+    const scriptPath = fileURLToPath(new URL(value.file, file));
+    const scriptText = readFileSync(scriptPath, 'utf8');
+    const settleAttempts = Number(/const SETTLE_ATTEMPTS = (\d+);/.exec(scriptText)?.[1] ?? 0);
+    const settleMs = Number(/const SETTLE_MS = (\d+);/.exec(scriptText)?.[1] ?? 0);
+    // The server may hold each state read up to settleReleaseOffersMs: count the worst case in the wait budget.
+    waitBudgetMs += settleAttempts * settleMs;
+    const stateUrl = `${env.HOST_SERVER_URL}/api/control/state?scenario=${scenario}&settleReleaseOffersMs=${settleMs}`;
+    const responses = {
+      [stateUrl]: { status: 200, body: JSON.stringify({ debug: { releaseOffers, unansweredUpdateChecks } }) },
+    };
     const outputDir = mkdtempSync(join(tmpdir(), 'maestro-script-output-'));
     const outputFile = join(outputDir, 'output.json');
     const result = spawnSync(
       nodeExecutable,
-      ['--import', scriptHost, fileURLToPath(new URL(value.file, file))],
+      ['--import', scriptHost, scriptPath],
       {
         encoding: 'utf8',
         env: {
@@ -331,6 +340,16 @@ for (const scenario of environments.keys()) {
   // screen; the server already offered it, so the flow must fail instead of retrying until a later launch works.
   assert.throws(() => exercise(scenario, 'failed', 'applied', 'applied', { releaseOffers: 1 }), /update check succeeded/);
   assert.throws(() => exercise(scenario, 'failed', 'queued', 'applied', { releaseOffers: 2 }), /update check succeeded/);
+  // An offer the device never read (its check timed out, so it reported update_check_error timeout_error)
+  // still allows the retry; a second offer it did not report as unanswered does not.
+  assert.deepEqual(
+    exercise(scenario, 'failed', 'applied', 'applied', { releaseOffers: 1, unansweredUpdateChecks: 1 }),
+    { state: 'applied', coldLaunches: 2, resumes: 0, backgrounds: 0 },
+  );
+  assert.throws(
+    () => exercise(scenario, 'failed', 'applied', 'applied', { releaseOffers: 2, unansweredUpdateChecks: 1 }),
+    /update check succeeded \(2 release offers, 1 reported unanswered/,
+  );
   // Offers after a successful first launch do not matter: the retry branch never runs.
   assert.deepEqual(exercise(scenario, 'applied', 'failed', 'applied', { releaseOffers: 1 }), {
     state: 'applied',
