@@ -208,20 +208,51 @@ function advanceSwiftBlockComment(src, start) {
   return { nextIndex: i, text: newlines };
 }
 
-function advanceSwiftStringLiteral(src, start) {
-  let i = start + 1;
+function advanceSwiftMultilineString(src, start, hashCount) {
+  const closeDelim = '"""' + "#".repeat(hashCount);
+  const escapePrefix = "\\" + "#".repeat(hashCount);
+  let i = start + hashCount + 3;
   while (i < src.length) {
-    if (src[i] === "\\" && i + 1 < src.length) {
-      i += 2;
+    if (src.startsWith(escapePrefix, i) && i + escapePrefix.length < src.length) {
+      i += escapePrefix.length + 1;
       continue;
     }
-    if (src[i] === '"') {
-      i += 1;
+    if (src.startsWith(closeDelim, i)) {
+      i += closeDelim.length;
       break;
     }
     i += 1;
   }
   return { nextIndex: i, text: src.slice(start, i) };
+}
+
+function advanceSwiftSingleLineString(src, start, hashCount) {
+  const closeDelim = '"' + "#".repeat(hashCount);
+  const escapePrefix = "\\" + "#".repeat(hashCount);
+  let i = start + hashCount + 1;
+  while (i < src.length) {
+    if (src.startsWith(escapePrefix, i) && i + escapePrefix.length < src.length) {
+      i += escapePrefix.length + 1;
+      continue;
+    }
+    if (src.startsWith(closeDelim, i)) {
+      i += closeDelim.length;
+      break;
+    }
+    i += 1;
+  }
+  return { nextIndex: i, text: src.slice(start, i) };
+}
+
+function tryAdvanceSwiftString(src, start) {
+  let hashCount = 0;
+  while (src[start + hashCount] === "#") hashCount += 1;
+  const quoteStart = start + hashCount;
+  if (src[quoteStart] !== '"') return null;
+  if (src.startsWith('"""', quoteStart)) {
+    return advanceSwiftMultilineString(src, start, hashCount);
+  }
+  return advanceSwiftSingleLineString(src, start, hashCount);
 }
 
 function stripSwiftComments(src) {
@@ -230,11 +261,15 @@ function stripSwiftComments(src) {
   while (i < src.length) {
     const ch = src[i];
     const next = src[i + 1];
-    if (ch === '"') {
-      const lit = advanceSwiftStringLiteral(src, i);
-      out += lit.text;
-      i = lit.nextIndex;
-    } else if (ch === "/" && next === "/") {
+    if (ch === '"' || ch === "#") {
+      const lit = tryAdvanceSwiftString(src, i);
+      if (lit) {
+        out += lit.text;
+        i = lit.nextIndex;
+        continue;
+      }
+    }
+    if (ch === "/" && next === "/") {
       const nl = src.indexOf("\n", i + 2);
       i = nl === -1 ? src.length : nl;
     } else if (ch === "/" && next === "*") {

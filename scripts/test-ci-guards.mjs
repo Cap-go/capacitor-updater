@@ -170,10 +170,17 @@ try {
     `wiring: expected missing .library error for commented products, got: ${commentedLibRes.stderr}`,
   );
 
-  // 8. Adding matching .library(name: "TestPlugin") makes it pass
+  // 8. Adding matching .library(name: "TestPlugin") makes it pass (including with multiline strings containing quotes/comment openers)
   writeFile(
     path.join(missingLibDir, 'Package.swift'),
-    'let package = Package(name: "TestPlugin", products: [.library(name: "TestPlugin", targets: ["TestPlugin"])])\n',
+    [
+      'let note = """',
+      '" /* not a comment',
+      '"""',
+      '/* outer /* nested */ comment */',
+      'let package = Package(name: "TestPlugin", products: [.library(name: "TestPlugin", targets: ["TestPlugin"])])',
+      '',
+    ].join('\n'),
   );
   const validWiringRes = runNode(wiringScript, ['--dir', missingLibDir]);
   assert(validWiringRes.status === 0, `wiring: valid plugin must pass, stderr=${validWiringRes.stderr}`);
