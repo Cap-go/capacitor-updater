@@ -298,6 +298,7 @@ public class AndroidPluginHardeningTest {
             final String sessionsJson = new JSONObject().put("prev-1", new JSONObject().put("name", "Preview 1")).toString();
             when(prefs.getString("CapacitorUpdater.previewSessions", null)).thenReturn(sessionsJson);
             when(updater.getCurrentBundle()).thenReturn(current);
+            when(updater.setPreviewFallbackBundle(BundleInfo.ID_BUILTIN)).thenReturn(true);
             when(updater.getBundleInfo("prev-1")).thenReturn(previewBundle);
             when(updater.list(false)).thenReturn(List.of(previewBundle));
             when(updater.set("prev-1")).thenReturn(false);
@@ -313,10 +314,51 @@ public class AndroidPluginHardeningTest {
             plugin.setPreview(call);
 
             verify(call).reject("Preview prev-1 cannot be applied");
-            verify(updater, never()).setPreviewFallbackBundle(anyString());
-            verify(freshEditor, never()).putString(anyString(), anyString());
-            verify(freshEditor, never()).putBoolean(anyString(), anyBoolean());
+            verify(updater).setPreviewFallbackBundle(null);
+            verify(freshEditor, never()).apply();
+            verify(freshEditor, never()).commit();
             verifyNoInteractions(sharedEditor);
+            assertFalse(plugin.hasActivePreviewSession());
+        }
+    }
+
+    @Test
+    public void setPreview_andShakeMenu_rejectWithoutStagingWhenFallbackSaveFails() throws Exception {
+        try (
+            MockedStatic<Looper> loopers = mockStatic(Looper.class);
+            MockedConstruction<Handler> handlers = mockConstruction(Handler.class)
+        ) {
+            loopers.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+
+            final HardeningTestPlugin plugin = new HardeningTestPlugin();
+            final CapgoUpdater updater = mock(CapgoUpdater.class);
+            final SharedPreferences prefs = mock(SharedPreferences.class);
+            final SharedPreferences.Editor freshEditor = mock(SharedPreferences.Editor.class, RETURNS_SELF);
+            when(prefs.edit()).thenReturn(freshEditor);
+
+            final BundleInfo current = new BundleInfo(BundleInfo.ID_BUILTIN, "1.0.0", BundleStatus.SUCCESS, new Date(), "");
+            final BundleInfo previewBundle = new BundleInfo("prev-fb", "2.0.0", BundleStatus.SUCCESS, new Date(), "sum");
+            final String sessionsJson = new JSONObject().put("prev-fb", new JSONObject().put("name", "Preview FB")).toString();
+            when(prefs.getString("CapacitorUpdater.previewSessions", null)).thenReturn(sessionsJson);
+            when(updater.getCurrentBundle()).thenReturn(current);
+            when(updater.setPreviewFallbackBundle(BundleInfo.ID_BUILTIN)).thenReturn(false);
+            when(updater.getBundleInfo("prev-fb")).thenReturn(previewBundle);
+            when(updater.list(false)).thenReturn(List.of(previewBundle));
+
+            plugin.implementation = updater;
+            plugin.setLoggerForTesting(mock(Logger.class));
+            setField(plugin, "prefs", prefs);
+            setField(plugin, "allowPreview", true);
+
+            final PluginCall call = mock(PluginCall.class);
+            when(call.getString("id")).thenReturn("prev-fb");
+            plugin.setPreview(call);
+
+            verify(call).reject("Could not save current bundle as preview fallback");
+            assertFalse(plugin.setPreviewFromShakeMenu("prev-fb"));
+            verify(updater, never()).set(anyString());
+            verify(freshEditor, never()).apply();
+            verify(freshEditor, never()).commit();
             assertFalse(plugin.hasActivePreviewSession());
         }
     }
@@ -513,6 +555,7 @@ public class AndroidPluginHardeningTest {
 
             when(prefs.getString("CapacitorUpdater.previewSessions", null)).thenReturn(sessionsJson);
             when(updater.getCurrentBundle()).thenReturn(current);
+            when(updater.setPreviewFallbackBundle(BundleInfo.ID_BUILTIN)).thenReturn(true);
             when(updater.captureResetState()).thenReturn(previousState);
             when(updater.getBundleInfo("prev-2")).thenReturn(previewBundle);
             when(updater.list(false)).thenReturn(List.of(previewBundle));
@@ -528,6 +571,7 @@ public class AndroidPluginHardeningTest {
             when(call.getString("id")).thenReturn("prev-2");
             plugin.setPreview(call);
 
+            verify(updater).setPreviewFallbackBundle(null);
             verify(updater).restoreResetState(previousState);
             assertEquals(1, plugin.restoreLiveBundleCalls);
             assertFalse(plugin.hasActivePreviewSession());
@@ -650,6 +694,7 @@ public class AndroidPluginHardeningTest {
 
             // Simulate stale timeout flag and return to foreground: must reset flag and arm timeout.
             setField(plugin, "autoSplashscreenTimedOut", true);
+            setField(plugin, "appReadyTimeout", 1);
             doNothing().when(updater).getLatest(anyString(), isNull(), any(Callback.class));
             plugin.appMovedToForeground();
 
@@ -994,6 +1039,12 @@ public class AndroidPluginHardeningTest {
             setField(plugin, "cleanupLatch", new CountDownLatch(1));
 
             assertFalse(plugin.waitForCleanupIfNeeded(50L, TimeUnit.MILLISECONDS));
+            try {
+                plugin.waitForCleanupOrThrow(50L, TimeUnit.MILLISECONDS);
+                fail("Expected IllegalStateException when cleanup is still running");
+            } catch (final IllegalStateException expected) {
+                assertTrue(expected.getMessage().contains("Cleanup still running"));
+            }
         }
     }
 

@@ -3379,7 +3379,13 @@ public class CapacitorUpdaterPlugin extends Plugin {
     }
 
     private void waitForCleanupIfNeeded() {
-        this.waitForCleanupIfNeeded(CLEANUP_WAIT_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        this.waitForCleanupOrThrow(CLEANUP_WAIT_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+    }
+
+    void waitForCleanupOrThrow(final long timeout, final TimeUnit unit) {
+        if (!this.waitForCleanupIfNeeded(timeout, unit)) {
+            throw new IllegalStateException("Cleanup still running; download deferred");
+        }
     }
 
     boolean waitForCleanupIfNeeded(final long timeout, final TimeUnit unit) {
@@ -3390,7 +3396,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         logger.info("Waiting for cleanup to complete before starting download...");
         try {
             if (!this.cleanupLatch.await(timeout, unit)) {
-                logger.warn("Timed out waiting for cleanup after " + timeout + " " + unit + "; proceeding with download");
+                logger.warn("Timed out waiting for cleanup after " + timeout + " " + unit + "; cleanup still running");
                 return false;
             }
         } catch (final InterruptedException e) {
@@ -4496,13 +4502,16 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
         this.showPreviewTransitionLoader("set-preview");
         startNewThread(() -> {
+            boolean fallbackBundlePersisted = false;
             try {
                 final PreviewFallbackSnapshot fallbackSnapshot = this.capturePreviewFallbackIfNeeded();
-                if (fallbackSnapshot == null) {
+                final SharedPreferences.Editor localEditor = this.editPrefs();
+                if (!this.applyPreviewFallbackSnapshot(fallbackSnapshot, localEditor)) {
                     this.hidePreviewTransitionLoader("set-preview-fallback-failed");
                     call.reject("Could not save current bundle as preview fallback");
                     return;
                 }
+                fallbackBundlePersisted = !fallbackSnapshot.alreadyInPreviewSession;
 
                 final CapgoUpdater.ResetState previousState;
                 final boolean staged;
@@ -4511,12 +4520,18 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     staged = this.stageBundleForReload(() -> this.implementation.set(id));
                 }
                 if (!staged) {
+                    if (fallbackBundlePersisted) {
+                        this.implementation.setPreviewFallbackBundle(null);
+                    }
                     this.hidePreviewTransitionLoader("set-preview-failed");
                     call.reject("Preview " + id + " cannot be applied");
                     return;
                 }
 
                 if (!this.reloadWithoutWaitingForAppReady()) {
+                    if (fallbackBundlePersisted) {
+                        this.implementation.setPreviewFallbackBundle(null);
+                    }
                     this.implementation.restoreResetState(previousState);
                     this.restoreLiveBundleStateAfterFailedReload();
                     this.hidePreviewTransitionLoader("set-preview-reload-failed");
@@ -4525,8 +4540,6 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 }
 
                 final BundleInfo bundle = this.implementation.getBundleInfo(id);
-                final SharedPreferences.Editor localEditor = this.editPrefs();
-                this.applyPreviewFallbackSnapshot(fallbackSnapshot, localEditor);
                 this.updateCurrentPreviewSessionMetadataFrom(preview, localEditor);
                 this.activatePreviewSessionState(localEditor);
                 this.recordPreviewBundle(bundle);
@@ -4534,6 +4547,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 this.showPreviewSessionNoticeIfNeeded();
                 call.resolve();
             } catch (final Exception e) {
+                if (fallbackBundlePersisted) {
+                    this.implementation.setPreviewFallbackBundle(null);
+                }
                 this.hidePreviewTransitionLoader("set-preview-error");
                 logger.error("Could not set preview " + id + ": " + e.getMessage());
                 call.reject("Could not set preview " + id, e);
@@ -4553,39 +4569,54 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
 
         this.showPreviewTransitionLoader("set-preview-menu");
-        final PreviewFallbackSnapshot fallbackSnapshot = this.capturePreviewFallbackIfNeeded();
-        if (fallbackSnapshot == null) {
-            this.hidePreviewTransitionLoader("set-preview-menu-fallback-failed");
-            return false;
-        }
+        boolean fallbackBundlePersisted = false;
+        try {
+            final PreviewFallbackSnapshot fallbackSnapshot = this.capturePreviewFallbackIfNeeded();
+            final SharedPreferences.Editor localEditor = this.editPrefs();
+            if (!this.applyPreviewFallbackSnapshot(fallbackSnapshot, localEditor)) {
+                this.hidePreviewTransitionLoader("set-preview-menu-fallback-failed");
+                return false;
+            }
+            fallbackBundlePersisted = !fallbackSnapshot.alreadyInPreviewSession;
 
-        final CapgoUpdater.ResetState previousState;
-        final boolean staged;
-        synchronized (this) {
-            previousState = this.implementation.captureResetState();
-            staged = this.stageBundleForReload(() -> this.implementation.set(id));
-        }
-        if (!staged) {
-            this.hidePreviewTransitionLoader("set-preview-menu-failed");
-            return false;
-        }
+            final CapgoUpdater.ResetState previousState;
+            final boolean staged;
+            synchronized (this) {
+                previousState = this.implementation.captureResetState();
+                staged = this.stageBundleForReload(() -> this.implementation.set(id));
+            }
+            if (!staged) {
+                if (fallbackBundlePersisted) {
+                    this.implementation.setPreviewFallbackBundle(null);
+                }
+                this.hidePreviewTransitionLoader("set-preview-menu-failed");
+                return false;
+            }
 
-        if (!this.reloadWithoutWaitingForAppReady()) {
-            this.implementation.restoreResetState(previousState);
-            this.restoreLiveBundleStateAfterFailedReload();
-            this.hidePreviewTransitionLoader("set-preview-menu-reload-failed");
-            return false;
-        }
+            if (!this.reloadWithoutWaitingForAppReady()) {
+                if (fallbackBundlePersisted) {
+                    this.implementation.setPreviewFallbackBundle(null);
+                }
+                this.implementation.restoreResetState(previousState);
+                this.restoreLiveBundleStateAfterFailedReload();
+                this.hidePreviewTransitionLoader("set-preview-menu-reload-failed");
+                return false;
+            }
 
-        final BundleInfo bundle = this.implementation.getBundleInfo(id);
-        final SharedPreferences.Editor localEditor = this.editPrefs();
-        this.applyPreviewFallbackSnapshot(fallbackSnapshot, localEditor);
-        this.updateCurrentPreviewSessionMetadataFrom(preview, localEditor);
-        this.activatePreviewSessionState(localEditor);
-        this.recordPreviewBundle(bundle);
-        this.notifyBundleSet(bundle);
-        this.showPreviewSessionNoticeIfNeeded();
-        return true;
+            final BundleInfo bundle = this.implementation.getBundleInfo(id);
+            this.updateCurrentPreviewSessionMetadataFrom(preview, localEditor);
+            this.activatePreviewSessionState(localEditor);
+            this.recordPreviewBundle(bundle);
+            this.notifyBundleSet(bundle);
+            this.showPreviewSessionNoticeIfNeeded();
+            return true;
+        } catch (final RuntimeException e) {
+            if (fallbackBundlePersisted) {
+                this.implementation.setPreviewFallbackBundle(null);
+            }
+            this.hidePreviewTransitionLoader("set-preview-menu-error");
+            throw e;
+        }
     }
 
     @PluginMethod
