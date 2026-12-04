@@ -99,6 +99,30 @@ extension WebsiteModeUpdater {
         return out
     }
 
+    /// Same as `escapeHtmlAttribute(_:)`; for an unquoted value also escapes what would end or break it (HTML
+    /// whitespace, `=` and backtick), so `background:&#32;url(/a.png)` keeps its declaration once decoded and rewritten.
+    static func escapeHtmlAttribute(_ value: String, unquoted: Bool) -> String {
+        let escaped = escapeHtmlAttribute(value)
+        guard unquoted else {
+            return escaped
+        }
+        var out = ""
+        out.reserveCapacity(escaped.count)
+        for scalar in escaped.unicodeScalars {
+            switch scalar {
+            case " ": out += "&#32;"
+            case "\t": out += "&#9;"
+            case "\n": out += "&#10;"
+            case "\u{0C}": out += "&#12;"
+            case "\r": out += "&#13;"
+            case "=": out += "&#61;"
+            case "`": out += "&#96;"
+            default: out.unicodeScalars.append(scalar)
+            }
+        }
+        return out
+    }
+
     private static let unquotedAttributeValue = #"[^\s"'>][^\s>]*"#
     /// One attribute of a start tag: name (1) and value, double quoted (2), single quoted (3) or unquoted (4).
     private static let tagAttributePattern = #"\s+([\w:.@-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|("#
@@ -211,7 +235,10 @@ extension WebsiteModeUpdater {
             let decoded = decodeHtmlAttribute(source.substring(with: style))
             let rewritten = rewriteMatches(decoded, pattern: pattern, rewrite: rewrite)
             if rewritten != decoded {
-                mutable.replaceCharacters(in: style, with: escapeHtmlAttribute(rewritten))
+                // An unquoted value ends at whitespace: keep its quoting and escape what would end or break it.
+                let before = style.location > 0 ? source.character(at: style.location - 1) : 0
+                let unquoted = before != UInt16(UInt8(ascii: "\"")) && before != UInt16(UInt8(ascii: "'"))
+                mutable.replaceCharacters(in: style, with: escapeHtmlAttribute(rewritten, unquoted: unquoted))
             }
         }
         return mutable as String

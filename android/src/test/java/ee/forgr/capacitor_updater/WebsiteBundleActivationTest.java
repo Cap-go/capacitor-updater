@@ -120,6 +120,27 @@ public class WebsiteBundleActivationTest {
     }
 
     @Test
+    public void manualStagingChecksTheQueuedBundleAndItsAppIdAtStagingTime() throws Exception {
+        final CapgoUpdater updater = updater(new ConcurrentHashMap<>());
+        bundle(updater, "webJ000001", "web-jjjjjjjjjjjj", BundleStatus.PENDING, true);
+        bundle(updater, "manual0003", "1.2.5", BundleStatus.PENDING, true);
+        final int[] staged = { 0 };
+
+        assertTrue(updater.setWebsiteNextBundle("webJ000001", false, "app.a"));
+        // setAppId("app.b") happened after the caller read the queue: reload() / reset() must not stage it.
+        assertFalse(updater.stageQueuedBundle("webJ000001", "app.b", () -> ++staged[0] > 0));
+        assertEquals(0, staged[0]);
+        assertTrue(updater.stageQueuedBundle("webJ000001", "app.a", () -> ++staged[0] > 0));
+        assertEquals(1, staged[0]);
+
+        // A bundle that is no longer the queued one is never staged; a queue without provenance stages for any app.
+        assertTrue(updater.setNextBundle("manual0003"));
+        assertFalse(updater.stageQueuedBundle("webJ000001", "app.a", () -> ++staged[0] > 0));
+        assertTrue(updater.stageQueuedBundle("manual0003", "app.b", () -> ++staged[0] > 0));
+        assertEquals(2, staged[0]);
+    }
+
+    @Test
     public void websiteQueueIsBoundToTheAppIdThatAllowedIt() throws Exception {
         final CapgoUpdater updater = updater(new ConcurrentHashMap<>());
         bundle(updater, "webI000001", "web-iiiiiiiiiiii", BundleStatus.PENDING, true);

@@ -1805,6 +1805,21 @@ final class WebsiteModeUpdaterTests: XCTestCase {
         XCTAssertNil(WebsiteModeUpdater.strongestIntegrityAlgorithm("md5-a"))
     }
 
+    func testUnquotedStyleAttributeKeepsItsDeclarationsAfterRewrite() throws {
+        let root = try XCTUnwrap(URL(string: "https://app.example.com/"))
+        // The decoded space must not end the unquoted value once written back.
+        XCTAssertEqual(
+            WebsiteModeUpdater.rewriteAbsoluteAssetUrls(
+                "<div style=background:&#32;url(https://app.example.com/a.png)></div>"
+                    + #"<p style="background:&#32;url(https://app.example.com/b.png)">"#,
+                baseUrl: root, rootUrl: root, html: true
+            ) { _ in true },
+            #"<div style=background:&#32;url(/a.png)></div><p style="background: url(/b.png)">"#
+        )
+        XCTAssertEqual(WebsiteModeUpdater.escapeHtmlAttribute("a b\tc=d`&", unquoted: true), "a&#32;b&#9;c&#61;d&#96;&amp;")
+        XCTAssertEqual(WebsiteModeUpdater.escapeHtmlAttribute("a b\tc=d`&", unquoted: false), "a b\tc=d`&amp;")
+    }
+
     func testStyleAttributeCssIsDecodedButStyleElementsAreNot() throws {
         let site = FakeSite()
         site.put("https://app.example.com/hero.png?v=1&theme=dark", "PNG", "image/png")

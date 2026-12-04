@@ -2487,7 +2487,13 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 self.implementation.prepareResetStateForTransition()
                 didApplyPendingBundle = true
             } else {
-                didApplyPendingBundle = self.stageBundleForReload { self.implementation.stagePendingReload(bundle: next) }
+                // setAppId writes the app ID under nextBundleLock (held here), so the Website Live provenance check and
+                // the staging see the same app ID, and the bundle must still be the queued one.
+                didApplyPendingBundle = self.stageBundleForReload {
+                    self.implementation.stageQueuedBundle(id: next.getId(), appId: self.implementation.appId) {
+                        self.implementation.stagePendingReload(bundle: next)
+                    }
+                }
             }
             if didApplyPendingBundle {
                 self.activeBundleGeneration &+= 1
@@ -4080,14 +4086,24 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 logger.error("Pending bundle is not installable")
                 return false
             }
-            self.implementation.prepareResetStateForTransition()
-            logger.info("Resetting to pending bundle: \(pending.toString())")
-            let didApplyPendingBundle: Bool
-            if pending.isBuiltin() {
-                didApplyPendingBundle = true
-            } else {
-                didApplyPendingBundle = self.implementation.set(bundle: pending)
+            // setAppId writes the app ID under nextBundleLock: the Website Live provenance check and the staging see
+            // the same app ID, and the pending bundle must still be the queued one.
+            self.nextBundleLock.lock()
+            var stillQueued = false
+            let didApplyPendingBundle = self.implementation.stageQueuedBundle(id: pending.getId(), appId: self.implementation.appId) {
+                stillQueued = true
+                self.implementation.prepareResetStateForTransition()
+                return pending.isBuiltin() || self.implementation.set(bundle: pending)
             }
+            if didApplyPendingBundle {
+                self.activeBundleGeneration &+= 1
+            }
+            self.nextBundleLock.unlock()
+            guard stillQueued else {
+                logger.error("Pending bundle is no longer queued for this app ID")
+                return false
+            }
+            logger.info("Resetting to pending bundle: \(pending.toString())")
             if didApplyPendingBundle && self.reloadCurrentBundle() {
                 self.implementation.finalizeResetTransition(previousBundleName: previousBundleName, isInternal: isInternal)
                 self.notifyBundleSet(pending)
@@ -7796,9 +7812,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             call.reject("setAppId called without appId")
             return
         }
-        // Same lock as the website live-response commit: a check for the previous app ID either applies its telemetry
-        // decision before this change (and it is replaced below) or sees the new app ID and skips it.
+        // nextBundleLock first: reload() and reset() check a queued bundle's Website Live provenance and stage it under
+        // that lock, so the app ID cannot change between the check and the staging.
+        // Same downloadLock as the website live-response commit: a check for the previous app ID either applies its
+        // telemetry decision before this change (and it is replaced below) or sees the new app ID and skips it.
         // applyWebsiteModeTelemetry and isLastKnownModeCapgo never take downloadLock.
+        self.nextBundleLock.lock()
         downloadLock.lock()
         implementation.appId = appId
         if let updater = self.websiteModeUpdater {
@@ -7806,6 +7825,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             self.applyWebsiteModeTelemetry(capgoMode: updater.isLastKnownModeCapgo(appId: appId))
         }
         downloadLock.unlock()
+        self.nextBundleLock.unlock()
         call.resolve()
     }
 

@@ -5852,6 +5852,26 @@ public class CapgoUpdater {
     }
 
     /**
+     * Runs {@code stage} only while {@code id} is still the stored next bundle and may install for {@code appId} (a
+     * Website Live queue is bound to the app ID it was checked for), atomically with the queue writes. Returns false
+     * without running it otherwise. Callers hold the monitor that {@code setAppId()} writes the app ID under, so the
+     * app ID cannot change between this check and the staging.
+     */
+    boolean stageQueuedBundle(final String id, final String appId, final java.util.function.BooleanSupplier stage) {
+        synchronized (nextBundleLock) {
+            final BundleInfo next = this.getNextBundle();
+            if (id == null || next == null || !id.equals(next.getId())) {
+                return false;
+            }
+            final String queuedFor = this.getQueuedWebsiteAppId(id);
+            if (queuedFor != null && !queuedFor.equals(appId)) {
+                return false;
+            }
+            return stage.getAsBoolean();
+        }
+    }
+
+    /**
      * Whether an automatic install that claimed {@code bundleId} may still stage it. False once the queue was emptied
      * after the claim (the website up-to-date path dropped an outdated crawl, or a direct install superseded it), or
      * when the claimed entry is a Website Live queue for an app ID other than {@code appId}. A newer bundle queued

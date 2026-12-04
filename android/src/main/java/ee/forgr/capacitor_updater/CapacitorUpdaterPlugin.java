@@ -4050,7 +4050,13 @@ public class CapacitorUpdaterPlugin extends Plugin {
                         this.implementation.prepareResetStateForTransition();
                         didApplyPendingBundle = true;
                     } else {
-                        didApplyPendingBundle = this.implementation.stagePendingReload(next);
+                        // setAppId() writes the app ID under this monitor, so the Website Live provenance check and the
+                        // staging see the same app ID, and the bundle must still be the queued one.
+                        synchronized (this) {
+                            didApplyPendingBundle = this.implementation.stageQueuedBundle(next.getId(), this.implementation.appId, () ->
+                                this.implementation.stagePendingReload(next)
+                            );
+                        }
                     }
                     if (didApplyPendingBundle && this._reload()) {
                         if (next.isBuiltin()) {
@@ -5383,14 +5389,22 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     return false;
                 }
             }
-            this.implementation.prepareResetStateForTransition();
-            logger.info("Resetting to pending bundle: " + pending.getVersionName());
+            // setAppId() writes the app ID under this monitor, so the Website Live provenance check and the staging see the
+            // same app ID, and the pending bundle must still be the queued one.
+            final boolean[] stillQueued = { false };
             final boolean didApplyPendingBundle;
-            if (pending.isBuiltin()) {
-                didApplyPendingBundle = true;
-            } else {
-                didApplyPendingBundle = this.implementation.set(pending);
+            synchronized (this) {
+                didApplyPendingBundle = this.implementation.stageQueuedBundle(pending.getId(), this.implementation.appId, () -> {
+                    stillQueued[0] = true;
+                    this.implementation.prepareResetStateForTransition();
+                    return pending.isBuiltin() || this.implementation.set(pending);
+                });
             }
+            if (!stillQueued[0]) {
+                logger.error("Pending bundle is no longer queued for this app ID");
+                return false;
+            }
+            logger.info("Resetting to pending bundle: " + pending.getVersionName());
             if (didApplyPendingBundle && !pending.isBuiltin()) {
                 this.implementation.preserveFallbackForWatchdog(previousState);
             }

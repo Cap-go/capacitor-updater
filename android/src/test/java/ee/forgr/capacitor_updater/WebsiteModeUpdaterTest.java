@@ -2317,6 +2317,26 @@ public class WebsiteModeUpdaterTest {
     }
 
     @Test
+    public void unquotedStyleAttributeKeepsItsDeclarationsAfterRewrite() throws Exception {
+        final URL root = new URL("https://app.example.com/");
+        // The decoded space must not end the unquoted value once written back.
+        assertEquals(
+            "<div style=background:&#32;url(/a.png)></div><p style=\"background: url(/b.png)\">",
+            WebsiteModeUpdater.rewriteAbsoluteAssetUrls(
+                "<div style=background:&#32;url(https://app.example.com/a.png)></div>" +
+                    "<p style=\"background:&#32;url(https://app.example.com/b.png)\">",
+                root,
+                root,
+                (u) -> true,
+                false,
+                true
+            )
+        );
+        assertEquals("a&#32;b&#9;c&#61;d&#96;&amp;", WebsiteModeUpdater.escapeHtmlAttribute("a b\tc=d`&", true));
+        assertEquals("a b\tc=d`&amp;", WebsiteModeUpdater.escapeHtmlAttribute("a b\tc=d`&", false));
+    }
+
+    @Test
     public void styleAttributeCssIsDecodedButStyleElementsAreNot() throws Exception {
         final FakeSite site = new FakeSite();
         site.put("https://app.example.com/hero.png?v=1&theme=dark", "PNG", "image/png");

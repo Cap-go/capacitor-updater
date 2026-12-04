@@ -1487,7 +1487,10 @@ final class WebsiteModeUpdater {
             final String decoded = decodeHtmlAttribute(literal.substring(style[0], style[1]));
             final String rewritten = rewriteMatches(decoded, pattern, rewriter);
             if (!rewritten.equals(decoded)) {
-                out.append(literal, last, style[0]).append(escapeHtmlAttribute(rewritten));
+                // An unquoted value ends at whitespace: keep its quoting and escape what would end or break it.
+                final char before = style[0] > 0 ? literal.charAt(style[0] - 1) : 0;
+                final boolean unquoted = before != '"' && before != '\'';
+                out.append(literal, last, style[0]).append(escapeHtmlAttribute(rewritten, unquoted));
                 last = style[1];
             }
         }
@@ -1615,6 +1618,48 @@ final class WebsiteModeUpdater {
         { "&GT;", ">" },
         { "&QUOT;", "\"" }
     };
+
+    /**
+     * Same as {@link #escapeHtmlAttribute(String)}; for an unquoted value also escapes what would end or break it (HTML
+     * whitespace, {@code =} and backtick), so {@code background:&#32;url(/a.png)} keeps its declaration once decoded
+     * and rewritten.
+     */
+    static String escapeHtmlAttribute(final String value, final boolean unquoted) {
+        final String escaped = escapeHtmlAttribute(value);
+        if (!unquoted) {
+            return escaped;
+        }
+        final StringBuilder out = new StringBuilder(escaped.length());
+        for (int i = 0; i < escaped.length(); i++) {
+            final char c = escaped.charAt(i);
+            switch (c) {
+                case ' ':
+                    out.append("&#32;");
+                    break;
+                case '\t':
+                    out.append("&#9;");
+                    break;
+                case '\n':
+                    out.append("&#10;");
+                    break;
+                case '\f':
+                    out.append("&#12;");
+                    break;
+                case '\r':
+                    out.append("&#13;");
+                    break;
+                case '=':
+                    out.append("&#61;");
+                    break;
+                case '`':
+                    out.append("&#96;");
+                    break;
+                default:
+                    out.append(c);
+            }
+        }
+        return out.toString();
+    }
 
     /** Escapes a value written into an HTML attribute (quoted with either quote, or unquoted): {@code & " ' < >}. */
     static String escapeHtmlAttribute(final String value) {
