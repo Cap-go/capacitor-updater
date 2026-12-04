@@ -14,7 +14,12 @@ import java.util.function.Consumer;
  * that proxy once on the calling thread, then post the native send to the UI thread without a
  * second check. A message sent just before the outgoing frame is destroyed then crashes natively.
  * The plugin holds its events and parks Capacitor's plugin thread from the reload dispatch until
- * the next page starts, so nothing new is sent to the outgoing page in that window.
+ * the next page starts, so neither its events nor replies sent from the plugin thread reach the
+ * outgoing page in that window.
+ *
+ * Out of scope: a reply to a plugin call that the plugin resolves from its own worker thread, as
+ * download does. The page that made the call is waiting for that reply, and holding it would need
+ * every such call to go through this gate.
  *
  * Every reload gets its own hold id. A reload that starts while another one holds takes the hold
  * over, so the hold lasts until the page of the latest reload starts. Only the latest reload's
@@ -38,6 +43,7 @@ final class PageTransitionEventGate<T> {
     // A reload that was taken over had dispatched a load whose page has not started yet.
     private boolean supersededDispatchPending = false;
     // Plugin thread tasks of reloads with a lower id stop parking: a page started after they dispatched.
+    // Only a page start raises it within a hold, so a takeover never parks those tasks again.
     private long releasedBelowId = NO_HOLD;
     private CountDownLatch pluginThreadRelease = new CountDownLatch(0);
 
@@ -202,13 +208,16 @@ final class PageTransitionEventGate<T> {
                 // took over stop parking: their outgoing page is gone, and the latest reload's task
                 // is queued behind them, so keeping them parked would hold back its load.
                 supersededDispatchPending = false;
-                releasedBelowId = holdId;
+                releasedBelowId = Math.max(releasedBelowId, holdId);
                 final CountDownLatch outgoing = pluginThreadRelease;
                 pluginThreadRelease = new CountDownLatch(1);
                 outgoing.countDown();
                 return NO_HOLD;
             }
             ownerPageStarted = true;
+            // Kept across a takeover: a newer reload installs a new latch, and a task of this or an
+            // earlier reload that checks the gate afterwards must not park on it.
+            releasedBelowId = Math.max(releasedBelowId, holdId + 1);
             pluginThreadRelease.countDown();
             return holdId;
         }

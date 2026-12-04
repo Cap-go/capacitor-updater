@@ -184,6 +184,23 @@ public class PageTransitionEventGateTest {
     }
 
     @Test
+    public void taskOfAStartedPageDoesNotParkAgainAfterATakeover() {
+        final PageTransitionEventGate<String> gate = new PageTransitionEventGate<>();
+        final long first = gate.hold(10_000);
+        gate.markDispatched(first);
+        // The first page starts, then a newer reload takes over before the first task checks the gate.
+        // A task that already waited sees the same state once the latch it waited on has opened.
+        assertEquals(first, gate.pageStarted());
+        final long second = gate.hold(10_000);
+        final long started = System.nanoTime();
+        assertTrue(gate.awaitPluginThreadRelease(first, 5_000));
+        assertTrue("must not wait on the newer reload", System.nanoTime() - started < 1_000_000_000L);
+        assertFalse("the newer reload still parks its own task", gate.awaitPluginThreadRelease(second, 100));
+        gate.markDispatched(second);
+        assertEquals(second, gate.pageStarted());
+    }
+
+    @Test
     public void startedPageOfATakenOverReloadDoesNotUnparkTheNewerReload() throws Exception {
         final PageTransitionEventGate<String> gate = new PageTransitionEventGate<>();
         final long first = gate.hold(10_000);
@@ -355,11 +372,14 @@ public class PageTransitionEventGateTest {
                         delivered.add("live");
                     }
                 });
+                // A stuck offer must not keep the test JVM alive.
+                other[0].setDaemon(true);
                 other[0].start();
             }
             delivered.add(event);
         });
-        other[0].join();
+        other[0].join(5_000);
+        assertFalse("the concurrent offer finished", other[0].isAlive());
         assertEquals(Arrays.asList("held", "live"), delivered);
     }
 
@@ -393,8 +413,9 @@ public class PageTransitionEventGateTest {
     public void takenOverTaskTimesOutAtTheNewerReloadDeadline() {
         final PageTransitionEventGate<String> gate = new PageTransitionEventGate<>();
         final long first = gate.hold(10_000);
-        gate.hold(200);
+        // Measured from before the newer deadline is armed, so a pause after hold() cannot shorten the wait.
         final long start = System.nanoTime();
+        gate.hold(200);
         assertFalse(gate.awaitPluginThreadRelease(first, 10));
         final long waitedMs = (System.nanoTime() - start) / 1_000_000L;
         assertTrue("waited for the newer deadline: " + waitedMs, waitedMs >= 150);
