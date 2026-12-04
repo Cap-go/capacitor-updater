@@ -276,6 +276,8 @@ private final class LifecyclePlugin: CapacitorUpdaterPlugin {
     var reloadCalls = 0
     var allowResetTransitionForTesting = false
     var usePlatformBackgroundTaskHooks = false
+    var deferBackgroundWork = false
+    private(set) var deferredBackgroundWork: [() -> Void] = []
     var nextPlatformBackgroundTaskId = 100
     private(set) var startedPlatformBackgroundTaskIds: [UIBackgroundTaskIdentifier] = []
     private(set) var endedPlatformBackgroundTaskIds: [UIBackgroundTaskIdentifier] = []
@@ -332,7 +334,11 @@ private final class LifecyclePlugin: CapacitorUpdaterPlugin {
     }
 
     override func runBackgroundDownloadWork(_ work: @escaping () -> Void) {
-        work()
+        if deferBackgroundWork {
+            deferredBackgroundWork.append(work)
+        } else {
+            work()
+        }
     }
 
     override func runGetLatestWork(_ work: @escaping () -> Void) {
@@ -968,30 +974,47 @@ final class UpdateLifecycleTests: XCTestCase {
         XCTAssertNil(plugin.downloadActiveVersionNameForTesting)
     }
 
-    func testBackgroundDownloadClearsActiveVersionNameOnInvalidUrlAndTimeoutReclaim() {
+    func testBackgroundDownloadTimeoutReclaimClearsActiveVersionBeforeWorkerRuns() {
         plugin.setAutoUpdateModeForTesting("atBackground")
+        plugin.deferBackgroundWork = true
 
-        // Timed-out download state is cleared even when the new attempt fails invalid-URL validation.
-        plugin.setVersionDownloadInProgressForTesting(
-            version: "stale-invalid-url",
-            startedAt: Date().addingTimeInterval(-601)
-        )
-        plugin.setUpdateUrlForTesting("not-a-valid-endpoint")
-        XCTAssertEqual(plugin.backgroundDownload(), .unavailable)
-        XCTAssertFalse(plugin.isDownloadInProgressForTesting)
-        XCTAssertNil(plugin.downloadActiveVersionNameForTesting)
-
-        // Timed-out download state is reclaimed by a subsequent valid download check.
+        // Reclaiming a timed-out download clears the stale active version during admission,
+        // before the new background worker executes or completes.
         plugin.setVersionDownloadInProgressForTesting(
             version: "stale-timed-out",
             startedAt: Date().addingTimeInterval(-601)
         )
         plugin.setUpdateUrlForTesting(updateUrl.absoluteString)
         updater.latestResponse = latest(version: "1.0.0")
+
         XCTAssertEqual(plugin.backgroundDownload(), .queued)
+        XCTAssertEqual(plugin.deferredBackgroundWork.count, 1)
+        XCTAssertTrue(plugin.isDownloadInProgressForTesting)
+        XCTAssertNil(plugin.downloadActiveVersionNameForTesting)
+
+        // Running the deferred worker now completes cleanly.
+        let work = plugin.deferredBackgroundWork.first
+        work?()
         XCTAssertEqual(updater.getLatestCalls, 1)
         XCTAssertFalse(plugin.isDownloadInProgressForTesting)
         XCTAssertNil(plugin.downloadActiveVersionNameForTesting)
+    }
+
+    func testBackgroundDownloadInvalidUrlReleasesInProgressAndClearsActiveVersion() {
+        plugin.setAutoUpdateModeForTesting("atBackground")
+        plugin.deferBackgroundWork = true
+
+        // Early return on invalid update URL must release downloadInProgress without queuing work.
+        plugin.setUpdateUrlForTesting("not-a-valid-endpoint")
+        XCTAssertEqual(plugin.backgroundDownload(), .unavailable)
+        XCTAssertTrue(plugin.deferredBackgroundWork.isEmpty)
+        XCTAssertFalse(plugin.isDownloadInProgressForTesting)
+        XCTAssertNil(plugin.downloadActiveVersionNameForTesting)
+
+        // Subsequent valid call is not blocked by a leaked in-progress flag.
+        plugin.setUpdateUrlForTesting(updateUrl.absoluteString)
+        XCTAssertEqual(plugin.backgroundDownload(), .queued)
+        XCTAssertEqual(plugin.deferredBackgroundWork.count, 1)
     }
 
     func testNormalizedConfiguredPublicKeyPreservesBlankValueForValidation() {
