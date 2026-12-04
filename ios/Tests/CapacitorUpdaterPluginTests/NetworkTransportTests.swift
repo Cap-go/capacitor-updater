@@ -1437,6 +1437,7 @@ final class NetworkTransportTests: XCTestCase {
         let stateLock = NSLock()
         var requestCount = 0
         var secondPostActions: [String?] = []
+        var allowSecondPostResponse = false
         let firstPostReceived = expectation(description: "first stats POST received")
         let secondPostReceived = expectation(description: "second stats POST received after requeue")
         let delivered = expectation(description: "requeued stats event delivered")
@@ -1462,7 +1463,14 @@ final class NetworkTransportTests: XCTestCase {
             if attempt == 2 {
                 secondPostReceived.fulfill()
             }
-            return .init(status: 200, body: Data("ok".utf8))
+            var response = LoopbackHTTPServer.Response(status: 200, body: Data("ok".utf8))
+            response.waitBeforeResponseTimeout = 4.0
+            response.waitBeforeResponse = {
+                stateLock.lock()
+                defer { stateLock.unlock() }
+                return allowSecondPostResponse
+            }
+            return response
         }
 
         let updater = makeUpdater()
@@ -1479,6 +1487,10 @@ final class NetworkTransportTests: XCTestCase {
 
         let persisted = waitForPersistedStatsActions(["timeout_requeue_test"], from: statsFile, timeout: 4.0)
         XCTAssertEqual(persisted, ["timeout_requeue_test"])
+
+        stateLock.lock()
+        allowSecondPostResponse = true
+        stateLock.unlock()
 
         let retryTimer = DispatchSource.makeTimerSource(queue: .global())
         retryTimer.schedule(deadline: .now(), repeating: .milliseconds(50))
