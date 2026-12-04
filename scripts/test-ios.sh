@@ -78,6 +78,7 @@ fi
 # 300-500 on 3 cores), longer than a 5 minute shard can wait out, so log the load the tests start under.
 if [[ "$ACTION" != "build-for-testing" && -n "${CI:-}" ]]; then
   echo "Load average before xcodebuild: $(sysctl -n vm.loadavg)"
+  ps -Ao pcpu=,comm= | sort -rn | head -8 | sed 's/^/Top CPU before xcodebuild: /' || true
 fi
 
 xcodebuild "$ACTION" \

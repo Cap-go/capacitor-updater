@@ -97,6 +97,9 @@ run_bootstrap() {
   xcrun simctl boot "$simulator_id" >/dev/null 2>&1 || true
   run_with_timeout "$BOOT_TIMEOUT_SECONDS" xcrun simctl bootstatus "$simulator_id" -b >/dev/null
   "$ROOT_DIR/scripts/maestro/disable-device-animations.sh" ios "$simulator_id"
+  # Diagnostic: what keeps the runner busy right after the boot (load averages of 300-500 were logged).
+  echo "[bootstrap] load after boot: $(sysctl -n vm.loadavg)"
+  ps -Ao pcpu=,comm= | sort -rn | head -8 | sed 's/^/[bootstrap] top: /' || true
   stage_done
 
   # The foreground setup-maestro step restores Maestro from the cache while the simulator boots.
