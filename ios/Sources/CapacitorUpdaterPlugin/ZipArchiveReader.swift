@@ -18,6 +18,7 @@ enum ZipError: Error, Equatable {
     case unsupportedCompressionMethod(UInt16)
     case invalidBufferSize
     case entryTooLarge
+    case tooManyEntries(UInt64)
 }
 
 enum ZipEntryType {
@@ -59,7 +60,7 @@ final class ZipArchiveReader {
     private let fileHandle: FileHandle
     private let fileSize: UInt64
 
-    init(url: URL) throws {
+    init(url: URL, maxEntries: Int? = nil) throws {
         let handle: FileHandle
         do {
             handle = try FileHandle(forReadingFrom: url)
@@ -70,7 +71,7 @@ final class ZipArchiveReader {
             let size = try handle.seekToEnd()
             self.fileHandle = handle
             self.fileSize = size
-            self.entries = try ZipCentralDirectory.readEntries(handle: handle, fileSize: size)
+            self.entries = try ZipCentralDirectory.readEntries(handle: handle, fileSize: size, maxEntries: maxEntries)
         } catch {
             try? handle.close()
             throw error

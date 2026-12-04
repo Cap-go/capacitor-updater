@@ -16,7 +16,10 @@ private final class LoopbackHTTPServer {
         /// Stream the response body in chunks of this size with `chunkDelay` between writes.
         var chunkSize: Int?
         var chunkDelay: TimeInterval = 0.01
-        /// When set, waits until this returns true before sending each body chunk after the first.
+        /// When set, waits nonblockingly until this returns true before sending the response headers.
+        var waitBeforeResponse: (() -> Bool)?
+        var waitBeforeResponseTimeout: TimeInterval = 2
+        /// When set, waits nonblockingly until this returns true before sending each body chunk after the first.
         var waitBeforeContinuingBody: (() -> Bool)?
         var waitBeforeContinuingBodyTimeout: TimeInterval = 2
     }
@@ -162,8 +165,36 @@ private final class LoopbackHTTPServer {
         )
     }
 
+    /// Polls `condition` on `queue` without blocking the serial server queue.
+    private func waitThenContinue(
+        condition: @escaping () -> Bool,
+        deadline: Date,
+        on connection: NWConnection,
+        then action: @escaping () -> Void
+    ) {
+        if connection.state == .cancelled {
+            return
+        }
+        if condition() || Date() >= deadline {
+            action()
+            return
+        }
+        queue.asyncAfter(deadline: .now() + 0.01) { [weak self] in
+            self?.waitThenContinue(condition: condition, deadline: deadline, on: connection, then: action)
+        }
+    }
+
     /// Sends an HTTP response, optionally streaming the body in delayed chunks.
     private func send(_ response: Response, on connection: NWConnection) {
+        if let wait = response.waitBeforeResponse {
+            let deadline = Date().addingTimeInterval(response.waitBeforeResponseTimeout)
+            waitThenContinue(condition: wait, deadline: deadline, on: connection) { [weak self] in
+                var readyResponse = response
+                readyResponse.waitBeforeResponse = nil
+                self?.send(readyResponse, on: connection)
+            }
+            return
+        }
         if response.dropConnection {
             connection.cancel()
             return
@@ -220,24 +251,30 @@ private final class LoopbackHTTPServer {
         }
         let end = min(offset + chunkSize, body.count)
         let chunk = body.subdata(in: offset..<end)
-        connection.send(content: chunk, completion: .contentProcessed { [weak self] _ in
-            guard let self else {
+        connection.send(content: chunk, completion: .contentProcessed { [weak self] error in
+            guard let self, error == nil else {
                 connection.cancel()
                 return
             }
             if end < body.count {
                 self.queue.asyncAfter(deadline: .now() + delay) {
-                    if let wait = waitBeforeContinuingBody {
-                        let deadline = Date().addingTimeInterval(waitTimeout)
-                        while !wait() && Date() < deadline {
-                            Thread.sleep(forTimeInterval: 0.005)
-                        }
+                    let proceed = {
+                        self.sendChunks(
+                            of: body, offset: end, chunkSize: chunkSize, delay: delay,
+                            waitBeforeContinuingBody: waitBeforeContinuingBody, waitTimeout: waitTimeout,
+                            on: connection
+                        )
                     }
-                    self.sendChunks(
-                        of: body, offset: end, chunkSize: chunkSize, delay: delay,
-                        waitBeforeContinuingBody: waitBeforeContinuingBody, waitTimeout: waitTimeout,
-                        on: connection
-                    )
+                    if let wait = waitBeforeContinuingBody {
+                        self.waitThenContinue(
+                            condition: wait,
+                            deadline: Date().addingTimeInterval(waitTimeout),
+                            on: connection,
+                            then: proceed
+                        )
+                    } else {
+                        proceed()
+                    }
                 }
             } else {
                 connection.cancel()
@@ -1236,22 +1273,96 @@ final class NetworkTransportTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: target), body)
     }
 
+    private final class ScriptedResumeFallbackUpdater: CapgoUpdater {
+        var calls: [Bool] = []
+        var payload = Data()
+        var targetURL: URL
+        var outcomes: [Int: DownloadRequestResult] = [:]
+
+        init(targetURL: URL) {
+            self.targetURL = targetURL
+            super.init()
+        }
+
+        override func performDownloadRequest(
+            _ _: URLRequest,
+            label _: String,
+            resumeData: Data? = nil,
+            onProgress _: ((Int64, Int64) -> Void)? = nil
+        ) -> DownloadRequestResult {
+            calls.append(resumeData != nil)
+            if let scripted = outcomes[calls.count] {
+                return scripted
+            }
+            let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent("clean-get-\(UUID().uuidString)")
+            try? payload.write(to: fileURL)
+            let resp = HTTPURLResponse(url: targetURL, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)
+            return DownloadRequestResult(fileURL: fileURL, response: resp, error: nil, timedOut: false, resumeData: nil)
+        }
+
+        deinit {
+            // SwiftLint required_deinit; no owned resources to release.
+        }
+    }
+
+    func testManifestFallsBackToCleanGetWhenAttempt3ResumeIsRejectedWith416() throws {
+        let body = Data("<html>attempt3-clean-get-recovery-\(UUID().uuidString)</html>".utf8)
+        let hashFile = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try body.write(to: hashFile)
+        defer { try? FileManager.default.removeItem(at: hashFile) }
+        let hash = CryptoCipher.calcChecksum(filePath: hashFile)
+
+        let url = server.baseURL.appendingPathComponent("resume-a3-fallback.html")
+        let updater = ScriptedResumeFallbackUpdater(targetURL: url)
+        _ = makeUpdater(updater)
+        defer { releaseUpdater(updater) }
+        CryptoCipher.setLogger(Logger(withTag: "resume-a3-fallback-test", options: Logger.Options(level: .silent)))
+        updater.payload = body
+        let lostError = CapgoUpdater.NetworkError.sessionTaskFailed(URLError(.networkConnectionLost))
+        let rejected416 = HTTPURLResponse(url: url, statusCode: 416, httpVersion: "HTTP/1.1", headerFields: nil)
+        updater.outcomes = [
+            1: CapgoUpdater.DownloadRequestResult(fileURL: nil, response: nil, error: lostError, timedOut: false, resumeData: nil),
+            2: CapgoUpdater.DownloadRequestResult(fileURL: nil, response: nil, error: lostError, timedOut: false, resumeData: Data("stale-a2".utf8)),
+            3: CapgoUpdater.DownloadRequestResult(fileURL: nil, response: rejected416, error: nil, timedOut: false, resumeData: nil)
+        ]
+
+        let installed = try updater.downloadManifest(
+            manifest: [ManifestEntry(file_name: "index.html", file_hash: hash, download_url: url.absoluteString)],
+            version: UUID().uuidString,
+            sessionKey: ""
+        )
+        defer { _ = updater.delete(id: installed.getId()) }
+
+        XCTAssertEqual(
+            updater.calls,
+            [false, false, true, false],
+            "attempt 3 resume rejection (416) must leave room for one bounded clean GET"
+        )
+        let target = try updater.getBundleDirectory(id: installed.getId()).appendingPathComponent("index.html")
+        XCTAssertEqual(try Data(contentsOf: target), body)
+    }
+
     func testManifestCancelsSiblingDownloadsWhenOneFileFails() {
+        let updater = ProgressObservingCapgoUpdater()
+        _ = makeUpdater(updater)
+        updater.timeout = 8
+        defer { releaseUpdater(updater) }
+        CryptoCipher.setLogger(Logger(withTag: "sibling-cancel-test", options: Logger.Options(level: .silent)))
+
         let bigBody = Data(repeating: 0x33, count: 128_000)
         server.respond { req in
             if req.path.hasSuffix("missing.js") {
-                return .init(status: 404, body: Data("not found".utf8))
+                // Wait nonblockingly until the sibling download has confirmed active data transfer before returning 404.
+                var notFound = LoopbackHTTPServer.Response(status: 404, body: Data("not found".utf8))
+                notFound.waitBeforeResponseTimeout = 4
+                notFound.waitBeforeResponse = { updater.partialDownloadBytes > 0 }
+                return notFound
             }
             var stalled = LoopbackHTTPServer.Response(status: 200, body: bigBody, chunkSize: 16_000, chunkDelay: 0.01)
             stalled.waitBeforeContinuingBodyTimeout = 8
             stalled.waitBeforeContinuingBody = { false }
             return stalled
         }
-
-        let updater = makeUpdater()
-        updater.timeout = 8
-        defer { releaseUpdater(updater) }
-        CryptoCipher.setLogger(Logger(withTag: "sibling-cancel-test", options: Logger.Options(level: .silent)))
 
         let version = UUID().uuidString
         defer {
@@ -1275,37 +1386,87 @@ final class NetworkTransportTests: XCTestCase {
 
         XCTAssertThrowsError(try updater.downloadManifest(manifest: manifest, version: version, sessionKey: ""))
         let elapsed = ProcessInfo.processInfo.systemUptime - started
+        XCTAssertGreaterThan(
+            updater.partialDownloadBytes,
+            0,
+            "sibling download must have actively started receiving data before the 404 triggered cancellation"
+        )
         XCTAssertLessThan(elapsed, 4.0, "sibling download must be cancelled promptly instead of waiting for full timeout")
     }
 
+    private func readPersistedStatsActions(from fileURL: URL) throws -> [String?] {
+        let data = try Data(contentsOf: fileURL)
+        return try JSONDecoder().decode([StatsEvent].self, from: data).map(\.action)
+    }
+
     func testStatsQueueTimeoutBoundsWaitAndRequeuesWithoutBlockingMainThread() throws {
-        server.respond { _ in
-            Thread.sleep(forTimeInterval: 2.0)
+        let stateLock = NSLock()
+        var requestCount = 0
+        var secondPostActions: [String?] = []
+        let firstPostReceived = expectation(description: "first stats POST received")
+        let secondPostReceived = expectation(description: "second stats POST received after requeue")
+        let delivered = expectation(description: "requeued stats event delivered")
+
+        server.respond { req in
+            stateLock.lock()
+            requestCount += 1
+            let attempt = requestCount
+            stateLock.unlock()
+
+            if attempt == 1 {
+                firstPostReceived.fulfill()
+                var stalled = LoopbackHTTPServer.Response(status: 200, body: Data("ok".utf8))
+                stalled.waitBeforeResponseTimeout = 2.0
+                stalled.waitBeforeResponse = { false }
+                return stalled
+            }
+            if let events = try? JSONDecoder().decode([StatsEvent].self, from: req.body) {
+                stateLock.lock()
+                secondPostActions = events.map(\.action)
+                stateLock.unlock()
+            }
+            if attempt == 2 {
+                secondPostReceived.fulfill()
+            }
             return .init(status: 200, body: Data("ok".utf8))
         }
 
         let updater = makeUpdater()
         updater.statsUrl = server.baseURL.appendingPathComponent("stats").absoluteString
         updater.statsRequestWaitTimeoutOverride = 0.25
-        let statsDir = try XCTUnwrap(updater.pendingStatsDirectoryOverride)
+        let statsFile = try XCTUnwrap(updater.pendingStatsDirectoryOverride).appendingPathComponent("capgo_pending_stats.json")
 
-        updater.sendStats(action: "timeout_requeue_test", versionName: "1.0.0")
-        updater.flushStatsQueue()
-
-        // Wait slightly longer than the 0.25s stats timeout, far shorter than the 2.0s server delay.
-        let settled = expectation(description: "stats timeout settled")
-        DispatchQueue.global().asyncAfter(deadline: .now() + 0.6) {
-            settled.fulfill()
+        let started = ProcessInfo.processInfo.systemUptime
+        updater.sendStats(action: "timeout_requeue_test", versionName: "1.0.0", oldVersionName: "", metadata: [:]) {
+            delivered.fulfill()
         }
-        wait(for: [settled], timeout: 2.0)
+        updater.flushStatsQueue()
+        wait(for: [firstPostReceived], timeout: 2.0)
+
+        let timeoutSettled = expectation(description: "stats timeout settled")
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) { timeoutSettled.fulfill() }
+        wait(for: [timeoutSettled], timeout: 2.0)
+        XCTAssertEqual(try readPersistedStatsActions(from: statsFile), ["timeout_requeue_test"])
+
+        let retryTimer = DispatchSource.makeTimerSource(queue: .global())
+        retryTimer.schedule(deadline: .now(), repeating: .milliseconds(50))
+        retryTimer.setEventHandler { updater.flushStatsQueue() }
+        retryTimer.resume()
+        defer { retryTimer.cancel() }
+
+        wait(for: [secondPostReceived, delivered], timeout: 2.0)
+        retryTimer.cancel()
+        XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - started, 1.9)
+        stateLock.lock()
+        let retriedActions = secondPostActions
+        stateLock.unlock()
+        XCTAssertEqual(retriedActions, ["timeout_requeue_test"], "second POST must receive the requeued event while updater is running")
 
         releaseUpdater(updater)
-        let persistedData = try Data(contentsOf: statsDir.appendingPathComponent("capgo_pending_stats.json"))
-        let events = try JSONDecoder().decode([StatsEvent].self, from: persistedData)
-        XCTAssertEqual(events.map(\.action), ["timeout_requeue_test"], "timed-out stats batch must be requeued and persisted")
+        XCTAssertTrue(try readPersistedStatsActions(from: statsFile).isEmpty)
     }
 
-    func testStaleUpdaterTempFileClassificationAndZipFailureCleanup() {
+    func testStaleUpdaterTempFileClassificationAndZipFailureCleanup() throws {
         XCTAssertTrue(CapgoUpdater.isStaleUpdaterTempFileName("package_abc123.tmp"))
         XCTAssertTrue(CapgoUpdater.isStaleUpdaterTempFileName("update_abc123.dat"))
         XCTAssertTrue(CapgoUpdater.isStaleUpdaterTempFileName("partial_owner_hash_tok.tmp"))
@@ -1314,13 +1475,17 @@ final class NetworkTransportTests: XCTestCase {
         XCTAssertTrue(CapgoUpdater.isStaleUpdaterTempFileName("capgo-link-1234.tmp"))
         XCTAssertTrue(CapgoUpdater.isStaleUpdaterTempFileName("work_1234_index.html"))
         XCTAssertFalse(CapgoUpdater.isStaleUpdaterTempFileName("\(String(repeating: "a", count: 64))_index.html"))
+        XCTAssertTrue(CapgoUpdater.isLegacyDocumentsUpdaterTempFileName("package_abc123.tmp"))
+        XCTAssertTrue(CapgoUpdater.isLegacyDocumentsUpdaterTempFileName("update_abc123.dat"))
+        XCTAssertFalse(CapgoUpdater.isLegacyDocumentsUpdaterTempFileName("work_projects"))
 
         server.respond { _ in .init(status: 404, body: Data("missing".utf8)) }
         let updater = makeUpdater()
         defer { releaseUpdater(updater) }
-        let cacheFolder = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
+        let cacheFolder = try XCTUnwrap(FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first)
             .appendingPathComponent("capgo_downloads")
-        let beforeFiles = Set((try? FileManager.default.contentsOfDirectory(atPath: cacheFolder.path)) ?? [])
+        try FileManager.default.createDirectory(at: cacheFolder, withIntermediateDirectories: true)
+        let beforeFiles = Set(try FileManager.default.contentsOfDirectory(atPath: cacheFolder.path))
 
         XCTAssertThrowsError(
             try updater.downloadVerified(
@@ -1329,9 +1494,14 @@ final class NetworkTransportTests: XCTestCase {
                 sessionKey: "",
                 expectedChecksum: String(repeating: "a", count: 64)
             )
-        )
+        ) { error in
+            let nsError = error as NSError
+            XCTAssertEqual(nsError.domain, "DownloadError", "expected DownloadError domain, got \(nsError)")
+            XCTAssertEqual(nsError.code, 404, "expected HTTP 404 failure, got \(nsError)")
+        }
+        XCTAssertEqual(server.requests.count, 1, "downloadVerified must reach the 404 HTTP endpoint")
 
-        let afterFiles = Set((try? FileManager.default.contentsOfDirectory(atPath: cacheFolder.path)) ?? [])
+        let afterFiles = Set(try FileManager.default.contentsOfDirectory(atPath: cacheFolder.path))
         let leaked = afterFiles.subtracting(beforeFiles).filter {
             ($0.hasPrefix("package_") && $0.hasSuffix(".tmp")) || ($0.hasPrefix("update_") && $0.hasSuffix(".dat"))
         }

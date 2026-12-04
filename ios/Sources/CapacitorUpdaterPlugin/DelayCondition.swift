@@ -55,20 +55,22 @@ private func parseDelayUntilNext(_ value: String) -> DelayUntilNext? {
 
     public required init(from decoder: Decoder) throws {
         let values: KeyedDecodingContainer<DelayCondition.CodingKeys> = try decoder.container(keyedBy: CodingKeys.self)
-        let decodedKind = try values.decode(DelayUntilNext.self, forKey: .kind)
-        kind = decodedKind
-        rawKind = decodedKind.description
+        if let stringKind = try? values.decode(String.self, forKey: .kind) {
+            kind = parseDelayUntilNext(stringKind)
+            rawKind = stringKind
+        } else {
+            // Backward compatibility with legacy keyed-enum JSON (e.g. {"kind":{"background":{}}}).
+            let decodedKind = try values.decode(DelayUntilNext.self, forKey: .kind)
+            kind = decodedKind
+            rawKind = decodedKind.description
+        }
         value = try values.decodeIfPresent(String.self, forKey: .value)
     }
 
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
-        if let kind {
-            try container.encode(kind, forKey: .kind)
-        } else {
-            try container.encode(rawKind, forKey: .kind)
-        }
-        try container.encode(value, forKey: .value)
+        try container.encode(getKind(), forKey: .kind)
+        try container.encodeIfPresent(value, forKey: .value)
     }
 
     enum CodingKeys: String, CodingKey {

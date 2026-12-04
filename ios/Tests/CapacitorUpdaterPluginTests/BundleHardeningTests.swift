@@ -303,7 +303,7 @@ extension BundleHardeningTests {
             "a/b",
             "a\\b",
             "a\0b",
-            "/absolute/bundle"
+            root.appendingPathComponent("bundle").path
         ]
         for invalidId in invalidIds {
             XCTAssertThrowsError(
@@ -536,5 +536,110 @@ extension BundleHardeningTests {
         utils.checkCancelDelay(source: .foreground)
         let remainingAfterInvalid = try XCTUnwrap(UserDefaults.standard.string(forKey: DelayUpdateUtils.DELAY_CONDITION_PREFERENCES))
         XCTAssertEqual(DelayUpdateUtils.parseDelayConditions(json: remainingAfterInvalid).map { $0.getKind() }, ["kill"])
+    }
+
+    func testDelayConditionCodableRoundTripsKnownUnknownAndLegacyFormats() throws {
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+
+        let known = DelayCondition(kind: .background, value: "5000")
+        let knownData = try encoder.encode(known)
+        let decodedKnown = try decoder.decode(DelayCondition.self, from: knownData)
+        XCTAssertEqual(decodedKnown.getKind(), "background")
+        XCTAssertEqual(decodedKnown.getValue(), "5000")
+        XCTAssertTrue(decodedKnown == known)
+
+        let unknown = DelayCondition(kind: "future_custom_kind", value: "42")
+        let unknownData = try encoder.encode(unknown)
+        let decodedUnknown = try decoder.decode(DelayCondition.self, from: unknownData)
+        XCTAssertEqual(decodedUnknown.getKind(), "future_custom_kind")
+        XCTAssertEqual(decodedUnknown.getValue(), "42")
+        XCTAssertTrue(decodedUnknown == unknown)
+
+        let nilValue = DelayCondition(kind: .kill, value: nil)
+        let nilValueData = try encoder.encode(nilValue)
+        let decodedNilValue = try decoder.decode(DelayCondition.self, from: nilValueData)
+        XCTAssertEqual(decodedNilValue.getKind(), "kill")
+        XCTAssertNil(decodedNilValue.getValue())
+
+        // Legacy keyed-enum JSON written by older synthesized DelayUntilNext Codable representation.
+        let legacyJSON = Data(#"{"kind":{"background":{}},"value":"3000"}"#.utf8)
+        let decodedLegacy = try decoder.decode(DelayCondition.self, from: legacyJSON)
+        XCTAssertEqual(decodedLegacy.getKind(), "background")
+        XCTAssertEqual(decodedLegacy.getValue(), "3000")
+    }
+
+    func testCleanupOldDownloadTempFilesPreservesAppWorkDirectoryInDocuments() throws {
+        let fileManager = FileManager.default
+        let documentsDir = try XCTUnwrap(fileManager.urls(for: .documentDirectory, in: .userDomainMask).first)
+        try fileManager.createDirectory(at: documentsDir, withIntermediateDirectories: true)
+
+        let appWorkDir = documentsDir.appendingPathComponent("work_projects")
+        let legacyTmp = documentsDir.appendingPathComponent("package_legacy_cleanup_\(UUID().uuidString).tmp")
+        try fileManager.createDirectory(at: appWorkDir, withIntermediateDirectories: true)
+        try Data("stale".utf8).write(to: legacyTmp)
+        defer {
+            try? fileManager.removeItem(at: appWorkDir)
+            try? fileManager.removeItem(at: legacyTmp)
+        }
+
+        let twoHoursAgo = Date().addingTimeInterval(-7200)
+        try fileManager.setAttributes([.modificationDate: twoHoursAgo], ofItemAtPath: appWorkDir.path)
+        try fileManager.setAttributes([.modificationDate: twoHoursAgo], ofItemAtPath: legacyTmp.path)
+
+        let updater = makeUpdater()
+        defer { updater.shutdown() }
+        updater.cleanupOrphanedTempFolders(threadToCheck: nil)
+
+        XCTAssertTrue(
+            fileManager.fileExists(atPath: appWorkDir.path),
+            "Documents/work_projects older than 1 hour must NOT be deleted by updater cleanup"
+        )
+        XCTAssertFalse(
+            fileManager.fileExists(atPath: legacyTmp.path),
+            "legacy Documents/package_*.tmp older than 1 hour should still be cleaned up"
+        )
+    }
+
+    func testReconcileInterruptedDownloadsRemovesLegacyDocumentsAndCachesStagedZips() throws {
+        let fileManager = FileManager.default
+        let documentsDir = try XCTUnwrap(fileManager.urls(for: .documentDirectory, in: .userDomainMask).first)
+        let cachesDir = try XCTUnwrap(fileManager.urls(for: .cachesDirectory, in: .userDomainMask).first)
+            .appendingPathComponent("capgo_downloads")
+        try fileManager.createDirectory(at: documentsDir, withIntermediateDirectories: true)
+        try fileManager.createDirectory(at: cachesDir, withIntermediateDirectories: true)
+
+        let bundleId = String(UUID().uuidString.filter { $0.isLetter || $0.isNumber }.prefix(10))
+        let legacyStagedZip = documentsDir.appendingPathComponent(bundleId)
+        let cachesStagedZip = cachesDir.appendingPathComponent(bundleId)
+        try Data("legacy-zip".utf8).write(to: legacyStagedZip)
+        try Data("caches-zip".utf8).write(to: cachesStagedZip)
+
+        let updater = makeUpdater()
+        let bundle = BundleInfo(
+            id: bundleId,
+            version: "9.9.9-\(UUID().uuidString)",
+            status: .DOWNLOADING,
+            downloaded: Date(),
+            checksum: ""
+        )
+        updater.saveBundleInfo(id: bundleId, bundle: bundle)
+        defer {
+            _ = updater.delete(id: bundleId)
+            try? fileManager.removeItem(at: legacyStagedZip)
+            try? fileManager.removeItem(at: cachesStagedZip)
+            updater.shutdown()
+        }
+
+        updater.reconcileInterruptedDownloadsOnLaunch()
+
+        XCTAssertFalse(
+            fileManager.fileExists(atPath: legacyStagedZip.path),
+            "reconcileInterruptedDownloadsOnLaunch must clean up legacy Documents/<id> staged zip"
+        )
+        XCTAssertFalse(
+            fileManager.fileExists(atPath: cachesStagedZip.path),
+            "reconcileInterruptedDownloadsOnLaunch must clean up Caches/capgo_downloads/<id> staged zip"
+        )
     }
 }

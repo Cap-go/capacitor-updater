@@ -818,14 +818,18 @@ import UIKit
                 resumeLock.unlock()
                 resumeSemaphore.signal()
             }
-            _ = resumeSemaphore.wait(timeout: .now() + 2.0)
+            let remainingOverall = overallTimeout - (ProcessInfo.processInfo.systemUptime - startUptime)
+            let resumeWait = min(2.0, max(0, remainingOverall))
+            if resumeWait > 0 {
+                _ = resumeSemaphore.wait(timeout: .now() + resumeWait)
+            }
             resumeLock.lock()
             let resumeDataOut = capturedResumeData
             resumeLock.unlock()
             let elapsed = Int(ProcessInfo.processInfo.systemUptime - startUptime)
             logger.error("\(label) timed out after \(elapsed)s (inactivity limit \(Int(inactivityTimeout))s)")
             return DownloadRequestResult(
-                fileURL: existingDownloadFileURL(nil, fallback: temporaryDownloadURL),
+                fileURL: nil,
                 response: nil,
                 error: nil,
                 timedOut: true,
@@ -886,9 +890,15 @@ import UIKit
         }
     }
 
-    static func isStaleUpdaterTempFileName(_ fileName: String) -> Bool {
+    /// Strict matcher for the app-shared Documents directory: only legacy updater package/metadata files.
+    static func isLegacyDocumentsUpdaterTempFileName(_ fileName: String) -> Bool {
         return (fileName.hasPrefix("package_") && fileName.hasSuffix(".tmp")) ||
-            (fileName.hasPrefix("update_") && fileName.hasSuffix(".dat")) ||
+            (fileName.hasPrefix("update_") && fileName.hasSuffix(".dat"))
+    }
+
+    /// Matcher for updater-owned storage (`Caches/capgo_downloads`).
+    static func isStaleUpdaterTempFileName(_ fileName: String) -> Bool {
+        return isLegacyDocumentsUpdaterTempFileName(fileName) ||
             (fileName.hasPrefix("partial_") && fileName.hasSuffix(".tmp")) ||
             (fileName.hasPrefix("capgo-aes-") && fileName.hasSuffix(".tmp")) ||
             (fileName.hasPrefix("capgo-br-") && fileName.hasSuffix(".tmp")) ||
@@ -999,12 +1009,13 @@ import UIKit
             }
         }
 
-        // Drain any pending async persist operations before writing the final shutdown snapshot.
-        statsPersistQueue.sync {
-            statsPersistLock.lock()
-            defer { statsPersistLock.unlock() }
-            persistStatsQueueLocked()
-        }
+        // Write the final shutdown snapshot directly under statsPersistLock on the calling thread.
+        // Calling statsPersistQueue.sync here would deadlock if deinit runs on statsPersistQueue;
+        // statsStopped is already true so queued saves that start later skip writing while any active
+        // save finishes before releasing statsPersistLock.
+        statsPersistLock.lock()
+        defer { statsPersistLock.unlock() }
+        persistStatsQueueLocked()
     }
 
     private func calcTotalPercent(percent: Int, min: Int, max: Int) -> Int {
@@ -1158,7 +1169,7 @@ import UIKit
 
             if freeSpace < effectiveRequired {
                 logger.error("Insufficient disk space. Available: \(freeSpace), Required: \(effectiveRequired)")
-                self.sendStats(action: "insufficient_disk_space")
+                // Apple Privacy Manifest reason E174.1 prohibits transmitting disk-space-derived info off-device.
                 throw CustomError.insufficientDiskSpace
             }
         } catch let error as CustomError {
@@ -1322,6 +1333,10 @@ import UIKit
         return (CapgoUpdater.rateLimitBlockedError, CapgoUpdater.rateLimitBlockedMessage)
     }
 
+    private func statsWaitTimeout() -> TimeInterval {
+        return min(Self.maxDownloadResourceTimeout, statsRequestWaitTimeoutOverride ?? max(self.timeout + 5, 10))
+    }
+
     /**
      * Send a synchronous statistic about rate limiting
      * Note: This method uses a semaphore to block until the request completes.
@@ -1342,7 +1357,7 @@ import UIKit
 
         // Send synchronously using semaphore (safe because we're on a background queue)
         let semaphore = DispatchSemaphore(value: 0)
-        let waitTimeout = statsRequestWaitTimeoutOverride ?? max(self.timeout + 5, 10)
+        let waitTimeout = statsWaitTimeout()
         let finishedLock = NSLock()
         var completed = false
         let parameterValues = parameters.toParameters()
@@ -1585,26 +1600,23 @@ import UIKit
         }
     }
 
-    func saveDownloaded(sourceZip: URL, id: String, base: URL, notify: Bool, bufferSize: Int = CryptoCipher.ioBufferBytes()) throws {
-        try prepareFolder(source: base)
-        let destPersist: URL = base.appendingPathComponent(id)
-        let destUnZip: URL = libraryDir.appendingPathComponent(TEMP_UNZIP_PREFIX + randomString(length: 10))
-
-        var unzipPercent = 0
-        self.notifyDownload(id: id, percent: 75)
-
-        // Open the archive
+    private func openValidatedZipArchive(
+        sourceZip: URL,
+        entryLimit: Int,
+        uncompressedLimit: UInt64
+    ) throws -> (archive: ZipArchiveReader, totalUncompressedBytes: UInt64) {
         let archive: ZipArchiveReader
         do {
-            archive = try ZipArchiveReader(url: sourceZip)
+            archive = try ZipArchiveReader(url: sourceZip, maxEntries: entryLimit)
+        } catch let ZipError.tooManyEntries(count) {
+            logger.error("Unzip failed: invalid archive entry count (\(count))")
+            self.sendStats(action: "unzip_fail")
+            throw CustomError.cannotUnzip
         } catch {
             self.sendStats(action: "unzip_fail")
             throw CustomError.cannotUnzip
         }
 
-        // Validate entry count, uncompressed total (overflow-checked), and presence of at least one regular file
-        let entryLimit = maxZipEntryCountOverride ?? Self.maxZipEntryCount
-        let uncompressedLimit = maxZipTotalUncompressedBytesOverride ?? Self.maxZipTotalUncompressedBytes
         guard !archive.entries.isEmpty, archive.entries.count <= entryLimit else {
             logger.error("Unzip failed: invalid archive entry count (\(archive.entries.count))")
             self.sendStats(action: "unzip_fail")
@@ -1629,6 +1641,25 @@ import UIKit
             self.sendStats(action: "unzip_fail")
             throw CustomError.cannotUnzip
         }
+        return (archive, totalUncompressedBytes)
+    }
+
+    func saveDownloaded(sourceZip: URL, id: String, base: URL, notify: Bool, bufferSize: Int = CryptoCipher.ioBufferBytes()) throws {
+        try prepareFolder(source: base)
+        let destPersist: URL = base.appendingPathComponent(id)
+        let destUnZip: URL = libraryDir.appendingPathComponent(TEMP_UNZIP_PREFIX + randomString(length: 10))
+
+        var unzipPercent = 0
+        self.notifyDownload(id: id, percent: 75)
+
+        // Open and validate the archive with the configured entry limit before parsing oversized directories.
+        let entryLimit = maxZipEntryCountOverride ?? Self.maxZipEntryCount
+        let uncompressedLimit = maxZipTotalUncompressedBytesOverride ?? Self.maxZipTotalUncompressedBytes
+        let (archive, totalUncompressedBytes) = try openValidatedZipArchive(
+            sourceZip: sourceZip,
+            entryLimit: entryLimit,
+            uncompressedLimit: uncompressedLimit
+        )
         let estimatedDiskBytes = totalUncompressedBytes > UInt64(Int64.max) ? Int64.max : Int64(totalUncompressedBytes)
         try checkDiskSpace(estimatedSize: estimatedDiskBytes)
 
@@ -1996,6 +2027,33 @@ import UIKit
 
     private func updateInfoPath(for id: String) -> URL {
         return cacheFolder.appendingPathComponent("update_\(id).dat")
+    }
+
+    private func legacyDocumentsDirectory() -> URL? {
+        return FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+    }
+
+    private func interruptedZipStagingPaths(for id: String) -> [URL] {
+        guard (try? Self.resolveBundleDirectory(libraryDir: libraryDir, bundleId: id)) != nil else {
+            return []
+        }
+        var paths = [tempDataPath(for: id).deletingLastPathComponent().appendingPathComponent(id)]
+        if let documentsDir = legacyDocumentsDirectory(),
+           let legacyPath = try? Self.resolvePathInsideDirectory(baseDirectory: documentsDir, relativePath: id),
+           legacyPath.standardizedFileURL.path != paths[0].standardizedFileURL.path {
+            paths.append(legacyPath)
+        }
+        return paths
+    }
+
+    private func legacyDownloadTempPaths(for id: String) -> [URL] {
+        guard (try? Self.resolveBundleDirectory(libraryDir: libraryDir, bundleId: id)) != nil,
+              let documentsDir = legacyDocumentsDirectory() else {
+            return []
+        }
+        return ["package_\(id).tmp", "update_\(id).dat"].compactMap { fileName in
+            try? Self.resolvePathInsideDirectory(baseDirectory: documentsDir, relativePath: fileName)
+        }
     }
 
     private var tempData = Data()
@@ -2665,19 +2723,30 @@ import UIKit
         shouldStop: () -> Bool
     ) throws {
         let resume = ManifestResumeState()
-        for attempt in 1...3 {
+        let maxOrdinaryAttempts = 3
+        var attempt = 1
+        var usedCleanGetFallback = false
+        while true {
             do {
                 try downloadManifestFileOnce(task, version: version, bundleId: bundleId, decryptionSession: decryptionSession, resume: resume)
                 return
             } catch {
-                guard attempt < 3 && Self.isRetryableManifestError(error) else {
+                let isResumeRejection = Self.manifestFailureCause(error).domain == Self.manifestResumeErrorDomain
+                let canRetryOrdinarily = attempt < maxOrdinaryAttempts && Self.isRetryableManifestError(error)
+                let canUseCleanGetFallback = attempt == maxOrdinaryAttempts && isResumeRejection && !usedCleanGetFallback
+                guard canRetryOrdinarily || canUseCleanGetFallback else {
                     throw error
+                }
+                if canUseCleanGetFallback {
+                    usedCleanGetFallback = true
+                    resume.data = nil
                 }
                 // Back off in short steps so a failed or cancelled manifest stops retrying promptly.
                 for _ in 0..<(5 * attempt) {
                     if shouldStop() { throw error }
                     Thread.sleep(forTimeInterval: 0.05)
                 }
+                attempt += 1
             }
         }
     }
@@ -3592,6 +3661,13 @@ import UIKit
                 logger.debug("Path: \(infoPath), Error: \(error)")
             }
         }
+        // Best-effort cleanup of legacy Documents staging files from pre-upgrade interrupted downloads
+        for legacyURL in legacyDownloadTempPaths(for: id) {
+            var isDirectory: ObjCBool = false
+            if fileManager.fileExists(atPath: legacyURL.path, isDirectory: &isDirectory), !isDirectory.boolValue {
+                try? fileManager.removeItem(at: legacyURL)
+            }
+        }
     }
 
     private func savePartialData(startingAt byteOffset: UInt64, for id: String) {
@@ -3995,22 +4071,33 @@ import UIKit
         cleanupOldDownloadTempFiles(threadToCheck: threadToCheck)
     }
 
+    private struct TempCleanupTarget {
+        let directory: URL
+        let matches: (String) -> Bool
+        let regularFilesOnly: Bool
+    }
+
     private func cleanupOldDownloadTempFiles(threadToCheck: Thread? = nil) {
         let fileManager = FileManager.default
-        var directories = [cacheFolder]
-        if let documentsDir = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first {
-            directories.append(documentsDir)
+        var targets = [
+            TempCleanupTarget(directory: cacheFolder, matches: Self.isStaleUpdaterTempFileName, regularFilesOnly: false)
+        ]
+        if let documentsDir = legacyDocumentsDirectory() {
+            // Only clean legacy updater package/metadata files in the app-shared Documents directory.
+            targets.append(
+                TempCleanupTarget(directory: documentsDir, matches: Self.isLegacyDocumentsUpdaterTempFileName, regularFilesOnly: true)
+            )
         }
         let oneHourAgo = Date().addingTimeInterval(-3600)
 
-        for directory in directories {
-            guard fileManager.fileExists(atPath: directory.path) else {
+        for target in targets {
+            guard fileManager.fileExists(atPath: target.directory.path) else {
                 continue
             }
             do {
                 let contents = try fileManager.contentsOfDirectory(
-                    at: directory,
-                    includingPropertiesForKeys: [.contentModificationDateKey],
+                    at: target.directory,
+                    includingPropertiesForKeys: [.contentModificationDateKey, .isDirectoryKey],
                     options: [.skipsHiddenFiles]
                 )
 
@@ -4020,12 +4107,17 @@ import UIKit
                         return
                     }
                     let fileName = url.lastPathComponent
-                    guard Self.isStaleUpdaterTempFileName(fileName) else {
+                    guard target.matches(fileName) else {
+                        continue
+                    }
+
+                    let resourceValues = try? url.resourceValues(forKeys: [.contentModificationDateKey, .isDirectoryKey])
+                    if target.regularFilesOnly, resourceValues?.isDirectory == true {
                         continue
                     }
 
                     // Only delete files older than 1 hour
-                    if let modDate = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+                    if let modDate = resourceValues?.contentModificationDate,
                        modDate < oneHourAgo {
                         do {
                             try fileManager.removeItem(at: url)
@@ -4310,12 +4402,16 @@ import UIKit
             if !currentInfo.isDeleted() && !currentInfo.isDeleting() && currentInfo.isDownloading() {
                 self.markInterruptedDownloadBundle(bundleId: info.getId())
                 _ = self.saveBundleInfo(id: info.getId(), bundle: currentInfo.setStatus(status: BundleStatus.ERROR.storedValue))
-                // The decrypted ZIP renamed to Documents/<id> before extraction is not covered by cleanDownloadData,
-                // and no later attempt reuses this id: drop it for every stale attempt.
-                let renamedZip = tempDataPath(for: info.getId()).deletingLastPathComponent().appendingPathComponent(info.getId())
+                // The decrypted ZIP renamed to <staging>/<id> before extraction is not covered by cleanDownloadData,
+                // and no later attempt reuses this id: drop it from both Caches and the legacy Documents staging path.
                 let partialDir = try? self.getBundleDirectory(id: info.getId())
-                if FileManager.default.fileExists(atPath: renamedZip.path), renamedZip.path != partialDir?.path {
-                    try? FileManager.default.removeItem(at: renamedZip)
+                for renamedZip in self.interruptedZipStagingPaths(for: info.getId()) {
+                    var isDirectory: ObjCBool = false
+                    if FileManager.default.fileExists(atPath: renamedZip.path, isDirectory: &isDirectory),
+                       !isDirectory.boolValue,
+                       renamedZip.standardizedFileURL.path != partialDir?.standardizedFileURL.path {
+                        try? FileManager.default.removeItem(at: renamedZip)
+                    }
                 }
                 self.removeCappedInterruptedBundleFilesLocked(id: info.getId(), version: version)
                 if !UserDefaults.standard.bool(forKey: reportedKey) {
@@ -5172,7 +5268,7 @@ import UIKit
 
         let operation = BlockOperation {
             let semaphore = DispatchSemaphore(value: 0)
-            let waitTimeout = self.statsRequestWaitTimeoutOverride ?? max(self.timeout + 5, 10)
+            let waitTimeout = self.statsWaitTimeout()
             let finishedLock = NSLock()
             var finished = false
             let task = self.sendJSONPost(urlString: self.statsUrl, completionQueue: nil, body: {
