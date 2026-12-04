@@ -3940,6 +3940,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     this.bridge.getLocalServer().hostFiles(path);
                 }
                 webView.loadUrl(targetUrl);
+                if (hold != PageTransitionEventGate.NO_HOLD) {
+                    this.pageTransitionEvents.navigationStarted(hold);
+                }
                 pageLoadDispatched.set(true);
             } finally {
                 // A dispatch that fails before its navigation starts ends its load here; a later

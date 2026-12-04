@@ -41,7 +41,7 @@ public class PageTransitionEventGateTest {
         final long reload = gate.hold(LONG_MS);
         assertTrue(gate.offerOrDeliver("set", deliver));
         assertTrue(gate.offerOrDeliver("appReady", deliver));
-        assertTrue(gate.markDispatched(reload));
+        assertTrue(dispatch(reload));
         assertTrue(gate.pageStarted());
         assertTrue("events wait for the page start cleanup", gate.isHolding());
         assertTrue(delivered.isEmpty());
@@ -60,7 +60,7 @@ public class PageTransitionEventGateTest {
         assertTrue(gate.offerReplayOrDeliver("noNeedUpdate", deliver));
         assertTrue(gate.offerOrDeliver("download", deliver));
         assertTrue(gate.offerReplayOrDeliver("updateAvailable", deliver));
-        assertTrue(gate.markDispatched(reload));
+        assertTrue(dispatch(reload));
         pageStartsAndItsCleanupRuns();
         assertEquals(Arrays.asList("noNeedUpdate", "updateAvailable", "appReady", "download"), delivered);
     }
@@ -78,7 +78,7 @@ public class PageTransitionEventGateTest {
     public void parkedTaskWakesWhenItsPageStarts() throws Exception {
         final long reload = gate.hold(LONG_MS);
         final ParkedTask task = ParkedTask.start(gate, reload, deliver);
-        assertTrue(gate.markDispatched(reload));
+        assertTrue(dispatch(reload));
         assertTrue(gate.pageStarted());
         assertTrue("released by the page start, not the deadline", task.result());
     }
@@ -86,7 +86,7 @@ public class PageTransitionEventGateTest {
     @Test
     public void taskOfADispatchedLoadParksUntilAPageStarts() {
         final long reload = gate.hold(SHORT_MS);
-        assertTrue(gate.markDispatched(reload));
+        assertTrue(dispatch(reload));
         assertFalse(gate.awaitPluginThreadRelease(reload, deliver));
     }
 
@@ -94,7 +94,7 @@ public class PageTransitionEventGateTest {
     public void loadIsOnItsWayFromItsDispatchUntilAPageStarts() {
         final long reload = gate.hold(LONG_MS);
         assertFalse(gate.isLoadOnItsWay());
-        assertTrue(gate.markDispatched(reload));
+        assertTrue(dispatch(reload));
         assertTrue(gate.isLoadOnItsWay());
         assertTrue(gate.pageStarted());
         assertFalse(gate.isLoadOnItsWay());
@@ -107,13 +107,13 @@ public class PageTransitionEventGateTest {
         assertFalse(gate.awaitPluginThreadRelease(reload, deliver));
         assertFalse(gate.isHolding());
         assertEquals(Collections.singletonList("set"), delivered);
-        assertFalse("loading after the deadline would reach the outgoing page", gate.markDispatched(reload));
+        assertFalse("loading after the deadline would reach the outgoing page", dispatch(reload));
     }
 
     @Test
     public void deadlineOfADispatchedLoadEndsTheHoldWhenItsPageNeverStarts() {
         final long reload = gate.hold(SHORT_MS);
-        assertTrue(gate.markDispatched(reload));
+        assertTrue(dispatch(reload));
         assertTrue(gate.offerOrDeliver("set", deliver));
         assertFalse(gate.awaitPluginThreadRelease(reload, deliver));
         assertFalse(gate.isHolding());
@@ -133,7 +133,31 @@ public class PageTransitionEventGateTest {
     }
 
     @Test
-    public void dispatchFailedOnlyEndsADispatchedLoad() {
+    public void deadlineDoesNotEndALoadWhileItsDispatchRuns() throws Exception {
+        final long reload = gate.hold(SHORT_MS);
+        assertTrue(gate.markDispatched(reload));
+        assertTrue(gate.offerOrDeliver("set", deliver));
+        final boolean[] holdingAfterTheDeadline = new boolean[1];
+        // The main thread stalls between the mark and loadUrl until well past the deadline.
+        final Thread dispatch = daemon(() -> {
+            final long pastTheDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(5 * SHORT_MS);
+            while (System.nanoTime() <= pastTheDeadline) {
+                Thread.onSpinWait();
+            }
+            holdingAfterTheDeadline[0] = gate.isHolding();
+            gate.navigationStarted(reload);
+            pageStartsAndItsCleanupRuns();
+        });
+        dispatch.start();
+        assertTrue("released by the page start, not the deadline", gate.awaitPluginThreadRelease(reload, deliver));
+        joinOrFail(dispatch);
+        assertTrue("the hold outlived the deadline while the dispatch ran", holdingAfterTheDeadline[0]);
+        assertFalse(gate.isHolding());
+        assertEquals(Collections.singletonList("set"), delivered);
+    }
+
+    @Test
+    public void dispatchFailedOnlyEndsADispatchingLoad() {
         final long reload = gate.hold(SHORT_MS);
         gate.dispatchFailed(reload, deliver);
         assertTrue("a pending load is left to its dispatch or cancel", gate.isHolding());
@@ -141,7 +165,7 @@ public class PageTransitionEventGateTest {
     }
 
     @Test
-    public void deadlineRestartsWhenTheLoadIsDispatched() throws Exception {
+    public void deadlineRestartsWhenTheNavigationStarts() throws Exception {
         final long timeoutMs = 1_000;
         final long reload = gate.hold(timeoutMs);
         final long firstDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
@@ -149,7 +173,7 @@ public class PageTransitionEventGateTest {
             Thread.onSpinWait();
         }
         // Past the deadline set by hold: a deadline that did not restart would end the wait at once.
-        assertTrue(gate.markDispatched(reload));
+        assertTrue(dispatch(reload));
         final ParkedTask task = ParkedTask.start(gate, reload, deliver);
         assertTrue(gate.pageStarted());
         assertTrue("released by the page start, not the deadline", task.result());
@@ -172,14 +196,14 @@ public class PageTransitionEventGateTest {
         final long second = gate.hold(LONG_MS);
         assertTrue(gate.awaitPluginThreadRelease(first, deliver));
         assertTrue(gate.isHolding());
-        assertFalse("the later hold is unaffected", gate.markDispatched(first));
-        assertTrue(gate.markDispatched(second));
+        assertFalse("the later hold is unaffected", dispatch(first));
+        assertTrue(dispatch(second));
     }
 
     @Test
     public void undispatchedReleaseOfADispatchedLoadChangesNothing() {
         final long reload = gate.hold(LONG_MS);
-        assertTrue(gate.markDispatched(reload));
+        assertTrue(dispatch(reload));
         gate.releaseUndispatched(reload, deliver);
         assertTrue("its page is still on its way", gate.isHolding());
     }
@@ -187,7 +211,7 @@ public class PageTransitionEventGateTest {
     @Test
     public void overlappingReloadKeepsTheHoldUntilItsOwnPageStarts() {
         final long first = gate.hold(LONG_MS);
-        assertTrue(gate.markDispatched(first));
+        assertTrue(dispatch(first));
         final long second = gate.hold(SHORT_MS);
         assertTrue(gate.offerOrDeliver("set", deliver));
         assertTrue(gate.pageStarted());
@@ -202,11 +226,11 @@ public class PageTransitionEventGateTest {
     public void lateDispatchOfAnOverlappedReloadIsStillHeld() {
         final long first = gate.hold(LONG_MS);
         final long second = gate.hold(LONG_MS);
-        assertTrue(gate.markDispatched(second));
+        assertTrue(dispatch(second));
         assertTrue(gate.pageStarted());
         gate.cleanupDone(deliver);
         assertTrue("the first reload has not dispatched", gate.isHolding());
-        assertTrue(gate.markDispatched(first));
+        assertTrue(dispatch(first));
         pageStartsAndItsCleanupRuns();
         assertFalse(gate.isHolding());
     }
@@ -214,14 +238,14 @@ public class PageTransitionEventGateTest {
     @Test
     public void onlyOneLoadIsOnItsWayAtATime() {
         final long first = gate.hold(LONG_MS);
-        assertTrue(gate.markDispatched(first));
+        assertTrue(dispatch(first));
         final long second = gate.hold(LONG_MS);
-        assertFalse("a second load waits while the first is on its way", gate.markDispatched(second));
+        assertFalse("a second load waits while the first is on its way", dispatch(second));
         assertTrue(gate.offerOrDeliver("set", deliver));
         assertTrue(gate.pageStarted());
         gate.cleanupDone(deliver);
         assertTrue("the page start stands for the first load only", gate.isHolding());
-        assertTrue("the refused load is still pending and can dispatch now", gate.markDispatched(second));
+        assertTrue("the refused load is still pending and can dispatch now", dispatch(second));
         pageStartsAndItsCleanupRuns();
         assertFalse(gate.isHolding());
         assertEquals(Collections.singletonList("set"), delivered);
@@ -241,7 +265,7 @@ public class PageTransitionEventGateTest {
     @Test
     public void cancelledReloadKeepsParkingWhileAnotherLoadIsOnItsWay() {
         final long dispatched = gate.hold(LONG_MS);
-        assertTrue(gate.markDispatched(dispatched));
+        assertTrue(dispatch(dispatched));
         final long cancelled = gate.hold(SHORT_MS);
         gate.releaseUndispatched(cancelled, deliver);
         assertTrue(gate.isHolding());
@@ -252,7 +276,7 @@ public class PageTransitionEventGateTest {
     @Test
     public void cancelWhilePageStartCleanupIsQueuedLetsTheCleanupEndTheHold() {
         final long first = gate.hold(LONG_MS);
-        assertTrue(gate.markDispatched(first));
+        assertTrue(dispatch(first));
         assertTrue(gate.offerOrDeliver("set", deliver));
         assertTrue(gate.pageStarted());
         final long second = gate.hold(LONG_MS);
@@ -267,12 +291,12 @@ public class PageTransitionEventGateTest {
     @Test
     public void cleanupDoesNotEndAHoldJoinedAfterThePageStart() {
         final long first = gate.hold(LONG_MS);
-        assertTrue(gate.markDispatched(first));
+        assertTrue(dispatch(first));
         assertTrue(gate.pageStarted());
         final long second = gate.hold(LONG_MS);
         gate.cleanupDone(deliver);
         assertTrue(gate.isHolding());
-        assertTrue(gate.markDispatched(second));
+        assertTrue(dispatch(second));
         pageStartsAndItsCleanupRuns();
         assertFalse(gate.isHolding());
     }
@@ -325,7 +349,7 @@ public class PageTransitionEventGateTest {
     public void eventOfferedDuringTheFinalDeliveryGoesOutAfterTheHeldOnes() throws Exception {
         final long reload = gate.hold(LONG_MS);
         assertTrue(gate.offerOrDeliver("set", deliver));
-        assertTrue(gate.markDispatched(reload));
+        assertTrue(dispatch(reload));
         assertTrue(gate.pageStarted());
         final Thread[] producer = new Thread[1];
         gate.cleanupDone((event) -> {
@@ -338,6 +362,15 @@ public class PageTransitionEventGateTest {
         });
         joinOrFail(producer[0]);
         assertEquals(Arrays.asList("set", "download"), delivered);
+    }
+
+    /** Marks the load and starts its navigation, as a dispatch that reached loadUrl does. */
+    private boolean dispatch(final long id) {
+        if (!gate.markDispatched(id)) {
+            return false;
+        }
+        gate.navigationStarted(id);
+        return true;
     }
 
     private void pageStartsAndItsCleanupRuns() {

@@ -22,20 +22,22 @@ import java.util.function.Consumer;
  * download does. The page that made the call is waiting for that reply, and holding it would need
  * every such call to go through this gate.
  *
- * Every reload gets an id and its load moves PENDING (not dispatched yet), then DISPATCHED (its
- * page is on its way), then DONE. The rules:
+ * Every reload gets an id and its load moves PENDING (not dispatched yet), then DISPATCHING (its
+ * dispatch runs: marked, navigation not started), then DISPATCHED (its page is on its way), then
+ * DONE. A load is on its way while DISPATCHING or DISPATCHED. The rules:
  *
- * 1. At most one load is DISPATCHED: {@link #markDispatched} refuses while another load is, and
- *    the plugin posts its dispatch again until {@link #isLoadOnItsWay} is false. A page start then
- *    makes that load DONE. onPageStarted carries no navigation id, so this keeps a page start from
- *    standing for more than one load.
- * 2. A load that gives up before dispatching, whose dispatch fails before its navigation starts, or
- *    whose plugin thread task reaches its deadline, is DONE. The deadline is {@code timeoutMs} from
- *    {@link #hold}, and restarts at {@link #markDispatched} under the same lock, so a dispatched load
- *    only times out when its page has not started {@code timeoutMs} after its dispatch began: the
- *    same fallback as a page that never starts.
- * 3. A reload's plugin thread task parks while its own load is PENDING or any load is DISPATCHED,
- *    until its deadline at most.
+ * 1. At most one load is on its way: {@link #markDispatched} refuses while another load is, and the
+ *    plugin posts its dispatch again until {@link #isLoadOnItsWay} is false. A page start then makes
+ *    that load DONE. onPageStarted carries no navigation id, so this keeps a page start from standing
+ *    for more than one load.
+ * 2. Only the dispatch ends a DISPATCHING load: {@link #navigationStarted} after loadUrl, or
+ *    {@link #dispatchFailed} when navigation did not start. No deadline applies meanwhile, so a hold
+ *    cannot end between the mark and loadUrl. A PENDING load is DONE when its reload gives up
+ *    ({@link #releaseUndispatched}) or its plugin thread task reaches its deadline. A DISPATCHED load
+ *    is DONE at a page start, or at its deadline, which restarts at {@link #navigationStarted}: the
+ *    fallback for a page that never starts.
+ * 3. A reload's plugin thread task parks while its own load is PENDING or any load is on its way,
+ *    until its deadline at most (a DISPATCHING load has none).
  * 4. The hold ends once every load is DONE and no page start cleanup is queued. Events then go out
  *    in order: first the ones Capacitor already retained and replayed during the hold, then the
  *    ones emitted during the hold.
@@ -47,6 +49,7 @@ final class PageTransitionEventGate<T> {
 
     private enum State {
         PENDING,
+        DISPATCHING,
         DISPATCHED,
         DONE
     }
@@ -112,19 +115,30 @@ final class PageTransitionEventGate<T> {
     }
 
     /**
-     * Call right before reload {@code id} dispatches its load. Returns false when its load is no
-     * longer PENDING (it timed out, or its hold ended), or while another load is on its way: the
-     * caller must not load then.
+     * Call right before reload {@code id} dispatches its load, then {@link #navigationStarted} or
+     * {@link #dispatchFailed}. Returns false when its load is no longer PENDING (it timed out, or its
+     * hold ended), or while another load is on its way: the caller must not load then.
      */
     boolean markDispatched(final long id) {
         synchronized (lock) {
             final Load load = loads.get(id);
-            if (load == null || load.state != State.PENDING || anyDispatchedLocked()) {
+            if (load == null || load.state != State.PENDING || anyOnItsWayLocked()) {
                 return false;
             }
-            load.state = State.DISPATCHED;
-            load.deadlineNanos = System.nanoTime() + load.timeoutNanos;
+            load.state = State.DISPATCHING;
             return true;
+        }
+    }
+
+    /** Called right after reload {@code id} started its navigation (loadUrl returned). */
+    void navigationStarted(final long id) {
+        synchronized (lock) {
+            final Load load = loads.get(id);
+            if (load != null && load.state == State.DISPATCHING) {
+                load.state = State.DISPATCHED;
+                load.deadlineNanos = System.nanoTime() + load.timeoutNanos;
+                lock.notifyAll();
+            }
         }
     }
 
@@ -132,17 +146,17 @@ final class PageTransitionEventGate<T> {
     void dispatchFailed(final long id, final Consumer<T> deliver) {
         synchronized (lock) {
             final Load load = loads.get(id);
-            if (load != null && load.state == State.DISPATCHED) {
+            if (load != null && load.state == State.DISPATCHING) {
                 load.state = State.DONE;
                 settleLocked(deliver);
             }
         }
     }
 
-    /** Whether a dispatched load's page has not started yet. */
+    /** Whether a load is dispatching, or dispatched with its page not started yet. */
     boolean isLoadOnItsWay() {
         synchronized (lock) {
-            return anyDispatchedLocked();
+            return anyOnItsWayLocked();
         }
     }
 
@@ -188,37 +202,44 @@ final class PageTransitionEventGate<T> {
     }
 
     /**
-     * Parks the plugin thread task of reload {@code id} while its load is PENDING or any load is
-     * DISPATCHED. Returns false when it stopped at its deadline (its load is then DONE), else true.
+     * Parks the plugin thread task of reload {@code id} while its load is PENDING or any load is on
+     * its way. Returns false when it stopped at its deadline or was interrupted, else true. Its load
+     * is then DONE, unless it is DISPATCHING: that one is left to its dispatch.
      */
     boolean awaitPluginThreadRelease(final long id, final Consumer<T> deliver) {
         synchronized (lock) {
             while (true) {
                 final Load load = loads.get(id);
-                if (load == null || (load.state != State.PENDING && !anyDispatchedLocked())) {
+                if (load == null || (load.state != State.PENDING && !anyOnItsWayLocked())) {
                     return true;
                 }
-                final long remainingNanos = load.deadlineNanos - System.nanoTime();
+                // A DISPATCHING load has no deadline: wait for its dispatch to end it.
+                final long remainingNanos = load.state == State.DISPATCHING ? load.timeoutNanos : load.deadlineNanos - System.nanoTime();
                 if (remainingNanos <= 0) {
-                    load.state = State.DONE;
-                    settleLocked(deliver);
+                    expireLocked(load, deliver);
                     return false;
                 }
                 try {
-                    TimeUnit.NANOSECONDS.timedWait(lock, remainingNanos);
+                    TimeUnit.NANOSECONDS.timedWait(lock, Math.max(1L, remainingNanos));
                 } catch (final InterruptedException e) {
                     Thread.currentThread().interrupt();
-                    load.state = State.DONE;
-                    settleLocked(deliver);
+                    expireLocked(load, deliver);
                     return false;
                 }
             }
         }
     }
 
-    private boolean anyDispatchedLocked() {
+    private void expireLocked(final Load load, final Consumer<T> deliver) {
+        if (load.state != State.DISPATCHING) {
+            load.state = State.DONE;
+        }
+        settleLocked(deliver);
+    }
+
+    private boolean anyOnItsWayLocked() {
         for (final Load load : loads.values()) {
-            if (load.state == State.DISPATCHED) {
+            if (load.state == State.DISPATCHING || load.state == State.DISPATCHED) {
                 return true;
             }
         }

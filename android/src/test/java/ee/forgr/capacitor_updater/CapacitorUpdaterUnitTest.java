@@ -6191,6 +6191,7 @@ public class CapacitorUpdaterUnitTest {
             // An earlier reload's load is on its way.
             final long earlier = gate.hold(10_000);
             assertTrue(gate.markDispatched(earlier));
+            gate.navigationStarted(earlier);
             final java.util.concurrent.BlockingQueue<Runnable> pluginQueue = new java.util.concurrent.LinkedBlockingQueue<>();
             final java.util.concurrent.BlockingQueue<Runnable> mainQueue = new java.util.concurrent.LinkedBlockingQueue<>();
             doAnswer((inv) -> {
