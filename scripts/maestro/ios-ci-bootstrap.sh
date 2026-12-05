@@ -80,12 +80,29 @@ TRIMMED_SIMULATOR_DAEMONS=(
 )
 DAEMON_BOOTOUT_TIMEOUT_SECONDS=15
 
+bootout_simulator_daemon() {
+  local simulator_id="$1"
+  local label="$2"
+  local error_log="$3"
+  local domain=""
+
+  # Newer runtimes run these daemons in the user/foreground domain and only warn for system/.
+  for domain in system user/foreground; do
+    if run_with_timeout "$DAEMON_BOOTOUT_TIMEOUT_SECONDS" \
+      xcrun simctl spawn "$simulator_id" launchctl bootout "$domain/$label" >/dev/null 2>>"$error_log"; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 trim_simulator_daemons() {
   local simulator_id="$1"
   local label=""
-  local pid=""
+  local index=0
   local booted_out=0
   local started_at=$SECONDS
+  local error_dir=""
   local -a pids=()
 
   if [[ "${CAPGO_MAESTRO_IOS_KEEP_DAEMONS:-0}" == "1" ]]; then
@@ -93,23 +110,27 @@ trim_simulator_daemons() {
     return 0
   fi
 
+  error_dir="$(mktemp -d "$STATE_DIR/daemon-bootout.XXXXXX")"
   # `launchctl` only reaches launchd_sim as its own `simctl spawn`, so each label is one spawn; they
-  # run in parallel and each is capped, so a slow spawn cannot hold the boot stage.
-  # A label missing from this runtime makes its bootout fail; each background subshell drops the
-  # inherited ERR trap so that failure cannot mark the whole boot stage as failed.
+  # run in parallel and each is capped, so a slow spawn cannot hold the boot stage. A label missing
+  # from this runtime makes its bootout fail; each background subshell drops the inherited ERR trap
+  # so that failure cannot mark the whole boot stage as failed.
   for label in "${TRIMMED_SIMULATOR_DAEMONS[@]}"; do
     (
       trap - ERR
-      run_with_timeout "$DAEMON_BOOTOUT_TIMEOUT_SECONDS" \
-        xcrun simctl spawn "$simulator_id" launchctl bootout "system/$label" >/dev/null 2>&1
+      bootout_simulator_daemon "$simulator_id" "$label" "$error_dir/$index.log"
     ) &
     pids+=("$!")
+    index=$((index + 1))
   done
-  for pid in "${pids[@]}"; do
-    if wait "$pid"; then
+  for index in "${!pids[@]}"; do
+    if wait "${pids[$index]}"; then
       booted_out=$((booted_out + 1))
+    else
+      echo "[bootstrap] kept ${TRIMMED_SIMULATOR_DAEMONS[$index]}: $(grep -v 'rdar://' "$error_dir/$index.log" | tail -n 1 | cut -c1-160)"
     fi
   done
+  rm -rf "$error_dir"
   echo "[bootstrap] booted out $booted_out/${#TRIMMED_SIMULATOR_DAEMONS[@]} simulator daemons in $((SECONDS - started_at))s"
 }
 
