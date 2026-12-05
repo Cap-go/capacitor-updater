@@ -236,6 +236,9 @@ public class DelayUpdateUtils {
                 if (!"".equals(value)) {
                     try {
                         final Version versionLimit = new Version(value);
+                        if (versionLimit.hasOverflowingComponent()) {
+                            throw new NumberFormatException("Version component overflows Long.MAX_VALUE");
+                        }
                         if (this.currentVersionNative.isAtLeast(versionLimit)) {
                             return new ConditionCheckResult(
                                 true,

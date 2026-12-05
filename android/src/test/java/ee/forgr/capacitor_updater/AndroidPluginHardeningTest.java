@@ -441,6 +441,12 @@ public class AndroidPluginHardeningTest {
             final PluginCall call1 = mock(PluginCall.class);
             plugin.performImmediateUpdate(call1);
 
+            verify(manager, times(1)).startUpdateFlowForResult(
+                eq(info),
+                eq(plugin.testActivity),
+                argThat((opts) -> opts != null && opts.appUpdateType() == AppUpdateType.IMMEDIATE),
+                eq(CapacitorUpdaterPlugin.APP_UPDATE_REQUEST_CODE)
+            );
             verify(call1).setKeepAlive(true);
             verify(call1).setKeepAlive(false);
             ArgumentCaptor<JSObject> res1 = ArgumentCaptor.forClass(JSObject.class);
@@ -449,12 +455,19 @@ public class AndroidPluginHardeningTest {
             assertNull(getField(plugin, "pendingAppUpdateCall"));
 
             // Case 2: startUpdateFlowForResult throws — must still clear pending call and resolve RESULT_FAILED
+            clearInvocations(manager);
             when(manager.startUpdateFlowForResult(eq(info), any(Activity.class), any(AppUpdateOptions.class), anyInt())).thenThrow(
                 new RuntimeException("boom")
             );
             final PluginCall call2 = mock(PluginCall.class);
             plugin.performImmediateUpdate(call2);
 
+            verify(manager, times(1)).startUpdateFlowForResult(
+                eq(info),
+                eq(plugin.testActivity),
+                argThat((opts) -> opts != null && opts.appUpdateType() == AppUpdateType.IMMEDIATE),
+                eq(CapacitorUpdaterPlugin.APP_UPDATE_REQUEST_CODE)
+            );
             verify(call2).setKeepAlive(false);
             ArgumentCaptor<JSObject> res2 = ArgumentCaptor.forClass(JSObject.class);
             verify(call2).resolve(res2.capture());
@@ -503,7 +516,13 @@ public class AndroidPluginHardeningTest {
             plugin.startFlexibleUpdate(failingCall);
 
             verify(failingCall).setKeepAlive(false);
-            verify(manager, times(2)).unregisterListener(any());
+            final ArgumentCaptor<InstallStateUpdatedListener> registeredCaptor = ArgumentCaptor.forClass(InstallStateUpdatedListener.class);
+            verify(manager, times(1)).registerListener(registeredCaptor.capture());
+            final InstallStateUpdatedListener replacementListener = registeredCaptor.getValue();
+            assertNotNull(replacementListener);
+            assertNotSame(activeListener, replacementListener);
+            verify(manager, times(1)).unregisterListener(activeListener);
+            verify(manager, times(1)).unregisterListener(replacementListener);
             assertNull(getField(plugin, "pendingAppUpdateCall"));
             assertNull(getField(plugin, "installStateUpdatedListener"));
             ArgumentCaptor<JSObject> res = ArgumentCaptor.forClass(JSObject.class);
@@ -760,7 +779,8 @@ public class AndroidPluginHardeningTest {
     public void handleOnDestroyInternal_isolatesFailuresCancelsTimerAndReleasesResources() throws Exception {
         try (
             MockedStatic<Looper> loopers = mockStatic(Looper.class);
-            MockedConstruction<Handler> handlers = mockConstruction(Handler.class)
+            MockedConstruction<Handler> handlers = mockConstruction(Handler.class);
+            MockedConstruction<Timer> timers = mockConstruction(Timer.class)
         ) {
             loopers.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
 
@@ -801,11 +821,13 @@ public class AndroidPluginHardeningTest {
             final Timer secondTimer = (Timer) getField(plugin, "periodicCheckTimer");
             assertNotNull(secondTimer);
             assertNotSame(firstTimer, secondTimer);
+            verify(firstTimer, times(1)).cancel();
 
             // Destroy with null getActivity() and throwing cleanup steps
             plugin.testActivity = null;
             invokePrivate(plugin, "handleOnDestroyInternal", new Class<?>[0]);
 
+            verify(secondTimer, times(1)).cancel();
             assertNull(getField(plugin, "periodicCheckTimer"));
             assertNull(getField(plugin, "pendingAppUpdateCall"));
             assertNull(updater.activity);
@@ -1592,28 +1614,83 @@ public class AndroidPluginHardeningTest {
 
     private static SharedPreferences createInMemoryPrefs(final java.util.concurrent.ConcurrentHashMap<String, String> store) {
         final SharedPreferences prefs = mock(SharedPreferences.class);
-        final SharedPreferences.Editor editor = mock(SharedPreferences.Editor.class);
+        final java.util.concurrent.ConcurrentHashMap<String, Boolean> boolStore = new java.util.concurrent.ConcurrentHashMap<>();
         when(prefs.getString(anyString(), any())).thenAnswer((inv) -> {
             final String key = inv.getArgument(0);
             final String def = inv.getArgument(1);
             return store.containsKey(key) ? store.get(key) : def;
         });
-        when(prefs.edit()).thenReturn(editor);
-        when(editor.putString(anyString(), any())).thenAnswer((inv) -> {
+        when(prefs.getBoolean(anyString(), anyBoolean())).thenAnswer((inv) -> {
             final String key = inv.getArgument(0);
-            final String val = inv.getArgument(1);
-            if (val == null) {
-                store.remove(key);
-            } else {
-                store.put(key, val);
-            }
+            final boolean def = inv.getArgument(1);
+            return boolStore.containsKey(key) ? boolStore.get(key) : def;
+        });
+        when(prefs.contains(anyString())).thenAnswer((inv) -> {
+            final String key = inv.getArgument(0);
+            return store.containsKey(key) || boolStore.containsKey(key);
+        });
+        when(prefs.edit()).thenAnswer((editInv) -> {
+            final SharedPreferences.Editor editor = mock(SharedPreferences.Editor.class);
+            final java.util.Map<String, String> pendingPuts = new java.util.HashMap<>();
+            final java.util.Map<String, Boolean> pendingBoolPuts = new java.util.HashMap<>();
+            final java.util.Set<String> pendingRemoves = new java.util.HashSet<>();
+            final Runnable flush = () -> {
+                synchronized (pendingPuts) {
+                    for (final String removedKey : pendingRemoves) {
+                        store.remove(removedKey);
+                        boolStore.remove(removedKey);
+                    }
+                    store.putAll(pendingPuts);
+                    boolStore.putAll(pendingBoolPuts);
+                    pendingRemoves.clear();
+                    pendingPuts.clear();
+                    pendingBoolPuts.clear();
+                }
+            };
+            when(editor.putString(anyString(), any())).thenAnswer((inv) -> {
+                final String key = inv.getArgument(0);
+                final String val = inv.getArgument(1);
+                synchronized (pendingPuts) {
+                    if (val == null) {
+                        pendingPuts.remove(key);
+                        pendingRemoves.add(key);
+                    } else {
+                        pendingRemoves.remove(key);
+                        pendingPuts.put(key, val);
+                    }
+                }
+                return editor;
+            });
+            when(editor.putBoolean(anyString(), anyBoolean())).thenAnswer((inv) -> {
+                final String key = inv.getArgument(0);
+                final boolean val = inv.getArgument(1);
+                synchronized (pendingPuts) {
+                    pendingRemoves.remove(key);
+                    pendingBoolPuts.put(key, val);
+                }
+                return editor;
+            });
+            when(editor.remove(anyString())).thenAnswer((inv) -> {
+                final String key = inv.getArgument(0);
+                synchronized (pendingPuts) {
+                    pendingPuts.remove(key);
+                    pendingBoolPuts.remove(key);
+                    pendingRemoves.add(key);
+                }
+                return editor;
+            });
+            when(editor.commit()).thenAnswer((inv) -> {
+                flush.run();
+                return true;
+            });
+            doAnswer((inv) -> {
+                flush.run();
+                return null;
+            })
+                .when(editor)
+                .apply();
             return editor;
         });
-        when(editor.remove(anyString())).thenAnswer((inv) -> {
-            store.remove(inv.getArgument(0));
-            return editor;
-        });
-        when(editor.commit()).thenReturn(true);
         return prefs;
     }
 
@@ -1776,7 +1853,7 @@ public class AndroidPluginHardeningTest {
             doReturn(true).when(updater).bundleExists("Q0");
             doReturn(true).when(updater).bundleExists("Q1");
             doReturn(q1Bundle).when(updater).getBundleInfo("Q1");
-            doReturn(liveBundle).when(updater).getCurrentBundle();
+            doReturn(liveBundle).when(updater).getBundleInfo("live-l");
             doNothing().when(updater).sendStats(anyString(), any(), any());
             doNothing().when(updater).notifyListeners(anyString(), any());
 
@@ -1814,7 +1891,10 @@ public class AndroidPluginHardeningTest {
 
     @Test
     public void staleRecoveryDispatch_doesNotLoadCapturedPathAfterNewerRollback() throws Exception {
-        try (MockedStatic<Looper> loopers = mockStatic(Looper.class)) {
+        try (
+            MockedStatic<Looper> loopers = mockStatic(Looper.class);
+            MockedConstruction<Handler> handlers = mockConstruction(Handler.class)
+        ) {
             final Looper mainLooper = mock(Looper.class);
             loopers.when(Looper::getMainLooper).thenReturn(mainLooper);
             // Run as non-main thread so applyCurrentBundleToBridge posts onto the WebView queue.
@@ -1925,7 +2005,10 @@ public class AndroidPluginHardeningTest {
         applyMethod.setAccessible(true);
 
         // Order A: recovery captures g1, plain reload() arms g2 and runs FIRST -> recovery runs AFTER g2 and must skip.
-        try (MockedStatic<Looper> loopers = mockStatic(Looper.class)) {
+        try (
+            MockedStatic<Looper> loopers = mockStatic(Looper.class);
+            MockedConstruction<Handler> handlers = mockConstruction(Handler.class)
+        ) {
             final Looper mainLooper = mock(Looper.class);
             loopers.when(Looper::getMainLooper).thenReturn(mainLooper);
             loopers.when(Looper::myLooper).thenReturn(null);
@@ -3439,7 +3522,7 @@ public class AndroidPluginHardeningTest {
             doReturn(true).when(updater).bundleExists("Q0");
             doReturn(true).when(updater).bundleExists("Q1");
             doReturn(q1Bundle).when(updater).getBundleInfo("Q1");
-            doReturn(liveBundle).when(updater).getCurrentBundle();
+            doReturn(liveBundle).when(updater).getBundleInfo("live-l");
             doNothing().when(updater).sendStats(anyString(), any(), any());
             doNothing().when(updater).notifyListeners(anyString(), any());
 
@@ -3525,6 +3608,7 @@ public class AndroidPluginHardeningTest {
             final PluginCall readyCall = mock(PluginCall.class);
             when(readyCall.getData()).thenReturn(new JSObject().put("loadGeneration", dispatchedGen));
             plugin.notifyAppReady(readyCall);
+            verify(updater).setSuccess(argThat((b) -> b != null && BundleInfo.ID_BUILTIN.equals(b.getId())), anyBoolean());
             assertNull(
                 "notifyAppReady() must commit and clear activeStagedTransition for the acknowledged builtin stage",
                 getField(plugin, "activeStagedTransition")
@@ -4859,7 +4943,10 @@ public class AndroidPluginHardeningTest {
     @Test
     public void handleFailedImmediateReloadTransition_preservesSameStageReloadOwnershipForPreviewDispatches() throws Exception {
         final Looper mainLooper = mock(Looper.class);
-        try (MockedStatic<Looper> loopers = mockStatic(Looper.class)) {
+        try (
+            MockedStatic<Looper> loopers = mockStatic(Looper.class);
+            MockedConstruction<Handler> handlers = mockConstruction(Handler.class)
+        ) {
             loopers.when(Looper::getMainLooper).thenReturn(mainLooper);
             loopers.when(Looper::myLooper).thenReturn(null);
 
@@ -5078,5 +5165,688 @@ public class AndroidPluginHardeningTest {
                 store.get("serverBasePath")
             );
         }
+    }
+
+    @Test
+    public void setPreview_supersededByPlainReload_preservesSessionFallbackAndMetadata() throws Exception {
+        final Looper mainLooper = mock(Looper.class);
+        try (
+            MockedStatic<Looper> loopers = mockStatic(Looper.class);
+            MockedConstruction<Handler> handlers = mockConstruction(Handler.class)
+        ) {
+            loopers.when(Looper::getMainLooper).thenReturn(mainLooper);
+            loopers.when(Looper::myLooper).thenReturn(null);
+
+            final java.util.concurrent.ConcurrentHashMap<String, String> store = new java.util.concurrent.ConcurrentHashMap<>();
+            store.put("serverBasePath", "versions/live-l");
+            final SharedPreferences livePrefs = createInMemoryPrefs(store);
+
+            final CapgoUpdater updater = spy(new CapgoUpdater(mock(Logger.class)));
+            updater.CAP_SERVER_PATH = "serverBasePath";
+            updater.prefs = livePrefs;
+            updater.editor = livePrefs.edit();
+            final BundleInfo liveBundle = new BundleInfo("live-l", "1.0.0", BundleStatus.SUCCESS, "", "");
+            final BundleInfo previewA = new BundleInfo("preview-a", "2.0.0", BundleStatus.SUCCESS, "", "");
+            final BundleInfo previewB = new BundleInfo("preview-b", "3.0.0", BundleStatus.SUCCESS, "", "");
+            doReturn(true).when(updater).bundleExists("live-l");
+            doReturn(true).when(updater).bundleExists("preview-a");
+            doReturn(true).when(updater).bundleExists("preview-b");
+            doReturn(java.util.Arrays.asList(liveBundle, previewA, previewB))
+                .when(updater)
+                .list(false);
+            doReturn(liveBundle).when(updater).getBundleInfo("live-l");
+            doReturn(previewA).when(updater).getBundleInfo("preview-a");
+            doReturn(previewB).when(updater).getBundleInfo("preview-b");
+            doReturn(true).when(updater).canSet(any(BundleInfo.class));
+            doReturn(true).when(updater).set("preview-b");
+            doAnswer((inv) -> {
+                updater.editor.putString(updater.CAP_SERVER_PATH, "versions/preview-b");
+                updater.editor.commit();
+                return true;
+            })
+                .when(updater)
+                .set("preview-b");
+            doNothing().when(updater).sendStats(anyString(), any(), any());
+            doNothing().when(updater).notifyListeners(anyString(), any());
+
+            final CapacitorUpdaterPlugin plugin = new CapacitorUpdaterPlugin() {
+                @Override
+                public Thread startNewThread(final Runnable function) {
+                    final Thread t = new Thread(() -> {
+                        try (
+                            MockedStatic<Looper> tl = mockStatic(Looper.class);
+                            MockedConstruction<Handler> th = mockConstruction(Handler.class)
+                        ) {
+                            tl.when(Looper::getMainLooper).thenReturn(mainLooper);
+                            tl.when(Looper::myLooper).thenReturn(null);
+                            function.run();
+                        }
+                    });
+                    t.start();
+                    return t;
+                }
+
+                @Override
+                protected void notifyListeners(final String eventName, final JSObject data, final boolean retainUntilConsumed) {}
+            };
+            final Bridge bridge = mock(Bridge.class);
+            final WebView webView = mock(WebView.class);
+            final PluginHandle handle = mock(PluginHandle.class);
+            final CapConfig capConfig = mock(CapConfig.class);
+            final com.getcapacitor.WebViewLocalServer localServer = mock(com.getcapacitor.WebViewLocalServer.class);
+            when(handle.getId()).thenReturn("CapacitorUpdater");
+            when(bridge.getConfig()).thenReturn(capConfig);
+            when(capConfig.getPluginConfiguration("CapacitorUpdater")).thenReturn(mock(PluginConfig.class));
+            when(bridge.getWebView()).thenReturn(webView);
+            when(bridge.getLocalServer()).thenReturn(localServer);
+            when(bridge.getAppUrl()).thenReturn("https://localhost");
+
+            plugin.implementation = updater;
+            plugin.setPluginHandle(handle);
+            setField(plugin, "bridge", bridge);
+            setField(plugin, "prefs", livePrefs);
+            setField(plugin, "editor", livePrefs.edit());
+            setField(plugin, "allowPreview", true);
+            setField(plugin, "appReadyTimeout", 5000);
+            plugin.setLoggerForTesting(mock(Logger.class));
+
+            // Seed saved previews A and B with distinct app IDs and payload URLs (map keyed by bundle id).
+            final String savedPreviewsJson =
+                "{\"preview-a\":{\"appId\":\"app-A\",\"payloadUrl\":\"https://a.example/payload\",\"name\":\"A\"}," +
+                "\"preview-b\":{\"appId\":\"app-B\",\"payloadUrl\":\"https://b.example/payload\",\"name\":\"B\"}}";
+            store.put("CapacitorUpdater.previewSessions", savedPreviewsJson);
+
+            // Case 1 (Thread 14): First preview entry via setPreview("preview-b") is superseded by a plain reload()
+            // that navigates to preview-b -> committed preview MUST keep BOTH previewSessionEnabled=true AND exit fallback
+            // AND preview-b's metadata!
+            final java.util.concurrent.BlockingQueue<Runnable> uiQueue = new java.util.concurrent.LinkedBlockingQueue<>();
+            final CountDownLatch setPreviewQueued = new CountDownLatch(1);
+            final CountDownLatch setPreviewDone = new CountDownLatch(1);
+            final AtomicInteger postCount1 = new AtomicInteger(0);
+            when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
+                final Runnable r = inv.getArgument(0);
+                if (postCount1.incrementAndGet() == 1) {
+                    uiQueue.add(r);
+                    setPreviewQueued.countDown();
+                    return true;
+                }
+                r.run();
+                return true;
+            });
+
+            final PluginCall call1 = mock(PluginCall.class);
+            when(call1.getString("id")).thenReturn("preview-b");
+            doAnswer((inv) -> {
+                setPreviewDone.countDown();
+                return null;
+            })
+                .when(call1)
+                .reject(anyString());
+            doAnswer((inv) -> {
+                setPreviewDone.countDown();
+                return null;
+            })
+                .when(call1)
+                .resolve();
+
+            plugin.setPreview(call1);
+            assertTrue("First setPreview dispatch must queue on UI thread", setPreviewQueued.await(5, TimeUnit.SECONDS));
+
+            // Concurrent plain reload supersedes setPreview's dispatch and navigates to preview-b!
+            assertEquals(true, plugin.reloadWithoutWaitingForAppReady());
+
+            // Drain superseded setPreview dispatch and wait for setPreview to finish.
+            final Runnable queued1 = uiQueue.poll(5, TimeUnit.SECONDS);
+            assertNotNull(queued1);
+            queued1.run();
+            assertTrue("setPreview must finish", setPreviewDone.await(5, TimeUnit.SECONDS));
+
+            // Preview session, exit fallback, and preview-b metadata MUST all be present!
+            assertEquals("First superseded preview must activate previewSessionEnabled", Boolean.TRUE, plugin.previewSessionEnabled);
+            assertNotNull("First superseded preview must preserve exit fallback bundle", updater.getPreviewFallbackBundle());
+            assertEquals("live-l", updater.getPreviewFallbackBundle().getId());
+            assertEquals("app-B", store.get("CapacitorUpdater.previewAppId"));
+            assertEquals("https://b.example/payload", store.get("CapacitorUpdater.previewPayloadUrl"));
+
+            // notifyAppReady commits the stage while preserving both preview session and exit fallback.
+            final int gen1 = (Integer) getField(plugin, "readyGeneration");
+            final PluginCall readyCall = mock(PluginCall.class);
+            when(readyCall.getData()).thenReturn(new JSObject().put("loadGeneration", gen1));
+            plugin.notifyAppReady(readyCall);
+            assertNull("notifyAppReady must commit activeStagedTransition", getField(plugin, "activeStagedTransition"));
+            assertEquals(Boolean.TRUE, plugin.previewSessionEnabled);
+            assertEquals("live-l", updater.getPreviewFallbackBundle().getId());
+
+            // Case 2 (Thread 1): With preview A active (app-A / https://a.example/payload), select saved preview B
+            // superseded by plain reload -> Shake Menu payload URL and appId MUST switch to B!
+            store.put("serverBasePath", "versions/preview-a");
+            store.put("CapacitorUpdater.previewAppId", "app-A");
+            store.put("CapacitorUpdater.previewPayloadUrl", "https://a.example/payload");
+            final CountDownLatch setPreview2Queued = new CountDownLatch(1);
+            final CountDownLatch setPreview2Done = new CountDownLatch(1);
+            final AtomicInteger postCount2 = new AtomicInteger(0);
+            when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
+                final Runnable r = inv.getArgument(0);
+                if (postCount2.incrementAndGet() == 1) {
+                    uiQueue.add(r);
+                    setPreview2Queued.countDown();
+                    return true;
+                }
+                r.run();
+                return true;
+            });
+            final PluginCall call2 = mock(PluginCall.class);
+            when(call2.getString("id")).thenReturn("preview-b");
+            doAnswer((inv) -> {
+                setPreview2Done.countDown();
+                return null;
+            })
+                .when(call2)
+                .reject(anyString());
+            doAnswer((inv) -> {
+                setPreview2Done.countDown();
+                return null;
+            })
+                .when(call2)
+                .resolve();
+
+            plugin.setPreview(call2);
+            assertTrue("Second setPreview dispatch must queue", setPreview2Queued.await(5, TimeUnit.SECONDS));
+            assertEquals(true, plugin.reloadWithoutWaitingForAppReady());
+            final Runnable queued2 = uiQueue.poll(5, TimeUnit.SECONDS);
+            assertNotNull(queued2);
+            queued2.run();
+            assertTrue("Second setPreview must finish", setPreview2Done.await(5, TimeUnit.SECONDS));
+            assertEquals("Preview A -> B handoff must update previewAppId to app-B", "app-B", store.get("CapacitorUpdater.previewAppId"));
+            assertEquals(
+                "Preview A -> B handoff must update previewPayloadUrl to B",
+                "https://b.example/payload",
+                store.get("CapacitorUpdater.previewPayloadUrl")
+            );
+
+            // Case 3: First preview entry superseded by a plain reload that FAILS before navigating ->
+            // preview-b metadata must NOT be applied, previewSessionEnabled stays false, and fallback is released!
+            plugin.previewSessionEnabled = false;
+            updater.previewSession = false;
+            updater.setPreviewFallbackBundle(null);
+            setField(plugin, "activeStagedTransition", null);
+            store.put("serverBasePath", "versions/live-l");
+            store.remove("CapacitorUpdater.previewAppId");
+            store.remove("CapacitorUpdater.previewPayloadUrl");
+
+            final CountDownLatch setPreview3Queued = new CountDownLatch(1);
+            final CountDownLatch plain3Queued = new CountDownLatch(1);
+            final CountDownLatch setPreview3Done = new CountDownLatch(1);
+            final AtomicInteger postCount3 = new AtomicInteger(0);
+            when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
+                final Runnable r = inv.getArgument(0);
+                final int idx = postCount3.incrementAndGet();
+                if (idx <= 2) {
+                    uiQueue.add(r);
+                    if (idx == 1) {
+                        setPreview3Queued.countDown();
+                    } else {
+                        plain3Queued.countDown();
+                    }
+                    return true;
+                }
+                r.run();
+                return true;
+            });
+            final PluginCall call3 = mock(PluginCall.class);
+            when(call3.getString("id")).thenReturn("preview-b");
+            doAnswer((inv) -> {
+                setPreview3Done.countDown();
+                return null;
+            })
+                .when(call3)
+                .reject(anyString());
+            plugin.setPreview(call3);
+            assertTrue("Third setPreview dispatch must queue", setPreview3Queued.await(5, TimeUnit.SECONDS));
+
+            final AtomicReference<Boolean> plain3Result = new AtomicReference<>();
+            final Thread plain3Thread = new Thread(() -> {
+                try (MockedStatic<Looper> tl = mockStatic(Looper.class)) {
+                    tl.when(Looper::getMainLooper).thenReturn(mainLooper);
+                    tl.when(Looper::myLooper).thenReturn(null);
+                    plain3Result.set(plugin.reloadWithoutWaitingForAppReady());
+                }
+            });
+            plain3Thread.start();
+            assertTrue("Plain reload 3 must queue", plain3Queued.await(5, TimeUnit.SECONDS));
+
+            // Drain setPreview first (skips, defers rollback), then fail plain reload in loadUrl().
+            final Runnable queued3Preview = uiQueue.poll(5, TimeUnit.SECONDS);
+            assertNotNull(queued3Preview);
+            queued3Preview.run();
+            assertTrue("Third setPreview must finish", setPreview3Done.await(5, TimeUnit.SECONDS));
+
+            doThrow(new RuntimeException("plain loadUrl boom")).doNothing().when(webView).loadUrl(anyString());
+            final Runnable queued3Plain = uiQueue.poll(5, TimeUnit.SECONDS);
+            assertNotNull(queued3Plain);
+            queued3Plain.run();
+            plain3Thread.join(5000);
+            assertEquals(Boolean.FALSE, plain3Result.get());
+            assertEquals("Failed replacement must restore versions/live-l", "versions/live-l", store.get("serverBasePath"));
+            assertEquals("Failed replacement must NOT activate preview session", Boolean.FALSE, plugin.previewSessionEnabled);
+            assertNull("Failed replacement must release pending exit fallback", updater.getPreviewFallbackBundle());
+            assertNull("Failed replacement must NOT apply preview B appId", store.get("CapacitorUpdater.previewAppId"));
+            assertNull("Failed replacement must NOT apply preview B payloadUrl", store.get("CapacitorUpdater.previewPayloadUrl"));
+        }
+    }
+
+    @Test
+    public void supersededReset_preservesNewerDispatch_settlesRejectedReplacement_andRetainsFailureUnderNewerStage() throws Exception {
+        final Looper mainLooper = mock(Looper.class);
+        try (
+            MockedStatic<Looper> loopers = mockStatic(Looper.class);
+            MockedConstruction<Handler> handlers = mockConstruction(Handler.class)
+        ) {
+            loopers.when(Looper::getMainLooper).thenReturn(mainLooper);
+            loopers.when(Looper::myLooper).thenReturn(null);
+
+            final java.util.concurrent.ConcurrentHashMap<String, String> store = new java.util.concurrent.ConcurrentHashMap<>();
+            store.put("serverBasePath", "versions/live-l");
+            store.put("pastVersion", BundleInfo.ID_BUILTIN);
+            final SharedPreferences livePrefs = createInMemoryPrefs(store);
+
+            final CapgoUpdater updater = spy(new CapgoUpdater(mock(Logger.class)));
+            updater.CAP_SERVER_PATH = "serverBasePath";
+            updater.prefs = livePrefs;
+            updater.editor = livePrefs.edit();
+            doReturn(true).when(updater).bundleExists("live-l");
+            doNothing().when(updater).sendStats(anyString(), any(), any());
+            doNothing().when(updater).notifyListeners(anyString(), any());
+
+            final CapacitorUpdaterPlugin plugin = new CapacitorUpdaterPlugin() {
+                @Override
+                public Thread startNewThread(final Runnable function) {
+                    return new Thread(() -> {});
+                }
+
+                @Override
+                protected void notifyListeners(final String eventName, final JSObject data, final boolean retainUntilConsumed) {}
+            };
+            final Bridge bridge = mock(Bridge.class);
+            final WebView webView = mock(WebView.class);
+            final PluginHandle handle = mock(PluginHandle.class);
+            final CapConfig capConfig = mock(CapConfig.class);
+            final com.getcapacitor.WebViewLocalServer localServer = mock(com.getcapacitor.WebViewLocalServer.class);
+            when(handle.getId()).thenReturn("CapacitorUpdater");
+            when(bridge.getConfig()).thenReturn(capConfig);
+            when(capConfig.getPluginConfiguration("CapacitorUpdater")).thenReturn(mock(PluginConfig.class));
+            when(bridge.getWebView()).thenReturn(webView);
+            when(bridge.getLocalServer()).thenReturn(localServer);
+            when(bridge.getAppUrl()).thenReturn("https://localhost");
+            when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
+                ((Runnable) inv.getArgument(0)).run();
+                return true;
+            });
+
+            plugin.implementation = updater;
+            plugin.setPluginHandle(handle);
+            setField(plugin, "bridge", bridge);
+            setField(plugin, "appReadyTimeout", 5000);
+            plugin.setLoggerForTesting(mock(Logger.class));
+
+            final Method stageTracked = CapacitorUpdaterPlugin.class.getDeclaredMethod(
+                "stageTrackedTransition",
+                boolean.class,
+                java.util.function.BooleanSupplier.class
+            );
+            stageTracked.setAccessible(true);
+            final Class<?> transitionClass = stageTracked.getReturnType();
+            final Method failTransition = CapacitorUpdaterPlugin.class.getDeclaredMethod("failStagedTransition", transitionClass);
+            failTransition.setAccessible(true);
+            final Method handleSuperseded = CapacitorUpdaterPlugin.class.getDeclaredMethod(
+                "handleSupersededStagedTransition",
+                transitionClass,
+                boolean.class
+            );
+            handleSuperseded.setAccessible(true);
+            final Method retryPending = CapacitorUpdaterPlugin.class.getDeclaredMethod(
+                "retryPendingStagedTransitionRollbackIfUnowned",
+                transitionClass
+            );
+            retryPending.setAccessible(true);
+            final Method restoreUntracked = CapacitorUpdaterPlugin.class.getDeclaredMethod(
+                "restoreUntrackedStagingFailure",
+                long.class,
+                Runnable.class
+            );
+            restoreUntracked.setAccessible(true);
+            final Method applyMethod = CapacitorUpdaterPlugin.class.getDeclaredMethod("applyCurrentBundleToBridge");
+            applyMethod.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            final ThreadLocal<Integer> lastReloadGen = (ThreadLocal<Integer>) getField(plugin, "lastReloadReadyGeneration");
+
+            // Case 1 (Thread 2): set("builtin") loses wait to set(B) (retiredByDifferentStage=true); B fails and
+            // restores builtin; a newer background reload() dispatches builtin; then original set("builtin") handles
+            // retirement -> MUST NOT unwind past the healthy newer reload!
+            final Object builtin1 = stageTracked.invoke(
+                plugin,
+                true,
+                (java.util.function.BooleanSupplier) () -> {
+                    updater.prepareResetStateForTransition();
+                    return true;
+                }
+            );
+            assertEquals(true, applyMethod.invoke(plugin));
+            final int genOrig1 = (Integer) getField(plugin, "readyGeneration");
+
+            final Object setB1 = stageTracked.invoke(
+                plugin,
+                false,
+                (java.util.function.BooleanSupplier) () -> {
+                    store.put("serverBasePath", "versions/set-b1");
+                    return true;
+                }
+            );
+            assertEquals(true, failTransition.invoke(plugin, setB1));
+            assertEquals("public", store.get("serverBasePath"));
+
+            // Newer background reload dispatches builtin successfully.
+            assertEquals(true, applyMethod.invoke(plugin));
+            final int genBg1 = (Integer) getField(plugin, "readyGeneration");
+            assertTrue(genBg1 > genOrig1);
+
+            lastReloadGen.set(genOrig1);
+            try {
+                assertEquals(false, handleSuperseded.invoke(plugin, builtin1, true));
+            } finally {
+                lastReloadGen.remove();
+            }
+            assertEquals(
+                "Thread 2: retiredByDifferentStage must NOT unwind restored stage after newer same-stage reload succeeded",
+                "public",
+                store.get("serverBasePath")
+            );
+
+            // Case 2 (Thread 3): Foreground builtin reset dispatches gen2 without readiness; a same-stage reload()
+            // retires its wait, then its WebView post is rejected -> BOTH orderings MUST restore versions/live-l!
+            setField(plugin, "activeStagedTransition", null);
+            store.put("serverBasePath", "versions/live-l");
+            final Object builtin2 = stageTracked.invoke(
+                plugin,
+                true,
+                (java.util.function.BooleanSupplier) () -> {
+                    updater.prepareResetStateForTransition();
+                    return true;
+                }
+            );
+            assertEquals(true, applyMethod.invoke(plugin));
+            final int genOrig2 = (Integer) getField(plugin, "readyGeneration");
+
+            // Ordering 2a: retired reset handles supersession while replacement reload is still in flight -> records
+            // deadline; when replacement reload's post fails, retry unwinds builtin back to live-l.
+            setField(plugin, "inFlightDispatchesForSequence", 1);
+            lastReloadGen.set(genOrig2);
+            try {
+                assertEquals(false, handleSuperseded.invoke(plugin, builtin2, false));
+            } finally {
+                lastReloadGen.remove();
+            }
+            setField(plugin, "inFlightDispatchesForSequence", 0);
+            assertEquals(true, retryPending.invoke(plugin, builtin2));
+            assertEquals(
+                "Thread 3 (Ordering A): rejected same-stage replacement must unwind retired builtin reset to live-l",
+                "versions/live-l",
+                store.get("serverBasePath")
+            );
+
+            // Ordering 2b: replacement reload's post already failed before retired reset calls handleSuperseded ->
+            // handleSuperseded immediately unwinds builtin back to live-l!
+            final Object builtin2b = stageTracked.invoke(
+                plugin,
+                true,
+                (java.util.function.BooleanSupplier) () -> {
+                    updater.prepareResetStateForTransition();
+                    return true;
+                }
+            );
+            assertEquals(true, applyMethod.invoke(plugin));
+            final int genOrig2b = (Integer) getField(plugin, "readyGeneration");
+            lastReloadGen.set(genOrig2b);
+            try {
+                assertEquals(true, handleSuperseded.invoke(plugin, builtin2b, false));
+            } finally {
+                lastReloadGen.remove();
+            }
+            assertEquals(
+                "Thread 3 (Ordering B): retired builtin reset must unwind immediately when replacement already failed",
+                "versions/live-l",
+                store.get("serverBasePath")
+            );
+
+            // Case 3 (Thread 4): Reset stages builtin (seq S1) and its post fails; set(B) stages on top (S2) BEFORE
+            // reset calls restoreUntrackedStagingFailure(S1) -> must mark S1 failed without clobbering B, so when B
+            // fails, B unwinds all the way to versions/live-l (not stopping at builtin)!
+            final Object resetStage3 = stageTracked.invoke(
+                plugin,
+                true,
+                (java.util.function.BooleanSupplier) () -> {
+                    updater.prepareResetStateForTransition();
+                    return true;
+                }
+            );
+            final long resetSeq3 = (Long) getField(plugin, "bundleStagingSequence");
+            final Object setB3 = stageTracked.invoke(
+                plugin,
+                false,
+                (java.util.function.BooleanSupplier) () -> {
+                    store.put("serverBasePath", "versions/set-b3");
+                    return true;
+                }
+            );
+            assertEquals(false, restoreUntracked.invoke(plugin, resetSeq3, (Runnable) () -> {}));
+            assertEquals("set(B) must remain staged while reset failure is recorded", "versions/set-b3", store.get("serverBasePath"));
+            assertEquals("Older reset transition must be marked failed", Boolean.TRUE, getField(resetStage3, "failed"));
+            assertEquals(true, failTransition.invoke(plugin, setB3));
+            assertEquals(
+                "Thread 4: failing set(B) must unwind past failed reset all the way to versions/live-l",
+                "versions/live-l",
+                store.get("serverBasePath")
+            );
+        }
+    }
+
+    @Test
+    public void legacyPageStartStamp_preservesOutgoingStaleZero_andDispatchedReloadRetainsWatchdogAcrossFailedContender() throws Exception {
+        // Thread 5: readyGenerationScriptIfUnstamped must guard with window.__CAPGO_READY_GEN!==0 so a pre-commit
+        // onPageStarted callback cannot overwrite an outgoing document's stale 0 marker.
+        final String guardedScript = CapacitorUpdaterPlugin.readyGenerationScriptIfUnstamped(7);
+        assertTrue("Guarded script must check window.__CAPGO_READY_GEN!==0", guardedScript.startsWith("if(window.__CAPGO_READY_GEN!==0){"));
+        assertTrue("Guarded script must embed generation 7", guardedScript.contains("window.__CAPGO_READY_GEN=7;"));
+
+        // Thread 6: Reload A dispatches versions/v2 (genA) and pauses before checkAppReadyForDispatchedReload;
+        // Reload B queues on the same stage (bumping readyGeneration to genB), A registers while B is in flight
+        // (deferring instead of binding to genB), then B fails in loadUrl -> B's finally binds watchdog to genA!
+        final Looper mainLooper = mock(Looper.class);
+        try (
+            MockedStatic<Looper> loopers = mockStatic(Looper.class);
+            MockedConstruction<Handler> handlers = mockConstruction(Handler.class)
+        ) {
+            loopers.when(Looper::getMainLooper).thenReturn(mainLooper);
+            loopers.when(Looper::myLooper).thenReturn(null);
+
+            final java.util.concurrent.ConcurrentHashMap<String, String> store = new java.util.concurrent.ConcurrentHashMap<>();
+            store.put("serverBasePath", "versions/v2");
+            final SharedPreferences prefs = createInMemoryPrefs(store);
+            final CapgoUpdater updater = spy(new CapgoUpdater(mock(Logger.class)));
+            updater.CAP_SERVER_PATH = "serverBasePath";
+            updater.prefs = prefs;
+            updater.editor = prefs.edit();
+            doReturn(true).when(updater).bundleExists("v2");
+            doNothing().when(updater).sendStats(anyString(), any(), any());
+            doNothing().when(updater).notifyListeners(anyString(), any());
+
+            final AtomicInteger checkAppReadyCalls = new AtomicInteger(0);
+            final AtomicInteger lastWatchdogGen = new AtomicInteger(-1);
+            final CapacitorUpdaterPlugin plugin = new CapacitorUpdaterPlugin() {
+                @Override
+                public Thread startNewThread(final Runnable function) {
+                    if (function != null && function.getClass().getSimpleName().contains("DeferredNotifyAppReadyCheck")) {
+                        checkAppReadyCalls.incrementAndGet();
+                        try {
+                            lastWatchdogGen.set((Integer) getField(function, "generation"));
+                        } catch (Exception e) {
+                            throw new AssertionError(e);
+                        }
+                    }
+                    return new Thread(() -> {});
+                }
+
+                @Override
+                protected void notifyListeners(final String eventName, final JSObject data, final boolean retainUntilConsumed) {}
+            };
+            final Bridge bridge = mock(Bridge.class);
+            final WebView webView = mock(WebView.class);
+            final PluginHandle handle = mock(PluginHandle.class);
+            final CapConfig capConfig = mock(CapConfig.class);
+            final com.getcapacitor.WebViewLocalServer localServer = mock(com.getcapacitor.WebViewLocalServer.class);
+            when(handle.getId()).thenReturn("CapacitorUpdater");
+            when(bridge.getConfig()).thenReturn(capConfig);
+            when(capConfig.getPluginConfiguration("CapacitorUpdater")).thenReturn(mock(PluginConfig.class));
+            when(bridge.getWebView()).thenReturn(webView);
+            when(bridge.getLocalServer()).thenReturn(localServer);
+            when(bridge.getAppUrl()).thenReturn("https://localhost/");
+            when(webView.getUrl()).thenReturn("https://localhost/");
+
+            plugin.implementation = updater;
+            plugin.setPluginHandle(handle);
+            setField(plugin, "bridge", bridge);
+            setField(plugin, "appReadyTimeout", 5000);
+            plugin.setLoggerForTesting(mock(Logger.class));
+
+            final Method applyMethod = CapacitorUpdaterPlugin.class.getDeclaredMethod("applyCurrentBundleToBridge");
+            applyMethod.setAccessible(true);
+            final Method checkForDispatched = CapacitorUpdaterPlugin.class.getDeclaredMethod(
+                "checkAppReadyForDispatchedReload",
+                long.class,
+                long.class,
+                long.class,
+                int.class
+            );
+            checkForDispatched.setAccessible(true);
+
+            // Reload A dispatches versions/v2 cleanly and captures its dispatched coordinates before pausing.
+            when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
+                ((Runnable) inv.getArgument(0)).run();
+                return true;
+            });
+            assertEquals(true, applyMethod.invoke(plugin));
+            @SuppressWarnings("unchecked")
+            final long seqA = ((ThreadLocal<Long>) getField(plugin, "lastNavigatedSequenceByThread")).get();
+            @SuppressWarnings("unchecked")
+            final long dispatchGenA = ((ThreadLocal<Long>) getField(plugin, "lastAttemptedDispatchGeneration")).get();
+            @SuppressWarnings("unchecked")
+            final int readyGenA = ((ThreadLocal<Integer>) getField(plugin, "lastNavigatedGenerationByThread")).get();
+
+            // Reload B queues on the same stage, bumping readyGeneration to genB != readyGenA.
+            final java.util.concurrent.BlockingQueue<Runnable> uiQueue = new java.util.concurrent.LinkedBlockingQueue<>();
+            final CountDownLatch bQueued = new CountDownLatch(1);
+            when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
+                uiQueue.add(inv.getArgument(0));
+                bQueued.countDown();
+                return true;
+            });
+            doThrow(new RuntimeException("B loadUrl failed")).when(webView).loadUrl(anyString());
+            final AtomicReference<Boolean> resultB = new AtomicReference<>();
+            final Thread threadB = new Thread(() -> {
+                try (MockedStatic<Looper> tl = mockStatic(Looper.class)) {
+                    tl.when(Looper::getMainLooper).thenReturn(mainLooper);
+                    tl.when(Looper::myLooper).thenReturn(null);
+                    resultB.set((Boolean) applyMethod.invoke(plugin));
+                } catch (Throwable ignored) {}
+            });
+            threadB.start();
+            assertTrue("Reload B must queue on UI thread", bQueued.await(5, TimeUnit.SECONDS));
+            assertTrue("Reload B must have bumped readyGeneration past genA", (Integer) getField(plugin, "readyGeneration") > readyGenA);
+
+            // Reload A now registers its watchdog while B is in flight -> must NOT bind to genB, must defer!
+            checkForDispatched.invoke(plugin, 5000L, seqA, dispatchGenA, readyGenA);
+            assertEquals("A must defer watchdog registration while B is in flight", 0, checkAppReadyCalls.get());
+
+            // Drain B -> B fails in loadUrl, restores readyGeneration = readyGenA, and binds watchdog to readyGenA!
+            final Runnable queuedB = uiQueue.poll(5, TimeUnit.SECONDS);
+            assertNotNull(queuedB);
+            queuedB.run();
+            threadB.join(5000);
+            assertEquals(Boolean.FALSE, resultB.get());
+            assertEquals("Failed B must settle A's deferred watchdog once", 1, checkAppReadyCalls.get());
+            assertEquals("Settled watchdog must bind to A's dispatched readyGeneration", readyGenA, lastWatchdogGen.get());
+            assertEquals("readyGeneration must be restored to A's generation", readyGenA, getField(plugin, "readyGeneration"));
+        }
+    }
+
+    @Test
+    public void openPlayStore_allowsFinishingActivity_andOverflowingNativeVersionDelayIsRemoved() throws Exception {
+        // Thread 7: openPlayStore() must still launch Store when activity.isFinishing() == true (not destroyed),
+        // and skip only when activity is null, destroyed, or package name is blank.
+        final NativeUpdatePrompt.NativeUpdatePromptHost host = mock(NativeUpdatePrompt.NativeUpdatePromptHost.class);
+        final Activity activity = mock(Activity.class);
+        when(host.getActivity()).thenReturn(activity);
+        when(host.getPackageNameForStore()).thenReturn("com.example.app");
+        when(activity.isFinishing()).thenReturn(true);
+        when(activity.isDestroyed()).thenReturn(false);
+
+        try (
+            MockedStatic<Looper> loopers = mockStatic(Looper.class);
+            MockedStatic<android.net.Uri> uris = mockStatic(android.net.Uri.class);
+            MockedConstruction<Handler> handlers = mockConstruction(Handler.class);
+            MockedConstruction<android.content.Intent> intents = mockConstruction(android.content.Intent.class)
+        ) {
+            loopers.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+            uris.when(() -> android.net.Uri.encode(anyString())).thenAnswer((inv) -> inv.getArgument(0));
+            uris.when(() -> android.net.Uri.parse(anyString())).thenReturn(mock(android.net.Uri.class));
+            final NativeUpdatePrompt prompt = new NativeUpdatePrompt(
+                mock(com.getcapacitor.PluginConfig.class),
+                createInMemoryPrefs(new java.util.concurrent.ConcurrentHashMap<>()),
+                mock(Logger.class),
+                host
+            );
+            final Method openPlayStore = NativeUpdatePrompt.class.getDeclaredMethod("openPlayStore");
+            openPlayStore.setAccessible(true);
+            openPlayStore.invoke(prompt);
+            verify(activity, times(1)).startActivity(any(android.content.Intent.class));
+
+            clearInvocations(activity);
+            when(activity.isDestroyed()).thenReturn(true);
+            openPlayStore.invoke(prompt);
+            verify(activity, never()).startActivity(any(android.content.Intent.class));
+        }
+
+        // Thread 8: Overflowing nativeVersion delay values must be removed via parse-error path instead of staying
+        // pending indefinitely, while Version constructor keeps saturating safely.
+        assertEquals(Long.MAX_VALUE, new Version("9999999999999999999").getMajor());
+        assertEquals(1234567890123456789L, new Version("12345678901234567890").getMajor());
+
+        final SharedPreferences prefs = createInMemoryPrefs(new java.util.concurrent.ConcurrentHashMap<>());
+        final DelayUpdateUtils delayUtils = new DelayUpdateUtils(prefs, prefs.edit(), new Version("1.0.0"), mock(Logger.class));
+        final Method evaluateCondition = DelayUpdateUtils.class.getDeclaredMethod(
+            "evaluateCondition",
+            DelayCondition.class,
+            DelayUpdateUtils.CancelDelaySource.class,
+            int.class
+        );
+        evaluateCondition.setAccessible(true);
+
+        final Object res19 = evaluateCondition.invoke(
+            delayUtils,
+            new DelayCondition(DelayUntilNext.nativeVersion, "9999999999999999999"),
+            DelayUpdateUtils.CancelDelaySource.FOREGROUND,
+            0
+        );
+        assertEquals("Overflowing 19-digit nativeVersion delay must not be kept", Boolean.FALSE, getField(res19, "keep"));
+        assertEquals("Overflowing 19-digit nativeVersion delay must report parse error", Boolean.TRUE, getField(res19, "error"));
+
+        final Object res20 = evaluateCondition.invoke(
+            delayUtils,
+            new DelayCondition(DelayUntilNext.nativeVersion, "12345678901234567890"),
+            DelayUpdateUtils.CancelDelaySource.FOREGROUND,
+            0
+        );
+        assertEquals("Overflowing 20-digit nativeVersion delay must not be kept", Boolean.FALSE, getField(res20, "keep"));
+        assertEquals("Overflowing 20-digit nativeVersion delay must report parse error", Boolean.TRUE, getField(res20, "error"));
     }
 }

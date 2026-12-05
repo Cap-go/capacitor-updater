@@ -302,7 +302,7 @@ final class NativeUpdatePrompt {
         final String rawPackageName = this.host.getPackageNameForStore();
         final String packageName = rawPackageName == null ? "" : rawPackageName.trim();
         final Activity activity = this.host.getActivity();
-        if (activity == null || activity.isFinishing() || activity.isDestroyed() || packageName.isEmpty()) {
+        if (activity == null || activity.isDestroyed() || packageName.isEmpty()) {
             return;
         }
         final String encodedPackageName = Uri.encode(packageName);
