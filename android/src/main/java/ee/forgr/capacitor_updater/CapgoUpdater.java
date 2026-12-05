@@ -3722,23 +3722,35 @@ public class CapgoUpdater {
     }
 
     boolean stagePreviewFallbackReload(final BundleInfo bundle) {
+        return this.stagePreviewFallbackReloadPath(bundle) != null;
+    }
+
+    /**
+     * Stages {@code bundle} as the preview fallback to reload, and returns the bundle path it stored:
+     * what a page that loaded that fallback shows, whatever the current bundle preference reads later.
+     * Null when nothing was staged. The path is captured with the staging, so a preview exit compares a
+     * newer load against exactly what it staged.
+     */
+    String stagePreviewFallbackReloadPath(final BundleInfo bundle) {
         synchronized (deleteLock) {
             if (bundle == null || bundle.isErrorStatus()) {
-                return false;
+                return null;
             }
+            final File staged;
             if (bundle.isBuiltin()) {
-                this.setCurrentBundle(new File("public"));
-                return true;
+                staged = new File("public");
+            } else {
+                if (!this.bundleExists(bundle.getId())) {
+                    return null;
+                }
+                try {
+                    staged = this.getBundleDirectory(bundle.getId());
+                } catch (IOException e) {
+                    return null;
+                }
             }
-            if (!this.bundleExists(bundle.getId())) {
-                return false;
-            }
-            try {
-                this.setCurrentBundle(this.getBundleDirectory(bundle.getId()));
-                return true;
-            } catch (IOException e) {
-                return false;
-            }
+            this.setCurrentBundle(staged);
+            return staged.getPath();
         }
     }
 
