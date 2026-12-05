@@ -298,8 +298,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
     // The reload whose arm set readyGeneration (READY_GUARD_NOT_A_RELOAD for other arms, 0 once restored to
     // the live page). A loading reload takes readiness back from an older reload that armed after it.
     private long readyGuardReloadOwner = 0L;
-    // The generation of the newest reload that began loading (see markReloadLoading).
+    // The generation of the newest reload that began loading (see markReloadLoading), and whether its
+    // page's stamp armed the guard (null until its dispatch knows).
     private int newestLoadingGeneration = Integer.MIN_VALUE;
+    private Boolean newestLoadingGuardArmed = null;
     private static final long READY_GUARD_NOT_A_RELOAD = Long.MAX_VALUE;
     // The generation of a reload that was superseded before it armed: it arms nothing.
     private static final int NO_READY_GENERATION = Integer.MIN_VALUE;
@@ -4041,6 +4043,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             }
             synchronized (this.readyGuardLock) {
                 this.liveReadyPage = new ReadyPageState(path, generation, guardArmed);
+                this.recordLoadingStampLocked(reloadNumber, generation, guardArmed);
             }
             if (!this.keepUrlPathAfterReload) {
                 webView.clearHistory();
@@ -4223,7 +4226,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 dispatch.get();
                 return;
             }
-            if (remainingNanos <= 0 && !behindEarlierLoad && !dispatchStarted.get() && !barrierFallbackUsed) {
+            // Only while time is left under the cap: a dispatch posted with none could still load after
+            // the reload gave up.
+            if (remainingNanos <= 0 && hardEnd - now > 0 && !behindEarlierLoad && !dispatchStarted.get() && !barrierFallbackUsed) {
                 barrierFallbackUsed = true;
                 if (postIfBarrierLate.getAsBoolean()) {
                     budgetEnd = now + Math.min(budgetNanos, hardEnd - now);
@@ -5974,7 +5979,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
                             // The reload that owned the guard was superseded while this stage ran: the
                             // page that began loading owns readiness, not that reload.
                             this.readyGeneration = this.newestLoadingGeneration;
-                            this.readyGuardArmed = true;
+                            // As that page's stamp left it. Not known yet: armed, and its dispatch
+                            // disarms it if the stamp fails (see recordLoadingStamp).
+                            this.readyGuardArmed = this.newestLoadingGuardArmed == null || this.newestLoadingGuardArmed;
                             this.readyGuardReloadOwner = this.newestLoadingReload.get();
                         } else {
                             this.readyGeneration = previousGeneration;
@@ -6042,6 +6049,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         synchronized (this.readyGuardLock) {
             if (this.newestLoadingReload.accumulateAndGet(reloadNumber, Math::max) == reloadNumber) {
                 this.newestLoadingGeneration = generation;
+                this.newestLoadingGuardArmed = null;
             }
             if (generation != NO_READY_GENERATION && this.readyGuardReloadOwner < reloadNumber && this.readyGeneration != generation) {
                 replaced = this.readyGeneration;
@@ -6056,6 +6064,19 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     this.automaticInstallPageGeneration = generation;
                 }
             }
+        }
+    }
+
+    /**
+     * Records whether the stamp of the newest loading page armed the guard, for a stage that gives
+     * readiness to that page, and applies a failed stamp to the guard if a stage gave it back meanwhile.
+     */
+    private void recordLoadingStampLocked(final long reloadNumber, final int generation, final boolean guardArmed) {
+        if (this.newestLoadingReload.get() == reloadNumber) {
+            this.newestLoadingGuardArmed = guardArmed;
+        }
+        if (!guardArmed && this.readyGeneration == generation) {
+            this.readyGuardArmed = false;
         }
     }
 
