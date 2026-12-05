@@ -1293,7 +1293,7 @@ final class NetworkTransportTests: XCTestCase {
         let payload = Data(repeating: 0x55, count: 128_000)
         server.respond { _ in
             var response = LoopbackHTTPServer.Response(status: 200, body: payload, chunkSize: 16_000, chunkDelay: 0.01)
-            response.waitBeforeContinuingBodyTimeout = 3
+            response.waitBeforeContinuingBodyTimeout = 4
             response.waitBeforeContinuingBody = { false }
             return response
         }
@@ -1305,10 +1305,17 @@ final class NetworkTransportTests: XCTestCase {
 
         var stalledRequest = request("stalled.zip")
         stalledRequest.timeoutInterval = 10
+        let startedAt = ProcessInfo.processInfo.systemUptime
         let result = updater.performDownloadRequest(stalledRequest, label: "stalled")
+        let elapsed = ProcessInfo.processInfo.systemUptime - startedAt
 
         XCTAssertTrue(result.timedOut)
         XCTAssertNil(result.fileURL, "timed-out download must not leave a temp file behind")
+        XCTAssertLessThan(
+            elapsed,
+            3.0,
+            "stalled download must be cancelled by the 0.35s inactivity timeout before the first body wait or 10s overall timeout"
+        )
     }
 
     func testGetLatestHandles429RateLimitWithEmptyBody() {
