@@ -7144,6 +7144,9 @@ public class CapacitorUpdaterUnitTest {
                 // The newer page starts; only then does the older retry run.
                 assertTrue(gate.pageStarted());
                 gate.cleanupDone((event) -> {});
+                newer.join(5_000);
+                assertFalse("the newer reload finished", newer.isAlive());
+                assertEquals("the newer reload sent its appReloaded", 1L, plugin.countNotifiedEvent("appReloaded"));
                 olderRetry.run();
                 Runnable more;
                 while ((more = mainQueue.poll(200, TimeUnit.MILLISECONDS)) != null) {
@@ -7152,7 +7155,8 @@ public class CapacitorUpdaterUnitTest {
                 verify(webView, times(1)).loadUrl(anyString());
                 verify(server, times(1)).hostFiles(anyString());
                 older.join(5_000);
-                newer.join(5_000);
+                assertFalse("the older reload finished", older.isAlive());
+                assertEquals("the superseded retry sends no appReloaded", 1L, plugin.countNotifiedEvent("appReloaded"));
                 assertEquals("superseded, not failed", Boolean.TRUE, olderResult.get());
                 assertEquals(Boolean.TRUE, newerResult.get());
                 assertEquals("the older request skips its events", Boolean.TRUE, superseded.get(olderResult));
@@ -9133,7 +9137,12 @@ public class CapacitorUpdaterUnitTest {
                     mainThreadWork.remove(0).run();
                 }
             };
-            // A newer reload loads its page while this install's reload runs: it did not install.
+            final java.lang.reflect.Method armPending = CapacitorUpdaterPlugin.class.getDeclaredMethod("armPendingNotifyAppReadyWait");
+            armPending.setAccessible(true);
+            final Phaser semaphore = (Phaser) getPrivateField(plugin, "semaphoreReady");
+            final java.util.concurrent.atomic.AtomicInteger successorPhase = new java.util.concurrent.atomic.AtomicInteger(-1);
+            // A newer reload loads its page while this install's reload runs: it did not install. That
+            // reload arms its own readiness phase, which retires the phase armed for this install.
             plugin.reloadResult = false;
             plugin.beforeReload = () -> {
                 try {
@@ -9143,6 +9152,7 @@ public class CapacitorUpdaterUnitTest {
                         "reloadSupersededByPageReplacement"
                     );
                     replaced.set(true);
+                    successorPhase.set((int) armPending.invoke(plugin));
                 } catch (Exception e) {
                     throw new AssertionError(e);
                 }
@@ -9150,9 +9160,7 @@ public class CapacitorUpdaterUnitTest {
             // The newer page has not reported ready yet: the completion waits for it. Its readiness
             // timeout is far beyond the joins below, so only notifyAppReady can release the wait in time.
             setPrivateField(plugin, "appReadyTimeout", 600_000);
-            final java.lang.reflect.Method armPending = CapacitorUpdaterPlugin.class.getDeclaredMethod("armPendingNotifyAppReadyWait");
-            armPending.setAccessible(true);
-            armPending.invoke(plugin);
+            final int firstPhase = (int) armPending.invoke(plugin);
             if (direct) {
                 plugin.scheduleDirectUpdateFinish(incoming);
                 plugin.workers.remove(0).run();
@@ -9164,6 +9172,8 @@ public class CapacitorUpdaterUnitTest {
                     .callback(new HashMap<>(Map.of("version", incoming.getVersionName(), "url", "https://example.com/cached.zip")));
             }
             assertEquals(1, plugin.reloadCalls);
+            assertTrue("the newer reload armed its own phase", successorPhase.get() > firstPhase);
+            assertEquals("the install's phase is retired, the newer page's is pending", successorPhase.get(), semaphore.getPhase());
             // Superseded is not failed: no recovery restored the pre-install bundle over the newer page.
             assertEquals("bundleB002", updater.getCurrentBundle().getId());
             // The abandoned update is not queued for a later install either.
@@ -9188,8 +9198,10 @@ public class CapacitorUpdaterUnitTest {
             completion.setDaemon(true);
             completion.start();
             try {
+                // Its install's phase already retired: it waits on the newer page's phase, not the abandoned one.
                 assertTrue("it waits for readiness", awaitParkedIn(completion, "semaphoreWait", 5_000));
                 assertFalse("it waits for the newer page", plugin.hasNotifiedEvent("appReady"));
+                assertEquals("the newer page's phase is still pending", successorPhase.get(), semaphore.getPhase());
                 runMainThreadWork.run();
                 verify(splash, never()).invoke(eq("hide"), any());
                 // The bundle changes before the newer page reports ready: appReady names the bundle current then.
