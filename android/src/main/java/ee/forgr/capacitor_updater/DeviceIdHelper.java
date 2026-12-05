@@ -71,11 +71,12 @@ public class DeviceIdHelper {
             return deviceId;
         }
 
-        // Migration: Check legacy SharedPreferences for an existing durable device ID
+        // Migration: Check legacy SharedPreferences for an existing device ID.
+        // Keep durability tracking separate from identity selection so a failed normalization write never replaces an existing ID.
         String storedLegacyId = legacyPrefs != null ? legacyPrefs.getString(LEGACY_PREFS_KEY, null) : null;
         boolean hasStoredLegacy = storedLegacyId != null && !storedLegacyId.isEmpty();
         boolean hadDurableLegacyCopy = hasStoredLegacy && !storedLegacyId.toLowerCase(Locale.ROOT).equals(unpersistedLegacyDeviceId);
-        deviceId = hadDurableLegacyCopy ? storedLegacyId : UUID.randomUUID().toString();
+        deviceId = hasStoredLegacy ? storedLegacyId : UUID.randomUUID().toString();
 
         // Ensure lowercase for consistency
         deviceId = deviceId.toLowerCase(Locale.ROOT);

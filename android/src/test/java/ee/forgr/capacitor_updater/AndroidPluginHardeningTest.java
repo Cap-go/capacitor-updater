@@ -1056,6 +1056,28 @@ public class AndroidPluginHardeningTest {
         assertFalse(retriedId.isEmpty());
         verify(editor).commit();
 
+        // Existing uppercase legacy UUID with failed normalization commit -> retains normalized identity and retries commit
+        DeviceIdHelper.resetPersistenceStateForTesting();
+        reset(editor);
+        when(legacyPrefs.getString("appUUID", null)).thenReturn("ABCDEF01-2345-6789-ABCD-EF0123456789");
+        when(editor.commit()).thenReturn(false);
+        assertEquals("abcdef01-2345-6789-abcd-ef0123456789", DeviceIdHelper.getOrCreateDeviceId(context, legacyPrefs));
+        verify(editor).putString("appUUID", "abcdef01-2345-6789-abcd-ef0123456789");
+        verify(editor).commit();
+
+        // Same-process retry reading lowercased in-memory value keeps the same identity and retries commit()
+        reset(editor);
+        when(legacyPrefs.getString("appUUID", null)).thenReturn("abcdef01-2345-6789-abcd-ef0123456789");
+        when(editor.commit()).thenReturn(true);
+        assertEquals("abcdef01-2345-6789-abcd-ef0123456789", DeviceIdHelper.getOrCreateDeviceId(context, legacyPrefs));
+        verify(editor).putString("appUUID", "abcdef01-2345-6789-abcd-ef0123456789");
+        verify(editor).commit();
+
+        // Now durable -> skips redundant write
+        reset(editor);
+        assertEquals("abcdef01-2345-6789-abcd-ef0123456789", DeviceIdHelper.getOrCreateDeviceId(context, legacyPrefs));
+        verifyNoInteractions(editor);
+
         DeviceIdHelper.resetPersistenceStateForTesting();
     }
 
@@ -1400,7 +1422,7 @@ public class AndroidPluginHardeningTest {
     }
 
     @Test
-    public void failedPreviewSwitch_doesNotRestoreOverNewerStagedTransition() throws Exception {
+    public void failedPreviewSwitch_unwindsOverlappingFailuresToLiveBundleAndPreservesNewerOwner() throws Exception {
         try (
             MockedStatic<Looper> loopers = mockStatic(Looper.class);
             MockedConstruction<Handler> handlers = mockConstruction(Handler.class)
@@ -1409,41 +1431,62 @@ public class AndroidPluginHardeningTest {
 
             final HardeningTestPlugin plugin = new HardeningTestPlugin();
             final CapgoUpdater updater = mock(CapgoUpdater.class);
-            final CapgoUpdater.ResetState oldState = new CapgoUpdater.ResetState("public", BundleInfo.ID_BUILTIN, null);
+            final CapgoUpdater.ResetState liveState = new CapgoUpdater.ResetState("public", BundleInfo.ID_BUILTIN, "queued-1");
+            final CapgoUpdater.ResetState previewAState = new CapgoUpdater.ResetState(
+                "versions/preview-a",
+                BundleInfo.ID_BUILTIN,
+                "queued-1"
+            );
 
             plugin.implementation = updater;
             plugin.setLoggerForTesting(mock(Logger.class));
 
-            final Method stageMethod = CapacitorUpdaterPlugin.class.getDeclaredMethod(
-                "stageBundleForReload",
+            final Method stageTracked = CapacitorUpdaterPlugin.class.getDeclaredMethod(
+                "stageTrackedTransition",
+                boolean.class,
                 java.util.function.BooleanSupplier.class
             );
-            stageMethod.setAccessible(true);
-            final Method restoreIfOwned = CapacitorUpdaterPlugin.class.getDeclaredMethod(
-                "restoreStagedBundleIfStillOwned",
-                long.class,
-                CapgoUpdater.ResetState.class
-            );
-            restoreIfOwned.setAccessible(true);
+            stageTracked.setAccessible(true);
+            final Class<?> transitionClass = stageTracked.getReturnType();
+            final Method failTransition = CapacitorUpdaterPlugin.class.getDeclaredMethod("failStagedTransition", transitionClass);
+            failTransition.setAccessible(true);
+            final Method commitTransition = CapacitorUpdaterPlugin.class.getDeclaredMethod("commitStagedTransition", transitionClass);
+            commitTransition.setAccessible(true);
 
-            // First transition stages -> token 1
-            assertEquals(true, stageMethod.invoke(plugin, (java.util.function.BooleanSupplier) () -> true));
-            final long firstToken = (Long) getField(plugin, "bundleStagingSequence");
+            // Case 1: Preview A (prev=live) then Preview B (prev=A); B fails first -> restores A, then A fails -> restores live
+            when(updater.captureResetState()).thenReturn(liveState, previewAState);
+            final Object transitionA = stageTracked.invoke(plugin, false, (java.util.function.BooleanSupplier) () -> true);
+            final Object transitionB = stageTracked.invoke(plugin, false, (java.util.function.BooleanSupplier) () -> true);
+            assertEquals(true, failTransition.invoke(plugin, transitionB));
+            verify(updater).restoreResetStatePreservingNextBundle(previewAState);
+            assertEquals(true, failTransition.invoke(plugin, transitionA));
+            verify(updater).restoreResetStatePreservingNextBundle(liveState);
 
-            // Second transition stages -> token 2
-            assertEquals(true, stageMethod.invoke(plugin, (java.util.function.BooleanSupplier) () -> true));
-            final long secondToken = (Long) getField(plugin, "bundleStagingSequence");
-            assertTrue(secondToken > firstToken);
-
-            // First transition fails later -> must NOT restore oldState over second transition
-            assertEquals(false, restoreIfOwned.invoke(plugin, firstToken, oldState));
+            // Case 2: Preview A fails first (skipped while B is pending), then B succeeds -> B remains active
+            reset(updater);
+            when(updater.captureResetState()).thenReturn(liveState, previewAState);
+            final Object transitionA2 = stageTracked.invoke(plugin, false, (java.util.function.BooleanSupplier) () -> true);
+            final Object transitionB2 = stageTracked.invoke(plugin, false, (java.util.function.BooleanSupplier) () -> true);
+            assertEquals(false, failTransition.invoke(plugin, transitionA2));
             verify(updater, never()).restoreResetStatePreservingNextBundle(any());
-            assertEquals(0, plugin.restoreLiveBundleCalls);
+            commitTransition.invoke(plugin, transitionB2);
 
-            // Current owner failing -> still restores oldState while preserving next bundle
-            assertEquals(true, restoreIfOwned.invoke(plugin, secondToken, oldState));
-            verify(updater).restoreResetStatePreservingNextBundle(oldState);
-            assertEquals(1, plugin.restoreLiveBundleCalls);
+            // Case 3: Preview A fails first, then Preview B fails -> unwinds straight to liveState (not failed A)
+            reset(updater);
+            when(updater.captureResetState()).thenReturn(liveState, previewAState);
+            final Object transitionA3 = stageTracked.invoke(plugin, false, (java.util.function.BooleanSupplier) () -> true);
+            final Object transitionB3 = stageTracked.invoke(plugin, false, (java.util.function.BooleanSupplier) () -> true);
+            assertEquals(false, failTransition.invoke(plugin, transitionA3));
+            assertEquals(true, failTransition.invoke(plugin, transitionB3));
+            verify(updater).restoreResetStatePreservingNextBundle(liveState);
+
+            // Case 4: Failed builtin switch restores pre-staging queued next bundle when queue is still empty
+            reset(updater);
+            when(updater.captureResetState()).thenReturn(liveState);
+            when(updater.getNextBundle()).thenReturn(null);
+            final Object builtinTransition = stageTracked.invoke(plugin, true, (java.util.function.BooleanSupplier) () -> true);
+            assertEquals(true, failTransition.invoke(plugin, builtinTransition));
+            verify(updater).restoreResetState(liveState);
         }
     }
 }
