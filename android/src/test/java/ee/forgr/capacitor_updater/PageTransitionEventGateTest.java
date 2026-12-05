@@ -481,18 +481,26 @@ public class PageTransitionEventGateTest {
     }
 
     @Test
-    public void interruptedTaskOfADispatchedLoadWhosePageNeverStartsReportsTheDeadline() {
+    public void interruptedTaskOfADispatchedLoadWhosePageNeverStartsReportsTheDeadline() throws Exception {
         clock.freeze();
         final long reload = gate.hold(SHORT_MS);
         assertTrue(dispatch(reload));
-        clock.resume();
-        Thread.currentThread().interrupt();
-        try {
-            assertEquals(PageTransitionEventGate.Release.DEADLINE, gate.awaitRelease(reload, deliver));
-            assertTrue("the interrupt is kept", Thread.currentThread().isInterrupted());
-        } finally {
-            Thread.interrupted();
-        }
+        final Object[] result = new Object[2];
+        final Thread task = daemon(() -> {
+            Thread.currentThread().interrupt();
+            result[0] = gate.awaitRelease(reload, deliver);
+            result[1] = Thread.currentThread().isInterrupted();
+        });
+        task.start();
+        // A pending interrupt makes the first wait throw at once, so this is its wait after taking it,
+        // on its live navigation: the clock has not moved, so that load has not expired.
+        awaitThreadState(task, Thread.State.TIMED_WAITING);
+        assertTrue(gate.isLoadOnItsWay());
+        // Its page never starts: the deadline, not the interrupt, ends that wait.
+        clock.advance(TimeUnit.MILLISECONDS.toNanos(SHORT_MS));
+        joinOrFail(task);
+        assertEquals(PageTransitionEventGate.Release.DEADLINE, result[0]);
+        assertEquals("the interrupt is kept", Boolean.TRUE, result[1]);
         assertFalse(gate.isHolding());
     }
 
