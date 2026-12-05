@@ -6578,7 +6578,8 @@ public class CapacitorUpdaterUnitTest {
                     plugin,
                     "pageTransitionEvents"
                 );
-                assertTrue("the load is held until its page starts", gate.isLoadOnItsWay());
+                assertTrue("the events are held until its page starts", gate.isHolding());
+                assertTrue("its navigation is tracked until its page starts", gate.isLoadOnItsWay());
                 assertTrue(gate.pageStarted());
             } finally {
                 worker.interrupt();

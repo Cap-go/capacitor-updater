@@ -42,8 +42,10 @@ import java.util.function.LongSupplier;
  *    The hold never fails a reload: a dispatch whose load is already DONE, or past its deadline,
  *    loads without the hold (UNHELD), after its events were released. An UNHELD load holds no
  *    events but still takes the one place on its way, through the same calls: a page start then
- *    ends it, never the load of a later reload. Its deadline (the timeout of the latest hold) is
- *    checked whenever the place is asked for, since no task parks for it.
+ *    ends it, never the load of a later reload. Its deadline is the timeout of the latest hold.
+ *    A DISPATCHED load (held or not) whose deadline passed no longer counts as on its way, and
+ *    the next {@link #admitDispatch} ends it, even when no task parks for it yet (a plugin thread
+ *    still busy before its barrier).
  * 3. A reload's plugin thread task parks while its own load is PENDING or any load is on its way.
  *    It waits on the load on its way: with no deadline while that load is DISPATCHING, then until
  *    its page starts or its deadline passes. With no load on its way, it waits until its own PENDING
@@ -177,6 +179,12 @@ final class PageTransitionEventGate<T> {
      */
     Admission admitDispatch(final long id, final Consumer<T> deliver) {
         synchronized (lock) {
+            final Load stale = loadOnItsWayLocked();
+            if (stale != null && expiredLocked(stale)) {
+                // Its page never started: the fallback a parked task would apply at its deadline.
+                endLoadOnItsWayLocked(stale);
+                settleLocked(deliver);
+            }
             if (anyOnItsWayLocked()) {
                 return Admission.WAIT;
             }
@@ -227,7 +235,8 @@ final class PageTransitionEventGate<T> {
     /** Whether a load is dispatching, or dispatched with its page not started yet. */
     boolean isLoadOnItsWay() {
         synchronized (lock) {
-            return anyOnItsWayLocked();
+            final Load onItsWay = loadOnItsWayLocked();
+            return onItsWay != null && !expiredLocked(onItsWay);
         }
     }
 
@@ -354,16 +363,15 @@ final class PageTransitionEventGate<T> {
         return load != null && load.state == State.DISPATCHING ? load : null;
     }
 
-    // At most one load is on its way (rule 1). No task parks for an UNHELD load, so its deadline is
-    // checked here: past it, its page is not coming and the place is free again.
+    // A DISPATCHED load whose page did not start by its deadline. A DISPATCHING one never expires.
+    private boolean expiredLocked(final Load load) {
+        return load.state == State.DISPATCHED && load.deadlineNanos - clock.getAsLong() <= 0;
+    }
+
+    // At most one load is on its way (rule 1).
     private Load loadOnItsWayLocked() {
         if (unheld != null) {
-            if (unheld.state == State.DISPATCHED && unheld.deadlineNanos - clock.getAsLong() <= 0) {
-                endLoadOnItsWayLocked(unheld);
-                lock.notifyAll();
-            } else {
-                return unheld;
-            }
+            return unheld;
         }
         for (final Load load : loads.values()) {
             if (load.state == State.DISPATCHING || load.state == State.DISPATCHED) {

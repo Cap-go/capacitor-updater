@@ -116,28 +116,65 @@ public class PageTransitionEventGateTest {
 
     @Test
     public void unheldLoadKeepsThePlaceOnItsWayUntilItsOwnPageStarts() {
-        final long first = gate.hold(SHORT_MS);
-        final long second = gate.hold(LONG_MS);
+        final AtomicLong now = new AtomicLong(0L);
+        final PageTransitionEventGate<String> clocked = new PageTransitionEventGate<>(now::get);
+        final long first = clocked.hold(SHORT_MS);
+        final long second = clocked.hold(LONG_MS);
         // The first hold expired before its dispatch ran: it loads without the hold.
-        assertEquals(PageTransitionEventGate.Release.DEADLINE, gate.awaitRelease(first, deliver));
-        assertEquals(PageTransitionEventGate.Admission.UNHELD, gate.admitDispatch(first, deliver));
-        gate.navigationStarted(first);
-        assertTrue(gate.isLoadOnItsWay());
-        assertTrue(gate.offerOrDeliver("set", deliver));
+        now.set(TimeUnit.MILLISECONDS.toNanos(SHORT_MS));
+        assertEquals(PageTransitionEventGate.Release.DEADLINE, clocked.awaitRelease(first, deliver));
+        assertEquals(PageTransitionEventGate.Admission.UNHELD, clocked.admitDispatch(first, deliver));
+        clocked.navigationStarted(first);
+        // The clock stays put from here: only a page start can free the place.
+        assertTrue(clocked.isLoadOnItsWay());
+        assertTrue(clocked.offerOrDeliver("set", deliver));
         assertEquals(
             "the second load waits for the first page",
             PageTransitionEventGate.Admission.WAIT,
-            gate.admitDispatch(second, deliver)
+            clocked.admitDispatch(second, deliver)
         );
         // That page start is the first load's: the second reload's hold goes on.
-        pageStartsAndItsCleanupRuns();
-        assertFalse(gate.isLoadOnItsWay());
-        assertTrue("the second reload has not loaded yet", gate.isHolding());
+        assertTrue(clocked.pageStarted());
+        clocked.cleanupDone(deliver);
+        assertFalse(clocked.isLoadOnItsWay());
+        assertTrue("the second reload has not loaded yet", clocked.isHolding());
         assertTrue(delivered.isEmpty());
-        assertTrue(dispatch(second));
-        pageStartsAndItsCleanupRuns();
-        assertFalse(gate.isHolding());
+        assertEquals(PageTransitionEventGate.Admission.HELD, clocked.admitDispatch(second, deliver));
+        clocked.navigationStarted(second);
+        assertTrue(clocked.pageStarted());
+        clocked.cleanupDone(deliver);
+        assertFalse(clocked.isHolding());
         assertEquals(Collections.singletonList("set"), delivered);
+    }
+
+    @Test
+    public void heldLoadWhosePageNeverStartsFreesThePlaceWithoutItsParkedTask() {
+        final AtomicLong now = new AtomicLong(0L);
+        final PageTransitionEventGate<String> clocked = new PageTransitionEventGate<>(now::get);
+        final long stuck = clocked.hold(1_000);
+        assertEquals(PageTransitionEventGate.Admission.HELD, clocked.admitDispatch(stuck, deliver));
+        clocked.navigationStarted(stuck);
+        assertTrue(clocked.offerOrDeliver("set", deliver));
+        // Its barrier task is still queued behind a busy plugin thread: awaitRelease never runs.
+        final long later = clocked.hold(1_000);
+        now.set(TimeUnit.MILLISECONDS.toNanos(999));
+        assertTrue(clocked.isLoadOnItsWay());
+        assertEquals(PageTransitionEventGate.Admission.WAIT, clocked.admitDispatch(later, deliver));
+        now.set(TimeUnit.MILLISECONDS.toNanos(1_000));
+        assertFalse("past its page deadline it is not on its way", clocked.isLoadOnItsWay());
+        assertEquals(PageTransitionEventGate.Admission.HELD, clocked.admitDispatch(later, deliver));
+        assertTrue("the later reload's hold keeps the events", clocked.isHolding());
+        assertTrue(delivered.isEmpty());
+        clocked.navigationStarted(later);
+        assertTrue(clocked.pageStarted());
+        clocked.cleanupDone(deliver);
+        assertFalse(clocked.isHolding());
+        assertEquals(Collections.singletonList("set"), delivered);
+        assertEquals(
+            "the stuck task, once it runs, does not park",
+            PageTransitionEventGate.Release.RELEASED,
+            clocked.awaitRelease(stuck, deliver)
+        );
     }
 
     @Test
