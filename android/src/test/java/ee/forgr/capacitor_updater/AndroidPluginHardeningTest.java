@@ -2580,7 +2580,129 @@ public class AndroidPluginHardeningTest {
         ) {
             final Looper mainLooper = mock(Looper.class);
             loopers.when(Looper::getMainLooper).thenReturn(mainLooper);
-            loopers.when(Looper::myLooper).thenReturn(mainLooper);
+            loopers.when(Looper::myLooper).thenReturn(null);
+
+            final CapacitorUpdaterPlugin plugin = new CapacitorUpdaterPlugin() {
+                @Override
+                public Thread startNewThread(final Runnable function) {
+                    return new Thread(() -> {});
+                }
+
+                @Override
+                protected void notifyListeners(final String eventName, final JSObject data, final boolean retainUntilConsumed) {}
+            };
+            final CapgoUpdater updater = mock(CapgoUpdater.class);
+            final Bridge bridge = mock(Bridge.class);
+            final WebView webView = mock(WebView.class);
+            final PluginHandle handle = mock(PluginHandle.class);
+            final CapConfig capConfig = mock(CapConfig.class);
+            final com.getcapacitor.WebViewLocalServer localServer = mock(com.getcapacitor.WebViewLocalServer.class);
+            final BundleInfo liveBundle = new BundleInfo("live-l", "1.0.0", BundleStatus.SUCCESS, "", "");
+            when(handle.getId()).thenReturn("CapacitorUpdater");
+            when(bridge.getConfig()).thenReturn(capConfig);
+            when(capConfig.getPluginConfiguration("CapacitorUpdater")).thenReturn(mock(PluginConfig.class));
+            when(bridge.getLocalServer()).thenReturn(localServer);
+            when(bridge.getAppUrl()).thenReturn("https://localhost");
+            when(updater.getCurrentBundlePath()).thenReturn("versions/live-l");
+            when(updater.isUsingBuiltin()).thenReturn(false);
+            when(updater.getCurrentBundle()).thenReturn(liveBundle);
+
+            plugin.implementation = updater;
+            plugin.setPluginHandle(handle);
+            setField(plugin, "bridge", bridge);
+            setField(plugin, "appReadyTimeout", 5000);
+            plugin.setLoggerForTesting(mock(Logger.class));
+
+            final java.util.concurrent.BlockingQueue<Runnable> uiQueue = new java.util.concurrent.LinkedBlockingQueue<>();
+            when(webView.post(any(Runnable.class))).thenAnswer((inv) -> uiQueue.offer(inv.getArgument(0)));
+
+            final CountDownLatch bPausedBeforeGeneration = new CountDownLatch(1);
+            final CountDownLatch allowBToCaptureGeneration = new CountDownLatch(1);
+            final AtomicInteger webViewCalls = new AtomicInteger(0);
+            when(bridge.getWebView()).thenAnswer((inv) -> {
+                if (webViewCalls.incrementAndGet() == 2) {
+                    // Reload B already armed its ReloadReadyWait (retiring A's wait), now pause before B captures its generation.
+                    bPausedBeforeGeneration.countDown();
+                    assertTrue(allowBToCaptureGeneration.await(5, TimeUnit.SECONDS));
+                }
+                return webView;
+            });
+
+            final AtomicReference<Boolean> resultA = new AtomicReference<>();
+            final AtomicReference<Boolean> resultB = new AtomicReference<>();
+            final AtomicReference<Throwable> workerError = new AtomicReference<>();
+
+            final Thread reloadAThread = new Thread(() -> {
+                try (MockedStatic<Looper> tl = mockStatic(Looper.class)) {
+                    tl.when(Looper::getMainLooper).thenReturn(mainLooper);
+                    tl.when(Looper::myLooper).thenReturn(null);
+                    resultA.set(plugin._reload());
+                } catch (Throwable t) {
+                    workerError.set(t);
+                }
+            });
+            reloadAThread.start();
+            final Runnable dispatchA = uiQueue.poll(5, TimeUnit.SECONDS);
+            assertNotNull(dispatchA);
+            final int genA = (Integer) getField(plugin, "readyGeneration");
+
+            final Thread reloadBThread = new Thread(() -> {
+                try (MockedStatic<Looper> tl = mockStatic(Looper.class)) {
+                    tl.when(Looper::getMainLooper).thenReturn(mainLooper);
+                    tl.when(Looper::myLooper).thenReturn(null);
+                    resultB.set(plugin._reload());
+                } catch (Throwable t) {
+                    workerError.set(t);
+                }
+            });
+            reloadBThread.start();
+            assertTrue(
+                "Reload B must register its wait and pause before capturing generation",
+                bPausedBeforeGeneration.await(5, TimeUnit.SECONDS)
+            );
+
+            // A's queued dispatch still runs while B is paused before advancing generation; A's _reload() finishes false because B retired A's wait.
+            dispatchA.run();
+            reloadAThread.join(5000);
+            assertEquals(Boolean.FALSE, resultA.get());
+
+            // A's document acknowledges readiness with genA -> must NOT satisfy B's undispatched wait!
+            final PluginCall readyFromA = mock(PluginCall.class);
+            when(readyFromA.getData()).thenReturn(new JSObject().put("loadGeneration", genA));
+            plugin.notifyAppReady(readyFromA);
+            final java.util.concurrent.Phaser phaser = (java.util.concurrent.Phaser) getField(plugin, "semaphoreReady");
+            assertEquals("B's readiness wait must remain registered after A's notifyAppReady", 1, phaser.getRegisteredParties());
+
+            // Let B capture its generation and dispatch its own document.
+            allowBToCaptureGeneration.countDown();
+            final Runnable dispatchB = uiQueue.poll(5, TimeUnit.SECONDS);
+            assertNotNull(dispatchB);
+            final int genB = (Integer) getField(plugin, "readyGeneration");
+            assertNotEquals(genA, genB);
+            dispatchB.run();
+
+            // Wait briefly for B to enter semaphoreWait, then verify B is still waiting until B's own genB arrives.
+            assertEquals("B must still wait for its own page's notifyAppReady", 1, phaser.getRegisteredParties());
+            assertTrue("Reload B must still be waiting for its own readiness", reloadBThread.isAlive());
+
+            final PluginCall readyFromB = mock(PluginCall.class);
+            when(readyFromB.getData()).thenReturn(new JSObject().put("loadGeneration", genB));
+            plugin.notifyAppReady(readyFromB);
+            reloadBThread.join(5000);
+            assertNull("Reload worker threw unexpectedly: " + workerError.get(), workerError.get());
+            assertEquals("Reload B must succeed after its own page acknowledges readiness", Boolean.TRUE, resultB.get());
+        }
+    }
+
+    @Test
+    public void unstampedReloadOverlappedByFailedReplacement_preservesPageStartReadiness() throws Exception {
+        try (
+            MockedStatic<Looper> loopers = mockStatic(Looper.class);
+            MockedConstruction<Handler> handlers = mockConstruction(Handler.class)
+        ) {
+            final Looper mainLooper = mock(Looper.class);
+            loopers.when(Looper::getMainLooper).thenReturn(mainLooper);
+            loopers.when(Looper::myLooper).thenReturn(null);
 
             final CapacitorUpdaterPlugin plugin = new CapacitorUpdaterPlugin();
             final CapgoUpdater updater = mock(CapgoUpdater.class);
@@ -2589,7 +2711,7 @@ public class AndroidPluginHardeningTest {
             final PluginHandle handle = mock(PluginHandle.class);
             final CapConfig capConfig = mock(CapConfig.class);
             final com.getcapacitor.WebViewLocalServer localServer = mock(com.getcapacitor.WebViewLocalServer.class);
-            final BundleInfo liveBundle = new BundleInfo("live-l", "1.0.0", BundleStatus.SUCCESS, "", "");
+            final BundleInfo liveBundle = new BundleInfo("live-l", "1.0.0", BundleStatus.PENDING, "", "");
             when(handle.getId()).thenReturn("CapacitorUpdater");
             when(bridge.getConfig()).thenReturn(capConfig);
             when(capConfig.getPluginConfiguration("CapacitorUpdater")).thenReturn(mock(PluginConfig.class));
@@ -2603,54 +2725,93 @@ public class AndroidPluginHardeningTest {
             plugin.implementation = updater;
             plugin.setPluginHandle(handle);
             setField(plugin, "bridge", bridge);
+            setField(plugin, "webViewStatsListener", mock(WebViewListener.class));
             plugin.setLoggerForTesting(mock(Logger.class));
 
-            final Method armReloadWait = CapacitorUpdaterPlugin.class.getDeclaredMethod("armReloadReadyWait");
-            armReloadWait.setAccessible(true);
             final Method applyMethod = CapacitorUpdaterPlugin.class.getDeclaredMethod("applyCurrentBundleToBridge");
             applyMethod.setAccessible(true);
+            final Method onPageStarted = CapacitorUpdaterPlugin.class.getDeclaredMethod("handleWebViewPageStarted", WebView.class);
+            onPageStarted.setAccessible(true);
 
-            // Reload A arms wait A and dispatches generation g1.
-            final Object waitA = armReloadWait.invoke(plugin);
-            final Field expectedGenField = waitA.getClass().getDeclaredField("expectedGeneration");
-            expectedGenField.setAccessible(true);
-            final Field notifiedField = waitA.getClass().getDeclaredField("notified");
-            notifiedField.setAccessible(true);
-            final Field retiredField = waitA.getClass().getDeclaredField("retired");
-            retiredField.setAccessible(true);
-            assertEquals(true, applyMethod.invoke(plugin));
-            final int genA = (Integer) getField(plugin, "readyGeneration");
-            expectedGenField.set(waitA, genA);
+            // Order 1: Reload A enters hostFiles, Reload B arms g2 before A finishes loadUrl,
+            // B fails before navigating, then A's onPageStarted fires -> untagged notifyAppReady() must succeed.
+            final CountDownLatch aHosting = new CountDownLatch(1);
+            final CountDownLatch allowAToFinishLoad = new CountDownLatch(1);
+            final AtomicBoolean failNextPost = new AtomicBoolean(false);
+            final java.util.concurrent.BlockingQueue<Runnable> uiQueue = new java.util.concurrent.LinkedBlockingQueue<>();
+            when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
+                if (failNextPost.get()) {
+                    return false;
+                }
+                return uiQueue.offer(inv.getArgument(0));
+            });
+            doAnswer((inv) -> {
+                aHosting.countDown();
+                assertTrue(allowAToFinishLoad.await(5, TimeUnit.SECONDS));
+                return null;
+            })
+                .when(localServer)
+                .hostFiles("versions/live-l");
 
-            // Reload B arms wait B (retiring wait A) and pauses BEFORE capturing its own dispatch generation.
-            final Object waitB = armReloadWait.invoke(plugin);
-            assertTrue("Arming wait B must retire wait A", (Boolean) retiredField.get(waitA));
-            assertEquals(-1, expectedGenField.get(waitB));
+            final AtomicReference<Boolean> resultA = new AtomicReference<>();
+            final AtomicReference<Throwable> workerError = new AtomicReference<>();
+            final Thread reloadAThread = new Thread(() -> {
+                try (MockedStatic<Looper> tl = mockStatic(Looper.class)) {
+                    tl.when(Looper::getMainLooper).thenReturn(mainLooper);
+                    tl.when(Looper::myLooper).thenReturn(null);
+                    resultA.set((Boolean) applyMethod.invoke(plugin));
+                } catch (Throwable t) {
+                    workerError.set(t);
+                }
+            });
+            reloadAThread.start();
+            final Runnable taskA = uiQueue.poll(5, TimeUnit.SECONDS);
+            assertNotNull(taskA);
 
-            // Reload A's page calls notifyAppReady() with g1 -> must NOT mark B's wait as notified!
-            final PluginCall readyFromA = mock(PluginCall.class);
-            when(readyFromA.getData()).thenReturn(new JSObject().put("loadGeneration", genA));
-            plugin.notifyAppReady(readyFromA);
-            assertFalse("A's notifyAppReady() must not satisfy undispatched wait B", (Boolean) notifiedField.get(waitB));
+            final Thread uiThreadA = new Thread(taskA);
+            uiThreadA.start();
+            assertTrue(aHosting.await(5, TimeUnit.SECONDS));
 
-            // Reload B now dispatches g2 and binds wait B to g2.
-            final ThreadLocal<Object> pendingWaitTl = (ThreadLocal<Object>) getField(plugin, "pendingReloadReadyWait");
-            pendingWaitTl.set(waitB);
-            try {
-                assertEquals(true, applyMethod.invoke(plugin));
-            } finally {
-                pendingWaitTl.remove();
-            }
-            final int genB = (Integer) getField(plugin, "readyGeneration");
-            assertEquals(genB, expectedGenField.get(waitB));
+            // Reload B arms g2 while A is inside hostFiles and fails when webView.post returns false;
+            // hold B's failure until after A finishes loadUrl so A records liveReadyPage while B owns readyGeneration.
+            final CountDownLatch bArmedGuard = new CountDownLatch(1);
+            final CountDownLatch allowBPostToFail = new CountDownLatch(1);
+            failNextPost.set(true);
+            when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
+                bArmedGuard.countDown();
+                assertTrue(allowBPostToFail.await(5, TimeUnit.SECONDS));
+                return false;
+            });
+            final AtomicReference<Boolean> resultB = new AtomicReference<>();
+            final Thread reloadBThread = new Thread(() -> {
+                try (MockedStatic<Looper> tl = mockStatic(Looper.class)) {
+                    tl.when(Looper::getMainLooper).thenReturn(mainLooper);
+                    tl.when(Looper::myLooper).thenReturn(null);
+                    resultB.set((Boolean) applyMethod.invoke(plugin));
+                } catch (Throwable t) {
+                    workerError.set(t);
+                }
+            });
+            reloadBThread.start();
+            assertTrue(bArmedGuard.await(5, TimeUnit.SECONDS));
 
-            // Stale notifyAppReady(g1) still cannot notify wait B; only notifyAppReady(g2) satisfies wait B.
-            plugin.notifyAppReady(readyFromA);
-            assertFalse((Boolean) notifiedField.get(waitB));
-            final PluginCall readyFromB = mock(PluginCall.class);
-            when(readyFromB.getData()).thenReturn(new JSObject().put("loadGeneration", genB));
-            plugin.notifyAppReady(readyFromB);
-            assertTrue("B's own notifyAppReady(g2) must satisfy wait B", (Boolean) notifiedField.get(waitB));
+            // A completes loadUrl while B owns readyGeneration, then B fails before navigating.
+            allowAToFinishLoad.countDown();
+            uiThreadA.join(5000);
+            reloadAThread.join(5000);
+            allowBPostToFail.countDown();
+            reloadBThread.join(5000);
+            assertNull(workerError.get());
+            assertEquals(Boolean.TRUE, resultA.get());
+            assertEquals(Boolean.FALSE, resultB.get());
+
+            // A's onPageStarted fires after B restored A's generation -> must disarm guard so untagged notifyAppReady() succeeds.
+            onPageStarted.invoke(plugin, webView);
+            assertFalse("A's page-start callback must disarm A's restored guard", (Boolean) getField(plugin, "readyGuardArmed"));
+            final PluginCall untaggedReady = mock(PluginCall.class);
+            when(untaggedReady.getData()).thenReturn(new JSObject());
+            plugin.notifyAppReady(untaggedReady);
+            verify(updater).setSuccess(eq(liveBundle), anyBoolean());
         }
     }
 
