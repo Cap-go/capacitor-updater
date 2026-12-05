@@ -6292,7 +6292,9 @@ public class CapacitorUpdaterUnitTest {
             final long earlier = gate.hold(500);
             assertTrue(gate.markDispatched(earlier));
             gate.navigationStarted(earlier);
-            doAnswer((inv) -> null).when(bridge).execute(any(Runnable.class));
+            doAnswer((inv) -> null)
+                .when(bridge)
+                .execute(any(Runnable.class));
             final java.util.concurrent.atomic.AtomicInteger posts = new java.util.concurrent.atomic.AtomicInteger();
             when(webView.post(any())).thenAnswer((inv) -> {
                 posts.incrementAndGet();
