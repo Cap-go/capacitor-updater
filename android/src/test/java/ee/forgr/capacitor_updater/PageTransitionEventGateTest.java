@@ -700,20 +700,28 @@ public class PageTransitionEventGateTest {
     }
 
     @Test
-    public void cancelledReloadKeepsParkingUntilTheLoadOnItsWayEnds() {
+    public void cancelledReloadKeepsParkingUntilTheLoadOnItsWayEnds() throws Exception {
+        // The clock only moves when the test moves it.
         clock.freeze();
         final long dispatched = gate.hold(SHORT_MS);
         assertTrue(dispatch(dispatched));
-        // Taken before the clock runs again, so it is a lower bound of the dispatched load's deadline
-        // even if this thread pauses after the resume.
-        final long dispatchedDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(SHORT_MS);
-        clock.resume();
         final long cancelled = gate.hold(LONG_MS);
         gate.releaseUndispatched(cancelled, deliver);
         assertTrue(gate.isHolding());
-        // The dispatched page never starts: the task keeps protecting it until its deadline.
-        assertTrue(gate.awaitPluginThreadRelease(cancelled, deliver));
-        assertTrue("it left before the dispatched load's deadline", System.nanoTime() >= dispatchedDeadline);
+        final boolean[] result = new boolean[1];
+        final Thread task = daemon(() -> result[0] = gate.awaitPluginThreadRelease(cancelled, deliver));
+        task.start();
+        // The dispatched page never starts: the task keeps protecting it until its deadline. Before
+        // it, the task checks again and goes back to waiting, with the navigation still on its way.
+        awaitThreadState(task, Thread.State.TIMED_WAITING);
+        wakeWithoutChangeAndAwaitRecheck(task, Thread.State.TIMED_WAITING);
+        assertTrue("the navigation is still on its way before its deadline", gate.isLoadOnItsWay());
+        assertTrue(gate.isHolding());
+        // At the deadline the task retires the load itself, without a page start.
+        clock.advance(TimeUnit.MILLISECONDS.toNanos(SHORT_MS));
+        wakeWithoutChange();
+        joinOrFail(task);
+        assertTrue(result[0]);
         assertFalse(gate.isLoadOnItsWay());
         assertFalse(gate.isHolding());
     }
@@ -899,7 +907,6 @@ public class PageTransitionEventGateTest {
         assertFalse("thread did not finish", thread.isAlive());
     }
 
-    /** Waits up to 5 s for {@code thread} to reach {@code state}, failing the test otherwise. */
     /**
      * Wakes a task parked in the gate without changing any load, and waits until it has run its checks
      * again and is back in a wait: notified, it is BLOCKED on the lock this method holds, and WAITING
@@ -909,7 +916,20 @@ public class PageTransitionEventGateTest {
         wakeWithoutChangeAndAwaitRecheck(task, Thread.State.WAITING);
     }
 
-    /** As above, for a task that goes back to {@code waitState} (WAITING or TIMED_WAITING). */
+    /** Wakes the tasks parked in the gate without changing any load. */
+    private void wakeWithoutChange() throws Exception {
+        final java.lang.reflect.Field field = PageTransitionEventGate.class.getDeclaredField("lock");
+        field.setAccessible(true);
+        final Object lock = field.get(gate);
+        synchronized (lock) {
+            lock.notifyAll();
+        }
+    }
+
+    /**
+     * As {@link #wakeWithoutChangeAndAwaitRecheck(Thread)}, for a task that goes back to
+     * {@code waitState} (WAITING or TIMED_WAITING).
+     */
     private void wakeWithoutChangeAndAwaitRecheck(final Thread task, final Thread.State waitState) throws Exception {
         final java.lang.reflect.Field field = PageTransitionEventGate.class.getDeclaredField("lock");
         field.setAccessible(true);
@@ -921,6 +941,7 @@ public class PageTransitionEventGateTest {
         awaitThreadState(task, waitState);
     }
 
+    /** Waits up to 5 s for {@code thread} to reach {@code state}, failing the test otherwise. */
     private static void awaitThreadState(final Thread thread, final Thread.State state) {
         final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
         while (thread.getState() != state) {
