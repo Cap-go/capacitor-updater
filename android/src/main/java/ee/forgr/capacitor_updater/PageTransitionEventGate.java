@@ -29,7 +29,8 @@ import java.util.function.Consumer;
  * 1. At most one load is on its way: {@link #markDispatched} refuses while another load is, and the
  *    plugin posts its dispatch again until {@link #isLoadOnItsWay} is false. A page start then makes
  *    that load DONE. onPageStarted carries no navigation id, so this keeps a page start from standing
- *    for more than one load.
+ *    for more than one load. The time a reload waits behind that load does not count against its
+ *    dispatch budget (capped in all, see awaitReloadDispatch in the plugin).
  * 2. Only the dispatch ends a DISPATCHING load: {@link #navigationStarted} after loadUrl, or
  *    {@link #dispatchFailed} when navigation did not start. No deadline applies to any load
  *    meanwhile. A DISPATCHED load is DONE at a page start, or once its deadline passes: the fallback

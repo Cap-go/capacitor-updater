@@ -356,6 +356,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private static final long PAGE_TRANSITION_PLUGIN_THREAD_HOLD_MS = 10000;
     // How often a posted reload dispatch checks again while an earlier load is still on its way.
     private static final long PAGE_TRANSITION_DISPATCH_RETRY_MS = 16;
+    // How long a reload waits for its dispatch to run. Time spent behind an earlier load that is
+    // still on its way does not count, up to RELOAD_DISPATCH_MAX_BUDGETS budgets in all.
+    long reloadDispatchTimeoutMs = 10_000L;
+    private static final int RELOAD_DISPATCH_MAX_BUDGETS = 3;
+    private static final long RELOAD_DISPATCH_POLL_MS = 100;
     // Name of Capacitor's plugin HandlerThread (Bridge). A reload started on it cannot wait for its own barrier.
     private static final String CAPACITOR_PLUGIN_THREAD_NAME = "CapacitorPlugins";
     private volatile boolean pageTransitionListenerInstalled = false;
@@ -3912,7 +3917,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
         // Set when the dispatch ran but did not start the load.
         final AtomicBoolean dispatchSkipped = new AtomicBoolean(false);
         final Object dispatchLock = new Object();
+        // Set once this dispatch runs, so the wait below knows it is no longer behind an earlier load.
+        final AtomicBoolean dispatchStarted = new AtomicBoolean(false);
         final FutureTask<Void> dispatch = new FutureTask<>(() -> {
+            dispatchStarted.set(true);
             final long hold = pageTransitionHold.get();
             if (hold != PageTransitionEventGate.NO_HOLD) {
                 // Main thread: a no-op once the install posted by load() has run.
@@ -4032,7 +4040,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 logger.error("WebView rejected reload dispatch");
                 return false;
             }
-            dispatch.get(10, TimeUnit.SECONDS);
+            this.awaitReloadDispatch(dispatch, dispatchStarted, pageTransitionHold.get() != PageTransitionEventGate.NO_HOLD);
             return true;
         } catch (final InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -4057,6 +4065,38 @@ public class CapacitorUpdaterPlugin extends Plugin {
             }
         }
         return false;
+    }
+
+    /**
+     * Waits for a reload's dispatch. Its budget is {@code reloadDispatchTimeoutMs} from the moment it
+     * no longer waits behind an earlier load that is still on its way (that wait is bounded by the
+     * earlier load's own deadline), and never more than RELOAD_DISPATCH_MAX_BUDGETS budgets in all.
+     */
+    private void awaitReloadDispatch(final FutureTask<Void> dispatch, final AtomicBoolean dispatchStarted, final boolean held)
+        throws InterruptedException, ExecutionException, TimeoutException {
+        final long budgetNanos = TimeUnit.MILLISECONDS.toNanos(this.reloadDispatchTimeoutMs);
+        final long start = System.nanoTime();
+        final long hardEnd = start + RELOAD_DISPATCH_MAX_BUDGETS * budgetNanos;
+        long budgetEnd = start + budgetNanos;
+        while (true) {
+            final boolean behindEarlierLoad = held && !dispatchStarted.get() && this.pageTransitionEvents.isLoadOnItsWay();
+            final long now = System.nanoTime();
+            if (behindEarlierLoad) {
+                budgetEnd = Math.min(now + budgetNanos, hardEnd);
+            }
+            final long remainingNanos = budgetEnd - now;
+            if (remainingNanos <= 0) {
+                throw new TimeoutException(
+                    behindEarlierLoad ? "timed out waiting for an earlier page load" : "timed out waiting for the dispatch"
+                );
+            }
+            try {
+                dispatch.get(Math.min(remainingNanos, TimeUnit.MILLISECONDS.toNanos(RELOAD_DISPATCH_POLL_MS)), TimeUnit.NANOSECONDS);
+                return;
+            } catch (final TimeoutException e) {
+                // Check again whether it still waits behind an earlier load.
+            }
+        }
     }
 
     protected void restoreLiveBundleStateAfterFailedReload() {
