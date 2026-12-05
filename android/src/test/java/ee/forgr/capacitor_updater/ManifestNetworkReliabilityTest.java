@@ -138,8 +138,13 @@ public class ManifestNetworkReliabilityTest {
 
     // firstStatus: an HTTP status for the first response, -1 for a truncated 200, -2 for a pre-seeded corrupt
     // full-length partial answered with 416. rangeMode controls the Content-Range start of a resumed 206.
-    private void runManifest(int firstStatus, int expectedRequests, boolean success, boolean holdPartialOpen, String rangeMode)
-        throws Exception {
+    private void runManifest(
+        int firstStatus,
+        int expectedRequests,
+        boolean success,
+        boolean holdPartialOpen,
+        String rangeMode
+    ) throws Exception {
         File root = Files.createTempDirectory("capgo-manifest-retry").toFile();
         byte[] body = "<html>recovered</html>".getBytes(java.nio.charset.StandardCharsets.UTF_8);
         AtomicInteger requests = new AtomicInteger();
