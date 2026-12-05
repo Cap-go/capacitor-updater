@@ -4266,17 +4266,18 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
         final CapgoUpdater.ResetState previousState;
         final boolean staged;
+        final long stagingToken;
         synchronized (this) {
             previousState = this.implementation.captureResetState();
             staged = this.stageBundleForReload(() -> this.implementation.set(bundle));
+            stagingToken = staged ? this.bundleStagingSequence : -1L;
         }
         if (!staged) {
             this.implementation.restoreResetStatePreservingNextBundle(previousState);
             return false;
         }
         if (!this.reloadWithoutWaitingForAppReady()) {
-            this.implementation.restoreResetStatePreservingNextBundle(previousState);
-            this.restoreLiveBundleStateAfterFailedReload();
+            this.restoreStagedBundleIfStillOwned(stagingToken, previousState);
             return false;
         }
         this.implementation.clearNextBundleIfMatches(bundle.getId());
@@ -4297,9 +4298,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 logger.info("Setting active bundle " + id);
                 final CapgoUpdater.ResetState previousState;
                 final boolean staged;
+                final long stagingToken;
                 synchronized (this) {
                     previousState = this.implementation.captureResetState();
                     staged = this.stageBundleForReload(() -> this.implementation.set(id));
+                    stagingToken = staged ? this.bundleStagingSequence : -1L;
                 }
                 if (!staged) {
                     final BundleInfo bundle = this.implementation.getBundleInfo(id);
@@ -4319,8 +4322,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 if (Boolean.TRUE.equals(this.previewSessionEnabled)) {
                     logger.info("Preview session set active bundle " + id + " without waiting for preview app readiness");
                     if (!this.reloadWithoutWaitingForAppReady()) {
-                        this.implementation.restoreResetStatePreservingNextBundle(previousState);
-                        this.restoreLiveBundleStateAfterFailedReload();
+                        this.restoreStagedBundleIfStillOwned(stagingToken, previousState);
                         logger.error("Reload failed after setting bundle " + id);
                         call.reject("Reload failed after setting bundle " + id);
                         return;
@@ -4342,8 +4344,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                             false
                         )
                     ) {
-                        this.implementation.restoreResetStatePreservingNextBundle(previousState);
-                        this.restoreLiveBundleStateAfterFailedReload();
+                        this.restoreStagedBundleIfStillOwned(stagingToken, previousState);
                     }
                     logger.error("Reload failed after setting bundle " + id);
                     call.reject("Reload failed after setting bundle " + id);
