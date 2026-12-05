@@ -57,8 +57,8 @@ PY
 # First-boot iOS simulator daemons that the Maestro flows never use. On the 3-core macOS runners
 # healthd, fitnessintelligenced, apsd, icloudmailagent and the photo/media/Siri/Spotlight indexers
 # kept the load above 300 for minutes after `simctl boot` and starved the boot, the driver and the
-# flows. Booting them out of launchd_sim right after `simctl boot` also stops launchd relaunching
-# them. diagnosticd, nsurlsessiond, installd and the WebKit services are left alone.
+# flows. Booting them out of launchd_sim once the simulator has booted also stops launchd
+# relaunching them. diagnosticd, nsurlsessiond, installd and the WebKit services are left alone.
 TRIMMED_SIMULATOR_DAEMONS=(
   com.apple.healthd
   com.apple.healthappd
@@ -99,39 +99,38 @@ bootout_simulator_daemon() {
 trim_simulator_daemons() {
   local simulator_id="$1"
   local label=""
-  local index=0
   local booted_out=0
   local started_at=$SECONDS
-  local error_dir=""
-  local -a pids=()
+  local error_log=""
+
+  error_log="$(mktemp "$STATE_DIR/daemon-bootout.XXXXXX")"
+  # One spawn at a time: parallel spawns queued behind each other on the loaded runner and added load.
+  for label in "${TRIMMED_SIMULATOR_DAEMONS[@]}"; do
+    : >"$error_log"
+    if bootout_simulator_daemon "$simulator_id" "$label" "$error_log"; then
+      booted_out=$((booted_out + 1))
+    else
+      echo "[bootstrap] kept $label: $(grep -v 'rdar://' "$error_log" | tail -n 1 | cut -c1-160)"
+    fi
+  done
+  rm -f "$error_log"
+  echo "[bootstrap] booted out $booted_out/${#TRIMMED_SIMULATOR_DAEMONS[@]} simulator daemons in $((SECONDS - started_at))s"
+}
+
+start_daemon_trim() {
+  local simulator_id="$1"
 
   if [[ "${CAPGO_MAESTRO_IOS_KEEP_DAEMONS:-0}" == "1" ]]; then
     echo "[bootstrap] simulator daemons kept (CAPGO_MAESTRO_IOS_KEEP_DAEMONS=1)"
     return 0
   fi
-
-  error_dir="$(mktemp -d "$STATE_DIR/daemon-bootout.XXXXXX")"
-  # `launchctl` only reaches launchd_sim as its own `simctl spawn`, so each label is one spawn; they
-  # run in parallel and each is capped, so a slow spawn cannot hold the boot stage. A label missing
-  # from this runtime makes its bootout fail; each background subshell drops the inherited ERR trap
-  # so that failure cannot mark the whole boot stage as failed.
-  for label in "${TRIMMED_SIMULATOR_DAEMONS[@]}"; do
-    (
-      trap - ERR
-      bootout_simulator_daemon "$simulator_id" "$label" "$error_dir/$index.log"
-    ) &
-    pids+=("$!")
-    index=$((index + 1))
-  done
-  for index in "${!pids[@]}"; do
-    if wait "${pids[$index]}"; then
-      booted_out=$((booted_out + 1))
-    else
-      echo "[bootstrap] kept ${TRIMMED_SIMULATOR_DAEMONS[$index]}: $(grep -v 'rdar://' "$error_dir/$index.log" | tail -n 1 | cut -c1-160)"
-    fi
-  done
-  rm -rf "$error_dir"
-  echo "[bootstrap] booted out $booted_out/${#TRIMMED_SIMULATOR_DAEMONS[@]} simulator daemons in $((SECONDS - started_at))s"
+  # Started once bootstatus returns: right after `simctl boot` launchd_sim does not take spawns yet,
+  # and the calls only queued up. It runs in the background so the boot stage never waits on it, and
+  # drops the inherited ERR trap so a daemon that cannot be booted out never fails the bootstrap.
+  (
+    trap - ERR
+    trim_simulator_daemons "$simulator_id"
+  ) &
 }
 
 stage_started() {
@@ -175,8 +174,8 @@ run_bootstrap() {
 
   stage_started "simulator boot"
   xcrun simctl boot "$simulator_id" >/dev/null 2>&1 || true
-  trim_simulator_daemons "$simulator_id"
   run_with_timeout "$BOOT_TIMEOUT_SECONDS" xcrun simctl bootstatus "$simulator_id" -b >/dev/null
+  start_daemon_trim "$simulator_id"
   # Diagnostic: what keeps the runner busy right after the boot (load averages of 300-500 were logged).
   echo "[bootstrap] load after boot: $(sysctl -n vm.loadavg)"
   ps -Ao pcpu=,comm= | sort -rn | head -8 | sed 's/^/[bootstrap] top: /' || true
