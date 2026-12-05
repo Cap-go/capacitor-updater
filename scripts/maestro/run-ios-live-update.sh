@@ -230,13 +230,17 @@ MAESTRO_JOB_LAUNCHING=0
 PENDING_STOP_SIGNAL=""
 
 # Sends TERM to a process and all its descendants, deepest first.
+# Each process is frozen before its children are listed, so it cannot start one (such as Maestro,
+# from the Python launcher) that the listing misses; it then gets TERM and resumes to act on it.
 kill_process_tree() {
   local pid="$1"
   local child=""
+  kill -STOP "$pid" 2>/dev/null || true
   for child in $(pgrep -P "$pid" 2>/dev/null); do
     kill_process_tree "$child"
   done
   kill -TERM "$pid" 2>/dev/null || true
+  kill -CONT "$pid" 2>/dev/null || true
 }
 
 # INT/TERM handler of run_flow (the runner cancels with INT, then TERM): keeps the active attempt's

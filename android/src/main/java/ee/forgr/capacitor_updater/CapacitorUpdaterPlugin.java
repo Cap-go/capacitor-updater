@@ -372,9 +372,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
     // loading is kept, so an older dispatch that runs after it knows it was superseded.
     private final AtomicLong reloadSequence = new AtomicLong();
     private final AtomicLong newestLoadingReload = new AtomicLong();
-    // Whether the last reload that succeeded on this thread was superseded by a newer one (set on each
-    // success). Each call runs and waits on its own thread, so this is per request: callers read it right
-    // after a successful reload and skip the events of one that loaded nothing.
+    // Whether the last reload run on this thread was superseded by a newer one (cleared when each reload
+    // starts). Each call runs and waits on its own thread, so this is per request: callers read it right
+    // after a reload and skip the install work and events of one that loaded nothing.
     private final ThreadLocal<Boolean> lastReloadSuperseded = ThreadLocal.withInitial(() -> Boolean.FALSE);
     private static final int RELOAD_DISPATCH_MAX_BUDGETS = PageTransitionEventGate.PENDING_MAX_TIMEOUTS;
     private static final long RELOAD_DISPATCH_POLL_MS = 100;
@@ -3295,6 +3295,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 this.implementation.clearNextBundleIfMatches(latest.getId());
                 this.notifyBundleSetAfterReload(latest);
                 sendReadyToJs(latest, "update installed", true, downloadContext);
+            } else if (this.lastReloadWasSuperseded()) {
+                // A newer reload loaded its page and owns its readiness: this update did not fail.
+                logger.info("Direct update superseded by a newer reload: " + latest.getVersionName());
             } else {
                 final boolean queued =
                     !CapacitorUpdaterPlugin.reloadFailedDueToAppReadyTimeout.get() &&
@@ -3936,6 +3939,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     private boolean applyCurrentBundleToBridge() {
         final long reloadNumber = this.reloadSequence.incrementAndGet();
+        // Cleared first: a failed reload must not read as superseded from an earlier call on this thread.
+        this.lastReloadSuperseded.set(Boolean.FALSE);
         final String path = this.implementation.getCurrentBundlePath();
         final boolean usingBuiltin = this.implementation.isUsingBuiltin();
         final android.webkit.WebView webView = this.bridge == null ? null : this.bridge.getWebView();
@@ -4160,7 +4165,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 cancelled = dispatch.cancel(false) || dispatchRejected.get() || dispatchSkipped.get();
             }
             if (cancelled) {
-                this.restoreUndispatchedReadyGuard(generation);
+                this.restoreUndispatchedReadyGuard(reloadNumber, generation);
             }
             if (!pageLoadDispatched.get() && pageTransitionHold.get() != PageTransitionEventGate.NO_HOLD) {
                 // No page change is coming from this reload.
@@ -4837,6 +4842,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
             this.hidePreviewTransitionLoader("leave-preview-session-failed");
             return false;
         }
+        if (this.lastReloadWasSuperseded()) {
+            // A newer request loaded its page: leave its preview and session state as they are.
+            return true;
+        }
 
         this.endPreviewSession(true);
         return true;
@@ -4864,6 +4873,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 return false;
             }
             didReload = true;
+            if (this.lastReloadWasSuperseded()) {
+                // A newer request loaded its page: leave its preview and session state as they are.
+                return true;
+            }
 
             this.endPreviewSession(true);
             return true;
@@ -4949,6 +4962,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
         final String previousBundleName = this.implementation.getCurrentBundle().getVersionName();
         logger.info("Resetting to preview fallback bundle: " + fallback.getVersionName());
         if (this.implementation.stagePreviewFallbackReload(fallback) && this.reloadWithoutWaitingForAppReady()) {
+            if (this.lastReloadWasSuperseded()) {
+                // A newer request loaded its page: no reset to finalize.
+                return true;
+            }
             this.implementation.finalizeResetTransition(previousBundleName, false);
             this.notifyBundleSetAfterReload(fallback);
             return true;
@@ -6020,11 +6037,14 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
     }
 
-    private synchronized void restoreUndispatchedReadyGuard(final int generation) {
+    private synchronized void restoreUndispatchedReadyGuard(final long reloadNumber, final int generation) {
         synchronized (this.readyGuardLock) {
             final ReadyPageState livePage = this.liveReadyPage;
             if (
                 this.readyGeneration == generation &&
+                // Only while this reload still owns the guard: a loading reload may have taken it back,
+                // and a newer reload armed again since.
+                this.readyGuardReloadOwner == reloadNumber &&
                 livePage != null &&
                 livePage.bundlePath.equals(this.implementation.getCurrentBundlePath())
             ) {
@@ -6557,6 +6577,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     this.implementation.clearNextBundleIfMatches(bundle.getId());
                     this.notifyBundleSetAfterReload(bundle);
                 }
+            } else if (staged && this.lastReloadWasSuperseded()) {
+                // A newer reload loaded its page and owns its readiness: not an install failure.
+                logger.info("Cached update superseded by a newer reload: " + bundle.getVersionName());
+                return true;
             }
             this.endBackGroundTaskWithNotif(
                 installed ? (bundle.isBuiltin() ? "Updated to builtin version" : "Update installed") : "Update install failed",

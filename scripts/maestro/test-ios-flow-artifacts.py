@@ -311,6 +311,28 @@ echo "not stopped"
             os.kill(pid, signal.SIGKILL)
             self.fail('the Maestro job kept running')
 
+    def test_kill_process_tree_lists_children_only_of_a_frozen_process(self):
+        states_file = self.root / 'states'
+        result = self.run_shell(runner_function('kill_process_tree') + f'''
+# Records each listed process's state: a process that still runs could start a child the listing misses.
+pgrep() {{ ps -o stat= -p "$2" >> "{states_file}"; command pgrep "$@"; }}
+bash -c 'command sleep 30 >/dev/null 2>&1 & wait' >/dev/null 2>&1 &
+launcher="$!"
+while ! command pgrep -P "$launcher" >/dev/null; do command sleep 0.05; done
+child="$(command pgrep -P "$launcher")"
+kill_process_tree "$launcher"
+for pid in "$launcher" "$child"; do
+  for _ in $(seq 100); do kill -0 "$pid" 2>/dev/null || break; command sleep 0.05; done
+  if kill -0 "$pid" 2>/dev/null; then kill -KILL "$pid"; echo "survived $pid"; fi
+done
+''')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn('survived', result.stdout)
+        states = [line.strip() for line in states_file.read_text().splitlines() if line.strip()]
+        self.assertEqual(len(states), 2, states)
+        for state in states:
+            self.assertTrue(state.startswith('T'), states)
+
     def test_exhausted_retries_keep_failure_status_and_reports(self):
         result = self.run_flow('fail')
         self.assertEqual(result.returncode, 9, result.stderr)

@@ -697,9 +697,10 @@ public class PageTransitionEventGateTest {
         clock.freeze();
         final long dispatched = gate.hold(SHORT_MS);
         assertTrue(dispatch(dispatched));
-        clock.resume();
-        // Taken once the clock runs again, so it is a lower bound of the dispatched load's deadline.
+        // Taken before the clock runs again, so it is a lower bound of the dispatched load's deadline
+        // even if this thread pauses after the resume.
         final long dispatchedDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(SHORT_MS);
+        clock.resume();
         final long cancelled = gate.hold(LONG_MS);
         gate.releaseUndispatched(cancelled, deliver);
         assertTrue(gate.isHolding());

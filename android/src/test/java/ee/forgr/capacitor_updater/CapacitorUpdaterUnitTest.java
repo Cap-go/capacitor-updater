@@ -6340,8 +6340,8 @@ public class CapacitorUpdaterUnitTest {
                 }
             });
             pluginThread.setDaemon(true);
-            // Waits for the retry (10 s), or times out after its last budget (3 x 200 ms).
-            plugin.reloadDispatchTimeoutMs = runRetry ? 10_000 : 200;
+            // Waits for the retry (10 s), or times out after its last budget (3 x 1 s, within the join).
+            plugin.reloadDispatchTimeoutMs = runRetry ? 10_000 : 1_000;
             try {
                 pluginThread.start();
                 worker.start();
@@ -7163,6 +7163,78 @@ public class CapacitorUpdaterUnitTest {
             plugin.notifyAppReady(ready);
             assertEquals(BundleStatus.SUCCESS, updater.getCurrentBundle().getStatus());
             verify(webView, times(2)).loadUrl(anyString());
+        }
+    }
+
+    @Test
+    public void testStaleReloadCleanupDoesNotRestoreAGuardItNoLongerOwns() throws Exception {
+        try (MockedStatic<Looper> loopers = mockStatic(Looper.class)) {
+            loopers.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+            final CapgoUpdater updater = persistentQueuedInstallUpdater();
+            assertTrue(updater.set("bundleA001"));
+            final NoOpThreadCapacitorUpdaterPlugin plugin = new NoOpThreadCapacitorUpdaterPlugin();
+            plugin.implementation = updater;
+            plugin.setLoggerForTesting(mock(Logger.class));
+            setPrivateField(plugin, "appInBackground", true);
+            setPrivateField(plugin, "autoDeletePrevious", false);
+            final Bridge bridge = mock(Bridge.class);
+            final WebView webView = mock(WebView.class);
+            when(bridge.getWebView()).thenReturn(webView);
+            when(bridge.getAppUrl()).thenReturn("https://local-app-domain.com");
+            configureImmediateWebViewReload(bridge, webView);
+            configureReadinessBridge(plugin, bridge);
+            // The live page of the current bundle.
+            assertTrue(plugin._reload());
+            // Reload B arms, then older reload A arms after it; B begins loading and takes readiness
+            // back; then reload C arms again and gets A's generation number.
+            final long reloadB = nextReloadNumber(plugin);
+            final int generationB = armReloadReadyGuard(plugin, reloadB);
+            final int generationA = armReloadReadyGuard(plugin, reloadB - 1);
+            final java.lang.reflect.Method mark = CapacitorUpdaterPlugin.class.getDeclaredMethod(
+                "markReloadLoading",
+                long.class,
+                int.class
+            );
+            mark.setAccessible(true);
+            mark.invoke(plugin, reloadB, generationB);
+            assertEquals(generationB, getPrivateField(plugin, "readyGeneration"));
+            final int generationC = armReloadReadyGuard(plugin, nextReloadNumber(plugin));
+            assertEquals("C got the generation number A had", generationA, generationC);
+            // A's cleanup finds its generation number in place, but C owns the guard now.
+            final java.lang.reflect.Method restore = CapacitorUpdaterPlugin.class.getDeclaredMethod(
+                "restoreUndispatchedReadyGuard",
+                long.class,
+                int.class
+            );
+            restore.setAccessible(true);
+            restore.invoke(plugin, reloadB - 1, generationA);
+            assertEquals(generationC, getPrivateField(plugin, "readyGeneration"));
+            assertEquals(Boolean.TRUE, getPrivateField(plugin, "readyGuardArmed"));
+        }
+    }
+
+    @Test
+    public void testFailedReloadDoesNotReadAsSupersededFromAnEarlierCall() throws Exception {
+        try (MockedStatic<Looper> loopers = mockStatic(Looper.class)) {
+            loopers.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+            final NoOpThreadCapacitorUpdaterPlugin plugin = new NoOpThreadCapacitorUpdaterPlugin();
+            plugin.implementation = new FixedPathCapgoUpdater("/tmp/capgo-bundle", false);
+            plugin.setLoggerForTesting(mock(Logger.class));
+            final Bridge bridge = mock(Bridge.class);
+            final WebView webView = mock(WebView.class);
+            when(bridge.getWebView()).thenReturn(webView);
+            when(bridge.getAppUrl()).thenReturn("https://local-app-domain.com");
+            configureImmediateWebViewReload(bridge, webView);
+            plugin.setBridge(bridge);
+            setPrivateField(plugin, "appInBackground", false);
+            ((java.util.concurrent.atomic.AtomicLong) getPrivateField(plugin, "newestLoadingReload")).set(Long.MAX_VALUE);
+            assertTrue(plugin.reloadWithoutWaitingForAppReady());
+            assertTrue(plugin.lastReloadWasSuperseded());
+            // The next reload on this thread fails before it loads (no WebView): it is a failure, so
+            // callers report it as one.
+            when(bridge.getWebView()).thenReturn(null);
+            assertFalse(plugin.reloadWithoutWaitingForAppReady());
+            assertFalse(plugin.lastReloadWasSuperseded());
         }
     }
 
