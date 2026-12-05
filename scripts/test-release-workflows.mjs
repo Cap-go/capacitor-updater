@@ -22,9 +22,17 @@ assert.match(version, /^(?:(?:0|[1-9]\d*)\.){2}(?:0|[1-9]\d*)(-(alpha|beta)\.(0|
 assert.equal(version.split('.')[0], capacitorMajor, `package version ${version} must match the Capacitor ${capacitorMajor} peer`);
 for (const [file, declaration] of [
   ['ios/Sources/CapacitorUpdaterPlugin/CapacitorUpdaterPlugin.swift', /private let pluginVersion: String = "([^"]+)"/],
-  ['android/src/main/java/ee/forgr/capacitor_updater/CapacitorUpdaterPlugin.java', /static final String PLUGIN_VERSION = "([^"]+)"/],
+  ['android/src/main/java/ee/forgr/capacitor_updater/CapacitorUpdaterPlugin.java', /private final String pluginVersion = "([^"]+)";/],
 ]) {
   assert.equal(readFileSync(new URL(file, root), 'utf8').match(declaration)?.[1], version, `${file} must match the package version`);
+}
+// bump_version.yml's capacitor-plugin-standard-version rewrites only these exact declarations. Each native file
+// must hold exactly one, or a release bumps package.json while the native version stays behind.
+for (const [file, bumped] of [
+  ['ios/Sources/CapacitorUpdaterPlugin/CapacitorUpdaterPlugin.swift', /private\slet\spluginVersion:\sString\s=\s"(.*)"/g],
+  ['android/src/main/java/ee/forgr/capacitor_updater/CapacitorUpdaterPlugin.java', /private\sfinal\sString\spluginVersion\s=\s"(.*)";/g],
+]) {
+  assert.equal(readFileSync(new URL(file, root), 'utf8').match(bumped)?.length, 1, `${file} must declare the version once in the form the release bump rewrites`);
 }
 assert.ok(tagStep.if.includes("github.ref == 'refs/heads/v8'"));
 assert.ok(!tagStep.if.includes("github.ref == 'refs/heads/v9'"));

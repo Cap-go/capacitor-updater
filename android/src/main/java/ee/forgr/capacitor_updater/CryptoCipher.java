@@ -63,7 +63,14 @@ public class CryptoCipher {
     }
 
     public static byte[] decryptRSA(byte[] source, PublicKey publicKey)
-        throws NoSuchPaddingException, NoSuchAlgorithmException, InvalidAlgorithmParameterException, InvalidKeyException, IllegalBlockSizeException, BadPaddingException {
+        throws
+            NoSuchPaddingException,
+            NoSuchAlgorithmException,
+            InvalidAlgorithmParameterException,
+            InvalidKeyException,
+            IllegalBlockSizeException,
+            BadPaddingException
+    {
         Cipher cipher = Cipher.getInstance("RSA/ECB/PKCS1Padding");
         cipher.init(Cipher.DECRYPT_MODE, publicKey);
         byte[] decryptedBytes = cipher.doFinal(source);
@@ -131,7 +138,8 @@ public class CryptoCipher {
     };
 
     private static PublicKey readPkcs1PublicKey(byte[] pkcs1Bytes)
-        throws NoSuchAlgorithmException, InvalidKeySpecException, GeneralSecurityException {
+        throws NoSuchAlgorithmException, InvalidKeySpecException, GeneralSecurityException
+    {
         // convert the pkcs1 public key to an x509 favorable format
         byte[] keyBitString = createDEREncoding(BIT_STRING_TAG, joinPublic(NO_UNUSED_BITS, pkcs1Bytes));
         byte[] keyInfoValue = joinPublic(RSA_ALGORITHM_IDENTIFIER_SEQUENCE, keyBitString);

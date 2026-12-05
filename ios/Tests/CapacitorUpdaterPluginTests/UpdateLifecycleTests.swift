@@ -198,7 +198,7 @@ final class UpdateLifecycleTests: XCTestCase {
         plugin.implementation = updater
         plugin.setUpdateUrlForTesting(updateUrl.absoluteString)
         plugin.setDelayUpdateUtilsForTesting(
-            DelayUpdateUtils(currentVersionNative: try CapgoSemanticVersion("1.0.0"), logger: Logger(withTag: "UpdateLifecycleTests"))
+            DelayUpdateUtils(currentVersionNative: try CapgoSemanticVersion("1.0.0"), logger: Logger.quietForTests("UpdateLifecycleTests"))
         )
         UserDefaults.standard.removeObject(forKey: delayPreferencesKey)
         UserDefaults.standard.removeObject(forKey: delayConditionModeKey)
