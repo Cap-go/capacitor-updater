@@ -346,6 +346,13 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private SplashscreenTimeout splashscreenTimeoutRunnable;
     // Unlike the foreground flag, this keeps expired work invalid after a background reset.
     private long splashscreenTimeoutGeneration = 0;
+    private boolean launchSplashAttemptActive = false;
+    private boolean launchSplashInstallStarted = false;
+    private long launchSplashDeadlineMs = 0L;
+    private final Object previewFallbackLock = new Object();
+    private int activePreviewFallbackEntries = 0;
+    private PreviewFallbackSnapshot pendingPreviewFallbackSnapshot;
+    private volatile boolean destroyed = false;
     private volatile FrameLayout previewTransitionLoaderOverlay;
     private volatile Runnable previewTransitionLoaderTimeoutRunnable;
     private volatile boolean previewTransitionLoaderRequested = false;
@@ -878,6 +885,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
     @Override
     public void load() {
         super.load();
+        this.destroyed = false;
         synchronized (INSTANCE_LOADED_LOCK) {
             instanceLoaded = true;
         }
@@ -1003,7 +1011,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         this.persistModifyUrl = this.getConfig().getBoolean("persistModifyUrl", false);
         this.persistDefaultChannelOnReinstall = this.getConfig().getBoolean("persistDefaultChannelOnReinstall", true);
         this.allowSetDefaultChannel = this.getConfig().getBoolean("allowSetDefaultChannel", true);
-        this.implementation.setPublicKey(trimmedOrEmpty(this.getConfig().getString("publicKey", "")));
+        this.implementation.setPublicKey(normalizeConfiguredPublicKey(this.getConfig().getString("publicKey", "")));
         // Log public key prefix if encryption is enabled
         String keyId = this.implementation.getKeyId();
         if (keyId != null && !keyId.isEmpty()) {
@@ -1086,8 +1094,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
         DownloadService.updateUserAgent(this.implementation.appId, this.pluginVersion, this.implementation.versionOs);
 
         if (Boolean.TRUE.equals(this.persistCustomId)) {
-            final String storedCustomId = trimmedOrEmpty(this.prefs.getString(CUSTOM_ID_PREF_KEY, ""));
-            if (!storedCustomId.isEmpty()) {
+            final String storedCustomId = this.prefs.getString(CUSTOM_ID_PREF_KEY, "");
+            if (storedCustomId != null && !storedCustomId.isEmpty()) {
                 this.implementation.customId = storedCustomId;
                 logger.info("Loaded persisted customId");
             }
@@ -1582,8 +1590,14 @@ public class CapacitorUpdaterPlugin extends Plugin {
     }
 
     private void showSplashscreenNow() {
-        cancelSplashscreenTimeout();
-        this.autoSplashscreenTimedOut = false;
+        synchronized (this.splashscreenTimeoutLock) {
+            if (this.appInBackground && this.launchSplashAttemptActive) {
+                this.pauseSplashscreenTimeoutLocked();
+            } else {
+                this.cancelSplashscreenTimeout();
+                this.autoSplashscreenTimedOut = false;
+            }
+        }
 
         final JSObject options = new JSObject();
         options.put("autoHide", false);
@@ -1863,17 +1877,36 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
     }
 
+    long monotonicNowMs() {
+        return System.nanoTime() / 1_000_000L;
+    }
+
     private void scheduleLaunchSplashscreenTimeoutIfNeeded() {
+        boolean expireNow = false;
         synchronized (this.splashscreenTimeoutLock) {
-            if (
-                this.appInBackground ||
-                this.splashscreenTimeoutRunnable != null ||
-                !Boolean.TRUE.equals(this.autoSplashscreen) ||
-                !this.isDirectUpdateEligibleForLaunchSplashTimeout()
-            ) {
+            if (this.appInBackground || this.splashscreenTimeoutRunnable != null || !Boolean.TRUE.equals(this.autoSplashscreen)) {
                 return;
             }
-            this.scheduleSplashscreenTimeout();
+            if (this.launchSplashAttemptActive) {
+                final long remainingMs = this.launchSplashDeadlineMs - this.monotonicNowMs();
+                if (remainingMs <= 0L) {
+                    this.expireLaunchSplashAttemptLocked();
+                    expireNow = true;
+                } else {
+                    this.scheduleSplashscreenTimeoutLocked(remainingMs, this.launchSplashInstallStarted);
+                }
+            } else if (this.isDirectUpdateEligibleForLaunchSplashTimeout()) {
+                if (this.autoSplashscreenTimeout != null && this.autoSplashscreenTimeout > 0) {
+                    this.launchSplashAttemptActive = true;
+                    this.launchSplashInstallStarted = false;
+                    this.launchSplashDeadlineMs = this.monotonicNowMs() + this.autoSplashscreenTimeout;
+                    this.scheduleSplashscreenTimeoutLocked(this.autoSplashscreenTimeout, false);
+                }
+            }
+        }
+        if (expireNow) {
+            logger.info("autoSplashscreen timeout reached, hiding splashscreen");
+            this.hideSplashscreen();
         }
     }
 
@@ -1896,9 +1929,37 @@ public class CapacitorUpdaterPlugin extends Plugin {
             if (this.appInBackground) {
                 return;
             }
-            cancelSplashscreenTimeout();
-            this.splashscreenTimeoutRunnable = new SplashscreenTimeout();
-            this.mainHandler.postDelayed(this.splashscreenTimeoutRunnable, this.autoSplashscreenTimeout);
+            this.launchSplashAttemptActive = true;
+            this.launchSplashInstallStarted = false;
+            this.launchSplashDeadlineMs = this.monotonicNowMs() + this.autoSplashscreenTimeout;
+            this.scheduleSplashscreenTimeoutLocked(this.autoSplashscreenTimeout, false);
+        }
+    }
+
+    private void scheduleSplashscreenTimeoutLocked(final long delayMs, final boolean installStarted) {
+        if (delayMs <= 0L || this.appInBackground) {
+            return;
+        }
+        if (this.splashscreenTimeoutRunnable != null) {
+            this.mainHandler.removeCallbacks(this.splashscreenTimeoutRunnable);
+            this.splashscreenTimeoutRunnable = null;
+        }
+        final SplashscreenTimeout runnable = new SplashscreenTimeout();
+        runnable.installStarted = installStarted;
+        this.splashscreenTimeoutRunnable = runnable;
+        this.mainHandler.postDelayed(runnable, delayMs);
+    }
+
+    private void expireLaunchSplashAttemptLocked() {
+        final boolean installStarted = this.launchSplashInstallStarted;
+        this.splashscreenTimeoutRunnable = null;
+        this.launchSplashAttemptActive = false;
+        this.launchSplashInstallStarted = false;
+        this.launchSplashDeadlineMs = 0L;
+        this.splashscreenTimeoutGeneration++;
+        this.autoSplashscreenTimedOut = true;
+        if (!installStarted && this.implementation != null) {
+            this.implementation.directUpdate = false;
         }
     }
 
@@ -1912,12 +1973,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 if (splashscreenTimeoutRunnable != this) {
                     return;
                 }
-                splashscreenTimeoutRunnable = null;
-                splashscreenTimeoutGeneration++;
-                autoSplashscreenTimedOut = true;
-                if (!this.installStarted) {
-                    implementation.directUpdate = false;
+                if (this.installStarted) {
+                    launchSplashInstallStarted = true;
                 }
+                expireLaunchSplashAttemptLocked();
             }
             logger.info("autoSplashscreen timeout reached, hiding splashscreen");
             hideSplashscreen();
@@ -1930,12 +1989,19 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
     }
 
+    private void pauseSplashscreenTimeoutLocked() {
+        if (this.splashscreenTimeoutRunnable != null) {
+            this.mainHandler.removeCallbacks(this.splashscreenTimeoutRunnable);
+            this.splashscreenTimeoutRunnable = null;
+        }
+    }
+
     private void cancelSplashscreenTimeout() {
         synchronized (this.splashscreenTimeoutLock) {
-            if (this.splashscreenTimeoutRunnable != null) {
-                this.mainHandler.removeCallbacks(this.splashscreenTimeoutRunnable);
-                this.splashscreenTimeoutRunnable = null;
-            }
+            this.pauseSplashscreenTimeoutLocked();
+            this.launchSplashAttemptActive = false;
+            this.launchSplashInstallStarted = false;
+            this.launchSplashDeadlineMs = 0L;
         }
     }
 
@@ -1963,6 +2029,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 return false;
             }
             // Keep the hide deadline while an admitted install waits for JS readiness.
+            if (this.launchSplashAttemptActive) {
+                this.launchSplashInstallStarted = true;
+            }
             if (this.splashscreenTimeoutRunnable != null) {
                 this.splashscreenTimeoutRunnable.installStarted = true;
             }
@@ -2832,8 +2901,27 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     private boolean isDirectUpdateCurrentlyAllowed(final boolean plannedDirectUpdate, final long timeoutGeneration) {
         synchronized (this.splashscreenTimeoutLock) {
-            return plannedDirectUpdate && timeoutGeneration == this.splashscreenTimeoutGeneration && !this.autoSplashscreenTimedOut;
+            if (
+                !plannedDirectUpdate ||
+                timeoutGeneration != this.splashscreenTimeoutGeneration ||
+                Boolean.TRUE.equals(this.autoSplashscreenTimedOut)
+            ) {
+                return false;
+            }
+            if (this.launchSplashAttemptActive && this.monotonicNowMs() >= this.launchSplashDeadlineMs) {
+                return false;
+            }
+            return true;
         }
+    }
+
+    static String normalizeConfiguredPublicKey(final String rawPublicKey) {
+        if (rawPublicKey == null || rawPublicKey.isEmpty()) {
+            return "";
+        }
+        final String trimmed = rawPublicKey.trim();
+        // Preserve RSA validation failure for whitespace-only keys instead of silently disabling encryption.
+        return trimmed.isEmpty() ? rawPublicKey : trimmed;
     }
 
     static boolean shouldConsumeOnLaunchDirectUpdate(final String directUpdateMode, final boolean plannedDirectUpdate) {
@@ -3578,7 +3666,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     @PluginMethod
     public void setCustomId(final PluginCall call) {
-        final String customId = trimmedOrNull(call.getString("customId"));
+        final String customId = call.getString("customId");
         if (customId == null) {
             logger.error("setCustomId called without customId");
             call.reject("setCustomId called without customId");
@@ -4182,11 +4270,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
             staged = this.stageBundleForReload(() -> this.implementation.set(bundle));
         }
         if (!staged) {
-            this.implementation.restoreResetState(previousState);
+            this.implementation.restoreResetStatePreservingNextBundle(previousState);
             return false;
         }
         if (!this.reloadWithoutWaitingForAppReady()) {
-            this.implementation.restoreResetState(previousState);
+            this.implementation.restoreResetStatePreservingNextBundle(previousState);
             this.restoreLiveBundleStateAfterFailedReload();
             return false;
         }
@@ -4230,7 +4318,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 if (Boolean.TRUE.equals(this.previewSessionEnabled)) {
                     logger.info("Preview session set active bundle " + id + " without waiting for preview app readiness");
                     if (!this.reloadWithoutWaitingForAppReady()) {
-                        this.implementation.restoreResetState(previousState);
+                        this.implementation.restoreResetStatePreservingNextBundle(previousState);
                         this.restoreLiveBundleStateAfterFailedReload();
                         logger.error("Reload failed after setting bundle " + id);
                         call.reject("Reload failed after setting bundle " + id);
@@ -4253,7 +4341,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                             false
                         )
                     ) {
-                        this.implementation.restoreResetState(previousState);
+                        this.implementation.restoreResetStatePreservingNextBundle(previousState);
                         this.restoreLiveBundleStateAfterFailedReload();
                     }
                     logger.error("Reload failed after setting bundle " + id);
@@ -4334,17 +4422,47 @@ public class CapacitorUpdaterPlugin extends Plugin {
         );
     }
 
-    private boolean applyPreviewFallbackSnapshot(final PreviewFallbackSnapshot snapshot, final SharedPreferences.Editor targetEditor) {
-        if (snapshot == null) {
-            return false;
+    private int beginPreviewFallbackEntry(final SharedPreferences.Editor targetEditor) {
+        synchronized (this.previewFallbackLock) {
+            if (Boolean.TRUE.equals(this.previewSessionEnabled)) {
+                return 0;
+            }
+            if (this.activePreviewFallbackEntries == 0) {
+                final PreviewFallbackSnapshot snapshot = this.capturePreviewFallbackIfNeeded();
+                if (snapshot == null) {
+                    return -1;
+                }
+                if (snapshot.alreadyInPreviewSession) {
+                    return 0;
+                }
+                if (!this.applyPreviewFallbackSnapshot(snapshot, targetEditor)) {
+                    return -1;
+                }
+                this.pendingPreviewFallbackSnapshot = snapshot;
+            } else if (this.pendingPreviewFallbackSnapshot != null) {
+                this.writePreviewFallbackPreferences(this.pendingPreviewFallbackSnapshot, targetEditor);
+            }
+            this.activePreviewFallbackEntries++;
+            return 1;
         }
-        if (snapshot.alreadyInPreviewSession) {
-            return true;
+    }
+
+    private void releasePreviewFallbackOnFailure(final boolean ownsPendingFallback) {
+        if (!ownsPendingFallback) {
+            return;
         }
-        if (!this.implementation.setPreviewFallbackBundle(snapshot.fallbackBundleId)) {
-            logger.error("Could not save current bundle as preview fallback");
-            return false;
+        synchronized (this.previewFallbackLock) {
+            this.activePreviewFallbackEntries = Math.max(0, this.activePreviewFallbackEntries - 1);
+            if (this.activePreviewFallbackEntries == 0) {
+                this.pendingPreviewFallbackSnapshot = null;
+                if (!Boolean.TRUE.equals(this.previewSessionEnabled)) {
+                    this.implementation.setPreviewFallbackBundle(null);
+                }
+            }
         }
+    }
+
+    private void writePreviewFallbackPreferences(final PreviewFallbackSnapshot snapshot, final SharedPreferences.Editor targetEditor) {
         if (targetEditor != null) {
             if (snapshot.previousNextBundleId == null) {
                 targetEditor.remove(PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY);
@@ -4362,21 +4480,47 @@ public class CapacitorUpdaterPlugin extends Plugin {
             targetEditor.putBoolean(PREVIEW_PREVIOUS_SHAKE_MENU_PREF_KEY, snapshot.previousShakeMenuEnabled);
             targetEditor.putBoolean(PREVIEW_PREVIOUS_SHAKE_CHANNEL_SELECTOR_PREF_KEY, snapshot.previousShakeChannelSelectorEnabled);
         }
+    }
+
+    private boolean applyPreviewFallbackSnapshot(final PreviewFallbackSnapshot snapshot, final SharedPreferences.Editor targetEditor) {
+        if (snapshot == null) {
+            return false;
+        }
+        if (snapshot.alreadyInPreviewSession) {
+            return true;
+        }
+        if (!this.implementation.setPreviewFallbackBundle(snapshot.fallbackBundleId)) {
+            logger.error("Could not save current bundle as preview fallback");
+            return false;
+        }
+        this.writePreviewFallbackPreferences(snapshot, targetEditor);
         logger.info("Preview session started with fallback bundle: " + snapshot.fallbackBundleId);
         return true;
     }
 
     private void activatePreviewSessionState(final SharedPreferences.Editor targetEditor) {
-        this.clearIncomingPreviewTransition();
-        this.hidePreviewTransitionLoader("preview-session-started");
-        this.previewSessionEnabled = true;
-        this.previewSessionAlertPending = true;
-        this.implementation.previewSession = true;
-        this.shakeMenuEnabled = true;
-        if (targetEditor != null) {
-            targetEditor.putBoolean(PREVIEW_SESSION_PREF_KEY, true);
-            targetEditor.putBoolean(PREVIEW_SESSION_ALERT_PENDING_PREF_KEY, true);
-            targetEditor.apply();
+        this.activatePreviewSessionState(targetEditor, false);
+    }
+
+    private void activatePreviewSessionState(final SharedPreferences.Editor targetEditor, final boolean ownsPendingFallback) {
+        synchronized (this.previewFallbackLock) {
+            this.clearIncomingPreviewTransition();
+            this.hidePreviewTransitionLoader("preview-session-started");
+            this.previewSessionEnabled = true;
+            this.previewSessionAlertPending = true;
+            this.implementation.previewSession = true;
+            this.shakeMenuEnabled = true;
+            if (ownsPendingFallback) {
+                this.activePreviewFallbackEntries = Math.max(0, this.activePreviewFallbackEntries - 1);
+                if (this.activePreviewFallbackEntries == 0) {
+                    this.pendingPreviewFallbackSnapshot = null;
+                }
+            }
+            if (targetEditor != null) {
+                targetEditor.putBoolean(PREVIEW_SESSION_PREF_KEY, true);
+                targetEditor.putBoolean(PREVIEW_SESSION_ALERT_PENDING_PREF_KEY, true);
+                targetEditor.apply();
+            }
         }
         this.syncShakeMenuLifecycle();
     }
@@ -4399,17 +4543,16 @@ public class CapacitorUpdaterPlugin extends Plugin {
             return;
         }
         startNewThread(() -> {
-            PreviewFallbackSnapshot fallbackSnapshot = null;
-            boolean fallbackBundlePersisted = false;
+            boolean ownsPendingFallback = false;
             try {
-                fallbackSnapshot = this.capturePreviewFallbackIfNeeded();
                 final SharedPreferences.Editor localEditor = this.editPrefs();
-                if (!this.applyPreviewFallbackSnapshot(fallbackSnapshot, localEditor)) {
+                final int fallbackState = this.beginPreviewFallbackEntry(localEditor);
+                if (fallbackState < 0) {
                     this.hidePreviewTransitionLoader("preview-session-fallback-failed");
                     call.reject("Could not save current bundle as preview fallback");
                     return;
                 }
-                fallbackBundlePersisted = !fallbackSnapshot.alreadyInPreviewSession;
+                ownsPendingFallback = fallbackState > 0;
 
                 if (previewAppId != null) {
                     this.setActiveAppId(previewAppId);
@@ -4442,12 +4585,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     }
                 }
 
-                this.activatePreviewSessionState(localEditor);
+                this.activatePreviewSessionState(localEditor, ownsPendingFallback);
+                ownsPendingFallback = false;
                 call.resolve();
             } catch (final Exception e) {
-                if (fallbackBundlePersisted) {
-                    this.implementation.setPreviewFallbackBundle(null);
-                }
+                this.releasePreviewFallbackOnFailure(ownsPendingFallback);
                 this.hidePreviewTransitionLoader("preview-session-failed");
                 logger.error("Could not start preview session " + e.getMessage());
                 call.reject("Could not start preview session", e);
@@ -4502,16 +4644,16 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
         this.showPreviewTransitionLoader("set-preview");
         startNewThread(() -> {
-            boolean fallbackBundlePersisted = false;
+            boolean ownsPendingFallback = false;
             try {
-                final PreviewFallbackSnapshot fallbackSnapshot = this.capturePreviewFallbackIfNeeded();
                 final SharedPreferences.Editor localEditor = this.editPrefs();
-                if (!this.applyPreviewFallbackSnapshot(fallbackSnapshot, localEditor)) {
+                final int fallbackState = this.beginPreviewFallbackEntry(localEditor);
+                if (fallbackState < 0) {
                     this.hidePreviewTransitionLoader("set-preview-fallback-failed");
                     call.reject("Could not save current bundle as preview fallback");
                     return;
                 }
-                fallbackBundlePersisted = !fallbackSnapshot.alreadyInPreviewSession;
+                ownsPendingFallback = fallbackState > 0;
 
                 final CapgoUpdater.ResetState previousState;
                 final boolean staged;
@@ -4520,19 +4662,17 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     staged = this.stageBundleForReload(() -> this.implementation.set(id));
                 }
                 if (!staged) {
-                    if (fallbackBundlePersisted) {
-                        this.implementation.setPreviewFallbackBundle(null);
-                    }
+                    this.releasePreviewFallbackOnFailure(ownsPendingFallback);
+                    ownsPendingFallback = false;
                     this.hidePreviewTransitionLoader("set-preview-failed");
                     call.reject("Preview " + id + " cannot be applied");
                     return;
                 }
 
                 if (!this.reloadWithoutWaitingForAppReady()) {
-                    if (fallbackBundlePersisted) {
-                        this.implementation.setPreviewFallbackBundle(null);
-                    }
-                    this.implementation.restoreResetState(previousState);
+                    this.releasePreviewFallbackOnFailure(ownsPendingFallback);
+                    ownsPendingFallback = false;
+                    this.implementation.restoreResetStatePreservingNextBundle(previousState);
                     this.restoreLiveBundleStateAfterFailedReload();
                     this.hidePreviewTransitionLoader("set-preview-reload-failed");
                     call.reject("Reload failed after setting preview " + id);
@@ -4541,15 +4681,14 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
                 final BundleInfo bundle = this.implementation.getBundleInfo(id);
                 this.updateCurrentPreviewSessionMetadataFrom(preview, localEditor);
-                this.activatePreviewSessionState(localEditor);
+                this.activatePreviewSessionState(localEditor, ownsPendingFallback);
+                ownsPendingFallback = false;
                 this.recordPreviewBundle(bundle);
                 this.notifyBundleSet(bundle);
                 this.showPreviewSessionNoticeIfNeeded();
                 call.resolve();
             } catch (final Exception e) {
-                if (fallbackBundlePersisted) {
-                    this.implementation.setPreviewFallbackBundle(null);
-                }
+                this.releasePreviewFallbackOnFailure(ownsPendingFallback);
                 this.hidePreviewTransitionLoader("set-preview-error");
                 logger.error("Could not set preview " + id + ": " + e.getMessage());
                 call.reject("Could not set preview " + id, e);
@@ -4569,15 +4708,15 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
 
         this.showPreviewTransitionLoader("set-preview-menu");
-        boolean fallbackBundlePersisted = false;
+        boolean ownsPendingFallback = false;
         try {
-            final PreviewFallbackSnapshot fallbackSnapshot = this.capturePreviewFallbackIfNeeded();
             final SharedPreferences.Editor localEditor = this.editPrefs();
-            if (!this.applyPreviewFallbackSnapshot(fallbackSnapshot, localEditor)) {
+            final int fallbackState = this.beginPreviewFallbackEntry(localEditor);
+            if (fallbackState < 0) {
                 this.hidePreviewTransitionLoader("set-preview-menu-fallback-failed");
                 return false;
             }
-            fallbackBundlePersisted = !fallbackSnapshot.alreadyInPreviewSession;
+            ownsPendingFallback = fallbackState > 0;
 
             final CapgoUpdater.ResetState previousState;
             final boolean staged;
@@ -4586,18 +4725,16 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 staged = this.stageBundleForReload(() -> this.implementation.set(id));
             }
             if (!staged) {
-                if (fallbackBundlePersisted) {
-                    this.implementation.setPreviewFallbackBundle(null);
-                }
+                this.releasePreviewFallbackOnFailure(ownsPendingFallback);
+                ownsPendingFallback = false;
                 this.hidePreviewTransitionLoader("set-preview-menu-failed");
                 return false;
             }
 
             if (!this.reloadWithoutWaitingForAppReady()) {
-                if (fallbackBundlePersisted) {
-                    this.implementation.setPreviewFallbackBundle(null);
-                }
-                this.implementation.restoreResetState(previousState);
+                this.releasePreviewFallbackOnFailure(ownsPendingFallback);
+                ownsPendingFallback = false;
+                this.implementation.restoreResetStatePreservingNextBundle(previousState);
                 this.restoreLiveBundleStateAfterFailedReload();
                 this.hidePreviewTransitionLoader("set-preview-menu-reload-failed");
                 return false;
@@ -4605,15 +4742,14 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
             final BundleInfo bundle = this.implementation.getBundleInfo(id);
             this.updateCurrentPreviewSessionMetadataFrom(preview, localEditor);
-            this.activatePreviewSessionState(localEditor);
+            this.activatePreviewSessionState(localEditor, ownsPendingFallback);
+            ownsPendingFallback = false;
             this.recordPreviewBundle(bundle);
             this.notifyBundleSet(bundle);
             this.showPreviewSessionNoticeIfNeeded();
             return true;
         } catch (final RuntimeException e) {
-            if (fallbackBundlePersisted) {
-                this.implementation.setPreviewFallbackBundle(null);
-            }
+            this.releasePreviewFallbackOnFailure(ownsPendingFallback);
             this.hidePreviewTransitionLoader("set-preview-menu-error");
             throw e;
         }
@@ -5881,11 +6017,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     void runPeriodicUpdateCheck() {
         try {
-            if (this.shouldBlockAutoUpdateForPreviewSession()) {
+            if (this.destroyed || this.shouldBlockAutoUpdateForPreviewSession()) {
                 return;
             }
             this.implementation.getLatest(this.updateUrl, null, (res) -> {
-                if (this.shouldBlockAutoUpdateForPreviewSession()) {
+                if (this.destroyed || this.shouldBlockAutoUpdateForPreviewSession()) {
                     return;
                 }
                 JSObject jsRes = InternalUtils.mapToJSObject(res);
@@ -6778,7 +6914,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
     }
 
     private synchronized Thread backgroundDownload() {
-        if (this.shouldBlockAutoUpdateForPreviewSession()) {
+        if (this.destroyed || this.shouldBlockAutoUpdateForPreviewSession()) {
             return null;
         }
         if (this.isDownloadStuckOrTimedOut()) {
@@ -7749,7 +7885,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
     public void appMovedToForeground() {
         this.appInBackground = false;
         synchronized (this.splashscreenTimeoutLock) {
-            this.autoSplashscreenTimedOut = false;
+            if (!this.launchSplashAttemptActive) {
+                this.autoSplashscreenTimedOut = false;
+            }
         }
         // Ensure activity reference is up-to-date before proceeding
         // This is critical for callbacks that may be invoked during background operations
@@ -7791,10 +7929,18 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     public void appMovedToBackground() {
         this.appInBackground = true;
-        // Reset timeout flag and cancel any foreground timer at start of each background cycle
+        // Pause any foreground splash timer while backgrounded, preserving an active launch attempt deadline
+        // when a download or direct install is already in flight across a brief background transition.
         synchronized (this.splashscreenTimeoutLock) {
-            this.cancelSplashscreenTimeout();
-            this.autoSplashscreenTimedOut = false;
+            final boolean attemptInFlight =
+                this.launchSplashAttemptActive &&
+                (this.downloadStartTimeMs > 0 || this.automaticInstallInProgress || this.launchSplashInstallStarted);
+            if (attemptInFlight) {
+                this.pauseSplashscreenTimeoutLocked();
+            } else {
+                this.cancelSplashscreenTimeout();
+                this.autoSplashscreenTimedOut = false;
+            }
         }
 
         // Ensure activity reference is up-to-date before proceeding
@@ -8447,6 +8593,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
     }
 
     private void handleOnDestroyInternal() {
+        this.destroyed = true;
         synchronized (INSTANCE_LOADED_LOCK) {
             instanceLoaded = false;
         }

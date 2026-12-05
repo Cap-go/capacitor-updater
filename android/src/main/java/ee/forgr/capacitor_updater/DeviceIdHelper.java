@@ -56,40 +56,42 @@ public class DeviceIdHelper {
      * @return Device ID as a lowercase UUID string
      */
     public static synchronized String getOrCreateDeviceId(Context context, SharedPreferences legacyPrefs) {
-        try {
-            // Try to get device ID from Keystore storage
-            String deviceId = getDeviceIdFromKeystore(context);
+        // Try to get device ID from Keystore storage first
+        String deviceId = context != null ? getDeviceIdFromKeystore(context) : null;
 
-            if (deviceId != null && !deviceId.isEmpty()) {
-                deviceId = deviceId.toLowerCase(Locale.ROOT);
-                saveLegacyDeviceId(legacyPrefs, deviceId);
-                return deviceId;
-            }
-
-            // Migration: Check legacy SharedPreferences for existing device ID
-            deviceId = legacyPrefs != null ? legacyPrefs.getString(LEGACY_PREFS_KEY, null) : null;
-
-            if (deviceId == null || deviceId.isEmpty()) {
-                // Generate new device ID if none exists
-                deviceId = UUID.randomUUID().toString();
-            }
-
-            // Ensure lowercase for consistency
+        if (deviceId != null && !deviceId.isEmpty()) {
             deviceId = deviceId.toLowerCase(Locale.ROOT);
+            saveLegacyDeviceId(legacyPrefs, deviceId, false);
+            return deviceId;
+        }
 
-            // Save to backup-restorable preferences and Keystore storage
-            saveLegacyDeviceId(legacyPrefs, deviceId);
+        // Migration: Check legacy SharedPreferences for existing device ID
+        String storedLegacyId = legacyPrefs != null ? legacyPrefs.getString(LEGACY_PREFS_KEY, null) : null;
+        boolean hadDurableLegacyCopy = storedLegacyId != null && !storedLegacyId.isEmpty();
+        deviceId = hadDurableLegacyCopy ? storedLegacyId : UUID.randomUUID().toString();
+
+        // Ensure lowercase for consistency
+        deviceId = deviceId.toLowerCase(Locale.ROOT);
+
+        // Save to Keystore storage when available
+        boolean savedInKeystore = false;
+        if (context != null) {
             try {
                 saveDeviceIdToKeystore(context, deviceId);
+                savedInKeystore = true;
             } catch (Exception ignored) {
-                // Keystore unavailable; legacyPrefs already mirrors deviceId.
+                // Keystore unavailable; fall back to durable legacy write below.
             }
-
-            return deviceId;
-        } catch (Exception e) {
-            // Fallback to legacy method if Keystore fails
-            return getFallbackDeviceId(legacyPrefs);
         }
+
+        // Use a checked synchronous write when neither store already holds a durable copy.
+        if (savedInKeystore || hadDurableLegacyCopy) {
+            saveLegacyDeviceId(legacyPrefs, deviceId, false);
+        } else if (!saveLegacyDeviceId(legacyPrefs, deviceId, true)) {
+            throw new IllegalStateException("Failed to persist generated device ID");
+        }
+
+        return deviceId;
     }
 
     /**
@@ -154,11 +156,14 @@ public class DeviceIdHelper {
 
         // Store encrypted device ID and IV in SharedPreferences
         SharedPreferences prefs = context.getSharedPreferences(DEVICE_ID_PREFS, Context.MODE_PRIVATE);
-        prefs
+        boolean committed = prefs
             .edit()
             .putString(DEVICE_ID_KEY, android.util.Base64.encodeToString(encryptedBytes, android.util.Base64.DEFAULT))
             .putString(IV_KEY, android.util.Base64.encodeToString(iv, android.util.Base64.DEFAULT))
             .commit();
+        if (!committed) {
+            throw new IOException("Failed to commit encrypted device ID");
+        }
     }
 
     /**
@@ -208,35 +213,20 @@ public class DeviceIdHelper {
         }
     }
 
-    /**
-     * Fallback method using legacy SharedPreferences if Keystore fails or API < 23.
-     *
-     * @param legacyPrefs Legacy SharedPreferences
-     * @return Device ID string
-     */
-    private static String getFallbackDeviceId(SharedPreferences legacyPrefs) {
-        String deviceId = legacyPrefs != null ? legacyPrefs.getString(LEGACY_PREFS_KEY, null) : null;
-
-        if (deviceId == null || deviceId.isEmpty()) {
-            deviceId = UUID.randomUUID().toString().toLowerCase(Locale.ROOT);
-            saveLegacyDeviceId(legacyPrefs, deviceId);
-            return deviceId;
-        }
-
-        String normalized = deviceId.toLowerCase(Locale.ROOT);
-        saveLegacyDeviceId(legacyPrefs, normalized);
-        return normalized;
-    }
-
-    private static void saveLegacyDeviceId(SharedPreferences legacyPrefs, String deviceId) {
+    private static boolean saveLegacyDeviceId(SharedPreferences legacyPrefs, String deviceId, boolean synchronous) {
         if (legacyPrefs == null || deviceId == null || deviceId.isEmpty()) {
-            return;
+            return false;
         }
 
         if (deviceId.equals(legacyPrefs.getString(LEGACY_PREFS_KEY, null))) {
-            return;
+            return true;
         }
 
-        legacyPrefs.edit().putString(LEGACY_PREFS_KEY, deviceId).apply();
+        SharedPreferences.Editor editor = legacyPrefs.edit().putString(LEGACY_PREFS_KEY, deviceId);
+        if (synchronous) {
+            return editor.commit();
+        }
+        editor.apply();
+        return true;
     }
 }

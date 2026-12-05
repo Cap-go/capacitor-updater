@@ -38,6 +38,7 @@ public class AppLifecycleObserver implements DefaultLifecycleObserver {
     private final AppLifecycleListener listener;
     private final Logger logger;
     private volatile boolean isRegistered = false;
+    private volatile boolean attachedToLifecycle = false;
 
     public AppLifecycleObserver(AppLifecycleListener listener, Logger logger) {
         this.listener = listener;
@@ -70,16 +71,34 @@ public class AppLifecycleObserver implements DefaultLifecycleObserver {
     }
 
     private boolean addObserver() {
+        attachedToLifecycle = false;
         try {
             isRegistered = true;
             ProcessLifecycleOwner.get().getLifecycle().addObserver(this);
-            logger.info("AppLifecycleObserver registered with ProcessLifecycleOwner");
-            return true;
+            attachedToLifecycle = true;
         } catch (Exception e) {
-            isRegistered = false;
-            logger.error("Failed to add AppLifecycleObserver: " + e.getMessage());
-            return false;
+            if (!attachedToLifecycle) {
+                isRegistered = false;
+                try {
+                    logger.error("Failed to add AppLifecycleObserver: " + e.getMessage());
+                } catch (Exception ignored) {
+                    // Preserve false registration state if logging fails.
+                }
+                return false;
+            }
+            try {
+                logger.error("AppLifecycleObserver registered, but initial lifecycle callback failed: " + e.getMessage());
+            } catch (Exception ignored) {
+                // Observer is already attached; keep isRegistered true.
+            }
+            return true;
         }
+        try {
+            logger.info("AppLifecycleObserver registered with ProcessLifecycleOwner");
+        } catch (Exception ignored) {
+            // Observer is already attached; keep isRegistered true.
+        }
+        return true;
     }
 
     public void unregister() {
@@ -89,6 +108,7 @@ public class AppLifecycleObserver implements DefaultLifecycleObserver {
         try {
             ProcessLifecycleOwner.get().getLifecycle().removeObserver(this);
             isRegistered = false;
+            attachedToLifecycle = false;
             logger.info("AppLifecycleObserver unregistered from ProcessLifecycleOwner");
         } catch (Exception e) {
             logger.error("Failed to unregister AppLifecycleObserver: " + e.getMessage());
@@ -97,6 +117,7 @@ public class AppLifecycleObserver implements DefaultLifecycleObserver {
 
     @Override
     public void onStart(@NonNull LifecycleOwner owner) {
+        attachedToLifecycle = true;
         // App moved to foreground (at least one activity is visible)
         logger.info("ProcessLifecycleOwner: App moved to foreground");
         if (listener != null) {

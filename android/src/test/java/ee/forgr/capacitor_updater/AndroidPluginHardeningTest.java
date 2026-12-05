@@ -76,6 +76,12 @@ public class AndroidPluginHardeningTest {
         int restoreLiveBundleCalls = 0;
         final List<String> notifiedEvents = new ArrayList<>();
         boolean runThreadsSynchronously = true;
+        Long testMonotonicNowMs = null;
+
+        @Override
+        long monotonicNowMs() {
+            return testMonotonicNowMs != null ? testMonotonicNowMs : super.monotonicNowMs();
+        }
 
         @Override
         public androidx.appcompat.app.AppCompatActivity getActivity() {
@@ -270,8 +276,9 @@ public class AndroidPluginHardeningTest {
             plugin.setCustomId(call);
             plugin.persistCurrentNativeBuildVersion();
 
-            verify(freshEditor1).putString(CapacitorUpdaterPlugin.CUSTOM_ID_PREF_KEY, "user-123");
+            verify(freshEditor1).putString(CapacitorUpdaterPlugin.CUSTOM_ID_PREF_KEY, "  user-123  ");
             verify(freshEditor1).apply();
+            assertEquals("  user-123  ", updater.customId);
             verify(freshEditor2).putString("LatestNativeBuildVersion", "42");
             verify(freshEditor2).apply();
             verifyNoInteractions(staleSharedEditor);
@@ -530,7 +537,7 @@ public class AndroidPluginHardeningTest {
             when(call.getString("id")).thenReturn("  bundle-2  ");
             plugin.set(call);
 
-            verify(updater).restoreResetState(previousState);
+            verify(updater).restoreResetStatePreservingNextBundle(previousState);
             assertEquals(1, plugin.restoreLiveBundleCalls);
             assertFalse(plugin.notifiedEvents.contains("set"));
             verify(call).reject("Reload failed after setting bundle bundle-2");
@@ -572,7 +579,7 @@ public class AndroidPluginHardeningTest {
             plugin.setPreview(call);
 
             verify(updater).setPreviewFallbackBundle(null);
-            verify(updater).restoreResetState(previousState);
+            verify(updater).restoreResetStatePreservingNextBundle(previousState);
             assertEquals(1, plugin.restoreLiveBundleCalls);
             assertFalse(plugin.hasActivePreviewSession());
             assertFalse(plugin.notifiedEvents.contains("set"));
@@ -600,7 +607,7 @@ public class AndroidPluginHardeningTest {
 
             plugin.reloadWithoutWaitResult = false;
             assertFalse(plugin.applyBundleFromShakeMenu(target));
-            verify(updater).restoreResetState(previousState);
+            verify(updater).restoreResetStatePreservingNextBundle(previousState);
             verify(updater, never()).clearNextBundleIfMatches(anyString());
             assertFalse(plugin.notifiedEvents.contains("set"));
 
@@ -646,8 +653,8 @@ public class AndroidPluginHardeningTest {
         utils.unsetBackgroundTimestamp();
         verify(freshEditor).putLong(DelayUpdateUtils.BACKGROUND_TIMESTAMP_KEY, 123456L);
         verify(freshEditor).remove(DelayUpdateUtils.BACKGROUND_TIMESTAMP_KEY);
-        verify(freshEditor, times(3)).apply();
-        verify(freshEditor, never()).commit();
+        verify(freshEditor, times(2)).apply();
+        verify(freshEditor, times(1)).commit();
     }
 
     // =========================================================================
@@ -937,11 +944,37 @@ public class AndroidPluginHardeningTest {
             assertTrue(registeredDuringSyncOnStart.get());
             assertTrue(holder[0].isRegistered());
 
-            // Failure during addObserver reverts isRegistered back to false
+            // Failure during addObserver before attach reverts isRegistered back to false
             final AppLifecycleObserver failing = new AppLifecycleObserver(null, mock(Logger.class));
             doThrow(new IllegalStateException("main thread required")).when(lifecycle).addObserver(failing);
             failing.register(context);
             assertFalse(failing.isRegistered());
+
+            // Failure after attach (e.g. synchronous onStart listener throws) keeps isRegistered true so unregister works
+            final AppLifecycleObserver[] throwingHolder = new AppLifecycleObserver[1];
+            throwingHolder[0] = new AppLifecycleObserver(
+                new AppLifecycleObserver.AppLifecycleListener() {
+                    @Override
+                    public void onAppMovedToForeground() {
+                        throw new RuntimeException("foreground boom");
+                    }
+
+                    @Override
+                    public void onAppMovedToBackground() {}
+                },
+                mock(Logger.class)
+            );
+            doAnswer((inv) -> {
+                throwingHolder[0].onStart(owner);
+                return null;
+            })
+                .when(lifecycle)
+                .addObserver(throwingHolder[0]);
+            throwingHolder[0].register(context);
+            assertTrue(throwingHolder[0].isRegistered());
+            throwingHolder[0].unregister();
+            verify(lifecycle).removeObserver(throwingHolder[0]);
+            assertFalse(throwingHolder[0].isRegistered());
         }
     }
 
@@ -977,24 +1010,30 @@ public class AndroidPluginHardeningTest {
     }
 
     @Test
-    public void deviceIdHelper_skipsRedundantLegacyWriteAndUsesApply() {
+    public void deviceIdHelper_persistsNewIdSynchronouslyWhenKeystoreUnavailableAndSkipsUnchangedWrite() {
         final Context context = mock(Context.class);
         when(context.getSharedPreferences(anyString(), anyInt())).thenThrow(new RuntimeException("no keystore in JVM test"));
 
         final SharedPreferences legacyPrefs = mock(SharedPreferences.class);
         final SharedPreferences.Editor editor = mock(SharedPreferences.Editor.class, RETURNS_SELF);
         when(legacyPrefs.edit()).thenReturn(editor);
+        when(editor.commit()).thenReturn(true);
 
-        // First call: no existing ID -> generates UUID and saves with apply() (never commit())
+        // First call: no existing ID and Keystore unavailable -> persists synchronously with checked commit()
         when(legacyPrefs.getString("appUUID", null)).thenReturn(null);
         final String generated = DeviceIdHelper.getOrCreateDeviceId(context, legacyPrefs);
         assertNotNull(generated);
         assertFalse(generated.isEmpty());
         verify(editor).putString("appUUID", generated);
-        verify(editor).apply();
-        verify(editor, never()).commit();
+        verify(editor).commit();
+        verify(editor, never()).apply();
 
-        // Second call: same lowercase ID already stored -> skips redundant edit/apply completely
+        // If synchronous commit fails when neither store holds a durable copy -> throws instead of returning unpersisted ID
+        reset(editor);
+        when(editor.commit()).thenReturn(false);
+        assertThrows(IllegalStateException.class, () -> DeviceIdHelper.getOrCreateDeviceId(context, legacyPrefs));
+
+        // Second call: same lowercase ID already stored -> skips redundant edit/write completely
         reset(editor);
         when(legacyPrefs.getString("appUUID", null)).thenReturn(generated);
         assertEquals(generated, DeviceIdHelper.getOrCreateDeviceId(context, legacyPrefs));
@@ -1133,5 +1172,207 @@ public class AndroidPluginHardeningTest {
             detector.onSensorChanged(event);
             assertEquals(2, shakes.get());
         }
+    }
+
+    @Test
+    public void set_preservesNextBundleOnReloadFailure() throws Exception {
+        try (
+            MockedStatic<Looper> loopers = mockStatic(Looper.class);
+            MockedConstruction<Handler> handlers = mockConstruction(Handler.class)
+        ) {
+            loopers.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+
+            final HardeningTestPlugin plugin = new HardeningTestPlugin();
+            final CapgoUpdater updater = mock(CapgoUpdater.class);
+            final CapgoUpdater.ResetState previousState = new CapgoUpdater.ResetState("public", BundleInfo.ID_BUILTIN, null);
+            final BundleInfo target = new BundleInfo("bundle-a", "2.0.0", BundleStatus.PENDING, new Date(), "sum");
+
+            when(updater.captureResetState()).thenReturn(previousState);
+            when(updater.set("bundle-a")).thenReturn(true);
+            when(updater.getBundleInfo("bundle-a")).thenReturn(target);
+            when(updater.getCurrentBundle()).thenReturn(target);
+
+            plugin.implementation = updater;
+            plugin.setLoggerForTesting(mock(Logger.class));
+            plugin.reloadResult = false;
+
+            final PluginCall call = mock(PluginCall.class);
+            when(call.getString("id")).thenReturn("bundle-a");
+            plugin.set(call);
+
+            verify(updater).restoreResetStatePreservingNextBundle(previousState);
+            verify(updater, never()).restoreResetState(any());
+            verify(call).reject(contains("Reload failed"));
+        }
+    }
+
+    @Test
+    public void overlappingPreviewEntries_doNotClearFallbackAfterSecondEntryActivates() throws Exception {
+        try (
+            MockedStatic<Looper> loopers = mockStatic(Looper.class);
+            MockedConstruction<Handler> handlers = mockConstruction(Handler.class)
+        ) {
+            loopers.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+
+            final HardeningTestPlugin plugin = new HardeningTestPlugin();
+            final CapgoUpdater updater = mock(CapgoUpdater.class);
+            final SharedPreferences prefs = mock(SharedPreferences.class);
+            final SharedPreferences.Editor editor1 = mock(SharedPreferences.Editor.class, RETURNS_SELF);
+            final SharedPreferences.Editor editor2 = mock(SharedPreferences.Editor.class, RETURNS_SELF);
+            final BundleInfo liveBundle = new BundleInfo(BundleInfo.ID_BUILTIN, "1.0.0", BundleStatus.SUCCESS, new Date(), "");
+
+            when(prefs.edit()).thenReturn(editor1, editor2);
+            when(updater.getCurrentBundle()).thenReturn(liveBundle);
+            when(updater.setPreviewFallbackBundle(BundleInfo.ID_BUILTIN)).thenReturn(true);
+
+            plugin.implementation = updater;
+            plugin.setLoggerForTesting(mock(Logger.class));
+            setField(plugin, "prefs", prefs);
+            setField(plugin, "allowPreview", true);
+
+            final Method beginEntry = CapacitorUpdaterPlugin.class.getDeclaredMethod(
+                "beginPreviewFallbackEntry",
+                SharedPreferences.Editor.class
+            );
+            beginEntry.setAccessible(true);
+            final Method activateState = CapacitorUpdaterPlugin.class.getDeclaredMethod(
+                "activatePreviewSessionState",
+                SharedPreferences.Editor.class,
+                boolean.class
+            );
+            activateState.setAccessible(true);
+            final Method releaseOnFailure = CapacitorUpdaterPlugin.class.getDeclaredMethod(
+                "releasePreviewFallbackOnFailure",
+                boolean.class
+            );
+            releaseOnFailure.setAccessible(true);
+
+            // Both overlapping entries claim pending fallback before activation
+            assertEquals(1, beginEntry.invoke(plugin, editor1));
+            assertEquals(1, beginEntry.invoke(plugin, editor2));
+            verify(updater, times(1)).setPreviewFallbackBundle(BundleInfo.ID_BUILTIN);
+
+            // Second entry activates the preview session, then first entry fails
+            activateState.invoke(plugin, editor2, true);
+            releaseOnFailure.invoke(plugin, true);
+
+            // Active preview must keep its fallback intact
+            verify(updater, never()).setPreviewFallbackBundle(isNull());
+        }
+    }
+
+    @Test
+    public void onLaunchSplashDeadline_survivesBriefBackgroundAndExpiresWhenElapsed() throws Exception {
+        try (
+            MockedStatic<Looper> loopers = mockStatic(Looper.class);
+            MockedConstruction<Handler> handlers = mockConstruction(Handler.class)
+        ) {
+            loopers.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+
+            final HardeningTestPlugin plugin = new HardeningTestPlugin();
+            final CapgoUpdater updater = mock(CapgoUpdater.class);
+            final Bridge bridge = mock(Bridge.class);
+            final CapConfig capConfig = mock(CapConfig.class);
+            final DelayUpdateUtils delayUtils = mock(DelayUpdateUtils.class);
+            final SharedPreferences prefs = mock(SharedPreferences.class);
+            final BundleInfo builtin = new BundleInfo(BundleInfo.ID_BUILTIN, "1.0.0", BundleStatus.SUCCESS, new Date(), "");
+
+            when(bridge.getConfig()).thenReturn(capConfig);
+            when(capConfig.getServerUrl()).thenReturn(null);
+            when(updater.getCurrentBundle()).thenReturn(builtin);
+            when(prefs.getString(eq(DelayUpdateUtils.DELAY_CONDITION_PREFERENCES), anyString())).thenReturn("[]");
+            when(delayUtils.parseDelayConditions(anyString())).thenReturn(new ArrayList<>());
+            doNothing().when(updater).getLatest(anyString(), isNull(), any(Callback.class));
+
+            plugin.implementation = updater;
+            plugin.setBridge(bridge);
+            plugin.setLoggerForTesting(mock(Logger.class));
+            plugin.setAutoUpdateModeForTesting("onLaunch");
+            setField(plugin, "prefs", prefs);
+            setField(plugin, "delayUpdateUtils", delayUtils);
+            setField(plugin, "updateUrl", "https://plugin.capgo.app/updates");
+            setField(plugin, "autoSplashscreen", true);
+            setField(plugin, "autoSplashscreenTimeout", 10_000);
+            setField(plugin, "appReadyTimeout", 1);
+            plugin.testMonotonicNowMs = 1_000L;
+
+            // Launch foreground starts 10s splash deadline (expires at 11_000L) and download is in flight
+            plugin.appMovedToForeground();
+            assertTrue(plugin.hasSplashscreenTimeoutScheduledForTesting());
+            setField(plugin, "onLaunchDirectUpdateUsed", true);
+
+            // Brief background at t=3s pauses timer while preserving active deadline
+            plugin.testMonotonicNowMs = 3_000L;
+            plugin.appMovedToBackground();
+            assertFalse(plugin.hasSplashscreenTimeoutScheduledForTesting());
+
+            // Return at t=5s (6s remaining) rearms timer even though onLaunchDirectUpdateUsed is already true
+            plugin.testMonotonicNowMs = 5_000L;
+            plugin.appMovedToForeground();
+            assertTrue(plugin.hasSplashscreenTimeoutScheduledForTesting());
+            assertFalse((Boolean) getField(plugin, "autoSplashscreenTimedOut"));
+
+            // Background again at t=6s and return at t=12s (past 11s deadline) -> expires immediately
+            plugin.testMonotonicNowMs = 6_000L;
+            plugin.appMovedToBackground();
+            plugin.testMonotonicNowMs = 12_000L;
+            plugin.appMovedToForeground();
+            assertTrue((Boolean) getField(plugin, "autoSplashscreenTimedOut"));
+            assertFalse(plugin.hasSplashscreenTimeoutScheduledForTesting());
+        }
+    }
+
+    @Test
+    public void periodicUpdateCallback_doesNotStartDownloadAfterDestroy() throws Exception {
+        try (
+            MockedStatic<Looper> loopers = mockStatic(Looper.class);
+            MockedConstruction<Handler> handlers = mockConstruction(Handler.class)
+        ) {
+            loopers.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+
+            final HardeningTestPlugin plugin = new HardeningTestPlugin();
+            final CapgoUpdater updater = mock(CapgoUpdater.class);
+            final BundleInfo current = new BundleInfo(BundleInfo.ID_BUILTIN, "1.0.0", BundleStatus.SUCCESS, new Date(), "");
+            when(updater.getCurrentBundle()).thenReturn(current);
+
+            final Callback[] capturedCallback = new Callback[1];
+            doAnswer((inv) -> {
+                capturedCallback[0] = inv.getArgument(2);
+                return null;
+            })
+                .when(updater)
+                .getLatest(anyString(), isNull(), any(Callback.class));
+
+            plugin.implementation = updater;
+            plugin.setLoggerForTesting(mock(Logger.class));
+            setField(plugin, "updateUrl", "https://plugin.capgo.app/updates");
+
+            plugin.runPeriodicUpdateCheck();
+            assertNotNull(capturedCallback[0]);
+
+            // Destroy plugin before the periodic getLatest response arrives
+            final Method destroy = CapacitorUpdaterPlugin.class.getDeclaredMethod("handleOnDestroyInternal");
+            destroy.setAccessible(true);
+            destroy.invoke(plugin);
+
+            // Late response arrives -> must not trigger backgroundDownload()
+            final Map<String, Object> response = new HashMap<>();
+            response.put("version", "2.0.0");
+            capturedCallback[0].callback(response);
+
+            verify(updater, times(1)).getLatest(anyString(), isNull(), any(Callback.class));
+            assertEquals(0L, ((Long) getField(plugin, "downloadStartTimeMs")).longValue());
+        }
+    }
+
+    @Test
+    public void publicKeyConfig_rejectsWhitespaceOnlyInsteadOfDisablingEncryption() {
+        assertEquals("", CapacitorUpdaterPlugin.normalizeConfiguredPublicKey(null));
+        assertEquals("", CapacitorUpdaterPlugin.normalizeConfiguredPublicKey(""));
+        assertEquals("   ", CapacitorUpdaterPlugin.normalizeConfiguredPublicKey("   "));
+        assertEquals("PEM", CapacitorUpdaterPlugin.normalizeConfiguredPublicKey("  PEM  "));
+
+        final CapgoUpdater updater = new CapgoUpdater(mock(Logger.class));
+        assertThrows(RuntimeException.class, () -> updater.setPublicKey(CapacitorUpdaterPlugin.normalizeConfiguredPublicKey("   ")));
     }
 }

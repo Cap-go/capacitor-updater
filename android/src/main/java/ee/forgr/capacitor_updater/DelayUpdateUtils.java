@@ -434,7 +434,7 @@ public class DelayUpdateUtils {
         try {
             SharedPreferences.Editor localEditor = this.editPrefs();
             localEditor.remove(BACKGROUND_TIMESTAMP_KEY);
-            localEditor.apply();
+            localEditor.commit();
             logger.info("Background timestamp unset");
         } catch (final Exception e) {
             logger.error("Failed to delay update, [Error calling '_unsetBackgroundTimestamp()'] " + e.getMessage());
