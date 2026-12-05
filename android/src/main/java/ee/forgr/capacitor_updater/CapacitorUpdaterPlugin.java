@@ -321,6 +321,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private static final int NO_READY_GENERATION = Integer.MIN_VALUE;
     // The document actually dispatched to the WebView, not a bundle staged for a future load.
     private ReadyPageState liveReadyPage;
+    // Guarded by readyGuardLock: the live page when notifyAppReady last accepted a report, so a preview
+    // exit that finalizes afterwards knows that page already reported ready.
+    private ReadyPageState readyReportedPage;
 
     private static final class ReadyPageState {
 
@@ -689,13 +692,29 @@ public class CapacitorUpdaterPlugin extends Plugin {
         return this.recordPreviewBundle(bundle, null);
     }
 
+    /** Why {@link #selectPreviewMarkingIt} did not select a preview. */
+    private enum PreviewSelectionFailure {
+        FALLBACK,
+        SET
+    }
+
     /**
-     * Marks a preview selection, before it changes any bundle or session state: a preview exit that has
-     * not finalized yet then keeps the session instead of ending the one being selected.
+     * Selects preview {@code id} as setPreview and the Shake Menu do: saves the preview fallback if no
+     * session is active, switches to the preview, and marks the selection only when the switch succeeded.
+     * All under previewSelectionLock, so a preview exit finalizes either before (and its finalization
+     * cannot clear the fallback saved here) or after the selection was marked (and keeps its session),
+     * and a rejected switch leaves the count unchanged. Returns null on success.
      */
-    private void notePreviewSelection() {
+    private PreviewSelectionFailure selectPreviewMarkingIt(final String id) {
         synchronized (this.previewSelectionLock) {
+            if (!this.preparePreviewFallbackIfNeeded()) {
+                return PreviewSelectionFailure.FALLBACK;
+            }
+            if (!this.implementation.set(id)) {
+                return PreviewSelectionFailure.SET;
+            }
             this.previewSelections.incrementAndGet();
+            return null;
         }
     }
 
@@ -716,8 +735,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
     }
 
-    // Records preview metadata only. Each path that selects a preview marks it (notePreviewSelection)
-    // before it changes any bundle or session state.
+    // Records preview metadata only. Each path that selects a preview marks it when its switch succeeds,
+    // under previewSelectionLock (selectPreviewMarkingIt, setMarkingPreviewSelection).
     private JSObject recordPreviewBundle(final BundleInfo bundle, final String oldId) {
         final String now = this.nowIsoString();
         final String id = bundle.getId();
@@ -1616,6 +1635,30 @@ public class CapacitorUpdaterPlugin extends Plugin {
             }
             finish.run();
             return true;
+        }
+    }
+
+    /** What {@link #stagePreviewFallbackForExit} did. */
+    private enum PreviewExitStage {
+        STAGED,
+        FAILED,
+        /** A preview was selected after the exit began: it owns the bundle and the session. */
+        SUPERSEDED
+    }
+
+    /**
+     * Stages the preview fallback for an exit that began at {@code previewSelectionsAtStart}, unless a
+     * preview was selected since: the exit must not stage its fallback over that newer selection. Under
+     * previewSelectionLock, so a selection either comes first (nothing is staged) or switches the bundle
+     * after the staging (the exit's reload then loads that selection, and finishPreviewExit finalizes
+     * nothing).
+     */
+    private PreviewExitStage stagePreviewFallbackForExit(final BundleInfo fallback, final long previewSelectionsAtStart) {
+        synchronized (this.previewSelectionLock) {
+            if (this.previewSelections.get() != previewSelectionsAtStart) {
+                return PreviewExitStage.SUPERSEDED;
+            }
+            return this.implementation.stagePreviewFallbackReload(fallback) ? PreviewExitStage.STAGED : PreviewExitStage.FAILED;
         }
     }
 
@@ -4819,14 +4862,13 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
         this.showPreviewTransitionLoader("set-preview");
         startNewThread(() -> {
-            this.notePreviewSelection();
-            if (!this.preparePreviewFallbackIfNeeded()) {
+            final PreviewSelectionFailure failure = this.selectPreviewMarkingIt(id);
+            if (failure == PreviewSelectionFailure.FALLBACK) {
                 this.hidePreviewTransitionLoader("set-preview-fallback-failed");
                 call.reject("Could not save current bundle as preview fallback");
                 return;
             }
-
-            if (!this.implementation.set(id)) {
+            if (failure == PreviewSelectionFailure.SET) {
                 this.hidePreviewTransitionLoader("set-preview-failed");
                 call.reject("Preview " + id + " cannot be applied");
                 return;
@@ -4859,13 +4901,12 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
 
         this.showPreviewTransitionLoader("set-preview-menu");
-        this.notePreviewSelection();
-        if (!this.preparePreviewFallbackIfNeeded()) {
+        final PreviewSelectionFailure failure = this.selectPreviewMarkingIt(id);
+        if (failure == PreviewSelectionFailure.FALLBACK) {
             this.hidePreviewTransitionLoader("set-preview-menu-fallback-failed");
             return false;
         }
-
-        if (!this.implementation.set(id)) {
+        if (failure == PreviewSelectionFailure.SET) {
             this.hidePreviewTransitionLoader("set-preview-menu-failed");
             return false;
         }
@@ -5000,16 +5041,17 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
                 // Only an update of the active preview selects it again; saving an update for an inactive
                 // preview changes no session, so it must not keep a pending preview exit from finalizing.
+                // The switch and its mark share the lock, so a rejected switch is not counted either.
                 final boolean wasActive;
                 synchronized (this.previewSelectionLock) {
                     wasActive =
                         Boolean.TRUE.equals(this.previewSessionEnabled) && this.implementation.getCurrentBundle().getId().equals(id);
                     if (wasActive) {
+                        if (!this.implementation.set(next.getId())) {
+                            throw new IOException("Downloaded preview bundle cannot be applied");
+                        }
                         this.previewSelections.incrementAndGet();
                     }
-                }
-                if (wasActive && !this.implementation.set(next.getId())) {
-                    throw new IOException("Downloaded preview bundle cannot be applied");
                 }
 
                 final JSObject savedPreview = this.recordPreviewBundle(next, id);
@@ -5059,7 +5101,15 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
             final CapgoUpdater.ResetState previousState = this.implementation.captureResetState();
             final long previewSelectionsAtStart = this.previewSelections.get();
-            if (!this.implementation.stagePreviewFallbackReload(previewFallbackBundle)) {
+            final PreviewExitStage stage = this.stagePreviewFallbackForExit(previewFallbackBundle, previewSelectionsAtStart);
+            if (stage == PreviewExitStage.SUPERSEDED) {
+                // A preview selected after this exit began owns the bundle and the session, and its own
+                // reload ends the transition loader: this exit leaves nothing.
+                logger.info("A preview was selected while leaving the preview session; keeping it");
+                didReload = true;
+                return true;
+            }
+            if (stage == PreviewExitStage.FAILED) {
                 logger.error("Could not stage preview fallback bundle");
                 return false;
             }
@@ -5164,7 +5214,13 @@ public class CapacitorUpdaterPlugin extends Plugin {
         final String previousBundleName = this.implementation.getCurrentBundle().getVersionName();
         logger.info("Resetting to preview fallback bundle: " + fallback.getVersionName());
         final long previewSelectionsAtStart = this.previewSelections.get();
-        if (this.implementation.stagePreviewFallbackReload(fallback)) {
+        final PreviewExitStage stage = this.stagePreviewFallbackForExit(fallback, previewSelectionsAtStart);
+        if (stage == PreviewExitStage.SUPERSEDED) {
+            // A preview selected after this exit began owns the bundle and the session: no reset to run.
+            logger.info("A preview was selected while resetting to the preview fallback; keeping it");
+            return true;
+        }
+        if (stage == PreviewExitStage.STAGED) {
             final String stagedPath = this.implementation.previewFallbackReloadPath(fallback);
             if (this.reloadWithoutWaitingForAppReady()) {
                 // Unless a newer request loaded another bundle or selected a preview: then no reset to
@@ -5247,9 +5303,20 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
         this.previewSessionEnabled = false;
         this.previewSessionAlertPending = false;
+        boolean keptPreviewGuard = false;
         if (keepPreviewGuard) {
-            this.implementation.previewSession = true;
-        } else {
+            // Auto-updates stay blocked until the fallback page reports ready, unless the live page already
+            // did: that report found the session still active and kept the guard, and no later one would
+            // clear it. With notifyAppReady recording its report under the same lock, a report either
+            // comes first (no guard kept) or clears this guard afterwards (the session has ended).
+            synchronized (this.readyGuardLock) {
+                if (this.readyReportedPage == null || this.readyReportedPage != this.liveReadyPage) {
+                    this.implementation.previewSession = true;
+                    keptPreviewGuard = true;
+                }
+            }
+        }
+        if (!keptPreviewGuard) {
             this.clearIncomingPreviewTransition();
         }
         this.shakeMenuEnabled = previousShakeMenuEnabled;
@@ -5487,8 +5554,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             if (next.isErrorStatus()) {
                 throw new IOException("Download failed: " + next.getStatus());
             }
-            this.notePreviewSelection();
-            if (!this.implementation.set(next.getId())) {
+            if (!this.setMarkingPreviewSelection(next.getId())) {
                 throw new IOException("Downloaded preview bundle cannot be applied");
             }
 
@@ -6415,9 +6481,29 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 return;
             }
             final BundleInfo bundle = this.implementation.getCurrentBundle();
-            this.implementation.setSuccess(bundle, this.autoDeletePrevious);
-            this.reportAppLaunchReady(bundle);
-            logger.info("Current bundle loaded successfully. ['notifyAppReady()' was called] " + bundle);
+            final ReadyPageState livePage;
+            synchronized (this.readyGuardLock) {
+                livePage = this.liveReadyPage;
+                this.readyReportedPage = livePage;
+            }
+            final JSObject readyData = call.getData();
+            final int reportedGeneration =
+                readyData != null && readyData.has("loadGeneration") ? readyData.optInt("loadGeneration", -1) : this.readyGeneration;
+            if (
+                livePage != null &&
+                livePage.generation == reportedGeneration &&
+                !livePage.bundlePath.equals(this.implementation.getCurrentBundlePath())
+            ) {
+                // The reporting page is the live one, and it shows another bundle than the selected one:
+                // the selected bundle's page never loaded (its reload failed before loading, or still
+                // waits), so it is not marked successful. Its own page reports once it loads. A newer
+                // page whose dispatch has not recorded it yet carries a newer generation.
+                logger.info("notifyAppReady from a page that does not show the selected bundle " + bundle.getId() + "; not marking it");
+            } else {
+                this.implementation.setSuccess(bundle, this.autoDeletePrevious);
+                this.reportAppLaunchReady(bundle);
+                logger.info("Current bundle loaded successfully. ['notifyAppReady()' was called] " + bundle);
+            }
             logger.info("semaphoreReady countDown");
             this.semaphoreDown();
             logger.info("semaphoreReady countDown done");

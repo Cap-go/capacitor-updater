@@ -176,6 +176,13 @@ final class PageTransitionEventGate<T> {
             final Load onItsWay = loadOnItsWayLocked();
             if (onItsWay != null && expiredLocked(onItsWay)) {
                 endLoadOnItsWayLocked(onItsWay);
+                if (queue == replayed) {
+                    // A retained event goes out before the events emitted during the hold: queue it
+                    // first, so the drain sends it ahead of them (or it stays held with them).
+                    queue.add(event);
+                    settleLocked(drain);
+                    return !loads.isEmpty();
+                }
                 settleLocked(drain);
             }
             if (!loads.isEmpty()) {

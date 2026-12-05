@@ -715,6 +715,9 @@ public class CapacitorUpdaterUnitTest {
         private boolean finalizeResetTransitionInternal = true;
         // Runs while a preview exit finalizes (the reset transition, or the session's fallback cleared).
         private Runnable duringPreviewExitFinish;
+        // When set, answers set(id) (a preview switch) instead of the real bundle switch.
+        private java.util.function.Predicate<String> setById;
+        private int setSuccessCalls = 0;
         private boolean canSetResult = true;
         private boolean setResult = true;
         private boolean simulatePendingActiveBundleOnSet = false;
@@ -856,6 +859,16 @@ public class CapacitorUpdaterUnitTest {
         @Override
         String previewFallbackReloadPath(final BundleInfo bundle) {
             return bundle == null ? null : bundle.isBuiltin() ? "public" : "versions/" + bundle.getId();
+        }
+
+        @Override
+        public Boolean set(final String id) {
+            return this.setById != null ? this.setById.test(id) : super.set(id);
+        }
+
+        @Override
+        public void setSuccess(final BundleInfo bundle, final Boolean autoDeletePrevious) {
+            this.setSuccessCalls++;
         }
 
         @Override
@@ -3026,6 +3039,79 @@ public class CapacitorUpdaterUnitTest {
     }
 
     @Test
+    public void testRejectedPreviewSwitchIsNotCountedAsASelection() throws Exception {
+        assertPreviewSelectionAndExitStaging(false);
+    }
+
+    @Test
+    public void testPreviewExitDoesNotStageItsFallbackOverANewerSelection() throws Exception {
+        assertPreviewSelectionAndExitStaging(true);
+    }
+
+    /**
+     * A preview switch is counted only when it succeeds ({@code switchSucceeds}), and an exit that began
+     * before a counted selection stages nothing over it; an exit that began after it stages its fallback.
+     */
+    private void assertPreviewSelectionAndExitStaging(final boolean switchSucceeds) throws Exception {
+        try (
+            MockedStatic<Looper> looperMock = mockStatic(Looper.class);
+            MockedConstruction<Handler> ignored = mockConstruction(Handler.class)
+        ) {
+            looperMock.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+            final TestableCapacitorUpdaterPlugin plugin = new TestableCapacitorUpdaterPlugin();
+            final ResetTrackingCapgoUpdater updater = new ResetTrackingCapgoUpdater();
+            updater.currentBundle = new BundleInfo("preview-p", "1.0.0", BundleStatus.SUCCESS, new Date(), "p");
+            updater.previewFallbackBundle = new BundleInfo("fallback-id", "1.0.0", BundleStatus.SUCCESS, new Date(), "fallback");
+            updater.setById = (id) -> switchSucceeds;
+            plugin.implementation = updater;
+            plugin.previewSessionEnabled = true;
+            plugin.setLoggerForTesting(mock(Logger.class));
+            final java.util.concurrent.atomic.AtomicLong selections = (java.util.concurrent.atomic.AtomicLong) getPrivateField(
+                plugin,
+                "previewSelections"
+            );
+            final java.lang.reflect.Method select = CapacitorUpdaterPlugin.class.getDeclaredMethod("selectPreviewMarkingIt", String.class);
+            select.setAccessible(true);
+            final java.lang.reflect.Method stage = CapacitorUpdaterPlugin.class.getDeclaredMethod(
+                "stagePreviewFallbackForExit",
+                BundleInfo.class,
+                long.class
+            );
+            stage.setAccessible(true);
+
+            // An exit begins, then a preview is selected.
+            final long exitStart = selections.get();
+            final Object failure = select.invoke(plugin, "preview-q");
+            if (!switchSucceeds) {
+                assertEquals("SET", String.valueOf(failure));
+                assertEquals("a rejected switch is not a selection", exitStart, selections.get());
+                assertEquals("STAGED", String.valueOf(stage.invoke(plugin, updater.previewFallbackBundle, exitStart)));
+                assertEquals(1, updater.stagePreviewFallbackReloadCalls);
+                return;
+            }
+            assertNull(failure);
+            assertEquals(exitStart + 1, selections.get());
+            assertEquals(
+                "the older exit does not stage its fallback over the newer selection",
+                "SUPERSEDED",
+                String.valueOf(stage.invoke(plugin, updater.previewFallbackBundle, exitStart))
+            );
+            assertEquals(0, updater.stagePreviewFallbackReloadCalls);
+            assertEquals(
+                "an exit that began after it stages",
+                "STAGED",
+                String.valueOf(stage.invoke(plugin, updater.previewFallbackBundle, selections.get()))
+            );
+            assertEquals(1, updater.stagePreviewFallbackReloadCalls);
+        }
+    }
+
+    @Test
+    public void testPreviewExitAdoptingAFallbackPageThatAlreadyReportedReadyDoesNotBlockUpdates() throws Exception {
+        assertSupersededPreviewExit("fallbackReportedReady");
+    }
+
+    @Test
     public void testPreviewExitSupersededByANewerResetToBuiltinKeepsItsSession() throws Exception {
         assertSupersededPreviewExit("builtin");
     }
@@ -3042,6 +3128,8 @@ public class CapacitorUpdaterUnitTest {
 
     /**
      * The exit's reload is superseded by a newer one. "fallback": it loaded the fallback the exit staged.
+     * "fallbackReportedReady": as "fallback", and that page reported ready before the exit finalized
+     * (auto-updates must not stay blocked waiting for a report that already came).
      * "other": it loaded another bundle, although the current bundle reads as the fallback again (a
      * newer preview staged it and has not loaded it yet). "selected": it loaded the fallback, but a
      * preview was selected meanwhile. "builtin": a concurrent reset staged builtin after the exit staged
@@ -3100,6 +3188,13 @@ public class CapacitorUpdaterUnitTest {
                 boolean.class
             );
             readyPage.setAccessible(true);
+            // A preview switch succeeds; the current bundle is modeled by the hooks below.
+            updater.setById = (id) -> true;
+            final java.lang.reflect.Method selectPreview = CapacitorUpdaterPlugin.class.getDeclaredMethod(
+                "selectPreviewMarkingIt",
+                String.class
+            );
+            selectPreview.setAccessible(true);
             plugin.duringReloadWithoutWaiting = () -> {
                 try {
                     // The exit staged the fallback; the page a newer load showed is modeled separately.
@@ -3117,9 +3212,16 @@ public class CapacitorUpdaterUnitTest {
                     // and loaded it: the preference and the loaded page both name builtin.
                     updater.currentBundle = "builtin".equals(newerLoad) ? null : updater.previewFallbackBundle;
                     if ("selected".equals(newerLoad) || "selectedNotSuperseded".equals(newerLoad)) {
-                        final java.lang.reflect.Method note = CapacitorUpdaterPlugin.class.getDeclaredMethod("notePreviewSelection");
-                        note.setAccessible(true);
-                        note.invoke(plugin);
+                        assertNull(selectPreview.invoke(plugin, "preview-q"));
+                    }
+                    if ("fallbackReportedReady".equals(newerLoad)) {
+                        // The newer load's fallback page reports ready before the exit finalizes, while the
+                        // session is still active.
+                        final PluginCall ready = mock(PluginCall.class);
+                        when(ready.getData()).thenReturn(new JSObject());
+                        plugin.notifyAppReady(ready);
+                        verify(ready).resolve(any(JSObject.class));
+                        assertTrue("the session was active, so the report kept the guard", updater.previewSession);
                     }
                 } catch (Exception e) {
                     throw new AssertionError(e);
@@ -3128,7 +3230,8 @@ public class CapacitorUpdaterUnitTest {
                 superseded.set(!"selectedNotSuperseded".equals(newerLoad));
             };
             final boolean selectedDuringFinish = "selectedDuringFinish".equals(newerLoad);
-            final boolean newerLoadsTheFallback = "fallback".equals(newerLoad) || selectedDuringFinish;
+            final boolean newerLoadsTheFallback =
+                "fallback".equals(newerLoad) || "fallbackReportedReady".equals(newerLoad) || selectedDuringFinish;
             final java.util.concurrent.atomic.AtomicReference<Thread.State> selectionWhileFinishing =
                 new java.util.concurrent.atomic.AtomicReference<>();
             final java.util.concurrent.atomic.AtomicLong selectionsWhileFinishing = new java.util.concurrent.atomic.AtomicLong(-1);
@@ -3138,15 +3241,9 @@ public class CapacitorUpdaterUnitTest {
                 // Static mocks are per thread.
                 try (MockedStatic<Looper> threadLoopers = mockStatic(Looper.class)) {
                     threadLoopers.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
-                    // A preview selection as setPreview runs it: marked, its fallback saved, then activated.
-                    final java.lang.reflect.Method note = CapacitorUpdaterPlugin.class.getDeclaredMethod("notePreviewSelection");
-                    note.setAccessible(true);
-                    note.invoke(plugin);
-                    final java.lang.reflect.Method prepare = CapacitorUpdaterPlugin.class.getDeclaredMethod(
-                        "preparePreviewFallbackIfNeeded"
-                    );
-                    prepare.setAccessible(true);
-                    assertEquals(Boolean.TRUE, prepare.invoke(plugin));
+                    // A preview selection as setPreview runs it: its fallback saved, the switch, and its mark
+                    // in one locked step, then the session activated.
+                    assertNull(selectPreview.invoke(plugin, "preview-next"));
                     final java.lang.reflect.Method activate = CapacitorUpdaterPlugin.class.getDeclaredMethod("activatePreviewSessionState");
                     activate.setAccessible(true);
                     activate.invoke(plugin);
@@ -3225,6 +3322,7 @@ public class CapacitorUpdaterUnitTest {
                 // Only "selectedNotSuperseded" runs this exit path here: the newer selection keeps its session.
                 assertTrue("the newer selection keeps its session", plugin.hasActivePreviewSession());
                 assertEquals("its fallback is not cleared", 0, updater.setPreviewFallbackBundleCalls);
+                assertEquals("fallback-id", updater.getPreviewFallbackBundle().getId());
                 return;
             }
             assertEquals(newerLoadsTheFallback, updater.finalizeResetTransitionCalled);
@@ -3235,6 +3333,18 @@ public class CapacitorUpdaterUnitTest {
             );
             assertEquals(newerLoadsTheFallback, plugin.hasNotifiedEvent("set"));
             assertEquals(0, updater.restoreResetStateCalls);
+            if (newerLoadsTheFallback) {
+                assertNull("the exit cleared its own fallback", updater.getPreviewFallbackBundle());
+                // Auto-updates stay blocked until the fallback page reports ready, unless it already did.
+                assertEquals(
+                    "the guard is kept only while the fallback page has not reported ready",
+                    !"fallbackReportedReady".equals(newerLoad),
+                    updater.previewSession
+                );
+            } else {
+                assertNotNull("the session that stays keeps its fallback", updater.getPreviewFallbackBundle());
+                assertEquals("fallback-id", updater.getPreviewFallbackBundle().getId());
+            }
         }
     }
 
@@ -5124,9 +5234,66 @@ public class CapacitorUpdaterUnitTest {
             setPrivateField(plugin, "liveReadyPage", readyPage.newInstance(livePath, 7, true));
             final Method check = CapacitorUpdaterPlugin.class.getDeclaredMethod("runDeferredAppReadyCheck", String.class, int.class);
             check.setAccessible(true);
+            final String fallbackId = updater.getFallbackBundle().getId();
             check.invoke(plugin, "bundleB002", 7);
             assertEquals("rolled back only when its page loaded", bLoaded, plugin.hasNotifiedEvent("updateFailed"));
             assertEquals(bLoaded, BundleStatus.ERROR == updater.getBundleInfo("bundleB002").getStatus());
+            if (bLoaded) {
+                assertEquals("the rollback selects the fallback", fallbackId, updater.getCurrentBundle().getId());
+            } else {
+                assertEquals("the selection is left as it was", "bundleB002", updater.getCurrentBundle().getId());
+            }
+        }
+    }
+
+    @Test
+    public void testReadyReportFromAPageShowingAnotherBundleDoesNotMarkTheSelectedOne() throws Exception {
+        assertReadyReportMarksOnlyTheLoadedBundle(false);
+    }
+
+    @Test
+    public void testReadyReportFromTheSelectedBundlesPageMarksIt() throws Exception {
+        assertReadyReportMarksOnlyTheLoadedBundle(true);
+    }
+
+    /**
+     * Page A is live (generation 7). Bundle B was selected, and its reload failed before loadUrl, so
+     * readiness went back to A's page. When A reports ready, B is not marked successful: its page never
+     * loaded. Only when B's page is the live one ({@code bLoaded}) does the report mark B.
+     */
+    private void assertReadyReportMarksOnlyTheLoadedBundle(final boolean bLoaded) throws Exception {
+        try (MockedStatic<Looper> loopers = mockStatic(Looper.class)) {
+            loopers.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+            final CapgoUpdater updater = spy(persistentQueuedInstallUpdater());
+            assertTrue(updater.set("bundleA001"));
+            final String pathA = updater.getCurrentBundlePath();
+            final QueuedInstallPlugin plugin = queuedInstallPlugin(updater, new ArrayList<>());
+            setPrivateField(plugin, "readyGeneration", 7);
+            setPrivateField(plugin, "readyGuardArmed", true);
+            final SharedPreferences prefs = (SharedPreferences) getPrivateField(plugin, "prefs");
+            when(prefs.edit()).thenReturn(mock(SharedPreferences.Editor.class, RETURNS_SELF));
+            assertTrue(updater.set("bundleB002"));
+            final String livePath = bLoaded ? updater.getCurrentBundlePath() : pathA;
+            final Class<?> readyPageClass = Class.forName("ee.forgr.capacitor_updater.CapacitorUpdaterPlugin$ReadyPageState");
+            final java.lang.reflect.Constructor<?> readyPage = readyPageClass.getDeclaredConstructor(
+                String.class,
+                int.class,
+                boolean.class
+            );
+            readyPage.setAccessible(true);
+            setPrivateField(plugin, "liveReadyPage", readyPage.newInstance(livePath, 7, true));
+            final PluginCall ready = mock(PluginCall.class);
+            final JSObject data = new JSObject();
+            data.put("loadGeneration", 7);
+            when(ready.getData()).thenReturn(data);
+            plugin.notifyAppReady(ready);
+            verify(ready).resolve(any(JSObject.class));
+            assertEquals(
+                "only the bundle whose page reported ready is marked",
+                bLoaded ? BundleStatus.SUCCESS : BundleStatus.PENDING,
+                updater.getBundleInfo("bundleB002").getStatus()
+            );
+            assertEquals("the selection is unchanged", "bundleB002", updater.getCurrentBundle().getId());
         }
     }
 
@@ -8924,6 +9091,26 @@ public class CapacitorUpdaterUnitTest {
             } else {
                 plugin.setAutoUpdateModeForTesting("always");
             }
+            // The ready completion hides the splash, on the main thread.
+            setPrivateField(plugin, "autoSplashscreen", true);
+            setPrivateField(plugin, "autoSplashscreenTimeout", 0);
+            final Bridge bridge = mock(Bridge.class);
+            final PluginHandle splash = mock(PluginHandle.class);
+            when(bridge.getPlugin("SplashScreen")).thenReturn(splash);
+            plugin.setBridge(bridge);
+            final Handler mainHandler = (Handler) getPrivateField(plugin, "mainHandler");
+            final List<Runnable> mainThreadWork = java.util.Collections.synchronizedList(new ArrayList<>());
+            doAnswer((inv) -> {
+                mainThreadWork.add(inv.getArgument(0));
+                return true;
+            })
+                .when(mainHandler)
+                .post(any(Runnable.class));
+            final Runnable runMainThreadWork = () -> {
+                while (!mainThreadWork.isEmpty()) {
+                    mainThreadWork.remove(0).run();
+                }
+            };
             // A newer reload loads its page while this install's reload runs: it did not install.
             plugin.reloadResult = false;
             plugin.beforeReload = () -> {
@@ -8964,8 +9151,11 @@ public class CapacitorUpdaterUnitTest {
             plugin.workers.clear();
             assertFalse("a completion was queued", queued.isEmpty());
             final AtomicReference<Throwable> completionFailure = new AtomicReference<>();
+            final Looper mainLooper = Looper.getMainLooper();
             final Thread completion = new Thread(() -> {
-                try {
+                // Static mocks are per thread: this worker is not the main thread, so it posts the hide.
+                try (MockedStatic<Looper> threadLoopers = mockStatic(Looper.class)) {
+                    threadLoopers.when(Looper::getMainLooper).thenReturn(mainLooper);
                     for (final Runnable work : queued) {
                         work.run();
                     }
@@ -8978,6 +9168,8 @@ public class CapacitorUpdaterUnitTest {
             try {
                 assertTrue("it waits for readiness", awaitParkedIn(completion, "semaphoreWait", 5_000));
                 assertFalse("it waits for the newer page", plugin.hasNotifiedEvent("appReady"));
+                runMainThreadWork.run();
+                verify(splash, never()).invoke(eq("hide"), any());
                 // The bundle changes before the newer page reports ready: appReady names the bundle current then.
                 final String loaded = "bundleA001";
                 assertTrue(updater.set(loaded));
@@ -9002,8 +9194,10 @@ public class CapacitorUpdaterUnitTest {
             assertFalse(plugin.hasNotifiedEvent("updateFailed"));
             assertFalse(plugin.hasNotifiedEvent("updateAvailable"));
             assertFalse(plugin.hasNotifiedEvent("noNeedUpdate"));
-            // ... but the task still ends with exactly one ready completion, which hides the splash.
+            // ... but the task still ends with exactly one ready completion, which hides the splash once.
             assertEquals(1, plugin.countNotifiedEvent("appReady"));
+            runMainThreadWork.run();
+            verify(splash, times(1)).invoke(eq("hide"), any());
             final JSObject ready = plugin.getNotifiedEventPayload("appReady");
             assertTrue(ready.getString("status").contains("superseded by a newer reload"));
         }
@@ -11122,12 +11316,14 @@ public class CapacitorUpdaterUnitTest {
             when(early.getString("eventName")).thenReturn(CapacitorUpdaterPlugin.UPDATER_EVENT);
             plugin.addListener(early);
             verify(early, never()).resolve(any(JSObject.class));
-            // The production page-start path: the plugin's WebView listener, then its cleanup on the
-            // plugin thread, where Bridge.reset drops the outgoing page's listeners.
+            // The production page-start path: the plugin's WebView listener, then its cleanup queued on
+            // the plugin thread (modeled by this queue, run in order), where Bridge.reset drops the
+            // outgoing page's listeners.
             final Bridge bridge = mock(Bridge.class);
             plugin.setBridge(bridge);
+            final List<Runnable> pluginThread = new ArrayList<>();
             doAnswer((inv) -> {
-                ((Runnable) inv.getArgument(0)).run();
+                pluginThread.add(inv.getArgument(0));
                 return null;
             })
                 .when(bridge)
@@ -11153,11 +11349,24 @@ public class CapacitorUpdaterUnitTest {
             gate.navigationStarted(hold);
             plugin.notifyListeners("appReloaded", new JSObject(), false);
             verify(early, never()).resolve(any(JSObject.class));
+            // The outgoing page registered another listener just before its page was replaced: that call
+            // is already queued on the plugin thread when the page starts.
+            final PluginCall outgoingLate = mock(PluginCall.class);
+            when(outgoingLate.getString("eventName")).thenReturn(CapacitorUpdaterPlugin.UPDATER_EVENT);
+            pluginThread.add(() -> plugin.addListener(outgoingLate));
             pageListener.getValue().onPageStarted(mock(WebView.class));
+            // The page start only queues its cleanup behind it: nothing is reset or released yet.
+            assertEquals("the cleanup is queued on the plugin thread", 2, pluginThread.size());
+            verify(bridge, never()).reset();
+            assertTrue(gate.isHolding());
+            pluginThread.remove(0).run();
+            verify(outgoingLate, never()).resolve(any(JSObject.class));
+            pluginThread.remove(0).run();
             verify(bridge).reset();
             assertFalse(gate.isHolding());
-            // The outgoing listener is gone; the incoming page's listener receives appReloaded once.
+            // The outgoing listeners are gone; the incoming page's listener receives appReloaded once.
             verify(early, never()).resolve(any(JSObject.class));
+            verify(outgoingLate, never()).resolve(any(JSObject.class));
             PluginCall incoming = mock(PluginCall.class);
             when(incoming.getString("eventName")).thenReturn(CapacitorUpdaterPlugin.UPDATER_EVENT);
             plugin.addListener(incoming);
@@ -11176,7 +11385,11 @@ public class CapacitorUpdaterUnitTest {
             assertTrue(gate.markDispatched(next));
             gate.navigationStarted(next);
             plugin.notifyListeners("appReloaded", new JSObject(), false);
-            assertThrows(IllegalStateException.class, () -> pageListener.getValue().onPageStarted(mock(WebView.class)));
+            pageListener.getValue().onPageStarted(mock(WebView.class));
+            assertEquals(1, pluginThread.size());
+            assertTrue("held until the queued cleanup runs", gate.isHolding());
+            verify(later, never()).resolve(any(JSObject.class));
+            assertThrows(IllegalStateException.class, pluginThread.remove(0)::run);
             assertFalse("the cleanup ran", gate.isHolding());
             // The failed reset left the listeners in place, so the registered one receives it.
             verify(later, times(1)).resolve(any(JSObject.class));

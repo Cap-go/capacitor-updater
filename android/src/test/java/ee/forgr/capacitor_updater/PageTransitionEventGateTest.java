@@ -213,8 +213,9 @@ public class PageTransitionEventGateTest {
         clock.freeze();
         final long reload = gate.hold(SHORT_MS);
         assertTrue(dispatch(reload));
-        clock.resume();
+        // Queued before the deadline whatever the test thread's pace: only the waiter may end the load.
         assertTrue(gate.offerOrDeliver("set", deliver));
+        clock.advance(TimeUnit.MILLISECONDS.toNanos(SHORT_MS));
         assertFalse(gate.awaitPluginThreadRelease(reload, deliver));
         assertFalse(gate.isHolding());
         assertEquals(Collections.singletonList("set"), delivered);
@@ -974,5 +975,24 @@ public class PageTransitionEventGateTest {
         assertEquals(java.util.Arrays.asList("held", "still held", "now:after"), delivered);
         assertFalse(clocked.isHolding());
         assertFalse(clocked.isLoadOnItsWay());
+    }
+
+    @Test
+    public void replayedEventOfferedAfterADeadlineStillGoesOutBeforeTheHeldOnes() {
+        final java.util.concurrent.atomic.AtomicLong now = new java.util.concurrent.atomic.AtomicLong(1_000L);
+        final PageTransitionEventGate<String> clocked = new PageTransitionEventGate<>(now::get);
+        final List<String> delivered = new ArrayList<>();
+        final java.util.function.Consumer<String> deliver = delivered::add;
+        final long id = clocked.hold(SHORT_MS);
+        assertEquals(PageTransitionEventGate.Admission.HELD, clocked.admitDispatch(id, deliver));
+        clocked.navigationStarted(id);
+        assertTrue(clocked.offerOrDeliver("held", deliver));
+        now.addAndGet(TimeUnit.MILLISECONDS.toNanos(SHORT_MS));
+        // A retained event Capacitor replays after the deadline ends the expired load, and still goes
+        // out before the events emitted during the hold, once, through the drain.
+        final java.util.function.Consumer<String> immediate = (event) -> delivered.add("now:" + event);
+        assertFalse(clocked.offerReplayOrDeliver("replayed", immediate, deliver));
+        assertEquals(java.util.Arrays.asList("replayed", "held"), delivered);
+        assertFalse(clocked.isHolding());
     }
 }
