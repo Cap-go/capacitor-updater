@@ -220,10 +220,11 @@ keep_xctest_runner_logs() {
   local runner_logs=""
 
   [[ -d "$XCTEST_RUNNER_LOG_DIR" && -f "$marker" ]] || return 0
-  runner_logs="$(find "$XCTEST_RUNNER_LOG_DIR" -type f -name 'xctest_runner_*.log' -newer "$marker" 2>/dev/null | sort)"
+  # Diagnostics only: a find error (such as an unreadable subdirectory) must not fail the flow.
+  runner_logs="$(find "$XCTEST_RUNNER_LOG_DIR" -type f -name 'xctest_runner_*.log' -newer "$marker" 2>/dev/null | sort || true)"
   if [[ -z "$runner_logs" ]]; then
     # Log names start with the driver start time, so the last one is the driver in use.
-    runner_logs="$(find "$XCTEST_RUNNER_LOG_DIR" -type f -name 'xctest_runner_*.log' 2>/dev/null | sort | tail -n 1)"
+    runner_logs="$(find "$XCTEST_RUNNER_LOG_DIR" -type f -name 'xctest_runner_*.log' 2>/dev/null | sort | tail -n 1 || true)"
   fi
   [[ -n "$runner_logs" ]] || return 0
   mkdir -p "$debug_dir"

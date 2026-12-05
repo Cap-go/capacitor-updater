@@ -186,6 +186,22 @@ class IOSFlowArtifactTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(sorted(path.name for path in debug.iterdir()), ['xctest_runner_2026-11-29_190931.log'])
 
+    def test_unreadable_runner_log_subdirectory_does_not_fail_the_flow(self):
+        if os.geteuid() == 0:
+            self.skipTest('root reads every directory')
+        (self.artifacts / 'xctest_runner_2026-11-29_190931.log').write_text('warmed driver\n')
+        locked = self.artifacts / 'locked'
+        locked.mkdir()
+        locked.chmod(0)
+        self.addCleanup(locked.chmod, 0o700)
+        time.sleep(0.05)
+        marker = self.results / '.maestro-started'
+        marker.write_text('')
+        debug = self.results / 'debug'
+        result = self.keep_runner_logs(marker, debug)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sorted(path.name for path in debug.iterdir()), ['xctest_runner_2026-11-29_190931.log'])
+
     def test_only_logs_written_during_the_attempt_are_kept_when_it_started_a_driver(self):
         (self.artifacts / 'xctest_runner_2026-11-29_190000.log').write_text('earlier driver\n')
         marker = self.results / '.maestro-started'
