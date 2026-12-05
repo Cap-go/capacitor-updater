@@ -299,4 +299,21 @@ final class ZipArchiveReaderTests: XCTestCase {
         let reader = try ZipArchiveReader(url: url)
         XCTAssertThrowsError(try readAll(reader, reader.entries[0]))
     }
+
+    func testRejectsArchivesExceedingMaxEntriesBeforeParsing() throws {
+        var writer = TestZipWriter()
+        for index in 0..<5 {
+            writer.addFile("file-\(index).txt", Data("ok".utf8))
+        }
+        let standardURL = try writeZip(writer, name: "many-standard.zip", zip64: false)
+        let zip64URL = try writeZip(writer, name: "many-zip64.zip", zip64: true)
+
+        for archiveURL in [standardURL, zip64URL] {
+            XCTAssertThrowsError(try ZipArchiveReader(url: archiveURL, maxEntries: 2)) { error in
+                XCTAssertEqual(error as? ZipError, .tooManyEntries(5))
+            }
+            let allowed = try ZipArchiveReader(url: archiveURL, maxEntries: 5)
+            XCTAssertEqual(allowed.entries.count, 5)
+        }
+    }
 }

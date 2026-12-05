@@ -121,6 +121,63 @@ final class LoggerSecurityTests: XCTestCase {
         XCTAssertEqual(prefix + "é...", capped)
     }
 
+    func testWebViewReferenceIsWeakAndDoesNotRetainWebView() {
+        let logger = Logger(withTag: "LoggerSecurityTests")
+        weak var weakWebView: RecordingWebView?
+        autoreleasepool {
+            let webView = RecordingWebView(frame: .zero, configuration: WKWebViewConfiguration())
+            weakWebView = webView
+            logger.setWebView(webView: webView)
+            XCTAssertNotNil(logger.webView)
+        }
+        // WKWebView defers final teardown across main RunLoop turns.
+        let deadline = Date().addingTimeInterval(2.0)
+        while weakWebView != nil && Date() < deadline {
+            autoreleasepool {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            }
+        }
+        XCTAssertNil(weakWebView, "Logger must hold webView weakly")
+        XCTAssertNil(logger.webView)
+    }
+
+    func testLogAtLevelRespectsCanLogBeforeEvaluatingWebViewScript() {
+        let logger = Logger(withTag: "CapgoUpdater", options: Logger.Options(level: .error))
+        let webView = RecordingWebView(frame: .zero, configuration: WKWebViewConfiguration())
+        logger.setWebView(webView: webView)
+
+        logger.log(atLevel: .info, message: "should-be-filtered")
+        logger.log(atLevel: .debug, message: "also-filtered")
+
+        let flushFiltered = expectation(description: "filtered main queue drained")
+        DispatchQueue.main.async {
+            flushFiltered.fulfill()
+        }
+        wait(for: [flushFiltered], timeout: 1.0)
+        XCTAssertNil(webView.lastScript, "Filtered log levels must not evaluate JavaScript in webView")
+
+        logger.log(atLevel: .error, message: "allowed-error")
+        let flushAllowed = expectation(description: "allowed main queue drained")
+        DispatchQueue.main.async {
+            flushAllowed.fulfill()
+        }
+        wait(for: [flushAllowed], timeout: 1.0)
+        XCTAssertNotNil(webView.lastScript)
+    }
+
+    func testLoggerMutableStateIsThreadSafeUnderConcurrentAccess() {
+        let logger = Logger(withTag: "ConcurrencyTests", options: Logger.Options(level: .silent))
+        DispatchQueue.concurrentPerform(iterations: 64) { index in
+            logger.level = index.isMultiple(of: 2) ? .silent : .error
+            logger.labels = ["info": "I\(index)"]
+            _ = logger.labels
+            logger.time("t-\(index % 4)")
+            logger.timeLog("t-\(index % 4)")
+            logger.timeEnd("t-\(index % 4)")
+            logger.log(atLevel: .info, message: "msg-\(index)")
+        }
+    }
+
     private func assertSafeConsoleScript(
         _ script: String,
         consoleMethod: String,

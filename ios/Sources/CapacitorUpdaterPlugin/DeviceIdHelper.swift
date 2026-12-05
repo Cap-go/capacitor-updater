@@ -14,48 +14,82 @@ import Security
 class DeviceIdHelper {
     private static let keychainService = "app.capgo.updater"
     private static let keychainAccount = "deviceId"
-    private static let legacyDefaultsKey = "appUUID"
+    static let legacyDefaultsKey = "appUUID"
+
+    enum KeychainReadResult: Equatable {
+        case found(String)
+        case notFound
+        case interactionNotAllowed
+        case error(OSStatus)
+    }
 
     /**
      * Gets or creates a device ID that persists across reinstalls.
      *
      * This method:
      * 1. First checks for an existing ID in Keychain (persists across reinstalls)
-     * 2. Falls back to UserDefaults (for migration from older versions)
-     * 3. Generates a new UUID if neither exists
-     * 4. Stores the ID in Keychain for future use
+     * 2. On `errSecInteractionNotAllowed` (device locked), falls back to UserDefaults without deleting or overwriting Keychain
+     * 3. Falls back to UserDefaults (for migration from older versions)
+     * 4. Generates a new UUID if neither exists
+     * 5. Stores the ID in Keychain for future use, or persists fallback UUID to UserDefaults if Keychain write fails
      *
      * @return Device ID as a lowercase UUID string
      */
     static func getOrCreateDeviceId() -> String {
-        // Try to get device ID from Keychain first
-        if let keychainDeviceId = getDeviceIdFromKeychain() {
+        return getOrCreateDeviceId(
+            defaults: UserDefaults.standard,
+            readKeychain: { readDeviceIdFromKeychain() },
+            saveKeychain: { saveDeviceIdToKeychain(deviceId: $0) }
+        )
+    }
+
+    static func getOrCreateDeviceId(
+        defaults: UserDefaults,
+        readKeychain: () -> KeychainReadResult,
+        saveKeychain: (String) -> Bool
+    ) -> String {
+        let keychainResult = readKeychain()
+        switch keychainResult {
+        case let .found(keychainDeviceId):
             return keychainDeviceId.lowercased()
+        case .interactionNotAllowed:
+            // Device is locked / Keychain unavailable: never delete or overwrite the existing Keychain item.
+            if let legacyId = defaults.string(forKey: legacyDefaultsKey),
+               !legacyId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return legacyId.lowercased()
+            }
+            let fallbackId = UUID().uuidString.lowercased()
+            defaults.set(fallbackId, forKey: legacyDefaultsKey)
+            return fallbackId
+        case .notFound, .error:
+            break
         }
 
         // Migration: Check UserDefaults for existing device ID
-        var deviceId = UserDefaults.standard.string(forKey: legacyDefaultsKey)
-
-        if deviceId == nil || deviceId!.isEmpty {
+        let existingId = defaults.string(forKey: legacyDefaultsKey)
+        let rawDeviceId: String
+        if let existingId, !existingId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            rawDeviceId = existingId
+        } else {
             // Generate new device ID if none exists
-            deviceId = UUID().uuidString
+            rawDeviceId = UUID().uuidString
         }
 
         // Ensure lowercase for consistency
-        deviceId = deviceId!.lowercased()
+        let normalizedId = rawDeviceId.lowercased()
 
-        // Save to Keychain for persistence across reinstalls
-        saveDeviceIdToKeychain(deviceId: deviceId!)
+        // Save to Keychain for persistence across reinstalls; fall back to UserDefaults if Keychain write fails
+        if !saveKeychain(normalizedId) {
+            defaults.set(normalizedId, forKey: legacyDefaultsKey)
+        }
 
-        return deviceId!
+        return normalizedId
     }
 
     /**
-     * Retrieves the device ID from iOS Keychain.
-     *
-     * @return Device ID string or nil if not found
+     * Retrieves the device ID from iOS Keychain, distinguishing not-found from locked/error states.
      */
-    private static func getDeviceIdFromKeychain() -> String? {
+    private static func readDeviceIdFromKeychain() -> KeychainReadResult {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: keychainService,
@@ -67,13 +101,21 @@ class DeviceIdHelper {
         var result: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
 
-        guard status == errSecSuccess,
-              let data = result as? Data,
-              let deviceId = String(data: data, encoding: .utf8) else {
-            return nil
+        switch status {
+        case errSecSuccess:
+            guard let data = result as? Data,
+                  let deviceId = String(data: data, encoding: .utf8),
+                  !deviceId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return .notFound
+            }
+            return .found(deviceId)
+        case errSecItemNotFound:
+            return .notFound
+        case errSecInteractionNotAllowed:
+            return .interactionNotAllowed
+        default:
+            return .error(status)
         }
-
-        return deviceId
     }
 
     /**
@@ -86,10 +128,12 @@ class DeviceIdHelper {
      * - Data stays on this device only (privacy-friendly)
      *
      * @param deviceId The device ID to save
+     * @return true if saved to Keychain, false otherwise
      */
-    private static func saveDeviceIdToKeychain(deviceId: String) {
+    @discardableResult
+    private static func saveDeviceIdToKeychain(deviceId: String) -> Bool {
         guard let data = deviceId.data(using: .utf8) else {
-            return
+            return false
         }
 
         // Delete any existing entry first
@@ -113,8 +157,10 @@ class DeviceIdHelper {
         let status = SecItemAdd(addQuery as CFDictionary, nil)
 
         if status != errSecSuccess {
-            // Log error but don't crash - we'll fall back to UserDefaults on next launch
+            // Log error but don't crash - caller persists fallback UUID to UserDefaults
             print("Failed to save device ID to Keychain: \(status)")
+            return false
         }
+        return true
     }
 }

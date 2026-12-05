@@ -1,3 +1,4 @@
+import Compression
 import Foundation
 import XCTest
 @testable import CapacitorUpdaterPlugin
@@ -118,5 +119,72 @@ final class ZipBundleExtractionTests: XCTestCase {
         let base = root.appendingPathComponent("bundles")
         XCTAssertThrowsError(try makeUpdater().saveDownloaded(sourceZip: zipURL, id: "broken", base: base, notify: false))
         XCTAssertFalse(FileManager.default.fileExists(atPath: base.appendingPathComponent("broken").path))
+    }
+
+    func testSaveDownloadedRejectsEmptyZipAndDirectoryOnlyZip() throws {
+        let emptyZip = try writeZip(TestZipWriter(), name: "empty.zip")
+        let baseEmpty = root.appendingPathComponent("bundles-empty")
+        XCTAssertThrowsError(try makeUpdater().saveDownloaded(sourceZip: emptyZip, id: "empty", base: baseEmpty, notify: false))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: baseEmpty.appendingPathComponent("empty").path))
+
+        var dirOnly = TestZipWriter()
+        dirOnly.addDirectory("assets")
+        let dirZip = try writeZip(dirOnly, name: "dir-only.zip")
+        let baseDir = root.appendingPathComponent("bundles-dir-only")
+        XCTAssertThrowsError(try makeUpdater().saveDownloaded(sourceZip: dirZip, id: "dir-only", base: baseDir, notify: false))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: baseDir.appendingPathComponent("dir-only").path))
+    }
+
+    func testSaveDownloadedEnforcesEntryCountAndUncompressedSizeLimits() throws {
+        var manyWriter = TestZipWriter()
+        for index in 0..<5 {
+            manyWriter.addFile("file-\(index).txt", Data("ok".utf8))
+        }
+        let manyZip = try writeZip(manyWriter, name: "many.zip")
+        let updaterCount = makeUpdater()
+        updaterCount.maxZipEntryCountOverride = 3
+        let baseCount = root.appendingPathComponent("bundles-count")
+        XCTAssertThrowsError(try updaterCount.saveDownloaded(sourceZip: manyZip, id: "too-many", base: baseCount, notify: false))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: baseCount.appendingPathComponent("too-many").path))
+
+        var bigWriter = TestZipWriter()
+        bigWriter.addFile("big.bin", compressibleData(count: 10_000), method: .deflate)
+        let bigZip = try writeZip(bigWriter, name: "big.zip")
+        let updaterSize = makeUpdater()
+        updaterSize.maxZipTotalUncompressedBytesOverride = 4_096
+        let baseSize = root.appendingPathComponent("bundles-size")
+        XCTAssertThrowsError(try updaterSize.saveDownloaded(sourceZip: bigZip, id: "too-big", base: baseSize, notify: false))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: baseSize.appendingPathComponent("too-big").path))
+    }
+
+    func testDecompressBrotliEnforcesPerFileOutputSizeLimit() throws {
+        let plain = Data(repeating: 0x41, count: 65_536)
+        var compressedBuffer = [UInt8](repeating: 0, count: plain.count)
+        let compressedSize = plain.withUnsafeBytes { src -> Int in
+            guard let srcBase = src.bindMemory(to: UInt8.self).baseAddress else {
+                return 0
+            }
+            return compression_encode_buffer(
+                &compressedBuffer,
+                compressedBuffer.count,
+                srcBase,
+                plain.count,
+                nil,
+                COMPRESSION_BROTLI
+            )
+        }
+        XCTAssertGreaterThan(compressedSize, 0)
+        let source = root.appendingPathComponent("bomb.br")
+        let dest = root.appendingPathComponent("bomb.out")
+        try Data(compressedBuffer.prefix(compressedSize)).write(to: source)
+
+        let updater = makeUpdater()
+        updater.maxBrotliDecompressedBytesOverride = 4_096
+        XCTAssertThrowsError(try updater.decompressBrotli(from: source, to: dest, fileName: "bomb.br")) { error in
+            let nsError = error as NSError
+            XCTAssertEqual(nsError.domain, "BrotliDecompressionError")
+            XCTAssertEqual(nsError.code, 2)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dest.path))
     }
 }
