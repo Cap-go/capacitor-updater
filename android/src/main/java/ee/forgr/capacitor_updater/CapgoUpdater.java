@@ -3612,7 +3612,9 @@ public class CapgoUpdater {
                     fallbackNextBundleId != null &&
                     !fallbackNextBundleId.isEmpty() &&
                     (BundleInfo.ID_BUILTIN.equals(fallbackNextBundleId) ||
-                        (!this.isBundleBeingDeleted(fallbackNextBundleId) && this.bundleExists(fallbackNextBundleId)))
+                        (!this.isBundleBeingDeleted(fallbackNextBundleId) &&
+                            this.bundleExists(fallbackNextBundleId) &&
+                            !this.getBundleInfo(fallbackNextBundleId).isErrorStatus()))
                 ) {
                     resolvedNextBundleId = fallbackNextBundleId;
                 } else {
@@ -5541,7 +5543,7 @@ public class CapgoUpdater {
         } else {
             try {
                 String stored = this.prefs.getString(trueId + INFO_SUFFIX, "");
-                if (stored.isEmpty()) {
+                if (stored == null || stored.isEmpty()) {
                     result = new BundleInfo(trueId, null, BundleStatus.PENDING, "", "");
                 } else {
                     result = BundleInfo.fromJSON(stored);

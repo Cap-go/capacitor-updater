@@ -384,6 +384,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         final int generation;
         boolean guardArmed;
         boolean awaitingPageStart;
+        boolean pageStartDisarmScheduled;
         final StagedTransition stageOwner;
 
         ReadyPageState(final String bundlePath, final int generation, final boolean guardArmed) {
@@ -515,6 +516,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private volatile boolean previewTransitionLoaderRequested = false;
     private WebViewListener webViewStatsListener;
     private WebViewListener webViewRenderProcessGoneListener;
+    private WebViewListener pageTransitionListener;
     private Object readyGenerationScriptHandler;
     private Object webViewStatsScriptHandler;
     private Timer periodicCheckTimer;
@@ -594,6 +596,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
     }
 
     // Play Store In-App Updates
+    private final Object appUpdateFlowLock = new Object();
     private AppUpdateManager appUpdateManager;
     private PluginCall pendingAppUpdateCall;
     private volatile AppUpdateInfo cachedAppUpdateInfo;
@@ -1199,14 +1202,14 @@ public class CapacitorUpdaterPlugin extends Plugin {
             return;
         }
         this.pageTransitionListenerInstalled = true;
-        this.bridge.addWebViewListener(
-            new WebViewListener() {
-                @Override
-                public void onPageStarted(final android.webkit.WebView view) {
-                    CapacitorUpdaterPlugin.this.finishPageTransition();
-                }
+        this.pageTransitionListener = new WebViewListener() {
+            @Override
+            public void onPageStarted(final android.webkit.WebView view) {
+                CapacitorUpdaterPlugin.this.handleWebViewPageStarted(view);
+                CapacitorUpdaterPlugin.this.finishPageTransition();
             }
-        );
+        };
+        this.bridge.addWebViewListener(this.pageTransitionListener);
     }
 
     /**
@@ -5006,6 +5009,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                             capturedStageOwner != null &&
                             this.transitionStillOwnsCurrentStageLocked(capturedStageOwner)
                         ) {
+                            capturedStageOwner.failed = false;
                             stageCommitAction = this.consumeTransitionOnCommitLocked(capturedStageOwner);
                         }
                     } else if (
@@ -6341,6 +6345,77 @@ public class CapacitorUpdaterPlugin extends Plugin {
         return true;
     }
 
+    private boolean finishPreviewExitOnStageCommit(final String stagedPath, final long previewSelectionsAtStart, final Runnable finish) {
+        synchronized (this.previewSelectionLock) {
+            if (this.previewSelections.get() != previewSelectionsAtStart) {
+                return false;
+            }
+            if (stagedPath != null) {
+                final ReadyPageState livePage;
+                synchronized (this.readyGuardLock) {
+                    livePage = this.liveReadyPage;
+                }
+                if (livePage != null && !stagedPath.equals(livePage.bundlePath)) {
+                    return false;
+                }
+            }
+            finish.run();
+            return true;
+        }
+    }
+
+    private StagedTransition attachPreviewExitFinalization(
+        final Long stagedSequence,
+        final String stagedPath,
+        final long previewSelectionsAtStart,
+        final Runnable runFinalizeOnce
+    ) {
+        if (stagedSequence == null) {
+            return null;
+        }
+        final StagedTransition exitTransition;
+        synchronized (this) {
+            exitTransition = this.findStagedTransitionByTokenLocked(stagedSequence);
+        }
+        this.attachTransitionLifecycleCallbacks(
+            exitTransition,
+            null,
+            () -> this.finishPreviewExitOnStageCommit(stagedPath, previewSelectionsAtStart, runFinalizeOnce),
+            null
+        );
+        return exitTransition;
+    }
+
+    private boolean isPreviewExitCarriedBySameStage(
+        final long stagedSequence,
+        final StagedTransition exitTransition,
+        final boolean rolledBack,
+        final AtomicBoolean exitFinalized
+    ) {
+        if (rolledBack) {
+            return false;
+        }
+        if (exitFinalized.get()) {
+            return true;
+        }
+        synchronized (this) {
+            if (this.reloadRetiredByDifferentStage.get() || this.bundleStagingSequence != stagedSequence || exitTransition == null) {
+                return false;
+            }
+            if (exitTransition.committed) {
+                return true;
+            }
+            if (this.activeStagedTransition != exitTransition) {
+                return false;
+            }
+            synchronized (this.bundleDispatchLock) {
+                synchronized (this.readyGuardLock) {
+                    return this.hasActiveSameStageReloadLocked(exitTransition) || exitTransition.dispatched;
+                }
+            }
+        }
+    }
+
     private boolean leavePreviewSessionForIncomingPreviewLink() {
         this.showPreviewTransitionLoader("incoming-preview-deeplink");
         final BundleInfo previewFallbackBundle = this.resolvePreviewFallbackBundle("incoming preview deeplink");
@@ -6385,12 +6460,22 @@ public class CapacitorUpdaterPlugin extends Plugin {
             // The page a newer load must show to carry this exit: the fallback staged, not whatever the
             // current bundle preference reads by then.
             final String stagedPath = stagedPathOut[0];
+            final AtomicBoolean exitFinalized = new AtomicBoolean(false);
+            final Runnable runFinalizeOnce = () -> {
+                if (exitFinalized.compareAndSet(false, true)) {
+                    this.endPreviewSession(true);
+                }
+            };
+            final StagedTransition exitTransition = this.attachPreviewExitFinalization(
+                stagedSequence,
+                stagedPath,
+                previewSelectionsAtStart,
+                runFinalizeOnce
+            );
 
             if (!this.reloadWithoutWaitingForAppReadyForUntrackedStage(stagedSequence)) {
                 if (this.lastReloadWasSuperseded()) {
-                    final boolean adopted = this.finishPreviewExit(stagedPath, previewSelectionsAtStart, () ->
-                        this.endPreviewSession(true)
-                    );
+                    final boolean adopted = this.finishPreviewExit(stagedPath, previewSelectionsAtStart, runFinalizeOnce);
                     if (adopted) {
                         this.clearPendingUntrackedRollback(stagedSequence);
                     } else {
@@ -6400,17 +6485,21 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     return true;
                 }
                 if (this.lastDispatchSkippedSuperseded.get()) {
-                    this.finishSupersededUntrackedStage(stagedSequence);
+                    final boolean rolledBack = this.finishSupersededUntrackedStage(stagedSequence);
+                    if (this.isPreviewExitCarriedBySameStage(stagedSequence, exitTransition, rolledBack, exitFinalized)) {
+                        didReload = true;
+                        return true;
+                    }
                 } else {
                     this.restoreUntrackedStagingFailure(stagedSequence, () -> this.implementation.restoreResetState(previousState));
                 }
                 return false;
             }
-            this.clearPendingUntrackedRollback(stagedSequence);
-            didReload = true;
             // Unless a newer request loaded another bundle or selected a preview: then leave its preview and
             // session state as they are.
-            this.finishPreviewExit(stagedPath, previewSelectionsAtStart, () -> this.endPreviewSession(true));
+            this.finishPreviewExit(stagedPath, previewSelectionsAtStart, runFinalizeOnce);
+            this.clearPendingUntrackedRollback(stagedSequence);
+            didReload = true;
             return true;
         } finally {
             this.clearIncomingPreviewTransition();
@@ -6531,16 +6620,28 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 alsoOnFinish.run();
             }
         };
+        final AtomicBoolean exitFinalized = new AtomicBoolean(false);
+        final Runnable runFinalizeOnce = () -> {
+            if (exitFinalized.compareAndSet(false, true)) {
+                finalizeExit.run();
+            }
+        };
+        final StagedTransition exitTransition = this.attachPreviewExitFinalization(
+            stagedSequence,
+            stagedPath,
+            previewSelectionsAtStart,
+            runFinalizeOnce
+        );
         if (stagedSequence != null && this.reloadWithoutWaitingForAppReadyForUntrackedStage(stagedSequence)) {
-            this.clearPendingUntrackedRollback(stagedSequence);
             // Unless a newer request loaded another bundle or selected a preview: then no reset to
             // finalize and no session to end. The session ends under the same lock as the check.
-            this.finishPreviewExit(stagedPath, previewSelectionsAtStart, finalizeExit);
+            this.finishPreviewExit(stagedPath, previewSelectionsAtStart, runFinalizeOnce);
+            this.clearPendingUntrackedRollback(stagedSequence);
             return true;
         }
         if (stagedSequence != null) {
             if (this.lastReloadWasSuperseded()) {
-                final boolean adopted = this.finishPreviewExit(stagedPath, previewSelectionsAtStart, finalizeExit);
+                final boolean adopted = this.finishPreviewExit(stagedPath, previewSelectionsAtStart, runFinalizeOnce);
                 if (adopted) {
                     this.clearPendingUntrackedRollback(stagedSequence);
                 } else {
@@ -6549,7 +6650,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 return true;
             }
             if (this.lastDispatchSkippedSuperseded.get()) {
-                this.finishSupersededUntrackedStage(stagedSequence);
+                final boolean rolledBack = this.finishSupersededUntrackedStage(stagedSequence);
+                if (this.isPreviewExitCarriedBySameStage(stagedSequence, exitTransition, rolledBack, exitFinalized)) {
+                    return true;
+                }
             } else {
                 this.restoreUntrackedStagingFailure(stagedSequence, () -> this.implementation.restoreResetState(previousState));
             }
@@ -7953,33 +8057,42 @@ public class CapacitorUpdaterPlugin extends Plugin {
     ) {
         final Runnable commitAction;
         synchronized (this) {
-            final StagedTransition active = this.activeStagedTransition;
-            if (active == null) {
-                return;
-            }
-            synchronized (this.readyGuardLock) {
-                if (!active.dispatched) {
-                    return;
-                }
-                if (hasGeneration) {
-                    if (active.dispatchedGeneration != acceptedGeneration) {
-                        return;
-                    }
-                } else if (guardWasArmed || !active.navigationCommitted) {
-                    return;
-                }
-            }
-            active.committed = true;
-            active.failed = false;
-            active.deferredCommitOnRegainOwnership = false;
-            active.rollbackPendingOnNextFailure = false;
-            this.activeStagedTransition = null;
-            commitAction = this.consumeTransitionOnCommitLocked(active);
-            this.discardPredecessorChainLocked(active);
+            commitAction = this.commitActiveStagedTransitionOnReadyLocked(guardWasArmed, hasGeneration, acceptedGeneration);
         }
         if (commitAction != null) {
             commitAction.run();
         }
+    }
+
+    private Runnable commitActiveStagedTransitionOnReadyLocked(
+        final boolean guardWasArmed,
+        final boolean hasGeneration,
+        final int acceptedGeneration
+    ) {
+        final StagedTransition active = this.activeStagedTransition;
+        if (active == null) {
+            return null;
+        }
+        synchronized (this.readyGuardLock) {
+            if (!active.dispatched) {
+                return null;
+            }
+            if (hasGeneration) {
+                if (active.dispatchedGeneration != acceptedGeneration) {
+                    return null;
+                }
+            } else if (guardWasArmed || !active.navigationCommitted) {
+                return null;
+            }
+        }
+        active.committed = true;
+        active.failed = false;
+        active.deferredCommitOnRegainOwnership = false;
+        active.rollbackPendingOnNextFailure = false;
+        this.activeStagedTransition = null;
+        final Runnable commitAction = this.consumeTransitionOnCommitLocked(active);
+        this.discardPredecessorChainLocked(active);
+        return commitAction;
     }
 
     private boolean hasActiveSameStageReloadLocked(final StagedTransition transition) {
@@ -8365,11 +8478,26 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
         if (restored != null && restored.deferredCommitOnRegainOwnership && !restored.failed) {
             restored.deferredCommitOnRegainOwnership = false;
-            restored.committed = true;
+            final String expectedPath = oldestFailed.previousState != null ? oldestFailed.previousState.currentBundlePath : null;
+            final String actualPath = this.implementation != null ? this.implementation.getCurrentBundlePath() : null;
+            final String normalizedExpected = expectedPath == null || expectedPath.trim().isEmpty() ? "public" : expectedPath;
+            final String normalizedActual = actualPath == null || actualPath.trim().isEmpty() ? "public" : actualPath;
+            final boolean restoredMatchesExpected = oldestFailed.previousState == null || normalizedExpected.equals(normalizedActual);
             this.activeStagedTransition = null;
-            final Runnable restoredSideEffects = this.consumeTransitionOnCommitLocked(restored);
-            if (restoredSideEffects != null) {
-                rollbackCallbacks.add(restoredSideEffects);
+            if (restoredMatchesExpected) {
+                restored.committed = true;
+                final Runnable restoredSideEffects = this.consumeTransitionOnCommitLocked(restored);
+                if (restoredSideEffects != null) {
+                    rollbackCallbacks.add(restoredSideEffects);
+                }
+            } else {
+                // Rollback substituted builtin because the deferred preview's files are no longer available:
+                // do not apply its preview metadata/mode; instead release its pending fallback claim.
+                restored.failed = true;
+                final Runnable restoredRollback = this.consumeTransitionOnRollbackLocked(restored);
+                if (restoredRollback != null) {
+                    rollbackCallbacks.add(restoredRollback);
+                }
             }
             this.discardPredecessorChainLocked(restored);
         }
@@ -8817,7 +8945,12 @@ public class CapacitorUpdaterPlugin extends Plugin {
             // and disarms the guard via bridge.execute() on Capacitor's FIFO CapacitorPlugins thread so
             // any untagged notifyAppReady() already queued by the outgoing page runs first and is rejected.
             livePage = this.liveReadyPage;
-            unstampedGeneration = livePage != null && livePage.awaitingPageStart ? livePage.generation : -1;
+            if (livePage != null && livePage.awaitingPageStart && !livePage.pageStartDisarmScheduled) {
+                livePage.pageStartDisarmScheduled = true;
+                unstampedGeneration = livePage.generation;
+            } else {
+                unstampedGeneration = -1;
+            }
         }
         if (unstampedGeneration >= 0) {
             final Runnable disarmOnPluginQueue = () -> {
@@ -8854,64 +8987,82 @@ public class CapacitorUpdaterPlugin extends Plugin {
     }
 
     @PluginMethod
-    public synchronized void notifyAppReady(final PluginCall call) {
+    public void notifyAppReady(final PluginCall call) {
         ensureBridgeSet();
         try {
-            final boolean guardWasArmed;
+            final BundleInfo bundle;
+            final Runnable commitAction;
+            final boolean shouldReleaseSemaphore;
             final boolean hasGeneration;
             final int acceptedGeneration;
-            synchronized (this.readyGuardLock) {
-                guardWasArmed = this.readyGuardArmed;
-                final JSObject data = call.getData();
-                hasGeneration = data != null && data.has("loadGeneration");
-                acceptedGeneration = hasGeneration ? data.optInt("loadGeneration", -1) : -1;
-                if (!shouldAcceptReadyCall(guardWasArmed, this.readyGeneration, hasGeneration, acceptedGeneration)) {
-                    logger.info("Ignoring notifyAppReady from a page that is no longer current");
-                    final BundleInfo current = this.implementation.getCurrentBundle();
-                    final JSObject ignored = new JSObject();
-                    if (current != null) {
-                        ignored.put("bundle", InternalUtils.mapToJSObject(current.toJSONMap()));
+            synchronized (this) {
+                final boolean guardWasArmed;
+                synchronized (this.readyGuardLock) {
+                    guardWasArmed = this.readyGuardArmed;
+                    final JSObject data = call.getData();
+                    hasGeneration = data != null && data.has("loadGeneration");
+                    acceptedGeneration = hasGeneration ? data.optInt("loadGeneration", -1) : -1;
+                    if (!shouldAcceptReadyCall(guardWasArmed, this.readyGeneration, hasGeneration, acceptedGeneration)) {
+                        logger.info("Ignoring notifyAppReady from a page that is no longer current");
+                        final BundleInfo current = this.implementation.getCurrentBundle();
+                        final JSObject ignored = new JSObject();
+                        if (current != null) {
+                            ignored.put("bundle", InternalUtils.mapToJSObject(current.toJSONMap()));
+                        }
+                        call.resolve(ignored);
+                        return;
                     }
-                    call.resolve(ignored);
-                    return;
+                }
+                bundle = this.implementation.getCurrentBundle();
+                final ReadyPageState livePage;
+                synchronized (this.readyGuardLock) {
+                    livePage = this.liveReadyPage;
+                    this.readyReportedPage = livePage;
+                }
+                final int reportedGeneration = hasGeneration ? acceptedGeneration : this.readyGeneration;
+                if (
+                    livePage != null &&
+                    livePage.generation == reportedGeneration &&
+                    !livePage.bundlePath.equals(this.implementation.getCurrentBundlePath())
+                ) {
+                    // The reporting page is the live one, and it shows another bundle than the selected one:
+                    // the selected bundle's page never loaded (its reload failed before loading, or still
+                    // waits), so it is not marked successful. Its own page reports once it loads. A newer
+                    // page whose dispatch has not recorded it yet carries a newer generation.
+                    // The pending readiness wait belongs to the selected bundle's reload either way: it is
+                    // not released here, so that reload does not report ready before its page does. A reload
+                    // that fails before loading retires its own wait.
+                    logger.info("notifyAppReady from a page that does not show the selected bundle " + bundle.getId() + "; not marking it");
+                    commitAction = null;
+                    shouldReleaseSemaphore = false;
+                } else {
+                    this.implementation.setSuccess(bundle, this.autoDeletePrevious);
+                    commitAction = this.commitActiveStagedTransitionOnReadyLocked(guardWasArmed, hasGeneration, acceptedGeneration);
+                    this.reportAppLaunchReady(bundle);
+                    logger.info("Current bundle loaded successfully. ['notifyAppReady()' was called] " + bundle);
+                    shouldReleaseSemaphore = true;
                 }
             }
-            final BundleInfo bundle = this.implementation.getCurrentBundle();
-            final ReadyPageState livePage;
-            synchronized (this.readyGuardLock) {
-                livePage = this.liveReadyPage;
-                this.readyReportedPage = livePage;
+            // Run staged-transition side effects outside synchronized (this) so preview-exit finalization
+            // can acquire previewSelectionLock without violating previewSelectionLock -> this lock order,
+            // and before releasing semaphoreReady so waiting reloads observe finalized session state.
+            if (commitAction != null) {
+                commitAction.run();
             }
-            final int reportedGeneration = hasGeneration ? acceptedGeneration : this.readyGeneration;
-            if (
-                livePage != null &&
-                livePage.generation == reportedGeneration &&
-                !livePage.bundlePath.equals(this.implementation.getCurrentBundlePath())
-            ) {
-                // The reporting page is the live one, and it shows another bundle than the selected one:
-                // the selected bundle's page never loaded (its reload failed before loading, or still
-                // waits), so it is not marked successful. Its own page reports once it loads. A newer
-                // page whose dispatch has not recorded it yet carries a newer generation.
-                // The pending readiness wait belongs to the selected bundle's reload either way: it is
-                // not released here, so that reload does not report ready before its page does. A reload
-                // that fails before loading retires its own wait.
-                logger.info("notifyAppReady from a page that does not show the selected bundle " + bundle.getId() + "; not marking it");
-            } else {
-                this.implementation.setSuccess(bundle, this.autoDeletePrevious);
-                this.commitActiveStagedTransitionOnReady(guardWasArmed, hasGeneration, acceptedGeneration);
-                this.reportAppLaunchReady(bundle);
-                logger.info("Current bundle loaded successfully. ['notifyAppReady()' was called] " + bundle);
-                if (this.semaphoreReady.getRegisteredParties() > 0) {
-                    // The phase semaphoreDown releases below: its completions name this page's bundle.
-                    this.acknowledgedReadyPhase = this.semaphoreReady.getPhase();
-                    // Read back after setSuccess: the bundle as committed (SUCCESS), kept by its id even
-                    // if another bundle is selected before a completion emits it.
-                    final BundleInfo committed = this.implementation.getBundleInfo(bundle.getId());
-                    this.acknowledgedReadyBundle = committed != null ? committed : bundle;
+            if (shouldReleaseSemaphore) {
+                synchronized (this) {
+                    if (this.semaphoreReady.getRegisteredParties() > 0) {
+                        // The phase semaphoreDown releases below: its completions name this page's bundle.
+                        this.acknowledgedReadyPhase = this.semaphoreReady.getPhase();
+                        // Read back after setSuccess: the bundle as committed (SUCCESS), kept by its id even
+                        // if another bundle is selected before a completion emits it.
+                        final BundleInfo committed = this.implementation.getBundleInfo(bundle.getId());
+                        this.acknowledgedReadyBundle = committed != null ? committed : bundle;
+                    }
+                    logger.info("semaphoreReady countDown");
+                    this.semaphoreDown(hasGeneration, acceptedGeneration);
+                    logger.info("semaphoreReady countDown done");
                 }
-                logger.info("semaphoreReady countDown");
-                this.semaphoreDown(hasGeneration, acceptedGeneration);
-                logger.info("semaphoreReady countDown done");
             }
             this.clearIncomingPreviewTransition();
             this.hidePreviewTransitionLoader("notify-app-ready");
@@ -11041,16 +11192,23 @@ public class CapacitorUpdaterPlugin extends Plugin {
     }
 
     private void unregisterFlexibleInstallListener(final AppUpdateManager manager) {
-        final AppUpdateManager targetManager = manager != null ? manager : this.appUpdateManager;
-        if (this.installStateUpdatedListener != null && targetManager != null) {
+        final InstallStateUpdatedListener listenerToUnregister;
+        final AppUpdateManager targetManager;
+        synchronized (this.appUpdateFlowLock) {
+            targetManager = manager != null ? manager : this.appUpdateManager;
+            listenerToUnregister = this.installStateUpdatedListener;
+            if (listenerToUnregister != null && targetManager != null) {
+                this.installStateUpdatedListener = null;
+            }
+        }
+        if (listenerToUnregister != null && targetManager != null) {
             try {
-                targetManager.unregisterListener(this.installStateUpdatedListener);
+                targetManager.unregisterListener(listenerToUnregister);
             } catch (final Exception e) {
                 if (logger != null) {
                     logger.error("Failed to unregister install state listener: " + e.getMessage());
                 }
             }
-            this.installStateUpdatedListener = null;
         }
     }
 
@@ -11204,14 +11362,19 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 return;
             }
 
-            if (pendingAppUpdateCall != null) {
-                call.reject("An app update flow is already in progress");
-                return;
+            synchronized (this.appUpdateFlowLock) {
+                if (this.destroyed) {
+                    call.reject("Activity destroyed");
+                    return;
+                }
+                if (this.pendingAppUpdateCall != null) {
+                    call.reject("An app update flow is already in progress");
+                    return;
+                }
+                call.setKeepAlive(true);
+                this.pendingAppUpdateCall = call;
+                callRegistered = true;
             }
-
-            call.setKeepAlive(true);
-            pendingAppUpdateCall = call;
-            callRegistered = true;
 
             AppUpdateManager manager = getAppUpdateManager();
             final boolean started = manager.startUpdateFlowForResult(
@@ -11220,22 +11383,43 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 AppUpdateOptions.newBuilder(AppUpdateType.IMMEDIATE).build(),
                 APP_UPDATE_REQUEST_CODE
             );
-            if (!started) {
-                pendingAppUpdateCall = null;
+            boolean destroyedWhileStarting = false;
+            boolean stillOwned = false;
+            synchronized (this.appUpdateFlowLock) {
+                stillOwned = this.pendingAppUpdateCall == call;
+                destroyedWhileStarting = this.destroyed;
+                if (stillOwned && (destroyedWhileStarting || !started)) {
+                    this.pendingAppUpdateCall = null;
+                }
+            }
+            if (destroyedWhileStarting) {
+                if (stillOwned) {
+                    call.setKeepAlive(false);
+                    call.reject("Activity destroyed while app update flow was in progress");
+                }
+                return;
+            }
+            if (!started && stillOwned) {
                 call.setKeepAlive(false);
                 JSObject result = new JSObject();
                 result.put("code", RESULT_FAILED);
                 call.resolve(result);
             }
         } catch (Exception e) {
-            if (callRegistered && pendingAppUpdateCall == call) {
-                pendingAppUpdateCall = null;
+            final boolean stillOwned;
+            synchronized (this.appUpdateFlowLock) {
+                stillOwned = callRegistered && this.pendingAppUpdateCall == call;
+                if (stillOwned) {
+                    this.pendingAppUpdateCall = null;
+                }
             }
-            call.setKeepAlive(false);
-            logger.error("Failed to start immediate update: " + e.getMessage());
-            JSObject result = new JSObject();
-            result.put("code", RESULT_FAILED);
-            call.resolve(result);
+            if (!callRegistered || stillOwned) {
+                call.setKeepAlive(false);
+                logger.error("Failed to start immediate update: " + e.getMessage());
+                JSObject result = new JSObject();
+                result.put("code", RESULT_FAILED);
+                call.resolve(result);
+            }
         }
     }
 
@@ -11275,62 +11459,100 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 return;
             }
 
-            if (pendingAppUpdateCall != null) {
-                call.reject("An app update flow is already in progress");
-                return;
-            }
-
-            // Register listener for flexible update state changes
-            manager = getAppUpdateManager();
-
-            // Remove any existing listener
-            if (installStateUpdatedListener != null) {
-                manager.unregisterListener(installStateUpdatedListener);
-                installStateUpdatedListener = null;
-            }
-
-            installStateUpdatedListener = (state) -> {
-                JSObject eventData = new JSObject();
-                eventData.put("installStatus", state.installStatus());
-
-                if (state.installStatus() == InstallStatus.DOWNLOADING) {
-                    eventData.put("bytesDownloaded", state.bytesDownloaded());
-                    eventData.put("totalBytesToDownload", state.totalBytesToDownload());
+            synchronized (this.appUpdateFlowLock) {
+                if (this.destroyed) {
+                    call.reject("Activity destroyed");
+                    return;
                 }
+                if (this.pendingAppUpdateCall != null) {
+                    call.reject("An app update flow is already in progress");
+                    return;
+                }
+                call.setKeepAlive(true);
+                this.pendingAppUpdateCall = call;
+                callRegistered = true;
+            }
 
-                notifyListeners("onFlexibleUpdateStateChange", eventData, false);
-            };
-
-            manager.registerListener(installStateUpdatedListener);
-
-            call.setKeepAlive(true);
-            pendingAppUpdateCall = call;
-            callRegistered = true;
-
+            // Do not detach an existing accepted download's listener until Play accepts the new flow.
+            manager = getAppUpdateManager();
             final boolean started = manager.startUpdateFlowForResult(
                 updateInfo,
                 activity,
                 AppUpdateOptions.newBuilder(AppUpdateType.FLEXIBLE).build(),
                 APP_UPDATE_REQUEST_CODE
             );
-            if (!started) {
-                pendingAppUpdateCall = null;
+
+            final boolean destroyedWhileStarting;
+            final boolean stillOwned;
+            InstallStateUpdatedListener previousListener = null;
+            InstallStateUpdatedListener newListener = null;
+            synchronized (this.appUpdateFlowLock) {
+                destroyedWhileStarting = this.destroyed;
+                stillOwned = this.pendingAppUpdateCall == call;
+                if (destroyedWhileStarting) {
+                    if (stillOwned) {
+                        this.pendingAppUpdateCall = null;
+                    }
+                    previousListener = this.installStateUpdatedListener;
+                    this.installStateUpdatedListener = null;
+                } else if (!started) {
+                    if (stillOwned) {
+                        this.pendingAppUpdateCall = null;
+                    }
+                } else {
+                    previousListener = this.installStateUpdatedListener;
+                    newListener = (state) -> {
+                        JSObject eventData = new JSObject();
+                        eventData.put("installStatus", state.installStatus());
+
+                        if (state.installStatus() == InstallStatus.DOWNLOADING) {
+                            eventData.put("bytesDownloaded", state.bytesDownloaded());
+                            eventData.put("totalBytesToDownload", state.totalBytesToDownload());
+                        }
+
+                        notifyListeners("onFlexibleUpdateStateChange", eventData, false);
+                    };
+                    manager.registerListener(newListener);
+                    this.installStateUpdatedListener = newListener;
+                }
+            }
+            if (previousListener != null) {
+                try {
+                    manager.unregisterListener(previousListener);
+                } catch (final Exception e) {
+                    if (logger != null) {
+                        logger.error("Failed to unregister previous install state listener: " + e.getMessage());
+                    }
+                }
+            }
+            if (destroyedWhileStarting) {
+                if (stillOwned) {
+                    call.setKeepAlive(false);
+                    call.reject("Activity destroyed while app update flow was in progress");
+                }
+                return;
+            }
+            if (!started && stillOwned) {
                 call.setKeepAlive(false);
-                unregisterFlexibleInstallListener(manager);
                 JSObject result = new JSObject();
                 result.put("code", RESULT_FAILED);
                 call.resolve(result);
             }
         } catch (Exception e) {
-            if (callRegistered && pendingAppUpdateCall == call) {
-                pendingAppUpdateCall = null;
+            final boolean stillOwned;
+            synchronized (this.appUpdateFlowLock) {
+                stillOwned = callRegistered && this.pendingAppUpdateCall == call;
+                if (stillOwned) {
+                    this.pendingAppUpdateCall = null;
+                }
             }
-            call.setKeepAlive(false);
-            unregisterFlexibleInstallListener(manager);
-            logger.error("Failed to start flexible update: " + e.getMessage());
-            JSObject result = new JSObject();
-            result.put("code", RESULT_FAILED);
-            call.resolve(result);
+            if (!callRegistered || stillOwned) {
+                call.setKeepAlive(false);
+                logger.error("Failed to start flexible update: " + e.getMessage());
+                JSObject result = new JSObject();
+                result.put("code", RESULT_FAILED);
+                call.resolve(result);
+            }
         }
     }
 
@@ -11359,11 +11581,14 @@ public class CapacitorUpdaterPlugin extends Plugin {
         super.handleOnActivityResult(requestCode, resultCode, data);
 
         if (requestCode == APP_UPDATE_REQUEST_CODE) {
-            PluginCall savedCall = pendingAppUpdateCall;
+            final PluginCall savedCall;
+            synchronized (this.appUpdateFlowLock) {
+                savedCall = this.pendingAppUpdateCall;
+                this.pendingAppUpdateCall = null;
+            }
             if (savedCall == null) {
                 return;
             }
-            pendingAppUpdateCall = null;
 
             JSObject result = new JSObject();
             if (resultCode == Activity.RESULT_OK) {
@@ -11380,12 +11605,17 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     @Override
     protected void handleOnDestroy() {
-        unregisterFlexibleInstallListener(this.appUpdateManager);
         handleOnDestroyInternal();
     }
 
     private void handleOnDestroyInternal() {
-        this.destroyed = true;
+        final PluginCall savedCall;
+        synchronized (this.appUpdateFlowLock) {
+            this.destroyed = true;
+            savedCall = this.pendingAppUpdateCall;
+            this.pendingAppUpdateCall = null;
+        }
+        unregisterFlexibleInstallListener(this.appUpdateManager);
         synchronized (INSTANCE_LOADED_LOCK) {
             instanceLoaded = false;
         }
@@ -11402,8 +11632,6 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
 
         try {
-            final PluginCall savedCall = this.pendingAppUpdateCall;
-            this.pendingAppUpdateCall = null;
             if (savedCall != null) {
                 savedCall.setKeepAlive(false);
                 savedCall.reject("Activity destroyed while app update flow was in progress");
@@ -11497,6 +11725,18 @@ public class CapacitorUpdaterPlugin extends Plugin {
         } catch (Exception e) {
             if (logger != null) {
                 logger.error("Failed to remove WebView stats script handler: " + e.getMessage());
+            }
+        }
+
+        try {
+            if (pageTransitionListener != null && bridge != null) {
+                bridge.removeWebViewListener(pageTransitionListener);
+                pageTransitionListener = null;
+                pageTransitionListenerInstalled = false;
+            }
+        } catch (Exception e) {
+            if (logger != null) {
+                logger.error("Failed to remove page transition listener: " + e.getMessage());
             }
         }
 

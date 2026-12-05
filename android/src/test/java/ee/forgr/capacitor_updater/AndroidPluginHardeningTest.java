@@ -509,25 +509,96 @@ public class AndroidPluginHardeningTest {
             verify(manager, never()).registerListener(any());
             assertSame(activeListener, getField(plugin, "installStateUpdatedListener"));
 
-            // Clear pending call, now simulate startUpdateFlowForResult returning false
+            // Clear pending call (simulating an accepted flexible download whose listener is still active),
+            // then simulate a second startFlexibleUpdate whose startUpdateFlowForResult returns false.
             setField(plugin, "pendingAppUpdateCall", null);
-            when(manager.startUpdateFlowForResult(eq(info), any(Activity.class), any(AppUpdateOptions.class), anyInt())).thenReturn(false);
+            when(
+                manager.startUpdateFlowForResult(
+                    eq(info),
+                    eq(plugin.testActivity),
+                    any(AppUpdateOptions.class),
+                    eq(CapacitorUpdaterPlugin.APP_UPDATE_REQUEST_CODE)
+                )
+            ).thenReturn(false);
             final PluginCall failingCall = mock(PluginCall.class);
             plugin.startFlexibleUpdate(failingCall);
 
+            final ArgumentCaptor<AppUpdateOptions> optionsCaptor = ArgumentCaptor.forClass(AppUpdateOptions.class);
+            verify(manager, times(1)).startUpdateFlowForResult(
+                eq(info),
+                eq(plugin.testActivity),
+                optionsCaptor.capture(),
+                eq(CapacitorUpdaterPlugin.APP_UPDATE_REQUEST_CODE)
+            );
+            assertEquals(AppUpdateType.FLEXIBLE, optionsCaptor.getValue().appUpdateType());
             verify(failingCall).setKeepAlive(false);
+            // A refused second flexible start must NOT detach the listener for the accepted download.
+            verify(manager, never()).unregisterListener(any());
+            verify(manager, never()).registerListener(any());
+            assertSame(activeListener, getField(plugin, "installStateUpdatedListener"));
+            assertNull(getField(plugin, "pendingAppUpdateCall"));
+            ArgumentCaptor<JSObject> res = ArgumentCaptor.forClass(JSObject.class);
+            verify(failingCall).resolve(res.capture());
+            assertEquals(2, res.getValue().getInt("code"));
+
+            // Throwing from startUpdateFlowForResult must also preserve activeListener.
+            when(
+                manager.startUpdateFlowForResult(
+                    eq(info),
+                    eq(plugin.testActivity),
+                    any(AppUpdateOptions.class),
+                    eq(CapacitorUpdaterPlugin.APP_UPDATE_REQUEST_CODE)
+                )
+            ).thenThrow(new RuntimeException("Play Core error"));
+            final PluginCall throwingCall = mock(PluginCall.class);
+            plugin.startFlexibleUpdate(throwingCall);
+            verify(throwingCall).setKeepAlive(false);
+            verify(manager, never()).unregisterListener(any());
+            verify(manager, never()).registerListener(any());
+            assertSame(activeListener, getField(plugin, "installStateUpdatedListener"));
+            assertNull(getField(plugin, "pendingAppUpdateCall"));
+
+            // When Play accepts the new start, swap in the replacement listener and unregister the old one.
+            when(
+                manager.startUpdateFlowForResult(
+                    eq(info),
+                    eq(plugin.testActivity),
+                    any(AppUpdateOptions.class),
+                    eq(CapacitorUpdaterPlugin.APP_UPDATE_REQUEST_CODE)
+                )
+            ).thenReturn(true);
+            final PluginCall acceptedCall = mock(PluginCall.class);
+            plugin.startFlexibleUpdate(acceptedCall);
             final ArgumentCaptor<InstallStateUpdatedListener> registeredCaptor = ArgumentCaptor.forClass(InstallStateUpdatedListener.class);
             verify(manager, times(1)).registerListener(registeredCaptor.capture());
             final InstallStateUpdatedListener replacementListener = registeredCaptor.getValue();
             assertNotNull(replacementListener);
             assertNotSame(activeListener, replacementListener);
             verify(manager, times(1)).unregisterListener(activeListener);
+            assertSame(replacementListener, getField(plugin, "installStateUpdatedListener"));
+            assertSame(acceptedCall, getField(plugin, "pendingAppUpdateCall"));
+
+            // If destroy runs mid-start (while startUpdateFlowForResult executes), no listener or pending call remains.
+            setField(plugin, "pendingAppUpdateCall", null);
+            final PluginCall midDestroyCall = mock(PluginCall.class);
+            when(
+                manager.startUpdateFlowForResult(
+                    eq(info),
+                    eq(plugin.testActivity),
+                    any(AppUpdateOptions.class),
+                    eq(CapacitorUpdaterPlugin.APP_UPDATE_REQUEST_CODE)
+                )
+            ).thenAnswer((inv) -> {
+                plugin.handleOnDestroy();
+                return true;
+            });
+            plugin.startFlexibleUpdate(midDestroyCall);
+            verify(midDestroyCall, times(1)).reject("Activity destroyed while app update flow was in progress");
+            verify(midDestroyCall, never()).resolve(any(JSObject.class));
+            verify(manager, times(1)).registerListener(any());
             verify(manager, times(1)).unregisterListener(replacementListener);
             assertNull(getField(plugin, "pendingAppUpdateCall"));
             assertNull(getField(plugin, "installStateUpdatedListener"));
-            ArgumentCaptor<JSObject> res = ArgumentCaptor.forClass(JSObject.class);
-            verify(failingCall).resolve(res.capture());
-            assertEquals(2, res.getValue().getInt("code"));
         }
     }
 
@@ -6466,12 +6537,31 @@ public class AndroidPluginHardeningTest {
                     }
                 }
             );
-            // Newer normal stage B stages above A2 before A2 calls commitStagedTransition(A2).
-            final Object transitionB2 = stageTracked.invoke(
-                plugin,
-                false,
-                (java.util.function.BooleanSupplier) () -> updater.set("preview-b")
-            );
+            // Dispatch Preview A2 via reloadWithoutWaitingForAppReady(A2): host and load preview-a, then
+            // stage B2 right after loadUrl finishes (before A2 can commit). A2's subsequent commitStagedTransition
+            // must defer until B2 fails and restores A2.
+            clearInvocations(localServer, webView);
+            final Method reloadNoWait = CapacitorUpdaterPlugin.class.getDeclaredMethod("reloadWithoutWaitingForAppReady", stagedClass);
+            reloadNoWait.setAccessible(true);
+            final AtomicReference<Object> transitionB2Ref = new AtomicReference<>();
+            when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
+                ((Runnable) inv.getArgument(0)).run();
+                if (transitionB2Ref.get() == null) {
+                    try {
+                        transitionB2Ref.set(
+                            stageTracked.invoke(plugin, false, (java.util.function.BooleanSupplier) () -> updater.set("preview-b"))
+                        );
+                    } catch (Exception e) {
+                        throw new RuntimeException(e);
+                    }
+                }
+                return true;
+            });
+            assertEquals(Boolean.TRUE, reloadNoWait.invoke(plugin, transitionA2));
+            verify(localServer).hostFiles("versions/preview-a");
+            verify(webView).loadUrl("https://localhost");
+            final Object transitionB2 = transitionB2Ref.get();
+            assertNotNull("B2 must have staged before A2 committed", transitionB2);
             commitStaged.invoke(plugin, transitionA2);
             assertFalse("A2 must not activate while uncommitted B2 still owns the stage", a2Activated.get());
             assertEquals(
@@ -6479,6 +6569,11 @@ public class AndroidPluginHardeningTest {
                 1,
                 getField(plugin, "activePreviewFallbackEntries")
             );
+            // Restore normal synchronous webView.post before failing B2.
+            when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
+                ((Runnable) inv.getArgument(0)).run();
+                return true;
+            });
             // Now B2 fails -> rollback restores A2 and A2 regains ownership and activates preview mode + fallback!
             final Method failUnowned = CapacitorUpdaterPlugin.class.getDeclaredMethod("failUnownedStagedTransition", stagedClass);
             failUnowned.setAccessible(true);
@@ -6489,6 +6584,77 @@ public class AndroidPluginHardeningTest {
             assertEquals(Boolean.TRUE, plugin.previewSessionEnabled);
             assertNotNull("A2 exit fallback live-l must survive B2 failure", updater.getPreviewFallbackBundle());
             assertEquals("live-l", updater.getPreviewFallbackBundle().getId());
+
+            // Part A3 (PRRT_kwDOGRP_2c7ANJSX): If A3 navigated and deferred commit, but A3 is deleted while B3
+            // is staged so rollback substitutes builtin ("public"), A3 must NOT activate preview metadata/mode
+            // and must release its fallback claim cleanly.
+            updater.appId = "live-app";
+            plugin.previewSessionEnabled = false;
+            updater.previewSession = false;
+            updater.setPreviewFallbackBundle(null);
+            setField(plugin, "activeStagedTransition", null);
+            setField(plugin, "activePreviewFallbackEntries", 0);
+            store.put("serverBasePath", "versions/live-l");
+
+            final SharedPreferences.Editor editorA3 = livePrefs.edit();
+            assertEquals(1, beginFallback.invoke(plugin, editorA3));
+            final Object transitionA3 = stageTracked.invoke(
+                plugin,
+                false,
+                (java.util.function.BooleanSupplier) () -> updater.set("preview-a")
+            );
+            final AtomicBoolean a3Activated = new AtomicBoolean(false);
+            attachCallbacks.invoke(
+                plugin,
+                transitionA3,
+                (Runnable) () -> {
+                    a3Activated.set(true);
+                    updater.appId = "app-A";
+                    plugin.previewSessionEnabled = true;
+                    updater.previewSession = true;
+                },
+                null,
+                (Runnable) () -> {
+                    try {
+                        releaseFallback.invoke(plugin, true);
+                    } catch (Exception e) {
+                        throw new RuntimeException(e);
+                    }
+                }
+            );
+            final AtomicReference<Object> transitionB3Ref = new AtomicReference<>();
+            when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
+                ((Runnable) inv.getArgument(0)).run();
+                if (transitionB3Ref.get() == null) {
+                    try {
+                        transitionB3Ref.set(
+                            stageTracked.invoke(plugin, false, (java.util.function.BooleanSupplier) () -> updater.set("preview-b"))
+                        );
+                    } catch (Exception e) {
+                        throw new RuntimeException(e);
+                    }
+                }
+                return true;
+            });
+            assertEquals(Boolean.TRUE, reloadNoWait.invoke(plugin, transitionA3));
+            final Object transitionB3 = transitionB3Ref.get();
+            assertNotNull("B3 must have staged before A3 committed", transitionB3);
+            when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
+                ((Runnable) inv.getArgument(0)).run();
+                return true;
+            });
+            commitStaged.invoke(plugin, transitionA3);
+            assertFalse("A3 must stay deferred while B3 is uncommitted", a3Activated.get());
+            // Delete preview-a before B3 fails so restoreResetStatePreservingNextBundle substitutes builtin.
+            doReturn(false).when(updater).bundleExists("preview-a");
+            assertEquals(Boolean.TRUE, failUnowned.invoke(plugin, transitionB3));
+            assertEquals("Rollback must substitute builtin when preview-a is gone", "public", store.get("serverBasePath"));
+            assertFalse("A3 must NOT activate when rollback could not restore preview-a", a3Activated.get());
+            assertEquals("live-app", updater.appId);
+            assertEquals(Boolean.FALSE, plugin.previewSessionEnabled);
+            assertEquals(0, getField(plugin, "activePreviewFallbackEntries"));
+            assertNull("A3 fallback claim must be released", updater.getPreviewFallbackBundle());
+            doReturn(true).when(updater).bundleExists("preview-a");
 
             // Part B (Finding 3 + PRRT_kwDOGRP_2c7AMwXD): Drive public updatePreview() with a controlled download
             // and let a same-stage reload consume the recording callback before updatePreview() finishes; verify
@@ -6727,27 +6893,42 @@ public class AndroidPluginHardeningTest {
                 .when(setCall)
                 .reject(anyString(), any(Exception.class));
 
-            final AtomicBoolean acquiredPluginWhileHoldingPreviewLock = new AtomicBoolean(false);
+            final int expectedPreviewLockHash = System.identityHashCode(previewSelectionLock);
+
+            final AtomicBoolean probeEnteredPlugin = new AtomicBoolean(false);
+            final boolean setBlockedOnPreviewLock;
+            final boolean probeCompleted;
             synchronized (previewSelectionLock) {
                 plugin.set(setCall);
                 final Thread setThread = spawnedThreadRef.get();
                 assertNotNull("set() must spawn a worker thread", setThread);
                 final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
-                while (setThread.getState() != Thread.State.BLOCKED && System.nanoTime() < deadline) {
+                boolean matchedLock = false;
+                while (System.nanoTime() < deadline) {
+                    if (setThread.getState() == Thread.State.BLOCKED && getBlockedLockIdentityHash(setThread) == expectedPreviewLockHash) {
+                        matchedLock = true;
+                        break;
+                    }
                     Thread.yield();
                 }
-                assertEquals(
-                    "set() worker must block on previewSelectionLock before acquiring plugin monitor",
-                    Thread.State.BLOCKED,
-                    setThread.getState()
-                );
-                synchronized (plugin) {
-                    acquiredPluginWhileHoldingPreviewLock.set(true);
-                }
+                setBlockedOnPreviewLock = matchedLock;
+                // Use a separate probe thread with a bounded wait so a lock-order regression fails cleanly
+                // instead of deadlocking the test thread while holding previewSelectionLock.
+                final CountDownLatch probeDone = new CountDownLatch(1);
+                final Thread probe = new Thread(() -> {
+                    synchronized (plugin) {
+                        probeEnteredPlugin.set(true);
+                    }
+                    probeDone.countDown();
+                });
+                probe.setDaemon(true);
+                probe.start();
+                probeCompleted = probeDone.await(2, TimeUnit.SECONDS);
             }
+            assertTrue("set() worker must block specifically on previewSelectionLock", setBlockedOnPreviewLock);
             assertTrue(
-                "Holding previewSelectionLock must still enter synchronized(plugin) without deadlock",
-                acquiredPluginWhileHoldingPreviewLock.get()
+                "Probe thread must enter synchronized(plugin) while previewSelectionLock is held without deadlock",
+                probeCompleted && probeEnteredPlugin.get()
             );
             assertTrue("set() must complete after previewSelectionLock is released", setDone.await(5, TimeUnit.SECONDS));
             assertNull("set() must resolve cleanly: " + setError.get(), setError.get());
@@ -6817,26 +6998,40 @@ public class AndroidPluginHardeningTest {
                     }
                 });
 
-                final AtomicBoolean acquiredPluginDuringRefresh = new AtomicBoolean(false);
+                final AtomicBoolean probeEnteredDuringRefresh = new AtomicBoolean(false);
+                final boolean refreshBlockedOnPreviewLock;
+                final boolean refreshProbeCompleted;
                 synchronized (previewSelectionLock) {
                     refreshThread.start();
                     assertTrue("refreshPreviewSessionFromPayloadUrl must reach download", downloadReturned.await(5, TimeUnit.SECONDS));
                     final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
-                    while (refreshThread.getState() != Thread.State.BLOCKED && System.nanoTime() < deadline) {
+                    boolean matchedLock = false;
+                    while (System.nanoTime() < deadline) {
+                        if (
+                            refreshThread.getState() == Thread.State.BLOCKED &&
+                            getBlockedLockIdentityHash(refreshThread) == expectedPreviewLockHash
+                        ) {
+                            matchedLock = true;
+                            break;
+                        }
                         Thread.yield();
                     }
-                    assertEquals(
-                        "refresh thread must block on previewSelectionLock before acquiring plugin monitor",
-                        Thread.State.BLOCKED,
-                        refreshThread.getState()
-                    );
-                    synchronized (plugin) {
-                        acquiredPluginDuringRefresh.set(true);
-                    }
+                    refreshBlockedOnPreviewLock = matchedLock;
+                    final CountDownLatch refreshProbeDone = new CountDownLatch(1);
+                    final Thread probe = new Thread(() -> {
+                        synchronized (plugin) {
+                            probeEnteredDuringRefresh.set(true);
+                        }
+                        refreshProbeDone.countDown();
+                    });
+                    probe.setDaemon(true);
+                    probe.start();
+                    refreshProbeCompleted = refreshProbeDone.await(2, TimeUnit.SECONDS);
                 }
+                assertTrue("refresh thread must block specifically on previewSelectionLock", refreshBlockedOnPreviewLock);
                 assertTrue(
-                    "Holding previewSelectionLock must enter synchronized(plugin) during refresh without deadlock",
-                    acquiredPluginDuringRefresh.get()
+                    "Probe thread must enter synchronized(plugin) during refresh while previewSelectionLock is held",
+                    refreshProbeCompleted && probeEnteredDuringRefresh.get()
                 );
                 assertTrue("refreshPreviewSessionFromPayloadUrl must complete", refreshDone.await(5, TimeUnit.SECONDS));
                 assertTrue("refreshPreviewSessionFromPayloadUrl must succeed", refreshResult.get());
@@ -6845,5 +7040,322 @@ public class AndroidPluginHardeningTest {
                 DownloadService.httpsOnly = savedDownloadHttpsOnly;
             }
         }
+    }
+
+    @Test
+    public void postBridgePageTransitionListener_disarmsLegacyReadinessGuard_andErroredQueueNotRestored() throws Exception {
+        final Looper mainLooper = mock(Looper.class);
+        try (
+            MockedStatic<Looper> loopers = mockStatic(Looper.class);
+            MockedConstruction<Handler> handlers = mockConstruction(Handler.class)
+        ) {
+            loopers.when(Looper::getMainLooper).thenReturn(mainLooper);
+            loopers.when(Looper::myLooper).thenReturn(null);
+
+            final java.util.concurrent.ConcurrentHashMap<String, String> store = new java.util.concurrent.ConcurrentHashMap<>();
+            store.put("serverBasePath", "versions/live-l");
+            final SharedPreferences livePrefs = createInMemoryPrefs(store);
+
+            final CapgoUpdater updater = spy(new CapgoUpdater(mock(Logger.class)));
+            updater.CAP_SERVER_PATH = "serverBasePath";
+            updater.prefs = livePrefs;
+            updater.editor = livePrefs.edit();
+            final BundleInfo liveBundle = new BundleInfo("live-l", "1.0.0", BundleStatus.SUCCESS, "", "");
+            final BundleInfo erroredBundle = new BundleInfo("errored-q", "2.0.0", BundleStatus.ERROR, "", "");
+            doReturn(true).when(updater).bundleExists("live-l");
+            doReturn(true).when(updater).bundleExists("errored-q");
+            doReturn(liveBundle).when(updater).getBundleInfo("live-l");
+            doReturn(erroredBundle).when(updater).getBundleInfo("errored-q");
+
+            // Part 1 (PRRT_kwDOGRP_2c7ANJSn): restoreResetStatePreservingNextBundle must leave the queue empty
+            // when the saved cleared next bundle transitioned to ERROR while the reload was pending.
+            final CapgoUpdater.ResetState savedState = new CapgoUpdater.ResetState("versions/live-l", BundleInfo.ID_BUILTIN, "errored-q");
+            updater.restoreResetStatePreservingNextBundle(savedState, "errored-q");
+            assertNull("Errored bundle must not be restored into an empty queue", updater.getNextBundle());
+
+            // Part 2 (PRRT_kwDOGRP_2c7ANJSP): Even when webViewStatsListener was dropped after load()
+            // (as Capacitor 9 Bridge.Builder.create() replaces WebView listeners), installPageTransitionEventRelease()
+            // installs a post-construction listener whose onPageStarted disarms the legacy readiness guard
+            // via bridge.execute() so the incoming page's untagged notifyAppReady() is accepted.
+            final CapacitorUpdaterPlugin plugin = new CapacitorUpdaterPlugin() {
+                @Override
+                protected void notifyListeners(final String eventName, final JSObject data, final boolean retainUntilConsumed) {}
+            };
+            final Bridge bridge = mock(Bridge.class);
+            final WebView webView = mock(WebView.class);
+            final PluginHandle handle = mock(PluginHandle.class);
+            final CapConfig capConfig = mock(CapConfig.class);
+            final com.getcapacitor.WebViewLocalServer localServer = mock(com.getcapacitor.WebViewLocalServer.class);
+            final java.util.List<com.getcapacitor.WebViewListener> installedListeners = new java.util.ArrayList<>();
+            final java.util.List<Runnable> pluginQueue = new java.util.ArrayList<>();
+            when(handle.getId()).thenReturn("CapacitorUpdater");
+            when(bridge.getConfig()).thenReturn(capConfig);
+            when(capConfig.getPluginConfiguration("CapacitorUpdater")).thenReturn(mock(PluginConfig.class));
+            when(bridge.getWebView()).thenReturn(webView);
+            when(bridge.getLocalServer()).thenReturn(localServer);
+            when(bridge.getAppUrl()).thenReturn("https://localhost");
+            doAnswer((inv) -> {
+                installedListeners.add(inv.getArgument(0));
+                return null;
+            })
+                .when(bridge)
+                .addWebViewListener(any(com.getcapacitor.WebViewListener.class));
+            doAnswer((inv) -> {
+                pluginQueue.add(inv.getArgument(0));
+                return null;
+            })
+                .when(bridge)
+                .execute(any(Runnable.class));
+
+            plugin.implementation = updater;
+            plugin.setPluginHandle(handle);
+            setField(plugin, "bridge", bridge);
+            setField(plugin, "prefs", livePrefs);
+            setField(plugin, "editor", livePrefs.edit());
+            plugin.setLoggerForTesting(mock(Logger.class));
+            // Simulate non-null webViewStatsListener whose registration was discarded by Bridge.Builder.create().
+            setField(plugin, "webViewStatsListener", mock(com.getcapacitor.WebViewListener.class));
+
+            final Method installPageListener = CapacitorUpdaterPlugin.class.getDeclaredMethod("installPageTransitionEventRelease");
+            installPageListener.setAccessible(true);
+            installPageListener.invoke(plugin);
+            assertEquals("Post-construction pageTransitionListener must be registered", 1, installedListeners.size());
+
+            // Arm legacy awaitingPageStart state (no DOCUMENT_START_SCRIPT).
+            final Class<?> readyPageClass = Class.forName("ee.forgr.capacitor_updater.CapacitorUpdaterPlugin$ReadyPageState");
+            final java.lang.reflect.Constructor<?> readyPageCtor = readyPageClass.getDeclaredConstructor(
+                String.class,
+                int.class,
+                boolean.class,
+                boolean.class,
+                Class.forName("ee.forgr.capacitor_updater.CapacitorUpdaterPlugin$StagedTransition")
+            );
+            readyPageCtor.setAccessible(true);
+            final Object liveReady = readyPageCtor.newInstance("versions/live-l", 7, true, true, null);
+            setField(plugin, "readyGeneration", 7);
+            setField(plugin, "readyGuardArmed", true);
+            setField(plugin, "liveReadyPage", liveReady);
+
+            // Fire onPageStarted on the post-construction listener (webViewStatsListener is NOT invoked).
+            installedListeners.get(0).onPageStarted(webView);
+            // Guard must remain armed until the FIFO bridge.execute() task runs (so queued outgoing calls are rejected).
+            assertEquals(Boolean.TRUE, getField(plugin, "readyGuardArmed"));
+            assertEquals("Disarm must be queued on plugin thread", 1, pluginQueue.size());
+            // Duplicate onPageStarted from a second listener must not double-queue disarm.
+            installedListeners.get(0).onPageStarted(webView);
+            assertEquals("Disarm must only be queued once per ReadyPageState", 1, pluginQueue.size());
+
+            // Drain plugin queue -> guard disarms, allowing incoming untagged notifyAppReady() to succeed.
+            pluginQueue.get(0).run();
+            assertEquals(Boolean.FALSE, getField(plugin, "readyGuardArmed"));
+            final PluginCall readyCall = mock(PluginCall.class);
+            when(readyCall.getData()).thenReturn(new JSObject());
+            plugin.notifyAppReady(readyCall);
+            verify(updater).setSuccess(liveBundle, true);
+            verify(readyCall).resolve(any(JSObject.class));
+        }
+    }
+
+    @Test
+    public void previewExit_carriesFinalizationToSameStageForegroundReload_andHonorsNewerPreviewSelection() throws Exception {
+        final Looper mainLooper = mock(Looper.class);
+        try (
+            MockedStatic<Looper> loopers = mockStatic(Looper.class);
+            MockedConstruction<Handler> handlers = mockConstruction(Handler.class)
+        ) {
+            loopers.when(Looper::getMainLooper).thenReturn(mainLooper);
+            loopers.when(Looper::myLooper).thenReturn(null);
+
+            final java.util.concurrent.ConcurrentHashMap<String, String> store = new java.util.concurrent.ConcurrentHashMap<>();
+            store.put("serverBasePath", "versions/preview-p");
+            final SharedPreferences livePrefs = createInMemoryPrefs(store);
+
+            final CapgoUpdater updater = spy(new CapgoUpdater(mock(Logger.class)));
+            updater.CAP_SERVER_PATH = "serverBasePath";
+            updater.prefs = livePrefs;
+            updater.editor = livePrefs.edit();
+            final BundleInfo fallbackL = new BundleInfo("live-l", "1.0.0", BundleStatus.SUCCESS, "", "");
+            final BundleInfo previewP = new BundleInfo("preview-p", "2.0.0", BundleStatus.SUCCESS, "", "");
+            doReturn(true).when(updater).bundleExists("live-l");
+            doReturn(true).when(updater).bundleExists("preview-p");
+            doReturn(java.util.Arrays.asList(fallbackL, previewP)).when(updater).list(false);
+            doReturn(fallbackL).when(updater).getBundleInfo("live-l");
+            doReturn(previewP).when(updater).getBundleInfo("preview-p");
+            doReturn(true).when(updater).canSet(any(BundleInfo.class));
+            doReturn(fallbackL).when(updater).getPreviewFallbackBundle();
+            doAnswer((inv) -> {
+                final BundleInfo target = inv.getArgument(0);
+                final String path = target.isBuiltin() ? "public" : "versions/" + target.getId();
+                updater.editor.putString(updater.CAP_SERVER_PATH, path);
+                updater.editor.commit();
+                return path;
+            })
+                .when(updater)
+                .stagePreviewFallbackReloadPath(any(BundleInfo.class));
+            doNothing().when(updater).sendStats(anyString(), any(), any());
+            doNothing().when(updater).notifyListeners(anyString(), any());
+
+            final CapacitorUpdaterPlugin plugin = new CapacitorUpdaterPlugin() {
+                @Override
+                protected void notifyListeners(final String eventName, final JSObject data, final boolean retainUntilConsumed) {}
+            };
+            final Bridge bridge = mock(Bridge.class);
+            final WebView webView = mock(WebView.class);
+            final PluginHandle handle = mock(PluginHandle.class);
+            final CapConfig capConfig = mock(CapConfig.class);
+            final com.getcapacitor.WebViewLocalServer localServer = mock(com.getcapacitor.WebViewLocalServer.class);
+            when(handle.getId()).thenReturn("CapacitorUpdater");
+            when(bridge.getConfig()).thenReturn(capConfig);
+            when(capConfig.getPluginConfiguration("CapacitorUpdater")).thenReturn(mock(PluginConfig.class));
+            when(bridge.getWebView()).thenReturn(webView);
+            when(bridge.getLocalServer()).thenReturn(localServer);
+            when(bridge.getAppUrl()).thenReturn("https://localhost");
+
+            plugin.implementation = updater;
+            plugin.setPluginHandle(handle);
+            setField(plugin, "bridge", bridge);
+            setField(plugin, "prefs", livePrefs);
+            setField(plugin, "editor", livePrefs.edit());
+            setField(plugin, "allowPreview", true);
+            setField(plugin, "appReadyTimeout", 5000);
+            plugin.setLoggerForTesting(mock(Logger.class));
+            plugin.previewSessionEnabled = true;
+            updater.previewSession = true;
+
+            // Intercept the exit's UI post: before running it, launch a real foreground _reload() on another
+            // thread that arms for the SAME fallback stage (advancing dispatchGeneration while keeping the stage
+            // active) and pauses right before running its own UI dispatch so the exit's task skips first.
+            final CountDownLatch fgReloadPosted = new CountDownLatch(1);
+            final CountDownLatch releaseFgReload = new CountDownLatch(1);
+            final CountDownLatch fgReloadDone = new CountDownLatch(1);
+            final AtomicBoolean fgReloadResult = new AtomicBoolean(false);
+            final java.util.concurrent.atomic.AtomicInteger postCount = new java.util.concurrent.atomic.AtomicInteger(0);
+            when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
+                final Runnable r = inv.getArgument(0);
+                final int idx = postCount.incrementAndGet();
+                if (idx == 1) {
+                    // First post is the preview exit's dispatch. Start foreground _reload() now so it arms
+                    // for the SAME stage and bumps dispatchGeneration before the exit's task runs.
+                    final Thread fgThread = new Thread(() -> {
+                        try (
+                            MockedStatic<Looper> tl = mockStatic(Looper.class);
+                            MockedConstruction<Handler> th = mockConstruction(Handler.class)
+                        ) {
+                            tl.when(Looper::getMainLooper).thenReturn(mainLooper);
+                            tl.when(Looper::myLooper).thenReturn(null);
+                            fgReloadResult.set(plugin._reload());
+                        } finally {
+                            fgReloadDone.countDown();
+                        }
+                    });
+                    fgThread.start();
+                    assertTrue("Foreground _reload() must arm and post its UI dispatch", fgReloadPosted.await(5, TimeUnit.SECONDS));
+                    // Now run the exit's task: it sees dispatchGeneration advanced and skips as superseded.
+                    r.run();
+                } else {
+                    // Second post is foreground _reload()'s dispatch: signal exit, wait for release, then load L.
+                    fgReloadPosted.countDown();
+                    final Thread uiRunner = new Thread(() -> {
+                        try {
+                            assertTrue(releaseFgReload.await(5, TimeUnit.SECONDS));
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                        r.run();
+                    });
+                    uiRunner.start();
+                }
+                return true;
+            });
+
+            // Trigger resetToPreviewFallbackBundle(() -> endPreviewSession(true)): its dispatch skips because
+            // the same-stage foreground reload armed, so it must return true and hand off finalization to the stage.
+            final Method resetToFallback = CapacitorUpdaterPlugin.class.getDeclaredMethod("resetToPreviewFallbackBundle", Runnable.class);
+            resetToFallback.setAccessible(true);
+            final boolean resetOk = Boolean.TRUE.equals(
+                resetToFallback.invoke(
+                    plugin,
+                    (Runnable) () -> {
+                        try {
+                            final Method endPreview = CapacitorUpdaterPlugin.class.getDeclaredMethod("endPreviewSession", boolean.class);
+                            endPreview.setAccessible(true);
+                            endPreview.invoke(plugin, true);
+                        } catch (Exception e) {
+                            throw new RuntimeException(e);
+                        }
+                    }
+                )
+            );
+            assertTrue("resetToPreviewFallbackBundle must succeed when handing off to same-stage reload", resetOk);
+            assertEquals("versions/live-l", store.get("serverBasePath"));
+            // Session has not finalized yet because the same-stage foreground reload hasn't loaded/committed L yet.
+            assertEquals(Boolean.TRUE, plugin.previewSessionEnabled);
+
+            // Release the foreground reload so it hosts & loads fallback L, then deliver notifyAppReady().
+            releaseFgReload.countDown();
+            final long waitDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (getField(plugin, "liveReadyPage") == null && System.nanoTime() < waitDeadline) {
+                Thread.yield();
+            }
+            assertNotNull("Foreground reload must host and publish liveReadyPage for fallback L", getField(plugin, "liveReadyPage"));
+            final int readyGen = ((Number) getField(plugin, "readyGeneration")).intValue();
+            final PluginCall readyCall = mock(PluginCall.class);
+            final JSObject readyData = new JSObject();
+            readyData.put("loadGeneration", readyGen);
+            when(readyCall.getData()).thenReturn(readyData);
+            plugin.notifyAppReady(readyCall);
+
+            assertTrue("Foreground _reload() must finish after notifyAppReady", fgReloadDone.await(5, TimeUnit.SECONDS));
+            assertTrue("Foreground _reload() must succeed", fgReloadResult.get());
+            // Finalization must have run on commit: preview session ended and auto-updates unblocked!
+            assertEquals("Preview session must end when same-stage reload commits fallback", Boolean.FALSE, plugin.previewSessionEnabled);
+            assertFalse("Updater preview guard must clear once fallback page reports ready", updater.previewSession);
+            verify(updater, atLeastOnce()).setPreviewFallbackBundle(null);
+            verify(readyCall).resolve(any(JSObject.class));
+
+            // Part 2: If a newer preview selection increments previewSelections before the same-stage reload
+            // commits, the handed-off exit finalization must NOT end the newer preview session.
+            plugin.previewSessionEnabled = true;
+            updater.previewSession = true;
+            store.put("serverBasePath", "versions/preview-p");
+            setField(plugin, "liveReadyPage", null);
+            final Method finishExitOnCommit = CapacitorUpdaterPlugin.class.getDeclaredMethod(
+                "finishPreviewExitOnStageCommit",
+                String.class,
+                long.class,
+                Runnable.class
+            );
+            finishExitOnCommit.setAccessible(true);
+            final java.util.concurrent.atomic.AtomicLong selections = (java.util.concurrent.atomic.AtomicLong) getField(
+                plugin,
+                "previewSelections"
+            );
+            final long startSelections = selections.get();
+            selections.incrementAndGet();
+            final AtomicBoolean staleExitRan = new AtomicBoolean(false);
+            assertEquals(
+                Boolean.FALSE,
+                finishExitOnCommit.invoke(plugin, "versions/live-l", startSelections, (Runnable) () -> staleExitRan.set(true))
+            );
+            assertFalse("Handed-off exit must NOT finalize after a newer preview selection", staleExitRan.get());
+            assertEquals(Boolean.TRUE, plugin.previewSessionEnabled);
+        }
+    }
+
+    private static int getBlockedLockIdentityHash(final Thread thread) throws Exception {
+        final Class<?> mf = Class.forName("java.lang.management.ManagementFactory");
+        final Class<?> mxBeanIface = Class.forName("java.lang.management.ThreadMXBean");
+        final Class<?> threadInfoClass = Class.forName("java.lang.management.ThreadInfo");
+        final Class<?> lockInfoClass = Class.forName("java.lang.management.LockInfo");
+        final Object bean = mf.getMethod("getThreadMXBean").invoke(null);
+        final Object info = mxBeanIface.getMethod("getThreadInfo", long.class).invoke(bean, thread.getId());
+        if (info == null) {
+            return 0;
+        }
+        final Object lockInfo = threadInfoClass.getMethod("getLockInfo").invoke(info);
+        if (lockInfo == null) {
+            return 0;
+        }
+        return ((Integer) lockInfoClass.getMethod("getIdentityHashCode").invoke(lockInfo)).intValue();
     }
 }
