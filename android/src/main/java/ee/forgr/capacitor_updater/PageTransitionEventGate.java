@@ -26,8 +26,8 @@ import java.util.function.Consumer;
  * dispatch runs: marked, navigation not started), then DISPATCHED (its page is on its way), then
  * DONE. A load is on its way while DISPATCHING or DISPATCHED. The rules:
  *
- * 1. At most one load is on its way: {@link #markDispatched} refuses while another load is, and the
- *    plugin posts its dispatch again until {@link #isLoadOnItsWay} is false. A page start then makes
+ * 1. At most one load is on its way: {@link #admitDispatch} answers WAIT while another load is,
+ *    and the plugin posts its dispatch again until {@link #isLoadOnItsWay} is false. A page start then makes
  *    that load DONE. onPageStarted carries no navigation id, so this keeps a page start from standing
  *    for more than one load. The time a reload waits behind that load does not count against its
  *    dispatch budget (see awaitReloadDispatch in the plugin). When a load on its way ends, every
@@ -38,6 +38,8 @@ import java.util.function.Consumer;
  *    meanwhile. A DISPATCHED load is DONE at a page start, or once its deadline passes: the fallback
  *    for a page that never starts. That deadline restarts at {@link #navigationStarted}. A PENDING
  *    load is DONE when its reload gives up ({@link #releaseUndispatched}) or at its own deadline.
+ *    The hold never fails a reload: a dispatch whose load is already DONE, or past its deadline,
+ *    loads without the hold (UNHELD), after its events were released.
  * 3. A reload's plugin thread task parks while its own load is PENDING or any load is on its way.
  *    It waits on the load on its way: with no deadline while that load is DISPATCHING, then until
  *    its page starts or its deadline passes. With no load on its way, it waits until its own PENDING
@@ -135,20 +137,44 @@ final class PageTransitionEventGate<T> {
         }
     }
 
+    /** What a reload's dispatch may do, from {@link #admitDispatch}. */
+    enum Admission {
+        /** Load now under the hold, then call {@link #navigationStarted} or {@link #dispatchFailed}. */
+        HELD,
+        /** Load now without the hold: its load already ended (deadline or interrupt) and its events went out. */
+        UNHELD,
+        /** Another load is on its way: do not load yet, try again once it ends. */
+        WAIT
+    }
+
     /**
-     * Call right before reload {@code id} dispatches its load, then {@link #navigationStarted} or
-     * {@link #dispatchFailed}. Returns false when its load is no longer PENDING (it timed out, or its
-     * hold ended), or while another load is on its way: the caller must not load then.
+     * Call right before reload {@code id} dispatches its load. The hold never makes a reload fail:
+     * a load whose deadline passed (or that ended early) is DONE, its events are released, and it
+     * loads without the hold. Only another load on its way makes the dispatch wait (rule 1).
      */
-    boolean markDispatched(final long id) {
+    Admission admitDispatch(final long id, final Consumer<T> deliver) {
         synchronized (lock) {
+            if (anyOnItsWayLocked()) {
+                return Admission.WAIT;
+            }
             final Load load = loads.get(id);
-            if (load == null || load.state != State.PENDING || anyOnItsWayLocked()) {
-                return false;
+            if (load == null || load.state != State.PENDING) {
+                return Admission.UNHELD;
+            }
+            if (load.deadlineNanos - System.nanoTime() <= 0) {
+                // Past its (refreshed) deadline: never left PENDING, never loaded under a stale hold.
+                load.state = State.DONE;
+                settleLocked(deliver);
+                return Admission.UNHELD;
             }
             load.state = State.DISPATCHING;
-            return true;
+            return Admission.HELD;
         }
+    }
+
+    /** {@link #admitDispatch} for tests: true when it admitted the load under the hold. */
+    boolean markDispatched(final long id) {
+        return admitDispatch(id, (event) -> {}) == Admission.HELD;
     }
 
     /** Called right after reload {@code id} started its navigation (loadUrl returned). */

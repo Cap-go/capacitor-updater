@@ -6433,7 +6433,7 @@ public class CapacitorUpdaterUnitTest {
     }
 
     @Test
-    public void testReloadDispatchSkipsTheLoadWhenItsHoldExpiredFirst() throws Exception {
+    public void testReloadDispatchLoadsWithoutTheHoldWhenItsHoldEndedFirst() throws Exception {
         try (MockedStatic<Looper> loopers = mockStatic(Looper.class)) {
             final Looper main = mock(Looper.class);
             loopers.when(Looper::getMainLooper).thenReturn(main);
@@ -6470,7 +6470,7 @@ public class CapacitorUpdaterUnitTest {
                 ) {
                     workerLoopers.when(Looper::getMainLooper).thenReturn(main);
                     clock.when(android.os.SystemClock::uptimeMillis).thenAnswer((inv) -> System.nanoTime() / 1_000_000L);
-                    reloaded.set(plugin._reload());
+                    reloaded.set(plugin.reloadWithoutWaitingForAppReady());
                 }
             });
             worker.setDaemon(true);
@@ -6494,11 +6494,89 @@ public class CapacitorUpdaterUnitTest {
                 dispatch.run();
                 worker.join(5_000);
                 assertFalse(worker.isAlive());
-                assertEquals(Boolean.FALSE, reloaded.get());
-                verify(webView, never()).loadUrl(anyString());
-                verify(server, never()).hostAssets(anyString());
-                verify(server, never()).hostFiles(anyString());
+                // The hold never fails a reload: its load already ended, so it loads without the hold.
+                assertEquals(Boolean.TRUE, reloaded.get());
+                verify(webView).loadUrl(anyString());
+                @SuppressWarnings("unchecked")
+                final PageTransitionEventGate<Object> gate = (PageTransitionEventGate<Object>) getPrivateField(
+                    plugin,
+                    "pageTransitionEvents"
+                );
+                assertFalse("nothing is held for it", gate.isHolding());
                 verify(logger).warn("Page transition wait interrupted before the next page started, resuming plugin calls");
+            } finally {
+                worker.interrupt();
+                worker.join(2000);
+            }
+        }
+    }
+
+    @Test
+    public void testReloadStillLoadsWhenThePluginThreadIsBusyPastTheBudget() throws Exception {
+        try (MockedStatic<Looper> loopers = mockStatic(Looper.class)) {
+            final Looper main = mock(Looper.class);
+            loopers.when(Looper::getMainLooper).thenReturn(main);
+            final NoOpThreadCapacitorUpdaterPlugin plugin = new NoOpThreadCapacitorUpdaterPlugin();
+            final Bridge bridge = mock(Bridge.class);
+            final WebView webView = mock(WebView.class);
+            final com.getcapacitor.WebViewLocalServer server = mock(com.getcapacitor.WebViewLocalServer.class);
+            when(bridge.getWebView()).thenReturn(webView);
+            when(bridge.getLocalServer()).thenReturn(server);
+            when(bridge.getAppUrl()).thenReturn("https://local-app-domain.com");
+            plugin.implementation = new FixedPathCapgoUpdater("/tmp/capgo-bundle", false);
+            final Logger logger = mock(Logger.class);
+            plugin.setLoggerForTesting(logger);
+            plugin.setBridge(bridge);
+            setPrivateField(plugin, "appInBackground", false);
+            plugin.reloadDispatchTimeoutMs = 200;
+            setPrivateField(plugin, "pageTransitionListenerInstalled", true);
+            final java.util.concurrent.BlockingQueue<Runnable> pluginQueue = new java.util.concurrent.LinkedBlockingQueue<>();
+            final java.util.concurrent.BlockingQueue<Runnable> mainQueue = new java.util.concurrent.LinkedBlockingQueue<>();
+            doAnswer((inv) -> {
+                pluginQueue.add(inv.getArgument(0));
+                return null;
+            })
+                .when(bridge)
+                .execute(any(Runnable.class));
+            when(webView.post(any())).thenAnswer((inv) -> {
+                mainQueue.add(inv.getArgument(0));
+                return true;
+            });
+            final java.util.concurrent.atomic.AtomicReference<Boolean> reloaded = new java.util.concurrent.atomic.AtomicReference<>();
+            final Thread worker = new Thread(() -> {
+                try (
+                    MockedStatic<Looper> workerLoopers = mockStatic(Looper.class);
+                    MockedStatic<android.os.SystemClock> clock = mockStatic(android.os.SystemClock.class)
+                ) {
+                    workerLoopers.when(Looper::getMainLooper).thenReturn(main);
+                    clock.when(android.os.SystemClock::uptimeMillis).thenAnswer((inv) -> System.nanoTime() / 1_000_000L);
+                    reloaded.set(plugin.reloadWithoutWaitingForAppReady());
+                }
+            });
+            worker.setDaemon(true);
+            worker.start();
+            try {
+                final Runnable barrier = pluginQueue.poll(5, TimeUnit.SECONDS);
+                assertNotNull("the reload queued its plugin thread barrier", barrier);
+                // The plugin thread stays busy, so the barrier never runs. After one budget the
+                // reload posts its dispatch directly instead of failing (set() persisted the bundle).
+                final Runnable dispatch = mainQueue.poll(5, TimeUnit.SECONDS);
+                assertNotNull("the dispatch was posted without the barrier", dispatch);
+                // This thread stands in for the main thread.
+                loopers.when(Looper::myLooper).thenReturn(main);
+                dispatch.run();
+                worker.join(5_000);
+                assertFalse(worker.isAlive());
+                assertEquals(Boolean.TRUE, reloaded.get());
+                verify(webView).loadUrl(anyString());
+                verify(logger).warn("Plugin thread busy, dispatching the reload without waiting for its queued calls");
+                @SuppressWarnings("unchecked")
+                final PageTransitionEventGate<Object> gate = (PageTransitionEventGate<Object>) getPrivateField(
+                    plugin,
+                    "pageTransitionEvents"
+                );
+                assertTrue("the load is held until its page starts", gate.isLoadOnItsWay());
+                assertTrue(gate.pageStarted());
             } finally {
                 worker.interrupt();
                 worker.join(2000);

@@ -283,18 +283,41 @@ public class PageTransitionEventGateTest {
     }
 
     @Test
-    public void zeroTimeoutTaskReleasesTheLockWhileADispatchRuns() throws Exception {
+    public void zeroTimeoutLoadIsAdmittedUnheldAndReleasesItsEvents() {
         final long reload = gate.hold(0);
-        assertTrue(gate.markDispatched(reload));
-        final boolean[] result = { true };
-        final Thread task = daemon(() -> result[0] = gate.awaitPluginThreadRelease(reload, deliver));
-        task.start();
-        // Untimed wait: it holds no lock, so the dispatch can end its DISPATCHING state.
-        awaitThreadState(task, Thread.State.WAITING);
-        gate.navigationStarted(reload);
-        joinOrFail(task);
-        assertFalse("a zero timeout ends the dispatched load at once", result[0]);
+        assertTrue(gate.offerOrDeliver("set", deliver));
+        // Its deadline has already passed: it never enters DISPATCHING, it loads without the hold.
+        assertEquals(PageTransitionEventGate.Admission.UNHELD, gate.admitDispatch(reload, deliver));
+        assertFalse(gate.isLoadOnItsWay());
         assertFalse(gate.isHolding());
+        assertEquals(Collections.singletonList("set"), delivered);
+    }
+
+    @Test
+    public void queuedLoadPastItsCappedDeadlineIsAdmittedUnheldNotLeftPending() throws Exception {
+        final long first = gate.hold(LONG_MS);
+        assertTrue(dispatch(first));
+        final long queued = gate.hold(SHORT_MS);
+        assertTrue(gate.offerOrDeliver("set", deliver));
+        // The first page starts past the queued load's cap, and no barrier ran in between.
+        spinFor(PageTransitionEventGate.PENDING_MAX_TIMEOUTS * SHORT_MS + 100);
+        pageStartsAndItsCleanupRuns();
+        assertTrue("its expiry was not processed yet", gate.isHolding());
+        // Its dispatch runs first: it still loads, without the hold, and the held events go out.
+        assertEquals(PageTransitionEventGate.Admission.UNHELD, gate.admitDispatch(queued, deliver));
+        assertFalse(gate.isHolding());
+        assertEquals(Collections.singletonList("set"), delivered);
+        assertTrue("its late barrier does not park", gate.awaitPluginThreadRelease(queued, deliver));
+    }
+
+    @Test
+    public void dispatchWaitsOnlyWhileAnotherLoadIsOnItsWay() {
+        final long first = gate.hold(LONG_MS);
+        assertTrue(dispatch(first));
+        final long second = gate.hold(LONG_MS);
+        assertEquals(PageTransitionEventGate.Admission.WAIT, gate.admitDispatch(second, deliver));
+        pageStartsAndItsCleanupRuns();
+        assertEquals(PageTransitionEventGate.Admission.HELD, gate.admitDispatch(second, deliver));
     }
 
     @Test
@@ -337,12 +360,11 @@ public class PageTransitionEventGateTest {
     public void deadlineRestartsWhenTheNavigationStarts() throws Exception {
         final long timeoutMs = 1_000;
         final long reload = gate.hold(timeoutMs);
-        final long firstDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
-        while (System.nanoTime() <= firstDeadline) {
-            Thread.onSpinWait();
-        }
-        // Past the deadline set by hold: a deadline that did not restart would end the wait at once.
-        assertTrue(dispatch(reload));
+        assertTrue(gate.markDispatched(reload));
+        // The dispatch stalls before loadUrl past the deadline set by hold.
+        spinFor(timeoutMs + 200);
+        gate.navigationStarted(reload);
+        // A deadline that did not restart would end the wait at once.
         final ParkedTask task = ParkedTask.start(gate, reload, deliver);
         assertTrue(gate.pageStarted());
         assertTrue("released by the page start, not the deadline", task.result());

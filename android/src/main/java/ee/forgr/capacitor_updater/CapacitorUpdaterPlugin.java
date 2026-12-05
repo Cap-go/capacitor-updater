@@ -3923,19 +3923,23 @@ public class CapacitorUpdaterPlugin extends Plugin {
         final AtomicBoolean dispatchStarted = new AtomicBoolean(false);
         final FutureTask<Void> dispatch = new FutureTask<>(() -> {
             dispatchStarted.set(true);
-            final long hold = pageTransitionHold.get();
-            if (hold != PageTransitionEventGate.NO_HOLD) {
+            final long admittedHold = pageTransitionHold.get();
+            if (admittedHold != PageTransitionEventGate.NO_HOLD) {
                 // Main thread: a no-op once the install posted by load() has run.
                 this.installPageTransitionEventRelease();
             }
-            if (hold != PageTransitionEventGate.NO_HOLD && !this.pageTransitionEvents.markDispatched(hold)) {
-                // Its plugin thread task stopped waiting at the deadline, or (only for a dispatch run
-                // synchronously on the main thread, which cannot wait) another load is still on its
-                // way. Loading now would let replies reach an outgoing page, so the reload fails
-                // instead and can be retried.
+            final PageTransitionEventGate.Admission admission =
+                admittedHold == PageTransitionEventGate.NO_HOLD
+                    ? PageTransitionEventGate.Admission.UNHELD
+                    : this.pageTransitionEvents.admitDispatch(admittedHold, this::deliverHeldPluginEvent);
+            if (admission == PageTransitionEventGate.Admission.WAIT) {
+                // Only for a dispatch run synchronously on the main thread, which cannot wait: another
+                // load is still on its way. Posted dispatches wait for it before they run.
                 dispatchSkipped.set(true);
-                throw new IllegalStateException("page transition hold refused the dispatch");
+                throw new IllegalStateException("another page load is still on its way");
             }
+            // The hold never fails a reload: one whose hold already ended loads without it.
+            final long hold = admission == PageTransitionEventGate.Admission.HELD ? admittedHold : PageTransitionEventGate.NO_HOLD;
             final boolean guardArmed;
             try {
                 guardArmed = this.stampReadyGenerationBeforeReload(generation);
@@ -4023,10 +4027,22 @@ public class CapacitorUpdaterPlugin extends Plugin {
         final boolean dispatchFromBarrier = !onMainThread && !CAPACITOR_PLUGIN_THREAD_NAME.equals(Thread.currentThread().getName());
         // The barrier can post the dispatch before the hold call below returns, so it publishes the
         // hold id first; the store below then leaves it as it is.
+        final AtomicBoolean barrierReached = new AtomicBoolean(false);
         final LongConsumer dispatchFromHoldBarrier = (hold) -> {
             pageTransitionHold.compareAndSet(PageTransitionEventGate.NO_HOLD, hold);
+            barrierReached.set(true);
             postDispatch.run();
         };
+        // A plugin thread busy past the dispatch budget must not fail the reload (set() persisted the
+        // bundle already): the dispatch is then posted directly, as without the barrier.
+        final Runnable postIfBarrierLate = dispatchFromBarrier
+            ? () -> {
+                  if (!barrierReached.get()) {
+                      logger.warn("Plugin thread busy, dispatching the reload without waiting for its queued calls");
+                      postDispatch.run();
+                  }
+              }
+            : null;
         // Plugin traffic from here until the next page starts would go to the outgoing page.
         pageTransitionHold.compareAndSet(
             PageTransitionEventGate.NO_HOLD,
@@ -4042,7 +4058,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 logger.error("WebView rejected reload dispatch");
                 return false;
             }
-            this.awaitReloadDispatch(dispatch, dispatchStarted, pageTransitionHold.get() != PageTransitionEventGate.NO_HOLD);
+            final boolean held = pageTransitionHold.get() != PageTransitionEventGate.NO_HOLD;
+            // Only a dispatch left to the barrier needs the late-barrier fallback.
+            this.awaitReloadDispatch(dispatch, dispatchStarted, held, dispatchFromBarrier && held ? postIfBarrierLate : null);
             return true;
         } catch (final InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -4073,9 +4091,16 @@ public class CapacitorUpdaterPlugin extends Plugin {
      * Waits for a reload's dispatch. Its budget is {@code reloadDispatchTimeoutMs} from the moment it
      * no longer waits behind an earlier load that is still on its way (that wait is bounded by the
      * earlier load's own deadline), and never more than RELOAD_DISPATCH_MAX_BUDGETS budgets in all.
+     * When the budget runs out before the dispatch was ever posted, {@code postIfBarrierLate} (if
+     * any) posts it and the budget starts again once.
      */
-    private void awaitReloadDispatch(final FutureTask<Void> dispatch, final AtomicBoolean dispatchStarted, final boolean held)
-        throws InterruptedException, ExecutionException, TimeoutException {
+    private void awaitReloadDispatch(
+        final FutureTask<Void> dispatch,
+        final AtomicBoolean dispatchStarted,
+        final boolean held,
+        final Runnable postIfBarrierLate
+    ) throws InterruptedException, ExecutionException, TimeoutException {
+        boolean barrierFallbackUsed = postIfBarrierLate == null;
         final long budgetNanos = TimeUnit.MILLISECONDS.toNanos(this.reloadDispatchTimeoutMs);
         final long start = System.nanoTime();
         final long hardEnd = start + RELOAD_DISPATCH_MAX_BUDGETS * budgetNanos;
@@ -4091,6 +4116,12 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 // It finished within the budget even if this thread wakes after it.
                 dispatch.get();
                 return;
+            }
+            if (remainingNanos <= 0 && !behindEarlierLoad && !dispatchStarted.get() && !barrierFallbackUsed) {
+                barrierFallbackUsed = true;
+                postIfBarrierLate.run();
+                budgetEnd = Math.min(now + budgetNanos, hardEnd);
+                continue;
             }
             if (remainingNanos <= 0) {
                 throw new TimeoutException(

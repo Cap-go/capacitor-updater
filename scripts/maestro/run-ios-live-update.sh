@@ -222,14 +222,32 @@ keep_xctest_runner_logs() {
 # The attempt whose Maestro run is in progress, so a cancellation can still keep its runner logs.
 ACTIVE_FLOW_RESULTS_DIR=""
 
-# TERM handler of run_flow: keeps the active attempt's XCTest driver logs, then ends the script
-# with TERM as before.
-stop_flow_on_term() {
+# The background job running the active attempt's Maestro pipeline (run_flow waits on it, so a
+# cancellation signal is handled at once instead of after Maestro exits).
+MAESTRO_JOB_PID=""
+
+# Sends TERM to a process and all its descendants, deepest first.
+kill_process_tree() {
+  local pid="$1"
+  local child=""
+  for child in $(pgrep -P "$pid" 2>/dev/null); do
+    kill_process_tree "$child"
+  done
+  kill -TERM "$pid" 2>/dev/null || true
+}
+
+# INT/TERM handler of run_flow (the runner cancels with INT, then TERM): keeps the active attempt's
+# XCTest driver logs, stops its Maestro job, then ends the script with the same signal.
+stop_flow_on_signal() {
+  local signal="$1"
   if [[ -n "$ACTIVE_FLOW_RESULTS_DIR" ]]; then
     keep_xctest_runner_logs "$ACTIVE_FLOW_RESULTS_DIR/.maestro-started" "$ACTIVE_FLOW_RESULTS_DIR/debug"
   fi
-  trap - TERM
-  kill -TERM "$$"
+  if [[ -n "$MAESTRO_JOB_PID" ]]; then
+    kill_process_tree "$MAESTRO_JOB_PID"
+  fi
+  trap - INT TERM
+  kill -"$signal" "$$"
 }
 
 # Prints when Maestro's XCTest driver reached each startup step, counted from the xcodebuild start
@@ -625,7 +643,8 @@ run_flow() {
   done
 
   mkdir -p "$flow_results_root"
-  trap stop_flow_on_term TERM
+  trap 'stop_flow_on_signal INT' INT
+  trap 'stop_flow_on_signal TERM' TERM
   while [[ $attempt -le $MAESTRO_TEST_RETRIES ]]; do
     # Keep earlier failures even when a retry or an outer edge-case attempt is cancelled.
     flow_results_dir="$(mktemp -d "$flow_results_root/attempt-${attempt}.XXXXXX")"
@@ -640,35 +659,42 @@ run_flow() {
     fi
 
     set +e
-    if ((${#maestro_args[@]} > 0)); then
-      run_with_timeout "$MAESTRO_TIMEOUT_SECONDS" \
-        "${IOS_MAESTRO_ENV[@]}" maestro test \
-          --config "$MAESTRO_WORKSPACE_CONFIG" \
-          -p ios \
-          --device "$SIMULATOR_ID" \
-          --no-reinstall-driver \
-          "${maestro_args[@]}" \
-          "$flow_path" \
-          --format junit \
-          --output "$flow_results_dir/junit.xml" \
-          --debug-output "$flow_results_dir/debug" \
-          --flatten-debug-output \
-          --test-output-dir "$flow_results_dir/artifacts" 2>&1 | tee "$output_file"
-    else
-      run_with_timeout "$MAESTRO_TIMEOUT_SECONDS" \
-        "${IOS_MAESTRO_ENV[@]}" maestro test \
-          --config "$MAESTRO_WORKSPACE_CONFIG" \
-          -p ios \
-          --device "$SIMULATOR_ID" \
-          --no-reinstall-driver \
-          "$flow_path" \
-          --format junit \
-          --output "$flow_results_dir/junit.xml" \
-          --debug-output "$flow_results_dir/debug" \
-          --flatten-debug-output \
-          --test-output-dir "$flow_results_dir/artifacts" 2>&1 | tee "$output_file"
-    fi
-    status=${PIPESTATUS[0]}
+    # A background job, so INT/TERM run the handler while Maestro still runs.
+    (
+      if ((${#maestro_args[@]} > 0)); then
+        run_with_timeout "$MAESTRO_TIMEOUT_SECONDS" \
+          "${IOS_MAESTRO_ENV[@]}" maestro test \
+            --config "$MAESTRO_WORKSPACE_CONFIG" \
+            -p ios \
+            --device "$SIMULATOR_ID" \
+            --no-reinstall-driver \
+            "${maestro_args[@]}" \
+            "$flow_path" \
+            --format junit \
+            --output "$flow_results_dir/junit.xml" \
+            --debug-output "$flow_results_dir/debug" \
+            --flatten-debug-output \
+            --test-output-dir "$flow_results_dir/artifacts" 2>&1 | tee "$output_file"
+      else
+        run_with_timeout "$MAESTRO_TIMEOUT_SECONDS" \
+          "${IOS_MAESTRO_ENV[@]}" maestro test \
+            --config "$MAESTRO_WORKSPACE_CONFIG" \
+            -p ios \
+            --device "$SIMULATOR_ID" \
+            --no-reinstall-driver \
+            "$flow_path" \
+            --format junit \
+            --output "$flow_results_dir/junit.xml" \
+            --debug-output "$flow_results_dir/debug" \
+            --flatten-debug-output \
+            --test-output-dir "$flow_results_dir/artifacts" 2>&1 | tee "$output_file"
+      fi
+      exit "${PIPESTATUS[0]}"
+    ) &
+    MAESTRO_JOB_PID=$!
+    wait "$MAESTRO_JOB_PID"
+    status=$?
+    MAESTRO_JOB_PID=""
     set -e
     report_maestro_startup "$flow_results_dir/debug/maestro.log"
     keep_xctest_runner_logs "$flow_results_dir/.maestro-started" "$flow_results_dir/debug"

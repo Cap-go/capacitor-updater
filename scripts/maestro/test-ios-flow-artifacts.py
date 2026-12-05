@@ -68,8 +68,10 @@ run_with_timeout() {
   command sleep 0.05  # file times are coarse: write the runner log after the attempt's start marker
   printf 'runner attempt %s\n' "$attempt" > "$XCTEST_RUNNER_LOG_DIR/xctest_runner_2026-11-29_19093${attempt}.log"
   echo "output attempt $attempt"
-  if [[ "$attempt" == 2 && "$TEST_END" == cancel ]]; then
-    kill -TERM "$$"
+  if [[ "$attempt" == 2 && "$TEST_END" == cancel* ]]; then
+    if [[ "$TEST_END" == cancel-int ]]; then kill -INT "$$"; else kill -TERM "$$"; fi
+    # A Maestro run that keeps going after the signal: the handler must not wait for it.
+    if [[ "$TEST_END" == cancel-hang ]]; then command sleep 30; fi
     return 143
   fi
   printf '<testsuite name="attempt-%s"/>\n' "$attempt" > "$report"
@@ -117,8 +119,8 @@ class IOSFlowArtifactTests(unittest.TestCase):
         return self.run_shell(
             FLOW_FIXTURE + pathlib.Path(__file__).with_name('maestro-cli-pass.sh').read_text()
             + runner_function('report_maestro_startup') + runner_function('report_xctest_runner_startup')
-            + runner_function('keep_xctest_runner_logs') + 'ACTIVE_FLOW_RESULTS_DIR=""\n'
-            + runner_function('stop_flow_on_term') + runner_function('run_flow')
+            + runner_function('keep_xctest_runner_logs') + 'ACTIVE_FLOW_RESULTS_DIR=""\nMAESTRO_JOB_PID=""\n'
+            + runner_function('kill_process_tree') + runner_function('stop_flow_on_signal') + runner_function('run_flow')
             + '\nrun_flow legacy-true-first-release fake-flow\n' * count,
             ending,
         )
@@ -263,6 +265,18 @@ keep_xctest_runner_logs "{self.root}/missing-marker" "{self.root}/debug-missing"
         logs = sorted(path.read_text() for path in self.results.rglob('maestro.log'))
         self.assertEqual(logs, ['attempt 1\n', 'attempt 2\n'])
         # The cancelled attempt keeps its driver log too.
+        self.assertEqual(self.runner_logs(), [('attempt-1', 'runner attempt 1\n'), ('attempt-2', 'runner attempt 2\n')])
+
+    def test_interrupted_retry_keeps_the_active_attempts_runner_log(self):
+        result = self.run_flow('cancel-int')
+        self.assertEqual(result.returncode, -signal.SIGINT, result.stderr)
+        self.assertEqual(self.runner_logs(), [('attempt-1', 'runner attempt 1\n'), ('attempt-2', 'runner attempt 2\n')])
+
+    def test_cancel_keeps_runner_log_while_maestro_still_runs(self):
+        started = time.monotonic()
+        result = self.run_flow('cancel-hang')
+        self.assertEqual(result.returncode, -signal.SIGTERM, result.stderr)
+        self.assertLess(time.monotonic() - started, 8, 'the handler waited for Maestro to exit')
         self.assertEqual(self.runner_logs(), [('attempt-1', 'runner attempt 1\n'), ('attempt-2', 'runner attempt 2\n')])
 
     def test_exhausted_retries_keep_failure_status_and_reports(self):
