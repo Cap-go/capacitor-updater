@@ -426,7 +426,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
         volatile int lastUserDispatchedGeneration = -1;
         volatile boolean dispatchedByRecovery = false;
         volatile boolean navigationCommitted = false;
-        Runnable onCommit;
+        Runnable onCommitStateLocked;
+        Runnable onCommitSideEffects;
         Runnable onRollback;
         boolean commitActionExecuted = false;
         boolean rollbackActionExecuted = false;
@@ -4440,7 +4441,12 @@ public class CapacitorUpdaterPlugin extends Plugin {
                         if (this.pendingRecoveryReadinessCheckSequence == capturedStagingSequence) {
                             this.pendingRecoveryReadinessCheckSequence = -1L;
                         }
-                        if (!isRecoveryDispatch && capturedStageOwner != null) {
+                        if (
+                            !isRecoveryDispatch &&
+                            activeReadyWait == null &&
+                            capturedStageOwner != null &&
+                            this.transitionStillOwnsCurrentStageLocked(capturedStageOwner)
+                        ) {
                             stageCommitAction = this.consumeTransitionOnCommitLocked(capturedStageOwner);
                         }
                     } else if (
@@ -4917,8 +4923,12 @@ public class CapacitorUpdaterPlugin extends Plugin {
                             // The bundle is now active: it must not stay reported as the pending next bundle.
                             this.implementation.clearNextBundleIfCurrent();
                             this.recordPreviewBundle(targetBundle);
-                            this.notifyBundleSet(targetBundle);
-                            this.showPreviewSessionNoticeIfNeeded();
+                        },
+                        () -> {
+                            if (this.transitionStillOwnsCurrentStage(transition)) {
+                                this.notifyBundleSet(targetBundle);
+                                this.showPreviewSessionNoticeIfNeeded();
+                            }
                         },
                         null
                     );
@@ -5115,6 +5125,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
     }
 
     private void activatePreviewSessionState(final SharedPreferences.Editor targetEditor, final boolean ownsPendingFallback) {
+        this.activatePreviewSessionStateLocked(targetEditor, ownsPendingFallback);
+        this.syncShakeMenuLifecycle();
+    }
+
+    private void activatePreviewSessionStateLocked(final SharedPreferences.Editor targetEditor, final boolean ownsPendingFallback) {
         synchronized (this.previewFallbackLock) {
             this.clearIncomingPreviewTransition();
             this.hidePreviewTransitionLoader("preview-session-started");
@@ -5134,7 +5149,6 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 targetEditor.apply();
             }
         }
-        this.syncShakeMenuLifecycle();
     }
 
     @PluginMethod
@@ -5285,10 +5299,15 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     () -> {
                         final BundleInfo bundle = this.implementation.getBundleInfo(id);
                         this.updateCurrentPreviewSessionMetadataFrom(preview, localEditor);
-                        this.activatePreviewSessionState(localEditor, ownsPendingFallbackForStage);
+                        this.activatePreviewSessionStateLocked(localEditor, ownsPendingFallbackForStage);
                         this.recordPreviewBundle(bundle);
-                        this.notifyBundleSet(bundle);
-                        this.showPreviewSessionNoticeIfNeeded();
+                    },
+                    () -> {
+                        this.syncShakeMenuLifecycle();
+                        if (this.transitionStillOwnsCurrentStage(transition)) {
+                            this.notifyBundleSet(this.implementation.getBundleInfo(id));
+                            this.showPreviewSessionNoticeIfNeeded();
+                        }
                     },
                     ownsPendingFallbackForStage ? () -> this.releasePreviewFallbackOnFailure(true) : null
                 );
@@ -5350,10 +5369,15 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 () -> {
                     final BundleInfo bundle = this.implementation.getBundleInfo(id);
                     this.updateCurrentPreviewSessionMetadataFrom(preview, localEditor);
-                    this.activatePreviewSessionState(localEditor, ownsPendingFallbackForStage);
+                    this.activatePreviewSessionStateLocked(localEditor, ownsPendingFallbackForStage);
                     this.recordPreviewBundle(bundle);
-                    this.notifyBundleSet(bundle);
-                    this.showPreviewSessionNoticeIfNeeded();
+                },
+                () -> {
+                    this.syncShakeMenuLifecycle();
+                    if (this.transitionStillOwnsCurrentStage(transition)) {
+                        this.notifyBundleSet(this.implementation.getBundleInfo(id));
+                        this.showPreviewSessionNoticeIfNeeded();
+                    }
                 },
                 ownsPendingFallbackForStage ? () -> this.releasePreviewFallbackOnFailure(true) : null
             );
@@ -5503,13 +5527,16 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     if (transition == null) {
                         throw new IOException("Downloaded preview bundle cannot be applied");
                     }
-                    final JSObject[] savedPreviewHolder = new JSObject[1];
+                    final java.util.concurrent.atomic.AtomicReference<JSObject> savedPreviewHolder =
+                        new java.util.concurrent.atomic.AtomicReference<>();
                     this.attachTransitionLifecycleCallbacks(
                         transition,
+                        () -> savedPreviewHolder.set(this.recordPreviewBundle(next, id)),
                         () -> {
-                            savedPreviewHolder[0] = this.recordPreviewBundle(next, id);
-                            this.notifyBundleSet(next);
-                            this.showPreviewSessionNoticeIfNeeded();
+                            if (this.transitionStillOwnsCurrentStage(transition)) {
+                                this.notifyBundleSet(next);
+                                this.showPreviewSessionNoticeIfNeeded();
+                            }
                         },
                         null
                     );
@@ -5518,7 +5545,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
                         throw new IOException("Reload failed after updating preview");
                     }
                     this.commitStagedTransition(transition);
-                    savedPreview = savedPreviewHolder[0] != null ? savedPreviewHolder[0] : this.storedPreviewInfo(id);
+                    final JSObject recordedPreview = savedPreviewHolder.get();
+                    savedPreview = recordedPreview != null ? recordedPreview : this.recordPreviewBundle(next, id);
                 } else {
                     savedPreview = this.recordPreviewBundle(next, id);
                 }
@@ -6032,9 +6060,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
             this.attachTransitionLifecycleCallbacks(
                 transition,
+                () -> this.recordPreviewBundle(next, current.getId()),
                 () -> {
-                    this.recordPreviewBundle(next, current.getId());
-                    this.notifyBundleSet(next);
+                    if (this.transitionStillOwnsCurrentStage(transition)) {
+                        this.notifyBundleSet(next);
+                    }
                 },
                 null
             );
@@ -6898,18 +6928,39 @@ public class CapacitorUpdaterPlugin extends Plugin {
         return null;
     }
 
-    private void attachTransitionLifecycleCallbacks(final StagedTransition transition, final Runnable onCommit, final Runnable onRollback) {
+    private boolean transitionStillOwnsCurrentStageLocked(final StagedTransition transition) {
+        return transition != null && (this.activeStagedTransition == transition || this.bundleStagingSequence == transition.token);
+    }
+
+    private synchronized boolean transitionStillOwnsCurrentStage(final StagedTransition transition) {
+        return this.transitionStillOwnsCurrentStageLocked(transition);
+    }
+
+    private void attachTransitionLifecycleCallbacks(
+        final StagedTransition transition,
+        final Runnable onCommitStateLocked,
+        final Runnable onCommitSideEffects,
+        final Runnable onRollback
+    ) {
         if (transition == null) {
             return;
         }
         final Runnable immediateAction;
         synchronized (this) {
             if (transition.commitActionExecuted) {
-                immediateAction = onCommit;
+                if (this.transitionStillOwnsCurrentStageLocked(transition)) {
+                    if (onCommitStateLocked != null) {
+                        onCommitStateLocked.run();
+                    }
+                    immediateAction = onCommitSideEffects;
+                } else {
+                    immediateAction = onRollback;
+                }
             } else if (transition.rollbackActionExecuted) {
                 immediateAction = onRollback;
             } else {
-                transition.onCommit = onCommit;
+                transition.onCommitStateLocked = onCommitStateLocked;
+                transition.onCommitSideEffects = onCommitSideEffects;
                 transition.onRollback = onRollback;
                 immediateAction = null;
             }
@@ -6924,10 +6975,15 @@ public class CapacitorUpdaterPlugin extends Plugin {
             return null;
         }
         transition.commitActionExecuted = true;
-        final Runnable action = transition.onCommit;
-        transition.onCommit = null;
+        final Runnable stateAction = transition.onCommitStateLocked;
+        final Runnable sideEffects = transition.onCommitSideEffects;
+        transition.onCommitStateLocked = null;
+        transition.onCommitSideEffects = null;
         transition.onRollback = null;
-        return action;
+        if (stateAction != null) {
+            stateAction.run();
+        }
+        return sideEffects;
     }
 
     private Runnable consumeTransitionOnRollbackLocked(final StagedTransition transition) {
@@ -6936,9 +6992,30 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
         transition.rollbackActionExecuted = true;
         final Runnable action = transition.onRollback;
-        transition.onCommit = null;
+        transition.onCommitStateLocked = null;
+        transition.onCommitSideEffects = null;
         transition.onRollback = null;
         return action;
+    }
+
+    private void discardPredecessorChainLocked(
+        final StagedTransition committedTransition,
+        final java.util.List<Runnable> rollbackCallbacks
+    ) {
+        if (committedTransition == null) {
+            return;
+        }
+        StagedTransition predecessor = committedTransition.previous;
+        committedTransition.previous = null;
+        while (predecessor != null) {
+            final StagedTransition nextPredecessor = predecessor.previous;
+            predecessor.previous = null;
+            final Runnable rollbackAction = this.consumeTransitionOnRollbackLocked(predecessor);
+            if (rollbackAction != null) {
+                rollbackCallbacks.add(rollbackAction);
+            }
+            predecessor = nextPredecessor;
+        }
     }
 
     private static void runCallbacks(final java.util.List<Runnable> callbacks) {
@@ -6954,16 +7031,27 @@ public class CapacitorUpdaterPlugin extends Plugin {
             return;
         }
         final Runnable commitAction;
+        final java.util.List<Runnable> rollbackCallbacks = new java.util.ArrayList<>();
         synchronized (this) {
             // Once a transition commits, older pending failures must not unwind past it.
             transition.committed = true;
             transition.failed = false;
-            transition.previous = null;
+            final boolean stillCurrentStage = this.transitionStillOwnsCurrentStageLocked(transition);
             if (this.activeStagedTransition == transition) {
                 this.activeStagedTransition = null;
             }
-            commitAction = this.consumeTransitionOnCommitLocked(transition);
+            if (stillCurrentStage) {
+                commitAction = this.consumeTransitionOnCommitLocked(transition);
+            } else {
+                commitAction = null;
+                final Runnable rollbackAction = this.consumeTransitionOnRollbackLocked(transition);
+                if (rollbackAction != null) {
+                    rollbackCallbacks.add(rollbackAction);
+                }
+            }
+            this.discardPredecessorChainLocked(transition, rollbackCallbacks);
         }
+        runCallbacks(rollbackCallbacks);
         if (commitAction != null) {
             commitAction.run();
         }
@@ -6975,6 +7063,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         final int acceptedGeneration
     ) {
         final Runnable commitAction;
+        final java.util.List<Runnable> rollbackCallbacks = new java.util.ArrayList<>();
         synchronized (this) {
             final StagedTransition active = this.activeStagedTransition;
             if (active == null) {
@@ -6995,10 +7084,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
             active.committed = true;
             active.failed = false;
             active.rollbackPendingOnNextFailure = false;
-            active.previous = null;
             this.activeStagedTransition = null;
             commitAction = this.consumeTransitionOnCommitLocked(active);
+            this.discardPredecessorChainLocked(active, rollbackCallbacks);
         }
+        runCallbacks(rollbackCallbacks);
         if (commitAction != null) {
             commitAction.run();
         }
@@ -7093,19 +7183,21 @@ public class CapacitorUpdaterPlugin extends Plugin {
         if (transition == null) {
             return;
         }
+        final java.util.List<Runnable> rollbackCallbacks = new java.util.ArrayList<>();
         synchronized (this) {
             if (transition.committed) {
                 return;
             }
             if (this.activeStagedTransition == transition) {
-                // Watchdog owns rollback for the still-active transition.
-                transition.previous = null;
+                // Watchdog owns rollback for the still-active transition; release any discarded predecessors' fallback entries.
+                this.discardPredecessorChainLocked(transition, rollbackCallbacks);
                 this.activeStagedTransition = null;
             } else {
                 // Another transition already superseded this unacknowledged stage.
                 transition.failed = true;
             }
         }
+        runCallbacks(rollbackCallbacks);
     }
 
     private void restoreStateAfterStagingFailure(final CapgoUpdater.ResetState previousState, final String clearedNextBundleId) {
