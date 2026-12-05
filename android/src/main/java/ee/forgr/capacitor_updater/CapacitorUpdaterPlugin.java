@@ -295,6 +295,12 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private final Object readyGuardLock = new Object();
     private volatile int readyGeneration = 0;
     private volatile boolean readyGuardArmed = false;
+    // The reload whose arm set readyGeneration (READY_GUARD_NOT_A_RELOAD for other arms, 0 once restored to
+    // the live page). A loading reload takes readiness back from an older reload that armed after it.
+    private long readyGuardReloadOwner = 0L;
+    private static final long READY_GUARD_NOT_A_RELOAD = Long.MAX_VALUE;
+    // The generation of a reload that was superseded before it armed: it arms nothing.
+    private static final int NO_READY_GENERATION = Integer.MIN_VALUE;
     // The document actually dispatched to the WebView, not a bundle staged for a future load.
     private ReadyPageState liveReadyPage;
 
@@ -3938,7 +3944,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             return false;
         }
         // Reject the previous document while the main-thread reload is still queued.
-        final int generation = this.armReloadReadyGuard();
+        final int generation = this.armReloadReadyGuard(reloadNumber);
         // Set by the hold below, or by its barrier when that posts the dispatch first.
         final AtomicLong pageTransitionHold = new AtomicLong(PageTransitionEventGate.NO_HOLD);
         final AtomicBoolean pageLoadDispatched = new AtomicBoolean(false);
@@ -3983,7 +3989,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             // The hold never fails a reload: one whose hold already ended loads without it (UNHELD).
             // Either way its load takes the one place on its way, so the gate is told how it went.
             final long hold = admittedHold;
-            this.newestLoadingReload.accumulateAndGet(reloadNumber, Math::max);
+            this.markReloadLoading(reloadNumber, generation);
             final boolean guardArmed;
             try {
                 guardArmed = this.stampReadyGenerationBeforeReload(generation);
@@ -4045,9 +4051,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
             // One load on its way at a time, so a page start stands for exactly that load (see
             // PageTransitionEventGate). This only waits for the earlier load's page start, or
             // for that load's deadline, and stops once this dispatch was cancelled.
+            // A reload superseded by one that already began loading runs now: it loads nothing.
             if (
                 !dispatch.isDone() &&
                 pageTransitionHold.get() != PageTransitionEventGate.NO_HOLD &&
+                this.newestLoadingReload.get() <= reloadNumber &&
                 this.pageTransitionEvents.isLoadOnItsWay()
             ) {
                 dispatchDeferred.set(true);
@@ -4110,13 +4118,31 @@ public class CapacitorUpdaterPlugin extends Plugin {
             }
             final boolean held = pageTransitionHold.get() != PageTransitionEventGate.NO_HOLD;
             // Only a dispatch left to the barrier needs the late-barrier fallback.
-            this.awaitReloadDispatch(
-                dispatch,
-                dispatchStarted,
-                dispatchDeferred,
-                held,
-                dispatchFromBarrier && held ? postIfBarrierLate : null
-            );
+            try {
+                this.awaitReloadDispatch(
+                    dispatch,
+                    dispatchStarted,
+                    dispatchDeferred,
+                    held,
+                    dispatchFromBarrier && held ? postIfBarrierLate : null
+                );
+            } catch (final TimeoutException e) {
+                if (this.newestLoadingReload.get() <= reloadNumber) {
+                    throw e;
+                }
+                // A newer reload began loading while this one waited: it is superseded, not failed,
+                // unless its dispatch already ran (then it reports how that went).
+                synchronized (dispatchLock) {
+                    if (dispatch.cancel(false)) {
+                        dispatchSuperseded.set(true);
+                        dispatchSkipped.set(true);
+                        logger.info("Reload superseded by a newer one while it waited, not loading " + path);
+                    }
+                }
+                if (!dispatchSuperseded.get()) {
+                    dispatch.get();
+                }
+            }
             this.lastReloadSuperseded.set(dispatchSuperseded.get());
             return true;
         } catch (final InterruptedException e) {
@@ -4236,8 +4262,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 return false;
             }
             if (this.lastReloadWasSuperseded()) {
-                // The newer reload loaded its page and owns its readiness check and appReloaded event.
-                return true;
+                // A newer reload loaded its page and owns its readiness check and appReloaded event. As
+                // for a page replaced before it reported ready, this one did not install, and callers
+                // run neither install finalization nor failure recovery.
+                this.reloadSupersededByPageReplacement.set(true);
+                return false;
             }
 
             final long waitTimeMs = this.resolveAppReadyCheckTimeoutMs();
@@ -4267,6 +4296,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
         logger.info("App is in background, reload does not wait for notifyAppReady");
         this.armPendingNotifyAppReadyWait();
         if (this.reloadWithoutWaitingForAppReady()) {
+            if (this.lastReloadWasSuperseded()) {
+                // The newer page's notifyAppReady completes the pending wait; this reload did not install.
+                this.reloadSupersededByPageReplacement.set(true);
+                return false;
+            }
             return true;
         }
         this.clearPendingNotifyAppReadyWait();
@@ -5891,8 +5925,14 @@ public class CapacitorUpdaterPlugin extends Plugin {
     }
 
     private synchronized boolean stageBundleForReload(final java.util.function.BooleanSupplier stage) {
-        final int previousGeneration = this.readyGeneration;
-        final boolean previousGuardArmed = this.readyGuardArmed;
+        final int previousGeneration;
+        final boolean previousGuardArmed;
+        final long previousOwner;
+        synchronized (this.readyGuardLock) {
+            previousGeneration = this.readyGeneration;
+            previousGuardArmed = this.readyGuardArmed;
+            previousOwner = this.readyGuardReloadOwner;
+        }
         this.armReadyGuard();
         boolean staged = false;
         try {
@@ -5904,13 +5944,22 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 synchronized (this.readyGuardLock) {
                     this.readyGeneration = previousGeneration;
                     this.readyGuardArmed = previousGuardArmed;
+                    this.readyGuardReloadOwner = previousOwner;
                 }
             }
         }
     }
 
-    private synchronized int armReloadReadyGuard() {
-        final int generation = this.armReadyGuard();
+    private synchronized int armReloadReadyGuard(final long reloadNumber) {
+        final int generation;
+        synchronized (this.readyGuardLock) {
+            if (this.newestLoadingReload.get() > reloadNumber) {
+                // A newer reload already loaded its page and owns readiness: this one will not load.
+                return NO_READY_GENERATION;
+            }
+            generation = this.armReadyGuard();
+            this.readyGuardReloadOwner = reloadNumber;
+        }
         synchronized (this.automaticInstallLock) {
             if (this.automaticInstallInProgress && !this.watchdogRollbackInProgress) {
                 this.automaticInstallPageGeneration = generation;
@@ -5924,6 +5973,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             this.captureInitialReadyPage();
             this.readyGeneration = this.readyGeneration + 1;
             this.readyGuardArmed = true;
+            this.readyGuardReloadOwner = READY_GUARD_NOT_A_RELOAD;
             return this.readyGeneration;
         }
     }
@@ -5944,6 +5994,32 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
     }
 
+    /**
+     * Records that reload {@code reloadNumber} begins loading its page (main thread, in its dispatch).
+     * Atomic with the arm of an older reload: either that reload sees this one and arms nothing, or it
+     * armed first and this page takes readiness back, so its notifyAppReady is never rejected for a
+     * reload that will not load. The automatic-install watchdog follows the same page.
+     */
+    private void markReloadLoading(final long reloadNumber, final int generation) {
+        int replaced = NO_READY_GENERATION;
+        synchronized (this.readyGuardLock) {
+            this.newestLoadingReload.accumulateAndGet(reloadNumber, Math::max);
+            if (generation != NO_READY_GENERATION && this.readyGuardReloadOwner < reloadNumber && this.readyGeneration != generation) {
+                replaced = this.readyGeneration;
+                this.readyGeneration = generation;
+                this.readyGuardArmed = true;
+                this.readyGuardReloadOwner = reloadNumber;
+            }
+        }
+        if (replaced != NO_READY_GENERATION) {
+            synchronized (this.automaticInstallLock) {
+                if (this.automaticInstallPageGeneration == replaced) {
+                    this.automaticInstallPageGeneration = generation;
+                }
+            }
+        }
+    }
+
     private synchronized void restoreUndispatchedReadyGuard(final int generation) {
         synchronized (this.readyGuardLock) {
             final ReadyPageState livePage = this.liveReadyPage;
@@ -5955,6 +6031,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 // A staged replacement must be restored before its predecessor can report ready.
                 this.readyGeneration = livePage.generation;
                 this.readyGuardArmed = livePage.guardArmed;
+                this.readyGuardReloadOwner = 0L;
             }
         }
     }

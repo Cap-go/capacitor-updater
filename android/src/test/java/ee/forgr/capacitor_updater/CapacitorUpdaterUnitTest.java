@@ -1429,6 +1429,18 @@ public class CapacitorUpdaterUnitTest {
         fail("Competing operation did not block on the expected monitor");
     }
 
+    /** Arms the readiness guard as reload {@code reloadNumber} does before its dispatch; returns its generation. */
+    private static int armReloadReadyGuard(final CapacitorUpdaterPlugin plugin, final long reloadNumber) throws Exception {
+        final Method method = CapacitorUpdaterPlugin.class.getDeclaredMethod("armReloadReadyGuard", long.class);
+        method.setAccessible(true);
+        return (int) method.invoke(plugin, reloadNumber);
+    }
+
+    /** Takes the next reload number, as a new reload does. */
+    private static long nextReloadNumber(final CapacitorUpdaterPlugin plugin) throws Exception {
+        return ((java.util.concurrent.atomic.AtomicLong) getPrivateField(plugin, "reloadSequence")).incrementAndGet();
+    }
+
     private static void invokePrivateVoidMethod(final CapacitorUpdaterPlugin plugin, final String methodName) throws Exception {
         final Method method = CapacitorUpdaterPlugin.class.getDeclaredMethod(methodName);
         method.setAccessible(true);
@@ -4637,7 +4649,7 @@ public class CapacitorUpdaterUnitTest {
             when(prefs.edit()).thenReturn(mock(SharedPreferences.Editor.class, RETURNS_SELF));
             setPrivateField(plugin, "autoDeleteFailed", false);
             setPrivateField(plugin, "automaticInstallInProgress", true);
-            invokePrivateVoidMethod(plugin, "armReloadReadyGuard");
+            armReloadReadyGuard(plugin, nextReloadNumber(plugin));
             plugin.beforeReload = () -> {
                 plugin.beforeReload = null;
                 assertFalse("Rollback must not wait for the page under the ownership monitor", Thread.holdsLock(plugin));
@@ -6055,19 +6067,14 @@ public class CapacitorUpdaterUnitTest {
             // A call the outgoing page queued before the reload.
             pluginQueue.add(() -> order.add("queued call"));
             final Thread worker = new Thread(() -> {
-                try (
-                    MockedStatic<Looper> workerLoopers = mockStatic(Looper.class);
-                    MockedStatic<android.os.SystemClock> clock = mockStatic(android.os.SystemClock.class)
-                ) {
+                try (MockedStatic<Looper> workerLoopers = mockStatic(Looper.class)) {
                     workerLoopers.when(Looper::getMainLooper).thenReturn(main);
-                    clock.when(android.os.SystemClock::uptimeMillis).thenAnswer((inv) -> System.nanoTime() / 1_000_000L);
                     plugin._reload();
                 }
             });
             worker.start();
             final Thread pluginThread = new Thread(() -> {
-                try (MockedStatic<android.os.SystemClock> clock = mockStatic(android.os.SystemClock.class)) {
-                    clock.when(android.os.SystemClock::uptimeMillis).thenAnswer((inv) -> System.nanoTime() / 1_000_000L);
+                try {
                     while (!Thread.currentThread().isInterrupted()) {
                         pluginQueue.take().run();
                     }
@@ -6131,12 +6138,7 @@ public class CapacitorUpdaterUnitTest {
             final CountDownLatch dispatchRan = new CountDownLatch(1);
             doAnswer((inv) -> {
                 final Runnable barrier = inv.getArgument(0);
-                final Thread pluginThread = new Thread(() -> {
-                    try (MockedStatic<android.os.SystemClock> clock = mockStatic(android.os.SystemClock.class)) {
-                        clock.when(android.os.SystemClock::uptimeMillis).thenAnswer((call) -> System.nanoTime() / 1_000_000L);
-                        barrier.run();
-                    }
-                });
+                final Thread pluginThread = new Thread(barrier);
                 pluginThreads.add(pluginThread);
                 pluginThread.start();
                 final Runnable dispatch = mainQueue.poll(5, TimeUnit.SECONDS);
@@ -6148,12 +6150,8 @@ public class CapacitorUpdaterUnitTest {
                 .when(bridge)
                 .execute(any(Runnable.class));
             final Thread worker = new Thread(() -> {
-                try (
-                    MockedStatic<Looper> workerLoopers = mockStatic(Looper.class);
-                    MockedStatic<android.os.SystemClock> clock = mockStatic(android.os.SystemClock.class)
-                ) {
+                try (MockedStatic<Looper> workerLoopers = mockStatic(Looper.class)) {
                     workerLoopers.when(Looper::getMainLooper).thenReturn(main);
-                    clock.when(android.os.SystemClock::uptimeMillis).thenAnswer((inv) -> System.nanoTime() / 1_000_000L);
                     plugin._reload();
                 }
             });
@@ -6170,13 +6168,15 @@ public class CapacitorUpdaterUnitTest {
                     assertFalse("the barrier opened with the page start", pluginThread.isAlive());
                 }
             } finally {
-                // On a failure above, release the gate so no barrier thread outlives the test.
-                gate.pageStarted();
+                // On a failure above: stop the worker first, so its dispatch is no longer under way,
+                // then end the load, so no barrier thread outlives the test.
                 worker.interrupt();
                 worker.join(2000);
+                gate.pageStarted();
                 synchronized (pluginThreads) {
                     for (final Thread pluginThread : pluginThreads) {
                         pluginThread.join(2000);
+                        assertFalse("the barrier stopped", pluginThread.isAlive());
                     }
                 }
             }
@@ -6223,12 +6223,8 @@ public class CapacitorUpdaterUnitTest {
                 return true;
             });
             final Thread worker = new Thread(() -> {
-                try (
-                    MockedStatic<Looper> workerLoopers = mockStatic(Looper.class);
-                    MockedStatic<android.os.SystemClock> clock = mockStatic(android.os.SystemClock.class)
-                ) {
+                try (MockedStatic<Looper> workerLoopers = mockStatic(Looper.class)) {
                     workerLoopers.when(Looper::getMainLooper).thenReturn(main);
-                    clock.when(android.os.SystemClock::uptimeMillis).thenAnswer((inv) -> System.nanoTime() / 1_000_000L);
                     plugin._reload();
                 }
             });
@@ -6268,6 +6264,117 @@ public class CapacitorUpdaterUnitTest {
                 pluginThread.interrupt();
                 pluginThread.join(2000);
                 assertFalse("the plugin thread stopped", pluginThread.isAlive());
+            }
+        }
+    }
+
+    @Test
+    public void testDeferredReloadRetryRunsAsSupersededOnceANewerReloadLoads() throws Exception {
+        assertDeferredReloadIsSuperseded(true);
+    }
+
+    @Test
+    public void testDeferredReloadThatTimesOutAfterANewerReloadLoadsIsSupersededNotFailed() throws Exception {
+        assertDeferredReloadIsSuperseded(false);
+    }
+
+    /**
+     * A reload's dispatch waits behind an earlier load, and a newer reload begins loading meanwhile. Its
+     * retry ({@code runRetry}) runs at once as superseded instead of waiting again; or its worker times
+     * out first, and then cancels it as superseded instead of failing (no recovery over the newer page).
+     */
+    private void assertDeferredReloadIsSuperseded(final boolean runRetry) throws Exception {
+        try (MockedStatic<Looper> loopers = mockStatic(Looper.class)) {
+            final Looper main = mock(Looper.class);
+            loopers.when(Looper::getMainLooper).thenReturn(main);
+            final NoOpThreadCapacitorUpdaterPlugin plugin = new NoOpThreadCapacitorUpdaterPlugin();
+            final Bridge bridge = mock(Bridge.class);
+            final WebView webView = mock(WebView.class);
+            final com.getcapacitor.WebViewLocalServer server = mock(com.getcapacitor.WebViewLocalServer.class);
+            when(bridge.getWebView()).thenReturn(webView);
+            when(bridge.getLocalServer()).thenReturn(server);
+            when(bridge.getAppUrl()).thenReturn("https://local-app-domain.com");
+            plugin.implementation = new FixedPathCapgoUpdater("/tmp/capgo-bundle", false);
+            plugin.setLoggerForTesting(mock(Logger.class));
+            plugin.setBridge(bridge);
+            setPrivateField(plugin, "appInBackground", false);
+            setPrivateField(plugin, "pageTransitionListenerInstalled", true);
+            @SuppressWarnings("unchecked")
+            final PageTransitionEventGate<Object> gate = (PageTransitionEventGate<Object>) getPrivateField(plugin, "pageTransitionEvents");
+            // An earlier reload's load is on its way.
+            final long earlier = gate.hold(10_000);
+            assertTrue(gate.markDispatched(earlier));
+            gate.navigationStarted(earlier);
+            final java.util.concurrent.BlockingQueue<Runnable> pluginQueue = new java.util.concurrent.LinkedBlockingQueue<>();
+            final java.util.concurrent.BlockingQueue<Runnable> mainQueue = new java.util.concurrent.LinkedBlockingQueue<>();
+            doAnswer((inv) -> {
+                pluginQueue.add(inv.getArgument(0));
+                return null;
+            })
+                .when(bridge)
+                .execute(any(Runnable.class));
+            when(webView.post(any())).thenAnswer((inv) -> {
+                mainQueue.add(inv.getArgument(0));
+                return true;
+            });
+            when(webView.postDelayed(any(), anyLong())).thenAnswer((inv) -> {
+                mainQueue.add(inv.getArgument(0));
+                return true;
+            });
+            final java.util.concurrent.atomic.AtomicReference<Boolean> result = new java.util.concurrent.atomic.AtomicReference<>();
+            final java.util.concurrent.atomic.AtomicReference<Boolean> superseded = new java.util.concurrent.atomic.AtomicReference<>();
+            final Thread worker = new Thread(() -> {
+                try (MockedStatic<Looper> workerLoopers = mockStatic(Looper.class)) {
+                    workerLoopers.when(Looper::getMainLooper).thenReturn(main);
+                    final boolean reloaded = plugin.reloadWithoutWaitingForAppReady();
+                    superseded.set(plugin.lastReloadWasSuperseded());
+                    result.set(reloaded);
+                }
+            });
+            worker.setDaemon(true);
+            final Thread pluginThread = new Thread(() -> {
+                try {
+                    pluginQueue.take().run();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            pluginThread.setDaemon(true);
+            // Waits for the retry (10 s), or times out after its last budget (3 x 200 ms).
+            plugin.reloadDispatchTimeoutMs = runRetry ? 10_000 : 200;
+            try {
+                pluginThread.start();
+                worker.start();
+                // This thread stands in for the main thread.
+                loopers.when(Looper::myLooper).thenReturn(main);
+                final Runnable dispatch = mainQueue.poll(5, TimeUnit.SECONDS);
+                assertNotNull("the barrier posted the dispatch", dispatch);
+                dispatch.run();
+                final Runnable retry = mainQueue.poll(5, TimeUnit.SECONDS);
+                assertNotNull("the dispatch waits behind the earlier load", retry);
+                // A newer reload began loading; the earlier load is still on its way.
+                ((java.util.concurrent.atomic.AtomicLong) getPrivateField(plugin, "newestLoadingReload")).set(Long.MAX_VALUE);
+                assertTrue(gate.isLoadOnItsWay());
+                if (runRetry) {
+                    retry.run();
+                    assertNull("it did not wait again", mainQueue.poll(200, TimeUnit.MILLISECONDS));
+                }
+                worker.join(5_000);
+                assertFalse(worker.isAlive());
+                assertEquals("superseded, not failed", Boolean.TRUE, result.get());
+                assertEquals(Boolean.TRUE, superseded.get());
+                if (!runRetry) {
+                    // The cancelled dispatch does nothing when its retry finally runs.
+                    retry.run();
+                }
+                verify(webView, never()).loadUrl(anyString());
+                verify(server, never()).hostFiles(anyString());
+            } finally {
+                gate.pageStarted();
+                worker.interrupt();
+                worker.join(2000);
+                pluginThread.interrupt();
+                pluginThread.join(2000);
             }
         }
     }
@@ -6317,12 +6424,8 @@ public class CapacitorUpdaterUnitTest {
                 new java.util.concurrent.ConcurrentHashMap<>();
             final java.util.function.Function<java.util.concurrent.atomic.AtomicReference<Boolean>, Thread> reloadThread = (result) -> {
                 final Thread thread = new Thread(() -> {
-                    try (
-                        MockedStatic<Looper> workerLoopers = mockStatic(Looper.class);
-                        MockedStatic<android.os.SystemClock> clock = mockStatic(android.os.SystemClock.class)
-                    ) {
+                    try (MockedStatic<Looper> workerLoopers = mockStatic(Looper.class)) {
                         workerLoopers.when(Looper::getMainLooper).thenReturn(main);
-                        clock.when(android.os.SystemClock::uptimeMillis).thenAnswer((inv) -> System.nanoTime() / 1_000_000L);
                         final boolean reloaded = plugin.reloadWithoutWaitingForAppReady();
                         superseded.put(result, plugin.lastReloadWasSuperseded());
                         result.set(reloaded);
@@ -6446,12 +6549,8 @@ public class CapacitorUpdaterUnitTest {
             plugin.pageTransitionHoldMs = 500;
             final java.util.concurrent.atomic.AtomicReference<Boolean> reloaded = new java.util.concurrent.atomic.AtomicReference<>();
             final Thread worker = new Thread(() -> {
-                try (
-                    MockedStatic<Looper> workerLoopers = mockStatic(Looper.class);
-                    MockedStatic<android.os.SystemClock> clock = mockStatic(android.os.SystemClock.class)
-                ) {
+                try (MockedStatic<Looper> workerLoopers = mockStatic(Looper.class)) {
                     workerLoopers.when(Looper::getMainLooper).thenReturn(main);
-                    clock.when(android.os.SystemClock::uptimeMillis).thenAnswer((inv) -> System.nanoTime() / 1_000_000L);
                     reloaded.set(plugin.reloadWithoutWaitingForAppReady());
                 }
             });
@@ -6605,12 +6704,8 @@ public class CapacitorUpdaterUnitTest {
             });
             final java.util.concurrent.atomic.AtomicReference<Boolean> reloaded = new java.util.concurrent.atomic.AtomicReference<>();
             final Thread worker = new Thread(() -> {
-                try (
-                    MockedStatic<Looper> workerLoopers = mockStatic(Looper.class);
-                    MockedStatic<android.os.SystemClock> clock = mockStatic(android.os.SystemClock.class)
-                ) {
+                try (MockedStatic<Looper> workerLoopers = mockStatic(Looper.class)) {
                     workerLoopers.when(Looper::getMainLooper).thenReturn(main);
-                    clock.when(android.os.SystemClock::uptimeMillis).thenAnswer((inv) -> System.nanoTime() / 1_000_000L);
                     reloaded.set(plugin.reloadWithoutWaitingForAppReady());
                 }
             });
@@ -6689,12 +6784,8 @@ public class CapacitorUpdaterUnitTest {
             });
             final java.util.concurrent.atomic.AtomicReference<Boolean> reloaded = new java.util.concurrent.atomic.AtomicReference<>();
             final Thread worker = new Thread(() -> {
-                try (
-                    MockedStatic<Looper> workerLoopers = mockStatic(Looper.class);
-                    MockedStatic<android.os.SystemClock> clock = mockStatic(android.os.SystemClock.class)
-                ) {
+                try (MockedStatic<Looper> workerLoopers = mockStatic(Looper.class)) {
                     workerLoopers.when(Looper::getMainLooper).thenReturn(main);
-                    clock.when(android.os.SystemClock::uptimeMillis).thenAnswer((inv) -> System.nanoTime() / 1_000_000L);
                     reloaded.set(plugin.reloadWithoutWaitingForAppReady());
                 }
             });
@@ -6776,12 +6867,8 @@ public class CapacitorUpdaterUnitTest {
             });
             final java.util.concurrent.atomic.AtomicReference<Boolean> reloaded = new java.util.concurrent.atomic.AtomicReference<>();
             final Thread worker = new Thread(() -> {
-                try (
-                    MockedStatic<Looper> workerLoopers = mockStatic(Looper.class);
-                    MockedStatic<android.os.SystemClock> clock = mockStatic(android.os.SystemClock.class)
-                ) {
+                try (MockedStatic<Looper> workerLoopers = mockStatic(Looper.class)) {
                     workerLoopers.when(Looper::getMainLooper).thenReturn(main);
-                    clock.when(android.os.SystemClock::uptimeMillis).thenAnswer((inv) -> System.nanoTime() / 1_000_000L);
                     reloaded.set(plugin.reloadWithoutWaitingForAppReady());
                 }
             });
@@ -6870,12 +6957,8 @@ public class CapacitorUpdaterUnitTest {
             final java.util.concurrent.atomic.AtomicLong startedAt = new java.util.concurrent.atomic.AtomicLong();
             final java.util.concurrent.atomic.AtomicLong endedAt = new java.util.concurrent.atomic.AtomicLong();
             final Thread worker = new Thread(() -> {
-                try (
-                    MockedStatic<Looper> workerLoopers = mockStatic(Looper.class);
-                    MockedStatic<android.os.SystemClock> clock = mockStatic(android.os.SystemClock.class)
-                ) {
+                try (MockedStatic<Looper> workerLoopers = mockStatic(Looper.class)) {
                     workerLoopers.when(Looper::getMainLooper).thenReturn(main);
-                    clock.when(android.os.SystemClock::uptimeMillis).thenAnswer((inv) -> System.nanoTime() / 1_000_000L);
                     startedAt.set(System.nanoTime());
                     reloaded.set(plugin.reloadWithoutWaitingForAppReady());
                     endedAt.set(System.nanoTime());
@@ -6895,6 +6978,12 @@ public class CapacitorUpdaterUnitTest {
                 // The barrier runs at once and posts the dispatch in time.
                 pluginThread.start();
                 assertTrue("the barrier posted the dispatch", posted.await(5, TimeUnit.SECONDS));
+                // Its post returned and it now parks in the gate (after it recorded that it posted).
+                final long parkDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (pluginThread.getState() != Thread.State.TIMED_WAITING && System.nanoTime() - parkDeadline < 0) {
+                    Thread.onSpinWait();
+                }
+                assertEquals("the barrier parks in the gate", Thread.State.TIMED_WAITING, pluginThread.getState());
                 worker.join(5_000);
                 assertFalse(worker.isAlive());
                 assertEquals("a dispatch that never runs fails the reload", Boolean.FALSE, reloaded.get());
@@ -7004,6 +7093,76 @@ public class CapacitorUpdaterUnitTest {
             assertFalse(plugin.lastReloadWasSuperseded());
             notifySet.invoke(plugin, updater.getCurrentBundle());
             assertTrue(plugin.hasNotifiedEvent("set"));
+            // Through _reload (background, then foreground), a superseded reload did not install: it
+            // returns false with the page-replacement flag, so callers neither finalize nor recover.
+            @SuppressWarnings("unchecked")
+            final ThreadLocal<Boolean> replaced = (ThreadLocal<Boolean>) getPrivateField(plugin, "reloadSupersededByPageReplacement");
+            final long appReloadedAfter = plugin.countNotifiedEvent("appReloaded");
+            for (final boolean background : new boolean[] { true, false }) {
+                setPrivateField(plugin, "appInBackground", background);
+                ((java.util.concurrent.atomic.AtomicLong) getPrivateField(plugin, "newestLoadingReload")).set(sequence.get() + 2);
+                assertFalse(plugin._reload());
+                assertTrue(replaced.get());
+            }
+            verify(webView, times(2)).loadUrl(anyString());
+            assertEquals(appReloadedAfter, plugin.countNotifiedEvent("appReloaded"));
+        }
+    }
+
+    @Test
+    public void testLoadingReloadTakesReadinessBackFromAnOlderReloadThatArmedAfterIt() throws Exception {
+        try (MockedStatic<Looper> loopers = mockStatic(Looper.class)) {
+            loopers.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+            final CapgoUpdater updater = persistentQueuedInstallUpdater();
+            assertTrue(updater.set("bundleA001"));
+            final NoOpThreadCapacitorUpdaterPlugin plugin = new NoOpThreadCapacitorUpdaterPlugin();
+            plugin.implementation = updater;
+            plugin.setLoggerForTesting(mock(Logger.class));
+            setPrivateField(plugin, "appInBackground", true);
+            setPrivateField(plugin, "autoDeletePrevious", false);
+            final Bridge bridge = mock(Bridge.class);
+            final WebView webView = mock(WebView.class);
+            when(bridge.getWebView()).thenReturn(webView);
+            when(bridge.getAppUrl()).thenReturn("https://local-app-domain.com");
+            when(bridge.getLocalServer()).thenReturn(mock(com.getcapacitor.WebViewLocalServer.class));
+            configureReadinessBridge(plugin, bridge);
+            // An earlier reload loaded the live page.
+            when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
+                ((Runnable) inv.getArgument(0)).run();
+                return true;
+            });
+            assertTrue(plugin.reloadWithoutWaitingForAppReady());
+            // This reload arms, then an older reload (it took its number first) arms before this
+            // dispatch begins loading: the older one will be superseded, so this page owns readiness.
+            setPrivateField(plugin, "automaticInstallInProgress", true);
+            final java.util.concurrent.atomic.AtomicInteger loadingGeneration = new java.util.concurrent.atomic.AtomicInteger();
+            final java.util.concurrent.atomic.AtomicInteger olderGeneration = new java.util.concurrent.atomic.AtomicInteger();
+            when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
+                loadingGeneration.set((int) getPrivateField(plugin, "readyGeneration"));
+                final long thisReload = ((java.util.concurrent.atomic.AtomicLong) getPrivateField(plugin, "reloadSequence")).get();
+                olderGeneration.set(armReloadReadyGuard(plugin, thisReload - 1));
+                assertEquals(olderGeneration.get(), getPrivateField(plugin, "automaticInstallPageGeneration"));
+                ((Runnable) inv.getArgument(0)).run();
+                return true;
+            });
+            assertTrue(plugin.reloadWithoutWaitingForAppReady());
+            assertTrue("the older reload armed after this one", olderGeneration.get() > loadingGeneration.get());
+            assertEquals(loadingGeneration.get(), getPrivateField(plugin, "readyGeneration"));
+            assertEquals(
+                "the watchdog follows the loading page",
+                loadingGeneration.get(),
+                getPrivateField(plugin, "automaticInstallPageGeneration")
+            );
+            setPrivateField(plugin, "automaticInstallInProgress", false);
+            // The older reload is superseded: it arms nothing more and loads nothing.
+            final long loadedReload = ((java.util.concurrent.atomic.AtomicLong) getPrivateField(plugin, "reloadSequence")).get();
+            assertEquals(Integer.MIN_VALUE, armReloadReadyGuard(plugin, loadedReload - 1));
+            assertEquals(loadingGeneration.get(), getPrivateField(plugin, "readyGeneration"));
+            final PluginCall ready = mock(PluginCall.class);
+            when(ready.getData()).thenReturn(new JSObject().put("loadGeneration", loadingGeneration.get()));
+            plugin.notifyAppReady(ready);
+            assertEquals(BundleStatus.SUCCESS, updater.getCurrentBundle().getStatus());
+            verify(webView, times(2)).loadUrl(anyString());
         }
     }
 
@@ -7023,7 +7182,7 @@ public class CapacitorUpdaterUnitTest {
             final WebView webView = mock(WebView.class);
             when(bridge.getWebView()).thenReturn(webView);
             when(webView.post(any())).thenAnswer((inv) -> {
-                invokePrivateVoidMethod(plugin, "armReloadReadyGuard");
+                armReloadReadyGuard(plugin, nextReloadNumber(plugin));
                 return false;
             });
             configureReadinessBridge(plugin, bridge);
