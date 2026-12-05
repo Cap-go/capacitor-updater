@@ -52,10 +52,15 @@ run_adb_command() {
         echo "error: closed" >&2
         return 1
       fi
-      if [[ -z "$result" ]]; then
-        # pidof found no process: the shell prints its status, and adb exits with it.
+      if [[ "$result" == "PRINTED_THEN_TIMEOUT" ]]; then
+        # The shell printed pidof's no-match status, then the adb session stalled until the timeout.
         printf '%s1\r\n' "$PIDOF_STATUS_MARKER"
-        return 1
+        return 124
+      fi
+      if [[ -z "$result" ]]; then
+        # pidof found no process: the shell prints its status; adb exits with the last command's (echo) status.
+        printf '%s1\r\n' "$PIDOF_STATUS_MARKER"
+        return 0
       fi
       printf '%s\r\n%s0\r\n' "$result" "$PIDOF_STATUS_MARKER"
       ;;
@@ -110,6 +115,12 @@ if android_app_exited; then fail "adb failing to open its shell on an online dev
 
 reset_case "" "NOSHELL"
 if android_app_exited; then fail "adb failing to open its shell on the second check was reported as an exited app"; fi
+
+reset_case "PRINTED_THEN_TIMEOUT" "PRINTED_THEN_TIMEOUT"
+if android_app_exited; then fail "a pidof query that printed a status and then timed out was reported as an exited app"; fi
+
+reset_case "" "PRINTED_THEN_TIMEOUT"
+if android_app_exited; then fail "a second pidof query that printed a status and then timed out was reported as an exited app"; fi
 
 reset_case "" ""
 SLEEP_FAILS=1

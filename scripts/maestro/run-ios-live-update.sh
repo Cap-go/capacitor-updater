@@ -756,11 +756,12 @@ run_flow() {
     track_maestro_job "$!"
     wait "$MAESTRO_JOB_PID"
     status=$?
-    trap - INT TERM
     MAESTRO_JOB_PID=""
     set -e
+    # The handlers stay until this attempt's runner logs are kept: a signal here still keeps them.
     report_maestro_startup "$flow_results_dir/debug/maestro.log"
     keep_xctest_runner_logs "$flow_results_dir/.maestro-started" "$flow_results_dir/debug"
+    trap - INT TERM
     ACTIVE_FLOW_RESULTS_DIR=""
 
     if [[ $status -eq 0 ]]; then

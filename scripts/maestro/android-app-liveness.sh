@@ -25,7 +25,10 @@ android_app_exited() {
   for check in 1 2; do
     # The device shell prints pidof's own status after it, so a status read here comes from a query
     # that ran. adb also exits 1 when it cannot open the shell at all; that says nothing about the app.
-    output="$(run_adb_command "$ADB_COMMAND_TIMEOUT_SECONDS" shell "pidof $APP_ID; echo $PIDOF_STATUS_MARKER\$?" 2>/dev/null)" || true
+    # A query that failed (timed out or dropped after printing) says nothing either, even with a status.
+    if ! output="$(run_adb_command "$ADB_COMMAND_TIMEOUT_SECONDS" shell "pidof $APP_ID; echo $PIDOF_STATUS_MARKER\$?" 2>/dev/null)"; then
+      return 1
+    fi
     output="${output//$'\r'/}"
     pid_status="$(sed -n "s/^${PIDOF_STATUS_MARKER}//p" <<<"$output")"
     pid="$(grep -v "^${PIDOF_STATUS_MARKER}" <<<"$output" || true)"
