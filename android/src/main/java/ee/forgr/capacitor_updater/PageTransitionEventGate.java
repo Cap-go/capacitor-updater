@@ -158,6 +158,13 @@ final class PageTransitionEventGate<T> {
 
     private boolean offer(final List<T> queue, final T event, final Consumer<T> deliver) {
         synchronized (lock) {
+            // A load whose page did not start by its deadline ends now, even if the plugin thread task
+            // that would end it has not run yet: the events it held go out before this one.
+            final Load onItsWay = loadOnItsWayLocked();
+            if (onItsWay != null && expiredLocked(onItsWay)) {
+                endLoadOnItsWayLocked(onItsWay);
+                settleLocked(deliver);
+            }
             if (!loads.isEmpty()) {
                 queue.add(event);
                 return true;

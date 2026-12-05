@@ -949,4 +949,27 @@ public class PageTransitionEventGateTest {
             Thread.onSpinWait();
         }
     }
+
+    @Test
+    public void eventOfferedAfterADeadlineTheBarrierDidNotEndEndsTheExpiredLoad() {
+        final java.util.concurrent.atomic.AtomicLong now = new java.util.concurrent.atomic.AtomicLong(1_000L);
+        final PageTransitionEventGate<String> clocked = new PageTransitionEventGate<>(now::get);
+        final List<String> delivered = new ArrayList<>();
+        final java.util.function.Consumer<String> deliver = delivered::add;
+        final long id = clocked.hold(SHORT_MS);
+        assertEquals(PageTransitionEventGate.Admission.HELD, clocked.admitDispatch(id, deliver));
+        clocked.navigationStarted(id);
+        assertTrue(clocked.offerOrDeliver("held", deliver));
+        // Before its deadline the event is still held.
+        now.addAndGet(TimeUnit.MILLISECONDS.toNanos(SHORT_MS) - 1);
+        assertTrue(clocked.offerOrDeliver("still held", deliver));
+        assertTrue(delivered.isEmpty());
+        // Its page never starts, and the plugin thread task that would end it at the deadline has not
+        // run: the next event ends the expired load and goes out after the held ones.
+        now.addAndGet(1);
+        assertFalse(clocked.offerOrDeliver("after", deliver));
+        assertEquals(java.util.Arrays.asList("held", "still held", "after"), delivered);
+        assertFalse(clocked.isHolding());
+        assertFalse(clocked.isLoadOnItsWay());
+    }
 }

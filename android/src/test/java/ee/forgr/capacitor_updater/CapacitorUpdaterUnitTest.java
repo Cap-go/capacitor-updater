@@ -854,6 +854,11 @@ public class CapacitorUpdaterUnitTest {
         }
 
         @Override
+        String previewFallbackReloadPath(final BundleInfo bundle) {
+            return bundle == null ? null : bundle.isBuiltin() ? "public" : "versions/" + bundle.getId();
+        }
+
+        @Override
         boolean stagePreviewFallbackReload(final BundleInfo bundle) {
             this.stagePreviewFallbackReloadCalls++;
             this.stagedPreviewFallbackBundle = bundle;
@@ -2973,6 +2978,11 @@ public class CapacitorUpdaterUnitTest {
     }
 
     @Test
+    public void testPreviewExitSupersededByANewerResetToBuiltinKeepsItsSession() throws Exception {
+        assertSupersededPreviewExit("builtin");
+    }
+
+    @Test
     public void testPreviewSelectedWhileAShakeMenuExitFinalizesWaitsForIt() throws Exception {
         assertSupersededPreviewExit("selectedDuringFinish", false);
     }
@@ -2986,7 +2996,8 @@ public class CapacitorUpdaterUnitTest {
      * The exit's reload is superseded by a newer one. "fallback": it loaded the fallback the exit staged.
      * "other": it loaded another bundle, although the current bundle reads as the fallback again (a
      * newer preview staged it and has not loaded it yet). "selected": it loaded the fallback, but a
-     * preview was selected meanwhile. "selectedDuringFinish": it loaded the fallback, and a preview
+     * preview was selected meanwhile. "builtin": a concurrent reset staged builtin after the exit staged
+     * its fallback, and loaded it (the preference and the loaded page both name builtin). "selectedDuringFinish": it loaded the fallback, and a preview
      * selection starts while the exit finalizes: the selection waits until the exit has finalized, so it
      * cannot be ended by it ({@code incomingLink}: the incoming preview link exit, else the Shake Menu's).
      */
@@ -3041,10 +3052,20 @@ public class CapacitorUpdaterUnitTest {
             readyPage.setAccessible(true);
             plugin.duringReloadWithoutWaiting = () -> {
                 try {
-                    final String stagedPath = updater.getCurrentBundlePath();
-                    final String loadedPath = "other".equals(newerLoad) ? stagedPath + "-other" : stagedPath;
+                    // The exit staged the fallback; the page a newer load showed is modeled separately.
+                    final String fallbackPath = "versions/" + updater.previewFallbackBundle.getId();
+                    final String loadedPath;
+                    if ("other".equals(newerLoad)) {
+                        loadedPath = "versions/other-id";
+                    } else if ("builtin".equals(newerLoad)) {
+                        loadedPath = "public";
+                    } else {
+                        loadedPath = fallbackPath;
+                    }
                     setPrivateField(plugin, "liveReadyPage", readyPage.newInstance(loadedPath, 1, true));
-                    updater.currentBundle = updater.previewFallbackBundle;
+                    // "builtin": a concurrent reset staged builtin after this exit staged the fallback,
+                    // and loaded it: the preference and the loaded page both name builtin.
+                    updater.currentBundle = "builtin".equals(newerLoad) ? null : updater.previewFallbackBundle;
                     if ("selected".equals(newerLoad)) {
                         ((java.util.concurrent.atomic.AtomicLong) getPrivateField(plugin, "previewSelections")).incrementAndGet();
                     }
@@ -3058,13 +3079,26 @@ public class CapacitorUpdaterUnitTest {
             final java.util.concurrent.atomic.AtomicReference<Thread.State> selectionWhileFinishing =
                 new java.util.concurrent.atomic.AtomicReference<>();
             final java.util.concurrent.atomic.AtomicLong selectionsWhileFinishing = new java.util.concurrent.atomic.AtomicLong(-1);
+            final java.util.concurrent.atomic.AtomicReference<Throwable> selectionFailure =
+                new java.util.concurrent.atomic.AtomicReference<>();
             final Thread selection = new Thread(() -> {
-                try {
+                // Static mocks are per thread.
+                try (MockedStatic<Looper> threadLoopers = mockStatic(Looper.class)) {
+                    threadLoopers.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+                    // A preview selection as setPreview runs it: marked, its fallback saved, then activated.
                     final java.lang.reflect.Method note = CapacitorUpdaterPlugin.class.getDeclaredMethod("notePreviewSelection");
                     note.setAccessible(true);
                     note.invoke(plugin);
-                } catch (Exception e) {
-                    throw new AssertionError(e);
+                    final java.lang.reflect.Method prepare = CapacitorUpdaterPlugin.class.getDeclaredMethod(
+                        "preparePreviewFallbackIfNeeded"
+                    );
+                    prepare.setAccessible(true);
+                    assertEquals(Boolean.TRUE, prepare.invoke(plugin));
+                    final java.lang.reflect.Method activate = CapacitorUpdaterPlugin.class.getDeclaredMethod("activatePreviewSessionState");
+                    activate.setAccessible(true);
+                    activate.invoke(plugin);
+                } catch (Throwable e) {
+                    selectionFailure.set(e);
                 }
             });
             selection.setDaemon(true);
@@ -3103,12 +3137,17 @@ public class CapacitorUpdaterUnitTest {
                 assertEquals("the selection waited for the exit to finalize", Thread.State.BLOCKED, selectionWhileFinishing.get());
                 selection.join(5_000);
                 assertFalse(selection.isAlive());
+                if (selectionFailure.get() != null) {
+                    throw new AssertionError(selectionFailure.get());
+                }
                 assertEquals(
                     "marked only after the exit finalized",
                     selectionsWhileFinishing.get() + 1,
                     ((java.util.concurrent.atomic.AtomicLong) getPrivateField(plugin, "previewSelections")).get()
                 );
-                assertFalse("the exit ended its own session", plugin.hasActivePreviewSession());
+                // The exit ended its own session first; the new selection's session and fallback survive it.
+                assertTrue("the new selection's session survives the exit", plugin.hasActivePreviewSession());
+                assertEquals("its fallback survives too", updater.currentBundle.getId(), updater.lastPreviewFallbackBundle);
                 return;
             }
             assertEquals(newerLoadsTheFallback, updater.finalizeResetTransitionCalled);
@@ -6561,9 +6600,12 @@ public class CapacitorUpdaterUnitTest {
                 assertTrue("the earlier page starts", gate.pageStarted());
                 // The earlier load ended before the cap, so the budget after it (not the earlier load
                 // still on its way) is what decides whether the fallback posts.
+                // The fallback posts only when the earlier load ends within the first two budgets: a later
+                // end pushes the budget after it to the cap.
+                final long endLimitMs = expectedPosts > 0 ? 2 * 400 : 3 * 400;
                 assertTrue(
-                    "the earlier load ended before the cap",
-                    System.nanoTime() - beforeStart < TimeUnit.MILLISECONDS.toNanos(3 * 400)
+                    "the earlier load ended in time for the expected outcome",
+                    System.nanoTime() - beforeStart < TimeUnit.MILLISECONDS.toNanos(endLimitMs)
                 );
                 worker.join(5_000);
                 assertFalse(worker.isAlive());

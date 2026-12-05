@@ -699,6 +699,23 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
     }
 
+    /**
+     * {@code implementation.set(id)}, marking a preview selection when it succeeds during a preview
+     * session. Both under previewSelectionLock, so a preview exit finalizes either before the switch or
+     * after it was marked, and a rejected set leaves the count unchanged.
+     */
+    private boolean setMarkingPreviewSelection(final String id) {
+        synchronized (this.previewSelectionLock) {
+            if (!this.implementation.set(id)) {
+                return false;
+            }
+            if (Boolean.TRUE.equals(this.previewSessionEnabled)) {
+                this.previewSelections.incrementAndGet();
+            }
+            return true;
+        }
+    }
+
     private JSObject recordPreviewBundle(final BundleInfo bundle, final String oldId) {
         this.notePreviewSelection();
         final String now = this.nowIsoString();
@@ -4574,10 +4591,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         startNewThread(() -> {
             try {
                 logger.info("Setting active bundle " + id);
-                if (Boolean.TRUE.equals(this.previewSessionEnabled)) {
-                    this.notePreviewSelection();
-                }
-                if (!this.implementation.set(id)) {
+                if (!this.setMarkingPreviewSelection(id)) {
                     final BundleInfo bundle = this.implementation.getBundleInfo(id);
                     if (!bundle.isBuiltin() && this.implementation.bundleExists(id)) {
                         try {
@@ -4991,17 +5005,13 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     public boolean leavePreviewSessionFromShakeMenu() {
         this.showPreviewTransitionLoader("leave-preview-session");
-        final boolean didReset = this.resetToPreviewFallbackBundle();
+        // The session ends with the reset's finalization, under the same lock as its ownership check.
+        final boolean didReset = this.resetToPreviewFallbackBundle(() -> this.endPreviewSession(true));
         if (!didReset) {
             this.hidePreviewTransitionLoader("leave-preview-session-failed");
             return false;
         }
-        if (this.lastReloadWasSuperseded()) {
-            // A newer request loaded another bundle: leave its preview and session state as they are.
-            return true;
-        }
-
-        this.endPreviewSession(true);
+        // The reset ended the session, unless a newer request loaded another bundle or selected a preview.
         return true;
     }
 
@@ -5021,7 +5031,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 logger.error("Could not stage preview fallback bundle");
                 return false;
             }
-            final String stagedPath = this.implementation.getCurrentBundlePath();
+            // The page a newer load must show to carry this exit: the fallback staged, not whatever the
+            // current bundle preference reads by then.
+            final String stagedPath = this.implementation.previewFallbackReloadPath(previewFallbackBundle);
 
             if (!this.reloadWithoutWaitingForAppReady()) {
                 this.implementation.restoreResetState(previousState);
@@ -5106,6 +5118,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
     }
 
     private boolean resetToPreviewFallbackBundle() {
+        return this.resetToPreviewFallbackBundle(null);
+    }
+
+    /** Resets to the preview fallback; {@code alsoOnFinish} runs with the reset's finalization. */
+    private boolean resetToPreviewFallbackBundle(final Runnable alsoOnFinish) {
         final BundleInfo fallback = this.resolvePreviewFallbackBundle("leave preview");
         if (fallback == null) {
             return false;
@@ -5116,16 +5133,17 @@ public class CapacitorUpdaterPlugin extends Plugin {
         logger.info("Resetting to preview fallback bundle: " + fallback.getVersionName());
         final long previewSelectionsAtStart = this.previewSelections.get();
         if (this.implementation.stagePreviewFallbackReload(fallback)) {
-            final String stagedPath = this.implementation.getCurrentBundlePath();
+            final String stagedPath = this.implementation.previewFallbackReloadPath(fallback);
             if (this.reloadWithoutWaitingForAppReady()) {
-                if (
-                    this.finishPreviewExit(stagedPath, previewSelectionsAtStart, () ->
-                        this.implementation.finalizeResetTransition(previousBundleName, false)
-                    )
-                ) {
+                // Unless a newer request loaded another bundle or selected a preview: then no reset to
+                // finalize and no session to end. The session ends under the same lock as the check.
+                this.finishPreviewExit(stagedPath, previewSelectionsAtStart, () -> {
+                    this.implementation.finalizeResetTransition(previousBundleName, false);
                     this.notifyBundleSetAfterReload(fallback);
-                }
-                // Otherwise a newer request loaded another bundle or selected a preview: no reset to finalize.
+                    if (alsoOnFinish != null) {
+                        alsoOnFinish.run();
+                    }
+                });
                 return true;
             }
         }

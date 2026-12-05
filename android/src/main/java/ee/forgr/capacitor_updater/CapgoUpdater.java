@@ -3742,6 +3742,24 @@ public class CapgoUpdater {
         }
     }
 
+    /**
+     * The bundle path {@link #stagePreviewFallbackReload} stores for {@code bundle}: what a page that
+     * loaded that fallback shows, whatever the current bundle preference reads later. Null if unknown.
+     */
+    String previewFallbackReloadPath(final BundleInfo bundle) {
+        if (bundle == null) {
+            return null;
+        }
+        if (bundle.isBuiltin()) {
+            return new File("public").getPath();
+        }
+        try {
+            return this.getBundleDirectory(bundle.getId()).getPath();
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
     void finalizePendingReload(final BundleInfo bundle, final String previousBundleName) {
         if (bundle == null || bundle.isBuiltin()) {
             return;
