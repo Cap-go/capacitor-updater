@@ -5209,6 +5209,10 @@ public class AndroidPluginHardeningTest {
             doNothing().when(updater).sendStats(anyString(), any(), any());
             doNothing().when(updater).notifyListeners(anyString(), any());
 
+            final java.util.concurrent.atomic.AtomicReference<CountDownLatch> appReloadedReachedRef =
+                new java.util.concurrent.atomic.AtomicReference<>();
+            final java.util.concurrent.atomic.AtomicReference<CountDownLatch> releaseAppReloadedRef =
+                new java.util.concurrent.atomic.AtomicReference<>();
             final CapacitorUpdaterPlugin plugin = new CapacitorUpdaterPlugin() {
                 @Override
                 public Thread startNewThread(final Runnable function) {
@@ -5227,7 +5231,22 @@ public class AndroidPluginHardeningTest {
                 }
 
                 @Override
-                protected void notifyListeners(final String eventName, final JSObject data, final boolean retainUntilConsumed) {}
+                protected void notifyListeners(final String eventName, final JSObject data, final boolean retainUntilConsumed) {
+                    if ("appReloaded".equals(eventName)) {
+                        final CountDownLatch reached = appReloadedReachedRef.get();
+                        final CountDownLatch release = releaseAppReloadedRef.get();
+                        if (reached != null) {
+                            reached.countDown();
+                        }
+                        if (release != null) {
+                            try {
+                                release.await(5, TimeUnit.SECONDS);
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                            }
+                        }
+                    }
+                }
             };
             final Bridge bridge = mock(Bridge.class);
             final WebView webView = mock(WebView.class);
@@ -5900,6 +5919,10 @@ public class AndroidPluginHardeningTest {
             doNothing().when(updater).sendStats(anyString(), any(), any());
             doNothing().when(updater).notifyListeners(anyString(), any());
 
+            final java.util.concurrent.atomic.AtomicReference<CountDownLatch> appReloadedReachedRef =
+                new java.util.concurrent.atomic.AtomicReference<>();
+            final java.util.concurrent.atomic.AtomicReference<CountDownLatch> releaseAppReloadedRef =
+                new java.util.concurrent.atomic.AtomicReference<>();
             final CapacitorUpdaterPlugin plugin = new CapacitorUpdaterPlugin() {
                 @Override
                 public Thread startNewThread(final Runnable function) {
@@ -5918,7 +5941,22 @@ public class AndroidPluginHardeningTest {
                 }
 
                 @Override
-                protected void notifyListeners(final String eventName, final JSObject data, final boolean retainUntilConsumed) {}
+                protected void notifyListeners(final String eventName, final JSObject data, final boolean retainUntilConsumed) {
+                    if ("appReloaded".equals(eventName)) {
+                        final CountDownLatch reached = appReloadedReachedRef.get();
+                        final CountDownLatch release = releaseAppReloadedRef.get();
+                        if (reached != null) {
+                            reached.countDown();
+                        }
+                        if (release != null) {
+                            try {
+                                release.await(5, TimeUnit.SECONDS);
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                            }
+                        }
+                    }
+                }
             };
             final Bridge bridge = mock(Bridge.class);
             final WebView webView = mock(WebView.class);
@@ -5983,11 +6021,42 @@ public class AndroidPluginHardeningTest {
             plugin.setPreview(builtinCall);
             assertTrue("setPreview(builtin) must queue UI dispatch", builtinQueued.await(5, TimeUnit.SECONDS));
 
-            // Concurrent foreground _reload() supersedes setPreview(builtin)'s dispatch and waits for notifyAppReady().
+            // Concurrent foreground _reload() supersedes setPreview(builtin)'s dispatch, navigates to builtin,
+            // pauses at appReloaded (proving it reached the readiness wait with preview mode still inactive),
+            // and then times out waiting for notifyAppReady() and rolls back to live-l.
+            final CountDownLatch appReloadedReached = new CountDownLatch(1);
+            final CountDownLatch releaseAppReloaded = new CountDownLatch(1);
+            appReloadedReachedRef.set(appReloadedReached);
+            releaseAppReloadedRef.set(releaseAppReloaded);
             final Method reloadMethod = CapacitorUpdaterPlugin.class.getDeclaredMethod("_reload");
             reloadMethod.setAccessible(true);
-            final Boolean fgReloadResult = (Boolean) reloadMethod.invoke(plugin);
-            assertEquals("Foreground reload without notifyAppReady must time out", Boolean.FALSE, fgReloadResult);
+            final AtomicReference<Boolean> fgReloadResult = new AtomicReference<>();
+            final AtomicReference<Throwable> fgReloadErr = new AtomicReference<>();
+            final Thread fgReloadThread = new Thread(() -> {
+                try (MockedStatic<Looper> tl = mockStatic(Looper.class); MockedConstruction<Handler> th = mockConstruction(Handler.class)) {
+                    tl.when(Looper::getMainLooper).thenReturn(mainLooper);
+                    tl.when(Looper::myLooper).thenReturn(null);
+                    fgReloadResult.set((Boolean) reloadMethod.invoke(plugin));
+                } catch (Throwable t) {
+                    fgReloadErr.set(t);
+                }
+            });
+            fgReloadThread.start();
+            assertTrue("Foreground replacement must navigate and emit appReloaded", appReloadedReached.await(5, TimeUnit.SECONDS));
+            verify(localServer, times(1)).hostAssets("public");
+            verify(webView, times(1)).loadUrl(anyString());
+            assertEquals("Builtin path must be loaded while waiting for readiness", "public", store.get("serverBasePath"));
+            assertEquals(
+                "Preview mode must remain inactive while foreground replacement waits for readiness",
+                Boolean.FALSE,
+                plugin.previewSessionEnabled
+            );
+            releaseAppReloaded.countDown();
+            fgReloadThread.join(5000);
+            appReloadedReachedRef.set(null);
+            releaseAppReloadedRef.set(null);
+            assertNull("Foreground reload threw unexpectedly: " + fgReloadErr.get(), fgReloadErr.get());
+            assertEquals("Foreground reload without notifyAppReady must time out", Boolean.FALSE, fgReloadResult.get());
 
             final Runnable staleBuiltinDispatch = uiQueue.poll(5, TimeUnit.SECONDS);
             assertNotNull(staleBuiltinDispatch);
@@ -6006,6 +6075,96 @@ public class AndroidPluginHardeningTest {
                 0,
                 getField(plugin, "activePreviewFallbackEntries")
             );
+
+            // Part A2 (Finding 1 - downloaded preview B replacing active preview A under foreground reload timeout):
+            assertTrue("Activate preview A first", plugin.setPreviewFromShakeMenu("preview-a"));
+            assertEquals("versions/preview-a", store.get("serverBasePath"));
+            assertEquals("app-A", updater.appId);
+            assertEquals("https://a.example/payload", store.get("CapacitorUpdater.previewPayloadUrl"));
+
+            final java.util.concurrent.BlockingQueue<Runnable> uiQueueA2 = new java.util.concurrent.LinkedBlockingQueue<>();
+            final CountDownLatch bQueuedA2 = new CountDownLatch(1);
+            final CountDownLatch setPreviewBDone = new CountDownLatch(1);
+            final AtomicInteger postCountA2 = new AtomicInteger(0);
+            when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
+                final Runnable r = inv.getArgument(0);
+                if (postCountA2.incrementAndGet() == 1) {
+                    uiQueueA2.add(r);
+                    bQueuedA2.countDown();
+                    return true;
+                }
+                r.run();
+                return true;
+            });
+            final PluginCall downloadedB = mock(PluginCall.class);
+            when(downloadedB.getString("id")).thenReturn("preview-b");
+            doAnswer((inv) -> {
+                setPreviewBDone.countDown();
+                return null;
+            })
+                .when(downloadedB)
+                .reject(anyString());
+            doAnswer((inv) -> {
+                setPreviewBDone.countDown();
+                return null;
+            })
+                .when(downloadedB)
+                .resolve();
+
+            plugin.setPreview(downloadedB);
+            assertTrue("setPreview(preview-b) must queue", bQueuedA2.await(5, TimeUnit.SECONDS));
+
+            final CountDownLatch appReloadedA2 = new CountDownLatch(1);
+            final CountDownLatch releaseA2 = new CountDownLatch(1);
+            appReloadedReachedRef.set(appReloadedA2);
+            releaseAppReloadedRef.set(releaseA2);
+            final AtomicReference<Boolean> fgResultA2 = new AtomicReference<>();
+            final AtomicReference<Throwable> fgErrA2 = new AtomicReference<>();
+            final Thread fgThreadA2 = new Thread(() -> {
+                try (MockedStatic<Looper> tl = mockStatic(Looper.class); MockedConstruction<Handler> th = mockConstruction(Handler.class)) {
+                    tl.when(Looper::getMainLooper).thenReturn(mainLooper);
+                    tl.when(Looper::myLooper).thenReturn(null);
+                    fgResultA2.set((Boolean) reloadMethod.invoke(plugin));
+                } catch (Throwable t) {
+                    fgErrA2.set(t);
+                }
+            });
+            fgThreadA2.start();
+            assertTrue("Foreground replacement for preview-b must emit appReloaded", appReloadedA2.await(5, TimeUnit.SECONDS));
+            assertEquals("preview-b must be loaded while waiting for readiness", "versions/preview-b", store.get("serverBasePath"));
+            assertEquals("Preview A appId must remain intact before preview-b reports ready", "app-A", updater.appId);
+            assertEquals(
+                "Preview A payloadUrl must remain intact before preview-b reports ready",
+                "https://a.example/payload",
+                store.get("CapacitorUpdater.previewPayloadUrl")
+            );
+            releaseA2.countDown();
+            fgThreadA2.join(5000);
+            appReloadedReachedRef.set(null);
+            releaseAppReloadedRef.set(null);
+            assertNull("Foreground reload A2 threw unexpectedly: " + fgErrA2.get(), fgErrA2.get());
+            assertEquals(Boolean.FALSE, fgResultA2.get());
+            final Runnable staleBDispatch = uiQueueA2.poll(5, TimeUnit.SECONDS);
+            assertNotNull(staleBDispatch);
+            staleBDispatch.run();
+            assertTrue("setPreview(preview-b) must finish", setPreviewBDone.await(5, TimeUnit.SECONDS));
+
+            assertEquals("Timed-out downloaded preview B must roll back to preview A", "versions/preview-a", store.get("serverBasePath"));
+            assertEquals("Preview A appId must remain after B timeout rollback", "app-A", updater.appId);
+            assertEquals(
+                "Preview A payloadUrl must remain after B timeout rollback",
+                "https://a.example/payload",
+                store.get("CapacitorUpdater.previewPayloadUrl")
+            );
+
+            // Reset back to live-l out of preview mode for Part B.
+            plugin.previewSessionEnabled = false;
+            updater.previewSession = false;
+            updater.setPreviewFallbackBundle(null);
+            setField(plugin, "activeStagedTransition", null);
+            store.put("serverBasePath", "versions/live-l");
+            store.remove("CapacitorUpdater.previewAppId");
+            store.remove("CapacitorUpdater.previewPayloadUrl");
 
             // Part B (Finding 4): Preview A rejects while a same-stage reload is queued (entry count = 1),
             // then Preview B stages (entry count = 2) and commits -> A's fallback entry MUST be released (count = 0),
@@ -6133,6 +6292,10 @@ public class AndroidPluginHardeningTest {
             doNothing().when(updater).sendStats(anyString(), any(), any());
             doNothing().when(updater).notifyListeners(anyString(), any());
 
+            final java.util.concurrent.atomic.AtomicReference<CountDownLatch> appReloadedReachedRef =
+                new java.util.concurrent.atomic.AtomicReference<>();
+            final java.util.concurrent.atomic.AtomicReference<CountDownLatch> releaseAppReloadedRef =
+                new java.util.concurrent.atomic.AtomicReference<>();
             final CapacitorUpdaterPlugin plugin = new CapacitorUpdaterPlugin() {
                 @Override
                 public Thread startNewThread(final Runnable function) {
@@ -6151,7 +6314,22 @@ public class AndroidPluginHardeningTest {
                 }
 
                 @Override
-                protected void notifyListeners(final String eventName, final JSObject data, final boolean retainUntilConsumed) {}
+                protected void notifyListeners(final String eventName, final JSObject data, final boolean retainUntilConsumed) {
+                    if ("appReloaded".equals(eventName)) {
+                        final CountDownLatch reached = appReloadedReachedRef.get();
+                        final CountDownLatch release = releaseAppReloadedRef.get();
+                        if (reached != null) {
+                            reached.countDown();
+                        }
+                        if (release != null) {
+                            try {
+                                release.await(5, TimeUnit.SECONDS);
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                            }
+                        }
+                    }
+                }
             };
             final Bridge bridge = mock(Bridge.class);
             final WebView webView = mock(WebView.class);
@@ -6250,42 +6428,172 @@ public class AndroidPluginHardeningTest {
             );
             assertEquals("A's pending fallback entry must be released", 0, getField(plugin, "activePreviewFallbackEntries"));
 
-            // Part B (Finding 3): Same-stage reload running onCommitStateLocked atomically publishes the recorded
-            // preview for preview-n so the update caller observes preview-n (never the old ID).
-            store.put("serverBasePath", "versions/preview-a");
-            final Object transitionN = stageTracked.invoke(
+            // Part A2 (Finding 3): Navigated Preview A whose late commit runs while newer stage B is still
+            // uncommitted must retain its activation callback & fallback; if B fails, rollback restores A and
+            // activates A's preview state cleanly.
+            plugin.previewSessionEnabled = false;
+            updater.previewSession = false;
+            updater.setPreviewFallbackBundle(null);
+            setField(plugin, "activeStagedTransition", null);
+            store.put("serverBasePath", "versions/live-l");
+            store.remove("CapacitorUpdater.previewAppId");
+            store.remove("CapacitorUpdater.previewPayloadUrl");
+            updater.appId = "live-app";
+
+            final SharedPreferences.Editor editorA2 = livePrefs.edit();
+            assertEquals(1, beginFallback.invoke(plugin, editorA2));
+            final Object transitionA2 = stageTracked.invoke(
                 plugin,
                 false,
-                (java.util.function.BooleanSupplier) () -> updater.set("preview-n")
+                (java.util.function.BooleanSupplier) () -> updater.set("preview-a")
             );
-            final java.util.concurrent.atomic.AtomicReference<JSObject> recordedHolder =
-                new java.util.concurrent.atomic.AtomicReference<>();
-            final Method recordPreview = CapacitorUpdaterPlugin.class.getDeclaredMethod(
-                "recordPreviewBundle",
-                BundleInfo.class,
-                String.class
-            );
-            recordPreview.setAccessible(true);
+            final AtomicBoolean a2Activated = new AtomicBoolean(false);
             attachCallbacks.invoke(
                 plugin,
-                transitionN,
+                transitionA2,
+                (Runnable) () -> {
+                    a2Activated.set(true);
+                    updater.appId = "app-A";
+                    plugin.previewSessionEnabled = true;
+                    updater.previewSession = true;
+                },
+                null,
                 (Runnable) () -> {
                     try {
-                        recordedHolder.set((JSObject) recordPreview.invoke(plugin, previewN, "preview-a"));
+                        releaseFallback.invoke(plugin, true);
                     } catch (Exception e) {
                         throw new RuntimeException(e);
                     }
-                },
-                null,
-                null
+                }
             );
+            // Newer normal stage B stages above A2 before A2 calls commitStagedTransition(A2).
+            final Object transitionB2 = stageTracked.invoke(
+                plugin,
+                false,
+                (java.util.function.BooleanSupplier) () -> updater.set("preview-b")
+            );
+            commitStaged.invoke(plugin, transitionA2);
+            assertFalse("A2 must not activate while uncommitted B2 still owns the stage", a2Activated.get());
+            assertEquals(
+                "A2 fallback entry must stay retained while B2 is uncommitted",
+                1,
+                getField(plugin, "activePreviewFallbackEntries")
+            );
+            // Now B2 fails -> rollback restores A2 and A2 regains ownership and activates preview mode + fallback!
+            final Method failUnowned = CapacitorUpdaterPlugin.class.getDeclaredMethod("failUnownedStagedTransition", stagedClass);
+            failUnowned.setAccessible(true);
+            assertEquals(Boolean.TRUE, failUnowned.invoke(plugin, transitionB2));
+            assertTrue("A2 must activate when B2 fails and restores A2", a2Activated.get());
+            assertEquals("versions/preview-a", store.get("serverBasePath"));
+            assertEquals("app-A", updater.appId);
+            assertEquals(Boolean.TRUE, plugin.previewSessionEnabled);
+            assertNotNull("A2 exit fallback live-l must survive B2 failure", updater.getPreviewFallbackBundle());
+            assertEquals("live-l", updater.getPreviewFallbackBundle().getId());
 
-            // Second same-stage reload consumes transitionN's commit callback before commitStagedTransition(transitionN).
-            assertTrue(plugin.reloadWithoutWaitingForAppReady());
-            commitStaged.invoke(plugin, transitionN);
+            // Part B (Finding 3 + PRRT_kwDOGRP_2c7AMwXD): Drive public updatePreview() with a controlled download
+            // and let a same-stage reload consume the recording callback before updatePreview() finishes; verify
+            // the resolved PluginCall payload returns both preview.id == "preview-n" and bundle.id == "preview-n".
+            final boolean savedDownloadHttpsOnly = DownloadService.httpsOnly;
+            DownloadService.httpsOnly = false;
+            try (final java.net.ServerSocket payloadServer = new java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))) {
+                final int payloadPort = payloadServer.getLocalPort();
+                final String payloadUrl = "http://127.0.0.1:" + payloadPort + "/payload.json";
+                final byte[] payloadBody = (
+                    "{\"version\":\"4.0.0\",\"url\":\"http://127.0.0.1:" +
+                    payloadPort +
+                    "/bundle.zip\",\"checksum\":\"abc123\"}"
+                ).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                final Thread serverThread = new Thread(() -> {
+                    try (final java.net.Socket client = payloadServer.accept()) {
+                        final java.io.BufferedReader in = new java.io.BufferedReader(
+                            new java.io.InputStreamReader(client.getInputStream(), java.nio.charset.StandardCharsets.UTF_8)
+                        );
+                        String line;
+                        while ((line = in.readLine()) != null && !line.isEmpty()) {
+                            // consume HTTP request headers
+                        }
+                        final java.io.OutputStream out = client.getOutputStream();
+                        final String header =
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                            payloadBody.length +
+                            "\r\nConnection: close\r\n\r\n";
+                        out.write(header.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                        out.write(payloadBody);
+                        out.flush();
+                    } catch (Exception ignored) {}
+                });
+                serverThread.setDaemon(true);
+                serverThread.start();
+                updater.httpsOnly = false;
+                updater.publicKey = "";
+                plugin.previewSessionEnabled = true;
+                updater.previewSession = true;
+                setField(plugin, "activeStagedTransition", null);
+                store.put("serverBasePath", "versions/preview-a");
+                store.put(
+                    "CapacitorUpdater.previewSessions",
+                    "{\"preview-a\":{\"appId\":\"app-A\",\"payloadUrl\":\"" + payloadUrl + "\",\"name\":\"A\"}}"
+                );
+                doReturn(previewN).when(updater).download(anyString(), eq("4.0.0"), eq(""), eq("abc123"));
 
-            assertNotNull("Same-stage reload must publish recorded preview for preview-n atomically", recordedHolder.get());
-            assertEquals("Recorded preview must reference updated bundle preview-n", "preview-n", recordedHolder.get().getString("id"));
+                // When updatePreview's reloadWithoutWaitingForAppReady(transition) posts to WebView, run it and
+                // immediately fire a same-stage plain reload BEFORE updatePreview returns to commitStagedTransition.
+                final AtomicBoolean injectedSameStageReload = new AtomicBoolean(false);
+                when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
+                    final Runnable r = inv.getArgument(0);
+                    r.run();
+                    if (injectedSameStageReload.compareAndSet(false, true)) {
+                        assertTrue(plugin.reloadWithoutWaitingForAppReady());
+                    }
+                    return true;
+                });
+
+                final CountDownLatch updateDone = new CountDownLatch(1);
+                final AtomicReference<JSObject> resolvedPayload = new AtomicReference<>();
+                final AtomicReference<String> rejectedError = new AtomicReference<>();
+                final PluginCall updateCall = mock(PluginCall.class);
+                when(updateCall.getString("id")).thenReturn("preview-a");
+                doAnswer((inv) -> {
+                    resolvedPayload.set(inv.getArgument(0));
+                    updateDone.countDown();
+                    return null;
+                })
+                    .when(updateCall)
+                    .resolve(any(JSObject.class));
+                doAnswer((inv) -> {
+                    rejectedError.set(inv.getArgument(0));
+                    updateDone.countDown();
+                    return null;
+                })
+                    .when(updateCall)
+                    .reject(anyString());
+                doAnswer((inv) -> {
+                    rejectedError.set(inv.getArgument(0));
+                    updateDone.countDown();
+                    return null;
+                })
+                    .when(updateCall)
+                    .reject(anyString(), any(Exception.class));
+
+                plugin.updatePreview(updateCall);
+                assertTrue("updatePreview() must complete", updateDone.await(5, TimeUnit.SECONDS));
+                assertNull("updatePreview() must resolve, not reject: " + rejectedError.get(), rejectedError.get());
+                assertTrue("Same-stage reload must have run during updatePreview", injectedSameStageReload.get());
+                assertNotNull("updatePreview() must return a resolved JSObject", resolvedPayload.get());
+                assertEquals(Boolean.TRUE, resolvedPayload.get().getBoolean("updated"));
+                assertEquals(
+                    "updatePreview() must return saved preview for updated bundle preview-n",
+                    "preview-n",
+                    resolvedPayload.get().getJSObject("preview").getString("id")
+                );
+                assertEquals(
+                    "updatePreview() must return updated bundle preview-n",
+                    "preview-n",
+                    resolvedPayload.get().getJSObject("bundle").getString("id")
+                );
+            } finally {
+                DownloadService.httpsOnly = savedDownloadHttpsOnly;
+            }
         }
     }
 }

@@ -669,6 +669,28 @@ public class HttpsOnlyBuiltinMinimumTest {
         assertTrue(updater.stats.isEmpty());
     }
 
+    /**
+     * A preview exit compares a newer load against the path its staging stored, captured with the
+     * staging: the returned path is the stored one, and a failed staging returns null and stores nothing.
+     */
+    @Test
+    public void previewFallbackStagingReturnsThePathItStored() throws IOException {
+        StatsCapturingUpdater updater = activationUpdater();
+        BundleInfo retained = retainedBundle(updater, "retained01", "2.0.0");
+
+        final String retainedPath = updater.stagePreviewFallbackReloadPath(retained);
+        assertEquals(updater.getCurrentBundlePath(), retainedPath);
+        assertEquals(retained.getId(), updater.getCurrentBundle().getId());
+
+        final String builtinPath = updater.stagePreviewFallbackReloadPath(updater.getBundleInfo(BundleInfo.ID_BUILTIN));
+        assertEquals("public", builtinPath);
+        assertEquals(builtinPath, updater.getCurrentBundlePath());
+
+        BundleInfo missing = new BundleInfo("missing001", "2.0.0", BundleStatus.SUCCESS, new java.util.Date(), "");
+        assertNull(updater.stagePreviewFallbackReloadPath(missing));
+        assertEquals("a failed staging leaves the current bundle as it was", builtinPath, updater.getCurrentBundlePath());
+    }
+
     // --- httpsOnly ---
 
     @Test
