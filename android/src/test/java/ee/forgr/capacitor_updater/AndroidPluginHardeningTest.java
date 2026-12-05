@@ -3886,6 +3886,20 @@ public class AndroidPluginHardeningTest {
                 failPreviewThread.join(5000);
                 assertNull("Recovery thread threw unexpectedly: " + recoveryErr.get(), recoveryErr.get());
                 assertEquals(
+                    "Recovery dispatch must have recorded dispatchedByRecovery == true before rollback",
+                    Boolean.TRUE,
+                    getField(builtinTransition1b, "dispatchedByRecovery")
+                );
+                assertTrue(
+                    "Recovery dispatch must have navigated with a newer dispatchedGeneration before rollback",
+                    (Integer) getField(builtinTransition1b, "dispatchedGeneration") > gen1b
+                );
+                assertEquals(
+                    "Recovery dispatch must preserve lastUserDispatchedGeneration for the timed-out user reload",
+                    gen1b,
+                    getField(builtinTransition1b, "lastUserDispatchedGeneration")
+                );
+                assertEquals(
                     "Deferred builtin timeout during cross-thread recovery must settle to versions/live-l when recovery completes",
                     "versions/live-l",
                     store.get("serverBasePath")
@@ -3961,6 +3975,55 @@ public class AndroidPluginHardeningTest {
                     "versions/live-l",
                     store.get("serverBasePath")
                 );
+
+                // Case 1e (Thread 4): A navigates (genA1e), newer user reload B navigates (genB1e), then a failed preview
+                // runs recovery (dispatchedByRecovery == true) -> stale A timeout must STILL be rejected over B!
+                final Object builtinTransition1e = stageTracked.invoke(
+                    plugin,
+                    true,
+                    (java.util.function.BooleanSupplier) () -> {
+                        updater.prepareResetStateForTransition();
+                        return true;
+                    }
+                );
+                assertNotNull(builtinTransition1e);
+                assertEquals(true, applyMethod.invoke(plugin));
+                final int genA1e = (Integer) getField(plugin, "readyGeneration");
+                assertEquals(true, applyMethod.invoke(plugin));
+                final int genB1e = (Integer) getField(plugin, "readyGeneration");
+                assertTrue("Newer user reload B must advance generation", genB1e > genA1e);
+
+                final Object previewTransition1e = stageTracked.invoke(
+                    plugin,
+                    false,
+                    (java.util.function.BooleanSupplier) () -> {
+                        store.put("serverBasePath", "versions/preview-p1e");
+                        return true;
+                    }
+                );
+                assertNotNull(previewTransition1e);
+                assertEquals(true, failTransition.invoke(plugin, previewTransition1e));
+                assertEquals(Boolean.TRUE, getField(builtinTransition1e, "dispatchedByRecovery"));
+                assertEquals(genB1e, getField(builtinTransition1e, "lastUserDispatchedGeneration"));
+
+                // Stale A timeout must be rejected even though recovery dispatched last!
+                assertEquals(false, failTimedOut.invoke(plugin, builtinTransition1e, genA1e));
+                timedOutFlag.set(true);
+                lastReloadGen.set(genA1e);
+                try {
+                    assertEquals(false, failUnowned.invoke(plugin, builtinTransition1e));
+                } finally {
+                    timedOutFlag.set(false);
+                    lastReloadGen.remove();
+                }
+                assertEquals(
+                    "Stale A timeout must NOT roll back over newer user reload B after recovery",
+                    "public",
+                    store.get("serverBasePath")
+                );
+                // Reset back to versions/live-l for Case 2.
+                setField(plugin, "activeStagedTransition", null);
+                store.put("serverBasePath", "versions/live-l");
             } finally {
                 fakeUiExecutor.shutdownNow();
             }
@@ -4134,6 +4197,421 @@ public class AndroidPluginHardeningTest {
                 "versions/live-l",
                 store.get("serverBasePath")
             );
+
+            // Case 2c (Thread 6): C is the ONLY replacement (zero in-flight dispatches), paused in getWebView().
+            // A's timeout must defer solely because C is registered; when C's post is rejected, rollback runs!
+            when(bridge.getWebView()).thenReturn(webView);
+            when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
+                ((Runnable) inv.getArgument(0)).run();
+                return true;
+            });
+            final Object builtinTransition2c = stageTracked.invoke(
+                plugin,
+                true,
+                (java.util.function.BooleanSupplier) () -> {
+                    updater.prepareResetStateForTransition();
+                    return true;
+                }
+            );
+            assertNotNull(builtinTransition2c);
+            assertEquals(true, applyMethod.invoke(plugin));
+            final int genA2c = (Integer) getField(plugin, "readyGeneration");
+            assertEquals("No dispatches may be in flight before C registers", 0, getField(plugin, "inFlightDispatchesForSequence"));
+
+            final CountDownLatch cOnlyPaused = new CountDownLatch(1);
+            final CountDownLatch allowCOnly = new CountDownLatch(1);
+            final AtomicInteger getWv2c = new AtomicInteger(0);
+            when(bridge.getWebView()).thenAnswer((inv) -> {
+                if (getWv2c.incrementAndGet() == 1) {
+                    cOnlyPaused.countDown();
+                    assertTrue(allowCOnly.await(5, TimeUnit.SECONDS));
+                }
+                return webView;
+            });
+            final AtomicInteger post2c = new AtomicInteger(0);
+            when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
+                if (post2c.incrementAndGet() == 1) {
+                    return false;
+                }
+                ((Runnable) inv.getArgument(0)).run();
+                return true;
+            });
+
+            final AtomicReference<Boolean> resultCOnly = new AtomicReference<>();
+            final AtomicReference<Throwable> errCOnly = new AtomicReference<>();
+            final Thread bgReloadCOnly = new Thread(() -> {
+                try (MockedStatic<Looper> tl = mockStatic(Looper.class)) {
+                    tl.when(Looper::getMainLooper).thenReturn(mainLooper);
+                    tl.when(Looper::myLooper).thenReturn(null);
+                    resultCOnly.set(plugin._reload());
+                } catch (Throwable t) {
+                    errCOnly.set(t);
+                }
+            });
+            bgReloadCOnly.start();
+            assertTrue("Sole replacement C must pause in getWebView()", cOnlyPaused.await(5, TimeUnit.SECONDS));
+            assertEquals(
+                "Zero dispatches must be in flight while C is paused in getWebView()",
+                0,
+                getField(plugin, "inFlightDispatchesForSequence")
+            );
+
+            // A's timeout defers solely because C's BackgroundReloadOwner is registered.
+            assertEquals(false, failTimedOut.invoke(plugin, builtinTransition2c, genA2c));
+            assertEquals("Registered sole replacement C must defer rollback", "public", store.get("serverBasePath"));
+
+            allowCOnly.countDown();
+            bgReloadCOnly.join(5000);
+            assertNull("Sole replacement C threw unexpectedly: " + errCOnly.get(), errCOnly.get());
+            assertEquals(Boolean.FALSE, resultCOnly.get());
+            assertEquals(
+                "Rejected sole replacement C must immediately settle deferred rollback to versions/live-l",
+                "versions/live-l",
+                store.get("serverBasePath")
+            );
+
+            // Case 2d (Thread 1): Background reload with an explicit callerTransition releases last after its post fails
+            // -> must still settle the deferred rollback!
+            when(bridge.getWebView()).thenReturn(webView);
+            when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
+                ((Runnable) inv.getArgument(0)).run();
+                return true;
+            });
+            final Object builtinTransition2d = stageTracked.invoke(
+                plugin,
+                true,
+                (java.util.function.BooleanSupplier) () -> {
+                    updater.prepareResetStateForTransition();
+                    return true;
+                }
+            );
+            assertNotNull(builtinTransition2d);
+            assertEquals(true, applyMethod.invoke(plugin));
+            final int genA2d = (Integer) getField(plugin, "readyGeneration");
+
+            final CountDownLatch ownerPaused = new CountDownLatch(1);
+            final CountDownLatch allowOwner = new CountDownLatch(1);
+            final AtomicInteger getWv2d = new AtomicInteger(0);
+            when(bridge.getWebView()).thenAnswer((inv) -> {
+                if (getWv2d.incrementAndGet() == 1) {
+                    ownerPaused.countDown();
+                    assertTrue(allowOwner.await(5, TimeUnit.SECONDS));
+                }
+                return webView;
+            });
+            final AtomicInteger post2d = new AtomicInteger(0);
+            when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
+                if (post2d.incrementAndGet() == 1) {
+                    return false;
+                }
+                ((Runnable) inv.getArgument(0)).run();
+                return true;
+            });
+            @SuppressWarnings("unchecked")
+            final ThreadLocal<Object> pendingTransitionTl = (ThreadLocal<Object>) getField(plugin, "pendingReloadStagedTransition");
+            final AtomicReference<Boolean> resultOwner2d = new AtomicReference<>();
+            final AtomicReference<Throwable> errOwner2d = new AtomicReference<>();
+            final Thread bgStagedOwner = new Thread(() -> {
+                pendingTransitionTl.set(builtinTransition2d);
+                try (MockedStatic<Looper> tl = mockStatic(Looper.class)) {
+                    tl.when(Looper::getMainLooper).thenReturn(mainLooper);
+                    tl.when(Looper::myLooper).thenReturn(null);
+                    resultOwner2d.set(plugin._reload());
+                } catch (Throwable t) {
+                    errOwner2d.set(t);
+                } finally {
+                    pendingTransitionTl.remove();
+                }
+            });
+            bgStagedOwner.start();
+            assertTrue("Background staged owner must pause in getWebView()", ownerPaused.await(5, TimeUnit.SECONDS));
+            assertEquals(false, failTimedOut.invoke(plugin, builtinTransition2d, genA2d));
+            assertEquals("Background staged owner must defer rollback while active", "public", store.get("serverBasePath"));
+
+            allowOwner.countDown();
+            bgStagedOwner.join(5000);
+            assertNull("Background staged owner threw unexpectedly: " + errOwner2d.get(), errOwner2d.get());
+            assertEquals(Boolean.FALSE, resultOwner2d.get());
+            assertEquals(
+                "Background staged owner releasing last after rejected post must restore versions/live-l",
+                "versions/live-l",
+                store.get("serverBasePath")
+            );
+
+            // Case 2e (Thread 3): Foreground explicit reset (expectedStagingSequence) pauses in getWebView() while
+            // plain reload A's timeout defers rollback; when reset's post fails, rollback restores versions/live-l!
+            setField(plugin, "appInBackground", false);
+            when(bridge.getWebView()).thenReturn(webView);
+            when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
+                ((Runnable) inv.getArgument(0)).run();
+                return true;
+            });
+            final Object builtinTransition2e = stageTracked.invoke(
+                plugin,
+                true,
+                (java.util.function.BooleanSupplier) () -> {
+                    updater.prepareResetStateForTransition();
+                    return true;
+                }
+            );
+            assertNotNull(builtinTransition2e);
+            final long stagedSeq2e = (Long) getField(plugin, "bundleStagingSequence");
+            assertEquals(true, applyMethod.invoke(plugin));
+            final int genA2e = (Integer) getField(plugin, "readyGeneration");
+
+            final CountDownLatch resetPaused = new CountDownLatch(1);
+            final CountDownLatch allowReset = new CountDownLatch(1);
+            final AtomicInteger getWv2e = new AtomicInteger(0);
+            when(bridge.getWebView()).thenAnswer((inv) -> {
+                if (getWv2e.incrementAndGet() == 1) {
+                    resetPaused.countDown();
+                    assertTrue(allowReset.await(5, TimeUnit.SECONDS));
+                }
+                return webView;
+            });
+            final AtomicInteger post2e = new AtomicInteger(0);
+            when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
+                if (post2e.incrementAndGet() == 1) {
+                    return false;
+                }
+                ((Runnable) inv.getArgument(0)).run();
+                return true;
+            });
+            final Method reloadUntracked = CapacitorUpdaterPlugin.class.getDeclaredMethod("reloadForUntrackedStage", long.class);
+            reloadUntracked.setAccessible(true);
+            final AtomicReference<Boolean> resultReset2e = new AtomicReference<>();
+            final AtomicReference<Throwable> errReset2e = new AtomicReference<>();
+            final Thread fgResetThread = new Thread(() -> {
+                try (MockedStatic<Looper> tl = mockStatic(Looper.class)) {
+                    tl.when(Looper::getMainLooper).thenReturn(mainLooper);
+                    tl.when(Looper::myLooper).thenReturn(null);
+                    resultReset2e.set((Boolean) reloadUntracked.invoke(plugin, stagedSeq2e));
+                } catch (Throwable t) {
+                    errReset2e.set(t);
+                }
+            });
+            fgResetThread.start();
+            assertTrue("Foreground reset must pause in getWebView()", resetPaused.await(5, TimeUnit.SECONDS));
+            assertEquals(false, failTimedOut.invoke(plugin, builtinTransition2e, genA2e));
+            assertEquals("Foreground reset registration must defer rollback while active", "public", store.get("serverBasePath"));
+
+            allowReset.countDown();
+            fgResetThread.join(5000);
+            assertNull("Foreground reset threw unexpectedly: " + errReset2e.get(), errReset2e.get());
+            assertEquals(Boolean.FALSE, resultReset2e.get());
+            assertEquals(
+                "Foreground reset failing to post must settle deferred rollback to versions/live-l",
+                "versions/live-l",
+                store.get("serverBasePath")
+            );
+        }
+    }
+
+    @Test
+    public void recoveryReadinessValidation_isPreservedWhenSupersedingReloadFails() throws Exception {
+        final Looper mainLooper = mock(Looper.class);
+        try (MockedStatic<Looper> looperMock = mockStatic(Looper.class)) {
+            looperMock.when(Looper::getMainLooper).thenReturn(mainLooper);
+            looperMock.when(Looper::myLooper).thenReturn(null);
+
+            final java.util.concurrent.ConcurrentHashMap<String, String> store = new java.util.concurrent.ConcurrentHashMap<>();
+            store.put("serverBasePath", "versions/v2");
+            final SharedPreferences prefs = createInMemoryPrefs(store);
+
+            final CapgoUpdater updater = spy(new CapgoUpdater(mock(Logger.class)));
+            updater.CAP_SERVER_PATH = "serverBasePath";
+            updater.prefs = prefs;
+            updater.editor = prefs.edit();
+            doReturn(true).when(updater).bundleExists("v2");
+            doNothing().when(updater).sendStats(anyString(), any(), any());
+            doNothing().when(updater).notifyListeners(anyString(), any());
+
+            final AtomicInteger checkAppReadyCalls = new AtomicInteger(0);
+            final CapacitorUpdaterPlugin plugin = new CapacitorUpdaterPlugin() {
+                @Override
+                public Thread startNewThread(final Runnable function) {
+                    if (function != null && function.getClass().getSimpleName().contains("DeferredNotifyAppReadyCheck")) {
+                        checkAppReadyCalls.incrementAndGet();
+                    }
+                    return new Thread(() -> {});
+                }
+
+                @Override
+                protected void notifyListeners(final String eventName, final JSObject data, final boolean retainUntilConsumed) {}
+            };
+            final Bridge bridge = mock(Bridge.class);
+            final WebView webView = mock(WebView.class);
+            final PluginHandle handle = mock(PluginHandle.class);
+            final CapConfig capConfig = mock(CapConfig.class);
+            final com.getcapacitor.WebViewLocalServer localServer = mock(com.getcapacitor.WebViewLocalServer.class);
+            when(handle.getId()).thenReturn("CapacitorUpdater");
+            when(bridge.getConfig()).thenReturn(capConfig);
+            when(capConfig.getPluginConfiguration("CapacitorUpdater")).thenReturn(mock(PluginConfig.class));
+            when(bridge.getWebView()).thenReturn(webView);
+            when(bridge.getLocalServer()).thenReturn(localServer);
+            when(bridge.getAppUrl()).thenReturn("https://localhost/");
+            when(webView.getUrl()).thenReturn("https://localhost/");
+
+            plugin.implementation = updater;
+            plugin.setPluginHandle(handle);
+            setField(plugin, "bridge", bridge);
+            setField(plugin, "appReadyTimeout", 5000);
+            plugin.setLoggerForTesting(mock(Logger.class));
+
+            final Method runRecoveryMethod = CapacitorUpdaterPlugin.class.getDeclaredMethod("runRecoveryReloadForSequence", long.class);
+            runRecoveryMethod.setAccessible(true);
+            final Method applyMethod = CapacitorUpdaterPlugin.class.getDeclaredMethod("applyCurrentBundleToBridge");
+            applyMethod.setAccessible(true);
+
+            // Ordering A: Recovery R queues on UI thread; plain reload B bumps dispatchGeneration then fails to post;
+            // queued R then drains and skips as superseded -> restoreLiveBundleStateAfterFailedReload MUST still call checkAppReady()!
+            final java.util.concurrent.BlockingQueue<Runnable> uiQueue = new java.util.concurrent.LinkedBlockingQueue<>();
+            final CountDownLatch rQueued = new CountDownLatch(1);
+            final AtomicInteger postCallA = new AtomicInteger(0);
+            when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
+                final int idx = postCallA.incrementAndGet();
+                if (idx == 1) {
+                    uiQueue.add(inv.getArgument(0));
+                    rQueued.countDown();
+                    return true;
+                }
+                return false;
+            });
+
+            final long seqA = (Long) getField(plugin, "bundleStagingSequence");
+            final AtomicReference<Throwable> errA = new AtomicReference<>();
+            final Thread recoveryThreadA = new Thread(() -> {
+                try (MockedStatic<Looper> tl = mockStatic(Looper.class)) {
+                    tl.when(Looper::getMainLooper).thenReturn(mainLooper);
+                    tl.when(Looper::myLooper).thenReturn(null);
+                    runRecoveryMethod.invoke(plugin, seqA);
+                } catch (Throwable t) {
+                    errA.set(t);
+                }
+            });
+            recoveryThreadA.start();
+            assertTrue("Recovery R (Ordering A) must queue on UI thread", rQueued.await(5, TimeUnit.SECONDS));
+
+            // Plain reload B advances dispatchGeneration, then webView.post() returns false (no checkAppReady from B).
+            assertEquals(false, applyMethod.invoke(plugin));
+            assertEquals("Failed plain reload B must not have called checkAppReady", 0, checkAppReadyCalls.get());
+
+            // Drain R -> R skips as superseded, sees B failed without navigating, and MUST invoke checkAppReady().
+            final Runnable queuedRA = uiQueue.poll(5, TimeUnit.SECONDS);
+            assertNotNull(queuedRA);
+            queuedRA.run();
+            recoveryThreadA.join(5000);
+            assertNull("Recovery thread A threw unexpectedly: " + errA.get(), errA.get());
+            assertEquals(
+                "Ordering A: checkAppReady() must run when superseding reload B failed before navigating",
+                1,
+                checkAppReadyCalls.get()
+            );
+
+            // Ordering B: Recovery R queues, plain reload B queues behind R, R runs FIRST and skips while B is still
+            // in flight, THEN B fails in loadUrl() -> B's finally MUST invoke checkAppReady()!
+            checkAppReadyCalls.set(0);
+            final CountDownLatch rQueuedB = new CountDownLatch(1);
+            final CountDownLatch bQueuedB = new CountDownLatch(1);
+            final AtomicInteger postCallB = new AtomicInteger(0);
+            when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
+                final int idx = postCallB.incrementAndGet();
+                uiQueue.add(inv.getArgument(0));
+                if (idx == 1) {
+                    rQueuedB.countDown();
+                } else if (idx == 2) {
+                    bQueuedB.countDown();
+                }
+                return true;
+            });
+            doThrow(new RuntimeException("loadUrl failed")).when(webView).loadUrl(anyString());
+
+            final long seqB = (Long) getField(plugin, "bundleStagingSequence");
+            final AtomicReference<Throwable> errRB = new AtomicReference<>();
+            final Thread recoveryThreadB = new Thread(() -> {
+                try (MockedStatic<Looper> tl = mockStatic(Looper.class)) {
+                    tl.when(Looper::getMainLooper).thenReturn(mainLooper);
+                    tl.when(Looper::myLooper).thenReturn(null);
+                    runRecoveryMethod.invoke(plugin, seqB);
+                } catch (Throwable t) {
+                    errRB.set(t);
+                }
+            });
+            recoveryThreadB.start();
+            assertTrue("Recovery R (Ordering B) must queue", rQueuedB.await(5, TimeUnit.SECONDS));
+
+            final AtomicReference<Boolean> resultBB = new AtomicReference<>();
+            final AtomicReference<Throwable> errBB = new AtomicReference<>();
+            final Thread reloadThreadB = new Thread(() -> {
+                try (MockedStatic<Looper> tl = mockStatic(Looper.class)) {
+                    tl.when(Looper::getMainLooper).thenReturn(mainLooper);
+                    tl.when(Looper::myLooper).thenReturn(null);
+                    resultBB.set((Boolean) applyMethod.invoke(plugin));
+                } catch (Throwable t) {
+                    errBB.set(t);
+                }
+            });
+            reloadThreadB.start();
+            assertTrue("Reload B (Ordering B) must queue behind R", bQueuedB.await(5, TimeUnit.SECONDS));
+
+            // Drain R first: R skips while B is still in flight -> defers readiness check to B.
+            final Runnable queuedRB = uiQueue.poll(5, TimeUnit.SECONDS);
+            assertNotNull(queuedRB);
+            queuedRB.run();
+            recoveryThreadB.join(5000);
+            assertNull("Recovery thread B threw unexpectedly: " + errRB.get(), errRB.get());
+            assertEquals("R should defer checkAppReady while B is still in flight", 0, checkAppReadyCalls.get());
+
+            // Drain B next: B fails in loadUrl() -> B's finally must run checkAppReady().
+            final Runnable queuedBB = uiQueue.poll(5, TimeUnit.SECONDS);
+            assertNotNull(queuedBB);
+            queuedBB.run();
+            reloadThreadB.join(5000);
+            assertNull("Reload thread B threw unexpectedly: " + errBB.get(), errBB.get());
+            assertEquals(Boolean.FALSE, resultBB.get());
+            assertEquals("Ordering B: checkAppReady() must run when in-flight superseding reload B fails", 1, checkAppReadyCalls.get());
+
+            // Ordering C: Recovery R queues, plain reload B actually navigates on the same stage, then R drains and skips ->
+            // R must NOT call a duplicate checkAppReady() because B took responsibility for readiness!
+            checkAppReadyCalls.set(0);
+            doNothing().when(webView).loadUrl(anyString());
+            final CountDownLatch rQueuedC = new CountDownLatch(1);
+            final AtomicInteger postCallC = new AtomicInteger(0);
+            when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
+                final Runnable r = inv.getArgument(0);
+                if (postCallC.incrementAndGet() == 1) {
+                    uiQueue.add(r);
+                    rQueuedC.countDown();
+                    return true;
+                }
+                r.run();
+                return true;
+            });
+
+            final long seqC = (Long) getField(plugin, "bundleStagingSequence");
+            final AtomicReference<Throwable> errRC = new AtomicReference<>();
+            final Thread recoveryThreadC = new Thread(() -> {
+                try (MockedStatic<Looper> tl = mockStatic(Looper.class)) {
+                    tl.when(Looper::getMainLooper).thenReturn(mainLooper);
+                    tl.when(Looper::myLooper).thenReturn(null);
+                    runRecoveryMethod.invoke(plugin, seqC);
+                } catch (Throwable t) {
+                    errRC.set(t);
+                }
+            });
+            recoveryThreadC.start();
+            assertTrue("Recovery R (Ordering C) must queue", rQueuedC.await(5, TimeUnit.SECONDS));
+
+            // B navigates successfully (direct applyMethod doesn't call checkAppReady, simulating B owning readiness).
+            assertEquals(true, applyMethod.invoke(plugin));
+
+            // Drain R -> R skips and sees B navigated, so R does NOT call a duplicate checkAppReady().
+            final Runnable queuedRC = uiQueue.poll(5, TimeUnit.SECONDS);
+            assertNotNull(queuedRC);
+            queuedRC.run();
+            recoveryThreadC.join(5000);
+            assertNull("Recovery thread C threw unexpectedly: " + errRC.get(), errRC.get());
+            assertEquals("Ordering C: R must NOT call duplicate checkAppReady when B navigated", 0, checkAppReadyCalls.get());
         }
     }
 }
