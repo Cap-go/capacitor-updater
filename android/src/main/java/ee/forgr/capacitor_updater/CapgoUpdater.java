@@ -3587,6 +3587,15 @@ public class CapgoUpdater {
     }
 
     void restoreResetStatePreservingNextBundle(final ResetState state) {
+        this.restoreResetStatePreservingNextBundle(state, null);
+    }
+
+    /**
+     * Restores the live bundle path and fallback from {@code state} after verifying the target bundle still exists under
+     * {@code deleteLock}. Preserves any currently queued {@code next} bundle atomically under {@code nextBundleLock}; if the
+     * queue is still empty and {@code fallbackNextBundleId} is non-empty and available, restores that queued bundle.
+     */
+    void restoreResetStatePreservingNextBundle(final ResetState state, final String fallbackNextBundleId) {
         synchronized (deleteLock) {
             final String previousPath = state.currentBundlePath;
             final boolean builtin = previousPath == null || previousPath.trim().isEmpty() || previousPath.equals("public");
@@ -3594,9 +3603,20 @@ public class CapgoUpdater {
             final ResetState target = targetAvailable ? state : new ResetState("public", BundleInfo.ID_BUILTIN, state.nextBundleId);
             synchronized (nextBundleLock) {
                 final BundleInfo next = this.getNextBundle();
-                this.restoreResetState(
-                    new ResetState(target.currentBundlePath, target.fallbackBundleId, next == null ? null : next.getId())
-                );
+                final String resolvedNextBundleId;
+                if (next != null) {
+                    resolvedNextBundleId = next.getId();
+                } else if (
+                    fallbackNextBundleId != null &&
+                    !fallbackNextBundleId.isEmpty() &&
+                    (BundleInfo.ID_BUILTIN.equals(fallbackNextBundleId) ||
+                        (!this.isBundleBeingDeleted(fallbackNextBundleId) && this.bundleExists(fallbackNextBundleId)))
+                ) {
+                    resolvedNextBundleId = fallbackNextBundleId;
+                } else {
+                    resolvedNextBundleId = null;
+                }
+                this.restoreResetState(new ResetState(target.currentBundlePath, target.fallbackBundleId, resolvedNextBundleId));
             }
         }
     }

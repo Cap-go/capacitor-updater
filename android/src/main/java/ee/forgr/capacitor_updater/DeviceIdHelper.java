@@ -49,13 +49,15 @@ public class DeviceIdHelper {
     }
 
     /**
-     * Gets or creates a device ID that persists across reinstalls.
+     * Gets or creates a device ID intended to persist across launches and reinstalls.
      *
      * This method:
      * 1. First checks for an existing ID in Keystore-encrypted storage
      * 2. Falls back to legacy SharedPreferences restored by Android backup
      * 3. Generates a new UUID if neither exists
-     * 4. Stores the ID synchronously in both stores for future use
+     * 4. Stores the ID synchronously in both stores for future use.
+     *    If both Keystore and legacy persistence fail and no durable legacy copy exists,
+     *    returns a session-only ID that a later launch may not reproduce.
      *
      * @param context Application context
      * @param legacyPrefs Legacy SharedPreferences (for migration)
