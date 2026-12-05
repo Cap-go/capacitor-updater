@@ -355,17 +355,17 @@ public class PageTransitionEventGateTest {
     public void pausedPendingDeadlineIsCapped() {
         final AtomicLong now = new AtomicLong(0L);
         final PageTransitionEventGate<String> clocked = new PageTransitionEventGate<>(now::get);
-        final long timeoutNanos = TimeUnit.SECONDS.toNanos(1);
         final long first = clocked.hold(LONG_MS);
         assertEquals(PageTransitionEventGate.Admission.HELD, clocked.admitDispatch(first, deliver));
         clocked.navigationStarted(first);
         final long queued = clocked.hold(1_000);
-        // The first page starts half a timeout before the queued load's cap.
-        now.set(PageTransitionEventGate.PENDING_MAX_TIMEOUTS * timeoutNanos - timeoutNanos / 2);
+        // The cap is three one-second timeouts (fixed values, not the production constant): the first
+        // page starts at 2.5 s, half a timeout before the queued load's cap.
+        now.set(TimeUnit.MILLISECONDS.toNanos(2_500));
         assertTrue(clocked.pageStarted());
         clocked.cleanupDone(deliver);
-        // A full timeout from the page start would run past the cap: it ends at the cap instead.
-        now.set(PageTransitionEventGate.PENDING_MAX_TIMEOUTS * timeoutNanos);
+        // A full timeout from the page start would run past the cap: it ends at the cap (3 s) instead.
+        now.set(TimeUnit.SECONDS.toNanos(3));
         assertEquals(
             "it ended at its cap and loads unheld",
             PageTransitionEventGate.Admission.UNHELD,
@@ -401,15 +401,15 @@ public class PageTransitionEventGateTest {
     public void pausedPendingDeadlineStillHoldsBeforeItsCap() {
         final AtomicLong now = new AtomicLong(0L);
         final PageTransitionEventGate<String> clocked = new PageTransitionEventGate<>(now::get);
-        final long timeoutNanos = TimeUnit.SECONDS.toNanos(1);
         final long first = clocked.hold(LONG_MS);
         assertEquals(PageTransitionEventGate.Admission.HELD, clocked.admitDispatch(first, deliver));
         clocked.navigationStarted(first);
         final long queued = clocked.hold(1_000);
-        now.set(PageTransitionEventGate.PENDING_MAX_TIMEOUTS * timeoutNanos - timeoutNanos / 2);
+        // Fixed values for a three-timeout cap: the earlier page starts at 2.5 s, the cap is 3 s.
+        now.set(TimeUnit.MILLISECONDS.toNanos(2_500));
         assertTrue(clocked.pageStarted());
         clocked.cleanupDone(deliver);
-        now.set(PageTransitionEventGate.PENDING_MAX_TIMEOUTS * timeoutNanos - 1);
+        now.set(TimeUnit.SECONDS.toNanos(3) - 1);
         assertEquals(PageTransitionEventGate.Admission.HELD, clocked.admitDispatch(queued, deliver));
     }
 
