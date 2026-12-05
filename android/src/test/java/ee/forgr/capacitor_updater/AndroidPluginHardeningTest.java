@@ -3765,56 +3765,213 @@ public class AndroidPluginHardeningTest {
             applyMethod.setAccessible(true);
 
             // Case 1 (Finding 4): set("builtin") loads builtin, preview switch stages and fails so recovery reloads builtin
-            // without a readiness wait -> when original set("builtin") times out, failUnownedStagedTransition MUST restore live-l!
+            // on a separate UI thread without a readiness wait -> when original set("builtin") times out, failUnownedStagedTransition MUST restore live-l!
+            final java.util.concurrent.ExecutorService fakeUiExecutor = java.util.concurrent.Executors.newSingleThreadExecutor();
+            try {
+                when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
+                    final Runnable r = inv.getArgument(0);
+                    fakeUiExecutor.execute(r);
+                    return true;
+                });
+                final Object builtinTransition = stageTracked.invoke(
+                    plugin,
+                    true,
+                    (java.util.function.BooleanSupplier) () -> {
+                        updater.prepareResetStateForTransition();
+                        return true;
+                    }
+                );
+                assertNotNull(builtinTransition);
+                assertEquals(true, applyMethod.invoke(plugin));
+                final int genOriginal = (Integer) getField(plugin, "readyGeneration");
+
+                final Object previewTransition = stageTracked.invoke(
+                    plugin,
+                    false,
+                    (java.util.function.BooleanSupplier) () -> {
+                        store.put("serverBasePath", "versions/preview-p");
+                        return true;
+                    }
+                );
+                assertNotNull(previewTransition);
+                assertEquals(true, failTransition.invoke(plugin, previewTransition));
+                assertEquals("Recovery after preview failure must leave builtin staged", "public", store.get("serverBasePath"));
+
+                // Original set("builtin") times out with its older generation; recovery had no wait so rollback must restore live-l!
+                @SuppressWarnings("unchecked")
+                final ThreadLocal<Boolean> timedOutFlag = (ThreadLocal<Boolean>) getField(plugin, "reloadFailedDueToAppReadyTimeout");
+                @SuppressWarnings("unchecked")
+                final ThreadLocal<Integer> lastReloadGen = (ThreadLocal<Integer>) getField(plugin, "lastReloadReadyGeneration");
+                timedOutFlag.set(true);
+                lastReloadGen.set(genOriginal);
+                try {
+                    assertEquals(true, failUnowned.invoke(plugin, builtinTransition));
+                } finally {
+                    timedOutFlag.set(false);
+                    lastReloadGen.remove();
+                }
+                assertEquals(
+                    "Timed-out builtin transition after cross-thread recovery reload must restore versions/live-l",
+                    "versions/live-l",
+                    store.get("serverBasePath")
+                );
+                // Case 1b: Timeout fires WHILE cross-thread recovery R is in flight -> recovery finishes and settles deferred rollback.
+                final Object builtinTransition1b = stageTracked.invoke(
+                    plugin,
+                    true,
+                    (java.util.function.BooleanSupplier) () -> {
+                        updater.prepareResetStateForTransition();
+                        return true;
+                    }
+                );
+                assertNotNull(builtinTransition1b);
+                assertEquals(true, applyMethod.invoke(plugin));
+                final int gen1b = (Integer) getField(plugin, "readyGeneration");
+
+                final Object previewTransition1b = stageTracked.invoke(
+                    plugin,
+                    false,
+                    (java.util.function.BooleanSupplier) () -> {
+                        store.put("serverBasePath", "versions/preview-p1b");
+                        return true;
+                    }
+                );
+                assertNotNull(previewTransition1b);
+
+                final CountDownLatch recoveryEnteredUi = new CountDownLatch(1);
+                final CountDownLatch allowRecoveryToFinish = new CountDownLatch(1);
+                final AtomicInteger recoveryPosts = new AtomicInteger(0);
+                when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
+                    final Runnable r = inv.getArgument(0);
+                    final int callIdx = recoveryPosts.incrementAndGet();
+                    fakeUiExecutor.execute(() -> {
+                        if (callIdx == 1) {
+                            recoveryEnteredUi.countDown();
+                            try {
+                                assertTrue(allowRecoveryToFinish.await(5, TimeUnit.SECONDS));
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                            }
+                        }
+                        r.run();
+                    });
+                    return true;
+                });
+
+                final AtomicReference<Throwable> recoveryErr = new AtomicReference<>();
+                final Thread failPreviewThread = new Thread(() -> {
+                    try (MockedStatic<Looper> tl = mockStatic(Looper.class)) {
+                        tl.when(Looper::getMainLooper).thenReturn(mainLooper);
+                        tl.when(Looper::myLooper).thenReturn(null);
+                        assertEquals(true, failTransition.invoke(plugin, previewTransition1b));
+                    } catch (Throwable t) {
+                        recoveryErr.set(t);
+                    }
+                });
+                failPreviewThread.start();
+                assertTrue("Recovery dispatch must enter fake UI thread", recoveryEnteredUi.await(5, TimeUnit.SECONDS));
+
+                // Original set("builtin") times out while recovery is in flight -> defers rollback.
+                timedOutFlag.set(true);
+                lastReloadGen.set(gen1b);
+                try {
+                    assertEquals(false, failUnowned.invoke(plugin, builtinTransition1b));
+                } finally {
+                    timedOutFlag.set(false);
+                    lastReloadGen.remove();
+                }
+
+                // Release recovery dispatch -> it navigates, sees deferred rollback, and immediately restores versions/live-l.
+                allowRecoveryToFinish.countDown();
+                failPreviewThread.join(5000);
+                assertNull("Recovery thread threw unexpectedly: " + recoveryErr.get(), recoveryErr.get());
+                assertEquals(
+                    "Deferred builtin timeout during cross-thread recovery must settle to versions/live-l when recovery completes",
+                    "versions/live-l",
+                    store.get("serverBasePath")
+                );
+
+                // Case 1c: Older timeout must NOT overwrite a newer pendingRollbackDispatchedGeneration deadline,
+                // and a recovery dispatch must NOT invalidate an outstanding deferred user timeout.
+                when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
+                    final Runnable r = inv.getArgument(0);
+                    fakeUiExecutor.execute(r);
+                    return true;
+                });
+                final Object builtinTransition1c = stageTracked.invoke(
+                    plugin,
+                    true,
+                    (java.util.function.BooleanSupplier) () -> {
+                        updater.prepareResetStateForTransition();
+                        return true;
+                    }
+                );
+                assertNotNull(builtinTransition1c);
+                assertEquals(true, applyMethod.invoke(plugin));
+                final int genOld = (Integer) getField(plugin, "readyGeneration");
+                assertEquals(true, applyMethod.invoke(plugin));
+                final int genNew = (Integer) getField(plugin, "readyGeneration");
+                assertTrue("Second user dispatch must advance generation", genNew > genOld);
+
+                // Hold an in-flight dispatch count so both timeouts defer, newer first then older second.
+                setField(plugin, "inFlightDispatchesForSequence", 1);
+                assertEquals(false, failTimedOut.invoke(plugin, builtinTransition1c, genNew));
+                assertEquals(false, failTimedOut.invoke(plugin, builtinTransition1c, genOld));
+                setField(plugin, "inFlightDispatchesForSequence", 0);
+
+                // Verify retry still restores versions/live-l (older genOld did not downgrade genNew deadline).
+                assertEquals(true, retryPending.invoke(plugin, builtinTransition1c));
+                assertEquals(
+                    "Monotonic deadline must preserve newer timed-out generation and restore versions/live-l",
+                    "versions/live-l",
+                    store.get("serverBasePath")
+                );
+
+                // Case 1d (Finding 6): Recovery dispatch navigating while a deferred user timeout is pending
+                // must NOT overwrite lastUserDispatchedGeneration, so once remaining reloads exit, rollback still runs.
+                final Object builtinTransition1d = stageTracked.invoke(
+                    plugin,
+                    true,
+                    (java.util.function.BooleanSupplier) () -> {
+                        updater.prepareResetStateForTransition();
+                        return true;
+                    }
+                );
+                assertNotNull(builtinTransition1d);
+                assertEquals(true, applyMethod.invoke(plugin));
+                final int genUser1d = (Integer) getField(plugin, "readyGeneration");
+
+                // Hold an in-flight dispatch so timeout defers and recovery does not immediately unwind.
+                setField(plugin, "inFlightDispatchesForSequence", 1);
+                assertEquals(false, failTimedOut.invoke(plugin, builtinTransition1d, genUser1d));
+
+                final Method runRecoveryMethod = CapacitorUpdaterPlugin.class.getDeclaredMethod("runRecoveryReloadForSequence", long.class);
+                runRecoveryMethod.setAccessible(true);
+                final long currentSeq1d = (Long) getField(plugin, "bundleStagingSequence");
+                runRecoveryMethod.invoke(plugin, currentSeq1d);
+                final int genAfterRecovery1d = (Integer) getField(plugin, "readyGeneration");
+                assertTrue("Recovery dispatch must advance readyGeneration", genAfterRecovery1d > genUser1d);
+                assertEquals("Rollback remains deferred while in-flight dispatch is held", "public", store.get("serverBasePath"));
+
+                // Release held dispatch and retry -> lastUserDispatchedGeneration is still genUser1d, so rollback runs!
+                setField(plugin, "inFlightDispatchesForSequence", 0);
+                assertEquals(true, retryPending.invoke(plugin, builtinTransition1d));
+                assertEquals(
+                    "Recovery dispatch must not invalidate deferred user timeout rollback",
+                    "versions/live-l",
+                    store.get("serverBasePath")
+                );
+            } finally {
+                fakeUiExecutor.shutdownNow();
+            }
+
+            // Case 2a (Findings 1, 2 & 8): Background reload B queues on UI thread, then background reload C
+            // pauses in getWebView() (deferring rollback), then C navigates -> drained B skips without rolling back C!
+            final java.util.concurrent.BlockingQueue<Runnable> uiQueue = new java.util.concurrent.LinkedBlockingQueue<>();
             when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
                 ((Runnable) inv.getArgument(0)).run();
                 return true;
             });
-            final Object builtinTransition = stageTracked.invoke(
-                plugin,
-                true,
-                (java.util.function.BooleanSupplier) () -> {
-                    updater.prepareResetStateForTransition();
-                    return true;
-                }
-            );
-            assertNotNull(builtinTransition);
-            assertEquals(true, applyMethod.invoke(plugin));
-            final int genOriginal = (Integer) getField(plugin, "readyGeneration");
-
-            final Object previewTransition = stageTracked.invoke(
-                plugin,
-                false,
-                (java.util.function.BooleanSupplier) () -> {
-                    store.put("serverBasePath", "versions/preview-p");
-                    return true;
-                }
-            );
-            assertNotNull(previewTransition);
-            assertEquals(true, failTransition.invoke(plugin, previewTransition));
-            assertEquals("Recovery after preview failure must leave builtin staged", "public", store.get("serverBasePath"));
-
-            // Original set("builtin") times out with its older generation; recovery had no wait so rollback must restore live-l!
-            @SuppressWarnings("unchecked")
-            final ThreadLocal<Boolean> timedOutFlag = (ThreadLocal<Boolean>) getField(plugin, "reloadFailedDueToAppReadyTimeout");
-            @SuppressWarnings("unchecked")
-            final ThreadLocal<Integer> lastReloadGen = (ThreadLocal<Integer>) getField(plugin, "lastReloadReadyGeneration");
-            timedOutFlag.set(true);
-            lastReloadGen.set(genOriginal);
-            try {
-                assertEquals(true, failUnowned.invoke(plugin, builtinTransition));
-            } finally {
-                timedOutFlag.set(false);
-                lastReloadGen.remove();
-            }
-            assertEquals(
-                "Timed-out builtin transition after recovery reload must restore versions/live-l",
-                "versions/live-l",
-                store.get("serverBasePath")
-            );
-
-            // Case 2 (Findings 1 & 2): Background reload C registers while paused in getWebView() -> defers rollback;
-            // then overlapping background reload B skips after C navigates -> skipped B must NOT roll back over C!
             final Object builtinTransition2 = stageTracked.invoke(
                 plugin,
                 true,
@@ -3828,6 +3985,33 @@ public class AndroidPluginHardeningTest {
             final int genA = (Integer) getField(plugin, "readyGeneration");
 
             setField(plugin, "appInBackground", true);
+            final CountDownLatch bQueuedOnUi = new CountDownLatch(1);
+            final AtomicInteger postCount2a = new AtomicInteger(0);
+            when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
+                final Runnable r = inv.getArgument(0);
+                if (postCount2a.incrementAndGet() == 1) {
+                    uiQueue.add(r);
+                    bQueuedOnUi.countDown();
+                    return true;
+                }
+                r.run();
+                return true;
+            });
+
+            final AtomicReference<Boolean> resultB2a = new AtomicReference<>();
+            final AtomicReference<Throwable> workerErrorB2a = new AtomicReference<>();
+            final Thread bgReloadB2a = new Thread(() -> {
+                try (MockedStatic<Looper> tl = mockStatic(Looper.class)) {
+                    tl.when(Looper::getMainLooper).thenReturn(mainLooper);
+                    tl.when(Looper::myLooper).thenReturn(null);
+                    resultB2a.set(plugin._reload());
+                } catch (Throwable t) {
+                    workerErrorB2a.set(t);
+                }
+            });
+            bgReloadB2a.start();
+            assertTrue("Background reload B must queue its UI dispatch", bQueuedOnUi.await(5, TimeUnit.SECONDS));
+
             final CountDownLatch cPausedInGetWebView = new CountDownLatch(1);
             final CountDownLatch allowCToNavigate = new CountDownLatch(1);
             final AtomicInteger bgGetWebViewCalls = new AtomicInteger(0);
@@ -3853,19 +4037,103 @@ public class AndroidPluginHardeningTest {
             bgReloadC.start();
             assertTrue("Background reload C must pause in getWebView()", cPausedInGetWebView.await(5, TimeUnit.SECONDS));
 
-            // While C is registered and paused in getWebView(), foreground A times out and another failure retries rollback:
-            // BOTH must defer because background reload C owns the stage!
+            // While B is queued and C is registered in getWebView(), foreground A times out and retry is attempted:
+            // BOTH must defer because B and C own the stage!
             assertEquals(false, failTimedOut.invoke(plugin, builtinTransition2, genA));
             assertEquals(false, retryPending.invoke(plugin, builtinTransition2));
             assertEquals("Registered background reload C must prevent premature rollback", "public", store.get("serverBasePath"));
 
-            // Let C navigate cleanly, then verify a late retry/skipped-background cleanup cannot roll back over C's navigation.
+            // Let C navigate cleanly, then drain B so B actually skips as superseded -> B must NOT roll back over C.
             allowCToNavigate.countDown();
             bgReloadC.join(5000);
             assertNull("Background reload C threw unexpectedly: " + workerError.get(), workerError.get());
             assertEquals(Boolean.TRUE, resultC.get());
+
+            final Runnable queuedB2a = uiQueue.poll(5, TimeUnit.SECONDS);
+            assertNotNull("Expected B's queued runnable on uiQueue", queuedB2a);
+            queuedB2a.run();
+            bgReloadB2a.join(5000);
+            assertNull("Background reload B threw unexpectedly: " + workerErrorB2a.get(), workerErrorB2a.get());
+            assertEquals(Boolean.FALSE, resultB2a.get());
             assertEquals(false, retryPending.invoke(plugin, builtinTransition2));
-            assertEquals("Navigated background reload C must stay on builtin", "public", store.get("serverBasePath"));
+            assertEquals("Skipped background reload B must NOT roll back over C's navigation", "public", store.get("serverBasePath"));
+
+            // Case 2b (Finding 3): Background reload B queues on UI thread, then background reload C supersedes B's
+            // dispatchGeneration but C's webView.post() FAILS -> when queued B drains and skips, B is the last
+            // queued reload and MUST trigger the deferred rollback to versions/live-l!
+            when(bridge.getWebView()).thenReturn(webView);
+            when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
+                ((Runnable) inv.getArgument(0)).run();
+                return true;
+            });
+            // Commit builtinTransition2 via a clean reset back to versions/live-l first.
+            setField(plugin, "activeStagedTransition", null);
+            store.put("serverBasePath", "versions/live-l");
+
+            final Object builtinTransition3 = stageTracked.invoke(
+                plugin,
+                true,
+                (java.util.function.BooleanSupplier) () -> {
+                    updater.prepareResetStateForTransition();
+                    return true;
+                }
+            );
+            assertNotNull(builtinTransition3);
+            assertEquals(true, applyMethod.invoke(plugin));
+            final int genA3 = (Integer) getField(plugin, "readyGeneration");
+
+            final CountDownLatch b3QueuedOnUi = new CountDownLatch(1);
+            final AtomicInteger postCount2b = new AtomicInteger(0);
+            when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
+                final Runnable r = inv.getArgument(0);
+                final int callIdx = postCount2b.incrementAndGet();
+                if (callIdx == 1) {
+                    uiQueue.add(r);
+                    b3QueuedOnUi.countDown();
+                    return true;
+                }
+                if (callIdx == 2) {
+                    // C's post fails before navigating.
+                    return false;
+                }
+                // Recovery reload after rollback runs immediately.
+                r.run();
+                return true;
+            });
+
+            final AtomicReference<Boolean> resultB2b = new AtomicReference<>();
+            final AtomicReference<Throwable> workerErrorB2b = new AtomicReference<>();
+            final Thread bgReloadB2b = new Thread(() -> {
+                try (MockedStatic<Looper> tl = mockStatic(Looper.class)) {
+                    tl.when(Looper::getMainLooper).thenReturn(mainLooper);
+                    tl.when(Looper::myLooper).thenReturn(null);
+                    resultB2b.set(plugin._reload());
+                } catch (Throwable t) {
+                    workerErrorB2b.set(t);
+                }
+            });
+            bgReloadB2b.start();
+            assertTrue("Background reload B (Case 2b) must queue its UI dispatch", b3QueuedOnUi.await(5, TimeUnit.SECONDS));
+
+            // Original set("builtin") times out while B is queued -> defers rollback.
+            assertEquals(false, failTimedOut.invoke(plugin, builtinTransition3, genA3));
+
+            // C supersedes B's dispatchGeneration, fails to post, and cannot roll back yet because B is still queued.
+            assertEquals(false, plugin._reload());
+            assertEquals("Deferred rollback must wait while queued reload B is still in flight", "public", store.get("serverBasePath"));
+
+            // Now drain B -> B skips as superseded and, as the last queued reload, triggers rollback to versions/live-l!
+            final Runnable queuedB2b = uiQueue.poll(5, TimeUnit.SECONDS);
+            assertNotNull("Expected B's queued runnable on uiQueue (Case 2b)", queuedB2b);
+            queuedB2b.run();
+            bgReloadB2b.join(5000);
+            assertNull("Background reload B (Case 2b) threw unexpectedly: " + workerErrorB2b.get(), workerErrorB2b.get());
+            assertEquals(Boolean.FALSE, resultB2b.get());
+            assertEquals(
+                "Last queued background reload B skipping after C's failed post must restore versions/live-l",
+                "versions/live-l",
+                store.get("serverBasePath")
+            );
         }
     }
 }
