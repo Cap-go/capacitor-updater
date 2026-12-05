@@ -81,7 +81,7 @@ class IOSFlowArtifactTests(unittest.TestCase):
 
     def run_flow(self, ending='pass', count=1):
         return self.run_shell(
-            FLOW_FIXTURE + pathlib.Path(__file__).with_name('maestro-cli-pass.sh').read_text() + runner_function('run_flow')
+            FLOW_FIXTURE + pathlib.Path(__file__).with_name('maestro-cli-pass.sh').read_text() + runner_function('await_ios_bootstrap_driver') + runner_function('run_flow')
             + '\nrun_flow legacy-true-first-release fake-flow\n' * count,
             ending,
         )
