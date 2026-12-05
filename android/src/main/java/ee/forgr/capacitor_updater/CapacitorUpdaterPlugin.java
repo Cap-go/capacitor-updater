@@ -362,6 +362,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
     // How long a reload waits for its dispatch to run. Time spent behind an earlier load that is
     // still on its way does not count, up to RELOAD_DISPATCH_MAX_BUDGETS budgets in all.
     long reloadDispatchTimeoutMs = 10_000L;
+    // Each applyCurrentBundleToBridge call takes the next number; the highest one whose dispatch began
+    // loading is kept, so an older dispatch that runs after it knows it was superseded.
+    private final AtomicLong reloadSequence = new AtomicLong();
+    private final AtomicLong newestLoadingReload = new AtomicLong();
     private static final int RELOAD_DISPATCH_MAX_BUDGETS = PageTransitionEventGate.PENDING_MAX_TIMEOUTS;
     private static final long RELOAD_DISPATCH_POLL_MS = 100;
     // Name of Capacitor's plugin HandlerThread (Bridge). A reload started on it cannot wait for its own barrier.
@@ -3905,6 +3909,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
     }
 
     private boolean applyCurrentBundleToBridge() {
+        final long reloadNumber = this.reloadSequence.incrementAndGet();
         final String path = this.implementation.getCurrentBundlePath();
         final boolean usingBuiltin = this.implementation.isUsingBuiltin();
         final android.webkit.WebView webView = this.bridge == null ? null : this.bridge.getWebView();
@@ -3927,6 +3932,13 @@ public class CapacitorUpdaterPlugin extends Plugin {
         final AtomicBoolean dispatchDeferred = new AtomicBoolean(false);
         final FutureTask<Void> dispatch = new FutureTask<>(() -> {
             dispatchStarted.set(true);
+            if (this.newestLoadingReload.get() > reloadNumber) {
+                // A newer reload already loaded the newer current bundle (an older retry can run after
+                // it). Loading this older path would replace it, so this reload is done: no hosting, no
+                // load, and not a failure, so no recovery runs over the newer bundle.
+                logger.info("Reload superseded by a newer one, not loading " + path);
+                return null;
+            }
             final long admittedHold = pageTransitionHold.get();
             if (admittedHold != PageTransitionEventGate.NO_HOLD) {
                 // Main thread: a no-op once the install posted by load() has run.
@@ -3945,6 +3957,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             // The hold never fails a reload: one whose hold already ended loads without it (UNHELD).
             // Either way its load takes the one place on its way, so the gate is told how it went.
             final long hold = admittedHold;
+            this.newestLoadingReload.accumulateAndGet(reloadNumber, Math::max);
             final boolean guardArmed;
             try {
                 guardArmed = this.stampReadyGenerationBeforeReload(generation);

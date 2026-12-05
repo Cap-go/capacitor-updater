@@ -6265,6 +6265,122 @@ public class CapacitorUpdaterUnitTest {
     }
 
     @Test
+    public void testOlderReloadRetryDoesNotLoadOverANewerReload() throws Exception {
+        try (MockedStatic<Looper> loopers = mockStatic(Looper.class)) {
+            final Looper main = mock(Looper.class);
+            loopers.when(Looper::getMainLooper).thenReturn(main);
+            final NoOpThreadCapacitorUpdaterPlugin plugin = new NoOpThreadCapacitorUpdaterPlugin();
+            final Bridge bridge = mock(Bridge.class);
+            final WebView webView = mock(WebView.class);
+            final com.getcapacitor.WebViewLocalServer server = mock(com.getcapacitor.WebViewLocalServer.class);
+            when(bridge.getWebView()).thenReturn(webView);
+            when(bridge.getLocalServer()).thenReturn(server);
+            when(bridge.getAppUrl()).thenReturn("https://local-app-domain.com");
+            plugin.implementation = new FixedPathCapgoUpdater("/tmp/capgo-bundle", false);
+            plugin.setLoggerForTesting(mock(Logger.class));
+            plugin.setBridge(bridge);
+            setPrivateField(plugin, "appInBackground", false);
+            setPrivateField(plugin, "pageTransitionListenerInstalled", true);
+            @SuppressWarnings("unchecked")
+            final PageTransitionEventGate<Object> gate = (PageTransitionEventGate<Object>) getPrivateField(plugin, "pageTransitionEvents");
+            // An earlier reload's load is on its way.
+            final long earlier = gate.hold(10_000);
+            assertTrue(gate.markDispatched(earlier));
+            gate.navigationStarted(earlier);
+            final java.util.concurrent.BlockingQueue<Runnable> pluginQueue = new java.util.concurrent.LinkedBlockingQueue<>();
+            final java.util.concurrent.BlockingQueue<Runnable> mainQueue = new java.util.concurrent.LinkedBlockingQueue<>();
+            doAnswer((inv) -> {
+                pluginQueue.add(inv.getArgument(0));
+                return null;
+            })
+                .when(bridge)
+                .execute(any(Runnable.class));
+            when(webView.post(any())).thenAnswer((inv) -> {
+                mainQueue.add(inv.getArgument(0));
+                return true;
+            });
+            when(webView.postDelayed(any(), anyLong())).thenAnswer((inv) -> {
+                mainQueue.add(inv.getArgument(0));
+                return true;
+            });
+            final java.util.concurrent.atomic.AtomicReference<Boolean> olderResult = new java.util.concurrent.atomic.AtomicReference<>();
+            final java.util.concurrent.atomic.AtomicReference<Boolean> newerResult = new java.util.concurrent.atomic.AtomicReference<>();
+            final java.util.function.Function<java.util.concurrent.atomic.AtomicReference<Boolean>, Thread> reloadThread = (result) -> {
+                final Thread thread = new Thread(() -> {
+                    try (
+                        MockedStatic<Looper> workerLoopers = mockStatic(Looper.class);
+                        MockedStatic<android.os.SystemClock> clock = mockStatic(android.os.SystemClock.class)
+                    ) {
+                        workerLoopers.when(Looper::getMainLooper).thenReturn(main);
+                        clock.when(android.os.SystemClock::uptimeMillis).thenAnswer((inv) -> System.nanoTime() / 1_000_000L);
+                        result.set(plugin.reloadWithoutWaitingForAppReady());
+                    }
+                });
+                thread.setDaemon(true);
+                return thread;
+            };
+            // One plugin thread: the older reload's barrier parks it, so the newer barrier never runs.
+            final Thread pluginThread = new Thread(() -> {
+                try {
+                    pluginQueue.take().run();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            pluginThread.setDaemon(true);
+            plugin.reloadDispatchTimeoutMs = 10_000;
+            final Thread older = reloadThread.apply(olderResult);
+            final Thread newer = reloadThread.apply(newerResult);
+            try {
+                older.start();
+                pluginThread.start();
+                // This thread stands in for the main thread.
+                loopers.when(Looper::myLooper).thenReturn(main);
+                final Runnable olderDispatch = mainQueue.poll(5, TimeUnit.SECONDS);
+                assertNotNull("the older barrier posted its dispatch", olderDispatch);
+                olderDispatch.run();
+                final Runnable olderRetry = mainQueue.poll(5, TimeUnit.SECONDS);
+                assertNotNull("the older dispatch waits behind the earlier load", olderRetry);
+                verify(webView, never()).loadUrl(anyString());
+
+                // The newer reload's barrier is stuck behind the older one: its dispatch is posted by
+                // the late-barrier fallback after its (short) budget, once the earlier page started.
+                plugin.reloadDispatchTimeoutMs = 200;
+                newer.start();
+                assertTrue(gate.pageStarted());
+                gate.cleanupDone((event) -> {});
+                final Runnable newerDispatch = mainQueue.poll(5, TimeUnit.SECONDS);
+                assertNotNull("the fallback posted the newer dispatch", newerDispatch);
+                // The newer dispatch takes the free place first and loads.
+                newerDispatch.run();
+                verify(webView, times(1)).loadUrl(anyString());
+                // The newer page starts; only then does the older retry run.
+                assertTrue(gate.pageStarted());
+                gate.cleanupDone((event) -> {});
+                olderRetry.run();
+                Runnable more;
+                while ((more = mainQueue.poll(200, TimeUnit.MILLISECONDS)) != null) {
+                    more.run();
+                }
+                verify(webView, times(1)).loadUrl(anyString());
+                verify(server, times(1)).hostFiles(anyString());
+                older.join(5_000);
+                newer.join(5_000);
+                assertEquals("superseded, not failed", Boolean.TRUE, olderResult.get());
+                assertEquals(Boolean.TRUE, newerResult.get());
+            } finally {
+                gate.pageStarted();
+                older.interrupt();
+                newer.interrupt();
+                older.join(2000);
+                newer.join(2000);
+                pluginThread.interrupt();
+                pluginThread.join(2000);
+            }
+        }
+    }
+
+    @Test
     public void testReloadQueuedBehindALongEarlierLoadStillNavigates() throws Exception {
         try (MockedStatic<Looper> loopers = mockStatic(Looper.class)) {
             final Looper main = mock(Looper.class);
