@@ -188,23 +188,24 @@ export class CapacitorUpdaterWeb extends WebPlugin implements CapacitorUpdaterPl
   }
 
   async getMissingBundleFiles(options: GetMissingBundleFilesOptions): Promise<GetMissingBundleFilesResult> {
-    console.warn('Cannot inspect missing bundle files in web', { manifestLength: options.manifest?.length ?? 0 });
-    const missing = options.manifest ?? [];
+    const manifest = Array.isArray(options?.manifest) ? options.manifest : [];
+    console.warn('Cannot inspect missing bundle files in web', { manifestLength: manifest.length });
     return {
-      missing,
-      total: missing.length,
-      missingCount: missing.length,
+      missing: manifest,
+      total: manifest.length,
+      missingCount: manifest.length,
       reusableCount: 0,
     };
   }
 
   async getBundleDownloadSize(options: GetBundleDownloadSizeOptions): Promise<GetBundleDownloadSizeResult> {
-    console.warn('Cannot estimate bundle download size in web', { manifestLength: options.manifest?.length ?? 0 });
+    const manifest = Array.isArray(options?.manifest) ? options.manifest : [];
+    console.warn('Cannot estimate bundle download size in web', { manifestLength: manifest.length });
     return {
       totalSize: 0,
       knownFiles: 0,
-      unknownFiles: options.manifest?.length ?? 0,
-      files: (options.manifest ?? []).map((entry) => ({
+      unknownFiles: manifest.length,
+      files: manifest.map((entry) => ({
         file_name: entry.file_name,
         file_hash: entry.file_hash,
         download_url: entry.download_url,
@@ -241,10 +242,9 @@ export class CapacitorUpdaterWeb extends WebPlugin implements CapacitorUpdaterPl
 
   async listChannels(): Promise<ListChannelsResult> {
     console.warn('Cannot listChannels in web');
-    throw {
-      message: 'Cannot listChannels in web',
+    throw Object.assign(this.unimplemented('Cannot listChannels in web'), {
       error: 'platform_not_supported',
-    };
+    });
   }
 
   async notifyAppReady(): Promise<AppReadyResult> {

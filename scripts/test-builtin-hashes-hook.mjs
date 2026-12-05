@@ -59,13 +59,32 @@ try {
   fs.mkdirSync(nestedDir, { recursive: true });
   const jsPath = path.join(nestedDir, 'app.js');
   fs.writeFileSync(jsPath, 'console.log("ok");\n', 'utf8');
+  // Multi-chunk file (> 64 KiB) to verify chunked buffer reuse across files.
+  const largePath = path.join(nestedDir, 'large.bin');
+  const largeBuf = Buffer.alloc(150 * 1024);
+  for (let i = 0; i < largeBuf.length; i += 1) {
+    largeBuf[i] = (i * 31 + 7) & 0xff;
+  }
+  fs.writeFileSync(largePath, largeBuf);
+
+  const sharedChunk = Buffer.allocUnsafe(64 * 1024);
+  assert(
+    sha256File(largePath, sharedChunk) === sha256File(largePath),
+    'sha256File with caller-supplied chunk must match default',
+  );
+  assert(
+    sha256File(indexPath, sharedChunk) === sha256File(indexPath),
+    'reusing shared chunk across different-sized files must produce exact hash',
+  );
 
   const outputFile = path.join(androidPublic, BUILTIN_HASHES_FILE_NAME);
   const files = collectWebBundleHashes(webDir, { outputFileAbs: outputFile });
-  assert(Object.keys(files).length === 2, 'expected two hashed web files');
+  assert(Object.keys(files).length === 3, 'expected three hashed web files');
   assert(files['index.html'].sha256 === sha256File(indexPath), 'index.html hash mismatch');
   assert(files['index.html'].size === fs.statSync(indexPath).size, 'index.html size mismatch');
   assert(files['assets/app.js'].sha256 === sha256File(jsPath), 'assets/app.js hash mismatch');
+  assert(files['assets/large.bin'].sha256 === sha256File(largePath), 'assets/large.bin hash mismatch');
+  assert(files['assets/large.bin'].size === largeBuf.length, 'assets/large.bin size mismatch');
 
   writeBuiltinHashesManifest(outputFile, files);
   assert(fs.existsSync(outputFile), 'manifest file must be written');
@@ -79,18 +98,24 @@ try {
 
   const linkTarget = path.join(tmp, 'outside.js');
   fs.writeFileSync(linkTarget, 'linked\n', 'utf8');
+  const outsideDir = path.join(tmp, 'outside-dir');
+  fs.mkdirSync(outsideDir, { recursive: true });
+  fs.writeFileSync(path.join(outsideDir, 'secret.txt'), 'secret\n', 'utf8');
   if (process.platform === 'win32') {
     try {
       fs.symlinkSync(linkTarget, path.join(webDir, 'link.js'), 'file');
+      fs.symlinkSync(outsideDir, path.join(webDir, 'dir-link'), 'dir');
     } catch {
       // Symlinks may require elevation on Windows; skip symlink assertion when unavailable.
     }
   } else {
     fs.symlinkSync(linkTarget, path.join(webDir, 'link.js'));
+    fs.symlinkSync(outsideDir, path.join(webDir, 'dir-link'));
   }
   const withLink = collectWebBundleHashes(webDir, { outputFileAbs: outputFile });
   if (process.platform !== 'win32') {
-    assert(!Object.hasOwn(withLink, 'link.js'), 'must not follow symlinks');
+    assert(!Object.hasOwn(withLink, 'link.js'), 'must not follow file symlinks');
+    assert(!Object.hasOwn(withLink, 'dir-link/secret.txt'), 'must not follow directory symlinks');
   }
 
   const resolvedAndroid = resolveNativePublicDir(tmp, 'android', {});
