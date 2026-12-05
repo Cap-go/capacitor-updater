@@ -1,0 +1,4 @@
+# Starts the Maestro XCTest driver before the example app is installed; touches no app state.
+appId: app.capgo.updater
+---
+- evalScript: ${'maestro driver ready'}

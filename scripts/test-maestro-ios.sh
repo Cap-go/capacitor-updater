@@ -34,6 +34,10 @@ APP_ID="app.capgo.updater"
 SERVER_PID=""
 export MAESTRO_DRIVER_STARTUP_TIMEOUT="${MAESTRO_DRIVER_STARTUP_TIMEOUT:-600000}"
 export MAESTRO_CLI_NO_ANALYTICS="${MAESTRO_CLI_NO_ANALYTICS:-1}"
+# Maestro probes the Android SDK on every run, even with `-p ios`: it starts avdmanager several
+# times through ANDROID_HOME and friends, which costs tens of seconds per call on CI runners.
+# These iOS-only scripts never need the Android SDK, so hide it.
+unset ANDROID_HOME ANDROID_SDK_ROOT ANDROID_SDK_HOME ANDROID_SDK ANDROID
 MAESTRO_TEST_RETRIES="${CAPGO_MAESTRO_TEST_RETRIES:-3}"
 FLOW_RETRY_PATTERN="iOS driver not ready in time|Failed to connect to /127\\.0\\.0\\.1:[0-9]+|Connection refused|Broken pipe|Request for viewHierarchy failed, because of unknown reason|XCTestDriver request failed\\. Status code: 500, path: viewHierarchy|Application .* is not running|Detected app crash|App crashed or stopped|smoke-sequence:success.*is visible|failed to terminate dev\\.mobile\\.maestro-driver-iosUITests\\.xctrunner|found nothing to terminate|Assertion is false: \"@capgo/capacitor-updater\" is visible|Assertion is false: \".*Harness: ready.*\" is visible|Assertion is false: \".*persisted:success.*\" is visible"
 export CAPGO_MAESTRO_DEVICE_BASE_URL="$DEVICE_SERVER_URL"
@@ -156,6 +160,15 @@ install_example_app() {
   xcrun simctl install "$SIMULATOR_ID" "$APP_PATH"
   echo "Installed iOS app in $((SECONDS - started))s."
   ASSUME_CLEAN_INSTALL=0
+}
+
+# In CI the bootstrap may still be starting the Maestro driver when this script begins: the app install
+# and fault setup do not need it, so wait for it only right before the first Maestro command.
+await_ios_bootstrap_driver() {
+  if [[ "${CAPGO_MAESTRO_IOS_DRIVER_PENDING:-0}" == "1" ]]; then
+    "$ROOT_DIR/scripts/maestro/ios-ci-bootstrap.sh" wait "${CAPGO_MAESTRO_IOS_DRIVER_WAIT_SECONDS:-300}" || return 1
+    CAPGO_MAESTRO_IOS_DRIVER_PENDING=0
+  fi
 }
 
 reset_ios_maestro_driver() {
@@ -328,7 +341,15 @@ clear_runner_attempt_dirs "$RESULTS_DIR" "$APP_PATH"
 rm -f "$SERVER_LOG_PATH" "$RESULTS_DIR/runner-metadata.txt"
 printf 'scenario=%s\n' "$SCENARIO_ID" >"$RESULTS_DIR/runner-metadata.txt"
 
-xcrun simctl boot "$SIMULATOR_ID" >/dev/null 2>&1 || true
+# scripts/maestro/ios-ci-bootstrap.sh already booted this simulator; every extra simctl call
+# is slow on a runner the first boot saturates, so do not boot it again.
+simulator_already_bootstrapped() {
+  [[ "${CAPGO_MAESTRO_IOS_BOOTSTRAPPED:-0}" == "1" && "${CAPGO_MAESTRO_IOS_SIMULATOR_ID:-}" == "$SIMULATOR_ID" ]]
+}
+
+if ! simulator_already_bootstrapped; then
+  xcrun simctl boot "$SIMULATOR_ID" >/dev/null 2>&1 || true
+fi
 
 if [[ "$SKIP_BUILD" != "1" ]]; then
   if [[ ! -d node_modules ]]; then
@@ -368,8 +389,10 @@ ios_simulator_is_booted() {
   bash "$ROOT_DIR/scripts/maestro/ios-simulator-booted.sh" "$SIMULATOR_ID"
 }
 
-xcrun simctl boot "$SIMULATOR_ID" >/dev/null 2>&1 || true
-if [[ "${CAPGO_MAESTRO_IOS_SKIP_BOOT:-0}" != "1" ]]; then
+if ! simulator_already_bootstrapped; then
+  xcrun simctl boot "$SIMULATOR_ID" >/dev/null 2>&1 || true
+fi
+if [[ "${CAPGO_MAESTRO_IOS_SKIP_BOOT:-0}" != "1" ]] && ! simulator_already_bootstrapped; then
   if run_with_timeout "$SIMULATOR_BOOT_TIMEOUT_SECONDS" xcrun simctl bootstatus "$SIMULATOR_ID" -b; then
     :
   else
@@ -384,6 +407,7 @@ fi
 "$ROOT_DIR/scripts/maestro/disable-device-animations.sh" ios "$SIMULATOR_ID"
 
 install_example_app
+await_ios_bootstrap_driver
 
 attempt=1
 while (( attempt <= MAESTRO_TEST_RETRIES )); do
