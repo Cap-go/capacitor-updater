@@ -366,6 +366,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
     // loading is kept, so an older dispatch that runs after it knows it was superseded.
     private final AtomicLong reloadSequence = new AtomicLong();
     private final AtomicLong newestLoadingReload = new AtomicLong();
+    // Whether the last reload that succeeded on this thread was superseded by a newer one (set on each
+    // success). Each call runs and waits on its own thread, so this is per request: callers read it right
+    // after a successful reload and skip the events of one that loaded nothing.
+    private final ThreadLocal<Boolean> lastReloadSuperseded = ThreadLocal.withInitial(() -> Boolean.FALSE);
     private static final int RELOAD_DISPATCH_MAX_BUDGETS = PageTransitionEventGate.PENDING_MAX_TIMEOUTS;
     private static final long RELOAD_DISPATCH_POLL_MS = 100;
     // Name of Capacitor's plugin HandlerThread (Bridge). A reload started on it cannot wait for its own barrier.
@@ -1450,6 +1454,22 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     private void sendReadyToJs(final BundleInfo current, final String msg) {
         sendReadyToJs(current, msg, false);
+    }
+
+    /**
+     * Whether the last reload run on this thread was superseded by a newer one: it succeeded, but loaded
+     * nothing, so the events of its request (appReloaded, set) are left to the newer reload.
+     */
+    protected boolean lastReloadWasSuperseded() {
+        return this.lastReloadSuperseded.get();
+    }
+
+    /** The set event of a request whose reload just ran on this thread, skipped when it was superseded. */
+    private void notifyBundleSetAfterReload(final BundleInfo bundle) {
+        if (this.lastReloadWasSuperseded()) {
+            return;
+        }
+        this.notifyBundleSet(bundle);
     }
 
     private void notifyBundleSet(final BundleInfo bundle) {
@@ -3267,7 +3287,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             installed = this.applyDownloadedBundleForDirectUpdate(latest);
             if (installed) {
                 this.implementation.clearNextBundleIfMatches(latest.getId());
-                this.notifyBundleSet(latest);
+                this.notifyBundleSetAfterReload(latest);
                 sendReadyToJs(latest, "update installed", true, downloadContext);
             } else {
                 final boolean queued =
@@ -3924,6 +3944,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
         final AtomicBoolean pageLoadDispatched = new AtomicBoolean(false);
         // Set when the dispatch ran but did not start the load.
         final AtomicBoolean dispatchSkipped = new AtomicBoolean(false);
+        // Set when a newer reload already loaded, so this one leaves the page as it is.
+        final AtomicBoolean dispatchSuperseded = new AtomicBoolean(false);
         final Object dispatchLock = new Object();
         // Set once this dispatch runs, so the wait below knows it is no longer behind an earlier load.
         final AtomicBoolean dispatchStarted = new AtomicBoolean(false);
@@ -3937,6 +3959,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 // it). Loading this older path would replace it, so this reload is done: no hosting, no
                 // load, and not a failure, so no recovery runs over the newer bundle.
                 logger.info("Reload superseded by a newer one, not loading " + path);
+                // It did not start a load: the finally below restores the readiness guard if this reload
+                // armed it last, so the newer page's notifyAppReady is not rejected as stale.
+                dispatchSuperseded.set(true);
+                dispatchSkipped.set(true);
                 return null;
             }
             final long admittedHold = pageTransitionHold.get();
@@ -4091,6 +4117,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 held,
                 dispatchFromBarrier && held ? postIfBarrierLate : null
             );
+            this.lastReloadSuperseded.set(dispatchSuperseded.get());
             return true;
         } catch (final InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -4208,6 +4235,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 this.cleanupTimedOutSemaphoreWait(readyWait.phase);
                 return false;
             }
+            if (this.lastReloadWasSuperseded()) {
+                // The newer reload loaded its page and owns its readiness check and appReloaded event.
+                return true;
+            }
 
             final long waitTimeMs = this.resolveAppReadyCheckTimeoutMs();
             this.checkAppReady(waitTimeMs);
@@ -4245,6 +4276,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
     protected boolean reloadWithoutWaitingForAppReady() {
         if (!this.applyCurrentBundleToBridge()) {
             return false;
+        }
+        if (this.lastReloadWasSuperseded()) {
+            // The newer reload loaded its page and owns its readiness check and appReloaded event.
+            return true;
         }
 
         final long waitTimeMs = this.resolveAppReadyCheckTimeoutMs();
@@ -4286,7 +4321,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                         } else {
                             this.implementation.finalizePendingReload(next, previousBundleName);
                         }
-                        this.notifyBundleSet(next);
+                        this.notifyBundleSetAfterReload(next);
                         this.implementation.setNextBundle(null);
                         this.showPreviewSessionNoticeIfNeeded();
                         call.resolve();
@@ -4382,7 +4417,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                         call.reject("Reload failed after setting bundle " + id);
                         return;
                     }
-                    this.notifyBundleSet(bundle);
+                    this.notifyBundleSetAfterReload(bundle);
                     this.showPreviewSessionNoticeIfNeeded();
                     call.resolve();
                 } else if (!this._reload()) {
@@ -4390,7 +4425,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     call.reject("Reload failed after setting bundle " + id);
                 } else {
                     logger.info("Bundle successfully set to " + id);
-                    this.notifyBundleSet(this.implementation.getBundleInfo(id));
+                    this.notifyBundleSetAfterReload(this.implementation.getBundleInfo(id));
                     this.showPreviewSessionNoticeIfNeeded();
                     call.resolve();
                 }
@@ -4577,7 +4612,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 return;
             }
 
-            this.notifyBundleSet(bundle);
+            this.notifyBundleSetAfterReload(bundle);
             this.showPreviewSessionNoticeIfNeeded();
             call.resolve();
         });
@@ -4613,7 +4648,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             return false;
         }
 
-        this.notifyBundleSet(bundle);
+        this.notifyBundleSetAfterReload(bundle);
         this.showPreviewSessionNoticeIfNeeded();
         return true;
     }
@@ -4743,7 +4778,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     if (!this.reloadWithoutWaitingForAppReady()) {
                         throw new IOException("Reload failed after updating preview");
                     }
-                    this.notifyBundleSet(next);
+                    this.notifyBundleSetAfterReload(next);
                     this.showPreviewSessionNoticeIfNeeded();
                 }
 
@@ -4881,7 +4916,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         logger.info("Resetting to preview fallback bundle: " + fallback.getVersionName());
         if (this.implementation.stagePreviewFallbackReload(fallback) && this.reloadWithoutWaitingForAppReady()) {
             this.implementation.finalizeResetTransition(previousBundleName, false);
-            this.notifyBundleSet(fallback);
+            this.notifyBundleSetAfterReload(fallback);
             return true;
         }
         this.implementation.restoreResetState(previousState);
@@ -5598,7 +5633,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             }
             if (didApplyPendingBundle && this._reload()) {
                 this.implementation.finalizeResetTransition(previousBundleName, internal);
-                this.notifyBundleSet(pending);
+                this.notifyBundleSetAfterReload(pending);
                 this.implementation.setNextBundle(null);
                 return true;
             }
@@ -5630,7 +5665,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     this.implementation.preserveFallbackForWatchdog(previousState);
                     if (this._reload()) {
                         this.implementation.finalizeResetTransition(previousBundleName, internal);
-                        this.notifyBundleSet(fallback);
+                        this.notifyBundleSetAfterReload(fallback);
                         return true;
                     }
                     if (
@@ -6443,7 +6478,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     this.implementation.finalizeBuiltinUpdate(previousBundleName);
                 } else {
                     this.implementation.clearNextBundleIfMatches(bundle.getId());
-                    this.notifyBundleSet(bundle);
+                    this.notifyBundleSetAfterReload(bundle);
                 }
             }
             this.endBackGroundTaskWithNotif(
@@ -7488,7 +7523,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                                 this.implementation.finalizeBuiltinUpdate(previousBundleName);
                             }
                             logger.info("Updated to bundle: " + next.getVersionName());
-                            this.notifyBundleSet(next);
+                            this.notifyBundleSetAfterReload(next);
                             this.implementation.clearNextBundleIfMatches(next.getId());
                             installed = true;
                         } else {

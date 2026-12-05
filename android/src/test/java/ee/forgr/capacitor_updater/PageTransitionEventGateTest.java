@@ -407,6 +407,8 @@ public class PageTransitionEventGateTest {
 
     @Test
     public void interruptDoesNotEndADispatchedLoad() throws Exception {
+        // Frozen until the page start, so only the interrupt or the page start can end the wait.
+        clock.freeze();
         final long reload = gate.hold(LONG_MS);
         assertTrue(dispatch(reload));
         final boolean[] result = new boolean[2];
