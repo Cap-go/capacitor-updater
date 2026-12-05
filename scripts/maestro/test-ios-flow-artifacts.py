@@ -325,9 +325,15 @@ echo "not stopped"
 
     def test_kill_process_tree_lists_children_only_of_a_frozen_process(self, delayed_stop=False):
         states_file = self.root / 'states'
+        # A kill whose STOP takes effect only 300 ms later (built outside the f-string: no backslash in
+        # its expression before Python 3.12).
+        late_stop = (
+            'kill() { if [[ "$1" == -STOP ]]; then ( command sleep 0.3; builtin kill -STOP "$2" ) & return 0; fi; '
+            'builtin kill "$@"; }'
+        ) if delayed_stop else ''
         result = self.run_shell(runner_function('wait_until_stopped') + runner_function('kill_process_tree') + f'''
 # Records each listed process's state: a process that still runs could start a child the listing misses.
-{"kill() { if [[ \"$1\" == -STOP ]]; then ( command sleep 0.3; builtin kill -STOP \"$2\" ) & return 0; fi; builtin kill \"$@\"; }" if delayed_stop else ""}
+{late_stop}
 pgrep() {{ ps -o stat= -p "$2" >> "{states_file}"; command pgrep "$@"; }}
 bash -c 'command sleep 30 >/dev/null 2>&1 & wait' >/dev/null 2>&1 &
 launcher="$!"

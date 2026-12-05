@@ -252,6 +252,35 @@ public class CapacitorUpdaterUnitTest {
         }
     }
 
+    /** Runs work inline; its _reload reports a page replaced before it reported ready. */
+    private static final class PageReplacedReloadPlugin extends TestableCapacitorUpdaterPlugin {
+
+        private boolean replaced = true;
+
+        @Override
+        public Thread startNewThread(final Runnable function, Number waitTime) {
+            return this.startNewThread(function);
+        }
+
+        @Override
+        public Thread startNewThread(final Runnable function) {
+            function.run();
+            return new Thread();
+        }
+
+        @Override
+        protected boolean _reload() {
+            try {
+                @SuppressWarnings("unchecked")
+                final ThreadLocal<Boolean> flag = (ThreadLocal<Boolean>) getPrivateField(this, "reloadSupersededByPageReplacement");
+                flag.set(this.replaced);
+            } catch (Exception e) {
+                throw new AssertionError(e);
+            }
+            return false;
+        }
+    }
+
     private static final class ReloadDispatchPlugin extends TestableCapacitorUpdaterPlugin {
 
         private boolean startNewThreadCalled = false;
@@ -734,6 +763,11 @@ public class CapacitorUpdaterUnitTest {
         @Override
         public BundleInfo getPreviewFallbackBundle() {
             return this.previewFallbackBundle;
+        }
+
+        @Override
+        public String getCurrentBundlePath() {
+            return this.currentBundle == null ? "public" : "versions/" + this.currentBundle.getId();
         }
 
         @Override
@@ -2917,15 +2951,26 @@ public class CapacitorUpdaterUnitTest {
 
     @Test
     public void testPreviewExitSupersededByANewerLoadOfTheSameFallbackStillEndsTheSession() throws Exception {
-        assertSupersededPreviewExit(true);
+        assertSupersededPreviewExit("fallback");
     }
 
     @Test
     public void testPreviewExitSupersededByANewerRequestForAnotherBundleKeepsItsSession() throws Exception {
-        assertSupersededPreviewExit(false);
+        assertSupersededPreviewExit("other");
     }
 
-    private void assertSupersededPreviewExit(final boolean newerLoadsTheFallback) throws Exception {
+    @Test
+    public void testPreviewExitSupersededWhileAnotherPreviewIsSelectedKeepsItsSession() throws Exception {
+        assertSupersededPreviewExit("selected");
+    }
+
+    /**
+     * The exit's reload is superseded by a newer one. "fallback": it loaded the fallback the exit staged.
+     * "other": it loaded another bundle, although the current bundle reads as the fallback again (a
+     * newer preview staged it and has not loaded it yet). "selected": it loaded the fallback, but a
+     * preview was selected meanwhile.
+     */
+    private void assertSupersededPreviewExit(final String newerLoad) throws Exception {
         try (
             MockedStatic<Looper> looperMock = mockStatic(Looper.class);
             MockedConstruction<Handler> ignored = mockConstruction(Handler.class)
@@ -2961,16 +3006,30 @@ public class CapacitorUpdaterUnitTest {
             when(prefs.getBoolean(anyString(), anyBoolean())).thenAnswer((invocation) -> invocation.getArgument(1));
             when(editor.remove(anyString())).thenReturn(editor);
 
-            // The exit's reload is superseded: a newer reload loaded the current bundle meanwhile,
-            // either the fallback the exit staged (a plain reload) or another preview it selected.
             @SuppressWarnings("unchecked")
             final ThreadLocal<Boolean> superseded = (ThreadLocal<Boolean>) getPrivateField(plugin, "lastReloadSuperseded");
+            final Class<?> readyPageClass = Class.forName("ee.forgr.capacitor_updater.CapacitorUpdaterPlugin$ReadyPageState");
+            final java.lang.reflect.Constructor<?> readyPage = readyPageClass.getDeclaredConstructor(
+                String.class,
+                int.class,
+                boolean.class
+            );
+            readyPage.setAccessible(true);
             plugin.duringReloadWithoutWaiting = () -> {
-                updater.currentBundle = newerLoadsTheFallback
-                    ? updater.previewFallbackBundle
-                    : new BundleInfo("other-preview-id", "other", BundleStatus.SUCCESS, new Date(), "other");
+                try {
+                    final String stagedPath = updater.getCurrentBundlePath();
+                    final String loadedPath = "other".equals(newerLoad) ? stagedPath + "-other" : stagedPath;
+                    setPrivateField(plugin, "liveReadyPage", readyPage.newInstance(loadedPath, 1, true));
+                    updater.currentBundle = updater.previewFallbackBundle;
+                    if ("selected".equals(newerLoad)) {
+                        ((java.util.concurrent.atomic.AtomicLong) getPrivateField(plugin, "previewSelections")).incrementAndGet();
+                    }
+                } catch (Exception e) {
+                    throw new AssertionError(e);
+                }
                 superseded.set(true);
             };
+            final boolean newerLoadsTheFallback = "fallback".equals(newerLoad);
 
             assertTrue(plugin.leavePreviewSessionFromShakeMenu());
             assertEquals(newerLoadsTheFallback, updater.finalizeResetTransitionCalled);
@@ -6382,7 +6441,8 @@ public class CapacitorUpdaterUnitTest {
             when(bridge.getLocalServer()).thenReturn(mock(com.getcapacitor.WebViewLocalServer.class));
             when(bridge.getAppUrl()).thenReturn("https://local-app-domain.com");
             plugin.implementation = new FixedPathCapgoUpdater("/tmp/capgo-bundle", false);
-            plugin.setLoggerForTesting(mock(Logger.class));
+            final Logger logger = mock(Logger.class);
+            plugin.setLoggerForTesting(logger);
             plugin.setBridge(bridge);
             setPrivateField(plugin, "appInBackground", false);
             setPrivateField(plugin, "pageTransitionListenerInstalled", true);
@@ -6433,6 +6493,10 @@ public class CapacitorUpdaterUnitTest {
                 // after the reload gave up.
                 assertEquals(expectedPosts, posts.get());
                 verify(webView, never()).loadUrl(anyString());
+                // Its timeout decision saw the earlier load ended (not a stale "on its way" read), so the
+                // cap, not the earlier load, is what kept the fallback from posting.
+                verify(logger).error("WebView reload dispatch failed: timed out waiting for the dispatch");
+                verify(logger, never()).error("WebView reload dispatch failed: timed out waiting for an earlier page load");
             } finally {
                 gate.pageStarted();
                 worker.interrupt();
@@ -7368,6 +7432,108 @@ public class CapacitorUpdaterUnitTest {
     }
 
     @Test
+    public void testPublicCallsWhosePageIsReplacedBeforeItReportsReadyResolve() throws Exception {
+        try (MockedStatic<Looper> loopers = mockStatic(Looper.class)) {
+            loopers.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+            final CapgoUpdater updater = persistentQueuedInstallUpdater();
+            assertTrue(updater.set("bundleA001"));
+            final PageReplacedReloadPlugin plugin = new PageReplacedReloadPlugin();
+            plugin.implementation = updater;
+            plugin.setLoggerForTesting(mock(Logger.class));
+            setPrivateField(plugin, "autoDeletePrevious", false);
+            final PluginCall set = mock(PluginCall.class);
+            when(set.getString("id")).thenReturn("bundleB002");
+            plugin.set(set);
+            verify(set).resolve();
+            verify(set, never()).reject(anyString());
+            final PluginCall reload = mock(PluginCall.class);
+            plugin.reload(reload);
+            verify(reload).resolve();
+            final PluginCall reset = mock(PluginCall.class);
+            when(reset.getBoolean(anyString(), any())).thenReturn(false);
+            plugin.reset(reset);
+            verify(reset).resolve();
+            verify(reset, never()).reject(anyString());
+            // A reload that failed (no replacement) still rejects.
+            plugin.replaced = false;
+            final PluginCall failing = mock(PluginCall.class);
+            plugin.reload(failing);
+            verify(failing).reject("Reload failed");
+        }
+    }
+
+    @Test
+    public void testReloadTakesItsNumberWithItsReadinessPhase() throws Exception {
+        try (MockedStatic<Looper> loopers = mockStatic(Looper.class)) {
+            loopers.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+            final CapgoUpdater updater = persistentQueuedInstallUpdater();
+            assertTrue(updater.set("bundleA001"));
+            final NoOpThreadCapacitorUpdaterPlugin plugin = new NoOpThreadCapacitorUpdaterPlugin();
+            plugin.implementation = updater;
+            plugin.setLoggerForTesting(mock(Logger.class));
+            setPrivateField(plugin, "autoDeletePrevious", false);
+            final Bridge bridge = mock(Bridge.class);
+            final WebView webView = mock(WebView.class);
+            when(bridge.getWebView()).thenReturn(webView);
+            when(bridge.getAppUrl()).thenReturn("https://local-app-domain.com");
+            configureImmediateWebViewReload(bridge, webView);
+            configureReadinessBridge(plugin, bridge);
+            final java.lang.reflect.Method arm = CapacitorUpdaterPlugin.class.getDeclaredMethod("armReloadReadyWait");
+            arm.setAccessible(true);
+            final java.lang.reflect.Method apply = CapacitorUpdaterPlugin.class.getDeclaredMethod("applyCurrentBundleToBridge");
+            apply.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            final ThreadLocal<Long> armedNumber = (ThreadLocal<Long>) getPrivateField(plugin, "armedReloadNumber");
+            // Reload A arms its readiness phase, but reaches the bridge only after reload B armed and loaded.
+            final java.util.concurrent.CountDownLatch aArmed = new java.util.concurrent.CountDownLatch(1);
+            final java.util.concurrent.CountDownLatch bLoaded = new java.util.concurrent.CountDownLatch(1);
+            final java.util.concurrent.atomic.AtomicLong numberA = new java.util.concurrent.atomic.AtomicLong();
+            final java.util.concurrent.atomic.AtomicBoolean appliedA = new java.util.concurrent.atomic.AtomicBoolean();
+            final java.util.concurrent.atomic.AtomicBoolean supersededA = new java.util.concurrent.atomic.AtomicBoolean();
+            final java.util.concurrent.atomic.AtomicReference<Throwable> failure = new java.util.concurrent.atomic.AtomicReference<>();
+            final Thread reloadA = new Thread(() -> {
+                // Static mocks are per thread.
+                try (MockedStatic<Looper> threadLoopers = mockStatic(Looper.class)) {
+                    threadLoopers.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+                    arm.invoke(plugin);
+                    numberA.set(armedNumber.get());
+                    aArmed.countDown();
+                    assertTrue(bLoaded.await(5, java.util.concurrent.TimeUnit.SECONDS));
+                    appliedA.set((boolean) apply.invoke(plugin));
+                    supersededA.set(plugin.lastReloadWasSuperseded());
+                    assertEquals("the armed number is used once", 0L, (long) armedNumber.get());
+                } catch (Throwable t) {
+                    failure.set(t);
+                }
+            });
+            reloadA.start();
+            assertTrue(aArmed.await(5, java.util.concurrent.TimeUnit.SECONDS));
+            // Reload B arms after A, retiring A's phase, so it takes the newer number and owns the phase.
+            arm.invoke(plugin);
+            final int phaseB = (int) getPrivateField(plugin, "pendingNotifyAppReadyPhase");
+            final long numberB = armedNumber.get();
+            assertTrue("reload order follows phase order", numberB > numberA.get());
+            assertTrue((boolean) apply.invoke(plugin));
+            assertFalse(plugin.lastReloadWasSuperseded());
+            bLoaded.countDown();
+            reloadA.join(5000);
+            assertFalse(reloadA.isAlive());
+            if (failure.get() != null) {
+                throw new AssertionError(failure.get());
+            }
+            // A is superseded: it loads nothing over B's page and leaves B's phase active.
+            assertTrue("superseded, not failed", appliedA.get());
+            assertTrue(supersededA.get());
+            verify(webView, times(1)).loadUrl(anyString());
+            assertEquals(phaseB, getPrivateField(plugin, "pendingNotifyAppReadyPhase"));
+            // A load that did not arm a readiness phase takes a fresh, newer number.
+            assertTrue((boolean) apply.invoke(plugin));
+            assertFalse(plugin.lastReloadWasSuperseded());
+            assertTrue(((java.util.concurrent.atomic.AtomicLong) getPrivateField(plugin, "reloadSequence")).get() > numberB);
+        }
+    }
+
+    @Test
     public void testLoadingReloadTakesReadinessBackFromAnOlderReloadThatArmedAfterIt() throws Exception {
         try (MockedStatic<Looper> loopers = mockStatic(Looper.class)) {
             loopers.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
@@ -7670,7 +7836,8 @@ public class CapacitorUpdaterUnitTest {
             assertEquals(0L, getPrivateField(plugin, "readyGuardReloadOwner"));
 
             // H arms, older reload A3 arms after it and owns the guard; H begins loading but fails before
-            // loadUrl: the rollback does not hand readiness to H's never-loaded page.
+            // loadUrl: the rollback does not hand readiness to H's never-loaded page, nor leave it with
+            // superseded A3 (which will skip its dispatch): the live page can report ready at once.
             final long reloadA3 = nextReloadNumber(plugin);
             final long reloadH = nextReloadNumber(plugin);
             final int generationH = armReloadReadyGuard(plugin, reloadH);
@@ -7691,7 +7858,35 @@ public class CapacitorUpdaterUnitTest {
                 )
             );
             assertNotEquals("not H's never-loaded page", generationH, getPrivateField(plugin, "readyGeneration"));
-            assertEquals(generationA3, getPrivateField(plugin, "readyGeneration"));
+            assertNotEquals("not superseded A3's", generationA3, getPrivateField(plugin, "readyGeneration"));
+            assertEquals("the live page's", liveGeneration, getPrivateField(plugin, "readyGeneration"));
+            assertEquals(0L, getPrivateField(plugin, "readyGuardReloadOwner"));
+
+            // J armed its generation, but the live page holds the guard (owner 0) when the stage snapshots
+            // it; J begins loading during the stage, so it cannot take readiness from the staged guard.
+            // The rollback hands readiness to J's loading page, not back to the page it replaces.
+            final long reloadJ = nextReloadNumber(plugin);
+            final int generationJ = armReloadReadyGuard(plugin, reloadJ);
+            setPrivateField(plugin, "readyGeneration", liveGeneration);
+            setPrivateField(plugin, "readyGuardArmed", true);
+            setPrivateField(plugin, "readyGuardReloadOwner", 0L);
+            assertEquals(
+                Boolean.FALSE,
+                stage.invoke(
+                    plugin,
+                    (java.util.function.BooleanSupplier) () -> {
+                        try {
+                            mark.invoke(plugin, reloadJ, generationJ);
+                        } catch (final Exception e) {
+                            throw new IllegalStateException(e);
+                        }
+                        return false;
+                    }
+                )
+            );
+            assertEquals("J's loading page", generationJ, getPrivateField(plugin, "readyGeneration"));
+            assertEquals(reloadJ, getPrivateField(plugin, "readyGuardReloadOwner"));
+            assertEquals(Boolean.TRUE, getPrivateField(plugin, "readyGuardArmed"));
         }
     }
 
@@ -8459,7 +8654,9 @@ public class CapacitorUpdaterUnitTest {
                     throw new AssertionError(e);
                 }
             };
-            // The newer page has not reported ready yet: the completion waits for it.
+            // The newer page has not reported ready yet: the completion waits for it. Its readiness
+            // timeout is far beyond the joins below, so only notifyAppReady can release the wait in time.
+            setPrivateField(plugin, "appReadyTimeout", 600_000);
             final java.lang.reflect.Method armPending = CapacitorUpdaterPlugin.class.getDeclaredMethod("armPendingNotifyAppReadyWait");
             armPending.setAccessible(true);
             armPending.invoke(plugin);
@@ -8474,6 +8671,8 @@ public class CapacitorUpdaterUnitTest {
                     .callback(new HashMap<>(Map.of("version", incoming.getVersionName(), "url", "https://example.com/cached.zip")));
             }
             assertEquals(1, plugin.reloadCalls);
+            // Superseded is not failed: no recovery restored the pre-install bundle over the newer page.
+            assertEquals("bundleB002", updater.getCurrentBundle().getId());
             // The abandoned update is not queued for a later install either.
             assertNull(updater.getNextBundle());
             // The completion runs and waits for the newer page's readiness.
@@ -8496,13 +8695,13 @@ public class CapacitorUpdaterUnitTest {
                 assertTrue("it waits for readiness", awaitParkedIn(completion, "semaphoreWait", 5_000));
                 assertFalse("it waits for the newer page", plugin.hasNotifiedEvent("appReady"));
                 // The bundle changes before the newer page reports ready: appReady names the bundle current then.
-                final String loaded = "bundleA001".equals(updater.getCurrentBundle().getId()) ? "bundleB002" : "bundleA001";
+                final String loaded = "bundleA001";
                 assertTrue(updater.set(loaded));
                 final PluginCall readyCall = mock(PluginCall.class);
                 when(readyCall.getData()).thenReturn(new JSObject().put("loadGeneration", getPrivateField(plugin, "readyGeneration")));
                 plugin.notifyAppReady(readyCall);
                 completion.join(5_000);
-                assertFalse(completion.isAlive());
+                assertFalse("released by notifyAppReady, well before its readiness timeout", completion.isAlive());
                 assertNull(completionFailure.get());
                 assertEquals(loaded, plugin.getNotifiedEventPayload("appReady").getJSObject("bundle").getString("id"));
             } finally {
