@@ -3696,10 +3696,13 @@ class CapacitorUpdaterTests: XCTestCase {
             _ = implementation.setNextBundle(next: BundleInfo.ID_BUILTIN)
             var installed = false
             let installDone = DispatchSemaphore(value: 0)
-            DispatchQueue.global().async {
+            // A dedicated thread, not the shared global queue: earlier tests can leave its threads blocked in
+            // app-ready waits, and on a loaded CI runner a queued job then may not start within the wait below.
+            let installThread = Thread {
                 installed = testPlugin.installNextForTesting()
                 installDone.signal()
             }
+            installThread.start()
             XCTAssertEqual(installDone.wait(timeout: .now() + 5), .success)
             XCTAssertTrue(installed)
         }
