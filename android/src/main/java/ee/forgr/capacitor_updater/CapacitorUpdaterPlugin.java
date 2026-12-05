@@ -1659,14 +1659,21 @@ public class CapacitorUpdaterPlugin extends Plugin {
      * preview was selected since: the exit must not stage its fallback over that newer selection. Under
      * previewSelectionLock, so a selection either comes first (nothing is staged) or switches the bundle
      * after the staging (the exit's reload then loads that selection, and finishPreviewExit finalizes
-     * nothing).
+     * nothing). When STAGED, {@code stagedPathOut[0]} is the bundle path the staging stored: the page a
+     * newer load must show to carry this exit, captured with the staging rather than resolved again.
      */
-    private PreviewExitStage stagePreviewFallbackForExit(final BundleInfo fallback, final long previewSelectionsAtStart) {
+    private PreviewExitStage stagePreviewFallbackForExit(
+        final BundleInfo fallback,
+        final long previewSelectionsAtStart,
+        final String[] stagedPathOut
+    ) {
         synchronized (this.previewSelectionLock) {
             if (this.previewSelections.get() != previewSelectionsAtStart) {
                 return PreviewExitStage.SUPERSEDED;
             }
-            return this.implementation.stagePreviewFallbackReload(fallback) ? PreviewExitStage.STAGED : PreviewExitStage.FAILED;
+            final String stagedPath = this.implementation.stagePreviewFallbackReloadPath(fallback);
+            stagedPathOut[0] = stagedPath;
+            return stagedPath != null ? PreviewExitStage.STAGED : PreviewExitStage.FAILED;
         }
     }
 
@@ -5109,7 +5116,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
             final CapgoUpdater.ResetState previousState = this.implementation.captureResetState();
             final long previewSelectionsAtStart = this.previewSelections.get();
-            final PreviewExitStage stage = this.stagePreviewFallbackForExit(previewFallbackBundle, previewSelectionsAtStart);
+            final String[] stagedPathOut = new String[1];
+            final PreviewExitStage stage = this.stagePreviewFallbackForExit(previewFallbackBundle, previewSelectionsAtStart, stagedPathOut);
             if (stage == PreviewExitStage.SUPERSEDED) {
                 // A preview selected after this exit began owns the bundle and the session, and its own
                 // reload ends the transition loader: this exit leaves nothing.
@@ -5123,7 +5131,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             }
             // The page a newer load must show to carry this exit: the fallback staged, not whatever the
             // current bundle preference reads by then.
-            final String stagedPath = this.implementation.previewFallbackReloadPath(previewFallbackBundle);
+            final String stagedPath = stagedPathOut[0];
 
             if (!this.reloadWithoutWaitingForAppReady()) {
                 this.implementation.restoreResetState(previousState);
@@ -5222,14 +5230,15 @@ public class CapacitorUpdaterPlugin extends Plugin {
         final String previousBundleName = this.implementation.getCurrentBundle().getVersionName();
         logger.info("Resetting to preview fallback bundle: " + fallback.getVersionName());
         final long previewSelectionsAtStart = this.previewSelections.get();
-        final PreviewExitStage stage = this.stagePreviewFallbackForExit(fallback, previewSelectionsAtStart);
+        final String[] stagedPathOut = new String[1];
+        final PreviewExitStage stage = this.stagePreviewFallbackForExit(fallback, previewSelectionsAtStart, stagedPathOut);
         if (stage == PreviewExitStage.SUPERSEDED) {
             // A preview selected after this exit began owns the bundle and the session: no reset to run.
             logger.info("A preview was selected while resetting to the preview fallback; keeping it");
             return true;
         }
         if (stage == PreviewExitStage.STAGED) {
-            final String stagedPath = this.implementation.previewFallbackReloadPath(fallback);
+            final String stagedPath = stagedPathOut[0];
             if (this.reloadWithoutWaitingForAppReady()) {
                 // Unless a newer request loaded another bundle or selected a preview: then no reset to
                 // finalize and no session to end. The session ends under the same lock as the check.

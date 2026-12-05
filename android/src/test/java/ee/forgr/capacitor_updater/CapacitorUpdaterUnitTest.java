@@ -857,11 +857,6 @@ public class CapacitorUpdaterUnitTest {
         }
 
         @Override
-        String previewFallbackReloadPath(final BundleInfo bundle) {
-            return bundle == null ? null : bundle.isBuiltin() ? "public" : "versions/" + bundle.getId();
-        }
-
-        @Override
         public Boolean set(final String id) {
             return this.setById != null ? this.setById.test(id) : super.set(id);
         }
@@ -872,10 +867,13 @@ public class CapacitorUpdaterUnitTest {
         }
 
         @Override
-        boolean stagePreviewFallbackReload(final BundleInfo bundle) {
+        String stagePreviewFallbackReloadPath(final BundleInfo bundle) {
             this.stagePreviewFallbackReloadCalls++;
             this.stagedPreviewFallbackBundle = bundle;
-            return this.stagePreviewFallbackReloadResult;
+            if (!this.stagePreviewFallbackReloadResult || bundle == null) {
+                return null;
+            }
+            return bundle.isBuiltin() ? "public" : "versions/" + bundle.getId();
         }
 
         @Override
@@ -3078,7 +3076,8 @@ public class CapacitorUpdaterUnitTest {
             final java.lang.reflect.Method stage = CapacitorUpdaterPlugin.class.getDeclaredMethod(
                 "stagePreviewFallbackForExit",
                 BundleInfo.class,
-                long.class
+                long.class,
+                String[].class
             );
             stage.setAccessible(true);
 
@@ -3088,8 +3087,10 @@ public class CapacitorUpdaterUnitTest {
             if (!switchSucceeds) {
                 assertEquals("SET", String.valueOf(failure));
                 assertEquals("a rejected switch is not a selection", exitStart, selections.get());
-                assertEquals("STAGED", String.valueOf(stage.invoke(plugin, updater.previewFallbackBundle, exitStart)));
+                final String[] stagedPath = new String[1];
+                assertEquals("STAGED", String.valueOf(stage.invoke(plugin, updater.previewFallbackBundle, exitStart, stagedPath)));
                 assertEquals(1, updater.stagePreviewFallbackReloadCalls);
+                assertEquals("the staging hands back the path it stored", "versions/fallback-id", stagedPath[0]);
                 return;
             }
             assertNull(failure);
@@ -3097,13 +3098,13 @@ public class CapacitorUpdaterUnitTest {
             assertEquals(
                 "the older exit does not stage its fallback over the newer selection",
                 "SUPERSEDED",
-                String.valueOf(stage.invoke(plugin, updater.previewFallbackBundle, exitStart))
+                String.valueOf(stage.invoke(plugin, updater.previewFallbackBundle, exitStart, new String[1]))
             );
             assertEquals(0, updater.stagePreviewFallbackReloadCalls);
             assertEquals(
                 "an exit that began after it stages",
                 "STAGED",
-                String.valueOf(stage.invoke(plugin, updater.previewFallbackBundle, selections.get()))
+                String.valueOf(stage.invoke(plugin, updater.previewFallbackBundle, selections.get(), new String[1]))
             );
             assertEquals(1, updater.stagePreviewFallbackReloadCalls);
         }
