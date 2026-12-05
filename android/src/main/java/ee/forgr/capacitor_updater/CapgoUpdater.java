@@ -3618,7 +3618,11 @@ public class CapgoUpdater {
                 } else {
                     resolvedNextBundleId = null;
                 }
-                this.restoreResetState(new ResetState(target.currentBundlePath, target.fallbackBundleId, resolvedNextBundleId));
+                final ResetState resolvedState =
+                    target == state && Objects.equals(state.nextBundleId, resolvedNextBundleId)
+                        ? state
+                        : new ResetState(target.currentBundlePath, target.fallbackBundleId, resolvedNextBundleId);
+                this.restoreResetState(resolvedState);
             }
         }
     }

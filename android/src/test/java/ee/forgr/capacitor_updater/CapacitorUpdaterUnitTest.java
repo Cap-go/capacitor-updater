@@ -767,6 +767,11 @@ public class CapacitorUpdaterUnitTest {
         }
 
         @Override
+        void restoreResetStatePreservingNextBundle(final ResetState state, final String fallbackNextBundleId) {
+            this.restoreResetState(state);
+        }
+
+        @Override
         void restoreResetStateRollbackTargets(final ResetState state) {
             this.restoreResetStateRollbackTargetsCalls++;
             this.restoredRollbackTargets = state;

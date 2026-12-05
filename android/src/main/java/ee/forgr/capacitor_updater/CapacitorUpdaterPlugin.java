@@ -3488,7 +3488,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
             previousBundleName = this.implementation.getCurrentBundle().getVersionName();
             stagedSequence = this.stageBundleForReloadCapturingSequence(
                 () -> this.implementation.stagePendingReload(latest),
-                () -> this.implementation.restoreResetStatePreservingNextBundle(previousState)
+                previousState,
+                false,
+                false
             );
             if (stagedSequence == null) {
                 this.implementation.restoreResetStatePreservingNextBundle(previousState);
@@ -4258,12 +4260,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
                             (capturedStageOwner != null && capturedStageOwner.requirePageStartWithoutStatsListener));
                 }
                 if (!guardArmed) {
-                    // Best-effort fallback when DOCUMENT_START_SCRIPT is unavailable: stamp the outgoing
-                    // page with stale generation 0 (rejected by shouldAcceptReadyCall) and cancel any
-                    // uncommitted prior load before hosting and loading the replacement bundle.
-                    try {
-                        webView.evaluateJavascript(readyGenerationScript(0), null);
-                    } catch (final RuntimeException ignored) {}
+                    // Best-effort fallback when DOCUMENT_START_SCRIPT is unavailable: cancel any
+                    // uncommitted prior load before hosting the replacement bundle.
                     try {
                         webView.stopLoading();
                     } catch (final RuntimeException ignored) {}
@@ -4283,9 +4281,16 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     capturedStageOwner
                 );
                 // Publish before loadUrl so a synchronous onPageStarted associates with this dispatch;
-                // restore previousLiveReadyPage if loadUrl throws before navigation starts.
+                // restore previousLiveReadyPage (and JS generation tag) if loadUrl throws before navigation starts.
                 synchronized (this.readyGuardLock) {
                     this.liveReadyPage = nextLiveReadyPage;
+                }
+                if (!guardArmed) {
+                    // Stamp the outgoing page with stale generation 0 only after hosting succeeds,
+                    // right before loadUrl, so its future notifyAppReady calls are rejected by shouldAcceptReadyCall.
+                    try {
+                        webView.evaluateJavascript(readyGenerationScript(0), null);
+                    } catch (final RuntimeException ignored) {}
                 }
                 try {
                     webView.loadUrl(targetUrl);
@@ -4294,6 +4299,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
                         if (this.liveReadyPage == nextLiveReadyPage) {
                             this.liveReadyPage = previousLiveReadyPage;
                         }
+                    }
+                    if (!guardArmed && previousLiveReadyPage != null) {
+                        try {
+                            webView.evaluateJavascript(readyGenerationScript(previousLiveReadyPage.generation), null);
+                        } catch (final RuntimeException ignored) {}
                     }
                     throw e;
                 }
@@ -4481,24 +4491,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 !advanced &&
                 CapacitorUpdaterPlugin.reloadFailedDueToAppReadyTimeout.get()
             ) {
-                final StagedTransition timedOutTransition;
-                synchronized (this) {
-                    final StagedTransition active = this.activeStagedTransition;
-                    if (
-                        active != null &&
-                        active.rollbackOnReadinessTimeout &&
-                        !active.committed &&
-                        active.dispatched &&
-                        active.dispatchedGeneration == readyWait.expectedGeneration
-                    ) {
-                        timedOutTransition = active;
-                    } else {
-                        timedOutTransition = null;
-                    }
-                }
-                if (timedOutTransition != null) {
-                    this.failStagedTransition(timedOutTransition);
-                }
+                this.failTimedOutActiveStagedTransition(readyWait.expectedGeneration);
             }
             return advanced && readyWait.notified;
         } finally {
@@ -5349,7 +5342,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 previousState = this.implementation.captureResetState();
                 stagedSequence = this.stageBundleForReloadCapturingSequence(
                     () -> this.implementation.stagePreviewFallbackReload(previewFallbackBundle),
-                    () -> this.implementation.restoreResetStatePreservingNextBundle(previousState)
+                    previousState,
+                    false,
+                    previewFallbackBundle.isBuiltin()
                 );
             }
             if (stagedSequence == null) {
@@ -5457,7 +5452,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
             logger.info("Resetting to preview fallback bundle: " + fallback.getVersionName());
             stagedSequence = this.stageBundleForReloadCapturingSequence(
                 () -> this.implementation.stagePreviewFallbackReload(fallback),
-                () -> this.implementation.restoreResetStatePreservingNextBundle(previousState)
+                previousState,
+                false,
+                fallback.isBuiltin()
             );
         }
         if (stagedSequence != null && this.reloadWithoutWaitingForAppReadyForUntrackedStage(stagedSequence)) {
@@ -6769,34 +6766,71 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
     }
 
+    private boolean failTimedOutActiveStagedTransition(final int expectedGeneration) {
+        return this.failStagedTransitionInternal(null, Integer.valueOf(expectedGeneration));
+    }
+
     private boolean failStagedTransition(final StagedTransition transition) {
         if (transition == null) {
             return false;
         }
+        return this.failStagedTransitionInternal(transition, null);
+    }
+
+    private boolean failStagedTransitionInternal(final StagedTransition explicitTransition, final Integer requiredTimedOutGeneration) {
         final boolean restored;
         final long rollbackSequence;
         synchronized (this) {
-            if (transition.committed) {
+            final StagedTransition transition = explicitTransition != null ? explicitTransition : this.activeStagedTransition;
+            if (transition == null || transition.committed) {
                 return false;
             }
-            transition.failed = true;
-            if (this.activeStagedTransition != transition) {
-                return false;
-            }
-            // Pop all contiguous failed transitions so failing B then A (or A then B) unwinds cleanly to the last surviving state.
-            // Track cleared queue ownership from the newest clearing stage so an independent next() is not reverted to an older queue.
-            StagedTransition oldestFailed = transition;
-            String clearedNextBundleId = transition.clearedNextBundleId;
-            while (oldestFailed.previous != null && oldestFailed.previous.failed) {
-                oldestFailed = oldestFailed.previous;
-                if (clearedNextBundleId == null) {
-                    clearedNextBundleId = oldestFailed.clearedNextBundleId;
+            if (requiredTimedOutGeneration != null) {
+                if (
+                    !transition.rollbackOnReadinessTimeout ||
+                    !transition.dispatched ||
+                    transition.dispatchedGeneration != requiredTimedOutGeneration.intValue() ||
+                    this.inFlightDispatchesForSequence > 0
+                ) {
+                    return false;
                 }
             }
+            if (this.activeStagedTransition != transition) {
+                if (requiredTimedOutGeneration == null) {
+                    transition.failed = true;
+                }
+                return false;
+            }
             synchronized (this.bundleDispatchLock) {
+                if (requiredTimedOutGeneration != null) {
+                    synchronized (this.readyGuardLock) {
+                        if (
+                            this.readyGeneration != requiredTimedOutGeneration.intValue() ||
+                            !transition.dispatched ||
+                            transition.dispatchedGeneration != requiredTimedOutGeneration.intValue() ||
+                            this.inFlightDispatchesForSequence > 0
+                        ) {
+                            return false;
+                        }
+                    }
+                }
+                transition.failed = true;
+                // Pop all contiguous failed transitions so failing B then A (or A then B) unwinds cleanly to the last surviving state.
+                // Track cleared queue ownership from the newest clearing stage so an independent next() is not reverted to an older queue.
+                StagedTransition oldestFailed = transition;
+                String clearedNextBundleId = transition.clearedNextBundleId;
+                while (oldestFailed.previous != null && oldestFailed.previous.failed) {
+                    oldestFailed = oldestFailed.previous;
+                    if (clearedNextBundleId == null) {
+                        clearedNextBundleId = oldestFailed.clearedNextBundleId;
+                    }
+                }
                 this.activeStagedTransition = oldestFailed.previous;
                 if (oldestFailed.customRestoreState != null) {
                     oldestFailed.customRestoreState.run();
+                    if (clearedNextBundleId != null && !clearedNextBundleId.isEmpty()) {
+                        this.implementation.setNextBundleIfEmpty(clearedNextBundleId);
+                    }
                 } else {
                     this.restoreStateAfterStagingFailure(oldestFailed.previousState, clearedNextBundleId);
                 }
@@ -6853,41 +6887,18 @@ public class CapacitorUpdaterPlugin extends Plugin {
     }
 
     private boolean restoreUntrackedStagingFailure(final long expectedStagingSequence, final Runnable restoreState) {
-        final StagedTransition chainedRollback;
-        final long rollbackSequence;
+        final StagedTransition activeToFail;
         synchronized (this) {
             if (this.bundleStagingSequence != expectedStagingSequence) {
                 return false;
             }
             final StagedTransition active = this.activeStagedTransition;
-            if (active != null && active.token == expectedStagingSequence && active.previous != null && active.previous.failed) {
-                chainedRollback = active;
-                rollbackSequence = 0L;
-            } else {
-                chainedRollback = null;
-                synchronized (this.bundleDispatchLock) {
-                    if (active != null && active.token == expectedStagingSequence) {
-                        this.activeStagedTransition = active.previous;
-                    }
-                    restoreState.run();
-                    rollbackSequence = ++this.bundleStagingSequence;
-                    this.inFlightDispatchesForSequence = 0;
-                    synchronized (this.readyGuardLock) {
-                        this.dispatchGeneration++;
-                    }
-                }
+            if (active == null || active.token != expectedStagingSequence || active.committed) {
+                return false;
             }
+            activeToFail = active;
         }
-        if (chainedRollback != null) {
-            return this.failStagedTransition(chainedRollback);
-        }
-        this.pendingRecoveryStagingSequence.set(rollbackSequence);
-        try {
-            this.restoreLiveBundleStateAfterFailedReload();
-        } finally {
-            this.pendingRecoveryStagingSequence.remove();
-        }
-        return true;
+        return this.failStagedTransition(activeToFail);
     }
 
     private synchronized Long stageBundleForReloadCapturingSequence(final java.util.function.BooleanSupplier stage) {
@@ -7590,7 +7601,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
                         }
                         return this.implementation.set(bundle);
                     },
-                    () -> this.implementation.restoreResetStatePreservingNextBundle(previousState)
+                    previousState,
+                    false,
+                    bundle.isBuiltin()
                 );
             }
             // Reload can wait for the bridge; it must not hold the ownership monitor.
@@ -7621,19 +7634,31 @@ public class CapacitorUpdaterPlugin extends Plugin {
     }
 
     private boolean reloadAutomaticBundle(final BundleInfo bundle, final CapgoUpdater.ResetState previousState) {
-        return this.reloadAutomaticBundle(bundle, previousState, this.bundleStagingSequence);
+        return this.reloadAutomaticBundleInternal(bundle, previousState, null);
     }
 
     private boolean reloadAutomaticBundle(final BundleInfo bundle, final CapgoUpdater.ResetState previousState, final long stagedSequence) {
+        return this.reloadAutomaticBundleInternal(bundle, previousState, Long.valueOf(stagedSequence));
+    }
+
+    private boolean reloadAutomaticBundleInternal(
+        final BundleInfo bundle,
+        final CapgoUpdater.ResetState previousState,
+        final Long stagedSequence
+    ) {
         boolean reloaded = false;
         try {
-            reloaded = this.reloadForUntrackedStage(stagedSequence);
+            reloaded = stagedSequence != null ? this.reloadForUntrackedStage(stagedSequence.longValue()) : this._reload();
             return reloaded;
         } finally {
             if (reloaded) {
-                this.clearPendingUntrackedRollback(stagedSequence);
+                if (stagedSequence != null) {
+                    this.clearPendingUntrackedRollback(stagedSequence.longValue());
+                }
             } else if (this.reloadSupersededByPageReplacement.get()) {
-                this.finishSupersededUntrackedStage(stagedSequence);
+                if (stagedSequence != null) {
+                    this.finishSupersededUntrackedStage(stagedSequence.longValue());
+                }
             } else if (
                 CapacitorUpdaterPlugin.shouldRestoreStateAfterPendingBundleReloadFailure(
                     CapacitorUpdaterPlugin.reloadFailedDueToAppReadyTimeout.get(),
@@ -7643,11 +7668,16 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     this.isPreviewSessionStateActive()
                 )
             ) {
-                this.restoreUntrackedStagingFailure(stagedSequence, () ->
-                    this.implementation.restoreResetStatePreservingNextBundle(previousState)
-                );
-            } else {
-                this.delegateUntrackedStageToWatchdog(stagedSequence);
+                if (stagedSequence != null) {
+                    this.restoreUntrackedStagingFailure(stagedSequence.longValue(), () ->
+                        this.implementation.restoreResetStatePreservingNextBundle(previousState)
+                    );
+                } else {
+                    this.implementation.restoreResetStatePreservingNextBundle(previousState);
+                    this.restoreLiveBundleStateAfterFailedReload();
+                }
+            } else if (stagedSequence != null) {
+                this.delegateUntrackedStageToWatchdog(stagedSequence.longValue());
             }
         }
     }
@@ -8652,7 +8682,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
                             previousBundleName = this.implementation.getCurrentBundle().getVersionName();
                             stagedSequence = this.stageBundleForReloadCapturingSequence(
                                 () -> this.implementation.setQueuedBundle(next),
-                                () -> this.implementation.restoreResetStatePreservingNextBundle(previousState)
+                                previousState,
+                                false,
+                                next.isBuiltin()
                             );
                         }
                         if (stagedSequence != null && this.reloadAutomaticBundle(next, previousState, stagedSequence)) {
