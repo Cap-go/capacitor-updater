@@ -450,7 +450,8 @@ read_app_marketing_version() {
 }
 
 # In CI the bootstrap may still be starting the Maestro driver when this script begins: the app install
-# and fault setup do not need it, so wait for it only right before the first Maestro command.
+# and fault setup do not need it, so wait for it only right before the first app launch or Maestro
+# command.
 await_ios_bootstrap_driver() {
   if [[ "${CAPGO_MAESTRO_IOS_DRIVER_PENDING:-0}" == "1" ]]; then
     "$ROOT_DIR/scripts/maestro/ios-ci-bootstrap.sh" wait "${CAPGO_MAESTRO_IOS_DRIVER_WAIT_SECONDS:-300}" || return 1
@@ -734,6 +735,10 @@ build_and_install_scenario() {
 }
 
 launch_example_app() {
+  # The app's first launch must not race the driver prewarm: while the XCUITest runner was still
+  # starting, the app's update check and stats reached the fake server about a minute late, the
+  # plugin reported timeout_error, and edge-kill-download never saw the bundle download start.
+  await_ios_bootstrap_driver || return 1
   xcrun simctl launch "$SIMULATOR_ID" "$APP_ID" >/dev/null
 }
 
