@@ -210,18 +210,27 @@ report_maestro_startup() {
 
 XCTEST_RUNNER_LOG_DIR="${CAPGO_MAESTRO_XCTEST_RUNNER_LOG_DIR:-$HOME/Library/Logs/maestro/xctest_runner_logs}"
 
-# Copies the XCTest driver logs Maestro wrote after the marker file into the flow's debug dir.
+# Copies the XCTest driver logs of the flow attempt into its debug dir: the logs Maestro wrote after
+# the marker file or, when the attempt started no driver and its driver log is unchanged (a driver
+# warmed up or left by an earlier attempt, reused with --no-reinstall-driver), the latest driver log.
 keep_xctest_runner_logs() {
   local marker="$1"
   local debug_dir="$2"
   local runner_log=""
+  local runner_logs=""
 
   [[ -d "$XCTEST_RUNNER_LOG_DIR" && -f "$marker" ]] || return 0
+  runner_logs="$(find "$XCTEST_RUNNER_LOG_DIR" -type f -name 'xctest_runner_*.log' -newer "$marker" 2>/dev/null | sort)"
+  if [[ -z "$runner_logs" ]]; then
+    # Log names start with the driver start time, so the last one is the driver in use.
+    runner_logs="$(find "$XCTEST_RUNNER_LOG_DIR" -type f -name 'xctest_runner_*.log' 2>/dev/null | sort | tail -n 1)"
+  fi
+  [[ -n "$runner_logs" ]] || return 0
   mkdir -p "$debug_dir"
   while IFS= read -r runner_log; do
     cp "$runner_log" "$debug_dir/" || true
     report_xctest_runner_startup "$runner_log"
-  done < <(find "$XCTEST_RUNNER_LOG_DIR" -type f -name 'xctest_runner_*.log' -newer "$marker" 2>/dev/null | sort)
+  done <<< "$runner_logs"
   return 0
 }
 

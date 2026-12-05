@@ -167,6 +167,37 @@ class IOSFlowArtifactTests(unittest.TestCase):
         self.assertEqual(len(list(self.results.rglob('junit.xml'))), 2)
         self.assertEqual(self.runner_logs(), [('attempt-1', 'runner attempt 1\n'), ('attempt-2', 'runner attempt 2\n')])
 
+    def keep_runner_logs(self, marker, debug):
+        return self.run_shell(
+            f'XCTEST_RUNNER_LOG_DIR="{self.artifacts}"\n'
+            + runner_function('report_xctest_runner_startup') + runner_function('keep_xctest_runner_logs')
+            + f'keep_xctest_runner_logs "{marker}" "{debug}"\n'
+        )
+
+    def test_reused_driver_log_is_kept_when_the_attempt_started_no_driver(self):
+        # A warmed driver started before the attempt, and stayed idle: its log is older than the marker.
+        (self.artifacts / 'xctest_runner_2026-11-29_190000.log').write_text('older driver\n')
+        (self.artifacts / 'xctest_runner_2026-11-29_190931.log').write_text('warmed driver\n')
+        time.sleep(0.05)
+        marker = self.results / '.maestro-started'
+        marker.write_text('')
+        debug = self.results / 'debug'
+        result = self.keep_runner_logs(marker, debug)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sorted(path.name for path in debug.iterdir()), ['xctest_runner_2026-11-29_190931.log'])
+
+    def test_only_logs_written_during_the_attempt_are_kept_when_it_started_a_driver(self):
+        (self.artifacts / 'xctest_runner_2026-11-29_190000.log').write_text('earlier driver\n')
+        marker = self.results / '.maestro-started'
+        time.sleep(0.05)
+        marker.write_text('')
+        time.sleep(0.05)
+        (self.artifacts / 'xctest_runner_2026-11-29_190931.log').write_text('new driver\n')
+        debug = self.results / 'debug'
+        result = self.keep_runner_logs(marker, debug)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sorted(path.name for path in debug.iterdir()), ['xctest_runner_2026-11-29_190931.log'])
+
     def test_xctest_runner_report_shows_where_the_driver_stopped(self):
         log = self.root / 'xctest_runner_2026-11-29_190932.log'
         log.write_text(
