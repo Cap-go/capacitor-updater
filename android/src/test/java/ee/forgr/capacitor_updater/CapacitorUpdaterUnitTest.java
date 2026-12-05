@@ -5260,9 +5260,11 @@ public class CapacitorUpdaterUnitTest {
     }
 
     /**
-     * Page A is live (generation 7). Bundle B was selected, and its reload failed before loadUrl, so
-     * readiness went back to A's page. When A reports ready, B is not marked successful: its page never
-     * loaded. Only when B's page is the live one ({@code bLoaded}) does the report mark B.
+     * Page A is live (generation 7). Bundle B was selected, and its reload armed its readiness wait but
+     * has not loaded yet (or failed before loadUrl, so readiness went back to A's page). When A reports
+     * ready, B is not marked successful and B's readiness wait stays pending: its page never loaded, and
+     * B's reload must not report ready for it. Only when B's page is the live one ({@code bLoaded}) does
+     * the report mark B and release that wait.
      */
     private void assertReadyReportMarksOnlyTheLoadedBundle(final boolean bLoaded) throws Exception {
         try (MockedStatic<Looper> loopers = mockStatic(Looper.class)) {
@@ -5285,12 +5287,22 @@ public class CapacitorUpdaterUnitTest {
             );
             readyPage.setAccessible(true);
             setPrivateField(plugin, "liveReadyPage", readyPage.newInstance(livePath, 7, true));
+            final Phaser semaphore = (Phaser) getPrivateField(plugin, "semaphoreReady");
+            invokePrivateVoidMethod(plugin, "armPendingNotifyAppReadyWait");
+            final int armedPhase = semaphore.getPhase();
+            assertEquals(1, semaphore.getRegisteredParties());
             final PluginCall ready = mock(PluginCall.class);
             final JSObject data = new JSObject();
             data.put("loadGeneration", 7);
             when(ready.getData()).thenReturn(data);
             plugin.notifyAppReady(ready);
             verify(ready).resolve(any(JSObject.class));
+            assertEquals(
+                "only the selected bundle's page releases its readiness wait",
+                bLoaded ? armedPhase + 1 : armedPhase,
+                semaphore.getPhase()
+            );
+            assertEquals(bLoaded ? 0 : 1, semaphore.getRegisteredParties());
             assertEquals(
                 "only the bundle whose page reported ready is marked",
                 bLoaded ? BundleStatus.SUCCESS : BundleStatus.PENDING,

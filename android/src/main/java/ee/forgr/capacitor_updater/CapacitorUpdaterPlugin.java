@@ -6506,15 +6506,18 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 // the selected bundle's page never loaded (its reload failed before loading, or still
                 // waits), so it is not marked successful. Its own page reports once it loads. A newer
                 // page whose dispatch has not recorded it yet carries a newer generation.
+                // The pending readiness wait belongs to the selected bundle's reload either way: it is
+                // not released here, so that reload does not report ready before its page does. A reload
+                // that fails before loading retires its own wait.
                 logger.info("notifyAppReady from a page that does not show the selected bundle " + bundle.getId() + "; not marking it");
             } else {
                 this.implementation.setSuccess(bundle, this.autoDeletePrevious);
                 this.reportAppLaunchReady(bundle);
                 logger.info("Current bundle loaded successfully. ['notifyAppReady()' was called] " + bundle);
+                logger.info("semaphoreReady countDown");
+                this.semaphoreDown();
+                logger.info("semaphoreReady countDown done");
             }
-            logger.info("semaphoreReady countDown");
-            this.semaphoreDown();
-            logger.info("semaphoreReady countDown done");
             this.clearIncomingPreviewTransition();
             this.hidePreviewTransitionLoader("notify-app-ready");
             final JSObject ret = new JSObject();
