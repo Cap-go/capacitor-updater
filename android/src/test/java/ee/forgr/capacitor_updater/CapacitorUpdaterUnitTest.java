@@ -8163,6 +8163,68 @@ public class CapacitorUpdaterUnitTest {
     }
 
     @Test
+    public void testStaleArmPublishesItsAutomaticInstallGenerationBeforeANewerReloadTakesReadinessBack() throws Exception {
+        try (MockedStatic<Looper> loopers = mockStatic(Looper.class)) {
+            loopers.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+            final CapgoUpdater updater = persistentQueuedInstallUpdater();
+            assertTrue(updater.set("bundleA001"));
+            final NoOpThreadCapacitorUpdaterPlugin plugin = new NoOpThreadCapacitorUpdaterPlugin();
+            plugin.implementation = updater;
+            plugin.setLoggerForTesting(mock(Logger.class));
+            setPrivateField(plugin, "automaticInstallInProgress", true);
+            final Object readyGuardLock = getPrivateField(plugin, "readyGuardLock");
+            final Object automaticInstallLock = getPrivateField(plugin, "automaticInstallLock");
+            final java.lang.reflect.Method mark = CapacitorUpdaterPlugin.class.getDeclaredMethod(
+                "markReloadLoading",
+                long.class,
+                int.class
+            );
+            mark.setAccessible(true);
+            // Automatic reload B arms first; older reload A arms after it.
+            final long reloadA = nextReloadNumber(plugin);
+            final long reloadB = nextReloadNumber(plugin);
+            final int generationB = armReloadReadyGuard(plugin, reloadB);
+            assertEquals(generationB, getPrivateField(plugin, "automaticInstallPageGeneration"));
+            final AtomicReference<Throwable> failure = new AtomicReference<>();
+            final Thread armA = new Thread(() -> {
+                try {
+                    armReloadReadyGuard(plugin, reloadA);
+                } catch (Throwable error) {
+                    failure.set(error);
+                }
+            });
+            final Thread markB = new Thread(() -> {
+                try {
+                    mark.invoke(plugin, reloadB, generationB);
+                } catch (Throwable error) {
+                    failure.set(error);
+                }
+            });
+            armA.setDaemon(true);
+            markB.setDaemon(true);
+            synchronized (automaticInstallLock) {
+                // A stalls while publishing its automatic-install generation...
+                armA.start();
+                final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (armA.getState() != Thread.State.BLOCKED && System.nanoTime() < deadline) {
+                    Thread.onSpinWait();
+                }
+                // ... still holding the readiness guard, so B cannot take readiness back in that gap.
+                markB.start();
+                assertBlockedOnMonitor(markB, readyGuardLock, armA);
+            }
+            armA.join(5_000);
+            markB.join(5_000);
+            assertFalse(armA.isAlive());
+            assertFalse(markB.isAlive());
+            assertNull(failure.get());
+            // B's page owns readiness, and the automatic-install generation names that same page.
+            assertEquals(generationB, getPrivateField(plugin, "readyGeneration"));
+            assertEquals(generationB, getPrivateField(plugin, "automaticInstallPageGeneration"));
+        }
+    }
+
+    @Test
     public void testFailedStageDoesNotRestoreTheGuardOfAReloadSupersededMeanwhile() throws Exception {
         try (MockedStatic<Looper> loopers = mockStatic(Looper.class)) {
             loopers.when(Looper::getMainLooper).thenReturn(mock(Looper.class));

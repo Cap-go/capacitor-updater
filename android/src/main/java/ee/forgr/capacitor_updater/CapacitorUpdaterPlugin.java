@@ -6309,10 +6309,13 @@ public class CapacitorUpdaterPlugin extends Plugin {
             }
             generation = this.armReadyGuard();
             this.readyGuardReloadOwner = reloadNumber;
-        }
-        synchronized (this.automaticInstallLock) {
-            if (this.automaticInstallInProgress && !this.watchdogRollbackInProgress) {
-                this.automaticInstallPageGeneration = generation;
+            // Published with the guard: a newer reload that takes readiness back (markReloadLoading)
+            // cannot run between them, so this stale arm cannot publish its generation after that
+            // reclaim. Lock order: readyGuardLock, then automaticInstallLock (never the reverse).
+            synchronized (this.automaticInstallLock) {
+                if (this.automaticInstallInProgress && !this.watchdogRollbackInProgress) {
+                    this.automaticInstallPageGeneration = generation;
+                }
             }
         }
         return generation;
