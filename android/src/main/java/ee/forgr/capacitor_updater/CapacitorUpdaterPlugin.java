@@ -281,8 +281,23 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
     }
 
+    private static final class BackgroundReloadOwner {
+
+        final int phase;
+        final long clearEpoch;
+        final StagedTransition stagedTransition;
+        boolean active = true;
+
+        BackgroundReloadOwner(final int phase, final long clearEpoch, final StagedTransition stagedTransition) {
+            this.phase = phase;
+            this.clearEpoch = clearEpoch;
+            this.stagedTransition = stagedTransition;
+        }
+    }
+
     // A phase can advance because it was retired, without its page ever reporting ready.
     private final Map<Integer, ReloadReadyWait> reloadReadyWaits = new HashMap<>();
+    private BackgroundReloadOwner activeBackgroundReloadOwner;
     private final ThreadLocal<Boolean> reloadSupersededByPageReplacement = ThreadLocal.withInitial(() -> false);
     private final ThreadLocal<Boolean> reloadRetiredByDifferentStage = ThreadLocal.withInitial(() -> false);
     private final ThreadLocal<StagedTransition> pendingReloadStagedTransition = new ThreadLocal<>();
@@ -390,8 +405,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
         boolean failed = false;
         boolean committed = false;
         boolean rollbackPendingOnNextFailure = false;
+        int pendingRollbackDispatchedGeneration = -1;
         volatile boolean dispatched = false;
         volatile int dispatchedGeneration = -1;
+        volatile boolean dispatchedByRecovery = false;
         volatile boolean navigationCommitted = false;
         StagedTransition previous;
 
@@ -1507,6 +1524,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     private synchronized void clearPendingNotifyAppReadyWait(final StagedTransition retiringTransition) {
         this.pendingNotifyAppReadyClearEpoch++;
+        if (this.activeBackgroundReloadOwner != null) {
+            this.activeBackgroundReloadOwner.active = false;
+            this.activeBackgroundReloadOwner = null;
+        }
         final int phase = this.pendingNotifyAppReadyPhase;
         this.pendingNotifyAppReadyWait = false;
         this.pendingNotifyAppReadyPhase = -1;
@@ -4318,6 +4339,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     if (capturedStageOwner != null) {
                         capturedStageOwner.dispatched = true;
                         capturedStageOwner.dispatchedGeneration = generation;
+                        capturedStageOwner.dispatchedByRecovery = this.pendingRecoveryStagingSequence.get() != null;
                         capturedStageOwner.navigationCommitted = guardArmed || !nextLiveReadyPage.awaitingPageStart;
                     }
                 }
@@ -4364,13 +4386,21 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     if (this.inFlightDispatchesForSequence > 0) {
                         this.inFlightDispatchesForSequence--;
                     }
-                    if (!navigated[0] && this.inFlightDispatchesForSequence == 0 && activeReadyWait == null) {
+                    if (
+                        !navigated[0] &&
+                        !skippedSuperseded[0] &&
+                        this.inFlightDispatchesForSequence == 0 &&
+                        activeReadyWait == null &&
+                        expectedWaitClearEpoch == null
+                    ) {
                         synchronized (this.bundleDispatchLock) {
                             final StagedTransition active = this.activeStagedTransition;
                             if (
                                 active != null &&
                                 active.token == capturedStagingSequence &&
-                                (!active.dispatched || active.rollbackPendingOnNextFailure) &&
+                                (!active.dispatched ||
+                                    (active.rollbackPendingOnNextFailure &&
+                                        active.dispatchedGeneration == active.pendingRollbackDispatchedGeneration)) &&
                                 active.failed &&
                                 !active.committed &&
                                 !this.hasActiveSameStageReloadLocked(active)
@@ -4468,7 +4498,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             }
             if (!dispatched) {
                 this.cleanupTimedOutSemaphoreWait(readyWait.phase);
-                if (callerTransition == null && expectedStagingSequence == null) {
+                if (callerTransition == null && expectedStagingSequence == null && !this.lastDispatchSkippedSuperseded.get()) {
                     this.retryPendingStagedTransitionRollbackIfUnowned(readyWait.stagedTransition);
                 }
                 if (this.lastDispatchSkippedSuperseded.get() || (readyWait.retired && !readyWait.notified)) {
@@ -4500,7 +4530,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 !advanced &&
                 CapacitorUpdaterPlugin.reloadFailedDueToAppReadyTimeout.get()
             ) {
-                this.failTimedOutActiveStagedTransition(readyWait.expectedGeneration);
+                this.failTimedOutActiveStagedTransition(readyWait.stagedTransition, readyWait.expectedGeneration);
             }
             return advanced && readyWait.notified;
         } finally {
@@ -4520,6 +4550,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         final int armedPhase;
         final long expectedWaitClearEpoch;
         final long armedStagingSequence;
+        final BackgroundReloadOwner bgOwner;
         synchronized (this) {
             if (callerTransition != null && this.activeStagedTransition != callerTransition) {
                 this.reloadSupersededByPageReplacement.set(true);
@@ -4534,6 +4565,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
             armedPhase = this.armPendingNotifyAppReadyWait(callerTransition);
             expectedWaitClearEpoch = this.pendingNotifyAppReadyClearEpoch;
             armedStagingSequence = this.bundleStagingSequence;
+            final StagedTransition ownerTransition = callerTransition != null ? callerTransition : this.activeStagedTransition;
+            bgOwner = new BackgroundReloadOwner(armedPhase, expectedWaitClearEpoch, ownerTransition);
+            this.activeBackgroundReloadOwner = bgOwner;
         }
         this.pendingReloadWaitClearEpoch.set(expectedWaitClearEpoch);
         try {
@@ -4542,8 +4576,17 @@ public class CapacitorUpdaterPlugin extends Plugin {
             }
         } finally {
             this.pendingReloadWaitClearEpoch.remove();
+            synchronized (this) {
+                bgOwner.active = false;
+                if (this.activeBackgroundReloadOwner == bgOwner) {
+                    this.activeBackgroundReloadOwner = null;
+                }
+            }
         }
         this.clearPendingNotifyAppReadyWaitIfPhaseMatches(armedPhase);
+        if (callerTransition == null && expectedStagingSequence == null && !this.lastDispatchSkippedSuperseded.get()) {
+            this.retryPendingStagedTransitionRollbackIfUnowned(bgOwner.stagedTransition);
+        }
         if (this.lastDispatchSkippedSuperseded.get()) {
             this.reloadSupersededByPageReplacement.set(true);
             this.reloadRetiredByDifferentStage.set(
@@ -6722,6 +6765,13 @@ public class CapacitorUpdaterPlugin extends Plugin {
         if (this.inFlightDispatchesForSequence > 0) {
             return true;
         }
+        if (
+            this.activeBackgroundReloadOwner != null &&
+            this.activeBackgroundReloadOwner.active &&
+            this.activeBackgroundReloadOwner.stagedTransition == transition
+        ) {
+            return true;
+        }
         final int currentPhase = this.pendingNotifyAppReadyPhase;
         if (currentPhase >= 0) {
             final ReloadReadyWait currentWait = this.reloadReadyWaits.get(currentPhase);
@@ -6792,30 +6842,39 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
     }
 
-    private boolean failTimedOutActiveStagedTransition(final int expectedGeneration) {
+    private boolean failTimedOutActiveStagedTransition(final StagedTransition expectedTransition, final int expectedGeneration) {
+        if (expectedTransition == null) {
+            return false;
+        }
         final long rollbackSequence;
         synchronized (this) {
-            final StagedTransition transition = this.activeStagedTransition;
-            if (transition == null || transition.committed || !transition.rollbackOnReadinessTimeout) {
+            if (
+                this.activeStagedTransition != expectedTransition ||
+                expectedTransition.committed ||
+                !expectedTransition.rollbackOnReadinessTimeout
+            ) {
                 return false;
             }
             synchronized (this.bundleDispatchLock) {
                 final boolean supersededByNewerReload;
                 synchronized (this.readyGuardLock) {
                     supersededByNewerReload =
-                        this.hasActiveSameStageReloadLocked(transition) ||
-                        this.readyGeneration != expectedGeneration ||
-                        !transition.dispatched ||
-                        transition.dispatchedGeneration != expectedGeneration;
+                        this.hasActiveSameStageReloadLocked(expectedTransition) ||
+                        (!expectedTransition.dispatchedByRecovery &&
+                            (this.readyGeneration != expectedGeneration ||
+                                !expectedTransition.dispatched ||
+                                expectedTransition.dispatchedGeneration != expectedGeneration));
                 }
                 if (supersededByNewerReload) {
                     // Defer rollback while a newer same-stage reload can still succeed, but keep it pending
-                    // so if that newer reload fails before navigating, rollback restores the last live bundle.
-                    transition.failed = true;
-                    transition.rollbackPendingOnNextFailure = true;
+                    // for this timed-out dispatch generation so if that newer reload fails before navigating,
+                    // rollback restores the last live bundle without clobbering a newer navigated dispatch.
+                    expectedTransition.failed = true;
+                    expectedTransition.rollbackPendingOnNextFailure = true;
+                    expectedTransition.pendingRollbackDispatchedGeneration = expectedGeneration;
                     return false;
                 }
-                rollbackSequence = this.unwindStagedTransitionLocked(transition);
+                rollbackSequence = this.unwindStagedTransitionLocked(expectedTransition);
             }
         }
         this.runRecoveryReloadForSequence(rollbackSequence);
@@ -6832,7 +6891,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 this.activeStagedTransition != candidate ||
                 candidate.committed ||
                 !candidate.failed ||
-                (candidate.dispatched && !candidate.rollbackPendingOnNextFailure)
+                (candidate.dispatched &&
+                    (!candidate.rollbackPendingOnNextFailure ||
+                        candidate.dispatchedGeneration != candidate.pendingRollbackDispatchedGeneration))
             ) {
                 return false;
             }
@@ -6868,9 +6929,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     if (this.hasActiveSameStageReloadLocked(transition)) {
                         newerSameStageOwns = true;
                     } else if (!timedOut) {
-                        newerSameStageOwns = transition.dispatched;
+                        newerSameStageOwns = transition.dispatched && !transition.dispatchedByRecovery;
                     } else {
                         newerSameStageOwns =
+                            !transition.dispatchedByRecovery &&
                             ownGen != null &&
                             ownGen.intValue() >= 0 &&
                             (this.readyGeneration != ownGen.intValue() || transition.dispatchedGeneration != ownGen.intValue());
@@ -6880,6 +6942,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     transition.failed = true;
                     if (transition.rollbackOnReadinessTimeout) {
                         transition.rollbackPendingOnNextFailure = true;
+                        transition.pendingRollbackDispatchedGeneration = ownGen != null ? ownGen.intValue() : -1;
                     }
                     return false;
                 }
@@ -7001,9 +7064,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     if (this.hasActiveSameStageReloadLocked(active)) {
                         newerSameStageOwns = true;
                     } else if (!timedOut) {
-                        newerSameStageOwns = active.dispatched;
+                        newerSameStageOwns = active.dispatched && !active.dispatchedByRecovery;
                     } else {
                         newerSameStageOwns =
+                            !active.dispatchedByRecovery &&
                             ownGen != null &&
                             ownGen.intValue() >= 0 &&
                             (this.readyGeneration != ownGen.intValue() || active.dispatchedGeneration != ownGen.intValue());
@@ -7013,6 +7077,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     active.failed = true;
                     if (active.rollbackOnReadinessTimeout) {
                         active.rollbackPendingOnNextFailure = true;
+                        active.pendingRollbackDispatchedGeneration = ownGen != null ? ownGen.intValue() : -1;
                     }
                     return false;
                 }

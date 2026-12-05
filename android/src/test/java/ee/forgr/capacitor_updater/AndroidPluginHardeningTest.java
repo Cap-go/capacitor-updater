@@ -3525,6 +3525,10 @@ public class AndroidPluginHardeningTest {
             final PluginCall readyCall = mock(PluginCall.class);
             when(readyCall.getData()).thenReturn(new JSObject().put("loadGeneration", dispatchedGen));
             plugin.notifyAppReady(readyCall);
+            assertNull(
+                "notifyAppReady() must commit and clear activeStagedTransition for the acknowledged builtin stage",
+                getField(plugin, "activeStagedTransition")
+            );
 
             assertEquals(false, restoreUntracked.invoke(plugin, seq2, (Runnable) () -> updater.restoreResetState(state2)));
             assertEquals(
@@ -3594,7 +3598,12 @@ public class AndroidPluginHardeningTest {
             stageReset.setAccessible(true);
             final Method applyMethod = CapacitorUpdaterPlugin.class.getDeclaredMethod("applyCurrentBundleToBridge");
             applyMethod.setAccessible(true);
-            final Method failTimedOut = CapacitorUpdaterPlugin.class.getDeclaredMethod("failTimedOutActiveStagedTransition", int.class);
+            final Class<?> transitionClass = Class.forName("ee.forgr.capacitor_updater.CapacitorUpdaterPlugin$StagedTransition");
+            final Method failTimedOut = CapacitorUpdaterPlugin.class.getDeclaredMethod(
+                "failTimedOutActiveStagedTransition",
+                transitionClass,
+                int.class
+            );
             failTimedOut.setAccessible(true);
 
             final CapgoUpdater.ResetState previousState = updater.captureResetState();
@@ -3609,6 +3618,12 @@ public class AndroidPluginHardeningTest {
                 true
             );
             assertNotNull(resetSeq);
+            final Object resetTransition = getField(plugin, "activeStagedTransition");
+            assertNotNull(resetTransition);
+
+            // An unowned timeout (null transition from live bundle L) must not touch or fail the newly staged builtin transition!
+            assertEquals(false, failTimedOut.invoke(plugin, null, 0));
+            assertEquals(false, getField(resetTransition, "failed"));
 
             // Reload A dispatches builtin.
             when(bridge.getWebView()).thenReturn(webView);
@@ -3645,7 +3660,7 @@ public class AndroidPluginHardeningTest {
             assertTrue("Reload B must register wait and pause in getWebView()", bPausedInGetWebView.await(5, TimeUnit.SECONDS));
 
             // While B is paused in getWebView(), A handles its timeout: must DEFER rollback (keep builtin staged) because B owns the stage!
-            assertEquals(false, failTimedOut.invoke(plugin, genA));
+            assertEquals(false, failTimedOut.invoke(plugin, resetTransition, genA));
             assertEquals(
                 "Timeout must not roll back while registered same-stage reload B owns the stage",
                 "public",
@@ -3671,6 +3686,186 @@ public class AndroidPluginHardeningTest {
                 store.get("serverBasePath")
             );
             verify(localServer).hostFiles("versions/live-l");
+        }
+    }
+
+    @Test
+    public void backgroundReloadOwnership_andRecoveryBuiltinTimeout_preserveCorrectRollbackBehavior() throws Exception {
+        try (
+            MockedStatic<Looper> loopers = mockStatic(Looper.class);
+            MockedConstruction<Handler> handlers = mockConstruction(Handler.class)
+        ) {
+            final Looper mainLooper = mock(Looper.class);
+            loopers.when(Looper::getMainLooper).thenReturn(mainLooper);
+            loopers.when(Looper::myLooper).thenReturn(null);
+
+            final java.util.concurrent.ConcurrentHashMap<String, String> store = new java.util.concurrent.ConcurrentHashMap<>();
+            store.put("serverBasePath", "versions/live-l");
+            store.put("pastVersion", BundleInfo.ID_BUILTIN);
+            final SharedPreferences livePrefs = createInMemoryPrefs(store);
+
+            final CapgoUpdater updater = spy(new CapgoUpdater(mock(Logger.class)));
+            updater.CAP_SERVER_PATH = "serverBasePath";
+            updater.prefs = livePrefs;
+            updater.editor = livePrefs.edit();
+            doReturn(true).when(updater).bundleExists("live-l");
+            doNothing().when(updater).sendStats(anyString(), any(), any());
+            doNothing().when(updater).notifyListeners(anyString(), any());
+
+            final CapacitorUpdaterPlugin plugin = new CapacitorUpdaterPlugin() {
+                @Override
+                public Thread startNewThread(final Runnable function) {
+                    return new Thread(() -> {});
+                }
+
+                @Override
+                protected void notifyListeners(final String eventName, final JSObject data, final boolean retainUntilConsumed) {}
+            };
+            final Bridge bridge = mock(Bridge.class);
+            final WebView webView = mock(WebView.class);
+            final PluginHandle handle = mock(PluginHandle.class);
+            final CapConfig capConfig = mock(CapConfig.class);
+            final com.getcapacitor.WebViewLocalServer localServer = mock(com.getcapacitor.WebViewLocalServer.class);
+            when(handle.getId()).thenReturn("CapacitorUpdater");
+            when(bridge.getConfig()).thenReturn(capConfig);
+            when(capConfig.getPluginConfiguration("CapacitorUpdater")).thenReturn(mock(PluginConfig.class));
+            when(bridge.getWebView()).thenReturn(webView);
+            when(bridge.getLocalServer()).thenReturn(localServer);
+            when(bridge.getAppUrl()).thenReturn("https://localhost");
+
+            plugin.implementation = updater;
+            plugin.setPluginHandle(handle);
+            setField(plugin, "bridge", bridge);
+            setField(plugin, "appReadyTimeout", 5000);
+            plugin.setLoggerForTesting(mock(Logger.class));
+
+            final Method stageTracked = CapacitorUpdaterPlugin.class.getDeclaredMethod(
+                "stageTrackedTransition",
+                boolean.class,
+                java.util.function.BooleanSupplier.class
+            );
+            stageTracked.setAccessible(true);
+            final Class<?> transitionClass = stageTracked.getReturnType();
+            final Method failTransition = CapacitorUpdaterPlugin.class.getDeclaredMethod("failStagedTransition", transitionClass);
+            failTransition.setAccessible(true);
+            final Method failUnowned = CapacitorUpdaterPlugin.class.getDeclaredMethod("failUnownedStagedTransition", transitionClass);
+            failUnowned.setAccessible(true);
+            final Method failTimedOut = CapacitorUpdaterPlugin.class.getDeclaredMethod(
+                "failTimedOutActiveStagedTransition",
+                transitionClass,
+                int.class
+            );
+            failTimedOut.setAccessible(true);
+            final Method retryPending = CapacitorUpdaterPlugin.class.getDeclaredMethod(
+                "retryPendingStagedTransitionRollbackIfUnowned",
+                transitionClass
+            );
+            retryPending.setAccessible(true);
+            final Method applyMethod = CapacitorUpdaterPlugin.class.getDeclaredMethod("applyCurrentBundleToBridge");
+            applyMethod.setAccessible(true);
+
+            // Case 1 (Finding 4): set("builtin") loads builtin, preview switch stages and fails so recovery reloads builtin
+            // without a readiness wait -> when original set("builtin") times out, failUnownedStagedTransition MUST restore live-l!
+            when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
+                ((Runnable) inv.getArgument(0)).run();
+                return true;
+            });
+            final Object builtinTransition = stageTracked.invoke(
+                plugin,
+                true,
+                (java.util.function.BooleanSupplier) () -> {
+                    updater.prepareResetStateForTransition();
+                    return true;
+                }
+            );
+            assertNotNull(builtinTransition);
+            assertEquals(true, applyMethod.invoke(plugin));
+            final int genOriginal = (Integer) getField(plugin, "readyGeneration");
+
+            final Object previewTransition = stageTracked.invoke(
+                plugin,
+                false,
+                (java.util.function.BooleanSupplier) () -> {
+                    store.put("serverBasePath", "versions/preview-p");
+                    return true;
+                }
+            );
+            assertNotNull(previewTransition);
+            assertEquals(true, failTransition.invoke(plugin, previewTransition));
+            assertEquals("Recovery after preview failure must leave builtin staged", "public", store.get("serverBasePath"));
+
+            // Original set("builtin") times out with its older generation; recovery had no wait so rollback must restore live-l!
+            @SuppressWarnings("unchecked")
+            final ThreadLocal<Boolean> timedOutFlag = (ThreadLocal<Boolean>) getField(plugin, "reloadFailedDueToAppReadyTimeout");
+            @SuppressWarnings("unchecked")
+            final ThreadLocal<Integer> lastReloadGen = (ThreadLocal<Integer>) getField(plugin, "lastReloadReadyGeneration");
+            timedOutFlag.set(true);
+            lastReloadGen.set(genOriginal);
+            try {
+                assertEquals(true, failUnowned.invoke(plugin, builtinTransition));
+            } finally {
+                timedOutFlag.set(false);
+                lastReloadGen.remove();
+            }
+            assertEquals(
+                "Timed-out builtin transition after recovery reload must restore versions/live-l",
+                "versions/live-l",
+                store.get("serverBasePath")
+            );
+
+            // Case 2 (Findings 1 & 2): Background reload C registers while paused in getWebView() -> defers rollback;
+            // then overlapping background reload B skips after C navigates -> skipped B must NOT roll back over C!
+            final Object builtinTransition2 = stageTracked.invoke(
+                plugin,
+                true,
+                (java.util.function.BooleanSupplier) () -> {
+                    updater.prepareResetStateForTransition();
+                    return true;
+                }
+            );
+            assertNotNull(builtinTransition2);
+            assertEquals(true, applyMethod.invoke(plugin));
+            final int genA = (Integer) getField(plugin, "readyGeneration");
+
+            setField(plugin, "appInBackground", true);
+            final CountDownLatch cPausedInGetWebView = new CountDownLatch(1);
+            final CountDownLatch allowCToNavigate = new CountDownLatch(1);
+            final AtomicInteger bgGetWebViewCalls = new AtomicInteger(0);
+            when(bridge.getWebView()).thenAnswer((inv) -> {
+                if (bgGetWebViewCalls.incrementAndGet() == 1) {
+                    cPausedInGetWebView.countDown();
+                    assertTrue(allowCToNavigate.await(5, TimeUnit.SECONDS));
+                }
+                return webView;
+            });
+
+            final AtomicReference<Boolean> resultC = new AtomicReference<>();
+            final AtomicReference<Throwable> workerError = new AtomicReference<>();
+            final Thread bgReloadC = new Thread(() -> {
+                try (MockedStatic<Looper> tl = mockStatic(Looper.class)) {
+                    tl.when(Looper::getMainLooper).thenReturn(mainLooper);
+                    tl.when(Looper::myLooper).thenReturn(null);
+                    resultC.set(plugin._reload());
+                } catch (Throwable t) {
+                    workerError.set(t);
+                }
+            });
+            bgReloadC.start();
+            assertTrue("Background reload C must pause in getWebView()", cPausedInGetWebView.await(5, TimeUnit.SECONDS));
+
+            // While C is registered and paused in getWebView(), foreground A times out and another failure retries rollback:
+            // BOTH must defer because background reload C owns the stage!
+            assertEquals(false, failTimedOut.invoke(plugin, builtinTransition2, genA));
+            assertEquals(false, retryPending.invoke(plugin, builtinTransition2));
+            assertEquals("Registered background reload C must prevent premature rollback", "public", store.get("serverBasePath"));
+
+            // Let C navigate cleanly, then verify a late retry/skipped-background cleanup cannot roll back over C's navigation.
+            allowCToNavigate.countDown();
+            bgReloadC.join(5000);
+            assertNull("Background reload C threw unexpectedly: " + workerError.get(), workerError.get());
+            assertEquals(Boolean.TRUE, resultC.get());
+            assertEquals(false, retryPending.invoke(plugin, builtinTransition2));
+            assertEquals("Navigated background reload C must stay on builtin", "public", store.get("serverBasePath"));
         }
     }
 }
