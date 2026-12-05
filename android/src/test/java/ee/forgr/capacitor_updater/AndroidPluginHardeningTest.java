@@ -175,8 +175,12 @@ public class AndroidPluginHardeningTest {
         throw new NoSuchFieldException(fieldName);
     }
 
-    private static Object invokePrivate(final Object target, final String methodName, final Class<?>[] types, final Object... args)
-        throws Exception {
+    private static Object invokePrivate(
+        final Object target,
+        final String methodName,
+        final Class<?>[] types,
+        final Object... args
+    ) throws Exception {
         Class<?> clazz = target.getClass();
         while (clazz != null) {
             try {
