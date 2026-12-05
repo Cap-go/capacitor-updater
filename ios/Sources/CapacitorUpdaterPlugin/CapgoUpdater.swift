@@ -3716,6 +3716,19 @@ import UIKit
         _ = self.setNextBundle(next: Optional<String>.none)
     }
 
+    /// Persists (or clears) the queued next-bundle ID without emitting `setNext` events,
+    /// sending `set_next` stats, or rewriting the bundle's stored status.
+    func preserveNextBundleId(_ nextId: String?) {
+        nextBundleLock.lock()
+        if let nextId, !nextId.isEmpty {
+            UserDefaults.standard.set(nextId, forKey: self.NEXT_VERSION)
+        } else {
+            UserDefaults.standard.removeObject(forKey: self.NEXT_VERSION)
+        }
+        UserDefaults.standard.synchronize()
+        nextBundleLock.unlock()
+    }
+
     /// Startup floor fallback: an internal reset to builtin that keeps a distinct queued update pending,
     /// because activating that update runs its own floor check.
     func resetRejectedStartupBundle() {
@@ -4187,7 +4200,8 @@ import UIKit
         defaultChannelKey: String,
         defaultChannelFromSetChannelKey: String,
         configDefaultChannel: String,
-        allowSetDefaultChannel: Bool
+        allowSetDefaultChannel: Bool,
+        commitLocalChange: ((() -> Void) -> Bool)? = nil
     ) -> SetChannel {
         let setChannel: SetChannel = SetChannel()
 
@@ -4198,12 +4212,19 @@ import UIKit
             return setChannel
         }
 
-        // Clear persisted defaultChannel and revert to config value
-        UserDefaults.standard.removeObject(forKey: defaultChannelKey)
-        UserDefaults.standard.removeObject(forKey: defaultChannelFromSetChannelKey)
-        UserDefaults.standard.synchronize()
-        self.defaultChannel = configDefaultChannel
-        self.logger.info("Persisted defaultChannel cleared, reverted to config value: \(configDefaultChannel)")
+        let applyLocalChange = {
+            // Clear persisted defaultChannel and revert to config value
+            UserDefaults.standard.removeObject(forKey: defaultChannelKey)
+            UserDefaults.standard.removeObject(forKey: defaultChannelFromSetChannelKey)
+            UserDefaults.standard.synchronize()
+            self.defaultChannel = configDefaultChannel
+            self.logger.info("Persisted defaultChannel cleared, reverted to config value: \(configDefaultChannel)")
+        }
+        if let commitLocalChange {
+            _ = commitLocalChange(applyLocalChange)
+        } else {
+            applyLocalChange()
+        }
 
         setChannel.status = "ok"
         setChannel.message = "Channel override removed"
@@ -4215,7 +4236,8 @@ import UIKit
         defaultChannelKey: String,
         defaultChannelFromSetChannelKey: String,
         allowSetDefaultChannel: Bool,
-        configDefaultChannel: String = ""
+        configDefaultChannel: String = "",
+        commitLocalChange: ((() -> Void) -> Bool)? = nil
     ) -> SetChannel {
         let setChannel: SetChannel = SetChannel()
 
@@ -4299,21 +4321,35 @@ import UIKit
         if let error = responseValue.error {
             setChannel.error = error
         } else if responseValue.unset == true {
-            UserDefaults.standard.removeObject(forKey: defaultChannelKey)
-            UserDefaults.standard.removeObject(forKey: defaultChannelFromSetChannelKey)
-            UserDefaults.standard.synchronize()
-            self.defaultChannel = configDefaultChannel
-            self.logger.info("Public channel requested, channel override removed")
+            let applyLocalChange = {
+                UserDefaults.standard.removeObject(forKey: defaultChannelKey)
+                UserDefaults.standard.removeObject(forKey: defaultChannelFromSetChannelKey)
+                UserDefaults.standard.synchronize()
+                self.defaultChannel = configDefaultChannel
+                self.logger.info("Public channel requested, channel override removed")
+            }
+            if let commitLocalChange {
+                _ = commitLocalChange(applyLocalChange)
+            } else {
+                applyLocalChange()
+            }
 
             setChannel.status = responseValue.status ?? "ok"
             setChannel.message = responseValue.message
                 ?? "Public channel requested, channel override removed. Device will use public channel automatically."
         } else {
-            self.defaultChannel = channel
-            UserDefaults.standard.set(channel, forKey: defaultChannelKey)
-            UserDefaults.standard.set(true, forKey: defaultChannelFromSetChannelKey)
-            UserDefaults.standard.synchronize()
-            self.logger.info("defaultChannel persisted locally: \(channel)")
+            let applyLocalChange = {
+                self.defaultChannel = channel
+                UserDefaults.standard.set(channel, forKey: defaultChannelKey)
+                UserDefaults.standard.set(true, forKey: defaultChannelFromSetChannelKey)
+                UserDefaults.standard.synchronize()
+                self.logger.info("defaultChannel persisted locally: \(channel)")
+            }
+            if let commitLocalChange {
+                _ = commitLocalChange(applyLocalChange)
+            } else {
+                applyLocalChange()
+            }
 
             setChannel.status = responseValue.status ?? ""
             setChannel.message = responseValue.message ?? ""
@@ -4324,7 +4360,8 @@ import UIKit
     func getChannel(
         defaultChannelKey: String? = nil,
         defaultChannelFromSetChannelKey: String? = nil,
-        configDefaultChannel: String = ""
+        configDefaultChannel: String = "",
+        commitLocalChange: ((() -> Void) -> Bool)? = nil
     ) -> GetChannel {
         let getChannel: GetChannel = GetChannel()
         // Check if rate limit was exceeded
@@ -4417,13 +4454,20 @@ import UIKit
             getChannel.message = responseValue.message ?? ""
             getChannel.channel = responseValue.channel ?? ""
             getChannel.allowSet = responseValue.allowSet ?? true
-            persistDefaultChannelFromResponse(
-                channel: responseValue.channel,
-                status: responseValue.status,
-                defaultChannelKey: defaultChannelKey,
-                defaultChannelFromSetChannelKey: defaultChannelFromSetChannelKey,
-                configDefaultChannel: configDefaultChannel
-            )
+            let applyLocalChange = {
+                self.persistDefaultChannelFromResponse(
+                    channel: responseValue.channel,
+                    status: responseValue.status,
+                    defaultChannelKey: defaultChannelKey,
+                    defaultChannelFromSetChannelKey: defaultChannelFromSetChannelKey,
+                    configDefaultChannel: configDefaultChannel
+                )
+            }
+            if let commitLocalChange {
+                _ = commitLocalChange(applyLocalChange)
+            } else {
+                applyLocalChange()
+            }
         }
         return getChannel
     }
