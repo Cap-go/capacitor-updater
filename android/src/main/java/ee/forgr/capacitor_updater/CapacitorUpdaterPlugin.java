@@ -3922,6 +3922,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
         final Object dispatchLock = new Object();
         // Set once this dispatch runs, so the wait below knows it is no longer behind an earlier load.
         final AtomicBoolean dispatchStarted = new AtomicBoolean(false);
+        // Set when the main thread puts this dispatch off behind an earlier load, which a poll of the
+        // wait below can miss.
+        final AtomicBoolean dispatchDeferred = new AtomicBoolean(false);
         final FutureTask<Void> dispatch = new FutureTask<>(() -> {
             dispatchStarted.set(true);
             final long admittedHold = pageTransitionHold.get();
@@ -4008,6 +4011,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 pageTransitionHold.get() != PageTransitionEventGate.NO_HOLD &&
                 this.pageTransitionEvents.isLoadOnItsWay()
             ) {
+                dispatchDeferred.set(true);
                 if (!webView.postDelayed(runPostedDispatch[0], PAGE_TRANSITION_DISPATCH_RETRY_MS)) {
                     rejectDispatch.run();
                 }
@@ -4067,7 +4071,13 @@ public class CapacitorUpdaterPlugin extends Plugin {
             }
             final boolean held = pageTransitionHold.get() != PageTransitionEventGate.NO_HOLD;
             // Only a dispatch left to the barrier needs the late-barrier fallback.
-            this.awaitReloadDispatch(dispatch, dispatchStarted, held, dispatchFromBarrier && held ? postIfBarrierLate : null);
+            this.awaitReloadDispatch(
+                dispatch,
+                dispatchStarted,
+                dispatchDeferred,
+                held,
+                dispatchFromBarrier && held ? postIfBarrierLate : null
+            );
             return true;
         } catch (final InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -4098,7 +4108,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
      * Waits for a reload's dispatch. Its budget is {@code reloadDispatchTimeoutMs} from the moment it
      * no longer waits behind an earlier load that is still on its way (that wait is bounded by the
      * earlier load's own deadline), and never more than RELOAD_DISPATCH_MAX_BUDGETS budgets in all.
-     * Once that wait ends, the budget counts from the moment the earlier load ended.
+     * Once that wait ends, the budget counts from the moment the earlier load ended, also when only
+     * the main thread saw it ({@code dispatchDeferred}). Deadlines are compared as offsets from now.
      * When the budget runs out before the dispatch was ever posted, {@code postIfBarrierLate} (if
      * any) posts it and the budget starts again once. A dispatch that was posted in time but has
      * not run gets no extra budget.
@@ -4106,6 +4117,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private void awaitReloadDispatch(
         final FutureTask<Void> dispatch,
         final AtomicBoolean dispatchStarted,
+        final AtomicBoolean dispatchDeferred,
         final boolean held,
         final BooleanSupplier postIfBarrierLate
     ) throws InterruptedException, ExecutionException, TimeoutException {
@@ -4119,9 +4131,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
             final boolean behindEarlierLoad = held && !dispatchStarted.get() && this.pageTransitionEvents.isLoadOnItsWay();
             final long now = System.nanoTime();
             if (behindEarlierLoad) {
-                budgetEnd = Math.min(now + budgetNanos, hardEnd);
+                budgetEnd = now + Math.min(budgetNanos, hardEnd - now);
                 wasBehind = true;
-            } else if (wasBehind) {
+            } else if (wasBehind || dispatchDeferred.getAndSet(false)) {
+                // Also when only the main thread saw the earlier load: it put the dispatch off.
                 wasBehind = false;
                 // The budget starts when that earlier load ended (the gate records it on the same
                 // nanoTime clock), not at the last poll that still saw it on its way.
@@ -4139,7 +4152,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             if (remainingNanos <= 0 && !behindEarlierLoad && !dispatchStarted.get() && !barrierFallbackUsed) {
                 barrierFallbackUsed = true;
                 if (postIfBarrierLate.getAsBoolean()) {
-                    budgetEnd = Math.min(now + budgetNanos, hardEnd);
+                    budgetEnd = now + Math.min(budgetNanos, hardEnd - now);
                     continue;
                 }
             }

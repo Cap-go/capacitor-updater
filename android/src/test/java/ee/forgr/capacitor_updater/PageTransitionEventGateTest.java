@@ -234,9 +234,9 @@ public class PageTransitionEventGateTest {
 
     @Test
     public void deadlineDoesNotEndALoadWhileItsDispatchRuns() throws Exception {
-        // Long enough that the page start after navigationStarted (which restarts the deadline) is
-        // never late on a slow CI thread.
         final long timeoutMs = 2_000;
+        // The clock only moves when the test moves it, so no pause of a thread can expire a deadline.
+        clock.freeze();
         final long reload = gate.hold(timeoutMs);
         assertTrue(gate.markDispatched(reload));
         assertTrue(gate.offerOrDeliver("set", deliver));
@@ -246,7 +246,7 @@ public class PageTransitionEventGateTest {
         // Only the wait on a DISPATCHING load is untimed: the task is in it.
         awaitThreadState(task, Thread.State.WAITING);
         // The main thread stalls between the mark and loadUrl until well past the deadline.
-        spinFor(timeoutMs + 500);
+        clock.advance(TimeUnit.MILLISECONDS.toNanos(timeoutMs + 500));
         assertTrue("the hold outlived the deadline while the dispatch ran", gate.isHolding());
         assertEquals(Thread.State.WAITING, task.getState());
         gate.navigationStarted(reload);
@@ -259,6 +259,7 @@ public class PageTransitionEventGateTest {
 
     @Test
     public void overlappedTaskStaysParkedPastItsDeadlineUntilTheLoadOnItsWayEnds() throws Exception {
+        clock.freeze();
         final long first = gate.hold(SHORT_MS);
         final long second = gate.hold(LONG_MS);
         assertTrue(gate.markDispatched(second));
@@ -268,12 +269,12 @@ public class PageTransitionEventGateTest {
         // In the untimed wait on the second load's dispatch.
         awaitThreadState(task, Thread.State.WAITING);
         // The second dispatch stalls before loadUrl, well past the first task's deadline.
-        spinFor(5 * SHORT_MS);
+        clock.advance(TimeUnit.MILLISECONDS.toNanos(5 * SHORT_MS));
         assertEquals(Thread.State.WAITING, task.getState());
         gate.navigationStarted(second);
         // Now in the timed wait on the second load's page start, its own deadline long gone.
         awaitThreadState(task, Thread.State.TIMED_WAITING);
-        spinFor(5 * SHORT_MS);
+        clock.advance(TimeUnit.MILLISECONDS.toNanos(5 * SHORT_MS));
         assertEquals("it waits for the second page", Thread.State.TIMED_WAITING, task.getState());
         pageStartsAndItsCleanupRuns();
         joinOrFail(task);
@@ -441,12 +442,13 @@ public class PageTransitionEventGateTest {
 
     @Test
     public void queuedLoadPastItsCappedDeadlineIsAdmittedUnheldNotLeftPending() throws Exception {
+        clock.freeze();
         final long first = gate.hold(LONG_MS);
         assertTrue(dispatch(first));
         final long queued = gate.hold(SHORT_MS);
         assertTrue(gate.offerOrDeliver("set", deliver));
         // The first page starts past the queued load's cap, and no barrier ran in between.
-        spinFor(PageTransitionEventGate.PENDING_MAX_TIMEOUTS * SHORT_MS + 100);
+        clock.advance(TimeUnit.MILLISECONDS.toNanos(PageTransitionEventGate.PENDING_MAX_TIMEOUTS * SHORT_MS + 100));
         pageStartsAndItsCleanupRuns();
         assertTrue("its expiry was not processed yet", gate.isHolding());
         // Its dispatch runs first: it still loads, without the hold, and the held events go out.
@@ -480,6 +482,36 @@ public class PageTransitionEventGateTest {
         assertTrue("it lets the pending reload's own barrier run", gate.awaitPluginThreadRelease(cancelled, deliver));
         assertTrue(gate.isHolding());
         assertTrue(dispatch(pending));
+    }
+
+    @Test
+    public void lateBarrierReportsTheDeadlineOfItsOwnUnheldNavigation() {
+        final AtomicLong now = new AtomicLong(0L);
+        final PageTransitionEventGate<String> clocked = new PageTransitionEventGate<>(now::get);
+        final long reload = clocked.hold(1_000);
+        // Its hold expired before its dispatch ran: it loads unheld, and its barrier runs late.
+        now.set(TimeUnit.MILLISECONDS.toNanos(1_000));
+        assertEquals(PageTransitionEventGate.Admission.UNHELD, clocked.admitDispatch(reload, deliver));
+        clocked.navigationStarted(reload);
+        // Its page never starts.
+        now.set(TimeUnit.MILLISECONDS.toNanos(2_000));
+        assertEquals(PageTransitionEventGate.Release.DEADLINE, clocked.awaitRelease(reload, deliver));
+        assertFalse(clocked.isLoadOnItsWay());
+    }
+
+    @Test
+    public void lateBarrierDoesNotReportTheDeadlineOfAnotherReloadsNavigation() {
+        final AtomicLong now = new AtomicLong(0L);
+        final PageTransitionEventGate<String> clocked = new PageTransitionEventGate<>(now::get);
+        final long cancelled = clocked.hold(1_000);
+        clocked.releaseUndispatched(cancelled, deliver);
+        final long other = clocked.hold(1_000);
+        now.set(TimeUnit.MILLISECONDS.toNanos(1_000));
+        assertEquals(PageTransitionEventGate.Admission.UNHELD, clocked.admitDispatch(other, deliver));
+        clocked.navigationStarted(other);
+        now.set(TimeUnit.MILLISECONDS.toNanos(2_000));
+        assertEquals(PageTransitionEventGate.Release.RELEASED, clocked.awaitRelease(cancelled, deliver));
+        assertFalse(clocked.isLoadOnItsWay());
     }
 
     @Test
@@ -778,13 +810,6 @@ public class PageTransitionEventGateTest {
         }
         gate.navigationStarted(id);
         return admission == PageTransitionEventGate.Admission.HELD;
-    }
-
-    private static void spinFor(final long millis) {
-        final long end = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(millis);
-        while (System.nanoTime() <= end) {
-            Thread.onSpinWait();
-        }
     }
 
     private void pageStartsAndItsCleanupRuns() {

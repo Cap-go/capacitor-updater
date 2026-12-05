@@ -332,7 +332,8 @@ final class PageTransitionEventGate<T> {
                             } else {
                                 waitedOn.state = State.DONE;
                             }
-                            if (waitedOn == own) {
+                            // Its own load, held or unheld (a late barrier's), not another reload's.
+                            if (waitedOn.id == id) {
                                 ended = remainingNanos <= 0 ? Release.DEADLINE : Release.INTERRUPTED;
                             }
                             settleLocked(deliver);
