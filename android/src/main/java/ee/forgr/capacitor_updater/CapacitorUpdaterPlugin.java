@@ -4552,6 +4552,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
     }
 
     private boolean reloadWithoutWaitingForAppReady(final StagedTransition transition) {
+        CapacitorUpdaterPlugin.reloadFailedDueToAppReadyTimeout.set(false);
+        this.lastReloadReadyGeneration.set(-1);
         this.pendingReloadStagedTransition.set(transition);
         try {
             return this.reloadWithoutWaitingForAppReady();
@@ -4830,7 +4832,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             return false;
         }
         if (!this.reloadWithoutWaitingForAppReady(transition)) {
-            this.failStagedTransition(transition);
+            this.handleFailedImmediateReloadTransition(transition);
             return false;
         }
         this.commitStagedTransition(transition);
@@ -4871,7 +4873,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 if (Boolean.TRUE.equals(this.previewSessionEnabled)) {
                     logger.info("Preview session set active bundle " + id + " without waiting for preview app readiness");
                     if (!this.reloadWithoutWaitingForAppReady(transition)) {
-                        this.failStagedTransition(transition);
+                        this.handleFailedImmediateReloadTransition(transition);
                         logger.error("Reload failed after setting bundle " + id);
                         call.reject("Reload failed after setting bundle " + id);
                         return;
@@ -5234,7 +5236,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 if (!this.reloadWithoutWaitingForAppReady(transition)) {
                     this.releasePreviewFallbackOnFailure(ownsPendingFallback);
                     ownsPendingFallback = false;
-                    this.failStagedTransition(transition);
+                    this.handleFailedImmediateReloadTransition(transition);
                     this.hidePreviewTransitionLoader("set-preview-reload-failed");
                     call.reject("Reload failed after setting preview " + id);
                     return;
@@ -5293,7 +5295,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             if (!this.reloadWithoutWaitingForAppReady(transition)) {
                 this.releasePreviewFallbackOnFailure(ownsPendingFallback);
                 ownsPendingFallback = false;
-                this.failStagedTransition(transition);
+                this.handleFailedImmediateReloadTransition(transition);
                 this.hidePreviewTransitionLoader("set-preview-menu-reload-failed");
                 return false;
             }
@@ -5445,7 +5447,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                         throw new IOException("Downloaded preview bundle cannot be applied");
                     }
                     if (!this.reloadWithoutWaitingForAppReady(transition)) {
-                        this.failStagedTransition(transition);
+                        this.handleFailedImmediateReloadTransition(transition);
                         throw new IOException("Reload failed after updating preview");
                     }
                     this.commitStagedTransition(transition);
@@ -5964,7 +5966,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             }
 
             if (!this.reloadWithoutWaitingForAppReady(transition)) {
-                this.failStagedTransition(transition);
+                this.handleFailedImmediateReloadTransition(transition);
                 return false;
             }
             this.commitStagedTransition(transition);
@@ -7111,6 +7113,20 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
         this.runRecoveryReloadForSequence(rollbackSequence);
         return true;
+    }
+
+    private boolean handleFailedImmediateReloadTransition(final StagedTransition transition) {
+        if (transition == null) {
+            return false;
+        }
+        if (this.lastDispatchSkippedSuperseded.get()) {
+            final boolean retiredByDifferentStage;
+            synchronized (this) {
+                retiredByDifferentStage = this.activeStagedTransition != transition || this.bundleStagingSequence != transition.token;
+            }
+            return this.handleSupersededStagedTransition(transition, retiredByDifferentStage);
+        }
+        return this.failUnownedStagedTransition(transition);
     }
 
     private boolean failStagedTransition(final StagedTransition transition) {

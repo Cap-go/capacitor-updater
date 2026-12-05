@@ -4855,4 +4855,228 @@ public class AndroidPluginHardeningTest {
             );
         }
     }
+
+    @Test
+    public void handleFailedImmediateReloadTransition_preservesSameStageReloadOwnershipForPreviewDispatches() throws Exception {
+        final Looper mainLooper = mock(Looper.class);
+        try (MockedStatic<Looper> loopers = mockStatic(Looper.class)) {
+            loopers.when(Looper::getMainLooper).thenReturn(mainLooper);
+            loopers.when(Looper::myLooper).thenReturn(null);
+
+            final java.util.concurrent.ConcurrentHashMap<String, String> store = new java.util.concurrent.ConcurrentHashMap<>();
+            store.put("serverBasePath", "versions/live-l");
+            final SharedPreferences livePrefs = createInMemoryPrefs(store);
+
+            final CapgoUpdater updater = spy(new CapgoUpdater(mock(Logger.class)));
+            updater.CAP_SERVER_PATH = "serverBasePath";
+            updater.prefs = livePrefs;
+            updater.editor = livePrefs.edit();
+            doReturn(true).when(updater).bundleExists("live-l");
+            doReturn(true).when(updater).bundleExists("preview-p");
+            doNothing().when(updater).sendStats(anyString(), any(), any());
+            doNothing().when(updater).notifyListeners(anyString(), any());
+
+            final CapacitorUpdaterPlugin plugin = new CapacitorUpdaterPlugin() {
+                @Override
+                public Thread startNewThread(final Runnable function) {
+                    return new Thread(() -> {});
+                }
+
+                @Override
+                protected void notifyListeners(final String eventName, final JSObject data, final boolean retainUntilConsumed) {}
+            };
+            final Bridge bridge = mock(Bridge.class);
+            final WebView webView = mock(WebView.class);
+            final PluginHandle handle = mock(PluginHandle.class);
+            final CapConfig capConfig = mock(CapConfig.class);
+            final com.getcapacitor.WebViewLocalServer localServer = mock(com.getcapacitor.WebViewLocalServer.class);
+            when(handle.getId()).thenReturn("CapacitorUpdater");
+            when(bridge.getConfig()).thenReturn(capConfig);
+            when(capConfig.getPluginConfiguration("CapacitorUpdater")).thenReturn(mock(PluginConfig.class));
+            when(bridge.getWebView()).thenReturn(webView);
+            when(bridge.getLocalServer()).thenReturn(localServer);
+            when(bridge.getAppUrl()).thenReturn("https://localhost");
+
+            plugin.implementation = updater;
+            plugin.setPluginHandle(handle);
+            setField(plugin, "bridge", bridge);
+            setField(plugin, "appReadyTimeout", 5000);
+            plugin.setLoggerForTesting(mock(Logger.class));
+
+            final Method stageTracked = CapacitorUpdaterPlugin.class.getDeclaredMethod(
+                "stageTrackedTransition",
+                boolean.class,
+                java.util.function.BooleanSupplier.class
+            );
+            stageTracked.setAccessible(true);
+            final Class<?> transitionClass = stageTracked.getReturnType();
+            final Method reloadForTransition = CapacitorUpdaterPlugin.class.getDeclaredMethod(
+                "reloadWithoutWaitingForAppReady",
+                transitionClass
+            );
+            reloadForTransition.setAccessible(true);
+            final Method handleFailedImmediate = CapacitorUpdaterPlugin.class.getDeclaredMethod(
+                "handleFailedImmediateReloadTransition",
+                transitionClass
+            );
+            handleFailedImmediate.setAccessible(true);
+
+            // Case 1: Preview stages preview-p and queues its dispatch; plain reload arms a newer generation on the
+            // same stage and navigates first -> preview dispatch skips and handleFailedImmediateReloadTransition MUST NOT roll back!
+            final java.util.concurrent.BlockingQueue<Runnable> uiQueue = new java.util.concurrent.LinkedBlockingQueue<>();
+            final CountDownLatch previewQueued = new CountDownLatch(1);
+            final AtomicInteger postCount = new AtomicInteger(0);
+            when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
+                final Runnable r = inv.getArgument(0);
+                if (postCount.incrementAndGet() == 1) {
+                    uiQueue.add(r);
+                    previewQueued.countDown();
+                    return true;
+                }
+                r.run();
+                return true;
+            });
+
+            final Object previewTransition1 = stageTracked.invoke(
+                plugin,
+                false,
+                (java.util.function.BooleanSupplier) () -> {
+                    store.put("serverBasePath", "versions/preview-p");
+                    return true;
+                }
+            );
+            assertNotNull(previewTransition1);
+
+            final AtomicReference<Boolean> previewReloadResult = new AtomicReference<>();
+            final AtomicReference<Boolean> previewRollbackResult = new AtomicReference<>();
+            final AtomicReference<Throwable> workerErr = new AtomicReference<>();
+            final Thread previewThread = new Thread(() -> {
+                try (MockedStatic<Looper> tl = mockStatic(Looper.class)) {
+                    tl.when(Looper::getMainLooper).thenReturn(mainLooper);
+                    tl.when(Looper::myLooper).thenReturn(null);
+                    final boolean reloaded = (Boolean) reloadForTransition.invoke(plugin, previewTransition1);
+                    previewReloadResult.set(reloaded);
+                    if (!reloaded) {
+                        previewRollbackResult.set((Boolean) handleFailedImmediate.invoke(plugin, previewTransition1));
+                    }
+                } catch (Throwable t) {
+                    workerErr.set(t);
+                }
+            });
+            previewThread.start();
+            assertTrue("Preview dispatch must queue on UI thread", previewQueued.await(5, TimeUnit.SECONDS));
+
+            // Plain reload supersedes preview dispatch and navigates cleanly on the same stage.
+            assertEquals(true, plugin.reloadWithoutWaitingForAppReady());
+
+            // Drain preview dispatch -> skips as superseded; handleFailedImmediateReloadTransition must preserve plain reload's stage!
+            final Runnable queuedPreview = uiQueue.poll(5, TimeUnit.SECONDS);
+            assertNotNull(queuedPreview);
+            queuedPreview.run();
+            previewThread.join(5000);
+            assertNull("Preview thread threw unexpectedly: " + workerErr.get(), workerErr.get());
+            assertEquals(Boolean.FALSE, previewReloadResult.get());
+            assertEquals(Boolean.FALSE, previewRollbackResult.get());
+            assertEquals(Boolean.FALSE, getField(previewTransition1, "failed"));
+            assertEquals(
+                "Superseded preview reload failure must NOT roll back over navigated plain reload",
+                "versions/preview-p",
+                store.get("serverBasePath")
+            );
+
+            // Case 2: Same-stage plain reload is still in flight when superseded preview calls handleFailedImmediateReloadTransition,
+            // then plain reload FAILS in loadUrl() -> plain reload's exit unwinds preview-p back to live-l!
+            setField(plugin, "activeStagedTransition", null);
+            store.put("serverBasePath", "versions/live-l");
+            final CountDownLatch previewQueued2 = new CountDownLatch(1);
+            final CountDownLatch plainQueued2 = new CountDownLatch(1);
+            final AtomicInteger postCount2 = new AtomicInteger(0);
+            when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
+                final Runnable r = inv.getArgument(0);
+                final int idx = postCount2.incrementAndGet();
+                if (idx <= 2) {
+                    uiQueue.add(r);
+                    if (idx == 1) {
+                        previewQueued2.countDown();
+                    } else {
+                        plainQueued2.countDown();
+                    }
+                    return true;
+                }
+                r.run();
+                return true;
+            });
+
+            final Object previewTransition2 = stageTracked.invoke(
+                plugin,
+                false,
+                (java.util.function.BooleanSupplier) () -> {
+                    store.put("serverBasePath", "versions/preview-p");
+                    return true;
+                }
+            );
+            assertNotNull(previewTransition2);
+
+            final AtomicReference<Boolean> previewReloadResult2 = new AtomicReference<>();
+            final AtomicReference<Boolean> previewRollbackResult2 = new AtomicReference<>();
+            final AtomicReference<Throwable> workerErr2 = new AtomicReference<>();
+            final Thread previewThread2 = new Thread(() -> {
+                try (MockedStatic<Looper> tl = mockStatic(Looper.class)) {
+                    tl.when(Looper::getMainLooper).thenReturn(mainLooper);
+                    tl.when(Looper::myLooper).thenReturn(null);
+                    final boolean reloaded = (Boolean) reloadForTransition.invoke(plugin, previewTransition2);
+                    previewReloadResult2.set(reloaded);
+                    if (!reloaded) {
+                        previewRollbackResult2.set((Boolean) handleFailedImmediate.invoke(plugin, previewTransition2));
+                    }
+                } catch (Throwable t) {
+                    workerErr2.set(t);
+                }
+            });
+            previewThread2.start();
+            assertTrue("Preview dispatch (Case 2) must queue", previewQueued2.await(5, TimeUnit.SECONDS));
+
+            final AtomicReference<Boolean> plainReloadResult2 = new AtomicReference<>();
+            final AtomicReference<Throwable> plainErr2 = new AtomicReference<>();
+            final Thread plainThread2 = new Thread(() -> {
+                try (MockedStatic<Looper> tl = mockStatic(Looper.class)) {
+                    tl.when(Looper::getMainLooper).thenReturn(mainLooper);
+                    tl.when(Looper::myLooper).thenReturn(null);
+                    plainReloadResult2.set(plugin.reloadWithoutWaitingForAppReady());
+                } catch (Throwable t) {
+                    plainErr2.set(t);
+                }
+            });
+            plainThread2.start();
+            assertTrue("Plain reload (Case 2) must queue behind preview", plainQueued2.await(5, TimeUnit.SECONDS));
+
+            // Drain preview first: skips while plain reload is still in flight -> handleFailedImmediateReloadTransition defers!
+            final Runnable queuedPreview2 = uiQueue.poll(5, TimeUnit.SECONDS);
+            assertNotNull(queuedPreview2);
+            queuedPreview2.run();
+            previewThread2.join(5000);
+            assertNull("Preview thread 2 threw unexpectedly: " + workerErr2.get(), workerErr2.get());
+            assertEquals(Boolean.FALSE, previewReloadResult2.get());
+            assertEquals(Boolean.FALSE, previewRollbackResult2.get());
+            assertEquals(
+                "Deferred preview rollback must wait while plain reload is in flight",
+                "versions/preview-p",
+                store.get("serverBasePath")
+            );
+
+            // Now fail plain reload's loadUrl -> plain reload's exit must unwind preview-p back to live-l!
+            doThrow(new RuntimeException("plain reload loadUrl failed")).doNothing().when(webView).loadUrl(anyString());
+            final Runnable queuedPlain2 = uiQueue.poll(5, TimeUnit.SECONDS);
+            assertNotNull(queuedPlain2);
+            queuedPlain2.run();
+            plainThread2.join(5000);
+            assertNull("Plain thread 2 threw unexpectedly: " + plainErr2.get(), plainErr2.get());
+            assertEquals(Boolean.FALSE, plainReloadResult2.get());
+            assertEquals(
+                "Failed in-flight plain reload must unwind superseded preview-p back to versions/live-l",
+                "versions/live-l",
+                store.get("serverBasePath")
+            );
+        }
+    }
 }
