@@ -9404,7 +9404,10 @@ public class CapacitorUpdaterUnitTest {
                 assertNull(completionFailure.get());
                 // Not released by its readiness timeout, however long the test thread stalled.
                 verify(logger, never()).error(org.mockito.ArgumentMatchers.startsWith("Semaphore timeout"));
-                assertEquals(loaded, plugin.getNotifiedEventPayload("appReady").getJSObject("bundle").getString("id"));
+                final JSObject readyBundle = plugin.getNotifiedEventPayload("appReady").getJSObject("bundle");
+                assertEquals(loaded, readyBundle.getString("id"));
+                // As committed by its notifyAppReady, not as it was read before.
+                assertEquals("success", readyBundle.getString("status"));
             } finally {
                 completion.interrupt();
                 completion.join(2_000);

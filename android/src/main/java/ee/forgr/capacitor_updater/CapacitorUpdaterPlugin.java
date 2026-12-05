@@ -6591,7 +6591,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 if (this.semaphoreReady.getRegisteredParties() > 0) {
                     // The phase semaphoreDown releases below: its completions name this page's bundle.
                     this.acknowledgedReadyPhase = this.semaphoreReady.getPhase();
-                    this.acknowledgedReadyBundle = bundle;
+                    // Read back after setSuccess: the bundle as committed (SUCCESS), kept by its id even
+                    // if another bundle is selected before a completion emits it.
+                    final BundleInfo committed = this.implementation.getBundleInfo(bundle.getId());
+                    this.acknowledgedReadyBundle = committed != null ? committed : bundle;
                 }
                 logger.info("semaphoreReady countDown");
                 this.semaphoreDown();
