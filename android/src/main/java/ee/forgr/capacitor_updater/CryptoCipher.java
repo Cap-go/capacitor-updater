@@ -197,8 +197,11 @@ public class CryptoCipher {
         verifyCiphertextChecksum(file, expectedCiphertextSha256, null);
     }
 
-    static void verifyCiphertextChecksum(final File file, final String expectedCiphertextSha256, final BooleanSupplier shouldStop)
-        throws IOException {
+    static void verifyCiphertextChecksum(
+        final File file,
+        final String expectedCiphertextSha256,
+        final BooleanSupplier shouldStop
+    ) throws IOException {
         if (!isSha256Hex(expectedCiphertextSha256)) {
             throw new IOException("Encrypted bundle has no signed ciphertext checksum. Re-upload the bundle with a current Capgo CLI.");
         }
@@ -265,8 +268,12 @@ public class CryptoCipher {
             decryptFile(sourceFile, targetFile, expectedCiphertextSha256, true, null);
         }
 
-        void decryptManifestFile(File sourceFile, File targetFile, String expectedCiphertextSha256, BooleanSupplier shouldStop)
-            throws IOException {
+        void decryptManifestFile(
+            File sourceFile,
+            File targetFile,
+            String expectedCiphertextSha256,
+            BooleanSupplier shouldStop
+        ) throws IOException {
             decryptFile(sourceFile, targetFile, expectedCiphertextSha256, true, shouldStop);
         }
 
@@ -488,8 +495,11 @@ public class CryptoCipher {
         return decryptBundleChecksumInternal(checksum, null, parsedPublicKey);
     }
 
-    private static BundleChecksum decryptBundleChecksumInternal(String checksum, String publicKey, PublicKey parsedPublicKey)
-        throws IOException {
+    private static BundleChecksum decryptBundleChecksumInternal(
+        String checksum,
+        String publicKey,
+        PublicKey parsedPublicKey
+    ) throws IOException {
         final Logger log = logger;
         try {
             // The encrypted checksum is hex encoded. The base64 format of CLI uploads made for plugin

@@ -3439,7 +3439,8 @@ public class AndroidCoreHardeningTest {
                 new CompletableFuture<BundleInfo>() {
                     @Override
                     public BundleInfo get(long timeout, TimeUnit unit)
-                        throws InterruptedException, java.util.concurrent.ExecutionException, java.util.concurrent.TimeoutException {
+                        throws InterruptedException, java.util.concurrent.ExecutionException, java.util.concurrent.TimeoutException
+                    {
                         return super.get(Math.min(unit.toMillis(timeout), 2_000L), TimeUnit.MILLISECONDS);
                     }
                 }
