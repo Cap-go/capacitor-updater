@@ -929,7 +929,8 @@ function renderState() {
   elements.demoLastDownload.textContent = `Last download: ${state.lastDownload}`;
   renderDemoActionButtons();
 
-  // Web session leads: XCUITest reports at most 512 characters of an element's value, and Maestro copies that value.
+  // Web session comes first: Maestro's copyTextFrom keeps only the first 512 characters of an iOS element,
+  // and the full summary is longer than that.
   elements.e2eSummary.textContent =
     `Web session: ${webSessionId} | ` +
     `Smoke sequence: ${smokeSequenceStatus} | ` +

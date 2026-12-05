@@ -6347,29 +6347,39 @@ class CapacitorUpdaterTests: XCTestCase {
 
 }
 
+/// A one-shot latch the test thread opens for download threads (or the reverse).
+/// Waiters poll a flag instead of blocking on a DispatchGroup, semaphore or condition. A blocking wait from a
+/// userInitiated download thread on a primitive created or entered by the Default-QoS test thread is a priority
+/// inversion for Xcode's Thread Performance Checker, which SwiftPM test runs inject. On CI, capturing and
+/// symbolicating each report stalled the process for 10-20s, so the coalescing tests' 5s waits timed out.
 private final class OnceSignal {
+    private static let pollInterval: TimeInterval = 0.001
     private let lock = NSLock()
-    private let group = DispatchGroup()
     private var signaled = false
 
-    init() {
-        group.enter()
+    private var isSignaled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return signaled
     }
 
     @discardableResult
     func signal() -> Bool {
         lock.lock()
-        let shouldLeave = !signaled
+        defer { lock.unlock() }
+        let changed = !signaled
         signaled = true
-        lock.unlock()
-        if shouldLeave {
-            group.leave()
-        }
-        return shouldLeave
+        return changed
     }
 
     func wait(timeout: DispatchTime) -> DispatchTimeoutResult {
-        group.wait(timeout: timeout)
+        while !isSignaled {
+            if DispatchTime.now() >= timeout {
+                return isSignaled ? .success : .timedOut
+            }
+            Thread.sleep(forTimeInterval: Self.pollInterval)
+        }
+        return .success
     }
 }
 

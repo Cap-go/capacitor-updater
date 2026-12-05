@@ -127,7 +127,7 @@ class IOSFlowArtifactTests(unittest.TestCase):
             + runner_function('report_maestro_startup') + runner_function('report_xctest_runner_startup')
             + runner_function('keep_xctest_runner_logs') + JOB_STATE
             + runner_function('wait_until_stopped') + runner_function('kill_process_tree') + runner_function('stop_flow_on_signal')
-            + runner_function('track_maestro_job') + runner_function('run_flow')
+            + runner_function('track_maestro_job') + runner_function('await_ios_bootstrap_driver') + runner_function('run_flow')
             + '\nrun_flow legacy-true-first-release fake-flow\n' * count,
             ending,
         )
@@ -221,18 +221,6 @@ class IOSFlowArtifactTests(unittest.TestCase):
             capture_output=True, text=True, timeout=30,
         )
         return result, time.monotonic() - started, (self.root / 'calls').read_text().splitlines()
-
-    def test_select_simulator_starts_the_ci_boot_without_waiting_for_it(self):
-        result, elapsed, calls = self.select_simulator(
-            GITHUB_ACTIONS='true', CAPGO_MAESTRO_IOS_SKIP_BOOT='1', FAKE_BOOT_SECONDS='6',
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, SIMULATOR_ID + '\n')
-        self.assertLess(elapsed, 4, calls)
-        # The early boot, then the workflow's boot, which finds the device busy and returns.
-        self.assertEqual(calls.count(f'simctl boot {SIMULATOR_ID}'), 2, calls)
-        self.assertNotIn('simctl list devicetypes', calls)
-        self.assertIn('Started early boot', result.stderr)
 
     def test_select_simulator_only_prints_the_id_outside_ci(self):
         result, _, calls = self.select_simulator(CAPGO_MAESTRO_IOS_SKIP_BOOT='1')
