@@ -91,7 +91,10 @@ run_with_timeout() {
 flow_has_retryable_failure() { return 0; }
 run_cleanup_command() { :; }
 reset_ios_maestro_driver() { :; }
-boot_simulator() { :; }
+boot_simulator() {
+  # A cancellation during retry setup: the foreground command must not delay the stop.
+  if [[ "$TEST_END" == cancel-boot ]]; then ( command sleep 0.2; kill -TERM "$$" ) & command sleep 3 >/dev/null 2>&1; fi
+}
 reinstall_example_app() { :; }
 sleep() { :; }
 '''
@@ -123,7 +126,7 @@ class IOSFlowArtifactTests(unittest.TestCase):
             FLOW_FIXTURE + pathlib.Path(__file__).with_name('maestro-cli-pass.sh').read_text()
             + runner_function('report_maestro_startup') + runner_function('report_xctest_runner_startup')
             + runner_function('keep_xctest_runner_logs') + JOB_STATE
-            + runner_function('kill_process_tree') + runner_function('stop_flow_on_signal')
+            + runner_function('wait_until_stopped') + runner_function('kill_process_tree') + runner_function('stop_flow_on_signal')
             + runner_function('track_maestro_job') + runner_function('run_flow')
             + '\nrun_flow legacy-true-first-release fake-flow\n' * count,
             ending,
@@ -283,10 +286,19 @@ keep_xctest_runner_logs "{self.root}/missing-marker" "{self.root}/debug-missing"
         self.assertLess(time.monotonic() - started, 8, 'the handler waited for Maestro to exit')
         self.assertEqual(self.runner_logs(), [('attempt-1', 'runner attempt 1\n'), ('attempt-2', 'runner attempt 2\n')])
 
+    def test_cancel_during_retry_setup_does_not_wait_for_the_foreground_command(self):
+        # The flow's signal handlers cover only the Maestro attempt: during retry setup, TERM ends the
+        # script at once instead of after the foreground boot command (3 s here) finishes.
+        started = time.monotonic()
+        result = self.run_flow('cancel-boot')
+        self.assertEqual(result.returncode, -signal.SIGTERM, result.stderr)
+        self.assertLess(time.monotonic() - started, 2.5, 'the stop waited for the foreground command')
+        self.assert_failed_evidence()
+
     def test_signal_before_the_maestro_pid_is_recorded_still_stops_the_job(self):
         pid_file = self.root / 'job.pid'
         result = self.run_shell(
-            JOB_STATE + runner_function('keep_xctest_runner_logs') + runner_function('kill_process_tree')
+            JOB_STATE + runner_function('keep_xctest_runner_logs') + runner_function('wait_until_stopped') + runner_function('kill_process_tree')
             + runner_function('stop_flow_on_signal') + runner_function('track_maestro_job') + f'''
 trap 'stop_flow_on_signal TERM' TERM
 MAESTRO_JOB_LAUNCHING=1
@@ -311,10 +323,11 @@ echo "not stopped"
             os.kill(pid, signal.SIGKILL)
             self.fail('the Maestro job kept running')
 
-    def test_kill_process_tree_lists_children_only_of_a_frozen_process(self):
+    def test_kill_process_tree_lists_children_only_of_a_frozen_process(self, delayed_stop=False):
         states_file = self.root / 'states'
-        result = self.run_shell(runner_function('kill_process_tree') + f'''
+        result = self.run_shell(runner_function('wait_until_stopped') + runner_function('kill_process_tree') + f'''
 # Records each listed process's state: a process that still runs could start a child the listing misses.
+{"kill() { if [[ \"$1\" == -STOP ]]; then ( command sleep 0.3; builtin kill -STOP \"$2\" ) & return 0; fi; builtin kill \"$@\"; }" if delayed_stop else ""}
 pgrep() {{ ps -o stat= -p "$2" >> "{states_file}"; command pgrep "$@"; }}
 bash -c 'command sleep 30 >/dev/null 2>&1 & wait' >/dev/null 2>&1 &
 launcher="$!"
@@ -332,6 +345,10 @@ done
         self.assertEqual(len(states), 2, states)
         for state in states:
             self.assertTrue(state.startswith('T'), states)
+
+    def test_kill_process_tree_waits_for_a_stop_that_takes_effect_late(self):
+        # kill returns before the stop takes effect: the listing still waits until the process is stopped.
+        self.test_kill_process_tree_lists_children_only_of_a_frozen_process(delayed_stop=True)
 
     def test_exhausted_retries_keep_failure_status_and_reports(self):
         result = self.run_flow('fail')

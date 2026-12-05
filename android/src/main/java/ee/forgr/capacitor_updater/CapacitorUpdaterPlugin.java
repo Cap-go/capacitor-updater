@@ -295,6 +295,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
     // Armed before staging or reload. The next document stamps this generation into notifyAppReady.
     private final Object readyGuardLock = new Object();
     private volatile int readyGeneration = 0;
+    // The highest readiness generation ever handed to a document. Restoring an older page's guard
+    // rewinds readyGeneration, never this, so a generation another document received is not reused
+    // (its late notifyAppReady would otherwise match a newer page's guard).
+    private int lastIssuedReadyGeneration = 0;
     private volatile boolean readyGuardArmed = false;
     // The reload whose arm set readyGeneration (READY_GUARD_NOT_A_RELOAD for other arms, 0 once restored to
     // the live page). A loading reload takes readiness back from an older reload that armed after it.
@@ -1557,7 +1561,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 if (!this.ownsBackgroundReadiness(downloadContext, readyState)) {
                     return;
                 }
-                final BundleInfo readyBundle = readyState.pageReplaced ? this.implementation.getCurrentBundle() : current;
+                // A null bundle (a superseded install's completion) names the bundle current once the wait
+                // ends, that is the one the page that acknowledged it loaded.
+                final BundleInfo readyBundle =
+                    readyState.pageReplaced || current == null ? this.implementation.getCurrentBundle() : current;
                 final JSObject ret = new JSObject();
                 ret.put("bundle", InternalUtils.mapToJSObject(readyBundle.toJSONMap()));
                 ret.put("status", msg);
@@ -3324,7 +3331,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 // completion still runs, without failure stats or events: it waits for the newer page's
                 // readiness, then reports the bundle actually loaded and hides the splash.
                 logger.info("Direct update superseded by a newer reload: " + latest.getVersionName());
-                sendReadyToJs(this.implementation.getCurrentBundle(), "Direct update superseded by a newer reload", false, downloadContext);
+                sendReadyToJs(null, "Direct update superseded by a newer reload", false, downloadContext);
             } else {
                 final boolean queued =
                     !CapacitorUpdaterPlugin.reloadFailedDueToAppReadyTimeout.get() &&
@@ -6061,7 +6068,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private int armReadyGuard() {
         synchronized (this.readyGuardLock) {
             this.captureInitialReadyPage();
-            this.readyGeneration = this.readyGeneration + 1;
+            this.lastIssuedReadyGeneration = Math.max(this.lastIssuedReadyGeneration, this.readyGeneration) + 1;
+            this.readyGeneration = this.lastIssuedReadyGeneration;
             this.readyGuardArmed = true;
             this.readyGuardReloadOwner = READY_GUARD_NOT_A_RELOAD;
             return this.readyGeneration;
@@ -6675,7 +6683,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 this.endBackGroundTaskWithNotif(
                     "Update superseded by a newer reload",
                     bundle.getVersionName(),
-                    this.implementation.getCurrentBundle(),
+                    // Read when appReady is emitted: the bundle of the page whose readiness ended the wait.
+                    null,
                     false,
                     true,
                     "download_fail",

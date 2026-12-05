@@ -279,6 +279,9 @@ public class PageTransitionEventGateTest {
         // Now in the timed wait on the second load's page start, its own deadline long gone.
         awaitThreadState(task, Thread.State.TIMED_WAITING);
         clock.advance(TimeUnit.MILLISECONDS.toNanos(5 * SHORT_MS));
+        // It checks again with its own deadline long gone, and waits again for the second page.
+        wakeWithoutChangeAndAwaitRecheck(task, Thread.State.TIMED_WAITING);
+        assertTrue(gate.isLoadOnItsWay());
         assertEquals("it waits for the second page", Thread.State.TIMED_WAITING, task.getState());
         pageStartsAndItsCleanupRuns();
         joinOrFail(task);
@@ -903,6 +906,11 @@ public class PageTransitionEventGateTest {
      * again only once it re-ran its loop.
      */
     private void wakeWithoutChangeAndAwaitRecheck(final Thread task) throws Exception {
+        wakeWithoutChangeAndAwaitRecheck(task, Thread.State.WAITING);
+    }
+
+    /** As above, for a task that goes back to {@code waitState} (WAITING or TIMED_WAITING). */
+    private void wakeWithoutChangeAndAwaitRecheck(final Thread task, final Thread.State waitState) throws Exception {
         final java.lang.reflect.Field field = PageTransitionEventGate.class.getDeclaredField("lock");
         field.setAccessible(true);
         final Object lock = field.get(gate);
@@ -910,7 +918,7 @@ public class PageTransitionEventGateTest {
             lock.notifyAll();
             awaitThreadState(task, Thread.State.BLOCKED);
         }
-        awaitThreadState(task, Thread.State.WAITING);
+        awaitThreadState(task, waitState);
     }
 
     private static void awaitThreadState(final Thread thread, final Thread.State state) {

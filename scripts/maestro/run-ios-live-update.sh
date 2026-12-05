@@ -229,13 +229,32 @@ MAESTRO_JOB_PID=""
 MAESTRO_JOB_LAUNCHING=0
 PENDING_STOP_SIGNAL=""
 
+# Waits (at most about 1 s) until a process is stopped, or gone: kill returns before a signal sent to
+# another process takes effect.
+wait_until_stopped() {
+  local pid="$1"
+  local tries=0
+  local state=""
+  while [[ $tries -lt 50 ]]; do
+    state="$(ps -o stat= -p "$pid" 2>/dev/null || true)"
+    if [[ -z "$state" || "$state" == *T* ]]; then
+      return 0
+    fi
+    sleep 0.02
+    tries=$((tries + 1))
+  done
+  return 0
+}
+
 # Sends TERM to a process and all its descendants, deepest first.
-# Each process is frozen before its children are listed, so it cannot start one (such as Maestro,
-# from the Python launcher) that the listing misses; it then gets TERM and resumes to act on it.
+# Each process is frozen, and seen stopped, before its children are listed, so it cannot start one
+# (such as Maestro, from the Python launcher) that the listing misses; it then gets TERM and resumes
+# to act on it.
 kill_process_tree() {
   local pid="$1"
   local child=""
   kill -STOP "$pid" 2>/dev/null || true
+  wait_until_stopped "$pid"
   for child in $(pgrep -P "$pid" 2>/dev/null); do
     kill_process_tree "$child"
   done
@@ -665,8 +684,6 @@ run_flow() {
   done
 
   mkdir -p "$flow_results_root"
-  trap 'stop_flow_on_signal INT' INT
-  trap 'stop_flow_on_signal TERM' TERM
   while [[ $attempt -le $MAESTRO_TEST_RETRIES ]]; do
     # Keep earlier failures even when a retry or an outer edge-case attempt is cancelled.
     flow_results_dir="$(mktemp -d "$flow_results_root/attempt-${attempt}.XXXXXX")"
@@ -681,7 +698,11 @@ run_flow() {
     fi
 
     set +e
-    # A background job, so INT/TERM run the handler while Maestro still runs.
+    # A background job, so INT/TERM run the handler while Maestro still runs. The handlers are only
+    # installed for this Maestro attempt: during retry setup (boot, reinstall), a signal ends the
+    # script as before instead of waiting for a foreground command to finish.
+    trap 'stop_flow_on_signal INT' INT
+    trap 'stop_flow_on_signal TERM' TERM
     MAESTRO_JOB_LAUNCHING=1
     (
       if ((${#maestro_args[@]} > 0)); then
@@ -717,6 +738,7 @@ run_flow() {
     track_maestro_job "$!"
     wait "$MAESTRO_JOB_PID"
     status=$?
+    trap - INT TERM
     MAESTRO_JOB_PID=""
     set -e
     report_maestro_startup "$flow_results_dir/debug/maestro.log"
