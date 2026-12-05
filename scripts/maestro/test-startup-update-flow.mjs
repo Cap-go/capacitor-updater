@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import process from 'node:process';
@@ -72,8 +74,11 @@ function exercise(
     webSessionToken = null,
     retryHelperSkipsLaunchStop = false,
     releaseOffers = 0,
+    unansweredUpdateChecks = 0,
     copySelector = null,
     wrapSummary = true,
+    copyText = (element) => element,
+    sessionLast = false,
   } = {},
 ) {
   const env = environments.get(scenario);
@@ -107,7 +112,14 @@ function exercise(
   /** The e2e summary as the example app renders it; on iOS the WebView text keeps the line wrap after the label. */
   function screen() {
     const separator = wrapSummary ? '\n' : ' ';
-    return `${states[state]} | Web session:${separator}${webSessionToken ?? String(webSession).padStart(32, '0')} | Last error: none`;
+    const session = `Web session:${separator}${webSessionToken ?? String(webSession).padStart(32, '0')}`;
+    // The app renders more fields than these states pin; pad to its real length so the copy limit applies.
+    const events = 'Smoke sequence: idle | Action marker: none | M:none';
+    const tail = 'Download event: none | Update failed event: none | Failed update: none';
+    const fields = sessionLast
+      ? [events, states[state], tail, session, 'Last error: none']
+      : [session, events, states[state], tail, 'Last error: none'];
+    return fields.join(' | ');
   }
   function startNewProcess() {
     webSession += 1;
@@ -165,15 +177,6 @@ function exercise(
       if (!state.startsWith('applied')) state = afterRetry;
     }
   }
-  /** Interpret the one supported form instead of executing flow text: output.<name> = /<regex>/.exec(...)[1]. */
-  function evalScript(value) {
-    const parts = /^\$\{output\.(\w+) = \/(.+)\/\.exec\(maestro\.copiedText\)\[1\]\}$/.exec(value);
-    assert.ok(parts, `Unsupported evalScript: ${value}`);
-    const match = new RegExp(parts[2]).exec(copiedText);
-    // Maestro's script fails on a null match, which fails the flow.
-    assert.ok(match, `Unmatched state: ${state} (evalScript found no match)`);
-    output[parts[1]] = match[1];
-  }
   /** Run the real host-side script under Node against a fake server that reports releaseOffers. */
   function runScript(value, file) {
     const scriptEnv = Object.fromEntries(
@@ -185,24 +188,42 @@ function exercise(
         }),
       ]),
     );
-    const stateUrl = `${env.HOST_SERVER_URL}/api/control/state?scenario=${scenario}`;
-    const responses = { [stateUrl]: { status: 200, body: JSON.stringify({ debug: { releaseOffers } }) } };
+    const scriptPath = fileURLToPath(new URL(value.file, file));
+    const scriptText = readFileSync(scriptPath, 'utf8');
+    const settleAttempts = Number(/const SETTLE_ATTEMPTS = (\d+);/.exec(scriptText)?.[1] ?? 0);
+    const settleMs = Number(/const SETTLE_MS = (\d+);/.exec(scriptText)?.[1] ?? 0);
+    // The server may hold each state read up to settleReleaseOffersMs: count the worst case in the wait budget.
+    waitBudgetMs += settleAttempts * settleMs;
+    const stateUrl = `${env.HOST_SERVER_URL}/api/control/state?scenario=${scenario}&settleReleaseOffersMs=${settleMs}`;
+    const responses = {
+      [stateUrl]: { status: 200, body: JSON.stringify({ debug: { releaseOffers, unansweredUpdateChecks } }) },
+    };
+    const outputDir = mkdtempSync(join(tmpdir(), 'maestro-script-output-'));
+    const outputFile = join(outputDir, 'output.json');
     const result = spawnSync(
       nodeExecutable,
-      ['--import', scriptHost, fileURLToPath(new URL(value.file, file))],
+      ['--import', scriptHost, scriptPath],
       {
         encoding: 'utf8',
         env: {
           ...process.env,
           MAESTRO_SCRIPT_ENV: JSON.stringify(scriptEnv),
           FAKE_HTTP_RESPONSES: JSON.stringify(responses),
+          MAESTRO_COPIED_TEXT: copiedText,
+          MAESTRO_OUTPUT_FILE: outputFile,
         },
         timeout: 5000,
       },
     );
     // Maestro fails the flow when the script throws.
     if (value.file.endsWith('assert-update-check-failed.js')) assert.equal(coldLaunches, 0, 'The guard must run before the retry launches');
-    assert.equal(result.status, 0, `runScript ${value.file} failed: ${result.stderr}`);
+    try {
+      assert.equal(result.status, 0, `runScript ${value.file} failed: ${result.stderr}`);
+      // Values the script stores on output are visible to later commands, like in Maestro.
+      Object.assign(output, JSON.parse(readFileSync(outputFile, 'utf8')));
+    } finally {
+      rmSync(outputDir, { recursive: true, force: true });
+    }
   }
   function pressHome(value) {
     assert.equal(value, 'Home');
@@ -230,11 +251,9 @@ function exercise(
           // Maestro copies the text of the element that matched, and fails the step when none matches.
           const element = matchingElement(copySelector ?? value.text);
           assert.ok(element !== undefined, `Unmatched state: ${state} (copyTextFrom found no element)`);
-          copiedText = element;
+          // Maestro's iOS copyTextFrom keeps only the first 512 characters of the element text (seen on CI).
+          copiedText = copyText(element).slice(0, 512);
         }
-        break;
-      case 'evalScript':
-        evalScript(value);
         break;
       case 'runScript':
         runScript(value, file);
@@ -244,7 +263,7 @@ function exercise(
         break;
       case 'extendedWaitUntil':
         waitBudgetMs += Number(value.timeout);
-        assert.ok(visible(value.visible ?? value), `Unmatched state: ${state}`);
+        assert.ok(visible(value.visible ?? value), `Unmatched state: ${state} (waited for ${value.visible ?? value})`);
         break;
       case 'assertNotVisible':
         assert.ok(!visible(value), `Unexpected match in state: ${state}`);
@@ -282,17 +301,42 @@ for (const scenario of environments.keys()) {
   });
   assert.deepEqual(exercise(scenario, 'failed', 'queued'), { state: 'applied', coldLaunches: 2, resumes: 1, backgrounds: 1 });
   assert.deepEqual(exercise(scenario, 'failed', 'applied'), { state: 'applied', coldLaunches: 2, resumes: 0, backgrounds: 0 });
-  // Without sessionStorage the app shows a constant fallback; the text selector only matches a 32-hex token, so the flow fails.
+  // The copy may drop the whitespace at the wrap after the label (seen on CI) or end right after the token.
+  for (const copyText of [
+    (element) => element.replace(/Web session:\s+/, 'Web session:'),
+    (element) => element.replace(/ \| Last error: none$/, ''),
+  ]) {
+    assert.deepEqual(exercise(scenario, 'queued', 'failed', 'applied', { copyText }), {
+      state: 'applied',
+      coldLaunches: 1,
+      resumes: 1,
+      backgrounds: 1,
+    });
+  }
+  // Without sessionStorage the app shows a constant fallback; the flow waits for a 32-hex token and fails when none shows.
   assert.throws(
     () => exercise(scenario, 'queued', 'failed', 'applied', { webSessionToken: 'unavailable' }),
-    /copyTextFrom found no element/,
+    /Unmatched state: queued \(waited for .*Web session: \[a-f0-9\]\{32\}/,
   );
-  assert.throws(() => exercise(scenario, 'applied', 'failed', 'applied', { webSessionToken: 'unavailable' }), /copyTextFrom found no element/);
+  assert.throws(
+    () => exercise(scenario, 'applied', 'failed', 'applied', { webSessionToken: 'unavailable' }),
+    /Unmatched state: applied \(waited for .*Web session: \[a-f0-9\]\{32\}/,
+  );
+  // A session token rendered after the first 512 characters is cut from the copy: the flow fails clearly.
+  assert.throws(
+    () => exercise(scenario, 'queued', 'failed', 'applied', { sessionLast: true }),
+    /No 32-character web session token after "Web session:" in the copied text/,
+  );
+  // A copy without a token fails with the copied text instead of a null regex match.
+  assert.throws(
+    () => exercise(scenario, 'queued', 'failed', 'applied', { copyText: () => 'Web session: unavailable' }),
+    /No 32-character web session token after "Web session:" in the copied text: "Web session: unavailable"/,
+  );
   // Maestro copies the matched element: selecting the title copies no session token, while the summary selector
   // in the flow (the control above) does.
   assert.throws(
     () => exercise(scenario, 'applied', 'failed', 'applied', { copySelector: '@capgo/capacitor-updater' }),
-    /evalScript found no match/,
+    /No 32-character web session token .*@capgo\/capacitor-updater/,
   );
   // A token that survives a real termination would make the resume check meaningless; the control step catches it.
   assert.throws(
@@ -310,6 +354,16 @@ for (const scenario of environments.keys()) {
   // screen; the server already offered it, so the flow must fail instead of retrying until a later launch works.
   assert.throws(() => exercise(scenario, 'failed', 'applied', 'applied', { releaseOffers: 1 }), /update check succeeded/);
   assert.throws(() => exercise(scenario, 'failed', 'queued', 'applied', { releaseOffers: 2 }), /update check succeeded/);
+  // An offer the device never read (its check timed out, so it reported update_check_error timeout_error)
+  // still allows the retry; a second offer it did not report as unanswered does not.
+  assert.deepEqual(
+    exercise(scenario, 'failed', 'applied', 'applied', { releaseOffers: 1, unansweredUpdateChecks: 1 }),
+    { state: 'applied', coldLaunches: 2, resumes: 0, backgrounds: 0 },
+  );
+  assert.throws(
+    () => exercise(scenario, 'failed', 'applied', 'applied', { releaseOffers: 2, unansweredUpdateChecks: 1 }),
+    /update check succeeded \(2 release offers, 1 reported unanswered/,
+  );
   // Offers after a successful first launch do not matter: the retry branch never runs.
   assert.deepEqual(exercise(scenario, 'applied', 'failed', 'applied', { releaseOffers: 1 }), {
     state: 'applied',
