@@ -86,8 +86,13 @@ function createScenarioDebugState() {
       update: 0,
     },
     manifestFiles: [],
-    // Update responses that offered a release; the iOS startup flow retries only while this is zero.
+    // Update responses that offered a release; the iOS startup flow retries only while every offer is
+    // matched by an update check that the device itself reports as unanswered (below).
     releaseOffers: 0,
+    // update_check_error stats whose error says the device got no response (timeout_error, response_error).
+    // The server builds and counts an offer before the device reads it; on slow CI runners the device can
+    // still time out on that request, and then it never saw the release.
+    unansweredUpdateChecks: 0,
     statsActionCounts: {},
     statsActions: [],
     updateFaults: 0,
@@ -183,9 +188,25 @@ async function readJsonPayload(request) {
 let requestArrivalCounter = 0;
 const requestArrivals = new WeakMap();
 const releaseOfferClearedAt = new Map();
+const releaseOfferClearedAtMs = new Map();
+// Errors the plugins report on update_check_error when no response reached them.
+const unansweredUpdateCheckErrors = new Set(['timeout_error', 'response_error']);
+const maxReleaseOfferSettleMs = 30000;
 
 function startReleaseOfferGeneration(scenarioId) {
   releaseOfferClearedAt.set(scenarioId, requestArrivalCounter);
+  releaseOfferClearedAtMs.set(scenarioId, Date.now());
+}
+
+/** A device-reported unanswered check counts only if the device recorded it after the last clear. */
+function isUnansweredUpdateCheckSinceClear(event, scenarioId) {
+  const timestamp = Number(event?.timestamp);
+  return (
+    event?.action === 'update_check_error' &&
+    unansweredUpdateCheckErrors.has(event.metadata?.error) &&
+    Number.isFinite(timestamp) &&
+    timestamp >= (releaseOfferClearedAtMs.get(scenarioId) ?? 0)
+  );
 }
 
 function arrivedAfterReleaseOfferClear(request, scenarioId) {
@@ -361,15 +382,28 @@ function handleControlClearReleaseOffers(requestUrl) {
   const debugState = scenarioDebugState.get(scenario.id);
   if (debugState) {
     debugState.releaseOffers = 0;
+    debugState.unansweredUpdateChecks = 0;
   }
   return jsonResponse(getScenarioStatePayload(scenario));
 }
 
-function handleControlState(requestUrl) {
+async function handleControlState(requestUrl) {
   const scenario = getScenarioFromRequest(requestUrl);
 
   if (scenario instanceof Response) {
     return scenario;
+  }
+
+  // settleReleaseOffersMs waits (bounded) until the device has reported every counted offer as unanswered,
+  // because its update_check_error stats can arrive after the screen already shows the failed check.
+  const settleMs = Math.min(Math.max(Number(requestUrl.searchParams.get('settleReleaseOffersMs')) || 0, 0), maxReleaseOfferSettleMs);
+  const settleDeadline = Date.now() + settleMs;
+  const pendingOffers = () => {
+    const state = scenarioDebugState.get(scenario.id);
+    return state ? state.releaseOffers - state.unansweredUpdateChecks : 0;
+  };
+  while (pendingOffers() > 0 && Date.now() < settleDeadline) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
   }
 
   const debugState = scenarioDebugState.get(scenario.id) ?? createScenarioDebugState();
@@ -809,6 +843,10 @@ async function handleStats(request, requestUrl) {
         status_code: event.metadata?.status_code,
       };
       console.log(`[fake-capgo] scenario=${scenario.id} update_check_error=${JSON.stringify(details)}`);
+      const debugState = scenarioDebugState.get(scenario.id);
+      if (debugState && isUnansweredUpdateCheckSinceClear(event, scenario.id)) {
+        debugState.unansweredUpdateChecks += 1;
+      }
     }
   }
   rememberRequest(scenario.id, 'stats', requestUrl, payload);
@@ -1023,6 +1061,13 @@ const server = http.createServer(async (req, res) => {
     // Keep only URL-safe characters so a request cannot forge log lines.
     const safeUrl = req.url.replace(/[^\w/?=&.-]/g, '_');
     console.log(`[fake-capgo] update request arrived #${arrival} ${safeUrl}`);
+    // Timing evidence for slow update checks: when the response left this server, relative to arrival.
+    const arrivedAt = Date.now();
+    res.on('finish', () => {
+      console.log(
+        `[fake-capgo] update response #${arrival} sent at ${new Date().toISOString()} after ${Date.now() - arrivedAt} ms`,
+      );
+    });
   }
 
   try {
