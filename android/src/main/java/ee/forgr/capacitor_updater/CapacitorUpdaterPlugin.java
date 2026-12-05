@@ -407,9 +407,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
         final Runnable customRestoreState;
         final boolean rollbackOnReadinessTimeout;
         final boolean requirePageStartWithoutStatsListener;
-        boolean failed = false;
+        volatile boolean failed = false;
         boolean committed = false;
-        boolean rollbackPendingOnNextFailure = false;
+        volatile boolean rollbackPendingOnNextFailure = false;
         int pendingRollbackDispatchedGeneration = -1;
         volatile boolean dispatched = false;
         volatile int dispatchedGeneration = -1;
@@ -4350,6 +4350,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
                         capturedStageOwner.dispatchedGeneration = generation;
                         if (!isRecoveryDispatch) {
                             capturedStageOwner.lastUserDispatchedGeneration = generation;
+                            // A newer user dispatch supersedes any prior failure or deferred timeout deadline on
+                            // this stage, so a later failing stage must not unwind past this live navigation.
+                            capturedStageOwner.failed = false;
+                            capturedStageOwner.rollbackPendingOnNextFailure = false;
                         }
                         capturedStageOwner.dispatchedByRecovery = isRecoveryDispatch;
                         capturedStageOwner.navigationCommitted = guardArmed || !nextLiveReadyPage.awaitingPageStart;
@@ -4477,13 +4481,17 @@ public class CapacitorUpdaterPlugin extends Plugin {
             }
             return;
         }
+        final String currentBundlePath = this.implementation == null ? null : this.implementation.getCurrentBundlePath();
         final boolean newerReloadNavigated;
         final int targetGeneration;
         synchronized (this.readyGuardLock) {
             newerReloadNavigated =
                 this.lastNavigatedStagingSequence == expectedStagingSequence &&
                 this.lastNavigatedDispatchGeneration > recoveryDispatchGeneration;
-            targetGeneration = this.liveReadyPage != null ? this.liveReadyPage.generation : this.readyGeneration;
+            final ReadyPageState livePage = this.liveReadyPage;
+            final boolean livePageIsSelected =
+                livePage != null && currentBundlePath != null && livePage.bundlePath.equals(currentBundlePath);
+            targetGeneration = livePageIsSelected ? livePage.generation : this.readyGeneration;
         }
         if (newerReloadNavigated) {
             if (this.pendingRecoveryReadinessCheckSequence == expectedStagingSequence) {
@@ -6883,6 +6891,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
             return false;
         }
         final long rollbackSequence;
+        final Integer ownGen = this.lastReloadReadyGeneration.get();
+        final int callerDispatchedGen = ownGen != null ? ownGen.intValue() : -1;
         synchronized (this) {
             if (transition.committed) {
                 // A replacement document already acknowledged this same stage via notifyAppReady().
@@ -6890,10 +6900,12 @@ public class CapacitorUpdaterPlugin extends Plugin {
             }
             synchronized (this.bundleDispatchLock) {
                 final boolean canUnwind;
-                final boolean ownedByHealthyUserDispatch;
+                final boolean ownedByDifferentHealthyUserDispatch;
                 synchronized (this.readyGuardLock) {
-                    ownedByHealthyUserDispatch =
-                        transition.lastUserDispatchedGeneration >= 0 && !this.isExpiredRollbackMatchingLastUserDispatchLocked(transition);
+                    ownedByDifferentHealthyUserDispatch =
+                        transition.lastUserDispatchedGeneration >= 0 &&
+                        transition.lastUserDispatchedGeneration != callerDispatchedGen &&
+                        !this.isExpiredRollbackMatchingLastUserDispatchLocked(transition);
                     canUnwind =
                         this.activeStagedTransition == transition &&
                         (retiredByDifferentStage ||
@@ -6907,9 +6919,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     // and no newer wait owns the stage.
                     rollbackSequence = this.unwindStagedTransitionLocked(transition);
                 } else {
-                    // Only mark failed if no healthy same-stage user dispatch owns this stage; otherwise a later
-                    // failing stage must restore this stage instead of unwinding past it.
-                    if (!ownedByHealthyUserDispatch) {
+                    // Only preserve this stage when a different healthy same-stage user dispatch owns it; the retired
+                    // caller's own unacknowledged dispatch must still mark the stage failed so a failing newer stage unwinds past it.
+                    if (!ownedByDifferentHealthyUserDispatch) {
                         transition.failed = true;
                     }
                     return false;
@@ -7650,13 +7662,29 @@ public class CapacitorUpdaterPlugin extends Plugin {
     }
 
     private void checkAppReady(final long waitTimeMs) {
-        final BundleInfo current = this.implementation == null ? null : this.implementation.getCurrentBundle();
-        final String bundleId = current == null ? null : current.getId();
-        this.checkAppReadyForPage(waitTimeMs, bundleId, this.readyGeneration);
+        synchronized (this) {
+            final BundleInfo current = this.implementation == null ? null : this.implementation.getCurrentBundle();
+            final String bundleId = current == null ? null : current.getId();
+            final int generation;
+            synchronized (this.readyGuardLock) {
+                generation = this.readyGeneration;
+            }
+            this.checkAppReadyForPage(waitTimeMs, bundleId, generation);
+        }
     }
 
-    private void checkAppReadyForPage(final long waitTimeMs, final String bundleId, final int generation) {
+    private synchronized void checkAppReadyForPage(final long waitTimeMs, final String bundleId, final int generation) {
         try {
+            final BundleInfo current = this.implementation == null ? null : this.implementation.getCurrentBundle();
+            final String currentId = current == null ? null : current.getId();
+            final int currentGeneration;
+            synchronized (this.readyGuardLock) {
+                currentGeneration = this.readyGeneration;
+            }
+            if (!java.util.Objects.equals(currentId, bundleId) || currentGeneration != generation) {
+                logger.info("Skipping stale notifyAppReady watchdog registration");
+                return;
+            }
             final Thread currentThread = Thread.currentThread();
             final Thread existingCheck = this.appReadyCheck;
             if (this.shouldInterruptAppReadyCheck(existingCheck, currentThread)) {

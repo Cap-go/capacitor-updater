@@ -4062,6 +4062,108 @@ public class AndroidPluginHardeningTest {
                     "public",
                     store.get("serverBasePath")
                 );
+
+                // Case 1f (Thread 2): set("builtin") dispatches gen1f without readiness, then set(B) stages on top and
+                // retires set("builtin")'s wait -> handleSupersededStagedTransition MUST mark builtin failed (not count
+                // the retired wait's own dispatch as healthy), so when set(B) fails, rollback unwinds all the way to live-l!
+                setField(plugin, "activeStagedTransition", null);
+                store.put("serverBasePath", "versions/live-l");
+                final Object builtinTransition1f = stageTracked.invoke(
+                    plugin,
+                    true,
+                    (java.util.function.BooleanSupplier) () -> {
+                        updater.prepareResetStateForTransition();
+                        return true;
+                    }
+                );
+                assertNotNull(builtinTransition1f);
+                assertEquals(true, applyMethod.invoke(plugin));
+                final int gen1f = (Integer) getField(plugin, "readyGeneration");
+
+                final Object laterSetB1f = stageTracked.invoke(
+                    plugin,
+                    false,
+                    (java.util.function.BooleanSupplier) () -> {
+                        store.put("serverBasePath", "versions/set-b1f");
+                        return true;
+                    }
+                );
+                assertNotNull(laterSetB1f);
+                final Method handleSupersededMethod = CapacitorUpdaterPlugin.class.getDeclaredMethod(
+                    "handleSupersededStagedTransition",
+                    transitionClass,
+                    boolean.class
+                );
+                handleSupersededMethod.setAccessible(true);
+                lastReloadGen.set(gen1f);
+                try {
+                    assertEquals(false, handleSupersededMethod.invoke(plugin, builtinTransition1f, true));
+                } finally {
+                    lastReloadGen.remove();
+                }
+                assertEquals(
+                    "Retired builtin wait's own unacknowledged dispatch must mark builtinTransition1f failed",
+                    Boolean.TRUE,
+                    getField(builtinTransition1f, "failed")
+                );
+                assertEquals(true, failTransition.invoke(plugin, laterSetB1f));
+                assertEquals(
+                    "Failing set(B) after retired unacknowledged builtin must unwind all the way to versions/live-l",
+                    "versions/live-l",
+                    store.get("serverBasePath")
+                );
+
+                // Case 1g (Thread 3): Foreground builtin wait expires while background reload B is registered (setting
+                // failed = true), then B actually navigates (clearing failed) -> a later failing set(C) must restore
+                // "public" (preserving B!), NOT unwind past builtin to versions/live-l!
+                final Object builtinTransition1g = stageTracked.invoke(
+                    plugin,
+                    true,
+                    (java.util.function.BooleanSupplier) () -> {
+                        updater.prepareResetStateForTransition();
+                        return true;
+                    }
+                );
+                assertNotNull(builtinTransition1g);
+                assertEquals(true, applyMethod.invoke(plugin));
+                final int genA1g = (Integer) getField(plugin, "readyGeneration");
+
+                // Hold an in-flight dispatch count so A's timeout defers and marks failed = true.
+                setField(plugin, "inFlightDispatchesForSequence", 1);
+                assertEquals(false, failTimedOut.invoke(plugin, builtinTransition1g, genA1g));
+                assertEquals(Boolean.TRUE, getField(builtinTransition1g, "failed"));
+                setField(plugin, "inFlightDispatchesForSequence", 0);
+
+                // Now newer user reload B navigates on builtinTransition1g -> must clear stale failed flag!
+                assertEquals(true, applyMethod.invoke(plugin));
+                assertEquals(
+                    "Newer user dispatch on same stage must clear stale failed flag",
+                    Boolean.FALSE,
+                    getField(builtinTransition1g, "failed")
+                );
+                assertEquals(
+                    "Newer user dispatch on same stage must clear stale rollbackPendingOnNextFailure",
+                    Boolean.FALSE,
+                    getField(builtinTransition1g, "rollbackPendingOnNextFailure")
+                );
+
+                // A later set(C) failing must restore "public" (B's live navigation), NOT versions/live-l!
+                final Object laterSetC1g = stageTracked.invoke(
+                    plugin,
+                    false,
+                    (java.util.function.BooleanSupplier) () -> {
+                        store.put("serverBasePath", "versions/later-c1g");
+                        return true;
+                    }
+                );
+                assertNotNull(laterSetC1g);
+                assertEquals(true, failTransition.invoke(plugin, laterSetC1g));
+                assertEquals(
+                    "Failing set(C) after superseded deferred timeout must restore builtin reload B, not versions/live-l",
+                    "public",
+                    store.get("serverBasePath")
+                );
+
                 // Reset back to versions/live-l for Case 2.
                 setField(plugin, "activeStagedTransition", null);
                 store.put("serverBasePath", "versions/live-l");
@@ -4469,6 +4571,7 @@ public class AndroidPluginHardeningTest {
 
             final AtomicInteger checkAppReadyCalls = new AtomicInteger(0);
             final AtomicInteger lastWatchdogGeneration = new AtomicInteger(-1);
+            final AtomicReference<String> lastWatchdogBundleId = new AtomicReference<>();
             final CapacitorUpdaterPlugin plugin = new CapacitorUpdaterPlugin() {
                 @Override
                 public Thread startNewThread(final Runnable function) {
@@ -4476,8 +4579,9 @@ public class AndroidPluginHardeningTest {
                         checkAppReadyCalls.incrementAndGet();
                         try {
                             lastWatchdogGeneration.set((Integer) getField(function, "generation"));
+                            lastWatchdogBundleId.set((String) getField(function, "bundleId"));
                         } catch (Exception e) {
-                            throw new AssertionError("Could not read DeferredNotifyAppReadyCheck.generation", e);
+                            throw new AssertionError("Could not read DeferredNotifyAppReadyCheck fields", e);
                         }
                     }
                     return new Thread(() -> {});
@@ -4688,6 +4792,67 @@ public class AndroidPluginHardeningTest {
             recoveryThreadC.join(5000);
             assertNull("Recovery thread C threw unexpectedly: " + errRC.get(), errRC.get());
             assertEquals("Ordering C: draining superseded R must NOT start a duplicate watchdog", 1, checkAppReadyCalls.get());
+
+            // Ordering D (Threads 1 & 5): Displayed page is builtin ("public") while recovery restores downloaded
+            // bundle "versions/v2" and recovery's webView.post() is rejected -> liveReadyPage.bundlePath != selected
+            // path, so restoreUndispatchedReadyGuard leaves readyGeneration at the recovery generation and the
+            // watchdog MUST bind to that recovery generation + restored bundle ID (NOT builtin's liveReadyPage gen)!
+            checkAppReadyCalls.set(0);
+            lastWatchdogGeneration.set(-1);
+            lastWatchdogBundleId.set(null);
+            store.put("serverBasePath", "public");
+            when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
+                ((Runnable) inv.getArgument(0)).run();
+                return true;
+            });
+            assertEquals(true, applyMethod.invoke(plugin));
+            final int builtinDisplayedGeneration = (Integer) getField(plugin, "readyGeneration");
+
+            // Restore downloaded bundle versions/v2 while builtin remains displayed, and reject recovery's post.
+            store.put("serverBasePath", "versions/v2");
+            final String expectedRestoredBundleId = updater.getCurrentBundle().getId();
+            when(webView.post(any(Runnable.class))).thenReturn(false);
+            final long seqD = (Long) getField(plugin, "bundleStagingSequence");
+            runRecoveryMethod.invoke(plugin, seqD);
+            final int recoveryOwnedGeneration = (Integer) getField(plugin, "readyGeneration");
+            assertTrue(
+                "Rejected recovery with different displayed path must keep its own higher readyGeneration",
+                recoveryOwnedGeneration > builtinDisplayedGeneration
+            );
+            assertEquals("Ordering D: rejected different-path recovery must install watchdog once", 1, checkAppReadyCalls.get());
+            assertEquals(
+                "Ordering D: watchdog must bind to recovery's readyGeneration rather than builtin's displayed generation",
+                recoveryOwnedGeneration,
+                lastWatchdogGeneration.get()
+            );
+            assertEquals(
+                "Ordering D: watchdog bundleId must match the restored bundle",
+                expectedRestoredBundleId,
+                lastWatchdogBundleId.get()
+            );
+            assertEquals("Ordering D: selected bundle path must remain versions/v2", "versions/v2", updater.getCurrentBundlePath());
+
+            // Ordering E (Thread 4): Stale checkAppReadyForPage registrations (wrong generation or wrong bundleId)
+            // must be rejected BEFORE interrupting the current watchdog thread!
+            final Thread existingWatchdog = mock(Thread.class);
+            setField(plugin, "appReadyCheck", existingWatchdog);
+            checkAppReadyCalls.set(0);
+            final Method checkAppReadyForPageMethod = CapacitorUpdaterPlugin.class.getDeclaredMethod(
+                "checkAppReadyForPage",
+                long.class,
+                String.class,
+                int.class
+            );
+            checkAppReadyForPageMethod.setAccessible(true);
+            checkAppReadyForPageMethod.invoke(plugin, 5000L, expectedRestoredBundleId, builtinDisplayedGeneration);
+            checkAppReadyForPageMethod.invoke(plugin, 5000L, "other-bundle-id", recoveryOwnedGeneration);
+            assertEquals("Stale watchdog registrations must not start new watchdogs", 0, checkAppReadyCalls.get());
+            verify(existingWatchdog, never()).interrupt();
+            assertEquals(
+                "Stale registrations must leave current appReadyCheck intact",
+                existingWatchdog,
+                getField(plugin, "appReadyCheck")
+            );
         }
     }
 }
