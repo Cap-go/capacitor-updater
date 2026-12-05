@@ -5,10 +5,82 @@ final class NativeUpdatePromptCoordinator {
     static let lastNativeVersionDefaultsKey = "CapacitorUpdater.nativeUpdatePromptLastNativeVersion"
     static let lastShownMsDefaultsKey = "CapacitorUpdater.nativeUpdatePromptLastShownMs"
 
+    private static let stateLock = NSLock()
     private static var sessionShownNativeVersions = Set<String>()
+    private static var activePresentationToken: UUID?
+    private static var isAwaitingPresentation = false
+    private static weak var activeAlertController: UIAlertController?
+
+    static var isAlertPresentedCheck: (UIAlertController) -> Bool = { alert in
+        alert.presentingViewController != nil || alert.isBeingPresented
+    }
 
     static func resetSessionStateForTesting() {
+        stateLock.lock()
         sessionShownNativeVersions.removeAll()
+        clearPresentationLocked()
+        isAlertPresentedCheck = { alert in
+            alert.presentingViewController != nil || alert.isBeingPresented
+        }
+        stateLock.unlock()
+    }
+
+    static var isPresentationReservedForTesting: Bool {
+        if Thread.isMainThread {
+            reconcileActiveAlertOnMain()
+        }
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return isPresentationActiveLocked()
+    }
+
+    private static func clearPresentationLocked(matching token: UUID? = nil) {
+        guard token == nil || activePresentationToken == token else {
+            return
+        }
+        activePresentationToken = nil
+        isAwaitingPresentation = false
+        activeAlertController = nil
+    }
+
+    private static func clearPresentationInFlight(matching token: UUID? = nil) {
+        stateLock.lock()
+        clearPresentationLocked(matching: token)
+        stateLock.unlock()
+    }
+
+    private static func reconcileActiveAlertOnMain() {
+        dispatchPrecondition(condition: .onQueue(.main))
+        stateLock.lock()
+        let token = activePresentationToken
+        let awaiting = isAwaitingPresentation
+        let alert = activeAlertController
+        stateLock.unlock()
+
+        guard let token, !awaiting else {
+            return
+        }
+        guard let alert else {
+            clearPresentationInFlight(matching: token)
+            return
+        }
+        if !isAlertPresentedCheck(alert) {
+            clearPresentationInFlight(matching: token)
+        }
+    }
+
+    private static func isPresentationActiveLocked() -> Bool {
+        guard activePresentationToken != nil else {
+            return false
+        }
+        if isAwaitingPresentation {
+            return true
+        }
+        if activeAlertController != nil {
+            return true
+        }
+        clearPresentationLocked()
+        return false
     }
 
     private let enabled: Bool
@@ -99,16 +171,49 @@ final class NativeUpdatePromptCoordinator {
         guard !nativeVersion.isEmpty else {
             return
         }
-        guard shouldShowForNativeVersion(nativeVersion) else {
+        let reserveAndSchedule: () -> Void = { [weak self] in
+            self?.reserveAndScheduleOnMain(nativeVersion: nativeVersion)
+        }
+        if Thread.isMainThread {
+            reserveAndSchedule()
+        } else {
+            DispatchQueue.main.async(execute: reserveAndSchedule)
+        }
+    }
+
+    private func reserveAndScheduleOnMain(nativeVersion: String) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        Self.reconcileActiveAlertOnMain()
+
+        let presentationToken = UUID()
+        Self.stateLock.lock()
+        let canSchedule = !Self.isPresentationActiveLocked() && shouldShowForNativeVersionLocked(nativeVersion)
+        if canSchedule {
+            Self.activePresentationToken = presentationToken
+            Self.isAwaitingPresentation = true
+            Self.activeAlertController = nil
+        }
+        Self.stateLock.unlock()
+        guard canSchedule else {
             return
         }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(600)) {
-            self.showDialog(nativeVersion: nativeVersion)
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(600)) { [weak self] in
+            guard let self else {
+                Self.clearPresentationInFlight(matching: presentationToken)
+                return
+            }
+            self.showDialog(nativeVersion: nativeVersion, presentationToken: presentationToken)
         }
     }
 
     func shouldShowForNativeVersion(_ nativeVersion: String) -> Bool {
+        Self.stateLock.lock()
+        defer { Self.stateLock.unlock() }
+        return shouldShowForNativeVersionLocked(nativeVersion)
+    }
+
+    private func shouldShowForNativeVersionLocked(_ nativeVersion: String) -> Bool {
         if Self.sessionShownNativeVersions.contains(nativeVersion) {
             return false
         }
@@ -116,7 +221,7 @@ final class NativeUpdatePromptCoordinator {
         let lastShown = UserDefaults.standard.double(forKey: Self.lastShownMsDefaultsKey)
         if nativeVersion == lastVersion, lastShown > 0 {
             let elapsed = Date().timeIntervalSince1970 - lastShown
-            if elapsed < cooldownMs {
+            if elapsed >= 0 && elapsed < cooldownMs {
                 return false
             }
         }
@@ -138,37 +243,121 @@ final class NativeUpdatePromptCoordinator {
             .contains(normalizedDevice)
     }
 
-    private func showDialog(nativeVersion: String) {
-        guard let plugin = plugin else {
-            return
-        }
-        if let topVC = UIApplication.topViewController(plugin.bridge?.viewController),
-           topVC.isKind(of: UIAlertController.self) {
-            return
-        }
+    struct DialogCopy: Equatable {
+        let title: String
+        let message: String
+        let updateButton: String
+        let laterButton: String
+    }
 
-        let dialogTitle = (title?.isEmpty == false ? title : nil) ?? "Update available"
-        let dialogMessage = (message?.isEmpty == false ? message : nil)
+    func resolvedDialogCopy() -> DialogCopy {
+        let dialogTitle = Self.trimmedNonEmpty(title) ?? "Update available"
+        let dialogMessage = Self.trimmedNonEmpty(message)
             ?? "A new version of this app is available in the store. Update now to continue receiving live updates."
-        let positive = (updateButton?.isEmpty == false ? updateButton : nil) ?? "Update"
-        let negative = (laterButton?.isEmpty == false ? laterButton : nil) ?? "Not now"
+        let positive = Self.trimmedNonEmpty(updateButton) ?? "Update"
+        let negative = Self.trimmedNonEmpty(laterButton) ?? "Not now"
+        return DialogCopy(
+            title: dialogTitle,
+            message: dialogMessage,
+            updateButton: positive,
+            laterButton: negative
+        )
+    }
 
-        let alert = UIAlertController(title: dialogTitle, message: dialogMessage, preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: negative, style: .cancel) { _ in
-            self.recordShown(nativeVersion: nativeVersion)
-        })
-        alert.addAction(UIAlertAction(title: positive, style: .default) { _ in
-            self.recordShown(nativeVersion: nativeVersion)
+    private static func trimmedNonEmpty(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private func showDialog(nativeVersion: String, presentationToken: UUID) {
+        guard shouldShowForNativeVersion(nativeVersion),
+              let plugin = plugin else {
+            Self.clearPresentationInFlight(matching: presentationToken)
+            return
+        }
+        guard let topVC = UIApplication.topViewController(plugin.bridge?.viewController),
+              !topVC.isKind(of: UIAlertController.self) else {
+            Self.clearPresentationInFlight(matching: presentationToken)
+            return
+        }
+
+        _ = presentDialog(
+            on: topVC,
+            nativeVersion: nativeVersion,
+            presentationToken: presentationToken,
+            animated: true
+        ) {
             plugin.openAppStoreFromNativeUpdatePrompt()
-        })
-
-        if let topVC = UIApplication.topViewController(plugin.bridge?.viewController) {
-            topVC.present(alert, animated: true)
         }
     }
 
+    @discardableResult
+    func presentDialogForTesting(on host: UIViewController, nativeVersion: String) -> UIAlertController? {
+        dispatchPrecondition(condition: .onQueue(.main))
+        Self.reconcileActiveAlertOnMain()
+
+        let presentationToken = UUID()
+        Self.stateLock.lock()
+        let canReserve = !Self.isPresentationActiveLocked() && shouldShowForNativeVersionLocked(nativeVersion)
+        if canReserve {
+            Self.activePresentationToken = presentationToken
+            Self.isAwaitingPresentation = true
+            Self.activeAlertController = nil
+        }
+        Self.stateLock.unlock()
+        guard canReserve else {
+            return nil
+        }
+        return presentDialog(
+            on: host,
+            nativeVersion: nativeVersion,
+            presentationToken: presentationToken,
+            animated: false,
+            onUpdate: { /* Test helper omits store redirect */ }
+        )
+    }
+
+    @discardableResult
+    private func presentDialog(
+        on host: UIViewController,
+        nativeVersion: String,
+        presentationToken: UUID,
+        animated: Bool,
+        onUpdate: @escaping () -> Void
+    ) -> UIAlertController {
+        let copy = resolvedDialogCopy()
+        let alert = UIAlertController(title: copy.title, message: copy.message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: copy.laterButton, style: .cancel) { [weak self] _ in
+            Self.clearPresentationInFlight(matching: presentationToken)
+            self?.recordShown(nativeVersion: nativeVersion)
+        })
+        alert.addAction(UIAlertAction(title: copy.updateButton, style: .default) { [weak self] _ in
+            Self.clearPresentationInFlight(matching: presentationToken)
+            self?.recordShown(nativeVersion: nativeVersion)
+            onUpdate()
+        })
+
+        Self.stateLock.lock()
+        if Self.activePresentationToken == presentationToken {
+            Self.activeAlertController = alert
+            Self.isAwaitingPresentation = false
+        }
+        Self.stateLock.unlock()
+
+        host.present(alert, animated: animated) {
+            if !Self.isAlertPresentedCheck(alert) {
+                Self.clearPresentationInFlight(matching: presentationToken)
+            }
+        }
+        return alert
+    }
+
     func recordShown(nativeVersion: String) {
+        Self.stateLock.lock()
         Self.sessionShownNativeVersions.insert(nativeVersion)
+        Self.stateLock.unlock()
         UserDefaults.standard.set(nativeVersion, forKey: Self.lastNativeVersionDefaultsKey)
         UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.lastShownMsDefaultsKey)
         UserDefaults.standard.synchronize()
