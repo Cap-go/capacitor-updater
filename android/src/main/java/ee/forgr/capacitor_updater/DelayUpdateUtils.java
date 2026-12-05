@@ -38,7 +38,18 @@ public class DelayUpdateUtils {
         FOREGROUND
     }
 
+    private SharedPreferences.Editor editPrefs() {
+        if (this.prefs != null) {
+            final SharedPreferences.Editor freshEditor = this.prefs.edit();
+            if (freshEditor != null) {
+                return freshEditor;
+            }
+        }
+        return this.editor;
+    }
+
     public void checkCancelDelay(CancelDelaySource source) {
+        final boolean synchronous = source == CancelDelaySource.KILLED;
         String delayUpdatePreferences = prefs.getString(DELAY_CONDITION_PREFERENCES, "[]");
         ArrayList<DelayCondition> delayConditionList = parseDelayConditions(delayUpdatePreferences);
         if (delayConditionList.isEmpty()) {
@@ -77,17 +88,17 @@ public class DelayUpdateUtils {
         if (useOrMode) {
             if (anyConditionMet || delayConditionListToKeep.isEmpty()) {
                 logger.info("Delay condition met in OR mode (source: " + source + "), canceling delay");
-                this.cancelDelay("checkCancelDelay");
+                this.cancelDelay("checkCancelDelay", synchronous);
             } else if (delayConditionListToKeep.size() != delayConditionList.size()) {
-                this.setMultiDelay(convertDelayConditionsToJson(delayConditionListToKeep));
+                this.setMultiDelay(convertDelayConditionsToJson(delayConditionListToKeep), synchronous);
             }
             return;
         }
 
         if (delayConditionListToKeep.isEmpty()) {
-            this.cancelDelay("checkCancelDelay");
+            this.cancelDelay("checkCancelDelay", synchronous);
         } else {
-            this.setMultiDelay(convertDelayConditionsToJson(delayConditionListToKeep));
+            this.setMultiDelay(convertDelayConditionsToJson(delayConditionListToKeep), synchronous);
         }
     }
 
@@ -112,9 +123,6 @@ public class DelayUpdateUtils {
         switch (kind) {
             case background:
                 if (source == CancelDelaySource.FOREGROUND) {
-                    long backgroundedAt = getBackgroundTimestamp();
-                    long now = System.currentTimeMillis();
-                    long delta = Math.max(0, now - backgroundedAt);
                     long longValue = 0L;
                     try {
                         longValue = Long.parseLong(value);
@@ -130,6 +138,24 @@ public class DelayUpdateUtils {
                                 ". We will likely remove it."
                         );
                     }
+
+                    long backgroundedAt = getBackgroundTimestamp();
+                    if (backgroundedAt <= 0) {
+                        return new ConditionCheckResult(
+                            false,
+                            true,
+                            false,
+                            "Background delay (value: " +
+                                value +
+                                ") condition kept at index " +
+                                index +
+                                " because no background timestamp was recorded (source: " +
+                                source +
+                                ")"
+                        );
+                    }
+                    long now = System.currentTimeMillis();
+                    long delta = Math.max(0, now - backgroundedAt);
 
                     if (delta > longValue) {
                         return new ConditionCheckResult(
@@ -267,8 +293,9 @@ public class DelayUpdateUtils {
             if (!DELAY_CONDITION_MODE_AND.equals(conditionMode) && !DELAY_CONDITION_MODE_OR.equals(conditionMode)) {
                 logger.warn("Unknown delay condition mode '" + conditionMode + "', defaulting to '" + DELAY_CONDITION_MODE_AND + "'");
             }
-            this.editor.putString(DELAY_CONDITION_MODE_PREFERENCES, normalized);
-            if (!this.editor.commit()) {
+            SharedPreferences.Editor localEditor = this.editPrefs();
+            localEditor.putString(DELAY_CONDITION_MODE_PREFERENCES, normalized);
+            if (!localEditor.commit()) {
                 logger.error("Failed to save delay condition mode: commit returned false");
                 return false;
             }
@@ -369,11 +396,20 @@ public class DelayUpdateUtils {
     }
 
     public Boolean setMultiDelay(String delayConditions) {
+        return this.setMultiDelay(delayConditions, true);
+    }
+
+    private Boolean setMultiDelay(String delayConditions, boolean synchronous) {
         try {
-            this.editor.putString(DELAY_CONDITION_PREFERENCES, delayConditions);
-            if (!this.editor.commit()) {
-                logger.error("Failed to delay update: commit returned false");
-                return false;
+            SharedPreferences.Editor localEditor = this.editPrefs();
+            localEditor.putString(DELAY_CONDITION_PREFERENCES, delayConditions);
+            if (synchronous) {
+                if (!localEditor.commit()) {
+                    logger.error("Failed to delay update: commit returned false");
+                    return false;
+                }
+            } else {
+                localEditor.apply();
             }
             logger.info("Delay update saved");
             return true;
@@ -385,8 +421,9 @@ public class DelayUpdateUtils {
 
     public void setBackgroundTimestamp(long backgroundTimestamp) {
         try {
-            this.editor.putLong(BACKGROUND_TIMESTAMP_KEY, backgroundTimestamp);
-            this.editor.commit();
+            SharedPreferences.Editor localEditor = this.editPrefs();
+            localEditor.putLong(BACKGROUND_TIMESTAMP_KEY, backgroundTimestamp);
+            localEditor.apply();
             logger.info("Background timestamp set");
         } catch (final Exception e) {
             logger.error("Failed to delay update, [Error calling '_setBackgroundTimestamp()'] " + e.getMessage());
@@ -395,8 +432,9 @@ public class DelayUpdateUtils {
 
     public void unsetBackgroundTimestamp() {
         try {
-            this.editor.remove(BACKGROUND_TIMESTAMP_KEY);
-            this.editor.commit();
+            SharedPreferences.Editor localEditor = this.editPrefs();
+            localEditor.remove(BACKGROUND_TIMESTAMP_KEY);
+            localEditor.commit();
             logger.info("Background timestamp unset");
         } catch (final Exception e) {
             logger.error("Failed to delay update, [Error calling '_unsetBackgroundTimestamp()'] " + e.getMessage());
@@ -413,10 +451,19 @@ public class DelayUpdateUtils {
     }
 
     public boolean cancelDelay(String source) {
+        return this.cancelDelay(source, true);
+    }
+
+    private boolean cancelDelay(String source, boolean synchronous) {
         try {
-            this.editor.remove(DELAY_CONDITION_PREFERENCES);
-            this.editor.remove(DELAY_CONDITION_MODE_PREFERENCES);
-            this.editor.commit();
+            SharedPreferences.Editor localEditor = this.editPrefs();
+            localEditor.remove(DELAY_CONDITION_PREFERENCES);
+            localEditor.remove(DELAY_CONDITION_MODE_PREFERENCES);
+            if (synchronous) {
+                localEditor.commit();
+            } else {
+                localEditor.apply();
+            }
             logger.info("All delays canceled from " + source);
             return true;
         } catch (final Exception e) {

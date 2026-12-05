@@ -80,6 +80,8 @@ public class CapgoUpdater {
     private static final String FALLBACK_VERSION = "pastVersion";
     private static final String NEXT_VERSION = "nextVersion";
     private static final Object nextBundleLock = new Object();
+    private final ThreadLocal<Boolean> trackingClearedNextBundle = new ThreadLocal<>();
+    private final ThreadLocal<String> trackedClearedNextBundleId = new ThreadLocal<>();
     private static final String PREVIEW_FALLBACK_VERSION = "previewFallbackVersion";
     private static final String PENDING_DELETE_IDS = "pendingDeleteIds";
     private static final String PENDING_DELETE_NO_CANCEL_IDS = "pendingDeleteNoCancelIds";
@@ -3587,6 +3589,15 @@ public class CapgoUpdater {
     }
 
     void restoreResetStatePreservingNextBundle(final ResetState state) {
+        this.restoreResetStatePreservingNextBundle(state, null);
+    }
+
+    /**
+     * Restores the live bundle path and fallback from {@code state} after verifying the target bundle still exists under
+     * {@code deleteLock}. Preserves any currently queued {@code next} bundle atomically under {@code nextBundleLock}; if the
+     * queue is still empty and {@code fallbackNextBundleId} is non-empty and available, restores that queued bundle.
+     */
+    void restoreResetStatePreservingNextBundle(final ResetState state, final String fallbackNextBundleId) {
         synchronized (deleteLock) {
             final String previousPath = state.currentBundlePath;
             final boolean builtin = previousPath == null || previousPath.trim().isEmpty() || previousPath.equals("public");
@@ -3594,9 +3605,24 @@ public class CapgoUpdater {
             final ResetState target = targetAvailable ? state : new ResetState("public", BundleInfo.ID_BUILTIN, state.nextBundleId);
             synchronized (nextBundleLock) {
                 final BundleInfo next = this.getNextBundle();
-                this.restoreResetState(
-                    new ResetState(target.currentBundlePath, target.fallbackBundleId, next == null ? null : next.getId())
-                );
+                final String resolvedNextBundleId;
+                if (next != null) {
+                    resolvedNextBundleId = next.getId();
+                } else if (
+                    fallbackNextBundleId != null &&
+                    !fallbackNextBundleId.isEmpty() &&
+                    (BundleInfo.ID_BUILTIN.equals(fallbackNextBundleId) ||
+                        (!this.isBundleBeingDeleted(fallbackNextBundleId) && this.bundleExists(fallbackNextBundleId)))
+                ) {
+                    resolvedNextBundleId = fallbackNextBundleId;
+                } else {
+                    resolvedNextBundleId = null;
+                }
+                final ResetState resolvedState =
+                    target == state && Objects.equals(state.nextBundleId, resolvedNextBundleId)
+                        ? state
+                        : new ResetState(target.currentBundlePath, target.fallbackBundleId, resolvedNextBundleId);
+                this.restoreResetState(resolvedState);
             }
         }
     }
@@ -5714,6 +5740,29 @@ public class CapgoUpdater {
         return this.setNextBundle(next, true);
     }
 
+    boolean isTrackingClearedNextBundleSupported() {
+        return true;
+    }
+
+    void beginTrackingClearedNextBundle() {
+        this.trackingClearedNextBundle.set(Boolean.TRUE);
+        this.trackedClearedNextBundleId.remove();
+    }
+
+    String finishTrackingClearedNextBundle() {
+        try {
+            return this.trackedClearedNextBundleId.get();
+        } finally {
+            this.trackingClearedNextBundle.remove();
+            this.trackedClearedNextBundleId.remove();
+        }
+    }
+
+    void clearTrackingClearedNextBundle() {
+        this.trackingClearedNextBundle.remove();
+        this.trackedClearedNextBundleId.remove();
+    }
+
     private boolean setNextBundle(final String next, final boolean onlyIfEmpty) {
         BundleInfo bundleToNotify = null;
         synchronized (nextBundleLock) {
@@ -5721,7 +5770,13 @@ public class CapgoUpdater {
                 return false;
             }
             if (next == null) {
+                final String clearedNextId = this.prefs != null ? this.prefs.getString(NEXT_VERSION, null) : null;
                 this.editor.remove(NEXT_VERSION);
+                this.editor.commit();
+                if (Boolean.TRUE.equals(this.trackingClearedNextBundle.get())) {
+                    this.trackedClearedNextBundleId.set(clearedNextId != null && !clearedNextId.isEmpty() ? clearedNextId : null);
+                }
+                return true;
             } else {
                 final BundleInfo newBundle = this.getBundleInfo(next);
                 if (!newBundle.isBuiltin() && !this.bundleExists(next)) {

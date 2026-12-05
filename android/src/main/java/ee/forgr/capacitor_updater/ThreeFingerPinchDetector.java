@@ -6,6 +6,7 @@
 
 package ee.forgr.capacitor_updater;
 
+import android.os.SystemClock;
 import android.view.ActionMode;
 import android.view.KeyEvent;
 import android.view.KeyboardShortcutGroup;
@@ -40,7 +41,7 @@ public class ThreeFingerPinchDetector {
     private float initialSpan = 0;
     private boolean tracking = false;
     private boolean triggered = false;
-    private long lastPinchTime = 0;
+    private long lastPinchTime = Long.MIN_VALUE;
 
     public ThreeFingerPinchDetector(Listener listener, Logger logger) {
         this.listener = listener;
@@ -113,8 +114,8 @@ public class ThreeFingerPinchDetector {
         }
 
         if (!triggered && Math.abs(span - initialSpan) / initialSpan >= MIN_SCALE_DELTA) {
-            long currentTime = System.currentTimeMillis();
-            if (currentTime - lastPinchTime > PINCH_TIMEOUT) {
+            long currentTime = SystemClock.elapsedRealtime();
+            if (lastPinchTime == Long.MIN_VALUE || currentTime - lastPinchTime > PINCH_TIMEOUT) {
                 triggered = true;
                 lastPinchTime = currentTime;
                 logger.info("Three finger pinch threshold reached");
