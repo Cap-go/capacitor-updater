@@ -6350,12 +6350,15 @@ public class CapacitorUpdaterUnitTest {
                 assertNotNull("the dispatch is still waiting, not timed out", retry);
                 verify(webView, never()).loadUrl(anyString());
 
-                // The earlier load's page starts, so this one can go.
+                // The earlier load's page starts, so this one can go. Its own hold timeout has passed,
+                // but that page start gave it a fresh one under the gate lock, so it is admitted under
+                // the hold whether the parked barrier or this retry acts on the page start first.
                 assertTrue(gate.pageStarted());
-                // Let the parked barrier act on that page start first: its hold timeout has passed.
-                Thread.sleep(100);
                 retry.run();
                 verify(webView).loadUrl(anyString());
+                // The earlier page start's cleanup runs: only a load still held keeps the hold now.
+                gate.cleanupDone((event) -> {});
+                assertTrue("it loaded under the hold, not after it expired", gate.isHolding());
                 worker.join(5_000);
                 assertEquals("the reload succeeded", Boolean.TRUE, reloaded.get());
             } finally {
@@ -6580,6 +6583,89 @@ public class CapacitorUpdaterUnitTest {
             } finally {
                 worker.interrupt();
                 worker.join(2000);
+            }
+        }
+    }
+
+    @Test
+    public void testReloadPostedInTimeGetsNoExtraBudgetWhenTheMainThreadNeverRunsIt() throws Exception {
+        try (MockedStatic<Looper> loopers = mockStatic(Looper.class)) {
+            final Looper main = mock(Looper.class);
+            loopers.when(Looper::getMainLooper).thenReturn(main);
+            final NoOpThreadCapacitorUpdaterPlugin plugin = new NoOpThreadCapacitorUpdaterPlugin();
+            final Bridge bridge = mock(Bridge.class);
+            final WebView webView = mock(WebView.class);
+            final com.getcapacitor.WebViewLocalServer server = mock(com.getcapacitor.WebViewLocalServer.class);
+            when(bridge.getWebView()).thenReturn(webView);
+            when(bridge.getLocalServer()).thenReturn(server);
+            when(bridge.getAppUrl()).thenReturn("https://local-app-domain.com");
+            plugin.implementation = new FixedPathCapgoUpdater("/tmp/capgo-bundle", false);
+            final Logger logger = mock(Logger.class);
+            plugin.setLoggerForTesting(logger);
+            plugin.setBridge(bridge);
+            setPrivateField(plugin, "appInBackground", false);
+            final long budgetMs = 500;
+            plugin.reloadDispatchTimeoutMs = budgetMs;
+            setPrivateField(plugin, "pageTransitionListenerInstalled", true);
+            final java.util.concurrent.BlockingQueue<Runnable> pluginQueue = new java.util.concurrent.LinkedBlockingQueue<>();
+            doAnswer((inv) -> {
+                pluginQueue.add(inv.getArgument(0));
+                return null;
+            })
+                .when(bridge)
+                .execute(any(Runnable.class));
+            final CountDownLatch posted = new CountDownLatch(1);
+            // The main thread takes the dispatch but never runs it.
+            when(webView.post(any())).thenAnswer((inv) -> {
+                posted.countDown();
+                return true;
+            });
+            final java.util.concurrent.atomic.AtomicReference<Boolean> reloaded = new java.util.concurrent.atomic.AtomicReference<>();
+            final java.util.concurrent.atomic.AtomicLong startedAt = new java.util.concurrent.atomic.AtomicLong();
+            final java.util.concurrent.atomic.AtomicLong endedAt = new java.util.concurrent.atomic.AtomicLong();
+            final Thread worker = new Thread(() -> {
+                try (
+                    MockedStatic<Looper> workerLoopers = mockStatic(Looper.class);
+                    MockedStatic<android.os.SystemClock> clock = mockStatic(android.os.SystemClock.class)
+                ) {
+                    workerLoopers.when(Looper::getMainLooper).thenReturn(main);
+                    clock.when(android.os.SystemClock::uptimeMillis).thenAnswer((inv) -> System.nanoTime() / 1_000_000L);
+                    startedAt.set(System.nanoTime());
+                    reloaded.set(plugin.reloadWithoutWaitingForAppReady());
+                    endedAt.set(System.nanoTime());
+                }
+            });
+            worker.setDaemon(true);
+            final Thread pluginThread = new Thread(() -> {
+                try {
+                    pluginQueue.take().run();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            pluginThread.setDaemon(true);
+            worker.start();
+            try {
+                // The barrier runs at once and posts the dispatch in time.
+                pluginThread.start();
+                assertTrue("the barrier posted the dispatch", posted.await(5, TimeUnit.SECONDS));
+                worker.join(5_000);
+                assertFalse(worker.isAlive());
+                assertEquals("a dispatch that never runs fails the reload", Boolean.FALSE, reloaded.get());
+                // Only a late barrier earns a second budget: this one ran, so the first budget ends it.
+                assertTrue(
+                    "no extra budget for a dispatch that was posted in time",
+                    endedAt.get() - startedAt.get() < TimeUnit.MILLISECONDS.toNanos(2 * budgetMs)
+                );
+                verify(logger, never()).warn("Plugin thread busy, dispatching the reload without waiting for its queued calls");
+                verify(webView, never()).loadUrl(anyString());
+                pluginThread.join(5_000);
+                assertFalse("the cancelled reload released its barrier", pluginThread.isAlive());
+            } finally {
+                worker.interrupt();
+                worker.join(2000);
+                pluginThread.interrupt();
+                pluginThread.join(2000);
             }
         }
     }

@@ -76,6 +76,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 import java.util.function.LongConsumer;
 import okhttp3.HttpUrl;
 import okhttp3.OkHttpClient;
@@ -3938,8 +3939,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 dispatchSkipped.set(true);
                 throw new IllegalStateException("another page load is still on its way");
             }
-            // The hold never fails a reload: one whose hold already ended loads without it.
-            final long hold = admission == PageTransitionEventGate.Admission.HELD ? admittedHold : PageTransitionEventGate.NO_HOLD;
+            // The hold never fails a reload: one whose hold already ended loads without it (UNHELD).
+            // Either way its load takes the one place on its way, so the gate is told how it went.
+            final long hold = admittedHold;
             final boolean guardArmed;
             try {
                 guardArmed = this.stampReadyGenerationBeforeReload(generation);
@@ -4035,12 +4037,15 @@ public class CapacitorUpdaterPlugin extends Plugin {
         };
         // A plugin thread busy past the dispatch budget must not fail the reload (set() persisted the
         // bundle already): the dispatch is then posted directly, as without the barrier.
-        final Runnable postIfBarrierLate = dispatchFromBarrier
+        // Returns whether it posted the dispatch: only then does the dispatch get another budget.
+        final BooleanSupplier postIfBarrierLate = dispatchFromBarrier
             ? () -> {
-                  if (!barrierReached.get()) {
-                      logger.warn("Plugin thread busy, dispatching the reload without waiting for its queued calls");
-                      postDispatch.run();
+                  if (barrierReached.get()) {
+                      return false;
                   }
+                  logger.warn("Plugin thread busy, dispatching the reload without waiting for its queued calls");
+                  postDispatch.run();
+                  return true;
               }
             : null;
         // Plugin traffic from here until the next page starts would go to the outgoing page.
@@ -4092,13 +4097,14 @@ public class CapacitorUpdaterPlugin extends Plugin {
      * no longer waits behind an earlier load that is still on its way (that wait is bounded by the
      * earlier load's own deadline), and never more than RELOAD_DISPATCH_MAX_BUDGETS budgets in all.
      * When the budget runs out before the dispatch was ever posted, {@code postIfBarrierLate} (if
-     * any) posts it and the budget starts again once.
+     * any) posts it and the budget starts again once. A dispatch that was posted in time but has
+     * not run gets no extra budget.
      */
     private void awaitReloadDispatch(
         final FutureTask<Void> dispatch,
         final AtomicBoolean dispatchStarted,
         final boolean held,
-        final Runnable postIfBarrierLate
+        final BooleanSupplier postIfBarrierLate
     ) throws InterruptedException, ExecutionException, TimeoutException {
         boolean barrierFallbackUsed = postIfBarrierLate == null;
         final long budgetNanos = TimeUnit.MILLISECONDS.toNanos(this.reloadDispatchTimeoutMs);
@@ -4119,9 +4125,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
             }
             if (remainingNanos <= 0 && !behindEarlierLoad && !dispatchStarted.get() && !barrierFallbackUsed) {
                 barrierFallbackUsed = true;
-                postIfBarrierLate.run();
-                budgetEnd = Math.min(now + budgetNanos, hardEnd);
-                continue;
+                if (postIfBarrierLate.getAsBoolean()) {
+                    budgetEnd = Math.min(now + budgetNanos, hardEnd);
+                    continue;
+                }
             }
             if (remainingNanos <= 0) {
                 throw new TimeoutException(

@@ -11,6 +11,7 @@ import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import org.junit.Test;
 
@@ -102,13 +103,67 @@ public class PageTransitionEventGateTest {
     }
 
     @Test
-    public void deadlineEndsTheHoldAndALateDispatchIsRefused() {
+    public void deadlineEndsTheHoldAndALateDispatchLoadsUnheld() {
         final long reload = gate.hold(SHORT_MS);
         assertTrue(gate.offerOrDeliver("set", deliver));
         assertFalse(gate.awaitPluginThreadRelease(reload, deliver));
         assertFalse(gate.isHolding());
         assertEquals(Collections.singletonList("set"), delivered);
-        assertFalse("loading after the deadline would reach the outgoing page", dispatch(reload));
+        // The reload still loads, without the hold: its events already went out.
+        assertEquals(PageTransitionEventGate.Admission.UNHELD, gate.admitDispatch(reload, deliver));
+        assertFalse(gate.isHolding());
+    }
+
+    @Test
+    public void unheldLoadKeepsThePlaceOnItsWayUntilItsOwnPageStarts() {
+        final long first = gate.hold(SHORT_MS);
+        final long second = gate.hold(LONG_MS);
+        // The first hold expired before its dispatch ran: it loads without the hold.
+        assertEquals(PageTransitionEventGate.Release.DEADLINE, gate.awaitRelease(first, deliver));
+        assertEquals(PageTransitionEventGate.Admission.UNHELD, gate.admitDispatch(first, deliver));
+        gate.navigationStarted(first);
+        assertTrue(gate.isLoadOnItsWay());
+        assertTrue(gate.offerOrDeliver("set", deliver));
+        assertEquals(
+            "the second load waits for the first page",
+            PageTransitionEventGate.Admission.WAIT,
+            gate.admitDispatch(second, deliver)
+        );
+        // That page start is the first load's: the second reload's hold goes on.
+        pageStartsAndItsCleanupRuns();
+        assertFalse(gate.isLoadOnItsWay());
+        assertTrue("the second reload has not loaded yet", gate.isHolding());
+        assertTrue(delivered.isEmpty());
+        assertTrue(dispatch(second));
+        pageStartsAndItsCleanupRuns();
+        assertFalse(gate.isHolding());
+        assertEquals(Collections.singletonList("set"), delivered);
+    }
+
+    @Test
+    public void unheldLoadWhoseDispatchFailsFreesThePlace() {
+        final long reload = gate.hold(0);
+        assertEquals(PageTransitionEventGate.Admission.UNHELD, gate.admitDispatch(reload, deliver));
+        assertTrue(gate.isLoadOnItsWay());
+        gate.dispatchFailed(reload, deliver);
+        assertFalse(gate.isLoadOnItsWay());
+    }
+
+    @Test
+    public void unheldLoadWhosePageNeverStartsFreesThePlaceAtItsDeadline() {
+        final AtomicLong now = new AtomicLong(0L);
+        final PageTransitionEventGate<String> clocked = new PageTransitionEventGate<>(now::get);
+        final long first = clocked.hold(1_000);
+        clocked.releaseUndispatched(first, deliver);
+        assertEquals(PageTransitionEventGate.Admission.UNHELD, clocked.admitDispatch(first, deliver));
+        clocked.navigationStarted(first);
+        final long second = clocked.hold(1_000);
+        now.addAndGet(TimeUnit.MILLISECONDS.toNanos(999));
+        assertEquals(PageTransitionEventGate.Admission.WAIT, clocked.admitDispatch(second, deliver));
+        // No task parks for the unheld load: its deadline is checked when the place is asked for.
+        now.addAndGet(TimeUnit.MILLISECONDS.toNanos(1));
+        assertFalse(clocked.isLoadOnItsWay());
+        assertEquals(PageTransitionEventGate.Admission.HELD, clocked.admitDispatch(second, deliver));
     }
 
     @Test
@@ -243,23 +298,42 @@ public class PageTransitionEventGateTest {
     }
 
     @Test
-    public void pausedPendingDeadlineIsCapped() throws Exception {
-        final long first = gate.hold(LONG_MS);
-        assertTrue(dispatch(first));
-        final long queuedTimeoutMs = 1_000;
-        final long queued = gate.hold(queuedTimeoutMs);
-        final ParkedTask task = ParkedTask.start(gate, queued, deliver);
-        // The first page starts past the queued load's cap: no paused time is left for it.
-        spinFor(PageTransitionEventGate.PENDING_MAX_TIMEOUTS * queuedTimeoutMs + 500);
-        pageStartsAndItsCleanupRuns();
-        final long pageStart = System.nanoTime();
-        assertFalse("it ended at its cap", task.result());
-        assertTrue(
-            "it did not get another timeout after the page start",
-            System.nanoTime() - pageStart < TimeUnit.MILLISECONDS.toNanos(queuedTimeoutMs)
+    public void pausedPendingDeadlineIsCapped() {
+        final AtomicLong now = new AtomicLong(0L);
+        final PageTransitionEventGate<String> clocked = new PageTransitionEventGate<>(now::get);
+        final long timeoutNanos = TimeUnit.SECONDS.toNanos(1);
+        final long first = clocked.hold(LONG_MS);
+        assertEquals(PageTransitionEventGate.Admission.HELD, clocked.admitDispatch(first, deliver));
+        clocked.navigationStarted(first);
+        final long queued = clocked.hold(1_000);
+        // The first page starts half a timeout before the queued load's cap.
+        now.set(PageTransitionEventGate.PENDING_MAX_TIMEOUTS * timeoutNanos - timeoutNanos / 2);
+        assertTrue(clocked.pageStarted());
+        clocked.cleanupDone(deliver);
+        // A full timeout from the page start would run past the cap: it ends at the cap instead.
+        now.set(PageTransitionEventGate.PENDING_MAX_TIMEOUTS * timeoutNanos);
+        assertEquals(
+            "it ended at its cap and loads unheld",
+            PageTransitionEventGate.Admission.UNHELD,
+            clocked.admitDispatch(queued, deliver)
         );
-        assertFalse(gate.markDispatched(queued));
-        assertFalse(gate.isHolding());
+        assertFalse(clocked.isHolding());
+    }
+
+    @Test
+    public void pausedPendingDeadlineStillHoldsBeforeItsCap() {
+        final AtomicLong now = new AtomicLong(0L);
+        final PageTransitionEventGate<String> clocked = new PageTransitionEventGate<>(now::get);
+        final long timeoutNanos = TimeUnit.SECONDS.toNanos(1);
+        final long first = clocked.hold(LONG_MS);
+        assertEquals(PageTransitionEventGate.Admission.HELD, clocked.admitDispatch(first, deliver));
+        clocked.navigationStarted(first);
+        final long queued = clocked.hold(1_000);
+        now.set(PageTransitionEventGate.PENDING_MAX_TIMEOUTS * timeoutNanos - timeoutNanos / 2);
+        assertTrue(clocked.pageStarted());
+        clocked.cleanupDone(deliver);
+        now.set(PageTransitionEventGate.PENDING_MAX_TIMEOUTS * timeoutNanos - 1);
+        assertEquals(PageTransitionEventGate.Admission.HELD, clocked.admitDispatch(queued, deliver));
     }
 
     @Test
@@ -286,11 +360,15 @@ public class PageTransitionEventGateTest {
     public void zeroTimeoutLoadIsAdmittedUnheldAndReleasesItsEvents() {
         final long reload = gate.hold(0);
         assertTrue(gate.offerOrDeliver("set", deliver));
-        // Its deadline has already passed: it never enters DISPATCHING, it loads without the hold.
+        // Its deadline has already passed: it loads without the hold.
         assertEquals(PageTransitionEventGate.Admission.UNHELD, gate.admitDispatch(reload, deliver));
-        assertFalse(gate.isLoadOnItsWay());
         assertFalse(gate.isHolding());
         assertEquals(Collections.singletonList("set"), delivered);
+        // It takes the place on its way while its dispatch runs; with a zero timeout its page
+        // deadline frees that place as soon as the navigation starts.
+        assertTrue(gate.isLoadOnItsWay());
+        gate.navigationStarted(reload);
+        assertFalse(gate.isLoadOnItsWay());
     }
 
     @Test
@@ -387,7 +465,9 @@ public class PageTransitionEventGateTest {
         final long second = gate.hold(LONG_MS);
         assertTrue(gate.awaitPluginThreadRelease(first, deliver));
         assertTrue(gate.isHolding());
-        assertFalse("the later hold is unaffected", dispatch(first));
+        assertFalse("its dispatch loads unheld", dispatch(first));
+        pageStartsAndItsCleanupRuns();
+        assertTrue("the later hold is unaffected", gate.isHolding());
         assertTrue(dispatch(second));
     }
 
@@ -560,13 +640,17 @@ public class PageTransitionEventGateTest {
         assertEquals(Arrays.asList("set", "download"), delivered);
     }
 
-    /** Marks the load and starts its navigation, as a dispatch that reached loadUrl does. */
+    /**
+     * Admits the load and starts its navigation, as a dispatch that reached loadUrl does (held or
+     * not). Returns true when it loaded under the hold.
+     */
     private boolean dispatch(final long id) {
-        if (!gate.markDispatched(id)) {
+        final PageTransitionEventGate.Admission admission = gate.admitDispatch(id, deliver);
+        if (admission == PageTransitionEventGate.Admission.WAIT) {
             return false;
         }
         gate.navigationStarted(id);
-        return true;
+        return admission == PageTransitionEventGate.Admission.HELD;
     }
 
     private static void spinFor(final long millis) {

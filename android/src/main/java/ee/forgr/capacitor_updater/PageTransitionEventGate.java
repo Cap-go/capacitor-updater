@@ -6,6 +6,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import java.util.function.LongSupplier;
 
 /**
  * Holds plugin traffic while the WebView replaces the current document.
@@ -39,7 +40,10 @@ import java.util.function.Consumer;
  *    for a page that never starts. That deadline restarts at {@link #navigationStarted}. A PENDING
  *    load is DONE when its reload gives up ({@link #releaseUndispatched}) or at its own deadline.
  *    The hold never fails a reload: a dispatch whose load is already DONE, or past its deadline,
- *    loads without the hold (UNHELD), after its events were released.
+ *    loads without the hold (UNHELD), after its events were released. An UNHELD load holds no
+ *    events but still takes the one place on its way, through the same calls: a page start then
+ *    ends it, never the load of a later reload. Its deadline (the timeout of the latest hold) is
+ *    checked whenever the place is asked for, since no task parks for it.
  * 3. A reload's plugin thread task parks while its own load is PENDING or any load is on its way.
  *    It waits on the load on its way: with no deadline while that load is DISPATCHING, then until
  *    its page starts or its deadline passes. With no load on its way, it waits until its own PENDING
@@ -75,14 +79,15 @@ final class PageTransitionEventGate<T> {
 
     private static final class Load {
 
+        final long id;
         State state = State.PENDING;
         final long timeoutNanos;
         long deadlineNanos;
         // Latest deadline a PENDING load can reach while its deadline is paused.
         final long pendingCapNanos;
 
-        Load(final long timeoutNanos) {
-            final long now = System.nanoTime();
+        Load(final long id, final long timeoutNanos, final long now) {
+            this.id = id;
             this.timeoutNanos = timeoutNanos;
             this.deadlineNanos = now + timeoutNanos;
             this.pendingCapNanos = now + PENDING_MAX_TIMEOUTS * timeoutNanos;
@@ -96,12 +101,26 @@ final class PageTransitionEventGate<T> {
     private final List<T> held = new ArrayList<>();
     private long lastId = NO_HOLD;
     private int queuedCleanups = 0;
+    // The load of a dispatch admitted UNHELD while it is on its way. It holds no events.
+    private Load unheld = null;
+    private long lastTimeoutNanos = 0L;
+    private final LongSupplier clock;
+
+    PageTransitionEventGate() {
+        this(System::nanoTime);
+    }
+
+    /** {@code clock} reads nanoseconds, as System.nanoTime does: tests control it. */
+    PageTransitionEventGate(final LongSupplier clock) {
+        this.clock = clock;
+    }
 
     /** Starts a hold, or joins the active one, and returns this reload's id. Its plugin thread task parks for {@code timeoutMs} at most. */
     long hold(final long timeoutMs) {
         synchronized (lock) {
             final long id = ++lastId;
-            loads.put(id, new Load(TimeUnit.MILLISECONDS.toNanos(Math.max(0L, timeoutMs))));
+            lastTimeoutNanos = TimeUnit.MILLISECONDS.toNanos(Math.max(0L, timeoutMs));
+            loads.put(id, new Load(id, lastTimeoutNanos, clock.getAsLong()));
             return id;
         }
     }
@@ -141,7 +160,11 @@ final class PageTransitionEventGate<T> {
     enum Admission {
         /** Load now under the hold, then call {@link #navigationStarted} or {@link #dispatchFailed}. */
         HELD,
-        /** Load now without the hold: its load already ended (deadline or interrupt) and its events went out. */
+        /**
+         * Load now without the hold: its load already ended (deadline or interrupt) and its events
+         * went out. It still takes the place on its way: call {@link #navigationStarted} or
+         * {@link #dispatchFailed} as for HELD.
+         */
         UNHELD,
         /** Another load is on its way: do not load yet, try again once it ends. */
         WAIT
@@ -158,17 +181,18 @@ final class PageTransitionEventGate<T> {
                 return Admission.WAIT;
             }
             final Load load = loads.get(id);
-            if (load == null || load.state != State.PENDING) {
-                return Admission.UNHELD;
+            if (load != null && load.state == State.PENDING && load.deadlineNanos - clock.getAsLong() > 0) {
+                load.state = State.DISPATCHING;
+                return Admission.HELD;
             }
-            if (load.deadlineNanos - System.nanoTime() <= 0) {
+            if (load != null && load.state == State.PENDING) {
                 // Past its (refreshed) deadline: never left PENDING, never loaded under a stale hold.
                 load.state = State.DONE;
                 settleLocked(deliver);
-                return Admission.UNHELD;
             }
-            load.state = State.DISPATCHING;
-            return Admission.HELD;
+            unheld = new Load(id, load != null ? load.timeoutNanos : lastTimeoutNanos, clock.getAsLong());
+            unheld.state = State.DISPATCHING;
+            return Admission.UNHELD;
         }
     }
 
@@ -180,10 +204,10 @@ final class PageTransitionEventGate<T> {
     /** Called right after reload {@code id} started its navigation (loadUrl returned). */
     void navigationStarted(final long id) {
         synchronized (lock) {
-            final Load load = loads.get(id);
-            if (load != null && load.state == State.DISPATCHING) {
+            final Load load = dispatchingLocked(id);
+            if (load != null) {
                 load.state = State.DISPATCHED;
-                load.deadlineNanos = System.nanoTime() + load.timeoutNanos;
+                load.deadlineNanos = clock.getAsLong() + load.timeoutNanos;
                 lock.notifyAll();
             }
         }
@@ -192,8 +216,8 @@ final class PageTransitionEventGate<T> {
     /** Called when reload {@code id} marked its load dispatched but its navigation did not start. */
     void dispatchFailed(final long id, final Consumer<T> deliver) {
         synchronized (lock) {
-            final Load load = loads.get(id);
-            if (load != null && load.state == State.DISPATCHING) {
+            final Load load = dispatchingLocked(id);
+            if (load != null) {
                 endLoadOnItsWayLocked(load);
                 settleLocked(deliver);
             }
@@ -224,12 +248,13 @@ final class PageTransitionEventGate<T> {
      */
     boolean pageStarted() {
         synchronized (lock) {
-            if (loads.isEmpty()) {
-                return false;
-            }
             final Load onItsWay = loadOnItsWayLocked();
             if (onItsWay != null && onItsWay.state == State.DISPATCHED) {
                 endLoadOnItsWayLocked(onItsWay);
+                lock.notifyAll();
+            }
+            if (loads.isEmpty()) {
+                return false;
             }
             queuedCleanups++;
             lock.notifyAll();
@@ -273,7 +298,7 @@ final class PageTransitionEventGate<T> {
                             continue;
                         }
                         final Load waitedOn = onItsWay != null ? onItsWay : own;
-                        final long remainingNanos = waitedOn.deadlineNanos - System.nanoTime();
+                        final long remainingNanos = waitedOn.deadlineNanos - clock.getAsLong();
                         if (remainingNanos <= 0 || (interrupted && onItsWay == null)) {
                             if (waitedOn == onItsWay) {
                                 endLoadOnItsWayLocked(waitedOn);
@@ -309,7 +334,10 @@ final class PageTransitionEventGate<T> {
     // from now: a queued reload's deadline does not run while it waits (capped in all).
     private void endLoadOnItsWayLocked(final Load onItsWay) {
         onItsWay.state = State.DONE;
-        final long now = System.nanoTime();
+        if (onItsWay == unheld) {
+            unheld = null;
+        }
+        final long now = clock.getAsLong();
         for (final Load load : loads.values()) {
             if (load.state == State.PENDING) {
                 load.deadlineNanos = Math.min(Math.max(load.deadlineNanos, now + load.timeoutNanos), load.pendingCapNanos);
@@ -317,8 +345,26 @@ final class PageTransitionEventGate<T> {
         }
     }
 
-    // At most one load is on its way (rule 1).
+    // The DISPATCHING load of reload id, held or not.
+    private Load dispatchingLocked(final long id) {
+        if (unheld != null && unheld.id == id && unheld.state == State.DISPATCHING) {
+            return unheld;
+        }
+        final Load load = loads.get(id);
+        return load != null && load.state == State.DISPATCHING ? load : null;
+    }
+
+    // At most one load is on its way (rule 1). No task parks for an UNHELD load, so its deadline is
+    // checked here: past it, its page is not coming and the place is free again.
     private Load loadOnItsWayLocked() {
+        if (unheld != null) {
+            if (unheld.state == State.DISPATCHED && unheld.deadlineNanos - clock.getAsLong() <= 0) {
+                endLoadOnItsWayLocked(unheld);
+                lock.notifyAll();
+            } else {
+                return unheld;
+            }
+        }
         for (final Load load : loads.values()) {
             if (load.state == State.DISPATCHING || load.state == State.DISPATCHED) {
                 return load;
