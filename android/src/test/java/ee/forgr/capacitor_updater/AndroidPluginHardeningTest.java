@@ -1828,6 +1828,12 @@ public class AndroidPluginHardeningTest {
             when(bridge.getWebView()).thenReturn(webView);
             when(bridge.getLocalServer()).thenReturn(localServer);
             when(bridge.getAppUrl()).thenReturn("https://localhost");
+            doAnswer((inv) -> {
+                ((Runnable) inv.getArgument(0)).run();
+                return null;
+            })
+                .when(bridge)
+                .execute(any(Runnable.class));
             when(updater.getCurrentBundlePath()).thenReturn("versions/failed-a");
             when(updater.isUsingBuiltin()).thenReturn(false);
 
@@ -1932,6 +1938,12 @@ public class AndroidPluginHardeningTest {
             when(bridge.getWebView()).thenReturn(webView);
             when(bridge.getLocalServer()).thenReturn(localServer);
             when(bridge.getAppUrl()).thenReturn("https://localhost");
+            doAnswer((inv) -> {
+                ((Runnable) inv.getArgument(0)).run();
+                return null;
+            })
+                .when(bridge)
+                .execute(any(Runnable.class));
             when(updater.getCurrentBundlePath()).thenReturn("versions/live-l");
             when(updater.isUsingBuiltin()).thenReturn(false);
             when(updater.getCurrentBundle()).thenReturn(new BundleInfo("live-l", "1.0.0", BundleStatus.PENDING, "", ""));
@@ -2057,6 +2069,12 @@ public class AndroidPluginHardeningTest {
             when(bridge.getWebView()).thenReturn(webView);
             when(bridge.getLocalServer()).thenReturn(localServer);
             when(bridge.getAppUrl()).thenReturn("https://localhost");
+            doAnswer((inv) -> {
+                ((Runnable) inv.getArgument(0)).run();
+                return null;
+            })
+                .when(bridge)
+                .execute(any(Runnable.class));
             when(updater.captureResetState()).thenReturn(liveState);
             when(updater.getCurrentBundlePath()).thenReturn("versions/live-l", "versions/bundle-a");
             when(updater.isUsingBuiltin()).thenReturn(false);
@@ -2104,8 +2122,15 @@ public class AndroidPluginHardeningTest {
             verify(updater).restoreResetStatePreservingNextBundle(liveState);
 
             // Positive + Finding 1 case: even after loadUrl() returns without DOCUMENT_START_SCRIPT,
-            // an untagged notifyAppReady() from the outgoing page BEFORE onPageStarted must NOT commit transitionA2.
+            // an untagged notifyAppReady() queued on CapacitorPlugins BEFORE onPageStarted must NOT commit transitionA2.
             reset(updater, webView);
+            final java.util.List<Runnable> pluginQueue = new java.util.ArrayList<>();
+            doAnswer((inv) -> {
+                pluginQueue.add(inv.getArgument(0));
+                return null;
+            })
+                .when(bridge)
+                .execute(any(Runnable.class));
             when(updater.captureResetState()).thenReturn(liveState);
             when(updater.getCurrentBundlePath()).thenReturn("versions/bundle-a");
             when(updater.isUsingBuiltin()).thenReturn(false);
@@ -2116,15 +2141,25 @@ public class AndroidPluginHardeningTest {
             assertEquals(true, applyMethod.invoke(plugin));
             assertTrue("Guard must stay armed until replacement navigation commits", (Boolean) getField(plugin, "readyGuardArmed"));
 
+            // Simulate an outgoing untagged notifyAppReady() already queued on CapacitorPlugins BEFORE onPageStarted fires.
             final PluginCall outgoingUntaggedReady = mock(PluginCall.class);
             when(outgoingUntaggedReady.getData()).thenReturn(new JSObject());
-            plugin.notifyAppReady(outgoingUntaggedReady);
-            verify(updater, never()).setSuccess(any(), anyBoolean());
+            pluginQueue.add(() -> plugin.notifyAppReady(outgoingUntaggedReady));
 
-            // Once onPageStarted commits the replacement navigation, notifyAppReady() commits transitionA2.
+            // onPageStarted posts the guard disarm onto the same FIFO CapacitorPlugins queue after the outgoing call.
             final Method onPageStarted = CapacitorUpdaterPlugin.class.getDeclaredMethod("handleWebViewPageStarted", WebView.class);
             onPageStarted.setAccessible(true);
             onPageStarted.invoke(plugin, webView);
+            assertEquals("Expected outgoing notifyAppReady + disarm barrier on CapacitorPlugins queue", 2, pluginQueue.size());
+
+            // Drain outgoing call first -> still rejected while guard is armed!
+            pluginQueue.get(0).run();
+            verify(updater, never()).setSuccess(any(), anyBoolean());
+            assertTrue("Guard must stay armed until barrier runs on CapacitorPlugins", (Boolean) getField(plugin, "readyGuardArmed"));
+
+            // Now drain disarm barrier -> replacement page's subsequent notifyAppReady() commits transitionA2.
+            pluginQueue.get(1).run();
+            assertFalse("Guard must disarm after barrier runs on CapacitorPlugins", (Boolean) getField(plugin, "readyGuardArmed"));
             final PluginCall loadedReady = mock(PluginCall.class);
             when(loadedReady.getData()).thenReturn(new JSObject());
             plugin.notifyAppReady(loadedReady);
@@ -2289,6 +2324,12 @@ public class AndroidPluginHardeningTest {
             when(bridge.getWebView()).thenReturn(webView);
             when(bridge.getLocalServer()).thenReturn(localServer);
             when(bridge.getAppUrl()).thenReturn("https://localhost");
+            doAnswer((inv) -> {
+                ((Runnable) inv.getArgument(0)).run();
+                return null;
+            })
+                .when(bridge)
+                .execute(any(Runnable.class));
             when(updater.captureResetState()).thenReturn(new CapgoUpdater.ResetState("versions/live-l", BundleInfo.ID_BUILTIN, null));
             when(updater.getCurrentBundlePath()).thenReturn("versions/bundle-a");
             when(updater.isUsingBuiltin()).thenReturn(false);
@@ -2414,6 +2455,12 @@ public class AndroidPluginHardeningTest {
             when(bridge.getWebView()).thenReturn(webView);
             when(bridge.getLocalServer()).thenReturn(localServer);
             when(bridge.getAppUrl()).thenReturn("https://localhost");
+            doAnswer((inv) -> {
+                ((Runnable) inv.getArgument(0)).run();
+                return null;
+            })
+                .when(bridge)
+                .execute(any(Runnable.class));
             when(updater.getCurrentBundlePath()).thenReturn("versions/bundle-live");
             when(updater.isUsingBuiltin()).thenReturn(false);
             when(updater.getCurrentBundle()).thenReturn(liveBundle);
@@ -2460,6 +2507,12 @@ public class AndroidPluginHardeningTest {
             when(bridge.getWebView()).thenReturn(webView);
             when(bridge.getLocalServer()).thenReturn(localServer);
             when(bridge.getAppUrl()).thenReturn("https://localhost");
+            doAnswer((inv) -> {
+                ((Runnable) inv.getArgument(0)).run();
+                return null;
+            })
+                .when(bridge)
+                .execute(any(Runnable.class));
             when(updater.captureResetState()).thenReturn(new CapgoUpdater.ResetState("versions/live-l", BundleInfo.ID_BUILTIN, null));
             when(updater.getCurrentBundlePath()).thenReturn("versions/live-l");
             when(updater.isUsingBuiltin()).thenReturn(false);
@@ -2836,6 +2889,12 @@ public class AndroidPluginHardeningTest {
             when(bridge.getWebView()).thenReturn(webView);
             when(bridge.getLocalServer()).thenReturn(localServer);
             when(bridge.getAppUrl()).thenReturn("https://localhost");
+            doAnswer((inv) -> {
+                ((Runnable) inv.getArgument(0)).run();
+                return null;
+            })
+                .when(bridge)
+                .execute(any(Runnable.class));
             when(updater.getCurrentBundlePath()).thenReturn("versions/live-l");
             when(updater.isUsingBuiltin()).thenReturn(false);
             when(updater.getCurrentBundle()).thenReturn(liveBundle);
@@ -2955,6 +3014,12 @@ public class AndroidPluginHardeningTest {
             when(bridge.getWebView()).thenReturn(webView);
             when(bridge.getLocalServer()).thenReturn(localServer);
             when(bridge.getAppUrl()).thenReturn("https://localhost");
+            doAnswer((inv) -> {
+                ((Runnable) inv.getArgument(0)).run();
+                return null;
+            })
+                .when(bridge)
+                .execute(any(Runnable.class));
             when(updater.getCurrentBundlePath()).thenReturn("public");
             when(updater.isUsingBuiltin()).thenReturn(true);
 
@@ -3239,6 +3304,7 @@ public class AndroidPluginHardeningTest {
             doNothing().when(updater).notifyListeners(anyString(), any());
 
             final CountDownLatch plainReloadDispatched = new CountDownLatch(1);
+            final CountDownLatch allowPlainReloadToWaitForTimeout = new CountDownLatch(1);
             final CapacitorUpdaterPlugin plugin = new CapacitorUpdaterPlugin() {
                 @Override
                 public Thread startNewThread(final Runnable function) {
@@ -3249,6 +3315,11 @@ public class AndroidPluginHardeningTest {
                 protected void notifyListeners(final String eventName, final JSObject data, final boolean retainUntilConsumed) {
                     if ("appReloaded".equals(eventName)) {
                         plainReloadDispatched.countDown();
+                        try {
+                            assertTrue(allowPlainReloadToWaitForTimeout.await(5, TimeUnit.SECONDS));
+                        } catch (final InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
                     }
                 }
             };
@@ -3263,6 +3334,12 @@ public class AndroidPluginHardeningTest {
             when(bridge.getWebView()).thenReturn(webView);
             when(bridge.getLocalServer()).thenReturn(localServer);
             when(bridge.getAppUrl()).thenReturn("https://localhost");
+            doAnswer((inv) -> {
+                ((Runnable) inv.getArgument(0)).run();
+                return null;
+            })
+                .when(bridge)
+                .execute(any(Runnable.class));
             when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
                 ((Runnable) inv.getArgument(0)).run();
                 return true;
@@ -3312,11 +3389,16 @@ public class AndroidPluginHardeningTest {
                 }
             });
             plainReloadThread.start();
-            assertTrue("Plain reload must dispatch builtin before supersession runs", plainReloadDispatched.await(5, TimeUnit.SECONDS));
+            try {
+                assertTrue("Plain reload must dispatch builtin before supersession runs", plainReloadDispatched.await(5, TimeUnit.SECONDS));
 
-            // Original reset handles supersession WHILE plain reload is still awaiting readiness: must retain rollback (not restore or discard).
-            assertEquals(false, finishSuperseded.invoke(plugin, resetSeq));
-            assertEquals("Rollback must remain pending while replacement awaits readiness", "public", store.get("serverBasePath"));
+                // Original reset handles supersession WHILE plain reload is held before entering its timeout wait:
+                // must retain rollback (not restore or discard).
+                assertEquals(false, finishSuperseded.invoke(plugin, resetSeq));
+                assertEquals("Rollback must remain pending while replacement awaits readiness", "public", store.get("serverBasePath"));
+            } finally {
+                allowPlainReloadToWaitForTimeout.countDown();
+            }
 
             // Now let plain reload time out without notifyAppReady(): must restore and host versions/live-l!
             plainReloadThread.join(5000);
@@ -3364,16 +3446,28 @@ public class AndroidPluginHardeningTest {
             final CapacitorUpdaterPlugin plugin = new CapacitorUpdaterPlugin();
             final Bridge bridge = mock(Bridge.class);
             final WebView webView = mock(WebView.class);
+            final PluginHandle handle = mock(PluginHandle.class);
+            final CapConfig capConfig = mock(CapConfig.class);
             final com.getcapacitor.WebViewLocalServer localServer = mock(com.getcapacitor.WebViewLocalServer.class);
+            when(handle.getId()).thenReturn("CapacitorUpdater");
+            when(bridge.getConfig()).thenReturn(capConfig);
+            when(capConfig.getPluginConfiguration("CapacitorUpdater")).thenReturn(mock(PluginConfig.class));
             when(bridge.getWebView()).thenReturn(webView);
             when(bridge.getLocalServer()).thenReturn(localServer);
             when(bridge.getAppUrl()).thenReturn("https://localhost");
+            doAnswer((inv) -> {
+                ((Runnable) inv.getArgument(0)).run();
+                return null;
+            })
+                .when(bridge)
+                .execute(any(Runnable.class));
             when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
                 ((Runnable) inv.getArgument(0)).run();
                 return true;
             });
 
             plugin.implementation = updater;
+            plugin.setPluginHandle(handle);
             setField(plugin, "bridge", bridge);
             plugin.setLoggerForTesting(mock(Logger.class));
 
@@ -3391,8 +3485,8 @@ public class AndroidPluginHardeningTest {
                 Runnable.class
             );
             restoreUntracked.setAccessible(true);
-            final Method clearRollback = CapacitorUpdaterPlugin.class.getDeclaredMethod("clearPendingUntrackedRollback", long.class);
-            clearRollback.setAccessible(true);
+            final Method applyMethod = CapacitorUpdaterPlugin.class.getDeclaredMethod("applyCurrentBundleToBridge");
+            applyMethod.setAccessible(true);
 
             // Case 1: Reset stages builtin (clearing Q0), then next(Q1) succeeds before reset fails -> rollback preserves Q1!
             final CapgoUpdater.ResetState state1 = updater.captureResetState();
@@ -3412,8 +3506,8 @@ public class AndroidPluginHardeningTest {
             assertEquals("versions/live-l", store.get("serverBasePath"));
             assertEquals("Q1 queued during failed reset must be preserved", "Q1", store.get("nextVersion"));
 
-            // Case 2: Reset stages builtin, a same-stage reload acknowledges it (committing transition without bumping sequence) ->
-            // late restoreUntrackedStagingFailure from the original reset must NOT overwrite the acknowledged builtin bundle!
+            // Case 2: Reset stages builtin, a same-stage replacement dispatches and acknowledges its generation via notifyAppReady()
+            // (committing transition without bumping sequence) -> late restoreUntrackedStagingFailure must NOT overwrite builtin!
             final CapgoUpdater.ResetState state2 = updater.captureResetState();
             final Long seq2 = (Long) stageReset.invoke(
                 plugin,
@@ -3426,13 +3520,157 @@ public class AndroidPluginHardeningTest {
                 true
             );
             assertNotNull(seq2);
-            clearRollback.invoke(plugin, seq2);
+            assertEquals(true, applyMethod.invoke(plugin));
+            final int dispatchedGen = (Integer) getField(plugin, "readyGeneration");
+            final PluginCall readyCall = mock(PluginCall.class);
+            when(readyCall.getData()).thenReturn(new JSObject().put("loadGeneration", dispatchedGen));
+            plugin.notifyAppReady(readyCall);
+
             assertEquals(false, restoreUntracked.invoke(plugin, seq2, (Runnable) () -> updater.restoreResetState(state2)));
             assertEquals(
                 "Acknowledged builtin bundle must not be overwritten by late reset rollback",
                 "public",
                 store.get("serverBasePath")
             );
+        }
+    }
+
+    @Test
+    public void timedOutBuiltinResetReplacement_defersWhileNewerSameStageReloadIsRegisteredAndRecoversWhenItFails() throws Exception {
+        try (
+            MockedStatic<Looper> loopers = mockStatic(Looper.class);
+            MockedConstruction<Handler> handlers = mockConstruction(Handler.class)
+        ) {
+            final Looper mainLooper = mock(Looper.class);
+            loopers.when(Looper::getMainLooper).thenReturn(mainLooper);
+            loopers.when(Looper::myLooper).thenReturn(null);
+
+            final java.util.concurrent.ConcurrentHashMap<String, String> store = new java.util.concurrent.ConcurrentHashMap<>();
+            store.put("serverBasePath", "versions/live-l");
+            store.put("pastVersion", BundleInfo.ID_BUILTIN);
+            final SharedPreferences livePrefs = createInMemoryPrefs(store);
+
+            final CapgoUpdater updater = spy(new CapgoUpdater(mock(Logger.class)));
+            updater.CAP_SERVER_PATH = "serverBasePath";
+            updater.prefs = livePrefs;
+            updater.editor = livePrefs.edit();
+            doReturn(true).when(updater).bundleExists("live-l");
+            doNothing().when(updater).sendStats(anyString(), any(), any());
+            doNothing().when(updater).notifyListeners(anyString(), any());
+
+            final CapacitorUpdaterPlugin plugin = new CapacitorUpdaterPlugin() {
+                @Override
+                public Thread startNewThread(final Runnable function) {
+                    return new Thread(() -> {});
+                }
+
+                @Override
+                protected void notifyListeners(final String eventName, final JSObject data, final boolean retainUntilConsumed) {}
+            };
+            final Bridge bridge = mock(Bridge.class);
+            final WebView webView = mock(WebView.class);
+            final PluginHandle handle = mock(PluginHandle.class);
+            final CapConfig capConfig = mock(CapConfig.class);
+            final com.getcapacitor.WebViewLocalServer localServer = mock(com.getcapacitor.WebViewLocalServer.class);
+            when(handle.getId()).thenReturn("CapacitorUpdater");
+            when(bridge.getConfig()).thenReturn(capConfig);
+            when(capConfig.getPluginConfiguration("CapacitorUpdater")).thenReturn(mock(PluginConfig.class));
+            when(bridge.getLocalServer()).thenReturn(localServer);
+            when(bridge.getAppUrl()).thenReturn("https://localhost");
+
+            plugin.implementation = updater;
+            plugin.setPluginHandle(handle);
+            setField(plugin, "bridge", bridge);
+            setField(plugin, "appReadyTimeout", 5000);
+            plugin.setLoggerForTesting(mock(Logger.class));
+
+            final Method stageReset = CapacitorUpdaterPlugin.class.getDeclaredMethod(
+                "stageBundleForReloadCapturingSequence",
+                java.util.function.BooleanSupplier.class,
+                CapgoUpdater.ResetState.class,
+                boolean.class,
+                boolean.class
+            );
+            stageReset.setAccessible(true);
+            final Method applyMethod = CapacitorUpdaterPlugin.class.getDeclaredMethod("applyCurrentBundleToBridge");
+            applyMethod.setAccessible(true);
+            final Method failTimedOut = CapacitorUpdaterPlugin.class.getDeclaredMethod("failTimedOutActiveStagedTransition", int.class);
+            failTimedOut.setAccessible(true);
+
+            final CapgoUpdater.ResetState previousState = updater.captureResetState();
+            final Long resetSeq = (Long) stageReset.invoke(
+                plugin,
+                (java.util.function.BooleanSupplier) () -> {
+                    updater.prepareResetStateForTransition();
+                    return true;
+                },
+                previousState,
+                true,
+                true
+            );
+            assertNotNull(resetSeq);
+
+            // Reload A dispatches builtin.
+            when(bridge.getWebView()).thenReturn(webView);
+            when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
+                ((Runnable) inv.getArgument(0)).run();
+                return true;
+            });
+            assertEquals(true, applyMethod.invoke(plugin));
+            final int genA = (Integer) getField(plugin, "readyGeneration");
+
+            // Reload B registers its readiness wait for the same stage and pauses inside getWebView() BEFORE advancing generation;
+            // then B's WebView post fails before navigating.
+            final CountDownLatch bPausedInGetWebView = new CountDownLatch(1);
+            final CountDownLatch allowBToFailPost = new CountDownLatch(1);
+            when(bridge.getWebView()).thenAnswer((inv) -> {
+                bPausedInGetWebView.countDown();
+                assertTrue(allowBToFailPost.await(5, TimeUnit.SECONDS));
+                return webView;
+            });
+            when(webView.post(any(Runnable.class))).thenReturn(false);
+
+            final AtomicReference<Boolean> resultB = new AtomicReference<>();
+            final AtomicReference<Throwable> workerError = new AtomicReference<>();
+            final Thread reloadBThread = new Thread(() -> {
+                try (MockedStatic<Looper> tl = mockStatic(Looper.class)) {
+                    tl.when(Looper::getMainLooper).thenReturn(mainLooper);
+                    tl.when(Looper::myLooper).thenReturn(null);
+                    resultB.set(plugin._reload());
+                } catch (Throwable t) {
+                    workerError.set(t);
+                }
+            });
+            reloadBThread.start();
+            assertTrue("Reload B must register wait and pause in getWebView()", bPausedInGetWebView.await(5, TimeUnit.SECONDS));
+
+            // While B is paused in getWebView(), A handles its timeout: must DEFER rollback (keep builtin staged) because B owns the stage!
+            assertEquals(false, failTimedOut.invoke(plugin, genA));
+            assertEquals(
+                "Timeout must not roll back while registered same-stage reload B owns the stage",
+                "public",
+                store.get("serverBasePath")
+            );
+
+            // Now let B resume and fail its WebView post (and let recovery post run): deferred rollback MUST restore versions/live-l!
+            final AtomicBoolean firstPostRejected = new AtomicBoolean(false);
+            when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
+                if (firstPostRejected.compareAndSet(false, true)) {
+                    return false;
+                }
+                ((Runnable) inv.getArgument(0)).run();
+                return true;
+            });
+            allowBToFailPost.countDown();
+            reloadBThread.join(5000);
+            assertNull("Reload B threw unexpectedly: " + workerError.get(), workerError.get());
+            assertEquals(Boolean.FALSE, resultB.get());
+            assertEquals(
+                "Deferred rollback must restore versions/live-l when newer same-stage reload B fails before navigating",
+                "versions/live-l",
+                store.get("serverBasePath")
+            );
+            verify(localServer).hostFiles("versions/live-l");
         }
     }
 }
