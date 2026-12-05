@@ -359,7 +359,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
     // How long a reload waits for its dispatch to run. Time spent behind an earlier load that is
     // still on its way does not count, up to RELOAD_DISPATCH_MAX_BUDGETS budgets in all.
     long reloadDispatchTimeoutMs = 10_000L;
-    private static final int RELOAD_DISPATCH_MAX_BUDGETS = 3;
+    private static final int RELOAD_DISPATCH_MAX_BUDGETS = PageTransitionEventGate.PENDING_MAX_TIMEOUTS;
     private static final long RELOAD_DISPATCH_POLL_MS = 100;
     // Name of Capacitor's plugin HandlerThread (Bridge). A reload started on it cannot wait for its own barrier.
     private static final String CAPACITOR_PLUGIN_THREAD_NAME = "CapacitorPlugins";
@@ -4085,6 +4085,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 budgetEnd = Math.min(now + budgetNanos, hardEnd);
             }
             final long remainingNanos = budgetEnd - now;
+            if (dispatch.isDone()) {
+                // It finished within the budget even if this thread wakes after it.
+                dispatch.get();
+                return;
+            }
             if (remainingNanos <= 0) {
                 throw new TimeoutException(
                     behindEarlierLoad ? "timed out waiting for an earlier page load" : "timed out waiting for the dispatch"

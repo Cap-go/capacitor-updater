@@ -207,6 +207,51 @@ public class PageTransitionEventGateTest {
     }
 
     @Test
+    public void pendingDeadlinePausesWhileItsReloadWaitsBehindAnotherLoad() throws Exception {
+        final long first = gate.hold(LONG_MS);
+        assertTrue(dispatch(first));
+        final long queuedTimeoutMs = 1_000;
+        final long queued = gate.hold(queuedTimeoutMs);
+        final Thread task = Thread.currentThread();
+        final AtomicBoolean queuedDispatched = new AtomicBoolean();
+        final Thread mainThread = daemon(() -> {
+            awaitThreadState(task, Thread.State.TIMED_WAITING);
+            // The first page starts well after the queued load's deadline from its hold (within its cap).
+            spinFor(queuedTimeoutMs + 500);
+            pageStartsAndItsCleanupRuns();
+            // The task woke on that page start; its paused deadline leaves it a full timeout.
+            spinFor(100);
+            queuedDispatched.set(dispatch(queued));
+            pageStartsAndItsCleanupRuns();
+        });
+        mainThread.start();
+        assertTrue("released by its own page start, not its deadline", gate.awaitPluginThreadRelease(queued, deliver));
+        joinOrFail(mainThread);
+        assertTrue("the queued load was still pending and could dispatch", queuedDispatched.get());
+        assertFalse(gate.isHolding());
+    }
+
+    @Test
+    public void pausedPendingDeadlineIsCapped() throws Exception {
+        final long first = gate.hold(LONG_MS);
+        assertTrue(dispatch(first));
+        final long queuedTimeoutMs = 1_000;
+        final long queued = gate.hold(queuedTimeoutMs);
+        final ParkedTask task = ParkedTask.start(gate, queued, deliver);
+        // The first page starts past the queued load's cap: no paused time is left for it.
+        spinFor(PageTransitionEventGate.PENDING_MAX_TIMEOUTS * queuedTimeoutMs + 500);
+        pageStartsAndItsCleanupRuns();
+        final long pageStart = System.nanoTime();
+        assertFalse("it ended at its cap", task.result());
+        assertTrue(
+            "it did not get another timeout after the page start",
+            System.nanoTime() - pageStart < TimeUnit.MILLISECONDS.toNanos(queuedTimeoutMs)
+        );
+        assertFalse(gate.markDispatched(queued));
+        assertFalse(gate.isHolding());
+    }
+
+    @Test
     public void interruptDoesNotEndADispatchedLoad() throws Exception {
         final long reload = gate.hold(LONG_MS);
         assertTrue(dispatch(reload));

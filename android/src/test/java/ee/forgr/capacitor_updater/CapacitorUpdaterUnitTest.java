@@ -6253,10 +6253,13 @@ public class CapacitorUpdaterUnitTest {
                 verify(webView).loadUrl(anyString());
                 assertTrue("the new load is on its way", gate.isLoadOnItsWay());
             } finally {
+                // End the second load, so its barrier stops parking the plugin thread.
+                gate.pageStarted();
                 worker.interrupt();
                 worker.join(2000);
                 pluginThread.interrupt();
                 pluginThread.join(2000);
+                assertFalse("the plugin thread stopped", pluginThread.isAlive());
             }
         }
     }
@@ -6351,10 +6354,13 @@ public class CapacitorUpdaterUnitTest {
                 worker.join(5_000);
                 assertEquals("the reload succeeded", Boolean.TRUE, reloaded.get());
             } finally {
+                // End the second load, so its barrier stops parking the plugin thread.
+                gate.pageStarted();
                 worker.interrupt();
                 worker.join(2000);
                 pluginThread.interrupt();
                 pluginThread.join(2000);
+                assertFalse("the plugin thread stopped", pluginThread.isAlive());
             }
         }
     }

@@ -30,7 +30,8 @@ import java.util.function.Consumer;
  *    plugin posts its dispatch again until {@link #isLoadOnItsWay} is false. A page start then makes
  *    that load DONE. onPageStarted carries no navigation id, so this keeps a page start from standing
  *    for more than one load. The time a reload waits behind that load does not count against its
- *    dispatch budget (capped in all, see awaitReloadDispatch in the plugin).
+ *    dispatch budget (see awaitReloadDispatch in the plugin), and its PENDING deadline pauses
+ *    meanwhile; both are capped at {@link #PENDING_MAX_TIMEOUTS} timeouts in all.
  * 2. Only the dispatch ends a DISPATCHING load: {@link #navigationStarted} after loadUrl, or
  *    {@link #dispatchFailed} when navigation did not start. No deadline applies to any load
  *    meanwhile. A DISPATCHED load is DONE at a page start, or once its deadline passes: the fallback
@@ -66,15 +67,22 @@ final class PageTransitionEventGate<T> {
         INTERRUPTED
     }
 
+    /** A PENDING load's deadline pauses while it waits behind another load, up to this many timeouts in all. */
+    static final int PENDING_MAX_TIMEOUTS = 3;
+
     private static final class Load {
 
         State state = State.PENDING;
         final long timeoutNanos;
         long deadlineNanos;
+        // Latest deadline a PENDING load can reach while its deadline is paused.
+        final long pendingCapNanos;
 
         Load(final long timeoutNanos) {
+            final long now = System.nanoTime();
             this.timeoutNanos = timeoutNanos;
-            this.deadlineNanos = System.nanoTime() + timeoutNanos;
+            this.deadlineNanos = now + timeoutNanos;
+            this.pendingCapNanos = now + PENDING_MAX_TIMEOUTS * timeoutNanos;
         }
     }
 
@@ -223,6 +231,7 @@ final class PageTransitionEventGate<T> {
      */
     Release awaitRelease(final long id, final Consumer<T> deliver) {
         boolean interrupted = false;
+        boolean behind = false;
         Release ended = Release.RELEASED;
         try {
             synchronized (lock) {
@@ -232,6 +241,15 @@ final class PageTransitionEventGate<T> {
                         return ended;
                     }
                     final Load onItsWay = loadOnItsWayLocked();
+                    // Its own PENDING deadline pauses while it waits behind another load: it is at
+                    // least one timeout after that load ended, capped in all.
+                    if (own.state == State.PENDING && (behind || onItsWay != null)) {
+                        own.deadlineNanos = Math.min(
+                            Math.max(own.deadlineNanos, System.nanoTime() + own.timeoutNanos),
+                            own.pendingCapNanos
+                        );
+                    }
+                    behind = onItsWay != null && onItsWay != own;
                     try {
                         if (onItsWay != null && onItsWay.state == State.DISPATCHING) {
                             // Only its dispatch ends it, and both its exits notify: wait untimed.
