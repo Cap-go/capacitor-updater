@@ -26,7 +26,7 @@ final class BuiltinHashesTests: XCTestCase {
     override func tearDown() {
         try? FileManager.default.removeItem(at: builtinFolder)
         implementation = nil
-        CryptoCipher.setLogger(Logger(withTag: "TestLogger"))
+        CryptoCipher.setLogger(Logger.quietForTests())
         super.tearDown()
     }
 
