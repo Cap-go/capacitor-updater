@@ -967,8 +967,11 @@ public class PageTransitionEventGateTest {
         // Its page never starts, and the plugin thread task that would end it at the deadline has not
         // run: the next event ends the expired load and goes out after the held ones.
         now.addAndGet(1);
-        assertFalse(clocked.offerOrDeliver("after", deliver));
-        assertEquals(java.util.Arrays.asList("held", "still held", "after"), delivered);
+        // As the plugin calls it: the immediate callback sends only the offered event, the drain sends
+        // the held ones.
+        final java.util.function.Consumer<String> immediate = (event) -> delivered.add("now:after");
+        assertFalse(clocked.offerOrDeliver("after", immediate, deliver));
+        assertEquals(java.util.Arrays.asList("held", "still held", "now:after"), delivered);
         assertFalse(clocked.isHolding());
         assertFalse(clocked.isLoadOnItsWay());
     }

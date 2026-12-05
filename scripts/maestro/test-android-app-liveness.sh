@@ -39,14 +39,25 @@ run_adb_command() {
       call="$(pidof_calls)"
       echo "$*" >>"$PIDOF_CALLS_FILE"
       local result="${PIDOF_RESULTS[$call]:-}"
+      [[ "$*" == "shell pidof $APP_ID; echo ${PIDOF_STATUS_MARKER}\$?" ]] || {
+        echo "unexpected fake adb shell command: $*" >&2
+        return 1
+      }
       if [[ "$result" == "TIMEOUT" ]]; then
         # What run_with_timeout returns when the command runs out of time.
         return 124
       fi
-      if [[ -z "$result" ]]; then
+      if [[ "$result" == "NOSHELL" ]]; then
+        # adb could not open its connection: it exits 1 and writes the error to stderr only.
+        echo "error: closed" >&2
         return 1
       fi
-      printf '%s\r\n' "$result"
+      if [[ -z "$result" ]]; then
+        # pidof found no process: the shell prints its status, and adb exits with it.
+        printf '%s1\r\n' "$PIDOF_STATUS_MARKER"
+        return 1
+      fi
+      printf '%s\r\n%s0\r\n' "$result" "$PIDOF_STATUS_MARKER"
       ;;
     logcat)
       printf -- '--------- beginning of crash\r\nF libc    : Fatal signal 11 (SIGSEGV) in tid 4242 (Chrome_InProcGp)\r\n'
@@ -93,6 +104,12 @@ if android_app_exited; then fail "pidof timing out on an online device was repor
 
 reset_case "" "TIMEOUT"
 if android_app_exited; then fail "a pidof timeout on the second check was reported as an exited app"; fi
+
+reset_case "NOSHELL" "NOSHELL"
+if android_app_exited; then fail "adb failing to open its shell on an online device was reported as an exited app"; fi
+
+reset_case "" "NOSHELL"
+if android_app_exited; then fail "adb failing to open its shell on the second check was reported as an exited app"; fi
 
 reset_case "" ""
 SLEEP_FAILS=1

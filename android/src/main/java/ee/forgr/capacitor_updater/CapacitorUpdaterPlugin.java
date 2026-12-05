@@ -716,8 +716,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
     }
 
+    // Records preview metadata only. Each path that selects a preview marks it (notePreviewSelection)
+    // before it changes any bundle or session state.
     private JSObject recordPreviewBundle(final BundleInfo bundle, final String oldId) {
-        this.notePreviewSelection();
         final String now = this.nowIsoString();
         final String id = bundle.getId();
         synchronized (this.previewSessionsLock) {
@@ -879,8 +880,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
         // Capacitor replays retained events through this overload. A replay held during a page
         // transition goes back to the retained queue, ahead of events emitted during the hold, so
         // the next page's listener receives them in their original order.
-        this.pageTransitionEvents.offerReplayOrDeliver(new HeldPluginEvent(eventName, data, true), (event) ->
-            this.deliverPluginEvent(eventName, data, false)
+        this.pageTransitionEvents.offerReplayOrDeliver(
+            new HeldPluginEvent(eventName, data, true),
+            (event) -> this.deliverPluginEvent(eventName, data, false),
+            this::deliverHeldPluginEvent
         );
     }
 
@@ -896,8 +899,12 @@ public class CapacitorUpdaterPlugin extends Plugin {
         // goes out after the outgoing page's listeners are gone: appReloaded is then retained, so the
         // incoming page's listener still receives it.
         final boolean retainWhenHeld = retainUntilConsumed || RETAINED_WHEN_HELD_EVENTS.contains(eventName);
-        this.pageTransitionEvents.offerOrDeliver(new HeldPluginEvent(eventName, data, retainWhenHeld), (event) ->
-            this.deliverPluginEvent(eventName, data, retainUntilConsumed)
+        // The immediate callback sends this event with the caller's retention; held events drained first
+        // (when this call ends an expired load) go out as held.
+        this.pageTransitionEvents.offerOrDeliver(
+            new HeldPluginEvent(eventName, data, retainWhenHeld),
+            (event) -> this.deliverPluginEvent(eventName, data, retainUntilConsumed),
+            this::deliverHeldPluginEvent
         );
     }
 
@@ -1460,9 +1467,20 @@ public class CapacitorUpdaterPlugin extends Plugin {
     }
 
     /** The readiness wait of a background reload, which does not wait for it: see armReloadReadyWait. */
-    private synchronized void armBackgroundReloadReadyWait() {
-        this.armPendingNotifyAppReadyWait();
+    private synchronized int armBackgroundReloadReadyWait() {
+        final int phase = this.armPendingNotifyAppReadyWait();
         this.takeReloadNumberWithReadyWait();
+        return phase;
+    }
+
+    /**
+     * Clears the pending readiness wait only while it is still {@code phase}: a newer reload that armed
+     * its own wait meanwhile keeps it, so its page cannot report ready before it calls notifyAppReady.
+     */
+    private synchronized void clearPendingNotifyAppReadyWaitIfStill(final int phase) {
+        if (this.pendingNotifyAppReadyPhase == phase) {
+            this.clearPendingNotifyAppReadyWait();
+        }
     }
 
     /**
@@ -1579,13 +1597,19 @@ public class CapacitorUpdaterPlugin extends Plugin {
     }
 
     /**
-     * Ends a preview exit whose reload just ran on this thread: adopts a newer load of the same fallback
-     * (see adoptNewerLoadOfTheSameBundle) and, unless the exit stays superseded, runs {@code finish}. The
+     * Ends a preview exit whose reload just ran on this thread: unless a preview was selected since the
+     * exit began, adopts a newer load of the same fallback (see adoptNewerLoadOfTheSameBundle) and, unless
+     * the exit stays superseded, runs {@code finish}. The
      * check and {@code finish} hold previewSelectionLock, so a preview selected meanwhile either keeps the
      * session (it was marked before the check) or is applied after the exit finalized.
      */
     private boolean finishPreviewExit(final String stagedPath, final long previewSelectionsAtStart, final Runnable finish) {
         synchronized (this.previewSelectionLock) {
+            if (this.previewSelections.get() != previewSelectionsAtStart) {
+                // A preview was selected after this exit began, whether or not its reload was
+                // superseded: that selection owns the session now, so this exit finalizes nothing.
+                return false;
+            }
             this.adoptNewerLoadOfTheSameBundle(stagedPath, previewSelectionsAtStart);
             if (this.lastReloadWasSuperseded()) {
                 return false;
@@ -4447,7 +4471,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
      */
     private boolean reloadInBackground() {
         logger.info("App is in background, reload does not wait for notifyAppReady");
-        this.armBackgroundReloadReadyWait();
+        final int readyPhase = this.armBackgroundReloadReadyWait();
         try {
             if (this.reloadWithoutWaitingForAppReady()) {
                 if (this.lastReloadWasSuperseded()) {
@@ -4457,7 +4481,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 }
                 return true;
             }
-            this.clearPendingNotifyAppReadyWait();
+            // Its own wait only: a newer reload may have armed another one meanwhile.
+            this.clearPendingNotifyAppReadyWaitIfStill(readyPhase);
             return false;
         } finally {
             this.armedReloadNumber.set(0L);
@@ -4973,9 +4998,16 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     throw new IOException("Download failed: " + next.getStatus());
                 }
 
-                this.notePreviewSelection();
-                final boolean wasActive =
-                    Boolean.TRUE.equals(this.previewSessionEnabled) && this.implementation.getCurrentBundle().getId().equals(id);
+                // Only an update of the active preview selects it again; saving an update for an inactive
+                // preview changes no session, so it must not keep a pending preview exit from finalizing.
+                final boolean wasActive;
+                synchronized (this.previewSelectionLock) {
+                    wasActive =
+                        Boolean.TRUE.equals(this.previewSessionEnabled) && this.implementation.getCurrentBundle().getId().equals(id);
+                    if (wasActive) {
+                        this.previewSelections.incrementAndGet();
+                    }
+                }
                 if (wasActive && !this.implementation.set(next.getId())) {
                     throw new IOException("Downloaded preview bundle cannot be applied");
                 }
@@ -7931,6 +7963,17 @@ public class CapacitorUpdaterPlugin extends Plugin {
             current = this.implementation.getCurrentBundle();
             if (current == null || !current.getId().equals(expectedBundleId) || this.readyGeneration != expectedGeneration) {
                 logger.info("Skipping notifyAppReady check for a bundle or page that is no longer current");
+                return;
+            }
+            final ReadyPageState livePage;
+            synchronized (this.readyGuardLock) {
+                livePage = this.liveReadyPage;
+            }
+            if (livePage != null && !livePage.bundlePath.equals(this.implementation.getCurrentBundlePath())) {
+                // The current bundle was selected but its page never loaded (its reload failed or is
+                // still waiting behind an earlier load): it never ran, so it cannot have failed to
+                // report ready. Its own reload's watchdog checks it once its page loads.
+                logger.info("Skipping notifyAppReady check for a bundle whose page has not loaded");
                 return;
             }
             if (current.isBuiltin() || current.getStatus() == BundleStatus.SUCCESS || this.isPreviewSessionStateActive()) {

@@ -148,22 +148,35 @@ final class PageTransitionEventGate<T> {
      * still being handed to the outgoing page. Returns true when the event was held.
      */
     boolean offerOrDeliver(final T event, final Consumer<T> deliver) {
-        return offer(held, event, deliver);
+        return offer(held, event, deliver, deliver);
+    }
+
+    /**
+     * {@link #offerOrDeliver}, where {@code deliver} sends only {@code event} and {@code drain} sends
+     * the held events that go out first if this call ends an expired load.
+     */
+    boolean offerOrDeliver(final T event, final Consumer<T> deliver, final Consumer<T> drain) {
+        return offer(held, event, deliver, drain);
     }
 
     /** Like {@link #offerOrDeliver}, for an event Capacitor had retained: it goes out before events emitted during the hold. */
     boolean offerReplayOrDeliver(final T event, final Consumer<T> deliver) {
-        return offer(replayed, event, deliver);
+        return offer(replayed, event, deliver, deliver);
     }
 
-    private boolean offer(final List<T> queue, final T event, final Consumer<T> deliver) {
+    /** {@link #offerReplayOrDeliver} with a separate {@code drain}, as in {@link #offerOrDeliver(Object, Consumer, Consumer)}. */
+    boolean offerReplayOrDeliver(final T event, final Consumer<T> deliver, final Consumer<T> drain) {
+        return offer(replayed, event, deliver, drain);
+    }
+
+    private boolean offer(final List<T> queue, final T event, final Consumer<T> deliver, final Consumer<T> drain) {
         synchronized (lock) {
             // A load whose page did not start by its deadline ends now, even if the plugin thread task
             // that would end it has not run yet: the events it held go out before this one.
             final Load onItsWay = loadOnItsWayLocked();
             if (onItsWay != null && expiredLocked(onItsWay)) {
                 endLoadOnItsWayLocked(onItsWay);
-                settleLocked(deliver);
+                settleLocked(drain);
             }
             if (!loads.isEmpty()) {
                 queue.add(event);

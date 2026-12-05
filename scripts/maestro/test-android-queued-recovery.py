@@ -396,7 +396,9 @@ adb() {
   echo "ADB $*" >&2
   case "$1" in
     get-state) printf 'device\r\n' ;;
-    shell) if ((app_dead)); then return 1; fi; printf '4242\r\n' ;;
+    # The device shell runs pidof and prints its status after it, as android-app-liveness.sh asks.
+    shell) if ((app_dead)); then printf '%s1\r\n' "$PIDOF_STATUS_MARKER"; return 1; fi
+      printf '4242\r\n%s0\r\n' "$PIDOF_STATUS_MARKER" ;;
     logcat) printf 'F libc    : Fatal signal 11 (SIGSEGV)\r\n' ;;
     *) return 1 ;;
   esac

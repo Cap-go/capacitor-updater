@@ -5,11 +5,15 @@
 # A process that crashed while applying a direct update leaves the launcher on screen; polling the UI for
 # the rest of the settle window then only burns the step budget, so callers relaunch as soon as this says so.
 
+# Printed by the device shell after pidof, with pidof's exit status.
+PIDOF_STATUS_MARKER="capgo-pidof-status:"
+
 # 0 when the app process is gone on two checks one second apart (a cold start briefly has no pid), else 1.
 android_app_exited() {
   local check=1
   local pid=""
-  local pid_status=0
+  local pid_status=""
+  local output=""
   local state=""
 
   # adb itself failing says nothing about the app: leave device recovery to the relaunch path.
@@ -19,15 +23,18 @@ android_app_exited() {
   fi
 
   for check in 1 2; do
-    pid_status=0
-    pid="$(run_adb_command "$ADB_COMMAND_TIMEOUT_SECONDS" shell pidof "$APP_ID" 2>/dev/null)" || pid_status=$?
-    pid="${pid//$'\r'/}"
+    # The device shell prints pidof's own status after it, so a status read here comes from a query
+    # that ran. adb also exits 1 when it cannot open the shell at all; that says nothing about the app.
+    output="$(run_adb_command "$ADB_COMMAND_TIMEOUT_SECONDS" shell "pidof $APP_ID; echo $PIDOF_STATUS_MARKER\$?" 2>/dev/null)" || true
+    output="${output//$'\r'/}"
+    pid_status="$(sed -n "s/^${PIDOF_STATUS_MARKER}//p" <<<"$output")"
+    pid="$(grep -v "^${PIDOF_STATUS_MARKER}" <<<"$output" || true)"
     if [[ -n "${pid//[[:space:]]/}" ]]; then
       return 1
     fi
-    # pidof exits 1 when no process matches. Any other failure (a timeout, adb losing the device or
-    # its shell) says nothing about the app, so it is not read as an exit.
-    if ((pid_status != 0 && pid_status != 1)); then
+    # Only pidof itself reporting no match (status 1) reads as no process. No status (the shell did not
+    # run, timed out or dropped) or any other status says nothing about the app.
+    if [[ "$pid_status" != "1" ]]; then
       return 1
     fi
     # No pid output can also mean adb dropped mid-check: only an online device confirms the app is gone.
