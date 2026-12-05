@@ -1396,8 +1396,11 @@ public class CapacitorUpdaterUnitTest {
         return updater;
     }
 
-    private static void invokeSendReadyToJs(final CapacitorUpdaterPlugin plugin, final BundleInfo bundle, final String msg)
-        throws Exception {
+    private static void invokeSendReadyToJs(
+        final CapacitorUpdaterPlugin plugin,
+        final BundleInfo bundle,
+        final String msg
+    ) throws Exception {
         final Method method = CapacitorUpdaterPlugin.class.getDeclaredMethod(
             "sendReadyToJs",
             BundleInfo.class,
@@ -5697,8 +5700,11 @@ public class CapacitorUpdaterUnitTest {
         assertQueuedReloadRejectsPreviousReadiness(true, true, true);
     }
 
-    private void assertQueuedReloadRejectsPreviousReadiness(final boolean watchdog, final boolean sameBundle, final boolean stampedPage)
-        throws Exception {
+    private void assertQueuedReloadRejectsPreviousReadiness(
+        final boolean watchdog,
+        final boolean sameBundle,
+        final boolean stampedPage
+    ) throws Exception {
         try (
             MockedStatic<Looper> loopers = mockStatic(Looper.class);
             MockedConstruction<Handler> handlers = mockConstruction(Handler.class)
@@ -6570,8 +6576,11 @@ public class CapacitorUpdaterUnitTest {
         assertAutomaticInstallsDoNotOverlap(first, second, true);
     }
 
-    private void assertAutomaticInstallsDoNotOverlap(final String first, final String second, final boolean firstSucceeds)
-        throws Exception {
+    private void assertAutomaticInstallsDoNotOverlap(
+        final String first,
+        final String second,
+        final boolean firstSucceeds
+    ) throws Exception {
         try (
             MockedStatic<Looper> looperMock = mockStatic(Looper.class);
             MockedConstruction<Handler> ignored = mockConstruction(Handler.class)
@@ -7977,8 +7986,11 @@ public class CapacitorUpdaterUnitTest {
         assertResponseCompletionOwnership("fresh", false, false);
     }
 
-    private void assertResponseCompletionOwnership(final String kind, final boolean direct, final boolean replaceDuringReady)
-        throws Exception {
+    private void assertResponseCompletionOwnership(
+        final String kind,
+        final boolean direct,
+        final boolean replaceDuringReady
+    ) throws Exception {
         try (
             MockedStatic<Looper> looperMock = mockStatic(Looper.class);
             MockedConstruction<Handler> ignored = mockConstruction(Handler.class)
@@ -8393,8 +8405,10 @@ public class CapacitorUpdaterUnitTest {
         }
     }
 
-    private QueuedInstallPlugin queuedInstallPlugin(final CapgoUpdater updater, final ArrayList<DelayCondition> conditions)
-        throws Exception {
+    private QueuedInstallPlugin queuedInstallPlugin(
+        final CapgoUpdater updater,
+        final ArrayList<DelayCondition> conditions
+    ) throws Exception {
         final QueuedInstallPlugin plugin = new QueuedInstallPlugin();
         final SharedPreferences prefs = mock(SharedPreferences.class);
         final DelayUpdateUtils delayUtils = mock(DelayUpdateUtils.class);
@@ -9733,8 +9747,11 @@ public class CapacitorUpdaterUnitTest {
         assertNotificationAdmissionBlocksReplacement(startFailure, event, false);
     }
 
-    private void assertNotificationAdmissionBlocksReplacement(final boolean startFailure, final String event, final boolean contextless)
-        throws Exception {
+    private void assertNotificationAdmissionBlocksReplacement(
+        final boolean startFailure,
+        final String event,
+        final boolean contextless
+    ) throws Exception {
         try (
             MockedStatic<Looper> loopers = mockStatic(Looper.class);
             MockedConstruction<Handler> handlers = mockConstruction(Handler.class)
@@ -10923,8 +10940,11 @@ public class CapacitorUpdaterUnitTest {
         assertExistingDirectUpdateTimeout(false, true, true);
     }
 
-    private void assertExistingDirectUpdateTimeout(final boolean builtin, final boolean timeoutFirst, final boolean resetAfterTimeout)
-        throws Exception {
+    private void assertExistingDirectUpdateTimeout(
+        final boolean builtin,
+        final boolean timeoutFirst,
+        final boolean resetAfterTimeout
+    ) throws Exception {
         try (
             MockedStatic<Looper> looperMock = mockStatic(Looper.class);
             MockedConstruction<Handler> ignored = mockConstruction(Handler.class)
@@ -11175,7 +11195,13 @@ public class CapacitorUpdaterUnitTest {
         final Path parentDir = Files.createTempDirectory("capgo-zip-symlink-chain");
         final Path documentsDir = Files.createDirectories(parentDir.resolve("documents"));
         final Path zipPath = createZipWithSymlinkEntries(
-            new String[][] { { "index.html", "<html></html>" }, { "m", "." }, { "l", "m/.." }, { "abs", "/" }, { "l/x", "owned" } },
+            new String[][] {
+                { "index.html", "<html></html>" },
+                { "m", "." },
+                { "l", "m/.." },
+                { "abs", "/" },
+                { "l/x", "owned" }
+            },
             new HashSet<>(Arrays.asList("m", "l", "abs"))
         );
 
@@ -11200,7 +11226,10 @@ public class CapacitorUpdaterUnitTest {
         final Path parentDir = Files.createTempDirectory("capgo-zip-symlink-file");
         final Path documentsDir = Files.createDirectories(parentDir.resolve("documents"));
         final Path zipPath = createZipWithSymlinkEntries(
-            new String[][] { { "index.html", "<html></html>" }, { "assets/link", "../../../../etc/hosts" } },
+            new String[][] {
+                { "index.html", "<html></html>" },
+                { "assets/link", "../../../../etc/hosts" }
+            },
             new HashSet<>(Arrays.asList("assets/link"))
         );
 
@@ -12672,8 +12701,10 @@ public class CapacitorUpdaterUnitTest {
         }
     }
 
-    private static boolean invokeAdoptPendingStats(final CapgoUpdater updater, final List<JSONObject> events)
-        throws ReflectiveOperationException {
+    private static boolean invokeAdoptPendingStats(
+        final CapgoUpdater updater,
+        final List<JSONObject> events
+    ) throws ReflectiveOperationException {
         final Method method = CapgoUpdater.class.getDeclaredMethod("adoptPendingStats", List.class);
         method.setAccessible(true);
         return (boolean) method.invoke(updater, events);

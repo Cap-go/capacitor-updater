@@ -31,7 +31,7 @@ final class ListChannelsTests: XCTestCase {
         """.utf8)
         let requestResult = CapgoUpdater.RequestResult(data: responseData, response: response, error: nil, timedOut: false)
         let updater = ListChannelsRequestCapgoUpdater(requestResult: requestResult)
-        updater.setLogger(Logger(withTag: "TestLogger"))
+        updater.setLogger(Logger.quietForTests())
         updater.channelUrl = channelURL.absoluteString
 
         let result = updater.listChannels()
@@ -55,7 +55,7 @@ final class ListChannelsTests: XCTestCase {
         """.utf8)
         let requestResult = CapgoUpdater.RequestResult(data: responseData, response: response, error: nil, timedOut: false)
         let updater = ListChannelsRequestCapgoUpdater(requestResult: requestResult)
-        updater.setLogger(Logger(withTag: "TestLogger"))
+        updater.setLogger(Logger.quietForTests())
         updater.channelUrl = channelURL.absoluteString
 
         let result = updater.listChannels()

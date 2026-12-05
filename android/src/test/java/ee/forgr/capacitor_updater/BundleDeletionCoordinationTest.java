@@ -533,8 +533,11 @@ public class BundleDeletionCoordinationTest {
         assertInterruptedWaiterKeepsManualOrigin(true, WorkInfo.State.SUCCEEDED, true);
     }
 
-    private void assertInterruptedWaiterKeepsManualOrigin(final boolean manifest, final WorkInfo.State state, final boolean deleted)
-        throws Exception {
+    private void assertInterruptedWaiterKeepsManualOrigin(
+        final boolean manifest,
+        final WorkInfo.State state,
+        final boolean deleted
+    ) throws Exception {
         final Path root = temporary.newFolder().toPath();
         final CapgoUpdater updater = updater(root, new ConcurrentHashMap<>());
         try (ObserverHarness harness = new ObserverHarness(updater, false)) {

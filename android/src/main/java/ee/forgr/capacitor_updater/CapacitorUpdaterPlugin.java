@@ -161,7 +161,15 @@ public class CapacitorUpdaterPlugin extends Plugin {
     static final int APPLICATION_EXIT_REASON_USER_REQUESTED = 10;
     static final int APPLICATION_EXIT_REASON_DEPENDENCY_DIED = 12;
 
-    static final String PLUGIN_VERSION = "9.0.2";
+    // The release bump (capacitor-plugin-standard-version) rewrites only a private final String field named
+    // pluginVersion that holds a string literal, so the version lives in that form below. PLUGIN_VERSION
+    // exposes it to code that runs without a plugin instance.
+    private static final class VersionHolder {
+
+        private final String pluginVersion = "9.0.5";
+    }
+
+    static final String PLUGIN_VERSION = new VersionHolder().pluginVersion;
     // Set while a plugin instance (with its bridge) runs in this process. The headless update
     // check then leaves installing to that instance instead of swapping bundles under it.
     static final Object INSTANCE_LOADED_LOCK = new Object();
