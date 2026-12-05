@@ -288,13 +288,13 @@ public class PageTransitionEventGateTest {
         final long first = gate.hold(LONG_MS);
         final long second = gate.hold(secondTimeoutMs);
         assertTrue(dispatch(second));
-        clock.resume();
-        // Taken once the clock runs again, so it is a lower bound of the second load's deadline.
-        final long secondDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(secondTimeoutMs);
         final ParkedTask task = ParkedTask.start(gate, first, deliver);
         // Its own load is cancelled; it keeps parking on the second load, whose page never starts.
         gate.releaseUndispatched(first, deliver);
         assertTrue(gate.offerOrDeliver("set", deliver));
+        // Taken before the clock runs again, so it is a lower bound of the second load's deadline.
+        final long secondDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(secondTimeoutMs);
+        clock.resume();
         // No dispatch and no page start from here: only the parked task can end the second load.
         assertTrue("released once it ended the second load", task.result());
         assertTrue("it left before the second load's deadline", System.nanoTime() >= secondDeadline);

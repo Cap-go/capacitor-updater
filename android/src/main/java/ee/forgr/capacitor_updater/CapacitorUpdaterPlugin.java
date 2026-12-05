@@ -4032,8 +4032,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
         final AtomicBoolean barrierReached = new AtomicBoolean(false);
         final LongConsumer dispatchFromHoldBarrier = (hold) -> {
             pageTransitionHold.compareAndSet(PageTransitionEventGate.NO_HOLD, hold);
-            barrierReached.set(true);
             postDispatch.run();
+            // Set once the post was submitted: a stall before it lets the fallback post too, and the
+            // second posted runnable finds the dispatch already done.
+            barrierReached.set(true);
         };
         // A plugin thread busy past the dispatch budget must not fail the reload (set() persisted the
         // bundle already): the dispatch is then posted directly, as without the barrier.

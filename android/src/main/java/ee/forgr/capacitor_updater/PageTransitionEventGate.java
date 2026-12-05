@@ -117,7 +117,13 @@ final class PageTransitionEventGate<T> {
         this.clock = clock;
     }
 
-    /** Starts a hold, or joins the active one, and returns this reload's id. Its plugin thread task parks for {@code timeoutMs} at most. */
+    /**
+     * Starts a hold, or joins the active one, and returns this reload's id. {@code timeoutMs} is how
+     * long its load may stay PENDING (renewed while it waits behind another load, capped at
+     * {@link #PENDING_MAX_TIMEOUTS} timeouts), and how long its page may take to start once loadUrl
+     * returned. It does not bound the whole wait of its plugin thread task: the time its dispatch
+     * runs (DISPATCHING) has no deadline.
+     */
     long hold(final long timeoutMs) {
         synchronized (lock) {
             final long id = ++lastId;

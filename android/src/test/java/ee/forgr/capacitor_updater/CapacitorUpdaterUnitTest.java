@@ -6589,6 +6589,102 @@ public class CapacitorUpdaterUnitTest {
     }
 
     @Test
+    public void testReloadStillLoadsWhenTheBarrierStallsInsideItsPost() throws Exception {
+        try (MockedStatic<Looper> loopers = mockStatic(Looper.class)) {
+            final Looper main = mock(Looper.class);
+            loopers.when(Looper::getMainLooper).thenReturn(main);
+            final NoOpThreadCapacitorUpdaterPlugin plugin = new NoOpThreadCapacitorUpdaterPlugin();
+            final Bridge bridge = mock(Bridge.class);
+            final WebView webView = mock(WebView.class);
+            final com.getcapacitor.WebViewLocalServer server = mock(com.getcapacitor.WebViewLocalServer.class);
+            when(bridge.getWebView()).thenReturn(webView);
+            when(bridge.getLocalServer()).thenReturn(server);
+            when(bridge.getAppUrl()).thenReturn("https://local-app-domain.com");
+            plugin.implementation = new FixedPathCapgoUpdater("/tmp/capgo-bundle", false);
+            final Logger logger = mock(Logger.class);
+            plugin.setLoggerForTesting(logger);
+            plugin.setBridge(bridge);
+            setPrivateField(plugin, "appInBackground", false);
+            plugin.reloadDispatchTimeoutMs = 200;
+            setPrivateField(plugin, "pageTransitionListenerInstalled", true);
+            final java.util.concurrent.BlockingQueue<Runnable> pluginQueue = new java.util.concurrent.LinkedBlockingQueue<>();
+            final java.util.concurrent.BlockingQueue<Runnable> mainQueue = new java.util.concurrent.LinkedBlockingQueue<>();
+            doAnswer((inv) -> {
+                pluginQueue.add(inv.getArgument(0));
+                return null;
+            })
+                .when(bridge)
+                .execute(any(Runnable.class));
+            final String pluginThreadName = "capacitor-plugin-test";
+            final CountDownLatch barrierInPost = new CountDownLatch(1);
+            final CountDownLatch unstallBarrier = new CountDownLatch(1);
+            when(webView.post(any())).thenAnswer((inv) -> {
+                if (pluginThreadName.equals(Thread.currentThread().getName())) {
+                    // The plugin thread stalls inside the barrier's post, past the dispatch budget.
+                    barrierInPost.countDown();
+                    assertTrue(unstallBarrier.await(5, TimeUnit.SECONDS));
+                }
+                mainQueue.add(inv.getArgument(0));
+                return true;
+            });
+            final java.util.concurrent.atomic.AtomicReference<Boolean> reloaded = new java.util.concurrent.atomic.AtomicReference<>();
+            final Thread worker = new Thread(() -> {
+                try (
+                    MockedStatic<Looper> workerLoopers = mockStatic(Looper.class);
+                    MockedStatic<android.os.SystemClock> clock = mockStatic(android.os.SystemClock.class)
+                ) {
+                    workerLoopers.when(Looper::getMainLooper).thenReturn(main);
+                    clock.when(android.os.SystemClock::uptimeMillis).thenAnswer((inv) -> System.nanoTime() / 1_000_000L);
+                    reloaded.set(plugin.reloadWithoutWaitingForAppReady());
+                }
+            });
+            worker.setDaemon(true);
+            final Thread pluginThread = new Thread(() -> {
+                try {
+                    pluginQueue.take().run();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }, pluginThreadName);
+            pluginThread.setDaemon(true);
+            worker.start();
+            try {
+                pluginThread.start();
+                assertTrue("the barrier is inside its post", barrierInPost.await(5, TimeUnit.SECONDS));
+                // Its post has not gone through, so after one budget the reload posts the dispatch itself.
+                final Runnable dispatch = mainQueue.poll(5, TimeUnit.SECONDS);
+                assertNotNull("the fallback posted the dispatch", dispatch);
+                // This thread stands in for the main thread.
+                loopers.when(Looper::myLooper).thenReturn(main);
+                dispatch.run();
+                worker.join(5_000);
+                assertFalse(worker.isAlive());
+                assertEquals(Boolean.TRUE, reloaded.get());
+                // The barrier's own post finally goes through: it finds the dispatch done and loads nothing.
+                unstallBarrier.countDown();
+                final Runnable late = mainQueue.poll(5, TimeUnit.SECONDS);
+                assertNotNull(late);
+                late.run();
+                verify(webView, times(1)).loadUrl(anyString());
+                @SuppressWarnings("unchecked")
+                final PageTransitionEventGate<Object> gate = (PageTransitionEventGate<Object>) getPrivateField(
+                    plugin,
+                    "pageTransitionEvents"
+                );
+                assertTrue(gate.pageStarted());
+                pluginThread.join(5_000);
+                assertFalse("the barrier stopped parking at the page start", pluginThread.isAlive());
+            } finally {
+                unstallBarrier.countDown();
+                worker.interrupt();
+                worker.join(2000);
+                pluginThread.interrupt();
+                pluginThread.join(2000);
+            }
+        }
+    }
+
+    @Test
     public void testReloadPostedInTimeGetsNoExtraBudgetWhenTheMainThreadNeverRunsIt() throws Exception {
         try (MockedStatic<Looper> loopers = mockStatic(Looper.class)) {
             final Looper main = mock(Looper.class);
