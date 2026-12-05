@@ -2247,7 +2247,15 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 var downloadFailedPayload: JSObject = [:]
                 downloadFailedPayload["version"] = version
                 self.notifyListenersOnMain("downloadFailed", data: downloadFailedPayload)
-                self.implementation.sendStats(action: "download_fail")
+                let isInsufficientDiskSpace: Bool
+                if case CustomError.insufficientDiskSpace = error {
+                    isInsufficientDiskSpace = true
+                } else {
+                    isInsufficientDiskSpace = false
+                }
+                if !isInsufficientDiskSpace {
+                    self.implementation.sendStats(action: "download_fail")
+                }
                 self.rejectCall(call, message: "Failed to download from: \(urlString) - \(error.localizedDescription)")
             }
         }
@@ -6268,11 +6276,18 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 } catch {
                     self.logger.error("Error downloading file \(error.localizedDescription)")
                     let current: BundleInfo = self.implementation.getCurrentBundle()
+                    let isInsufficientDiskSpace: Bool
+                    if case CustomError.insufficientDiskSpace = error {
+                        isInsufficientDiskSpace = true
+                    } else {
+                        isInsufficientDiskSpace = false
+                    }
                     self.endBackGroundTaskWithNotif(
                         msg: (error as? ObjectSavableError) == .checksum ? "Error checksum" : "Error downloading file",
                         latestVersionName: latestVersionName,
                         current: current,
-                        plannedDirectUpdate: plannedDirectUpdate
+                        plannedDirectUpdate: plannedDirectUpdate,
+                        sendStats: !isInsufficientDiskSpace
                     )
                     return
                 }

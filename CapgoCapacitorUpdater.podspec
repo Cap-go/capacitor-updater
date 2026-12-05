@@ -11,6 +11,9 @@ Pod::Spec.new do |s|
   s.author = package['author']
   s.source = { :git => package['repository']['url'], :tag => s.version.to_s }
   s.source_files = 'ios/Sources/**/*.{swift,h,m,c,cc,mm,cpp}'
+  s.resource_bundles = {
+    'CapgoCapacitorUpdater' => ['ios/Sources/CapacitorUpdaterPlugin/PrivacyInfo.xcprivacy']
+  }
   s.ios.deployment_target = '16.0'
   s.dependency 'Capacitor', '~> 9.0'
   s.swift_version = '5.1'
