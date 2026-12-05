@@ -6596,4 +6596,254 @@ public class AndroidPluginHardeningTest {
             }
         }
     }
+
+    @Test
+    public void setAndRefreshPreview_acquirePreviewSelectionLockBeforePluginMonitor_preventingDeadlock() throws Exception {
+        final Looper mainLooper = mock(Looper.class);
+        try (
+            MockedStatic<Looper> loopers = mockStatic(Looper.class);
+            MockedConstruction<Handler> handlers = mockConstruction(Handler.class)
+        ) {
+            loopers.when(Looper::getMainLooper).thenReturn(mainLooper);
+            loopers.when(Looper::myLooper).thenReturn(null);
+
+            final java.util.concurrent.ConcurrentHashMap<String, String> store = new java.util.concurrent.ConcurrentHashMap<>();
+            store.put("serverBasePath", "versions/preview-a");
+            final SharedPreferences livePrefs = createInMemoryPrefs(store);
+
+            final CapgoUpdater updater = spy(new CapgoUpdater(mock(Logger.class)));
+            updater.CAP_SERVER_PATH = "serverBasePath";
+            updater.prefs = livePrefs;
+            updater.editor = livePrefs.edit();
+            updater.httpsOnly = false;
+            updater.publicKey = "";
+
+            final BundleInfo previewA = new BundleInfo("preview-a", "1.0.0", BundleStatus.SUCCESS, "", "");
+            final BundleInfo previewB = new BundleInfo("preview-b", "2.0.0", BundleStatus.SUCCESS, "", "");
+            final BundleInfo previewC = new BundleInfo("preview-c", "3.0.0", BundleStatus.SUCCESS, "", "");
+            doReturn(true).when(updater).bundleExists("preview-a");
+            doReturn(true).when(updater).bundleExists("preview-b");
+            doReturn(true).when(updater).bundleExists("preview-c");
+            doReturn(java.util.Arrays.asList(previewA, previewB, previewC))
+                .when(updater)
+                .list(false);
+            doReturn(previewA).when(updater).getBundleInfo("preview-a");
+            doReturn(previewB).when(updater).getBundleInfo("preview-b");
+            doReturn(previewC).when(updater).getBundleInfo("preview-c");
+            doReturn(true).when(updater).canSet(any(BundleInfo.class));
+            doNothing().when(updater).sendStats(anyString(), any(), any());
+            doNothing().when(updater).notifyListeners(anyString(), any());
+
+            final AtomicReference<Thread> spawnedThreadRef = new AtomicReference<>();
+            final CapacitorUpdaterPlugin plugin = new CapacitorUpdaterPlugin() {
+                @Override
+                public Thread startNewThread(final Runnable function) {
+                    final Thread t = new Thread(() -> {
+                        try (
+                            MockedStatic<Looper> tl = mockStatic(Looper.class);
+                            MockedConstruction<Handler> th = mockConstruction(Handler.class)
+                        ) {
+                            tl.when(Looper::getMainLooper).thenReturn(mainLooper);
+                            tl.when(Looper::myLooper).thenReturn(null);
+                            function.run();
+                        }
+                    });
+                    spawnedThreadRef.set(t);
+                    t.start();
+                    return t;
+                }
+
+                @Override
+                protected void notifyListeners(final String eventName, final JSObject data, final boolean retainUntilConsumed) {}
+            };
+
+            final Bridge bridge = mock(Bridge.class);
+            final WebView webView = mock(WebView.class);
+            final PluginHandle handle = mock(PluginHandle.class);
+            final CapConfig capConfig = mock(CapConfig.class);
+            final com.getcapacitor.WebViewLocalServer localServer = mock(com.getcapacitor.WebViewLocalServer.class);
+            when(handle.getId()).thenReturn("CapacitorUpdater");
+            when(bridge.getConfig()).thenReturn(capConfig);
+            when(capConfig.getPluginConfiguration("CapacitorUpdater")).thenReturn(mock(PluginConfig.class));
+            when(bridge.getWebView()).thenReturn(webView);
+            when(bridge.getLocalServer()).thenReturn(localServer);
+            when(bridge.getAppUrl()).thenReturn("https://localhost");
+            when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
+                ((Runnable) inv.getArgument(0)).run();
+                return true;
+            });
+
+            plugin.implementation = updater;
+            plugin.setPluginHandle(handle);
+            setField(plugin, "bridge", bridge);
+            setField(plugin, "prefs", livePrefs);
+            setField(plugin, "editor", livePrefs.edit());
+            setField(plugin, "allowPreview", true);
+            setField(plugin, "appReadyTimeout", 5000);
+            plugin.setLoggerForTesting(mock(Logger.class));
+            plugin.previewSessionEnabled = true;
+            updater.previewSession = true;
+
+            final Object previewSelectionLock = getField(plugin, "previewSelectionLock");
+            assertNotNull(previewSelectionLock);
+
+            final AtomicBoolean setHeldBothLocks = new AtomicBoolean(false);
+            doAnswer((inv) -> {
+                final String targetId = inv.getArgument(0);
+                setHeldBothLocks.set(Thread.holdsLock(previewSelectionLock) && Thread.holdsLock(plugin));
+                updater.editor.putString(updater.CAP_SERVER_PATH, "versions/" + targetId);
+                updater.editor.commit();
+                return true;
+            })
+                .when(updater)
+                .set(anyString());
+
+            // Case 1: set() must block on previewSelectionLock BEFORE acquiring the plugin monitor (`this`).
+            // Hold previewSelectionLock on the test thread, launch set("preview-b") on its worker thread, wait
+            // for that thread to become BLOCKED on previewSelectionLock, and then enter synchronized (plugin).
+            // Under the inverted lock order (`this` -> previewSelectionLock), this deterministically deadlocks.
+            final CountDownLatch setDone = new CountDownLatch(1);
+            final AtomicReference<String> setError = new AtomicReference<>();
+            final PluginCall setCall = mock(PluginCall.class);
+            when(setCall.getString("id")).thenReturn("preview-b");
+            doAnswer((inv) -> {
+                setDone.countDown();
+                return null;
+            })
+                .when(setCall)
+                .resolve();
+            doAnswer((inv) -> {
+                setError.set(inv.getArgument(0));
+                setDone.countDown();
+                return null;
+            })
+                .when(setCall)
+                .reject(anyString());
+            doAnswer((inv) -> {
+                setError.set(inv.getArgument(0));
+                setDone.countDown();
+                return null;
+            })
+                .when(setCall)
+                .reject(anyString(), any(Exception.class));
+
+            final AtomicBoolean acquiredPluginWhileHoldingPreviewLock = new AtomicBoolean(false);
+            synchronized (previewSelectionLock) {
+                plugin.set(setCall);
+                final Thread setThread = spawnedThreadRef.get();
+                assertNotNull("set() must spawn a worker thread", setThread);
+                final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+                while (setThread.getState() != Thread.State.BLOCKED && System.nanoTime() < deadline) {
+                    Thread.yield();
+                }
+                assertEquals(
+                    "set() worker must block on previewSelectionLock before acquiring plugin monitor",
+                    Thread.State.BLOCKED,
+                    setThread.getState()
+                );
+                synchronized (plugin) {
+                    acquiredPluginWhileHoldingPreviewLock.set(true);
+                }
+            }
+            assertTrue(
+                "Holding previewSelectionLock must still enter synchronized(plugin) without deadlock",
+                acquiredPluginWhileHoldingPreviewLock.get()
+            );
+            assertTrue("set() must complete after previewSelectionLock is released", setDone.await(5, TimeUnit.SECONDS));
+            assertNull("set() must resolve cleanly: " + setError.get(), setError.get());
+            assertTrue("set() must hold previewSelectionLock and plugin monitor when staging", setHeldBothLocks.get());
+
+            // Case 2: refreshPreviewSessionFromPayloadUrl() must also acquire previewSelectionLock before `this`.
+            setHeldBothLocks.set(false);
+            final boolean savedDownloadHttpsOnly = DownloadService.httpsOnly;
+            DownloadService.httpsOnly = false;
+            try (final java.net.ServerSocket payloadServer = new java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))) {
+                final int payloadPort = payloadServer.getLocalPort();
+                final String payloadUrl = "http://127.0.0.1:" + payloadPort + "/payload.json";
+                final byte[] payloadBody = (
+                    "{\"version\":\"3.0.0\",\"url\":\"http://127.0.0.1:" +
+                    payloadPort +
+                    "/bundle.zip\",\"checksum\":\"abc123\"}"
+                ).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                final Thread serverThread = new Thread(() -> {
+                    try (final java.net.Socket client = payloadServer.accept()) {
+                        final java.io.BufferedReader in = new java.io.BufferedReader(
+                            new java.io.InputStreamReader(client.getInputStream(), java.nio.charset.StandardCharsets.UTF_8)
+                        );
+                        String line;
+                        while ((line = in.readLine()) != null && !line.isEmpty()) {
+                            // consume HTTP request headers
+                        }
+                        final java.io.OutputStream out = client.getOutputStream();
+                        final String header =
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                            payloadBody.length +
+                            "\r\nConnection: close\r\n\r\n";
+                        out.write(header.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                        out.write(payloadBody);
+                        out.flush();
+                    } catch (Exception ignored) {}
+                });
+                serverThread.setDaemon(true);
+                serverThread.start();
+
+                final CountDownLatch downloadReturned = new CountDownLatch(1);
+                doAnswer((inv) -> {
+                    downloadReturned.countDown();
+                    return previewC;
+                })
+                    .when(updater)
+                    .download(anyString(), eq("3.0.0"), eq(""), eq("abc123"));
+
+                final Method refreshMethod = CapacitorUpdaterPlugin.class.getDeclaredMethod(
+                    "refreshPreviewSessionFromPayloadUrl",
+                    String.class
+                );
+                refreshMethod.setAccessible(true);
+                final AtomicBoolean refreshResult = new AtomicBoolean(false);
+                final CountDownLatch refreshDone = new CountDownLatch(1);
+                final Thread refreshThread = new Thread(() -> {
+                    try (
+                        MockedStatic<Looper> tl = mockStatic(Looper.class);
+                        MockedConstruction<Handler> th = mockConstruction(Handler.class)
+                    ) {
+                        tl.when(Looper::getMainLooper).thenReturn(mainLooper);
+                        tl.when(Looper::myLooper).thenReturn(null);
+                        refreshResult.set(Boolean.TRUE.equals(refreshMethod.invoke(plugin, payloadUrl)));
+                    } catch (Exception e) {
+                        throw new AssertionError(e);
+                    } finally {
+                        refreshDone.countDown();
+                    }
+                });
+
+                final AtomicBoolean acquiredPluginDuringRefresh = new AtomicBoolean(false);
+                synchronized (previewSelectionLock) {
+                    refreshThread.start();
+                    assertTrue("refreshPreviewSessionFromPayloadUrl must reach download", downloadReturned.await(5, TimeUnit.SECONDS));
+                    final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+                    while (refreshThread.getState() != Thread.State.BLOCKED && System.nanoTime() < deadline) {
+                        Thread.yield();
+                    }
+                    assertEquals(
+                        "refresh thread must block on previewSelectionLock before acquiring plugin monitor",
+                        Thread.State.BLOCKED,
+                        refreshThread.getState()
+                    );
+                    synchronized (plugin) {
+                        acquiredPluginDuringRefresh.set(true);
+                    }
+                }
+                assertTrue(
+                    "Holding previewSelectionLock must enter synchronized(plugin) during refresh without deadlock",
+                    acquiredPluginDuringRefresh.get()
+                );
+                assertTrue("refreshPreviewSessionFromPayloadUrl must complete", refreshDone.await(5, TimeUnit.SECONDS));
+                assertTrue("refreshPreviewSessionFromPayloadUrl must succeed", refreshResult.get());
+                assertTrue("refreshPreviewSessionFromPayloadUrl must hold both locks when staging", setHeldBothLocks.get());
+            } finally {
+                DownloadService.httpsOnly = savedDownloadHttpsOnly;
+            }
+        }
+    }
 }

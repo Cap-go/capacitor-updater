@@ -352,6 +352,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
     // Counts preview selections, so a preview exit carried by a newer load knows no preview was chosen meanwhile.
     private final AtomicLong previewSelections = new AtomicLong();
     // Orders a preview selection against a preview exit's check-and-finalize (see finishPreviewExit).
+    // Lock hierarchy: always acquire previewSelectionLock BEFORE the plugin monitor (`this` / stageTrackedTransition).
     private final Object previewSelectionLock = new Object();
     // The newest reload whose dispatch failed before loadUrl (guarded by readyGuardLock): its page never
     // loads, so a failed stage that would restore its guard gives readiness to the live page instead.
@@ -918,25 +919,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
     }
 
-    /**
-     * {@code implementation.set(id)}, marking a preview selection when it succeeds during a preview
-     * session. Both under previewSelectionLock, so a preview exit finalizes either before the switch or
-     * after it was marked, and a rejected set leaves the count unchanged.
-     */
-    private boolean setMarkingPreviewSelection(final String id) {
-        synchronized (this.previewSelectionLock) {
-            if (!this.implementation.set(id)) {
-                return false;
-            }
-            if (Boolean.TRUE.equals(this.previewSessionEnabled)) {
-                this.previewSelections.incrementAndGet();
-            }
-            return true;
-        }
-    }
-
     // Records preview metadata only. Each path that selects a preview marks it when its switch succeeds,
-    // under previewSelectionLock (selectPreviewMarkingIt, setMarkingPreviewSelection).
+    // under previewSelectionLock acquired before staging (selectPreviewMarkingIt, set, setPreview,
+    // setPreviewFromShakeMenu, handlePreviewUpdate, refreshPreviewSessionFromPayloadUrl).
     private JSObject recordPreviewBundle(final BundleInfo bundle, final String oldId) {
         final String now = this.nowIsoString();
         final String id = bundle.getId();
@@ -5602,12 +5587,19 @@ public class CapacitorUpdaterPlugin extends Plugin {
         startNewThread(() -> {
             try {
                 logger.info("Setting active bundle " + id);
-                final boolean inPreviewSession = Boolean.TRUE.equals(this.previewSessionEnabled);
-                final StagedTransition transition = this.stageTrackedTransition(
-                    BundleInfo.ID_BUILTIN.equals(id),
-                    inPreviewSession || BundleInfo.ID_BUILTIN.equals(id),
-                    () -> this.setMarkingPreviewSelection(id)
-                );
+                final boolean inPreviewSession;
+                final StagedTransition transition;
+                synchronized (this.previewSelectionLock) {
+                    inPreviewSession = Boolean.TRUE.equals(this.previewSessionEnabled);
+                    transition = this.stageTrackedTransition(
+                        BundleInfo.ID_BUILTIN.equals(id),
+                        inPreviewSession || BundleInfo.ID_BUILTIN.equals(id),
+                        () -> this.implementation.set(id)
+                    );
+                    if (transition != null && inPreviewSession) {
+                        this.previewSelections.incrementAndGet();
+                    }
+                }
                 if (transition == null) {
                     final BundleInfo bundle = this.implementation.getBundleInfo(id);
                     if (!bundle.isBuiltin() && this.implementation.bundleExists(id)) {
@@ -5623,7 +5615,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     return;
                 }
                 final BundleInfo targetBundle = this.implementation.getBundleInfo(id);
-                if (Boolean.TRUE.equals(this.previewSessionEnabled)) {
+                if (inPreviewSession) {
                     logger.info("Preview session set active bundle " + id + " without waiting for preview app readiness");
                     this.attachTransitionLifecycleCallbacks(
                         transition,
@@ -6905,9 +6897,13 @@ public class CapacitorUpdaterPlugin extends Plugin {
             if (next.isErrorStatus()) {
                 throw new IOException("Download failed: " + next.getStatus());
             }
-            final StagedTransition transition = this.stageTrackedTransition(next.isBuiltin(), true, () ->
-                this.setMarkingPreviewSelection(next.getId())
-            );
+            final StagedTransition transition;
+            synchronized (this.previewSelectionLock) {
+                transition = this.stageTrackedTransition(next.isBuiltin(), true, () -> this.implementation.set(next.getId()));
+                if (transition != null && Boolean.TRUE.equals(this.previewSessionEnabled)) {
+                    this.previewSelections.incrementAndGet();
+                }
+            }
             if (transition == null) {
                 throw new IOException("Downloaded preview bundle cannot be applied");
             }
