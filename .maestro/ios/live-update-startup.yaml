@@ -33,10 +33,15 @@ appId: app.capgo.updater
       # default) so this proves the in-process install, not a cold start.
       # The web session token survives the in-WebView bundle reload but not a new process: record it before Home.
       # Select the summary by its text: WKWebView does not expose HTML ids to XCUITest, so an id selector never matches.
-      # The copied text keeps the WebView's line wraps (selectors match them as spaces), so extract across any whitespace.
+      # Wait for the token first, then read it with a script that tolerates line wraps and names the copied text when
+      # it finds no token, instead of failing on a null regex match.
+      - extendedWaitUntil:
+          visible: '.*Web session: [a-f0-9]{32} .*'
+          timeout: 3000
       - copyTextFrom:
           text: '.*Web session: [a-f0-9]{32} .*'
-      - evalScript: '${output.webSession = /Web session:\s+([a-f0-9]{32})\s/.exec(maestro.copiedText)[1]}'
+      - runScript:
+          file: extract-web-session.js
       - pressKey: Home
       - launchApp:
           stopApp: false
@@ -49,9 +54,13 @@ appId: app.capgo.updater
 - assertVisible: '@capgo/capacitor-updater'
 # Control for the resume check above: a real termination must produce a new web session token on this device,
 # so a matching token can only come from the same WebView (and process).
+- extendedWaitUntil:
+    visible: '.*Web session: [a-f0-9]{32} .*'
+    timeout: 3000
 - copyTextFrom:
     text: '.*Web session: [a-f0-9]{32} .*'
-- evalScript: '${output.webSession = /Web session:\s+([a-f0-9]{32})\s/.exec(maestro.copiedText)[1]}'
+- runScript:
+    file: extract-web-session.js
 - stopApp
 - launchApp
 - extendedWaitUntil:
