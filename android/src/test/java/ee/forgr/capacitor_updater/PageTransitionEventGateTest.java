@@ -995,4 +995,31 @@ public class PageTransitionEventGateTest {
         assertEquals(java.util.Arrays.asList("replayed", "held"), delivered);
         assertFalse(clocked.isHolding());
     }
+
+    @Test
+    public void replayedEventAfterAnUnheldLoadExpiredWithNoHoldGoesOutAtOnce() {
+        final java.util.concurrent.atomic.AtomicLong now = new java.util.concurrent.atomic.AtomicLong(1_000L);
+        final PageTransitionEventGate<String> clocked = new PageTransitionEventGate<>(now::get);
+        final List<String> delivered = new ArrayList<>();
+        final java.util.function.Consumer<String> deliver = delivered::add;
+        // The reload's own load ended before it dispatched, so the hold is gone and it loads UNHELD.
+        final long id = clocked.hold(SHORT_MS);
+        clocked.releaseUndispatched(id, deliver);
+        assertFalse(clocked.isHolding());
+        assertEquals(PageTransitionEventGate.Admission.UNHELD, clocked.admitDispatch(id, deliver));
+        clocked.navigationStarted(id);
+        // Its page never starts. Past its deadline, a retained event Capacitor replays (and already took
+        // out of its retained queue) ends the expired load and goes out at once: no hold is left to drain it.
+        now.addAndGet(TimeUnit.MILLISECONDS.toNanos(SHORT_MS));
+        final java.util.function.Consumer<String> immediate = (event) -> delivered.add("now:" + event);
+        assertFalse(clocked.offerReplayOrDeliver("replayed", immediate, deliver));
+        assertEquals(java.util.Arrays.asList("now:replayed"), delivered);
+        assertFalse(clocked.isHolding());
+        assertFalse(clocked.isLoadOnItsWay());
+        // Nothing stayed queued for a later hold.
+        final long next = clocked.hold(SHORT_MS);
+        assertEquals(PageTransitionEventGate.Admission.HELD, clocked.admitDispatch(next, deliver));
+        clocked.dispatchFailed(next, deliver);
+        assertEquals(java.util.Arrays.asList("now:replayed"), delivered);
+    }
 }
