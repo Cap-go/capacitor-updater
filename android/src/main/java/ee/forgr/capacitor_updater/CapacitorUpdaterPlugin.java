@@ -303,6 +303,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private int lastIssuedReadyGeneration = 0;
     // Counts preview selections, so a preview exit carried by a newer load knows no preview was chosen meanwhile.
     private final AtomicLong previewSelections = new AtomicLong();
+    // Orders a preview selection against a preview exit's check-and-finalize (see finishPreviewExit).
+    private final Object previewSelectionLock = new Object();
     // The newest reload whose dispatch failed before loadUrl (guarded by readyGuardLock): its page never
     // loads, so a failed stage that would restore its guard gives readiness to the live page instead.
     private long lastUndispatchedReload = 0L;
@@ -687,8 +689,18 @@ public class CapacitorUpdaterPlugin extends Plugin {
         return this.recordPreviewBundle(bundle, null);
     }
 
+    /**
+     * Marks a preview selection, before it changes any bundle or session state: a preview exit that has
+     * not finalized yet then keeps the session instead of ending the one being selected.
+     */
+    private void notePreviewSelection() {
+        synchronized (this.previewSelectionLock) {
+            this.previewSelections.incrementAndGet();
+        }
+    }
+
     private JSObject recordPreviewBundle(final BundleInfo bundle, final String oldId) {
-        this.previewSelections.incrementAndGet();
+        this.notePreviewSelection();
         final String now = this.nowIsoString();
         final String id = bundle.getId();
         synchronized (this.previewSessionsLock) {
@@ -1536,6 +1548,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
      * newer request that loaded another bundle, or selected a preview meanwhile, keeps it superseded.
      */
     private void adoptNewerLoadOfTheSameBundle(final String stagedPath, final long previewSelectionsAtStart) {
+        // Under previewSelectionLock (see finishPreviewExit), so no selection starts before the exit finalizes.
         if (!this.lastReloadWasSuperseded() || stagedPath == null) {
             return;
         }
@@ -1545,6 +1558,23 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
         if (livePage != null && stagedPath.equals(livePage.bundlePath) && this.previewSelections.get() == previewSelectionsAtStart) {
             this.lastReloadSuperseded.set(Boolean.FALSE);
+        }
+    }
+
+    /**
+     * Ends a preview exit whose reload just ran on this thread: adopts a newer load of the same fallback
+     * (see adoptNewerLoadOfTheSameBundle) and, unless the exit stays superseded, runs {@code finish}. The
+     * check and {@code finish} hold previewSelectionLock, so a preview selected meanwhile either keeps the
+     * session (it was marked before the check) or is applied after the exit finalized.
+     */
+    private boolean finishPreviewExit(final String stagedPath, final long previewSelectionsAtStart, final Runnable finish) {
+        synchronized (this.previewSelectionLock) {
+            this.adoptNewerLoadOfTheSameBundle(stagedPath, previewSelectionsAtStart);
+            if (this.lastReloadWasSuperseded()) {
+                return false;
+            }
+            finish.run();
+            return true;
         }
     }
 
@@ -4544,6 +4574,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
         startNewThread(() -> {
             try {
                 logger.info("Setting active bundle " + id);
+                if (Boolean.TRUE.equals(this.previewSessionEnabled)) {
+                    this.notePreviewSelection();
+                }
                 if (!this.implementation.set(id)) {
                     final BundleInfo bundle = this.implementation.getBundleInfo(id);
                     if (!bundle.isBuiltin() && this.implementation.bundleExists(id)) {
@@ -4747,6 +4780,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
         this.showPreviewTransitionLoader("set-preview");
         startNewThread(() -> {
+            this.notePreviewSelection();
             if (!this.preparePreviewFallbackIfNeeded()) {
                 this.hidePreviewTransitionLoader("set-preview-fallback-failed");
                 call.reject("Could not save current bundle as preview fallback");
@@ -4786,6 +4820,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
 
         this.showPreviewTransitionLoader("set-preview-menu");
+        this.notePreviewSelection();
         if (!this.preparePreviewFallbackIfNeeded()) {
             this.hidePreviewTransitionLoader("set-preview-menu-fallback-failed");
             return false;
@@ -4924,6 +4959,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     throw new IOException("Download failed: " + next.getStatus());
                 }
 
+                this.notePreviewSelection();
                 final boolean wasActive =
                     Boolean.TRUE.equals(this.previewSessionEnabled) && this.implementation.getCurrentBundle().getId().equals(id);
                 if (wasActive && !this.implementation.set(next.getId())) {
@@ -4993,13 +5029,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 return false;
             }
             didReload = true;
-            this.adoptNewerLoadOfTheSameBundle(stagedPath, previewSelectionsAtStart);
-            if (this.lastReloadWasSuperseded()) {
-                // A newer request loaded another bundle: leave its preview and session state as they are.
-                return true;
-            }
-
-            this.endPreviewSession(true);
+            // Unless a newer request loaded another bundle or selected a preview: then leave its preview and
+            // session state as they are.
+            this.finishPreviewExit(stagedPath, previewSelectionsAtStart, () -> this.endPreviewSession(true));
             return true;
         } finally {
             this.clearIncomingPreviewTransition();
@@ -5086,13 +5118,14 @@ public class CapacitorUpdaterPlugin extends Plugin {
         if (this.implementation.stagePreviewFallbackReload(fallback)) {
             final String stagedPath = this.implementation.getCurrentBundlePath();
             if (this.reloadWithoutWaitingForAppReady()) {
-                this.adoptNewerLoadOfTheSameBundle(stagedPath, previewSelectionsAtStart);
-                if (this.lastReloadWasSuperseded()) {
-                    // A newer request loaded another bundle: no reset to finalize.
-                    return true;
+                if (
+                    this.finishPreviewExit(stagedPath, previewSelectionsAtStart, () ->
+                        this.implementation.finalizeResetTransition(previousBundleName, false)
+                    )
+                ) {
+                    this.notifyBundleSetAfterReload(fallback);
                 }
-                this.implementation.finalizeResetTransition(previousBundleName, false);
-                this.notifyBundleSetAfterReload(fallback);
+                // Otherwise a newer request loaded another bundle or selected a preview: no reset to finalize.
                 return true;
             }
         }
@@ -5404,6 +5437,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             if (next.isErrorStatus()) {
                 throw new IOException("Download failed: " + next.getStatus());
             }
+            this.notePreviewSelection();
             if (!this.implementation.set(next.getId())) {
                 throw new IOException("Downloaded preview bundle cannot be applied");
             }
