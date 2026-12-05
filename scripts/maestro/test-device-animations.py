@@ -4,6 +4,7 @@ import pathlib
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 HELPER = pathlib.Path(__file__).with_name('disable-device-animations.sh')
@@ -145,6 +146,37 @@ cp "$FAKE_ADB_STATE" "$FAKE_ADB_DISABLED_STATE"
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.state()['devices'], self.original)
         self.assertTrue(all(call[0] == 'other-device' for call in self.state()['calls']))
+
+
+    def test_ios_setting_timeout_also_stops_helpers_that_hold_the_output_pipe(self):
+        # Like `simctl spawn` on a loaded runner: the command hangs and a helper it started keeps stdout open.
+        xcrun = self.directory / 'xcrun'
+        xcrun.write_text('#!/bin/bash\nsleep 120 &\nsleep 120\n')
+        xcrun.chmod(0o755)
+        started = time.monotonic()
+        result = subprocess.run(
+            ['bash', str(HELPER), 'ios', 'SIMULATOR-ID'], env=self.env, capture_output=True, text=True, timeout=60
+        )
+        elapsed = time.monotonic() - started
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('Could not access device animation settings', result.stderr)
+        self.assertLess(elapsed, 20, f'the 10s setting timeout took {elapsed:.1f}s')
+
+
+    def test_ios_skips_the_simulator_the_ci_bootstrap_already_configured(self):
+        marker = self.directory / 'xcrun-called'
+        xcrun = self.directory / 'xcrun'
+        xcrun.write_text(f'#!/bin/bash\necho "$@" >> "{marker}"\n')
+        xcrun.chmod(0o755)
+        env = {**self.env, 'CAPGO_MAESTRO_IOS_BOOTSTRAPPED': '1', 'CAPGO_MAESTRO_IOS_SIMULATOR_ID': 'BOOTSTRAPPED-ID'}
+        for simulator_id, expect_call in [('BOOTSTRAPPED-ID', False), ('OTHER-ID', True)]:
+            with self.subTest(simulator_id=simulator_id):
+                marker.unlink(missing_ok=True)
+                result = subprocess.run(
+                    ['bash', str(HELPER), 'ios', simulator_id], env=env, capture_output=True, text=True, timeout=30
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(marker.exists(), expect_call)
 
 
 if __name__ == '__main__':
