@@ -354,19 +354,20 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
         final long token;
         final CapgoUpdater.ResetState previousState;
-        final boolean clearedNextBundle;
+        final String clearedNextBundleId;
         boolean failed = false;
+        boolean committed = false;
         StagedTransition previous;
 
         StagedTransition(
             final long token,
             final CapgoUpdater.ResetState previousState,
-            final boolean clearedNextBundle,
+            final String clearedNextBundleId,
             final StagedTransition previous
         ) {
             this.token = token;
             this.previousState = previousState;
-            this.clearedNextBundle = clearedNextBundle;
+            this.clearedNextBundleId = clearedNextBundleId;
             this.previous = previous;
         }
     }
@@ -374,6 +375,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private final Object previewFallbackLock = new Object();
     private int activePreviewFallbackEntries = 0;
     private PreviewFallbackSnapshot pendingPreviewFallbackSnapshot;
+    // Serializes staging/rollback sequence advances with UI-thread host/load dispatch.
+    private final Object bundleDispatchLock = new Object();
     private volatile long bundleStagingSequence = 0L;
     private final ThreadLocal<Long> pendingRecoveryStagingSequence = new ThreadLocal<>();
     private StagedTransition activeStagedTransition;
@@ -4086,21 +4089,23 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     logger.warn("Cannot preserve the current URL path: " + e.getMessage());
                 }
             }
-            if (expectedStagingSequence != null && this.bundleStagingSequence != expectedStagingSequence) {
-                skippedSuperseded[0] = true;
-                return null;
-            }
-            logger.info("Reloading: " + path);
-            // Bridge.setServer*Path posts another load. Keep hosting and loadUrl in this dispatch
-            // so automatic-install admission cannot be released between them.
-            if (usingBuiltin) {
-                this.bridge.getLocalServer().hostAssets(path);
-            } else {
-                this.bridge.getLocalServer().hostFiles(path);
-            }
-            webView.loadUrl(targetUrl);
-            synchronized (this.readyGuardLock) {
-                this.liveReadyPage = new ReadyPageState(path, generation, guardArmed);
+            synchronized (this.bundleDispatchLock) {
+                if (expectedStagingSequence != null && this.bundleStagingSequence != expectedStagingSequence) {
+                    skippedSuperseded[0] = true;
+                    return null;
+                }
+                logger.info("Reloading: " + path);
+                // Bridge.setServer*Path posts another load. Keep hosting and loadUrl in this dispatch
+                // so automatic-install admission cannot be released between them.
+                if (usingBuiltin) {
+                    this.bridge.getLocalServer().hostAssets(path);
+                } else {
+                    this.bridge.getLocalServer().hostFiles(path);
+                }
+                webView.loadUrl(targetUrl);
+                synchronized (this.readyGuardLock) {
+                    this.liveReadyPage = new ReadyPageState(path, generation, guardArmed);
+                }
             }
             if (!this.keepUrlPathAfterReload) {
                 webView.clearHistory();
@@ -4389,7 +4394,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     call.resolve();
                 } else if (!this._reload()) {
                     if (this.reloadSupersededByPageReplacement.get()) {
-                        this.markStagedTransitionFailedWithoutRollback(transition);
+                        this.handleSupersededStagedTransition(transition);
                     } else if (
                         CapacitorUpdaterPlugin.shouldRestoreStateAfterPendingBundleReloadFailure(
                             CapacitorUpdaterPlugin.reloadFailedDueToAppReadyTimeout.get(),
@@ -6154,17 +6159,42 @@ public class CapacitorUpdaterPlugin extends Plugin {
         final java.util.function.BooleanSupplier stage
     ) {
         final CapgoUpdater.ResetState previousState = this.implementation.captureResetState();
-        if (!this.stageBundleForReloadInternal(stage)) {
+        final boolean trackClearedNext = clearedNextBundle && this.implementation.isTrackingClearedNextBundleSupported();
+        if (trackClearedNext) {
+            this.implementation.beginTrackingClearedNextBundle();
+        }
+        final boolean staged;
+        final String trackedClearedNextId;
+        try {
+            staged = this.stageBundleForReloadInternal(stage);
+            trackedClearedNextId = trackClearedNext ? this.implementation.finishTrackingClearedNextBundle() : null;
+        } finally {
+            if (trackClearedNext) {
+                this.implementation.clearTrackingClearedNextBundle();
+            }
+        }
+        if (!staged) {
             return null;
         }
-        return this.pushStagedTransitionLocked(previousState, clearedNextBundle);
+        final String clearedNextBundleId;
+        if (!clearedNextBundle) {
+            clearedNextBundleId = null;
+        } else if (trackClearedNext) {
+            clearedNextBundleId = trackedClearedNextId;
+        } else {
+            clearedNextBundleId =
+                previousState != null && previousState.nextBundleId != null && !previousState.nextBundleId.isEmpty()
+                    ? previousState.nextBundleId
+                    : null;
+        }
+        return this.pushStagedTransitionLocked(previousState, clearedNextBundleId);
     }
 
-    private StagedTransition pushStagedTransitionLocked(final CapgoUpdater.ResetState previousState, final boolean clearedNextBundle) {
+    private StagedTransition pushStagedTransitionLocked(final CapgoUpdater.ResetState previousState, final String clearedNextBundleId) {
         final StagedTransition transition = new StagedTransition(
             this.bundleStagingSequence,
             previousState,
-            clearedNextBundle,
+            clearedNextBundleId,
             this.activeStagedTransition
         );
         this.activeStagedTransition = transition;
@@ -6177,6 +6207,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
         synchronized (this) {
             // Once a transition commits, older pending failures must not unwind past it.
+            transition.committed = true;
+            transition.failed = false;
             transition.previous = null;
             if (this.activeStagedTransition == transition) {
                 this.activeStagedTransition = null;
@@ -6184,15 +6216,41 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
     }
 
-    private void markStagedTransitionFailedWithoutRollback(final StagedTransition transition) {
-        if (transition == null) {
-            return;
-        }
+    private void commitActiveStagedTransitionOnReady() {
         synchronized (this) {
-            // Unacknowledged superseded transition: do not roll back over a newer stage,
-            // but leave it marked failed so a later failure can unwind through it.
-            transition.failed = true;
+            if (this.activeStagedTransition != null) {
+                this.activeStagedTransition.committed = true;
+                this.activeStagedTransition.failed = false;
+                this.activeStagedTransition.previous = null;
+                this.activeStagedTransition = null;
+            }
         }
+    }
+
+    private boolean handleSupersededStagedTransition(final StagedTransition transition) {
+        if (transition == null) {
+            return false;
+        }
+        final boolean shouldRollback;
+        synchronized (this) {
+            if (transition.committed) {
+                // A replacement document already acknowledged this same stage via notifyAppReady().
+                return false;
+            }
+            if (this.activeStagedTransition == transition && this.bundleStagingSequence != transition.token) {
+                // Another stage retired our readiness wait and then rolled back, returning staging ownership to us.
+                shouldRollback = true;
+            } else {
+                // Either a newer stage still owns staging (let its failure unwind through us),
+                // or a same-stage reload() replaced only the document (wait for its notifyAppReady() to commit us).
+                transition.failed = true;
+                shouldRollback = false;
+            }
+        }
+        if (shouldRollback) {
+            return this.failStagedTransition(transition);
+        }
+        return false;
     }
 
     private void delegateOrMarkFailedStagedTransition(final StagedTransition transition) {
@@ -6200,6 +6258,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
             return;
         }
         synchronized (this) {
+            if (transition.committed) {
+                return;
+            }
             if (this.activeStagedTransition == transition) {
                 // Watchdog owns rollback for the still-active transition.
                 transition.previous = null;
@@ -6209,19 +6270,6 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 transition.failed = true;
             }
         }
-    }
-
-    private static String clearedNextBundleIdOf(final StagedTransition transition) {
-        if (
-            transition == null ||
-            !transition.clearedNextBundle ||
-            transition.previousState == null ||
-            transition.previousState.nextBundleId == null ||
-            transition.previousState.nextBundleId.isEmpty()
-        ) {
-            return null;
-        }
-        return transition.previousState.nextBundleId;
     }
 
     private void restoreStateAfterStagingFailure(final CapgoUpdater.ResetState previousState, final String clearedNextBundleId) {
@@ -6239,6 +6287,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
         final boolean restored;
         final long rollbackSequence;
         synchronized (this) {
+            if (transition.committed) {
+                return false;
+            }
             transition.failed = true;
             if (this.activeStagedTransition != transition) {
                 return false;
@@ -6246,16 +6297,18 @@ public class CapacitorUpdaterPlugin extends Plugin {
             // Pop all contiguous failed transitions so failing B then A (or A then B) unwinds cleanly to the last surviving state.
             // Track cleared queue ownership from the newest clearing stage so an independent next() is not reverted to an older queue.
             StagedTransition oldestFailed = transition;
-            String clearedNextBundleId = clearedNextBundleIdOf(transition);
+            String clearedNextBundleId = transition.clearedNextBundleId;
             while (oldestFailed.previous != null && oldestFailed.previous.failed) {
                 oldestFailed = oldestFailed.previous;
                 if (clearedNextBundleId == null) {
-                    clearedNextBundleId = clearedNextBundleIdOf(oldestFailed);
+                    clearedNextBundleId = oldestFailed.clearedNextBundleId;
                 }
             }
-            this.activeStagedTransition = oldestFailed.previous;
-            this.restoreStateAfterStagingFailure(oldestFailed.previousState, clearedNextBundleId);
-            rollbackSequence = ++this.bundleStagingSequence;
+            synchronized (this.bundleDispatchLock) {
+                this.activeStagedTransition = oldestFailed.previous;
+                this.restoreStateAfterStagingFailure(oldestFailed.previousState, clearedNextBundleId);
+                rollbackSequence = ++this.bundleStagingSequence;
+            }
             restored = true;
         }
         if (restored) {
@@ -6284,9 +6337,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
         this.armReadyGuard();
         boolean staged = false;
         try {
-            staged = stage.getAsBoolean();
-            if (staged) {
-                this.bundleStagingSequence++;
+            synchronized (this.bundleDispatchLock) {
+                staged = stage.getAsBoolean();
+                if (staged) {
+                    this.bundleStagingSequence++;
+                }
             }
             return staged;
         } finally {
@@ -6430,6 +6485,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             }
             final BundleInfo bundle = this.implementation.getCurrentBundle();
             this.implementation.setSuccess(bundle, this.autoDeletePrevious);
+            this.commitActiveStagedTransitionOnReady();
             this.reportAppLaunchReady(bundle);
             logger.info("Current bundle loaded successfully. ['notifyAppReady()' was called] " + bundle);
             logger.info("semaphoreReady countDown");

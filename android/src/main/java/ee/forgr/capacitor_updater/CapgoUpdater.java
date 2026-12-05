@@ -80,6 +80,8 @@ public class CapgoUpdater {
     private static final String FALLBACK_VERSION = "pastVersion";
     private static final String NEXT_VERSION = "nextVersion";
     private static final Object nextBundleLock = new Object();
+    private final ThreadLocal<Boolean> trackingClearedNextBundle = new ThreadLocal<>();
+    private final ThreadLocal<String> trackedClearedNextBundleId = new ThreadLocal<>();
     private static final String PREVIEW_FALLBACK_VERSION = "previewFallbackVersion";
     private static final String PENDING_DELETE_IDS = "pendingDeleteIds";
     private static final String PENDING_DELETE_NO_CANCEL_IDS = "pendingDeleteNoCancelIds";
@@ -5734,6 +5736,29 @@ public class CapgoUpdater {
         return this.setNextBundle(next, true);
     }
 
+    boolean isTrackingClearedNextBundleSupported() {
+        return true;
+    }
+
+    void beginTrackingClearedNextBundle() {
+        this.trackingClearedNextBundle.set(Boolean.TRUE);
+        this.trackedClearedNextBundleId.remove();
+    }
+
+    String finishTrackingClearedNextBundle() {
+        try {
+            return this.trackedClearedNextBundleId.get();
+        } finally {
+            this.trackingClearedNextBundle.remove();
+            this.trackedClearedNextBundleId.remove();
+        }
+    }
+
+    void clearTrackingClearedNextBundle() {
+        this.trackingClearedNextBundle.remove();
+        this.trackedClearedNextBundleId.remove();
+    }
+
     private boolean setNextBundle(final String next, final boolean onlyIfEmpty) {
         BundleInfo bundleToNotify = null;
         synchronized (nextBundleLock) {
@@ -5741,7 +5766,13 @@ public class CapgoUpdater {
                 return false;
             }
             if (next == null) {
+                final String clearedNextId = this.prefs != null ? this.prefs.getString(NEXT_VERSION, null) : null;
                 this.editor.remove(NEXT_VERSION);
+                this.editor.commit();
+                if (Boolean.TRUE.equals(this.trackingClearedNextBundle.get())) {
+                    this.trackedClearedNextBundleId.set(clearedNextId != null && !clearedNextId.isEmpty() ? clearedNextId : null);
+                }
+                return true;
             } else {
                 final BundleInfo newBundle = this.getBundleInfo(next);
                 if (!newBundle.isBuiltin() && !this.bundleExists(next)) {
