@@ -298,6 +298,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
     // The reload whose arm set readyGeneration (READY_GUARD_NOT_A_RELOAD for other arms, 0 once restored to
     // the live page). A loading reload takes readiness back from an older reload that armed after it.
     private long readyGuardReloadOwner = 0L;
+    // The generation of the newest reload that began loading (see markReloadLoading).
+    private int newestLoadingGeneration = Integer.MIN_VALUE;
     private static final long READY_GUARD_NOT_A_RELOAD = Long.MAX_VALUE;
     // The generation of a reload that was superseded before it armed: it arms nothing.
     private static final int NO_READY_GENERATION = Integer.MIN_VALUE;
@@ -3295,8 +3297,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 this.implementation.clearNextBundleIfMatches(latest.getId());
                 this.notifyBundleSetAfterReload(latest);
                 sendReadyToJs(latest, "update installed", true, downloadContext);
-            } else if (this.lastReloadWasSuperseded()) {
-                // A newer reload loaded its page and owns its readiness: this update did not fail.
+            } else if (this.reloadSupersededByPageReplacement.get()) {
+                // A newer reload or page replaced this one and owns its readiness: this update did not
+                // fail. (Set by this update's own _reload; its recovery reload does not change it.)
                 logger.info("Direct update superseded by a newer reload: " + latest.getVersionName());
             } else {
                 final boolean queued =
@@ -5945,12 +5948,14 @@ public class CapacitorUpdaterPlugin extends Plugin {
         final int previousGeneration;
         final boolean previousGuardArmed;
         final long previousOwner;
+        final int stagedGeneration;
+        // Snapshot and arm together: a loading reload cannot take readiness back in between.
         synchronized (this.readyGuardLock) {
             previousGeneration = this.readyGeneration;
             previousGuardArmed = this.readyGuardArmed;
             previousOwner = this.readyGuardReloadOwner;
+            stagedGeneration = this.armReadyGuard();
         }
-        this.armReadyGuard();
         boolean staged = false;
         try {
             staged = stage.getAsBoolean();
@@ -5959,9 +5964,24 @@ public class CapacitorUpdaterPlugin extends Plugin {
             if (!staged) {
                 // No document was dispatched. The existing page must remain able to report ready.
                 synchronized (this.readyGuardLock) {
-                    this.readyGeneration = previousGeneration;
-                    this.readyGuardArmed = previousGuardArmed;
-                    this.readyGuardReloadOwner = previousOwner;
+                    if (this.readyGeneration == stagedGeneration) {
+                        if (
+                            previousOwner != 0L &&
+                            previousOwner != READY_GUARD_NOT_A_RELOAD &&
+                            previousOwner < this.newestLoadingReload.get() &&
+                            this.newestLoadingGeneration != NO_READY_GENERATION
+                        ) {
+                            // The reload that owned the guard was superseded while this stage ran: the
+                            // page that began loading owns readiness, not that reload.
+                            this.readyGeneration = this.newestLoadingGeneration;
+                            this.readyGuardArmed = true;
+                            this.readyGuardReloadOwner = this.newestLoadingReload.get();
+                        } else {
+                            this.readyGeneration = previousGeneration;
+                            this.readyGuardArmed = previousGuardArmed;
+                            this.readyGuardReloadOwner = previousOwner;
+                        }
+                    }
                 }
             }
         }
@@ -6020,7 +6040,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private void markReloadLoading(final long reloadNumber, final int generation) {
         int replaced = NO_READY_GENERATION;
         synchronized (this.readyGuardLock) {
-            this.newestLoadingReload.accumulateAndGet(reloadNumber, Math::max);
+            if (this.newestLoadingReload.accumulateAndGet(reloadNumber, Math::max) == reloadNumber) {
+                this.newestLoadingGeneration = generation;
+            }
             if (generation != NO_READY_GENERATION && this.readyGuardReloadOwner < reloadNumber && this.readyGeneration != generation) {
                 replaced = this.readyGeneration;
                 this.readyGeneration = generation;
@@ -6577,8 +6599,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     this.implementation.clearNextBundleIfMatches(bundle.getId());
                     this.notifyBundleSetAfterReload(bundle);
                 }
-            } else if (staged && this.lastReloadWasSuperseded()) {
-                // A newer reload loaded its page and owns its readiness: not an install failure.
+            } else if (staged && this.reloadSupersededByPageReplacement.get()) {
+                // A newer reload or page replaced this one and owns its readiness: not an install failure.
+                // (Set by this install's own _reload; its recovery reload does not change it.)
                 logger.info("Cached update superseded by a newer reload: " + bundle.getVersionName());
                 return true;
             }

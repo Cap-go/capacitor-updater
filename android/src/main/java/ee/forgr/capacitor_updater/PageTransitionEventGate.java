@@ -172,9 +172,10 @@ final class PageTransitionEventGate<T> {
         /** Load now under the hold, then call {@link #navigationStarted} or {@link #dispatchFailed}. */
         HELD,
         /**
-         * Load now without the hold: its load already ended (deadline or interrupt) and its events
-         * went out. It still takes the place on its way: call {@link #navigationStarted} or
-         * {@link #dispatchFailed} as for HELD.
+         * Load now without the hold: its own load already ended (deadline or interrupt), so it holds
+         * no events. This ends only its own part of the hold: held events go out once no other load
+         * and no queued page-start cleanup keeps the hold active, which may be later. It still takes
+         * the place on its way: call {@link #navigationStarted} or {@link #dispatchFailed} as for HELD.
          */
         UNHELD,
         /** Another load is on its way: do not load yet, try again once it ends. */
