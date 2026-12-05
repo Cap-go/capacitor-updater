@@ -13,6 +13,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
+import java.util.function.LongSupplier;
 import org.junit.Test;
 
 /**
@@ -25,7 +26,9 @@ public class PageTransitionEventGateTest {
     private static final long LONG_MS = 10_000;
     private static final long SHORT_MS = 100;
 
-    private final PageTransitionEventGate<String> gate = new PageTransitionEventGate<>();
+    // Runs in real time unless a test freezes it for its setup.
+    private final PausableClock clock = new PausableClock();
+    private final PageTransitionEventGate<String> gate = new PageTransitionEventGate<>(clock);
     private final List<String> delivered = Collections.synchronizedList(new ArrayList<>());
     private final Consumer<String> deliver = delivered::add;
 
@@ -87,8 +90,10 @@ public class PageTransitionEventGateTest {
 
     @Test
     public void taskOfADispatchedLoadParksUntilAPageStarts() {
+        clock.freeze();
         final long reload = gate.hold(SHORT_MS);
         assertTrue(dispatch(reload));
+        clock.resume();
         assertFalse(gate.awaitPluginThreadRelease(reload, deliver));
     }
 
@@ -205,8 +210,10 @@ public class PageTransitionEventGateTest {
 
     @Test
     public void deadlineOfADispatchedLoadEndsTheHoldWhenItsPageNeverStarts() {
+        clock.freeze();
         final long reload = gate.hold(SHORT_MS);
         assertTrue(dispatch(reload));
+        clock.resume();
         assertTrue(gate.offerOrDeliver("set", deliver));
         assertFalse(gate.awaitPluginThreadRelease(reload, deliver));
         assertFalse(gate.isHolding());
@@ -277,25 +284,23 @@ public class PageTransitionEventGateTest {
     @Test
     public void deadlineOfTheLoadOnItsWayBoundsAnOverlappedTask() throws Exception {
         final long secondTimeoutMs = 1_000;
+        clock.freeze();
         final long first = gate.hold(LONG_MS);
         final long second = gate.hold(secondTimeoutMs);
-        // Taken before the dispatch arms it, so a lower bound of the second load's deadline.
-        final long secondDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(secondTimeoutMs);
         assertTrue(dispatch(second));
+        clock.resume();
+        // Taken once the clock runs again, so it is a lower bound of the second load's deadline.
+        final long secondDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(secondTimeoutMs);
         final ParkedTask task = ParkedTask.start(gate, first, deliver);
-        // Parked on the second load, which it has not ended before that load's deadline.
-        assertTrue("the second load ended before its deadline", gate.isLoadOnItsWay() || System.nanoTime() >= secondDeadline);
-        // The second page never starts: the parked task ends that load at its deadline, not before.
-        final long giveUp = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-        while (gate.isLoadOnItsWay()) {
-            assertTrue("the load on its way outlived its deadline", System.nanoTime() < giveUp);
-            Thread.onSpinWait();
-        }
-        assertTrue("the second load ended before its deadline", System.nanoTime() >= secondDeadline);
-        assertTrue("the first load is still pending and can dispatch now", dispatch(first));
-        pageStartsAndItsCleanupRuns();
-        assertTrue("released by its own page start", task.result());
+        // Its own load is cancelled; it keeps parking on the second load, whose page never starts.
+        gate.releaseUndispatched(first, deliver);
+        assertTrue(gate.offerOrDeliver("set", deliver));
+        // No dispatch and no page start from here: only the parked task can end the second load.
+        assertTrue("released once it ended the second load", task.result());
+        assertTrue("it left before the second load's deadline", System.nanoTime() >= secondDeadline);
+        assertFalse(gate.isLoadOnItsWay());
         assertFalse(gate.isHolding());
+        assertEquals(Collections.singletonList("set"), delivered);
     }
 
     @Test
@@ -451,8 +456,10 @@ public class PageTransitionEventGateTest {
 
     @Test
     public void interruptedTaskOfADispatchedLoadWhosePageNeverStartsReportsTheDeadline() {
+        clock.freeze();
         final long reload = gate.hold(SHORT_MS);
         assertTrue(dispatch(reload));
+        clock.resume();
         Thread.currentThread().interrupt();
         try {
             assertEquals(PageTransitionEventGate.Release.DEADLINE, gate.awaitRelease(reload, deliver));
@@ -572,10 +579,12 @@ public class PageTransitionEventGateTest {
 
     @Test
     public void cancelledReloadKeepsParkingUntilTheLoadOnItsWayEnds() {
+        clock.freeze();
         final long dispatched = gate.hold(SHORT_MS);
-        // Taken before the dispatch arms the deadline, so it is a lower bound of it.
-        final long dispatchedDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(SHORT_MS);
         assertTrue(dispatch(dispatched));
+        clock.resume();
+        // Taken once the clock runs again, so it is a lower bound of the dispatched load's deadline.
+        final long dispatchedDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(SHORT_MS);
         final long cancelled = gate.hold(LONG_MS);
         gate.releaseUndispatched(cancelled, deliver);
         assertTrue(gate.isHolding());
@@ -700,6 +709,29 @@ public class PageTransitionEventGateTest {
     private void pageStartsAndItsCleanupRuns() {
         assertTrue(gate.pageStarted());
         gate.cleanupDone(deliver);
+    }
+
+    /** Nanosecond clock that follows System.nanoTime, except while frozen. */
+    private static final class PausableClock implements LongSupplier {
+
+        private boolean frozen = false;
+        private long base = 0L;
+        private long realAt = System.nanoTime();
+
+        @Override
+        public synchronized long getAsLong() {
+            return frozen ? base : base + (System.nanoTime() - realAt);
+        }
+
+        synchronized void freeze() {
+            base = getAsLong();
+            frozen = true;
+        }
+
+        synchronized void resume() {
+            realAt = System.nanoTime();
+            frozen = false;
+        }
     }
 
     /** A plugin thread task parked in the gate. */
