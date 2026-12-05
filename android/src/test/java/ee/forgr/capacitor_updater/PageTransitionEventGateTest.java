@@ -232,6 +232,23 @@ public class PageTransitionEventGateTest {
     }
 
     @Test
+    public void queuedTaskThatFirstWaitsAfterTheEarlierPageStartedStillGetsATimeout() throws Exception {
+        final long first = gate.hold(LONG_MS);
+        assertTrue(dispatch(first));
+        final long queuedTimeoutMs = 500;
+        final long queued = gate.hold(queuedTimeoutMs);
+        // No task waits yet: the queued barrier is still behind other plugin calls.
+        spinFor((3 * queuedTimeoutMs) / 2);
+        pageStartsAndItsCleanupRuns();
+        // Its barrier only runs now, past the deadline from its hold, and must not end its load.
+        final ParkedTask task = ParkedTask.start(gate, queued, deliver);
+        assertTrue("the queued load is still pending and can dispatch", dispatch(queued));
+        pageStartsAndItsCleanupRuns();
+        assertTrue("released by its own page start", task.result());
+        assertFalse(gate.isHolding());
+    }
+
+    @Test
     public void pausedPendingDeadlineIsCapped() throws Exception {
         final long first = gate.hold(LONG_MS);
         assertTrue(dispatch(first));

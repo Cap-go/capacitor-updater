@@ -30,8 +30,9 @@ import java.util.function.Consumer;
  *    plugin posts its dispatch again until {@link #isLoadOnItsWay} is false. A page start then makes
  *    that load DONE. onPageStarted carries no navigation id, so this keeps a page start from standing
  *    for more than one load. The time a reload waits behind that load does not count against its
- *    dispatch budget (see awaitReloadDispatch in the plugin), and its PENDING deadline pauses
- *    meanwhile; both are capped at {@link #PENDING_MAX_TIMEOUTS} timeouts in all.
+ *    dispatch budget (see awaitReloadDispatch in the plugin). When a load on its way ends, every
+ *    PENDING load gets at least one full timeout from then, so a queued reload's deadline does not
+ *    run while it waits. Both are capped at {@link #PENDING_MAX_TIMEOUTS} timeouts in all.
  * 2. Only the dispatch ends a DISPATCHING load: {@link #navigationStarted} after loadUrl, or
  *    {@link #dispatchFailed} when navigation did not start. No deadline applies to any load
  *    meanwhile. A DISPATCHED load is DONE at a page start, or once its deadline passes: the fallback
@@ -67,7 +68,7 @@ final class PageTransitionEventGate<T> {
         INTERRUPTED
     }
 
-    /** A PENDING load's deadline pauses while it waits behind another load, up to this many timeouts in all. */
+    /** When a load on its way ends, each PENDING load gets a full timeout again, up to this many timeouts in all. */
     static final int PENDING_MAX_TIMEOUTS = 3;
 
     private static final class Load {
@@ -167,7 +168,7 @@ final class PageTransitionEventGate<T> {
         synchronized (lock) {
             final Load load = loads.get(id);
             if (load != null && load.state == State.DISPATCHING) {
-                load.state = State.DONE;
+                endLoadOnItsWayLocked(load);
                 settleLocked(deliver);
             }
         }
@@ -200,10 +201,9 @@ final class PageTransitionEventGate<T> {
             if (loads.isEmpty()) {
                 return false;
             }
-            for (final Load load : loads.values()) {
-                if (load.state == State.DISPATCHED) {
-                    load.state = State.DONE;
-                }
+            final Load onItsWay = loadOnItsWayLocked();
+            if (onItsWay != null && onItsWay.state == State.DISPATCHED) {
+                endLoadOnItsWayLocked(onItsWay);
             }
             queuedCleanups++;
             lock.notifyAll();
@@ -231,7 +231,6 @@ final class PageTransitionEventGate<T> {
      */
     Release awaitRelease(final long id, final Consumer<T> deliver) {
         boolean interrupted = false;
-        boolean behind = false;
         Release ended = Release.RELEASED;
         try {
             synchronized (lock) {
@@ -241,15 +240,6 @@ final class PageTransitionEventGate<T> {
                         return ended;
                     }
                     final Load onItsWay = loadOnItsWayLocked();
-                    // Its own PENDING deadline pauses while it waits behind another load: it is at
-                    // least one timeout after that load ended, capped in all.
-                    if (own.state == State.PENDING && (behind || onItsWay != null)) {
-                        own.deadlineNanos = Math.min(
-                            Math.max(own.deadlineNanos, System.nanoTime() + own.timeoutNanos),
-                            own.pendingCapNanos
-                        );
-                    }
-                    behind = onItsWay != null && onItsWay != own;
                     try {
                         if (onItsWay != null && onItsWay.state == State.DISPATCHING) {
                             // Only its dispatch ends it, and both its exits notify: wait untimed.
@@ -259,7 +249,11 @@ final class PageTransitionEventGate<T> {
                         final Load waitedOn = onItsWay != null ? onItsWay : own;
                         final long remainingNanos = waitedOn.deadlineNanos - System.nanoTime();
                         if (remainingNanos <= 0 || (interrupted && onItsWay == null)) {
-                            waitedOn.state = State.DONE;
+                            if (waitedOn == onItsWay) {
+                                endLoadOnItsWayLocked(waitedOn);
+                            } else {
+                                waitedOn.state = State.DONE;
+                            }
                             if (waitedOn == own) {
                                 ended = remainingNanos <= 0 ? Release.DEADLINE : Release.INTERRUPTED;
                             }
@@ -283,6 +277,18 @@ final class PageTransitionEventGate<T> {
     /** {@link #awaitRelease}, true when it returned {@link Release#RELEASED}. */
     boolean awaitPluginThreadRelease(final long id, final Consumer<T> deliver) {
         return awaitRelease(id, deliver) == Release.RELEASED;
+    }
+
+    // Ends the load on its way. Every PENDING load queued behind it gets at least one full timeout
+    // from now: a queued reload's deadline does not run while it waits (capped in all).
+    private void endLoadOnItsWayLocked(final Load onItsWay) {
+        onItsWay.state = State.DONE;
+        final long now = System.nanoTime();
+        for (final Load load : loads.values()) {
+            if (load.state == State.PENDING) {
+                load.deadlineNanos = Math.min(Math.max(load.deadlineNanos, now + load.timeoutNanos), load.pendingCapNanos);
+            }
+        }
     }
 
     // At most one load is on its way (rule 1).

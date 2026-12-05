@@ -354,6 +354,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private final PageTransitionEventGate<HeldPluginEvent> pageTransitionEvents = new PageTransitionEventGate<>();
     // Matches the reload dispatch wait. Only reached when the next page never starts.
     private static final long PAGE_TRANSITION_PLUGIN_THREAD_HOLD_MS = 10000;
+    // Hold timeout of each reload; tests shorten it.
+    long pageTransitionHoldMs = PAGE_TRANSITION_PLUGIN_THREAD_HOLD_MS;
     // How often a posted reload dispatch checks again while an earlier load is still on its way.
     private static final long PAGE_TRANSITION_DISPATCH_RETRY_MS = 16;
     // How long a reload waits for its dispatch to run. Time spent behind an earlier load that is
@@ -857,7 +859,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         if ((!this.pageTransitionListenerInstalled && !this.pageTransitionListenerPosted) || this.bridge == null) {
             return PageTransitionEventGate.NO_HOLD;
         }
-        final long hold = this.pageTransitionEvents.hold(PAGE_TRANSITION_PLUGIN_THREAD_HOLD_MS);
+        final long hold = this.pageTransitionEvents.hold(this.pageTransitionHoldMs);
         // Calls the outgoing page makes from now on queue behind this task on Capacitor's plugin
         // thread, so they are answered only after that page's frame is gone.
         this.bridge.execute(() -> {

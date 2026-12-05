@@ -6265,7 +6265,7 @@ public class CapacitorUpdaterUnitTest {
     }
 
     @Test
-    public void testReloadDispatchBudgetDoesNotCountTheWaitForAnEarlierLoad() throws Exception {
+    public void testReloadQueuedBehindALongEarlierLoadStillNavigates() throws Exception {
         try (MockedStatic<Looper> loopers = mockStatic(Looper.class)) {
             final Looper main = mock(Looper.class);
             loopers.when(Looper::getMainLooper).thenReturn(main);
@@ -6303,7 +6303,10 @@ public class CapacitorUpdaterUnitTest {
                 mainQueue.add(inv.getArgument(0));
                 return true;
             });
-            plugin.reloadDispatchTimeoutMs = 200;
+            // The earlier load stays on its way past both the reload's dispatch budget and its own hold
+            // timeout; the cap (three budgets) leaves one full budget of margin.
+            plugin.reloadDispatchTimeoutMs = 500;
+            plugin.pageTransitionHoldMs = 500;
             final java.util.concurrent.atomic.AtomicReference<Boolean> reloaded = new java.util.concurrent.atomic.AtomicReference<>();
             final Thread worker = new Thread(() -> {
                 try (
@@ -6335,8 +6338,8 @@ public class CapacitorUpdaterUnitTest {
                 verify(webView, never()).loadUrl(anyString());
                 verify(server, never()).hostAssets(anyString());
                 verify(server, never()).hostFiles(anyString());
-                // The earlier load stays on its way for twice the dispatch budget (the cap is three).
-                final long behindUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(400);
+                // The earlier load stays on its way for two budgets (the cap is three).
+                final long behindUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(1_000);
                 Runnable retry = mainQueue.poll(5, TimeUnit.SECONDS);
                 while (System.nanoTime() < behindUntil) {
                     assertNotNull("the dispatch posted itself again", retry);
@@ -6349,6 +6352,8 @@ public class CapacitorUpdaterUnitTest {
 
                 // The earlier load's page starts, so this one can go.
                 assertTrue(gate.pageStarted());
+                // Let the parked barrier act on that page start first: its hold timeout has passed.
+                Thread.sleep(100);
                 retry.run();
                 verify(webView).loadUrl(anyString());
                 worker.join(5_000);
