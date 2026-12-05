@@ -247,6 +247,8 @@ public class PageTransitionEventGateTest {
         awaitThreadState(task, Thread.State.WAITING);
         // The main thread stalls between the mark and loadUrl until well past the deadline.
         clock.advance(TimeUnit.MILLISECONDS.toNanos(timeoutMs + 500));
+        // The task checks the gate again with the deadline long gone, and goes back to waiting.
+        wakeWithoutChangeAndAwaitRecheck(task);
         assertTrue("the hold outlived the deadline while the dispatch ran", gate.isHolding());
         assertEquals(Thread.State.WAITING, task.getState());
         gate.navigationStarted(reload);
@@ -270,6 +272,8 @@ public class PageTransitionEventGateTest {
         awaitThreadState(task, Thread.State.WAITING);
         // The second dispatch stalls before loadUrl, well past the first task's deadline.
         clock.advance(TimeUnit.MILLISECONDS.toNanos(5 * SHORT_MS));
+        wakeWithoutChangeAndAwaitRecheck(task);
+        assertTrue(gate.isLoadOnItsWay());
         assertEquals(Thread.State.WAITING, task.getState());
         gate.navigationStarted(second);
         // Now in the timed wait on the second load's page start, its own deadline long gone.
@@ -893,6 +897,22 @@ public class PageTransitionEventGateTest {
     }
 
     /** Waits up to 5 s for {@code thread} to reach {@code state}, failing the test otherwise. */
+    /**
+     * Wakes a task parked in the gate without changing any load, and waits until it has run its checks
+     * again and is back in a wait: notified, it is BLOCKED on the lock this method holds, and WAITING
+     * again only once it re-ran its loop.
+     */
+    private void wakeWithoutChangeAndAwaitRecheck(final Thread task) throws Exception {
+        final java.lang.reflect.Field field = PageTransitionEventGate.class.getDeclaredField("lock");
+        field.setAccessible(true);
+        final Object lock = field.get(gate);
+        synchronized (lock) {
+            lock.notifyAll();
+            awaitThreadState(task, Thread.State.BLOCKED);
+        }
+        awaitThreadState(task, Thread.State.WAITING);
+    }
+
     private static void awaitThreadState(final Thread thread, final Thread.State state) {
         final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
         while (thread.getState() != state) {

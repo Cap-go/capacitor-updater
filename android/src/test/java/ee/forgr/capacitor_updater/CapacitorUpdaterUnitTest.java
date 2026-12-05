@@ -6270,6 +6270,23 @@ public class CapacitorUpdaterUnitTest {
 
     @Test
     public void testLateBarrierFallbackDoesNotPostOnceTheCapHasPassed() throws Exception {
+        // The earlier load ends at 1000 ms, so the budget after it would run to 1400 ms, past the cap.
+        assertLateBarrierFallbackPosts(1_000, 0);
+    }
+
+    @Test
+    public void testLateBarrierFallbackPostsOnceWhenTheBudgetEndsBeforeTheCap() throws Exception {
+        // The earlier load ends at 300 ms, so the budget after it ends at 700 ms, well before the cap.
+        assertLateBarrierFallbackPosts(300, 1);
+    }
+
+    /**
+     * Budget 400 ms, so a cap of 1200 ms from the worker's start. An earlier load stays on its way for
+     * {@code earlierLoadMs} from the same checkpoint, right before the worker starts, and the plugin
+     * thread never runs the barrier. The fallback posts the dispatch only when the budget after the
+     * earlier load ends before the cap; that post is never run, so the reload fails either way.
+     */
+    private void assertLateBarrierFallbackPosts(final long earlierLoadMs, final int expectedPosts) throws Exception {
         try (MockedStatic<Looper> loopers = mockStatic(Looper.class)) {
             final Looper main = mock(Looper.class);
             loopers.when(Looper::getMainLooper).thenReturn(main);
@@ -6286,12 +6303,7 @@ public class CapacitorUpdaterUnitTest {
             setPrivateField(plugin, "pageTransitionListenerInstalled", true);
             @SuppressWarnings("unchecked")
             final PageTransitionEventGate<Object> gate = (PageTransitionEventGate<Object>) getPrivateField(plugin, "pageTransitionEvents");
-            // Budget 200 ms, cap 600 ms. An earlier load stays on its way for 500 ms, so the budget
-            // after it runs to the cap; the plugin thread never runs the barrier.
-            plugin.reloadDispatchTimeoutMs = 200;
-            final long earlier = gate.hold(500);
-            assertTrue(gate.markDispatched(earlier));
-            gate.navigationStarted(earlier);
+            plugin.reloadDispatchTimeoutMs = 400;
             doAnswer((inv) -> null)
                 .when(bridge)
                 .execute(any(Runnable.class));
@@ -6309,13 +6321,17 @@ public class CapacitorUpdaterUnitTest {
             });
             worker.setDaemon(true);
             try {
+                // Both deadlines start here: the earlier load's, and (right after) the worker's cap.
+                final long earlier = gate.hold(earlierLoadMs);
+                assertTrue(gate.markDispatched(earlier));
+                gate.navigationStarted(earlier);
                 worker.start();
                 worker.join(5_000);
                 assertFalse(worker.isAlive());
                 assertEquals(Boolean.FALSE, result.get());
-                // No time was left under the cap, so no fallback dispatch was posted that could still
-                // load after the reload gave up.
-                assertEquals(0, posts.get());
+                // Without time left under the cap, no fallback dispatch was posted that could still load
+                // after the reload gave up.
+                assertEquals(expectedPosts, posts.get());
                 verify(webView, never()).loadUrl(anyString());
             } finally {
                 worker.interrupt();
@@ -6651,6 +6667,7 @@ public class CapacitorUpdaterUnitTest {
                 // The earlier page start's cleanup runs: only a load still held keeps the hold now.
                 gate.cleanupDone((event) -> {});
                 assertTrue("it loaded under the hold, not after it expired", gate.isHolding());
+                assertTrue("its navigation took the place on its way", gate.isLoadOnItsWay());
                 worker.join(5_000);
                 assertEquals("the reload succeeded", Boolean.TRUE, reloaded.get());
             } finally {
@@ -6974,6 +6991,8 @@ public class CapacitorUpdaterUnitTest {
                     plugin,
                     "pageTransitionEvents"
                 );
+                // The barrier left its post and parks in the gate until the page start.
+                assertTrue("the barrier parks in the gate", awaitParkedIn(pluginThread, "awaitRelease", 5_000));
                 assertTrue(gate.pageStarted());
                 pluginThread.join(5_000);
                 assertFalse("the barrier stopped parking at the page start", pluginThread.isAlive());
@@ -7200,6 +7219,54 @@ public class CapacitorUpdaterUnitTest {
     }
 
     @Test
+    public void testPublicCallsWhoseReloadIsSupersededResolveInsteadOfRejecting() throws Exception {
+        try (MockedStatic<Looper> loopers = mockStatic(Looper.class)) {
+            loopers.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+            final CapgoUpdater updater = persistentQueuedInstallUpdater();
+            assertTrue(updater.set("bundleA001"));
+            final ImmediateThreadCapacitorUpdaterPlugin plugin = new ImmediateThreadCapacitorUpdaterPlugin();
+            plugin.implementation = updater;
+            plugin.setLoggerForTesting(mock(Logger.class));
+            setPrivateField(plugin, "appInBackground", true);
+            setPrivateField(plugin, "autoDeletePrevious", false);
+            final Bridge bridge = mock(Bridge.class);
+            final WebView webView = mock(WebView.class);
+            when(bridge.getWebView()).thenReturn(webView);
+            when(bridge.getAppUrl()).thenReturn("https://local-app-domain.com");
+            configureImmediateWebViewReload(bridge, webView);
+            configureReadinessBridge(plugin, bridge);
+            assertTrue(plugin._reload());
+            // A newer reload has begun loading: every reload these calls run is superseded.
+            final long sequence = ((java.util.concurrent.atomic.AtomicLong) getPrivateField(plugin, "reloadSequence")).get();
+            ((java.util.concurrent.atomic.AtomicLong) getPrivateField(plugin, "newestLoadingReload")).set(sequence + 100);
+            final PluginCall set = mock(PluginCall.class);
+            when(set.getString("id")).thenReturn("bundleB002");
+            plugin.set(set);
+            verify(set).resolve();
+            verify(set, never()).reject(anyString());
+            final PluginCall reload = mock(PluginCall.class);
+            plugin.reload(reload);
+            verify(reload).resolve();
+            verify(reload, never()).reject(anyString());
+            final PluginCall reset = mock(PluginCall.class);
+            when(reset.getBoolean(anyString(), any())).thenReturn(false);
+            plugin.reset(reset);
+            verify(reset).resolve();
+            verify(reset, never()).reject(anyString());
+            // None of them loaded a page, and their events are left to the newer reload.
+            verify(webView, times(1)).loadUrl(anyString());
+            assertFalse(plugin.hasNotifiedEvent("set"));
+            // A reload that genuinely fails still rejects.
+            ((java.util.concurrent.atomic.AtomicLong) getPrivateField(plugin, "newestLoadingReload")).set(0);
+            when(bridge.getWebView()).thenReturn(null);
+            final PluginCall failing = mock(PluginCall.class);
+            plugin.reload(failing);
+            verify(failing).reject("Reload failed");
+            verify(failing, never()).resolve();
+        }
+    }
+
+    @Test
     public void testLoadingReloadTakesReadinessBackFromAnOlderReloadThatArmedAfterIt() throws Exception {
         try (MockedStatic<Looper> loopers = mockStatic(Looper.class)) {
             loopers.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
@@ -7254,6 +7321,57 @@ public class CapacitorUpdaterUnitTest {
             plugin.notifyAppReady(ready);
             assertEquals(BundleStatus.SUCCESS, updater.getCurrentBundle().getStatus());
             verify(webView, times(2)).loadUrl(anyString());
+        }
+    }
+
+    @Test
+    public void testReloadWhoseHostingFailsAfterTakingReadinessBackRestoresTheLivePagesGuard() throws Exception {
+        try (MockedStatic<Looper> loopers = mockStatic(Looper.class)) {
+            loopers.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+            final CapgoUpdater updater = persistentQueuedInstallUpdater();
+            assertTrue(updater.set("bundleA001"));
+            final NoOpThreadCapacitorUpdaterPlugin plugin = new NoOpThreadCapacitorUpdaterPlugin();
+            plugin.implementation = updater;
+            plugin.setLoggerForTesting(mock(Logger.class));
+            setPrivateField(plugin, "appInBackground", true);
+            setPrivateField(plugin, "autoDeletePrevious", false);
+            final Bridge bridge = mock(Bridge.class);
+            final WebView webView = mock(WebView.class);
+            final com.getcapacitor.WebViewLocalServer server = mock(com.getcapacitor.WebViewLocalServer.class);
+            when(bridge.getWebView()).thenReturn(webView);
+            when(bridge.getAppUrl()).thenReturn("https://local-app-domain.com");
+            when(bridge.getLocalServer()).thenReturn(server);
+            configureReadinessBridge(plugin, bridge);
+            when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
+                ((Runnable) inv.getArgument(0)).run();
+                return true;
+            });
+            // The live page.
+            assertTrue(plugin.reloadWithoutWaitingForAppReady());
+            final Object liveGeneration = getPrivateField(plugin, "readyGeneration");
+            final Object liveGuard = getPrivateField(plugin, "readyGuardArmed");
+            // An older reload arms after this one, so this one takes readiness back when it begins
+            // loading; then its hosting fails before loadUrl.
+            final long olderReload = nextReloadNumber(plugin);
+            final java.util.concurrent.atomic.AtomicInteger olderGeneration = new java.util.concurrent.atomic.AtomicInteger();
+            when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
+                olderGeneration.set(armReloadReadyGuard(plugin, olderReload));
+                ((Runnable) inv.getArgument(0)).run();
+                return true;
+            });
+            doThrow(new IllegalStateException("hosting failed")).when(server).hostFiles(anyString());
+            assertFalse(plugin.reloadWithoutWaitingForAppReady());
+            assertNotEquals(Integer.MIN_VALUE, olderGeneration.get());
+            verify(server, times(2)).hostFiles(anyString());
+            verify(webView, times(1)).loadUrl(anyString());
+            // The page did not change: the live page's guard is back, so its notifyAppReady is accepted.
+            assertEquals(liveGeneration, getPrivateField(plugin, "readyGeneration"));
+            assertEquals(liveGuard, getPrivateField(plugin, "readyGuardArmed"));
+            assertEquals(0L, getPrivateField(plugin, "readyGuardReloadOwner"));
+            final PluginCall ready = mock(PluginCall.class);
+            when(ready.getData()).thenReturn(new JSObject().put("loadGeneration", liveGeneration));
+            plugin.notifyAppReady(ready);
+            assertEquals(BundleStatus.SUCCESS, updater.getCurrentBundle().getStatus());
         }
     }
 
@@ -8112,6 +8230,77 @@ public class CapacitorUpdaterUnitTest {
     public void testStaleAppReadyTimeoutDoesNotPreventRequeueAfterStageFailure() throws Exception {
         CapacitorUpdaterPlugin.reloadFailedDueToAppReadyTimeout.set(true);
         assertDirectInstallQueueCompletion("stage-failure", false);
+    }
+
+    @Test
+    public void testSupersededDirectUpdateStillSendsItsReadyCompletion() throws Exception {
+        assertSupersededInstallStillSendsItsReadyCompletion(true);
+    }
+
+    @Test
+    public void testSupersededCachedUpdateStillSendsItsReadyCompletion() throws Exception {
+        assertSupersededInstallStillSendsItsReadyCompletion(false);
+    }
+
+    private void assertSupersededInstallStillSendsItsReadyCompletion(final boolean direct) throws Exception {
+        try (
+            MockedStatic<Looper> loopers = mockStatic(Looper.class);
+            MockedConstruction<Handler> handlers = mockConstruction(Handler.class)
+        ) {
+            loopers.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+            final CapgoUpdater updater = spy(persistentQueuedInstallUpdater());
+            assertTrue(updater.set("bundleA001"));
+            updater.setSuccess(updater.getCurrentBundle(), false);
+            final BundleInfo incoming = updater.getBundleInfo("bundleB002");
+            doReturn(incoming).when(updater).getBundleInfoByName(incoming.getVersionName());
+            final AtomicReference<Callback> response = new AtomicReference<>();
+            doAnswer((inv) -> {
+                response.set(inv.getArgument(2));
+                return null;
+            })
+                .when(updater)
+                .getLatest(any(), isNull(), any(Callback.class));
+            final QueuedInstallPlugin plugin = queuedInstallPlugin(updater, new ArrayList<>());
+            if (direct) {
+                plugin.configureDirectUpdateModeForTesting("always", false);
+            } else {
+                plugin.setAutoUpdateModeForTesting("always");
+            }
+            // A newer reload loads its page while this install's reload runs: it did not install.
+            plugin.reloadResult = false;
+            plugin.beforeReload = () -> {
+                try {
+                    @SuppressWarnings("unchecked")
+                    final ThreadLocal<Boolean> replaced = (ThreadLocal<Boolean>) getPrivateField(
+                        plugin,
+                        "reloadSupersededByPageReplacement"
+                    );
+                    replaced.set(true);
+                } catch (Exception e) {
+                    throw new AssertionError(e);
+                }
+            };
+            if (direct) {
+                plugin.scheduleDirectUpdateFinish(incoming);
+                plugin.workers.remove(0).run();
+            } else {
+                invokeBackgroundDownload(plugin);
+                plugin.workers.remove(0).run();
+                response
+                    .get()
+                    .callback(new HashMap<>(Map.of("version", incoming.getVersionName(), "url", "https://example.com/cached.zip")));
+            }
+            assertEquals(1, plugin.reloadCalls);
+            // Not a failure: no failure events or queueing ...
+            assertFalse(plugin.hasNotifiedEvent("downloadFailed"));
+            assertFalse(plugin.hasNotifiedEvent("updateFailed"));
+            assertFalse(plugin.hasNotifiedEvent("updateAvailable"));
+            assertFalse(plugin.hasNotifiedEvent("noNeedUpdate"));
+            // ... but the task still ends with its ready completion, which hides the splash.
+            assertTrue(plugin.hasNotifiedEvent("appReady"));
+            final JSObject ready = plugin.getNotifiedEventPayload("appReady");
+            assertTrue(ready.getString("status").contains("superseded by a newer reload"));
+        }
     }
 
     private void assertTimedOutDirectInstallPreservesWatchdog(final boolean queueNewer) throws Exception {
@@ -9598,6 +9787,23 @@ public class CapacitorUpdaterUnitTest {
         assertNull(updater.getNextBundle());
     }
 
+    /** Waits, up to timeoutMs, until thread is parked (WAITING or TIMED_WAITING) inside a method named method. */
+    private static boolean awaitParkedIn(final Thread thread, final String method, final long timeoutMs) throws InterruptedException {
+        final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+        while (System.nanoTime() < deadline) {
+            final Thread.State state = thread.getState();
+            if (state == Thread.State.WAITING || state == Thread.State.TIMED_WAITING) {
+                for (final StackTraceElement frame : thread.getStackTrace()) {
+                    if (method.equals(frame.getMethodName())) {
+                        return true;
+                    }
+                }
+            }
+            Thread.sleep(5);
+        }
+        return false;
+    }
+
     private CapgoUpdater persistentQueuedInstallUpdater() throws Exception {
         final Path tempDir = createExistingBundleDirectory("capgo-builtin-queue", "bundleA001");
         final Path newerDir = tempDir.resolve("versions").resolve("bundleB002");
@@ -10192,6 +10398,50 @@ public class CapacitorUpdaterUnitTest {
             verify(listener, times(1)).resolve(captor.capture());
             assertEquals("appReady", captor.getValue().getString("type"));
             assertEquals("ok", captor.getValue().getJSObject("data").getString("status"));
+        }
+    }
+
+    @Test
+    public void testAppReloadedHeldAcrossThePageTransitionIsRetainedForTheIncomingListener() throws Exception {
+        try (
+            MockedStatic<com.getcapacitor.Logger> ignored = mockStatic(com.getcapacitor.Logger.class);
+            MockedStatic<Looper> looperMock = mockStatic(Looper.class);
+            MockedConstruction<Handler> ignoredHandler = mockConstruction(Handler.class)
+        ) {
+            looperMock.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+            CapacitorUpdaterPlugin plugin = new CapacitorUpdaterPlugin();
+            // Sent immediately, appReloaded keeps its own retention: a later listener does not get it.
+            plugin.notifyListeners("appReloaded", new JSObject(), false);
+            PluginCall early = mock(PluginCall.class);
+            when(early.getString("eventName")).thenReturn(CapacitorUpdaterPlugin.UPDATER_EVENT);
+            plugin.addListener(early);
+            verify(early, never()).resolve(any(JSObject.class));
+            plugin.removeAllListeners(mock(PluginCall.class));
+            // Held across a page transition, it goes out once the outgoing page's listeners are gone.
+            @SuppressWarnings("unchecked")
+            final PageTransitionEventGate<Object> gate = (PageTransitionEventGate<Object>) getPrivateField(plugin, "pageTransitionEvents");
+            final long hold = gate.hold(1000);
+            plugin.notifyListeners("appReloaded", new JSObject(), false);
+            plugin.notifyListeners("download", new JSObject().put("percent", 10), false);
+            gate.releaseUndispatched(hold, (event) -> {
+                try {
+                    final java.lang.reflect.Method deliver = CapacitorUpdaterPlugin.class.getDeclaredMethod(
+                        "deliverHeldPluginEvent",
+                        event.getClass()
+                    );
+                    deliver.setAccessible(true);
+                    deliver.invoke(plugin, event);
+                } catch (ReflectiveOperationException e) {
+                    throw new AssertionError(e);
+                }
+            });
+            assertFalse(gate.isHolding());
+            PluginCall incoming = mock(PluginCall.class);
+            when(incoming.getString("eventName")).thenReturn(CapacitorUpdaterPlugin.UPDATER_EVENT);
+            plugin.addListener(incoming);
+            ArgumentCaptor<JSObject> captor = ArgumentCaptor.forClass(JSObject.class);
+            verify(incoming, times(1)).resolve(captor.capture());
+            assertEquals("appReloaded", captor.getValue().getString("type"));
         }
     }
 

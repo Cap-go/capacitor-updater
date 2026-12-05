@@ -58,6 +58,7 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -850,8 +851,17 @@ public class CapacitorUpdaterPlugin extends Plugin {
     protected void notifyListeners(final String eventName, final JSObject data, final boolean retainUntilConsumed) {
         // Holding or delivering in one gate step keeps a reload from starting its hold, and then its
         // load, between the check and the delivery of an event sent from a background thread.
-        this.pageTransitionEvents.offerOrDeliver(new HeldPluginEvent(eventName, data, retainUntilConsumed), this::deliverHeldPluginEvent);
+        // An event that goes out immediately keeps its own retention. One held across the transition
+        // goes out after the outgoing page's listeners are gone: appReloaded is then retained, so the
+        // incoming page's listener still receives it.
+        final boolean retainWhenHeld = retainUntilConsumed || RETAINED_WHEN_HELD_EVENTS.contains(eventName);
+        this.pageTransitionEvents.offerOrDeliver(new HeldPluginEvent(eventName, data, retainWhenHeld), (event) ->
+            this.deliverPluginEvent(eventName, data, retainUntilConsumed)
+        );
     }
+
+    /** Events for the page that is loading, retained when they are held across its transition. */
+    private static final Set<String> RETAINED_WHEN_HELD_EVENTS = Collections.singleton("appReloaded");
 
     private void deliverPluginEvent(final String eventName, final JSObject data, final boolean retainUntilConsumed) {
         if (UPDATER_EVENT.equals(eventName)) {
@@ -1472,6 +1482,15 @@ public class CapacitorUpdaterPlugin extends Plugin {
      */
     protected boolean lastReloadWasSuperseded() {
         return this.lastReloadSuperseded.get();
+    }
+
+    /**
+     * Whether the reload of the request running on this thread returned false only because a newer reload
+     * loaded its page meanwhile. The request did not fail: the newer reload carries it, so a public call
+     * resolves instead of rejecting.
+     */
+    private boolean requestReloadSupersededByNewerReload() {
+        return this.reloadSupersededByPageReplacement.get() && this.lastReloadWasSuperseded();
     }
 
     /** The set event of a request whose reload just ran on this thread, skipped when it was superseded. */
@@ -3301,8 +3320,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 sendReadyToJs(latest, "update installed", true, downloadContext);
             } else if (this.reloadSupersededByPageReplacement.get()) {
                 // A newer reload or page replaced this one and owns its readiness: this update did not
-                // fail. (Set by this update's own _reload; its recovery reload does not change it.)
+                // fail. (Set by this update's own _reload; its recovery reload does not change it.) Its ready
+                // completion still runs, without failure stats or events: it waits for the newer page's
+                // readiness, then reports the bundle actually loaded and hides the splash.
                 logger.info("Direct update superseded by a newer reload: " + latest.getVersionName());
+                sendReadyToJs(this.implementation.getCurrentBundle(), "Direct update superseded by a newer reload", false, downloadContext);
             } else {
                 final boolean queued =
                     !CapacitorUpdaterPlugin.reloadFailedDueToAppReadyTimeout.get() &&
@@ -4035,10 +4057,16 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 }
                 pageLoadDispatched.set(true);
             } finally {
-                // A dispatch that fails before its navigation starts ends its load here; a later
-                // failure (such as clearHistory) leaves it to its page start.
-                if (!pageLoadDispatched.get() && hold != PageTransitionEventGate.NO_HOLD) {
-                    this.pageTransitionEvents.dispatchFailed(hold, this::deliverHeldPluginEvent);
+                if (!pageLoadDispatched.get()) {
+                    // It failed before loadUrl, so the page is unchanged. markReloadLoading may have
+                    // taken readiness for this reload: the worker's finally gives it back to the live
+                    // page while this reload still owns it.
+                    dispatchSkipped.set(true);
+                    // A dispatch that fails before its navigation starts ends its load here; a later
+                    // failure (such as clearHistory) leaves it to its page start.
+                    if (hold != PageTransitionEventGate.NO_HOLD) {
+                        this.pageTransitionEvents.dispatchFailed(hold, this::deliverHeldPluginEvent);
+                    }
                 }
             }
             synchronized (this.readyGuardLock) {
@@ -4387,6 +4415,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
                         this.implementation.restoreResetState(previousState);
                         this.restoreLiveBundleStateAfterFailedReload();
                     }
+                    if (this.requestReloadSupersededByNewerReload()) {
+                        logger.info("Reload superseded by a newer reload: " + next.getVersionName());
+                        call.resolve();
+                        return;
+                    }
                     logger.error("Reload failed after applying pending bundle: " + next.getVersionName());
                     call.reject("Reload failed after applying pending bundle: " + next.getVersionName());
                     return;
@@ -4394,6 +4427,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
                 if (this._reload()) {
                     this.showPreviewSessionNoticeIfNeeded();
+                    call.resolve();
+                } else if (this.requestReloadSupersededByNewerReload()) {
+                    logger.info("Reload superseded by a newer reload");
                     call.resolve();
                 } else {
                     logger.error("Reload failed");
@@ -4468,6 +4504,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     this.showPreviewSessionNoticeIfNeeded();
                     call.resolve();
                 } else if (!this._reload()) {
+                    if (this.requestReloadSupersededByNewerReload()) {
+                        logger.info("Reload after setting bundle " + id + " superseded by a newer reload");
+                        call.resolve();
+                        return;
+                    }
                     logger.error("Reload failed after setting bundle " + id);
                     call.reject("Reload failed after setting bundle " + id);
                 } else {
@@ -5791,6 +5832,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     call.resolve();
                     return;
                 }
+                if (this.requestReloadSupersededByNewerReload()) {
+                    logger.info("Reset reload superseded by a newer reload");
+                    call.resolve();
+                    return;
+                }
                 logger.error("Reset failed");
                 call.reject("Reset failed");
             } catch (final Exception e) {
@@ -6622,8 +6668,22 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 }
             } else if (staged && this.reloadSupersededByPageReplacement.get()) {
                 // A newer reload or page replaced this one and owns its readiness: not an install failure.
-                // (Set by this install's own _reload; its recovery reload does not change it.)
+                // (Set by this install's own _reload; its recovery reload does not change it.) The task still
+                // ends with a ready completion, without failure stats or events, so the splash is hidden once
+                // the newer page is ready.
                 logger.info("Cached update superseded by a newer reload: " + bundle.getVersionName());
+                this.endBackGroundTaskWithNotif(
+                    "Update superseded by a newer reload",
+                    bundle.getVersionName(),
+                    this.implementation.getCurrentBundle(),
+                    false,
+                    true,
+                    "download_fail",
+                    "downloadFailed",
+                    false,
+                    false,
+                    downloadContext
+                );
                 return true;
             }
             this.endBackGroundTaskWithNotif(
