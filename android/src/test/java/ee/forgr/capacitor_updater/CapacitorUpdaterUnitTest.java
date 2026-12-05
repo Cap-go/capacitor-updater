@@ -11609,9 +11609,15 @@ public class CapacitorUpdaterUnitTest {
             plugin.addListener(later);
             verify(later, never()).resolve(any(JSObject.class));
 
-            // A plugin whose removeAllListeners throws inside Bridge.reset: the exception still
-            // propagates, but the cleanup the page start counted runs, so held events are delivered.
-            doThrow(new IllegalStateException("removeAllListeners failed")).when(bridge).reset();
+            // Another plugin's removeAllListeners throws inside Bridge.reset, after this plugin dropped the
+            // outgoing page's listeners: the exception still propagates, but the cleanup the page start
+            // counted runs, so the held event is delivered.
+            doAnswer((inv) -> {
+                plugin.removeAllListeners(mock(PluginCall.class));
+                throw new IllegalStateException("removeAllListeners failed");
+            })
+                .when(bridge)
+                .reset();
             final long next = gate.hold(10_000);
             assertTrue(gate.markDispatched(next));
             gate.navigationStarted(next);
@@ -11621,10 +11627,17 @@ public class CapacitorUpdaterUnitTest {
             assertTrue("held until the queued cleanup runs", gate.isHolding());
             verify(later, never()).resolve(any(JSObject.class));
             assertThrows(IllegalStateException.class, pluginThread.remove(0)::run);
-            // The cleanup ran and ended the hold, which drains the held events with it: nothing stays
-            // held. Which listeners a failed reset left in place is not part of the contract.
             assertFalse("the cleanup ran", gate.isHolding());
-            assertFalse("no event stays held", gate.offerOrDeliver(new Object(), (event) -> {}));
+            // The outgoing listener was dropped before the failure: it never gets the held event.
+            verify(later, never()).resolve(any(JSObject.class));
+            // The held appReloaded itself went out (no new event is offered): the incoming page's
+            // listener receives it exactly once.
+            final PluginCall incomingAfterFailedReset = mock(PluginCall.class);
+            when(incomingAfterFailedReset.getString("eventName")).thenReturn(CapacitorUpdaterPlugin.UPDATER_EVENT);
+            plugin.addListener(incomingAfterFailedReset);
+            final ArgumentCaptor<JSObject> afterFailedReset = ArgumentCaptor.forClass(JSObject.class);
+            verify(incomingAfterFailedReset, times(1)).resolve(afterFailedReset.capture());
+            assertEquals("appReloaded", afterFailedReset.getValue().getString("type"));
         }
     }
 
