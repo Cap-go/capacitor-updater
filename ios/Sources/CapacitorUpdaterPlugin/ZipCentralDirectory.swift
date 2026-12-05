@@ -34,10 +34,15 @@ enum ZipCentralDirectory {
         var end: UInt64
     }
 
-    static func readEntries(handle: FileHandle, fileSize: UInt64) throws -> [ZipEntry] {
+    static func readEntries(handle: FileHandle, fileSize: UInt64, maxEntries: Int? = nil) throws -> [ZipEntry] {
         let location = try locateCentralDirectory(handle: handle, fileSize: fileSize)
         guard location.offset <= location.end, location.size <= location.end - location.offset else {
             throw ZipError.invalidCentralDirectory
+        }
+        if let maxEntries {
+            guard maxEntries >= 0, location.totalEntries <= UInt64(maxEntries) else {
+                throw ZipError.tooManyEntries(location.totalEntries)
+            }
         }
         // Every central directory entry takes at least 46 bytes, which bounds the entry count.
         guard location.totalEntries <= location.size / UInt64(entryMinimumSize), location.size <= UInt64(Int.max) else {
@@ -49,6 +54,9 @@ enum ZipCentralDirectory {
         entries.reserveCapacity(Int(location.totalEntries))
         var cursor = 0
         for _ in 0..<location.totalEntries {
+            if let maxEntries, entries.count >= maxEntries {
+                throw ZipError.tooManyEntries(location.totalEntries)
+            }
             let (entry, next) = try parseEntry(data, at: cursor)
             entries.append(entry)
             cursor = next
