@@ -24,10 +24,6 @@ MAESTRO_TIMEOUT_SECONDS="${CAPGO_MAESTRO_TIMEOUT_SECONDS:-600}"
 # Per wait step in edge-case-wait-summary.yaml; defaults match the old 180s cap.
 export CAPGO_MAESTRO_SUMMARY_WAIT_MS="${CAPGO_MAESTRO_SUMMARY_WAIT_MS:-120000}"
 export MAESTRO_CLI_NO_ANALYTICS="${MAESTRO_CLI_NO_ANALYTICS:-1}"
-# Maestro probes the Android SDK on every run, even with `-p ios`: it starts avdmanager several
-# times through ANDROID_HOME and friends, which costs tens of seconds per call on CI runners.
-# These iOS-only scripts never need the Android SDK, so hide it.
-unset ANDROID_HOME ANDROID_SDK_ROOT ANDROID_SDK_HOME ANDROID_SDK ANDROID
 export MAESTRO_DRIVER_STARTUP_TIMEOUT="${MAESTRO_DRIVER_STARTUP_TIMEOUT:-600000}"
 MAESTRO_TEST_RETRIES="${CAPGO_MAESTRO_TEST_RETRIES:-3}"
 FLOW_RETRY_PATTERN="iOS driver not ready in time|IOSDriverTimeoutException|Failed to connect to /127\\.0\\.0\\.1:[0-9]+|Connection refused|Broken pipe|No visible element found|Request for viewHierarchy failed, because of unknown reason|XCTestDriver request failed\\. Status code: 500, path: viewHierarchy|Application .* is not running|Detected app crash|App crashed or stopped|failed to terminate dev\\.mobile\\.maestro-driver-iosUITests\\.xctrunner|found nothing to terminate|Assertion is false: \"@capgo/capacitor-updater\" is visible|Assertion is false: \".*Harness: ready.*\" is visible|Marker: download:success|Marker: download-store:success"
@@ -178,6 +174,11 @@ for ios_maestro_sdk_var in "${IOS_MAESTRO_ANDROID_SDK_VARS[@]}"; do
   IOS_MAESTRO_ENV+=(-u "$ios_maestro_sdk_var")
 done
 IOS_MAESTRO_ENV+=("PATH=$IOS_MAESTRO_BIN_DIR:$(ios_maestro_path)")
+# Maestro probes the Android SDK on every run, even with `-p ios`: it starts avdmanager several
+# times through ANDROID_HOME and friends, which costs tens of seconds per call on CI runners.
+# These iOS-only scripts never need the Android SDK, so hide it. This runs only after
+# ios_maestro_path has read the SDK roots to drop their directories from Maestro's PATH.
+unset ANDROID_HOME ANDROID_SDK_ROOT ANDROID_SDK_HOME ANDROID_SDK ANDROID
 
 # Prints how long Maestro spent before selecting the device and before the first flow step.
 report_maestro_startup() {

@@ -443,6 +443,15 @@ echo "$filtered"
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, '/home/me/.maestro/bin:/usr/bin\n')
 
+    def test_android_sdk_variables_are_unset_only_after_maestro_path_is_built(self):
+        # ios_maestro_path reads the SDK roots to drop their directories; unsetting them first keeps those
+        # directories (for example <sdk>/emulator) in Maestro's PATH.
+        lines = (pathlib.Path(__file__).parent / 'run-ios-live-update.sh').read_text().splitlines()
+        path_line = lines.index('IOS_MAESTRO_ENV+=("PATH=$IOS_MAESTRO_BIN_DIR:$(ios_maestro_path)")')
+        unset_lines = [i for i, line in enumerate(lines) if line.startswith('unset ANDROID_HOME')]
+        self.assertEqual(len(unset_lines), 1, unset_lines)
+        self.assertGreater(unset_lines[0], path_line)
+
     def test_ios_maestro_env_unsets_android_sdk_home(self):
         script = (pathlib.Path(__file__).parent / 'run-ios-live-update.sh').read_text()
         self.assertIn('IOS_MAESTRO_ANDROID_SDK_VARS=(ANDROID_HOME ANDROID_SDK_ROOT ANDROID_SDK_HOME ANDROID_SDK ANDROID)', script)
