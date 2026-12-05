@@ -41,6 +41,12 @@ public class DeviceIdHelper {
     private static final String DEVICE_ID_KEY = "deviceId";
     private static final String IV_KEY = "iv";
     private static final int GCM_TAG_LENGTH = 128;
+    // Tracks an ID whose legacy SharedPreferences.commit() failed so same-process retries do not mistake it for durable.
+    private static String unpersistedLegacyDeviceId = null;
+
+    static synchronized void resetPersistenceStateForTesting() {
+        unpersistedLegacyDeviceId = null;
+    }
 
     /**
      * Gets or creates a device ID that persists across reinstalls.
@@ -61,13 +67,14 @@ public class DeviceIdHelper {
 
         if (deviceId != null && !deviceId.isEmpty()) {
             deviceId = deviceId.toLowerCase(Locale.ROOT);
-            saveLegacyDeviceId(legacyPrefs, deviceId, false);
+            saveLegacyDeviceId(legacyPrefs, deviceId);
             return deviceId;
         }
 
-        // Migration: Check legacy SharedPreferences for existing device ID
+        // Migration: Check legacy SharedPreferences for an existing durable device ID
         String storedLegacyId = legacyPrefs != null ? legacyPrefs.getString(LEGACY_PREFS_KEY, null) : null;
-        boolean hadDurableLegacyCopy = storedLegacyId != null && !storedLegacyId.isEmpty();
+        boolean hasStoredLegacy = storedLegacyId != null && !storedLegacyId.isEmpty();
+        boolean hadDurableLegacyCopy = hasStoredLegacy && !storedLegacyId.toLowerCase(Locale.ROOT).equals(unpersistedLegacyDeviceId);
         deviceId = hadDurableLegacyCopy ? storedLegacyId : UUID.randomUUID().toString();
 
         // Ensure lowercase for consistency
@@ -84,11 +91,13 @@ public class DeviceIdHelper {
             }
         }
 
-        // Use a checked synchronous write when neither store already holds a durable copy.
-        if (savedInKeystore || hadDurableLegacyCopy) {
-            saveLegacyDeviceId(legacyPrefs, deviceId, false);
-        } else if (!saveLegacyDeviceId(legacyPrefs, deviceId, true)) {
-            throw new IllegalStateException("Failed to persist generated device ID");
+        boolean savedInLegacy = saveLegacyDeviceId(legacyPrefs, deviceId);
+        if (!savedInKeystore && !hadDurableLegacyCopy && !savedInLegacy) {
+            try {
+                android.util.Log.e("CapgoUpdater", "Failed to persist generated device ID; continuing with non-persisted session ID");
+            } catch (Exception ignored) {
+                // Ignore logging failures in non-Android unit test environments.
+            }
         }
 
         return deviceId;
@@ -213,20 +222,23 @@ public class DeviceIdHelper {
         }
     }
 
-    private static boolean saveLegacyDeviceId(SharedPreferences legacyPrefs, String deviceId, boolean synchronous) {
+    private static boolean saveLegacyDeviceId(SharedPreferences legacyPrefs, String deviceId) {
         if (legacyPrefs == null || deviceId == null || deviceId.isEmpty()) {
             return false;
         }
 
-        if (deviceId.equals(legacyPrefs.getString(LEGACY_PREFS_KEY, null))) {
+        if (deviceId.equals(legacyPrefs.getString(LEGACY_PREFS_KEY, null)) && !deviceId.equals(unpersistedLegacyDeviceId)) {
             return true;
         }
 
-        SharedPreferences.Editor editor = legacyPrefs.edit().putString(LEGACY_PREFS_KEY, deviceId);
-        if (synchronous) {
-            return editor.commit();
+        boolean committed = legacyPrefs.edit().putString(LEGACY_PREFS_KEY, deviceId).commit();
+        if (committed) {
+            if (deviceId.equals(unpersistedLegacyDeviceId)) {
+                unpersistedLegacyDeviceId = null;
+            }
+            return true;
         }
-        editor.apply();
-        return true;
+        unpersistedLegacyDeviceId = deviceId;
+        return false;
     }
 }

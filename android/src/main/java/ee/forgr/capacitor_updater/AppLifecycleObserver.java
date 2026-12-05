@@ -119,9 +119,21 @@ public class AppLifecycleObserver implements DefaultLifecycleObserver {
     public void onStart(@NonNull LifecycleOwner owner) {
         attachedToLifecycle = true;
         // App moved to foreground (at least one activity is visible)
-        logger.info("ProcessLifecycleOwner: App moved to foreground");
+        try {
+            logger.info("ProcessLifecycleOwner: App moved to foreground");
+        } catch (Exception ignored) {
+            // Keep LifecycleRegistry dispatch intact if logging fails.
+        }
         if (listener != null) {
-            listener.onAppMovedToForeground();
+            try {
+                listener.onAppMovedToForeground();
+            } catch (Exception e) {
+                try {
+                    logger.error("Foreground listener failed: " + e.getMessage());
+                } catch (Exception ignored) {
+                    // Keep LifecycleRegistry dispatch intact if logging fails.
+                }
+            }
         }
     }
 
@@ -129,9 +141,21 @@ public class AppLifecycleObserver implements DefaultLifecycleObserver {
     public void onStop(@NonNull LifecycleOwner owner) {
         // App moved to background (no activities are visible)
         // Note: This is called with a ~700ms delay to avoid false triggers
-        logger.info("ProcessLifecycleOwner: App moved to background");
+        try {
+            logger.info("ProcessLifecycleOwner: App moved to background");
+        } catch (Exception ignored) {
+            // Keep LifecycleRegistry dispatch intact if logging fails.
+        }
         if (listener != null) {
-            listener.onAppMovedToBackground();
+            try {
+                listener.onAppMovedToBackground();
+            } catch (Exception e) {
+                try {
+                    logger.error("Background listener failed: " + e.getMessage());
+                } catch (Exception ignored) {
+                    // Keep LifecycleRegistry dispatch intact if logging fails.
+                }
+            }
         }
     }
 }

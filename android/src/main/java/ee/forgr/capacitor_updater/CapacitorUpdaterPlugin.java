@@ -352,6 +352,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private final Object previewFallbackLock = new Object();
     private int activePreviewFallbackEntries = 0;
     private PreviewFallbackSnapshot pendingPreviewFallbackSnapshot;
+    private long bundleStagingSequence = 0L;
     private volatile boolean destroyed = false;
     private volatile FrameLayout previewTransitionLoaderOverlay;
     private volatile Runnable previewTransitionLoaderTimeoutRunnable;
@@ -4657,9 +4658,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
                 final CapgoUpdater.ResetState previousState;
                 final boolean staged;
+                final long stagingToken;
                 synchronized (this) {
                     previousState = this.implementation.captureResetState();
                     staged = this.stageBundleForReload(() -> this.implementation.set(id));
+                    stagingToken = staged ? this.bundleStagingSequence : -1L;
                 }
                 if (!staged) {
                     this.releasePreviewFallbackOnFailure(ownsPendingFallback);
@@ -4672,8 +4675,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 if (!this.reloadWithoutWaitingForAppReady()) {
                     this.releasePreviewFallbackOnFailure(ownsPendingFallback);
                     ownsPendingFallback = false;
-                    this.implementation.restoreResetStatePreservingNextBundle(previousState);
-                    this.restoreLiveBundleStateAfterFailedReload();
+                    this.restoreStagedBundleIfStillOwned(stagingToken, previousState);
                     this.hidePreviewTransitionLoader("set-preview-reload-failed");
                     call.reject("Reload failed after setting preview " + id);
                     return;
@@ -4720,9 +4722,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
             final CapgoUpdater.ResetState previousState;
             final boolean staged;
+            final long stagingToken;
             synchronized (this) {
                 previousState = this.implementation.captureResetState();
                 staged = this.stageBundleForReload(() -> this.implementation.set(id));
+                stagingToken = staged ? this.bundleStagingSequence : -1L;
             }
             if (!staged) {
                 this.releasePreviewFallbackOnFailure(ownsPendingFallback);
@@ -4734,8 +4738,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             if (!this.reloadWithoutWaitingForAppReady()) {
                 this.releasePreviewFallbackOnFailure(ownsPendingFallback);
                 ownsPendingFallback = false;
-                this.implementation.restoreResetStatePreservingNextBundle(previousState);
-                this.restoreLiveBundleStateAfterFailedReload();
+                this.restoreStagedBundleIfStillOwned(stagingToken, previousState);
                 this.hidePreviewTransitionLoader("set-preview-menu-reload-failed");
                 return false;
             }
@@ -4881,16 +4884,17 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 if (wasActive) {
                     final CapgoUpdater.ResetState previousState;
                     final boolean staged;
+                    final long stagingToken;
                     synchronized (this) {
                         previousState = this.implementation.captureResetState();
                         staged = this.stageBundleForReload(() -> this.implementation.set(next.getId()));
+                        stagingToken = staged ? this.bundleStagingSequence : -1L;
                     }
                     if (!staged) {
                         throw new IOException("Downloaded preview bundle cannot be applied");
                     }
                     if (!this.reloadWithoutWaitingForAppReady()) {
-                        this.implementation.restoreResetState(previousState);
-                        this.restoreLiveBundleStateAfterFailedReload();
+                        this.restoreStagedBundleIfStillOwned(stagingToken, previousState);
                         throw new IOException("Reload failed after updating preview");
                     }
                     savedPreview = this.recordPreviewBundle(next, id);
@@ -5384,17 +5388,18 @@ public class CapacitorUpdaterPlugin extends Plugin {
             }
             final CapgoUpdater.ResetState previousState;
             final boolean staged;
+            final long stagingToken;
             synchronized (this) {
                 previousState = this.implementation.captureResetState();
                 staged = this.stageBundleForReload(() -> this.implementation.set(next.getId()));
+                stagingToken = staged ? this.bundleStagingSequence : -1L;
             }
             if (!staged) {
                 throw new IOException("Downloaded preview bundle cannot be applied");
             }
 
             if (!this.reloadWithoutWaitingForAppReady()) {
-                this.implementation.restoreResetState(previousState);
-                this.restoreLiveBundleStateAfterFailedReload();
+                this.restoreStagedBundleIfStillOwned(stagingToken, previousState);
                 return false;
             }
 
@@ -6103,6 +6108,20 @@ public class CapacitorUpdaterPlugin extends Plugin {
         );
     }
 
+    private boolean restoreStagedBundleIfStillOwned(final long stagingToken, final CapgoUpdater.ResetState previousState) {
+        final boolean stillOwned;
+        synchronized (this) {
+            stillOwned = stagingToken > 0L && this.bundleStagingSequence == stagingToken;
+            if (stillOwned) {
+                this.implementation.restoreResetStatePreservingNextBundle(previousState);
+            }
+        }
+        if (stillOwned) {
+            this.restoreLiveBundleStateAfterFailedReload();
+        }
+        return stillOwned;
+    }
+
     private synchronized boolean stageBundleForReload(final java.util.function.BooleanSupplier stage) {
         final int previousGeneration = this.readyGeneration;
         final boolean previousGuardArmed = this.readyGuardArmed;
@@ -6110,6 +6129,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
         boolean staged = false;
         try {
             staged = stage.getAsBoolean();
+            if (staged) {
+                this.bundleStagingSequence++;
+            }
             return staged;
         } finally {
             if (!staged) {

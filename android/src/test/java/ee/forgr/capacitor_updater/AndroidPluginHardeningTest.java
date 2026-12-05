@@ -950,7 +950,8 @@ public class AndroidPluginHardeningTest {
             failing.register(context);
             assertFalse(failing.isRegistered());
 
-            // Failure after attach (e.g. synchronous onStart listener throws) keeps isRegistered true so unregister works
+            // Failure inside synchronous onStart listener must NOT escape onStart (keeps LifecycleRegistry intact)
+            final AtomicBoolean addObserverCompletedCleanly = new AtomicBoolean(false);
             final AppLifecycleObserver[] throwingHolder = new AppLifecycleObserver[1];
             throwingHolder[0] = new AppLifecycleObserver(
                 new AppLifecycleObserver.AppLifecycleListener() {
@@ -966,11 +967,13 @@ public class AndroidPluginHardeningTest {
             );
             doAnswer((inv) -> {
                 throwingHolder[0].onStart(owner);
+                addObserverCompletedCleanly.set(true);
                 return null;
             })
                 .when(lifecycle)
                 .addObserver(throwingHolder[0]);
             throwingHolder[0].register(context);
+            assertTrue(addObserverCompletedCleanly.get());
             assertTrue(throwingHolder[0].isRegistered());
             throwingHolder[0].unregister();
             verify(lifecycle).removeObserver(throwingHolder[0]);
@@ -1011,6 +1014,7 @@ public class AndroidPluginHardeningTest {
 
     @Test
     public void deviceIdHelper_persistsNewIdSynchronouslyWhenKeystoreUnavailableAndSkipsUnchangedWrite() {
+        DeviceIdHelper.resetPersistenceStateForTesting();
         final Context context = mock(Context.class);
         when(context.getSharedPreferences(anyString(), anyInt())).thenThrow(new RuntimeException("no keystore in JVM test"));
 
@@ -1028,16 +1032,31 @@ public class AndroidPluginHardeningTest {
         verify(editor).commit();
         verify(editor, never()).apply();
 
-        // If synchronous commit fails when neither store holds a durable copy -> throws instead of returning unpersisted ID
-        reset(editor);
-        when(editor.commit()).thenReturn(false);
-        assertThrows(IllegalStateException.class, () -> DeviceIdHelper.getOrCreateDeviceId(context, legacyPrefs));
-
-        // Second call: same lowercase ID already stored -> skips redundant edit/write completely
+        // Second call: same lowercase durable ID already stored -> skips redundant edit/write completely
         reset(editor);
         when(legacyPrefs.getString("appUUID", null)).thenReturn(generated);
         assertEquals(generated, DeviceIdHelper.getOrCreateDeviceId(context, legacyPrefs));
         verifyNoInteractions(editor);
+
+        // If synchronous commit fails when neither store holds a durable copy -> does NOT throw (load continues),
+        // and a same-process retry does not treat the unpersisted value as durable
+        reset(editor);
+        when(legacyPrefs.getString("appUUID", null)).thenReturn(null);
+        when(editor.commit()).thenReturn(false);
+        final String failedId = DeviceIdHelper.getOrCreateDeviceId(context, legacyPrefs);
+        assertNotNull(failedId);
+        assertFalse(failedId.isEmpty());
+        verify(editor).commit();
+
+        reset(editor);
+        when(legacyPrefs.getString("appUUID", null)).thenReturn(failedId);
+        when(editor.commit()).thenReturn(true);
+        final String retriedId = DeviceIdHelper.getOrCreateDeviceId(context, legacyPrefs);
+        assertNotNull(retriedId);
+        assertFalse(retriedId.isEmpty());
+        verify(editor).commit();
+
+        DeviceIdHelper.resetPersistenceStateForTesting();
     }
 
     @Test
@@ -1296,9 +1315,12 @@ public class AndroidPluginHardeningTest {
             setField(plugin, "appReadyTimeout", 1);
             plugin.testMonotonicNowMs = 1_000L;
 
+            final Handler mainHandlerMock = handlers.constructed().get(0);
+
             // Launch foreground starts 10s splash deadline (expires at 11_000L) and download is in flight
             plugin.appMovedToForeground();
             assertTrue(plugin.hasSplashscreenTimeoutScheduledForTesting());
+            verify(mainHandlerMock).postDelayed(any(Runnable.class), eq(10_000L));
             setField(plugin, "onLaunchDirectUpdateUsed", true);
 
             // Brief background at t=3s pauses timer while preserving active deadline
@@ -1306,11 +1328,12 @@ public class AndroidPluginHardeningTest {
             plugin.appMovedToBackground();
             assertFalse(plugin.hasSplashscreenTimeoutScheduledForTesting());
 
-            // Return at t=5s (6s remaining) rearms timer even though onLaunchDirectUpdateUsed is already true
+            // Return at t=5s (6s remaining) rearms timer with remaining 6000ms even though onLaunchDirectUpdateUsed is already true
             plugin.testMonotonicNowMs = 5_000L;
             plugin.appMovedToForeground();
             assertTrue(plugin.hasSplashscreenTimeoutScheduledForTesting());
             assertFalse((Boolean) getField(plugin, "autoSplashscreenTimedOut"));
+            verify(mainHandlerMock).postDelayed(any(Runnable.class), eq(6_000L));
 
             // Background again at t=6s and return at t=12s (past 11s deadline) -> expires immediately
             plugin.testMonotonicNowMs = 6_000L;
@@ -1374,5 +1397,53 @@ public class AndroidPluginHardeningTest {
 
         final CapgoUpdater updater = new CapgoUpdater(mock(Logger.class));
         assertThrows(RuntimeException.class, () -> updater.setPublicKey(CapacitorUpdaterPlugin.normalizeConfiguredPublicKey("   ")));
+    }
+
+    @Test
+    public void failedPreviewSwitch_doesNotRestoreOverNewerStagedTransition() throws Exception {
+        try (
+            MockedStatic<Looper> loopers = mockStatic(Looper.class);
+            MockedConstruction<Handler> handlers = mockConstruction(Handler.class)
+        ) {
+            loopers.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+
+            final HardeningTestPlugin plugin = new HardeningTestPlugin();
+            final CapgoUpdater updater = mock(CapgoUpdater.class);
+            final CapgoUpdater.ResetState oldState = new CapgoUpdater.ResetState("public", BundleInfo.ID_BUILTIN, null);
+
+            plugin.implementation = updater;
+            plugin.setLoggerForTesting(mock(Logger.class));
+
+            final Method stageMethod = CapacitorUpdaterPlugin.class.getDeclaredMethod(
+                "stageBundleForReload",
+                java.util.function.BooleanSupplier.class
+            );
+            stageMethod.setAccessible(true);
+            final Method restoreIfOwned = CapacitorUpdaterPlugin.class.getDeclaredMethod(
+                "restoreStagedBundleIfStillOwned",
+                long.class,
+                CapgoUpdater.ResetState.class
+            );
+            restoreIfOwned.setAccessible(true);
+
+            // First transition stages -> token 1
+            assertEquals(true, stageMethod.invoke(plugin, (java.util.function.BooleanSupplier) () -> true));
+            final long firstToken = (Long) getField(plugin, "bundleStagingSequence");
+
+            // Second transition stages -> token 2
+            assertEquals(true, stageMethod.invoke(plugin, (java.util.function.BooleanSupplier) () -> true));
+            final long secondToken = (Long) getField(plugin, "bundleStagingSequence");
+            assertTrue(secondToken > firstToken);
+
+            // First transition fails later -> must NOT restore oldState over second transition
+            assertEquals(false, restoreIfOwned.invoke(plugin, firstToken, oldState));
+            verify(updater, never()).restoreResetStatePreservingNextBundle(any());
+            assertEquals(0, plugin.restoreLiveBundleCalls);
+
+            // Current owner failing -> still restores oldState while preserving next bundle
+            assertEquals(true, restoreIfOwned.invoke(plugin, secondToken, oldState));
+            verify(updater).restoreResetStatePreservingNextBundle(oldState);
+            assertEquals(1, plugin.restoreLiveBundleCalls);
+        }
     }
 }
