@@ -97,6 +97,9 @@ sleep() { :; }
 '''
 
 
+JOB_STATE = 'ACTIVE_FLOW_RESULTS_DIR=""\nMAESTRO_JOB_PID=""\nMAESTRO_JOB_LAUNCHING=0\nPENDING_STOP_SIGNAL=""\n'
+
+
 class IOSFlowArtifactTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -119,8 +122,9 @@ class IOSFlowArtifactTests(unittest.TestCase):
         return self.run_shell(
             FLOW_FIXTURE + pathlib.Path(__file__).with_name('maestro-cli-pass.sh').read_text()
             + runner_function('report_maestro_startup') + runner_function('report_xctest_runner_startup')
-            + runner_function('keep_xctest_runner_logs') + 'ACTIVE_FLOW_RESULTS_DIR=""\nMAESTRO_JOB_PID=""\n'
-            + runner_function('kill_process_tree') + runner_function('stop_flow_on_signal') + runner_function('run_flow')
+            + runner_function('keep_xctest_runner_logs') + JOB_STATE
+            + runner_function('kill_process_tree') + runner_function('stop_flow_on_signal')
+            + runner_function('track_maestro_job') + runner_function('run_flow')
             + '\nrun_flow legacy-true-first-release fake-flow\n' * count,
             ending,
         )
@@ -278,6 +282,34 @@ keep_xctest_runner_logs "{self.root}/missing-marker" "{self.root}/debug-missing"
         self.assertEqual(result.returncode, -signal.SIGTERM, result.stderr)
         self.assertLess(time.monotonic() - started, 8, 'the handler waited for Maestro to exit')
         self.assertEqual(self.runner_logs(), [('attempt-1', 'runner attempt 1\n'), ('attempt-2', 'runner attempt 2\n')])
+
+    def test_signal_before_the_maestro_pid_is_recorded_still_stops_the_job(self):
+        pid_file = self.root / 'job.pid'
+        result = self.run_shell(
+            JOB_STATE + runner_function('keep_xctest_runner_logs') + runner_function('kill_process_tree')
+            + runner_function('stop_flow_on_signal') + runner_function('track_maestro_job') + f'''
+trap 'stop_flow_on_signal TERM' TERM
+MAESTRO_JOB_LAUNCHING=1
+command sleep 30 >/dev/null 2>&1 &
+echo "$!" > "{pid_file}"
+# The signal lands after the launch, before its PID is recorded.
+kill -TERM "$$"
+track_maestro_job "$!"
+echo "not stopped"
+''')
+        self.assertEqual(result.returncode, -signal.SIGTERM, result.stdout + result.stderr)
+        self.assertNotIn('not stopped', result.stdout)
+        pid = int(pid_file.read_text())
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            os.kill(pid, signal.SIGKILL)
+            self.fail('the Maestro job kept running')
 
     def test_exhausted_retries_keep_failure_status_and_reports(self):
         result = self.run_flow('fail')

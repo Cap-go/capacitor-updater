@@ -4098,6 +4098,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
      * Waits for a reload's dispatch. Its budget is {@code reloadDispatchTimeoutMs} from the moment it
      * no longer waits behind an earlier load that is still on its way (that wait is bounded by the
      * earlier load's own deadline), and never more than RELOAD_DISPATCH_MAX_BUDGETS budgets in all.
+     * Once that wait ends, the budget counts from the moment the earlier load ended.
      * When the budget runs out before the dispatch was ever posted, {@code postIfBarrierLate} (if
      * any) posts it and the budget starts again once. A dispatch that was posted in time but has
      * not run gets no extra budget.
@@ -4113,11 +4114,21 @@ public class CapacitorUpdaterPlugin extends Plugin {
         final long start = System.nanoTime();
         final long hardEnd = start + RELOAD_DISPATCH_MAX_BUDGETS * budgetNanos;
         long budgetEnd = start + budgetNanos;
+        boolean wasBehind = false;
         while (true) {
             final boolean behindEarlierLoad = held && !dispatchStarted.get() && this.pageTransitionEvents.isLoadOnItsWay();
             final long now = System.nanoTime();
             if (behindEarlierLoad) {
                 budgetEnd = Math.min(now + budgetNanos, hardEnd);
+                wasBehind = true;
+            } else if (wasBehind) {
+                wasBehind = false;
+                // The budget starts when that earlier load ended (the gate records it on the same
+                // nanoTime clock), not at the last poll that still saw it on its way.
+                final long fromEnd = this.pageTransitionEvents.lastLoadEndedNanos() + budgetNanos;
+                if (fromEnd - budgetEnd > 0) {
+                    budgetEnd = fromEnd - hardEnd > 0 ? hardEnd : fromEnd;
+                }
             }
             final long remainingNanos = budgetEnd - now;
             if (dispatch.isDone()) {

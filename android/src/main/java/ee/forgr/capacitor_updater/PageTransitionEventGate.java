@@ -46,7 +46,8 @@ import java.util.function.LongSupplier;
  *    A DISPATCHED load (held or not) whose deadline passed no longer counts as on its way, and
  *    the next {@link #admitDispatch} ends it, even when no task parks for it yet (a plugin thread
  *    still busy before its barrier).
- * 3. A reload's plugin thread task parks while its own load is PENDING or any load is on its way.
+ * 3. A reload's plugin thread task parks while its own load is PENDING or any load is on its way,
+ *    even once its own load or hold is gone (a late barrier).
  *    It waits on the load on its way: with no deadline while that load is DISPATCHING, then until
  *    its page starts or its deadline passes. With no load on its way, it waits until its own PENDING
  *    load's deadline at most. An interrupt only cuts short that last wait.
@@ -106,6 +107,7 @@ final class PageTransitionEventGate<T> {
     // The load of a dispatch admitted UNHELD while it is on its way. It holds no events.
     private Load unheld = null;
     private long lastTimeoutNanos = 0L;
+    private long lastLoadEndedNanos;
     private final LongSupplier clock;
 
     PageTransitionEventGate() {
@@ -115,6 +117,7 @@ final class PageTransitionEventGate<T> {
     /** {@code clock} reads nanoseconds, as System.nanoTime does: tests control it. */
     PageTransitionEventGate(final LongSupplier clock) {
         this.clock = clock;
+        this.lastLoadEndedNanos = clock.getAsLong();
     }
 
     /**
@@ -238,6 +241,13 @@ final class PageTransitionEventGate<T> {
         }
     }
 
+    /** When the last load on its way ended (page start, failed dispatch or deadline), on this gate's clock. */
+    long lastLoadEndedNanos() {
+        synchronized (lock) {
+            return lastLoadEndedNanos;
+        }
+    }
+
     /** Whether a load is dispatching, or dispatched with its page not started yet. */
     boolean isLoadOnItsWay() {
         synchronized (lock) {
@@ -302,7 +312,9 @@ final class PageTransitionEventGate<T> {
             synchronized (lock) {
                 while (true) {
                     final Load own = loads.get(id);
-                    if (own == null || (own.state != State.PENDING && !anyOnItsWayLocked())) {
+                    // A late task whose own load already ended, or whose hold is gone, still parks
+                    // while another load is on its way, but never for a load that is only PENDING.
+                    if ((own == null || own.state != State.PENDING) && !anyOnItsWayLocked()) {
                         return ended;
                     }
                     final Load onItsWay = loadOnItsWayLocked();
@@ -353,6 +365,7 @@ final class PageTransitionEventGate<T> {
             unheld = null;
         }
         final long now = clock.getAsLong();
+        lastLoadEndedNanos = now;
         for (final Load load : loads.values()) {
             if (load.state == State.PENDING) {
                 // Offsets from now, so the comparisons hold across a nanoTime wrap.

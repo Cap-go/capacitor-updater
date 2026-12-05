@@ -225,6 +225,9 @@ ACTIVE_FLOW_RESULTS_DIR=""
 # The background job running the active attempt's Maestro pipeline (run_flow waits on it, so a
 # cancellation signal is handled at once instead of after Maestro exits).
 MAESTRO_JOB_PID=""
+# Set while the Maestro job is being started and its PID is not recorded yet.
+MAESTRO_JOB_LAUNCHING=0
+PENDING_STOP_SIGNAL=""
 
 # Sends TERM to a process and all its descendants, deepest first.
 kill_process_tree() {
@@ -240,6 +243,11 @@ kill_process_tree() {
 # XCTest driver logs, stops its Maestro job, then ends the script with the same signal.
 stop_flow_on_signal() {
   local signal="$1"
+  if [[ "$MAESTRO_JOB_LAUNCHING" == 1 && -z "$MAESTRO_JOB_PID" ]]; then
+    # The job is starting but its PID is not known yet: track_maestro_job finishes this stop.
+    PENDING_STOP_SIGNAL="$signal"
+    return 0
+  fi
   if [[ -n "$ACTIVE_FLOW_RESULTS_DIR" ]]; then
     keep_xctest_runner_logs "$ACTIVE_FLOW_RESULTS_DIR/.maestro-started" "$ACTIVE_FLOW_RESULTS_DIR/debug"
   fi
@@ -248,6 +256,16 @@ stop_flow_on_signal() {
   fi
   trap - INT TERM
   kill -"$signal" "$$"
+}
+
+# Records the Maestro job just started in the background, then finishes a stop that arrived while it
+# was starting, so a signal at any point after the launch stops the job.
+track_maestro_job() {
+  MAESTRO_JOB_PID="$1"
+  MAESTRO_JOB_LAUNCHING=0
+  if [[ -n "$PENDING_STOP_SIGNAL" ]]; then
+    stop_flow_on_signal "$PENDING_STOP_SIGNAL"
+  fi
 }
 
 # Prints when Maestro's XCTest driver reached each startup step, counted from the xcodebuild start
@@ -660,6 +678,7 @@ run_flow() {
 
     set +e
     # A background job, so INT/TERM run the handler while Maestro still runs.
+    MAESTRO_JOB_LAUNCHING=1
     (
       if ((${#maestro_args[@]} > 0)); then
         run_with_timeout "$MAESTRO_TIMEOUT_SECONDS" \
@@ -691,7 +710,7 @@ run_flow() {
       fi
       exit "${PIPESTATUS[0]}"
     ) &
-    MAESTRO_JOB_PID=$!
+    track_maestro_job "$!"
     wait "$MAESTRO_JOB_PID"
     status=$?
     MAESTRO_JOB_PID=""
