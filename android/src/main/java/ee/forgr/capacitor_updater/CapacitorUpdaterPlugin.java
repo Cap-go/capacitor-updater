@@ -4397,7 +4397,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 this.restoreUndispatchedReadyGuard(generation, path, capturedStagingSequence);
             }
             StagedTransition transitionToRollback = null;
-            boolean needsRecoveryReadinessCheck = false;
+            boolean shouldAttemptRecoveryReadinessSettle = false;
             synchronized (this) {
                 if (this.bundleStagingSequence == capturedStagingSequence) {
                     if (this.inFlightDispatchesForSequence > 0) {
@@ -4405,8 +4405,14 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     }
                     if (dispatchSucceeded) {
                         synchronized (this.readyGuardLock) {
-                            this.lastNavigatedStagingSequence = capturedStagingSequence;
-                            this.lastNavigatedDispatchGeneration = expectedDispatchGeneration;
+                            if (
+                                capturedStagingSequence > this.lastNavigatedStagingSequence ||
+                                (capturedStagingSequence == this.lastNavigatedStagingSequence &&
+                                    expectedDispatchGeneration > this.lastNavigatedDispatchGeneration)
+                            ) {
+                                this.lastNavigatedStagingSequence = capturedStagingSequence;
+                                this.lastNavigatedDispatchGeneration = expectedDispatchGeneration;
+                            }
                         }
                         if (this.pendingRecoveryReadinessCheckSequence == capturedStagingSequence) {
                             this.pendingRecoveryReadinessCheckSequence = -1L;
@@ -4416,14 +4422,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                         this.inFlightDispatchesForSequence == 0 &&
                         this.pendingRecoveryReadinessCheckSequence == capturedStagingSequence
                     ) {
-                        final boolean newerReloadNavigated;
-                        synchronized (this.readyGuardLock) {
-                            newerReloadNavigated =
-                                this.lastNavigatedStagingSequence == capturedStagingSequence &&
-                                this.lastNavigatedDispatchGeneration > this.pendingRecoveryReadinessDispatchGeneration;
-                        }
-                        this.pendingRecoveryReadinessCheckSequence = -1L;
-                        needsRecoveryReadinessCheck = !newerReloadNavigated;
+                        shouldAttemptRecoveryReadinessSettle = true;
                     }
                     final boolean canSettleDeferredRollback =
                         this.inFlightDispatchesForSequence == 0 &&
@@ -4460,77 +4459,77 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     this.lastAttemptedDispatchGeneration.set(savedAttemptedDispatchGeneration);
                 }
             }
-            if (needsRecoveryReadinessCheck) {
-                final boolean stillSameSequence;
+            if (shouldAttemptRecoveryReadinessSettle) {
                 synchronized (this) {
-                    stillSameSequence = this.bundleStagingSequence == capturedStagingSequence;
-                }
-                if (stillSameSequence) {
-                    this.checkAppReady();
+                    if (this.pendingRecoveryReadinessCheckSequence == capturedStagingSequence) {
+                        this.settleRecoveryReadinessCheckLocked(capturedStagingSequence, this.pendingRecoveryReadinessDispatchGeneration);
+                    }
                 }
             }
         }
         return false;
     }
 
+    private void settleRecoveryReadinessCheckLocked(final long expectedStagingSequence, final long recoveryDispatchGeneration) {
+        if (this.bundleStagingSequence != expectedStagingSequence) {
+            if (this.pendingRecoveryReadinessCheckSequence == expectedStagingSequence) {
+                this.pendingRecoveryReadinessCheckSequence = -1L;
+            }
+            return;
+        }
+        final boolean newerReloadNavigated;
+        final int targetGeneration;
+        synchronized (this.readyGuardLock) {
+            newerReloadNavigated =
+                this.lastNavigatedStagingSequence == expectedStagingSequence &&
+                this.lastNavigatedDispatchGeneration > recoveryDispatchGeneration;
+            targetGeneration = this.liveReadyPage != null ? this.liveReadyPage.generation : this.readyGeneration;
+        }
+        if (newerReloadNavigated) {
+            if (this.pendingRecoveryReadinessCheckSequence == expectedStagingSequence) {
+                this.pendingRecoveryReadinessCheckSequence = -1L;
+            }
+            return;
+        }
+        if (this.inFlightDispatchesForSequence > 0) {
+            // A superseding same-stage dispatch is in flight; keep validation pending until it
+            // either navigates or fails and restores the displayed page's readyGeneration.
+            this.pendingRecoveryReadinessCheckSequence = expectedStagingSequence;
+            this.pendingRecoveryReadinessDispatchGeneration = recoveryDispatchGeneration;
+            return;
+        }
+        final BundleInfo current = this.implementation == null ? null : this.implementation.getCurrentBundle();
+        final String targetBundleId = current == null ? null : current.getId();
+        this.pendingRecoveryReadinessCheckSequence = -1L;
+        // Bind the watchdog directly to the displayed/restored page under this monitor so a concurrent
+        // reload that arms a transient generation and fails to post cannot cause a generation mismatch.
+        this.checkAppReadyForPage(this.resolveAppReadyCheckTimeoutMs(), targetBundleId, targetGeneration);
+    }
+
     protected void restoreLiveBundleStateAfterFailedReload() {
         final Long expectedStagingSequence = this.pendingRecoveryStagingSequence.get();
         final long sequenceForReadiness;
+        final long baselineDispatchGeneration;
         synchronized (this) {
             if (expectedStagingSequence != null && this.bundleStagingSequence != expectedStagingSequence) {
                 return;
             }
             sequenceForReadiness = expectedStagingSequence != null ? expectedStagingSequence.longValue() : this.bundleStagingSequence;
-        }
-        boolean shouldCheckAppReady = false;
-        try {
-            final boolean applied = this.applyCurrentBundleToBridge(expectedStagingSequence);
-            final boolean skippedSuperseded = this.lastDispatchSkippedSuperseded.get();
-            final long attemptedDispatchGeneration = this.lastAttemptedDispatchGeneration.get();
-            synchronized (this) {
-                if (this.bundleStagingSequence != sequenceForReadiness) {
-                    if (this.pendingRecoveryReadinessCheckSequence == sequenceForReadiness) {
-                        this.pendingRecoveryReadinessCheckSequence = -1L;
-                    }
-                } else if (applied || !skippedSuperseded) {
-                    if (this.pendingRecoveryReadinessCheckSequence == sequenceForReadiness) {
-                        this.pendingRecoveryReadinessCheckSequence = -1L;
-                    }
-                    shouldCheckAppReady = true;
-                } else {
-                    final boolean newerReloadNavigated;
-                    synchronized (this.readyGuardLock) {
-                        newerReloadNavigated =
-                            this.lastNavigatedStagingSequence == sequenceForReadiness &&
-                            this.lastNavigatedDispatchGeneration > attemptedDispatchGeneration;
-                    }
-                    if (newerReloadNavigated) {
-                        if (this.pendingRecoveryReadinessCheckSequence == sequenceForReadiness) {
-                            this.pendingRecoveryReadinessCheckSequence = -1L;
-                        }
-                    } else if (this.inFlightDispatchesForSequence > 0) {
-                        this.pendingRecoveryReadinessCheckSequence = sequenceForReadiness;
-                        this.pendingRecoveryReadinessDispatchGeneration = attemptedDispatchGeneration;
-                    } else {
-                        if (this.pendingRecoveryReadinessCheckSequence == sequenceForReadiness) {
-                            this.pendingRecoveryReadinessCheckSequence = -1L;
-                        }
-                        shouldCheckAppReady = true;
-                    }
-                }
+            synchronized (this.readyGuardLock) {
+                baselineDispatchGeneration = this.dispatchGeneration;
             }
+        }
+        long attemptedDispatchGeneration = -1L;
+        try {
+            this.applyCurrentBundleToBridge(expectedStagingSequence);
+            attemptedDispatchGeneration = this.lastAttemptedDispatchGeneration.get();
         } catch (final Exception e) {
             logger.warn("Failed to restore live bundle after rejected reload: " + e.getMessage());
-            synchronized (this) {
-                if (this.bundleStagingSequence == sequenceForReadiness) {
-                    shouldCheckAppReady = true;
-                }
-            }
         } finally {
-            if (shouldCheckAppReady) {
-                // The prior watchdog may have expired or belong to an older page generation.
-                // A rejected recovery dispatch (or a failed superseding reload) still leaves the restored bundle needing validation.
-                this.checkAppReady();
+            final long recoveryDispatchGeneration =
+                attemptedDispatchGeneration >= 0L ? attemptedDispatchGeneration : baselineDispatchGeneration;
+            synchronized (this) {
+                this.settleRecoveryReadinessCheckLocked(sequenceForReadiness, recoveryDispatchGeneration);
             }
         }
     }
@@ -6891,7 +6890,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
             }
             synchronized (this.bundleDispatchLock) {
                 final boolean canUnwind;
+                final boolean ownedByHealthyUserDispatch;
                 synchronized (this.readyGuardLock) {
+                    ownedByHealthyUserDispatch =
+                        transition.lastUserDispatchedGeneration >= 0 && !this.isExpiredRollbackMatchingLastUserDispatchLocked(transition);
                     canUnwind =
                         this.activeStagedTransition == transition &&
                         (retiredByDifferentStage ||
@@ -6905,9 +6907,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     // and no newer wait owns the stage.
                     rollbackSequence = this.unwindStagedTransitionLocked(transition);
                 } else {
-                    // Either a newer stage still owns staging (let its failure unwind through us),
-                    // or a same-stage reload() is still registered / in flight / navigated (wait for its outcome or notifyAppReady()).
-                    transition.failed = true;
+                    // Only mark failed if no healthy same-stage user dispatch owns this stage; otherwise a later
+                    // failing stage must restore this stage instead of unwinding past it.
+                    if (!ownedByHealthyUserDispatch) {
+                        transition.failed = true;
+                    }
                     return false;
                 }
             }
@@ -6950,10 +6954,13 @@ public class CapacitorUpdaterPlugin extends Plugin {
         );
     }
 
-    private boolean isTimedOutGenerationSupersededLocked(final StagedTransition transition, final int expectedGeneration) {
+    private boolean isObsoleteTimedOutGenerationLocked(final StagedTransition transition, final int expectedGeneration) {
+        return !transition.dispatched || transition.lastUserDispatchedGeneration != expectedGeneration;
+    }
+
+    private boolean isCurrentTimedOutGenerationBlockedLocked(final StagedTransition transition, final int expectedGeneration) {
         return (
-            !transition.dispatched ||
-            transition.lastUserDispatchedGeneration != expectedGeneration ||
+            this.hasActiveSameStageReloadLocked(transition) ||
             (!transition.dispatchedByRecovery && this.readyGeneration != expectedGeneration)
         );
     }
@@ -6983,14 +6990,20 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 return false;
             }
             synchronized (this.bundleDispatchLock) {
-                final boolean supersededByNewerReload;
+                final boolean obsoleteTimeout;
+                final boolean blockedByActiveReload;
                 synchronized (this.readyGuardLock) {
-                    supersededByNewerReload =
-                        this.hasActiveSameStageReloadLocked(expectedTransition) ||
-                        this.isTimedOutGenerationSupersededLocked(expectedTransition, expectedGeneration);
+                    obsoleteTimeout = this.isObsoleteTimedOutGenerationLocked(expectedTransition, expectedGeneration);
+                    blockedByActiveReload =
+                        !obsoleteTimeout && this.isCurrentTimedOutGenerationBlockedLocked(expectedTransition, expectedGeneration);
                 }
-                if (supersededByNewerReload) {
-                    // Defer rollback while a newer same-stage reload can still succeed, but keep the highest
+                if (obsoleteTimeout) {
+                    // A newer user dispatch already replaced expectedGeneration on this stage; ignore without
+                    // marking the stage failed so a later failing stage does not unwind past the newer user reload.
+                    return false;
+                }
+                if (blockedByActiveReload) {
+                    // Defer rollback while a newer same-stage reload can still succeed, keeping the highest
                     // timed-out dispatch generation so an older timeout never downgrades a newer deadline.
                     this.recordPendingRollbackDeadlineLocked(expectedTransition, expectedGeneration);
                     return false;
@@ -7039,26 +7052,45 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 return false;
             }
             if (this.activeStagedTransition != transition) {
-                transition.failed = true;
+                final boolean obsoleteFailure;
+                synchronized (this.readyGuardLock) {
+                    if (!timedOut) {
+                        obsoleteFailure =
+                            transition.lastUserDispatchedGeneration >= 0 &&
+                            !this.isExpiredRollbackMatchingLastUserDispatchLocked(transition);
+                    } else if (ownGen != null && ownGen.intValue() >= 0) {
+                        obsoleteFailure = this.isObsoleteTimedOutGenerationLocked(transition, ownGen.intValue());
+                    } else {
+                        obsoleteFailure = false;
+                    }
+                }
+                if (!obsoleteFailure) {
+                    transition.failed = true;
+                }
                 return false;
             }
             synchronized (this.bundleDispatchLock) {
-                final boolean newerSameStageOwns;
+                final boolean obsoleteFailure;
+                final boolean blockedByActiveReload;
                 synchronized (this.readyGuardLock) {
-                    if (this.hasActiveSameStageReloadLocked(transition)) {
-                        newerSameStageOwns = true;
-                    } else if (!timedOut) {
-                        newerSameStageOwns =
+                    if (!timedOut) {
+                        obsoleteFailure =
                             transition.lastUserDispatchedGeneration >= 0 &&
                             !this.isExpiredRollbackMatchingLastUserDispatchLocked(transition);
+                        blockedByActiveReload = !obsoleteFailure && this.hasActiveSameStageReloadLocked(transition);
+                    } else if (ownGen != null && ownGen.intValue() >= 0) {
+                        obsoleteFailure = this.isObsoleteTimedOutGenerationLocked(transition, ownGen.intValue());
+                        blockedByActiveReload =
+                            !obsoleteFailure && this.isCurrentTimedOutGenerationBlockedLocked(transition, ownGen.intValue());
                     } else {
-                        newerSameStageOwns =
-                            ownGen != null &&
-                            ownGen.intValue() >= 0 &&
-                            this.isTimedOutGenerationSupersededLocked(transition, ownGen.intValue());
+                        obsoleteFailure = false;
+                        blockedByActiveReload = this.hasActiveSameStageReloadLocked(transition);
                     }
                 }
-                if (newerSameStageOwns) {
+                if (obsoleteFailure) {
+                    return false;
+                }
+                if (blockedByActiveReload) {
                     this.recordPendingRollbackDeadlineLocked(transition, ownGen != null ? ownGen.intValue() : -1);
                     return false;
                 }
@@ -7180,21 +7212,26 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 return false;
             }
             synchronized (this.bundleDispatchLock) {
-                final boolean newerSameStageOwns;
+                final boolean obsoleteFailure;
+                final boolean blockedByActiveReload;
                 synchronized (this.readyGuardLock) {
-                    if (this.hasActiveSameStageReloadLocked(active)) {
-                        newerSameStageOwns = true;
-                    } else if (!timedOut) {
-                        newerSameStageOwns =
+                    if (!timedOut) {
+                        obsoleteFailure =
                             active.lastUserDispatchedGeneration >= 0 && !this.isExpiredRollbackMatchingLastUserDispatchLocked(active);
+                        blockedByActiveReload = !obsoleteFailure && this.hasActiveSameStageReloadLocked(active);
+                    } else if (ownGen != null && ownGen.intValue() >= 0) {
+                        obsoleteFailure = this.isObsoleteTimedOutGenerationLocked(active, ownGen.intValue());
+                        blockedByActiveReload =
+                            !obsoleteFailure && this.isCurrentTimedOutGenerationBlockedLocked(active, ownGen.intValue());
                     } else {
-                        newerSameStageOwns =
-                            ownGen != null &&
-                            ownGen.intValue() >= 0 &&
-                            this.isTimedOutGenerationSupersededLocked(active, ownGen.intValue());
+                        obsoleteFailure = false;
+                        blockedByActiveReload = this.hasActiveSameStageReloadLocked(active);
                     }
                 }
-                if (newerSameStageOwns) {
+                if (obsoleteFailure) {
+                    return false;
+                }
+                if (blockedByActiveReload) {
                     this.recordPendingRollbackDeadlineLocked(active, ownGen != null ? ownGen.intValue() : -1);
                     return false;
                 }
@@ -7613,13 +7650,19 @@ public class CapacitorUpdaterPlugin extends Plugin {
     }
 
     private void checkAppReady(final long waitTimeMs) {
+        final BundleInfo current = this.implementation == null ? null : this.implementation.getCurrentBundle();
+        final String bundleId = current == null ? null : current.getId();
+        this.checkAppReadyForPage(waitTimeMs, bundleId, this.readyGeneration);
+    }
+
+    private void checkAppReadyForPage(final long waitTimeMs, final String bundleId, final int generation) {
         try {
             final Thread currentThread = Thread.currentThread();
             final Thread existingCheck = this.appReadyCheck;
             if (this.shouldInterruptAppReadyCheck(existingCheck, currentThread)) {
                 existingCheck.interrupt();
             }
-            this.appReadyCheck = startNewThread(new DeferredNotifyAppReadyCheck(waitTimeMs));
+            this.appReadyCheck = startNewThread(new DeferredNotifyAppReadyCheck(waitTimeMs, bundleId, generation));
         } catch (final Exception e) {
             logger.error("Failed to start " + DeferredNotifyAppReadyCheck.class.getName() + " " + e.getMessage());
         }
@@ -9131,10 +9174,19 @@ public class CapacitorUpdaterPlugin extends Plugin {
         private final int generation;
 
         DeferredNotifyAppReadyCheck(final long waitTimeMs) {
+            this(
+                waitTimeMs,
+                CapacitorUpdaterPlugin.this.implementation.getCurrentBundle() == null
+                    ? null
+                    : CapacitorUpdaterPlugin.this.implementation.getCurrentBundle().getId(),
+                CapacitorUpdaterPlugin.this.readyGeneration
+            );
+        }
+
+        DeferredNotifyAppReadyCheck(final long waitTimeMs, final String bundleId, final int generation) {
             this.waitTimeMs = waitTimeMs;
-            final BundleInfo current = CapacitorUpdaterPlugin.this.implementation.getCurrentBundle();
-            this.bundleId = current == null ? null : current.getId();
-            this.generation = CapacitorUpdaterPlugin.this.readyGeneration;
+            this.bundleId = bundleId;
+            this.generation = generation;
         }
 
         @Override

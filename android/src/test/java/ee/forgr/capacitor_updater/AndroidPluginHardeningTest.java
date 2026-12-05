@@ -4006,8 +4006,13 @@ public class AndroidPluginHardeningTest {
                 assertEquals(Boolean.TRUE, getField(builtinTransition1e, "dispatchedByRecovery"));
                 assertEquals(genB1e, getField(builtinTransition1e, "lastUserDispatchedGeneration"));
 
-                // Stale A timeout must be rejected even though recovery dispatched last!
+                // Stale A timeout must be rejected WITHOUT setting failed = true even though recovery dispatched last!
                 assertEquals(false, failTimedOut.invoke(plugin, builtinTransition1e, genA1e));
+                assertEquals(
+                    "Obsolete timeout must NOT mark builtinTransition1e failed",
+                    Boolean.FALSE,
+                    getField(builtinTransition1e, "failed")
+                );
                 timedOutFlag.set(true);
                 lastReloadGen.set(genA1e);
                 try {
@@ -4017,7 +4022,43 @@ public class AndroidPluginHardeningTest {
                     lastReloadGen.remove();
                 }
                 assertEquals(
+                    "Obsolete failUnowned timeout must NOT mark builtinTransition1e failed",
+                    Boolean.FALSE,
+                    getField(builtinTransition1e, "failed")
+                );
+                assertEquals(
                     "Stale A timeout must NOT roll back over newer user reload B after recovery",
+                    "public",
+                    store.get("serverBasePath")
+                );
+
+                // Even if a later set(C) stages on top of builtinTransition1e, another obsolete A timeout still must not
+                // mark builtinTransition1e failed, and failing C must restore "public" (preserving B!), NOT versions/live-l!
+                final Object laterSetC = stageTracked.invoke(
+                    plugin,
+                    false,
+                    (java.util.function.BooleanSupplier) () -> {
+                        store.put("serverBasePath", "versions/later-c");
+                        return true;
+                    }
+                );
+                assertNotNull(laterSetC);
+                timedOutFlag.set(true);
+                lastReloadGen.set(genA1e);
+                try {
+                    assertEquals(false, failUnowned.invoke(plugin, builtinTransition1e));
+                } finally {
+                    timedOutFlag.set(false);
+                    lastReloadGen.remove();
+                }
+                assertEquals(
+                    "Obsolete timeout after later set(C) staged must NOT mark builtinTransition1e failed",
+                    Boolean.FALSE,
+                    getField(builtinTransition1e, "failed")
+                );
+                assertEquals(true, failTransition.invoke(plugin, laterSetC));
+                assertEquals(
+                    "Failing later set(C) must restore healthy builtin reload B instead of unwinding past it to live-l",
                     "public",
                     store.get("serverBasePath")
                 );
@@ -4427,11 +4468,17 @@ public class AndroidPluginHardeningTest {
             doNothing().when(updater).notifyListeners(anyString(), any());
 
             final AtomicInteger checkAppReadyCalls = new AtomicInteger(0);
+            final AtomicInteger lastWatchdogGeneration = new AtomicInteger(-1);
             final CapacitorUpdaterPlugin plugin = new CapacitorUpdaterPlugin() {
                 @Override
                 public Thread startNewThread(final Runnable function) {
                     if (function != null && function.getClass().getSimpleName().contains("DeferredNotifyAppReadyCheck")) {
                         checkAppReadyCalls.incrementAndGet();
+                        try {
+                            lastWatchdogGeneration.set((Integer) getField(function, "generation"));
+                        } catch (Exception e) {
+                            throw new AssertionError("Could not read DeferredNotifyAppReadyCheck.generation", e);
+                        }
                     }
                     return new Thread(() -> {});
                 }
@@ -4463,8 +4510,17 @@ public class AndroidPluginHardeningTest {
             final Method applyMethod = CapacitorUpdaterPlugin.class.getDeclaredMethod("applyCurrentBundleToBridge");
             applyMethod.setAccessible(true);
 
+            // Establish a live displayed page (versions/v2) so liveReadyPage has a known generation.
+            when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
+                ((Runnable) inv.getArgument(0)).run();
+                return true;
+            });
+            assertEquals(true, applyMethod.invoke(plugin));
+            final int livePageGeneration = (Integer) getField(plugin, "readyGeneration");
+
             // Ordering A: Recovery R queues on UI thread; plain reload B bumps dispatchGeneration then fails to post;
-            // queued R then drains and skips as superseded -> restoreLiveBundleStateAfterFailedReload MUST still call checkAppReady()!
+            // queued R then drains and skips as superseded -> restoreLiveBundleStateAfterFailedReload MUST bind
+            // the fallback watchdog to livePageGeneration!
             final java.util.concurrent.BlockingQueue<Runnable> uiQueue = new java.util.concurrent.LinkedBlockingQueue<>();
             final CountDownLatch rQueued = new CountDownLatch(1);
             final AtomicInteger postCallA = new AtomicInteger(0);
@@ -4496,7 +4552,7 @@ public class AndroidPluginHardeningTest {
             assertEquals(false, applyMethod.invoke(plugin));
             assertEquals("Failed plain reload B must not have called checkAppReady", 0, checkAppReadyCalls.get());
 
-            // Drain R -> R skips as superseded, sees B failed without navigating, and MUST invoke checkAppReady().
+            // Drain R -> R skips as superseded, sees B failed without navigating, and MUST bind watchdog to livePageGeneration.
             final Runnable queuedRA = uiQueue.poll(5, TimeUnit.SECONDS);
             assertNotNull(queuedRA);
             queuedRA.run();
@@ -4507,10 +4563,21 @@ public class AndroidPluginHardeningTest {
                 1,
                 checkAppReadyCalls.get()
             );
+            assertEquals(
+                "Ordering A: fallback watchdog must be bound to the displayed page's generation",
+                livePageGeneration,
+                lastWatchdogGeneration.get()
+            );
+            assertEquals(
+                "Ordering A: readyGeneration must match the displayed page's generation",
+                livePageGeneration,
+                getField(plugin, "readyGeneration")
+            );
 
             // Ordering B: Recovery R queues, plain reload B queues behind R, R runs FIRST and skips while B is still
-            // in flight, THEN B fails in loadUrl() -> B's finally MUST invoke checkAppReady()!
+            // in flight, THEN B fails in loadUrl() -> B's finally MUST bind the fallback watchdog to livePageGeneration!
             checkAppReadyCalls.set(0);
+            lastWatchdogGeneration.set(-1);
             final CountDownLatch rQueuedB = new CountDownLatch(1);
             final CountDownLatch bQueuedB = new CountDownLatch(1);
             final AtomicInteger postCallB = new AtomicInteger(0);
@@ -4562,7 +4629,7 @@ public class AndroidPluginHardeningTest {
             assertNull("Recovery thread B threw unexpectedly: " + errRB.get(), errRB.get());
             assertEquals("R should defer checkAppReady while B is still in flight", 0, checkAppReadyCalls.get());
 
-            // Drain B next: B fails in loadUrl() -> B's finally must run checkAppReady().
+            // Drain B next: B fails in loadUrl() -> B's finally must bind watchdog to livePageGeneration.
             final Runnable queuedBB = uiQueue.poll(5, TimeUnit.SECONDS);
             assertNotNull(queuedBB);
             queuedBB.run();
@@ -4570,10 +4637,16 @@ public class AndroidPluginHardeningTest {
             assertNull("Reload thread B threw unexpectedly: " + errBB.get(), errBB.get());
             assertEquals(Boolean.FALSE, resultBB.get());
             assertEquals("Ordering B: checkAppReady() must run when in-flight superseding reload B fails", 1, checkAppReadyCalls.get());
+            assertEquals(
+                "Ordering B: fallback watchdog must be bound to the displayed page's generation",
+                livePageGeneration,
+                lastWatchdogGeneration.get()
+            );
 
-            // Ordering C: Recovery R queues, plain reload B actually navigates on the same stage, then R drains and skips ->
-            // R must NOT call a duplicate checkAppReady() because B took responsibility for readiness!
+            // Ordering C (Thread 4): Recovery R queues, plain reload B navigates via reloadWithoutWaitingForAppReady()
+            // and starts its own watchdog once; draining R must keep the watchdog count at 1 (no duplicate watchdog)!
             checkAppReadyCalls.set(0);
+            lastWatchdogGeneration.set(-1);
             doNothing().when(webView).loadUrl(anyString());
             final CountDownLatch rQueuedC = new CountDownLatch(1);
             final AtomicInteger postCallC = new AtomicInteger(0);
@@ -4602,16 +4675,19 @@ public class AndroidPluginHardeningTest {
             recoveryThreadC.start();
             assertTrue("Recovery R (Ordering C) must queue", rQueuedC.await(5, TimeUnit.SECONDS));
 
-            // B navigates successfully (direct applyMethod doesn't call checkAppReady, simulating B owning readiness).
-            assertEquals(true, applyMethod.invoke(plugin));
+            // B navigates through reloadWithoutWaitingForAppReady() and starts the watchdog once.
+            assertEquals(true, plugin.reloadWithoutWaitingForAppReady());
+            final int genAfterB = (Integer) getField(plugin, "readyGeneration");
+            assertEquals("Ordering C: successful replacement B must start its watchdog once", 1, checkAppReadyCalls.get());
+            assertEquals("Ordering C: B's watchdog must target B's generation", genAfterB, lastWatchdogGeneration.get());
 
-            // Drain R -> R skips and sees B navigated, so R does NOT call a duplicate checkAppReady().
+            // Drain R -> R skips and sees B navigated, so watchdog count stays at 1 (no duplicate watchdog).
             final Runnable queuedRC = uiQueue.poll(5, TimeUnit.SECONDS);
             assertNotNull(queuedRC);
             queuedRC.run();
             recoveryThreadC.join(5000);
             assertNull("Recovery thread C threw unexpectedly: " + errRC.get(), errRC.get());
-            assertEquals("Ordering C: R must NOT call duplicate checkAppReady when B navigated", 0, checkAppReadyCalls.get());
+            assertEquals("Ordering C: draining superseded R must NOT start a duplicate watchdog", 1, checkAppReadyCalls.get());
         }
     }
 }
