@@ -212,22 +212,16 @@ public class PageTransitionEventGateTest {
         assertTrue(dispatch(first));
         final long queuedTimeoutMs = 1_000;
         final long queued = gate.hold(queuedTimeoutMs);
-        final Thread task = Thread.currentThread();
-        final AtomicBoolean queuedDispatched = new AtomicBoolean();
-        final Thread mainThread = daemon(() -> {
-            awaitThreadState(task, Thread.State.TIMED_WAITING);
-            // The first page starts well after the queued load's deadline from its hold (within its cap).
-            spinFor(queuedTimeoutMs + 500);
-            pageStartsAndItsCleanupRuns();
-            // The task woke on that page start; its paused deadline leaves it a full timeout.
-            spinFor(100);
-            queuedDispatched.set(dispatch(queued));
-            pageStartsAndItsCleanupRuns();
-        });
-        mainThread.start();
-        assertTrue("released by its own page start, not its deadline", gate.awaitPluginThreadRelease(queued, deliver));
-        joinOrFail(mainThread);
-        assertTrue("the queued load was still pending and could dispatch", queuedDispatched.get());
+        // Its barrier parks on a dedicated thread behind the first load.
+        final ParkedTask task = ParkedTask.start(gate, queued, deliver);
+        // The first page starts well after the queued load's deadline from its hold (within its cap).
+        spinFor(queuedTimeoutMs + 500);
+        pageStartsAndItsCleanupRuns();
+        // The task woke on that page start; a deadline that kept running would end its load now.
+        spinFor(100);
+        assertTrue("the queued load was still pending and could dispatch", dispatch(queued));
+        pageStartsAndItsCleanupRuns();
+        assertTrue("released by its own page start, not its deadline", task.result());
         assertFalse(gate.isHolding());
     }
 
