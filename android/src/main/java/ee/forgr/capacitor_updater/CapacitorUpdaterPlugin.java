@@ -289,6 +289,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     // A phase can advance because it was retired, without its page ever reporting ready.
     private final Map<Integer, ReloadReadyWait> reloadReadyWaits = new HashMap<>();
+    // The readiness phase the last accepted notifyAppReady released, and the bundle that page showed
+    // (guarded by this). A completion released by that phase names that bundle, not a later selection.
+    private int acknowledgedReadyPhase = -1;
+    private BundleInfo acknowledgedReadyBundle = null;
     private final ThreadLocal<Boolean> reloadSupersededByPageReplacement = ThreadLocal.withInitial(() -> false);
     // A reload number taken with this thread's readiness phase, for its next applyCurrentBundleToBridge (0: none).
     private final ThreadLocal<Long> armedReloadNumber = ThreadLocal.withInitial(() -> 0L);
@@ -1747,10 +1751,21 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 if (!this.ownsBackgroundReadiness(downloadContext, readyState)) {
                     return;
                 }
-                // A null bundle (a superseded install's completion) names the bundle current once the wait
-                // ends, that is the one the page that acknowledged it loaded.
-                final BundleInfo readyBundle =
-                    readyState.pageReplaced || current == null ? this.implementation.getCurrentBundle() : current;
+                // A null bundle (a superseded install's completion) names the bundle of the page that
+                // acknowledged the phase it waited on, even if another bundle was selected since. A wait
+                // that ended without that acknowledgement (timeout, retired phase) names the bundle
+                // selected when it ended.
+                final BundleInfo readyBundle;
+                if (readyState.pageReplaced || current == null) {
+                    readyBundle =
+                        this.acknowledgedReadyBundle != null &&
+                        readyState.waitPhase >= 0 &&
+                        readyState.waitPhase == this.acknowledgedReadyPhase
+                            ? this.acknowledgedReadyBundle
+                            : this.implementation.getCurrentBundle();
+                } else {
+                    readyBundle = current;
+                }
                 final JSObject ret = new JSObject();
                 ret.put("bundle", InternalUtils.mapToJSObject(readyBundle.toJSONMap()));
                 ret.put("status", msg);
@@ -6573,6 +6588,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 this.implementation.setSuccess(bundle, this.autoDeletePrevious);
                 this.reportAppLaunchReady(bundle);
                 logger.info("Current bundle loaded successfully. ['notifyAppReady()' was called] " + bundle);
+                if (this.semaphoreReady.getRegisteredParties() > 0) {
+                    // The phase semaphoreDown releases below: its completions name this page's bundle.
+                    this.acknowledgedReadyPhase = this.semaphoreReady.getPhase();
+                    this.acknowledgedReadyBundle = bundle;
+                }
                 logger.info("semaphoreReady countDown");
                 this.semaphoreDown();
                 logger.info("semaphoreReady countDown done");

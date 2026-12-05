@@ -9199,7 +9199,23 @@ public class CapacitorUpdaterUnitTest {
         assertSupersededInstallStillSendsItsReadyCompletion(false);
     }
 
+    @Test
+    public void testSupersededCompletionNamesTheAcknowledgedBundleNotALaterSelection() throws Exception {
+        assertSupersededInstallStillSendsItsReadyCompletion(true, true);
+    }
+
     private void assertSupersededInstallStillSendsItsReadyCompletion(final boolean direct) throws Exception {
+        assertSupersededInstallStillSendsItsReadyCompletion(direct, false);
+    }
+
+    /**
+     * {@code selectAnotherBeforeEmit}: another bundle is selected after the newer page acknowledged
+     * readiness but before the completion emits; appReady still names the acknowledged page's bundle.
+     */
+    private void assertSupersededInstallStillSendsItsReadyCompletion(
+        final boolean direct,
+        final boolean selectAnotherBeforeEmit
+    ) throws Exception {
         try (
             MockedStatic<Looper> loopers = mockStatic(Looper.class);
             MockedConstruction<Handler> handlers = mockConstruction(Handler.class)
@@ -9317,7 +9333,14 @@ public class CapacitorUpdaterUnitTest {
                 assertTrue(updater.set(loaded));
                 final PluginCall readyCall = mock(PluginCall.class);
                 when(readyCall.getData()).thenReturn(new JSObject().put("loadGeneration", getPrivateField(plugin, "readyGeneration")));
-                plugin.notifyAppReady(readyCall);
+                // The completion emits under the plugin monitor: holding it orders the later selection
+                // between the acknowledgement and the emit.
+                synchronized (plugin) {
+                    plugin.notifyAppReady(readyCall);
+                    if (selectAnotherBeforeEmit) {
+                        assertTrue(updater.set("bundleB002"));
+                    }
+                }
                 completion.join(5_000);
                 assertFalse("released by notifyAppReady, well before its readiness timeout", completion.isAlive());
                 assertNull(completionFailure.get());
