@@ -7064,7 +7064,8 @@ public class CapacitorUpdaterUnitTest {
      * An older reload's dispatch waits behind an earlier load; a newer reload dispatches first. When the
      * newer one navigates ({@code newerNavigates}), the older retry loads nothing and is superseded. When
      * the newer one fails in hosting, before loadUrl, nothing replaced the page: the older retry is not
-     * superseded (a public set() then rejects instead of resolving), and nothing navigates.
+     * superseded and fails, and nothing navigates (testPublicSetRejectsWhenANewerReloadFailedBeforeLoading
+     * covers the public set() call).
      */
     private void assertOlderReloadRetryAfterANewerDispatch(final boolean newerNavigates) throws Exception {
         try (MockedStatic<Looper> loopers = mockStatic(Looper.class)) {
@@ -7178,7 +7179,7 @@ public class CapacitorUpdaterUnitTest {
                     older.join(5_000);
                     assertFalse("the older reload finished", older.isAlive());
                     assertEquals("not superseded: nothing replaced its page", Boolean.FALSE, superseded.get(olderResult));
-                    assertEquals("it fails, so a public set() rejects", Boolean.FALSE, olderResult.get());
+                    assertEquals("it fails rather than resolving as superseded", Boolean.FALSE, olderResult.get());
                     assertEquals(Boolean.FALSE, superseded.get(newerResult));
                     verify(webView, never()).loadUrl(anyString());
                     verify(server, times(1)).hostFiles(anyString());
@@ -7906,6 +7907,63 @@ public class CapacitorUpdaterUnitTest {
             plugin.reload(failing);
             verify(failing).reject("Reload failed");
             verify(failing, never()).resolve();
+        }
+    }
+
+    @Test
+    public void testPublicSetRejectsWhenANewerReloadFailedBeforeLoading() throws Exception {
+        try (MockedStatic<Looper> loopers = mockStatic(Looper.class)) {
+            loopers.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+            final CapgoUpdater updater = persistentQueuedInstallUpdater();
+            assertTrue(updater.set("bundleA001"));
+            final ImmediateThreadCapacitorUpdaterPlugin plugin = new ImmediateThreadCapacitorUpdaterPlugin();
+            plugin.implementation = updater;
+            plugin.setLoggerForTesting(mock(Logger.class));
+            setPrivateField(plugin, "appInBackground", true);
+            setPrivateField(plugin, "autoDeletePrevious", false);
+            final Bridge bridge = mock(Bridge.class);
+            final WebView webView = mock(WebView.class);
+            when(bridge.getWebView()).thenReturn(webView);
+            when(bridge.getAppUrl()).thenReturn("https://local-app-domain.com");
+            final com.getcapacitor.WebViewLocalServer server = mock(com.getcapacitor.WebViewLocalServer.class);
+            when(bridge.getLocalServer()).thenReturn(server);
+            configureReadinessBridge(plugin, bridge);
+            // Posted dispatches run at once, except that set()'s own dispatch is preceded by a newer reload.
+            final java.util.concurrent.atomic.AtomicBoolean injectNewerReload = new java.util.concurrent.atomic.AtomicBoolean(false);
+            final java.util.concurrent.atomic.AtomicReference<Boolean> newerResult = new java.util.concurrent.atomic.AtomicReference<>();
+            when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
+                if (injectNewerReload.compareAndSet(true, false)) {
+                    // set()'s reload took its number and posted its dispatch. A newer reload takes a newer
+                    // number and dispatches first: it begins loading, then its hosting throws before loadUrl.
+                    doThrow(new IllegalStateException("hosting failed")).when(server).hostFiles(anyString());
+                    newerResult.set(plugin.reloadWithoutWaitingForAppReady());
+                    doNothing().when(server).hostFiles(anyString());
+                }
+                ((Runnable) inv.getArgument(0)).run();
+                return true;
+            });
+            // The live page of the current bundle.
+            assertTrue(plugin._reload());
+            verify(webView, times(1)).loadUrl(anyString());
+            final long appReloadedBefore = plugin.countNotifiedEvent("appReloaded");
+            clearInvocations(webView, server);
+
+            injectNewerReload.set(true);
+            final PluginCall set = mock(PluginCall.class);
+            when(set.getString("id")).thenReturn("bundleB002");
+            plugin.set(set);
+
+            assertFalse("the newer reload ran first", injectNewerReload.get());
+            assertEquals("the newer reload failed before loading", Boolean.FALSE, newerResult.get());
+            verify(server, times(1)).hostFiles(anyString());
+            // Nothing replaced the page, so set() is not superseded: it rejects, it does not resolve.
+            verify(set).reject("Reload failed after setting bundle bundleB002");
+            verify(set, never()).resolve();
+            verify(set, never()).resolve(any(JSObject.class));
+            // The page is unchanged: no navigation, no appReloaded, no set event.
+            verify(webView, never()).loadUrl(anyString());
+            assertEquals(appReloadedBefore, plugin.countNotifiedEvent("appReloaded"));
+            assertFalse(plugin.hasNotifiedEvent("set"));
         }
     }
 
