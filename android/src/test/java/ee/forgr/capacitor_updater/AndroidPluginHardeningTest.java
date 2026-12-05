@@ -57,6 +57,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.junit.Test;
@@ -1513,15 +1514,24 @@ public class AndroidPluginHardeningTest {
             reset(updater);
             final Method handleSuperseded = CapacitorUpdaterPlugin.class.getDeclaredMethod(
                 "handleSupersededStagedTransition",
-                transitionClass
+                transitionClass,
+                boolean.class
             );
             handleSuperseded.setAccessible(true);
-            final Method commitActiveOnReady = CapacitorUpdaterPlugin.class.getDeclaredMethod("commitActiveStagedTransitionOnReady");
+            final Method commitActiveOnReady = CapacitorUpdaterPlugin.class.getDeclaredMethod(
+                "commitActiveStagedTransitionOnReady",
+                boolean.class,
+                int.class
+            );
             commitActiveOnReady.setAccessible(true);
+            final Field dispatchedField = transitionClass.getDeclaredField("dispatched");
+            dispatchedField.setAccessible(true);
+            final Field dispatchedGenField = transitionClass.getDeclaredField("dispatchedGeneration");
+            dispatchedGenField.setAccessible(true);
             when(updater.captureResetState()).thenReturn(liveState, previewAState);
             final Object supersededA = stageTracked.invoke(plugin, false, (java.util.function.BooleanSupplier) () -> true);
             final Object supersededB = stageTracked.invoke(plugin, false, (java.util.function.BooleanSupplier) () -> true);
-            assertEquals(false, handleSuperseded.invoke(plugin, supersededA));
+            assertEquals(false, handleSuperseded.invoke(plugin, supersededA, true));
             verify(updater, never()).restoreResetStatePreservingNextBundle(any());
             assertEquals(true, failTransition.invoke(plugin, supersededB));
             verify(updater).restoreResetStatePreservingNextBundle(liveState);
@@ -1540,8 +1550,10 @@ public class AndroidPluginHardeningTest {
             reset(updater);
             when(updater.captureResetState()).thenReturn(liveState, previewAState);
             final Object reloadAckFirstA = stageTracked.invoke(plugin, false, (java.util.function.BooleanSupplier) () -> true);
-            commitActiveOnReady.invoke(plugin);
-            assertEquals(false, handleSuperseded.invoke(plugin, reloadAckFirstA));
+            dispatchedField.set(reloadAckFirstA, true);
+            dispatchedGenField.set(reloadAckFirstA, 10);
+            commitActiveOnReady.invoke(plugin, true, 10);
+            assertEquals(false, handleSuperseded.invoke(plugin, reloadAckFirstA, false));
             final Object laterC1 = stageTracked.invoke(plugin, false, (java.util.function.BooleanSupplier) () -> true);
             assertEquals(true, failTransition.invoke(plugin, laterC1));
             verify(updater).restoreResetStatePreservingNextBundle(previewAState);
@@ -1549,15 +1561,17 @@ public class AndroidPluginHardeningTest {
             reset(updater);
             when(updater.captureResetState()).thenReturn(liveState, previewAState);
             final Object reloadAckAfterA = stageTracked.invoke(plugin, false, (java.util.function.BooleanSupplier) () -> true);
-            assertEquals(false, handleSuperseded.invoke(plugin, reloadAckAfterA));
+            assertEquals(false, handleSuperseded.invoke(plugin, reloadAckAfterA, false));
             verify(updater, never()).restoreResetStatePreservingNextBundle(any());
-            commitActiveOnReady.invoke(plugin);
+            dispatchedField.set(reloadAckAfterA, true);
+            dispatchedGenField.set(reloadAckAfterA, 11);
+            commitActiveOnReady.invoke(plugin, true, 11);
             final Object laterC2 = stageTracked.invoke(plugin, false, (java.util.function.BooleanSupplier) () -> true);
             assertEquals(true, failTransition.invoke(plugin, laterC2));
             verify(updater).restoreResetStatePreservingNextBundle(previewAState);
 
-            // Case 10 (Thread 3): set("builtin") retired by set(B); B fails first (restoring builtin as head with newer sequence);
-            // then builtin handles retirement and unwinds back to liveState.
+            // Case 10 (Thread 3): set("builtin") retired by set(B); B fails first (restoring builtin as head);
+            // then builtin handles different-stage retirement and unwinds back to liveState.
             reset(updater);
             final CapgoUpdater.ResetState liveNonBuiltin = new CapgoUpdater.ResetState("versions/live-l", BundleInfo.ID_BUILTIN, "Q0");
             final CapgoUpdater.ResetState builtinState = new CapgoUpdater.ResetState("public", BundleInfo.ID_BUILTIN, null);
@@ -1566,7 +1580,7 @@ public class AndroidPluginHardeningTest {
             final Object stageB3 = stageTracked.invoke(plugin, false, (java.util.function.BooleanSupplier) () -> true);
             assertEquals(true, failTransition.invoke(plugin, stageB3));
             verify(updater).restoreResetStatePreservingNextBundle(builtinState);
-            assertEquals(true, handleSuperseded.invoke(plugin, stageBuiltin3));
+            assertEquals(true, handleSuperseded.invoke(plugin, stageBuiltin3, true));
             verify(updater).restoreResetStatePreservingNextBundle(liveNonBuiltin, "Q0");
         }
     }
@@ -1654,8 +1668,13 @@ public class AndroidPluginHardeningTest {
 
         final CountDownLatch rollbackReadEmptyQueue = new CountDownLatch(1);
         final CountDownLatch allowRollbackToFinish = new CountDownLatch(1);
+        final CountDownLatch rollbackCompleted = new CountDownLatch(1);
+        final CountDownLatch writerEntered = new CountDownLatch(1);
         final CountDownLatch writerCompleted = new CountDownLatch(1);
         final AtomicBoolean firstNextRead = new AtomicBoolean(true);
+        final AtomicBoolean writerResult = new AtomicBoolean(false);
+        final AtomicReference<Throwable> rollbackError = new AtomicReference<>();
+        final AtomicReference<Throwable> writerError = new AtomicReference<>();
         doAnswer((invocation) -> {
             final Object result = invocation.callRealMethod();
             if (firstNextRead.compareAndSet(true, false)) {
@@ -1667,20 +1686,50 @@ public class AndroidPluginHardeningTest {
             .when(concurrentUpdater)
             .getNextBundle();
 
-        final Thread rollbackThread = new Thread(() -> concurrentUpdater.restoreResetStatePreservingNextBundle(existingLiveState, "Q0"));
+        final Thread rollbackThread = new Thread(() -> {
+            try {
+                concurrentUpdater.restoreResetStatePreservingNextBundle(existingLiveState, "Q0");
+                rollbackCompleted.countDown();
+            } catch (Throwable t) {
+                rollbackError.set(t);
+            }
+        });
         final Thread writerThread = new Thread(() -> {
-            assertTrue(concurrentUpdater.setNextBundle("Q1"));
-            writerCompleted.countDown();
+            try {
+                writerEntered.countDown();
+                writerResult.set(concurrentUpdater.setNextBundle("Q1"));
+                writerCompleted.countDown();
+            } catch (Throwable t) {
+                writerError.set(t);
+            }
         });
         rollbackThread.start();
         assertTrue(rollbackReadEmptyQueue.await(5, TimeUnit.SECONDS));
         writerThread.start();
-        assertFalse("setNextBundle must block while rollback holds nextBundleLock", writerCompleted.await(150, TimeUnit.MILLISECONDS));
+        assertTrue("writerThread must enter setNextBundle", writerEntered.await(5, TimeUnit.SECONDS));
+        assertTrue("setNextBundle must block on contested nextBundleLock while rollback holds it", awaitThreadBlocked(writerThread, 5000));
+        assertEquals("writer must not complete while rollback holds nextBundleLock", 1, writerCompleted.getCount());
+        assertNull("Q1 must not be written before rollback releases nextBundleLock", store.get("nextVersion"));
         allowRollbackToFinish.countDown();
         rollbackThread.join(5000);
         writerThread.join(5000);
-        assertEquals(0, writerCompleted.getCount());
+        assertNull("rollback worker threw unexpectedly: " + rollbackError.get(), rollbackError.get());
+        assertNull("writer worker threw unexpectedly: " + writerError.get(), writerError.get());
+        assertEquals("rollback worker must complete", 0, rollbackCompleted.getCount());
+        assertEquals("writer worker must complete", 0, writerCompleted.getCount());
+        assertTrue("setNextBundle(Q1) must succeed", writerResult.get());
         assertEquals("Q1", store.get("nextVersion"));
+    }
+
+    private static boolean awaitThreadBlocked(final Thread thread, final long timeoutMs) throws InterruptedException {
+        final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+        while (System.nanoTime() < deadline) {
+            if (thread.getState() == Thread.State.BLOCKED) {
+                return true;
+            }
+            Thread.sleep(5);
+        }
+        return thread.getState() == Thread.State.BLOCKED;
     }
 
     @Test
@@ -1784,10 +1833,14 @@ public class AndroidPluginHardeningTest {
             verify(localServer, never()).hostAssets(anyString());
             verify(webView, never()).loadUrl(anyString());
 
-            // Case 2: While recovery holds bundleDispatchLock inside hostFiles, a concurrent stage/rollback cannot advance sequence until host/load finishes.
+            // Case 2: While recovery holds bundleDispatchLock across both hostFiles AND loadUrl,
+            // a concurrent stage/rollback must block on bundleDispatchLock until loadUrl finishes.
             when(bridge.getAppUrl()).thenReturn("https://localhost");
             when(updater.getCurrentBundlePath()).thenReturn("versions/live-l");
+            final CountDownLatch stagingEntered = new CountDownLatch(1);
             final CountDownLatch stageFinished = new CountDownLatch(1);
+            final AtomicBoolean loadUrlVerifiedExclusion = new AtomicBoolean(false);
+            final AtomicReference<Throwable> stagingError = new AtomicReference<>();
             final Method stageInternal = CapacitorUpdaterPlugin.class.getDeclaredMethod(
                 "stageBundleForReloadInternal",
                 java.util.function.BooleanSupplier.class
@@ -1795,28 +1848,348 @@ public class AndroidPluginHardeningTest {
             stageInternal.setAccessible(true);
             final Thread stagingThread = new Thread(() -> {
                 try {
+                    stagingEntered.countDown();
                     stageInternal.invoke(plugin, (java.util.function.BooleanSupplier) () -> true);
                     stageFinished.countDown();
-                } catch (Exception e) {
-                    throw new RuntimeException(e);
+                } catch (Throwable e) {
+                    stagingError.set(e);
                 }
             });
             doAnswer((inv) -> {
                 stagingThread.start();
-                assertFalse(
-                    "Staging/rollback must wait for in-progress recovery host/load to release bundleDispatchLock",
-                    stageFinished.await(150, TimeUnit.MILLISECONDS)
-                );
+                assertTrue("stagingThread must enter stageBundleForReloadInternal", stagingEntered.await(5, TimeUnit.SECONDS));
+                assertTrue("Staging/rollback must block on bundleDispatchLock during hostFiles", awaitThreadBlocked(stagingThread, 5000));
+                assertEquals(4L, ((Long) getField(plugin, "bundleStagingSequence")).longValue());
                 return null;
             })
                 .when(localServer)
                 .hostFiles("versions/live-l");
+            doAnswer((inv) -> {
+                assertTrue(
+                    "Staging/rollback must remain blocked on bundleDispatchLock during loadUrl",
+                    awaitThreadBlocked(stagingThread, 500)
+                );
+                assertEquals(
+                    "bundleStagingSequence must not advance during loadUrl",
+                    4L,
+                    ((Long) getField(plugin, "bundleStagingSequence")).longValue()
+                );
+                assertEquals(1, stageFinished.getCount());
+                loadUrlVerifiedExclusion.set(true);
+                return null;
+            })
+                .when(webView)
+                .loadUrl("https://localhost");
 
             assertEquals(true, applyMethod.invoke(plugin, Long.valueOf(4L)));
             stagingThread.join(5000);
+            assertNull("staging worker threw unexpectedly: " + stagingError.get(), stagingError.get());
+            assertTrue("loadUrl must verify staging exclusion", loadUrlVerifiedExclusion.get());
             assertEquals(0, stageFinished.getCount());
+            assertEquals(5L, ((Long) getField(plugin, "bundleStagingSequence")).longValue());
             verify(localServer).hostFiles("versions/live-l");
             verify(webView).loadUrl("https://localhost");
+        }
+    }
+
+    @Test
+    public void queuedRecoveryDispatch_skipsWhenPlainReloadArmsNewerGeneration_bothDispatchOrders() throws Exception {
+        final Method applyMethod = CapacitorUpdaterPlugin.class.getDeclaredMethod("applyCurrentBundleToBridge", Long.class);
+        applyMethod.setAccessible(true);
+
+        // Order A: recovery captures g1, plain reload() arms g2 and runs FIRST -> recovery runs AFTER g2 and must skip.
+        try (MockedStatic<Looper> loopers = mockStatic(Looper.class)) {
+            final Looper mainLooper = mock(Looper.class);
+            loopers.when(Looper::getMainLooper).thenReturn(mainLooper);
+            loopers.when(Looper::myLooper).thenReturn(null);
+
+            final CapacitorUpdaterPlugin plugin = new CapacitorUpdaterPlugin();
+            final CapgoUpdater updater = mock(CapgoUpdater.class);
+            final Bridge bridge = mock(Bridge.class);
+            final WebView webView = mock(WebView.class);
+            final com.getcapacitor.WebViewLocalServer localServer = mock(com.getcapacitor.WebViewLocalServer.class);
+            when(bridge.getWebView()).thenReturn(webView);
+            when(bridge.getLocalServer()).thenReturn(localServer);
+            when(bridge.getAppUrl()).thenReturn("https://localhost");
+            when(updater.getCurrentBundlePath()).thenReturn("versions/live-l");
+            when(updater.isUsingBuiltin()).thenReturn(false);
+            when(updater.getCurrentBundle()).thenReturn(new BundleInfo("live-l", "1.0.0", BundleStatus.PENDING, "", ""));
+
+            plugin.implementation = updater;
+            setField(plugin, "bridge", bridge);
+            plugin.setLoggerForTesting(mock(Logger.class));
+            setField(plugin, "bundleStagingSequence", 5L);
+
+            final java.util.concurrent.BlockingQueue<Runnable> uiQueue = new java.util.concurrent.LinkedBlockingQueue<>();
+            when(webView.post(any(Runnable.class))).thenAnswer((inv) -> uiQueue.offer(inv.getArgument(0)));
+
+            final AtomicReference<Boolean> recoveryResult = new AtomicReference<>();
+            final AtomicReference<Boolean> reloadResult = new AtomicReference<>();
+            final AtomicReference<Throwable> workerError = new AtomicReference<>();
+
+            final Thread recoveryThread = new Thread(() -> {
+                try (MockedStatic<Looper> tl = mockStatic(Looper.class)) {
+                    tl.when(Looper::getMainLooper).thenReturn(mainLooper);
+                    tl.when(Looper::myLooper).thenReturn(null);
+                    recoveryResult.set((Boolean) applyMethod.invoke(plugin, Long.valueOf(5L)));
+                } catch (Throwable t) {
+                    workerError.set(t);
+                }
+            });
+            recoveryThread.start();
+            final Runnable recoveryTask = uiQueue.poll(5, TimeUnit.SECONDS);
+            assertNotNull(recoveryTask);
+
+            final Thread reloadThread = new Thread(() -> {
+                try (MockedStatic<Looper> tl = mockStatic(Looper.class)) {
+                    tl.when(Looper::getMainLooper).thenReturn(mainLooper);
+                    tl.when(Looper::myLooper).thenReturn(null);
+                    reloadResult.set((Boolean) applyMethod.invoke(plugin, new Object[] { null }));
+                } catch (Throwable t) {
+                    workerError.set(t);
+                }
+            });
+            reloadThread.start();
+            final Runnable reloadTask = uiQueue.poll(5, TimeUnit.SECONDS);
+            assertNotNull(reloadTask);
+
+            // Run g2 (plain reload) first, then stale g1 (recovery).
+            reloadTask.run();
+            recoveryTask.run();
+            reloadThread.join(5000);
+            recoveryThread.join(5000);
+            assertNull(workerError.get());
+            assertEquals(Boolean.TRUE, reloadResult.get());
+            assertEquals(Boolean.FALSE, recoveryResult.get());
+            verify(localServer, times(1)).hostFiles("versions/live-l");
+            verify(webView, times(1)).loadUrl("https://localhost");
+
+            // Order B: g2 is armed, stale g1 (recovery) runs FIRST and skips, then g2 runs and loads.
+            reset(localServer, webView);
+            when(webView.post(any(Runnable.class))).thenAnswer((inv) -> uiQueue.offer(inv.getArgument(0)));
+            recoveryResult.set(null);
+            reloadResult.set(null);
+
+            final Thread recoveryThread2 = new Thread(() -> {
+                try (MockedStatic<Looper> tl = mockStatic(Looper.class)) {
+                    tl.when(Looper::getMainLooper).thenReturn(mainLooper);
+                    tl.when(Looper::myLooper).thenReturn(null);
+                    recoveryResult.set((Boolean) applyMethod.invoke(plugin, Long.valueOf(5L)));
+                } catch (Throwable t) {
+                    workerError.set(t);
+                }
+            });
+            recoveryThread2.start();
+            final Runnable recoveryTask2 = uiQueue.poll(5, TimeUnit.SECONDS);
+            assertNotNull(recoveryTask2);
+
+            final Thread reloadThread2 = new Thread(() -> {
+                try (MockedStatic<Looper> tl = mockStatic(Looper.class)) {
+                    tl.when(Looper::getMainLooper).thenReturn(mainLooper);
+                    tl.when(Looper::myLooper).thenReturn(null);
+                    reloadResult.set((Boolean) applyMethod.invoke(plugin, new Object[] { null }));
+                } catch (Throwable t) {
+                    workerError.set(t);
+                }
+            });
+            reloadThread2.start();
+            final Runnable reloadTask2 = uiQueue.poll(5, TimeUnit.SECONDS);
+            assertNotNull(reloadTask2);
+
+            // Run stale g1 BEFORE g2 (both armed; g2 is the latest generation).
+            recoveryTask2.run();
+            verify(localServer, never()).hostFiles(anyString());
+            verify(webView, never()).loadUrl(anyString());
+            reloadTask2.run();
+            reloadThread2.join(5000);
+            recoveryThread2.join(5000);
+            assertNull(workerError.get());
+            assertEquals(Boolean.FALSE, recoveryResult.get());
+            assertEquals(Boolean.TRUE, reloadResult.get());
+            verify(localServer, times(1)).hostFiles("versions/live-l");
+            verify(webView, times(1)).loadUrl("https://localhost");
+        }
+    }
+
+    @Test
+    public void failedReloadWithoutGenerationScript_doesNotDisarmGuardOrCommitStagedBundle() throws Exception {
+        try (
+            MockedStatic<Looper> loopers = mockStatic(Looper.class);
+            MockedConstruction<Handler> handlers = mockConstruction(Handler.class)
+        ) {
+            final Looper mainLooper = mock(Looper.class);
+            loopers.when(Looper::getMainLooper).thenReturn(mainLooper);
+            loopers.when(Looper::myLooper).thenReturn(mainLooper);
+
+            final CapacitorUpdaterPlugin plugin = new CapacitorUpdaterPlugin();
+            final CapgoUpdater updater = mock(CapgoUpdater.class);
+            final Bridge bridge = mock(Bridge.class);
+            final WebView webView = mock(WebView.class);
+            final PluginHandle handle = mock(PluginHandle.class);
+            final CapConfig capConfig = mock(CapConfig.class);
+            final com.getcapacitor.WebViewLocalServer localServer = mock(com.getcapacitor.WebViewLocalServer.class);
+            final BundleInfo stagedBundle = new BundleInfo("bundle-a", "2.0.0", BundleStatus.PENDING, "", "");
+            final CapgoUpdater.ResetState liveState = new CapgoUpdater.ResetState("versions/live-l", BundleInfo.ID_BUILTIN, null);
+            when(handle.getId()).thenReturn("CapacitorUpdater");
+            when(bridge.getConfig()).thenReturn(capConfig);
+            when(capConfig.getPluginConfiguration("CapacitorUpdater")).thenReturn(mock(PluginConfig.class));
+            when(bridge.getWebView()).thenReturn(webView);
+            when(bridge.getLocalServer()).thenReturn(localServer);
+            when(bridge.getAppUrl()).thenReturn("https://localhost");
+            when(updater.captureResetState()).thenReturn(liveState);
+            when(updater.getCurrentBundlePath()).thenReturn("versions/bundle-a");
+            when(updater.isUsingBuiltin()).thenReturn(false);
+            when(updater.getCurrentBundle()).thenReturn(stagedBundle);
+
+            plugin.implementation = updater;
+            plugin.setPluginHandle(handle);
+            setField(plugin, "bridge", bridge);
+            plugin.setLoggerForTesting(mock(Logger.class));
+
+            final Method stageTracked = CapacitorUpdaterPlugin.class.getDeclaredMethod(
+                "stageTrackedTransition",
+                boolean.class,
+                java.util.function.BooleanSupplier.class
+            );
+            stageTracked.setAccessible(true);
+            final Class<?> transitionClass = stageTracked.getReturnType();
+            final Method failTransition = CapacitorUpdaterPlugin.class.getDeclaredMethod("failStagedTransition", transitionClass);
+            failTransition.setAccessible(true);
+            final Method applyMethod = CapacitorUpdaterPlugin.class.getDeclaredMethod("applyCurrentBundleToBridge");
+            applyMethod.setAccessible(true);
+
+            final Object transitionA = stageTracked.invoke(plugin, false, (java.util.function.BooleanSupplier) () -> true);
+            assertNotNull(transitionA);
+
+            // Simulate hostFiles/loadUrl throwing when DOCUMENT_START_SCRIPT is unavailable:
+            // a notifyAppReady() from the still-displayed previous document must NOT be accepted or commit transitionA.
+            doAnswer((inv) -> {
+                final PluginCall staleReady = mock(PluginCall.class);
+                when(staleReady.getData()).thenReturn(new JSObject());
+                plugin.notifyAppReady(staleReady);
+                throw new RuntimeException("loadUrl failed");
+            })
+                .when(webView)
+                .loadUrl("https://localhost");
+
+            assertEquals(false, applyMethod.invoke(plugin));
+            verify(updater, never()).setSuccess(any(), anyBoolean());
+            assertTrue("Guard must remain armed when reload dispatch throws", (Boolean) getField(plugin, "readyGuardArmed"));
+            assertEquals(
+                "Failed transition must still roll back because it was never committed",
+                true,
+                failTransition.invoke(plugin, transitionA)
+            );
+            verify(updater).restoreResetStatePreservingNextBundle(liveState);
+
+            // Positive case: once reload dispatch succeeds (even without generation script),
+            // notifyAppReady() from the loaded replacement document commits the staged transition.
+            reset(updater, webView);
+            when(updater.captureResetState()).thenReturn(liveState);
+            when(updater.getCurrentBundlePath()).thenReturn("versions/bundle-a");
+            when(updater.isUsingBuiltin()).thenReturn(false);
+            when(updater.getCurrentBundle()).thenReturn(stagedBundle);
+
+            final Object transitionA2 = stageTracked.invoke(plugin, false, (java.util.function.BooleanSupplier) () -> true);
+            assertNotNull(transitionA2);
+            assertEquals(true, applyMethod.invoke(plugin));
+            final PluginCall loadedReady = mock(PluginCall.class);
+            when(loadedReady.getData()).thenReturn(new JSObject());
+            plugin.notifyAppReady(loadedReady);
+            verify(updater).setSuccess(eq(stagedBundle), anyBoolean());
+            assertEquals("Committed transition must not roll back", false, failTransition.invoke(plugin, transitionA2));
+        }
+    }
+
+    @Test
+    public void supersededReadinessWait_tracksRetiringOperationAcrossFailedPreviewRollback() throws Exception {
+        try (
+            MockedStatic<Looper> loopers = mockStatic(Looper.class);
+            MockedConstruction<Handler> handlers = mockConstruction(Handler.class)
+        ) {
+            loopers.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+
+            final HardeningTestPlugin plugin = new HardeningTestPlugin();
+            final CapgoUpdater updater = mock(CapgoUpdater.class);
+            plugin.implementation = updater;
+            plugin.setLoggerForTesting(mock(Logger.class));
+
+            final CapgoUpdater.ResetState liveState = new CapgoUpdater.ResetState("versions/live-l", BundleInfo.ID_BUILTIN, null);
+            final CapgoUpdater.ResetState bundleAState = new CapgoUpdater.ResetState("versions/bundle-a", "live-l", null);
+            when(updater.captureResetState()).thenReturn(liveState, bundleAState);
+
+            final Method stageTracked = CapacitorUpdaterPlugin.class.getDeclaredMethod(
+                "stageTrackedTransition",
+                boolean.class,
+                java.util.function.BooleanSupplier.class
+            );
+            stageTracked.setAccessible(true);
+            final Class<?> transitionClass = stageTracked.getReturnType();
+            final Method failTransition = CapacitorUpdaterPlugin.class.getDeclaredMethod("failStagedTransition", transitionClass);
+            failTransition.setAccessible(true);
+            final Method handleSuperseded = CapacitorUpdaterPlugin.class.getDeclaredMethod(
+                "handleSupersededStagedTransition",
+                transitionClass,
+                boolean.class
+            );
+            handleSuperseded.setAccessible(true);
+            final Method armReloadWait = CapacitorUpdaterPlugin.class.getDeclaredMethod("armReloadReadyWait", transitionClass);
+            armReloadWait.setAccessible(true);
+            final Method commitActiveOnReady = CapacitorUpdaterPlugin.class.getDeclaredMethod(
+                "commitActiveStagedTransitionOnReady",
+                boolean.class,
+                int.class
+            );
+            commitActiveOnReady.setAccessible(true);
+            final Field dispatchedField = transitionClass.getDeclaredField("dispatched");
+            dispatchedField.setAccessible(true);
+            final Field dispatchedGenField = transitionClass.getDeclaredField("dispatchedGeneration");
+            dispatchedGenField.setAccessible(true);
+
+            // Scenario 1 (Finding 5): set(A) arms readyWait_A -> setPreview(B) fails and rolls back to A (advancing sequence)
+            // -> plain reload() retires readyWait_A while activeStagedTransition == A -> must NOT roll A back to L.
+            final Object stageA = stageTracked.invoke(plugin, false, (java.util.function.BooleanSupplier) () -> true);
+            final Object readyWaitA = armReloadWait.invoke(plugin, stageA);
+            final Field retiredByDifferentStageField = readyWaitA.getClass().getDeclaredField("retiredByDifferentStage");
+            retiredByDifferentStageField.setAccessible(true);
+
+            final Object previewB = stageTracked.invoke(plugin, false, (java.util.function.BooleanSupplier) () -> true);
+            assertEquals(true, failTransition.invoke(plugin, previewB));
+            verify(updater).restoreResetStatePreservingNextBundle(bundleAState);
+
+            // Plain reload() arms a new ready wait without staging a new bundle -> retires readyWaitA on the SAME stage A.
+            armReloadWait.invoke(plugin, new Object[] { null });
+            final boolean retiredByDifferentStageSame = (Boolean) retiredByDifferentStageField.get(readyWaitA);
+            assertFalse("Plain reload() on restored stage A must record same-stage retirement", retiredByDifferentStageSame);
+
+            reset(updater);
+            assertEquals(false, handleSuperseded.invoke(plugin, stageA, retiredByDifferentStageSame));
+            verify(updater, never()).restoreResetStatePreservingNextBundle(any());
+
+            // Replacement document acknowledges A -> A commits and remains rollback target for a future stage C.
+            dispatchedField.set(stageA, true);
+            dispatchedGenField.set(stageA, 42);
+            commitActiveOnReady.invoke(plugin, true, 42);
+            when(updater.captureResetState()).thenReturn(bundleAState);
+            final Object stageC = stageTracked.invoke(plugin, false, (java.util.function.BooleanSupplier) () -> true);
+            assertEquals(true, failTransition.invoke(plugin, stageC));
+            verify(updater).restoreResetStatePreservingNextBundle(bundleAState);
+
+            // Scenario 2: set(A2) arms wait -> set(B2) retires wait on DIFFERENT stage B2 -> B2 fails and rolls back to A2
+            // -> A2 handles different-stage retirement and rolls back to liveState.
+            reset(updater);
+            when(updater.captureResetState()).thenReturn(liveState, bundleAState);
+            final Object stageA2 = stageTracked.invoke(plugin, false, (java.util.function.BooleanSupplier) () -> true);
+            final Object readyWaitA2 = armReloadWait.invoke(plugin, stageA2);
+            final Object stageB2 = stageTracked.invoke(plugin, false, (java.util.function.BooleanSupplier) () -> true);
+            armReloadWait.invoke(plugin, stageB2);
+            final boolean retiredByDifferentStageOther = (Boolean) retiredByDifferentStageField.get(readyWaitA2);
+            assertTrue("set(B2) retiring set(A2)'s wait must record different-stage retirement", retiredByDifferentStageOther);
+
+            assertEquals(true, failTransition.invoke(plugin, stageB2));
+            verify(updater).restoreResetStatePreservingNextBundle(bundleAState);
+            assertEquals(true, handleSuperseded.invoke(plugin, stageA2, retiredByDifferentStageOther));
+            verify(updater).restoreResetStatePreservingNextBundle(liveState);
         }
     }
 }
