@@ -401,6 +401,12 @@ public class CapacitorUpdaterPlugin extends Plugin {
     // loading is kept, so an older dispatch that runs after it knows it was superseded.
     private final AtomicLong reloadSequence = new AtomicLong();
     private final AtomicLong newestLoadingReload = new AtomicLong();
+    // The highest reload whose dispatch reached loadUrl. A reload that began loading (newestLoadingReload)
+    // can still fail before loadUrl: only one that navigated supersedes an older reload.
+    private final AtomicLong newestNavigatedReload = new AtomicLong();
+    // The highest reload whose dispatch finished, navigated or not (guarded by dispatchOutcomeLock).
+    private long newestSettledReload = 0L;
+    private final Object dispatchOutcomeLock = new Object();
     // Whether the last reload run on this thread was superseded by a newer one (cleared when each reload
     // starts). Each call runs and waits on its own thread, so this is per request: callers read it right
     // after a reload and skip the install work and events of one that loaded nothing.
@@ -4182,7 +4188,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
         final AtomicBoolean dispatchDeferred = new AtomicBoolean(false);
         final FutureTask<Void> dispatch = new FutureTask<>(() -> {
             dispatchStarted.set(true);
-            if (this.newestLoadingReload.get() > reloadNumber) {
+            // Main thread: dispatches run one at a time, so a newer dispatch that began loading has
+            // already navigated or failed by now.
+            if (this.newestNavigatedReload.get() > reloadNumber) {
                 // A newer reload already loaded the newer current bundle (an older retry can run after
                 // it). Loading this older path would replace it, so this reload is done: no hosting, no
                 // load, and not a failure, so no recovery runs over the newer bundle.
@@ -4192,6 +4200,15 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 dispatchSuperseded.set(true);
                 dispatchSkipped.set(true);
                 return null;
+            }
+            if (this.newestLoadingReload.get() > reloadNumber) {
+                // A newer reload began loading but failed before loadUrl, so nothing replaced this page.
+                // This older reload may have armed no readiness for it (the newer one owned it), and the
+                // selection may be the newer one's: it fails rather than loading its older path, and is
+                // not reported as superseded.
+                logger.warn("A newer reload failed before loading, not loading " + path);
+                dispatchSkipped.set(true);
+                throw new IllegalStateException("a newer reload failed before loading");
             }
             final long admittedHold = pageTransitionHold.get();
             if (admittedHold != PageTransitionEventGate.NO_HOLD) {
@@ -4242,6 +4259,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     this.bridge.getLocalServer().hostFiles(path);
                 }
                 webView.loadUrl(targetUrl);
+                this.newestNavigatedReload.accumulateAndGet(reloadNumber, Math::max);
                 if (hold != PageTransitionEventGate.NO_HOLD) {
                     this.pageTransitionEvents.navigationStarted(hold);
                 }
@@ -4259,6 +4277,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     if (hold != PageTransitionEventGate.NO_HOLD) {
                         this.pageTransitionEvents.dispatchFailed(hold, this::deliverHeldPluginEvent);
                     }
+                }
+                // Navigated or failed: a reload waiting to learn whether this one replaced it can decide.
+                synchronized (this.dispatchOutcomeLock) {
+                    this.newestSettledReload = Math.max(this.newestSettledReload, reloadNumber);
+                    this.dispatchOutcomeLock.notifyAll();
                 }
             }
             synchronized (this.readyGuardLock) {
@@ -4286,7 +4309,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             if (
                 !dispatch.isDone() &&
                 pageTransitionHold.get() != PageTransitionEventGate.NO_HOLD &&
-                this.newestLoadingReload.get() <= reloadNumber &&
+                this.newestNavigatedReload.get() <= reloadNumber &&
                 this.pageTransitionEvents.isLoadOnItsWay()
             ) {
                 dispatchDeferred.set(true);
@@ -4358,7 +4381,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     dispatchFromBarrier && held ? postIfBarrierLate : null
                 );
             } catch (final TimeoutException e) {
-                if (this.newestLoadingReload.get() <= reloadNumber) {
+                if (!this.newerReloadNavigated(reloadNumber)) {
                     throw e;
                 }
                 // A newer reload began loading while this one waited: it is superseded, not failed,
@@ -4399,6 +4422,30 @@ public class CapacitorUpdaterPlugin extends Plugin {
             }
         }
         return false;
+    }
+
+    /**
+     * Whether a reload newer than {@code reloadNumber} navigated (reached loadUrl). A newer reload whose
+     * dispatch began loading but has not finished yet is waited for, within one dispatch budget: its
+     * dispatch runs on the main thread and ends with loadUrl or a failure, so this decides on its
+     * outcome rather than on its start. Never called on the main thread, which runs that dispatch.
+     */
+    private boolean newerReloadNavigated(final long reloadNumber) throws InterruptedException {
+        final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(this.reloadDispatchTimeoutMs);
+        synchronized (this.dispatchOutcomeLock) {
+            while (
+                this.newestNavigatedReload.get() <= reloadNumber &&
+                this.newestLoadingReload.get() > reloadNumber &&
+                this.newestLoadingReload.get() > this.newestSettledReload
+            ) {
+                final long remainingNanos = deadline - System.nanoTime();
+                if (remainingNanos <= 0) {
+                    break;
+                }
+                TimeUnit.NANOSECONDS.timedWait(this.dispatchOutcomeLock, remainingNanos);
+            }
+            return this.newestNavigatedReload.get() > reloadNumber;
+        }
     }
 
     /**

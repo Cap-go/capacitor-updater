@@ -1507,6 +1507,12 @@ public class CapacitorUpdaterUnitTest {
         return (int) method.invoke(plugin, reloadNumber);
     }
 
+    /** As a newer reload whose dispatch began loading and reached loadUrl: it supersedes older reloads. */
+    private static void setNewestNavigatedReload(final CapacitorUpdaterPlugin plugin, final long reloadNumber) throws Exception {
+        ((java.util.concurrent.atomic.AtomicLong) getPrivateField(plugin, "newestLoadingReload")).set(reloadNumber);
+        ((java.util.concurrent.atomic.AtomicLong) getPrivateField(plugin, "newestNavigatedReload")).set(reloadNumber);
+    }
+
     /** Takes the next reload number, as a new reload does. */
     private static long nextReloadNumber(final CapacitorUpdaterPlugin plugin) throws Exception {
         return ((java.util.concurrent.atomic.AtomicLong) getPrivateField(plugin, "reloadSequence")).incrementAndGet();
@@ -7018,7 +7024,7 @@ public class CapacitorUpdaterUnitTest {
                 final Runnable retry = mainQueue.poll(5, TimeUnit.SECONDS);
                 assertNotNull("the dispatch waits behind the earlier load", retry);
                 // A newer reload began loading; the earlier load is still on its way.
-                ((java.util.concurrent.atomic.AtomicLong) getPrivateField(plugin, "newestLoadingReload")).set(Long.MAX_VALUE);
+                setNewestNavigatedReload(plugin, Long.MAX_VALUE);
                 assertTrue(gate.isLoadOnItsWay());
                 if (runRetry) {
                     retry.run();
@@ -7046,6 +7052,21 @@ public class CapacitorUpdaterUnitTest {
 
     @Test
     public void testOlderReloadRetryDoesNotLoadOverANewerReload() throws Exception {
+        assertOlderReloadRetryAfterANewerDispatch(true);
+    }
+
+    @Test
+    public void testOlderReloadRetryIsNotSupersededByANewerReloadThatFailedBeforeLoading() throws Exception {
+        assertOlderReloadRetryAfterANewerDispatch(false);
+    }
+
+    /**
+     * An older reload's dispatch waits behind an earlier load; a newer reload dispatches first. When the
+     * newer one navigates ({@code newerNavigates}), the older retry loads nothing and is superseded. When
+     * the newer one fails in hosting, before loadUrl, nothing replaced the page: the older retry is not
+     * superseded (a public set() then rejects instead of resolving), and nothing navigates.
+     */
+    private void assertOlderReloadRetryAfterANewerDispatch(final boolean newerNavigates) throws Exception {
         try (MockedStatic<Looper> loopers = mockStatic(Looper.class)) {
             final Looper main = mock(Looper.class);
             loopers.when(Looper::getMainLooper).thenReturn(main);
@@ -7109,6 +7130,10 @@ public class CapacitorUpdaterUnitTest {
             });
             pluginThread.setDaemon(true);
             plugin.reloadDispatchTimeoutMs = 10_000;
+            if (!newerNavigates) {
+                // The first hosting call is the newer dispatch's (the older one waits behind the earlier load).
+                doThrow(new IllegalStateException("hosting failed")).doNothing().when(server).hostFiles(anyString());
+            }
             final Thread older = reloadThread.apply(olderResult);
             final Thread newer = reloadThread.apply(newerResult);
             try {
@@ -7138,7 +7163,28 @@ public class CapacitorUpdaterUnitTest {
                 gate.cleanupDone((event) -> {});
                 final Runnable newerDispatch = mainQueue.poll(5, TimeUnit.SECONDS);
                 assertNotNull("the fallback posted the newer dispatch", newerDispatch);
-                // The newer dispatch takes the free place first and loads.
+                // The newer dispatch takes the free place first and loads (or fails before loadUrl).
+                if (!newerNavigates) {
+                    // The dispatch task records the hosting failure for the newer worker.
+                    newerDispatch.run();
+                    newer.join(5_000);
+                    assertFalse("the newer reload finished", newer.isAlive());
+                    assertEquals("the newer reload failed", Boolean.FALSE, newerResult.get());
+                    olderRetry.run();
+                    Runnable more;
+                    while ((more = mainQueue.poll(200, TimeUnit.MILLISECONDS)) != null) {
+                        more.run();
+                    }
+                    older.join(5_000);
+                    assertFalse("the older reload finished", older.isAlive());
+                    assertEquals("not superseded: nothing replaced its page", Boolean.FALSE, superseded.get(olderResult));
+                    assertEquals("it fails, so a public set() rejects", Boolean.FALSE, olderResult.get());
+                    assertEquals(Boolean.FALSE, superseded.get(newerResult));
+                    verify(webView, never()).loadUrl(anyString());
+                    verify(server, times(1)).hostFiles(anyString());
+                    assertEquals(0L, plugin.countNotifiedEvent("appReloaded"));
+                    return;
+                }
                 newerDispatch.run();
                 verify(webView, times(1)).loadUrl(anyString());
                 // The newer page starts; only then does the older retry run.
@@ -7758,7 +7804,7 @@ public class CapacitorUpdaterUnitTest {
                 plugin,
                 "reloadSequence"
             );
-            ((java.util.concurrent.atomic.AtomicLong) getPrivateField(plugin, "newestLoadingReload")).set(sequence.get() + 2);
+            setNewestNavigatedReload(plugin, sequence.get() + 2);
             assertTrue("superseded, not failed", plugin.reloadWithoutWaitingForAppReady());
             assertTrue(plugin.lastReloadWasSuperseded());
             verify(webView, times(1)).loadUrl(anyString());
@@ -7783,7 +7829,7 @@ public class CapacitorUpdaterUnitTest {
             final java.util.concurrent.atomic.AtomicInteger armedGeneration = new java.util.concurrent.atomic.AtomicInteger();
             when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
                 armedGeneration.set((int) getPrivateField(plugin, "readyGeneration"));
-                ((java.util.concurrent.atomic.AtomicLong) getPrivateField(plugin, "newestLoadingReload")).set(sequence.get() + 1);
+                setNewestNavigatedReload(plugin, sequence.get() + 1);
                 ((Runnable) inv.getArgument(0)).run();
                 return true;
             });
@@ -7806,7 +7852,7 @@ public class CapacitorUpdaterUnitTest {
             final long appReloadedAfter = plugin.countNotifiedEvent("appReloaded");
             for (final boolean background : new boolean[] { true, false }) {
                 setPrivateField(plugin, "appInBackground", background);
-                ((java.util.concurrent.atomic.AtomicLong) getPrivateField(plugin, "newestLoadingReload")).set(sequence.get() + 2);
+                setNewestNavigatedReload(plugin, sequence.get() + 2);
                 assertFalse(plugin._reload());
                 assertTrue(replaced.get());
             }
@@ -7835,7 +7881,7 @@ public class CapacitorUpdaterUnitTest {
             assertTrue(plugin._reload());
             // A newer reload has begun loading: every reload these calls run is superseded.
             final long sequence = ((java.util.concurrent.atomic.AtomicLong) getPrivateField(plugin, "reloadSequence")).get();
-            ((java.util.concurrent.atomic.AtomicLong) getPrivateField(plugin, "newestLoadingReload")).set(sequence + 100);
+            setNewestNavigatedReload(plugin, sequence + 100);
             final PluginCall set = mock(PluginCall.class);
             when(set.getString("id")).thenReturn("bundleB002");
             plugin.set(set);
@@ -7854,7 +7900,7 @@ public class CapacitorUpdaterUnitTest {
             verify(webView, times(1)).loadUrl(anyString());
             assertFalse(plugin.hasNotifiedEvent("set"));
             // A reload that genuinely fails still rejects.
-            ((java.util.concurrent.atomic.AtomicLong) getPrivateField(plugin, "newestLoadingReload")).set(0);
+            setNewestNavigatedReload(plugin, 0);
             when(bridge.getWebView()).thenReturn(null);
             final PluginCall failing = mock(PluginCall.class);
             plugin.reload(failing);
@@ -8438,7 +8484,7 @@ public class CapacitorUpdaterUnitTest {
             configureImmediateWebViewReload(bridge, webView);
             plugin.setBridge(bridge);
             setPrivateField(plugin, "appInBackground", false);
-            ((java.util.concurrent.atomic.AtomicLong) getPrivateField(plugin, "newestLoadingReload")).set(Long.MAX_VALUE);
+            setNewestNavigatedReload(plugin, Long.MAX_VALUE);
             assertTrue(plugin.reloadWithoutWaitingForAppReady());
             assertTrue(plugin.lastReloadWasSuperseded());
             // The next reload on this thread fails before it loads (no WebView): it is a failure, so
