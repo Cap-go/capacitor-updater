@@ -170,6 +170,41 @@ try {
   assert.equal(await releaseOffers('manual-manifest'), 0, 'An offer from a request before the clear must not count');
   await request('/api/updates/manual-manifest', { method: 'POST', body: JSON.stringify({ version_name: '1.0' }) });
   assert.equal(await releaseOffers('manual-manifest'), 1, 'A request after the clear still counts');
+  // The device can time out before it reads a counted offer; its update_check_error stats tell the guard so.
+  const debugState = async (scenario, query = '') =>
+    (await (await request(`/api/control/state?scenario=${scenario}${query}`)).json()).debug;
+  const checkError = (error, timestamp = Date.now()) =>
+    request('/api/stats?scenario=manual-manifest', {
+      method: 'POST',
+      body: JSON.stringify([{ action: 'update_check_error', metadata: { error }, timestamp }]),
+    });
+  await checkError('invalid_checksum');
+  await checkError('timeout_error', 0);
+  assert.equal((await debugState('manual-manifest')).unansweredUpdateChecks, 0, 'Only unanswered checks after the clear count');
+  await checkError('timeout_error');
+  assert.equal((await debugState('manual-manifest')).unansweredUpdateChecks, 1);
+  await checkError('response_error');
+  assert.equal((await debugState('manual-manifest')).unansweredUpdateChecks, 2);
+  await request('/api/control/clear-release-offers?scenario=manual-manifest', { method: 'POST' });
+  assert.deepEqual(
+    ((state) => [state.releaseOffers, state.unansweredUpdateChecks])(await debugState('manual-manifest')),
+    [0, 0],
+  );
+  // A state read with settleReleaseOffersMs returns once the device reports the offer as unanswered.
+  await request('/api/updates/manual-manifest', { method: 'POST', body: JSON.stringify({ version_name: '1.0' }) });
+  const settleStarted = Date.now();
+  const [settled] = await Promise.all([
+    debugState('manual-manifest', '&settleReleaseOffersMs=2500'),
+    new Promise((resolve) => setTimeout(resolve, 300)).then(() => checkError('timeout_error')),
+  ]);
+  assert.deepEqual([settled.releaseOffers, settled.unansweredUpdateChecks], [1, 1]);
+  assert.ok(Date.now() - settleStarted < 2000, 'The settle wait ends when the offer is accounted for');
+  // Without a device report, the settle wait is bounded and the offer still counts as received.
+  await request('/api/updates/manual-manifest', { method: 'POST', body: JSON.stringify({ version_name: '1.0' }) });
+  const unsettledStarted = Date.now();
+  const unsettled = await debugState('manual-manifest', '&settleReleaseOffersMs=400');
+  assert.deepEqual([unsettled.releaseOffers, unsettled.unansweredUpdateChecks], [2, 1]);
+  assert.ok(Date.now() - unsettledStarted >= 350, 'The settle wait holds the read while an offer is unexplained');
   const conditions = new Map([
     ['downloads.aborted >= 1', { bundleDownloads: { aborted: 1 } }],
     ['downloads.ranged >= 1', { bundleDownloads: { ranged: 1 } }],

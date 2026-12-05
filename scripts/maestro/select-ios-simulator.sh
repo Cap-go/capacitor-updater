@@ -17,7 +17,8 @@ preferred_names=(
 )
 
 available_devices="$(xcrun simctl list devices available)"
-available_device_types="$(xcrun simctl list devicetypes)"
+# Listed only when a device has to be created: each simctl call is slow while CoreSimulator cold-starts.
+available_device_types=""
 device_line_regex='^[[:space:]]*(.*)[[:space:]]\(([0-9A-F-]{36})\)[[:space:]]\([^)]*\)[[:space:]]*$'
 
 find_existing_device() {
@@ -25,12 +26,16 @@ find_existing_device() {
   local line=""
   local name=""
   local simulator_id=""
+  local runtime=""
 
   while IFS= read -r line; do
-    if [[ "$line" =~ $device_line_regex ]]; then
+    if [[ "$line" =~ ^--[[:space:]](.*)[[:space:]]--$ ]]; then
+      runtime="${BASH_REMATCH[1]}"
+    elif [[ "$line" =~ $device_line_regex ]]; then
       name="${BASH_REMATCH[1]}"
       simulator_id="${BASH_REMATCH[2]}"
       if [[ "$name" == "$preferred_name" ]]; then
+        echo "Reusing existing simulator \"$name\" ($runtime)" >&2
         printf '%s\n' "$simulator_id"
         return 0
       fi
@@ -66,6 +71,10 @@ device_type_identifier_for_name() {
   local line=""
   local name=""
   local identifier=""
+
+  if [[ -z "$available_device_types" ]]; then
+    available_device_types="$(xcrun simctl list devicetypes)"
+  fi
 
   while IFS= read -r line; do
     line="${line#"${line%%[![:space:]]*}"}"

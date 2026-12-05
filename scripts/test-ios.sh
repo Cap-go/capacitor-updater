@@ -33,7 +33,20 @@ if [[ -n "${CAPGO_IOS_XCTESTRUN:-}" ]]; then
     echo "iOS test configuration not found: $CAPGO_IOS_XCTESTRUN" >&2
     exit 1
   fi
-  BUILD_SELECTION=(-xctestrun "$CAPGO_IOS_XCTESTRUN")
+  XCTESTRUN_PATH="$CAPGO_IOS_XCTESTRUN"
+  # CI runs a copy without Xcode's injected Thread Performance Checker: each diagnostic it captured
+  # stalled the test process for 10-20s on CI runners and timed out unrelated XCTest waits. The
+  # checker never fails a test. Set CAPGO_IOS_KEEP_PERF_CHECKER=1 to keep it.
+  if [[ -n "${CI:-}" && "${CAPGO_IOS_KEEP_PERF_CHECKER:-0}" != "1" ]]; then
+    # The script finds the .xctestrun under $CAPGO_IOS_DERIVED_DATA/Build/Products itself and prints the copy.
+    XCTESTRUN_PATH="$(python3 -I "$ROOT_DIR/scripts/ci/strip-ios-runtime-perf-checker.py")"
+    if [[ "$(cd "$(dirname "$XCTESTRUN_PATH")" && pwd -P)/$(basename "$XCTESTRUN_PATH")" != \
+      "$(cd "$(dirname "$CAPGO_IOS_XCTESTRUN")" && pwd -P)/$(basename "${CAPGO_IOS_XCTESTRUN%.xctestrun}").ci.xctestrun" ]]; then
+      echo "The CI xctestrun copy ($XCTESTRUN_PATH) does not match CAPGO_IOS_XCTESTRUN ($CAPGO_IOS_XCTESTRUN)" >&2
+      exit 1
+    fi
+  fi
+  BUILD_SELECTION=(-xctestrun "$XCTESTRUN_PATH")
 fi
 
 EXTRA_ARGS=()
@@ -59,6 +72,13 @@ fi
 # CI skips it by default; set CAPGO_IOS_RUN_PERF=1 to run it anyway.
 if [[ "$ACTION" != "build-for-testing" && -n "${CI:-}" && "${CAPGO_IOS_RUN_PERF:-0}" != "1" ]]; then
   EXTRA_ARGS+=(-skip-testing:CapacitorUpdaterPluginTests/InstallPerfTests)
+fi
+
+# Diagnostic only: the simulator's first boot keeps CI runners saturated for minutes (load average
+# 300-500 on 3 cores), longer than a 5 minute shard can wait out, so log the load the tests start under.
+if [[ "$ACTION" != "build-for-testing" && -n "${CI:-}" ]]; then
+  echo "Load average before xcodebuild: $(sysctl -n vm.loadavg)"
+  ps -Ao pcpu=,comm= | sort -rn | head -8 | sed 's/^/Top CPU before xcodebuild: /' || true
 fi
 
 xcodebuild "$ACTION" \

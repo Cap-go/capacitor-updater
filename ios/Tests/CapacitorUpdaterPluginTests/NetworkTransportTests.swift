@@ -1,9 +1,13 @@
 import Foundation
-import Network
 import XCTest
 @testable import CapacitorUpdaterPlugin
 
 /// Minimal loopback HTTP/1.1 server so the real URLSession transport can be exercised without the network.
+///
+/// It listens on a BSD socket that is bound and listening before `init` returns, so its port is known and the
+/// kernel completes connections into the backlog even while this process is starved of CPU. An NWListener only
+/// reports `.ready` asynchronously, and on loaded CI runners it was not ready within 5s, so a test could send its
+/// request to port 0. `stop()` closes the socket synchronously, so later connections are refused at once.
 private final class LoopbackHTTPServer {
     struct Response {
         var status: Int
@@ -31,32 +35,56 @@ private final class LoopbackHTTPServer {
         var body: Data
     }
 
-    private let listener: NWListener
-    private let queue = DispatchQueue(label: "capgo.loopback-http")
+    enum SetupError: Error {
+        case socket(String, Int32)
+    }
+
+    private let listenSocket: Int32
+    private let port: UInt16
+    private let acceptQueue = DispatchQueue(label: "capgo.loopback-http.accept")
+    private let acceptSource: DispatchSourceRead
     private let lock = NSLock()
     private var handler: (RecordedRequest) -> Response = { _ in Response(status: 200, body: Data()) }
     private var recorded: [RecordedRequest] = []
     private var activeConnections = 0
+    private var stopped = false
+    private let listenerClosed = DispatchSemaphore(value: 0)
 
     init() throws {
-        let parameters = NWParameters.tcp
-        parameters.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
-        listener = try NWListener(using: parameters)
-        listener.newConnectionHandler = { [weak self] connection in
-            self?.accept(connection)
+        let socketFD = socket(AF_INET, SOCK_STREAM, 0)
+        guard socketFD >= 0 else {
+            throw SetupError.socket("socket", errno)
         }
-        let ready = DispatchSemaphore(value: 0)
-        listener.stateUpdateHandler = { state in
-            if case .ready = state {
-                ready.signal()
+        var reuse: Int32 = 1
+        setsockopt(socketFD, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+        do {
+            port = try Self.bindLoopback(socketFD)
+            guard listen(socketFD, 64) == 0 else {
+                throw SetupError.socket("listen", errno)
             }
+            try Self.setNonBlocking(socketFD)
+        } catch {
+            close(socketFD)
+            throw error
         }
-        listener.start(queue: queue)
-        _ = ready.wait(timeout: .now() + 5)
+        listenSocket = socketFD
+        acceptSource = DispatchSource.makeReadSource(fileDescriptor: socketFD, queue: acceptQueue)
+        acceptSource.setEventHandler { [weak self] in
+            self?.acceptPendingConnections()
+        }
+        acceptSource.setCancelHandler { [listenerClosed] in
+            close(socketFD)
+            listenerClosed.signal()
+        }
+        acceptSource.resume()
+    }
+
+    deinit {
+        stop()
     }
 
     var baseURL: URL {
-        return URL(string: "http://127.0.0.1:\(listener.port?.rawValue ?? 0)") ?? URL(fileURLWithPath: "/")
+        return URL(string: "http://127.0.0.1:\(port)") ?? URL(fileURLWithPath: "/")
     }
 
     var requests: [RecordedRequest] {
@@ -71,8 +99,20 @@ private final class LoopbackHTTPServer {
         lock.unlock()
     }
 
+    /// Stops accepting connections. The listening socket is closed before this returns, so a new connection to
+    /// the old port is refused instead of reaching a listener that is still shutting down.
     func stop() {
-        listener.cancel()
+        lock.lock()
+        let wasStopped = stopped
+        stopped = true
+        lock.unlock()
+        guard !wasStopped else {
+            return
+        }
+        // The accept source's cancel handler closes the listening socket; wait for it so the port refuses
+        // new connections once stop() returns.
+        acceptSource.cancel()
+        listenerClosed.wait()
     }
 
     /// Waits until accepted connections finish or `timeout` elapses (stray URLSession tasks after invalidate).
@@ -89,55 +129,77 @@ private final class LoopbackHTTPServer {
         }
     }
 
-    private func connectionOpened() {
-        lock.lock()
-        activeConnections += 1
-        lock.unlock()
+    /// A loopback port with nothing listening on it: bind a socket to an ephemeral port, then close it.
+    /// Connecting to it is refused at once.
+    static func closedLoopbackPort() throws -> UInt16 {
+        let socketFD = socket(AF_INET, SOCK_STREAM, 0)
+        guard socketFD >= 0 else {
+            throw SetupError.socket("socket", errno)
+        }
+        defer { close(socketFD) }
+        return try bindLoopback(socketFD)
     }
 
-    private func connectionClosed() {
+    private static func bindLoopback(_ socketFD: Int32) throws -> UInt16 {
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        address.sin_port = 0
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let bound = withUnsafeMutablePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { socketAddress in
+                bind(socketFD, socketAddress, length) == 0 && getsockname(socketFD, socketAddress, &length) == 0
+            }
+        }
+        guard bound else {
+            throw SetupError.socket("bind", errno)
+        }
+        return UInt16(bigEndian: address.sin_port)
+    }
+
+    private static func setNonBlocking(_ socketFD: Int32) throws {
+        let flags = fcntl(socketFD, F_GETFL)
+        guard flags >= 0, fcntl(socketFD, F_SETFL, flags | O_NONBLOCK) == 0 else {
+            throw SetupError.socket("fcntl", errno)
+        }
+    }
+
+    private func acceptPendingConnections() {
+        while true {
+            let connectionFD = accept(listenSocket, nil, nil)
+            guard connectionFD >= 0 else {
+                return
+            }
+            var noSigPipe: Int32 = 1
+            setsockopt(connectionFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+            // Accepted sockets inherit O_NONBLOCK from the listener on Darwin; the connection writes block.
+            let flags = fcntl(connectionFD, F_GETFL)
+            if flags >= 0 {
+                _ = fcntl(connectionFD, F_SETFL, flags & ~O_NONBLOCK)
+            }
+            lock.lock()
+            activeConnections += 1
+            lock.unlock()
+            LoopbackConnection(socketFD: connectionFD, server: self).start()
+        }
+    }
+
+    fileprivate func connectionClosed() {
         lock.lock()
         activeConnections = max(0, activeConnections - 1)
         lock.unlock()
     }
 
-    private func accept(_ connection: NWConnection) {
-        connectionOpened()
-        connection.stateUpdateHandler = { [weak self] state in
-            if case .cancelled = state {
-                self?.connectionClosed()
-            }
-        }
-        connection.start(queue: queue)
-        receive(on: connection, buffer: Data())
+    fileprivate func handle(_ request: RecordedRequest) -> Response {
+        lock.lock()
+        recorded.append(request)
+        let handler = self.handler
+        lock.unlock()
+        return handler(request)
     }
 
-    private func receive(on connection: NWConnection, buffer: Data) {
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
-            guard let self else {
-                return
-            }
-            var buffer = buffer
-            if let data {
-                buffer.append(data)
-            }
-            if let request = Self.parse(buffer) {
-                self.lock.lock()
-                self.recorded.append(request)
-                let handler = self.handler
-                self.lock.unlock()
-                self.send(handler(request), on: connection)
-                return
-            }
-            if isComplete || error != nil {
-                connection.cancel()
-                return
-            }
-            self.receive(on: connection, buffer: buffer)
-        }
-    }
-
-    private static func parse(_ buffer: Data) -> RecordedRequest? {
+    fileprivate static func parse(_ buffer: Data) -> RecordedRequest? {
         guard let headerEnd = buffer.range(of: Data("\r\n\r\n".utf8)),
               let head = String(data: buffer[buffer.startIndex..<headerEnd.lowerBound], encoding: .utf8) else {
             return nil
@@ -164,42 +226,87 @@ private final class LoopbackHTTPServer {
             body: Data(body.prefix(contentLength))
         )
     }
+}
 
-    /// Polls `condition` on `queue` without blocking the serial server queue.
+/// One accepted connection: reads a request, then writes the configured response on its own serial queue,
+/// so a slow or paused response never delays another connection.
+private final class LoopbackConnection {
+    private let socketFD: Int32
+    private let server: LoopbackHTTPServer
+    private let queue = DispatchQueue(label: "capgo.loopback-http.connection")
+    private var readSource: DispatchSourceRead?
+    private var buffer = Data()
+    private var answered = false
+    private var closed = false
+
+    init(socketFD: Int32, server: LoopbackHTTPServer) {
+        self.socketFD = socketFD
+        self.server = server
+    }
+
+    func start() {
+        let source = DispatchSource.makeReadSource(fileDescriptor: socketFD, queue: queue)
+        source.setEventHandler { [self] in
+            readAvailable()
+        }
+        readSource = source
+        source.resume()
+    }
+
+    private func readAvailable() {
+        var chunk = [UInt8](repeating: 0, count: 65536)
+        let count = read(socketFD, &chunk, chunk.count)
+        if count <= 0 {
+            // The peer closed the connection (or it failed); nothing more can be sent.
+            finish()
+            return
+        }
+        // One request per connection: bytes after it are ignored.
+        guard !answered else {
+            return
+        }
+        buffer.append(contentsOf: chunk[0..<count])
+        guard let request = LoopbackHTTPServer.parse(buffer) else {
+            return
+        }
+        answered = true
+        send(server.handle(request))
+    }
+
+    /// Polls `condition` on `queue` without blocking peer-close detection.
     private func waitThenContinue(
         condition: @escaping () -> Bool,
         deadline: Date,
-        on connection: NWConnection,
         then action: @escaping () -> Void
     ) {
-        if connection.state == .cancelled {
+        guard !closed else {
             return
         }
         if condition() || Date() >= deadline {
             action()
             return
         }
-        queue.asyncAfter(deadline: .now() + 0.01) { [weak self] in
-            self?.waitThenContinue(condition: condition, deadline: deadline, on: connection, then: action)
+        queue.asyncAfter(deadline: .now() + 0.01) { [self] in
+            waitThenContinue(condition: condition, deadline: deadline, then: action)
         }
     }
 
-    /// Sends an HTTP response, optionally streaming the body in delayed chunks.
-    private func send(_ response: Response, on connection: NWConnection) {
+    private func send(_ response: LoopbackHTTPServer.Response) {
         if let wait = response.waitBeforeResponse {
             let deadline = Date().addingTimeInterval(response.waitBeforeResponseTimeout)
-            waitThenContinue(condition: wait, deadline: deadline, on: connection) { [weak self] in
+            waitThenContinue(condition: wait, deadline: deadline) { [self] in
                 var readyResponse = response
                 readyResponse.waitBeforeResponse = nil
-                self?.send(readyResponse, on: connection)
+                send(readyResponse)
             }
             return
         }
         if response.dropConnection {
-            connection.cancel()
+            finish()
             return
         }
-        var head = "HTTP/1.1 \(response.status) Status\r\nContent-Length: \(response.body.count)\r\nConnection: close\r\n"
+        var head = "HTTP/1.1 \(response.status) Status\r\n"
+        head += "Content-Length: \(response.body.count)\r\nConnection: close\r\n"
         for (name, value) in response.headers {
             head += "\(name): \(value)\r\n"
         }
@@ -207,96 +314,92 @@ private final class LoopbackHTTPServer {
         let bodyData = response.truncateBodyAt.map { Data(response.body.prefix($0)) } ?? response.body
 
         if let chunkSize = response.chunkSize, chunkSize > 0, bodyData.count > chunkSize {
-            connection.send(content: Data(head.utf8), completion: .contentProcessed { [weak self] _ in
-                self?.sendChunks(
-                    of: bodyData, offset: 0, chunkSize: chunkSize, delay: response.chunkDelay,
-                    waitBeforeContinuingBody: response.waitBeforeContinuingBody,
-                    waitTimeout: response.waitBeforeContinuingBodyTimeout, on: connection
-                )
-            })
+            guard write(Data(head.utf8)) else {
+                finish()
+                return
+            }
+            sendChunks(of: bodyData, offset: 0, chunkSize: chunkSize, response: response)
             return
         }
-
         if response.truncateBodyAt != nil {
-            // Send headers and body in separate writes so a truncated body is a real mid-stream drop,
+            // Headers and body go out in separate writes so a truncated body is a real mid-stream drop,
             // not one atomic read containing a short body with Content-Length still outstanding.
-            let headerData = Data(head.utf8)
-            connection.send(content: headerData, isComplete: false, completion: .contentProcessed { error in
-                if error != nil {
-                    connection.cancel()
-                    return
-                }
-                connection.send(content: bodyData, isComplete: true, completion: .contentProcessed { _ in
-                    connection.cancel()
-                })
-            })
+            if write(Data(head.utf8)) {
+                _ = write(bodyData)
+            }
+            finish()
             return
         }
-
         var payload = Data(head.utf8)
         payload.append(bodyData)
-        connection.send(content: payload, completion: .contentProcessed { _ in
-            connection.cancel()
-        })
+        _ = write(payload)
+        finish()
     }
 
-    /// Recursively writes slices of `body` over `connection` separated by `delay`.
-    private func sendChunks(
-        of body: Data, offset: Int, chunkSize: Int, delay: TimeInterval,
-        waitBeforeContinuingBody: (() -> Bool)?, waitTimeout: TimeInterval, on connection: NWConnection
-    ) {
-        guard offset < body.count else {
-            connection.cancel()
+    /// Writes slices of `body` separated by the response's chunk delay, then closes the connection.
+    private func sendChunks(of body: Data, offset: Int, chunkSize: Int, response: LoopbackHTTPServer.Response) {
+        let end = min(offset + chunkSize, body.count)
+        guard write(body.subdata(in: offset..<end)), end < body.count else {
+            finish()
             return
         }
-        let end = min(offset + chunkSize, body.count)
-        let chunk = body.subdata(in: offset..<end)
-        connection.send(content: chunk, completion: .contentProcessed { [weak self] error in
-            guard let self, error == nil else {
-                connection.cancel()
-                return
-            }
-            if end < body.count {
-                self.scheduleNextChunk(
-                    of: body, offset: end, chunkSize: chunkSize, delay: delay,
-                    waitBeforeContinuingBody: waitBeforeContinuingBody, waitTimeout: waitTimeout,
-                    on: connection
-                )
-            } else {
-                connection.cancel()
-            }
-        })
-    }
-
-    private func scheduleNextChunk(
-        of body: Data, offset: Int, chunkSize: Int, delay: TimeInterval,
-        waitBeforeContinuingBody: (() -> Bool)?, waitTimeout: TimeInterval, on connection: NWConnection
-    ) {
-        self.queue.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self else {
-                connection.cancel()
-                return
-            }
-            if let wait = waitBeforeContinuingBody {
-                self.waitThenContinue(
-                    condition: wait,
-                    deadline: Date().addingTimeInterval(waitTimeout),
-                    on: connection
-                ) { [weak self] in
-                    self?.sendChunks(
-                        of: body, offset: offset, chunkSize: chunkSize, delay: delay,
-                        waitBeforeContinuingBody: waitBeforeContinuingBody, waitTimeout: waitTimeout,
-                        on: connection
-                    )
+        queue.asyncAfter(deadline: .now() + response.chunkDelay) { [self] in
+            if let wait = response.waitBeforeContinuingBody {
+                let deadline = Date().addingTimeInterval(response.waitBeforeContinuingBodyTimeout)
+                waitThenContinue(condition: wait, deadline: deadline) { [self] in
+                    sendChunks(of: body, offset: end, chunkSize: chunkSize, response: response)
                 }
             } else {
-                self.sendChunks(
-                    of: body, offset: offset, chunkSize: chunkSize, delay: delay,
-                    waitBeforeContinuingBody: waitBeforeContinuingBody, waitTimeout: waitTimeout,
-                    on: connection
-                )
+                sendChunks(of: body, offset: end, chunkSize: chunkSize, response: response)
             }
         }
+    }
+
+    /// Blocking write of all of `data`; false once the peer has gone away.
+    private func write(_ data: Data) -> Bool {
+        guard !closed else {
+            return false
+        }
+        return data.withUnsafeBytes { raw -> Bool in
+            guard var pointer = raw.baseAddress else {
+                return true
+            }
+            var remaining = raw.count
+            while remaining > 0 {
+                let written = Darwin.write(socketFD, pointer, remaining)
+                if written < 0 {
+                    if errno == EINTR {
+                        continue
+                    }
+                    return false
+                }
+                remaining -= written
+                pointer += written
+            }
+            return true
+        }
+    }
+
+    private func finish() {
+        guard !closed else {
+            return
+        }
+        closed = true
+        // Close the socket from the read source's cancel handler, so the source is gone before the descriptor
+        // number can be reused by another connection.
+        let socketFD = self.socketFD
+        let server = self.server
+        guard let source = readSource else {
+            close(socketFD)
+            server.connectionClosed()
+            return
+        }
+        readSource = nil
+        source.setCancelHandler {
+            close(socketFD)
+            server.connectionClosed()
+        }
+        source.cancel()
     }
 }
 
@@ -847,10 +950,10 @@ final class NetworkTransportTests: XCTestCase {
     }
 
     func testPerformRequestWrapsTransportErrors() throws {
-        let port = server.baseURL.port
-        server.stop()
-        server.drain(timeout: 0.5)
-        var request = URLRequest(url: try XCTUnwrap(URL(string: "http://127.0.0.1:\(port ?? 1)/closed")))
+        // A port that was never listening refuses the connection at once. Reusing the test server's port after
+        // stop() could still reach the listener while it shuts down, and that connection never gets a reply.
+        let port = try LoopbackHTTPServer.closedLoopbackPort()
+        var request = URLRequest(url: try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/closed")))
         request.timeoutInterval = 5
 
         let result = makeUpdater().performRequest(request, label: "test")
