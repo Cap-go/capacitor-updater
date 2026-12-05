@@ -355,7 +355,9 @@ final class PageTransitionEventGate<T> {
         final long now = clock.getAsLong();
         for (final Load load : loads.values()) {
             if (load.state == State.PENDING) {
-                load.deadlineNanos = Math.min(Math.max(load.deadlineNanos, now + load.timeoutNanos), load.pendingCapNanos);
+                // Offsets from now, so the comparisons hold across a nanoTime wrap.
+                final long remaining = Math.min(Math.max(load.deadlineNanos - now, load.timeoutNanos), load.pendingCapNanos - now);
+                load.deadlineNanos = now + remaining;
             }
         }
     }

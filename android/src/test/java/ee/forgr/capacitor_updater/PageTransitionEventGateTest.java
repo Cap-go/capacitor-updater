@@ -305,6 +305,8 @@ public class PageTransitionEventGateTest {
 
     @Test
     public void pendingDeadlinePausesWhileItsReloadWaitsBehindAnotherLoad() throws Exception {
+        // The clock only moves when the test moves it, so no pause of a thread can expire a deadline.
+        clock.freeze();
         final long first = gate.hold(LONG_MS);
         assertTrue(dispatch(first));
         final long queuedTimeoutMs = 1_000;
@@ -312,10 +314,9 @@ public class PageTransitionEventGateTest {
         // Its barrier parks on a dedicated thread behind the first load.
         final ParkedTask task = ParkedTask.start(gate, queued, deliver);
         // The first page starts well after the queued load's deadline from its hold (within its cap).
-        spinFor(queuedTimeoutMs + 500);
+        clock.advance(TimeUnit.MILLISECONDS.toNanos(queuedTimeoutMs + 500));
         pageStartsAndItsCleanupRuns();
         // The task woke on that page start; a deadline that kept running would end its load now.
-        spinFor(100);
         assertTrue("the queued load was still pending and could dispatch", dispatch(queued));
         pageStartsAndItsCleanupRuns();
         assertTrue("released by its own page start, not its deadline", task.result());
@@ -324,12 +325,14 @@ public class PageTransitionEventGateTest {
 
     @Test
     public void queuedTaskThatFirstWaitsAfterTheEarlierPageStartedStillGetsATimeout() throws Exception {
+        // The clock only moves when the test moves it, so no pause of a thread can expire a deadline.
+        clock.freeze();
         final long first = gate.hold(LONG_MS);
         assertTrue(dispatch(first));
         final long queuedTimeoutMs = 500;
         final long queued = gate.hold(queuedTimeoutMs);
         // No task waits yet: the queued barrier is still behind other plugin calls.
-        spinFor((3 * queuedTimeoutMs) / 2);
+        clock.advance(TimeUnit.MILLISECONDS.toNanos((3 * queuedTimeoutMs) / 2));
         pageStartsAndItsCleanupRuns();
         // Its barrier only runs now, past the deadline from its hold, and must not end its load.
         final ParkedTask task = ParkedTask.start(gate, queued, deliver);
@@ -360,6 +363,29 @@ public class PageTransitionEventGateTest {
             clocked.admitDispatch(queued, deliver)
         );
         assertFalse(clocked.isHolding());
+    }
+
+    @Test
+    public void refreshedDeadlineIsComparedAcrossAClockWrap() {
+        final long ms = TimeUnit.MILLISECONDS.toNanos(1);
+        // The queued hold starts 2.5 ms before nanoTime wraps: its cap wraps, its first deadline does not.
+        final long holdAt = Long.MAX_VALUE - (5 * ms) / 2;
+        final AtomicLong now = new AtomicLong(holdAt);
+        final PageTransitionEventGate<String> clocked = new PageTransitionEventGate<>(now::get);
+        final long first = clocked.hold(LONG_MS);
+        assertEquals(PageTransitionEventGate.Admission.HELD, clocked.admitDispatch(first, deliver));
+        clocked.navigationStarted(first);
+        final long queued = clocked.hold(1);
+        // The earlier page starts 0.5 ms in: the queued load gets one timeout from then, 1.5 ms in.
+        now.set(holdAt + ms / 2);
+        assertTrue(clocked.pageStarted());
+        clocked.cleanupDone(deliver);
+        now.set(holdAt + 2 * ms);
+        assertEquals(
+            "its refreshed deadline passed; it was not stretched to the wrapped cap",
+            PageTransitionEventGate.Admission.UNHELD,
+            clocked.admitDispatch(queued, deliver)
+        );
     }
 
     @Test
@@ -731,6 +757,12 @@ public class PageTransitionEventGateTest {
         synchronized void resume() {
             realAt = System.nanoTime();
             frozen = false;
+        }
+
+        /** Moves a frozen clock forward. */
+        synchronized void advance(final long nanos) {
+            assertTrue("only a frozen clock is moved by hand", frozen);
+            base += nanos;
         }
     }
 
