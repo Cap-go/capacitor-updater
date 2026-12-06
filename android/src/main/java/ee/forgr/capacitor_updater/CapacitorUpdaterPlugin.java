@@ -356,8 +356,12 @@ public class CapacitorUpdaterPlugin extends Plugin {
     // Orders a preview selection against a preview exit's check-and-finalize (see finishPreviewExit).
     // Lock hierarchy: always acquire previewSelectionLock BEFORE the plugin monitor (`this` / stageTrackedTransition).
     private final Object previewSelectionLock = new Object();
-    // Guarded by previewSelectionLock: ensures overlapping preview exits finalize a given preview session at most once.
+    // Guarded by previewSelectionLock: ensures overlapping preview exits finalize a given preview session at most once,
+    // while startPreviewSession() advances previewSessionGeneration so a new session can exit cleanly even without a
+    // new bundle selection (and without perturbing previewSelections).
+    private final AtomicLong previewSessionGeneration = new AtomicLong();
     private long lastFinalizedPreviewSelectionToken = -1L;
+    private long lastFinalizedPreviewSessionGeneration = -1L;
     // The newest reload whose dispatch failed before loadUrl (guarded by readyGuardLock): its page never
     // loads, so a failed stage that would restore its guard gives readiness to the live page instead.
     private long lastUndispatchedReload = 0L;
@@ -1882,14 +1886,21 @@ public class CapacitorUpdaterPlugin extends Plugin {
      * check and {@code finish} hold previewSelectionLock, so a preview selected meanwhile either keeps the
      * session (it was marked before the check) or is applied after the exit finalized.
      */
-    private boolean finishPreviewExit(final String stagedPath, final long previewSelectionsAtStart, final Runnable finish) {
+    private boolean finishPreviewExit(
+        final String stagedPath,
+        final long previewSelectionsAtStart,
+        final long previewSessionGenerationAtStart,
+        final Runnable finish
+    ) {
         synchronized (this.previewSelectionLock) {
             if (
                 this.previewSelections.get() != previewSelectionsAtStart ||
-                this.lastFinalizedPreviewSelectionToken == previewSelectionsAtStart
+                this.previewSessionGeneration.get() != previewSessionGenerationAtStart ||
+                (this.lastFinalizedPreviewSelectionToken == previewSelectionsAtStart &&
+                    this.lastFinalizedPreviewSessionGeneration == previewSessionGenerationAtStart)
             ) {
-                // A preview was selected after this exit began, or another overlapping exit already
-                // finalized this preview session: this exit finalizes nothing.
+                // A preview or new session was activated after this exit began, or another overlapping exit
+                // already finalized this preview session: this exit finalizes nothing.
                 return false;
             }
             this.adoptNewerLoadOfTheSameBundle(stagedPath, previewSelectionsAtStart);
@@ -1897,6 +1908,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 return false;
             }
             this.lastFinalizedPreviewSelectionToken = previewSelectionsAtStart;
+            this.lastFinalizedPreviewSessionGeneration = previewSessionGenerationAtStart;
             finish.run();
             return true;
         }
@@ -5922,7 +5934,13 @@ public class CapacitorUpdaterPlugin extends Plugin {
     }
 
     private void activatePreviewSessionState(final SharedPreferences.Editor targetEditor, final boolean ownsPendingFallback) {
-        this.activatePreviewSessionStateLocked(targetEditor, ownsPendingFallback);
+        synchronized (this.previewSelectionLock) {
+            // Advance previewSessionGeneration on every newly activated preview session so a session
+            // started via startPreviewSession() without an intervening bundle selection receives a fresh
+            // ownership token distinct from any finalized prior session without perturbing previewSelections.
+            this.previewSessionGeneration.incrementAndGet();
+            this.activatePreviewSessionStateLocked(targetEditor, ownsPendingFallback);
+        }
         this.syncShakeMenuLifecycle();
     }
 
@@ -6395,13 +6413,16 @@ public class CapacitorUpdaterPlugin extends Plugin {
         final long stagedSequence,
         final String stagedPath,
         final long previewSelectionsAtStart,
+        final long previewSessionGenerationAtStart,
         final Runnable finish
     ) {
         synchronized (this.previewSelectionLock) {
             synchronized (this) {
                 if (
                     this.previewSelections.get() != previewSelectionsAtStart ||
-                    this.lastFinalizedPreviewSelectionToken == previewSelectionsAtStart ||
+                    this.previewSessionGeneration.get() != previewSessionGenerationAtStart ||
+                    (this.lastFinalizedPreviewSelectionToken == previewSelectionsAtStart &&
+                        this.lastFinalizedPreviewSessionGeneration == previewSessionGenerationAtStart) ||
                     this.bundleStagingSequence != stagedSequence
                 ) {
                     return false;
@@ -6416,6 +6437,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     }
                 }
                 this.lastFinalizedPreviewSelectionToken = previewSelectionsAtStart;
+                this.lastFinalizedPreviewSessionGeneration = previewSessionGenerationAtStart;
                 finish.run();
                 return true;
             }
@@ -6426,6 +6448,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         final Long stagedSequence,
         final String stagedPath,
         final long previewSelectionsAtStart,
+        final long previewSessionGenerationAtStart,
         final Runnable runFinalizeOnce
     ) {
         if (stagedSequence == null) {
@@ -6438,7 +6461,14 @@ public class CapacitorUpdaterPlugin extends Plugin {
         this.attachTransitionLifecycleCallbacks(
             exitTransition,
             null,
-            () -> this.finishPreviewExitOnStageCommit(stagedSequence.longValue(), stagedPath, previewSelectionsAtStart, runFinalizeOnce),
+            () ->
+                this.finishPreviewExitOnStageCommit(
+                    stagedSequence.longValue(),
+                    stagedPath,
+                    previewSelectionsAtStart,
+                    previewSessionGenerationAtStart,
+                    runFinalizeOnce
+                ),
             null
         );
         return exitTransition;
@@ -6486,12 +6516,16 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
             final CapgoUpdater.ResetState previousState;
             final long previewSelectionsAtStart = this.previewSelections.get();
+            final long previewSessionGenerationAtStart = this.previewSessionGeneration.get();
             final String[] stagedPathOut = new String[1];
             final Long stagedSequence;
             synchronized (this.previewSelectionLock) {
-                if (this.previewSelections.get() != previewSelectionsAtStart) {
-                    // A preview selected after this exit began owns the bundle and the session, and its own
-                    // reload ends the transition loader: this exit leaves nothing.
+                if (
+                    this.previewSelections.get() != previewSelectionsAtStart ||
+                    this.previewSessionGeneration.get() != previewSessionGenerationAtStart
+                ) {
+                    // A preview or new session activated after this exit began owns the bundle and the session,
+                    // and its own reload ends the transition loader: this exit leaves nothing.
                     logger.info("A preview was selected while leaving the preview session; keeping it");
                     didReload = true;
                     return true;
@@ -6528,12 +6562,18 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 stagedSequence,
                 stagedPath,
                 previewSelectionsAtStart,
+                previewSessionGenerationAtStart,
                 runFinalizeOnce
             );
 
             if (!this.reloadWithoutWaitingForAppReadyForUntrackedStage(stagedSequence)) {
                 if (this.lastReloadWasSuperseded()) {
-                    final boolean adopted = this.finishPreviewExit(stagedPath, previewSelectionsAtStart, runFinalizeOnce);
+                    final boolean adopted = this.finishPreviewExit(
+                        stagedPath,
+                        previewSelectionsAtStart,
+                        previewSessionGenerationAtStart,
+                        runFinalizeOnce
+                    );
                     if (adopted) {
                         this.clearPendingUntrackedRollback(stagedSequence);
                     } else {
@@ -6555,7 +6595,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             }
             // Unless a newer request loaded another bundle or selected a preview: then leave its preview and
             // session state as they are.
-            this.finishPreviewExit(stagedPath, previewSelectionsAtStart, runFinalizeOnce);
+            this.finishPreviewExit(stagedPath, previewSelectionsAtStart, previewSessionGenerationAtStart, runFinalizeOnce);
             this.clearPendingUntrackedRollback(stagedSequence);
             didReload = true;
             return true;
@@ -6645,11 +6685,15 @@ public class CapacitorUpdaterPlugin extends Plugin {
         final CapgoUpdater.ResetState previousState;
         final String previousBundleName;
         final long previewSelectionsAtStart = this.previewSelections.get();
+        final long previewSessionGenerationAtStart = this.previewSessionGeneration.get();
         final String[] stagedPathOut = new String[1];
         final Long stagedSequence;
         synchronized (this.previewSelectionLock) {
-            if (this.previewSelections.get() != previewSelectionsAtStart) {
-                // A preview selected after this exit began owns the bundle and the session: no reset to run.
+            if (
+                this.previewSelections.get() != previewSelectionsAtStart ||
+                this.previewSessionGeneration.get() != previewSessionGenerationAtStart
+            ) {
+                // A preview or new session activated after this exit began owns the bundle and the session: no reset to run.
                 logger.info("A preview was selected while resetting to the preview fallback; keeping it");
                 return true;
             }
@@ -6688,18 +6732,24 @@ public class CapacitorUpdaterPlugin extends Plugin {
             stagedSequence,
             stagedPath,
             previewSelectionsAtStart,
+            previewSessionGenerationAtStart,
             runFinalizeOnce
         );
         if (stagedSequence != null && this.reloadWithoutWaitingForAppReadyForUntrackedStage(stagedSequence)) {
             // Unless a newer request loaded another bundle or selected a preview: then no reset to
             // finalize and no session to end. The session ends under the same lock as the check.
-            this.finishPreviewExit(stagedPath, previewSelectionsAtStart, runFinalizeOnce);
+            this.finishPreviewExit(stagedPath, previewSelectionsAtStart, previewSessionGenerationAtStart, runFinalizeOnce);
             this.clearPendingUntrackedRollback(stagedSequence);
             return true;
         }
         if (stagedSequence != null) {
             if (this.lastReloadWasSuperseded()) {
-                final boolean adopted = this.finishPreviewExit(stagedPath, previewSelectionsAtStart, runFinalizeOnce);
+                final boolean adopted = this.finishPreviewExit(
+                    stagedPath,
+                    previewSelectionsAtStart,
+                    previewSessionGenerationAtStart,
+                    runFinalizeOnce
+                );
                 if (adopted) {
                     this.clearPendingUntrackedRollback(stagedSequence);
                 } else {

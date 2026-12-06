@@ -7344,7 +7344,9 @@ public class AndroidPluginHardeningTest {
             final CountDownLatch releaseFg2 = new CountDownLatch(1);
             final CountDownLatch fg2DispatchDone = new CountDownLatch(1);
             final CountDownLatch fg2Done = new CountDownLatch(1);
+            final AtomicBoolean fg2ReloadResult = new AtomicBoolean(false);
             final java.util.concurrent.atomic.AtomicInteger postCount2 = new java.util.concurrent.atomic.AtomicInteger(0);
+            org.mockito.Mockito.clearInvocations(webView);
             when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
                 final Runnable r = inv.getArgument(0);
                 if (postCount2.incrementAndGet() == 1) {
@@ -7355,7 +7357,7 @@ public class AndroidPluginHardeningTest {
                         ) {
                             tl.when(Looper::getMainLooper).thenReturn(mainLooper);
                             tl.when(Looper::myLooper).thenReturn(null);
-                            plugin._reload();
+                            fg2ReloadResult.set(plugin._reload());
                         } finally {
                             fg2Done.countDown();
                         }
@@ -7394,6 +7396,11 @@ public class AndroidPluginHardeningTest {
             selections.incrementAndGet();
             releaseFg2.countDown();
             assertTrue(fg2DispatchDone.await(5, TimeUnit.SECONDS));
+            assertEquals("Replacement reload must host fallback path versions/live-l", "versions/live-l", store.get("serverBasePath"));
+            final Object livePage2 = getField(plugin, "liveReadyPage");
+            assertNotNull("Replacement reload must publish liveReadyPage before readiness", livePage2);
+            assertEquals("versions/live-l", getField(livePage2, "bundlePath"));
+            verify(webView, atLeastOnce()).loadUrl(anyString());
             final int readyGen2 = ((Number) getField(plugin, "readyGeneration")).intValue();
             final PluginCall readyCall2 = mock(PluginCall.class);
             final JSObject readyData2 = new JSObject();
@@ -7401,64 +7408,18 @@ public class AndroidPluginHardeningTest {
             when(readyCall2.getData()).thenReturn(readyData2);
             plugin.notifyAppReady(readyCall2);
             assertTrue(fg2Done.await(5, TimeUnit.SECONDS));
+            assertTrue("Replacement foreground _reload() must commit and return true", fg2ReloadResult.get());
+            verify(readyCall2).resolve(any(JSObject.class));
+            assertNull("activeStagedTransition must clear once replacement reload commits", getField(plugin, "activeStagedTransition"));
             assertFalse("Handed-off exit callback must NOT run after newer preview selection", handedOffExitRanAfterNewerSelection.get());
             assertEquals(Boolean.TRUE, plugin.previewSessionEnabled);
 
-            // Verify overlapping exits for the same session token finalize at most once, AND a newer staging
-            // sequence blocks stale exit side effects.
-            final Method finishExitOnCommit = CapacitorUpdaterPlugin.class.getDeclaredMethod(
-                "finishPreviewExitOnStageCommit",
-                long.class,
-                String.class,
-                long.class,
-                Runnable.class
-            );
-            finishExitOnCommit.setAccessible(true);
-            final long currentSeq = ((Number) getField(plugin, "bundleStagingSequence")).longValue();
-            final long currentSelToken = selections.get();
-            final java.util.concurrent.atomic.AtomicInteger sessionFinalizeCount = new java.util.concurrent.atomic.AtomicInteger(0);
-            // Stale staging sequence (e.g., newer native reset() staged after notifyAppReady released monitor) is rejected.
-            assertEquals(
-                Boolean.FALSE,
-                finishExitOnCommit.invoke(
-                    plugin,
-                    currentSeq - 1L,
-                    "versions/live-l",
-                    currentSelToken,
-                    (Runnable) sessionFinalizeCount::incrementAndGet
-                )
-            );
-            assertEquals(0, sessionFinalizeCount.get());
-            // First valid exit for currentSelToken succeeds; second overlapping exit for the SAME token is ignored.
-            assertEquals(
-                Boolean.TRUE,
-                finishExitOnCommit.invoke(
-                    plugin,
-                    currentSeq,
-                    "versions/live-l",
-                    currentSelToken,
-                    (Runnable) sessionFinalizeCount::incrementAndGet
-                )
-            );
-            assertEquals(
-                Boolean.FALSE,
-                finishExitOnCommit.invoke(
-                    plugin,
-                    currentSeq,
-                    "versions/live-l",
-                    currentSelToken,
-                    (Runnable) sessionFinalizeCount::incrementAndGet
-                )
-            );
-            assertEquals("Overlapping exits for one preview session must finalize only once", 1, sessionFinalizeCount.get());
-
-            // Part 3 (PRRT_kwDOGRP_2c7AN57u + PRRT_kwDOGRP_2c7AN57x + PRRT_kwDOGRP_2c7AN57o):
-            // Arm pending wait A via armPendingNotifyAppReadyWait() before notifyAppReady(), arm replacement wait B
-            // inside commitAction, verify commitAction runs WITHOUT holding the plugin monitor, verify B remains
-            // pending with unchanged acknowledgment state, AND verify control without replacement releases A.
-            final java.util.concurrent.Phaser phaser = (java.util.concurrent.Phaser) getField(plugin, "semaphoreReady");
-            final Method armPendingWait = CapacitorUpdaterPlugin.class.getDeclaredMethod("armPendingNotifyAppReadyWait");
-            armPendingWait.setAccessible(true);
+            // Verify through the REAL registered exit callback (attachPreviewExitFinalization):
+            // (1) Advancing bundleStagingSequence after the callback is taken for commit but before it runs
+            //     rejects stale exit side effects even when previewSelections and displayed path are unchanged.
+            // (2) Overlapping exits for the same session finalize at most once.
+            // (3) Starting a new preview session via activatePreviewSessionState (startPreviewSession) renews
+            //     previewSelections so exiting the new session is NOT suppressed by the prior finalized token.
             final Class<?> stagedClass = Class.forName("ee.forgr.capacitor_updater.CapacitorUpdaterPlugin$StagedTransition");
             final Method stageTracked = CapacitorUpdaterPlugin.class.getDeclaredMethod(
                 "stageTrackedTransition",
@@ -7466,6 +7427,104 @@ public class AndroidPluginHardeningTest {
                 java.util.function.BooleanSupplier.class
             );
             stageTracked.setAccessible(true);
+            final Method attachPreviewExit = CapacitorUpdaterPlugin.class.getDeclaredMethod(
+                "attachPreviewExitFinalization",
+                Long.class,
+                String.class,
+                long.class,
+                long.class,
+                Runnable.class
+            );
+            attachPreviewExit.setAccessible(true);
+            final Method activateSession = CapacitorUpdaterPlugin.class.getDeclaredMethod(
+                "activatePreviewSessionState",
+                SharedPreferences.Editor.class,
+                boolean.class
+            );
+            activateSession.setAccessible(true);
+            final java.util.concurrent.atomic.AtomicLong sessionGenerations = (java.util.concurrent.atomic.AtomicLong) getField(
+                plugin,
+                "previewSessionGeneration"
+            );
+
+            final java.util.concurrent.atomic.AtomicInteger sessionFinalizeCount = new java.util.concurrent.atomic.AtomicInteger(0);
+            final long currentSelToken = selections.get();
+            final long currentSessionGen = sessionGenerations.get();
+            final Object staleStage = stageTracked.invoke(plugin, false, (java.util.function.BooleanSupplier) () -> true);
+            assertNotNull(staleStage);
+            final long exitSeq = ((Number) getField(plugin, "bundleStagingSequence")).longValue();
+            final Object attachedStale = attachPreviewExit.invoke(
+                plugin,
+                Long.valueOf(exitSeq),
+                "versions/live-l",
+                currentSelToken,
+                currentSessionGen,
+                (Runnable) sessionFinalizeCount::incrementAndGet
+            );
+            assertNotNull(attachedStale);
+            final Runnable staleRegisteredCallback = (Runnable) getField(attachedStale, "onCommitSideEffects");
+            assertNotNull("attachPreviewExitFinalization must register onCommitSideEffects", staleRegisteredCallback);
+            // Advance bundleStagingSequence (simulating a newer stage taking ownership before callback executes)
+            // while keeping previewSelections, previewSessionGeneration, and displayed path versions/live-l unchanged.
+            stageTracked.invoke(plugin, false, (java.util.function.BooleanSupplier) () -> true);
+            staleRegisteredCallback.run();
+            assertEquals("Registered exit callback must reject a stale staging sequence", 0, sessionFinalizeCount.get());
+
+            // First valid exit for (currentSelToken, currentSessionGen) succeeds; second overlapping exit is ignored.
+            final long activeSeq = ((Number) getField(plugin, "bundleStagingSequence")).longValue();
+            final Object attachedFirst = attachPreviewExit.invoke(
+                plugin,
+                Long.valueOf(activeSeq),
+                "versions/live-l",
+                currentSelToken,
+                currentSessionGen,
+                (Runnable) sessionFinalizeCount::incrementAndGet
+            );
+            final Runnable firstExitCallback = (Runnable) getField(attachedFirst, "onCommitSideEffects");
+            final Object attachedOverlap = attachPreviewExit.invoke(
+                plugin,
+                Long.valueOf(activeSeq),
+                "versions/live-l",
+                currentSelToken,
+                currentSessionGen,
+                (Runnable) sessionFinalizeCount::incrementAndGet
+            );
+            final Runnable overlappingExitCallback = (Runnable) getField(attachedOverlap, "onCommitSideEffects");
+            firstExitCallback.run();
+            overlappingExitCallback.run();
+            assertEquals("Overlapping exits for one preview session must finalize only once", 1, sessionFinalizeCount.get());
+
+            // Starting a new preview session (startPreviewSession -> activatePreviewSessionState) without any
+            // intervening bundle selection must advance previewSessionGeneration (keeping previewSelections intact)
+            // so the new session's exit finalizes cleanly while duplicate exits remain suppressed.
+            activateSession.invoke(plugin, null, false);
+            assertEquals("startPreviewSession must not perturb previewSelections", currentSelToken, selections.get());
+            final long renewedSessionGen = sessionGenerations.get();
+            assertNotEquals("New preview session must receive a fresh session generation", currentSessionGen, renewedSessionGen);
+            final Object attachedRenewed = attachPreviewExit.invoke(
+                plugin,
+                Long.valueOf(activeSeq),
+                "versions/live-l",
+                currentSelToken,
+                renewedSessionGen,
+                (Runnable) sessionFinalizeCount::incrementAndGet
+            );
+            final Runnable renewedExitCallback = (Runnable) getField(attachedRenewed, "onCommitSideEffects");
+            renewedExitCallback.run();
+            assertEquals("Exit of a newly started preview session must finalize cleanly", 2, sessionFinalizeCount.get());
+            // A duplicate exit of that renewed session is still deduplicated.
+            renewedExitCallback.run();
+            assertEquals("Duplicate exit of renewed session must still be suppressed", 2, sessionFinalizeCount.get());
+            setField(plugin, "activeStagedTransition", null);
+
+            // Part 3 (PRRT_kwDOGRP_2c7AN57u + PRRT_kwDOGRP_2c7AN57x + PRRT_kwDOGRP_2c7AN57o + PRRT_kwDOGRP_2c7AONXE):
+            // Arm pending wait A via armPendingNotifyAppReadyWait() before notifyAppReady(), arm replacement wait B
+            // inside commitAction, verify commitAction runs WITHOUT holding the plugin monitor AND AFTER phase A
+            // is acknowledged and released, verify B remains pending with unchanged acknowledgment state, AND
+            // verify control without replacement releases A.
+            final java.util.concurrent.Phaser phaser = (java.util.concurrent.Phaser) getField(plugin, "semaphoreReady");
+            final Method armPendingWait = CapacitorUpdaterPlugin.class.getDeclaredMethod("armPendingNotifyAppReadyWait");
+            armPendingWait.setAccessible(true);
             final Method attachCallbacks = CapacitorUpdaterPlugin.class.getDeclaredMethod(
                 "attachTransitionLifecycleCallbacks",
                 stagedClass,
@@ -7487,7 +7546,8 @@ public class AndroidPluginHardeningTest {
             assertEquals("Control notifyAppReady() must release pending wait A", 0, phaser.getRegisteredParties());
             assertEquals(controlPhaseA, ((Integer) getField(plugin, "acknowledgedReadyPhase")).intValue());
 
-            // 3b. Replacement: arm wait A, then inside commitAction assert !Thread.holdsLock(plugin) and arm wait B.
+            // 3b. Replacement: arm wait A, then inside commitAction assert !Thread.holdsLock(plugin), assert A is
+            // already acknowledged and released (phase advanced, 0 registered parties), and arm wait B.
             final Object stage = stageTracked.invoke(plugin, false, (java.util.function.BooleanSupplier) () -> true);
             setField(stage, "dispatched", true);
             setField(stage, "navigationCommitted", true);
@@ -7495,6 +7555,9 @@ public class AndroidPluginHardeningTest {
             setField(plugin, "liveReadyPage", null);
             final int phaseA = ((Integer) armPendingWait.invoke(plugin)).intValue();
             final java.util.concurrent.atomic.AtomicInteger phaseBRef = new java.util.concurrent.atomic.AtomicInteger(-1);
+            final java.util.concurrent.atomic.AtomicInteger ackPhaseBeforeArm = new java.util.concurrent.atomic.AtomicInteger(-1);
+            final java.util.concurrent.atomic.AtomicInteger phaserPhaseBeforeArm = new java.util.concurrent.atomic.AtomicInteger(-1);
+            final java.util.concurrent.atomic.AtomicInteger partiesBeforeArm = new java.util.concurrent.atomic.AtomicInteger(-1);
             final AtomicBoolean callbackHeldMonitor = new AtomicBoolean(true);
             attachCallbacks.invoke(
                 plugin,
@@ -7503,6 +7566,9 @@ public class AndroidPluginHardeningTest {
                 (Runnable) () -> {
                     callbackHeldMonitor.set(Thread.holdsLock(plugin));
                     try {
+                        ackPhaseBeforeArm.set(((Integer) getField(plugin, "acknowledgedReadyPhase")).intValue());
+                        phaserPhaseBeforeArm.set(phaser.getPhase());
+                        partiesBeforeArm.set(phaser.getRegisteredParties());
                         phaseBRef.set(((Integer) armPendingWait.invoke(plugin)).intValue());
                     } catch (Exception e) {
                         throw new RuntimeException(e);
@@ -7514,6 +7580,9 @@ public class AndroidPluginHardeningTest {
             when(untaggedReady.getData()).thenReturn(new JSObject());
             plugin.notifyAppReady(untaggedReady);
             assertFalse("commitAction must run outside synchronized (plugin)", callbackHeldMonitor.get());
+            assertEquals("Phase A must already be acknowledged before commitAction arms B", phaseA, ackPhaseBeforeArm.get());
+            assertNotEquals("Phaser must advance past phase A before commitAction arms B", phaseA, phaserPhaseBeforeArm.get());
+            assertEquals("Phase A must have 0 registered parties before commitAction arms B", 0, partiesBeforeArm.get());
             assertTrue("commitAction must have armed replacement wait B", phaseBRef.get() >= 0);
             assertNotEquals("Replacement wait B must have a distinct phase from A", phaseA, phaseBRef.get());
             assertEquals("Replacement wait B must remain registered/pending", 1, phaser.getRegisteredParties());
