@@ -283,8 +283,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
         final int phase;
         final StagedTransition stagedTransition;
+        final CountDownLatch sideEffectsDone = new CountDownLatch(1);
         volatile int expectedGeneration = -1;
         volatile boolean notified;
+        volatile boolean hasSideEffects;
         volatile boolean retired;
         volatile boolean retiredByDifferentStage;
 
@@ -354,6 +356,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
     // Orders a preview selection against a preview exit's check-and-finalize (see finishPreviewExit).
     // Lock hierarchy: always acquire previewSelectionLock BEFORE the plugin monitor (`this` / stageTrackedTransition).
     private final Object previewSelectionLock = new Object();
+    // Guarded by previewSelectionLock: ensures overlapping preview exits finalize a given preview session at most once.
+    private long lastFinalizedPreviewSelectionToken = -1L;
     // The newest reload whose dispatch failed before loadUrl (guarded by readyGuardLock): its page never
     // loads, so a failed stage that would restore its guard gives readiness to the live page instead.
     private long lastUndispatchedReload = 0L;
@@ -1880,15 +1884,19 @@ public class CapacitorUpdaterPlugin extends Plugin {
      */
     private boolean finishPreviewExit(final String stagedPath, final long previewSelectionsAtStart, final Runnable finish) {
         synchronized (this.previewSelectionLock) {
-            if (this.previewSelections.get() != previewSelectionsAtStart) {
-                // A preview was selected after this exit began, whether or not its reload was
-                // superseded: that selection owns the session now, so this exit finalizes nothing.
+            if (
+                this.previewSelections.get() != previewSelectionsAtStart ||
+                this.lastFinalizedPreviewSelectionToken == previewSelectionsAtStart
+            ) {
+                // A preview was selected after this exit began, or another overlapping exit already
+                // finalized this preview session: this exit finalizes nothing.
                 return false;
             }
             this.adoptNewerLoadOfTheSameBundle(stagedPath, previewSelectionsAtStart);
             if (this.lastReloadWasSuperseded()) {
                 return false;
             }
+            this.lastFinalizedPreviewSelectionToken = previewSelectionsAtStart;
             finish.run();
             return true;
         }
@@ -5003,14 +5011,45 @@ public class CapacitorUpdaterPlugin extends Plugin {
                         if (this.pendingRecoveryReadinessCheckSequence == capturedStagingSequence) {
                             this.pendingRecoveryReadinessCheckSequence = -1L;
                         }
+                        boolean stillLastUserDispatch = true;
                         if (
                             !isRecoveryDispatch &&
                             activeReadyWait == null &&
                             capturedStageOwner != null &&
                             this.transitionStillOwnsCurrentStageLocked(capturedStageOwner)
                         ) {
-                            capturedStageOwner.failed = false;
-                            stageCommitAction = this.consumeTransitionOnCommitLocked(capturedStageOwner);
+                            synchronized (this.readyGuardLock) {
+                                stillLastUserDispatch =
+                                    capturedStageOwner.lastUserDispatchedGeneration < 0 ||
+                                    capturedStageOwner.lastUserDispatchedGeneration == generation;
+                            }
+                            if (stillLastUserDispatch) {
+                                capturedStageOwner.failed = false;
+                                stageCommitAction = this.consumeTransitionOnCommitLocked(capturedStageOwner);
+                            }
+                        }
+                        if (
+                            !stillLastUserDispatch &&
+                            this.inFlightDispatchesForSequence == 0 &&
+                            activeReadyWait == null &&
+                            expectedWaitClearEpoch == null
+                        ) {
+                            synchronized (this.bundleDispatchLock) {
+                                final StagedTransition active = this.activeStagedTransition;
+                                synchronized (this.readyGuardLock) {
+                                    final boolean matchesOwner =
+                                        active != null && (active == capturedStageOwner || active.token == capturedStagingSequence);
+                                    if (
+                                        matchesOwner &&
+                                        active.failed &&
+                                        !active.committed &&
+                                        !this.hasActiveSameStageReloadLocked(active) &&
+                                        this.isExpiredRollbackMatchingLastUserDispatchLocked(active)
+                                    ) {
+                                        transitionToRollback = active;
+                                    }
+                                }
+                            }
                         }
                     } else if (
                         !isRecoveryDispatch &&
@@ -5332,6 +5371,13 @@ public class CapacitorUpdaterPlugin extends Plugin {
             // Retirement and timeout cleanup can advance a phase too. Only the page's
             // notifyAppReady acknowledgement makes this installation successful.
             final boolean advanced = this.semaphoreWait(readyWait.phase, waitTimeMs, true);
+            if (advanced && readyWait.notified && readyWait.hasSideEffects) {
+                try {
+                    readyWait.sideEffectsDone.await(waitTimeMs, TimeUnit.MILLISECONDS);
+                } catch (final InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
             if (advanced && !readyWait.notified) {
                 this.reloadSupersededByPageReplacement.set(true);
                 this.reloadRetiredByDifferentStage.set(readyWait.retiredByDifferentStage);
@@ -6345,22 +6391,34 @@ public class CapacitorUpdaterPlugin extends Plugin {
         return true;
     }
 
-    private boolean finishPreviewExitOnStageCommit(final String stagedPath, final long previewSelectionsAtStart, final Runnable finish) {
+    private boolean finishPreviewExitOnStageCommit(
+        final long stagedSequence,
+        final String stagedPath,
+        final long previewSelectionsAtStart,
+        final Runnable finish
+    ) {
         synchronized (this.previewSelectionLock) {
-            if (this.previewSelections.get() != previewSelectionsAtStart) {
-                return false;
-            }
-            if (stagedPath != null) {
-                final ReadyPageState livePage;
-                synchronized (this.readyGuardLock) {
-                    livePage = this.liveReadyPage;
-                }
-                if (livePage != null && !stagedPath.equals(livePage.bundlePath)) {
+            synchronized (this) {
+                if (
+                    this.previewSelections.get() != previewSelectionsAtStart ||
+                    this.lastFinalizedPreviewSelectionToken == previewSelectionsAtStart ||
+                    this.bundleStagingSequence != stagedSequence
+                ) {
                     return false;
                 }
+                if (stagedPath != null) {
+                    final ReadyPageState livePage;
+                    synchronized (this.readyGuardLock) {
+                        livePage = this.liveReadyPage;
+                    }
+                    if (livePage != null && !stagedPath.equals(livePage.bundlePath)) {
+                        return false;
+                    }
+                }
+                this.lastFinalizedPreviewSelectionToken = previewSelectionsAtStart;
+                finish.run();
+                return true;
             }
-            finish.run();
-            return true;
         }
     }
 
@@ -6380,7 +6438,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         this.attachTransitionLifecycleCallbacks(
             exitTransition,
             null,
-            () -> this.finishPreviewExitOnStageCommit(stagedPath, previewSelectionsAtStart, runFinalizeOnce),
+            () -> this.finishPreviewExitOnStageCommit(stagedSequence.longValue(), stagedPath, previewSelectionsAtStart, runFinalizeOnce),
             null
         );
         return exitTransition;
@@ -6448,7 +6506,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                         },
                         previousState,
                         false,
-                        previewFallbackBundle.isBuiltin(),
+                        true,
                         false
                     );
                 }
@@ -6607,7 +6665,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     },
                     previousState,
                     false,
-                    fallback.isBuiltin(),
+                    true,
                     false
                 );
             }
@@ -8997,7 +9055,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         try {
             final BundleInfo bundle;
             final Runnable commitAction;
-            final int capturedSemaphorePhase;
+            final ReloadReadyWait acknowledgedWait;
             final boolean hasGeneration;
             final int acceptedGeneration;
             synchronized (this) {
@@ -9039,35 +9097,49 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     // that fails before loading retires its own wait.
                     logger.info("notifyAppReady from a page that does not show the selected bundle " + bundle.getId() + "; not marking it");
                     commitAction = null;
-                    capturedSemaphorePhase = -1;
+                    acknowledgedWait = null;
                 } else {
                     this.implementation.setSuccess(bundle, this.autoDeletePrevious);
                     commitAction = this.commitActiveStagedTransitionOnReadyLocked(guardWasArmed, hasGeneration, acceptedGeneration);
                     this.reportAppLaunchReady(bundle);
                     logger.info("Current bundle loaded successfully. ['notifyAppReady()' was called] " + bundle);
-                    // Capture the semaphore phase while holding the plugin monitor so releasing the monitor
-                    // for side effects cannot accidentally acknowledge or release a newer reload's wait.
-                    capturedSemaphorePhase = this.semaphoreReady.getRegisteredParties() > 0 ? this.semaphoreReady.getPhase() : -1;
-                }
-            }
-            // Run staged-transition side effects outside synchronized (this) so preview-exit finalization
-            // can acquire previewSelectionLock without violating previewSelectionLock -> this lock order,
-            // and before releasing semaphoreReady so waiting reloads observe finalized session state.
-            if (commitAction != null) {
-                commitAction.run();
-            }
-            if (capturedSemaphorePhase >= 0) {
-                synchronized (this) {
-                    if (this.semaphoreReady.getRegisteredParties() > 0 && this.semaphoreReady.getPhase() == capturedSemaphorePhase) {
+                    // Record readiness acceptance and release semaphoreReady inside this locked section so
+                    // an already-acknowledged reload cannot time out while side effects run, and a delayed
+                    // callback cannot release a newer wait phase.
+                    ReloadReadyWait waitWithSideEffects = null;
+                    if (this.semaphoreReady.getRegisteredParties() > 0) {
+                        final int phase = this.semaphoreReady.getPhase();
+                        final ReloadReadyWait currentWait = this.reloadReadyWaits.get(phase);
+                        if (
+                            commitAction != null &&
+                            currentWait != null &&
+                            currentWait.expectedGeneration >= 0 &&
+                            (!hasGeneration || acceptedGeneration == currentWait.expectedGeneration)
+                        ) {
+                            currentWait.hasSideEffects = true;
+                            waitWithSideEffects = currentWait;
+                        }
                         // The phase semaphoreDown releases below: its completions name this page's bundle.
-                        this.acknowledgedReadyPhase = capturedSemaphorePhase;
+                        this.acknowledgedReadyPhase = phase;
                         // Read back after setSuccess: the bundle as committed (SUCCESS), kept by its id even
                         // if another bundle is selected before a completion emits it.
                         final BundleInfo committed = this.implementation.getBundleInfo(bundle.getId());
                         this.acknowledgedReadyBundle = committed != null ? committed : bundle;
-                        logger.info("semaphoreReady countDown");
-                        this.semaphoreDown(hasGeneration, acceptedGeneration);
-                        logger.info("semaphoreReady countDown done");
+                    }
+                    acknowledgedWait = waitWithSideEffects;
+                    logger.info("semaphoreReady countDown");
+                    this.semaphoreDown(hasGeneration, acceptedGeneration);
+                    logger.info("semaphoreReady countDown done");
+                }
+            }
+            // Run staged-transition side effects outside synchronized (this) so preview-exit finalization
+            // can acquire previewSelectionLock without violating previewSelectionLock -> this lock order.
+            if (commitAction != null) {
+                try {
+                    commitAction.run();
+                } finally {
+                    if (acknowledgedWait != null) {
+                        acknowledgedWait.sideEffectsDone.countDown();
                     }
                 }
             }
