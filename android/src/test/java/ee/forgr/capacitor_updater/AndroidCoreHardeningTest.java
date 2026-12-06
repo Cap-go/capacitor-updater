@@ -1345,7 +1345,18 @@ public class AndroidCoreHardeningTest {
             BundleStatus.ERROR,
             updater.getBundleInfo("nextAtom02").getStatus()
         );
-        verify(updater, times(1)).notifyListeners(org.mockito.ArgumentMatchers.eq("setNext"), org.mockito.ArgumentMatchers.anyMap());
+
+        // 4. Unregistered bundle directory (has index.html, no metadata row): setNextBundle must persist PENDING metadata.
+        File bundleD = new File(new File(docs, "versions"), "nextAtom04");
+        assertTrue(bundleD.mkdirs());
+        Files.writeString(new File(bundleD, "index.html").toPath(), "<html>d</html>");
+        assertFalse(backing.containsKey("nextAtom04_info"));
+        assertTrue(updater.setNextBundle("nextAtom04"));
+        assertEquals("nextAtom04", updater.getNextBundle().getId());
+        assertTrue("Queueing unregistered bundle must persist metadata row", backing.containsKey("nextAtom04_info"));
+        assertEquals(BundleStatus.PENDING, updater.getBundleInfo("nextAtom04").getStatus());
+
+        verify(updater, times(2)).notifyListeners(org.mockito.ArgumentMatchers.eq("setNext"), org.mockito.ArgumentMatchers.anyMap());
         updater.shutdown(false);
     }
 

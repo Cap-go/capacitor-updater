@@ -6834,68 +6834,84 @@ public class CapgoUpdater {
             }
             final boolean hadPreviousNext = this.prefs != null && this.prefs.contains(NEXT_VERSION);
             final String previousNext = hadPreviousNext ? this.prefs.getString(NEXT_VERSION, null) : null;
-            String writtenInfoKey = null;
-            String writtenInfoValue = null;
-            boolean hadPreviousInfo = false;
-            String previousInfo = null;
             if (next == null) {
                 prefsEditor.remove(NEXT_VERSION);
-            } else {
-                final BundleInfo newBundle = this.getBundleInfo(next);
-                if (!newBundle.isBuiltin() && (!this.bundleExists(next) || this.hasUnpublishedDownloadFinalizationUnderNextLock(next))) {
+                if (!prefsEditor.commit()) {
+                    logger.error("Failed to commit next bundle preference");
+                    final SharedPreferences.Editor rollbackEditor = this.editPrefs();
+                    if (rollbackEditor != null) {
+                        if (hadPreviousNext && previousNext != null) {
+                            rollbackEditor.putString(NEXT_VERSION, previousNext);
+                        } else {
+                            rollbackEditor.remove(NEXT_VERSION);
+                        }
+                        rollbackEditor.commit();
+                    }
                     return false;
                 }
-                if (next.equals(this.getCurrentBundleId()) && BundleStatus.SUCCESS == newBundle.getStatus()) {
-                    logger.info("Bundle " + next + " is already the current successful bundle. Skip next().");
-                    return true;
+            } else {
+                if (!BundleInfo.ID_BUILTIN.equals(next) && this.hasUnpublishedDownloadFinalizationUnderNextLock(next)) {
+                    return false;
                 }
-                prefsEditor.putString(NEXT_VERSION, next);
-                if (
-                    !newBundle.isBuiltin() &&
-                    !newBundle.isUnknown() &&
-                    (BundleStatus.PENDING != newBundle.getStatus() || !next.equals(newBundle.getId()))
-                ) {
-                    writtenInfoKey = next + INFO_SUFFIX;
-                    hadPreviousInfo = this.prefs != null && this.prefs.contains(writtenInfoKey);
-                    previousInfo = hadPreviousInfo ? this.prefs.getString(writtenInfoKey, null) : null;
-                    final BundleInfo pendingBundle = newBundle.setStatus(BundleStatus.PENDING).setId(next);
-                    writtenInfoValue = pendingBundle.toString();
-                    logger.debug("Setting status for bundle [" + next + "] to " + BundleStatus.PENDING);
-                    prefsEditor.putString(writtenInfoKey, writtenInfoValue);
-                    bundleToNotify = pendingBundle;
-                } else {
-                    bundleToNotify = newBundle;
-                }
-            }
-            if (!prefsEditor.commit()) {
-                logger.error("Failed to commit next bundle preference");
-                // Android SharedPreferences updates in-memory reads before commit() reports failure:
-                // restore previous queue under nextBundleLock and only restore bundle metadata when no
-                // concurrent status update (e.g. setSuccess/setError) replaced our uncommitted PENDING write.
-                final SharedPreferences.Editor rollbackEditor = this.editPrefs();
-                if (rollbackEditor != null) {
-                    if (hadPreviousNext && previousNext != null) {
-                        rollbackEditor.putString(NEXT_VERSION, previousNext);
-                    } else {
-                        rollbackEditor.remove(NEXT_VERSION);
+                synchronized (bundleInfoLockFor(next)) {
+                    final BundleInfo newBundle = this.getBundleInfo(next);
+                    if (!newBundle.isBuiltin() && !this.bundleExists(next)) {
+                        return false;
                     }
-                    if (writtenInfoKey != null && writtenInfoValue != null) {
-                        synchronized (bundleInfoLockFor(next)) {
-                            final String currentInfo = this.prefs != null ? this.prefs.getString(writtenInfoKey, null) : null;
-                            if (writtenInfoValue.equals(currentInfo)) {
-                                if (hadPreviousInfo && previousInfo != null) {
-                                    rollbackEditor.putString(writtenInfoKey, previousInfo);
-                                } else {
-                                    rollbackEditor.remove(writtenInfoKey);
+                    if (next.equals(this.getCurrentBundleId()) && BundleStatus.SUCCESS == newBundle.getStatus()) {
+                        logger.info("Bundle " + next + " is already the current successful bundle. Skip next().");
+                        return true;
+                    }
+                    prefsEditor.putString(NEXT_VERSION, next);
+                    String writtenInfoKey = null;
+                    String writtenInfoValue = null;
+                    boolean hadPreviousInfo = false;
+                    String previousInfo = null;
+                    if (!newBundle.isBuiltin() && !newBundle.isUnknown()) {
+                        final String infoKey = next + INFO_SUFFIX;
+                        hadPreviousInfo = this.prefs != null && this.prefs.contains(infoKey);
+                        previousInfo = hadPreviousInfo ? this.prefs.getString(infoKey, null) : null;
+                        final boolean hasStoredInfo = previousInfo != null && !previousInfo.isEmpty();
+                        if (!hasStoredInfo || BundleStatus.PENDING != newBundle.getStatus() || !next.equals(newBundle.getId())) {
+                            writtenInfoKey = infoKey;
+                            final BundleInfo pendingBundle = newBundle.setStatus(BundleStatus.PENDING).setId(next);
+                            writtenInfoValue = pendingBundle.toString();
+                            logger.debug("Setting status for bundle [" + next + "] to " + BundleStatus.PENDING);
+                            prefsEditor.putString(writtenInfoKey, writtenInfoValue);
+                            bundleToNotify = pendingBundle;
+                        } else {
+                            bundleToNotify = newBundle;
+                        }
+                    } else {
+                        bundleToNotify = newBundle;
+                    }
+                    if (!prefsEditor.commit()) {
+                        logger.error("Failed to commit next bundle preference");
+                        // Android SharedPreferences updates in-memory reads before commit() reports failure:
+                        // restore previous queue under nextBundleLock and only restore bundle metadata when no
+                        // intervening status update (e.g. setSuccess/setError) replaced our uncommitted PENDING write.
+                        final SharedPreferences.Editor rollbackEditor = this.editPrefs();
+                        if (rollbackEditor != null) {
+                            if (hadPreviousNext && previousNext != null) {
+                                rollbackEditor.putString(NEXT_VERSION, previousNext);
+                            } else {
+                                rollbackEditor.remove(NEXT_VERSION);
+                            }
+                            if (writtenInfoKey != null && writtenInfoValue != null) {
+                                final String currentInfo = this.prefs != null ? this.prefs.getString(writtenInfoKey, null) : null;
+                                if (writtenInfoValue.equals(currentInfo)) {
+                                    if (hadPreviousInfo && previousInfo != null) {
+                                        rollbackEditor.putString(writtenInfoKey, previousInfo);
+                                    } else {
+                                        rollbackEditor.remove(writtenInfoKey);
+                                    }
                                 }
                             }
                             rollbackEditor.commit();
                         }
-                    } else {
-                        rollbackEditor.commit();
+                        return false;
                     }
                 }
-                return false;
             }
         }
         if (bundleToNotify != null) {
