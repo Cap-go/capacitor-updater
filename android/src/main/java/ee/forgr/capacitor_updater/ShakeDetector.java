@@ -10,6 +10,7 @@ import android.hardware.Sensor;
 import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
+import android.os.SystemClock;
 
 public class ShakeDetector implements SensorEventListener {
 
@@ -23,7 +24,7 @@ public class ShakeDetector implements SensorEventListener {
     private Listener listener;
     private SensorManager sensorManager;
     private Sensor accelerometer;
-    private long lastShakeTime = 0;
+    private long lastShakeTime = Long.MIN_VALUE;
 
     public ShakeDetector(Listener listener) {
         this.listener = listener;
@@ -55,8 +56,10 @@ public class ShakeDetector implements SensorEventListener {
             float acceleration = (float) Math.sqrt(x * x + y * y + z * z) - SensorManager.GRAVITY_EARTH;
 
             // Check if acceleration exceeds threshold and enough time has passed
-            long currentTime = System.currentTimeMillis();
-            if (Math.abs(acceleration) > SHAKE_THRESHOLD && currentTime - lastShakeTime > SHAKE_TIMEOUT) {
+            long currentTime = SystemClock.elapsedRealtime();
+            if (
+                Math.abs(acceleration) > SHAKE_THRESHOLD && (lastShakeTime == Long.MIN_VALUE || currentTime - lastShakeTime > SHAKE_TIMEOUT)
+            ) {
                 lastShakeTime = currentTime;
                 if (listener != null) {
                     listener.onShakeDetected();
