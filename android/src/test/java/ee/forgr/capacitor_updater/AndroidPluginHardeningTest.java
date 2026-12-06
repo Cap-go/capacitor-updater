@@ -7207,6 +7207,20 @@ public class AndroidPluginHardeningTest {
             final CapacitorUpdaterPlugin plugin = new CapacitorUpdaterPlugin() {
                 @Override
                 protected void notifyListeners(final String eventName, final JSObject data, final boolean retainUntilConsumed) {}
+
+                @Override
+                public Thread startNewThread(final Runnable function) {
+                    return super.startNewThread(() -> {
+                        try (
+                            MockedStatic<Looper> tl = mockStatic(Looper.class);
+                            MockedConstruction<Handler> th = mockConstruction(Handler.class)
+                        ) {
+                            tl.when(Looper::getMainLooper).thenReturn(mainLooper);
+                            tl.when(Looper::myLooper).thenReturn(null);
+                            function.run();
+                        }
+                    });
+                }
             };
             final Bridge bridge = mock(Bridge.class);
             final WebView webView = mock(WebView.class);
@@ -7419,7 +7433,7 @@ public class AndroidPluginHardeningTest {
             //     rejects stale exit side effects even when previewSelections and displayed path are unchanged.
             // (2) Overlapping exits for the same session finalize at most once.
             // (3) Starting a new preview session via activatePreviewSessionState (startPreviewSession) renews
-            //     previewSelections so exiting the new session is NOT suppressed by the prior finalized token.
+            //     previewSessionGeneration so exiting the new session is NOT suppressed by the prior finalized token.
             final Class<?> stagedClass = Class.forName("ee.forgr.capacitor_updater.CapacitorUpdaterPlugin$StagedTransition");
             final Method stageTracked = CapacitorUpdaterPlugin.class.getDeclaredMethod(
                 "stageTrackedTransition",
@@ -7516,6 +7530,63 @@ public class AndroidPluginHardeningTest {
             renewedExitCallback.run();
             assertEquals("Duplicate exit of renewed session must still be suppressed", 2, sessionFinalizeCount.get());
             setField(plugin, "activeStagedTransition", null);
+
+            // Public API consecutive-session verification: two full startPreviewSession() -> resetPreview() cycles
+            // with successful dispatches and NO intervening bundle selection must each end preview mode and clear fallback.
+            setField(plugin, "allowPreview", Boolean.TRUE);
+            setField(plugin, "previewSessionEnabled", Boolean.FALSE);
+            updater.previewSession = false;
+            final AtomicReference<BundleInfo> liveFallbackRef = new AtomicReference<>(null);
+            when(updater.getPreviewFallbackBundle()).thenAnswer((inv) -> liveFallbackRef.get());
+            when(updater.setPreviewFallbackBundle(any())).thenAnswer((inv) -> {
+                final String fbId = inv.getArgument(0);
+                liveFallbackRef.set(fbId == null ? null : fallbackL);
+                return true;
+            });
+            when(updater.getCurrentBundle()).thenReturn(fallbackL);
+            when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
+                ((Runnable) inv.getArgument(0)).run();
+                return true;
+            });
+            final long selectionsBeforePublicCycles = selections.get();
+            for (int cycle = 1; cycle <= 2; cycle++) {
+                final CountDownLatch startResolved = new CountDownLatch(1);
+                final PluginCall startCall = mock(PluginCall.class);
+                org.mockito.Mockito.doAnswer((inv) -> {
+                    startResolved.countDown();
+                    return null;
+                })
+                    .when(startCall)
+                    .resolve();
+                plugin.startPreviewSession(startCall);
+                assertTrue("startPreviewSession cycle " + cycle + " must resolve", startResolved.await(5, TimeUnit.SECONDS));
+                assertEquals(
+                    "Preview mode must be active after startPreviewSession cycle " + cycle,
+                    Boolean.TRUE,
+                    plugin.previewSessionEnabled
+                );
+                assertTrue("Updater preview guard must be active in cycle " + cycle, updater.previewSession);
+                assertNotNull("Fallback must be recorded in cycle " + cycle, liveFallbackRef.get());
+
+                final CountDownLatch resetResolved = new CountDownLatch(1);
+                final PluginCall resetCall = mock(PluginCall.class);
+                org.mockito.Mockito.doAnswer((inv) -> {
+                    resetResolved.countDown();
+                    return null;
+                })
+                    .when(resetCall)
+                    .resolve();
+                plugin.resetPreview(resetCall);
+                assertTrue("resetPreview cycle " + cycle + " must resolve", resetResolved.await(5, TimeUnit.SECONDS));
+                assertEquals(
+                    "Preview mode must be inactive after resetPreview cycle " + cycle,
+                    Boolean.FALSE,
+                    plugin.previewSessionEnabled
+                );
+                assertFalse("hasActivePreviewSession must be false after resetPreview cycle " + cycle, plugin.hasActivePreviewSession());
+                assertNull("Fallback must be cleared after resetPreview cycle " + cycle, liveFallbackRef.get());
+            }
+            assertEquals("Consecutive public cycles had no intervening bundle selection", selectionsBeforePublicCycles, selections.get());
 
             // Part 3 (PRRT_kwDOGRP_2c7AN57u + PRRT_kwDOGRP_2c7AN57x + PRRT_kwDOGRP_2c7AN57o + PRRT_kwDOGRP_2c7AONXE):
             // Arm pending wait A via armPendingNotifyAppReadyWait() before notifyAppReady(), arm replacement wait B

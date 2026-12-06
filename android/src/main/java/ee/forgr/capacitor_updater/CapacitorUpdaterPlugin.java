@@ -6506,29 +6506,21 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     private boolean leavePreviewSessionForIncomingPreviewLink() {
         this.showPreviewTransitionLoader("incoming-preview-deeplink");
-        final BundleInfo previewFallbackBundle = this.resolvePreviewFallbackBundle("incoming preview deeplink");
         boolean didReload = false;
 
         try {
-            if (previewFallbackBundle == null) {
-                return false;
-            }
-
+            final BundleInfo previewFallbackBundle;
             final CapgoUpdater.ResetState previousState;
-            final long previewSelectionsAtStart = this.previewSelections.get();
-            final long previewSessionGenerationAtStart = this.previewSessionGeneration.get();
+            final long previewSelectionsAtStart;
+            final long previewSessionGenerationAtStart;
             final String[] stagedPathOut = new String[1];
             final Long stagedSequence;
             synchronized (this.previewSelectionLock) {
-                if (
-                    this.previewSelections.get() != previewSelectionsAtStart ||
-                    this.previewSessionGeneration.get() != previewSessionGenerationAtStart
-                ) {
-                    // A preview or new session activated after this exit began owns the bundle and the session,
-                    // and its own reload ends the transition loader: this exit leaves nothing.
-                    logger.info("A preview was selected while leaving the preview session; keeping it");
-                    didReload = true;
-                    return true;
+                previewSelectionsAtStart = this.previewSelections.get();
+                previewSessionGenerationAtStart = this.previewSessionGeneration.get();
+                previewFallbackBundle = this.resolvePreviewFallbackBundle("incoming preview deeplink");
+                if (previewFallbackBundle == null) {
+                    return false;
                 }
                 synchronized (this) {
                     previousState = this.implementation.captureResetState();
@@ -6677,25 +6669,19 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     /** Resets to the preview fallback; {@code alsoOnFinish} runs with the reset's finalization. */
     private boolean resetToPreviewFallbackBundle(final Runnable alsoOnFinish) {
-        final BundleInfo fallback = this.resolvePreviewFallbackBundle("leave preview");
-        if (fallback == null) {
-            return false;
-        }
-
+        final BundleInfo fallback;
         final CapgoUpdater.ResetState previousState;
         final String previousBundleName;
-        final long previewSelectionsAtStart = this.previewSelections.get();
-        final long previewSessionGenerationAtStart = this.previewSessionGeneration.get();
+        final long previewSelectionsAtStart;
+        final long previewSessionGenerationAtStart;
         final String[] stagedPathOut = new String[1];
         final Long stagedSequence;
         synchronized (this.previewSelectionLock) {
-            if (
-                this.previewSelections.get() != previewSelectionsAtStart ||
-                this.previewSessionGeneration.get() != previewSessionGenerationAtStart
-            ) {
-                // A preview or new session activated after this exit began owns the bundle and the session: no reset to run.
-                logger.info("A preview was selected while resetting to the preview fallback; keeping it");
-                return true;
+            previewSelectionsAtStart = this.previewSelections.get();
+            previewSessionGenerationAtStart = this.previewSessionGeneration.get();
+            fallback = this.resolvePreviewFallbackBundle("leave preview");
+            if (fallback == null) {
+                return false;
             }
             synchronized (this) {
                 previousState = this.implementation.captureResetState();
