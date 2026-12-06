@@ -8074,11 +8074,16 @@ public class CapacitorUpdaterPlugin extends Plugin {
             return null;
         }
         synchronized (this.readyGuardLock) {
-            if (!active.dispatched) {
+            final boolean matchesLiveStageGeneration =
+                hasGeneration &&
+                this.liveReadyPage != null &&
+                this.liveReadyPage.stageOwner == active &&
+                this.liveReadyPage.generation == acceptedGeneration;
+            if (!active.dispatched && !matchesLiveStageGeneration) {
                 return null;
             }
             if (hasGeneration) {
-                if (active.dispatchedGeneration != acceptedGeneration) {
+                if (!matchesLiveStageGeneration && active.dispatchedGeneration != acceptedGeneration) {
                     return null;
                 }
             } else if (guardWasArmed || !active.navigationCommitted) {
@@ -8992,7 +8997,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         try {
             final BundleInfo bundle;
             final Runnable commitAction;
-            final boolean shouldReleaseSemaphore;
+            final int capturedSemaphorePhase;
             final boolean hasGeneration;
             final int acceptedGeneration;
             synchronized (this) {
@@ -9034,13 +9039,15 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     // that fails before loading retires its own wait.
                     logger.info("notifyAppReady from a page that does not show the selected bundle " + bundle.getId() + "; not marking it");
                     commitAction = null;
-                    shouldReleaseSemaphore = false;
+                    capturedSemaphorePhase = -1;
                 } else {
                     this.implementation.setSuccess(bundle, this.autoDeletePrevious);
                     commitAction = this.commitActiveStagedTransitionOnReadyLocked(guardWasArmed, hasGeneration, acceptedGeneration);
                     this.reportAppLaunchReady(bundle);
                     logger.info("Current bundle loaded successfully. ['notifyAppReady()' was called] " + bundle);
-                    shouldReleaseSemaphore = true;
+                    // Capture the semaphore phase while holding the plugin monitor so releasing the monitor
+                    // for side effects cannot accidentally acknowledge or release a newer reload's wait.
+                    capturedSemaphorePhase = this.semaphoreReady.getRegisteredParties() > 0 ? this.semaphoreReady.getPhase() : -1;
                 }
             }
             // Run staged-transition side effects outside synchronized (this) so preview-exit finalization
@@ -9049,19 +9056,19 @@ public class CapacitorUpdaterPlugin extends Plugin {
             if (commitAction != null) {
                 commitAction.run();
             }
-            if (shouldReleaseSemaphore) {
+            if (capturedSemaphorePhase >= 0) {
                 synchronized (this) {
-                    if (this.semaphoreReady.getRegisteredParties() > 0) {
+                    if (this.semaphoreReady.getRegisteredParties() > 0 && this.semaphoreReady.getPhase() == capturedSemaphorePhase) {
                         // The phase semaphoreDown releases below: its completions name this page's bundle.
-                        this.acknowledgedReadyPhase = this.semaphoreReady.getPhase();
+                        this.acknowledgedReadyPhase = capturedSemaphorePhase;
                         // Read back after setSuccess: the bundle as committed (SUCCESS), kept by its id even
                         // if another bundle is selected before a completion emits it.
                         final BundleInfo committed = this.implementation.getBundleInfo(bundle.getId());
                         this.acknowledgedReadyBundle = committed != null ? committed : bundle;
+                        logger.info("semaphoreReady countDown");
+                        this.semaphoreDown(hasGeneration, acceptedGeneration);
+                        logger.info("semaphoreReady countDown done");
                     }
-                    logger.info("semaphoreReady countDown");
-                    this.semaphoreDown(hasGeneration, acceptedGeneration);
-                    logger.info("semaphoreReady countDown done");
                 }
             }
             this.clearIncomingPreviewTransition();

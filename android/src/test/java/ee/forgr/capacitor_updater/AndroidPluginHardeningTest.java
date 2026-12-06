@@ -7227,6 +7227,7 @@ public class AndroidPluginHardeningTest {
             // active) and pauses right before running its own UI dispatch so the exit's task skips first.
             final CountDownLatch fgReloadPosted = new CountDownLatch(1);
             final CountDownLatch releaseFgReload = new CountDownLatch(1);
+            final CountDownLatch fgDispatchFinished = new CountDownLatch(1);
             final CountDownLatch fgReloadDone = new CountDownLatch(1);
             final AtomicBoolean fgReloadResult = new AtomicBoolean(false);
             final java.util.concurrent.atomic.AtomicInteger postCount = new java.util.concurrent.atomic.AtomicInteger(0);
@@ -7258,10 +7259,12 @@ public class AndroidPluginHardeningTest {
                     final Thread uiRunner = new Thread(() -> {
                         try {
                             assertTrue(releaseFgReload.await(5, TimeUnit.SECONDS));
+                            r.run();
                         } catch (InterruptedException e) {
                             Thread.currentThread().interrupt();
+                        } finally {
+                            fgDispatchFinished.countDown();
                         }
-                        r.run();
                     });
                     uiRunner.start();
                 }
@@ -7291,12 +7294,10 @@ public class AndroidPluginHardeningTest {
             // Session has not finalized yet because the same-stage foreground reload hasn't loaded/committed L yet.
             assertEquals(Boolean.TRUE, plugin.previewSessionEnabled);
 
-            // Release the foreground reload so it hosts & loads fallback L, then deliver notifyAppReady().
+            // Release the foreground reload so it hosts & loads fallback L, wait for dispatch to complete,
+            // then deliver notifyAppReady().
             releaseFgReload.countDown();
-            final long waitDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-            while (getField(plugin, "liveReadyPage") == null && System.nanoTime() < waitDeadline) {
-                Thread.yield();
-            }
+            assertTrue("Foreground reload UI dispatch must complete", fgDispatchFinished.await(5, TimeUnit.SECONDS));
             assertNotNull("Foreground reload must host and publish liveReadyPage for fallback L", getField(plugin, "liveReadyPage"));
             final int readyGen = ((Number) getField(plugin, "readyGeneration")).intValue();
             final PluginCall readyCall = mock(PluginCall.class);
@@ -7339,6 +7340,56 @@ public class AndroidPluginHardeningTest {
             );
             assertFalse("Handed-off exit must NOT finalize after a newer preview selection", staleExitRan.get());
             assertEquals(Boolean.TRUE, plugin.previewSessionEnabled);
+
+            // Part 3 (Codex P2 PRRT_kwDOGRP_2c7ANTLH): An untagged notifyAppReady() that runs commitAction outside
+            // synchronized (this) must NOT acknowledge or release a newer semaphore phase registered during commitAction.
+            final java.util.concurrent.Phaser phaser = (java.util.concurrent.Phaser) getField(plugin, "semaphoreReady");
+            while (phaser.getRegisteredParties() > 0) {
+                phaser.arriveAndDeregister();
+            }
+            final Class<?> stagedClass = Class.forName("ee.forgr.capacitor_updater.CapacitorUpdaterPlugin$StagedTransition");
+            final Method stageTracked = CapacitorUpdaterPlugin.class.getDeclaredMethod(
+                "stageTrackedTransition",
+                boolean.class,
+                java.util.function.BooleanSupplier.class
+            );
+            stageTracked.setAccessible(true);
+            final Method attachCallbacks = CapacitorUpdaterPlugin.class.getDeclaredMethod(
+                "attachTransitionLifecycleCallbacks",
+                stagedClass,
+                Runnable.class,
+                Runnable.class,
+                Runnable.class
+            );
+            attachCallbacks.setAccessible(true);
+            store.put("serverBasePath", "versions/live-l");
+            final Object stage = stageTracked.invoke(plugin, false, (java.util.function.BooleanSupplier) () -> true);
+            setField(stage, "dispatched", true);
+            setField(stage, "navigationCommitted", true);
+            setField(plugin, "readyGuardArmed", false);
+            setField(plugin, "liveReadyPage", null);
+            final AtomicBoolean registeredNewerWaitDuringSideEffect = new AtomicBoolean(false);
+            attachCallbacks.invoke(
+                plugin,
+                stage,
+                null,
+                (Runnable) () -> {
+                    // Simulate a newer reload registering a fresh readiness wait while commitAction runs unlocked.
+                    phaser.register();
+                    registeredNewerWaitDuringSideEffect.set(true);
+                },
+                null
+            );
+            final PluginCall untaggedReady = mock(PluginCall.class);
+            when(untaggedReady.getData()).thenReturn(new JSObject());
+            plugin.notifyAppReady(untaggedReady);
+            assertTrue("commitAction side effect must have run", registeredNewerWaitDuringSideEffect.get());
+            assertEquals(
+                "Newer reload's semaphore phase registered during side effects must remain registered",
+                1,
+                phaser.getRegisteredParties()
+            );
+            phaser.arriveAndDeregister();
         }
     }
 
