@@ -416,7 +416,12 @@ public class HeadlessUpdateWorker extends Worker {
         if (updater.hasPendingDownloadFinalizationForBundleId(bundleId)) {
             return true;
         }
-        if (!updater.isVersionDownloadActive(version)) {
+        final DownloadWorkerManager.ActiveDownloadState state = updater.getVersionDownloadState(version);
+        if (state == DownloadWorkerManager.ActiveDownloadState.UNKNOWN) {
+            // Indeterminate status query: defer rather than replacing or cancelling live work.
+            return true;
+        }
+        if (state != DownloadWorkerManager.ActiveDownloadState.ACTIVE) {
             return false;
         }
         return CapacitorUpdaterPlugin.isInstanceLoaded() || updater.isVersionDownloadObservedInThisProcess(version);

@@ -2348,6 +2348,8 @@ public class DownloadService extends Worker {
     static boolean isRetryableManifestError(Throwable error) {
         for (Throwable cause = error; cause != null; cause = cause.getCause()) {
             if (cause instanceof BlockedRedirectException || isPermanentTlsException(cause)) return false;
+        }
+        for (Throwable cause = error; cause != null; cause = cause.getCause()) {
             if (
                 cause instanceof DownloadRetryException ||
                 cause instanceof javax.net.ssl.SSLException ||
@@ -2572,6 +2574,9 @@ public class DownloadService extends Worker {
                     } catch (Exception e) {
                         if (!DOWNLOAD_STOPPED_ERROR.equals(e.getMessage())) {
                             keepPartial = false;
+                            if (isNoSpaceError(e)) {
+                                throw e;
+                            }
                             if (resumed) throw new DownloadRetryException("resumed_partial_failed_decryption", e);
                             if (CryptoCipher.CIPHERTEXT_CHECKSUM_MISMATCH.equals(e.getMessage())) {
                                 sendStatsAsync(

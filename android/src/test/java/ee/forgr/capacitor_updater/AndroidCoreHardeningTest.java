@@ -443,6 +443,11 @@ public class AndroidCoreHardeningTest {
         );
         assertFalse(DownloadService.isRetryableManifestError(new javax.net.ssl.SSLHandshakeException("handshake failed")));
         assertFalse(DownloadService.isRetryableManifestError(new javax.net.ssl.SSLPeerUnverifiedException("hostname mismatch")));
+        assertFalse(
+            DownloadService.isRetryableManifestError(
+                new SSLException("wrapped certificate failure", new java.security.cert.CertificateException("untrusted cert"))
+            )
+        );
         assertTrue(
             DownloadService.isRetryableManifestError(new SSLException("Read error: I/O error during system call, Connection reset by peer"))
         );
@@ -1134,8 +1139,8 @@ public class AndroidCoreHardeningTest {
             when(mockWm.getWorkInfosByTag(anyString())).thenThrow(new RuntimeException("workmanager boom"));
             wmStatic.when(() -> androidx.work.WorkManager.getInstance(any(Context.class))).thenReturn(mockWm);
 
-            // Should not throw NPE when logger is null even if WorkManager throws
-            assertFalse(DownloadWorkerManager.isVersionDownloading(appContext, "1.0.0"));
+            // Should not throw NPE when logger is null even if WorkManager throws; fails closed (true) on error
+            assertTrue(DownloadWorkerManager.isVersionDownloading(appContext, "1.0.0"));
             assertTrue(DownloadWorkerManager.isBundleWorkUnfinished(appContext, "bundle0001"));
         }
 
@@ -1270,12 +1275,14 @@ public class AndroidCoreHardeningTest {
         // 1. Failed replacement: next(B) fails commit -> queue stays A and B's SUCCESS metadata is restored.
         failNextCommit.set(true);
         assertFalse(updater.setNextBundle("nextAtom02"));
+        assertFalse("Replacement call must reach the failing commit()", failNextCommit.get());
         assertEquals("nextAtom01", updater.getNextBundle().getId());
         assertEquals(BundleStatus.SUCCESS, updater.getBundleInfo("nextAtom02").getStatus());
 
         // 2. Failed clear: next(null) fails commit -> queue stays A instead of appearing empty.
         failNextCommit.set(true);
         assertFalse(updater.setNextBundle(null));
+        assertFalse("Clear call must reach the failing commit()", failNextCommit.get());
         assertNotNull("Failed clear must restore previous queued bundle A", updater.getNextBundle());
         assertEquals("nextAtom01", updater.getNextBundle().getId());
         verify(updater, times(1)).notifyListeners(org.mockito.ArgumentMatchers.eq("setNext"), org.mockito.ArgumentMatchers.anyMap());
@@ -1647,7 +1654,15 @@ public class AndroidCoreHardeningTest {
                 DownloadWorkerManager.ActiveDownloadState.UNKNOWN,
                 DownloadWorkerManager.getVersionDownloadState(appContext, "2.5.0")
             );
-            assertFalse(DownloadWorkerManager.isVersionDownloading(appContext, "2.5.0"));
+            assertTrue(
+                "Timed-out status check must fail closed rather than reporting not-downloading",
+                DownloadWorkerManager.isVersionDownloading(appContext, "2.5.0")
+            );
+            assertTrue("isVersionDownloadActive must defer on UNKNOWN", updater.isVersionDownloadActive("2.5.0"));
+            assertTrue(
+                "HeadlessUpdateWorker must defer on UNKNOWN even with no UI instance",
+                HeadlessUpdateWorker.hasLiveDownloadOwner(updater, "2.5.0", "unknownId1")
+            );
 
             CapgoUpdater.BackgroundDownloadResult res = updater.downloadBackground(
                 "https://example.com/bundle.zip",
@@ -4235,6 +4250,9 @@ public class AndroidCoreHardeningTest {
         );
         finishMethod.setAccessible(true);
 
+        final Method unregister = CapgoUpdater.class.getDeclaredMethod("retireDownloadFinalization", finalization.getClass());
+        unregister.setAccessible(true);
+
         final AtomicReference<Boolean> finishOk = new AtomicReference<>();
         final Thread publisherThread = new Thread(() -> {
             try {
@@ -4245,21 +4263,39 @@ public class AndroidCoreHardeningTest {
                 throw new RuntimeException(e);
             }
         });
-        try {
-            publisherThread.start();
-            assertTrue("finishDownload must enter commit()", commitEntered.await(5, TimeUnit.SECONDS));
-            assertEquals(CapgoUpdater.DownloadTerminalDecision.PUBLISHING, decision.get());
-
-            // Waiter deadline expires while commit() is in flight -> waiter claims TIMED_OUT and throws IOException.
-            assertThrows(IOException.class, () ->
+        final AtomicReference<Throwable> waiterError = new AtomicReference<>();
+        final CountDownLatch waiterStarted = new CountDownLatch(1);
+        final Thread waiterThread = new Thread(() -> {
+            waiterStarted.countDown();
+            try {
                 updater.resolveFinalizedBundleWithinDeadline(
                     id,
                     new CompletableFuture<>(),
                     System.nanoTime() - 1L,
                     decision,
                     new java.util.concurrent.TimeoutException("timed out")
-                )
-            );
+                );
+            } catch (Throwable t) {
+                waiterError.set(t);
+            }
+        });
+        try {
+            publisherThread.start();
+            assertTrue("finishDownload must enter commit()", commitEntered.await(5, TimeUnit.SECONDS));
+            assertEquals(CapgoUpdater.DownloadTerminalDecision.PUBLISHING, decision.get());
+
+            // setNextBundle(id) during PUBLISHING must reject the unpublished bundle immediately
+            // while commit() is in flight instead of admitting a bundle that may roll back.
+            assertFalse("setNextBundle must reject unpublished bundle while PUBLISHING", updater.setNextBundle(id));
+            assertNull("NEXT_VERSION must remain unset while PUBLISHING", updater.getNextBundle());
+
+            // Waiter deadline expires while commit() is in flight -> waiter claims TIMED_OUT and throws IOException
+            // without blocking on deleteLock.
+            waiterThread.start();
+            assertTrue(waiterStarted.await(5, TimeUnit.SECONDS));
+            waiterThread.join(2_000);
+            assertFalse("Timeout recovery must not block on deleteLock while commit() is stalled", waiterThread.isAlive());
+            assertTrue("Timeout recovery must throw IOException, got: " + waiterError.get(), waiterError.get() instanceof IOException);
             assertEquals(CapgoUpdater.DownloadTerminalDecision.TIMED_OUT, decision.get());
 
             // Now let commit() return true: finishDownload must see tryMarkFinalized() == false, roll back, and NOT publish.
@@ -4267,12 +4303,152 @@ public class AndroidCoreHardeningTest {
             publisherThread.join(5_000);
 
             assertEquals(Boolean.FALSE, finishOk.get());
+            assertNull("NEXT_VERSION must not point to rolled-back bundle", updater.getNextBundle());
             assertEquals(BundleStatus.ERROR, updater.getBundleInfo(id).getStatus());
             assertFalse("Timed-out bundle directory must be removed on rollback", new File(new File(pubDocs, "versions"), id).exists());
+
+            // Finalized bundles must remain queueable via setNextBundle even if their finalization is still registered.
+            final String finalizedId = "finNext001";
+            final File finalizedDir = new File(new File(pubDocs, "versions"), finalizedId);
+            assertTrue(finalizedDir.mkdirs());
+            Files.writeString(new File(finalizedDir, "index.html").toPath(), "<html>ok</html>");
+            updater.saveBundleInfo(finalizedId, new BundleInfo(finalizedId, "2.0.0", BundleStatus.PENDING, new Date(), ""));
+            final AtomicReference<CapgoUpdater.DownloadTerminalDecision> finalizedDecision = new AtomicReference<>(
+                CapgoUpdater.DownloadTerminalDecision.FINALIZED
+            );
+            decisions.put(finalizedId, finalizedDecision);
+            final Object finalizedReg = register.invoke(updater, finalizedId, false);
+            try {
+                assertTrue("Finalized bundle must remain queueable", updater.setNextBundle(finalizedId));
+                assertNotNull(updater.getNextBundle());
+                assertEquals(finalizedId, updater.getNextBundle().getId());
+            } finally {
+                unregister.invoke(null, finalizedReg);
+            }
         } finally {
             releaseCommit.countDown();
             publisherThread.join(5_000);
+            waiterThread.join(5_000);
+            unregister.invoke(null, finalization);
             updater.shutdown(false);
+        }
+    }
+
+    @Test
+    public void resumedEncryptedManifestDownloadDoesNotRetryOnNoSpaceDuringDecryption() throws Exception {
+        DownloadService.setHttpsOnly(false);
+        DownloadService.setLogger(new Logger("test"));
+        Context context = RuntimeEnvironment.getApplication();
+        WorkerParameters params = mock(WorkerParameters.class);
+        when(params.getInputData()).thenReturn(
+            new Data.Builder().putString(DownloadService.ID, "enospcEnc1").putString(DownloadService.VERSION, "1.0.0").build()
+        );
+        DownloadService service = new DownloadService(context, params);
+
+        File targetDir = temporary.newFolder("manifest-enospc-enc");
+        File cacheFolder = new File(context.getCacheDir(), "capgo_downloads");
+        assertTrue(cacheFolder.exists() || cacheFolder.mkdirs());
+        Method downloadOnce = DownloadService.class.getDeclaredMethod(
+            "downloadAndVerifyOnce",
+            String.class,
+            File.class,
+            File.class,
+            String.class,
+            String.class,
+            CryptoCipher.DecryptionSession.class,
+            boolean.class,
+            String.class,
+            Semaphore.class,
+            long.class
+        );
+        downloadOnce.setAccessible(true);
+
+        // 1. Resumed encrypted download hitting ENOSPC during decrypt must discard partial and propagate IOException (not DownloadRetryException).
+        File target1 = new File(targetDir, "enospc.js");
+        String hash1 = "a".repeat(64);
+        File partial1 = DownloadService.manifestPartialFile(cacheFolder, "enospcEnc1", hash1, "enospc.js");
+        Files.write(partial1.toPath(), "part1".getBytes(StandardCharsets.UTF_8));
+        CryptoCipher.DecryptionSession enospcSession = mock(CryptoCipher.DecryptionSession.class);
+        when(enospcSession.isEncrypted()).thenReturn(true);
+        org.mockito.Mockito.doThrow(new IOException("write failed: ENOSPC (No space left on device)"))
+            .when(enospcSession)
+            .decryptManifestFile(any(File.class), any(File.class), any(), any());
+
+        try (
+            TestHttpServer server = new TestHttpServer((requestLine, headers, out) -> {
+                byte[] tail = "part2".getBytes(StandardCharsets.UTF_8);
+                String hdr =
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 5-9/10\r\nContent-Length: " +
+                    tail.length +
+                    "\r\nConnection: close\r\n\r\n";
+                out.write(hdr.getBytes(StandardCharsets.US_ASCII));
+                out.write(tail);
+            })
+        ) {
+            InvocationTargetException ex = assertThrows(InvocationTargetException.class, () ->
+                downloadOnce.invoke(
+                    service,
+                    server.url(),
+                    target1,
+                    null,
+                    hash1,
+                    "c".repeat(64),
+                    enospcSession,
+                    false,
+                    "enospc.js",
+                    null,
+                    1024L
+                )
+            );
+            assertFalse("ENOSPC during resumed decryption must NOT be retryable", DownloadService.isRetryableManifestError(ex.getCause()));
+            assertTrue("Must propagate ENOSPC IOException", DownloadService.isNoSpaceError(ex.getCause()));
+            assertFalse("Partial must be discarded on ENOSPC during decryption", partial1.exists());
+        }
+
+        // 2. Resumed encrypted download hitting ciphertext checksum mismatch must still wrap in DownloadRetryException for a clean retry.
+        File target2 = new File(targetDir, "mismatch.js");
+        String hash2 = "b".repeat(64);
+        File partial2 = DownloadService.manifestPartialFile(cacheFolder, "enospcEnc1", hash2, "mismatch.js");
+        Files.write(partial2.toPath(), "part1".getBytes(StandardCharsets.UTF_8));
+        CryptoCipher.DecryptionSession mismatchSession = mock(CryptoCipher.DecryptionSession.class);
+        when(mismatchSession.isEncrypted()).thenReturn(true);
+        org.mockito.Mockito.doThrow(new IOException(CryptoCipher.CIPHERTEXT_CHECKSUM_MISMATCH))
+            .when(mismatchSession)
+            .decryptManifestFile(any(File.class), any(File.class), any(), any());
+
+        try (
+            TestHttpServer server = new TestHttpServer((requestLine, headers, out) -> {
+                byte[] tail = "part2".getBytes(StandardCharsets.UTF_8);
+                String hdr =
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 5-9/10\r\nContent-Length: " +
+                    tail.length +
+                    "\r\nConnection: close\r\n\r\n";
+                out.write(hdr.getBytes(StandardCharsets.US_ASCII));
+                out.write(tail);
+            })
+        ) {
+            InvocationTargetException ex = assertThrows(InvocationTargetException.class, () ->
+                downloadOnce.invoke(
+                    service,
+                    server.url(),
+                    target2,
+                    null,
+                    hash2,
+                    "d".repeat(64),
+                    mismatchSession,
+                    false,
+                    "mismatch.js",
+                    null,
+                    1024L
+                )
+            );
+            assertTrue(
+                "Ciphertext checksum mismatch on resumed download must remain retryable, got: " + ex.getCause(),
+                DownloadService.isRetryableManifestError(ex.getCause())
+            );
+            assertNotNull(ex.getCause().getCause());
+            assertEquals("DownloadRetryException", ex.getCause().getCause().getClass().getSimpleName());
+            assertFalse("Partial must be discarded on checksum mismatch", partial2.exists());
         }
     }
 

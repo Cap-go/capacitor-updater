@@ -103,7 +103,9 @@ public class DownloadWorkerManager {
     }
 
     public static boolean isVersionDownloading(Context context, String version) {
-        return getVersionDownloadState(context, version) == ActiveDownloadState.ACTIVE;
+        // Fail closed on UNKNOWN (timeout/interruption/error) so callers defer instead of
+        // treating an indeterminate status check as a definitive "not downloading" result.
+        return getVersionDownloadState(context, version) != ActiveDownloadState.INACTIVE;
     }
 
     public static void enqueueDownload(

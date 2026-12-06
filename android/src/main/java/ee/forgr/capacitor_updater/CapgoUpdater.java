@@ -823,11 +823,46 @@ public class CapgoUpdater {
         return version != null && !version.isEmpty() && this.observedDownloadVersions.contains(version);
     }
 
+    DownloadWorkerManager.ActiveDownloadState getVersionDownloadState(final String version) {
+        if (this.isVersionDownloadObservedInThisProcess(version)) {
+            return DownloadWorkerManager.ActiveDownloadState.ACTIVE;
+        }
+        if (this.context() == null) {
+            return DownloadWorkerManager.ActiveDownloadState.INACTIVE;
+        }
+        final DownloadWorkerManager.ActiveDownloadState state = DownloadWorkerManager.getVersionDownloadState(this.context(), version);
+        if (state != null) {
+            return state;
+        }
+        // Backward compatibility for tests that mock only the legacy boolean helper.
+        return DownloadWorkerManager.isVersionDownloading(this.context(), version)
+            ? DownloadWorkerManager.ActiveDownloadState.ACTIVE
+            : DownloadWorkerManager.ActiveDownloadState.INACTIVE;
+    }
+
     boolean isVersionDownloadActive(final String version) {
-        return (
-            this.isVersionDownloadObservedInThisProcess(version) ||
-            (this.context() != null && DownloadWorkerManager.isVersionDownloading(this.context(), version))
-        );
+        return this.getVersionDownloadState(version) != DownloadWorkerManager.ActiveDownloadState.INACTIVE;
+    }
+
+    private boolean hasUnpublishedDownloadFinalizationUnderNextLock(final String id) {
+        if (id == null || id.isEmpty()) {
+            return false;
+        }
+        try {
+            final File bundleDir = this.getBundleDirectory(id);
+            final Set<DownloadFinalization> pending = downloadFinalizations.get(bundleDir);
+            if (pending == null || pending.isEmpty()) {
+                return false;
+            }
+            for (final DownloadFinalization finalization : pending) {
+                if (!finalization.isFinalized()) {
+                    return true;
+                }
+            }
+            return false;
+        } catch (final IOException e) {
+            return false;
+        }
     }
 
     boolean hasPendingDownloadFinalizationForBundleId(final String id) {
@@ -2154,7 +2189,9 @@ public class CapgoUpdater {
             finalization.cancelled =
                 activeBundleDeletes.contains(bundle) || !this.hasStoredBundleInfo(id) || info.isDeleting() || info.isDeleted();
             if (!finalization.cancelled) {
-                downloadFinalizations.computeIfAbsent(bundle, (unused) -> new HashSet<>()).add(finalization);
+                synchronized (nextBundleLock) {
+                    downloadFinalizations.computeIfAbsent(bundle, (unused) -> new HashSet<>()).add(finalization);
+                }
             }
             return finalization;
         } finally {
@@ -2165,11 +2202,13 @@ public class CapgoUpdater {
     private static void retireDownloadFinalization(final DownloadFinalization finalization) {
         deleteLock.lock();
         try {
-            final Set<DownloadFinalization> pending = downloadFinalizations.get(finalization.bundle);
-            if (pending != null) {
-                pending.remove(finalization);
-                if (pending.isEmpty()) {
-                    downloadFinalizations.remove(finalization.bundle);
+            synchronized (nextBundleLock) {
+                final Set<DownloadFinalization> pending = downloadFinalizations.get(finalization.bundle);
+                if (pending != null) {
+                    pending.remove(finalization);
+                    if (pending.isEmpty()) {
+                        downloadFinalizations.remove(finalization.bundle);
+                    }
                 }
             }
             finalization.running = null;
@@ -3053,22 +3092,29 @@ public class CapgoUpdater {
                     }
                     throw new IOException("Failed to persist bundle metadata: " + id);
                 }
-                if (finalization != null && !finalization.tryMarkFinalized()) {
-                    // The manual waiter timed out or was interrupted while commit() was in flight and already
-                    // reported failure to the caller: roll back the committed PENDING metadata and files so
-                    // one download attempt cannot both reject and emit updateAvailable.
-                    if (storedInfo != null) {
-                        this.markInterruptedDownloadBundle(id);
-                        this.saveBundleInfo(id, new BundleInfo(id, version, BundleStatus.ERROR, new Date(System.currentTimeMillis()), ""));
-                    } else {
-                        this.saveBundleInfo(id, null);
+                if (finalization != null) {
+                    synchronized (nextBundleLock) {
+                        if (!finalization.tryMarkFinalized()) {
+                            // The manual waiter timed out or was interrupted while commit() was in flight and already
+                            // reported failure to the caller: roll back the committed PENDING metadata and files under
+                            // deleteLock -> nextBundleLock so setNextBundle() can never observe or admit this bundle.
+                            if (storedInfo != null) {
+                                this.markInterruptedDownloadBundle(id);
+                                this.saveBundleInfo(
+                                    id,
+                                    new BundleInfo(id, version, BundleStatus.ERROR, new Date(System.currentTimeMillis()), "")
+                                );
+                            } else {
+                                this.saveBundleInfo(id, null);
+                            }
+                            if (movedToBundleDir && !activeBundleDeletes.contains(bundleDir)) {
+                                safeDelete(bundleDir);
+                            }
+                            safeDelete(extractedDir);
+                            safeDelete(downloaded);
+                            return false;
+                        }
                     }
-                    if (movedToBundleDir && !activeBundleDeletes.contains(bundleDir)) {
-                        safeDelete(bundleDir);
-                    }
-                    safeDelete(extractedDir);
-                    safeDelete(downloaded);
-                    return false;
                 }
             } finally {
                 deleteLock.unlock();
@@ -6778,7 +6824,7 @@ public class CapgoUpdater {
                 prefsEditor.remove(NEXT_VERSION);
             } else {
                 final BundleInfo newBundle = this.getBundleInfo(next);
-                if (!newBundle.isBuiltin() && !this.bundleExists(next)) {
+                if (!newBundle.isBuiltin() && (!this.bundleExists(next) || this.hasUnpublishedDownloadFinalizationUnderNextLock(next))) {
                     return false;
                 }
                 if (next.equals(this.getCurrentBundleId()) && BundleStatus.SUCCESS == newBundle.getStatus()) {
