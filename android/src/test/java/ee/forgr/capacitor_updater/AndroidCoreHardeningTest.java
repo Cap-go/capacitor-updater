@@ -1285,6 +1285,66 @@ public class AndroidCoreHardeningTest {
         assertFalse("Clear call must reach the failing commit()", failNextCommit.get());
         assertNotNull("Failed clear must restore previous queued bundle A", updater.getNextBundle());
         assertEquals("nextAtom01", updater.getNextBundle().getId());
+
+        // 3. Concurrent status update (setSuccess on PENDING bundle, or setError on SUCCESS bundle) while
+        //    setNextBundle's commit fails must NOT be overwritten by rollback.
+        File bundleC = new File(new File(docs, "versions"), "nextAtom03");
+        assertTrue(bundleC.mkdirs());
+        Files.writeString(new File(bundleC, "index.html").toPath(), "<html>c</html>");
+        backing.put("nextAtom03_info", new BundleInfo("nextAtom03", "3.0.0", BundleStatus.PENDING, new Date(), "").toString());
+        final AtomicReference<Runnable> onNextFailCommit = new AtomicReference<>();
+        when(livePrefs.edit()).thenAnswer((inv) -> {
+            final java.util.Map<String, String> writes = new HashMap<>();
+            final Set<String> removals = new java.util.HashSet<>();
+            final SharedPreferences.Editor ed = mock(SharedPreferences.Editor.class);
+            when(ed.putString(anyString(), anyString())).thenAnswer((p) -> {
+                writes.put(p.getArgument(0), p.getArgument(1));
+                removals.remove(p.getArgument(0));
+                return ed;
+            });
+            when(ed.remove(anyString())).thenAnswer((r) -> {
+                removals.add(r.getArgument(0));
+                writes.remove(r.getArgument(0));
+                return ed;
+            });
+            when(ed.commit()).thenAnswer((c) -> {
+                for (final String k : removals) {
+                    backing.remove(k);
+                }
+                backing.putAll(writes);
+                if (failNextCommit.getAndSet(false)) {
+                    final Runnable hook = onNextFailCommit.getAndSet(null);
+                    if (hook != null) {
+                        hook.run();
+                    }
+                    return false;
+                }
+                return true;
+            });
+            return ed;
+        });
+        // 3a. PENDING bundle transitions to SUCCESS concurrently while setNextBundle(C) fails commit -> SUCCESS stays.
+        onNextFailCommit.set(() -> updater.setSuccess(updater.getBundleInfo("nextAtom03"), false));
+        failNextCommit.set(true);
+        assertFalse(updater.setNextBundle("nextAtom03"));
+        assertFalse(failNextCommit.get());
+        assertEquals("nextAtom01", updater.getNextBundle().getId());
+        assertEquals(
+            "Concurrent setSuccess must survive failed setNextBundle rollback",
+            BundleStatus.SUCCESS,
+            updater.getBundleInfo("nextAtom03").getStatus()
+        );
+        // 3b. SUCCESS bundle transitions to ERROR concurrently while setNextBundle(B) fails commit -> ERROR stays.
+        onNextFailCommit.set(() -> updater.setError(updater.getBundleInfo("nextAtom02")));
+        failNextCommit.set(true);
+        assertFalse(updater.setNextBundle("nextAtom02"));
+        assertFalse(failNextCommit.get());
+        assertEquals("nextAtom01", updater.getNextBundle().getId());
+        assertEquals(
+            "Concurrent setError must survive failed setNextBundle rollback",
+            BundleStatus.ERROR,
+            updater.getBundleInfo("nextAtom02").getStatus()
+        );
         verify(updater, times(1)).notifyListeners(org.mockito.ArgumentMatchers.eq("setNext"), org.mockito.ArgumentMatchers.anyMap());
         updater.shutdown(false);
     }

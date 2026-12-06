@@ -87,6 +87,21 @@ public class CapgoUpdater {
     private static final String FALLBACK_VERSION = "pastVersion";
     private static final String NEXT_VERSION = "nextVersion";
     private static final Object nextBundleLock = new Object();
+    // Fixed-size striped leaf lock serializing per-bundle metadata writes (saveBundleInfo) against
+    // setNextBundle rollback checks without leaking per-id lock objects or inverting lock order
+    // (deleteLock -> nextBundleLock -> bundleInfoLockFor(id)).
+    private static final Object[] bundleInfoLocks = new Object[16];
+
+    static {
+        for (int i = 0; i < bundleInfoLocks.length; i++) {
+            bundleInfoLocks[i] = new Object();
+        }
+    }
+
+    private static Object bundleInfoLockFor(final String id) {
+        return bundleInfoLocks[(id.hashCode() & Integer.MAX_VALUE) % bundleInfoLocks.length];
+    }
+
     private static final String PREVIEW_FALLBACK_VERSION = "previewFallbackVersion";
     private static final String PENDING_DELETE_IDS = "pendingDeleteIds";
     private static final String PENDING_DELETE_NO_CANCEL_IDS = "pendingDeleteNoCancelIds";
@@ -6668,20 +6683,22 @@ public class CapgoUpdater {
             return false;
         }
 
-        final SharedPreferences.Editor prefsEditor = this.editPrefs();
-        if (prefsEditor == null) {
-            return false;
+        synchronized (bundleInfoLockFor(id)) {
+            final SharedPreferences.Editor prefsEditor = this.editPrefs();
+            if (prefsEditor == null) {
+                return false;
+            }
+            if (info == null) {
+                logger.debug("Removing info for bundle [" + id + "]");
+                prefsEditor.remove(id + INFO_SUFFIX);
+            } else {
+                final BundleInfo update = info.setId(id);
+                String jsonString = update.toString();
+                logger.debug("Storing info for bundle [" + id + "] " + update.getClass().getName() + " -> " + jsonString);
+                prefsEditor.putString(id + INFO_SUFFIX, jsonString);
+            }
+            return prefsEditor.commit();
         }
-        if (info == null) {
-            logger.debug("Removing info for bundle [" + id + "]");
-            prefsEditor.remove(id + INFO_SUFFIX);
-        } else {
-            final BundleInfo update = info.setId(id);
-            String jsonString = update.toString();
-            logger.debug("Storing info for bundle [" + id + "] " + update.getClass().getName() + " -> " + jsonString);
-            prefsEditor.putString(id + INFO_SUFFIX, jsonString);
-        }
-        return prefsEditor.commit();
     }
 
     private void setBundleStatus(final String id, final BundleStatus status) {
@@ -6818,6 +6835,7 @@ public class CapgoUpdater {
             final boolean hadPreviousNext = this.prefs != null && this.prefs.contains(NEXT_VERSION);
             final String previousNext = hadPreviousNext ? this.prefs.getString(NEXT_VERSION, null) : null;
             String writtenInfoKey = null;
+            String writtenInfoValue = null;
             boolean hadPreviousInfo = false;
             String previousInfo = null;
             if (next == null) {
@@ -6832,13 +6850,18 @@ public class CapgoUpdater {
                     return true;
                 }
                 prefsEditor.putString(NEXT_VERSION, next);
-                if (!newBundle.isBuiltin() && !newBundle.isUnknown()) {
+                if (
+                    !newBundle.isBuiltin() &&
+                    !newBundle.isUnknown() &&
+                    (BundleStatus.PENDING != newBundle.getStatus() || !next.equals(newBundle.getId()))
+                ) {
                     writtenInfoKey = next + INFO_SUFFIX;
                     hadPreviousInfo = this.prefs != null && this.prefs.contains(writtenInfoKey);
                     previousInfo = hadPreviousInfo ? this.prefs.getString(writtenInfoKey, null) : null;
                     final BundleInfo pendingBundle = newBundle.setStatus(BundleStatus.PENDING).setId(next);
+                    writtenInfoValue = pendingBundle.toString();
                     logger.debug("Setting status for bundle [" + next + "] to " + BundleStatus.PENDING);
-                    prefsEditor.putString(writtenInfoKey, pendingBundle.toString());
+                    prefsEditor.putString(writtenInfoKey, writtenInfoValue);
                     bundleToNotify = pendingBundle;
                 } else {
                     bundleToNotify = newBundle;
@@ -6847,7 +6870,8 @@ public class CapgoUpdater {
             if (!prefsEditor.commit()) {
                 logger.error("Failed to commit next bundle preference");
                 // Android SharedPreferences updates in-memory reads before commit() reports failure:
-                // restore previous queue and bundle metadata under nextBundleLock before returning false.
+                // restore previous queue under nextBundleLock and only restore bundle metadata when no
+                // concurrent status update (e.g. setSuccess/setError) replaced our uncommitted PENDING write.
                 final SharedPreferences.Editor rollbackEditor = this.editPrefs();
                 if (rollbackEditor != null) {
                     if (hadPreviousNext && previousNext != null) {
@@ -6855,14 +6879,21 @@ public class CapgoUpdater {
                     } else {
                         rollbackEditor.remove(NEXT_VERSION);
                     }
-                    if (writtenInfoKey != null) {
-                        if (hadPreviousInfo && previousInfo != null) {
-                            rollbackEditor.putString(writtenInfoKey, previousInfo);
-                        } else {
-                            rollbackEditor.remove(writtenInfoKey);
+                    if (writtenInfoKey != null && writtenInfoValue != null) {
+                        synchronized (bundleInfoLockFor(next)) {
+                            final String currentInfo = this.prefs != null ? this.prefs.getString(writtenInfoKey, null) : null;
+                            if (writtenInfoValue.equals(currentInfo)) {
+                                if (hadPreviousInfo && previousInfo != null) {
+                                    rollbackEditor.putString(writtenInfoKey, previousInfo);
+                                } else {
+                                    rollbackEditor.remove(writtenInfoKey);
+                                }
+                            }
+                            rollbackEditor.commit();
                         }
+                    } else {
+                        rollbackEditor.commit();
                     }
-                    rollbackEditor.commit();
                 }
                 return false;
             }
