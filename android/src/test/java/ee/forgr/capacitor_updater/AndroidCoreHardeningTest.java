@@ -429,7 +429,23 @@ public class AndroidCoreHardeningTest {
         assertFalse(DownloadService.shouldRetryWorkAttempt(DownloadService.MAX_ZIP_WORK_RETRIES));
         assertFalse(DownloadService.shouldRetryWorkAttempt(DownloadService.MAX_ZIP_WORK_RETRIES + 5));
 
-        assertTrue(DownloadService.isPermanentZipIOException(new SSLException("handshake failed")));
+        // Terminal certificate/handshake/peer TLS failures stay permanent; read-time SSLException resets stay retryable.
+        assertTrue(DownloadService.isPermanentZipIOException(new javax.net.ssl.SSLHandshakeException("handshake failed")));
+        assertTrue(DownloadService.isPermanentZipIOException(new javax.net.ssl.SSLPeerUnverifiedException("hostname mismatch")));
+        assertTrue(DownloadService.isPermanentZipIOException(new javax.net.ssl.SSLKeyException("bad key")));
+        assertTrue(
+            DownloadService.isPermanentZipIOException(new IOException(new java.security.cert.CertificateException("untrusted cert")))
+        );
+        assertFalse(
+            DownloadService.isPermanentZipIOException(
+                new SSLException("Read error: I/O error during system call, Connection reset by peer")
+            )
+        );
+        assertFalse(DownloadService.isRetryableManifestError(new javax.net.ssl.SSLHandshakeException("handshake failed")));
+        assertFalse(DownloadService.isRetryableManifestError(new javax.net.ssl.SSLPeerUnverifiedException("hostname mismatch")));
+        assertTrue(
+            DownloadService.isRetryableManifestError(new SSLException("Read error: I/O error during system call, Connection reset by peer"))
+        );
         assertTrue(DownloadService.isPermanentZipIOException(new DownloadService.BlockedRedirectException()));
         assertTrue(DownloadService.isPermanentZipIOException(new MalformedURLException("bad url")));
         assertTrue(DownloadService.isPermanentZipIOException(new IOException(CapgoUpdater.httpsOnlyMessage("http://example.com"))));
@@ -817,7 +833,7 @@ public class AndroidCoreHardeningTest {
         assertEquals(-1, stream1.read());
         verify(urlReq1, times(0)).read(any(ByteBuffer.class));
 
-        // Case 2: request.read() throws IllegalStateException while Failed(SocketException) is already queued
+        // Case 2: request.read() throws IllegalStateException with no queued event -> translates to IOException
         HttpEngineTransport.EngineCall call2 = new HttpEngineTransport.EngineCall("https://cdn.example.com/file.bin", null);
         UrlRequest urlReq2 = mock(UrlRequest.class);
         call2.start(urlReq2);
@@ -826,7 +842,7 @@ public class AndroidCoreHardeningTest {
         IOException translated = assertThrows(IOException.class, stream2::read);
         assertTrue(translated.getMessage().contains("HttpEngine read failed"));
 
-        // Case 3: request.read() throws IllegalStateException and queues Failed(SocketException) concurrently
+        // Case 3: request.read() queues onCanceled() and throws IllegalStateException -> surfaces Canceled IOException
         HttpEngineTransport.EngineCall call3 = new HttpEngineTransport.EngineCall("https://cdn.example.com/file.bin", null);
         UrlRequest urlReq3 = mock(UrlRequest.class);
         call3.start(urlReq3);
@@ -839,6 +855,24 @@ public class AndroidCoreHardeningTest {
         InputStream stream3 = call3.bodyStream(1000);
         IOException canceledErr = assertThrows(IOException.class, stream3::read);
         assertEquals("Canceled", canceledErr.getMessage());
+
+        // Case 4 (PRRT_kwDOGRP_2c7ANJ8u): request.read() queues a connection-reset failure via onFailed() and throws
+        // IllegalStateException -> stream.read() preserves the translated SocketException type.
+        HttpEngineTransport.EngineCall call4 = new HttpEngineTransport.EngineCall("https://cdn.example.com/file.bin", null);
+        UrlRequest urlReq4 = mock(UrlRequest.class);
+        call4.start(urlReq4);
+        android.net.http.NetworkException resetEx = mock(android.net.http.NetworkException.class);
+        when(resetEx.getErrorCode()).thenReturn(android.net.http.NetworkException.ERROR_CONNECTION_RESET);
+        when(resetEx.getMessage()).thenReturn("ERR_CONNECTION_RESET");
+        org.mockito.Mockito.doAnswer((inv) -> {
+            call4.onFailed(urlReq4, null, resetEx);
+            throw new IllegalStateException("Request failed");
+        })
+            .when(urlReq4)
+            .read(any(ByteBuffer.class));
+        InputStream stream4 = call4.bodyStream(1000);
+        SocketException socketErr = assertThrows(SocketException.class, stream4::read);
+        assertTrue(socketErr.getMessage().contains("ERR_CONNECTION_RESET"));
     }
 
     // -------------------------------------------------------------------------
@@ -1186,13 +1220,64 @@ public class AndroidCoreHardeningTest {
         verify(editor, times(1)).commit();
         verify(updater, times(1)).notifyListeners(org.mockito.ArgumentMatchers.eq("setNext"), org.mockito.ArgumentMatchers.anyMap());
 
-        // When commit() returns false, setNextBundle must return false and not emit setNext
-        SharedPreferences.Editor failingEditor = mock(SharedPreferences.Editor.class);
-        when(failingEditor.putString(anyString(), anyString())).thenReturn(failingEditor);
-        when(failingEditor.commit()).thenReturn(false);
-        when(prefs.edit()).thenReturn(failingEditor);
+        // When commit() mutates in-memory prefs before returning false (Android SharedPreferencesImpl behavior),
+        // setNextBundle must restore both the previous queue and bundle metadata for failed replacement AND failed clear.
+        File bundleDirB = new File(new File(docs, "versions"), "nextAtom02");
+        assertTrue(bundleDirB.mkdirs());
+        assertTrue(new File(bundleDirB, "index.html").createNewFile());
 
-        assertFalse(updater.setNextBundle("nextAtom01"));
+        final java.util.Map<String, String> backing = new java.util.concurrent.ConcurrentHashMap<>();
+        final BundleInfo bundleA = new BundleInfo("nextAtom01", "1.2.3", BundleStatus.PENDING, new Date(), "");
+        final BundleInfo bundleB = new BundleInfo("nextAtom02", "1.2.4", BundleStatus.SUCCESS, new Date(), "");
+        backing.put("nextVersion", "nextAtom01");
+        backing.put("nextAtom01_info", bundleA.toString());
+        backing.put("nextAtom02_info", bundleB.toString());
+        backing.put("serverBasePath", "public");
+
+        final AtomicBoolean failNextCommit = new AtomicBoolean(false);
+        final SharedPreferences livePrefs = mock(SharedPreferences.class);
+        when(livePrefs.contains(anyString())).thenAnswer((inv) -> backing.containsKey(inv.getArgument(0)));
+        when(livePrefs.getString(anyString(), org.mockito.ArgumentMatchers.nullable(String.class))).thenAnswer((inv) -> {
+            final String v = backing.get(inv.getArgument(0));
+            return v != null ? v : inv.getArgument(1);
+        });
+        when(livePrefs.edit()).thenAnswer((inv) -> {
+            final java.util.Map<String, String> writes = new HashMap<>();
+            final Set<String> removals = new java.util.HashSet<>();
+            final SharedPreferences.Editor ed = mock(SharedPreferences.Editor.class);
+            when(ed.putString(anyString(), anyString())).thenAnswer((p) -> {
+                writes.put(p.getArgument(0), p.getArgument(1));
+                removals.remove(p.getArgument(0));
+                return ed;
+            });
+            when(ed.remove(anyString())).thenAnswer((r) -> {
+                removals.add(r.getArgument(0));
+                writes.remove(r.getArgument(0));
+                return ed;
+            });
+            when(ed.commit()).thenAnswer((c) -> {
+                // Mirror Android SharedPreferencesImpl: apply to in-memory map BEFORE returning commit result.
+                for (final String k : removals) {
+                    backing.remove(k);
+                }
+                backing.putAll(writes);
+                return !failNextCommit.getAndSet(false);
+            });
+            return ed;
+        });
+
+        updater.prefs = livePrefs;
+        // 1. Failed replacement: next(B) fails commit -> queue stays A and B's SUCCESS metadata is restored.
+        failNextCommit.set(true);
+        assertFalse(updater.setNextBundle("nextAtom02"));
+        assertEquals("nextAtom01", updater.getNextBundle().getId());
+        assertEquals(BundleStatus.SUCCESS, updater.getBundleInfo("nextAtom02").getStatus());
+
+        // 2. Failed clear: next(null) fails commit -> queue stays A instead of appearing empty.
+        failNextCommit.set(true);
+        assertFalse(updater.setNextBundle(null));
+        assertNotNull("Failed clear must restore previous queued bundle A", updater.getNextBundle());
+        assertEquals("nextAtom01", updater.getNextBundle().getId());
         verify(updater, times(1)).notifyListeners(org.mockito.ArgumentMatchers.eq("setNext"), org.mockito.ArgumentMatchers.anyMap());
         updater.shutdown(false);
     }
@@ -1214,7 +1299,8 @@ public class AndroidCoreHardeningTest {
                 out.flush();
                 headersWritten.countDown();
                 try {
-                    releaseServer.await(5, TimeUnit.SECONDS);
+                    // Stay blocked until teardown releases it so a timeout cannot simulate cancel-induced IOException.
+                    releaseServer.await();
                 } catch (InterruptedException ignored) {
                     Thread.currentThread().interrupt();
                 }
@@ -1236,18 +1322,24 @@ public class AndroidCoreHardeningTest {
                 assertTrue("Call must remain tracked after headers arrive", activeCalls.contains(call));
                 assertTrue(headersWritten.await(5, TimeUnit.SECONDS));
 
-                InputStream body = response.body().byteStream();
+                InputStream rawBody = response.body().byteStream();
                 byte[] first = new byte[5];
-                assertEquals(5, body.read(first));
+                assertEquals(5, rawBody.read(first));
 
-                CountDownLatch readStarted = new CountDownLatch(1);
+                CountDownLatch insideBlockingRead = new CountDownLatch(1);
+                InputStream observedBody = new java.io.FilterInputStream(rawBody) {
+                    @Override
+                    public int read(byte[] b, int off, int len) throws IOException {
+                        insideBlockingRead.countDown();
+                        return super.read(b, off, len);
+                    }
+                };
                 AtomicReference<IOException> readError = new AtomicReference<>();
                 CountDownLatch readDone = new CountDownLatch(1);
                 Thread reader = new Thread(() -> {
-                    readStarted.countDown();
                     try {
                         byte[] buf = new byte[64];
-                        while (body.read(buf) != -1) {
+                        while (observedBody.read(buf) != -1) {
                             // wait until cancelled
                         }
                     } catch (IOException e) {
@@ -1257,7 +1349,22 @@ public class AndroidCoreHardeningTest {
                     }
                 });
                 reader.start();
-                assertTrue(readStarted.await(5, TimeUnit.SECONDS));
+                assertTrue("Reader must enter blocking body read before cancel", insideBlockingRead.await(5, TimeUnit.SECONDS));
+                // Wait until the reader thread is actively inside socket read I/O before cancelling.
+                long waitDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+                while (System.nanoTime() < waitDeadline) {
+                    boolean inSocketRead = false;
+                    for (StackTraceElement frame : reader.getStackTrace()) {
+                        if (frame.getMethodName().contains("read") && frame.getClassName().contains("Socket")) {
+                            inSocketRead = true;
+                            break;
+                        }
+                    }
+                    if (inSocketRead) {
+                        break;
+                    }
+                    Thread.yield();
+                }
 
                 service.onStopped();
                 assertTrue("onStopped() must cancel the in-flight call during body read", call.isCanceled());
@@ -1392,11 +1499,26 @@ public class AndroidCoreHardeningTest {
 
         File targetDir = temporary.newFolder("manifest-sizelimit");
         File targetFile = new File(targetDir, "big.js");
-        byte[] bodyBytes = new byte[128];
-        Arrays.fill(bodyBytes, (byte) 'x');
-        String expectedHash = CryptoCipher.calcChecksum(new ByteArrayInputStream(bodyBytes));
+        // Valid Brotli stream that transfers as only 11 bytes (well below the 64-byte cap) so downloadAndVerifyOnce
+        // writes the partial file to disk, then decompresses to 128 bytes of 'x' and trips the 64-byte decoded cap.
+        byte[] decodedBytes = new byte[128];
+        Arrays.fill(decodedBytes, (byte) 'x');
+        byte[] brotliBytes = new byte[] {
+            (byte) 0x1b,
+            (byte) 0x7f,
+            (byte) 0x00,
+            (byte) 0xf8,
+            (byte) 0x25,
+            (byte) 0xf0,
+            (byte) 0x22,
+            (byte) 0xb1,
+            (byte) 0x40,
+            (byte) 0x20,
+            (byte) 0x03
+        };
+        String expectedHash = CryptoCipher.calcChecksum(new ByteArrayInputStream(decodedBytes));
         File cacheFolder = new File(context.getCacheDir(), "capgo_downloads");
-        File expectedPartial = DownloadService.manifestPartialFile(cacheFolder, "sizeLimit01", expectedHash, "big.js");
+        File expectedPartial = DownloadService.manifestPartialFile(cacheFolder, "sizeLimit01", expectedHash, "big.js.br");
 
         Method downloadOnce = DownloadService.class.getDeclaredMethod(
             "downloadAndVerifyOnce",
@@ -1415,9 +1537,9 @@ public class AndroidCoreHardeningTest {
 
         try (
             TestHttpServer server = new TestHttpServer((requestLine, headers, out) -> {
-                String hdr = "HTTP/1.1 200 OK\r\nContent-Length: " + bodyBytes.length + "\r\nConnection: close\r\n\r\n";
+                String hdr = "HTTP/1.1 200 OK\r\nContent-Length: " + brotliBytes.length + "\r\nConnection: close\r\n\r\n";
                 out.write(hdr.getBytes(StandardCharsets.US_ASCII));
-                out.write(bodyBytes);
+                out.write(brotliBytes);
             })
         ) {
             InvocationTargetException ex = assertThrows(InvocationTargetException.class, () ->
@@ -1429,15 +1551,15 @@ public class AndroidCoreHardeningTest {
                     expectedHash,
                     null,
                     new CryptoCipher.DecryptionSession("", ""),
-                    false,
-                    "big.js",
+                    true,
+                    "big.js.br",
                     null,
                     64L
                 )
             );
             assertTrue(ex.getCause().getMessage().contains("exceeds maximum uncompressed size"));
         }
-        assertFalse("Oversized manifest partial must be deleted on terminal size-limit error", expectedPartial.exists());
+        assertFalse("Oversized manifest partial must be deleted on terminal decoded size-limit error", expectedPartial.exists());
         assertFalse(targetFile.exists());
     }
 
@@ -2968,7 +3090,8 @@ public class AndroidCoreHardeningTest {
                     backingMap.putAll(pendingWrites);
                     if (pendingWrites.containsKey(id + "_info")) {
                         commitEntered.countDown();
-                        releaseCommit.await(5, TimeUnit.SECONDS);
+                        // Stay blocked until explicit releaseCommit (released in outer finally) so a timer cannot race.
+                        releaseCommit.await();
                         return false;
                     }
                     return true;
@@ -3997,6 +4120,160 @@ public class AndroidCoreHardeningTest {
         System.arraycopy(len, 0, out, 1, len.length);
         System.arraycopy(value, 0, out, 1 + len.length, value.length);
         return out;
+    }
+
+    @Test
+    public void manualTimeoutDuringPublishingRollsBackCommittedBundleAndManifestRunProtectsStaging() throws Exception {
+        // 1. Finding 4 (PRRT_kwDOGRP_2c7ANJ8b): deleteManifestStagingFolderAt skips deletion while another run owns dest.
+        final File docs = temporary.newFolder("docs-manifest-run-guard");
+        final String stagingDest = CapgoUpdater.MANIFEST_STAGING_PREFIX + "AbCd123456";
+        final File stagingDir = new File(docs, stagingDest);
+        assertTrue(stagingDir.mkdirs());
+        assertTrue(new File(stagingDir, "index.html").createNewFile());
+        DownloadService.registerManifestStagingRun(stagingDest);
+        try {
+            CapgoUpdater.deleteManifestStagingFolderAt(docs, stagingDest, new Logger("test"));
+            assertTrue("Active manifest run must protect its staging folder from stale run cleanup", stagingDir.exists());
+        } finally {
+            DownloadService.unregisterManifestStagingRun(stagingDest);
+        }
+        CapgoUpdater.deleteManifestStagingFolderAt(docs, stagingDest, new Logger("test"));
+        assertFalse("Staging folder must be deleted once no active run owns it", stagingDir.exists());
+
+        // 2. Finding 7 (PRRT_kwDOGRP_2c7ANJ8j): isReusableCacheFile enforces the same max size cap as worker installation.
+        final File oversizedMock = mock(File.class);
+        when(oversizedMock.isFile()).thenReturn(true);
+        when(oversizedMock.length()).thenReturn(DownloadService.MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES + 1L);
+        assertFalse(
+            "Cache files larger than MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES must not be treated as reusable",
+            CapgoUpdater.isReusableCacheFile(oversizedMock, "a".repeat(64))
+        );
+
+        // 3. Finding 2 (PRRT_kwDOGRP_2c7ANJ8X): If manual waiter times out while finishDownload is in PUBLISHING,
+        // even when SharedPreferences.commit() subsequently returns true, finishDownload rolls back metadata/files
+        // and returns false so one attempt cannot both fail download() and publish PENDING / updateAvailable.
+        final File pubDocs = temporary.newFolder("docs-pub-timeout-race");
+        final String id = "pubRace001";
+        final File zipFile = new File(pubDocs, "race.zip");
+        try (java.util.zip.ZipOutputStream zos = new java.util.zip.ZipOutputStream(new FileOutputStream(zipFile))) {
+            zos.putNextEntry(new java.util.zip.ZipEntry("index.html"));
+            zos.write("<html>ok</html>".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+        }
+        final String checksum = CryptoCipher.calcChecksum(zipFile);
+
+        final java.util.Map<String, String> backingMap = new java.util.concurrent.ConcurrentHashMap<>();
+        backingMap.put(id + "_info", new BundleInfo(id, "1.0.0", BundleStatus.DOWNLOADING, new Date(), "").toString());
+        final CountDownLatch commitEntered = new CountDownLatch(1);
+        final CountDownLatch releaseCommit = new CountDownLatch(1);
+        final SharedPreferences prefs = mock(SharedPreferences.class);
+        when(prefs.contains(anyString())).thenAnswer((inv) -> backingMap.containsKey(inv.getArgument(0)));
+        when(prefs.getString(anyString(), org.mockito.ArgumentMatchers.nullable(String.class))).thenAnswer((inv) -> {
+            final String val = backingMap.get(inv.getArgument(0));
+            return val != null ? val : inv.getArgument(1);
+        });
+        final AtomicBoolean firstInfoCommit = new AtomicBoolean(true);
+        when(prefs.edit()).thenAnswer((inv) -> {
+            final java.util.Map<String, String> writes = new HashMap<>();
+            final Set<String> removals = new java.util.HashSet<>();
+            final SharedPreferences.Editor ed = mock(SharedPreferences.Editor.class);
+            when(ed.putString(anyString(), anyString())).thenAnswer((p) -> {
+                writes.put(p.getArgument(0), p.getArgument(1));
+                removals.remove(p.getArgument(0));
+                return ed;
+            });
+            when(ed.remove(anyString())).thenAnswer((r) -> {
+                removals.add(r.getArgument(0));
+                writes.remove(r.getArgument(0));
+                return ed;
+            });
+            when(ed.commit()).thenAnswer((c) -> {
+                for (final String k : removals) {
+                    backingMap.remove(k);
+                }
+                backingMap.putAll(writes);
+                if (writes.containsKey(id + "_info") && firstInfoCommit.compareAndSet(true, false)) {
+                    commitEntered.countDown();
+                    releaseCommit.await();
+                }
+                return true;
+            });
+            return ed;
+        });
+
+        final CapgoUpdater updater = new CapgoUpdater(new Logger("test"));
+        updater.documentsDir = pubDocs;
+        updater.prefs = prefs;
+        updater.editor = prefs.edit();
+
+        final Field decisionsField = CapgoUpdater.class.getDeclaredField("downloadTerminalDecisions");
+        decisionsField.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        final Map<String, AtomicReference<CapgoUpdater.DownloadTerminalDecision>> decisions = (Map<
+            String,
+            AtomicReference<CapgoUpdater.DownloadTerminalDecision>
+        >) decisionsField.get(updater);
+        final AtomicReference<CapgoUpdater.DownloadTerminalDecision> decision = new AtomicReference<>(
+            CapgoUpdater.DownloadTerminalDecision.IN_PROGRESS
+        );
+        decisions.put(id, decision);
+
+        final Method register = CapgoUpdater.class.getDeclaredMethod("registerDownloadFinalization", String.class, boolean.class);
+        register.setAccessible(true);
+        final Object finalization = register.invoke(updater, id, false);
+        final Method finishMethod = CapgoUpdater.class.getDeclaredMethod(
+            "finishDownload",
+            String.class,
+            String.class,
+            String.class,
+            String.class,
+            String.class,
+            Boolean.class,
+            Boolean.class,
+            CapgoUpdater.BackgroundDownloadContext.class,
+            finalization.getClass()
+        );
+        finishMethod.setAccessible(true);
+
+        final AtomicReference<Boolean> finishOk = new AtomicReference<>();
+        final Thread publisherThread = new Thread(() -> {
+            try {
+                finishOk.set(
+                    (Boolean) finishMethod.invoke(updater, id, "race.zip", "1.0.0", "", checksum, false, false, null, finalization)
+                );
+            } catch (Exception e) {
+                throw new RuntimeException(e);
+            }
+        });
+        try {
+            publisherThread.start();
+            assertTrue("finishDownload must enter commit()", commitEntered.await(5, TimeUnit.SECONDS));
+            assertEquals(CapgoUpdater.DownloadTerminalDecision.PUBLISHING, decision.get());
+
+            // Waiter deadline expires while commit() is in flight -> waiter claims TIMED_OUT and throws IOException.
+            assertThrows(IOException.class, () ->
+                updater.resolveFinalizedBundleWithinDeadline(
+                    id,
+                    new CompletableFuture<>(),
+                    System.nanoTime() - 1L,
+                    decision,
+                    new java.util.concurrent.TimeoutException("timed out")
+                )
+            );
+            assertEquals(CapgoUpdater.DownloadTerminalDecision.TIMED_OUT, decision.get());
+
+            // Now let commit() return true: finishDownload must see tryMarkFinalized() == false, roll back, and NOT publish.
+            releaseCommit.countDown();
+            publisherThread.join(5_000);
+
+            assertEquals(Boolean.FALSE, finishOk.get());
+            assertEquals(BundleStatus.ERROR, updater.getBundleInfo(id).getStatus());
+            assertFalse("Timed-out bundle directory must be removed on rollback", new File(new File(pubDocs, "versions"), id).exists());
+        } finally {
+            releaseCommit.countDown();
+            publisherThread.join(5_000);
+            updater.shutdown(false);
+        }
     }
 
     private interface HttpHandler {

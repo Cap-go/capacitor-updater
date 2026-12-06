@@ -153,11 +153,15 @@ public class CapgoUpdater {
             );
         }
 
-        void markFinalized() {
-            published = true;
-            if (terminalDecision != null) {
-                terminalDecision.compareAndSet(DownloadTerminalDecision.PUBLISHING, DownloadTerminalDecision.FINALIZED);
+        boolean tryMarkFinalized() {
+            if (
+                terminalDecision != null &&
+                !terminalDecision.compareAndSet(DownloadTerminalDecision.PUBLISHING, DownloadTerminalDecision.FINALIZED)
+            ) {
+                return false;
             }
+            published = true;
+            return true;
         }
 
         void abortPublishing() {
@@ -1215,6 +1219,8 @@ public class CapgoUpdater {
         if (entries == null) {
             return;
         }
+        // Group temp files by bundle ID first so WorkManager is queried at most once outside deleteLock.
+        final Map<String, List<File>> filesByBundleId = new HashMap<>();
         for (final File entry : entries) {
             if (!entry.isFile()) {
                 continue;
@@ -1223,18 +1229,35 @@ public class CapgoUpdater {
             if (id == null) {
                 continue;
             }
+            filesByBundleId.computeIfAbsent(id, (k) -> new ArrayList<>()).add(entry);
+        }
+        if (filesByBundleId.isEmpty()) {
+            return;
+        }
+        final Context context = this.context();
+        final Set<String> unfinishedTags = context != null ? DownloadWorkerManager.getUnfinishedDownloadTags(context) : new HashSet<>();
+        if (unfinishedTags == null) {
+            // WorkManager state is unknown; keep candidate temp files until a later launch sweep succeeds.
+            return;
+        }
+        for (final Map.Entry<String, List<File>> group : filesByBundleId.entrySet()) {
+            final String id = group.getKey();
+            if (unfinishedTags.contains(id)) {
+                continue;
+            }
             deleteLock.lock();
             try {
                 final BundleInfo info = this.prefs != null ? this.getBundleInfo(id) : null;
                 if (
                     this.hasPendingDownloadFinalizationForBundleId(id) ||
                     (info != null && BundleStatus.DOWNLOADING == info.getStatus()) ||
-                    (info != null && this.isVersionDownloadObservedInThisProcess(info.getVersionName())) ||
-                    this.isBundleWorkUnfinished(id)
+                    (info != null && this.isVersionDownloadObservedInThisProcess(info.getVersionName()))
                 ) {
                     continue;
                 }
-                this.safeDelete(entry);
+                for (final File entry : group.getValue()) {
+                    this.safeDelete(entry);
+                }
             } finally {
                 deleteLock.unlock();
             }
@@ -1280,6 +1303,12 @@ public class CapgoUpdater {
 
     static void deleteManifestStagingFolderAt(final File documentsDir, final String dest, final Logger log) {
         if (documentsDir == null || dest == null || dest.isEmpty() || !isManifestStagingFolderName(dest)) {
+            return;
+        }
+        if (DownloadService.hasActiveManifestStagingDest(dest)) {
+            if (log != null) {
+                log.warn("Deferring manifest staging deletion because worker tasks are still active");
+            }
             return;
         }
         final File folder = new File(documentsDir, dest);
@@ -1992,6 +2021,9 @@ public class CapgoUpdater {
             return false;
         }
         final long length = file.length();
+        if (length > DownloadService.MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES) {
+            return false;
+        }
         if (length > 0) {
             return true;
         }
@@ -3021,8 +3053,22 @@ public class CapgoUpdater {
                     }
                     throw new IOException("Failed to persist bundle metadata: " + id);
                 }
-                if (finalization != null) {
-                    finalization.markFinalized();
+                if (finalization != null && !finalization.tryMarkFinalized()) {
+                    // The manual waiter timed out or was interrupted while commit() was in flight and already
+                    // reported failure to the caller: roll back the committed PENDING metadata and files so
+                    // one download attempt cannot both reject and emit updateAvailable.
+                    if (storedInfo != null) {
+                        this.markInterruptedDownloadBundle(id);
+                        this.saveBundleInfo(id, new BundleInfo(id, version, BundleStatus.ERROR, new Date(System.currentTimeMillis()), ""));
+                    } else {
+                        this.saveBundleInfo(id, null);
+                    }
+                    if (movedToBundleDir && !activeBundleDeletes.contains(bundleDir)) {
+                        safeDelete(bundleDir);
+                    }
+                    safeDelete(extractedDir);
+                    safeDelete(downloaded);
+                    return false;
                 }
             } finally {
                 deleteLock.unlock();
@@ -3892,6 +3938,21 @@ public class CapgoUpdater {
         if (committed != null) {
             return committed;
         }
+        if (terminalDecision != null) {
+            // Claim TIMED_OUT if finishDownload is still in PUBLISHING (or rolled back to IN_PROGRESS) so it
+            // rolls back instead of emitting updateAvailable after this waiter reports failure. If it flipped
+            // to FINALIZED right before our CAS, return the committed bundle instead of failing.
+            if (
+                !terminalDecision.compareAndSet(DownloadTerminalDecision.PUBLISHING, DownloadTerminalDecision.TIMED_OUT) &&
+                !terminalDecision.compareAndSet(DownloadTerminalDecision.IN_PROGRESS, DownloadTerminalDecision.TIMED_OUT) &&
+                terminalDecision.get() == DownloadTerminalDecision.FINALIZED
+            ) {
+                final BundleInfo justCommitted = this.readCommittedBundleInfo(id, terminalDecision, deadlineNanos, true);
+                if (justCommitted != null) {
+                    return justCommitted;
+                }
+            }
+        }
         throw new IOException("Timed out waiting for download after " + DOWNLOAD_FUTURE_TIMEOUT_MINUTES + " minutes", originalTimeout);
     }
 
@@ -3912,6 +3973,18 @@ public class CapgoUpdater {
         final BundleInfo committed = this.readCommittedBundleInfo(id, terminalDecision, null, true);
         if (committed != null) {
             return committed;
+        }
+        if (terminalDecision != null) {
+            if (
+                !terminalDecision.compareAndSet(DownloadTerminalDecision.PUBLISHING, DownloadTerminalDecision.TIMED_OUT) &&
+                !terminalDecision.compareAndSet(DownloadTerminalDecision.IN_PROGRESS, DownloadTerminalDecision.TIMED_OUT) &&
+                terminalDecision.get() == DownloadTerminalDecision.FINALIZED
+            ) {
+                final BundleInfo justCommitted = this.readCommittedBundleInfo(id, terminalDecision, null, true);
+                if (justCommitted != null) {
+                    return justCommitted;
+                }
+            }
         }
         throw new IOException("Interrupted waiting for download: " + originalInterrupt.getMessage(), originalInterrupt);
     }
@@ -6696,6 +6769,11 @@ public class CapgoUpdater {
             if (prefsEditor == null) {
                 return false;
             }
+            final boolean hadPreviousNext = this.prefs != null && this.prefs.contains(NEXT_VERSION);
+            final String previousNext = hadPreviousNext ? this.prefs.getString(NEXT_VERSION, null) : null;
+            String writtenInfoKey = null;
+            boolean hadPreviousInfo = false;
+            String previousInfo = null;
             if (next == null) {
                 prefsEditor.remove(NEXT_VERSION);
             } else {
@@ -6709,9 +6787,12 @@ public class CapgoUpdater {
                 }
                 prefsEditor.putString(NEXT_VERSION, next);
                 if (!newBundle.isBuiltin() && !newBundle.isUnknown()) {
+                    writtenInfoKey = next + INFO_SUFFIX;
+                    hadPreviousInfo = this.prefs != null && this.prefs.contains(writtenInfoKey);
+                    previousInfo = hadPreviousInfo ? this.prefs.getString(writtenInfoKey, null) : null;
                     final BundleInfo pendingBundle = newBundle.setStatus(BundleStatus.PENDING).setId(next);
                     logger.debug("Setting status for bundle [" + next + "] to " + BundleStatus.PENDING);
-                    prefsEditor.putString(next + INFO_SUFFIX, pendingBundle.toString());
+                    prefsEditor.putString(writtenInfoKey, pendingBundle.toString());
                     bundleToNotify = pendingBundle;
                 } else {
                     bundleToNotify = newBundle;
@@ -6719,6 +6800,24 @@ public class CapgoUpdater {
             }
             if (!prefsEditor.commit()) {
                 logger.error("Failed to commit next bundle preference");
+                // Android SharedPreferences updates in-memory reads before commit() reports failure:
+                // restore previous queue and bundle metadata under nextBundleLock before returning false.
+                final SharedPreferences.Editor rollbackEditor = this.editPrefs();
+                if (rollbackEditor != null) {
+                    if (hadPreviousNext && previousNext != null) {
+                        rollbackEditor.putString(NEXT_VERSION, previousNext);
+                    } else {
+                        rollbackEditor.remove(NEXT_VERSION);
+                    }
+                    if (writtenInfoKey != null) {
+                        if (hadPreviousInfo && previousInfo != null) {
+                            rollbackEditor.putString(writtenInfoKey, previousInfo);
+                        } else {
+                            rollbackEditor.remove(writtenInfoKey);
+                        }
+                    }
+                    rollbackEditor.commit();
+                }
                 return false;
             }
         }

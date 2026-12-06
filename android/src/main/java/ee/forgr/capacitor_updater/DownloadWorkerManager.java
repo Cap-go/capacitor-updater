@@ -311,6 +311,46 @@ public class DownloadWorkerManager {
     }
 
     /**
+     * Returns all non-global tags (bundle IDs and versions) belonging to unfinished download work, or
+     * {@code null} if WorkManager state could not be queried within the bounded timeout.
+     */
+    public static Set<String> getUnfinishedDownloadTags(Context context) {
+        if (context == null) {
+            return new HashSet<>();
+        }
+        initializeIfNeeded(context.getApplicationContext());
+        try {
+            List<WorkInfo> workInfos = WorkManager.getInstance(context)
+                .getWorkInfosByTag("capacitor_updater_download")
+                .get(WORK_QUERY_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            Set<String> activeTags = new HashSet<>();
+            for (WorkInfo workInfo : workInfos) {
+                if (workInfo != null && !workInfo.getState().isFinished()) {
+                    for (String tag : workInfo.getTags()) {
+                        if (!"capacitor_updater_download".equals(tag)) {
+                            activeTags.add(tag);
+                        }
+                    }
+                }
+            }
+            return activeTags;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            final Logger log = logger;
+            if (log != null) {
+                log.error("Interrupted checking unfinished download tags: " + e.getMessage());
+            }
+            return null;
+        } catch (Exception e) {
+            final Logger log = logger;
+            if (log != null) {
+                log.error("Error checking unfinished download tags: " + e.getMessage());
+            }
+            return null;
+        }
+    }
+
+    /**
      * Whether any work of this bundle attempt (tagged with its id) has not finished yet, for example a cancelled worker
      * still returning from doWork. Unknown state counts as unfinished so callers keep their cleanup records.
      */

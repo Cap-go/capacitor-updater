@@ -37,6 +37,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.function.LongConsumer;
@@ -191,6 +192,27 @@ public class DownloadService extends Worker {
     private static final int SHARED_MAX_REQUESTS = 64;
     private static final String UPDATE_FILE = "update.dat";
     private static final ConcurrentHashMap<String, Set<ExecutorService>> ACTIVE_MANIFEST_EXECUTORS = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, AtomicInteger> ACTIVE_MANIFEST_STAGING_RUNS = new ConcurrentHashMap<>();
+
+    static void registerManifestStagingRun(final String dest) {
+        if (dest == null || dest.isEmpty()) {
+            return;
+        }
+        ACTIVE_MANIFEST_STAGING_RUNS.compute(dest, (key, existing) -> {
+            if (existing == null) {
+                return new AtomicInteger(1);
+            }
+            existing.incrementAndGet();
+            return existing;
+        });
+    }
+
+    static void unregisterManifestStagingRun(final String dest) {
+        if (dest == null || dest.isEmpty()) {
+            return;
+        }
+        ACTIVE_MANIFEST_STAGING_RUNS.computeIfPresent(dest, (key, existing) -> existing.decrementAndGet() > 0 ? existing : null);
+    }
 
     static void registerManifestExecutor(final String dest, final ExecutorService executor) {
         if (dest == null || dest.isEmpty() || executor == null) {
@@ -225,12 +247,21 @@ public class DownloadService extends Worker {
                 return null;
             });
         }
+        for (final Map.Entry<String, AtomicInteger> entry : ACTIVE_MANIFEST_STAGING_RUNS.entrySet()) {
+            if (entry.getValue().get() > 0) {
+                activeDests.add(entry.getKey());
+            }
+        }
         return activeDests;
     }
 
     static boolean hasActiveManifestStagingDest(final String dest) {
         if (dest == null || dest.isEmpty()) {
             return false;
+        }
+        final AtomicInteger activeRuns = ACTIVE_MANIFEST_STAGING_RUNS.get(dest);
+        if (activeRuns != null && activeRuns.get() > 0) {
+            return true;
         }
         final AtomicBoolean active = new AtomicBoolean(false);
         ACTIVE_MANIFEST_EXECUTORS.computeIfPresent(dest, (key, existing) -> {
@@ -1077,6 +1108,12 @@ public class DownloadService extends Worker {
             Http3.restoreSavedOption(getInputData().getBoolean(HTTP3, true));
         }
         Http3.init(getApplicationContext(), logger);
+        boolean registeredManifestRun = false;
+        boolean deleteManifestStagingAfterUnregister = false;
+        if (isManifest && dest != null && !dest.isEmpty()) {
+            registerManifestStagingRun(dest);
+            registeredManifestRun = true;
+        }
         try {
             String url = getInputData().getString(URL);
             String sessionKey = getInputData().getString(SESSIONKEY);
@@ -1095,13 +1132,13 @@ public class DownloadService extends Worker {
                     handleManifestDownload(id, documentsDir, dest, version, sessionKey, publicKey, manifest);
                     return createSuccessResult(dest, version, sessionKey, checksum, true);
                 } else if (isStopped()) {
-                    CapgoUpdater.deleteManifestStagingFolderAt(documentsDir != null ? new File(documentsDir) : null, dest, logger);
+                    deleteManifestStagingAfterUnregister = true;
                     return createFailureResult("download_cancelled", version, dest, true);
                 } else {
                     if (logger != null) {
                         logger.error("Manifest is null");
                     }
-                    CapgoUpdater.deleteManifestStagingFolderAt(documentsDir != null ? new File(documentsDir) : null, dest, logger);
+                    deleteManifestStagingAfterUnregister = true;
                     return createFailureResult("Manifest is null", version, dest, true);
                 }
             } else {
@@ -1114,7 +1151,7 @@ public class DownloadService extends Worker {
                     logger.error("Download exceeded max WorkManager retries (" + MAX_ZIP_WORK_RETRIES + "): " + e.getMessage());
                 }
                 if (isManifest) {
-                    CapgoUpdater.deleteManifestStagingFolderAt(documentsDir != null ? new File(documentsDir) : null, dest, logger);
+                    deleteManifestStagingAfterUnregister = true;
                 } else if (documentsDir != null && id != null && !isStopped()) {
                     deleteZipTempFiles(new File(documentsDir, "temp_" + id + ".tmp"), new File(documentsDir, "update_" + id + ".dat"));
                 }
@@ -1134,7 +1171,7 @@ public class DownloadService extends Worker {
             final boolean incompleteDrain = isManifest && e instanceof IncompleteShutdownException;
             if (isManifest) {
                 if (!incompleteDrain) {
-                    CapgoUpdater.deleteManifestStagingFolderAt(documentsDir != null ? new File(documentsDir) : null, dest, logger);
+                    deleteManifestStagingAfterUnregister = true;
                 } else if (logger != null) {
                     logger.warn("Deferring manifest staging cleanup because worker tasks are still stopping");
                 }
@@ -1145,6 +1182,13 @@ public class DownloadService extends Worker {
             // follows a run that already passed this check and sent the ZIP request, so its charge is kept.
             final boolean preRequestRefusal = e instanceof PreRequestRefusalException && getRunAttemptCount() == 0;
             return createFailureResult(e.getMessage(), version, dest, isManifest, preRequestRefusal, incompleteDrain);
+        } finally {
+            if (registeredManifestRun) {
+                unregisterManifestStagingRun(dest);
+            }
+            if (deleteManifestStagingAfterUnregister) {
+                CapgoUpdater.deleteManifestStagingFolderAt(documentsDir != null ? new File(documentsDir) : null, dest, logger);
+            }
         }
     }
 
@@ -1727,6 +1771,8 @@ public class DownloadService extends Worker {
                             : -1
                         : responseBodyLength;
 
+                    // Recheck usable space now so space reclaimed by deleting a stale 416 partial is reflected.
+                    availableSpace = new File(documentsDir).getUsableSpace();
                     // Check if we have enough space for the actual file
                     if (contentLength > 0 && availableSpace < contentLength * 2) {
                         throw new RuntimeException("insufficient_disk_space");
@@ -1916,14 +1962,19 @@ public class DownloadService extends Worker {
         return false;
     }
 
+    static boolean isPermanentTlsException(Throwable cause) {
+        return (
+            cause instanceof javax.net.ssl.SSLHandshakeException ||
+            cause instanceof javax.net.ssl.SSLPeerUnverifiedException ||
+            cause instanceof javax.net.ssl.SSLKeyException ||
+            cause instanceof java.security.cert.CertificateException
+        );
+    }
+
     static boolean isPermanentZipIOException(Throwable error) {
         Set<Throwable> seen = new HashSet<>();
         for (Throwable cause = error; cause != null && seen.add(cause); cause = cause.getCause()) {
-            if (
-                cause instanceof BlockedRedirectException ||
-                cause instanceof javax.net.ssl.SSLException ||
-                cause instanceof MalformedURLException
-            ) {
+            if (cause instanceof BlockedRedirectException || isPermanentTlsException(cause) || cause instanceof MalformedURLException) {
                 return true;
             }
             if (cause instanceof android.system.ErrnoException) {
@@ -2296,9 +2347,10 @@ public class DownloadService extends Worker {
 
     static boolean isRetryableManifestError(Throwable error) {
         for (Throwable cause = error; cause != null; cause = cause.getCause()) {
-            if (cause instanceof BlockedRedirectException || cause instanceof javax.net.ssl.SSLException) return false;
+            if (cause instanceof BlockedRedirectException || isPermanentTlsException(cause)) return false;
             if (
                 cause instanceof DownloadRetryException ||
+                cause instanceof javax.net.ssl.SSLException ||
                 cause instanceof java.net.SocketException ||
                 cause instanceof java.net.SocketTimeoutException ||
                 cause instanceof java.net.UnknownHostException ||
@@ -2562,7 +2614,7 @@ public class DownloadService extends Worker {
                             getInputData().getString(VERSION) + ":" + finalTargetFile.getName()
                         );
                         keepPartial = false;
-                    } else if (sizeLimitExceeded) {
+                    } else if (sizeLimitExceeded || isNoSpaceError(e)) {
                         keepPartial = false;
                     }
                     throw e;
