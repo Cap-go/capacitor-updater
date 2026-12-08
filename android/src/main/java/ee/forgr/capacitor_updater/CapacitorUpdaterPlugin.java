@@ -158,7 +158,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
     static final int APPLICATION_EXIT_REASON_USER_REQUESTED = 10;
     static final int APPLICATION_EXIT_REASON_DEPENDENCY_DIED = 12;
 
-    static final String PLUGIN_VERSION = "8.52.1";
+    static final String PLUGIN_VERSION = "8.54.3";
     // Set while a plugin instance (with its bridge) runs in this process. The headless update
     // check then leaves installing to that instance instead of swapping bundles under it.
     static final Object INSTANCE_LOADED_LOCK = new Object();
