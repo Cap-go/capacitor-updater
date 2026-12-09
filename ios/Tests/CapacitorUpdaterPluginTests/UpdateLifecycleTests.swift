@@ -929,11 +929,14 @@ final class UpdateLifecycleTests: XCTestCase {
     }
 
     func testCheckRevertDoesNotMarkOrDeleteBundleWhenResetFails() {
+        plugin.allowResetTransitionForTesting = true
+        plugin.reloadResult = false
         plugin.setAutoDeleteFailedForTesting(true)
         updater.currentBundleValue = pendingBundle()
 
         plugin.checkRevert()
 
+        XCTAssertGreaterThanOrEqual(plugin.reloadCalls, 1)
         XCTAssertEqual(updater.setErrorCalls, 1)
         XCTAssertTrue(updater.savedBundleInfoCalls.isEmpty)
         XCTAssertTrue(updater.deletedIds.isEmpty)
@@ -1697,6 +1700,7 @@ final class UpdateLifecycleTests: XCTestCase {
         XCTAssertEqual(updater.statCount("download_fail"), 1)
     }
 
+    #if CAPGO_UPDATER_PREVIEW
     func testSupersededUpdatePreviewRejectsWhenActiveBundleHasNoPreviewRecord() throws {
         let previewSessionsKey = "CapacitorUpdater.previewSessions"
         let previousSessions = UserDefaults.standard.object(forKey: previewSessionsKey)
@@ -1787,7 +1791,9 @@ final class UpdateLifecycleTests: XCTestCase {
         XCTAssertEqual((resultData?["bundle"] as? [String: Any])?["id"] as? String, preview2.getId())
         XCTAssertEqual((resultData?["preview"] as? [String: Any])?["id"] as? String, preview2.getId())
     }
+    #endif
 
+    #if CAPGO_UPDATER_SHAKE_MENU
     func testConcurrentJsAndShakeMenuChannelUpdatesStayConsistent() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("UpdateLifecycleTests.\(UUID().uuidString)", isDirectory: true)
@@ -1868,5 +1874,53 @@ final class UpdateLifecycleTests: XCTestCase {
         XCTAssertEqual(updater.defaultChannel, "trimmed-beta")
         XCTAssertEqual(UserDefaults.standard.string(forKey: defaultChannelKey), "trimmed-beta")
         XCTAssertEqual(plugin.defaultChannelState(file: failingStateFile).channel, "trimmed-beta")
+    }
+    #endif
+
+    func testStaleDownloadAttemptDoesNotReplaceNewerBackgroundTask() {
+        plugin.usePlatformBackgroundTaskHooks = true
+
+        let staleAttemptId = plugin.claimDownloadAttemptForTesting()
+        let currentAttemptId = plugin.claimDownloadAttemptForTesting()
+
+        let currentToken = plugin.startDownloadBackgroundTask(forAttemptId: currentAttemptId)
+        XCTAssertEqual(plugin.startedPlatformBackgroundTaskIds.count, 1)
+        let currentTaskId = plugin.startedPlatformBackgroundTaskIds[0]
+
+        let staleToken = plugin.startDownloadBackgroundTask(forAttemptId: staleAttemptId)
+        XCTAssertTrue(staleToken.ended)
+        XCTAssertEqual(plugin.startedPlatformBackgroundTaskIds, [currentTaskId])
+        XCTAssertTrue(plugin.endedPlatformBackgroundTaskIds.isEmpty)
+
+        plugin.endBackGroundTask(token: staleToken)
+        XCTAssertTrue(plugin.endedPlatformBackgroundTaskIds.isEmpty)
+
+        plugin.endBackGroundTask(token: currentToken)
+        XCTAssertEqual(plugin.endedPlatformBackgroundTaskIds, [currentTaskId])
+    }
+
+    func testZipOfferWithEmptyManifestAndMissingChecksumDoesNotReuseStoredManifestBundle() {
+        let existingManifestBundle = BundleInfo(
+            id: "stored-manifest-v2",
+            version: "2.0.0",
+            status: .SUCCESS,
+            downloaded: Date(),
+            checksum: ""
+        )
+        updater.bundlesById[existingManifestBundle.getId()] = existingManifestBundle
+        updater.onDiskBundleIds.insert(existingManifestBundle.getId())
+
+        plugin.setAutoUpdateModeForTesting("atBackground")
+        let offer = latest(version: "2.0.0")
+        offer.manifest = []
+        offer.checksum = ""
+        updater.latestResponse = offer
+
+        plugin.backgroundDownload()
+
+        XCTAssertEqual(updater.downloadCalls, 0)
+        XCTAssertNil(updater.nextBundleValue)
+        XCTAssertEqual(updater.statCount("checksum_required"), 1)
+        XCTAssertEqual(plugin.readyMessages.last, "Checksum required")
     }
 }

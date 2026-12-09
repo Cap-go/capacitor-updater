@@ -597,10 +597,11 @@ extension CapacitorUpdaterPlugin {
             self.nextBundleLock.unlock()
             if isCurrentGeneration {
                 self.showPreviewSessionNoticeIfNeeded()
+                self.resolveCall(call)
             } else {
                 self.hidePreviewTransitionLoader(reason: "set-preview-superseded")
+                self.rejectCall(call, message: "Preview activation was superseded by another activation")
             }
-            self.resolveCall(call)
         }
     }
 
@@ -934,9 +935,13 @@ extension CapacitorUpdaterPlugin {
     func reloadPreviewSessionFromShakeMenu() -> Bool {
         self.showPreviewTransitionLoader(reason: "reload-preview-session")
         let didReload: Bool
-        if let payloadUrl = self.storedPreviewPayloadUrl() {
+        switch self.storedPreviewPayloadUrlState() {
+        case let .valid(payloadUrl):
             didReload = self.refreshPreviewSessionFromPayloadUrl(payloadUrl)
-        } else {
+        case let .invalid(reason):
+            self.logger.error("Could not refresh preview session: \(reason)")
+            didReload = false
+        case .missing:
             didReload = self.reloadWithoutWaitingForAppReady()
         }
 
@@ -1125,7 +1130,8 @@ extension CapacitorUpdaterPlugin {
     private func applyRestoredDefaultChannelFromPreview(_ channel: String?) {
         let configDefaultChannel = self.getStringConfig("defaultChannel", defaultValue: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        if let channel = channel?.trimmingCharacters(in: .whitespacesAndNewlines) {
+        let trimmedChannel = channel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let channel = trimmedChannel, !channel.isEmpty {
             UserDefaults.standard.set(channel, forKey: self.defaultChannelDefaultsKey)
             self.implementation.defaultChannel = channel
             logger.info("Restored defaultChannel after preview")
@@ -1144,7 +1150,8 @@ extension CapacitorUpdaterPlugin {
     ) -> Bool {
         defaultChannelStateLock.lock()
         defer { defaultChannelStateLock.unlock() }
-        let normalizedChannel = channel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedChannel = channel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedChannel = (trimmedChannel?.isEmpty == false) ? trimmedChannel : nil
         let didPersist: Bool
         do {
             try self.persistDefaultChannelStateWithoutLock(channel: normalizedChannel, file: stateFile)
@@ -1202,8 +1209,28 @@ extension CapacitorUpdaterPlugin {
         return nil
     }
 
-    private func storedPreviewPayloadUrl() -> URL? {
-        normalizedPreviewPayloadUrl(UserDefaults.standard.string(forKey: self.previewPayloadUrlDefaultsKey))
+    private enum StoredPreviewPayloadUrlState {
+        case missing
+        case valid(URL)
+        case invalid(String)
+    }
+
+    private func storedPreviewPayloadUrlState() -> StoredPreviewPayloadUrlState {
+        guard let rawPayloadUrl = UserDefaults.standard.string(forKey: self.previewPayloadUrlDefaultsKey) else {
+            return .missing
+        }
+        let trimmed = rawPayloadUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return .missing
+        }
+        switch self.validateNetworkEndpointUrl(trimmed) {
+        case let .valid(url):
+            return .valid(url)
+        case .invalid:
+            return .invalid("Invalid preview payloadUrl")
+        case let .insecure(message):
+            return .invalid(message)
+        }
     }
 
     private func previewPath(from url: URL) -> String {

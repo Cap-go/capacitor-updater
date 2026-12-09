@@ -693,7 +693,10 @@ extension UIWindow {
                         guard persisted else {
                             DispatchQueue.main.async {
                                 progressAlert.dismiss(animated: true) {
-                                    self.showError(message: "Channel set to \(name), but local persistence failed.", plugin: plugin)
+                                    self.showError(
+                                        message: "Failed to persist channel \(name); restored previous local channel.",
+                                        plugin: plugin
+                                    )
                                 }
                             }
                             return

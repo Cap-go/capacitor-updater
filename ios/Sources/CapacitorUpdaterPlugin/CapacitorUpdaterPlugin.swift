@@ -222,6 +222,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
     private let backgroundTaskRegistrationLock = NSLock()
     private var pendingBackgroundTaskToken: BackgroundTaskToken?
+    private var pendingBackgroundTaskAttemptId: UInt64?
     private let backgroundTaskLock = NSLock()
     private var backgroundTaskID: UIBackgroundTaskIdentifier = UIBackgroundTaskIdentifier.invalid
     private var backgroundTaskToken: BackgroundTaskToken?
@@ -4939,6 +4940,15 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         self.performHideSplashscreen()
     }
 
+    func claimDownloadAttemptForTesting() -> UInt64 {
+        downloadLock.lock()
+        defer { downloadLock.unlock() }
+        downloadInProgress = true
+        downloadStartTime = Date()
+        currentDownloadAttemptId &+= 1
+        return currentDownloadAttemptId
+    }
+
     func toJsonForTesting(object: Any) -> String {
         self.toJson(object: object)
     }
@@ -5305,25 +5315,41 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         DispatchQueue.global(qos: .userInitiated).async(execute: work)
     }
 
+    private func isCurrentDownloadAttempt(_ attemptId: UInt64) -> Bool {
+        downloadLock.lock()
+        defer { downloadLock.unlock() }
+        return downloadInProgress && currentDownloadAttemptId == attemptId
+    }
+
     @discardableResult
-    func startDownloadBackgroundTask() -> BackgroundTaskToken {
+    func startDownloadBackgroundTask(forAttemptId attemptId: UInt64? = nil) -> BackgroundTaskToken {
         backgroundTaskRegistrationLock.lock()
         let token = BackgroundTaskToken()
+        if let attemptId, !self.isCurrentDownloadAttempt(attemptId) {
+            token.ended = true
+            backgroundTaskRegistrationLock.unlock()
+            return token
+        }
         self.pendingBackgroundTaskToken = token
+        self.pendingBackgroundTaskAttemptId = attemptId
         defer {
             self.pendingBackgroundTaskToken = nil
+            self.pendingBackgroundTaskAttemptId = nil
             backgroundTaskRegistrationLock.unlock()
         }
         self.beginDownloadBackgroundTask()
         // If a test subclass overrides beginDownloadBackgroundTask() as a no-op,
         // still track token ownership so late completions cannot retire a newer worker's token.
         self.backgroundTaskLock.lock()
-        if self.backgroundTaskToken !== token && !token.ended {
+        let isStillCurrent = attemptId.map { self.isCurrentDownloadAttempt($0) } ?? true
+        if isStillCurrent && self.backgroundTaskToken !== token && !token.ended {
             if let previousToken = self.backgroundTaskToken {
                 previousToken.ended = true
                 previousToken.id = .invalid
             }
             self.backgroundTaskToken = token
+        } else if !isStillCurrent && !token.ended {
+            token.ended = true
         }
         self.backgroundTaskLock.unlock()
         return token
@@ -5359,8 +5385,15 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
     func beginDownloadBackgroundTask() {
         let token = self.pendingBackgroundTaskToken ?? BackgroundTaskToken()
+        let attemptId = self.pendingBackgroundTaskAttemptId
         let registerTask = { [weak self] in
             guard let self else {
+                return
+            }
+            if let attemptId, !self.isCurrentDownloadAttempt(attemptId) {
+                self.backgroundTaskLock.lock()
+                token.ended = true
+                self.backgroundTaskLock.unlock()
                 return
             }
             let newTaskID = self.beginPlatformBackgroundTask(withName: "Finish Download Tasks") { [weak self] in
@@ -5368,12 +5401,13 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             }
 
             var previousTaskID: UIBackgroundTaskIdentifier = .invalid
-            var expiredImmediatelyTaskID: UIBackgroundTaskIdentifier = .invalid
+            var staleOrExpiredTaskID: UIBackgroundTaskIdentifier = .invalid
 
             self.backgroundTaskLock.lock()
-            if token.expired {
+            let isStillCurrent = attemptId.map { self.isCurrentDownloadAttempt($0) } ?? true
+            if token.expired || !isStillCurrent {
                 token.ended = true
-                expiredImmediatelyTaskID = newTaskID
+                staleOrExpiredTaskID = newTaskID
             } else {
                 token.id = newTaskID
                 previousTaskID = self.backgroundTaskID
@@ -5386,8 +5420,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             }
             self.backgroundTaskLock.unlock()
 
-            if expiredImmediatelyTaskID != .invalid {
-                self.endPlatformBackgroundTask(expiredImmediatelyTaskID)
+            if staleOrExpiredTaskID != .invalid {
+                self.endPlatformBackgroundTask(staleOrExpiredTaskID)
             }
             if previousTaskID != .invalid && previousTaskID != newTaskID {
                 self.endPlatformBackgroundTask(previousTaskID)
@@ -5469,7 +5503,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 return
             }
             #endif
-            let taskToken = self.startDownloadBackgroundTask()
+            let taskToken = self.startDownloadBackgroundTask(forAttemptId: downloadAttemptId)
             self.logger.info("Check for update via \(currentUpdateUrl)")
             let res = self.implementation.getLatest(url: url, channel: nil)
             var current = self.implementation.getCurrentBundle()
@@ -5720,6 +5754,20 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         hasMismatchedManifestFingerprint = recorded != .manifest(requestedManifestEntries)
                     } else {
                         hasMismatchedManifestFingerprint = false
+                    }
+                    if effectiveManifest == nil && res.checksum.isEmpty && !retainedErrorBlocksAutoUpdate {
+                        self.deleteStaleIncompleteBundleIfIdle(version: latestVersionName)
+                        self.logger.error("No checksum provided")
+                        self.implementation.sendStats(action: "checksum_required", versionName: latestVersionName)
+                        self.endBackGroundTaskWithNotif(
+                            msg: "Checksum required",
+                            latestVersionName: latestVersionName,
+                            current: current,
+                            plannedDirectUpdate: plannedDirectUpdate,
+                            taskToken: taskToken,
+                            downloadAttemptId: downloadAttemptId
+                        )
+                        return
                     }
                     let offeredZipChecksum: String?
                     if effectiveManifest == nil, !res.checksum.isEmpty {
