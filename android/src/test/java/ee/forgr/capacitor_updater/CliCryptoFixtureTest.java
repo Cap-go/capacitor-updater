@@ -227,6 +227,7 @@ public class CliCryptoFixtureTest {
         };
         updater.prefs = mock(SharedPreferences.class);
         updater.editor = mock(SharedPreferences.Editor.class);
+        when(updater.editor.commit()).thenReturn(true);
         when(updater.prefs.getString(anyString(), anyString())).thenReturn("");
         updater.setPublicKey(fixture.getString("publicKey"));
         updater.documentsDir = temp.newFolder("documents");

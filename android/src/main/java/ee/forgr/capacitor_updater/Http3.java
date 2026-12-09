@@ -55,6 +55,14 @@ final class Http3 {
         private ServedByEngine() {}
     }
 
+    /** Request tag marking requests that require {@code Accept-Encoding: identity} (routed to OkHttp). */
+    static final class IdentityEncoding {
+
+        static final IdentityEncoding TAG = new IdentityEncoding();
+
+        private IdentityEncoding() {}
+    }
+
     static boolean servedByEngine(@Nullable Response response) {
         return response != null && response.request().tag(ServedByEngine.class) != null;
     }
@@ -101,6 +109,8 @@ final class Http3 {
     static final long STALL_MS = 500;
     /** After a stall, new downloads skip the engine for this long instead of each paying the stall again. */
     static final long STALL_COOLDOWN_MS = 60_000;
+    private static final String ACCEPT_ENCODING_HEADER = "Accept-Encoding";
+    private static final String IDENTITY_ENCODING = "identity";
 
     private static volatile Transport transport;
     private static volatile boolean enabled = true;
@@ -262,6 +272,36 @@ final class Http3 {
         return builder.tag(Download.class, Download.TAG);
     }
 
+    @NonNull
+    static Request.Builder markIdentityEncoding(@NonNull Request.Builder builder) {
+        return builder.tag(IdentityEncoding.class, IdentityEncoding.TAG).header(ACCEPT_ENCODING_HEADER, IDENTITY_ENCODING);
+    }
+
+    /**
+     * Cronet-backed {@code HttpEngine} silently ignores {@code Accept-Encoding} headers added via
+     * {@code UrlRequest.Builder.addHeader} and transparently decodes {@code gzip}/{@code br} responses.
+     * Identity-sensitive requests (explicit {@code Accept-Encoding: identity}, pre-compressed {@code .br}
+     * assets, and encrypted binary streams) must therefore run on OkHttp, which honors explicit
+     * {@code Accept-Encoding: identity}.
+     */
+    static boolean requiresIdentityEncoding(@NonNull Request request) {
+        if (request.tag(IdentityEncoding.class) != null) {
+            return true;
+        }
+        String acceptEncoding = request.header(ACCEPT_ENCODING_HEADER);
+        if (acceptEncoding != null) {
+            for (String token : acceptEncoding.split(",")) {
+                String coding = token.split(";", 2)[0].trim();
+                if (IDENTITY_ENCODING.equalsIgnoreCase(coding)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        String path = request.url().encodedPath().toLowerCase(Locale.ROOT);
+        return path.endsWith(".br") || path.endsWith(".enc");
+    }
+
     static boolean shouldUseEngine(@NonNull Request request) {
         return (
             enabled &&
@@ -270,6 +310,7 @@ final class Http3 {
             request.body() == null &&
             // HTTP/3 only exists over TLS, so plain http (local dev servers) keeps the OkHttp path.
             request.isHttps() &&
+            !requiresIdentityEncoding(request) &&
             !isSuspended(System.nanoTime())
         );
     }
@@ -286,6 +327,9 @@ final class Http3 {
             Request request = chain.request();
             Transport current = transport;
             if (current == null || !shouldUseEngine(request)) {
+                if (requiresIdentityEncoding(request) && request.header(ACCEPT_ENCODING_HEADER) == null) {
+                    request = request.newBuilder().header(ACCEPT_ENCODING_HEADER, IDENTITY_ENCODING).build();
+                }
                 Response response = chain.proceed(request);
                 if (request.tag(Download.class) != null) {
                     logProtocol("OkHttp", response.protocol().toString(), request.url(), response.code());
