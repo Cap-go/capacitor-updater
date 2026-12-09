@@ -351,7 +351,10 @@ extension CapacitorUpdaterPlugin {
     }
 
     func isPreviewSessionStateActive() -> Bool {
-        self.previewSessionEnabled || self.isLeavingPreviewForIncomingLink || self.implementation.previewSession
+        previewStateLock.lock()
+        let localActive = self.backingPreviewSessionEnabled || self.backingIsLeavingPreviewForIncomingLink
+        previewStateLock.unlock()
+        return localActive || self.implementation.previewSession
     }
 
     func shouldBlockAutoUpdateForPreviewSession() -> Bool {
@@ -364,21 +367,41 @@ extension CapacitorUpdaterPlugin {
     }
 
     func clearIncomingPreviewTransition() {
-        self.previewTransitionClearWorkItem?.cancel()
-        self.previewTransitionClearWorkItem = nil
-        self.isLeavingPreviewForIncomingLink = false
-        if !self.previewSessionEnabled {
+        previewStateLock.lock()
+        self.backingIsLeavingPreviewForIncomingLink = false
+        let keepPreview = self.backingPreviewSessionEnabled
+        previewStateLock.unlock()
+        if !keepPreview {
             self.implementation.previewSession = false
+        }
+        let clearWorkItem = { [weak self] in
+            guard let self else { return }
+            self.previewTransitionClearWorkItem?.cancel()
+            self.previewTransitionClearWorkItem = nil
+        }
+        if Thread.isMainThread {
+            clearWorkItem()
+        } else {
+            DispatchQueue.main.async(execute: clearWorkItem)
         }
     }
 
     private func scheduleIncomingPreviewTransitionFallbackClear() {
-        self.previewTransitionClearWorkItem?.cancel()
-        let workItem = DispatchWorkItem { [weak self] in
-            self?.clearIncomingPreviewTransition()
+        let timeoutMs = self.appReadyTimeout
+        let scheduleWorkItem = { [weak self] in
+            guard let self else { return }
+            self.previewTransitionClearWorkItem?.cancel()
+            let workItem = DispatchWorkItem { [weak self] in
+                self?.clearIncomingPreviewTransition()
+            }
+            self.previewTransitionClearWorkItem = workItem
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(timeoutMs), execute: workItem)
         }
-        self.previewTransitionClearWorkItem = workItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(self.appReadyTimeout), execute: workItem)
+        if Thread.isMainThread {
+            scheduleWorkItem()
+        } else {
+            DispatchQueue.main.async(execute: scheduleWorkItem)
+        }
     }
 
     private func preparePreviewFallbackIfNeeded() -> Bool {
@@ -509,7 +532,12 @@ extension CapacitorUpdaterPlugin {
             call.reject("setPreview not allowed. Set allowPreview to true in your config to enable it.")
             return
         }
-        guard let id = call.getString("id"), !id.isEmpty else {
+        guard let rawId = call.getString("id") else {
+            call.reject("setPreview called without id")
+            return
+        }
+        let id = rawId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty else {
             call.reject("setPreview called without id")
             return
         }
@@ -518,33 +546,62 @@ extension CapacitorUpdaterPlugin {
             return
         }
 
+        self.saveCallForAsyncHandling(call)
         self.showPreviewTransitionLoader(reason: "set-preview")
         DispatchQueue.global(qos: .userInitiated).async {
             guard self.preparePreviewFallbackIfNeeded() else {
                 self.hidePreviewTransitionLoader(reason: "set-preview-fallback-failed")
-                call.reject("Could not save current bundle as preview fallback")
+                self.rejectCall(call, message: "Could not save current bundle as preview fallback")
                 return
             }
 
+            self.nextBundleLock.lock()
+            let previousState = self.implementation.captureResetState()
+            let previousBundleStatus = self.implementation.getBundleInfo(id: id).getStatus()
             guard self.implementation.set(id: id) else {
+                self.nextBundleLock.unlock()
                 self.hidePreviewTransitionLoader(reason: "set-preview-failed")
-                call.reject("Preview \(id) cannot be applied")
+                self.rejectCall(call, message: "Preview \(id) cannot be applied")
                 return
             }
+            self.activeBundleGeneration &+= 1
+            let stagedActiveGeneration = self.activeBundleGeneration
+            let stagedQueueGeneration = self.queuedBundleGeneration
+            self.nextBundleLock.unlock()
 
             let bundle = self.implementation.getBundleInfo(id: id)
-            self.updateCurrentPreviewSessionMetadata(from: preview)
-            self.activatePreviewSessionState()
-            _ = self.recordPreviewBundle(bundle)
             guard self.reloadWithoutWaitingForAppReady() else {
+                self.nextBundleLock.lock()
+                let shouldRestore = self.activeBundleGeneration == stagedActiveGeneration
+                if shouldRestore {
+                    self.restoreResetStateKeepingAppQueue(previousState, appChangedQueue: self.queuedBundleGeneration != stagedQueueGeneration)
+                    self.restoreBundleStatusAfterFailedActivation(id: id, previousStatus: previousBundleStatus)
+                }
+                self.nextBundleLock.unlock()
+                if shouldRestore {
+                    self.restoreLiveBundleStateAfterFailedReload()
+                }
                 self.hidePreviewTransitionLoader(reason: "set-preview-reload-failed")
-                call.reject("Reload failed after setting preview \(id)")
+                self.rejectCall(call, message: "Reload failed after setting preview \(id)")
                 return
             }
 
-            self.notifyBundleSet(bundle)
-            self.showPreviewSessionNoticeIfNeeded()
-            call.resolve()
+            self.nextBundleLock.lock()
+            let isCurrentGeneration = self.activeBundleGeneration == stagedActiveGeneration
+            if isCurrentGeneration {
+                self.updateCurrentPreviewSessionMetadata(from: preview)
+                self.activatePreviewSessionState()
+                _ = self.recordPreviewBundle(bundle)
+                self.notifyBundleSet(bundle)
+            }
+            self.nextBundleLock.unlock()
+            if isCurrentGeneration {
+                self.showPreviewSessionNoticeIfNeeded()
+                self.resolveCall(call)
+            } else {
+                self.hidePreviewTransitionLoader(reason: "set-preview-superseded")
+                self.rejectCall(call, message: "Preview activation was superseded by another activation")
+            }
         }
     }
 
@@ -553,7 +610,8 @@ extension CapacitorUpdaterPlugin {
     }
 
     func setPreviewFromShakeMenu(id: String) -> Bool {
-        guard self.allowPreview, let preview = self.storedPreviewInfo(id: id) else {
+        let trimmedId = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard self.allowPreview, !trimmedId.isEmpty, let preview = self.storedPreviewInfo(id: trimmedId) else {
             return false
         }
 
@@ -563,23 +621,50 @@ extension CapacitorUpdaterPlugin {
             return false
         }
 
-        guard self.implementation.set(id: id) else {
+        self.nextBundleLock.lock()
+        let previousState = self.implementation.captureResetState()
+        let previousBundleStatus = self.implementation.getBundleInfo(id: trimmedId).getStatus()
+        guard self.implementation.set(id: trimmedId) else {
+            self.nextBundleLock.unlock()
             self.hidePreviewTransitionLoader(reason: "set-preview-menu-failed")
             return false
         }
+        self.activeBundleGeneration &+= 1
+        let stagedActiveGeneration = self.activeBundleGeneration
+        let stagedQueueGeneration = self.queuedBundleGeneration
+        self.nextBundleLock.unlock()
 
-        let bundle = self.implementation.getBundleInfo(id: id)
-        self.updateCurrentPreviewSessionMetadata(from: preview)
-        self.activatePreviewSessionState()
-        _ = self.recordPreviewBundle(bundle)
+        let bundle = self.implementation.getBundleInfo(id: trimmedId)
         guard self.reloadWithoutWaitingForAppReady() else {
+            self.nextBundleLock.lock()
+            let shouldRestore = self.activeBundleGeneration == stagedActiveGeneration
+            if shouldRestore {
+                self.restoreResetStateKeepingAppQueue(previousState, appChangedQueue: self.queuedBundleGeneration != stagedQueueGeneration)
+                self.restoreBundleStatusAfterFailedActivation(id: trimmedId, previousStatus: previousBundleStatus)
+            }
+            self.nextBundleLock.unlock()
+            if shouldRestore {
+                self.restoreLiveBundleStateAfterFailedReload()
+            }
             self.hidePreviewTransitionLoader(reason: "set-preview-menu-reload-failed")
             return false
         }
 
-        self.notifyBundleSet(bundle)
-        self.showPreviewSessionNoticeIfNeeded()
-        return true
+        self.nextBundleLock.lock()
+        let isCurrentGeneration = self.activeBundleGeneration == stagedActiveGeneration
+        if isCurrentGeneration {
+            self.updateCurrentPreviewSessionMetadata(from: preview)
+            self.activatePreviewSessionState()
+            _ = self.recordPreviewBundle(bundle)
+            self.notifyBundleSet(bundle)
+        }
+        self.nextBundleLock.unlock()
+        if isCurrentGeneration {
+            self.showPreviewSessionNoticeIfNeeded()
+        } else {
+            self.hidePreviewTransitionLoader(reason: "set-preview-menu-superseded")
+        }
+        return isCurrentGeneration
     }
 
     @objc func resetPreview(_ call: CAPPluginCall) {
@@ -601,7 +686,12 @@ extension CapacitorUpdaterPlugin {
             call.reject("deletePreview not allowed. Set allowPreview to true in your config to enable it.")
             return
         }
-        guard let id = call.getString("id"), !id.isEmpty else {
+        guard let rawId = call.getString("id") else {
+            call.reject("deletePreview called without id")
+            return
+        }
+        let id = rawId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty else {
             call.reject("deletePreview called without id")
             return
         }
@@ -637,7 +727,12 @@ extension CapacitorUpdaterPlugin {
             call.reject("Preview updates not allowed. Set allowPreview to true in your config to enable it.")
             return
         }
-        guard let id = call.getString("id"), !id.isEmpty else {
+        guard let rawId = call.getString("id") else {
+            call.reject("Preview update called without id")
+            return
+        }
+        let id = rawId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty else {
             call.reject("Preview update called without id")
             return
         }
@@ -648,6 +743,7 @@ extension CapacitorUpdaterPlugin {
             return
         }
 
+        self.saveCallForAsyncHandling(call)
         DispatchQueue.global(qos: .userInitiated).async {
             do {
                 let payload = try self.fetchPreviewPayload(payloadUrl)
@@ -658,7 +754,7 @@ extension CapacitorUpdaterPlugin {
                 let currentPreviewBundle = self.implementation.getBundleInfo(id: id)
                 let upToDate = currentPreviewBundle.getVersionName() == version
                 if upToDate || !shouldDownload {
-                    call.resolve([
+                    self.resolveCall(call, data: [
                         "preview": preview,
                         "latestVersion": version,
                         "upToDate": upToDate,
@@ -673,30 +769,72 @@ extension CapacitorUpdaterPlugin {
                 }
 
                 let next = try self.downloadBundle(
-                    urlString: payload.url,
+                    // Fallback URL is only provided when payload.url is missing; when manifestEntries is present,
+                    // downloadBundle routes through downloadManifest and ignores urlString.
+                    urlString: payload.url ?? Self.manifestFallbackDownloadUrl.absoluteString,
                     version: version,
                     sessionKey: payload.sessionKey ?? "",
                     checksum: payload.checksum ?? "",
-                    manifestEntries: payload.manifest
+                    manifestEntries: payload.manifest?.isEmpty == false ? payload.manifest : nil
                 )
 
                 let wasActive = self.previewSessionEnabled && self.implementation.getCurrentBundleId() == id
+                var stagedActiveGeneration: UInt64?
                 if wasActive {
+                    self.nextBundleLock.lock()
+                    let previousState = self.implementation.captureResetState()
+                    let previousBundleStatus = self.implementation.getBundleInfo(id: next.getId()).getStatus()
                     guard self.implementation.set(id: next.getId()) else {
+                        self.nextBundleLock.unlock()
                         throw self.makePreviewError("Downloaded preview bundle cannot be applied")
+                    }
+                    self.activeBundleGeneration &+= 1
+                    let activeGen = self.activeBundleGeneration
+                    let stagedQueueGeneration = self.queuedBundleGeneration
+                    stagedActiveGeneration = activeGen
+                    self.nextBundleLock.unlock()
+
+                    guard self.reloadWithoutWaitingForAppReady() else {
+                        self.nextBundleLock.lock()
+                        let shouldRestore = self.activeBundleGeneration == activeGen
+                        if shouldRestore {
+                            self.restoreResetStateKeepingAppQueue(
+                                previousState,
+                                appChangedQueue: self.queuedBundleGeneration != stagedQueueGeneration
+                            )
+                            self.restoreBundleStatusAfterFailedActivation(id: next.getId(), previousStatus: previousBundleStatus)
+                        }
+                        self.nextBundleLock.unlock()
+                        if shouldRestore {
+                            self.restoreLiveBundleStateAfterFailedReload()
+                        }
+                        throw self.makePreviewError("Reload failed after updating preview")
                     }
                 }
 
-                let savedPreview = self.recordPreviewBundle(next, replacing: id)
-                if wasActive {
-                    guard self.reloadWithoutWaitingForAppReady() else {
-                        throw self.makePreviewError("Reload failed after updating preview")
+                let savedPreview: [String: Any]
+                var shouldShowNotice = false
+                if let activeGen = stagedActiveGeneration {
+                    self.nextBundleLock.lock()
+                    let isCurrentGeneration = self.activeBundleGeneration == activeGen
+                    if isCurrentGeneration {
+                        savedPreview = self.recordPreviewBundle(next, replacing: id)
+                        self.notifyBundleSet(next)
+                        shouldShowNotice = true
+                    } else {
+                        self.nextBundleLock.unlock()
+                        self.rejectCall(call, message: "Preview update was superseded by another activation")
+                        return
                     }
-                    self.notifyBundleSet(next)
+                    self.nextBundleLock.unlock()
+                } else {
+                    savedPreview = self.recordPreviewBundle(next, replacing: id)
+                }
+                if shouldShowNotice {
                     self.showPreviewSessionNoticeIfNeeded()
                 }
 
-                call.resolve([
+                self.resolveCall(call, data: [
                     "preview": savedPreview,
                     "latestVersion": version,
                     "upToDate": false,
@@ -705,7 +843,7 @@ extension CapacitorUpdaterPlugin {
                 ])
             } catch {
                 self.logger.error("Could not update preview: \(error.localizedDescription)")
-                call.reject("Could not update preview: \(error.localizedDescription)")
+                self.rejectCall(call, message: "Could not update preview: \(error.localizedDescription)")
             }
         }
     }
@@ -722,15 +860,23 @@ extension CapacitorUpdaterPlugin {
         return true
     }
 
+    private func claimIncomingPreviewLeaveIfNeeded() -> Bool {
+        previewStateLock.lock()
+        defer { previewStateLock.unlock() }
+        guard self.backingPreviewSessionEnabled, !self.backingIsLeavingPreviewForIncomingLink else {
+            return false
+        }
+        self.backingIsLeavingPreviewForIncomingLink = true
+        return true
+    }
+
     func leavePreviewSessionForLaunchURLIfNeeded() {
-        guard self.previewSessionEnabled,
-              !self.isLeavingPreviewForIncomingLink,
-              let launchUrl = ApplicationDelegateProxy.shared.lastURL,
-              self.isPreviewDeepLink(launchUrl) else {
+        guard let launchUrl = ApplicationDelegateProxy.shared.lastURL,
+              self.isPreviewDeepLink(launchUrl),
+              self.claimIncomingPreviewLeaveIfNeeded() else {
             return
         }
 
-        self.isLeavingPreviewForIncomingLink = true
         self.showPreviewTransitionLoader(reason: "preview-launch-deeplink")
         logger.info("Preview deeplink launch detected while preview session is active; restoring fallback before initial load")
         if !self.leavePreviewSessionWithoutReload() {
@@ -789,9 +935,13 @@ extension CapacitorUpdaterPlugin {
     func reloadPreviewSessionFromShakeMenu() -> Bool {
         self.showPreviewTransitionLoader(reason: "reload-preview-session")
         let didReload: Bool
-        if let payloadUrl = self.storedPreviewPayloadUrl() {
+        switch self.storedPreviewPayloadUrlState() {
+        case let .valid(payloadUrl):
             didReload = self.refreshPreviewSessionFromPayloadUrl(payloadUrl)
-        } else {
+        case let .invalid(reason):
+            self.logger.error("Could not refresh preview session: \(reason)")
+            didReload = false
+        case .missing:
             didReload = self.reloadWithoutWaitingForAppReady()
         }
 
@@ -904,20 +1054,6 @@ extension CapacitorUpdaterPlugin {
         self.clearPreviewSessionPreferences()
     }
 
-    private func getBooleanConfig(_ key: String, defaultValue: Bool) -> Bool {
-        guard self.bridge != nil else {
-            return defaultValue
-        }
-        return getConfig().getBoolean(key, defaultValue)
-    }
-
-    private func getStringConfig(_ key: String, defaultValue: String) -> String {
-        guard self.bridge != nil else {
-            return defaultValue
-        }
-        return getConfig().getString(key, defaultValue) ?? defaultValue
-    }
-
     private func clearPreviewSessionPreferences() {
         let keepDefaultChannelSnapshotFallback = self.hasPendingDefaultChannelPreviewSnapshot()
         _ = self.implementation.setPreviewFallbackBundle(fallback: nil)
@@ -993,7 +1129,9 @@ extension CapacitorUpdaterPlugin {
 
     private func applyRestoredDefaultChannelFromPreview(_ channel: String?) {
         let configDefaultChannel = self.getStringConfig("defaultChannel", defaultValue: "")
-        if let channel = channel {
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedChannel = channel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let channel = trimmedChannel, !channel.isEmpty {
             UserDefaults.standard.set(channel, forKey: self.defaultChannelDefaultsKey)
             self.implementation.defaultChannel = channel
             logger.info("Restored defaultChannel after preview")
@@ -1012,9 +1150,11 @@ extension CapacitorUpdaterPlugin {
     ) -> Bool {
         defaultChannelStateLock.lock()
         defer { defaultChannelStateLock.unlock() }
+        let trimmedChannel = channel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedChannel = (trimmedChannel?.isEmpty == false) ? trimmedChannel : nil
         let didPersist: Bool
         do {
-            try self.persistDefaultChannelStateWithoutLock(channel: channel, file: stateFile)
+            try self.persistDefaultChannelStateWithoutLock(channel: normalizedChannel, file: stateFile)
             try self.persistDefaultChannelPreviewSnapshotWithoutLock(
                 channel: nil,
                 isValid: false,
@@ -1026,7 +1166,7 @@ extension CapacitorUpdaterPlugin {
             let persistedSnapshot = self.defaultChannelPreviewSnapshotWithoutLock(file: previewSnapshotFile)
             if persistedState.exists,
                persistedState.isReadable,
-               persistedState.channel == channel,
+               persistedState.channel == normalizedChannel,
                persistedSnapshot == .invalidated {
                 logger.warn("Default channel preview restore committed before metadata update failed")
                 didPersist = true
@@ -1035,7 +1175,9 @@ extension CapacitorUpdaterPlugin {
                 didPersist = false
             }
         }
-        self.applyRestoredDefaultChannelFromPreview(channel)
+        self.applyRestoredDefaultChannelFromPreview(normalizedChannel)
+        self.defaultChannelStateGeneration &+= 1
+        self.latestCommittedDefaultChannelSnapshot = self.captureDefaultChannelStateSnapshotWithoutLock()
         return didPersist
     }
 
@@ -1061,19 +1203,34 @@ extension CapacitorUpdaterPlugin {
         guard let rawPayloadUrl else {
             return nil
         }
-
-        let payloadUrl = rawPayloadUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !payloadUrl.isEmpty,
-              let url = URL(string: payloadUrl),
-              url.scheme == "https" || url.scheme == "http" else {
-            return nil
+        if case let .valid(url) = self.validateNetworkEndpointUrl(rawPayloadUrl) {
+            return url
         }
-
-        return url
+        return nil
     }
 
-    private func storedPreviewPayloadUrl() -> URL? {
-        normalizedPreviewPayloadUrl(UserDefaults.standard.string(forKey: self.previewPayloadUrlDefaultsKey))
+    private enum StoredPreviewPayloadUrlState {
+        case missing
+        case valid(URL)
+        case invalid(String)
+    }
+
+    private func storedPreviewPayloadUrlState() -> StoredPreviewPayloadUrlState {
+        guard let rawPayloadUrl = UserDefaults.standard.string(forKey: self.previewPayloadUrlDefaultsKey) else {
+            return .missing
+        }
+        let trimmed = rawPayloadUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return .missing
+        }
+        switch self.validateNetworkEndpointUrl(trimmed) {
+        case let .valid(url):
+            return .valid(url)
+        case .invalid:
+            return .invalid("Invalid preview payloadUrl")
+        case let .insecure(message):
+            return .invalid(message)
+        }
     }
 
     private func previewPath(from url: URL) -> String {
@@ -1107,14 +1264,12 @@ extension CapacitorUpdaterPlugin {
     @objc func handleOpenURLForPreviewSession(notification: NSNotification) {
         let rawUrl = (notification.object as? [String: Any])?["url"]
         let url = rawUrl as? URL ?? (rawUrl as? NSURL).map { $0 as URL }
-        guard self.previewSessionEnabled,
-              !self.isLeavingPreviewForIncomingLink,
-              let url,
-              self.isPreviewDeepLink(url) else {
+        guard let url,
+              self.isPreviewDeepLink(url),
+              self.claimIncomingPreviewLeaveIfNeeded() else {
             return
         }
 
-        self.isLeavingPreviewForIncomingLink = true
         self.showPreviewTransitionLoader(reason: "incoming-preview-deeplink")
         logger.info("Preview deeplink received while preview session is active; restoring fallback before routing")
         DispatchQueue.global(qos: .userInitiated).async {
@@ -1180,20 +1335,49 @@ extension CapacitorUpdaterPlugin {
             }
 
             let next = try self.downloadBundle(
-                urlString: payload.url,
+                // Fallback URL is only provided when payload.url is missing; when manifestEntries is present,
+                // downloadBundle routes through downloadManifest and ignores urlString.
+                urlString: payload.url ?? Self.manifestFallbackDownloadUrl.absoluteString,
                 version: version,
                 sessionKey: payload.sessionKey ?? "",
                 checksum: payload.checksum ?? "",
-                manifestEntries: payload.manifest
+                manifestEntries: payload.manifest?.isEmpty == false ? payload.manifest : nil
             )
 
+            self.nextBundleLock.lock()
+            let previousState = self.implementation.captureResetState()
+            let previousBundleStatus = self.implementation.getBundleInfo(id: next.getId()).getStatus()
             guard self.implementation.set(id: next.getId()) else {
+                self.nextBundleLock.unlock()
                 throw makePreviewError("Downloaded preview bundle cannot be applied")
             }
+            self.activeBundleGeneration &+= 1
+            let stagedActiveGeneration = self.activeBundleGeneration
+            let stagedQueueGeneration = self.queuedBundleGeneration
+            self.nextBundleLock.unlock()
 
-            _ = self.recordPreviewBundle(next, replacing: current.getId())
-            self.notifyBundleSet(next)
-            return self.reloadWithoutWaitingForAppReady()
+            guard self.reloadWithoutWaitingForAppReady() else {
+                self.nextBundleLock.lock()
+                let shouldRestore = self.activeBundleGeneration == stagedActiveGeneration
+                if shouldRestore {
+                    self.restoreResetStateKeepingAppQueue(previousState, appChangedQueue: self.queuedBundleGeneration != stagedQueueGeneration)
+                    self.restoreBundleStatusAfterFailedActivation(id: next.getId(), previousStatus: previousBundleStatus)
+                }
+                self.nextBundleLock.unlock()
+                if shouldRestore {
+                    self.restoreLiveBundleStateAfterFailedReload()
+                }
+                return false
+            }
+
+            self.nextBundleLock.lock()
+            let isCurrentGeneration = self.activeBundleGeneration == stagedActiveGeneration
+            if isCurrentGeneration {
+                _ = self.recordPreviewBundle(next, replacing: current.getId())
+                self.notifyBundleSet(next)
+            }
+            self.nextBundleLock.unlock()
+            return isCurrentGeneration
         } catch {
             self.logger.error("Could not refresh preview session: \(error.localizedDescription)")
             return false
@@ -1237,15 +1421,20 @@ extension CapacitorUpdaterPlugin {
     }
 
     func showPreviewSessionNoticeIfNeeded() {
-        guard self.previewSessionEnabled && self.previewSessionAlertPending else {
+        previewStateLock.lock()
+        let shouldShow = self.backingPreviewSessionEnabled && self.backingPreviewSessionAlertPending
+        if shouldShow {
+            self.backingPreviewSessionAlertPending = false
+        }
+        previewStateLock.unlock()
+        guard shouldShow else {
             return
         }
-        self.previewSessionAlertPending = false
         UserDefaults.standard.set(false, forKey: self.previewSessionAlertPendingDefaultsKey)
         UserDefaults.standard.synchronize()
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(600)) {
-            guard self.previewSessionEnabled else {
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(600)) { [weak self] in
+            guard let self, self.previewSessionEnabled else {
                 return
             }
             if let topVC = UIApplication.topViewController(self.bridge?.viewController),
@@ -1273,11 +1462,9 @@ extension CapacitorUpdaterPlugin {
     }
 
     func showPreviewTransitionLoader(reason: String) {
-        self.previewTransitionLoaderRequested = true
-        let showLoader = {
-            guard self.previewTransitionLoaderRequested else {
-                return
-            }
+        let showLoader = { [weak self] in
+            guard let self else { return }
+            self.previewTransitionLoaderRequested = true
 
             if let container = self.previewTransitionLoaderContainer {
                 self.previewTransitionLoaderTimeoutWorkItem?.cancel()
@@ -1315,20 +1502,18 @@ extension CapacitorUpdaterPlugin {
         if Thread.isMainThread {
             showLoader()
         } else {
-            DispatchQueue.main.async {
-                showLoader()
-            }
+            DispatchQueue.main.async(execute: showLoader)
         }
     }
 
     func hidePreviewTransitionLoader(reason: String) {
-        if !self.previewTransitionLoaderRequested &&
-            self.previewTransitionLoaderContainer == nil &&
-            self.previewTransitionLoaderTimeoutWorkItem == nil {
-            return
-        }
-
-        let hideLoader = {
+        let hideLoader = { [weak self] in
+            guard let self else { return }
+            guard self.previewTransitionLoaderRequested ||
+                    self.previewTransitionLoaderContainer != nil ||
+                    self.previewTransitionLoaderTimeoutWorkItem != nil else {
+                return
+            }
             self.previewTransitionLoaderRequested = false
             self.previewTransitionLoaderTimeoutWorkItem?.cancel()
             self.previewTransitionLoaderTimeoutWorkItem = nil
@@ -1345,9 +1530,7 @@ extension CapacitorUpdaterPlugin {
         if Thread.isMainThread {
             hideLoader()
         } else {
-            DispatchQueue.main.async {
-                hideLoader()
-            }
+            DispatchQueue.main.async(execute: hideLoader)
         }
     }
 
