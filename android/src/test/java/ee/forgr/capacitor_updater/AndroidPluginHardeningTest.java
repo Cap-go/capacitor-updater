@@ -7813,7 +7813,9 @@ public class AndroidPluginHardeningTest {
             final int genA = ((Number) getField(plugin, "readyGeneration")).intValue() + 1;
             setField(plugin, "readyGeneration", genA);
             setField(plugin, "readyGuardArmed", false);
+            setField(plugin, "lastHostedBundlePath", "versions/live-l");
             setField(plugin, "liveReadyPage", readyPageCtor.newInstance("versions/live-l", genA, false, false, exitStageA));
+            org.mockito.Mockito.clearInvocations(webView);
 
             // Concurrent native reset B stages builtin on top of A.
             final Object resetStageB = stageTracked.invoke(
@@ -7842,8 +7844,9 @@ public class AndroidPluginHardeningTest {
             assertFalse(finalizedWhileBOwns.get());
             assertEquals(Boolean.TRUE, plugin.previewSessionEnabled);
 
-            // B fails its WebView post and rolls back to A/L, advancing bundleStagingSequence.
+            // B fails its WebView post and rolls back to A/L without reloading L, advancing bundleStagingSequence.
             assertEquals(Boolean.TRUE, failUnownedMethod.invoke(plugin, resetStageB));
+            verify(webView, never()).loadUrl(anyString());
             assertEquals("Rollback must restore fallback L", "versions/live-l", store.get("serverBasePath"));
             assertNotEquals("Rollback must advance bundleStagingSequence past tokenA", tokenA, getField(plugin, "bundleStagingSequence"));
             assertSame(
@@ -7851,16 +7854,20 @@ public class AndroidPluginHardeningTest {
                 exitStageA,
                 getField(plugin, "activeStagedTransition")
             );
+            assertEquals(
+                "Rollback must preserve A's original readyGeneration",
+                genA,
+                ((Number) getField(plugin, "readyGeneration")).intValue()
+            );
             assertFalse(
                 "Registered exit callback must not have fired before A acknowledges readiness",
                 finalizedViaRegisteredCallback.get()
             );
 
-            // Acknowledge A's loaded generation through notifyAppReady(): A must commit and end preview via the real callback!
-            final int restoredGenA = ((Number) getField(plugin, "readyGeneration")).intValue();
+            // Acknowledge A's original document (genA) through notifyAppReady(): A must commit and end preview via the real callback!
             final PluginCall readyCallA = mock(PluginCall.class);
             final JSObject readyDataA = new JSObject();
-            readyDataA.put("loadGeneration", restoredGenA);
+            readyDataA.put("loadGeneration", genA);
             when(readyCallA.getData()).thenReturn(readyDataA);
             plugin.notifyAppReady(readyCallA);
             assertNull("notifyAppReady() must commit restored exitStageA", getField(plugin, "activeStagedTransition"));
@@ -7869,10 +7876,11 @@ public class AndroidPluginHardeningTest {
             assertFalse(updater.previewSession);
             assertNull("Exit fallback must be cleared when A commits", liveFallbackRef.get());
 
-            // Part 4b (PRRT_kwDOGRP_2c7B-Rcr): Deferred exit commit firing during rollback of a contender B that
-            // already loaded "public" into liveReadyPage and timed out readiness. Even though liveReadyPage still
-            // holds "public" when B's rollback runs A's deferred finalizer before recovery reload, A must end
-            // preview mode and clear its exit fallback.
+            // Part 4b (PRRT_kwDOGRP_2c7B-Rcr + PRRT_kwDOGRP_2c7B_0K8): Deferred exit commit firing during rollback
+            // of a contender B that already loaded "public" into liveReadyPage and timed out readiness. Using
+            // endPreviewSession(true) (matching resetPreview()/leavePreviewSessionFromShakeMenu()), A's deferred
+            // finalizer must end preview mode and clear its exit fallback while keeping updater.previewSession
+            // active through recovery dispatch until the recovered L document acknowledges notifyAppReady().
             final long selAtStartB = selections.incrementAndGet();
             final long genAtStartB = sessionGen.incrementAndGet();
             plugin.previewSessionEnabled = true;
@@ -7901,7 +7909,7 @@ public class AndroidPluginHardeningTest {
                 (Runnable) () -> {
                     deferredFinalized.set(true);
                     try {
-                        endPreviewMethod.invoke(plugin, false);
+                        endPreviewMethod.invoke(plugin, true);
                     } catch (Exception e) {
                         throw new RuntimeException(e);
                     }
@@ -7929,7 +7937,18 @@ public class AndroidPluginHardeningTest {
             setField(resetStageB2, "dispatchedGeneration", genB2);
             setField(resetStageB2, "lastUserDispatchedGeneration", genB2);
             setField(plugin, "readyGeneration", genB2);
+            setField(plugin, "lastHostedBundlePath", "public");
             setField(plugin, "liveReadyPage", readyPageCtor.newInstance("public", genB2, true, false, resetStageB2));
+
+            // Observe recovery dispatch: updater.previewSession guard must still be active when recovery begins.
+            final AtomicBoolean guardActiveAtRecoveryDispatch = new AtomicBoolean(false);
+            final AtomicBoolean recoveryDispatched = new AtomicBoolean(false);
+            when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
+                recoveryDispatched.set(true);
+                guardActiveAtRecoveryDispatch.set(updater.previewSession);
+                ((Runnable) inv.getArgument(0)).run();
+                return true;
+            });
 
             // B2 fails on readiness timeout and unwinds back to A2/L while liveReadyPage still points to "public".
             @SuppressWarnings("unchecked")
@@ -7951,9 +7970,21 @@ public class AndroidPluginHardeningTest {
                 deferredFinalized.get()
             );
             assertEquals("Preview mode must be inactive after deferred exit finalizer runs", Boolean.FALSE, plugin.previewSessionEnabled);
-            assertFalse("Updater preview guard must be cleared", updater.previewSession);
             assertNull("Exit fallback must be cleared after deferred exit finalizer runs", liveFallbackRef.get());
             assertNull("Committed A2 must not remain activeStagedTransition", getField(plugin, "activeStagedTransition"));
+            assertTrue("Rollback from public must dispatch recovery reload for L", recoveryDispatched.get());
+            assertTrue("Updater preview guard must stay active when recovery dispatch begins", guardActiveAtRecoveryDispatch.get());
+            assertTrue("Updater preview guard must stay active until recovered L reports ready", updater.previewSession);
+
+            // Acknowledge recovered L document -> guard clears!
+            final int recoveredGenL = ((Number) getField(plugin, "readyGeneration")).intValue();
+            assertNotEquals("Recovery reload must load a fresh generation past B2", genB2, recoveredGenL);
+            final PluginCall recoveredReadyCall = mock(PluginCall.class);
+            final JSObject recoveredReadyData = new JSObject();
+            recoveredReadyData.put("loadGeneration", recoveredGenL);
+            when(recoveredReadyCall.getData()).thenReturn(recoveredReadyData);
+            plugin.notifyAppReady(recoveredReadyCall);
+            assertFalse("Updater preview guard must clear once recovered L reports ready", updater.previewSession);
         }
     }
 
