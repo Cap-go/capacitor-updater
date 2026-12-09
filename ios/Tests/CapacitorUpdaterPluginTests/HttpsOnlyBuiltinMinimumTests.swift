@@ -190,6 +190,7 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
     func testBuiltinMinimumReportsRejectionDroppedByPreviewOrMissingStatsUrl() {
         let updater = makeUpdater()
         updater.versionBuild = "2.0.0"
+        #if CAPGO_UPDATER_PREVIEW
         updater.previewSession = true
         XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9.9"))
         XCTAssertEqual(updater.sentStatsActions, [])
@@ -197,6 +198,7 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9.9"))
         XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9.9"))
         XCTAssertEqual(updater.sentStatsActions, ["version_below_native"])
+        #endif
 
         let withoutStatsUrl = makeUpdater(statsUrl: "")
         withoutStatsUrl.versionBuild = "2.0.0"
@@ -337,6 +339,7 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         }
     }
 
+    #if CAPGO_UPDATER_PREVIEW
     /// Preview launch restoration must not select an older fallback after the startup floor has been checked.
     func testStartupRejectsBelowNativeFallbackRestoredByPreviewLaunch() throws {
         try withStoredBundle(version: "1.9.9") { updater, bundle in
@@ -384,6 +387,7 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
             XCTAssertEqual(updater.sentStatsVersions, ["1.9.9", "2.0.0"])
         }
     }
+    #endif
 
     /// Explicit opt-out preserves an older stored current bundle at startup.
     func testStartupAllowsRetainedBundleBelowNativeWhenMinimumDisabled() throws {

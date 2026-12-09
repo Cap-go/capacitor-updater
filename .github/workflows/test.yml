@@ -143,6 +143,9 @@ jobs:
       - name: Build and test Android plugin
         id: build_code
         run: bun run verify:android
+      - name: Verify Android plugin compiles with shakeMenu enabled
+        working-directory: android
+        run: ./gradlew compileDebugJavaWithJavac -PcapgoUpdater.shakeMenu.include=true
       - name: Verify packed package in example app (Android)
         shell: bash
         run: CAPGO_VERIFY_PACKED_SKIP_BUILD=1 CAPGO_VERIFY_PACKED_RELEASE_ANDROID=1 bash ./.github/scripts/verify-packed-example.sh android
@@ -235,8 +238,20 @@ jobs:
       - name: Build plugin bundle
         id: build_code
         run: bun run build
-      - name: Build iOS plugin
-        run: bun run verify:ios -derivedDataPath "$RUNNER_TEMP/ios-device-dd"
+      - name: Build iOS plugin (default stripped)
+        run: |
+          bun run verify:ios -derivedDataPath "$RUNNER_TEMP/ios-device-dd"
+          node scripts/check-ios-binary-features.mjs "$RUNNER_TEMP/ios-device-dd" absent
+      - name: Verify iOS plugin with shakeMenu only
+        run: |
+          CAPACITOR_PLATFORM_NAME=ios CAPACITOR_CONFIG='{"plugins":{"CapacitorUpdater":{"allowShakeChannelSelector":true}}}' node scripts/configure-dependencies.mjs
+          bun run verify:ios -derivedDataPath "$RUNNER_TEMP/ios-device-dd-variants" -clonedSourcePackagesDirPath "$RUNNER_TEMP/ios-device-dd/SourcePackages"
+      - name: Verify iOS plugin with all optional features enabled
+        run: |
+          CAPACITOR_PLATFORM_NAME=ios CAPACITOR_CONFIG='{"plugins":{"CapacitorUpdater":{"shakeMenu":true,"allowShakeChannelSelector":true,"allowPreview":true,"allowModifyUrl":true,"allowModifyAppId":true}}}' node scripts/configure-dependencies.mjs
+          bun run verify:ios -derivedDataPath "$RUNNER_TEMP/ios-device-dd-variants" -clonedSourcePackagesDirPath "$RUNNER_TEMP/ios-device-dd/SourcePackages"
+          node scripts/check-ios-binary-features.mjs "$RUNNER_TEMP/ios-device-dd-variants" present
+          CAPACITOR_PLATFORM_NAME=ios CAPACITOR_CONFIG='{}' node scripts/configure-dependencies.mjs
 
   verify_packed_ios:
     permissions:
@@ -289,6 +304,11 @@ jobs:
           key: ${{ runner.os }}-swiftpm-${{ hashFiles('Package.swift', 'Package.resolved', 'ios/Sources/**', 'ios/Tests/**') }}
           restore-keys: |
             ${{ runner.os }}-swiftpm-
+      - name: Enable optional native features for full iOS unit test suite
+        run: |
+          CAPACITOR_PLATFORM_NAME=ios \
+            CAPACITOR_CONFIG='{"plugins":{"CapacitorUpdater":{"shakeMenu":true,"allowShakeChannelSelector":true,"allowPreview":true,"allowModifyUrl":true,"allowModifyAppId":true}}}' \
+            node scripts/configure-dependencies.mjs
       - name: Build iOS tests once
         run: |
           xcodebuild -version > "$RUNNER_TEMP/ios-native-xcode-version.txt"

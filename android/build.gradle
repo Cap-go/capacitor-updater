@@ -35,6 +35,12 @@ android {
     lintOptions {
         abortOnError = false
     }
+    sourceSets {
+        main {
+            def includeShakeMenu = project.findProperty('capgoUpdater.shakeMenu.include')?.toString()?.toBoolean() ?: false
+            java.srcDirs += includeShakeMenu ? ['src/shakeMenu/java'] : ['src/shakeMenuStub/java']
+        }
+    }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_21
         targetCompatibility JavaVersion.VERSION_21

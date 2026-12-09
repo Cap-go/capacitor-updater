@@ -67,6 +67,8 @@ const config: CapacitorConfig = {
       allowModifyAppId: readBooleanEnv('CAPGO_ALLOW_MODIFY_APP_ID', true),
       allowManualBundleError: readBooleanEnv('CAPGO_ALLOW_MANUAL_BUNDLE_ERROR', true),
       allowSetDefaultChannel: readBooleanEnv('CAPGO_ALLOW_SET_DEFAULT_CHANNEL', true),
+      shakeMenu: readBooleanEnv('CAPGO_SHAKE_MENU', true),
+      allowShakeChannelSelector: readBooleanEnv('CAPGO_ALLOW_SHAKE_CHANNEL_SELECTOR', true),
       persistCustomId: readBooleanEnv('CAPGO_PERSIST_CUSTOM_ID', true),
       persistModifyUrl: readBooleanEnv('CAPGO_PERSIST_MODIFY_URL', true),
       updateUrl: process.env.CAPGO_UPDATE_URL,
