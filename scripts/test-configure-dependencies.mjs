@@ -70,8 +70,10 @@ function testReadFeatureFlags() {
 
 function testCheckedInDefaults() {
   const pkg = fs.readFileSync(path.join(repoRoot, 'Package.swift'), 'utf8');
+  assert.match(pkg, /"Info\.plist"/);
   assert.match(pkg, /"PreviewSession\.swift"/);
   assert.match(pkg, /"ShakeMenu\.swift"/);
+  assert.match(pkg, /\.copy\("PrivacyInfo\.xcprivacy"\)/);
   assert.doesNotMatch(pkg, /CAPGO_UPDATER_SHAKE_MENU/);
   assert.doesNotMatch(pkg, /CAPGO_UPDATER_PREVIEW/);
   assert.doesNotMatch(pkg, /CAPGO_UPDATER_ALLOW_MODIFY_URL/);
@@ -131,7 +133,10 @@ function testConfigureRoundTrip() {
     assert.deepEqual(wroteAll, ['Package.swift', 'CapgoCapacitorUpdater.podspec', 'android/gradle.properties']);
 
     const pkgAll = fs.readFileSync(path.join(tmpDir, 'Package.swift'), 'utf8');
-    assert.match(pkgAll, /exclude: \[\],/);
+    assert.match(pkgAll, /exclude: \[\s*"Info\.plist",\s*\],/);
+    assert.match(pkgAll, /\.copy\("PrivacyInfo\.xcprivacy"\)/);
+    assert.doesNotMatch(pkgAll, /"PreviewSession\.swift"/);
+    assert.doesNotMatch(pkgAll, /"ShakeMenu\.swift"/);
     assert.match(pkgAll, /\.define\("CAPGO_UPDATER_SHAKE_MENU"\)/);
     assert.match(pkgAll, /\.define\("CAPGO_UPDATER_PREVIEW"\)/);
     assert.match(pkgAll, /\.define\("CAPGO_UPDATER_ALLOW_MODIFY_URL"\)/);

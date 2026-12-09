@@ -8,14 +8,16 @@ export const BUILTIN_HASHES_FILE_NAME = 'ota-builtin-hashes.json';
 
 /** On Android, sized manifest rows compare against uncompressed asset length (openFd when stored uncompressed, otherwise InputStream). */
 
-export function sha256File(file) {
+const HASH_CHUNK_SIZE = 64 * 1024;
+
+export function sha256File(file, chunk = Buffer.allocUnsafe(HASH_CHUNK_SIZE)) {
+  const buf = chunk && chunk.length > 0 ? chunk : Buffer.allocUnsafe(HASH_CHUNK_SIZE);
   const hash = createHash('sha256');
   const fd = fs.openSync(file, 'r');
   try {
-    const chunk = Buffer.alloc(1024 * 1024);
     let bytesRead;
-    while ((bytesRead = fs.readSync(fd, chunk, 0, chunk.length, null)) > 0) {
-      hash.update(chunk.subarray(0, bytesRead));
+    while ((bytesRead = fs.readSync(fd, buf, 0, buf.length, null)) > 0) {
+      hash.update(buf.subarray(0, bytesRead));
     }
   } finally {
     fs.closeSync(fd);
@@ -31,9 +33,10 @@ export function collectWebBundleHashes(webDir, { outputFileAbs = null } = {}) {
   const base = fs.realpathSync(webDir);
   const resolvedOutput = outputFileAbs ? resolveRealPath(outputFileAbs) : null;
   const skipNames = new Set([BUILTIN_HASHES_FILE_NAME]);
+  const chunk = Buffer.allocUnsafe(HASH_CHUNK_SIZE);
   const files = {};
 
-  function recordRegularFile(resolvedFull) {
+  function recordRegularFile(resolvedFull, size) {
     if (resolvedOutput && resolvedFull === resolvedOutput) {
       return;
     }
@@ -41,8 +44,7 @@ export function collectWebBundleHashes(webDir, { outputFileAbs = null } = {}) {
       return;
     }
     const rel = path.relative(base, resolvedFull).split(path.sep).join('/');
-    const stat = fs.statSync(resolvedFull);
-    files[rel] = { sha256: sha256File(resolvedFull), size: stat.size };
+    files[rel] = { sha256: sha256File(resolvedFull, chunk), size };
   }
 
   function visitName(name, realDir, ancestors) {
@@ -66,11 +68,14 @@ export function collectWebBundleHashes(webDir, { outputFileAbs = null } = {}) {
     if (!stat.isFile()) {
       return;
     }
-    recordRegularFile(fs.realpathSync(full));
+    recordRegularFile(full, stat.size);
   }
 
   function walk(dir, ancestors = new Set()) {
     const realDir = fs.realpathSync(dir);
+    if (!pathContains(base, realDir)) {
+      return;
+    }
     if (ancestors.has(realDir)) {
       return;
     }

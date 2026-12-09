@@ -10,7 +10,7 @@
 -keep class ee.forgr.capacitor_updater.CapacitorUpdaterPlugin$* { *; }
 
 # Splash automation calls other plugins through PluginHandle; Capacitor may route that by name, so keep invoke.
--keepclassmembers class * implements com.getcapacitor.PluginHandle {
+-keepclassmembers class com.getcapacitor.PluginHandle {
     public void invoke(java.lang.String, com.getcapacitor.PluginCall);
 }
 
@@ -28,7 +28,7 @@
 }
 
 # Document start script support reflects WebViewFeature and WebViewCompat by name on older API levels.
--keepclassmembers class androidx.webkit.WebViewFeature {
+-keep class androidx.webkit.WebViewFeature {
     public static final java.lang.String DOCUMENT_START_SCRIPT;
     public static boolean isFeatureSupported(java.lang.String);
 }

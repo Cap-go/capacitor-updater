@@ -189,14 +189,294 @@ function parsePodspecName(podspecPath) {
   return m ? m[1] : "";
 }
 
+function advanceSwiftBlockComment(src, start) {
+  let i = start + 2;
+  let depth = 1;
+  let newlines = "";
+  while (i < src.length && depth > 0) {
+    if (src[i] === "/" && src[i + 1] === "*") {
+      depth += 1;
+      i += 2;
+    } else if (src[i] === "*" && src[i + 1] === "/") {
+      depth -= 1;
+      i += 2;
+    } else {
+      if (src[i] === "\n") newlines += "\n";
+      i += 1;
+    }
+  }
+  return { nextIndex: i, text: newlines };
+}
+
+function tryAdvanceSwiftExtendedRegex(src, start) {
+  let hashCount = 0;
+  while (src[start + hashCount] === "#") hashCount += 1;
+  if (hashCount === 0 || src[start + hashCount] !== "/") return null;
+  const closeDelim = "/" + "#".repeat(hashCount);
+  let i = start + hashCount + 1;
+  let newlines = "";
+  while (i < src.length) {
+    if (src.startsWith(closeDelim, i)) {
+      i += closeDelim.length;
+      break;
+    }
+    if (src[i] === "\n") newlines += "\n";
+    i += 1;
+  }
+  return { nextIndex: i, text: newlines || " " };
+}
+
+function advanceSwiftInterpolation(src, openParenIndex) {
+  let i = openParenIndex + 1;
+  let depth = 1;
+  let prevNonWs = "(";
+  while (i < src.length && depth > 0) {
+    const ch = src[i];
+    const next = src[i + 1];
+    if (ch === "#") {
+      const regex = tryAdvanceSwiftExtendedRegex(src, i);
+      if (regex) {
+        prevNonWs = "/";
+        i = regex.nextIndex;
+        continue;
+      }
+    }
+    if (ch === '"' || ch === "#") {
+      const lit = tryAdvanceSwiftString(src, i);
+      if (lit) {
+        prevNonWs = '"';
+        i = lit.nextIndex;
+        continue;
+      }
+    }
+    if (ch === "/" && next === "/") {
+      const nl = src.indexOf("\n", i + 2);
+      i = nl === -1 ? src.length : nl + 1;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i = advanceSwiftBlockComment(src, i).nextIndex;
+      continue;
+    }
+    if (ch === "/") {
+      const bareRegex = tryAdvanceSwiftBareRegex(src, i, prevNonWs);
+      if (bareRegex) {
+        prevNonWs = "/";
+        i = bareRegex.nextIndex;
+        continue;
+      }
+    }
+    if (ch === "(") depth += 1;
+    else if (ch === ")") depth -= 1;
+    if (ch !== " " && ch !== "\t" && ch !== "\n" && ch !== "\r") {
+      prevNonWs = ch;
+    }
+    i += 1;
+  }
+  return i;
+}
+
+function advanceSwiftMultilineString(src, start, hashCount) {
+  const closeDelim = '"""' + "#".repeat(hashCount);
+  const escapePrefix = "\\" + "#".repeat(hashCount);
+  let i = start + hashCount + 3;
+  while (i < src.length) {
+    if (src.startsWith(escapePrefix, i) && i + escapePrefix.length < src.length) {
+      if (src[i + escapePrefix.length] === "(") {
+        i = advanceSwiftInterpolation(src, i + escapePrefix.length);
+      } else {
+        i += escapePrefix.length + 1;
+      }
+      continue;
+    }
+    if (src.startsWith(closeDelim, i)) {
+      i += closeDelim.length;
+      break;
+    }
+    i += 1;
+  }
+  return { nextIndex: i, value: null };
+}
+
+function advanceSwiftSingleLineString(src, start, hashCount) {
+  const closeDelim = '"' + "#".repeat(hashCount);
+  const escapePrefix = "\\" + "#".repeat(hashCount);
+  const contentStart = start + hashCount + 1;
+  let i = contentStart;
+  let hasInterpolation = false;
+  let hasEscape = false;
+  let closed = false;
+  while (i < src.length) {
+    if (src.startsWith(escapePrefix, i) && i + escapePrefix.length < src.length) {
+      if (src[i + escapePrefix.length] === "(") {
+        hasInterpolation = true;
+        i = advanceSwiftInterpolation(src, i + escapePrefix.length);
+      } else {
+        hasEscape = true;
+        i += escapePrefix.length + 1;
+      }
+      continue;
+    }
+    if (src.startsWith(closeDelim, i)) {
+      const value = hasInterpolation || hasEscape ? null : src.slice(contentStart, i);
+      i += closeDelim.length;
+      closed = true;
+      return { nextIndex: i, value };
+    }
+    i += 1;
+  }
+  return { nextIndex: i, value: closed ? "" : null };
+}
+
+function tryAdvanceSwiftString(src, start) {
+  let hashCount = 0;
+  while (src[start + hashCount] === "#") hashCount += 1;
+  const quoteStart = start + hashCount;
+  if (src[quoteStart] !== '"') return null;
+  if (src.startsWith('"""', quoteStart)) {
+    return advanceSwiftMultilineString(src, start, hashCount);
+  }
+  return advanceSwiftSingleLineString(src, start, hashCount);
+}
+
+function tryAdvanceSwiftBareRegex(src, start, prevNonWs) {
+  const next = src[start + 1];
+  if (!next || next === "/" || next === "*" || next === " " || next === "\t" || next === "\n" || next === "\r") {
+    return null;
+  }
+  if (prevNonWs && !/[=([{:;,!?&|^+\-*~<>]/.test(prevNonWs)) {
+    return null;
+  }
+  let i = start + 1;
+  let charClassDepth = 0;
+  let parenDepth = 0;
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === "\n" || ch === "\r") return null;
+    if (ch === "\\" && i + 1 < src.length) {
+      i += 2;
+      continue;
+    }
+    if (charClassDepth > 0) {
+      if (ch === "[") charClassDepth += 1;
+      else if (ch === "]") charClassDepth -= 1;
+    } else if (ch === "[") {
+      charClassDepth = 1;
+    } else if (ch === "(") {
+      parenDepth += 1;
+    } else if (ch === ")") {
+      if (parenDepth === 0) return null;
+      parenDepth -= 1;
+    } else if (ch === "/") {
+      if (src[i - 1] === " " || src[i - 1] === "\t") return null;
+      if (parenDepth !== 0) return null;
+      return { nextIndex: i + 1, text: " " };
+    }
+    i += 1;
+  }
+  return null;
+}
+
+function tokenizeSwiftManifest(src) {
+  let out = "";
+  const strings = [];
+  let prevNonWs = "";
+  let i = 0;
+  while (i < src.length) {
+    const ch = src[i];
+    const next = src[i + 1];
+    if (ch === "#") {
+      const regex = tryAdvanceSwiftExtendedRegex(src, i);
+      if (regex) {
+        out += regex.text;
+        prevNonWs = "/";
+        i = regex.nextIndex;
+        continue;
+      }
+    }
+    if (ch === '"' || ch === "#") {
+      const lit = tryAdvanceSwiftString(src, i);
+      if (lit) {
+        const idx = strings.length;
+        strings.push(lit.value);
+        out += `"\0${idx}\0"`;
+        prevNonWs = '"';
+        i = lit.nextIndex;
+        continue;
+      }
+    }
+    if (ch === "/" && next === "/") {
+      const nl = src.indexOf("\n", i + 2);
+      i = nl === -1 ? src.length : nl;
+    } else if (ch === "/" && next === "*") {
+      const comment = advanceSwiftBlockComment(src, i);
+      out += comment.text;
+      i = comment.nextIndex;
+    } else if (ch === "/") {
+      const bareRegex = tryAdvanceSwiftBareRegex(src, i, prevNonWs);
+      if (bareRegex) {
+        out += bareRegex.text;
+        prevNonWs = "/";
+        i = bareRegex.nextIndex;
+        continue;
+      }
+      out += ch;
+      prevNonWs = ch;
+      i += 1;
+    } else {
+      out += ch;
+      if (ch !== " " && ch !== "\t" && ch !== "\n" && ch !== "\r") {
+        prevNonWs = ch;
+      }
+      i += 1;
+    }
+  }
+  return { code: out, strings };
+}
+
+function resolveSwiftStringExpr(expr, strings) {
+  const parts = expr.split("+").map((p) => p.trim());
+  if (!parts.length) return null;
+  let out = "";
+  for (const part of parts) {
+    const match = /^"\0(\d+)\0"$/.exec(part);
+    if (!match) return null;
+    const val = strings[Number(match[1])];
+    if (typeof val !== "string") return null;
+    out += val;
+  }
+  return out;
+}
+
 function parseSpmNames(packageSwiftPath) {
-  const txt = readText(packageSwiftPath);
-  const pkg = /Package\(\s*name\s*:\s*"([^"]+)"/.exec(txt)?.[1] || "";
+  const { code, strings } = tokenizeSwiftManifest(readText(packageSwiftPath));
+  const hasPackageDecl = /\bPackage\s*\(\s*name\s*:/.test(code);
+  const pkgExprMatch = /\bPackage\s*\(\s*name\s*:\s*([^,)]+)\s*(?=[,)])/.exec(code);
+  const resolvedPkg = pkgExprMatch ? resolveSwiftStringExpr(pkgExprMatch[1].trim(), strings) : null;
+  const pkg = resolvedPkg ?? "";
+  const hasUnresolvedPkgName = hasPackageDecl && resolvedPkg === null;
+  const totalLibraryProducts = (code.match(/\.library\s*\(/g) || []).length;
+  const hasLibraryProduct = totalLibraryProducts > 0;
   const libs = [];
-  const reLib = /\.library\(\s*name\s*:\s*"([^"]+)"/g;
+  let resolvedLibraryProducts = 0;
+  const reLib = /\.library\s*\(\s*name\s*:\s*([^,)]+)\s*(?=[,)])/g;
   let m;
-  while ((m = reLib.exec(txt))) libs.push(m[1]);
-  return { pkgName: pkg, libNames: uniq(libs) };
+  while ((m = reLib.exec(code))) {
+    const value = resolveSwiftStringExpr(m[1].trim(), strings);
+    if (value !== null) {
+      resolvedLibraryProducts += 1;
+      libs.push(value);
+    }
+  }
+  const hasUnresolvedLibraryName = resolvedLibraryProducts < totalLibraryProducts;
+  return {
+    pkgName: pkg,
+    hasPackageDecl,
+    hasUnresolvedPkgName,
+    libNames: uniq(libs),
+    hasLibraryProduct,
+    hasUnresolvedLibraryName,
+  };
 }
 
 // ---------------- Validate ----------------
@@ -232,13 +512,24 @@ if (supportsIos) {
     errors.push("iOS: missing Package.swift at plugin root");
   } else if (podspecs.length) {
     const podName = parsePodspecName(podspecs[0]);
-    const { pkgName, libNames } = parseSpmNames(pkgSwift);
+    const {
+      pkgName,
+      hasPackageDecl,
+      hasUnresolvedPkgName,
+      libNames,
+      hasLibraryProduct,
+      hasUnresolvedLibraryName,
+    } = parseSpmNames(pkgSwift);
     if (!podName) errors.push("Podspec: missing s.name = '...'");
-    if (!pkgName) errors.push('SPM: missing Package(name: "...")');
+    if (!hasPackageDecl || (!hasUnresolvedPkgName && !pkgName)) {
+      errors.push('SPM: missing Package(name: "...")');
+    }
     if (podName && pkgName && podName !== pkgName) {
       errors.push(`Podspec: s.name=${podName} != Package(name)=${pkgName}`);
     }
-    if (pkgName && libNames.length && !libNames.includes(pkgName)) {
+    if (!hasLibraryProduct) {
+      errors.push('SPM: missing .library(name: "...") product in Package.swift');
+    } else if (!hasUnresolvedLibraryName && pkgName && libNames.length && !libNames.includes(pkgName)) {
       errors.push(`SPM: Package(name)=${pkgName} not present in .library(name) list ${JSON.stringify(libNames)}`);
     }
   }

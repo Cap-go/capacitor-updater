@@ -27,8 +27,12 @@ let package = Package(
             // capgo-updater-features:begin
             // capgo-updater-features: shakeMenu=false, preview=false, allowModifyUrl=false, allowModifyAppId=false
             exclude: [
+                "Info.plist",
                 "PreviewSession.swift",
                 "ShakeMenu.swift",
+            ],
+            resources: [
+                .copy("PrivacyInfo.xcprivacy"),
             ],
             swiftSettings: []
             // capgo-updater-features:end
