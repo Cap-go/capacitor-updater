@@ -747,5 +747,39 @@ extension BundleHardeningTests {
             updater.getBundleInfosByVersionName(version: version).isEmpty,
             "Extraction disk-space refusal must not leave a DOWNLOADING or interrupted ERROR record behind"
         )
+        XCTAssertFalse(
+            updater.sentStatsActions.contains("delete"),
+            "Extraction disk-space cleanup must not emit deletion telemetry; saw \(updater.sentStatsActions)"
+        )
+
+        // An uncharged concurrent download (e.g. channel selector without beforeTransfer charge) must NOT refund
+        // another attempt's retry charge if it fails the extraction disk-space check.
+        updater.freeDiskSpaceOverride = 200 * 1024 * 1024
+        XCTAssertTrue(updater.chargeIncompleteDownloadRetry(version: version, admittedRetry: true))
+        XCTAssertEqual(updater.incompleteDownloadRetryCount(version: version), 3)
+        let unchargedHook: () throws -> Void = {
+            // Another thread/attempt does not charge through this attempt's receipt; simulate low disk space.
+            updater.freeDiskSpaceOverride = 1024 * 1024
+        }
+        XCTAssertThrowsError(
+            try updater.downloadVerifiedWithTransferHook(
+                url: URL(string: "https://example.com/bundle.zip")!,
+                version: version,
+                sessionKey: "",
+                expectedChecksum: expectedChecksum,
+                link: nil,
+                comment: nil,
+                beforeTransfer: unchargedHook
+            )
+        )
+        XCTAssertEqual(
+            updater.incompleteDownloadRetryCount(version: version),
+            3,
+            "An uncharged download failing extraction disk space must not refund another attempt's retry charge"
+        )
+        XCTAssertFalse(
+            updater.sentStatsActions.contains("delete"),
+            "Extraction disk-space cleanup must never emit delete telemetry; saw \(updater.sentStatsActions)"
+        )
     }
 }

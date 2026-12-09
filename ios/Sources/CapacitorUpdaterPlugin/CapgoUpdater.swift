@@ -3440,14 +3440,25 @@ import UIKit
         ensureResumableFilesExist(for: id)
         saveDownloadInfo(version, for: id)
 
-        let retryChargeEpochBeforeTransfer = self.currentRetryChargeEpoch(version: version)
+        let retryChargeReceipt = RetryChargeReceipt()
+        let previousReceipt = Thread.current.threadDictionary[Self.retryChargeReceiptThreadKey]
+        Thread.current.threadDictionary[Self.retryChargeReceiptThreadKey] = retryChargeReceipt
         do {
             try beforeTransfer?()
         } catch {
+            if let previousReceipt {
+                Thread.current.threadDictionary[Self.retryChargeReceiptThreadKey] = previousReceipt
+            } else {
+                Thread.current.threadDictionary.removeObject(forKey: Self.retryChargeReceiptThreadKey)
+            }
             cleanDownloadData(for: id)
             throw error
         }
-        let chargedRetryForThisAttempt = self.currentRetryChargeEpoch(version: version) != retryChargeEpochBeforeTransfer
+        if let previousReceipt {
+            Thread.current.threadDictionary[Self.retryChargeReceiptThreadKey] = previousReceipt
+        } else {
+            Thread.current.threadDictionary.removeObject(forKey: Self.retryChargeReceiptThreadKey)
+        }
 
         var checksum = ""
         var lastSentProgress = 0
@@ -3618,14 +3629,13 @@ import UIKit
 
         } catch CustomError.insufficientDiskSpace {
             logger.warn("Insufficient disk space to extract bundle; deferring update without charging automatic retry cap")
-            if chargedRetryForThisAttempt {
-                self.refundIncompleteDownloadRetry(version: version)
+            if let chargedVersion = retryChargeReceipt.chargedVersion {
+                self.refundIncompleteDownloadRetry(version: chargedVersion)
             }
             try? FileManager.default.removeItem(at: finalPath)
             cleanDownloadData(for: id)
-            // Remove the DOWNLOADING record instead of leaving an interrupted ERROR record so the version stays
-            // eligible once space is freed.
-            _ = self.delete(id: id, removeInfo: true)
+            // Remove the DOWNLOADING record silently (no delete telemetry) so the version stays eligible once space is freed.
+            self.removeDeferredDownloadingRecord(id: id)
             throw CustomError.insufficientDiskSpace
         } catch {
             logger.error("Failed to unzip file")
@@ -3913,6 +3923,19 @@ import UIKit
         logger.debug("Version: \(deleted.getVersionName())")
         self.sendStats(action: "delete", versionName: deleted.getVersionName())
         return true
+    }
+
+    private func removeDeferredDownloadingRecord(id: String) {
+        self.deleteLock.lock()
+        defer { self.deleteLock.unlock() }
+        if let destPersist = try? self.getBundleDirectory(id: id),
+           FileManager.default.fileExists(atPath: destPersist.path) {
+            try? FileManager.default.removeItem(atPath: destPersist.path)
+        }
+        _ = self.saveBundleInfo(id: id, bundle: nil)
+        UserDefaults.standard.synchronize()
+        self.dequeuePendingDelete(id: id)
+        self.clearInterruptedDownloadBundle(bundleId: id)
     }
 
     public func delete(id: String) -> Bool {
@@ -4292,13 +4315,10 @@ import UIKit
         !version.isEmpty && UserDefaults.standard.bool(forKey: incompleteRetryReservationPrefix + self.retryScopedVersion(version))
     }
 
-    private static var retryChargeEpochsByScopedVersion: [String: UInt64] = [:]
+    private static let retryChargeReceiptThreadKey = "CapgoUpdater.activeRetryChargeReceipt"
 
-    private func currentRetryChargeEpoch(version: String) -> UInt64 {
-        CapgoUpdater.retryAccountingLock.lock()
-        defer { CapgoUpdater.retryAccountingLock.unlock() }
-        guard !version.isEmpty else { return 0 }
-        return CapgoUpdater.retryChargeEpochsByScopedVersion[self.retryScopedVersion(version)] ?? 0
+    private final class RetryChargeReceipt {
+        var chargedVersion: String?
     }
 
     func refundIncompleteDownloadRetry(version: String) {
@@ -4342,7 +4362,9 @@ import UIKit
         UserDefaults.standard.set(count + 1, forKey: countKey)
         UserDefaults.standard.removeObject(forKey: reservationKey)
         UserDefaults.standard.synchronize()
-        CapgoUpdater.retryChargeEpochsByScopedVersion[scoped, default: 0] &+= 1
+        if let receipt = Thread.current.threadDictionary[Self.retryChargeReceiptThreadKey] as? RetryChargeReceipt {
+            receipt.chargedVersion = version
+        }
         return true
     }
 
