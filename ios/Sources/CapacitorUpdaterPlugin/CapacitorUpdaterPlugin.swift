@@ -545,7 +545,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         #else
         if !defaultChannelCleanupMustRetry {
-            self.restoreLegacyChannelSnapshotIfNeeded()
+            let hasLegacyPrefs = UserDefaults.standard.object(forKey: "CapacitorUpdater.previewPreviousDefaultChannelWasSet") != nil
+            if !self.restoreLegacyChannelSnapshotIfNeeded(fallbackToDefaults: hasLegacyPrefs) {
+                logger.warn("Default channel legacy preview restore remains pending")
+            }
         }
         #endif
 
@@ -5448,7 +5451,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             _ = self.implementation.setNextBundle(next: Optional<String>.none)
         }
 
-        self.restoreLegacyChannelSnapshotIfNeeded(fallbackToDefaults: true)
+        let channelRestored = self.restoreLegacyChannelSnapshotIfNeeded(fallbackToDefaults: true)
+        if !channelRestored,
+           defaults.object(forKey: "CapacitorUpdater.previewPreviousDefaultChannelWasSet") == nil {
+            defaults.set(false, forKey: "CapacitorUpdater.previewPreviousDefaultChannelWasSet")
+        }
 
         let legacyKeys = [
             fallbackKey,
@@ -5457,8 +5464,6 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             "CapacitorUpdater.previewPreviousShakeChannelSelector",
             prevNextKey,
             "CapacitorUpdater.previewPreviousAppId",
-            "CapacitorUpdater.previewPreviousDefaultChannel",
-            "CapacitorUpdater.previewPreviousDefaultChannelWasSet",
             "CapacitorUpdater.previewAppId",
             "CapacitorUpdater.previewPayloadUrl",
             "CapacitorUpdater.previewName",
@@ -5489,49 +5494,78 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
-    private func readLegacyChannelSnapshot(snapshotFile: URL, fallbackToDefaults: Bool) -> (shouldRestore: Bool, channel: String?) {
+    private enum LegacyChannelSnapshot {
+        case none
+        case pending(String?)
+        case unreadable
+    }
+
+    private func readLegacyChannelSnapshot(snapshotFile: URL, fallbackToDefaults: Bool) -> LegacyChannelSnapshot {
         if FileManager.default.fileExists(atPath: snapshotFile.path) {
-            guard let data = try? Data(contentsOf: snapshotFile), let kind = data.first else {
-                return (false, nil)
-            }
-            if kind == 1 && data.count == 1 {
-                return (true, nil)
-            }
-            if kind == 2, let channel = String(data: Data(data.dropFirst()), encoding: .utf8) {
-                return (true, channel)
-            }
-            return (false, nil)
+            return self.parseLegacyChannelSnapshotFile(snapshotFile)
         }
         guard fallbackToDefaults else {
-            return (false, nil)
+            return .none
         }
         let defaults = UserDefaults.standard
         let hadPrevious = defaults.object(forKey: "CapacitorUpdater.previewPreviousDefaultChannelWasSet") as? Bool ?? false
         let channel = hadPrevious ? defaults.string(forKey: "CapacitorUpdater.previewPreviousDefaultChannel") : nil
-        return (true, channel)
+        let snapshotData = channel.map { Data([2]) + Data($0.utf8) } ?? Data([1])
+        do {
+            try self.persistBackupExcludedFile(file: snapshotFile, data: snapshotData, overwrite: true)
+            return .pending(channel)
+        } catch {
+            logger.warn("Cannot migrate legacy defaultChannel snapshot: \(error.localizedDescription)")
+            return .unreadable
+        }
     }
 
-    private func restoreLegacyChannelSnapshotIfNeeded(fallbackToDefaults: Bool = false) {
+    private func parseLegacyChannelSnapshotFile(_ snapshotFile: URL) -> LegacyChannelSnapshot {
+        guard let data = try? Data(contentsOf: snapshotFile), let kind = data.first else {
+            return .unreadable
+        }
+        if kind == 0 && data.count == 1 {
+            return .none
+        }
+        if kind == 1 && data.count == 1 {
+            return .pending(nil)
+        }
+        if kind == 2, let channel = String(data: Data(data.dropFirst()), encoding: .utf8) {
+            return .pending(channel)
+        }
+        return .unreadable
+    }
+
+    @discardableResult
+    private func restoreLegacyChannelSnapshotIfNeeded(fallbackToDefaults: Bool = false) -> Bool {
         guard let snapshotFile = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
             .appendingPathComponent("CapacitorUpdater.defaultChannelPreviewSnapshot"),
             let stateFile = self.defaultChannelStateFile() else {
-            return
+            return false
         }
 
         defaultChannelStateLock.lock()
         defer { defaultChannelStateLock.unlock() }
 
-        let snapshot = self.readLegacyChannelSnapshot(snapshotFile: snapshotFile, fallbackToDefaults: fallbackToDefaults)
-        guard snapshot.shouldRestore else {
-            return
-        }
-
-        do {
-            try self.persistDefaultChannelStateWithoutLock(channel: snapshot.channel, file: stateFile)
-            self.reconcileDefaultChannelDefaults(with: snapshot.channel)
-            try? self.persistBackupExcludedFile(file: snapshotFile, data: Data([0]), overwrite: true)
-        } catch {
-            logger.warn("Cannot restore legacy defaultChannel state: \(error.localizedDescription)")
+        switch self.readLegacyChannelSnapshot(snapshotFile: snapshotFile, fallbackToDefaults: fallbackToDefaults) {
+        case .none:
+            UserDefaults.standard.removeObject(forKey: "CapacitorUpdater.previewPreviousDefaultChannel")
+            UserDefaults.standard.removeObject(forKey: "CapacitorUpdater.previewPreviousDefaultChannelWasSet")
+            return true
+        case .unreadable:
+            return false
+        case let .pending(channel):
+            do {
+                try self.persistDefaultChannelStateWithoutLock(channel: channel, file: stateFile)
+                try self.persistBackupExcludedFile(file: snapshotFile, data: Data([0]), overwrite: true)
+                self.reconcileDefaultChannelDefaults(with: channel)
+                UserDefaults.standard.removeObject(forKey: "CapacitorUpdater.previewPreviousDefaultChannel")
+                UserDefaults.standard.removeObject(forKey: "CapacitorUpdater.previewPreviousDefaultChannelWasSet")
+                return true
+            } catch {
+                logger.warn("Cannot restore legacy defaultChannel state: \(error.localizedDescription)")
+                return false
+            }
         }
     }
     #endif
