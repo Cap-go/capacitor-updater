@@ -32,7 +32,7 @@ import java.util.Map;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-public class ShakeMenu implements ShakeDetector.Listener, ThreeFingerPinchDetector.Listener {
+public class ShakeMenu implements ShakeMenuController, ShakeDetector.Listener, ThreeFingerPinchDetector.Listener {
 
     static final int MAX_VISIBLE_PICKER_ITEMS = 5;
 

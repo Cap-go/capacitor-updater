@@ -171,7 +171,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
     // exposes it to code that runs without a plugin instance.
     private static final class VersionHolder {
 
-        private final String pluginVersion = "9.0.5";
+        private final String pluginVersion = "9.0.6";
     }
 
     static final String PLUGIN_VERSION = new VersionHolder().pluginVersion;
@@ -439,7 +439,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     private DelayUpdateUtils delayUpdateUtils;
 
-    private ShakeMenu shakeMenu;
+    private ShakeMenuController shakeMenu;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final long launchStartedAtMs = System.currentTimeMillis();
     private volatile long webViewPageStartedAtMs = 0;
@@ -1480,8 +1480,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
         this.warnIfNotHttps("updateUrl", this.updateUrl);
         this.warnIfNotHttps("statsUrl", this.implementation.statsUrl);
         this.warnIfNotHttps("channelUrl", this.implementation.channelUrl);
-        this.shakeMenuEnabled = this.getConfig().getBoolean("shakeMenu", false);
-        this.shakeChannelSelectorEnabled = this.getConfig().getBoolean("allowShakeChannelSelector", false);
+        this.shakeMenuEnabled = ShakeMenuFactory.isSupported() && this.getConfig().getBoolean("shakeMenu", false);
+        this.shakeChannelSelectorEnabled =
+            ShakeMenuFactory.isSupported() && this.getConfig().getBoolean("allowShakeChannelSelector", false);
         this.shakeMenuGesture = normalizedShakeMenuGesture(this.getConfig().getString("shakeMenuGesture", SHAKE_MENU_GESTURE_SHAKE));
         this.nativeUpdatePrompt = new NativeUpdatePrompt(
             this.getConfig(),
@@ -1534,10 +1535,12 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 this.setActiveAppId(previewAppId);
                 logger.info("Using preview appId " + previewAppId);
             }
-            this.shakeMenuEnabled = true;
-            this.shakeChannelSelectorEnabled = this.prefs.contains(PREVIEW_PREVIOUS_SHAKE_CHANNEL_SELECTOR_PREF_KEY)
-                ? this.prefs.getBoolean(PREVIEW_PREVIOUS_SHAKE_CHANNEL_SELECTOR_PREF_KEY, false)
-                : this.shakeChannelSelectorEnabled;
+            this.shakeMenuEnabled = ShakeMenuFactory.isSupported();
+            this.shakeChannelSelectorEnabled =
+                ShakeMenuFactory.isSupported() &&
+                (this.prefs.contains(PREVIEW_PREVIOUS_SHAKE_CHANNEL_SELECTOR_PREF_KEY)
+                    ? this.prefs.getBoolean(PREVIEW_PREVIOUS_SHAKE_CHANNEL_SELECTOR_PREF_KEY, false)
+                    : Boolean.TRUE.equals(this.shakeChannelSelectorEnabled));
         }
 
         // Check if app was recently installed/updated BEFORE cleanupObsoleteVersions updates LatestVersionNative
@@ -5951,7 +5954,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             this.previewSessionEnabled = true;
             this.previewSessionAlertPending = true;
             this.implementation.previewSession = true;
-            this.shakeMenuEnabled = true;
+            this.shakeMenuEnabled = ShakeMenuFactory.isSupported();
             if (ownsPendingFallback) {
                 this.activePreviewFallbackEntries = Math.max(0, this.activePreviewFallbackEntries - 1);
                 if (this.activePreviewFallbackEntries == 0) {
@@ -6836,8 +6839,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
         if (!keptPreviewGuard) {
             this.clearIncomingPreviewTransition();
         }
-        this.shakeMenuEnabled = previousShakeMenuEnabled;
-        this.shakeChannelSelectorEnabled = previousShakeChannelSelectorEnabled;
+        this.shakeMenuEnabled = ShakeMenuFactory.isSupported() && previousShakeMenuEnabled;
+        this.shakeChannelSelectorEnabled = ShakeMenuFactory.isSupported() && previousShakeChannelSelectorEnabled;
         this.syncShakeMenuLifecycle();
         this.implementation.setPreviewFallbackBundle(null);
         this.clearPreviewSessionPreferences();
@@ -6861,8 +6864,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
         this.isLeavingPreviewForIncomingLink = false;
         this.implementation.previewSession = false;
         this.hidePreviewTransitionLoader("preview-session-disabled");
-        this.shakeMenuEnabled = this.getConfig().getBoolean("shakeMenu", false);
-        this.shakeChannelSelectorEnabled = this.getConfig().getBoolean("allowShakeChannelSelector", false);
+        this.shakeMenuEnabled = ShakeMenuFactory.isSupported() && this.getConfig().getBoolean("shakeMenu", false);
+        this.shakeChannelSelectorEnabled =
+            ShakeMenuFactory.isSupported() && this.getConfig().getBoolean("allowShakeChannelSelector", false);
         this.shakeMenuGesture = normalizedShakeMenuGesture(this.getConfig().getString("shakeMenuGesture", SHAKE_MENU_GESTURE_SHAKE));
         this.syncShakeMenuLifecycle();
         this.clearPreviewSessionPreferences();
@@ -7141,8 +7145,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
         this.previewSessionAlertPending = false;
         this.isLeavingPreviewForIncomingLink = false;
         this.implementation.previewSession = false;
-        this.shakeMenuEnabled = this.getConfig().getBoolean("shakeMenu", false);
-        this.shakeChannelSelectorEnabled = this.getConfig().getBoolean("allowShakeChannelSelector", false);
+        this.shakeMenuEnabled = ShakeMenuFactory.isSupported() && this.getConfig().getBoolean("shakeMenu", false);
+        this.shakeChannelSelectorEnabled =
+            ShakeMenuFactory.isSupported() && this.getConfig().getBoolean("allowShakeChannelSelector", false);
         this.shakeMenuGesture = normalizedShakeMenuGesture(this.getConfig().getString("shakeMenuGesture", SHAKE_MENU_GESTURE_SHAKE));
         this.syncShakeMenuLifecycle();
         this.restorePreviewPreviousAppId();
@@ -7185,7 +7190,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
         if (getActivity() instanceof com.getcapacitor.BridgeActivity && shakeMenu == null) {
             try {
-                shakeMenu = new ShakeMenu(this, (com.getcapacitor.BridgeActivity) getActivity(), logger, this.shakeMenuGesture);
+                shakeMenu = ShakeMenuFactory.create(this, (com.getcapacitor.BridgeActivity) getActivity(), logger, this.shakeMenuGesture);
                 logger.info("Shake menu initialized with " + this.shakeMenuGesture + " gesture");
             } catch (Exception e) {
                 logger.error("Failed to initialize shake menu: " + e.getMessage());
@@ -11200,6 +11205,13 @@ public class CapacitorUpdaterPlugin extends Plugin {
             call.reject("setShakeMenu called without enabled parameter");
             return;
         }
+        if (Boolean.TRUE.equals(enabled) && !ShakeMenuFactory.isSupported()) {
+            logger.error("setShakeMenu called while shake menu native code is excluded");
+            call.reject(
+                "Shake menu native code is excluded. Set shakeMenu or allowShakeChannelSelector to true in capacitor.config and run cap sync."
+            );
+            return;
+        }
 
         this.shakeMenuEnabled = enabled;
         logger.info("Shake menu " + (enabled ? "enabled" : "disabled") + " with " + this.shakeMenuGesture + " gesture");
@@ -11227,6 +11239,13 @@ public class CapacitorUpdaterPlugin extends Plugin {
         if (enabled == null) {
             logger.error("setShakeChannelSelector called without enabled parameter");
             call.reject("setShakeChannelSelector called without enabled parameter");
+            return;
+        }
+        if (Boolean.TRUE.equals(enabled) && !ShakeMenuFactory.isSupported()) {
+            logger.error("setShakeChannelSelector called while shake menu native code is excluded");
+            call.reject(
+                "Shake channel selector native code is excluded. Set allowShakeChannelSelector to true in capacitor.config and run cap sync."
+            );
             return;
         }
 

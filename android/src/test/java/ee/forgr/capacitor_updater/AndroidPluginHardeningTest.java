@@ -11,16 +11,12 @@ import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.*;
 
 import android.app.Activity;
-import android.app.Dialog;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
-import android.hardware.Sensor;
-import android.hardware.SensorEvent;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
-import android.os.SystemClock;
 import android.util.ArrayMap;
 import android.webkit.WebView;
 import androidx.lifecycle.Lifecycle;
@@ -870,7 +866,7 @@ public class AndroidPluginHardeningTest {
             final Bridge bridge = mock(Bridge.class);
             final CapConfig capConfig = mock(CapConfig.class);
             final DelayUpdateUtils delayUtils = mock(DelayUpdateUtils.class);
-            final ShakeMenu shakeMenu = mock(ShakeMenu.class);
+            final ShakeMenuController shakeMenu = mock(ShakeMenuController.class);
             final WebViewListener statsListener = mock(WebViewListener.class);
             final WebViewListener renderGoneListener = mock(WebViewListener.class);
             final PluginCall pendingUpdateCall = mock(PluginCall.class);
@@ -956,50 +952,10 @@ public class AndroidPluginHardeningTest {
     }
 
     // =========================================================================
-    // Fix 9: ShakeMenu safety helpers & truncation hint
-    // =========================================================================
-
-    @Test
-    public void shakeMenu_activityValiditySafeDismissAndTruncationHint() {
-        final BridgeActivity activity = mock(BridgeActivity.class);
-        when(activity.getSystemService(Activity.SENSOR_SERVICE)).thenReturn(null);
-        final CapacitorUpdaterPlugin plugin = mock(CapacitorUpdaterPlugin.class);
-        final Logger logger = mock(Logger.class);
-
-        final ShakeMenu menu = new ShakeMenu(plugin, activity, logger, CapacitorUpdaterPlugin.SHAKE_MENU_GESTURE_SHAKE);
-
-        when(activity.isFinishing()).thenReturn(false);
-        when(activity.isDestroyed()).thenReturn(false);
-        assertTrue(menu.isActivityValid());
-
-        when(activity.isFinishing()).thenReturn(true);
-        assertFalse(menu.isActivityValid());
-
-        when(activity.isFinishing()).thenReturn(false);
-        when(activity.isDestroyed()).thenReturn(true);
-        assertFalse(menu.isActivityValid());
-
-        // safeDismiss guards null, non-showing, and throwing dialogs
-        menu.safeDismiss(null);
-        final Dialog hiddenDialog = mock(Dialog.class);
-        when(hiddenDialog.isShowing()).thenReturn(false);
-        menu.safeDismiss(hiddenDialog);
-        verify(hiddenDialog, never()).dismiss();
-
-        final Dialog throwingDialog = mock(Dialog.class);
-        when(throwingDialog.isShowing()).thenReturn(true);
-        doThrow(new IllegalArgumentException("not attached")).when(throwingDialog).dismiss();
-        menu.safeDismiss(throwingDialog);
-        verify(throwingDialog).dismiss();
-
-        assertNull(ShakeMenu.formatTruncationHint(5, 5));
-        assertEquals("Showing 5 of 12 — type to filter", ShakeMenu.formatTruncationHint(5, 12));
-    }
-
-    // =========================================================================
     // Fix 10: Version, AppLifecycleObserver, NativeUpdatePrompt, DeviceIdHelper,
     //         readResponseBody, parsePreviewPayloadResponse, waitForCleanup,
-    //         ShakeDetector monotonic clock, Coyote Time trimming
+    //         Coyote Time trimming (ShakeMenu & ShakeDetector tests live in
+    //         src/testShakeMenu when shakeMenu feature is enabled)
     // =========================================================================
 
     @Test
@@ -1286,39 +1242,6 @@ public class AndroidPluginHardeningTest {
             uriMock.verify(() -> Uri.encode("com.example.app&x=1"));
             uriMock.verify(() -> Uri.parse("market://details?id=ENCODED_com.example.app&x=1"));
             verify(storeCall).resolve();
-        }
-    }
-
-    @Test
-    public void shakeDetector_usesMonotonicElapsedRealtimeForDebounce() throws Exception {
-        try (MockedStatic<SystemClock> clock = mockStatic(SystemClock.class)) {
-            final AtomicInteger shakes = new AtomicInteger();
-            final ShakeDetector detector = new ShakeDetector(shakes::incrementAndGet);
-
-            final Sensor sensor = mock(Sensor.class);
-            when(sensor.getType()).thenReturn(Sensor.TYPE_ACCELEROMETER);
-
-            final SensorEvent event = mock(SensorEvent.class);
-            final Field sensorField = SensorEvent.class.getField("sensor");
-            sensorField.setAccessible(true);
-            sensorField.set(event, sensor);
-            final Field valuesField = SensorEvent.class.getField("values");
-            valuesField.setAccessible(true);
-            valuesField.set(event, new float[] { 40.0f, 0.0f, 0.0f });
-
-            clock.when(SystemClock::elapsedRealtime).thenReturn(100L);
-            detector.onSensorChanged(event);
-            assertEquals(1, shakes.get());
-
-            // Within 1000ms debounce window -> ignored
-            clock.when(SystemClock::elapsedRealtime).thenReturn(900L);
-            detector.onSensorChanged(event);
-            assertEquals(1, shakes.get());
-
-            // Past 1000ms debounce window -> fires again
-            clock.when(SystemClock::elapsedRealtime).thenReturn(1200L);
-            detector.onSensorChanged(event);
-            assertEquals(2, shakes.get());
         }
     }
 

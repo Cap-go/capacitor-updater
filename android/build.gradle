@@ -35,6 +35,33 @@ android {
     lintOptions {
         abortOnError = false
     }
+    def localProps = new Properties()
+    def localPropsFile = file('gradle.properties')
+    if (localPropsFile.exists()) {
+        localPropsFile.withInputStream { localProps.load(it) }
+    }
+    def propValue = project.findProperty('capgoUpdater.shakeMenu.include')
+        ?: localProps.getProperty('capgoUpdater.shakeMenu.include')
+    def includeShakeMenu = propValue?.toString()?.toBoolean() ?: false
+    sourceSets {
+        main {
+            if (includeShakeMenu) {
+                java.srcDirs += ['src/shakeMenu/java']
+            } else {
+                java.exclude(
+                    'ee/forgr/capacitor_updater/ShakeMenu.java',
+                    'ee/forgr/capacitor_updater/ShakeDetector.java',
+                    'ee/forgr/capacitor_updater/ThreeFingerPinchDetector.java',
+                )
+                java.srcDirs += ['src/shakeMenuStub/java']
+            }
+        }
+        if (includeShakeMenu) {
+            test {
+                java.srcDirs += ['src/testShakeMenu/java']
+            }
+        }
+    }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_21
         targetCompatibility JavaVersion.VERSION_21

@@ -420,6 +420,7 @@ final class UpdateLifecycleTests: XCTestCase {
         XCTAssertEqual(updater.getLatestCalls, 0)
     }
 
+    #if CAPGO_UPDATER_PREVIEW
     func testTriggerUpdateCheckIsUnavailableDuringAPreviewSession() {
         plugin.setAutoUpdateModeForTesting("atBackground")
         plugin.previewSessionEnabled = true
@@ -427,6 +428,7 @@ final class UpdateLifecycleTests: XCTestCase {
         XCTAssertEqual(plugin.triggerBackgroundUpdateCheck(), "unavailable")
         XCTAssertEqual(updater.getLatestCalls, 0)
     }
+    #endif
 
     func testTriggerUpdateCheckQueuesWhenAutoUpdateIsEnabled() {
         plugin.setAutoUpdateModeForTesting("atBackground")
