@@ -109,42 +109,63 @@ public class DelayUpdateUtils {
         let logMessage: String?
     }
 
-    private func evaluateCondition(_ condition: DelayCondition, source: CancelDelaySource, index: Int) -> ConditionCheckResult {
-        let kind = condition.getKind()
-        let value = condition.getValue()
-
-        switch kind {
-        case "background":
-            if source == .foreground {
-                let backgroundedAt = getBackgroundTimestamp()
-                let now = Int64(Date().timeIntervalSince1970 * 1000)
-                let delta = max(0, now - backgroundedAt)
-                var longValue: Int64 = 0
-                if let value = value, !value.isEmpty {
-                    longValue = Int64(value) ?? 0
-                }
-
-                if delta > longValue {
-                    return ConditionCheckResult(
-                        met: true,
-                        keep: false,
-                        error: false,
-                        logMessage: "Background condition (value: \(value ?? "")) deleted at index \(index). Delta: \(delta), longValue: \(longValue)"
-                    )
-                }
-                return ConditionCheckResult(
-                    met: false,
-                    keep: true,
-                    error: false,
-                    logMessage: "Background delay (value: \(value ?? "")) condition kept at index \(index) (source: \(source.description))"
-                )
-            }
+    private func evaluateBackgroundCondition(value: String?, source: CancelDelaySource, index: Int) -> ConditionCheckResult {
+        guard source == .foreground else {
             return ConditionCheckResult(
                 met: false,
                 keep: true,
                 error: false,
                 logMessage: "Background delay (value: \(value ?? "")) condition kept at index \(index) (source: \(source.description))"
             )
+        }
+        var longValue: Int64 = 0
+        if let value = value, !value.isEmpty {
+            guard let parsedValue = Int64(value), parsedValue >= 0 else {
+                return ConditionCheckResult(
+                    met: false,
+                    keep: false,
+                    error: true,
+                    logMessage: "Background condition (value: \(value)) had an invalid value at index \(index). Removing it."
+                )
+            }
+            longValue = parsedValue
+        }
+
+        let backgroundedAt = getBackgroundTimestamp()
+        guard backgroundedAt > 0 else {
+            return ConditionCheckResult(
+                met: false,
+                keep: true,
+                error: false,
+                logMessage: "Background delay (value: \(value ?? "")) condition kept at index \(index) (missing background timestamp)"
+            )
+        }
+
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let delta = max(0, now - backgroundedAt)
+        if delta > longValue {
+            return ConditionCheckResult(
+                met: true,
+                keep: false,
+                error: false,
+                logMessage: "Background condition (value: \(value ?? "")) deleted at index \(index). Delta: \(delta), longValue: \(longValue)"
+            )
+        }
+        return ConditionCheckResult(
+            met: false,
+            keep: true,
+            error: false,
+            logMessage: "Background delay (value: \(value ?? "")) condition kept at index \(index) (source: \(source.description))"
+        )
+    }
+
+    private func evaluateCondition(_ condition: DelayCondition, source: CancelDelaySource, index: Int) -> ConditionCheckResult {
+        let kind = condition.getKind()
+        let value = condition.getValue()
+
+        switch kind {
+        case "background":
+            return evaluateBackgroundCondition(value: value, source: source, index: index)
 
         case "kill":
             if source == .killed {
@@ -354,7 +375,7 @@ public class DelayUpdateUtils {
         return String(data: data, encoding: String.Encoding.utf8) ?? ""
     }
 
-    /// Parses stored delay conditions. Malformed JSON and entries without a string `kind` are dropped.
+    /// Parses stored delay conditions. Malformed JSON and entries with missing or unknown `kind` are dropped.
     static func parseDelayConditions(json: String) -> [DelayCondition] {
         guard let jsonData = json.data(using: .utf8),
               let entries = (try? JSONSerialization.jsonObject(with: jsonData)) as? [Any] else {
@@ -364,7 +385,7 @@ public class DelayUpdateUtils {
             guard let object = entry as? [String: Any], let kind = object["kind"] as? String else {
                 return nil
             }
-            return DelayCondition(kind: kind, value: object["value"] as? String)
+            return DelayCondition(validatedKind: kind, value: object["value"] as? String)
         }
     }
 }

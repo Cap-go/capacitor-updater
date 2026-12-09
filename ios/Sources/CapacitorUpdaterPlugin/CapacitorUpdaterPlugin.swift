@@ -2076,7 +2076,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 continue
             }
             if let expectedZipChecksum {
-                if !candidate.getChecksum().isEmpty && candidate.getChecksum() == expectedZipChecksum {
+                if !candidate.getChecksum().isEmpty && candidate.getChecksum().lowercased() == expectedZipChecksum.lowercased() {
                     return candidate
                 }
             } else if case let .manifest(requestedEntries, _) = descriptor {
@@ -2261,7 +2261,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         if manifestEntries == nil {
             CryptoCipher.logChecksumInfo(label: "Bundle checksum", hexChecksum: next.getChecksum())
             CryptoCipher.logChecksumInfo(label: "Expected checksum", hexChecksum: expectedChecksum)
-            if next.getChecksum() != expectedChecksum {
+            if next.getChecksum().lowercased() != expectedChecksum.lowercased() {
                 self.logger.error("Error checksum \(next.getChecksum()) \(expectedChecksum)")
                 self.implementation.sendStats(action: "checksum_fail", versionName: next.getVersionName())
                 if !coalesced {
@@ -4741,7 +4741,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         // A usable lookup result whose ZIP checksum matches the offer is the right bundle: a queued same-version
         // bundle with other content would only fail the checksum gate (which still runs before activation).
         if let offeredZipChecksum, !offeredZipChecksum.isEmpty,
-           existing.getChecksum() == offeredZipChecksum,
+           existing.getChecksum().lowercased() == offeredZipChecksum.lowercased(),
            !existing.isErrorStatus(), !existing.isDeleted(), !existing.isDeleting(), !existing.isDownloading(),
            self.implementation.isBundleOnDisk(id: existing.getId()) {
             return existing
@@ -5905,7 +5905,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                     return false
                                 }
                                 if let expectedZipChecksum {
-                                    return !candidate.getChecksum().isEmpty && candidate.getChecksum() == expectedZipChecksum
+                                    return !candidate.getChecksum().isEmpty && candidate.getChecksum().lowercased() == expectedZipChecksum.lowercased()
                                 }
                                 if case let .manifest(requestedEntries, _) = descriptor {
                                     self.downloadLock.lock()
@@ -6066,7 +6066,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         )
                         CryptoCipher.logChecksumInfo(label: "Bundle checksum", hexChecksum: next.getChecksum())
                         CryptoCipher.logChecksumInfo(label: "Expected checksum", hexChecksum: res.checksum)
-                        if next.getChecksum() != res.checksum {
+                        if next.getChecksum().lowercased() != res.checksum.lowercased() {
                             self.logger.error("Error checksum \(next.getChecksum()) \(res.checksum)")
                             self.implementation.sendStats(action: "checksum_fail", versionName: next.getVersionName())
                             self.implementation.markIntegrityBlockedVersion(version: latestVersionName)
