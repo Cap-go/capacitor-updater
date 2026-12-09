@@ -1,0 +1,4587 @@
+package ee.forgr.capacitor_updater;
+
+import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
+import android.net.http.UrlRequest;
+import androidx.lifecycle.MutableLiveData;
+import androidx.work.Data;
+import androidx.work.WorkInfo;
+import androidx.work.WorkManager;
+import androidx.work.WorkerParameters;
+import com.getcapacitor.PluginConfig;
+import com.google.common.util.concurrent.ListenableFuture;
+import java.io.ByteArrayInputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.net.InetAddress;
+import java.net.MalformedURLException;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.SocketException;
+import java.net.SocketTimeoutException;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.PrivateKey;
+import java.security.interfaces.RSAPublicKey;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Base64;
+import java.util.Collections;
+import java.util.Date;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.TimeZone;
+import java.util.UUID;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
+import javax.crypto.Cipher;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.IvParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
+import javax.net.ssl.SSLException;
+import okhttp3.Call;
+import okhttp3.Interceptor;
+import okhttp3.MediaType;
+import okhttp3.OkHttpClient;
+import okhttp3.Protocol;
+import okhttp3.Request;
+import okhttp3.Response;
+import okhttp3.ResponseBody;
+import org.json.JSONArray;
+import org.json.JSONObject;
+import org.junit.After;
+import org.junit.Rule;
+import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
+import org.junit.runner.RunWith;
+import org.robolectric.RobolectricTestRunner;
+import org.robolectric.RuntimeEnvironment;
+
+@RunWith(RobolectricTestRunner.class)
+public class AndroidCoreHardeningTest {
+
+    @Rule
+    public TemporaryFolder temporary = new TemporaryFolder();
+
+    @After
+    public void tearDown() {
+        DownloadService.setHttpsOnly(true);
+        DownloadService.setAllowHttpsToHttpRedirect(false);
+        DownloadService.setLogger(null);
+        DownloadWorkerManager.setLogger(null);
+        CryptoCipher.setLogger(null);
+        DataManager.getInstance().clearAllManifests();
+        CapgoUpdater.resetStatsFlushForTests();
+    }
+
+    // -------------------------------------------------------------------------
+    // 1. CryptoCipher null logger & setLoggerIfAbsent
+    // -------------------------------------------------------------------------
+
+    @Test
+    public void cryptoCipherHandlesNullLoggerWithoutNpe() throws Exception {
+        CryptoCipher.setLogger(null);
+        CryptoCipher.logChecksumInfo("label", null);
+        CryptoCipher.logChecksumInfo("label", "abc");
+        CryptoCipher.logChecksumInfo("label", "a".repeat(64));
+
+        assertEquals("", CryptoCipher.calcChecksum(new File(temporary.getRoot(), "does-not-exist.bin")));
+        CryptoCipher.BundleChecksum plain = CryptoCipher.decryptBundleChecksum("abc123", "");
+        assertEquals("abc123", plain.plain);
+        assertNull(plain.ciphertext);
+
+        assertThrows(IOException.class, () ->
+            CryptoCipher.decryptBundleChecksum("not-hex!", "-----BEGIN RSA PUBLIC KEY-----\nAAAA\n-----END RSA PUBLIC KEY-----")
+        );
+    }
+
+    @Test
+    public void cryptoCipherSetLoggerIfAbsentOnlySetsOnce() {
+        CryptoCipher.setLogger(null);
+        Logger first = new Logger("first");
+        Logger second = new Logger("second");
+
+        CryptoCipher.setLoggerIfAbsent(null);
+        assertNull(CryptoCipher.getLogger());
+
+        CryptoCipher.setLoggerIfAbsent(first);
+        assertSame(first, CryptoCipher.getLogger());
+
+        CryptoCipher.setLoggerIfAbsent(second);
+        assertSame(first, CryptoCipher.getLogger());
+    }
+
+    @Test
+    public void headlessConfigureInitializesCryptoCipherLogger() throws Exception {
+        CryptoCipher.setLogger(null);
+        Logger headlessLogger = new Logger("headless-crypto-test");
+        CapgoUpdater updater = new CapgoUpdater(headlessLogger);
+        Context context = RuntimeEnvironment.getApplication();
+        SharedPreferences prefs = context.getSharedPreferences("headless-crypto-prefs", Context.MODE_PRIVATE);
+        PackageInfo packageInfo = context.getPackageManager().getPackageInfo(context.getPackageName(), 0);
+        PluginConfig config = mock(PluginConfig.class);
+        when(config.getString(anyString(), any())).thenAnswer((inv) -> inv.getArgument(1));
+        when(config.getBoolean(anyString(), anyBoolean())).thenAnswer((inv) -> inv.getArgument(1));
+        when(config.getInt(anyString(), anyInt())).thenAnswer((inv) -> inv.getArgument(1));
+
+        Method configure = HeadlessUpdateWorker.class.getDeclaredMethod(
+            "configure",
+            CapgoUpdater.class,
+            Context.class,
+            PluginConfig.class,
+            SharedPreferences.class,
+            PackageInfo.class,
+            String.class,
+            Logger.class
+        );
+        configure.setAccessible(true);
+        configure.invoke(null, updater, context, config, prefs, packageInfo, "1", headlessLogger);
+
+        assertSame(headlessLogger, CryptoCipher.getLogger());
+        updater.shutdown(false);
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. finishDownload RuntimeException/OutOfMemoryError & finalization safety net
+    // -------------------------------------------------------------------------
+
+    @Test
+    public void finishDownloadCatchesRuntimeExceptionAndOutOfMemoryError() throws Exception {
+        File docs = temporary.newFolder("docs-finish");
+        Logger logger = new Logger("test");
+        CapgoUpdater updater = spy(new CapgoUpdater(logger));
+        updater.documentsDir = docs;
+        updater.prefs = RuntimeEnvironment.getApplication().getSharedPreferences("finish-oom-prefs", Context.MODE_PRIVATE);
+        updater.editor = updater.prefs.edit();
+
+        File zipFile = new File(docs, "archive1.zip");
+        writeSimpleZip(zipFile, "index.html", "hello");
+        String checksum = CryptoCipher.calcChecksum(zipFile);
+
+        doThrow(new RuntimeException("boom")).when(updater).unzip(anyString(), any(File.class), anyString());
+        assertFalse(updater.finishDownload("id12345678", "archive1.zip", "1.0.1", "", checksum, false, false));
+        assertFalse("Downloaded archive must be cleaned up on RuntimeException", zipFile.exists());
+        verify(updater, times(1)).notifyListeners(org.mockito.ArgumentMatchers.eq("downloadFailed"), org.mockito.ArgumentMatchers.anyMap());
+
+        File zipFile2 = new File(docs, "archive2.zip");
+        writeSimpleZip(zipFile2, "index.html", "hello2");
+        String checksum2 = CryptoCipher.calcChecksum(zipFile2);
+
+        doThrow(new OutOfMemoryError("oom")).when(updater).unzip(anyString(), any(File.class), anyString());
+        assertFalse(updater.finishDownload("id87654321", "archive2.zip", "1.0.2", "", checksum2, false, false));
+        assertFalse("Downloaded archive must be cleaned up on OutOfMemoryError", zipFile2.exists());
+        verify(updater, times(2)).notifyListeners(org.mockito.ArgumentMatchers.eq("downloadFailed"), org.mockito.ArgumentMatchers.anyMap());
+        updater.shutdown(false);
+    }
+
+    @Test
+    public void dispatchDownloadFinalizationSettlesOnUnexpectedThrowable() throws Exception {
+        File docs = temporary.newFolder("docs-dispatch");
+        CapgoUpdater updater = new CapgoUpdater(new Logger("test"));
+        updater.documentsDir = docs;
+        updater.prefs = RuntimeEnvironment.getApplication().getSharedPreferences("dispatch-prefs", Context.MODE_PRIVATE);
+        updater.editor = updater.prefs.edit();
+        updater.saveBundleInfo("fin1234567", new BundleInfo("fin1234567", "1.0.0", BundleStatus.DOWNLOADING, new Date(), ""));
+
+        Method register = CapgoUpdater.class.getDeclaredMethod("registerDownloadFinalization", String.class, boolean.class);
+        register.setAccessible(true);
+        Object finalization = register.invoke(updater, "fin1234567", false);
+
+        Method dispatch = CapgoUpdater.class.getDeclaredMethod(
+            "dispatchDownloadFinalization",
+            finalization.getClass(),
+            Runnable.class,
+            Runnable.class
+        );
+        dispatch.setAccessible(true);
+
+        CountDownLatch settled = new CountDownLatch(1);
+        dispatch.invoke(
+            updater,
+            finalization,
+            (Runnable) () -> {
+                throw new AssertionError("unexpected fatal error");
+            },
+            (Runnable) settled::countDown
+        );
+
+        assertTrue("Cancelled/fallback settlement must run when completion throws Throwable", settled.await(5, TimeUnit.SECONDS));
+        assertFalse("Finalization must be retired after Throwable", updater.hasPendingDownloadFinalizationForBundleId("fin1234567"));
+        updater.shutdown(false);
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Resumed ZIP HTTP 416 handling & permanent temp file cleanup + sweep
+    // -------------------------------------------------------------------------
+
+    @Test
+    public void parseUnsatisfiedContentRangeTotalParsesValidAndRejectsInvalid() {
+        assertEquals(1024L, DownloadService.parseUnsatisfiedContentRangeTotal("bytes */1024"));
+        assertEquals(0L, DownloadService.parseUnsatisfiedContentRangeTotal("BYTES */0"));
+        assertEquals(-1L, DownloadService.parseUnsatisfiedContentRangeTotal("bytes */*"));
+        assertEquals(-1L, DownloadService.parseUnsatisfiedContentRangeTotal("bytes 0-10/20"));
+        assertEquals(-1L, DownloadService.parseUnsatisfiedContentRangeTotal(null));
+        assertEquals(-1L, DownloadService.parseUnsatisfiedContentRangeTotal(""));
+    }
+
+    @Test
+    public void handleSingleFileDownload416ExactTotalRenamesDirectly() throws Exception {
+        DownloadService.setHttpsOnly(false);
+        DownloadService.setLogger(new Logger("test"));
+        File docs = temporary.newFolder("docs-416-exact");
+        String id = "zip416ex01";
+        byte[] payload = "complete-zip-payload-bytes".getBytes(StandardCharsets.UTF_8);
+        File tempFile = new File(docs, "temp_" + id + ".tmp");
+        File infoFile = new File(docs, "update_" + id + ".dat");
+        Files.write(tempFile.toPath(), payload);
+        Files.writeString(infoFile.toPath(), "1.0.0\n");
+
+        AtomicInteger requestCount = new AtomicInteger();
+        try (
+            TestHttpServer server = new TestHttpServer((requestLine, headers, out) -> {
+                requestCount.incrementAndGet();
+                String response =
+                    "HTTP/1.1 416 Range Not Satisfiable\r\n" +
+                    "Content-Range: bytes */" +
+                    payload.length +
+                    "\r\n" +
+                    "Content-Length: 0\r\n" +
+                    "Connection: close\r\n\r\n";
+                out.write(response.getBytes(StandardCharsets.US_ASCII));
+            })
+        ) {
+            invokeHandleSingleFileDownload(server.url(), id, docs.getAbsolutePath(), "final.zip", "1.0.0", "", "a".repeat(64), "");
+        }
+
+        assertEquals(1, requestCount.get());
+        File finalArchive = new File(docs, "final.zip");
+        assertTrue(finalArchive.isFile());
+        assertArrayEquals(payload, Files.readAllBytes(finalArchive.toPath()));
+        assertFalse(tempFile.exists());
+        assertFalse(infoFile.exists());
+    }
+
+    @Test
+    public void handleSingleFileDownload416MismatchDeletesAndRetriesFromZero() throws Exception {
+        DownloadService.setHttpsOnly(false);
+        DownloadService.setLogger(new Logger("test"));
+        File docs = temporary.newFolder("docs-416-retry");
+        String id = "zip416rt02";
+        byte[] stalePartial = "stale-longer-bytes-from-old-attempt".getBytes(StandardCharsets.UTF_8);
+        byte[] freshPayload = "fresh-zip-body".getBytes(StandardCharsets.UTF_8);
+        File tempFile = new File(docs, "temp_" + id + ".tmp");
+        File infoFile = new File(docs, "update_" + id + ".dat");
+        Files.write(tempFile.toPath(), stalePartial);
+        Files.writeString(infoFile.toPath(), "1.0.0\n");
+
+        List<String> rangeHeaders = new ArrayList<>();
+        try (
+            TestHttpServer server = new TestHttpServer((requestLine, headers, out) -> {
+                String range = headers.get("range");
+                rangeHeaders.add(range);
+                if (range != null) {
+                    String response =
+                        "HTTP/1.1 416 Range Not Satisfiable\r\n" +
+                        "Content-Range: bytes */" +
+                        freshPayload.length +
+                        "\r\n" +
+                        "Content-Length: 0\r\n" +
+                        "Connection: close\r\n\r\n";
+                    out.write(response.getBytes(StandardCharsets.US_ASCII));
+                } else {
+                    String header = "HTTP/1.1 200 OK\r\n" + "Content-Length: " + freshPayload.length + "\r\n" + "Connection: close\r\n\r\n";
+                    out.write(header.getBytes(StandardCharsets.US_ASCII));
+                    out.write(freshPayload);
+                }
+            })
+        ) {
+            invokeHandleSingleFileDownload(server.url(), id, docs.getAbsolutePath(), "fresh.zip", "1.0.0", "", "a".repeat(64), "");
+        }
+
+        assertEquals(2, rangeHeaders.size());
+        assertEquals("bytes=" + stalePartial.length + "-", rangeHeaders.get(0));
+        assertNull("Second request after 416 mismatch must start cleanly from byte 0", rangeHeaders.get(1));
+        File finalArchive = new File(docs, "fresh.zip");
+        assertTrue(finalArchive.isFile());
+        assertArrayEquals(freshPayload, Files.readAllBytes(finalArchive.toPath()));
+        assertFalse(tempFile.exists());
+        assertFalse(infoFile.exists());
+    }
+
+    @Test
+    public void handleSingleFileDownloadPermanentFailureDeletesTempAndInfoFiles() throws Exception {
+        DownloadService.setHttpsOnly(false);
+        DownloadService.setLogger(new Logger("test"));
+        File docs = temporary.newFolder("docs-404");
+        String id = "zip404fail";
+        File tempFile = new File(docs, "temp_" + id + ".tmp");
+        File infoFile = new File(docs, "update_" + id + ".dat");
+        Files.writeString(tempFile.toPath(), "partial");
+        Files.writeString(infoFile.toPath(), "1.0.0\n");
+
+        try (
+            TestHttpServer server = new TestHttpServer((requestLine, headers, out) -> {
+                String response = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                out.write(response.getBytes(StandardCharsets.US_ASCII));
+            })
+        ) {
+            InvocationTargetException ex = assertThrows(InvocationTargetException.class, () ->
+                invokeHandleSingleFileDownload(server.url(), id, docs.getAbsolutePath(), "missing.zip", "1.0.0", "", "a".repeat(64), "")
+            );
+            assertTrue(ex.getCause().getMessage().contains("404"));
+        }
+
+        assertFalse("Permanent failure must delete temp_<id>.tmp", tempFile.exists());
+        assertFalse("Permanent failure must delete update_<id>.dat", infoFile.exists());
+    }
+
+    @Test
+    public void sweepAbandonedZipsRemovesOrphanedTempAndInfoFilesWhileProtectingActive() throws Exception {
+        File docs = temporary.newFolder("docs-sweep");
+        CapgoUpdater updater = new CapgoUpdater(new Logger("test"));
+        updater.documentsDir = docs;
+        updater.prefs = RuntimeEnvironment.getApplication().getSharedPreferences("sweep-prefs", Context.MODE_PRIVATE);
+        updater.prefs.edit().clear().commit();
+        updater.editor = updater.prefs.edit();
+
+        String orphanId = "orphan0001";
+        String activeId = "active0002";
+        updater.saveBundleInfo(activeId, new BundleInfo(activeId, "2.0.0", BundleStatus.DOWNLOADING, new Date(), ""));
+
+        File orphanTemp = new File(docs, "temp_" + orphanId + ".tmp");
+        File orphanInfo = new File(docs, "update_" + orphanId + ".dat");
+        File activeTemp = new File(docs, "temp_" + activeId + ".tmp");
+        File activeInfo = new File(docs, "update_" + activeId + ".dat");
+        File unrelated = new File(docs, "keep_me.tmp");
+
+        Files.writeString(orphanTemp.toPath(), "x");
+        Files.writeString(orphanInfo.toPath(), "1.0.0");
+        Files.writeString(activeTemp.toPath(), "y");
+        Files.writeString(activeInfo.toPath(), "2.0.0");
+        Files.writeString(unrelated.toPath(), "z");
+
+        updater.sweepAbandonedZips();
+
+        assertFalse(orphanTemp.exists());
+        assertFalse(orphanInfo.exists());
+        assertTrue(activeTemp.exists());
+        assertTrue(activeInfo.exists());
+        assertTrue(unrelated.exists());
+        updater.shutdown(false);
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. Retry cap, permanent IO exceptions, fail-fast on null context
+    // -------------------------------------------------------------------------
+
+    @Test
+    public void downloadServiceCapsRetriesAndClassifiesPermanentIoExceptions() {
+        assertTrue(DownloadService.shouldRetryWorkAttempt(0));
+        assertTrue(DownloadService.shouldRetryWorkAttempt(DownloadService.MAX_ZIP_WORK_RETRIES - 1));
+        assertFalse(DownloadService.shouldRetryWorkAttempt(DownloadService.MAX_ZIP_WORK_RETRIES));
+        assertFalse(DownloadService.shouldRetryWorkAttempt(DownloadService.MAX_ZIP_WORK_RETRIES + 5));
+
+        // Terminal certificate/handshake/peer TLS failures stay permanent; read-time SSLException resets stay retryable.
+        assertTrue(DownloadService.isPermanentZipIOException(new javax.net.ssl.SSLHandshakeException("handshake failed")));
+        assertTrue(DownloadService.isPermanentZipIOException(new javax.net.ssl.SSLPeerUnverifiedException("hostname mismatch")));
+        assertTrue(DownloadService.isPermanentZipIOException(new javax.net.ssl.SSLKeyException("bad key")));
+        assertTrue(
+            DownloadService.isPermanentZipIOException(new IOException(new java.security.cert.CertificateException("untrusted cert")))
+        );
+        assertFalse(
+            DownloadService.isPermanentZipIOException(
+                new SSLException("Read error: I/O error during system call, Connection reset by peer")
+            )
+        );
+        assertFalse(DownloadService.isRetryableManifestError(new javax.net.ssl.SSLHandshakeException("handshake failed")));
+        assertFalse(DownloadService.isRetryableManifestError(new javax.net.ssl.SSLPeerUnverifiedException("hostname mismatch")));
+        assertFalse(
+            DownloadService.isRetryableManifestError(
+                new SSLException("wrapped certificate failure", new java.security.cert.CertificateException("untrusted cert"))
+            )
+        );
+        assertTrue(
+            DownloadService.isRetryableManifestError(new SSLException("Read error: I/O error during system call, Connection reset by peer"))
+        );
+        assertTrue(DownloadService.isPermanentZipIOException(new DownloadService.BlockedRedirectException()));
+        assertTrue(DownloadService.isPermanentZipIOException(new MalformedURLException("bad url")));
+        assertTrue(DownloadService.isPermanentZipIOException(new IOException(CapgoUpdater.httpsOnlyMessage("http://example.com"))));
+        assertTrue(DownloadService.isPermanentZipIOException(new IOException("Invalid redirect location")));
+        assertTrue(DownloadService.isPermanentZipIOException(new IOException("write failed: No space left on device")));
+
+        assertFalse(DownloadService.isPermanentZipIOException(new SocketTimeoutException("read timed out")));
+        assertFalse(DownloadService.isPermanentZipIOException(new SocketException("connection reset")));
+    }
+
+    @Test
+    public void downloadAndDownloadManifestFailFastWhenContextIsNull() throws Exception {
+        File docs = temporary.newFolder("docs-null-ctx");
+        CapgoUpdater updater = new CapgoUpdater(new Logger("test"));
+        updater.documentsDir = docs;
+        updater.prefs = RuntimeEnvironment.getApplication().getSharedPreferences("null-ctx-prefs", Context.MODE_PRIVATE);
+        updater.prefs.edit().clear().commit();
+        updater.editor = updater.prefs.edit();
+        updater.builtinMinimum = false;
+
+        IOException zipErr = assertThrows(IOException.class, () ->
+            updater.download("https://example.com/bundle.zip", "1.0.0", "", "a".repeat(64))
+        );
+        assertTrue(zipErr.getMessage().contains("No context"));
+
+        JSONArray manifest = new JSONArray(
+            "[{\"file_name\":\"index.html\",\"file_hash\":\"" + "a".repeat(64) + "\",\"download_url\":\"https://example.com/index.html\"}]"
+        );
+        IOException manifestErr = assertThrows(IOException.class, () ->
+            updater.downloadManifest("https://example.com/update", "1.0.0", "", "", manifest)
+        );
+        assertTrue(manifestErr.getMessage().contains("No context"));
+        assertTrue("Failing fast must not leave stale DOWNLOADING records", updater.list(true).isEmpty());
+        updater.shutdown(false);
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. Low-RAM manifest concurrency, decode semaphore, DataManager peek, empty manifest, onStopped
+    // -------------------------------------------------------------------------
+
+    @Test
+    public void manifestConcurrencyAdaptsToLowRamAndDecodePermitsAreBounded() {
+        assertEquals(32, DownloadService.manifestMaxConcurrentFiles(false));
+        int lowRam = DownloadService.manifestMaxConcurrentFiles(true);
+        assertTrue("Low-RAM concurrency must be between 4 and 8, got " + lowRam, lowRam >= 4 && lowRam <= 8);
+
+        assertEquals(2, DownloadService.manifestDecodePermits(1));
+        assertEquals(2, DownloadService.manifestDecodePermits(2));
+        assertEquals(4, DownloadService.manifestDecodePermits(4));
+        assertEquals(4, DownloadService.manifestDecodePermits(16));
+    }
+
+    @Test
+    public void dataManagerGetManifestPeeksWithoutClearing() throws Exception {
+        JSONArray manifest = new JSONArray("[{\"file_name\":\"index.html\"}]");
+        DataManager.getInstance().setManifest("dl-peek-1", manifest);
+
+        assertSame(manifest, DataManager.getInstance().getManifest("dl-peek-1"));
+        assertSame(manifest, DataManager.getInstance().getManifest("dl-peek-1"));
+        DataManager.getInstance().clearManifest("dl-peek-1");
+        assertNull(DataManager.getInstance().getManifest("dl-peek-1"));
+    }
+
+    @Test
+    public void handleManifestDownloadRejectsEmptyManifest() throws Exception {
+        DownloadService.setLogger(new Logger("test"));
+        DownloadService worker = createDownloadServiceMock();
+        Method method = DownloadService.class.getDeclaredMethod(
+            "handleManifestDownload",
+            String.class,
+            String.class,
+            String.class,
+            String.class,
+            String.class,
+            String.class,
+            JSONArray.class
+        );
+        method.setAccessible(true);
+
+        InvocationTargetException ex = assertThrows(InvocationTargetException.class, () ->
+            method.invoke(
+                worker,
+                "id12345678",
+                temporary.getRoot().getAbsolutePath(),
+                "capgo_manifest_1234567890",
+                "1.0.0",
+                "",
+                "",
+                new JSONArray()
+            )
+        );
+        assertTrue(ex.getCause().getMessage().contains("Manifest is empty"));
+    }
+
+    @Test
+    public void onStoppedCancelsAllActiveCalls() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        WorkerParameters params = mock(WorkerParameters.class);
+        when(params.getInputData()).thenReturn(Data.EMPTY);
+        DownloadService service = new DownloadService(context, params);
+
+        Call call1 = mock(Call.class);
+        Call call2 = mock(Call.class);
+        Field activeCallsField = DownloadService.class.getDeclaredField("activeCalls");
+        activeCallsField.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        Set<Call> activeCalls = (Set<Call>) activeCallsField.get(service);
+        activeCalls.add(call1);
+        activeCalls.add(call2);
+
+        service.onStopped();
+
+        verify(call1, times(1)).cancel();
+        verify(call2, times(1)).cancel();
+        assertTrue(activeCalls.isEmpty());
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. Unzip bomb limits, progress clamp, target cleanup & Brotli limits/errors
+    // -------------------------------------------------------------------------
+
+    @Test
+    public void unzipEnforcesByteAndEntryLimitsClampsProgressAndCleansTargetOnFailure() throws Exception {
+        File docs = temporary.newFolder("docs-unzip");
+        List<Integer> percents = new ArrayList<>();
+        CapgoUpdater updater = new CapgoUpdater(new Logger("test")) {
+            @Override
+            void notifyDownload(final String id, final int percent) {
+                percents.add(percent);
+            }
+        };
+        updater.documentsDir = docs;
+        updater.prefs = RuntimeEnvironment.getApplication().getSharedPreferences("unzip-test-prefs", Context.MODE_PRIVATE);
+        updater.editor = updater.prefs.edit();
+
+        File validZip = new File(docs, "valid.zip");
+        writeSimpleZip(validZip, "index.html", "hello world");
+        File extracted = updater.unzip("u1", validZip, "capgo_unzip_valid");
+        assertTrue(new File(extracted, "index.html").isFile());
+        for (int p : percents) {
+            assertTrue("Progress must stay within [75, 90], got " + p, p >= 75 && p <= 90);
+        }
+
+        // Byte bomb limit
+        File bombTarget = new File(docs, "capgo_unzip_bytebomb");
+        IOException byteErr = assertThrows(IOException.class, () -> updater.unzip("u2", validZip, "capgo_unzip_bytebomb", 1024, 5L, 100));
+        assertNotNull("Original cause must be chained", byteErr.getCause());
+        assertTrue(byteErr.getCause().getMessage().contains("maximum uncompressed size"));
+        assertFalse("targetDirectory must be deleted on unzip failure", bombTarget.exists());
+
+        // Entry count limit
+        File manyEntriesZip = new File(docs, "many.zip");
+        try (ZipOutputStream zos = new ZipOutputStream(new FileOutputStream(manyEntriesZip))) {
+            for (int i = 0; i < 5; i++) {
+                zos.putNextEntry(new ZipEntry("file" + i + ".txt"));
+                zos.write('a');
+                zos.closeEntry();
+            }
+        }
+        File entryTarget = new File(docs, "capgo_unzip_entrybomb");
+        IOException entryErr = assertThrows(IOException.class, () ->
+            updater.unzip("u3", manyEntriesZip, "capgo_unzip_entrybomb", 1024, 1024 * 1024L, 3)
+        );
+        assertNotNull("Original cause must be chained", entryErr.getCause());
+        assertTrue(entryErr.getCause().getMessage().contains("maximum entry count"));
+        assertFalse("targetDirectory must be deleted on entry cap failure", entryTarget.exists());
+        updater.shutdown(false);
+    }
+
+    @Test
+    public void writeFileAtomicAndDecompressBrotliEnforceSizeCapAndErrorClassification() throws Exception {
+        File dir = temporary.newFolder("brotli-test");
+        File out = new File(dir, "out.bin");
+
+        // Size cap on writeFileAtomic
+        byte[] data = new byte[1024];
+        IOException sizeErr = assertThrows(IOException.class, () ->
+            DownloadService.writeFileAtomic(out, new ByteArrayInputStream(data), null, 512)
+        );
+        assertTrue(sizeErr.getMessage().contains("exceeds maximum uncompressed size"));
+        assertFalse(out.exists());
+
+        // Corrupt brotli with null logger must not NPE
+        DownloadService.setLogger(null);
+        File badBrotli = new File(dir, "corrupt.br");
+        Files.write(badBrotli.toPath(), new byte[] { (byte) 0xff, (byte) 0xfe, (byte) 0xfd, 0x01, 0x02 });
+        IOException brotliErr = assertThrows(IOException.class, () -> DownloadService.decompressBrotli(badBrotli, out, "corrupt.br", null));
+        assertTrue(brotliErr.getMessage().contains("Brotli process failed"));
+
+        // Valid empty brotli stream with wrong checksum must preserve Checksum verification failed (not Brotli)
+        File emptyBrotli = new File(dir, "empty.br");
+        Files.write(emptyBrotli.toPath(), new byte[] { 0x06 });
+        IOException checksumErr = assertThrows(IOException.class, () ->
+            DownloadService.decompressBrotli(emptyBrotli, out, "empty.br", "f".repeat(64))
+        );
+        assertTrue(checksumErr.getMessage().contains("Checksum verification failed"));
+        assertFalse("Checksum mismatch must not be wrapped as Brotli error", checksumErr.getMessage().contains("Brotli process failed"));
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. SharedPreferences.Editor per transaction
+    // -------------------------------------------------------------------------
+
+    @Test
+    public void capgoUpdaterUsesFreshEditorPerTransaction() {
+        SharedPreferences prefs = mock(SharedPreferences.class);
+        SharedPreferences.Editor editor1 = mock(SharedPreferences.Editor.class);
+        SharedPreferences.Editor editor2 = mock(SharedPreferences.Editor.class);
+        when(editor1.putString(anyString(), anyString())).thenReturn(editor1);
+        when(editor1.commit()).thenReturn(true);
+        when(editor2.putString(anyString(), anyString())).thenReturn(editor2);
+        when(editor2.commit()).thenReturn(true);
+        when(prefs.edit()).thenReturn(editor1, editor2);
+
+        CapgoUpdater updater = new CapgoUpdater(new Logger("test"));
+        updater.prefs = prefs;
+        updater.editor = mock(SharedPreferences.Editor.class);
+
+        assertTrue(updater.saveBundleInfo("bundle0001", new BundleInfo("bundle0001", "1.0.0", BundleStatus.SUCCESS, new Date(), "")));
+        assertTrue(updater.saveBundleInfo("bundle0002", new BundleInfo("bundle0002", "2.0.0", BundleStatus.SUCCESS, new Date(), "")));
+
+        verify(prefs, times(2)).edit();
+        verify(editor1, times(1)).commit();
+        verify(editor2, times(1)).commit();
+        verify(updater.editor, times(0)).commit();
+        updater.shutdown(false);
+    }
+
+    // -------------------------------------------------------------------------
+    // 8. getChannel / listChannels malformed URL & IOException in onResponse
+    // -------------------------------------------------------------------------
+
+    @Test
+    public void channelAndLatestEndpointsHandleMalformedUrlsWithoutNpe() {
+        CapgoUpdater updater = new CapgoUpdater(new Logger("test"));
+        updater.prefs = RuntimeEnvironment.getApplication().getSharedPreferences("url-prefs", Context.MODE_PRIVATE);
+        updater.editor = updater.prefs.edit();
+        updater.channelUrl = "not a valid url :::";
+
+        AtomicReference<Map<String, Object>> listRes = new AtomicReference<>();
+        updater.listChannels(listRes::set);
+        assertNotNull(listRes.get());
+        assertEquals("invalid_url", listRes.get().get("error"));
+
+        AtomicReference<Map<String, Object>> getRes = new AtomicReference<>();
+        updater.getChannel(getRes::set, updater.editor, "k1", "k2", "");
+        assertNotNull(getRes.get());
+        assertEquals("invalid_url", getRes.get().get("error"));
+
+        AtomicReference<Map<String, Object>> latestRes = new AtomicReference<>();
+        updater.getLatest("not a valid url :::", null, latestRes::set);
+        assertNotNull(latestRes.get());
+        assertEquals("invalid_url", latestRes.get().get("error"));
+        updater.shutdown(false);
+    }
+
+    @Test
+    public void getChannelAndListChannelsRouteBodyReadIoExceptionToCallback() throws Exception {
+        DownloadService.setHttpsOnly(false);
+        CapgoUpdater updater = new CapgoUpdater(new Logger("test"));
+        updater.prefs = RuntimeEnvironment.getApplication().getSharedPreferences("channel-io-prefs", Context.MODE_PRIVATE);
+        updater.editor = updater.prefs.edit();
+
+        try (
+            TestHttpServer server = new TestHttpServer((requestLine, headers, out) -> {
+                // Advertise 10000 bytes then abruptly close the socket to trigger IOException in responseBody.string()
+                String truncated = "HTTP/1.1 200 OK\r\nContent-Length: 10000\r\nConnection: close\r\n\r\n{\"partial\":";
+                out.write(truncated.getBytes(StandardCharsets.US_ASCII));
+                out.flush();
+            })
+        ) {
+            updater.channelUrl = server.url();
+
+            CountDownLatch getLatch = new CountDownLatch(1);
+            AtomicReference<Map<String, Object>> getRes = new AtomicReference<>();
+            updater.getChannel(
+                (res) -> {
+                    getRes.set(res);
+                    getLatch.countDown();
+                },
+                updater.editor,
+                "k1",
+                "k2",
+                ""
+            );
+            assertTrue(getLatch.await(5, TimeUnit.SECONDS));
+            assertEquals("network_error", getRes.get().get("error"));
+
+            CountDownLatch listLatch = new CountDownLatch(1);
+            AtomicReference<Map<String, Object>> listRes = new AtomicReference<>();
+            updater.listChannels((res) -> {
+                listRes.set(res);
+                listLatch.countDown();
+            });
+            assertTrue(listLatch.await(5, TimeUnit.SECONDS));
+            assertEquals("network_error", listRes.get().get("error"));
+        }
+        updater.shutdown(false);
+    }
+
+    // -------------------------------------------------------------------------
+    // 9. Http3 / HttpEngineTransport fixes
+    // -------------------------------------------------------------------------
+
+    @Test
+    public void http3RoutesIdentitySensitiveRequestsToOkHttpWithIdentityHeader() throws Exception {
+        Request brReq = Http3.markDownload(new Request.Builder().url("https://cdn.example.com/assets/app.js.br?sig=1")).build();
+        assertTrue(Http3.requiresIdentityEncoding(brReq));
+        assertFalse(Http3.shouldUseEngine(brReq));
+
+        Request encReq = Http3.markDownload(new Request.Builder().url("https://cdn.example.com/assets/app.js.enc")).build();
+        assertTrue(Http3.requiresIdentityEncoding(encReq));
+        assertFalse(Http3.shouldUseEngine(encReq));
+
+        Request taggedReq = Http3.markIdentityEncoding(
+            Http3.markDownload(new Request.Builder().url("https://cdn.example.com/files/encrypted"))
+        ).build();
+        assertTrue(Http3.requiresIdentityEncoding(taggedReq));
+        assertEquals("identity", taggedReq.header("Accept-Encoding"));
+        assertFalse(Http3.shouldUseEngine(taggedReq));
+
+        Request explicitIdentityReq = Http3.markDownload(
+            new Request.Builder().url("https://cdn.example.com/assets/app.js").header("Accept-Encoding", "identity")
+        ).build();
+        assertTrue(Http3.requiresIdentityEncoding(explicitIdentityReq));
+        assertFalse(Http3.shouldUseEngine(explicitIdentityReq));
+
+        Request plainReq = Http3.markDownload(new Request.Builder().url("https://cdn.example.com/assets/app.js")).build();
+        assertFalse(Http3.requiresIdentityEncoding(plainReq));
+        assertTrue(Http3.shouldUseEngine(plainReq));
+
+        Request zipReq = Http3.markDownload(
+            new Request.Builder().url("https://cdn.example.com/bundle.zip").header("Range", "bytes=100-")
+        ).build();
+        assertFalse(Http3.requiresIdentityEncoding(zipReq));
+        assertTrue(Http3.shouldUseEngine(zipReq));
+
+        // Verify EngineInterceptor routes .br through OkHttp with Accept-Encoding: identity even when transport is installed
+        Http3.resetForTest();
+        try {
+            AtomicInteger engineCalls = new AtomicInteger();
+            Http3.init(RuntimeEnvironment.getApplication(), null, 35, 0, (ctx, log) -> (req, cMs, rMs, call) -> {
+                engineCalls.incrementAndGet();
+                return new Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.QUIC)
+                    .code(200)
+                    .message("OK")
+                    .body(ResponseBody.create("engine", MediaType.get("application/octet-stream")))
+                    .build();
+            });
+            AtomicReference<Request> okHttpSaw = new AtomicReference<>();
+            Interceptor.Chain chain = mock(Interceptor.Chain.class);
+            when(chain.request()).thenReturn(brReq);
+            when(chain.proceed(any(Request.class))).thenAnswer((inv) -> {
+                Request forwarded = inv.getArgument(0);
+                okHttpSaw.set(forwarded);
+                return new Response.Builder()
+                    .request(forwarded)
+                    .protocol(Protocol.HTTP_2)
+                    .code(200)
+                    .message("OK")
+                    .body(ResponseBody.create("okhttp", MediaType.get("application/octet-stream")))
+                    .build();
+            });
+            try (Response resp = new Http3.EngineInterceptor().intercept(chain)) {
+                assertEquals("okhttp", resp.body().string());
+            }
+            assertEquals(0, engineCalls.get());
+            assertNotNull(okHttpSaw.get());
+            assertEquals("identity", okHttpSaw.get().header("Accept-Encoding"));
+        } finally {
+            Http3.resetForTest();
+        }
+    }
+
+    @Test
+    public void httpEngineBodyStreamDrainsQueuedEventAndTranslatesIllegalStateException() throws Exception {
+        // Case 1: SUCCEEDED already queued before BodyStream.read() -> never calls request.read()
+        HttpEngineTransport.EngineCall call1 = new HttpEngineTransport.EngineCall("https://cdn.example.com/file.bin", null);
+        UrlRequest urlReq1 = mock(UrlRequest.class);
+        call1.start(urlReq1);
+        call1.onSucceeded(urlReq1, null);
+        InputStream stream1 = call1.bodyStream(1000);
+        assertEquals(-1, stream1.read());
+        verify(urlReq1, times(0)).read(any(ByteBuffer.class));
+
+        // Case 2: request.read() throws IllegalStateException with no queued event -> translates to IOException
+        HttpEngineTransport.EngineCall call2 = new HttpEngineTransport.EngineCall("https://cdn.example.com/file.bin", null);
+        UrlRequest urlReq2 = mock(UrlRequest.class);
+        call2.start(urlReq2);
+        doThrow(new IllegalStateException("Request already finished")).when(urlReq2).read(any(ByteBuffer.class));
+        InputStream stream2 = call2.bodyStream(1000);
+        IOException translated = assertThrows(IOException.class, stream2::read);
+        assertTrue(translated.getMessage().contains("HttpEngine read failed"));
+
+        // Case 3: request.read() queues onCanceled() and throws IllegalStateException -> surfaces Canceled IOException
+        HttpEngineTransport.EngineCall call3 = new HttpEngineTransport.EngineCall("https://cdn.example.com/file.bin", null);
+        UrlRequest urlReq3 = mock(UrlRequest.class);
+        call3.start(urlReq3);
+        org.mockito.Mockito.doAnswer((inv) -> {
+            call3.onCanceled(urlReq3, null);
+            throw new IllegalStateException("Request canceled");
+        })
+            .when(urlReq3)
+            .read(any(ByteBuffer.class));
+        InputStream stream3 = call3.bodyStream(1000);
+        IOException canceledErr = assertThrows(IOException.class, stream3::read);
+        assertEquals("Canceled", canceledErr.getMessage());
+
+        // Case 4 (PRRT_kwDOGRP_2c7ANJ8u): request.read() queues a connection-reset failure via onFailed() and throws
+        // IllegalStateException -> stream.read() preserves the translated SocketException type.
+        HttpEngineTransport.EngineCall call4 = new HttpEngineTransport.EngineCall("https://cdn.example.com/file.bin", null);
+        UrlRequest urlReq4 = mock(UrlRequest.class);
+        call4.start(urlReq4);
+        android.net.http.NetworkException resetEx = mock(android.net.http.NetworkException.class);
+        when(resetEx.getErrorCode()).thenReturn(android.net.http.NetworkException.ERROR_CONNECTION_RESET);
+        when(resetEx.getMessage()).thenReturn("ERR_CONNECTION_RESET");
+        org.mockito.Mockito.doAnswer((inv) -> {
+            call4.onFailed(urlReq4, null, resetEx);
+            throw new IllegalStateException("Request failed");
+        })
+            .when(urlReq4)
+            .read(any(ByteBuffer.class));
+        InputStream stream4 = call4.bodyStream(1000);
+        SocketException socketErr = assertThrows(SocketException.class, stream4::read);
+        assertTrue(socketErr.getMessage().contains("ERR_CONNECTION_RESET"));
+    }
+
+    // -------------------------------------------------------------------------
+    // 10. HeadlessUpdateWorker latest parsing & observer teardown on shutdown
+    // -------------------------------------------------------------------------
+
+    @Test
+    public void headlessParseLatestUpdateTargetHandlesNullVersionManifestOnlyAndEmptyUrl() throws Exception {
+        Map<String, Object> nullVersion = new HashMap<>();
+        nullVersion.put("version", null);
+        nullVersion.put("url", "https://example.com/update.zip");
+        assertNull("Null version must not turn into \"null\"", HeadlessUpdateWorker.parseLatestUpdateTarget(nullVersion, "1.0.0"));
+
+        Map<String, Object> emptyUrlNoManifest = new HashMap<>();
+        emptyUrlNoManifest.put("version", "2.0.0");
+        emptyUrlNoManifest.put("url", "");
+        assertNull(HeadlessUpdateWorker.parseLatestUpdateTarget(emptyUrlNoManifest, "1.0.0"));
+
+        Map<String, Object> emptyManifestNoUrl = new HashMap<>();
+        emptyManifestNoUrl.put("version", "2.0.0");
+        emptyManifestNoUrl.put("manifest", new JSONArray());
+        assertNull(HeadlessUpdateWorker.parseLatestUpdateTarget(emptyManifestNoUrl, "1.0.0"));
+
+        Map<String, Object> manifestOnly = new HashMap<>();
+        manifestOnly.put("version", "2.0.0");
+        manifestOnly.put(
+            "manifest",
+            new JSONArray(
+                "[{\"file_name\":\"index.html\",\"file_hash\":\"" +
+                    "a".repeat(64) +
+                    "\",\"download_url\":\"https://example.com/index.html\"}]"
+            )
+        );
+        HeadlessUpdateWorker.LatestUpdateTarget target = HeadlessUpdateWorker.parseLatestUpdateTarget(manifestOnly, "1.0.0");
+        assertNotNull("Valid manifest-only response without url must be accepted", target);
+        assertEquals("2.0.0", target.version);
+        assertEquals("", target.url);
+        assertNotNull(target.manifest);
+        assertEquals(1, target.manifest.length());
+    }
+
+    @Test
+    public void shutdownRunsRegisteredObserverTeardowns() throws Exception {
+        CapgoUpdater updater = new CapgoUpdater(new Logger("test"));
+        Field field = CapgoUpdater.class.getDeclaredField("activeObserverTeardowns");
+        field.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        Set<Runnable> teardowns = (Set<Runnable>) field.get(updater);
+
+        AtomicBoolean tornDown = new AtomicBoolean(false);
+        teardowns.add(() -> tornDown.set(true));
+
+        updater.shutdown(false);
+        assertTrue(tornDown.get());
+        assertTrue(teardowns.isEmpty());
+    }
+
+    // -------------------------------------------------------------------------
+    // 11. BundleInfo thread-safety, JSON escaping & hashCode
+    // -------------------------------------------------------------------------
+
+    @Test
+    public void bundleInfoEscapesSpecialCharsMatchesHashCodeAndIsThreadSafe() throws Exception {
+        BundleInfo info = new BundleInfo(
+            "id\"1\\2\n3",
+            "1.0.0-\"quoted\"\\slash\nline",
+            BundleStatus.SUCCESS,
+            new Date(1_700_000_000_000L),
+            "abc",
+            "https://example.com/?a=\"1\"&b=2",
+            "line1\nline2 \"ok\" \\done"
+        );
+        String json = info.toString();
+        BundleInfo roundTrip = BundleInfo.fromJSON(json);
+        assertEquals(info.getId(), roundTrip.getId());
+        assertEquals(info.getVersionName(), roundTrip.getVersionName());
+        assertEquals(info.getStatus(), roundTrip.getStatus());
+        assertEquals(info.getDownloaded(), roundTrip.getDownloaded());
+        assertEquals(info.getLink(), roundTrip.getLink());
+        assertEquals(info.getComment(), roundTrip.getComment());
+
+        // hashCode must match equals (by id)
+        BundleInfo sameIdDifferentVersion = new BundleInfo("same-id", "2.0.0", BundleStatus.PENDING, "", "");
+        BundleInfo sameIdOriginalVersion = new BundleInfo("same-id", "1.0.0", BundleStatus.SUCCESS, "", "");
+        assertEquals(sameIdOriginalVersion, sameIdDifferentVersion);
+        assertEquals(sameIdOriginalVersion.hashCode(), sameIdDifferentVersion.hashCode());
+
+        // Concurrent date formatting across threads: verify exact GMT timestamp per input
+        ExecutorService pool = Executors.newFixedThreadPool(8);
+        try {
+            SimpleDateFormat expectedFormat = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSZ", Locale.US);
+            expectedFormat.setTimeZone(TimeZone.getTimeZone("GMT"));
+            List<Long> timestamps = new ArrayList<>();
+            List<Callable<String>> calls = new ArrayList<>();
+            for (int i = 0; i < 200; i++) {
+                final long ts = 1_700_000_000_000L + i * 1000L;
+                timestamps.add(ts);
+                calls.add(() -> new BundleInfo("id" + ts, "1.0.0", BundleStatus.SUCCESS, new Date(ts), "").getDownloaded());
+            }
+            List<Future<String>> futures = pool.invokeAll(calls, 10, TimeUnit.SECONDS);
+            assertEquals(timestamps.size(), futures.size());
+            for (int i = 0; i < futures.size(); i++) {
+                Future<String> f = futures.get(i);
+                assertFalse("Formatting task must complete within invokeAll timeout", f.isCancelled());
+                String expected = expectedFormat.format(new Date(timestamps.get(i)));
+                assertEquals(expected, f.get(5, TimeUnit.SECONDS));
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 12. Security, Crypto, Stats, DownloadWorkerManager, list(false)
+    // -------------------------------------------------------------------------
+
+    @Test
+    public void strictPathContainmentRejectsBaseDirectoriesAndSymlinksAreNotTraversed() throws Exception {
+        File docs = temporary.newFolder("docs-sec");
+        File versions = new File(docs, "versions");
+        assertTrue(versions.mkdirs());
+
+        CapgoUpdater updater = new CapgoUpdater(new Logger("test"));
+        updater.documentsDir = docs;
+
+        Method assertDocs = CapgoUpdater.class.getDeclaredMethod("assertPathInsideDocumentsDir", File.class);
+        assertDocs.setAccessible(true);
+        InvocationTargetException docsEx = assertThrows(InvocationTargetException.class, () -> assertDocs.invoke(updater, docs));
+        assertTrue(docsEx.getCause() instanceof IOException);
+
+        Method assertBundle = CapgoUpdater.class.getDeclaredMethod("assertPathInsideBundleRoot", File.class);
+        assertBundle.setAccessible(true);
+        InvocationTargetException bundleEx = assertThrows(InvocationTargetException.class, () -> assertBundle.invoke(updater, versions));
+        assertTrue(bundleEx.getCause() instanceof IOException);
+
+        // Symlink inside sandbox pointing outside must not delete target outside sandbox
+        File outsideDir = temporary.newFolder("outside-sandbox");
+        File sentinel = new File(outsideDir, "sentinel.txt");
+        Files.writeString(sentinel.toPath(), "keep");
+
+        File bundleDir = new File(versions, "bundleSym01");
+        assertTrue(bundleDir.mkdirs());
+        Path symlink = bundleDir.toPath().resolve("escape-link");
+        Files.createSymbolicLink(symlink, outsideDir.toPath());
+
+        updater.deleteDirectory(bundleDir);
+        assertFalse(bundleDir.exists());
+        assertTrue("deleteDirectory must not traverse symlinks outside sandbox", sentinel.exists());
+        updater.shutdown(false);
+    }
+
+    @Test
+    public void cryptoCipherRefusesMissingSessionKeyWhenPublicKeySetAndAllowsEmptyManifestOutput() throws Exception {
+        KeyPairGenerator kpg = KeyPairGenerator.getInstance("RSA");
+        kpg.initialize(2048);
+        KeyPair kp = kpg.generateKeyPair();
+        String pem = toPkcs1Pem((RSAPublicKey) kp.getPublic());
+
+        File file = temporary.newFile("cipher.bin");
+        Files.writeString(file.toPath(), "some-bytes");
+        String hash = CryptoCipher.calcChecksum(file);
+
+        // Missing/invalid session key with publicKey configured MUST throw (never silently skip)
+        assertThrows(IOException.class, () -> CryptoCipher.decryptFile(file, pem, "", hash));
+        assertThrows(IOException.class, () -> CryptoCipher.decryptFile(file, pem, "invalid", hash));
+
+        // 0-byte manifest file decrypts validly with decryptManifestFile, while decryptFile rejects empty output
+        byte[] aesKeyBytes = new byte[16];
+        Arrays.fill(aesKeyBytes, (byte) 0x42);
+        byte[] iv = new byte[16];
+        Arrays.fill(iv, (byte) 0x24);
+        SecretKey aesKey = new SecretKeySpec(aesKeyBytes, "AES");
+
+        Cipher aesEnc = Cipher.getInstance("AES/CBC/PKCS5Padding");
+        aesEnc.init(Cipher.ENCRYPT_MODE, aesKey, new IvParameterSpec(iv));
+        byte[] encryptedEmpty = aesEnc.doFinal(new byte[0]);
+
+        Cipher rsaEnc = Cipher.getInstance("RSA/ECB/PKCS1Padding");
+        rsaEnc.init(Cipher.ENCRYPT_MODE, (PrivateKey) kp.getPrivate());
+        byte[] wrappedSessionKey = rsaEnc.doFinal(aesKeyBytes);
+
+        String ivSessionKey = Base64.getEncoder().encodeToString(iv) + ":" + Base64.getEncoder().encodeToString(wrappedSessionKey);
+
+        File encryptedFile = temporary.newFile("empty-manifest.enc");
+        Files.write(encryptedFile.toPath(), encryptedEmpty);
+        String cipherSha256 = CryptoCipher.calcChecksum(encryptedFile);
+
+        File decryptedTarget = new File(temporary.getRoot(), "empty-manifest.dec");
+        CryptoCipher.DecryptionSession session = new CryptoCipher.DecryptionSession(pem, ivSessionKey, kp.getPublic());
+        session.decryptManifestFile(encryptedFile, decryptedTarget, cipherSha256);
+        assertTrue(decryptedTarget.isFile());
+        assertEquals(0L, decryptedTarget.length());
+        assertTrue("Source partial must remain intact after direct decrypt to target", encryptedFile.length() == encryptedEmpty.length);
+    }
+
+    @Test
+    public void finishDownloadAcceptsUppercaseChecksumAndReportsFailedVersionOnMismatch() throws Exception {
+        File docs = temporary.newFolder("docs-checksum-case");
+        CapgoUpdater updater = spy(new CapgoUpdater(new Logger("test")));
+        updater.documentsDir = docs;
+        updater.prefs = RuntimeEnvironment.getApplication().getSharedPreferences("checksum-case-prefs", Context.MODE_PRIVATE);
+        updater.prefs.edit().clear().commit();
+        updater.editor = updater.prefs.edit();
+
+        File zipFile = new File(docs, "upper.zip");
+        writeSimpleZip(zipFile, "index.html", "uppercase-checksum-ok");
+        String upperChecksum = CryptoCipher.calcChecksum(zipFile).toUpperCase(Locale.US);
+
+        assertTrue(updater.finishDownload("upper00001", "upper.zip", "2.1.0", "", upperChecksum, false, false));
+
+        File badZip = new File(docs, "bad.zip");
+        writeSimpleZip(badZip, "index.html", "mismatch");
+        assertFalse(updater.finishDownload("bad0000002", "bad.zip", "2.2.0", "", "0".repeat(64), false, false));
+        verify(updater, times(1)).sendStats("checksum_fail", "2.2.0");
+        updater.shutdown(false);
+    }
+
+    @Test
+    public void statsRestoreSkipsMalformedEntriesAndFlushRecoversFromInvalidUrl() throws Exception {
+        CapgoUpdater.configureStatsFlushForTests(null, false);
+        File noBackup = temporary.newFolder("stats-nobackup");
+        CapgoUpdater updater = new CapgoUpdater(new Logger("test"));
+        updater.noBackupDir = noBackup;
+        updater.documentsDir = noBackup;
+        updater.prefs = RuntimeEnvironment.getApplication().getSharedPreferences("stats-hardening-prefs", Context.MODE_PRIVATE);
+        updater.editor = updater.prefs.edit();
+
+        File pendingFile = new File(noBackup, "capgo_pending_stats.json");
+        Files.writeString(
+            pendingFile.toPath(),
+            "[\"malformed\", {\"action\":\"kept_event\",\"timestamp\":1}, 42, {\"action\":\"kept_two\",\"timestamp\":2}]"
+        );
+        updater.restorePendingStats();
+        assertEquals(Arrays.asList("kept_event", "kept_two"), updater.pendingStatsActionsForTests());
+
+        // Invalid URL during flushStatsQueue must requeue events and clear statsFlushInFlight
+        updater.statsUrl = "not a valid url";
+        updater.flushStatsQueueForTests();
+        assertEquals(2, updater.pendingStatsCount());
+
+        Field inFlightField = CapgoUpdater.class.getDeclaredField("statsFlushInFlight");
+        inFlightField.setAccessible(true);
+        AtomicBoolean inFlight = (AtomicBoolean) inFlightField.get(updater);
+        assertFalse("statsFlushInFlight must be reset after RuntimeException", inFlight.get());
+        updater.shutdown(false);
+    }
+
+    @Test
+    public void downloadWorkerManagerHandlesNullLoggerAndListFalseHandlesNullListFiles() throws Exception {
+        DownloadWorkerManager.setLogger(null);
+        Context appContext = RuntimeEnvironment.getApplication();
+        try (
+            org.mockito.MockedStatic<androidx.work.WorkManager> wmStatic = org.mockito.Mockito.mockStatic(androidx.work.WorkManager.class)
+        ) {
+            wmStatic
+                .when(() -> androidx.work.WorkManager.initialize(any(Context.class), any(androidx.work.Configuration.class)))
+                .thenThrow(new IllegalStateException("already initialized"));
+            androidx.work.WorkManager mockWm = mock(androidx.work.WorkManager.class);
+            when(mockWm.getWorkInfosByTag(anyString())).thenThrow(new RuntimeException("workmanager boom"));
+            wmStatic.when(() -> androidx.work.WorkManager.getInstance(any(Context.class))).thenReturn(mockWm);
+
+            // Should not throw NPE when logger is null even if WorkManager throws; fails closed (true) on error
+            assertTrue(DownloadWorkerManager.isVersionDownloading(appContext, "1.0.0"));
+            assertTrue(DownloadWorkerManager.isBundleWorkUnfinished(appContext, "bundle0001"));
+        }
+
+        File docs = temporary.newFolder("docs-list");
+        File versionsFile = new File(docs, "versions");
+        Files.writeString(versionsFile.toPath(), "not-a-directory");
+
+        CapgoUpdater updater = new CapgoUpdater(new Logger("test"));
+        updater.documentsDir = docs;
+        assertTrue(updater.list(false).isEmpty());
+        updater.shutdown(false);
+    }
+
+    // -------------------------------------------------------------------------
+    // 13. CodeRabbit PR #1045 review hardening tests (Findings 1-12)
+    // -------------------------------------------------------------------------
+
+    @Test
+    public void unzipEnforcesByteLimitOnDirectoryEntriesAndAcceptsEmptyDirectories() throws Exception {
+        File docs = temporary.newFolder("docs-unzip-dir");
+        CapgoUpdater updater = new CapgoUpdater(new Logger("test"));
+        updater.documentsDir = docs;
+        updater.prefs = RuntimeEnvironment.getApplication().getSharedPreferences("unzip-dir-prefs", Context.MODE_PRIVATE);
+        updater.editor = updater.prefs.edit();
+
+        // Empty directory entry must remain valid
+        File emptyDirZip = new File(docs, "empty-dir.zip");
+        try (ZipOutputStream zos = new ZipOutputStream(new FileOutputStream(emptyDirZip))) {
+            zos.putNextEntry(new ZipEntry("assets/"));
+            zos.closeEntry();
+            zos.putNextEntry(new ZipEntry("assets/index.html"));
+            zos.write("ok".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+        }
+        File extracted = updater.unzip("dir1", emptyDirZip, "capgo_unzip_emptydir", 1024, 1024L, 100);
+        assertTrue(new File(extracted, "assets").isDirectory());
+        assertTrue(new File(extracted, "assets/index.html").isFile());
+
+        // Directory entry carrying payload exceeding maxUnzipBytes must be rejected
+        File dirBombZip = new File(docs, "dir-bomb.zip");
+        try (ZipOutputStream zos = new ZipOutputStream(new FileOutputStream(dirBombZip))) {
+            zos.putNextEntry(new ZipEntry("payload-dir/"));
+            zos.write(new byte[256]);
+            zos.closeEntry();
+        }
+        File bombTarget = new File(docs, "capgo_unzip_dirbomb");
+        IOException err = assertThrows(IOException.class, () -> updater.unzip("dir2", dirBombZip, "capgo_unzip_dirbomb", 64, 64L, 100));
+        assertNotNull(err.getCause());
+        assertTrue(err.getCause().getMessage().contains("maximum uncompressed size"));
+        assertFalse("targetDirectory must be cleaned up on directory inflation failure", bombTarget.exists());
+        updater.shutdown(false);
+    }
+
+    @Test
+    public void setNextBundleCommitsAtomicallyAndHonorsFailedCommit() throws Exception {
+        File docs = temporary.newFolder("docs-set-next");
+        File bundleDir = new File(new File(docs, "versions"), "nextAtom01");
+        assertTrue(bundleDir.mkdirs());
+        assertTrue(new File(bundleDir, "index.html").createNewFile());
+
+        SharedPreferences prefs = mock(SharedPreferences.class);
+        SharedPreferences.Editor editor = mock(SharedPreferences.Editor.class);
+        when(editor.putString(anyString(), anyString())).thenReturn(editor);
+        when(editor.commit()).thenReturn(true);
+        BundleInfo existing = new BundleInfo("nextAtom01", "1.2.3", BundleStatus.SUCCESS, new Date(), "");
+        when(prefs.getString("nextAtom01_info", "")).thenReturn(existing.toString());
+        when(prefs.getString("serverBasePath", "public")).thenReturn("public");
+        when(prefs.edit()).thenReturn(editor);
+
+        CapgoUpdater updater = spy(new CapgoUpdater(new Logger("test")));
+        updater.documentsDir = docs;
+        updater.prefs = prefs;
+        updater.CAP_SERVER_PATH = "serverBasePath";
+
+        assertTrue(updater.setNextBundle("nextAtom01"));
+        verify(prefs, times(1)).edit();
+        verify(editor, times(1)).putString("nextVersion", "nextAtom01");
+        verify(editor, times(1)).putString(
+            org.mockito.ArgumentMatchers.eq("nextAtom01_info"),
+            org.mockito.ArgumentMatchers.contains("\"status\":\"pending\"")
+        );
+        verify(editor, times(1)).commit();
+        verify(updater, times(1)).notifyListeners(org.mockito.ArgumentMatchers.eq("setNext"), org.mockito.ArgumentMatchers.anyMap());
+
+        // When commit() mutates in-memory prefs before returning false (Android SharedPreferencesImpl behavior),
+        // setNextBundle must restore both the previous queue and bundle metadata for failed replacement AND failed clear.
+        File bundleDirB = new File(new File(docs, "versions"), "nextAtom02");
+        assertTrue(bundleDirB.mkdirs());
+        assertTrue(new File(bundleDirB, "index.html").createNewFile());
+
+        final java.util.Map<String, String> backing = new java.util.concurrent.ConcurrentHashMap<>();
+        final BundleInfo bundleA = new BundleInfo("nextAtom01", "1.2.3", BundleStatus.PENDING, new Date(), "");
+        final BundleInfo bundleB = new BundleInfo("nextAtom02", "1.2.4", BundleStatus.SUCCESS, new Date(), "");
+        backing.put("nextVersion", "nextAtom01");
+        backing.put("nextAtom01_info", bundleA.toString());
+        backing.put("nextAtom02_info", bundleB.toString());
+        backing.put("serverBasePath", "public");
+
+        final AtomicBoolean failNextCommit = new AtomicBoolean(false);
+        final SharedPreferences livePrefs = mock(SharedPreferences.class);
+        when(livePrefs.contains(anyString())).thenAnswer((inv) -> backing.containsKey(inv.getArgument(0)));
+        when(livePrefs.getString(anyString(), org.mockito.ArgumentMatchers.nullable(String.class))).thenAnswer((inv) -> {
+            final String v = backing.get(inv.getArgument(0));
+            return v != null ? v : inv.getArgument(1);
+        });
+        when(livePrefs.edit()).thenAnswer((inv) -> {
+            final java.util.Map<String, String> writes = new HashMap<>();
+            final Set<String> removals = new java.util.HashSet<>();
+            final SharedPreferences.Editor ed = mock(SharedPreferences.Editor.class);
+            when(ed.putString(anyString(), anyString())).thenAnswer((p) -> {
+                writes.put(p.getArgument(0), p.getArgument(1));
+                removals.remove(p.getArgument(0));
+                return ed;
+            });
+            when(ed.remove(anyString())).thenAnswer((r) -> {
+                removals.add(r.getArgument(0));
+                writes.remove(r.getArgument(0));
+                return ed;
+            });
+            when(ed.commit()).thenAnswer((c) -> {
+                // Mirror Android SharedPreferencesImpl: apply to in-memory map BEFORE returning commit result.
+                for (final String k : removals) {
+                    backing.remove(k);
+                }
+                backing.putAll(writes);
+                return !failNextCommit.getAndSet(false);
+            });
+            return ed;
+        });
+
+        updater.prefs = livePrefs;
+        // 1. Failed replacement: next(B) fails commit -> queue stays A and B's SUCCESS metadata is restored.
+        failNextCommit.set(true);
+        assertFalse(updater.setNextBundle("nextAtom02"));
+        assertFalse("Replacement call must reach the failing commit()", failNextCommit.get());
+        assertEquals("nextAtom01", updater.getNextBundle().getId());
+        assertEquals(BundleStatus.SUCCESS, updater.getBundleInfo("nextAtom02").getStatus());
+
+        // 2. Failed clear: next(null) fails commit -> queue stays A instead of appearing empty.
+        failNextCommit.set(true);
+        assertFalse(updater.setNextBundle(null));
+        assertFalse("Clear call must reach the failing commit()", failNextCommit.get());
+        assertNotNull("Failed clear must restore previous queued bundle A", updater.getNextBundle());
+        assertEquals("nextAtom01", updater.getNextBundle().getId());
+
+        // 3. Concurrent status update (setSuccess on PENDING bundle, or setError on SUCCESS bundle) while
+        //    setNextBundle's commit fails must NOT be overwritten by rollback.
+        File bundleC = new File(new File(docs, "versions"), "nextAtom03");
+        assertTrue(bundleC.mkdirs());
+        Files.writeString(new File(bundleC, "index.html").toPath(), "<html>c</html>");
+        backing.put("nextAtom03_info", new BundleInfo("nextAtom03", "3.0.0", BundleStatus.PENDING, new Date(), "").toString());
+        final AtomicReference<Runnable> onNextFailCommit = new AtomicReference<>();
+        when(livePrefs.edit()).thenAnswer((inv) -> {
+            final java.util.Map<String, String> writes = new HashMap<>();
+            final Set<String> removals = new java.util.HashSet<>();
+            final SharedPreferences.Editor ed = mock(SharedPreferences.Editor.class);
+            when(ed.putString(anyString(), anyString())).thenAnswer((p) -> {
+                writes.put(p.getArgument(0), p.getArgument(1));
+                removals.remove(p.getArgument(0));
+                return ed;
+            });
+            when(ed.remove(anyString())).thenAnswer((r) -> {
+                removals.add(r.getArgument(0));
+                writes.remove(r.getArgument(0));
+                return ed;
+            });
+            when(ed.commit()).thenAnswer((c) -> {
+                for (final String k : removals) {
+                    backing.remove(k);
+                }
+                backing.putAll(writes);
+                if (failNextCommit.getAndSet(false)) {
+                    final Runnable hook = onNextFailCommit.getAndSet(null);
+                    if (hook != null) {
+                        hook.run();
+                    }
+                    return false;
+                }
+                return true;
+            });
+            return ed;
+        });
+        // 3a. PENDING bundle transitions to SUCCESS concurrently while setNextBundle(C) fails commit -> SUCCESS stays.
+        onNextFailCommit.set(() -> updater.setSuccess(updater.getBundleInfo("nextAtom03"), false));
+        failNextCommit.set(true);
+        assertFalse(updater.setNextBundle("nextAtom03"));
+        assertFalse(failNextCommit.get());
+        assertEquals("nextAtom01", updater.getNextBundle().getId());
+        assertEquals(
+            "Concurrent setSuccess must survive failed setNextBundle rollback",
+            BundleStatus.SUCCESS,
+            updater.getBundleInfo("nextAtom03").getStatus()
+        );
+        // 3b. SUCCESS bundle transitions to ERROR concurrently while setNextBundle(B) fails commit -> ERROR stays.
+        onNextFailCommit.set(() -> updater.setError(updater.getBundleInfo("nextAtom02")));
+        failNextCommit.set(true);
+        assertFalse(updater.setNextBundle("nextAtom02"));
+        assertFalse(failNextCommit.get());
+        assertEquals("nextAtom01", updater.getNextBundle().getId());
+        assertEquals(
+            "Concurrent setError must survive failed setNextBundle rollback",
+            BundleStatus.ERROR,
+            updater.getBundleInfo("nextAtom02").getStatus()
+        );
+
+        // 4. Unregistered bundle directory (has index.html, no metadata row): setNextBundle must persist PENDING metadata.
+        File bundleD = new File(new File(docs, "versions"), "nextAtom04");
+        assertTrue(bundleD.mkdirs());
+        Files.writeString(new File(bundleD, "index.html").toPath(), "<html>d</html>");
+        assertFalse(backing.containsKey("nextAtom04_info"));
+        assertTrue(updater.setNextBundle("nextAtom04"));
+        assertEquals("nextAtom04", updater.getNextBundle().getId());
+        assertTrue("Queueing unregistered bundle must persist metadata row", backing.containsKey("nextAtom04_info"));
+        assertEquals(BundleStatus.PENDING, updater.getBundleInfo("nextAtom04").getStatus());
+
+        verify(updater, times(2)).notifyListeners(org.mockito.ArgumentMatchers.eq("setNext"), org.mockito.ArgumentMatchers.anyMap());
+        updater.shutdown(false);
+    }
+
+    @Test
+    public void onStoppedCancelsTrackedCallBlockedDuringBodyRead() throws Exception {
+        DownloadService.setHttpsOnly(false);
+        Context context = RuntimeEnvironment.getApplication();
+        WorkerParameters params = mock(WorkerParameters.class);
+        when(params.getInputData()).thenReturn(Data.EMPTY);
+        DownloadService service = new DownloadService(context, params);
+
+        CountDownLatch headersWritten = new CountDownLatch(1);
+        CountDownLatch releaseServer = new CountDownLatch(1);
+        try (
+            TestHttpServer server = new TestHttpServer((requestLine, headers, out) -> {
+                String hdr = "HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\nhello";
+                out.write(hdr.getBytes(StandardCharsets.US_ASCII));
+                out.flush();
+                headersWritten.countDown();
+                try {
+                    // Stay blocked until teardown releases it so a timeout cannot simulate cancel-induced IOException.
+                    releaseServer.await();
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+            })
+        ) {
+            OkHttpClient client = new OkHttpClient.Builder().readTimeout(10, TimeUnit.SECONDS).build();
+            Call call = client.newCall(new Request.Builder().url(server.url()).build());
+
+            Method executeTracked = DownloadService.class.getDeclaredMethod("executeTrackedCall", Call.class);
+            executeTracked.setAccessible(true);
+            Field activeCallsField = DownloadService.class.getDeclaredField("activeCalls");
+            activeCallsField.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            Set<Call> activeCalls = (Set<Call>) activeCallsField.get(service);
+
+            Response response = (Response) executeTracked.invoke(service, call);
+            try {
+                assertEquals(200, response.code());
+                assertTrue("Call must remain tracked after headers arrive", activeCalls.contains(call));
+                assertTrue(headersWritten.await(5, TimeUnit.SECONDS));
+
+                InputStream rawBody = response.body().byteStream();
+                byte[] first = new byte[5];
+                assertEquals(5, rawBody.read(first));
+
+                CountDownLatch insideBlockingRead = new CountDownLatch(1);
+                InputStream observedBody = new java.io.FilterInputStream(rawBody) {
+                    @Override
+                    public int read(byte[] b, int off, int len) throws IOException {
+                        insideBlockingRead.countDown();
+                        return super.read(b, off, len);
+                    }
+                };
+                AtomicReference<IOException> readError = new AtomicReference<>();
+                CountDownLatch readDone = new CountDownLatch(1);
+                Thread reader = new Thread(() -> {
+                    try {
+                        byte[] buf = new byte[64];
+                        while (observedBody.read(buf) != -1) {
+                            // wait until cancelled
+                        }
+                    } catch (IOException e) {
+                        readError.set(e);
+                    } finally {
+                        readDone.countDown();
+                    }
+                });
+                reader.start();
+                assertTrue("Reader must enter blocking body read before cancel", insideBlockingRead.await(5, TimeUnit.SECONDS));
+                // Wait until the reader thread is actively inside socket read I/O before cancelling.
+                long waitDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+                while (System.nanoTime() < waitDeadline) {
+                    boolean inSocketRead = false;
+                    for (StackTraceElement frame : reader.getStackTrace()) {
+                        if (frame.getMethodName().contains("read") && frame.getClassName().contains("Socket")) {
+                            inSocketRead = true;
+                            break;
+                        }
+                    }
+                    if (inSocketRead) {
+                        break;
+                    }
+                    Thread.yield();
+                }
+
+                service.onStopped();
+                assertTrue("onStopped() must cancel the in-flight call during body read", call.isCanceled());
+                assertTrue("Blocked body read must unblock promptly on cancel", readDone.await(5, TimeUnit.SECONDS));
+                assertNotNull("Blocked body read must fail with IOException when cancelled", readError.get());
+            } finally {
+                releaseServer.countDown();
+                response.close();
+            }
+            assertFalse("Call must be untracked once response closes", activeCalls.contains(call));
+        }
+    }
+
+    @Test
+    public void handleSingleFileDownload416MismatchRestoresOkHttpFallbackMetadata() throws Exception {
+        DownloadService.setHttpsOnly(false);
+        DownloadService.setLogger(new Logger("test"));
+        File docs = temporary.newFolder("docs-416-okhttp-meta");
+        String id = "zip416meta";
+        File tempFile = new File(docs, "temp_" + id + ".tmp");
+        File infoFile = new File(docs, "update_" + id + ".dat");
+        Files.writeString(tempFile.toPath(), "stale-longer-partial-data");
+        DownloadService.writeZipResumeMetadata(infoFile, "1.0.0", false);
+
+        try (
+            TestHttpServer server = new TestHttpServer((requestLine, headers, out) -> {
+                if (headers.get("range") != null) {
+                    String response =
+                        "HTTP/1.1 416 Range Not Satisfiable\r\n" +
+                        "Content-Range: bytes */500\r\n" +
+                        "Content-Length: 0\r\n" +
+                        "Connection: close\r\n\r\n";
+                    out.write(response.getBytes(StandardCharsets.US_ASCII));
+                } else {
+                    // Truncated 200 OK triggers retry so we can inspect restored metadata before completion cleanup
+                    String response = "HTTP/1.1 200 OK\r\nContent-Length: 500\r\nConnection: close\r\n\r\npartial-10";
+                    out.write(response.getBytes(StandardCharsets.US_ASCII));
+                }
+            })
+        ) {
+            InvocationTargetException ex = assertThrows(InvocationTargetException.class, () ->
+                invokeHandleSingleFileDownload(server.url(), id, docs.getAbsolutePath(), "retry.zip", "1.0.0", "", "a".repeat(64), "")
+            );
+            assertTrue(ex.getCause() instanceof DownloadService.DownloadRetryException);
+        }
+
+        assertTrue("update_<id>.dat must be restored after 416 restart from byte 0", infoFile.isFile());
+        List<String> lines = Files.readAllLines(infoFile.toPath());
+        assertEquals(2, lines.size());
+        assertEquals("1.0.0", lines.get(0));
+        assertEquals(DownloadService.ZIP_OKHTTP_FALLBACK, lines.get(1));
+    }
+
+    @Test
+    public void zipPartial206FromOffsetZeroIsRejectedUnlessCoveringFullTotal() throws Exception {
+        DownloadService.ZipWritePlan plan = DownloadService.planZipResumeWrite(206, 50, "bytes 0-99/1000");
+        assertEquals(206, plan.statusCode);
+        assertEquals(0L, plan.writeOffset);
+        assertFalse(DownloadService.shouldAppendHttpBody(plan.statusCode, plan.writeOffset));
+
+        DownloadService.setHttpsOnly(false);
+        DownloadService.setLogger(new Logger("test"));
+        File docs = temporary.newFolder("docs-206-zero");
+        String id = "zip206zero";
+        File tempFile = new File(docs, "temp_" + id + ".tmp");
+        File infoFile = new File(docs, "update_" + id + ".dat");
+        Files.write(tempFile.toPath(), new byte[50]);
+        Files.writeString(infoFile.toPath(), "1.0.0\n");
+
+        byte[] partialChunk = new byte[100];
+        Arrays.fill(partialChunk, (byte) 'A');
+        try (
+            TestHttpServer server = new TestHttpServer((requestLine, headers, out) -> {
+                String hdr =
+                    "HTTP/1.1 206 Partial Content\r\n" +
+                    "Content-Range: bytes 0-99/1000\r\n" +
+                    "Content-Length: 100\r\n" +
+                    "Connection: close\r\n\r\n";
+                out.write(hdr.getBytes(StandardCharsets.US_ASCII));
+                out.write(partialChunk);
+            })
+        ) {
+            InvocationTargetException ex = assertThrows(InvocationTargetException.class, () ->
+                invokeHandleSingleFileDownload(server.url(), id, docs.getAbsolutePath(), "incomplete.zip", "1.0.0", "", "a".repeat(64), "")
+            );
+            assertTrue(ex.getCause() instanceof DownloadService.DownloadRetryException);
+            assertEquals("incomplete_download", ex.getCause().getMessage());
+            assertFalse("Incomplete 206 from offset 0 must not be published", new File(docs, "incomplete.zip").exists());
+        }
+
+        // Full 206 starting at offset 0 covering the entire representation must succeed
+        String fullId = "zip206full";
+        File fullTemp = new File(docs, "temp_" + fullId + ".tmp");
+        File fullInfo = new File(docs, "update_" + fullId + ".dat");
+        Files.write(fullTemp.toPath(), new byte[10]);
+        Files.writeString(fullInfo.toPath(), "1.0.0\n");
+        byte[] fullPayload = "0123456789abcdefghij".getBytes(StandardCharsets.UTF_8);
+        try (
+            TestHttpServer server = new TestHttpServer((requestLine, headers, out) -> {
+                String hdr =
+                    "HTTP/1.1 206 Partial Content\r\n" +
+                    "Content-Range: bytes 0-" +
+                    (fullPayload.length - 1) +
+                    "/" +
+                    fullPayload.length +
+                    "\r\n" +
+                    "Content-Length: " +
+                    fullPayload.length +
+                    "\r\n" +
+                    "Connection: close\r\n\r\n";
+                out.write(hdr.getBytes(StandardCharsets.US_ASCII));
+                out.write(fullPayload);
+            })
+        ) {
+            invokeHandleSingleFileDownload(server.url(), fullId, docs.getAbsolutePath(), "full206.zip", "1.0.0", "", "a".repeat(64), "");
+        }
+        File published = new File(docs, "full206.zip");
+        assertTrue(published.isFile());
+        assertArrayEquals(fullPayload, Files.readAllBytes(published.toPath()));
+    }
+
+    @Test
+    public void downloadAndVerifyDeletesPartialWhenDecodedFileExceedsSizeLimit() throws Exception {
+        DownloadService.setHttpsOnly(false);
+        DownloadService.setLogger(new Logger("test"));
+        Context context = RuntimeEnvironment.getApplication();
+        WorkerParameters params = mock(WorkerParameters.class);
+        when(params.getInputData()).thenReturn(
+            new Data.Builder().putString(DownloadService.ID, "sizeLimit01").putString(DownloadService.VERSION, "1.0.0").build()
+        );
+        DownloadService service = new DownloadService(context, params);
+
+        File targetDir = temporary.newFolder("manifest-sizelimit");
+        File targetFile = new File(targetDir, "big.js");
+        // Valid Brotli stream that transfers as only 11 bytes (well below the 64-byte cap) so downloadAndVerifyOnce
+        // writes the partial file to disk, then decompresses to 128 bytes of 'x' and trips the 64-byte decoded cap.
+        byte[] decodedBytes = new byte[128];
+        Arrays.fill(decodedBytes, (byte) 'x');
+        byte[] brotliBytes = new byte[] {
+            (byte) 0x1b,
+            (byte) 0x7f,
+            (byte) 0x00,
+            (byte) 0xf8,
+            (byte) 0x25,
+            (byte) 0xf0,
+            (byte) 0x22,
+            (byte) 0xb1,
+            (byte) 0x40,
+            (byte) 0x20,
+            (byte) 0x03
+        };
+        String expectedHash = CryptoCipher.calcChecksum(new ByteArrayInputStream(decodedBytes));
+        File cacheFolder = new File(context.getCacheDir(), "capgo_downloads");
+        File expectedPartial = DownloadService.manifestPartialFile(cacheFolder, "sizeLimit01", expectedHash, "big.js.br");
+
+        Method downloadOnce = DownloadService.class.getDeclaredMethod(
+            "downloadAndVerifyOnce",
+            String.class,
+            File.class,
+            File.class,
+            String.class,
+            String.class,
+            CryptoCipher.DecryptionSession.class,
+            boolean.class,
+            String.class,
+            Semaphore.class,
+            long.class
+        );
+        downloadOnce.setAccessible(true);
+
+        try (
+            TestHttpServer server = new TestHttpServer((requestLine, headers, out) -> {
+                String hdr = "HTTP/1.1 200 OK\r\nContent-Length: " + brotliBytes.length + "\r\nConnection: close\r\n\r\n";
+                out.write(hdr.getBytes(StandardCharsets.US_ASCII));
+                out.write(brotliBytes);
+            })
+        ) {
+            InvocationTargetException ex = assertThrows(InvocationTargetException.class, () ->
+                downloadOnce.invoke(
+                    service,
+                    server.url(),
+                    targetFile,
+                    null,
+                    expectedHash,
+                    null,
+                    new CryptoCipher.DecryptionSession("", ""),
+                    true,
+                    "big.js.br",
+                    null,
+                    64L
+                )
+            );
+            assertTrue(ex.getCause().getMessage().contains("exceeds maximum uncompressed size"));
+        }
+        assertFalse("Oversized manifest partial must be deleted on terminal decoded size-limit error", expectedPartial.exists());
+        assertFalse(targetFile.exists());
+    }
+
+    @Test
+    public void cooperativeStopAbortsAesAndBrotliAndAwaitExecutorTerminationPreservesInterrupt() throws Exception {
+        File dir = temporary.newFolder("coop-stop");
+
+        // writeFileAtomic and decompressBrotli abort promptly on stop
+        File out = new File(dir, "stopped.bin");
+        IOException writeStop = assertThrows(IOException.class, () ->
+            DownloadService.writeFileAtomic(out, new ByteArrayInputStream(new byte[64]), null, 1024, () -> true)
+        );
+        assertEquals("download_stopped", writeStop.getMessage());
+        assertFalse(out.exists());
+
+        File brotliIn = new File(dir, "empty.br");
+        Files.write(brotliIn.toPath(), new byte[] { 0x06 });
+        IOException brotliStop = assertThrows(IOException.class, () ->
+            DownloadService.decompressBrotli(brotliIn, out, "empty.br", null, 1024, () -> true)
+        );
+        assertEquals("download_stopped", brotliStop.getMessage());
+
+        // CryptoCipher.decryptAesFile aborts promptly on stop
+        File enc = new File(dir, "cipher.enc");
+        Files.write(enc.toPath(), new byte[32]);
+        SecretKey key = new SecretKeySpec(new byte[16], "AES");
+        IOException aesStop = assertThrows(IOException.class, () ->
+            CryptoCipher.decryptAesFile(enc, new File(dir, "plain.bin"), key, new byte[16], true, () -> true)
+        );
+        assertEquals("download_stopped", aesStop.getMessage());
+
+        // awaitExecutorTermination waits for active task even when caller thread is already interrupted
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        CountDownLatch taskStarted = new CountDownLatch(1);
+        AtomicBoolean taskCompleted = new AtomicBoolean(false);
+        executor.submit(() -> {
+            taskStarted.countDown();
+            try {
+                Thread.sleep(100);
+            } catch (InterruptedException ignored) {
+                // Simulate brief cleanup before exiting
+                long end = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(50);
+                while (System.nanoTime() < end) {
+                    Thread.yield();
+                }
+            }
+            taskCompleted.set(true);
+        });
+        assertTrue(taskStarted.await(5, TimeUnit.SECONDS));
+        executor.shutdownNow();
+        Thread.currentThread().interrupt();
+        try {
+            assertTrue(DownloadService.awaitExecutorTermination(executor, 5_000L));
+            assertTrue("Active task must exit before awaitExecutorTermination returns", taskCompleted.get());
+            assertTrue("Caller interrupt status must be preserved", Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted(); // clear interrupt flag for test thread
+        }
+    }
+
+    @Test
+    public void downloadWorkerManagerTimeoutReturnsUnknownAndDefersBackgroundDownload() throws Exception {
+        Context appContext = RuntimeEnvironment.getApplication();
+        File docs = temporary.newFolder("docs-unknown-state");
+        CapgoUpdater updater = new CapgoUpdater(new Logger("test"));
+        updater.appContext = appContext;
+        updater.documentsDir = docs;
+        updater.prefs = appContext.getSharedPreferences("unknown-state-prefs", Context.MODE_PRIVATE);
+        updater.prefs.edit().clear().commit();
+        updater.editor = updater.prefs.edit();
+        updater.builtinMinimum = false;
+
+        try (org.mockito.MockedStatic<WorkManager> wmStatic = org.mockito.Mockito.mockStatic(WorkManager.class)) {
+            wmStatic
+                .when(() -> WorkManager.initialize(any(Context.class), any(androidx.work.Configuration.class)))
+                .thenThrow(new IllegalStateException("already initialized"));
+            WorkManager mockWm = mock(WorkManager.class);
+            @SuppressWarnings("unchecked")
+            ListenableFuture<List<WorkInfo>> timedOutFuture = mock(ListenableFuture.class);
+            when(timedOutFuture.get(any(Long.class), any(TimeUnit.class))).thenThrow(new TimeoutException("wm slow"));
+            when(mockWm.getWorkInfosByTag("2.5.0")).thenReturn(timedOutFuture);
+            wmStatic.when(() -> WorkManager.getInstance(any(Context.class))).thenReturn(mockWm);
+
+            assertEquals(
+                DownloadWorkerManager.ActiveDownloadState.UNKNOWN,
+                DownloadWorkerManager.getVersionDownloadState(appContext, "2.5.0")
+            );
+            assertTrue(
+                "Timed-out status check must fail closed rather than reporting not-downloading",
+                DownloadWorkerManager.isVersionDownloading(appContext, "2.5.0")
+            );
+            assertTrue("isVersionDownloadActive must defer on UNKNOWN", updater.isVersionDownloadActive("2.5.0"));
+            assertTrue(
+                "HeadlessUpdateWorker must defer on UNKNOWN even with no UI instance",
+                HeadlessUpdateWorker.hasLiveDownloadOwner(updater, "2.5.0", "unknownId1")
+            );
+
+            CapgoUpdater.BackgroundDownloadResult res = updater.downloadBackground(
+                "https://example.com/bundle.zip",
+                "2.5.0",
+                "",
+                "a".repeat(64),
+                null,
+                true,
+                null
+            );
+            assertEquals(CapgoUpdater.BackgroundDownloadResult.Status.NOT_STARTED, res.status);
+            assertTrue("Must not create duplicate DOWNLOADING bundle when state is UNKNOWN", updater.list(true).isEmpty());
+        } finally {
+            updater.shutdown(false);
+        }
+    }
+
+    @Test
+    public void failedDownloadFallbackRecordsErrorAndProtectsDeletingBundle() throws Exception {
+        Context appContext = RuntimeEnvironment.getApplication();
+        File docs = temporary.newFolder("docs-failed-fallback");
+        CapgoUpdater updater = spy(new CapgoUpdater(new Logger("test")));
+        updater.appContext = appContext;
+        updater.documentsDir = docs;
+        updater.prefs = appContext.getSharedPreferences("failed-fallback-prefs", Context.MODE_PRIVATE);
+        updater.prefs.edit().clear().commit();
+        updater.editor = updater.prefs.edit();
+
+        String id = "failfb0001";
+        updater.saveBundleInfo(id, new BundleInfo(id, "1.1.0", BundleStatus.DOWNLOADING, new Date(), ""));
+        DataManager.getInstance().setManifest(id, new JSONArray("[{\"file_name\":\"index.html\"}]"));
+        doThrow(new RuntimeException("cleanup exploded")).when(updater).cleanupManifestStagingAfterDownloadFailed(id, "dest", true);
+
+        MutableLiveData<List<WorkInfo>> liveData = new MutableLiveData<>();
+        WorkManager mockWm = mock(WorkManager.class);
+        when(mockWm.getWorkInfosByTagLiveData(id)).thenReturn(liveData);
+
+        Field futuresField = CapgoUpdater.class.getDeclaredField("downloadFutures");
+        futuresField.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        Map<String, CompletableFuture<BundleInfo>> futures = (Map<String, CompletableFuture<BundleInfo>>) futuresField.get(updater);
+        CompletableFuture<BundleInfo> waiter = new CompletableFuture<>();
+        futures.put(id, waiter);
+
+        Method observe = CapgoUpdater.class.getDeclaredMethod(
+            "observeWorkProgress",
+            Context.class,
+            String.class,
+            String.class,
+            boolean.class,
+            CapgoUpdater.BackgroundDownloadContext.class
+        );
+        observe.setAccessible(true);
+
+        try (org.mockito.MockedStatic<WorkManager> wmStatic = org.mockito.Mockito.mockStatic(WorkManager.class)) {
+            wmStatic.when(() -> WorkManager.getInstance(any(Context.class))).thenReturn(mockWm);
+            observe.invoke(updater, appContext, id, "1.1.0", false, null);
+            org.robolectric.shadows.ShadowLooper.runUiThreadTasksIncludingDelayedTasks();
+
+            WorkInfo failedInfo = mock(WorkInfo.class);
+            when(failedInfo.getState()).thenReturn(WorkInfo.State.FAILED);
+            when(failedInfo.getProgress()).thenReturn(Data.EMPTY);
+            when(failedInfo.getOutputData()).thenReturn(
+                new Data.Builder()
+                    .putString(DownloadService.ERROR, "boom")
+                    .putString(DownloadService.VERSION, "1.1.0")
+                    .putString(DownloadService.FILEDEST, "dest")
+                    .putBoolean(DownloadService.IS_MANIFEST, true)
+                    .build()
+            );
+            liveData.setValue(Collections.singletonList(failedInfo));
+
+            BundleInfo settled = waiter.get(5, TimeUnit.SECONDS);
+            assertEquals(BundleStatus.ERROR, settled.getStatus());
+            assertEquals(BundleStatus.ERROR, updater.getBundleInfo(id).getStatus());
+            assertTrue(updater.isInterruptedDownloadBundle(id));
+            assertNull("Observer must clear manifest on FAILED", DataManager.getInstance().getManifest(id));
+
+            // Deleting bundle racing with failing cleanup must NOT be overwritten with ERROR, and waiter must still settle
+            String deletingId = "faildel002";
+            updater.saveBundleInfo(deletingId, new BundleInfo(deletingId, "1.2.0", BundleStatus.DOWNLOADING, new Date(), ""));
+            org.mockito.Mockito.doAnswer((inv) -> {
+                updater.saveBundleInfo(deletingId, new BundleInfo(deletingId, "1.2.0", BundleStatus.DELETING, new Date(), ""));
+                throw new RuntimeException("cleanup exploded during delete");
+            })
+                .when(updater)
+                .cleanupManifestStagingAfterDownloadFailed(deletingId, "dest2", true);
+            CompletableFuture<BundleInfo> deletingWaiter = new CompletableFuture<>();
+            futures.put(deletingId, deletingWaiter);
+            MutableLiveData<List<WorkInfo>> deletingLiveData = new MutableLiveData<>();
+            when(mockWm.getWorkInfosByTagLiveData(deletingId)).thenReturn(deletingLiveData);
+
+            observe.invoke(updater, appContext, deletingId, "1.2.0", false, null);
+            org.robolectric.shadows.ShadowLooper.runUiThreadTasksIncludingDelayedTasks();
+
+            WorkInfo deletingFailed = mock(WorkInfo.class);
+            when(deletingFailed.getState()).thenReturn(WorkInfo.State.FAILED);
+            when(deletingFailed.getProgress()).thenReturn(Data.EMPTY);
+            when(deletingFailed.getOutputData()).thenReturn(
+                new Data.Builder()
+                    .putString(DownloadService.ERROR, "boom")
+                    .putString(DownloadService.VERSION, "1.2.0")
+                    .putString(DownloadService.FILEDEST, "dest2")
+                    .putBoolean(DownloadService.IS_MANIFEST, true)
+                    .build()
+            );
+            deletingLiveData.setValue(Collections.singletonList(deletingFailed));
+
+            BundleInfo deletingSettled = deletingWaiter.get(5, TimeUnit.SECONDS);
+            assertEquals(BundleStatus.ERROR, deletingSettled.getStatus());
+            assertEquals(BundleStatus.DELETING, updater.getBundleInfo(deletingId).getStatus());
+        } finally {
+            updater.shutdown(false);
+        }
+    }
+
+    @Test
+    public void manifestRemainsInDataManagerAfterDoWorkUntilObserverHandlesTerminalState() throws Exception {
+        DownloadService.setHttpsOnly(false);
+        DownloadService.setLogger(new Logger("test"));
+        Context appContext = RuntimeEnvironment.getApplication();
+        File docs = temporary.newFolder("docs-manifest-keep");
+        String id = "mkeep00001";
+        String dest = "capgo_manifest_keep01";
+        byte[] content = "hello-manifest".getBytes(StandardCharsets.UTF_8);
+        String hash = CryptoCipher.calcChecksum(new ByteArrayInputStream(content));
+
+        try (
+            TestHttpServer server = new TestHttpServer((requestLine, headers, out) -> {
+                String hdr = "HTTP/1.1 200 OK\r\nContent-Length: " + content.length + "\r\nConnection: close\r\n\r\n";
+                out.write(hdr.getBytes(StandardCharsets.US_ASCII));
+                out.write(content);
+            })
+        ) {
+            JSONArray manifest = new JSONArray(
+                "[{\"file_name\":\"index.html\",\"file_hash\":\"" + hash + "\",\"download_url\":\"" + server.url() + "\"}]"
+            );
+            DataManager.getInstance().setManifest(id, manifest);
+
+            WorkerParameters params = mock(WorkerParameters.class);
+            when(params.getId()).thenReturn(UUID.randomUUID());
+            when(params.getProgressUpdater()).thenReturn(mock(androidx.work.ProgressUpdater.class));
+            when(params.getInputData()).thenReturn(
+                new Data.Builder()
+                    .putString(DownloadService.ID, id)
+                    .putString(DownloadService.DOCDIR, docs.getAbsolutePath())
+                    .putString(DownloadService.FILEDEST, dest)
+                    .putString(DownloadService.VERSION, "5.0.0")
+                    .putString(DownloadService.SESSIONKEY, "")
+                    .putString(DownloadService.CHECKSUM, "")
+                    .putString(DownloadService.PUBLIC_KEY, "")
+                    .putBoolean(DownloadService.IS_MANIFEST, true)
+                    .putBoolean(DownloadService.HTTP3, false)
+                    .build()
+            );
+            DownloadService worker = new DownloadService(appContext, params);
+            androidx.work.ListenableWorker.Result workResult = worker.doWork();
+            assertEquals(
+                "doWork failed: " + workResult.getOutputData().getString(DownloadService.ERROR),
+                androidx.work.ListenableWorker.Result.Success.class,
+                workResult.getClass()
+            );
+            assertSame(
+                "Manifest must stay in DataManager until CapgoUpdater observes terminal WorkManager state",
+                manifest,
+                DataManager.getInstance().getManifest(id)
+            );
+
+            // Now CapgoUpdater observes SUCCEEDED and clears the manifest
+            CapgoUpdater updater = new CapgoUpdater(new Logger("test"));
+            updater.appContext = appContext;
+            updater.documentsDir = docs;
+            updater.prefs = appContext.getSharedPreferences("manifest-keep-prefs", Context.MODE_PRIVATE);
+            updater.prefs.edit().clear().commit();
+            updater.editor = updater.prefs.edit();
+            updater.saveBundleInfo(id, new BundleInfo(id, "5.0.0", BundleStatus.DOWNLOADING, new Date(), ""));
+            Field ioField = CapgoUpdater.class.getDeclaredField("io");
+            ioField.setAccessible(true);
+            ioField.set(
+                updater,
+                new java.util.concurrent.AbstractExecutorService() {
+                    @Override
+                    public void shutdown() {}
+
+                    @Override
+                    public List<Runnable> shutdownNow() {
+                        return Collections.emptyList();
+                    }
+
+                    @Override
+                    public boolean isShutdown() {
+                        return false;
+                    }
+
+                    @Override
+                    public boolean isTerminated() {
+                        return false;
+                    }
+
+                    @Override
+                    public boolean awaitTermination(long timeout, TimeUnit unit) {
+                        return true;
+                    }
+
+                    @Override
+                    public void execute(Runnable command) {
+                        command.run();
+                    }
+                }
+            );
+
+            MutableLiveData<List<WorkInfo>> liveData = new MutableLiveData<>();
+            WorkManager mockWm = mock(WorkManager.class);
+            when(mockWm.getWorkInfosByTagLiveData(id)).thenReturn(liveData);
+            Method observe = CapgoUpdater.class.getDeclaredMethod(
+                "observeWorkProgress",
+                Context.class,
+                String.class,
+                String.class,
+                boolean.class,
+                CapgoUpdater.BackgroundDownloadContext.class
+            );
+            observe.setAccessible(true);
+
+            Field futuresField = CapgoUpdater.class.getDeclaredField("downloadFutures");
+            futuresField.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            Map<String, CompletableFuture<BundleInfo>> futures = (Map<String, CompletableFuture<BundleInfo>>) futuresField.get(updater);
+            CompletableFuture<BundleInfo> done = new CompletableFuture<>();
+            futures.put(id, done);
+
+            try (
+                org.mockito.MockedStatic<WorkManager> wmStatic = org.mockito.Mockito.mockStatic(WorkManager.class);
+                org.mockito.MockedStatic<DownloadWorkerManager> dwmStatic = org.mockito.Mockito.mockStatic(DownloadWorkerManager.class)
+            ) {
+                wmStatic.when(() -> WorkManager.getInstance(any(Context.class))).thenReturn(mockWm);
+                observe.invoke(updater, appContext, id, "5.0.0", false, null);
+                org.robolectric.shadows.ShadowLooper.runUiThreadTasksIncludingDelayedTasks();
+
+                WorkInfo succeededInfo = mock(WorkInfo.class);
+                when(succeededInfo.getState()).thenReturn(WorkInfo.State.SUCCEEDED);
+                when(succeededInfo.getProgress()).thenReturn(Data.EMPTY);
+                when(succeededInfo.getOutputData()).thenReturn(workResult.getOutputData());
+                liveData.setValue(Collections.singletonList(succeededInfo));
+
+                BundleInfo finalized = done.get(5, TimeUnit.SECONDS);
+                assertEquals(BundleStatus.PENDING, finalized.getStatus());
+                assertNull("CapgoUpdater observer must clear manifest on SUCCEEDED", DataManager.getInstance().getManifest(id));
+            } finally {
+                updater.shutdown(false);
+            }
+        }
+    }
+
+    @Test
+    public void shutdownCancelsInFlightObservedDownloadAndMarksRecoverableError() throws Exception {
+        Context appContext = RuntimeEnvironment.getApplication();
+        File docs = temporary.newFolder("docs-shutdown-cancel");
+        CapgoUpdater updater = new CapgoUpdater(new Logger("test"));
+        updater.appContext = appContext;
+        updater.documentsDir = docs;
+        updater.prefs = appContext.getSharedPreferences("shutdown-cancel-prefs", Context.MODE_PRIVATE);
+        updater.prefs.edit().clear().commit();
+        updater.editor = updater.prefs.edit();
+
+        String id = "headls0001";
+        updater.saveBundleInfo(id, new BundleInfo(id, "3.0.0", BundleStatus.DOWNLOADING, new Date(), ""));
+        DataManager.getInstance().setManifest(id, new JSONArray("[{\"file_name\":\"index.html\"}]"));
+
+        MutableLiveData<List<WorkInfo>> liveData = new MutableLiveData<>();
+        WorkManager mockWm = mock(WorkManager.class);
+        when(mockWm.getWorkInfosByTagLiveData(id)).thenReturn(liveData);
+
+        Method observe = CapgoUpdater.class.getDeclaredMethod(
+            "observeWorkProgress",
+            Context.class,
+            String.class,
+            String.class,
+            boolean.class,
+            CapgoUpdater.BackgroundDownloadContext.class
+        );
+        observe.setAccessible(true);
+
+        try (
+            org.mockito.MockedStatic<WorkManager> wmStatic = org.mockito.Mockito.mockStatic(WorkManager.class);
+            org.mockito.MockedStatic<DownloadWorkerManager> dwmStatic = org.mockito.Mockito.mockStatic(DownloadWorkerManager.class)
+        ) {
+            wmStatic.when(() -> WorkManager.getInstance(any(Context.class))).thenReturn(mockWm);
+            observe.invoke(updater, appContext, id, "3.0.0", true, null);
+            org.robolectric.shadows.ShadowLooper.runUiThreadTasksIncludingDelayedTasks();
+
+            assertTrue(updater.hasPendingDownloadFinalizationForBundleId(id));
+            updater.shutdown(true);
+
+            dwmStatic.verify(() -> DownloadWorkerManager.cancelBundleDownload(appContext, id, "3.0.0"), times(1));
+            assertNull("shutdown() must clear manifest for abandoned download", DataManager.getInstance().getManifest(id));
+            assertFalse(updater.hasPendingDownloadFinalizationForBundleId(id));
+            assertEquals(BundleStatus.ERROR, updater.getBundleInfo(id).getStatus());
+            assertTrue(updater.isInterruptedDownloadBundle(id));
+        }
+    }
+
+    @Test
+    public void manualDownloadTimeoutCoordinatesWithFinalizationInBothRaceDirections() throws Exception {
+        Context appContext = RuntimeEnvironment.getApplication();
+        File docs = temporary.newFolder("docs-timeout-race");
+        CapgoUpdater updater = new CapgoUpdater(new Logger("test"));
+        updater.appContext = appContext;
+        updater.documentsDir = docs;
+        updater.prefs = appContext.getSharedPreferences("timeout-race-prefs", Context.MODE_PRIVATE);
+        updater.prefs.edit().clear().commit();
+        updater.editor = updater.prefs.edit();
+        updater.builtinMinimum = false;
+        updater.downloadFutureTimeoutMs = 80L;
+
+        // Race 1 (ZIP): Timeout expires BEFORE finishDownload commits -> ERROR preserved, finishDownload aborts publication
+        File zipFile = new File(docs, "late.zip");
+        writeSimpleZip(zipFile, "index.html", "late-zip");
+        String zipChecksum = CryptoCipher.calcChecksum(zipFile);
+
+        String timedOutId = "raceOut001";
+        updater.saveBundleInfo(timedOutId, new BundleInfo(timedOutId, "4.0.0", BundleStatus.DOWNLOADING, new Date(), ""));
+
+        Method awaitManual = CapgoUpdater.class.getDeclaredMethod(
+            "awaitManualDownload",
+            String.class,
+            String.class,
+            String.class,
+            String.class,
+            String.class,
+            String.class,
+            JSONArray.class
+        );
+        awaitManual.setAccessible(true);
+
+        Method finishMethod = CapgoUpdater.class.getDeclaredMethod(
+            "finishDownload",
+            String.class,
+            String.class,
+            String.class,
+            String.class,
+            String.class,
+            Boolean.class,
+            Boolean.class,
+            CapgoUpdater.BackgroundDownloadContext.class,
+            Class.forName("ee.forgr.capacitor_updater.CapgoUpdater$DownloadFinalization")
+        );
+        finishMethod.setAccessible(true);
+
+        Field finMapField = CapgoUpdater.class.getDeclaredField("downloadFinalizations");
+        finMapField.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        Map<File, Set<Object>> finMap = (Map<File, Set<Object>>) finMapField.get(null);
+
+        MutableLiveData<List<WorkInfo>> liveData1 = new MutableLiveData<>();
+        WorkManager mockWm = mock(WorkManager.class);
+        when(mockWm.getWorkInfosByTagLiveData(anyString())).thenReturn(liveData1);
+
+        try (
+            org.mockito.MockedStatic<WorkManager> wmStatic = org.mockito.Mockito.mockStatic(WorkManager.class);
+            org.mockito.MockedStatic<DownloadWorkerManager> dwmStatic = org.mockito.Mockito.mockStatic(DownloadWorkerManager.class)
+        ) {
+            wmStatic.when(() -> WorkManager.getInstance(any(Context.class))).thenReturn(mockWm);
+            AtomicReference<Object> capturedFinalization = new AtomicReference<>();
+            dwmStatic
+                .when(() ->
+                    DownloadWorkerManager.enqueueDownload(
+                        any(),
+                        any(),
+                        any(),
+                        any(),
+                        any(),
+                        any(),
+                        any(),
+                        any(),
+                        any(),
+                        anyBoolean(),
+                        anyBoolean(),
+                        any(),
+                        any(),
+                        anyBoolean(),
+                        any(),
+                        any(),
+                        any(),
+                        any(),
+                        any(),
+                        any(),
+                        any(),
+                        any()
+                    )
+                )
+                .thenAnswer((inv) -> {
+                    String bid = inv.getArgument(2);
+                    File bundleDir = new File(new File(docs, "versions"), bid).getCanonicalFile();
+                    Set<Object> set = finMap.get(bundleDir);
+                    if (set != null && !set.isEmpty()) {
+                        capturedFinalization.set(set.iterator().next());
+                    }
+                    return null;
+                });
+
+            InvocationTargetException timeoutEx = assertThrows(InvocationTargetException.class, () ->
+                awaitManual.invoke(updater, timedOutId, "https://example.com/late.zip", "late.zip", "4.0.0", "", zipChecksum, null)
+            );
+            assertTrue(timeoutEx.getCause().getMessage().contains("Timed out waiting for download"));
+            // Error persistence is deferred onto the I/O executor so the deadline-bound waiter never blocks on commit().
+            final long waitDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L);
+            while (updater.getBundleInfo(timedOutId).getStatus() != BundleStatus.ERROR && System.nanoTime() < waitDeadline) {
+                Thread.sleep(10L);
+            }
+            assertEquals(BundleStatus.ERROR, updater.getBundleInfo(timedOutId).getStatus());
+            assertNotNull(capturedFinalization.get());
+
+            // Now late finishDownload runs after timeout won: must abort without overwriting ERROR with PENDING
+            Boolean published = (Boolean) finishMethod.invoke(
+                updater,
+                timedOutId,
+                "late.zip",
+                "4.0.0",
+                "",
+                zipChecksum,
+                false,
+                false,
+                null,
+                capturedFinalization.get()
+            );
+            assertFalse("Late finalization after timeout must abort publication", published);
+            assertEquals(BundleStatus.ERROR, updater.getBundleInfo(timedOutId).getStatus());
+            assertFalse("Timed-out bundle directory must not be left published", new File(new File(docs, "versions"), timedOutId).exists());
+
+            // Race 2 (Manifest): finishDownload commits PENDING BEFORE timeout expires; controllable future records
+            // timed get(timeout, unit) calls and verifies timeout recovery reads committed PENDING with NO second timed wait.
+            CapgoUpdater spyUpdater = spy(updater);
+            spyUpdater.downloadFutureTimeoutMs = 0L;
+            String wonId = "raceWin002";
+            spyUpdater.saveBundleInfo(wonId, new BundleInfo(wonId, "4.1.0", BundleStatus.DOWNLOADING, new Date(), ""));
+            File manifestStaging = new File(docs, "capgo_manifest_racewin");
+            assertTrue(manifestStaging.mkdirs());
+            Files.writeString(new File(manifestStaging, "index.html").toPath(), "manifest-ok");
+
+            AtomicBoolean postTimeoutBranchRan = new AtomicBoolean(false);
+            AtomicInteger timedGetCalls = new AtomicInteger(0);
+            CompletableFuture<BundleInfo> controllableFuture = new CompletableFuture<BundleInfo>() {
+                @Override
+                public BundleInfo get(long timeout, TimeUnit unit) throws TimeoutException {
+                    timedGetCalls.incrementAndGet();
+                    throw new TimeoutException("simulated single-deadline expiry");
+                }
+            };
+            doReturn(controllableFuture).when(spyUpdater).newDownloadFuture();
+            org.mockito.Mockito.doAnswer((inv) -> {
+                postTimeoutBranchRan.set(true);
+                return inv.callRealMethod();
+            })
+                .when(spyUpdater)
+                .readCommittedBundleInfo(org.mockito.ArgumentMatchers.eq(wonId), any(), any(), anyBoolean());
+
+            dwmStatic
+                .when(() ->
+                    DownloadWorkerManager.enqueueDownload(
+                        any(),
+                        any(),
+                        org.mockito.ArgumentMatchers.eq(wonId),
+                        any(),
+                        any(),
+                        any(),
+                        any(),
+                        any(),
+                        any(),
+                        anyBoolean(),
+                        anyBoolean(),
+                        any(),
+                        any(),
+                        anyBoolean(),
+                        any(),
+                        any(),
+                        any(),
+                        any(),
+                        any(),
+                        any(),
+                        any(),
+                        any()
+                    )
+                )
+                .thenAnswer((inv) -> {
+                    File bundleDir = new File(new File(docs, "versions"), wonId).getCanonicalFile();
+                    Object fin = finMap.get(bundleDir).iterator().next();
+                    // Commit PENDING synchronously while leaving controllableFuture uncompleted so deadline expires.
+                    Boolean ok = (Boolean) finishMethod.invoke(
+                        spyUpdater,
+                        wonId,
+                        manifestStaging.getName(),
+                        "4.1.0",
+                        "",
+                        "",
+                        false,
+                        true,
+                        null,
+                        fin
+                    );
+                    assertTrue(ok);
+                    return null;
+                });
+
+            BundleInfo result = (BundleInfo) awaitManual.invoke(
+                spyUpdater,
+                wonId,
+                "https://example.com/update",
+                manifestStaging.getName(),
+                "4.1.0",
+                "",
+                "",
+                new JSONArray(
+                    "[{\"file_name\":\"index.html\",\"file_hash\":\"" +
+                        "a".repeat(64) +
+                        "\",\"download_url\":\"https://example.com/index.html\"}]"
+                )
+            );
+            assertTrue("Post-timeout finalizer-wins branch must have executed", postTimeoutBranchRan.get());
+            assertEquals("Timeout recovery must not make a second timed wait after deadline expiry", 1, timedGetCalls.get());
+            assertNotNull(result);
+            assertEquals(BundleStatus.PENDING, result.getStatus());
+            assertEquals(BundleStatus.PENDING, spyUpdater.getBundleInfo(wonId).getStatus());
+            dwmStatic.verify(
+                () -> DownloadWorkerManager.cancelBundleDownload(any(), org.mockito.ArgumentMatchers.eq(wonId), any()),
+                times(0)
+            );
+
+            // Restore real future factory for Race 3
+            org.mockito.Mockito.doCallRealMethod().when(spyUpdater).newDownloadFuture();
+
+            // Race 3 (Interrupt AFTER publication): InterruptedException must return committed PENDING bundle without overwriting it
+            String intWonId = "raceInt003";
+            spyUpdater.downloadFutureTimeoutMs = 5_000L;
+            spyUpdater.saveBundleInfo(intWonId, new BundleInfo(intWonId, "4.2.0", BundleStatus.DOWNLOADING, new Date(), ""));
+            File manifestStagingInt = new File(docs, "capgo_manifest_raceint");
+            assertTrue(manifestStagingInt.mkdirs());
+            Files.writeString(new File(manifestStagingInt, "index.html").toPath(), "manifest-int-ok");
+
+            dwmStatic
+                .when(() ->
+                    DownloadWorkerManager.enqueueDownload(
+                        any(),
+                        any(),
+                        org.mockito.ArgumentMatchers.eq(intWonId),
+                        any(),
+                        any(),
+                        any(),
+                        any(),
+                        any(),
+                        any(),
+                        anyBoolean(),
+                        anyBoolean(),
+                        any(),
+                        any(),
+                        anyBoolean(),
+                        any(),
+                        any(),
+                        any(),
+                        any(),
+                        any(),
+                        any(),
+                        any(),
+                        any()
+                    )
+                )
+                .thenAnswer((inv) -> {
+                    File bundleDir = new File(new File(docs, "versions"), intWonId).getCanonicalFile();
+                    Object fin = finMap.get(bundleDir).iterator().next();
+                    Boolean ok = (Boolean) finishMethod.invoke(
+                        spyUpdater,
+                        intWonId,
+                        manifestStagingInt.getName(),
+                        "4.2.0",
+                        "",
+                        "",
+                        false,
+                        true,
+                        null,
+                        fin
+                    );
+                    assertTrue(ok);
+                    Thread.currentThread().interrupt();
+                    return null;
+                });
+
+            try {
+                BundleInfo intResult = (BundleInfo) awaitManual.invoke(
+                    spyUpdater,
+                    intWonId,
+                    "https://example.com/update",
+                    manifestStagingInt.getName(),
+                    "4.2.0",
+                    "",
+                    "",
+                    new JSONArray(
+                        "[{\"file_name\":\"index.html\",\"file_hash\":\"" +
+                            "a".repeat(64) +
+                            "\",\"download_url\":\"https://example.com/index.html\"}]"
+                    )
+                );
+                assertNotNull(intResult);
+                assertEquals(BundleStatus.PENDING, intResult.getStatus());
+                assertEquals(BundleStatus.PENDING, spyUpdater.getBundleInfo(intWonId).getStatus());
+                assertTrue("Caller interrupt flag must be preserved", Thread.currentThread().isInterrupted());
+                dwmStatic.verify(
+                    () -> DownloadWorkerManager.cancelBundleDownload(any(), org.mockito.ArgumentMatchers.eq(intWonId), any()),
+                    times(0)
+                );
+            } finally {
+                Thread.interrupted();
+            }
+        } finally {
+            updater.shutdown(false);
+        }
+    }
+
+    @Test
+    public void shutdownAfterSucceededClaimsTerminalHandledDoesNotCancelFinalizationOrLeaveDownloading() throws Exception {
+        Context appContext = RuntimeEnvironment.getApplication();
+        File docs = temporary.newFolder("docs-shutdown-race");
+        CapgoUpdater updater = new CapgoUpdater(new Logger("test"));
+        updater.appContext = appContext;
+        updater.documentsDir = docs;
+        updater.prefs = appContext.getSharedPreferences("shutdown-race-prefs", Context.MODE_PRIVATE);
+        updater.prefs.edit().clear().commit();
+        updater.editor = updater.prefs.edit();
+
+        String id = "shrace0001";
+        updater.saveBundleInfo(id, new BundleInfo(id, "6.0.0", BundleStatus.DOWNLOADING, new Date(), ""));
+        File staging = new File(docs, "capgo_manifest_shrace01");
+        assertTrue(staging.mkdirs());
+        Files.writeString(new File(staging, "index.html").toPath(), "finished-content");
+
+        List<Runnable> queuedIoTasks = new ArrayList<>();
+        Field ioField = CapgoUpdater.class.getDeclaredField("io");
+        ioField.setAccessible(true);
+        ioField.set(
+            updater,
+            new java.util.concurrent.AbstractExecutorService() {
+                @Override
+                public void shutdown() {}
+
+                @Override
+                public List<Runnable> shutdownNow() {
+                    return Collections.emptyList();
+                }
+
+                @Override
+                public boolean isShutdown() {
+                    return false;
+                }
+
+                @Override
+                public boolean isTerminated() {
+                    return false;
+                }
+
+                @Override
+                public boolean awaitTermination(long timeout, TimeUnit unit) {
+                    return true;
+                }
+
+                @Override
+                public void execute(Runnable command) {
+                    queuedIoTasks.add(command);
+                }
+            }
+        );
+
+        MutableLiveData<List<WorkInfo>> liveData = new MutableLiveData<>();
+        WorkManager mockWm = mock(WorkManager.class);
+        when(mockWm.getWorkInfosByTagLiveData(id)).thenReturn(liveData);
+
+        Method observe = CapgoUpdater.class.getDeclaredMethod(
+            "observeWorkProgress",
+            Context.class,
+            String.class,
+            String.class,
+            boolean.class,
+            CapgoUpdater.BackgroundDownloadContext.class
+        );
+        observe.setAccessible(true);
+
+        Field teardownsField = CapgoUpdater.class.getDeclaredField("activeObserverTeardowns");
+        teardownsField.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        Set<Runnable> teardowns = (Set<Runnable>) teardownsField.get(updater);
+
+        try (
+            org.mockito.MockedStatic<WorkManager> wmStatic = org.mockito.Mockito.mockStatic(WorkManager.class);
+            org.mockito.MockedStatic<DownloadWorkerManager> dwmStatic = org.mockito.Mockito.mockStatic(DownloadWorkerManager.class)
+        ) {
+            wmStatic.when(() -> WorkManager.getInstance(any(Context.class))).thenReturn(mockWm);
+            observe.invoke(updater, appContext, id, "6.0.0", false, null);
+            org.robolectric.shadows.ShadowLooper.runUiThreadTasksIncludingDelayedTasks();
+
+            // Capture teardown snapshot as if shutdown() copied activeObserverTeardowns right before SUCCEEDED ran
+            List<Runnable> snapshot = new ArrayList<>(teardowns);
+            assertEquals(1, snapshot.size());
+
+            // SUCCEEDED observer wins terminalHandled and enqueues dispatchDownloadFinalization on io
+            WorkInfo succeeded = mock(WorkInfo.class);
+            when(succeeded.getState()).thenReturn(WorkInfo.State.SUCCEEDED);
+            when(succeeded.getProgress()).thenReturn(Data.EMPTY);
+            when(succeeded.getOutputData()).thenReturn(
+                new Data.Builder()
+                    .putString(DownloadService.FILEDEST, staging.getName())
+                    .putString(DownloadService.VERSION, "6.0.0")
+                    .putString(DownloadService.SESSIONKEY, "")
+                    .putString(DownloadService.CHECKSUM, "")
+                    .putBoolean(DownloadService.IS_MANIFEST, true)
+                    .build()
+            );
+            liveData.setValue(Collections.singletonList(succeeded));
+            assertEquals(1, queuedIoTasks.size());
+
+            // Now teardown runs concurrently before io executes the queued finalization
+            snapshot.get(0).run();
+
+            // Execute queued finalization: must still publish PENDING rather than being cancelled while leaving DOWNLOADING
+            queuedIoTasks.remove(0).run();
+            assertEquals(BundleStatus.PENDING, updater.getBundleInfo(id).getStatus());
+            assertTrue(new File(new File(new File(docs, "versions"), id), "index.html").isFile());
+        } finally {
+            updater.shutdown(false);
+        }
+    }
+
+    @Test
+    public void finishDownloadNotificationFailureAfterPublicationDoesNotDeleteBundleDir() throws Exception {
+        File docs = temporary.newFolder("docs-post-pub");
+        CapgoUpdater updater = spy(new CapgoUpdater(new Logger("test")));
+        updater.documentsDir = docs;
+        updater.prefs = RuntimeEnvironment.getApplication().getSharedPreferences("post-pub-prefs", Context.MODE_PRIVATE);
+        updater.prefs.edit().clear().commit();
+        updater.editor = updater.prefs.edit();
+        updater.CAP_SERVER_PATH = "serverBasePath";
+
+        // setNext = true: even when both notifyDownload(100) and notifyListeners("updateAvailable") throw,
+        // bundleDir must stay intact, PENDING must be preserved, and setNext must still queue & notify nextBundleReady.
+        String id = "postpub001";
+        updater.saveBundleInfo(id, new BundleInfo(id, "7.0.0", BundleStatus.DOWNLOADING, new Date(), ""));
+        File zipFile = new File(docs, "postpub.zip");
+        writeSimpleZip(zipFile, "index.html", "published-bundle");
+        String checksum = CryptoCipher.calcChecksum(zipFile);
+
+        doThrow(new RuntimeException("progress boom"))
+            .when(updater)
+            .notifyDownload(org.mockito.ArgumentMatchers.eq(id), org.mockito.ArgumentMatchers.eq(100));
+        doThrow(new RuntimeException("listener boom"))
+            .when(updater)
+            .notifyListeners(org.mockito.ArgumentMatchers.eq("updateAvailable"), org.mockito.ArgumentMatchers.anyMap());
+
+        assertTrue(
+            "Notification failure after publication must not roll back or fail finishDownload",
+            updater.finishDownload(id, "postpub.zip", "7.0.0", "", checksum, true, false)
+        );
+        assertEquals(BundleStatus.PENDING, updater.getBundleInfo(id).getStatus());
+        assertTrue(
+            "Published bundleDir must remain intact after post-publication notification failure",
+            new File(new File(new File(docs, "versions"), id), "index.html").isFile()
+        );
+        assertFalse("Downloaded archive should still be cleaned up", zipFile.exists());
+        BundleInfo queuedNext = updater.getNextBundle();
+        assertNotNull("setNext must still queue the bundle even when notifications throw", queuedNext);
+        assertEquals(id, queuedNext.getId());
+        verify(updater, times(1)).nextBundleReady(any(BundleInfo.class));
+
+        // Also verify directUpdate = true settlement still runs when notifications throw
+        String directId = "postpub002";
+        updater.directUpdate = true;
+        updater.saveBundleInfo(directId, new BundleInfo(directId, "7.1.0", BundleStatus.DOWNLOADING, new Date(), ""));
+        File directZip = new File(docs, "postpub-direct.zip");
+        writeSimpleZip(directZip, "index.html", "published-direct-bundle");
+        String directChecksum = CryptoCipher.calcChecksum(directZip);
+        doThrow(new RuntimeException("progress boom"))
+            .when(updater)
+            .notifyDownload(org.mockito.ArgumentMatchers.eq(directId), org.mockito.ArgumentMatchers.eq(100));
+
+        assertTrue(updater.finishDownload(directId, "postpub-direct.zip", "7.1.0", "", directChecksum, true, false));
+        assertEquals(BundleStatus.PENDING, updater.getBundleInfo(directId).getStatus());
+        assertTrue(new File(new File(new File(docs, "versions"), directId), "index.html").isFile());
+        verify(updater, times(1)).directUpdateFinish(any(BundleInfo.class));
+        updater.shutdown(false);
+    }
+
+    @Test
+    public void verifyCiphertextChecksumAbortsPromptlyWhenStoppedDuringHashing() throws Exception {
+        File dir = temporary.newFolder("cipher-hash-stop");
+        File file = new File(dir, "blob.enc");
+        byte[] data = new byte[3 * CryptoCipher.checksumBufferBytes()];
+        Arrays.fill(data, (byte) 0x5a);
+        Files.write(file.toPath(), data);
+        String expectedHash = CryptoCipher.calcChecksum(file);
+
+        // Normal verification passes when not stopped
+        CryptoCipher.verifyCiphertextChecksum(file, expectedHash, () -> false);
+
+        // Read-counting stream flips stop right after the first chunk and asserts remaining chunks are never read
+        AtomicInteger readChunks = new AtomicInteger(0);
+        AtomicBoolean stopped = new AtomicBoolean(false);
+        InputStream countingStream = new InputStream() {
+            private final int totalChunks = 4;
+
+            @Override
+            public int read() {
+                byte[] one = new byte[1];
+                int n = read(one, 0, 1);
+                return n == -1 ? -1 : one[0] & 0xff;
+            }
+
+            @Override
+            public int read(byte[] b, int off, int len) {
+                int chunk = readChunks.incrementAndGet();
+                if (chunk > totalChunks) {
+                    return -1;
+                }
+                int count = Math.min(len, 64 * 1024);
+                Arrays.fill(b, off, off + count, (byte) 0x5a);
+                if (chunk == 1) {
+                    stopped.set(true);
+                }
+                return count;
+            }
+        };
+        IOException streamStopErr = assertThrows(IOException.class, () -> CryptoCipher.calcChecksumOrThrow(countingStream, stopped::get));
+        assertEquals("download_stopped", streamStopErr.getMessage());
+        assertEquals("Hashing must abort immediately after first chunk without reading remaining chunks", 1, readChunks.get());
+
+        // verifyCiphertextChecksum also propagates download_stopped mid-hash on a multi-chunk file
+        AtomicInteger fileChecks = new AtomicInteger();
+        IOException stopErr = assertThrows(IOException.class, () ->
+            CryptoCipher.verifyCiphertextChecksum(file, expectedHash, () -> fileChecks.incrementAndGet() >= 3)
+        );
+        assertEquals("download_stopped", stopErr.getMessage());
+
+        // Mismatch still fails with CIPHERTEXT_CHECKSUM_MISMATCH
+        IOException mismatch = assertThrows(IOException.class, () ->
+            CryptoCipher.verifyCiphertextChecksum(file, "0".repeat(64), () -> false)
+        );
+        assertEquals(CryptoCipher.CIPHERTEXT_CHECKSUM_MISMATCH, mismatch.getMessage());
+    }
+
+    @Test
+    public void copyStreamUncheckedAbortsOnStopAndDeletesTempFile() throws Exception {
+        File dir = temporary.newFolder("copy-unchecked-stop");
+        File dest = new File(dir, "index.html");
+
+        // Flip stop right before replaceFile (after stream EOF)
+        AtomicBoolean stopped = new AtomicBoolean(false);
+        InputStream stream = new InputStream() {
+            private boolean sent = false;
+
+            @Override
+            public int read() {
+                if (!sent) {
+                    sent = true;
+                    return 'a';
+                }
+                stopped.set(true);
+                return -1;
+            }
+
+            @Override
+            public int read(byte[] b, int off, int len) {
+                if (!sent) {
+                    sent = true;
+                    b[off] = 'a';
+                    return 1;
+                }
+                stopped.set(true);
+                return -1;
+            }
+        };
+
+        IOException err = assertThrows(IOException.class, () -> DownloadService.copyStreamUnchecked(stream, dest, stopped::get));
+        assertEquals("download_stopped", err.getMessage());
+        assertFalse("Stopped copy must not publish dest", dest.exists());
+        String[] leftovers = dir.list();
+        assertNotNull(leftovers);
+        assertEquals("Temp files must be cleaned up on stop", 0, leftovers.length);
+    }
+
+    @Test
+    public void interruptedManifestWaitWithActiveTaskPastGraceTimeoutPreservesStaging() throws Exception {
+        DownloadService.setHttpsOnly(false);
+        DownloadService.setLogger(new Logger("test"));
+        File docs = temporary.newFolder("docs-stuck-task");
+        String id = "stuck00001";
+        String dest = "capgo_manifest_stuck00001";
+        File stagingDir = new File(docs, dest);
+
+        CountDownLatch taskEntered = new CountDownLatch(1);
+        CountDownLatch releaseStuckTask = new CountDownLatch(1);
+        android.content.res.AssetManager mockAssets = mock(android.content.res.AssetManager.class);
+        when(mockAssets.open(DownloadService.BUILTIN_HASHES_ASSET)).thenThrow(new IOException("no hashes"));
+        when(mockAssets.open("public/index.html")).thenReturn(
+            new InputStream() {
+                @Override
+                public int read() {
+                    return read(new byte[1], 0, 1);
+                }
+
+                @Override
+                public int read(byte[] b, int off, int len) {
+                    taskEntered.countDown();
+                    // Simulate a task that remains active past the shutdown grace period until the test releases it.
+                    while (releaseStuckTask.getCount() > 0) {
+                        try {
+                            releaseStuckTask.await();
+                        } catch (InterruptedException ignored) {
+                            // Deliberately ignore interrupt to simulate an uninterruptible blocking call
+                        }
+                    }
+                    return -1;
+                }
+            }
+        );
+
+        Context baseContext = RuntimeEnvironment.getApplication();
+        Context wrappedContext = spy(baseContext);
+        when(wrappedContext.getAssets()).thenReturn(mockAssets);
+        when(wrappedContext.getApplicationContext()).thenReturn(wrappedContext);
+
+        JSONArray manifest = new JSONArray(
+            "[{\"file_name\":\"index.html\",\"file_hash\":\"" + "a".repeat(64) + "\",\"download_url\":\"http://127.0.0.1:1/index.html\"}]"
+        );
+        DataManager.getInstance().setManifest(id, manifest);
+
+        WorkerParameters params = mock(WorkerParameters.class);
+        when(params.getId()).thenReturn(UUID.randomUUID());
+        when(params.getProgressUpdater()).thenReturn(mock(androidx.work.ProgressUpdater.class));
+        when(params.getInputData()).thenReturn(
+            new Data.Builder()
+                .putString(DownloadService.ID, id)
+                .putString(DownloadService.DOCDIR, docs.getAbsolutePath())
+                .putString(DownloadService.FILEDEST, dest)
+                .putString(DownloadService.VERSION, "8.0.0")
+                .putString(DownloadService.SESSIONKEY, "")
+                .putString(DownloadService.CHECKSUM, "")
+                .putString(DownloadService.PUBLIC_KEY, "")
+                .putBoolean(DownloadService.IS_MANIFEST, true)
+                .putBoolean(DownloadService.HTTP3, false)
+                .build()
+        );
+
+        DownloadService worker = new DownloadService(wrappedContext, params);
+        worker.manifestShutdownGraceTimeoutMs = 50L;
+
+        AtomicReference<androidx.work.ListenableWorker.Result> workResultRef = new AtomicReference<>();
+        CountDownLatch workerDone = new CountDownLatch(1);
+        Thread workerThread = new Thread(() -> {
+            try {
+                workResultRef.set(worker.doWork());
+            } finally {
+                workerDone.countDown();
+            }
+        });
+        try {
+            workerThread.start();
+            assertTrue("Manifest worker task must enter blocking read", taskEntered.await(5, TimeUnit.SECONDS));
+
+            // Interrupt workerThread while blocked in future.get() and while task stays active past 50ms grace timeout
+            workerThread.interrupt();
+            assertTrue("doWork() must return once shutdown grace timeout elapses", workerDone.await(5, TimeUnit.SECONDS));
+            assertNotNull(workResultRef.get());
+            assertEquals(androidx.work.ListenableWorker.Result.Failure.class, workResultRef.get().getClass());
+            assertTrue(
+                "Failure output must carry INCOMPLETE_DRAIN flag so observer defers staging cleanup",
+                workResultRef.get().getOutputData().getBoolean(DownloadService.INCOMPLETE_DRAIN, false)
+            );
+            assertTrue(
+                "Staging folder must NOT be deleted while a worker task is still active past shutdown timeout",
+                stagingDir.isDirectory()
+            );
+
+            // Simulate FAILED observer marking the bundle ERROR, then running the launch orphan sweep
+            // while the blocked manifest task is still active: the sweep must preserve staging.
+            CapgoUpdater updater = new CapgoUpdater(new Logger("test"));
+            updater.documentsDir = docs;
+            updater.prefs = baseContext.getSharedPreferences("incomplete-drain-sweep-" + id, Context.MODE_PRIVATE);
+            updater.prefs.edit().clear().commit();
+            updater.editor = updater.prefs.edit();
+            updater.saveBundleInfo(id, new BundleInfo(id, "8.0.0", BundleStatus.ERROR, new Date(), ""));
+            updater.prefs
+                .edit()
+                .putString(id + CapgoUpdater.MANIFEST_DEST_SUFFIX, dest)
+                .commit();
+            try {
+                assertTrue(
+                    "Draining manifest dest must be tracked as active before blocked task exits",
+                    DownloadService.hasActiveManifestStagingDest(dest)
+                );
+                updater.cleanupOrphanedManifestStagingFolders(null);
+                assertTrue(
+                    "Orphan sweep must preserve staging folder while blocked manifest task is still active even if bundle is ERROR",
+                    stagingDir.isDirectory()
+                );
+
+                // Unblock the stuck task and wait for its executor to terminate; a subsequent sweep must clean staging.
+                releaseStuckTask.countDown();
+                final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (DownloadService.hasActiveManifestStagingDest(dest) && System.nanoTime() < deadline) {
+                    Thread.sleep(10L);
+                }
+                assertFalse(
+                    "Draining manifest dest must clear once blocked task exits",
+                    DownloadService.hasActiveManifestStagingDest(dest)
+                );
+                updater.cleanupOrphanedManifestStagingFolders(null);
+                assertFalse("Orphan sweep must delete staging folder after blocked manifest task exits", stagingDir.exists());
+            } finally {
+                updater.shutdown(false);
+            }
+        } finally {
+            releaseStuckTask.countDown();
+            workerThread.join(5_000);
+        }
+    }
+
+    @Test
+    public void downloadAndVerifyEnforcesSizeLimitDuringRawTransferAndResumedTransfer() throws Exception {
+        DownloadService.setHttpsOnly(false);
+        DownloadService.setLogger(new Logger("test"));
+        Context context = RuntimeEnvironment.getApplication();
+        WorkerParameters params = mock(WorkerParameters.class);
+        when(params.getInputData()).thenReturn(
+            new Data.Builder().putString(DownloadService.ID, "rawCap0001").putString(DownloadService.VERSION, "1.0.0").build()
+        );
+        DownloadService service = new DownloadService(context, params);
+
+        File targetDir = temporary.newFolder("manifest-rawcap");
+        File cacheFolder = new File(context.getCacheDir(), "capgo_downloads");
+        Method downloadOnce = DownloadService.class.getDeclaredMethod(
+            "downloadAndVerifyOnce",
+            String.class,
+            File.class,
+            File.class,
+            String.class,
+            String.class,
+            CryptoCipher.DecryptionSession.class,
+            boolean.class,
+            String.class,
+            Semaphore.class,
+            long.class
+        );
+        downloadOnce.setAccessible(true);
+
+        // 1. Chunked transfer (no Content-Length) exceeding maxUncompressedBytes aborts during raw transfer & deletes partial
+        File target1 = new File(targetDir, "chunked.js");
+        String hash1 = "1".repeat(64);
+        File partial1 = DownloadService.manifestPartialFile(cacheFolder, "rawCap0001", hash1, "chunked.js");
+        try (
+            TestHttpServer server = new TestHttpServer((requestLine, headers, out) -> {
+                String hdr = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                out.write(hdr.getBytes(StandardCharsets.US_ASCII));
+                String chunk = "40\r\n" + "A".repeat(64) + "\r\n";
+                out.write(chunk.getBytes(StandardCharsets.US_ASCII));
+                out.write(chunk.getBytes(StandardCharsets.US_ASCII));
+                out.write("0\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+            })
+        ) {
+            InvocationTargetException ex = assertThrows(InvocationTargetException.class, () ->
+                downloadOnce.invoke(
+                    service,
+                    server.url(),
+                    target1,
+                    null,
+                    hash1,
+                    null,
+                    new CryptoCipher.DecryptionSession("", ""),
+                    false,
+                    "chunked.js",
+                    null,
+                    80L
+                )
+            );
+            assertTrue(ex.getCause().getMessage().contains("exceeds maximum uncompressed size"));
+        }
+        assertFalse("Oversized chunked partial must be discarded immediately", partial1.exists());
+        assertFalse(target1.exists());
+
+        // 2. Valid resumed 206 transfer where existing + new bytes exceeds maxUncompressedBytes aborts & deletes partial
+        File target2 = new File(targetDir, "resumed.js");
+        String hash2 = "2".repeat(64);
+        File partial2 = DownloadService.manifestPartialFile(cacheFolder, "rawCap0001", hash2, "resumed.js");
+        assertTrue(cacheFolder.exists() || cacheFolder.mkdirs());
+        Files.write(partial2.toPath(), new byte[50]);
+        try (
+            TestHttpServer server = new TestHttpServer((requestLine, headers, out) -> {
+                String hdr =
+                    "HTTP/1.1 206 Partial Content\r\n" +
+                    "Content-Range: bytes 50-99/100\r\n" +
+                    "Content-Length: 50\r\n" +
+                    "Connection: close\r\n\r\n";
+                out.write(hdr.getBytes(StandardCharsets.US_ASCII));
+                out.write(new byte[50]);
+            })
+        ) {
+            InvocationTargetException ex = assertThrows(InvocationTargetException.class, () ->
+                downloadOnce.invoke(
+                    service,
+                    server.url(),
+                    target2,
+                    null,
+                    hash2,
+                    null,
+                    new CryptoCipher.DecryptionSession("", ""),
+                    false,
+                    "resumed.js",
+                    null,
+                    80L
+                )
+            );
+            assertTrue(ex.getCause().getMessage().contains("exceeds maximum uncompressed size"));
+        }
+        assertFalse("Oversized resumed partial must be discarded immediately", partial2.exists());
+        assertFalse(target2.exists());
+
+        // 3. Encrypted file whose ciphertext wire size (32B due to AES padding) exceeds plaintext cap (20B)
+        // while plaintext (16B) <= cap must succeed because wire-byte accounting is kept separate from decoded bytes.
+        KeyPairGenerator kpg = KeyPairGenerator.getInstance("RSA");
+        kpg.initialize(2048);
+        KeyPair kp = kpg.generateKeyPair();
+        String pem = toPkcs1Pem((RSAPublicKey) kp.getPublic());
+        byte[] aesKeyBytes = new byte[16];
+        Arrays.fill(aesKeyBytes, (byte) 0x33);
+        byte[] iv = new byte[16];
+        Arrays.fill(iv, (byte) 0x11);
+        Cipher aes = Cipher.getInstance("AES/CBC/PKCS5Padding");
+        aes.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(aesKeyBytes, "AES"), new IvParameterSpec(iv));
+        byte[] plaintext = "0123456789abcdef".getBytes(StandardCharsets.UTF_8); // 16 bytes -> 32 bytes ciphertext
+        byte[] ciphertext = aes.doFinal(plaintext);
+        assertEquals(32, ciphertext.length);
+        Cipher rsa = Cipher.getInstance("RSA/ECB/PKCS1Padding");
+        rsa.init(Cipher.ENCRYPT_MODE, (PrivateKey) kp.getPrivate());
+        String sessionKey = Base64.getEncoder().encodeToString(iv) + ":" + Base64.getEncoder().encodeToString(rsa.doFinal(aesKeyBytes));
+        String plainHash = CryptoCipher.calcChecksum(new ByteArrayInputStream(plaintext));
+        String cipherHash = CryptoCipher.calcChecksum(new ByteArrayInputStream(ciphertext));
+        File target3 = new File(targetDir, "secret.js");
+        try (
+            TestHttpServer server = new TestHttpServer((requestLine, headers, out) -> {
+                String hdr = "HTTP/1.1 200 OK\r\nContent-Length: " + ciphertext.length + "\r\nConnection: close\r\n\r\n";
+                out.write(hdr.getBytes(StandardCharsets.US_ASCII));
+                out.write(ciphertext);
+            })
+        ) {
+            downloadOnce.invoke(
+                service,
+                server.url(),
+                target3,
+                null,
+                plainHash,
+                cipherHash,
+                new CryptoCipher.DecryptionSession(pem, sessionKey, kp.getPublic()),
+                false,
+                "secret.js",
+                null,
+                20L
+            );
+        }
+        assertTrue(target3.isFile());
+        assertArrayEquals(plaintext, Files.readAllBytes(target3.toPath()));
+
+        // 4. Encrypted, non-Brotli transfer exceeding AES block-padded wire cap (32B for 20B plaintext cap)
+        // must be rejected during raw transfer (both fresh and resumed) and discard partial immediately.
+        assertEquals(32L, DownloadService.maxManifestTransferBytes(false, true, 20L));
+        assertEquals(20L, DownloadService.maxManifestTransferBytes(false, false, 20L));
+        assertEquals(-1L, DownloadService.maxManifestTransferBytes(true, true, 20L));
+
+        byte[] oversizedCipher = new byte[48];
+        Arrays.fill(oversizedCipher, (byte) 0x77);
+        String overHash = "4".repeat(64);
+        File target4 = new File(targetDir, "oversized-secret.js");
+        File partial4 = DownloadService.manifestPartialFile(cacheFolder, "rawCap0001", overHash, "oversized-secret.js");
+        try (
+            TestHttpServer server = new TestHttpServer((requestLine, headers, out) -> {
+                String hdr = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                out.write(hdr.getBytes(StandardCharsets.US_ASCII));
+                out.write("30\r\n".getBytes(StandardCharsets.US_ASCII));
+                out.write(oversizedCipher);
+                out.write("\r\n0\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+            })
+        ) {
+            InvocationTargetException ex = assertThrows(InvocationTargetException.class, () ->
+                downloadOnce.invoke(
+                    service,
+                    server.url(),
+                    target4,
+                    null,
+                    overHash,
+                    CryptoCipher.calcChecksum(new ByteArrayInputStream(oversizedCipher)),
+                    new CryptoCipher.DecryptionSession(pem, sessionKey, kp.getPublic()),
+                    false,
+                    "oversized-secret.js",
+                    null,
+                    20L
+                )
+            );
+            assertTrue(ex.getCause().getMessage().contains("exceeds maximum uncompressed size"));
+        }
+        assertFalse("Oversized encrypted non-Brotli partial must be discarded immediately", partial4.exists());
+        assertFalse(target4.exists());
+
+        // 5. Resumed 206 encrypted non-Brotli transfer where existing (24B) + new (24B) > 32B wire cap aborts & deletes partial
+        String overResHash = "5".repeat(64);
+        File target5 = new File(targetDir, "oversized-resumed-secret.js");
+        File partial5 = DownloadService.manifestPartialFile(cacheFolder, "rawCap0001", overResHash, "oversized-resumed-secret.js");
+        Files.write(partial5.toPath(), new byte[24]);
+        try (
+            TestHttpServer server = new TestHttpServer((requestLine, headers, out) -> {
+                String hdr =
+                    "HTTP/1.1 206 Partial Content\r\n" +
+                    "Content-Range: bytes 24-47/48\r\n" +
+                    "Content-Length: 24\r\n" +
+                    "Connection: close\r\n\r\n";
+                out.write(hdr.getBytes(StandardCharsets.US_ASCII));
+                out.write(new byte[24]);
+            })
+        ) {
+            InvocationTargetException ex = assertThrows(InvocationTargetException.class, () ->
+                downloadOnce.invoke(
+                    service,
+                    server.url(),
+                    target5,
+                    null,
+                    overResHash,
+                    "6".repeat(64),
+                    new CryptoCipher.DecryptionSession(pem, sessionKey, kp.getPublic()),
+                    false,
+                    "oversized-resumed-secret.js",
+                    null,
+                    20L
+                )
+            );
+            assertTrue(ex.getCause().getMessage().contains("exceeds maximum uncompressed size"));
+        }
+        assertFalse("Oversized resumed encrypted partial must be discarded immediately", partial5.exists());
+        assertFalse(target5.exists());
+    }
+
+    @Test
+    public void linkOrCopyImmutableFileRejectsOversizedSourceBeforeHardLinking() throws Exception {
+        File dir = temporary.newFolder("link-size-cap");
+        File source = new File(dir, "large.bin");
+        File dest = new File(dir, "dest.bin");
+        Files.write(source.toPath(), new byte[128]);
+
+        IOException err = assertThrows(IOException.class, () -> DownloadService.linkOrCopyImmutableFile(source, dest, 64L, null));
+        assertTrue(err.getMessage().contains("exceeds maximum uncompressed size"));
+        assertFalse("Oversized cache source must not be linked or copied", dest.exists());
+    }
+
+    @Test
+    public void readCommittedBundleInfoReturnsNullForDeletedOrNonCommittedBundles() {
+        CapgoUpdater updater = new CapgoUpdater(new Logger("test"));
+        updater.prefs = RuntimeEnvironment.getApplication().getSharedPreferences("read-committed-prefs", Context.MODE_PRIVATE);
+        updater.prefs.edit().clear().commit();
+        updater.editor = updater.prefs.edit();
+
+        // Deleted / absent bundle must return null (getBundleInfo alone would synthesize PENDING!)
+        assertNull(updater.readCommittedBundleInfo("absent0001"));
+
+        // DOWNLOADING / ERROR / DELETING / DELETED must return null
+        updater.saveBundleInfo("dl00000001", new BundleInfo("dl00000001", "1.0.0", BundleStatus.DOWNLOADING, new Date(), ""));
+        assertNull(updater.readCommittedBundleInfo("dl00000001"));
+
+        updater.saveBundleInfo("err0000001", new BundleInfo("err0000001", "1.0.0", BundleStatus.ERROR, new Date(), ""));
+        assertNull(updater.readCommittedBundleInfo("err0000001"));
+
+        updater.saveBundleInfo("delg000001", new BundleInfo("delg000001", "1.0.0", BundleStatus.DELETING, new Date(), ""));
+        assertNull(updater.readCommittedBundleInfo("delg000001"));
+
+        updater.saveBundleInfo("deld000001", new BundleInfo("deld000001", "1.0.0", BundleStatus.DELETED, new Date(), ""));
+        assertNull(updater.readCommittedBundleInfo("deld000001"));
+
+        // PENDING and SUCCESS return the committed bundle
+        updater.saveBundleInfo("pend000001", new BundleInfo("pend000001", "1.0.0", BundleStatus.PENDING, new Date(), ""));
+        BundleInfo pending = updater.readCommittedBundleInfo("pend000001");
+        assertNotNull(pending);
+        assertEquals(BundleStatus.PENDING, pending.getStatus());
+
+        updater.saveBundleInfo("ok00000001", new BundleInfo("ok00000001", "1.0.1", BundleStatus.SUCCESS, new Date(), ""));
+        BundleInfo success = updater.readCommittedBundleInfo("ok00000001");
+        assertNotNull(success);
+        assertEquals(BundleStatus.SUCCESS, success.getStatus());
+        updater.shutdown(false);
+    }
+
+    @Test
+    public void unzipCleansPartialExtractionDirectoryOnRuntimeException() throws Exception {
+        File docs = temporary.newFolder("docs-unzip-runtime");
+        File zipFile = new File(docs, "two-entries.zip");
+        try (ZipOutputStream zos = new ZipOutputStream(new FileOutputStream(zipFile))) {
+            zos.putNextEntry(new ZipEntry("a.txt"));
+            zos.write("first".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+            zos.putNextEntry(new ZipEntry("b.txt"));
+            zos.write("second".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+        }
+
+        AtomicInteger progressCalls = new AtomicInteger();
+        CapgoUpdater updater = new CapgoUpdater(new Logger("test")) {
+            @Override
+            void notifyDownload(final String id, final int percent) {
+                if (progressCalls.incrementAndGet() >= 2) {
+                    throw new RuntimeException("progress callback exploded after entry write");
+                }
+            }
+        };
+        updater.documentsDir = docs;
+
+        File targetDir = new File(docs, "capgo_unzip_rtfail");
+        assertThrows(RuntimeException.class, () -> updater.unzip("rt1", zipFile, "capgo_unzip_rtfail"));
+        assertFalse("Partial extraction directory must be deleted when unzip throws RuntimeException", targetDir.exists());
+        updater.shutdown(false);
+    }
+
+    @Test
+    public void finishDownloadMetadataCommitFailureAbortsPublicationAndCleansBundleDir() throws Exception {
+        File docs = temporary.newFolder("docs-meta-fail");
+        File zipFile = new File(docs, "meta.zip");
+        writeSimpleZip(zipFile, "index.html", "meta-content");
+        String checksum = CryptoCipher.calcChecksum(zipFile);
+
+        SharedPreferences prefs = mock(SharedPreferences.class);
+        SharedPreferences.Editor failingEditor = mock(SharedPreferences.Editor.class);
+        when(failingEditor.putString(anyString(), anyString())).thenReturn(failingEditor);
+        when(failingEditor.remove(anyString())).thenReturn(failingEditor);
+        when(failingEditor.commit()).thenReturn(false);
+        when(prefs.edit()).thenReturn(failingEditor);
+        when(prefs.contains(anyString())).thenReturn(true);
+        when(prefs.getString(anyString(), anyString())).thenAnswer((inv) -> inv.getArgument(1));
+        when(prefs.getString("metafail01_info", "")).thenReturn(
+            new BundleInfo("metafail01", "1.0.0", BundleStatus.DOWNLOADING, new Date(), "").toString()
+        );
+
+        CapgoUpdater updater = new CapgoUpdater(new Logger("test"));
+        updater.documentsDir = docs;
+        updater.prefs = prefs;
+        updater.editor = failingEditor;
+
+        Field decisionsField = CapgoUpdater.class.getDeclaredField("downloadTerminalDecisions");
+        decisionsField.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        Map<String, AtomicReference<CapgoUpdater.DownloadTerminalDecision>> decisions = (Map<
+            String,
+            AtomicReference<CapgoUpdater.DownloadTerminalDecision>
+        >) decisionsField.get(updater);
+        AtomicReference<CapgoUpdater.DownloadTerminalDecision> decision = new AtomicReference<>(
+            CapgoUpdater.DownloadTerminalDecision.IN_PROGRESS
+        );
+        decisions.put("metafail01", decision);
+
+        Method register = CapgoUpdater.class.getDeclaredMethod("registerDownloadFinalization", String.class, boolean.class);
+        register.setAccessible(true);
+        Object finalization = register.invoke(updater, "metafail01", false);
+
+        Method finishMethod = CapgoUpdater.class.getDeclaredMethod(
+            "finishDownload",
+            String.class,
+            String.class,
+            String.class,
+            String.class,
+            String.class,
+            Boolean.class,
+            Boolean.class,
+            CapgoUpdater.BackgroundDownloadContext.class,
+            finalization.getClass()
+        );
+        finishMethod.setAccessible(true);
+
+        Boolean ok = (Boolean) finishMethod.invoke(
+            updater,
+            "metafail01",
+            "meta.zip",
+            "1.0.0",
+            "",
+            checksum,
+            false,
+            false,
+            null,
+            finalization
+        );
+        assertFalse("finishDownload must return false when metadata commit fails", ok);
+        assertEquals(
+            "terminalDecision must not become FINALIZED when saveBundleInfo commit fails",
+            CapgoUpdater.DownloadTerminalDecision.IN_PROGRESS,
+            decision.get()
+        );
+        assertFalse("bundleDir must be cleaned up when metadata commit fails", new File(new File(docs, "versions"), "metafail01").exists());
+        updater.shutdown(false);
+    }
+
+    @Test
+    public void manualDownloadFallbackDoesNotReturnUncommittedPendingOnFailedCommitDuringTimeoutOrInterrupt() throws Exception {
+        for (final boolean interruptCase : new boolean[] { false, true }) {
+            final String suffix = interruptCase ? "interrupt" : "timeout";
+            final String id = "pubrace" + (interruptCase ? "02" : "01");
+            final File docs = temporary.newFolder("docs-pub-race-" + suffix);
+            final File zipFile = new File(docs, "race.zip");
+            writeSimpleZip(zipFile, "index.html", "race-content-" + suffix);
+            final String checksum = CryptoCipher.calcChecksum(zipFile);
+
+            // Simulate AOSP SharedPreferencesImpl behavior: commit() updates in-memory reads before returning false.
+            final java.util.concurrent.ConcurrentHashMap<String, String> backingMap = new java.util.concurrent.ConcurrentHashMap<>();
+            backingMap.put(id + "_info", new BundleInfo(id, "1.0.0", BundleStatus.DOWNLOADING, new Date(), "").toString());
+            final CountDownLatch commitEntered = new CountDownLatch(1);
+            final CountDownLatch releaseCommit = new CountDownLatch(1);
+
+            final SharedPreferences prefs = mock(SharedPreferences.class);
+            when(prefs.contains(anyString())).thenAnswer((inv) -> backingMap.containsKey(inv.getArgument(0)));
+            when(prefs.getString(anyString(), anyString())).thenAnswer((inv) -> {
+                final String val = backingMap.get(inv.getArgument(0));
+                return val != null ? val : inv.getArgument(1);
+            });
+            when(prefs.edit()).thenAnswer((inv) -> {
+                final java.util.Map<String, String> pendingWrites = new java.util.HashMap<>();
+                final java.util.Set<String> pendingRemovals = new java.util.HashSet<>();
+                final SharedPreferences.Editor ed = mock(SharedPreferences.Editor.class);
+                when(ed.putString(anyString(), anyString())).thenAnswer((putInv) -> {
+                    final String k = putInv.getArgument(0);
+                    final String v = putInv.getArgument(1);
+                    pendingWrites.put(k, v);
+                    pendingRemovals.remove(k);
+                    return ed;
+                });
+                when(ed.remove(anyString())).thenAnswer((rmInv) -> {
+                    final String k = rmInv.getArgument(0);
+                    pendingRemovals.add(k);
+                    pendingWrites.remove(k);
+                    return ed;
+                });
+                when(ed.commit()).thenAnswer((cInv) -> {
+                    for (final String k : pendingRemovals) {
+                        backingMap.remove(k);
+                    }
+                    backingMap.putAll(pendingWrites);
+                    if (pendingWrites.containsKey(id + "_info")) {
+                        commitEntered.countDown();
+                        // Stay blocked until explicit releaseCommit (released in outer finally) so a timer cannot race.
+                        releaseCommit.await();
+                        return false;
+                    }
+                    return true;
+                });
+                return ed;
+            });
+
+            final CapgoUpdater updater = new CapgoUpdater(new Logger("test"));
+            updater.documentsDir = docs;
+            updater.prefs = prefs;
+            updater.editor = prefs.edit();
+
+            final Field decisionsField = CapgoUpdater.class.getDeclaredField("downloadTerminalDecisions");
+            decisionsField.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            final Map<String, AtomicReference<CapgoUpdater.DownloadTerminalDecision>> decisions = (Map<
+                String,
+                AtomicReference<CapgoUpdater.DownloadTerminalDecision>
+            >) decisionsField.get(updater);
+            final AtomicReference<CapgoUpdater.DownloadTerminalDecision> decision = new AtomicReference<>(
+                CapgoUpdater.DownloadTerminalDecision.IN_PROGRESS
+            );
+            decisions.put(id, decision);
+
+            final Method register = CapgoUpdater.class.getDeclaredMethod("registerDownloadFinalization", String.class, boolean.class);
+            register.setAccessible(true);
+            final Object finalization = register.invoke(updater, id, false);
+
+            final Method finishMethod = CapgoUpdater.class.getDeclaredMethod(
+                "finishDownload",
+                String.class,
+                String.class,
+                String.class,
+                String.class,
+                String.class,
+                Boolean.class,
+                Boolean.class,
+                CapgoUpdater.BackgroundDownloadContext.class,
+                finalization.getClass()
+            );
+            finishMethod.setAccessible(true);
+
+            final AtomicReference<Boolean> finishOk = new AtomicReference<>();
+            final Thread publisherThread = new Thread(() -> {
+                try {
+                    finishOk.set(
+                        (Boolean) finishMethod.invoke(updater, id, "race.zip", "1.0.0", "", checksum, false, false, null, finalization)
+                    );
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            });
+
+            final CompletableFuture<BundleInfo> pendingFuture = new CompletableFuture<>();
+            final AtomicReference<BundleInfo> fallbackResult = new AtomicReference<>();
+            final AtomicReference<Throwable> fallbackError = new AtomicReference<>();
+            final CountDownLatch fallbackStarted = new CountDownLatch(1);
+            final Thread waiterThread = new Thread(() -> {
+                fallbackStarted.countDown();
+                try {
+                    if (interruptCase) {
+                        fallbackResult.set(
+                            updater.resolveFinalizedBundleOnInterrupt(id, pendingFuture, decision, new InterruptedException("interrupted"))
+                        );
+                    } else {
+                        fallbackResult.set(
+                            updater.resolveFinalizedBundleWithinDeadline(
+                                id,
+                                pendingFuture,
+                                System.nanoTime() - 1L,
+                                decision,
+                                new java.util.concurrent.TimeoutException("timed out")
+                            )
+                        );
+                    }
+                } catch (Throwable t) {
+                    fallbackError.set(t);
+                }
+            });
+
+            try {
+                publisherThread.start();
+                assertTrue("finishDownload must reach SharedPreferences.commit()", commitEntered.await(5, TimeUnit.SECONDS));
+                // Verify in-memory prefs ALREADY expose PENDING while state is PUBLISHING before commit() returns false.
+                assertEquals(CapgoUpdater.DownloadTerminalDecision.PUBLISHING, decision.get());
+                assertEquals(BundleStatus.PENDING, updater.getBundleInfo(id).getStatus());
+
+                waiterThread.start();
+                assertTrue(fallbackStarted.await(5, TimeUnit.SECONDS));
+                // Waiter MUST finish promptly while finishDownload() is still stalled inside commit() holding deleteLock,
+                // proving neither timeout nor interruption blocks on deleteLock past the deadline.
+                waiterThread.join(2_000);
+                assertFalse("Fallback must not block on deleteLock while commit() is stalled (" + suffix + ")", waiterThread.isAlive());
+                assertNull("Fallback must NOT return uncommitted PENDING bundle (" + suffix + ")", fallbackResult.get());
+                assertTrue(
+                    "Fallback must throw IOException when commit has not finalized (" + suffix + "), got: " + fallbackError.get(),
+                    fallbackError.get() instanceof IOException
+                );
+
+                // Now let commit() fail and verify finishDownload() aborts publication and cleans bundleDir.
+                releaseCommit.countDown();
+                publisherThread.join(5_000);
+
+                assertEquals(Boolean.FALSE, finishOk.get());
+                assertFalse(
+                    "bundleDir must be deleted after aborted publication (" + suffix + ")",
+                    new File(new File(docs, "versions"), id).exists()
+                );
+                assertEquals(
+                    "Failed publication must not leave an in-memory PENDING row with no bundle files (" + suffix + ")",
+                    BundleStatus.ERROR,
+                    updater.getBundleInfo(id).getStatus()
+                );
+            } finally {
+                releaseCommit.countDown();
+                publisherThread.join(5_000);
+                waiterThread.join(5_000);
+                updater.shutdown(false);
+            }
+        }
+    }
+
+    @Test
+    public void finalizedFallbackRespectsDeadlineAndInterruptionWhenAnotherThreadHoldsDeleteLock() throws Exception {
+        Context appContext = RuntimeEnvironment.getApplication();
+        File docs = temporary.newFolder("docs-finalized-lock-contention");
+        CapgoUpdater updater = new CapgoUpdater(new Logger("test"));
+        updater.appContext = appContext;
+        updater.documentsDir = docs;
+        updater.prefs = appContext.getSharedPreferences("finalized-lock-contention-prefs", Context.MODE_PRIVATE);
+        updater.prefs.edit().clear().commit();
+        updater.editor = updater.prefs.edit();
+        final String id = "finlock001";
+        updater.saveBundleInfo(id, new BundleInfo(id, "1.0.0", BundleStatus.PENDING, new Date(), "abc"));
+
+        final AtomicReference<CapgoUpdater.DownloadTerminalDecision> finalized = new AtomicReference<>(
+            CapgoUpdater.DownloadTerminalDecision.FINALIZED
+        );
+        final CompletableFuture<BundleInfo> incompleteFuture = new CompletableFuture<>();
+        final CountDownLatch lockAcquired = new CountDownLatch(1);
+        final CountDownLatch releaseLock = new CountDownLatch(1);
+        final Thread lockHolder = new Thread(() -> {
+            CapgoUpdater.deleteLock.lock();
+            try {
+                lockAcquired.countDown();
+                releaseLock.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            } finally {
+                CapgoUpdater.deleteLock.unlock();
+            }
+        });
+
+        try {
+            lockHolder.start();
+            assertTrue("Contending thread must acquire deleteLock", lockAcquired.await(5, TimeUnit.SECONDS));
+
+            // 1. Timeout fallback with expired deadline must not block on deleteLock.
+            final AtomicReference<Throwable> timeoutErr = new AtomicReference<>();
+            final Thread timeoutWaiter = new Thread(() -> {
+                try {
+                    updater.resolveFinalizedBundleWithinDeadline(
+                        id,
+                        incompleteFuture,
+                        System.nanoTime() - 1L,
+                        finalized,
+                        new java.util.concurrent.TimeoutException("timed out")
+                    );
+                } catch (Throwable t) {
+                    timeoutErr.set(t);
+                }
+            });
+            timeoutWaiter.start();
+            timeoutWaiter.join(2_000);
+            assertFalse("Timeout fallback must not block on contended deleteLock", timeoutWaiter.isAlive());
+            assertTrue("Timeout fallback must throw IOException", timeoutErr.get() instanceof IOException);
+
+            // 2. Timeout fallback with short remaining deadline must stop at deadline instead of blocking indefinitely.
+            final AtomicReference<Throwable> boundedErr = new AtomicReference<>();
+            final Thread boundedWaiter = new Thread(() -> {
+                try {
+                    updater.resolveFinalizedBundleWithinDeadline(
+                        id,
+                        incompleteFuture,
+                        System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(40L),
+                        finalized,
+                        new java.util.concurrent.TimeoutException("timed out")
+                    );
+                } catch (Throwable t) {
+                    boundedErr.set(t);
+                }
+            });
+            boundedWaiter.start();
+            boundedWaiter.join(2_000);
+            assertFalse("Bounded timeout fallback must stop at deadline on contended deleteLock", boundedWaiter.isAlive());
+            assertTrue("Bounded timeout fallback must throw IOException", boundedErr.get() instanceof IOException);
+
+            // 3. Interrupt fallback must return immediately without blocking on contended deleteLock.
+            final AtomicReference<Throwable> interruptErr = new AtomicReference<>();
+            final Thread interruptWaiter = new Thread(() -> {
+                try {
+                    updater.resolveFinalizedBundleOnInterrupt(id, incompleteFuture, finalized, new InterruptedException("interrupted"));
+                } catch (Throwable t) {
+                    interruptErr.set(t);
+                }
+            });
+            interruptWaiter.start();
+            interruptWaiter.join(2_000);
+            assertFalse("Interrupt fallback must not block on contended deleteLock", interruptWaiter.isAlive());
+            assertTrue("Interrupt fallback must throw IOException", interruptErr.get() instanceof IOException);
+
+            // 4. Once deleteLock is released, FINALIZED fallback returns the committed PENDING bundle,
+            // and after deletion returns null (throwing IOException).
+            releaseLock.countDown();
+            lockHolder.join(5_000);
+            final BundleInfo committed = updater.resolveFinalizedBundleWithinDeadline(
+                id,
+                incompleteFuture,
+                System.nanoTime() - 1L,
+                finalized,
+                new java.util.concurrent.TimeoutException("timed out")
+            );
+            assertNotNull("Uncontended FINALIZED fallback must return committed bundle", committed);
+            assertEquals(BundleStatus.PENDING, committed.getStatus());
+
+            updater.saveBundleInfo(id, null);
+            assertThrows(IOException.class, () ->
+                updater.resolveFinalizedBundleOnInterrupt(id, incompleteFuture, finalized, new InterruptedException("interrupted"))
+            );
+
+            // 5. Even when downloadFuture already completed with the published bundle, deletion must prevent
+            // both interrupt and timeout fallbacks (even with remaining deadline) from returning the deleted bundle ID.
+            final CompletableFuture<BundleInfo> completedFuture = CompletableFuture.completedFuture(committed);
+            assertThrows(IOException.class, () ->
+                updater.resolveFinalizedBundleOnInterrupt(id, completedFuture, finalized, new InterruptedException("interrupted"))
+            );
+            assertThrows(IOException.class, () ->
+                updater.resolveFinalizedBundleWithinDeadline(
+                    id,
+                    completedFuture,
+                    System.nanoTime() + TimeUnit.SECONDS.toNanos(1L),
+                    finalized,
+                    new java.util.concurrent.TimeoutException("timed out")
+                )
+            );
+
+            // 6. markDownloadErrorUnlessDeleted must not block the waiter when deleteLock is contended past deadline / on interrupt.
+            final String errId = "errlock001";
+            updater.saveBundleInfo(errId, new BundleInfo(errId, "1.0.0", BundleStatus.DOWNLOADING, new Date(), ""));
+            final CountDownLatch errLockHeld = new CountDownLatch(1);
+            final CountDownLatch errLockRelease = new CountDownLatch(1);
+            final Thread errLockHolder = new Thread(() -> {
+                CapgoUpdater.deleteLock.lock();
+                try {
+                    errLockHeld.countDown();
+                    errLockRelease.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                } finally {
+                    CapgoUpdater.deleteLock.unlock();
+                }
+            });
+            try {
+                errLockHolder.start();
+                assertTrue(errLockHeld.await(5, TimeUnit.SECONDS));
+                final Thread nonBlockingMarker = new Thread(() ->
+                    updater.markDownloadErrorUnlessDeleted(errId, "1.0.0", System.nanoTime() - 1L, false)
+                );
+                nonBlockingMarker.start();
+                nonBlockingMarker.join(2_000);
+                assertFalse(
+                    "markDownloadErrorUnlessDeleted must not block past deadline on contended deleteLock",
+                    nonBlockingMarker.isAlive()
+                );
+            } finally {
+                errLockRelease.countDown();
+                errLockHolder.join(5_000);
+            }
+
+            // 7. Even when deleteLock is uncontended, a deadline-bound caller must defer SharedPreferences.commit()
+            // off the waiter thread so stalled disk I/O cannot hold the caller past its deadline.
+            final CountDownLatch stalledCommitEntered = new CountDownLatch(1);
+            final CountDownLatch stalledCommitRelease = new CountDownLatch(1);
+            final SharedPreferences stallingPrefs = mock(SharedPreferences.class);
+            when(stallingPrefs.contains(anyString())).thenReturn(true);
+            when(stallingPrefs.getString(anyString(), anyString())).thenAnswer((inv) ->
+                new BundleInfo("stall00001", "1.0.0", BundleStatus.DOWNLOADING, new Date(), "").toString()
+            );
+            when(stallingPrefs.edit()).thenAnswer((inv) -> {
+                final SharedPreferences.Editor ed = mock(SharedPreferences.Editor.class);
+                when(ed.putString(anyString(), anyString())).thenReturn(ed);
+                when(ed.remove(anyString())).thenReturn(ed);
+                when(ed.commit()).thenAnswer((cInv) -> {
+                    stalledCommitEntered.countDown();
+                    stalledCommitRelease.await(10, TimeUnit.SECONDS);
+                    return true;
+                });
+                return ed;
+            });
+            final CapgoUpdater stallingUpdater = new CapgoUpdater(new Logger("test"));
+            stallingUpdater.appContext = appContext;
+            stallingUpdater.documentsDir = docs;
+            stallingUpdater.prefs = stallingPrefs;
+            stallingUpdater.editor = stallingPrefs.edit();
+            try {
+                final Thread deadlineCaller = new Thread(() ->
+                    stallingUpdater.markDownloadErrorUnlessDeleted("stall00001", "1.0.0", System.nanoTime() - 1L, false)
+                );
+                deadlineCaller.start();
+                deadlineCaller.join(2_000);
+                assertFalse(
+                    "Deadline-bound markDownloadErrorUnlessDeleted must defer commit() even when deleteLock is free",
+                    deadlineCaller.isAlive()
+                );
+                assertTrue(
+                    "Deferred persistence task must run commit() on background I/O executor",
+                    stalledCommitEntered.await(5, TimeUnit.SECONDS)
+                );
+            } finally {
+                stalledCommitRelease.countDown();
+                stallingUpdater.shutdown(false);
+            }
+
+            // 8. Unpublished failed-publication PENDING row is replaced with ERROR when allowOverwriteUnpublishedPending=true,
+            // while a published PENDING row stays protected when allowOverwriteUnpublishedPending=false and DELETED stays protected always.
+            final String pubPendingId = "pubpend001";
+            updater.saveBundleInfo(pubPendingId, new BundleInfo(pubPendingId, "1.0.0", BundleStatus.PENDING, new Date(), "abc"));
+            updater.markDownloadErrorUnlessDeleted(pubPendingId, "1.0.0", false);
+            assertEquals(BundleStatus.PENDING, updater.getBundleInfo(pubPendingId).getStatus());
+            updater.markDownloadErrorUnlessDeleted(pubPendingId, "1.0.0", true);
+            assertEquals(BundleStatus.ERROR, updater.getBundleInfo(pubPendingId).getStatus());
+
+            final String deletedId = "pubdel0001";
+            updater.saveBundleInfo(deletedId, new BundleInfo(deletedId, "1.0.0", BundleStatus.DELETED, new Date(), ""));
+            updater.markDownloadErrorUnlessDeleted(deletedId, "1.0.0", true);
+            assertEquals(BundleStatus.DELETED, updater.getBundleInfo(deletedId).getStatus());
+        } finally {
+            releaseLock.countDown();
+            lockHolder.join(5_000);
+            updater.shutdown(false);
+        }
+    }
+
+    @Test
+    public void failedSetNextBundleCommitRecordsInstallDispatchFailureWhilePreservingBundle() throws Exception {
+        File docs = temporary.newFolder("docs-setnext-fail");
+        File zipFile = new File(docs, "setnext.zip");
+        writeSimpleZip(zipFile, "index.html", "setnext-content");
+        String checksum = CryptoCipher.calcChecksum(zipFile);
+
+        CapgoUpdater updater = spy(new CapgoUpdater(new Logger("test")));
+        updater.documentsDir = docs;
+        updater.prefs = RuntimeEnvironment.getApplication().getSharedPreferences("setnext-fail-prefs", Context.MODE_PRIVATE);
+        updater.prefs.edit().clear().commit();
+        updater.editor = updater.prefs.edit();
+        updater.directUpdate = false;
+        updater.saveBundleInfo("snfail0001", new BundleInfo("snfail0001", "1.0.0", BundleStatus.DOWNLOADING, new Date(), ""));
+        doReturn(false).when(updater).setNextBundle("snfail0001");
+
+        Method register = CapgoUpdater.class.getDeclaredMethod("registerDownloadFinalization", String.class, boolean.class);
+        register.setAccessible(true);
+        Object finalization = register.invoke(updater, "snfail0001", false);
+
+        Method finishMethod = CapgoUpdater.class.getDeclaredMethod(
+            "finishDownload",
+            String.class,
+            String.class,
+            String.class,
+            String.class,
+            String.class,
+            Boolean.class,
+            Boolean.class,
+            CapgoUpdater.BackgroundDownloadContext.class,
+            finalization.getClass()
+        );
+        finishMethod.setAccessible(true);
+
+        Boolean ok = (Boolean) finishMethod.invoke(
+            updater,
+            "snfail0001",
+            "setnext.zip",
+            "1.0.0",
+            "",
+            checksum,
+            true,
+            false,
+            null,
+            finalization
+        );
+        assertTrue("Published bundle remains successful even when setNextBundle commit fails", ok);
+        Field failedField = finalization.getClass().getDeclaredField("installDispatchFailed");
+        failedField.setAccessible(true);
+        assertTrue("installDispatchFailed must be true when setNextBundle returns false", failedField.getBoolean(finalization));
+        assertTrue("Published bundleDir must be preserved", new File(new File(docs, "versions"), "snfail0001").isDirectory());
+        assertEquals(BundleStatus.PENDING, updater.getBundleInfo("snfail0001").getStatus());
+        updater.shutdown(false);
+    }
+
+    @Test
+    public void unreportedFallbackFailureThrowsPlainIoExceptionWhileReportedFailureThrowsReportedException() throws Exception {
+        Context appContext = RuntimeEnvironment.getApplication();
+        File docs = temporary.newFolder("docs-report-flag");
+        CapgoUpdater updater = spy(new CapgoUpdater(new Logger("test")));
+        updater.appContext = appContext;
+        updater.documentsDir = docs;
+        updater.prefs = appContext.getSharedPreferences("report-flag-prefs", Context.MODE_PRIVATE);
+        updater.prefs.edit().clear().commit();
+        updater.editor = updater.prefs.edit();
+        updater.builtinMinimum = false;
+
+        Field ioField = CapgoUpdater.class.getDeclaredField("io");
+        ioField.setAccessible(true);
+        ioField.set(
+            updater,
+            new java.util.concurrent.AbstractExecutorService() {
+                @Override
+                public void shutdown() {}
+
+                @Override
+                public List<Runnable> shutdownNow() {
+                    return Collections.emptyList();
+                }
+
+                @Override
+                public boolean isShutdown() {
+                    return false;
+                }
+
+                @Override
+                public boolean isTerminated() {
+                    return false;
+                }
+
+                @Override
+                public boolean awaitTermination(long timeout, TimeUnit unit) {
+                    return true;
+                }
+
+                @Override
+                public void execute(Runnable command) {
+                    command.run();
+                }
+            }
+        );
+
+        Method awaitManual = CapgoUpdater.class.getDeclaredMethod(
+            "awaitManualDownload",
+            String.class,
+            String.class,
+            String.class,
+            String.class,
+            String.class,
+            String.class,
+            JSONArray.class
+        );
+        awaitManual.setAccessible(true);
+
+        try (
+            org.mockito.MockedStatic<WorkManager> wmStatic = org.mockito.Mockito.mockStatic(WorkManager.class);
+            org.mockito.MockedStatic<DownloadWorkerManager> dwmStatic = org.mockito.Mockito.mockStatic(DownloadWorkerManager.class)
+        ) {
+            WorkManager mockWm = mock(WorkManager.class);
+            wmStatic.when(() -> WorkManager.getInstance(any(Context.class))).thenReturn(mockWm);
+
+            // Case 1: Cleanup throws BEFORE observer emits downloadFailed -> caller gets plain IOException (NOT ReportedDownloadFailureException)
+            // Bound downloadFuture.get() to a short test deadline so missing observer settlement fails promptly instead of waiting 10 minutes.
+            org.mockito.Mockito.doAnswer((inv) ->
+                new CompletableFuture<BundleInfo>() {
+                    @Override
+                    public BundleInfo get(long timeout, TimeUnit unit)
+                        throws InterruptedException, java.util.concurrent.ExecutionException, java.util.concurrent.TimeoutException
+                    {
+                        return super.get(Math.min(unit.toMillis(timeout), 2_000L), TimeUnit.MILLISECONDS);
+                    }
+                }
+            )
+                .when(updater)
+                .newDownloadFuture();
+            String idUnreported = "unrep00001";
+            updater.saveBundleInfo(idUnreported, new BundleInfo(idUnreported, "9.0.0", BundleStatus.DOWNLOADING, new Date(), ""));
+            doThrow(new RuntimeException("cleanup threw before reporting"))
+                .when(updater)
+                .cleanupManifestStagingAfterDownloadFailed(idUnreported, "dest1", true);
+
+            MutableLiveData<List<WorkInfo>> live1 = new MutableLiveData<>();
+            when(mockWm.getWorkInfosByTagLiveData(idUnreported)).thenReturn(live1);
+            dwmStatic
+                .when(() ->
+                    DownloadWorkerManager.enqueueDownload(
+                        any(),
+                        any(),
+                        org.mockito.ArgumentMatchers.eq(idUnreported),
+                        any(),
+                        any(),
+                        any(),
+                        any(),
+                        any(),
+                        any(),
+                        anyBoolean(),
+                        anyBoolean(),
+                        any(),
+                        any(),
+                        anyBoolean(),
+                        any(),
+                        any(),
+                        any(),
+                        any(),
+                        any(),
+                        any(),
+                        any(),
+                        any()
+                    )
+                )
+                .thenAnswer((inv) -> {
+                    org.robolectric.shadows.ShadowLooper.runUiThreadTasksIncludingDelayedTasks();
+                    WorkInfo failed = mock(WorkInfo.class);
+                    when(failed.getState()).thenReturn(WorkInfo.State.FAILED);
+                    when(failed.getProgress()).thenReturn(Data.EMPTY);
+                    when(failed.getOutputData()).thenReturn(
+                        new Data.Builder()
+                            .putString(DownloadService.ERROR, "worker_err")
+                            .putString(DownloadService.VERSION, "9.0.0")
+                            .putString(DownloadService.FILEDEST, "dest1")
+                            .putBoolean(DownloadService.IS_MANIFEST, true)
+                            .build()
+                    );
+                    live1.setValue(Collections.singletonList(failed));
+                    return null;
+                });
+
+            InvocationTargetException ex1 = assertThrows(InvocationTargetException.class, () ->
+                awaitManual.invoke(
+                    updater,
+                    idUnreported,
+                    "https://example.com/update",
+                    "dest1",
+                    "9.0.0",
+                    "",
+                    "",
+                    new JSONArray(
+                        "[{\"file_name\":\"index.html\",\"file_hash\":\"" +
+                            "a".repeat(64) +
+                            "\",\"download_url\":\"https://example.com/index.html\"}]"
+                    )
+                )
+            );
+            assertTrue(ex1.getCause() instanceof IOException);
+            assertFalse(
+                "Unreported fallback failure must NOT throw ReportedDownloadFailureException",
+                ex1.getCause() instanceof CapgoUpdater.ReportedDownloadFailureException
+            );
+            assertFalse(
+                "Unreported fallback failure must be settled by the FAILED observer, not a timeout",
+                ex1.getCause().getCause() instanceof java.util.concurrent.TimeoutException
+            );
+            assertEquals("Download failed with status: error", ex1.getCause().getMessage());
+
+            // Case 2: Normal FAILED observer emits downloadFailed -> caller gets ReportedDownloadFailureException
+            String idReported = "rep0000002";
+            updater.saveBundleInfo(idReported, new BundleInfo(idReported, "9.1.0", BundleStatus.DOWNLOADING, new Date(), ""));
+            MutableLiveData<List<WorkInfo>> live2 = new MutableLiveData<>();
+            when(mockWm.getWorkInfosByTagLiveData(idReported)).thenReturn(live2);
+            dwmStatic
+                .when(() ->
+                    DownloadWorkerManager.enqueueDownload(
+                        any(),
+                        any(),
+                        org.mockito.ArgumentMatchers.eq(idReported),
+                        any(),
+                        any(),
+                        any(),
+                        any(),
+                        any(),
+                        any(),
+                        anyBoolean(),
+                        anyBoolean(),
+                        any(),
+                        any(),
+                        anyBoolean(),
+                        any(),
+                        any(),
+                        any(),
+                        any(),
+                        any(),
+                        any(),
+                        any(),
+                        any()
+                    )
+                )
+                .thenAnswer((inv) -> {
+                    org.robolectric.shadows.ShadowLooper.runUiThreadTasksIncludingDelayedTasks();
+                    WorkInfo failed = mock(WorkInfo.class);
+                    when(failed.getState()).thenReturn(WorkInfo.State.FAILED);
+                    when(failed.getProgress()).thenReturn(Data.EMPTY);
+                    when(failed.getOutputData()).thenReturn(
+                        new Data.Builder()
+                            .putString(DownloadService.ERROR, "worker_err")
+                            .putString(DownloadService.VERSION, "9.1.0")
+                            .putString(DownloadService.FILEDEST, "dest2")
+                            .putBoolean(DownloadService.IS_MANIFEST, true)
+                            .build()
+                    );
+                    live2.setValue(Collections.singletonList(failed));
+                    return null;
+                });
+
+            InvocationTargetException ex2 = assertThrows(InvocationTargetException.class, () ->
+                awaitManual.invoke(
+                    updater,
+                    idReported,
+                    "https://example.com/update",
+                    "dest2",
+                    "9.1.0",
+                    "",
+                    "",
+                    new JSONArray(
+                        "[{\"file_name\":\"index.html\",\"file_hash\":\"" +
+                            "a".repeat(64) +
+                            "\",\"download_url\":\"https://example.com/index.html\"}]"
+                    )
+                )
+            );
+            assertTrue(
+                "Reported observer failure must throw ReportedDownloadFailureException to suppress duplicates",
+                ex2.getCause() instanceof CapgoUpdater.ReportedDownloadFailureException
+            );
+        } finally {
+            updater.shutdown(false);
+        }
+    }
+
+    @Test
+    public void installDispatchFailureAfterPublicationPreservesBundleAndReleasesLaunchReadiness() throws Exception {
+        Context appContext = RuntimeEnvironment.getApplication();
+        File docs = temporary.newFolder("docs-dispatch-fail");
+        CapgoUpdater updater = spy(new CapgoUpdater(new Logger("test")));
+        updater.appContext = appContext;
+        updater.documentsDir = docs;
+        updater.prefs = appContext.getSharedPreferences("dispatch-fail-prefs", Context.MODE_PRIVATE);
+        updater.prefs.edit().clear().commit();
+        updater.editor = updater.prefs.edit();
+        updater.CAP_SERVER_PATH = "serverBasePath";
+
+        Field ioField = CapgoUpdater.class.getDeclaredField("io");
+        ioField.setAccessible(true);
+        ioField.set(
+            updater,
+            new java.util.concurrent.AbstractExecutorService() {
+                @Override
+                public void shutdown() {}
+
+                @Override
+                public List<Runnable> shutdownNow() {
+                    return Collections.emptyList();
+                }
+
+                @Override
+                public boolean isShutdown() {
+                    return false;
+                }
+
+                @Override
+                public boolean isTerminated() {
+                    return false;
+                }
+
+                @Override
+                public boolean awaitTermination(long timeout, TimeUnit unit) {
+                    return true;
+                }
+
+                @Override
+                public void execute(Runnable command) {
+                    command.run();
+                }
+            }
+        );
+
+        String id = "dispFail01";
+        updater.saveBundleInfo(id, new BundleInfo(id, "10.0.0", BundleStatus.DOWNLOADING, new Date(), ""));
+        File zipFile = new File(docs, "disp.zip");
+        writeSimpleZip(zipFile, "index.html", "dispatch-bundle");
+        String checksum = CryptoCipher.calcChecksum(zipFile);
+
+        CapgoUpdater.BackgroundDownloadContext bgCtx = new CapgoUpdater.BackgroundDownloadContext(1L, true);
+        doThrow(new RuntimeException("install thread failed"))
+            .when(updater)
+            .directUpdateFinish(any(BundleInfo.class), org.mockito.ArgumentMatchers.eq(bgCtx));
+
+        MutableLiveData<List<WorkInfo>> liveData = new MutableLiveData<>();
+        WorkManager mockWm = mock(WorkManager.class);
+        when(mockWm.getWorkInfosByTagLiveData(id)).thenReturn(liveData);
+
+        Method observe = CapgoUpdater.class.getDeclaredMethod(
+            "observeWorkProgress",
+            Context.class,
+            String.class,
+            String.class,
+            boolean.class,
+            CapgoUpdater.BackgroundDownloadContext.class
+        );
+        observe.setAccessible(true);
+
+        try (
+            org.mockito.MockedStatic<WorkManager> wmStatic = org.mockito.Mockito.mockStatic(WorkManager.class);
+            org.mockito.MockedStatic<DownloadWorkerManager> dwmStatic = org.mockito.Mockito.mockStatic(DownloadWorkerManager.class)
+        ) {
+            wmStatic.when(() -> WorkManager.getInstance(any(Context.class))).thenReturn(mockWm);
+            observe.invoke(updater, appContext, id, "10.0.0", true, bgCtx);
+            org.robolectric.shadows.ShadowLooper.runUiThreadTasksIncludingDelayedTasks();
+
+            WorkInfo succeeded = mock(WorkInfo.class);
+            when(succeeded.getState()).thenReturn(WorkInfo.State.SUCCEEDED);
+            when(succeeded.getProgress()).thenReturn(Data.EMPTY);
+            when(succeeded.getOutputData()).thenReturn(
+                new Data.Builder()
+                    .putString(DownloadService.FILEDEST, "disp.zip")
+                    .putString(DownloadService.VERSION, "10.0.0")
+                    .putString(DownloadService.SESSIONKEY, "")
+                    .putString(DownloadService.CHECKSUM, checksum)
+                    .putBoolean(DownloadService.IS_MANIFEST, false)
+                    .build()
+            );
+            liveData.setValue(Collections.singletonList(succeeded));
+
+            // Published bundle stays intact and PENDING
+            assertEquals(BundleStatus.PENDING, updater.getBundleInfo(id).getStatus());
+            assertTrue(new File(new File(new File(docs, "versions"), id), "index.html").isFile());
+            // Launch readiness was released on the current bundle because install dispatch failed
+            verify(updater, times(1)).backgroundDownloadSettled(
+                org.mockito.ArgumentMatchers.eq(updater.getCurrentBundle()),
+                anyString(),
+                org.mockito.ArgumentMatchers.eq(bgCtx)
+            );
+            verify(updater, times(1)).sendStats("install_dispatch_fail", "10.0.0");
+        } finally {
+            updater.shutdown(false);
+        }
+    }
+
+    @Test
+    public void backgroundPostPublicationExceptionPreservesPublishedPendingBundle() throws Exception {
+        Context appContext = RuntimeEnvironment.getApplication();
+        File docs = temporary.newFolder("docs-bg-post-pub");
+        File zipFile = new File(docs, "bgpost.zip");
+        writeSimpleZip(zipFile, "index.html", "bg-post-pub-content");
+        String checksum = CryptoCipher.calcChecksum(zipFile);
+
+        CapgoUpdater updater = spy(new CapgoUpdater(new Logger("test")));
+        updater.appContext = appContext;
+        updater.documentsDir = docs;
+        updater.prefs = appContext.getSharedPreferences("bg-post-pub-prefs", Context.MODE_PRIVATE);
+        updater.prefs.edit().clear().commit();
+        updater.editor = updater.prefs.edit();
+        updater.directUpdate = false;
+
+        Field ioField = CapgoUpdater.class.getDeclaredField("io");
+        ioField.setAccessible(true);
+        ioField.set(
+            updater,
+            new java.util.concurrent.AbstractExecutorService() {
+                @Override
+                public void shutdown() {}
+
+                @Override
+                public List<Runnable> shutdownNow() {
+                    return Collections.emptyList();
+                }
+
+                @Override
+                public boolean isShutdown() {
+                    return false;
+                }
+
+                @Override
+                public boolean isTerminated() {
+                    return false;
+                }
+
+                @Override
+                public boolean awaitTermination(long timeout, TimeUnit unit) {
+                    return true;
+                }
+
+                @Override
+                public void execute(Runnable command) {
+                    command.run();
+                }
+            }
+        );
+
+        final String id = "bgpost0001";
+        updater.saveBundleInfo(id, new BundleInfo(id, "10.1.0", BundleStatus.DOWNLOADING, new Date(), ""));
+        CapgoUpdater.BackgroundDownloadContext bgCtx = new CapgoUpdater.BackgroundDownloadContext(2L, false);
+
+        MutableLiveData<List<WorkInfo>> liveData = new MutableLiveData<>();
+        WorkManager mockWm = mock(WorkManager.class);
+        when(mockWm.getWorkInfosByTagLiveData(id)).thenReturn(liveData);
+
+        Method observe = CapgoUpdater.class.getDeclaredMethod(
+            "observeWorkProgress",
+            Context.class,
+            String.class,
+            String.class,
+            boolean.class,
+            CapgoUpdater.BackgroundDownloadContext.class
+        );
+        observe.setAccessible(true);
+
+        try (
+            org.mockito.MockedStatic<WorkManager> wmStatic = org.mockito.Mockito.mockStatic(WorkManager.class);
+            org.mockito.MockedStatic<DownloadWorkerManager> dwmStatic = org.mockito.Mockito.mockStatic(DownloadWorkerManager.class)
+        ) {
+            wmStatic.when(() -> WorkManager.getInstance(any(Context.class))).thenReturn(mockWm);
+            dwmStatic
+                .when(() ->
+                    DownloadWorkerManager.cancelBundleDownload(any(Context.class), org.mockito.ArgumentMatchers.eq(id), anyString())
+                )
+                .thenThrow(new RuntimeException("cancelBundleDownload failed after publication"));
+
+            observe.invoke(updater, appContext, id, "10.1.0", false, bgCtx);
+            org.robolectric.shadows.ShadowLooper.runUiThreadTasksIncludingDelayedTasks();
+
+            WorkInfo succeeded = mock(WorkInfo.class);
+            when(succeeded.getState()).thenReturn(WorkInfo.State.SUCCEEDED);
+            when(succeeded.getProgress()).thenReturn(Data.EMPTY);
+            when(succeeded.getOutputData()).thenReturn(
+                new Data.Builder()
+                    .putString(DownloadService.FILEDEST, "bgpost.zip")
+                    .putString(DownloadService.VERSION, "10.1.0")
+                    .putString(DownloadService.SESSIONKEY, "")
+                    .putString(DownloadService.CHECKSUM, checksum)
+                    .putBoolean(DownloadService.IS_MANIFEST, false)
+                    .build()
+            );
+            liveData.setValue(Collections.singletonList(succeeded));
+
+            // Background finalization has no terminalDecision, so DownloadFinalization must still track published=true
+            // and prevent the post-publication catch block from overwriting the committed PENDING row with ERROR.
+            assertEquals(BundleStatus.PENDING, updater.getBundleInfo(id).getStatus());
+            assertTrue(new File(new File(new File(docs, "versions"), id), "index.html").isFile());
+            verify(updater, times(1)).backgroundDownloadSettled(
+                org.mockito.ArgumentMatchers.eq(updater.getCurrentBundle()),
+                anyString(),
+                org.mockito.ArgumentMatchers.eq(bgCtx)
+            );
+        } finally {
+            updater.shutdown(false);
+        }
+    }
+
+    @Test
+    public void failedObserverSkipsStagingCleanupWhenIncompleteDrainIsSet() throws Exception {
+        Context appContext = RuntimeEnvironment.getApplication();
+        File docs = temporary.newFolder("docs-inc-drain");
+        CapgoUpdater updater = spy(new CapgoUpdater(new Logger("test")));
+        updater.appContext = appContext;
+        updater.documentsDir = docs;
+        updater.prefs = appContext.getSharedPreferences("inc-drain-prefs", Context.MODE_PRIVATE);
+        updater.prefs.edit().clear().commit();
+        updater.editor = updater.prefs.edit();
+
+        Field ioField = CapgoUpdater.class.getDeclaredField("io");
+        ioField.setAccessible(true);
+        ioField.set(
+            updater,
+            new java.util.concurrent.AbstractExecutorService() {
+                @Override
+                public void shutdown() {}
+
+                @Override
+                public List<Runnable> shutdownNow() {
+                    return Collections.emptyList();
+                }
+
+                @Override
+                public boolean isShutdown() {
+                    return false;
+                }
+
+                @Override
+                public boolean isTerminated() {
+                    return false;
+                }
+
+                @Override
+                public boolean awaitTermination(long timeout, TimeUnit unit) {
+                    return true;
+                }
+
+                @Override
+                public void execute(Runnable command) {
+                    command.run();
+                }
+            }
+        );
+
+        String id = "incdrn0001";
+        String stagingName = "capgo_manifest_incdrn01";
+        File stagingDir = new File(docs, stagingName);
+        assertTrue(stagingDir.mkdirs());
+        Files.writeString(new File(stagingDir, "index.html").toPath(), "in-flight");
+        updater.saveBundleInfo(id, new BundleInfo(id, "11.0.0", BundleStatus.DOWNLOADING, new Date(), ""));
+
+        MutableLiveData<List<WorkInfo>> liveData = new MutableLiveData<>();
+        WorkManager mockWm = mock(WorkManager.class);
+        when(mockWm.getWorkInfosByTagLiveData(id)).thenReturn(liveData);
+
+        Method observe = CapgoUpdater.class.getDeclaredMethod(
+            "observeWorkProgress",
+            Context.class,
+            String.class,
+            String.class,
+            boolean.class,
+            CapgoUpdater.BackgroundDownloadContext.class
+        );
+        observe.setAccessible(true);
+
+        try (
+            org.mockito.MockedStatic<WorkManager> wmStatic = org.mockito.Mockito.mockStatic(WorkManager.class);
+            org.mockito.MockedStatic<DownloadWorkerManager> dwmStatic = org.mockito.Mockito.mockStatic(DownloadWorkerManager.class)
+        ) {
+            wmStatic.when(() -> WorkManager.getInstance(any(Context.class))).thenReturn(mockWm);
+            observe.invoke(updater, appContext, id, "11.0.0", false, null);
+            org.robolectric.shadows.ShadowLooper.runUiThreadTasksIncludingDelayedTasks();
+
+            WorkInfo failed = mock(WorkInfo.class);
+            when(failed.getState()).thenReturn(WorkInfo.State.FAILED);
+            when(failed.getProgress()).thenReturn(Data.EMPTY);
+            when(failed.getOutputData()).thenReturn(
+                new Data.Builder()
+                    .putString(DownloadService.ERROR, "incomplete_drain")
+                    .putString(DownloadService.VERSION, "11.0.0")
+                    .putString(DownloadService.FILEDEST, stagingName)
+                    .putBoolean(DownloadService.IS_MANIFEST, true)
+                    .putBoolean(DownloadService.INCOMPLETE_DRAIN, true)
+                    .build()
+            );
+            liveData.setValue(Collections.singletonList(failed));
+
+            assertTrue("FAILED observer must skip deleting staging when INCOMPLETE_DRAIN is set", stagingDir.isDirectory());
+            verify(updater, times(0)).cleanupManifestStagingAfterDownloadFailed(anyString(), anyString(), anyBoolean());
+            assertEquals(BundleStatus.ERROR, updater.getBundleInfo(id).getStatus());
+        } finally {
+            updater.shutdown(false);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Helpers
+    // -------------------------------------------------------------------------
+
+    private DownloadService createDownloadServiceMock() {
+        DownloadService service = mock(DownloadService.class);
+        when(service.getApplicationContext()).thenReturn(RuntimeEnvironment.getApplication());
+        when(service.getInputData()).thenReturn(Data.EMPTY);
+        when(service.isStopped()).thenReturn(false);
+        return service;
+    }
+
+    private void invokeHandleSingleFileDownload(
+        String url,
+        String id,
+        String documentsDir,
+        String dest,
+        String version,
+        String sessionKey,
+        String checksum,
+        String publicKey
+    ) throws Exception {
+        DownloadService service = createDownloadServiceMock();
+        Method method = DownloadService.class.getDeclaredMethod(
+            "handleSingleFileDownload",
+            String.class,
+            String.class,
+            String.class,
+            String.class,
+            String.class,
+            String.class,
+            String.class,
+            String.class
+        );
+        method.setAccessible(true);
+        method.invoke(service, url, id, documentsDir, dest, version, sessionKey, checksum, publicKey);
+    }
+
+    private static void writeSimpleZip(File zipFile, String entryName, String content) throws IOException {
+        try (ZipOutputStream zos = new ZipOutputStream(new FileOutputStream(zipFile))) {
+            zos.putNextEntry(new ZipEntry(entryName));
+            zos.write(content.getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+        }
+    }
+
+    private static String toPkcs1Pem(RSAPublicKey key) {
+        // Encode RSAPublicKey as PKCS#1 (SEQUENCE { INTEGER modulus, INTEGER publicExponent })
+        byte[] mod = derInteger(key.getModulus().toByteArray());
+        byte[] exp = derInteger(key.getPublicExponent().toByteArray());
+        byte[] seqContent = new byte[mod.length + exp.length];
+        System.arraycopy(mod, 0, seqContent, 0, mod.length);
+        System.arraycopy(exp, 0, seqContent, mod.length, exp.length);
+        byte[] pkcs1 = derSequence(seqContent);
+        String b64 = Base64.getEncoder().encodeToString(pkcs1);
+        return "-----BEGIN RSA PUBLIC KEY-----\n" + b64 + "\n-----END RSA PUBLIC KEY-----";
+    }
+
+    private static byte[] derInteger(byte[] value) {
+        return derTag(0x02, value);
+    }
+
+    private static byte[] derSequence(byte[] value) {
+        return derTag(0x30, value);
+    }
+
+    private static byte[] derTag(int tag, byte[] value) {
+        byte[] len;
+        if (value.length <= 0x7f) {
+            len = new byte[] { (byte) value.length };
+        } else if (value.length <= 0xff) {
+            len = new byte[] { (byte) 0x81, (byte) value.length };
+        } else {
+            len = new byte[] { (byte) 0x82, (byte) (value.length >> 8), (byte) value.length };
+        }
+        byte[] out = new byte[1 + len.length + value.length];
+        out[0] = (byte) tag;
+        System.arraycopy(len, 0, out, 1, len.length);
+        System.arraycopy(value, 0, out, 1 + len.length, value.length);
+        return out;
+    }
+
+    @Test
+    public void manualTimeoutDuringPublishingRollsBackCommittedBundleAndManifestRunProtectsStaging() throws Exception {
+        // 1. Finding 4 (PRRT_kwDOGRP_2c7ANJ8b): deleteManifestStagingFolderAt skips deletion while another run owns dest.
+        final File docs = temporary.newFolder("docs-manifest-run-guard");
+        final String stagingDest = CapgoUpdater.MANIFEST_STAGING_PREFIX + "AbCd123456";
+        final File stagingDir = new File(docs, stagingDest);
+        assertTrue(stagingDir.mkdirs());
+        assertTrue(new File(stagingDir, "index.html").createNewFile());
+        DownloadService.registerManifestStagingRun(stagingDest);
+        try {
+            CapgoUpdater.deleteManifestStagingFolderAt(docs, stagingDest, new Logger("test"));
+            assertTrue("Active manifest run must protect its staging folder from stale run cleanup", stagingDir.exists());
+        } finally {
+            DownloadService.unregisterManifestStagingRun(stagingDest);
+        }
+        CapgoUpdater.deleteManifestStagingFolderAt(docs, stagingDest, new Logger("test"));
+        assertFalse("Staging folder must be deleted once no active run owns it", stagingDir.exists());
+
+        // 2. Finding 7 (PRRT_kwDOGRP_2c7ANJ8j): isReusableCacheFile enforces the same max size cap as worker installation.
+        final File oversizedMock = mock(File.class);
+        when(oversizedMock.isFile()).thenReturn(true);
+        when(oversizedMock.length()).thenReturn(DownloadService.MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES + 1L);
+        assertFalse(
+            "Cache files larger than MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES must not be treated as reusable",
+            CapgoUpdater.isReusableCacheFile(oversizedMock, "a".repeat(64))
+        );
+
+        // 3. Finding 2 (PRRT_kwDOGRP_2c7ANJ8X): If manual waiter times out while finishDownload is in PUBLISHING,
+        // even when SharedPreferences.commit() subsequently returns true, finishDownload rolls back metadata/files
+        // and returns false so one attempt cannot both fail download() and publish PENDING / updateAvailable.
+        final File pubDocs = temporary.newFolder("docs-pub-timeout-race");
+        final String id = "pubRace001";
+        final File zipFile = new File(pubDocs, "race.zip");
+        try (java.util.zip.ZipOutputStream zos = new java.util.zip.ZipOutputStream(new FileOutputStream(zipFile))) {
+            zos.putNextEntry(new java.util.zip.ZipEntry("index.html"));
+            zos.write("<html>ok</html>".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+        }
+        final String checksum = CryptoCipher.calcChecksum(zipFile);
+
+        final java.util.Map<String, String> backingMap = new java.util.concurrent.ConcurrentHashMap<>();
+        backingMap.put(id + "_info", new BundleInfo(id, "1.0.0", BundleStatus.DOWNLOADING, new Date(), "").toString());
+        final CountDownLatch commitEntered = new CountDownLatch(1);
+        final CountDownLatch releaseCommit = new CountDownLatch(1);
+        final SharedPreferences prefs = mock(SharedPreferences.class);
+        when(prefs.contains(anyString())).thenAnswer((inv) -> backingMap.containsKey(inv.getArgument(0)));
+        when(prefs.getString(anyString(), org.mockito.ArgumentMatchers.nullable(String.class))).thenAnswer((inv) -> {
+            final String val = backingMap.get(inv.getArgument(0));
+            return val != null ? val : inv.getArgument(1);
+        });
+        final AtomicBoolean firstInfoCommit = new AtomicBoolean(true);
+        when(prefs.edit()).thenAnswer((inv) -> {
+            final java.util.Map<String, String> writes = new HashMap<>();
+            final Set<String> removals = new java.util.HashSet<>();
+            final SharedPreferences.Editor ed = mock(SharedPreferences.Editor.class);
+            when(ed.putString(anyString(), anyString())).thenAnswer((p) -> {
+                writes.put(p.getArgument(0), p.getArgument(1));
+                removals.remove(p.getArgument(0));
+                return ed;
+            });
+            when(ed.remove(anyString())).thenAnswer((r) -> {
+                removals.add(r.getArgument(0));
+                writes.remove(r.getArgument(0));
+                return ed;
+            });
+            when(ed.commit()).thenAnswer((c) -> {
+                for (final String k : removals) {
+                    backingMap.remove(k);
+                }
+                backingMap.putAll(writes);
+                if (writes.containsKey(id + "_info") && firstInfoCommit.compareAndSet(true, false)) {
+                    commitEntered.countDown();
+                    releaseCommit.await();
+                }
+                return true;
+            });
+            return ed;
+        });
+
+        final CapgoUpdater updater = new CapgoUpdater(new Logger("test"));
+        updater.documentsDir = pubDocs;
+        updater.prefs = prefs;
+        updater.editor = prefs.edit();
+
+        final Field decisionsField = CapgoUpdater.class.getDeclaredField("downloadTerminalDecisions");
+        decisionsField.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        final Map<String, AtomicReference<CapgoUpdater.DownloadTerminalDecision>> decisions = (Map<
+            String,
+            AtomicReference<CapgoUpdater.DownloadTerminalDecision>
+        >) decisionsField.get(updater);
+        final AtomicReference<CapgoUpdater.DownloadTerminalDecision> decision = new AtomicReference<>(
+            CapgoUpdater.DownloadTerminalDecision.IN_PROGRESS
+        );
+        decisions.put(id, decision);
+
+        final Method register = CapgoUpdater.class.getDeclaredMethod("registerDownloadFinalization", String.class, boolean.class);
+        register.setAccessible(true);
+        final Object finalization = register.invoke(updater, id, false);
+        final Method finishMethod = CapgoUpdater.class.getDeclaredMethod(
+            "finishDownload",
+            String.class,
+            String.class,
+            String.class,
+            String.class,
+            String.class,
+            Boolean.class,
+            Boolean.class,
+            CapgoUpdater.BackgroundDownloadContext.class,
+            finalization.getClass()
+        );
+        finishMethod.setAccessible(true);
+
+        final Method unregister = CapgoUpdater.class.getDeclaredMethod("retireDownloadFinalization", finalization.getClass());
+        unregister.setAccessible(true);
+
+        final AtomicReference<Boolean> finishOk = new AtomicReference<>();
+        final Thread publisherThread = new Thread(() -> {
+            try {
+                finishOk.set(
+                    (Boolean) finishMethod.invoke(updater, id, "race.zip", "1.0.0", "", checksum, false, false, null, finalization)
+                );
+            } catch (Exception e) {
+                throw new RuntimeException(e);
+            }
+        });
+        final AtomicReference<Throwable> waiterError = new AtomicReference<>();
+        final CountDownLatch waiterStarted = new CountDownLatch(1);
+        final Thread waiterThread = new Thread(() -> {
+            waiterStarted.countDown();
+            try {
+                updater.resolveFinalizedBundleWithinDeadline(
+                    id,
+                    new CompletableFuture<>(),
+                    System.nanoTime() - 1L,
+                    decision,
+                    new java.util.concurrent.TimeoutException("timed out")
+                );
+            } catch (Throwable t) {
+                waiterError.set(t);
+            }
+        });
+        try {
+            publisherThread.start();
+            assertTrue("finishDownload must enter commit()", commitEntered.await(5, TimeUnit.SECONDS));
+            assertEquals(CapgoUpdater.DownloadTerminalDecision.PUBLISHING, decision.get());
+
+            // setNextBundle(id) during PUBLISHING must reject the unpublished bundle immediately
+            // while commit() is in flight instead of admitting a bundle that may roll back.
+            assertFalse("setNextBundle must reject unpublished bundle while PUBLISHING", updater.setNextBundle(id));
+            assertNull("NEXT_VERSION must remain unset while PUBLISHING", updater.getNextBundle());
+
+            // Waiter deadline expires while commit() is in flight -> waiter claims TIMED_OUT and throws IOException
+            // without blocking on deleteLock.
+            waiterThread.start();
+            assertTrue(waiterStarted.await(5, TimeUnit.SECONDS));
+            waiterThread.join(2_000);
+            assertFalse("Timeout recovery must not block on deleteLock while commit() is stalled", waiterThread.isAlive());
+            assertTrue("Timeout recovery must throw IOException, got: " + waiterError.get(), waiterError.get() instanceof IOException);
+            assertEquals(CapgoUpdater.DownloadTerminalDecision.TIMED_OUT, decision.get());
+
+            // Now let commit() return true: finishDownload must see tryMarkFinalized() == false, roll back, and NOT publish.
+            releaseCommit.countDown();
+            publisherThread.join(5_000);
+
+            assertEquals(Boolean.FALSE, finishOk.get());
+            assertNull("NEXT_VERSION must not point to rolled-back bundle", updater.getNextBundle());
+            assertEquals(BundleStatus.ERROR, updater.getBundleInfo(id).getStatus());
+            assertFalse("Timed-out bundle directory must be removed on rollback", new File(new File(pubDocs, "versions"), id).exists());
+
+            // Finalized bundles must remain queueable via setNextBundle even if their finalization is still registered.
+            final String finalizedId = "finNext001";
+            final File finalizedDir = new File(new File(pubDocs, "versions"), finalizedId);
+            assertTrue(finalizedDir.mkdirs());
+            Files.writeString(new File(finalizedDir, "index.html").toPath(), "<html>ok</html>");
+            updater.saveBundleInfo(finalizedId, new BundleInfo(finalizedId, "2.0.0", BundleStatus.PENDING, new Date(), ""));
+            final AtomicReference<CapgoUpdater.DownloadTerminalDecision> finalizedDecision = new AtomicReference<>(
+                CapgoUpdater.DownloadTerminalDecision.FINALIZED
+            );
+            decisions.put(finalizedId, finalizedDecision);
+            final Object finalizedReg = register.invoke(updater, finalizedId, false);
+            try {
+                assertTrue("Finalized bundle must remain queueable", updater.setNextBundle(finalizedId));
+                assertNotNull(updater.getNextBundle());
+                assertEquals(finalizedId, updater.getNextBundle().getId());
+            } finally {
+                unregister.invoke(null, finalizedReg);
+            }
+        } finally {
+            releaseCommit.countDown();
+            publisherThread.join(5_000);
+            waiterThread.join(5_000);
+            unregister.invoke(null, finalization);
+            updater.shutdown(false);
+        }
+    }
+
+    @Test
+    public void resumedEncryptedManifestDownloadDoesNotRetryOnNoSpaceDuringDecryption() throws Exception {
+        DownloadService.setHttpsOnly(false);
+        DownloadService.setLogger(new Logger("test"));
+        Context context = RuntimeEnvironment.getApplication();
+        WorkerParameters params = mock(WorkerParameters.class);
+        when(params.getInputData()).thenReturn(
+            new Data.Builder().putString(DownloadService.ID, "enospcEnc1").putString(DownloadService.VERSION, "1.0.0").build()
+        );
+        DownloadService service = new DownloadService(context, params);
+
+        File targetDir = temporary.newFolder("manifest-enospc-enc");
+        File cacheFolder = new File(context.getCacheDir(), "capgo_downloads");
+        assertTrue(cacheFolder.exists() || cacheFolder.mkdirs());
+        Method downloadOnce = DownloadService.class.getDeclaredMethod(
+            "downloadAndVerifyOnce",
+            String.class,
+            File.class,
+            File.class,
+            String.class,
+            String.class,
+            CryptoCipher.DecryptionSession.class,
+            boolean.class,
+            String.class,
+            Semaphore.class,
+            long.class
+        );
+        downloadOnce.setAccessible(true);
+
+        // 1. Resumed encrypted download hitting ENOSPC during decrypt must discard partial and propagate IOException (not DownloadRetryException).
+        File target1 = new File(targetDir, "enospc.js");
+        String hash1 = "a".repeat(64);
+        File partial1 = DownloadService.manifestPartialFile(cacheFolder, "enospcEnc1", hash1, "enospc.js");
+        Files.write(partial1.toPath(), "part1".getBytes(StandardCharsets.UTF_8));
+        CryptoCipher.DecryptionSession enospcSession = mock(CryptoCipher.DecryptionSession.class);
+        when(enospcSession.isEncrypted()).thenReturn(true);
+        org.mockito.Mockito.doThrow(new IOException("write failed: ENOSPC (No space left on device)"))
+            .when(enospcSession)
+            .decryptManifestFile(any(File.class), any(File.class), any(), any());
+
+        try (
+            TestHttpServer server = new TestHttpServer((requestLine, headers, out) -> {
+                byte[] tail = "part2".getBytes(StandardCharsets.UTF_8);
+                String hdr =
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 5-9/10\r\nContent-Length: " +
+                    tail.length +
+                    "\r\nConnection: close\r\n\r\n";
+                out.write(hdr.getBytes(StandardCharsets.US_ASCII));
+                out.write(tail);
+            })
+        ) {
+            InvocationTargetException ex = assertThrows(InvocationTargetException.class, () ->
+                downloadOnce.invoke(
+                    service,
+                    server.url(),
+                    target1,
+                    null,
+                    hash1,
+                    "c".repeat(64),
+                    enospcSession,
+                    false,
+                    "enospc.js",
+                    null,
+                    1024L
+                )
+            );
+            assertFalse("ENOSPC during resumed decryption must NOT be retryable", DownloadService.isRetryableManifestError(ex.getCause()));
+            assertTrue("Must propagate ENOSPC IOException", DownloadService.isNoSpaceError(ex.getCause()));
+            assertFalse("Partial must be discarded on ENOSPC during decryption", partial1.exists());
+        }
+
+        // 2. Resumed encrypted download hitting ciphertext checksum mismatch must still wrap in DownloadRetryException for a clean retry.
+        File target2 = new File(targetDir, "mismatch.js");
+        String hash2 = "b".repeat(64);
+        File partial2 = DownloadService.manifestPartialFile(cacheFolder, "enospcEnc1", hash2, "mismatch.js");
+        Files.write(partial2.toPath(), "part1".getBytes(StandardCharsets.UTF_8));
+        CryptoCipher.DecryptionSession mismatchSession = mock(CryptoCipher.DecryptionSession.class);
+        when(mismatchSession.isEncrypted()).thenReturn(true);
+        org.mockito.Mockito.doThrow(new IOException(CryptoCipher.CIPHERTEXT_CHECKSUM_MISMATCH))
+            .when(mismatchSession)
+            .decryptManifestFile(any(File.class), any(File.class), any(), any());
+
+        try (
+            TestHttpServer server = new TestHttpServer((requestLine, headers, out) -> {
+                byte[] tail = "part2".getBytes(StandardCharsets.UTF_8);
+                String hdr =
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 5-9/10\r\nContent-Length: " +
+                    tail.length +
+                    "\r\nConnection: close\r\n\r\n";
+                out.write(hdr.getBytes(StandardCharsets.US_ASCII));
+                out.write(tail);
+            })
+        ) {
+            InvocationTargetException ex = assertThrows(InvocationTargetException.class, () ->
+                downloadOnce.invoke(
+                    service,
+                    server.url(),
+                    target2,
+                    null,
+                    hash2,
+                    "d".repeat(64),
+                    mismatchSession,
+                    false,
+                    "mismatch.js",
+                    null,
+                    1024L
+                )
+            );
+            assertTrue(
+                "Ciphertext checksum mismatch on resumed download must remain retryable, got: " + ex.getCause(),
+                DownloadService.isRetryableManifestError(ex.getCause())
+            );
+            assertNotNull(ex.getCause().getCause());
+            assertEquals("DownloadRetryException", ex.getCause().getCause().getClass().getSimpleName());
+            assertFalse("Partial must be discarded on checksum mismatch", partial2.exists());
+        }
+    }
+
+    private interface HttpHandler {
+        void handle(String requestLine, Map<String, String> headers, OutputStream out) throws IOException;
+    }
+
+    private static final class TestHttpServer implements AutoCloseable {
+
+        private final ServerSocket serverSocket;
+        private final Thread thread;
+        private volatile boolean closed;
+
+        TestHttpServer(HttpHandler handler) throws IOException {
+            this.serverSocket = new ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"));
+            this.thread = new Thread(() -> {
+                while (!closed) {
+                    try (Socket socket = serverSocket.accept()) {
+                        socket.setSoTimeout(3000);
+                        InputStream in = socket.getInputStream();
+                        StringBuilder sb = new StringBuilder();
+                        int prev = -1;
+                        int b;
+                        while ((b = in.read()) != -1) {
+                            sb.append((char) b);
+                            if (sb.length() >= 4 && sb.substring(sb.length() - 4).equals("\r\n\r\n")) {
+                                break;
+                            }
+                            prev = b;
+                        }
+                        String raw = sb.toString();
+                        String[] lines = raw.split("\r\n");
+                        String requestLine = lines.length > 0 ? lines[0] : "";
+                        Map<String, String> headers = new HashMap<>();
+                        for (int i = 1; i < lines.length; i++) {
+                            int idx = lines[i].indexOf(':');
+                            if (idx > 0) {
+                                headers.put(lines[i].substring(0, idx).trim().toLowerCase(Locale.ROOT), lines[i].substring(idx + 1).trim());
+                            }
+                        }
+                        OutputStream out = socket.getOutputStream();
+                        handler.handle(requestLine, headers, out);
+                        out.flush();
+                    } catch (IOException ignored) {
+                        if (closed) {
+                            break;
+                        }
+                    }
+                }
+            });
+            this.thread.setDaemon(true);
+            this.thread.start();
+        }
+
+        String url() {
+            return "http://127.0.0.1:" + serverSocket.getLocalPort() + "/test";
+        }
+
+        @Override
+        public void close() throws IOException {
+            closed = true;
+            serverSocket.close();
+        }
+    }
+}

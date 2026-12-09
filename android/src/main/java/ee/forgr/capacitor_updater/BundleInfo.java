@@ -9,6 +9,7 @@ package ee.forgr.capacitor_updater;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.TimeZone;
@@ -18,7 +19,11 @@ import org.json.JSONTokener;
 
 public class BundleInfo {
 
-    private static final SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSZ");
+    private static final ThreadLocal<SimpleDateFormat> SDF = ThreadLocal.withInitial(() -> {
+        SimpleDateFormat format = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSZ", Locale.US);
+        format.setTimeZone(TimeZone.getTimeZone("GMT"));
+        return format;
+    });
 
     public static final String ID_BUILTIN = "builtin";
     public static final String VERSION_UNKNOWN = "unknown";
@@ -32,8 +37,8 @@ public class BundleInfo {
     private final String link;
     private final String comment;
 
-    static {
-        sdf.setTimeZone(TimeZone.getTimeZone("GMT"));
+    private static String formatDate(final Date downloaded) {
+        return downloaded != null ? SDF.get().format(downloaded) : "";
     }
 
     public BundleInfo(final BundleInfo source) {
@@ -41,7 +46,7 @@ public class BundleInfo {
     }
 
     public BundleInfo(final String id, final String version, final BundleStatus status, final Date downloaded, final String checksum) {
-        this(id, version, status, sdf.format(downloaded), checksum, null, null);
+        this(id, version, status, formatDate(downloaded), checksum, null, null);
     }
 
     public BundleInfo(
@@ -53,7 +58,7 @@ public class BundleInfo {
         final String link,
         final String comment
     ) {
-        this(id, version, status, sdf.format(downloaded), checksum, link, comment);
+        this(id, version, status, formatDate(downloaded), checksum, link, comment);
     }
 
     public BundleInfo(final String id, final String version, final BundleStatus status, final String downloaded, final String checksum) {
@@ -200,47 +205,24 @@ public class BundleInfo {
 
     @Override
     public int hashCode() {
-        return Objects.hash(this.version);
+        return Objects.hash(this.getId());
     }
 
     @Override
     public String toString() {
         try {
-            // Build JSON manually with extra safety checks
-            StringBuilder json = new StringBuilder();
-            json.append("{");
-
-            // Safe ID access
-            String safeId = this.id != null ? this.id : "";
-            if (this.isBuiltin()) safeId = ID_BUILTIN;
-            json.append("\"id\":\"").append(safeId).append("\",");
-
-            // Safe version access
-            String safeVersion = this.version != null ? this.version : ID_BUILTIN;
-            json.append("\"version\":\"").append(safeVersion).append("\",");
-
-            // Safe downloaded access
-            String safeDownloaded = this.downloaded != null ? this.downloaded : "";
-            if (this.isBuiltin()) safeDownloaded = DOWNLOADED_BUILTIN;
-            json.append("\"downloaded\":\"").append(safeDownloaded).append("\",");
-
-            // Safe checksum access
-            String safeChecksum = this.checksum != null ? this.checksum : "";
-            json.append("\"checksum\":\"").append(safeChecksum).append("\",");
-
-            // Safe status access
-            BundleStatus safeStatus = this.status != null ? this.status : BundleStatus.ERROR;
-            if (this.isBuiltin()) safeStatus = BundleStatus.SUCCESS;
-            json.append("\"status\":\"").append(safeStatus.toString()).append("\"");
-
-            json.append("}");
-            return json.toString();
+            return new JSONObject(this.toJSONMap()).toString();
         } catch (Exception e) {
             // Log the error for debugging but still return valid JSON
             System.err.println("BundleInfo toString() error: " + e.getMessage());
-            e.printStackTrace();
-            // Return absolute minimal JSON
-            return "{\"id\":\"" + (this.id != null ? this.id : "unknown") + "\",\"status\":\"error\"}";
+            try {
+                JSONObject fallback = new JSONObject();
+                fallback.put("id", this.id != null ? this.id : VERSION_UNKNOWN);
+                fallback.put("status", BundleStatus.ERROR.toString());
+                return fallback.toString();
+            } catch (JSONException ignored) {
+                return "{\"id\":\"unknown\",\"status\":\"error\"}";
+            }
         }
     }
 }
