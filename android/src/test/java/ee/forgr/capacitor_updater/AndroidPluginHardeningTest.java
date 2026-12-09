@@ -7941,6 +7941,7 @@ public class AndroidPluginHardeningTest {
             setField(plugin, "liveReadyPage", readyPageCtor.newInstance("public", genB2, true, false, resetStageB2));
 
             // Observe recovery dispatch: updater.previewSession guard must still be active when recovery begins.
+            org.mockito.Mockito.clearInvocations(localServer, webView);
             final AtomicBoolean guardActiveAtRecoveryDispatch = new AtomicBoolean(false);
             final AtomicBoolean recoveryDispatched = new AtomicBoolean(false);
             when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
@@ -7976,8 +7977,14 @@ public class AndroidPluginHardeningTest {
             assertTrue("Updater preview guard must stay active when recovery dispatch begins", guardActiveAtRecoveryDispatch.get());
             assertTrue("Updater preview guard must stay active until recovered L reports ready", updater.previewSession);
 
-            // Acknowledge recovered L document -> guard clears!
-            final int recoveredGenL = ((Number) getField(plugin, "readyGeneration")).intValue();
+            // Verify recovery navigation hosted versions/live-l, called loadUrl(), and published liveReadyPage for L
+            // before acknowledging its generation to clear updater.previewSession.
+            verify(localServer).hostFiles("versions/live-l");
+            verify(webView).loadUrl(anyString());
+            final Object recoveredLivePage = getField(plugin, "liveReadyPage");
+            assertNotNull("Recovery reload must publish liveReadyPage for L", recoveredLivePage);
+            assertEquals("Recovery liveReadyPage must target fallback L", "versions/live-l", getField(recoveredLivePage, "bundlePath"));
+            final int recoveredGenL = ((Number) getField(recoveredLivePage, "generation")).intValue();
             assertNotEquals("Recovery reload must load a fresh generation past B2", genB2, recoveredGenL);
             final PluginCall recoveredReadyCall = mock(PluginCall.class);
             final JSObject recoveredReadyData = new JSObject();
