@@ -7041,6 +7041,51 @@ public class AndroidPluginHardeningTest {
             updater.restoreResetStatePreservingNextBundle(savedState, "errored-q");
             assertNull("Errored bundle must not be restored into an empty queue", updater.getNextBundle());
 
+            // Part 1b: When both previous current bundle and cleared next bundle are Q and Q's stored metadata
+            // is malformed JSON (while index.html still exists on disk), the earlier availability check must
+            // preserve the parse failure so Q is not requeued as synthetic PENDING.
+            final java.io.File tempDocsDir = java.nio.file.Files.createTempDirectory("capgo-malformed-rollback").toFile();
+            try {
+                final java.io.File malformedBundleDir = new java.io.File(new java.io.File(tempDocsDir, "versions"), "malformed-q");
+                assertTrue(malformedBundleDir.mkdirs());
+                java.nio.file.Files.write(
+                    new java.io.File(malformedBundleDir, "index.html").toPath(),
+                    "<html></html>".getBytes(java.nio.charset.StandardCharsets.UTF_8)
+                );
+                final java.util.concurrent.ConcurrentHashMap<String, String> malformedStore =
+                    new java.util.concurrent.ConcurrentHashMap<>();
+                malformedStore.put("serverBasePath", "public");
+                malformedStore.put("malformed-q_info", "{not-valid-json");
+                final SharedPreferences malformedPrefs = createInMemoryPrefs(malformedStore);
+
+                final CapgoUpdater realUpdater = new CapgoUpdater(mock(Logger.class));
+                realUpdater.CAP_SERVER_PATH = "serverBasePath";
+                realUpdater.documentsDir = tempDocsDir;
+                realUpdater.prefs = malformedPrefs;
+                realUpdater.editor = malformedPrefs.edit();
+
+                final CapgoUpdater.ResetState sameBundleState = new CapgoUpdater.ResetState(
+                    "versions/malformed-q",
+                    BundleInfo.ID_BUILTIN,
+                    "malformed-q"
+                );
+                realUpdater.restoreResetStatePreservingNextBundle(sameBundleState, "malformed-q");
+                assertNull(
+                    "Bundle with malformed metadata matching previous current bundle must not be requeued",
+                    realUpdater.getNextBundle()
+                );
+                assertFalse("nextVersion must remain absent when metadata failed to parse", malformedStore.containsKey("nextVersion"));
+                assertEquals(
+                    "Previous live bundle path should still be restored when index.html is present",
+                    "versions/malformed-q",
+                    malformedStore.get("serverBasePath")
+                );
+            } finally {
+                try (java.util.stream.Stream<java.nio.file.Path> walk = java.nio.file.Files.walk(tempDocsDir.toPath())) {
+                    walk.sorted(java.util.Comparator.reverseOrder()).forEach((p) -> p.toFile().delete());
+                }
+            }
+
             // Part 2 (PRRT_kwDOGRP_2c7ANJSP): Even when webViewStatsListener was dropped after load()
             // (as Capacitor 9 Bridge.Builder.create() replaces WebView listeners), installPageTransitionEventRelease()
             // installs a post-construction listener whose onPageStarted disarms the legacy readiness guard

@@ -4596,7 +4596,20 @@ public class CapgoUpdater {
         try {
             final String previousPath = state.currentBundlePath;
             final boolean builtin = previousPath == null || previousPath.trim().isEmpty() || previousPath.equals("public");
-            final boolean targetAvailable = builtin || this.bundleExists(previousPath.substring(previousPath.lastIndexOf('/') + 1));
+            final String previousBundleId = builtin ? null : previousPath.substring(previousPath.lastIndexOf('/') + 1);
+            final BundleInfo previousBundleInfo;
+            final boolean targetAvailable;
+            if (builtin) {
+                previousBundleInfo = null;
+                targetAvailable = true;
+            } else {
+                // Capture metadata before bundleExists() so a malformed row removed as ERROR on this first read is
+                // preserved if fallbackNextBundleId refers to the same bundle.
+                synchronized (bundleInfoLockFor(previousBundleId)) {
+                    previousBundleInfo = this.getBundleInfo(previousBundleId);
+                    targetAvailable = this.bundleExists(previousBundleId);
+                }
+            }
             final ResetState target = targetAvailable ? state : new ResetState("public", BundleInfo.ID_BUILTIN, state.nextBundleId);
             synchronized (nextBundleLock) {
                 final BundleInfo next = this.getNextBundle();
@@ -4617,10 +4630,15 @@ public class CapgoUpdater {
                     } else {
                         // Hold bundleInfoLockFor(fallbackNextBundleId) from metadata validation through the queue commit
                         // (deleteLock -> nextBundleLock -> bundleInfoLockFor(id)) so concurrent setBundleError cannot
-                        // race the eligibility check, and read metadata once before bundleExists so a malformed row
-                        // removed as ERROR is never requeued as PENDING.
+                        // race the eligibility check, and preserve any malformed-metadata ERROR observed above when
+                        // previousBundleId matches fallbackNextBundleId so a removed row is never requeued as PENDING.
                         synchronized (bundleInfoLockFor(fallbackNextBundleId)) {
-                            final BundleInfo fallbackInfo = this.getBundleInfo(fallbackNextBundleId);
+                            final BundleInfo fallbackInfo =
+                                previousBundleInfo != null &&
+                                previousBundleInfo.isErrorStatus() &&
+                                fallbackNextBundleId.equals(previousBundleId)
+                                    ? previousBundleInfo
+                                    : this.getBundleInfo(fallbackNextBundleId);
                             final boolean eligible =
                                 !this.isBundleBeingDeleted(fallbackNextBundleId) &&
                                 !fallbackInfo.isErrorStatus() &&
