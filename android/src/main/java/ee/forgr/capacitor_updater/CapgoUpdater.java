@@ -6661,8 +6661,9 @@ public class CapgoUpdater {
         } else if (BundleInfo.VERSION_UNKNOWN.equals(trueId)) {
             result = new BundleInfo(trueId, null, BundleStatus.ERROR, "", "");
         } else {
+            String stored = null;
             try {
-                String stored = this.prefs.getString(trueId + INFO_SUFFIX, "");
+                stored = this.prefs.getString(trueId + INFO_SUFFIX, "");
                 if (stored == null || stored.isEmpty()) {
                     result = new BundleInfo(trueId, null, BundleStatus.PENDING, "", "");
                 } else {
@@ -6671,11 +6672,18 @@ public class CapgoUpdater {
             } catch (JSONException e) {
                 logger.error("Failed to parse bundle info");
                 logger.debug("Bundle ID: " + trueId + ", Error: " + e.getMessage());
-                // Clear corrupted data
-                final SharedPreferences.Editor prefsEditor = this.editPrefs();
-                if (prefsEditor != null) {
-                    prefsEditor.remove(trueId + INFO_SUFFIX);
-                    prefsEditor.commit();
+                // Clear corrupted data under the per-bundle metadata lock only if the row still holds the
+                // value that failed to parse so repaired rows are preserved and removal cannot race
+                // rollback's hasStoredBundleInfo -> getBundleInfo check.
+                synchronized (bundleInfoLockFor(trueId)) {
+                    final String currentStored = this.prefs.getString(trueId + INFO_SUFFIX, null);
+                    if (Objects.equals(stored, currentStored)) {
+                        final SharedPreferences.Editor prefsEditor = this.editPrefs();
+                        if (prefsEditor != null) {
+                            prefsEditor.remove(trueId + INFO_SUFFIX);
+                            prefsEditor.commit();
+                        }
+                    }
                 }
                 result = new BundleInfo(trueId, null, BundleStatus.ERROR, "", "");
             }

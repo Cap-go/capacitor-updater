@@ -7057,16 +7057,21 @@ public class AndroidPluginHardeningTest {
             updater.editor = livePrefs.edit();
             final BundleInfo liveBundle = new BundleInfo("live-l", "1.0.0", BundleStatus.SUCCESS, "", "");
             final BundleInfo erroredBundle = new BundleInfo("errored-q", "2.0.0", BundleStatus.ERROR, "", "");
+            // Store the ERROR record in prefs so hasStoredBundleInfo("errored-q") is true and real getBundleInfo()
+            // rejects it specifically because of BundleStatus.ERROR while files remain available.
+            store.put("live-l_info", liveBundle.toString());
+            store.put("errored-q_info", erroredBundle.toString());
             doReturn(true).when(updater).bundleExists("live-l");
             doReturn(true).when(updater).bundleExists("errored-q");
-            doReturn(liveBundle).when(updater).getBundleInfo("live-l");
-            doReturn(erroredBundle).when(updater).getBundleInfo("errored-q");
 
             // Part 1 (PRRT_kwDOGRP_2c7ANJSn): restoreResetStatePreservingNextBundle must leave the queue empty
             // when the saved cleared next bundle transitioned to ERROR while the reload was pending.
             final CapgoUpdater.ResetState savedState = new CapgoUpdater.ResetState("versions/live-l", BundleInfo.ID_BUILTIN, "errored-q");
             updater.restoreResetStatePreservingNextBundle(savedState, "errored-q");
+            assertTrue("Stored ERROR metadata row must remain present", store.containsKey("errored-q_info"));
+            assertEquals(BundleStatus.ERROR, updater.getBundleInfo("errored-q").getStatus());
             assertNull("Errored bundle must not be restored into an empty queue", updater.getNextBundle());
+            assertFalse("nextVersion must remain absent for ERROR bundle", store.containsKey("nextVersion"));
 
             // Part 1b: When both previous current bundle and cleared next bundle are Q and Q's stored metadata
             // is malformed JSON (while index.html still exists on disk), the earlier availability check must
@@ -7736,10 +7741,10 @@ public class AndroidPluginHardeningTest {
             setField(plugin, "pendingNotifyAppReadyWait", false);
             setField(plugin, "pendingNotifyAppReadyPhase", -1);
 
-            // Part 4 (PRRT_kwDOGRP_2c7B9y1J): If preview exit A loads fallback L, a concurrent native reset B
-            // stages builtin and fails its WebView post restoring A/L (advancing bundleStagingSequence),
-            // finishPreviewExitOnStageCommit must still recognize A's restored stage ownership and finalize A;
-            // while a newer active stage C owns the bundle, A must still be rejected.
+            // Part 4a (PRRT_kwDOGRP_2c7B9y1J + PRRT_kwDOGRP_2c7B-Rcx): Register exit A's real exit callback via
+            // attachPreviewExitFinalization BEFORE staging B. While B owns the stage, A must be rejected. After B
+            // fails its WebView post and rolls back to A/L (advancing bundleStagingSequence), acknowledging A's
+            // loaded generation through notifyAppReady() must fire A's registered callback, commit A, and end preview.
             final Method finishExitMethod = CapacitorUpdaterPlugin.class.getDeclaredMethod(
                 "finishPreviewExitOnStageCommit",
                 long.class,
@@ -7750,8 +7755,24 @@ public class AndroidPluginHardeningTest {
                 Runnable.class
             );
             finishExitMethod.setAccessible(true);
+            final Method clearUntrackedRollback = CapacitorUpdaterPlugin.class.getDeclaredMethod(
+                "clearPendingUntrackedRollback",
+                long.class
+            );
+            clearUntrackedRollback.setAccessible(true);
+            final Method endPreviewMethod = CapacitorUpdaterPlugin.class.getDeclaredMethod("endPreviewSession", boolean.class);
+            endPreviewMethod.setAccessible(true);
             final Method failUnownedMethod = CapacitorUpdaterPlugin.class.getDeclaredMethod("failUnownedStagedTransition", stagedClass);
             failUnownedMethod.setAccessible(true);
+            final Class<?> readyPageClass = Class.forName("ee.forgr.capacitor_updater.CapacitorUpdaterPlugin$ReadyPageState");
+            final java.lang.reflect.Constructor<?> readyPageCtor = readyPageClass.getDeclaredConstructor(
+                String.class,
+                int.class,
+                boolean.class,
+                boolean.class,
+                stagedClass
+            );
+            readyPageCtor.setAccessible(true);
             final java.util.concurrent.atomic.AtomicLong sessionGen = (java.util.concurrent.atomic.AtomicLong) getField(
                 plugin,
                 "previewSessionGeneration"
@@ -7760,6 +7781,7 @@ public class AndroidPluginHardeningTest {
             final long genAtStart = sessionGen.incrementAndGet();
             plugin.previewSessionEnabled = true;
             updater.previewSession = true;
+            liveFallbackRef.set(fallbackL);
             store.put("serverBasePath", "versions/live-l");
             setField(plugin, "liveReadyPage", null);
             setField(plugin, "activeStagedTransition", null);
@@ -7773,6 +7795,26 @@ public class AndroidPluginHardeningTest {
                 }
             );
             final long tokenA = ((Number) getField(exitStageA, "token")).longValue();
+            final AtomicBoolean finalizedViaRegisteredCallback = new AtomicBoolean(false);
+            final Runnable endPreviewA = () -> {
+                finalizedViaRegisteredCallback.set(true);
+                try {
+                    endPreviewMethod.invoke(plugin, true);
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            };
+            assertSame(
+                exitStageA,
+                attachPreviewExit.invoke(plugin, Long.valueOf(tokenA), "versions/live-l", selAtStart, genAtStart, endPreviewA)
+            );
+            setField(exitStageA, "dispatched", true);
+            setField(exitStageA, "navigationCommitted", true);
+            final int genA = ((Number) getField(plugin, "readyGeneration")).intValue() + 1;
+            setField(plugin, "readyGeneration", genA);
+            setField(plugin, "readyGuardArmed", false);
+            setField(plugin, "liveReadyPage", readyPageCtor.newInstance("versions/live-l", genA, false, false, exitStageA));
+
             // Concurrent native reset B stages builtin on top of A.
             final Object resetStageB = stageTracked.invoke(
                 plugin,
@@ -7798,6 +7840,7 @@ public class AndroidPluginHardeningTest {
                 )
             );
             assertFalse(finalizedWhileBOwns.get());
+            assertEquals(Boolean.TRUE, plugin.previewSessionEnabled);
 
             // B fails its WebView post and rolls back to A/L, advancing bundleStagingSequence.
             assertEquals(Boolean.TRUE, failUnownedMethod.invoke(plugin, resetStageB));
@@ -7808,27 +7851,109 @@ public class AndroidPluginHardeningTest {
                 exitStageA,
                 getField(plugin, "activeStagedTransition")
             );
-
-            // Now finishPreviewExitOnStageCommit for A must succeed and end the preview session!
-            final AtomicBoolean finalizedAfterRollback = new AtomicBoolean(false);
-            assertEquals(
-                "Restored exit stage A must preserve ownership through finalization after B rolls back",
-                Boolean.TRUE,
-                finishExitMethod.invoke(
-                    plugin,
-                    tokenA,
-                    exitStageA,
-                    "versions/live-l",
-                    selAtStart,
-                    genAtStart,
-                    (Runnable) () -> {
-                        finalizedAfterRollback.set(true);
-                        plugin.previewSessionEnabled = false;
-                    }
-                )
+            assertFalse(
+                "Registered exit callback must not have fired before A acknowledges readiness",
+                finalizedViaRegisteredCallback.get()
             );
-            assertTrue(finalizedAfterRollback.get());
+
+            // Acknowledge A's loaded generation through notifyAppReady(): A must commit and end preview via the real callback!
+            final int restoredGenA = ((Number) getField(plugin, "readyGeneration")).intValue();
+            final PluginCall readyCallA = mock(PluginCall.class);
+            final JSObject readyDataA = new JSObject();
+            readyDataA.put("loadGeneration", restoredGenA);
+            when(readyCallA.getData()).thenReturn(readyDataA);
+            plugin.notifyAppReady(readyCallA);
+            assertNull("notifyAppReady() must commit restored exitStageA", getField(plugin, "activeStagedTransition"));
+            assertTrue("Real registered exit callback must run on commit after B rollback", finalizedViaRegisteredCallback.get());
             assertEquals(Boolean.FALSE, plugin.previewSessionEnabled);
+            assertFalse(updater.previewSession);
+            assertNull("Exit fallback must be cleared when A commits", liveFallbackRef.get());
+
+            // Part 4b (PRRT_kwDOGRP_2c7B-Rcr): Deferred exit commit firing during rollback of a contender B that
+            // already loaded "public" into liveReadyPage and timed out readiness. Even though liveReadyPage still
+            // holds "public" when B's rollback runs A's deferred finalizer before recovery reload, A must end
+            // preview mode and clear its exit fallback.
+            final long selAtStartB = selections.incrementAndGet();
+            final long genAtStartB = sessionGen.incrementAndGet();
+            plugin.previewSessionEnabled = true;
+            updater.previewSession = true;
+            liveFallbackRef.set(fallbackL);
+            store.put("serverBasePath", "versions/live-l");
+            setField(plugin, "liveReadyPage", null);
+            setField(plugin, "activeStagedTransition", null);
+
+            final Object exitStageA2 = stageTracked.invoke(
+                plugin,
+                false,
+                (java.util.function.BooleanSupplier) () -> {
+                    store.put("serverBasePath", "versions/live-l");
+                    return true;
+                }
+            );
+            final long tokenA2 = ((Number) getField(exitStageA2, "token")).longValue();
+            final AtomicBoolean deferredFinalized = new AtomicBoolean(false);
+            attachPreviewExit.invoke(
+                plugin,
+                Long.valueOf(tokenA2),
+                "versions/live-l",
+                selAtStartB,
+                genAtStartB,
+                (Runnable) () -> {
+                    deferredFinalized.set(true);
+                    try {
+                        endPreviewMethod.invoke(plugin, false);
+                    } catch (Exception e) {
+                        throw new RuntimeException(e);
+                    }
+                }
+            );
+
+            // Native reset B2 takes ownership before A2 requests commit.
+            final Object resetStageB2 = stageTracked.invoke(
+                plugin,
+                false,
+                (java.util.function.BooleanSupplier) () -> {
+                    store.put("serverBasePath", "public");
+                    return true;
+                }
+            );
+            assertNotNull("Native reset stage B2 must be created", resetStageB2);
+            // A2 requests commit while B2 owns the stage -> commit is deferred on A2.
+            clearUntrackedRollback.invoke(plugin, tokenA2);
+            assertEquals(Boolean.TRUE, getField(exitStageA2, "deferredCommitOnRegainOwnership"));
+            assertEquals("Preview mode stays active while B2 still owns the stage", Boolean.TRUE, plugin.previewSessionEnabled);
+
+            // B2 loads "public" and publishes it as liveReadyPage, then its readiness wait times out.
+            final int genB2 = ((Number) getField(plugin, "readyGeneration")).intValue() + 1;
+            setField(resetStageB2, "dispatched", true);
+            setField(resetStageB2, "dispatchedGeneration", genB2);
+            setField(resetStageB2, "lastUserDispatchedGeneration", genB2);
+            setField(plugin, "readyGeneration", genB2);
+            setField(plugin, "liveReadyPage", readyPageCtor.newInstance("public", genB2, true, false, resetStageB2));
+
+            // B2 fails on readiness timeout and unwinds back to A2/L while liveReadyPage still points to "public".
+            @SuppressWarnings("unchecked")
+            final ThreadLocal<Boolean> timedOutFlag = (ThreadLocal<Boolean>) getField(plugin, "reloadFailedDueToAppReadyTimeout");
+            @SuppressWarnings("unchecked")
+            final ThreadLocal<Integer> lastGenFlag = (ThreadLocal<Integer>) getField(plugin, "lastReloadReadyGeneration");
+            timedOutFlag.set(Boolean.TRUE);
+            lastGenFlag.set(Integer.valueOf(genB2));
+            try {
+                assertEquals(Boolean.TRUE, failUnownedMethod.invoke(plugin, resetStageB2));
+            } finally {
+                timedOutFlag.set(Boolean.FALSE);
+                lastGenFlag.remove();
+            }
+
+            assertEquals("Rollback must restore fallback L", "versions/live-l", store.get("serverBasePath"));
+            assertTrue(
+                "Deferred exit finalizer must run and end preview despite contender B2's stale public liveReadyPage",
+                deferredFinalized.get()
+            );
+            assertEquals("Preview mode must be inactive after deferred exit finalizer runs", Boolean.FALSE, plugin.previewSessionEnabled);
+            assertFalse("Updater preview guard must be cleared", updater.previewSession);
+            assertNull("Exit fallback must be cleared after deferred exit finalizer runs", liveFallbackRef.get());
+            assertNull("Committed A2 must not remain activeStagedTransition", getField(plugin, "activeStagedTransition"));
         }
     }
 

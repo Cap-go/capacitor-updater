@@ -480,6 +480,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         boolean commitActionExecuted = false;
         boolean rollbackActionExecuted = false;
         boolean deferredCommitOnRegainOwnership = false;
+        boolean committedViaRollbackRecovery = false;
         StagedTransition previous;
 
         StagedTransition(
@@ -6438,22 +6439,46 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 ) {
                     return false;
                 }
+                final boolean committedViaRollback = exitTransition != null && exitTransition.committedViaRollbackRecovery;
                 if (stagedPath != null) {
-                    final ReadyPageState livePage;
-                    synchronized (this.readyGuardLock) {
-                        livePage = this.liveReadyPage;
+                    if (committedViaRollback) {
+                        // A deferred exit commit firing during rollback of a failed contender runs before the
+                        // recovery reload replaces the contender's liveReadyPage (e.g. "public"). Verify
+                        // against the already-restored bundle path instead of the contender's stale page.
+                        final String currentPath = this.implementation == null ? null : this.implementation.getCurrentBundlePath();
+                        final String normalizedCurrent = currentPath == null || currentPath.trim().isEmpty() ? "public" : currentPath;
+                        if (currentPath != null && !stagedPath.equals(normalizedCurrent)) {
+                            return false;
+                        }
+                    } else {
+                        final ReadyPageState livePage;
+                        synchronized (this.readyGuardLock) {
+                            livePage = this.liveReadyPage;
+                        }
+                        if (livePage != null && !stagedPath.equals(livePage.bundlePath)) {
+                            return false;
+                        }
                     }
-                    if (livePage != null && !stagedPath.equals(livePage.bundlePath)) {
+                }
+                if (!committedViaRollback) {
+                    this.adoptNewerLoadOfTheSameBundle(stagedPath, previewSelectionsAtStart);
+                    if (this.lastReloadWasSuperseded()) {
                         return false;
                     }
                 }
-                this.adoptNewerLoadOfTheSameBundle(stagedPath, previewSelectionsAtStart);
-                if (this.lastReloadWasSuperseded()) {
-                    return false;
-                }
                 this.lastFinalizedPreviewSelectionToken = previewSelectionsAtStart;
                 this.lastFinalizedPreviewSessionGeneration = previewSessionGenerationAtStart;
-                finish.run();
+                if (committedViaRollback) {
+                    final boolean savedSuperseded = this.lastReloadSuperseded.get();
+                    this.lastReloadSuperseded.set(false);
+                    try {
+                        finish.run();
+                    } finally {
+                        this.lastReloadSuperseded.set(savedSuperseded);
+                    }
+                } else {
+                    finish.run();
+                }
                 return true;
             }
         }
@@ -8635,6 +8660,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     restored.deferredCommitOnRegainOwnership = false;
                     this.activeStagedTransition = null;
                     restored.committed = true;
+                    restored.committedViaRollbackRecovery = true;
                     final Runnable restoredSideEffects = this.consumeTransitionOnCommitLocked(restored);
                     if (restoredSideEffects != null) {
                         rollbackCallbacks.add(restoredSideEffects);
