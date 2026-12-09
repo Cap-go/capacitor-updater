@@ -52,6 +52,7 @@ public class Version implements Comparable<Version> {
     private final String suffix;
     private final ReleaseType releaseType;
     private final long preReleaseVersion;
+    private boolean overflowingComponent = false;
 
     public Version(@Nullable String versionString) {
         originalString = versionString;
@@ -65,13 +66,13 @@ public class Version implements Comparable<Version> {
                     suffixSb.append(".");
                     suffixSb.append(versionToken);
                 } else if (isNumeric(versionToken)) {
-                    subversionNumbers.add(safeParseLong(versionToken));
+                    subversionNumbers.add(parseLongComponent(versionToken));
                 } else {
                     for (int i = 0; i < versionToken.length(); i++) {
                         if (!Character.isDigit(versionToken.charAt(i))) {
                             suffixSb = new StringBuilder();
                             if (i > 0) {
-                                subversionNumbers.add(safeParseLong(versionToken.substring(0, i)));
+                                subversionNumbers.add(parseLongComponent(versionToken.substring(0, i)));
                                 suffixSb.append(versionToken.substring(i));
                             } else {
                                 suffixSb.append(versionToken);
@@ -232,7 +233,7 @@ public class Version implements Comparable<Version> {
         return ReleaseType.STABLE;
     }
 
-    private static long preReleaseVersion(@NonNull final String suffix, final ReleaseType releaseType) {
+    private long preReleaseVersion(@NonNull final String suffix, final ReleaseType releaseType) {
         if (releaseType == ReleaseType.STABLE || releaseType == ReleaseType.SNAPSHOT) return 0;
 
         final int startIndex = indexOfQualifier(suffix, releaseType);
@@ -248,7 +249,7 @@ public class Version implements Comparable<Version> {
                         break;
                     }
                 }
-                return safeParseLong(versionNumber.toString());
+                return parseLongComponent(versionNumber.toString());
             }
         }
         return 0;
@@ -274,11 +275,28 @@ public class Version implements Comparable<Version> {
         return str.length() > 0 && Character.isDigit(str.charAt(0));
     }
 
+    boolean hasOverflowingComponent() {
+        return overflowingComponent;
+    }
+
+    private long parseLongComponent(@NonNull final String numbers) {
+        try {
+            Long.parseLong(numbers);
+        } catch (NumberFormatException e) {
+            overflowingComponent = true;
+        }
+        return safeParseLong(numbers);
+    }
+
     private static long safeParseLong(@NonNull String numbers) {
         if (numbers.length() > 19) {
             numbers = numbers.substring(0, 19);
         }
-        return Long.parseLong(numbers);
+        try {
+            return Long.parseLong(numbers);
+        } catch (NumberFormatException e) {
+            return Long.MAX_VALUE;
+        }
     }
 
     private static boolean isNumeric(@NonNull final CharSequence cs) {

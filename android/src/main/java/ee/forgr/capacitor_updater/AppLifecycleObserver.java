@@ -37,7 +37,8 @@ public class AppLifecycleObserver implements DefaultLifecycleObserver {
 
     private final AppLifecycleListener listener;
     private final Logger logger;
-    private boolean isRegistered = false;
+    private volatile boolean isRegistered = false;
+    private volatile boolean attachedToLifecycle = false;
 
     public AppLifecycleObserver(AppLifecycleListener listener, Logger logger) {
         this.listener = listener;
@@ -70,15 +71,34 @@ public class AppLifecycleObserver implements DefaultLifecycleObserver {
     }
 
     private boolean addObserver() {
+        attachedToLifecycle = false;
         try {
-            ProcessLifecycleOwner.get().getLifecycle().addObserver(this);
             isRegistered = true;
-            logger.info("AppLifecycleObserver registered with ProcessLifecycleOwner");
-            return true;
+            ProcessLifecycleOwner.get().getLifecycle().addObserver(this);
+            attachedToLifecycle = true;
         } catch (Exception e) {
-            logger.error("Failed to add AppLifecycleObserver: " + e.getMessage());
-            return false;
+            if (!attachedToLifecycle) {
+                isRegistered = false;
+                try {
+                    logger.error("Failed to add AppLifecycleObserver: " + e.getMessage());
+                } catch (Exception ignored) {
+                    // Preserve false registration state if logging fails.
+                }
+                return false;
+            }
+            try {
+                logger.error("AppLifecycleObserver registered, but initial lifecycle callback failed: " + e.getMessage());
+            } catch (Exception ignored) {
+                // Observer is already attached; keep isRegistered true.
+            }
+            return true;
         }
+        try {
+            logger.info("AppLifecycleObserver registered with ProcessLifecycleOwner");
+        } catch (Exception ignored) {
+            // Observer is already attached; keep isRegistered true.
+        }
+        return true;
     }
 
     public void unregister() {
@@ -88,6 +108,7 @@ public class AppLifecycleObserver implements DefaultLifecycleObserver {
         try {
             ProcessLifecycleOwner.get().getLifecycle().removeObserver(this);
             isRegistered = false;
+            attachedToLifecycle = false;
             logger.info("AppLifecycleObserver unregistered from ProcessLifecycleOwner");
         } catch (Exception e) {
             logger.error("Failed to unregister AppLifecycleObserver: " + e.getMessage());
@@ -96,10 +117,23 @@ public class AppLifecycleObserver implements DefaultLifecycleObserver {
 
     @Override
     public void onStart(@NonNull LifecycleOwner owner) {
+        attachedToLifecycle = true;
         // App moved to foreground (at least one activity is visible)
-        logger.info("ProcessLifecycleOwner: App moved to foreground");
+        try {
+            logger.info("ProcessLifecycleOwner: App moved to foreground");
+        } catch (Exception ignored) {
+            // Keep LifecycleRegistry dispatch intact if logging fails.
+        }
         if (listener != null) {
-            listener.onAppMovedToForeground();
+            try {
+                listener.onAppMovedToForeground();
+            } catch (Exception e) {
+                try {
+                    logger.error("Foreground listener failed: " + e.getMessage());
+                } catch (Exception ignored) {
+                    // Keep LifecycleRegistry dispatch intact if logging fails.
+                }
+            }
         }
     }
 
@@ -107,9 +141,21 @@ public class AppLifecycleObserver implements DefaultLifecycleObserver {
     public void onStop(@NonNull LifecycleOwner owner) {
         // App moved to background (no activities are visible)
         // Note: This is called with a ~700ms delay to avoid false triggers
-        logger.info("ProcessLifecycleOwner: App moved to background");
+        try {
+            logger.info("ProcessLifecycleOwner: App moved to background");
+        } catch (Exception ignored) {
+            // Keep LifecycleRegistry dispatch intact if logging fails.
+        }
         if (listener != null) {
-            listener.onAppMovedToBackground();
+            try {
+                listener.onAppMovedToBackground();
+            } catch (Exception e) {
+                try {
+                    logger.error("Background listener failed: " + e.getMessage());
+                } catch (Exception ignored) {
+                    // Keep LifecycleRegistry dispatch intact if logging fails.
+                }
+            }
         }
     }
 }

@@ -87,6 +87,8 @@ public class CapgoUpdater {
     private static final String FALLBACK_VERSION = "pastVersion";
     private static final String NEXT_VERSION = "nextVersion";
     private static final Object nextBundleLock = new Object();
+    private final ThreadLocal<Boolean> trackingClearedNextBundle = new ThreadLocal<>();
+    private final ThreadLocal<String> trackedClearedNextBundleId = new ThreadLocal<>();
     // Fixed-size striped leaf lock serializing per-bundle metadata writes (saveBundleInfo) against
     // setNextBundle rollback checks without leaking per-id lock objects or inverting lock order
     // (deleteLock -> nextBundleLock -> bundleInfoLockFor(id)).
@@ -4581,17 +4583,86 @@ public class CapgoUpdater {
     }
 
     void restoreResetStatePreservingNextBundle(final ResetState state) {
+        this.restoreResetStatePreservingNextBundle(state, null);
+    }
+
+    /**
+     * Restores the live bundle path and fallback from {@code state} after verifying the target bundle still exists under
+     * {@code deleteLock}. Preserves any currently queued {@code next} bundle atomically under {@code nextBundleLock}; if the
+     * queue is still empty and {@code fallbackNextBundleId} is non-empty and available, restores that queued bundle.
+     */
+    void restoreResetStatePreservingNextBundle(final ResetState state, final String fallbackNextBundleId) {
         deleteLock.lock();
         try {
             final String previousPath = state.currentBundlePath;
             final boolean builtin = previousPath == null || previousPath.trim().isEmpty() || previousPath.equals("public");
-            final boolean targetAvailable = builtin || this.bundleExists(previousPath.substring(previousPath.lastIndexOf('/') + 1));
+            final String previousBundleId = builtin ? null : previousPath.substring(previousPath.lastIndexOf('/') + 1);
+            final BundleInfo previousBundleInfo;
+            final boolean targetAvailable;
+            if (builtin) {
+                previousBundleInfo = null;
+                targetAvailable = true;
+            } else {
+                // Capture metadata before bundleExists() so a malformed row removed as ERROR on this first read is
+                // preserved if fallbackNextBundleId refers to the same bundle.
+                synchronized (bundleInfoLockFor(previousBundleId)) {
+                    previousBundleInfo = this.getBundleInfo(previousBundleId);
+                    targetAvailable = this.bundleExists(previousBundleId);
+                }
+            }
             final ResetState target = targetAvailable ? state : new ResetState("public", BundleInfo.ID_BUILTIN, state.nextBundleId);
             synchronized (nextBundleLock) {
                 final BundleInfo next = this.getNextBundle();
-                this.restoreResetState(
-                    new ResetState(target.currentBundlePath, target.fallbackBundleId, next == null ? null : next.getId())
-                );
+                if (next != null) {
+                    final String resolvedNextBundleId = next.getId();
+                    final ResetState resolvedState =
+                        target == state && Objects.equals(state.nextBundleId, resolvedNextBundleId)
+                            ? state
+                            : new ResetState(target.currentBundlePath, target.fallbackBundleId, resolvedNextBundleId);
+                    this.restoreResetState(resolvedState);
+                } else if (fallbackNextBundleId != null && !fallbackNextBundleId.isEmpty()) {
+                    if (BundleInfo.ID_BUILTIN.equals(fallbackNextBundleId)) {
+                        final ResetState resolvedState =
+                            target == state && Objects.equals(state.nextBundleId, fallbackNextBundleId)
+                                ? state
+                                : new ResetState(target.currentBundlePath, target.fallbackBundleId, fallbackNextBundleId);
+                        this.restoreResetState(resolvedState);
+                    } else {
+                        // Hold bundleInfoLockFor(fallbackNextBundleId) from metadata validation through the queue commit
+                        // (deleteLock -> nextBundleLock -> bundleInfoLockFor(id)) so concurrent setBundleError cannot
+                        // race the eligibility check. Require a stored metadata row (so a malformed row already removed
+                        // by an earlier read such as list() is never requeued as synthetic PENDING) and preserve any
+                        // malformed-metadata ERROR observed above when previousBundleId matches fallbackNextBundleId.
+                        synchronized (bundleInfoLockFor(fallbackNextBundleId)) {
+                            final boolean hasStoredInfo = this.hasStoredBundleInfo(fallbackNextBundleId);
+                            final BundleInfo fallbackInfo =
+                                previousBundleInfo != null &&
+                                previousBundleInfo.isErrorStatus() &&
+                                fallbackNextBundleId.equals(previousBundleId)
+                                    ? previousBundleInfo
+                                    : this.getBundleInfo(fallbackNextBundleId);
+                            final boolean eligible =
+                                hasStoredInfo &&
+                                !this.isBundleBeingDeleted(fallbackNextBundleId) &&
+                                !fallbackInfo.isErrorStatus() &&
+                                !fallbackInfo.isDeleted() &&
+                                !fallbackInfo.isDeleting() &&
+                                this.bundleExists(fallbackNextBundleId);
+                            final String resolvedNextBundleId = eligible ? fallbackNextBundleId : null;
+                            final ResetState resolvedState =
+                                target == state && Objects.equals(state.nextBundleId, resolvedNextBundleId)
+                                    ? state
+                                    : new ResetState(target.currentBundlePath, target.fallbackBundleId, resolvedNextBundleId);
+                            this.restoreResetState(resolvedState);
+                        }
+                    }
+                } else {
+                    final ResetState resolvedState =
+                        target == state && state.nextBundleId == null
+                            ? state
+                            : new ResetState(target.currentBundlePath, target.fallbackBundleId, null);
+                    this.restoreResetState(resolvedState);
+                }
             }
         } finally {
             deleteLock.unlock();
@@ -6590,9 +6661,10 @@ public class CapgoUpdater {
         } else if (BundleInfo.VERSION_UNKNOWN.equals(trueId)) {
             result = new BundleInfo(trueId, null, BundleStatus.ERROR, "", "");
         } else {
+            String stored = null;
             try {
-                String stored = this.prefs.getString(trueId + INFO_SUFFIX, "");
-                if (stored.isEmpty()) {
+                stored = this.prefs.getString(trueId + INFO_SUFFIX, "");
+                if (stored == null || stored.isEmpty()) {
                     result = new BundleInfo(trueId, null, BundleStatus.PENDING, "", "");
                 } else {
                     result = BundleInfo.fromJSON(stored);
@@ -6600,11 +6672,18 @@ public class CapgoUpdater {
             } catch (JSONException e) {
                 logger.error("Failed to parse bundle info");
                 logger.debug("Bundle ID: " + trueId + ", Error: " + e.getMessage());
-                // Clear corrupted data
-                final SharedPreferences.Editor prefsEditor = this.editPrefs();
-                if (prefsEditor != null) {
-                    prefsEditor.remove(trueId + INFO_SUFFIX);
-                    prefsEditor.commit();
+                // Clear corrupted data under the per-bundle metadata lock only if the row still holds the
+                // value that failed to parse so repaired rows are preserved and removal cannot race
+                // rollback's hasStoredBundleInfo -> getBundleInfo check.
+                synchronized (bundleInfoLockFor(trueId)) {
+                    final String currentStored = this.prefs.getString(trueId + INFO_SUFFIX, null);
+                    if (Objects.equals(stored, currentStored)) {
+                        final SharedPreferences.Editor prefsEditor = this.editPrefs();
+                        if (prefsEditor != null) {
+                            prefsEditor.remove(trueId + INFO_SUFFIX);
+                            prefsEditor.commit();
+                        }
+                    }
                 }
                 result = new BundleInfo(trueId, null, BundleStatus.ERROR, "", "");
             }
@@ -6822,6 +6901,29 @@ public class CapgoUpdater {
         return this.setNextBundle(next, true);
     }
 
+    boolean isTrackingClearedNextBundleSupported() {
+        return true;
+    }
+
+    void beginTrackingClearedNextBundle() {
+        this.trackingClearedNextBundle.set(Boolean.TRUE);
+        this.trackedClearedNextBundleId.remove();
+    }
+
+    String finishTrackingClearedNextBundle() {
+        try {
+            return this.trackedClearedNextBundleId.get();
+        } finally {
+            this.trackingClearedNextBundle.remove();
+            this.trackedClearedNextBundleId.remove();
+        }
+    }
+
+    void clearTrackingClearedNextBundle() {
+        this.trackingClearedNextBundle.remove();
+        this.trackedClearedNextBundleId.remove();
+    }
+
     private boolean setNextBundle(final String next, final boolean onlyIfEmpty) {
         BundleInfo bundleToNotify = null;
         synchronized (nextBundleLock) {
@@ -6848,6 +6950,9 @@ public class CapgoUpdater {
                         rollbackEditor.commit();
                     }
                     return false;
+                }
+                if (Boolean.TRUE.equals(this.trackingClearedNextBundle.get())) {
+                    this.trackedClearedNextBundleId.set(previousNext != null && !previousNext.isEmpty() ? previousNext : null);
                 }
             } else {
                 if (!BundleInfo.ID_BUILTIN.equals(next) && this.hasUnpublishedDownloadFinalizationUnderNextLock(next)) {
