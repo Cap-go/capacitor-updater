@@ -23,38 +23,53 @@ const FORBIDDEN_SYMBOLS = [
   'checkPreviewUpdate',
 ];
 
+const NM_BIN = '/usr/bin/nm';
+const STRINGS_BIN = '/usr/bin/strings';
+
+function readDirSafe(dirPath) {
+  try {
+    return fs.readdirSync(dirPath, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+}
+
+function isLinkedProduct(entry, fullPath) {
+  return entry.isFile() && entry.name === 'CapacitorUpdaterPlugin.o' && fullPath.includes('/Build/Products/');
+}
+
+function isIntermediatePluginObject(entry, fullPath) {
+  return (
+    entry.isFile() &&
+    entry.name.endsWith('.o') &&
+    /CapacitorUpdaterPlugin[^/]*\.build\//.test(fullPath) &&
+    !fullPath.includes('CapacitorUpdaterPluginTests')
+  );
+}
+
 function findPluginObjects(rootDir) {
   const linkedProducts = [];
   const intermediates = [];
   const stack = [rootDir];
+
   while (stack.length > 0) {
     const current = stack.pop();
-    let entries;
-    try {
-      entries = fs.readdirSync(current, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const entry of entries) {
+    for (const entry of readDirSafe(current)) {
       const fullPath = path.join(current, entry.name);
       if (entry.isDirectory()) {
-        if (entry.name.includes('CapacitorUpdaterPluginTests')) {
-          continue;
+        if (!entry.name.includes('CapacitorUpdaterPluginTests')) {
+          stack.push(fullPath);
         }
-        stack.push(fullPath);
-      } else if (entry.isFile() && entry.name === 'CapacitorUpdaterPlugin.o' && fullPath.includes('/Build/Products/')) {
+      } else if (isLinkedProduct(entry, fullPath)) {
         linkedProducts.push(fullPath);
-      } else if (
-        entry.isFile() &&
-        entry.name.endsWith('.o') &&
-        /CapacitorUpdaterPlugin[^/]*\.build\//.test(fullPath) &&
-        !fullPath.includes('CapacitorUpdaterPluginTests')
-      ) {
+      } else if (isIntermediatePluginObject(entry, fullPath)) {
         intermediates.push(fullPath);
       }
     }
   }
-  return (linkedProducts.length > 0 ? linkedProducts : intermediates).sort();
+
+  const results = linkedProducts.length > 0 ? linkedProducts : intermediates;
+  return results.sort((a, b) => a.localeCompare(b));
 }
 
 function main() {
@@ -70,8 +85,8 @@ function main() {
     process.exit(1);
   }
 
-  const symbolDump = execFileSync('nm', ['-U', ...objects], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
-  const stringsDump = execFileSync('strings', ['-', ...objects], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  const symbolDump = execFileSync(NM_BIN, ['-U', ...objects], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  const stringsDump = execFileSync(STRINGS_BIN, ['-', ...objects], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
   const combined = `${symbolDump}\n${stringsDump}`;
 
   const found = FORBIDDEN_SYMBOLS.filter((needle) => combined.includes(needle));

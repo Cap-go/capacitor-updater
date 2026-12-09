@@ -282,9 +282,7 @@ extension CapacitorUpdaterPlugin {
             } else {
                 metadata.removeValue(forKey: "payloadUrl")
             }
-        }
 
-        if !replacingPreview {
             if let name = self.currentPreviewMetadataValue(forKey: self.previewNameDefaultsKey) {
                 metadata["name"] = name
             } else {
@@ -677,7 +675,7 @@ extension CapacitorUpdaterPlugin {
                 let next = try self.downloadBundle(
                     // Fallback URL is only provided when payload.url is missing; when manifestEntries is present,
                     // downloadBundle routes through downloadManifest and ignores urlString.
-                    urlString: payload.url ?? "https://404.capgo.app/no.zip",
+                    urlString: payload.url ?? self.updateUrl,
                     version: version,
                     sessionKey: payload.sessionKey ?? "",
                     checksum: payload.checksum ?? "",
@@ -1186,7 +1184,7 @@ extension CapacitorUpdaterPlugin {
             let next = try self.downloadBundle(
                 // Fallback URL is only provided when payload.url is missing; when manifestEntries is present,
                 // downloadBundle routes through downloadManifest and ignores urlString.
-                urlString: payload.url ?? "https://404.capgo.app/no.zip",
+                urlString: payload.url ?? self.updateUrl,
                 version: version,
                 sessionKey: payload.sessionKey ?? "",
                 checksum: payload.checksum ?? "",

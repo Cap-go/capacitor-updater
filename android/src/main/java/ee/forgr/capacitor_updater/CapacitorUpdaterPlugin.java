@@ -374,7 +374,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     private DelayUpdateUtils delayUpdateUtils;
 
-    private ShakeMenu shakeMenu;
+    private ShakeMenuController shakeMenu;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final long launchStartedAtMs = System.currentTimeMillis();
     private volatile long webViewPageStartedAtMs = 0;
@@ -5700,7 +5700,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
         if (getActivity() instanceof com.getcapacitor.BridgeActivity && shakeMenu == null) {
             try {
-                shakeMenu = new ShakeMenu(this, (com.getcapacitor.BridgeActivity) getActivity(), logger, this.shakeMenuGesture);
+                shakeMenu = ShakeMenuFactory.create(this, (com.getcapacitor.BridgeActivity) getActivity(), logger, this.shakeMenuGesture);
                 logger.info("Shake menu initialized with " + this.shakeMenuGesture + " gesture");
             } catch (Exception e) {
                 logger.error("Failed to initialize shake menu: " + e.getMessage());

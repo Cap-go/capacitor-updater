@@ -202,8 +202,10 @@ export function renderPodspec(content, flags) {
     lines.push(`${indent}s.exclude_files = []`);
   }
 
-  lines.push(`${indent}s.pod_target_xcconfig = { 'SWIFT_ACTIVE_COMPILATION_CONDITIONS' => '${conditions}' }`);
-  lines.push(`${indent}# capgo-updater-features:end`);
+  lines.push(
+    `${indent}s.pod_target_xcconfig = { 'SWIFT_ACTIVE_COMPILATION_CONDITIONS' => '${conditions}' }`,
+    `${indent}# capgo-updater-features:end`,
+  );
 
   return content.replace(PODSPEC_FEATURES_PATTERN, lines.join('\n'));
 }
