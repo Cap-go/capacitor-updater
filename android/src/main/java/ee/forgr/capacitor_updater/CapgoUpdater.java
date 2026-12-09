@@ -4600,26 +4600,48 @@ public class CapgoUpdater {
             final ResetState target = targetAvailable ? state : new ResetState("public", BundleInfo.ID_BUILTIN, state.nextBundleId);
             synchronized (nextBundleLock) {
                 final BundleInfo next = this.getNextBundle();
-                final String resolvedNextBundleId;
                 if (next != null) {
-                    resolvedNextBundleId = next.getId();
-                } else if (
-                    fallbackNextBundleId != null &&
-                    !fallbackNextBundleId.isEmpty() &&
-                    (BundleInfo.ID_BUILTIN.equals(fallbackNextBundleId) ||
-                        (!this.isBundleBeingDeleted(fallbackNextBundleId) &&
-                            this.bundleExists(fallbackNextBundleId) &&
-                            !this.getBundleInfo(fallbackNextBundleId).isErrorStatus()))
-                ) {
-                    resolvedNextBundleId = fallbackNextBundleId;
+                    final String resolvedNextBundleId = next.getId();
+                    final ResetState resolvedState =
+                        target == state && Objects.equals(state.nextBundleId, resolvedNextBundleId)
+                            ? state
+                            : new ResetState(target.currentBundlePath, target.fallbackBundleId, resolvedNextBundleId);
+                    this.restoreResetState(resolvedState);
+                } else if (fallbackNextBundleId != null && !fallbackNextBundleId.isEmpty()) {
+                    if (BundleInfo.ID_BUILTIN.equals(fallbackNextBundleId)) {
+                        final ResetState resolvedState =
+                            target == state && Objects.equals(state.nextBundleId, fallbackNextBundleId)
+                                ? state
+                                : new ResetState(target.currentBundlePath, target.fallbackBundleId, fallbackNextBundleId);
+                        this.restoreResetState(resolvedState);
+                    } else {
+                        // Hold bundleInfoLockFor(fallbackNextBundleId) from metadata validation through the queue commit
+                        // (deleteLock -> nextBundleLock -> bundleInfoLockFor(id)) so concurrent setBundleError cannot
+                        // race the eligibility check, and read metadata once before bundleExists so a malformed row
+                        // removed as ERROR is never requeued as PENDING.
+                        synchronized (bundleInfoLockFor(fallbackNextBundleId)) {
+                            final BundleInfo fallbackInfo = this.getBundleInfo(fallbackNextBundleId);
+                            final boolean eligible =
+                                !this.isBundleBeingDeleted(fallbackNextBundleId) &&
+                                !fallbackInfo.isErrorStatus() &&
+                                !fallbackInfo.isDeleted() &&
+                                !fallbackInfo.isDeleting() &&
+                                this.bundleExists(fallbackNextBundleId);
+                            final String resolvedNextBundleId = eligible ? fallbackNextBundleId : null;
+                            final ResetState resolvedState =
+                                target == state && Objects.equals(state.nextBundleId, resolvedNextBundleId)
+                                    ? state
+                                    : new ResetState(target.currentBundlePath, target.fallbackBundleId, resolvedNextBundleId);
+                            this.restoreResetState(resolvedState);
+                        }
+                    }
                 } else {
-                    resolvedNextBundleId = null;
+                    final ResetState resolvedState =
+                        target == state && state.nextBundleId == null
+                            ? state
+                            : new ResetState(target.currentBundlePath, target.fallbackBundleId, null);
+                    this.restoreResetState(resolvedState);
                 }
-                final ResetState resolvedState =
-                    target == state && Objects.equals(state.nextBundleId, resolvedNextBundleId)
-                        ? state
-                        : new ResetState(target.currentBundlePath, target.fallbackBundleId, resolvedNextBundleId);
-                this.restoreResetState(resolvedState);
             }
         } finally {
             deleteLock.unlock();

@@ -5023,8 +5023,12 @@ public class CapacitorUpdaterPlugin extends Plugin {
                                 this.lastNavigatedDispatchGeneration = expectedDispatchGeneration;
                             }
                         }
-                        if (this.pendingRecoveryReadinessCheckSequence == capturedStagingSequence) {
+                        if (
+                            this.pendingRecoveryReadinessCheckSequence == capturedStagingSequence &&
+                            expectedDispatchGeneration >= this.pendingRecoveryReadinessDispatchGeneration
+                        ) {
                             this.pendingRecoveryReadinessCheckSequence = -1L;
+                            this.pendingRecoveryReadinessDispatchGeneration = -1L;
                         }
                         boolean stillLastUserDispatch = true;
                         if (
@@ -6439,6 +6443,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
                         return false;
                     }
                 }
+                this.adoptNewerLoadOfTheSameBundle(stagedPath, previewSelectionsAtStart);
+                if (this.lastReloadWasSuperseded()) {
+                    return false;
+                }
                 this.lastFinalizedPreviewSelectionToken = previewSelectionsAtStart;
                 this.lastFinalizedPreviewSessionGeneration = previewSessionGenerationAtStart;
                 finish.run();
@@ -6588,9 +6596,15 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 }
                 return false;
             }
-            // Unless a newer request loaded another bundle or selected a preview: then leave its preview and
-            // session state as they are.
-            this.finishPreviewExit(stagedPath, previewSelectionsAtStart, previewSessionGenerationAtStart, runFinalizeOnce);
+            // Unless a newer request staged/loaded another bundle or selected a preview: then leave its
+            // preview and session state as they are.
+            this.finishPreviewExitOnStageCommit(
+                stagedSequence,
+                stagedPath,
+                previewSelectionsAtStart,
+                previewSessionGenerationAtStart,
+                runFinalizeOnce
+            );
             this.clearPendingUntrackedRollback(stagedSequence);
             didReload = true;
             return true;
@@ -6725,9 +6739,15 @@ public class CapacitorUpdaterPlugin extends Plugin {
             runFinalizeOnce
         );
         if (stagedSequence != null && this.reloadWithoutWaitingForAppReadyForUntrackedStage(stagedSequence)) {
-            // Unless a newer request loaded another bundle or selected a preview: then no reset to
+            // Unless a newer request staged/loaded another bundle or selected a preview: then no reset to
             // finalize and no session to end. The session ends under the same lock as the check.
-            this.finishPreviewExit(stagedPath, previewSelectionsAtStart, previewSessionGenerationAtStart, runFinalizeOnce);
+            this.finishPreviewExitOnStageCommit(
+                stagedSequence,
+                stagedPath,
+                previewSelectionsAtStart,
+                previewSessionGenerationAtStart,
+                runFinalizeOnce
+            );
             this.clearPendingUntrackedRollback(stagedSequence);
             return true;
         }
@@ -8580,30 +8600,34 @@ public class CapacitorUpdaterPlugin extends Plugin {
         } else {
             this.restoreStateAfterStagingFailure(oldestFailed.previousState, clearedNextBundleId);
         }
-        if (restored != null && restored.deferredCommitOnRegainOwnership && !restored.failed) {
-            restored.deferredCommitOnRegainOwnership = false;
+        if (restored != null && !restored.failed) {
             final String expectedPath = oldestFailed.previousState != null ? oldestFailed.previousState.currentBundlePath : null;
             final String actualPath = this.implementation != null ? this.implementation.getCurrentBundlePath() : null;
             final String normalizedExpected = expectedPath == null || expectedPath.trim().isEmpty() ? "public" : expectedPath;
             final String normalizedActual = actualPath == null || actualPath.trim().isEmpty() ? "public" : actualPath;
-            final boolean restoredMatchesExpected = oldestFailed.previousState == null || normalizedExpected.equals(normalizedActual);
-            this.activeStagedTransition = null;
-            if (restoredMatchesExpected) {
+            final boolean restoredMatchesExpected =
+                oldestFailed.previousState == null || actualPath == null || normalizedExpected.equals(normalizedActual);
+            if (!restoredMatchesExpected) {
+                // Rollback substituted builtin because the predecessor bundle's files are no longer available:
+                // discard its callbacks and release its fallback claim instead of letting builtin readiness activate it.
+                restored.deferredCommitOnRegainOwnership = false;
+                restored.failed = true;
+                this.activeStagedTransition = null;
+                final Runnable restoredRollback = this.consumeTransitionOnRollbackLocked(restored);
+                if (restoredRollback != null) {
+                    rollbackCallbacks.add(restoredRollback);
+                }
+                this.discardPredecessorChainLocked(restored);
+            } else if (restored.deferredCommitOnRegainOwnership) {
+                restored.deferredCommitOnRegainOwnership = false;
+                this.activeStagedTransition = null;
                 restored.committed = true;
                 final Runnable restoredSideEffects = this.consumeTransitionOnCommitLocked(restored);
                 if (restoredSideEffects != null) {
                     rollbackCallbacks.add(restoredSideEffects);
                 }
-            } else {
-                // Rollback substituted builtin because the deferred preview's files are no longer available:
-                // do not apply its preview metadata/mode; instead release its pending fallback claim.
-                restored.failed = true;
-                final Runnable restoredRollback = this.consumeTransitionOnRollbackLocked(restored);
-                if (restoredRollback != null) {
-                    rollbackCallbacks.add(restoredRollback);
-                }
+                this.discardPredecessorChainLocked(restored);
             }
-            this.discardPredecessorChainLocked(restored);
         }
         final long rollbackSequence = ++this.bundleStagingSequence;
         this.inFlightDispatchesForSequence = 0;

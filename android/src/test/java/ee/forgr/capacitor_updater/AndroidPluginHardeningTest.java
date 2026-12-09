@@ -1758,8 +1758,17 @@ public class AndroidPluginHardeningTest {
         final CountDownLatch writerCompleted = new CountDownLatch(1);
         final AtomicBoolean firstNextRead = new AtomicBoolean(true);
         final AtomicBoolean writerResult = new AtomicBoolean(false);
+        final AtomicReference<String> restoredPathBeforeQ1 = new AtomicReference<>();
+        final AtomicReference<String> restoredNextBeforeQ1 = new AtomicReference<>();
         final AtomicReference<Throwable> rollbackError = new AtomicReference<>();
         final AtomicReference<Throwable> writerError = new AtomicReference<>();
+        doAnswer((invocation) -> {
+            restoredPathBeforeQ1.set(store.get(concurrentUpdater.CAP_SERVER_PATH));
+            restoredNextBeforeQ1.set(store.get("nextVersion"));
+            return queuedQ1;
+        })
+            .when(concurrentUpdater)
+            .getBundleInfo("Q1");
         doAnswer((invocation) -> {
             final Object result = invocation.callRealMethod();
             if (firstNextRead.compareAndSet(true, false)) {
@@ -1803,6 +1812,8 @@ public class AndroidPluginHardeningTest {
         assertNull("writer worker threw unexpectedly: " + writerError.get(), writerError.get());
         assertEquals("rollback worker must complete", 0, rollbackCompleted.getCount());
         assertEquals("writer worker must complete", 0, writerCompleted.getCount());
+        assertEquals("rollback must commit restored path before writer commits Q1", "versions/live-1", restoredPathBeforeQ1.get());
+        assertEquals("rollback must commit Q0 before writer commits Q1", "Q0", restoredNextBeforeQ1.get());
         assertTrue("setNextBundle(Q1) must succeed", writerResult.get());
         assertEquals("Q1", store.get("nextVersion"));
     }
@@ -6634,14 +6645,19 @@ public class AndroidPluginHardeningTest {
                 );
                 doReturn(previewN).when(updater).download(anyString(), eq("4.0.0"), eq(""), eq("abc123"));
 
-                // When updatePreview's reloadWithoutWaitingForAppReady(transition) posts to WebView, run it and
-                // immediately fire a same-stage plain reload BEFORE updatePreview returns to commitStagedTransition.
+                // When updatePreview's reloadWithoutWaitingForAppReady(transition) posts to WebView, run it,
+                // fire a same-stage plain reload, and pause the original updatePreview caller so the replacement
+                // page acknowledges via notifyAppReady() and commits the stage BEFORE the original caller resumes.
                 final AtomicBoolean injectedSameStageReload = new AtomicBoolean(false);
+                final CountDownLatch replacementNavigated = new CountDownLatch(1);
+                final CountDownLatch allowOriginalCallerToResume = new CountDownLatch(1);
                 when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
                     final Runnable r = inv.getArgument(0);
                     r.run();
                     if (injectedSameStageReload.compareAndSet(false, true)) {
                         assertTrue(plugin.reloadWithoutWaitingForAppReady());
+                        replacementNavigated.countDown();
+                        assertTrue(allowOriginalCallerToResume.await(5, TimeUnit.SECONDS));
                     }
                     return true;
                 });
@@ -6674,6 +6690,26 @@ public class AndroidPluginHardeningTest {
                     .reject(anyString(), any(Exception.class));
 
                 plugin.updatePreview(updateCall);
+                assertTrue("Same-stage replacement reload must navigate", replacementNavigated.await(5, TimeUnit.SECONDS));
+                final int replacementGeneration = (Integer) getField(plugin, "readyGeneration");
+                assertNotNull(
+                    "Stage must still be uncommitted before replacement notifyAppReady()",
+                    getField(plugin, "activeStagedTransition")
+                );
+                final PluginCall replacementReadyCall = mock(PluginCall.class);
+                final JSObject readyData = new JSObject();
+                readyData.put("loadGeneration", replacementGeneration);
+                when(replacementReadyCall.getData()).thenReturn(readyData);
+                plugin.notifyAppReady(replacementReadyCall);
+                assertNull(
+                    "Replacement notifyAppReady() must commit the active staged transition before original caller resumes",
+                    getField(plugin, "activeStagedTransition")
+                );
+                assertTrue(
+                    "Replacement notifyAppReady() must record preview-n before original caller resumes",
+                    store.getOrDefault("CapacitorUpdater.previewSessions", "").contains("preview-n")
+                );
+                allowOriginalCallerToResume.countDown();
                 assertTrue("updatePreview() must complete", updateDone.await(5, TimeUnit.SECONDS));
                 assertNull("updatePreview() must resolve, not reject: " + rejectedError.get(), rejectedError.get());
                 assertTrue("Same-stage reload must have run during updatePreview", injectedSameStageReload.get());
