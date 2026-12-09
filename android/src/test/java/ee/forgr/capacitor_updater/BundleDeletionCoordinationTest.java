@@ -479,7 +479,11 @@ public class BundleDeletionCoordinationTest {
             verify(updater, times(1)).notifyListeners(eq("downloadFailed"), anyMap());
             verify(updater, times(1)).sendStats("download_fail");
             verify(updater, times(1)).sendStats("finish_download_fail", VERSION);
-            verify(updater, times(1)).sendStats(invalidSessionKey ? "session_key_required" : "checksum_fail");
+            if (invalidSessionKey) {
+                verify(updater, times(1)).sendStats("session_key_required");
+            } else {
+                verify(updater, times(1)).sendStats("checksum_fail", VERSION);
+            }
             assertFalse("Failed verification must not restore deleted metadata", store.containsKey(ID + "_info"));
             assertFalse(Files.exists(root.resolve("versions").resolve(ID)));
             assertFalse("Failed verification must remove its temporary archive", Files.exists(root.resolve(dest)));
@@ -533,8 +537,11 @@ public class BundleDeletionCoordinationTest {
         assertInterruptedWaiterKeepsManualOrigin(true, WorkInfo.State.SUCCEEDED, true);
     }
 
-    private void assertInterruptedWaiterKeepsManualOrigin(final boolean manifest, final WorkInfo.State state, final boolean deleted)
-        throws Exception {
+    private void assertInterruptedWaiterKeepsManualOrigin(
+        final boolean manifest,
+        final WorkInfo.State state,
+        final boolean deleted
+    ) throws Exception {
         final Path root = temporary.newFolder().toPath();
         final CapgoUpdater updater = updater(root, new ConcurrentHashMap<>());
         try (ObserverHarness harness = new ObserverHarness(updater, false)) {
@@ -564,7 +571,9 @@ public class BundleDeletionCoordinationTest {
             while (!harness.tasks.isEmpty()) harness.tasks.remove(0).run();
             verify(updater, never()).backgroundDownloadSettled(any(), anyString(), any());
             if (state == WorkInfo.State.SUCCEEDED && !deleted) {
-                assertTrue(Files.exists(root.resolve("versions").resolve(ID).resolve("index.html")));
+                // Interrupted waiter claimed terminal decision before finalization: late SUCCEEDED aborts publication.
+                assertFalse(Files.exists(root.resolve("versions").resolve(ID).resolve("index.html")));
+                assertEquals(BundleStatus.ERROR, updater.getBundleInfo(ID).getStatus());
             }
         }
     }
@@ -665,7 +674,7 @@ public class BundleDeletionCoordinationTest {
             return inv.callRealMethod();
         })
             .when(downloader)
-            .saveBundleInfo(eq(ID), isNull());
+            .saveBundleInfo(eq(ID), any(BundleInfo.class));
         doAnswer((inv) -> {
             assertTrue(deletionFinished.await(5, TimeUnit.SECONDS));
             return null;
@@ -849,11 +858,13 @@ public class BundleDeletionCoordinationTest {
         while (System.nanoTime() < deadline) {
             if (finished.getCount() == 0) return;
             final Object info = getInfo.invoke(threads, contender.threadId());
-            if (
-                info != null &&
-                infoClass.getMethod("getThreadState").invoke(info) == Thread.State.BLOCKED &&
-                (long) infoClass.getMethod("getLockOwnerId").invoke(info) == owner.threadId()
-            ) return;
+            if (info != null) {
+                final Object state = infoClass.getMethod("getThreadState").invoke(info);
+                if (
+                    (state == Thread.State.BLOCKED || state == Thread.State.WAITING) &&
+                    (long) infoClass.getMethod("getLockOwnerId").invoke(info) == owner.threadId()
+                ) return;
+            }
             java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1));
         }
         fail("Competing operation neither completed nor reached the paused operation's monitor");

@@ -509,7 +509,7 @@ final class UpdateLifecycleTests: XCTestCase {
         }
         plugin.setUpdateUrlForTesting(updateUrl.absoluteString)
         plugin.setDelayUpdateUtilsForTesting(
-            DelayUpdateUtils(currentVersionNative: try CapgoSemanticVersion("1.0.0"), logger: Logger(withTag: "UpdateLifecycleTests"))
+            DelayUpdateUtils(currentVersionNative: try CapgoSemanticVersion("1.0.0"), logger: Logger.quietForTests("UpdateLifecycleTests"))
         )
         UserDefaults.standard.removeObject(forKey: delayPreferencesKey)
         UserDefaults.standard.removeObject(forKey: delayConditionModeKey)
@@ -734,6 +734,7 @@ final class UpdateLifecycleTests: XCTestCase {
         XCTAssertEqual(updater.getLatestCalls, 0)
     }
 
+    #if CAPGO_UPDATER_PREVIEW
     func testTriggerUpdateCheckIsUnavailableDuringAPreviewSession() {
         plugin.setAutoUpdateModeForTesting("atBackground")
         plugin.previewSessionEnabled = true
@@ -741,6 +742,7 @@ final class UpdateLifecycleTests: XCTestCase {
         XCTAssertEqual(plugin.triggerBackgroundUpdateCheck(), "unavailable")
         XCTAssertEqual(updater.getLatestCalls, 0)
     }
+    #endif
 
     func testTriggerUpdateCheckQueuesWhenAutoUpdateIsEnabled() {
         plugin.setAutoUpdateModeForTesting("atBackground")

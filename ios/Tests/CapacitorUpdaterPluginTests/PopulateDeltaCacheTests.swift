@@ -99,7 +99,7 @@ final class PopulateDeltaCacheTests: XCTestCase {
         // CryptoCipher's logger is shared/static with no getter to snapshot the prior
         // value, so restore a normal (non-silent) default rather than leaving other
         // test suites silenced by this one.
-        CryptoCipher.setLogger(Logger(withTag: "TestLogger"))
+        CryptoCipher.setLogger(Logger.quietForTests())
         super.tearDown()
     }
 

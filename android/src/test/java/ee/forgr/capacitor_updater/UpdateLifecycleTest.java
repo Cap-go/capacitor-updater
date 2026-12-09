@@ -185,8 +185,12 @@ public class UpdateLifecycleTest {
         }
 
         @Override
-        public BundleInfo download(final String url, final String version, final String sessionKey, final String checksum)
-            throws IOException {
+        public BundleInfo download(
+            final String url,
+            final String version,
+            final String sessionKey,
+            final String checksum
+        ) throws IOException {
             if (this.manualDownloadError instanceof ReportedDownloadFailureException) {
                 // What the download observer does before failing the waiting download() call.
                 final JSObject ret = new JSObject();

@@ -19,7 +19,9 @@ import UIKit
     private let INFO_SUFFIX: String = "_info"
     private let FALLBACK_VERSION: String = "pastVersion"
     private let NEXT_VERSION: String = "nextVersion"
+    #if CAPGO_UPDATER_PREVIEW
     private let PREVIEW_FALLBACK_VERSION: String = "previewFallbackVersion"
+    #endif
     private let PENDING_DELETE_IDS: String = "pendingDeleteIds"
     private var unzipPercent = 0
     private let TEMP_UNZIP_PREFIX: String = "capgo_unzip_"
@@ -51,7 +53,9 @@ import UIKit
     public var defaultChannel: String = ""
     public var appId: String = ""
     public var deviceID = ""
+    #if CAPGO_UPDATER_PREVIEW
     public var previewSession = false
+    #endif
     public var publicKey: String = ""
     /// When true (default) every URL the updater talks to must be https, including redirect hops. Config `httpsOnly`.
     /// Config `http3` (default true): bundle and manifest downloads may use HTTP/3 (see `preferHTTP3`).
@@ -863,7 +867,11 @@ import UIKit
 
     /// Whether `sendStats` would queue an event right now (not stopped, not previewing, stats URL set).
     func canQueueStats() -> Bool {
+        #if CAPGO_UPDATER_PREVIEW
         return !statsStopped && !previewSession && !statsUrl.isEmpty
+        #else
+        return !statsStopped && !statsUrl.isEmpty
+        #endif
     }
 
     /// Records the latest rejection atomically and returns whether it needs a stat. Nil clears the last rejection.
@@ -989,7 +997,12 @@ import UIKit
 
         // Claim last, and only when there is somewhere to send it, so a 429 burst with no
         // stats URL does not claim and release the latch once per response.
-        if errorCode == "too_many_requests" && !previewSession && !statsUrl.isEmpty && CapgoUpdater.claimRateLimitStatistic() {
+        #if CAPGO_UPDATER_PREVIEW
+        let allowRateLimitStat = !previewSession
+        #else
+        let allowRateLimitStat = true
+        #endif
+        if errorCode == "too_many_requests" && allowRateLimitStat && !statsUrl.isEmpty && CapgoUpdater.claimRateLimitStatistic() {
             DispatchQueue.global(qos: .utility).async {
                 self.sendRateLimitStatistic()
             }
@@ -3350,6 +3363,7 @@ import UIKit
             return false
         }
 
+        #if CAPGO_UPDATER_PREVIEW
         if let previewFallback = self.getPreviewFallbackBundle(),
            !previewFallback.isDeleted(),
            !previewFallback.isErrorStatus(),
@@ -3359,6 +3373,7 @@ import UIKit
             logger.debug("Bundle ID: \(id)")
             return false
         }
+        #endif
 
         // Check if this is the next bundle and prevent deletion if it is
         if let next = self.getNextBundle(),
@@ -3578,12 +3593,14 @@ import UIKit
                 allowedIds.insert(nextId)
             }
         }
+        #if CAPGO_UPDATER_PREVIEW
         if let previewFallback = self.getPreviewFallbackBundle() {
             let previewId = previewFallback.getId()
             if !previewId.isEmpty && !previewFallback.isDeleting() {
                 allowedIds.insert(previewId)
             }
         }
+        #endif
         return allowedIds
     }
 
@@ -3826,12 +3843,20 @@ import UIKit
 
     /// Preview sessions keep their own retry budget and reservation (same scope as the integrity block).
     private func retryScopedVersion(_ version: String) -> String {
-        (self.previewSession ? "preview:" : "") + version
+        #if CAPGO_UPDATER_PREVIEW
+        return (self.previewSession ? "preview:" : "") + version
+        #else
+        return version
+        #endif
     }
 
     private func integrityBlockedVersionKey(version: String) -> String {
+        #if CAPGO_UPDATER_PREVIEW
         let scope = self.previewSession ? "preview:" : ""
         return integrityBlockedVersionPrefix + scope + version
+        #else
+        return integrityBlockedVersionPrefix + version
+        #endif
     }
 
     func markIntegrityBlockedVersion(version: String) {
@@ -4091,6 +4116,7 @@ import UIKit
         }
     }
 
+    #if CAPGO_UPDATER_PREVIEW
     func stagePreviewFallbackReload(bundle: BundleInfo) -> Bool {
         guard !bundle.isErrorStatus() else {
             return false
@@ -4108,6 +4134,7 @@ import UIKit
         self.setCurrentBundle(bundle: bundleDir.path)
         return true
     }
+    #endif
 
     func finalizePendingReload(bundle: BundleInfo, previousBundleName: String) {
         guard !bundle.isBuiltin() else {
@@ -4153,8 +4180,12 @@ import UIKit
         }
         self.clearInterruptedDownloadBundle(bundleId: bundle.getId())
         let fallback: BundleInfo = self.getFallbackBundle()
+        #if CAPGO_UPDATER_PREVIEW
         let previewFallback = self.getPreviewFallbackBundle()
         let fallbackIsPreviewFallback = previewFallback?.getId() == fallback.getId()
+        #else
+        let fallbackIsPreviewFallback = false
+        #endif
         logger.info("Fallback bundle is: \(fallback.toString())")
         logger.info("Version successfully loaded: \(bundle.toString())")
         let previousFallbackId = fallback.getId()
@@ -4668,10 +4699,12 @@ import UIKit
             return
         }
 
+        #if CAPGO_UPDATER_PREVIEW
         if previewSession {
             logger.debug("Skipping sendStats during preview session.")
             return
         }
+        #endif
 
         guard !statsUrl.isEmpty else {
             return
@@ -5079,6 +5112,7 @@ import UIKit
         return true
     }
 
+    #if CAPGO_UPDATER_PREVIEW
     public func getPreviewFallbackBundle() -> BundleInfo? {
         guard let id = UserDefaults.standard.string(forKey: self.PREVIEW_FALLBACK_VERSION) else {
             return nil
@@ -5105,6 +5139,7 @@ import UIKit
         UserDefaults.standard.synchronize()
         return true
     }
+    #endif
 
     /// Clears the stored next bundle only while it still refers to `bundleId` (atomic with `setNextBundle`).
     @discardableResult
