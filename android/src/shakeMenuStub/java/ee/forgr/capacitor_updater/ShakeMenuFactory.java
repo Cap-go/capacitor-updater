@@ -16,6 +16,10 @@ final class ShakeMenuFactory {
 
     private ShakeMenuFactory() {}
 
+    static boolean isSupported() {
+        return false;
+    }
+
     static ShakeMenuController create(CapacitorUpdaterPlugin plugin, BridgeActivity activity, Logger logger, String gesture) {
         if (logger != null) {
             logger.info(

@@ -673,9 +673,7 @@ extension CapacitorUpdaterPlugin {
                 }
 
                 let next = try self.downloadBundle(
-                    // Fallback URL is only provided when payload.url is missing; when manifestEntries is present,
-                    // downloadBundle routes through downloadManifest and ignores urlString.
-                    urlString: payload.url ?? self.updateUrl,
+                    urlString: payload.url,
                     version: version,
                     sessionKey: payload.sessionKey ?? "",
                     checksum: payload.checksum ?? "",
@@ -1182,9 +1180,7 @@ extension CapacitorUpdaterPlugin {
             }
 
             let next = try self.downloadBundle(
-                // Fallback URL is only provided when payload.url is missing; when manifestEntries is present,
-                // downloadBundle routes through downloadManifest and ignores urlString.
-                urlString: payload.url ?? self.updateUrl,
+                urlString: payload.url,
                 version: version,
                 sessionKey: payload.sessionKey ?? "",
                 checksum: payload.checksum ?? "",
