@@ -207,9 +207,7 @@ public class Http3Test {
         FakeTransport fake = initWith(34, 0);
         List<Request> requests = List.of(
             // Untagged GET: update check / channel list style calls.
-            new Request.Builder()
-                .url("https://api.capgo.app/channel_self")
-                .build(),
+            new Request.Builder().url("https://api.capgo.app/channel_self").build(),
             // Tagged but with a body.
             Http3.markDownload(
                 new Request.Builder().url(FILE_URL).post(RequestBody.create("{}", MediaType.get("application/json")))

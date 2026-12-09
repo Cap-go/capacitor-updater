@@ -51,6 +51,12 @@ EDGE_CASE_UI_TIMEOUT_SECONDS="${CAPGO_MAESTRO_EDGE_CASE_UI_TIMEOUT_SECONDS:-150}
 
 # shellcheck source=scripts/maestro/edge-cases.sh
 source "$ROOT_DIR/scripts/maestro/edge-cases.sh"
+# shellcheck source=scripts/maestro/android-app-liveness.sh
+source "$ROOT_DIR/scripts/maestro/android-app-liveness.sh"
+# shellcheck source=scripts/maestro/android-scroll-gesture.sh
+source "$ROOT_DIR/scripts/maestro/android-scroll-gesture.sh"
+# Set to 1 by waits that expect the app in the foreground the whole time: they return 3 when the process died.
+UI_WAIT_RETURN_ON_APP_EXIT=0
 SCENARIO_SEQUENCE+=("${EDGE_CASE_IDS[@]}")
 
 if [[ -n "${JAVA_TOOL_OPTIONS:-}" ]]; then
@@ -264,7 +270,7 @@ scroll_page_down() {
   local end_y=""
 
   read -r width height <<<"$(get_device_screen_size)"
-  x=$((width / 2))
+  x="$(android_scroll_gesture_x "$width")"
   start_y=$(((height * 4) / 5))
   end_y=$((height / 5))
   run_adb_command "$ADB_COMMAND_TIMEOUT_SECONDS" shell input swipe "$x" "$start_y" "$x" "$end_y" 300 >/dev/null 2>&1 || true
@@ -282,7 +288,7 @@ scroll_page_to_top() {
   local attempt
 
   read -r width height <<<"$(get_device_screen_size)"
-  x=$((width / 2))
+  x="$(android_scroll_gesture_x "$width")"
   start_y=$((height / 4))
   end_y=$(((height * 4) / 5))
 
@@ -350,6 +356,17 @@ wait_for_example_app_ui() {
   return 1
 }
 # Scan only until the deadline; a timely snapshot remains valid if processing finishes later.
+# 0, after printing the crash buffer, when a UI wait that returns on app exit finds the app gone.
+ui_wait_app_exited() {
+  local description="$1"
+
+  if [[ "${UI_WAIT_RETURN_ON_APP_EXIT:-0}" != "1" ]] || ! android_app_exited; then
+    return 1
+  fi
+  print_android_app_crash_log "$description"
+  return 0
+}
+
 wait_for_ui_state_with_timeout() {
   local description="$1"
   local scan_deadline
@@ -379,6 +396,8 @@ wait_for_ui_state_with_timeout() {
         return 0
       fi
     fi
+    # A dead app leaves the launcher on screen: stop before spending the window on scrolls.
+    if ui_wait_app_exited "$description"; then return 3; fi
   fi
 
   while ((SECONDS < android_recovery_deadline)); do
@@ -413,12 +432,20 @@ wait_for_ui_state_with_timeout() {
       fi
 
       if ((SECONDS >= android_recovery_deadline)); then break; fi
+      if ui_wait_app_exited "$description"; then return 3; fi
       scroll_page_down || break 2
     done
+
+    if ui_wait_app_exited "$description"; then return 3; fi
 
     if ((SECONDS >= android_recovery_deadline)); then break; fi
     sleep_with_deadline 2 || break
   done
+
+  # A scan cut short by its deadline (a stalled dump or swipe) still reports a dead app with its crash log.
+  # The scan window is spent, so this check runs under the caller's deadline, like the timeout dump below.
+  android_recovery_deadline="$caller_deadline"
+  if ui_wait_app_exited "$description"; then return 3; fi
 
   echo "Timed out waiting for UI state: ${description}" >&2
   printf 'Last captured UI hierarchy:\n%s\n' "$hierarchy" >&2
@@ -518,16 +545,28 @@ wait_for_direct_update_ui_state() {
   local description="$1"
   shift
   local -a fragments=("$@")
+  local status=0
 
-  if wait_for_ui_state_with_timeout "$description" "$DIRECT_UPDATE_SETTLE_TIMEOUT_SECONDS" "${fragments[@]}"; then
+  # Applying a direct update reloads the WebView. When the process dies there (reported as app_crash_native on
+  # the next launch), relaunch right away instead of watching the launcher for the whole settle window.
+  UI_WAIT_RETURN_ON_APP_EXIT=1
+  wait_for_ui_state_with_timeout "$description" "$DIRECT_UPDATE_SETTLE_TIMEOUT_SECONDS" "${fragments[@]}" || status=$?
+  if [[ $status -eq 0 ]]; then
+    UI_WAIT_RETURN_ON_APP_EXIT=0
     return 0
   fi
 
-  echo "Direct update UI did not settle for ${description}; force-stopping and relaunching once." >&2
+  if [[ $status -eq 3 ]]; then
+    echo "App exited before the direct update UI settled for ${description}; relaunching once." >&2
+  else
+    echo "Direct update UI did not settle for ${description}; force-stopping and relaunching once." >&2
+  fi
   run_adb_command "$ADB_COMMAND_TIMEOUT_SECONDS" shell am force-stop "$APP_ID" >/dev/null 2>&1 || true
   relaunch_android_app
-  wait_for_ui_state_with_timeout "$description" "$DIRECT_UPDATE_SETTLE_TIMEOUT_SECONDS" "${fragments[@]}"
-  return 0
+  status=0
+  wait_for_ui_state_with_timeout "$description" "$DIRECT_UPDATE_SETTLE_TIMEOUT_SECONDS" "${fragments[@]}" || status=$?
+  UI_WAIT_RETURN_ON_APP_EXIT=0
+  return "$status"
 }
 
 wait_for_at_install_direct_update_ui_state() {

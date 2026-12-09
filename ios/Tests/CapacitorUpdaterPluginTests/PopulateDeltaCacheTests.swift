@@ -7,9 +7,17 @@ import XCTest
 /// fixture files there directly.
 private final class TestableCapgoUpdater: CapgoUpdater {
     var builtinFolderOverride = FileManager.default.temporaryDirectory.appendingPathComponent("populate-delta-cache-builtin-\(UUID().uuidString)")
+    var bundleDirectoryOverride: URL?
 
     override func builtinFolderURL() -> URL {
         builtinFolderOverride
+    }
+
+    override func getBundleDirectory(id: String) throws -> URL {
+        if let bundleDirectoryOverride {
+            return bundleDirectoryOverride
+        }
+        return try super.getBundleDirectory(id: id)
     }
 }
 
@@ -99,7 +107,7 @@ final class PopulateDeltaCacheTests: XCTestCase {
         // CryptoCipher's logger is shared/static with no getter to snapshot the prior
         // value, so restore a normal (non-silent) default rather than leaving other
         // test suites silenced by this one.
-        CryptoCipher.setLogger(Logger(withTag: "TestLogger"))
+        CryptoCipher.setLogger(Logger.quietForTests())
         super.tearDown()
     }
 
@@ -414,6 +422,43 @@ extension PopulateDeltaCacheTests {
         let manifest = [ManifestEntry(file_name: "../\(name).br", file_hash: hash, download_url: nil)]
 
         XCTAssertEqual(implementation.getMissingBundleFiles(manifest: manifest, sessionKey: "").count, 1)
+    }
+
+    func testPopulateDeltaCacheResolvesSymlinkedBundleDirectory() throws {
+        // Simulate physical iOS /var -> /private/var symlink mismatch where a parent directory
+        // is a symlink with a different path prefix length than FileManager.enumerator's URLs.
+        let tempRoot = FileManager.default.temporaryDirectory.appendingPathComponent("symlink-delta-\(UUID().uuidString)")
+        let realParent = tempRoot.appendingPathComponent("real/nested/storage")
+        let realBundle = realParent.appendingPathComponent("bundle")
+        let shortLink = tempRoot.appendingPathComponent("s")
+        try FileManager.default.createDirectory(at: realBundle, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: shortLink, withDestinationURL: realParent)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let fileURL = try write("symlinked bundle content \(bundleId!)", named: "app.js", in: realBundle.appendingPathComponent("assets"))
+        let realHash = CryptoCipher.calcChecksum(filePath: fileURL)
+        let manifestHash = "symlink-reused-\(realHash)"
+        let manifest = [
+            ManifestEntry(file_name: "assets/app.js", file_hash: manifestHash, download_url: nil)
+        ]
+        let manifestCacheFile = expectedCacheFile(hash: manifestHash, name: "app.js")
+        let realCacheFile = expectedCacheFile(hash: realHash, name: "app.js")
+
+        implementation.bundleDirectoryOverride = shortLink.appendingPathComponent("bundle")
+        defer { implementation.bundleDirectoryOverride = nil }
+        implementation.populateDeltaCache(for: bundleId, manifest: manifest, sessionKey: "")
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: manifestCacheFile.path), "symlinked bundle dir must match manifest hash")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: realCacheFile.path), "must not fall back to re-hashing")
+    }
+
+    func testDownloadManifestRejectsEmptyManifest() {
+        implementation.setLogger(Logger(withTag: "PopulateDeltaCacheTests", options: Logger.Options(level: .silent)))
+        XCTAssertThrowsError(try implementation.downloadManifest(manifest: [], version: "1.0.0", sessionKey: "")) { error in
+            let nsError = error as NSError
+            XCTAssertEqual(nsError.domain, "ManifestDownloadError")
+            XCTAssertEqual(nsError.code, 4)
+        }
     }
 }
 

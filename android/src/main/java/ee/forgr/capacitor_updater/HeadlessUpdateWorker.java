@@ -141,6 +141,20 @@ public class HeadlessUpdateWorker extends Worker {
                     finished.countDown();
                 }
             }
+
+            @Override
+            void backgroundDownloadSettled(final BundleInfo bundle, final String status) {
+                if (finished.getCount() > 0) {
+                    if ("Error downloading file".equals(status)) {
+                        result.compareAndSet("no_update", "failed");
+                    } else if (setNext) {
+                        result.compareAndSet("no_update", "skipped");
+                    } else {
+                        result.compareAndSet("no_update", "downloaded");
+                    }
+                    finished.countDown();
+                }
+            }
         };
         configure(updater, context, config, prefs, packageInfo, versionCode, logger);
         try {
@@ -170,12 +184,14 @@ public class HeadlessUpdateWorker extends Worker {
             if (latest == null || latest.containsKey("error") || latest.containsKey("kind")) {
                 return "no_update";
             }
-            final String version = String.valueOf(latest.get("version"));
-            final Object url = latest.get("url");
             final BundleInfo current = updater.getCurrentBundle();
-            if ("builtin".equals(version) || version.isEmpty() || version.equals(current.getVersionName()) || !(url instanceof String)) {
+            final LatestUpdateTarget target = parseLatestUpdateTarget(latest, current.getVersionName());
+            if (target == null) {
                 return "no_update";
             }
+            final String version = target.version;
+            final String url = target.url;
+            final JSONArray manifest = target.manifest;
             final String sessionKey = latest.get("sessionKey") instanceof String ? (String) latest.get("sessionKey") : "";
             final String checksum = latest.get("checksum") instanceof String ? (String) latest.get("checksum") : "";
 
@@ -333,7 +349,6 @@ public class HeadlessUpdateWorker extends Worker {
             if (updater.incompleteDownloadRetryCount(version) > 0 || updater.isIntegrityBlockedVersion(version)) {
                 retryDownloadSlot = true;
             }
-            final JSONArray manifest = manifestOf(latest);
             if (
                 manifest == null &&
                 (retryDownloadSlot || updater.hasIncompleteDownloadRetryReservation(version)) &&
@@ -350,7 +365,7 @@ public class HeadlessUpdateWorker extends Worker {
             final boolean retryCharged = retryCharge == CapgoUpdater.RETRY_CHARGED;
             final String startedId;
             try {
-                startedId = updater.downloadBackground((String) url, version, sessionKey, checksum, manifest, setNext);
+                startedId = updater.downloadBackground(url, version, sessionKey, checksum, manifest, setNext);
             } catch (final RuntimeException e) {
                 updater.settleIncompleteDownloadRetry(version, retryCharged, false, false);
                 throw e;
@@ -359,7 +374,7 @@ public class HeadlessUpdateWorker extends Worker {
             if (startedId == null) {
                 return "skipped";
             }
-            final long deadline = System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(FINISH_TIMEOUT_MINUTES);
+            final long deadlineNanos = System.nanoTime() + TimeUnit.MINUTES.toNanos(FINISH_TIMEOUT_MINUTES);
             try {
                 // Keep the worker (and so the process) alive until the bundle is stored. If the user opens
                 // the app meanwhile, its plugin instance takes over the download (it restarts downloads it
@@ -368,7 +383,7 @@ public class HeadlessUpdateWorker extends Worker {
                     if (CapacitorUpdaterPlugin.isInstanceLoaded()) {
                         return "handed_over";
                     }
-                    if (System.currentTimeMillis() > deadline) {
+                    if (System.nanoTime() - deadlineNanos > 0) {
                         return "timeout";
                     }
                 }
@@ -401,7 +416,12 @@ public class HeadlessUpdateWorker extends Worker {
         if (updater.hasPendingDownloadFinalizationForBundleId(bundleId)) {
             return true;
         }
-        if (!updater.isVersionDownloadActive(version)) {
+        final DownloadWorkerManager.ActiveDownloadState state = updater.getVersionDownloadState(version);
+        if (state == DownloadWorkerManager.ActiveDownloadState.UNKNOWN) {
+            // Indeterminate status query: defer rather than replacing or cancelling live work.
+            return true;
+        }
+        if (state != DownloadWorkerManager.ActiveDownloadState.ACTIVE) {
             return false;
         }
         return CapacitorUpdaterPlugin.isInstanceLoaded() || updater.isVersionDownloadObservedInThisProcess(version);
@@ -440,6 +460,38 @@ public class HeadlessUpdateWorker extends Worker {
             logger.error(e.getMessage() == null ? "Download blocked" : e.getMessage());
             return true;
         }
+    }
+
+    static final class LatestUpdateTarget {
+
+        final String version;
+        final String url;
+        final JSONArray manifest;
+
+        LatestUpdateTarget(final String version, final String url, final JSONArray manifest) {
+            this.version = version;
+            this.url = url;
+            this.manifest = manifest;
+        }
+    }
+
+    static LatestUpdateTarget parseLatestUpdateTarget(final Map<String, Object> latest, final String currentVersionName) {
+        if (latest == null) {
+            return null;
+        }
+        final Object rawVersion = latest.get("version");
+        final String version = rawVersion instanceof String ? ((String) rawVersion).trim() : "";
+        if (version.isEmpty() || BundleInfo.ID_BUILTIN.equals(version) || version.equals(currentVersionName)) {
+            return null;
+        }
+        final JSONArray rawManifest = manifestOf(latest);
+        final JSONArray manifest = rawManifest != null && rawManifest.length() > 0 ? rawManifest : null;
+        final Object rawUrl = latest.get("url");
+        final String url = rawUrl instanceof String ? ((String) rawUrl).trim() : "";
+        if (manifest == null && url.isEmpty()) {
+            return null;
+        }
+        return new LatestUpdateTarget(version, url, manifest);
     }
 
     static JSONArray manifestOf(final Map<String, Object> latest) {
@@ -539,6 +591,7 @@ public class HeadlessUpdateWorker extends Worker {
         DownloadService.setHttpsOnly(httpsOnly);
         DownloadService.setLoggerIfAbsent(headlessLogger);
         DownloadWorkerManager.setLoggerIfAbsent(headlessLogger);
+        CryptoCipher.setLoggerIfAbsent(headlessLogger);
 
         final boolean persistModifyUrl = config.getBoolean("persistModifyUrl", false);
         updater.statsUrl = config.getString("statsUrl", CapacitorUpdaterPlugin.statsUrlDefault);
