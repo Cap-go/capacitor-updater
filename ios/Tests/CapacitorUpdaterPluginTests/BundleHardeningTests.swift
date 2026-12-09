@@ -691,4 +691,61 @@ extension BundleHardeningTests {
             "E174.1 prohibits sending disk-space-derived telemetry off-device; saw \(updater.sentStatsActions)"
         )
     }
+
+    func testExtractionDiskSpaceRefusalRefundsRetryAndDropsDownloadingRecord() throws {
+        let version = "9.9.9-extract-low-disk-\(UUID().uuidString.prefix(8))"
+        var writer = TestZipWriter()
+        // Highly compressible payload: tiny ZIP that expands well past the 150 MiB initial headroom check when free space is tight.
+        let expandedPayload = Data(repeating: 0x41, count: 8 * 1024 * 1024)
+        writer.addFile("index.html", expandedPayload, method: .deflate)
+        let zipData = writer.build()
+        let zipFile = root.appendingPathComponent("extract-low-disk.zip")
+        try zipData.write(to: zipFile)
+        let expectedChecksum = CryptoCipher.calcChecksum(filePath: zipFile)
+
+        let updater = makeDownloadUpdater(payload: zipData)
+        defer {
+            updater.resetIncompleteDownloadRetryCount(version: version)
+            updater.shutdown()
+        }
+        // Pass initial checkDiskSpace(default 50 MiB -> requires 100 MiB), then fail extraction check after beforeTransfer reduces free space.
+        updater.freeDiskSpaceOverride = 200 * 1024 * 1024
+        XCTAssertTrue(updater.chargeIncompleteDownloadRetry(version: version, admittedRetry: true))
+        XCTAssertTrue(updater.chargeIncompleteDownloadRetry(version: version, admittedRetry: true))
+        XCTAssertEqual(updater.incompleteDownloadRetryCount(version: version), 2)
+
+        let chargeHook: () throws -> Void = {
+            XCTAssertTrue(updater.chargeIncompleteDownloadRetry(version: version, admittedRetry: true))
+            // Simulate low free space right before extraction (only 1 MiB available vs 8 MiB uncompressed payload).
+            updater.freeDiskSpaceOverride = 1024 * 1024
+        }
+
+        XCTAssertThrowsError(
+            try updater.downloadVerifiedWithTransferHook(
+                url: URL(string: "https://example.com/bundle.zip")!,
+                version: version,
+                sessionKey: "",
+                expectedChecksum: expectedChecksum.uppercased(),
+                link: nil,
+                comment: nil,
+                beforeTransfer: chargeHook
+            )
+        ) { error in
+            if case CustomError.insufficientDiskSpace = error {
+                // Expected local extraction disk-space refusal.
+            } else {
+                XCTFail("Expected CustomError.insufficientDiskSpace, got \(error)")
+            }
+        }
+
+        XCTAssertEqual(
+            updater.incompleteDownloadRetryCount(version: version),
+            2,
+            "Extraction disk-space refusal must refund the retry charge so automatic updates recover once space is freed"
+        )
+        XCTAssertTrue(
+            updater.getBundleInfosByVersionName(version: version).isEmpty,
+            "Extraction disk-space refusal must not leave a DOWNLOADING or interrupted ERROR record behind"
+        )
+    }
 }

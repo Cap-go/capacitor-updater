@@ -787,14 +787,14 @@ import UIKit
 
         var completedResult: DownloadRequestResult?
         while completedResult == nil {
-            let now = ProcessInfo.processInfo.systemUptime
-            let currentBytes = downloadTask.countOfBytesReceived
             activityLock.lock()
+            let currentBytes = downloadTask.countOfBytesReceived
+            let now = ProcessInfo.processInfo.systemUptime
             if currentBytes > lastObservedBytes {
                 lastObservedBytes = currentBytes
-                lastActivityUptime = now
+                lastActivityUptime = max(lastActivityUptime, now)
             }
-            let inactivityElapsed = now - lastActivityUptime
+            let inactivityElapsed = max(0, now - lastActivityUptime)
             activityLock.unlock()
             let overallElapsed = now - startUptime
             let remainingInactivity = inactivityTimeout - inactivityElapsed
@@ -1617,16 +1617,28 @@ import UIKit
         }
     }
 
+    static let maxZipCentralDirectoryBytes: UInt64 = 32 * 1024 * 1024 // 32 MiB
+    internal var maxZipCentralDirectoryBytesOverride: UInt64?
+
     private func openValidatedZipArchive(
         sourceZip: URL,
         entryLimit: Int,
+        centralDirectoryLimit: UInt64,
         uncompressedLimit: UInt64
     ) throws -> (archive: ZipArchiveReader, totalUncompressedBytes: UInt64) {
         let archive: ZipArchiveReader
         do {
-            archive = try ZipArchiveReader(url: sourceZip, maxEntries: entryLimit)
+            archive = try ZipArchiveReader(
+                url: sourceZip,
+                maxEntries: entryLimit,
+                maxCentralDirectoryBytes: centralDirectoryLimit
+            )
         } catch let ZipError.tooManyEntries(count) {
             logger.error("Unzip failed: invalid archive entry count (\(count))")
+            self.sendStats(action: "unzip_fail")
+            throw CustomError.cannotUnzip
+        } catch let ZipError.centralDirectoryTooLarge(bytes) {
+            logger.error("Unzip failed: central directory size exceeds limit (\(bytes) bytes)")
             self.sendStats(action: "unzip_fail")
             throw CustomError.cannotUnzip
         } catch {
@@ -1669,12 +1681,14 @@ import UIKit
         var unzipPercent = 0
         self.notifyDownload(id: id, percent: 75)
 
-        // Open and validate the archive with the configured entry limit before parsing oversized directories.
+        // Open and validate the archive with entry and central-directory byte limits before parsing oversized directories.
         let entryLimit = maxZipEntryCountOverride ?? Self.maxZipEntryCount
+        let centralDirectoryLimit = maxZipCentralDirectoryBytesOverride ?? Self.maxZipCentralDirectoryBytes
         let uncompressedLimit = maxZipTotalUncompressedBytesOverride ?? Self.maxZipTotalUncompressedBytes
         let (archive, totalUncompressedBytes) = try openValidatedZipArchive(
             sourceZip: sourceZip,
             entryLimit: entryLimit,
+            centralDirectoryLimit: centralDirectoryLimit,
             uncompressedLimit: uncompressedLimit
         )
         let estimatedDiskBytes = totalUncompressedBytes > UInt64(Int64.max) ? Int64.max : Int64(totalUncompressedBytes)
@@ -3426,12 +3440,14 @@ import UIKit
         ensureResumableFilesExist(for: id)
         saveDownloadInfo(version, for: id)
 
+        let retryChargeEpochBeforeTransfer = self.currentRetryChargeEpoch(version: version)
         do {
             try beforeTransfer?()
         } catch {
             cleanDownloadData(for: id)
             throw error
         }
+        let chargedRetryForThisAttempt = self.currentRetryChargeEpoch(version: version) != retryChargeEpochBeforeTransfer
 
         var checksum = ""
         var lastSentProgress = 0
@@ -3600,6 +3616,17 @@ import UIKit
             try self.saveDownloaded(sourceZip: finalPath, id: id, base: self.libraryDir.appendingPathComponent(self.bundleDirectory), notify: true)
             self.populateDeltaCacheAsync(for: id)
 
+        } catch CustomError.insufficientDiskSpace {
+            logger.warn("Insufficient disk space to extract bundle; deferring update without charging automatic retry cap")
+            if chargedRetryForThisAttempt {
+                self.refundIncompleteDownloadRetry(version: version)
+            }
+            try? FileManager.default.removeItem(at: finalPath)
+            cleanDownloadData(for: id)
+            // Remove the DOWNLOADING record instead of leaving an interrupted ERROR record so the version stays
+            // eligible once space is freed.
+            _ = self.delete(id: id, removeInfo: true)
+            throw CustomError.insufficientDiskSpace
         } catch {
             logger.error("Failed to unzip file")
             logger.debug("Error: \(error)")
@@ -4265,6 +4292,32 @@ import UIKit
         !version.isEmpty && UserDefaults.standard.bool(forKey: incompleteRetryReservationPrefix + self.retryScopedVersion(version))
     }
 
+    private static var retryChargeEpochsByScopedVersion: [String: UInt64] = [:]
+
+    private func currentRetryChargeEpoch(version: String) -> UInt64 {
+        CapgoUpdater.retryAccountingLock.lock()
+        defer { CapgoUpdater.retryAccountingLock.unlock() }
+        guard !version.isEmpty else { return 0 }
+        return CapgoUpdater.retryChargeEpochsByScopedVersion[self.retryScopedVersion(version)] ?? 0
+    }
+
+    func refundIncompleteDownloadRetry(version: String) {
+        CapgoUpdater.retryAccountingLock.lock()
+        defer { CapgoUpdater.retryAccountingLock.unlock() }
+        guard !version.isEmpty else {
+            return
+        }
+        let scoped = self.retryScopedVersion(version)
+        let countKey = incompleteRetryCountPrefix + scoped
+        let count = UserDefaults.standard.integer(forKey: countKey)
+        if count > 1 {
+            UserDefaults.standard.set(count - 1, forKey: countKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: countKey)
+        }
+        UserDefaults.standard.synchronize()
+    }
+
     /// Charge one retry slot right before a replacement download starts and consume the reservation.
     /// Downloads on iOS run synchronously, so a started attempt keeps its charge even if it throws.
     /// The cap check and the charge are atomic: returns false (refused, nothing charged) once the cap is reached.
@@ -4289,6 +4342,7 @@ import UIKit
         UserDefaults.standard.set(count + 1, forKey: countKey)
         UserDefaults.standard.removeObject(forKey: reservationKey)
         UserDefaults.standard.synchronize()
+        CapgoUpdater.retryChargeEpochsByScopedVersion[scoped, default: 0] &+= 1
         return true
     }
 
@@ -5304,13 +5358,17 @@ import UIKit
         statsQueue.removeAll()
         statsInFlight = queuedEvents
         statsQueueLock.unlock()
-        persistStatsQueueAsync()
 
         let eventsToSend = queuedEvents.map(\.event)
 
         operationQueue.maxConcurrentOperationCount = 1
 
         let operation = BlockOperation {
+            if self.abandonStoppedStatsFlush() {
+                return
+            }
+            // Persist the selected in-flight batch on the background operation queue before starting the POST.
+            self.persistStatsQueue()
             let semaphore = DispatchSemaphore(value: 0)
             let waitTimeout = self.statsWaitTimeout()
             let finishedLock = NSLock()
@@ -5374,9 +5432,6 @@ import UIKit
                     }
                 }
             }
-            if !self.isStatsStopped() {
-                self.persistStatsQueueAsync()
-            }
         }
         operationQueue.addOperation(operation)
     }
@@ -5415,8 +5470,12 @@ import UIKit
 
     private func clearStatsInFlight() {
         statsQueueLock.lock()
+        let stopped = statsStopped
         statsInFlight.removeAll()
         statsQueueLock.unlock()
+        if !stopped {
+            persistStatsQueueAsync()
+        }
     }
 
     public func getBundleInfo(id: String?) -> BundleInfo {

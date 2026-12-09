@@ -316,4 +316,23 @@ final class ZipArchiveReaderTests: XCTestCase {
             XCTAssertEqual(allowed.entries.count, 5)
         }
     }
+
+    func testRejectsArchivesExceedingMaxCentralDirectoryBytesBeforeReading() throws {
+        var writer = TestZipWriter()
+        for index in 0..<3 {
+            writer.addFile("file-\(index)-with-a-long-name-to-grow-central-directory.txt", Data("ok".utf8))
+        }
+        let archiveURL = try writeZip(writer, name: "large-cd.zip", zip64: false)
+
+        XCTAssertThrowsError(try ZipArchiveReader(url: archiveURL, maxEntries: 100, maxCentralDirectoryBytes: 120)) { error in
+            guard case let ZipError.centralDirectoryTooLarge(bytes) = error else {
+                XCTFail("Expected ZipError.centralDirectoryTooLarge, got \(error)")
+                return
+            }
+            XCTAssertGreaterThan(bytes, 120)
+        }
+
+        let allowed = try ZipArchiveReader(url: archiveURL, maxEntries: 100, maxCentralDirectoryBytes: 4096)
+        XCTAssertEqual(allowed.entries.count, 3)
+    }
 }
