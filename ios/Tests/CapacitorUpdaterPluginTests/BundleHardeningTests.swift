@@ -753,12 +753,18 @@ extension BundleHardeningTests {
         )
 
         // An uncharged concurrent download (e.g. channel selector without beforeTransfer charge) must NOT refund
-        // another attempt's retry charge if it fails the extraction disk-space check.
+        // another attempt's retry charge if a separate thread charges the version while the uncharged download runs.
         updater.freeDiskSpaceOverride = 200 * 1024 * 1024
-        XCTAssertTrue(updater.chargeIncompleteDownloadRetry(version: version, admittedRetry: true))
-        XCTAssertEqual(updater.incompleteDownloadRetryCount(version: version), 3)
+        var crossAttemptCharged = false
         let unchargedHook: () throws -> Void = {
-            // Another thread/attempt does not charge through this attempt's receipt; simulate low disk space.
+            let charged = DispatchSemaphore(value: 0)
+            DispatchQueue.global(qos: .userInitiated).async {
+                crossAttemptCharged = updater.chargeIncompleteDownloadRetry(version: version, admittedRetry: true)
+                charged.signal()
+            }
+            XCTAssertEqual(charged.wait(timeout: .now() + 5), .success)
+            XCTAssertTrue(crossAttemptCharged)
+            XCTAssertEqual(updater.incompleteDownloadRetryCount(version: version), 3)
             updater.freeDiskSpaceOverride = 1024 * 1024
         }
         XCTAssertThrowsError(
