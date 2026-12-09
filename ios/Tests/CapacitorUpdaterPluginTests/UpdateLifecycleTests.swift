@@ -403,6 +403,7 @@ private final class LifecyclePlugin: CapacitorUpdaterPlugin {
     var reloadCalls = 0
     var allowResetTransitionForTesting = false
     var usePlatformBackgroundTaskHooks = false
+    var afterBeginDownloadBackgroundTask: (() -> Void)?
     var deferBackgroundWork = false
     private(set) var deferredBackgroundWork: [() -> Void] = []
     var nextPlatformBackgroundTaskId = 100
@@ -458,6 +459,7 @@ private final class LifecyclePlugin: CapacitorUpdaterPlugin {
         if usePlatformBackgroundTaskHooks {
             super.beginDownloadBackgroundTask()
         }
+        afterBeginDownloadBackgroundTask?()
     }
 
     func takeNextDeferredBackgroundWork() -> (() -> Void)? {
@@ -1897,6 +1899,26 @@ final class UpdateLifecycleTests: XCTestCase {
 
         plugin.endBackGroundTask(token: currentToken)
         XCTAssertEqual(plugin.endedPlatformBackgroundTaskIds, [currentTaskId])
+
+        // If another attempt reclaims admission right after beginDownloadBackgroundTask() registered
+        // a platform task ID for attempt A, startDownloadBackgroundTask must retire and end A's
+        // platform task ID before marking A's token ended (preventing a leaked background task).
+        let supersededAttemptId = plugin.claimDownloadAttemptForTesting()
+        plugin.afterBeginDownloadBackgroundTask = { [weak plugin] in
+            _ = plugin?.claimDownloadAttemptForTesting()
+        }
+        let supersededToken = plugin.startDownloadBackgroundTask(forAttemptId: supersededAttemptId)
+        plugin.afterBeginDownloadBackgroundTask = nil
+        XCTAssertTrue(supersededToken.ended)
+        XCTAssertEqual(plugin.startedPlatformBackgroundTaskIds.count, 2)
+        let leakedCandidateTaskId = plugin.startedPlatformBackgroundTaskIds[1]
+        XCTAssertEqual(
+            plugin.endedPlatformBackgroundTaskIds,
+            [currentTaskId, leakedCandidateTaskId],
+            "Superseded attempt that already registered a platform background task must end it immediately"
+        )
+        plugin.endBackGroundTask(token: supersededToken)
+        XCTAssertEqual(plugin.endedPlatformBackgroundTaskIds, [currentTaskId, leakedCandidateTaskId])
     }
 
     func testZipOfferWithEmptyManifestAndMissingChecksumDoesNotReuseStoredManifestBundle() {

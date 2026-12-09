@@ -5340,6 +5340,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         self.beginDownloadBackgroundTask()
         // If a test subclass overrides beginDownloadBackgroundTask() as a no-op,
         // still track token ownership so late completions cannot retire a newer worker's token.
+        var staleTaskToEnd: UIBackgroundTaskIdentifier = .invalid
         self.backgroundTaskLock.lock()
         let isStillCurrent = attemptId.map { self.isCurrentDownloadAttempt($0) } ?? true
         if isStillCurrent && self.backgroundTaskToken !== token && !token.ended {
@@ -5349,9 +5350,18 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             }
             self.backgroundTaskToken = token
         } else if !isStillCurrent && !token.ended {
+            staleTaskToEnd = token.id
             token.ended = true
+            token.id = .invalid
+            if self.backgroundTaskToken === token {
+                self.backgroundTaskID = .invalid
+                self.backgroundTaskToken = nil
+            }
         }
         self.backgroundTaskLock.unlock()
+        if staleTaskToEnd != .invalid {
+            self.endPlatformBackgroundTask(staleTaskToEnd)
+        }
         return token
     }
 
