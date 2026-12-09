@@ -1712,6 +1712,9 @@ public class AndroidPluginHardeningTest {
         final CapgoUpdater.ResetState deletedLiveState = new CapgoUpdater.ResetState("versions/deleted-live", "fallback-1", "Q0");
 
         // Deleted live bundle on failed builtin switch falls back to builtin while restoring Q0 when queue is empty and Q0 exists.
+        final String validQ0Info = new BundleInfo("Q0", "1.0.0", BundleStatus.PENDING, "", "").toString();
+        when(prefs.contains("Q0_info")).thenReturn(true);
+        when(prefs.getString("Q0_info", "")).thenReturn(validQ0Info);
         doReturn(false).when(updater).bundleExists("deleted-live");
         doReturn(true).when(updater).bundleExists("Q0");
         doReturn(null).when(updater).getNextBundle();
@@ -1737,6 +1740,7 @@ public class AndroidPluginHardeningTest {
         // Concurrency test (Thread 5): pause rollback inside nextBundleLock after reading an empty queue,
         // start a real setNextBundle("Q1") writer, verify it blocks until rollback releases the lock, and Q1 wins at the end.
         final java.util.concurrent.ConcurrentHashMap<String, String> store = new java.util.concurrent.ConcurrentHashMap<>();
+        store.put("Q0_info", validQ0Info);
         final SharedPreferences livePrefs = createInMemoryPrefs(store);
         final CapgoUpdater concurrentUpdater = spy(new CapgoUpdater(mock(Logger.class)));
         concurrentUpdater.prefs = livePrefs;
@@ -6646,15 +6650,23 @@ public class AndroidPluginHardeningTest {
                 doReturn(previewN).when(updater).download(anyString(), eq("4.0.0"), eq(""), eq("abc123"));
 
                 // When updatePreview's reloadWithoutWaitingForAppReady(transition) posts to WebView, run it,
-                // fire a same-stage plain reload, and pause the original updatePreview caller so the replacement
-                // page acknowledges via notifyAppReady() and commits the stage BEFORE the original caller resumes.
+                // capture its original readyGeneration, fire a same-stage plain reload, and pause the original
+                // updatePreview caller so the replacement page loads a distinct generation and acknowledges via
+                // notifyAppReady() to commit the stage BEFORE the original caller resumes.
+                org.mockito.Mockito.clearInvocations(webView);
                 final AtomicBoolean injectedSameStageReload = new AtomicBoolean(false);
+                final java.util.concurrent.atomic.AtomicInteger originalReadyGeneration = new java.util.concurrent.atomic.AtomicInteger(-1);
                 final CountDownLatch replacementNavigated = new CountDownLatch(1);
                 final CountDownLatch allowOriginalCallerToResume = new CountDownLatch(1);
                 when(webView.post(any(Runnable.class))).thenAnswer((inv) -> {
                     final Runnable r = inv.getArgument(0);
                     r.run();
                     if (injectedSameStageReload.compareAndSet(false, true)) {
+                        try {
+                            originalReadyGeneration.set(((Integer) getField(plugin, "readyGeneration")).intValue());
+                        } catch (Exception e) {
+                            throw new RuntimeException(e);
+                        }
                         assertTrue(plugin.reloadWithoutWaitingForAppReady());
                         replacementNavigated.countDown();
                         assertTrue(allowOriginalCallerToResume.await(5, TimeUnit.SECONDS));
@@ -6691,7 +6703,22 @@ public class AndroidPluginHardeningTest {
 
                 plugin.updatePreview(updateCall);
                 assertTrue("Same-stage replacement reload must navigate", replacementNavigated.await(5, TimeUnit.SECONDS));
+                verify(webView, org.mockito.Mockito.times(2)).loadUrl(anyString());
                 final int replacementGeneration = (Integer) getField(plugin, "readyGeneration");
+                final Object liveReadyPage = getField(plugin, "liveReadyPage");
+                assertNotNull("Replacement reload must publish liveReadyPage", liveReadyPage);
+                final int livePageGeneration = ((Integer) getField(liveReadyPage, "generation")).intValue();
+                assertTrue("Original dispatch must have assigned a readyGeneration", originalReadyGeneration.get() > 0);
+                assertNotEquals(
+                    "Replacement reload must advance readyGeneration past the original document",
+                    originalReadyGeneration.get(),
+                    replacementGeneration
+                );
+                assertEquals(
+                    "liveReadyPage must carry the replacement document's readyGeneration",
+                    replacementGeneration,
+                    livePageGeneration
+                );
                 assertNotNull(
                     "Stage must still be uncommitted before replacement notifyAppReady()",
                     getField(plugin, "activeStagedTransition")
@@ -7080,6 +7107,44 @@ public class AndroidPluginHardeningTest {
                     "versions/malformed-q",
                     malformedStore.get("serverBasePath")
                 );
+
+                // Part 1c: If an earlier read (e.g., list()) already read and removed malformed metadata while
+                // set("builtin") was waiting for reload, rollback must still refuse to requeue Q as synthetic PENDING,
+                // while still restoring a valid stored bundle when the queue is empty.
+                final java.io.File listRemovedDir = new java.io.File(new java.io.File(tempDocsDir, "versions"), "list-removed-q");
+                assertTrue(listRemovedDir.mkdirs());
+                java.nio.file.Files.write(
+                    new java.io.File(listRemovedDir, "index.html").toPath(),
+                    "<html></html>".getBytes(java.nio.charset.StandardCharsets.UTF_8)
+                );
+                malformedStore.put("list-removed-q_info", "{broken-json");
+                realUpdater.list(false);
+                assertFalse("list() must have removed malformed metadata row", malformedStore.containsKey("list-removed-q_info"));
+                final CapgoUpdater.ResetState builtinRollbackState = new CapgoUpdater.ResetState(
+                    "public",
+                    BundleInfo.ID_BUILTIN,
+                    "list-removed-q"
+                );
+                realUpdater.restoreResetStatePreservingNextBundle(builtinRollbackState, "list-removed-q");
+                assertNull(
+                    "Bundle whose malformed metadata was already removed by list() must not be requeued",
+                    realUpdater.getNextBundle()
+                );
+                assertFalse("nextVersion must remain absent after list()-removed malformed row", malformedStore.containsKey("nextVersion"));
+
+                // Valid stored bundle is still restored when queue is empty.
+                final java.io.File validDir = new java.io.File(new java.io.File(tempDocsDir, "versions"), "valid-q");
+                assertTrue(validDir.mkdirs());
+                java.nio.file.Files.write(
+                    new java.io.File(validDir, "index.html").toPath(),
+                    "<html></html>".getBytes(java.nio.charset.StandardCharsets.UTF_8)
+                );
+                malformedStore.put("valid-q_info", new BundleInfo("valid-q", "3.0.0", BundleStatus.PENDING, "", "").toString());
+                realUpdater.restoreResetStatePreservingNextBundle(
+                    new CapgoUpdater.ResetState("public", BundleInfo.ID_BUILTIN, "valid-q"),
+                    "valid-q"
+                );
+                assertEquals("valid-q", malformedStore.get("nextVersion"));
             } finally {
                 try (java.util.stream.Stream<java.nio.file.Path> walk = java.nio.file.Files.walk(tempDocsDir.toPath())) {
                     walk.sorted(java.util.Comparator.reverseOrder()).forEach((p) -> p.toFile().delete());
@@ -7668,6 +7733,102 @@ public class AndroidPluginHardeningTest {
                 ((Integer) getField(plugin, "acknowledgedReadyPhase")).intValue()
             );
             phaser.arriveAndDeregister();
+            setField(plugin, "pendingNotifyAppReadyWait", false);
+            setField(plugin, "pendingNotifyAppReadyPhase", -1);
+
+            // Part 4 (PRRT_kwDOGRP_2c7B9y1J): If preview exit A loads fallback L, a concurrent native reset B
+            // stages builtin and fails its WebView post restoring A/L (advancing bundleStagingSequence),
+            // finishPreviewExitOnStageCommit must still recognize A's restored stage ownership and finalize A;
+            // while a newer active stage C owns the bundle, A must still be rejected.
+            final Method finishExitMethod = CapacitorUpdaterPlugin.class.getDeclaredMethod(
+                "finishPreviewExitOnStageCommit",
+                long.class,
+                stagedClass,
+                String.class,
+                long.class,
+                long.class,
+                Runnable.class
+            );
+            finishExitMethod.setAccessible(true);
+            final Method failUnownedMethod = CapacitorUpdaterPlugin.class.getDeclaredMethod("failUnownedStagedTransition", stagedClass);
+            failUnownedMethod.setAccessible(true);
+            final java.util.concurrent.atomic.AtomicLong sessionGen = (java.util.concurrent.atomic.AtomicLong) getField(
+                plugin,
+                "previewSessionGeneration"
+            );
+            final long selAtStart = selections.incrementAndGet();
+            final long genAtStart = sessionGen.incrementAndGet();
+            plugin.previewSessionEnabled = true;
+            updater.previewSession = true;
+            store.put("serverBasePath", "versions/live-l");
+            setField(plugin, "liveReadyPage", null);
+            setField(plugin, "activeStagedTransition", null);
+
+            final Object exitStageA = stageTracked.invoke(
+                plugin,
+                false,
+                (java.util.function.BooleanSupplier) () -> {
+                    store.put("serverBasePath", "versions/live-l");
+                    return true;
+                }
+            );
+            final long tokenA = ((Number) getField(exitStageA, "token")).longValue();
+            // Concurrent native reset B stages builtin on top of A.
+            final Object resetStageB = stageTracked.invoke(
+                plugin,
+                false,
+                (java.util.function.BooleanSupplier) () -> {
+                    store.put("serverBasePath", "public");
+                    return true;
+                }
+            );
+            assertNotNull("Concurrent stage B must be created", resetStageB);
+            final AtomicBoolean finalizedWhileBOwns = new AtomicBoolean(false);
+            assertEquals(
+                "Exit A must be rejected while newer stage B owns the bundle",
+                Boolean.FALSE,
+                finishExitMethod.invoke(
+                    plugin,
+                    tokenA,
+                    exitStageA,
+                    "versions/live-l",
+                    selAtStart,
+                    genAtStart,
+                    (Runnable) () -> finalizedWhileBOwns.set(true)
+                )
+            );
+            assertFalse(finalizedWhileBOwns.get());
+
+            // B fails its WebView post and rolls back to A/L, advancing bundleStagingSequence.
+            assertEquals(Boolean.TRUE, failUnownedMethod.invoke(plugin, resetStageB));
+            assertEquals("Rollback must restore fallback L", "versions/live-l", store.get("serverBasePath"));
+            assertNotEquals("Rollback must advance bundleStagingSequence past tokenA", tokenA, getField(plugin, "bundleStagingSequence"));
+            assertSame(
+                "Rollback must restore exitStageA as activeStagedTransition",
+                exitStageA,
+                getField(plugin, "activeStagedTransition")
+            );
+
+            // Now finishPreviewExitOnStageCommit for A must succeed and end the preview session!
+            final AtomicBoolean finalizedAfterRollback = new AtomicBoolean(false);
+            assertEquals(
+                "Restored exit stage A must preserve ownership through finalization after B rolls back",
+                Boolean.TRUE,
+                finishExitMethod.invoke(
+                    plugin,
+                    tokenA,
+                    exitStageA,
+                    "versions/live-l",
+                    selAtStart,
+                    genAtStart,
+                    (Runnable) () -> {
+                        finalizedAfterRollback.set(true);
+                        plugin.previewSessionEnabled = false;
+                    }
+                )
+            );
+            assertTrue(finalizedAfterRollback.get());
+            assertEquals(Boolean.FALSE, plugin.previewSessionEnabled);
         }
     }
 

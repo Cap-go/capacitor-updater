@@ -4630,9 +4630,11 @@ public class CapgoUpdater {
                     } else {
                         // Hold bundleInfoLockFor(fallbackNextBundleId) from metadata validation through the queue commit
                         // (deleteLock -> nextBundleLock -> bundleInfoLockFor(id)) so concurrent setBundleError cannot
-                        // race the eligibility check, and preserve any malformed-metadata ERROR observed above when
-                        // previousBundleId matches fallbackNextBundleId so a removed row is never requeued as PENDING.
+                        // race the eligibility check. Require a stored metadata row (so a malformed row already removed
+                        // by an earlier read such as list() is never requeued as synthetic PENDING) and preserve any
+                        // malformed-metadata ERROR observed above when previousBundleId matches fallbackNextBundleId.
                         synchronized (bundleInfoLockFor(fallbackNextBundleId)) {
+                            final boolean hasStoredInfo = this.hasStoredBundleInfo(fallbackNextBundleId);
                             final BundleInfo fallbackInfo =
                                 previousBundleInfo != null &&
                                 previousBundleInfo.isErrorStatus() &&
@@ -4640,6 +4642,7 @@ public class CapgoUpdater {
                                     ? previousBundleInfo
                                     : this.getBundleInfo(fallbackNextBundleId);
                             final boolean eligible =
+                                hasStoredInfo &&
                                 !this.isBundleBeingDeleted(fallbackNextBundleId) &&
                                 !fallbackInfo.isErrorStatus() &&
                                 !fallbackInfo.isDeleted() &&

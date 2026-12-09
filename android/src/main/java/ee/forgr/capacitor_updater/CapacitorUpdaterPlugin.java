@@ -459,6 +459,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private static final class StagedTransition {
 
         final long token;
+        volatile long activeSequence;
         final CapgoUpdater.ResetState previousState;
         final String clearedNextBundleId;
         final Runnable customRestoreState;
@@ -500,6 +501,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             final StagedTransition previous
         ) {
             this.token = token;
+            this.activeSequence = token;
             this.previousState = previousState;
             this.clearedNextBundleId = clearedNextBundleId;
             this.customRestoreState = customRestoreState;
@@ -6418,6 +6420,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     private boolean finishPreviewExitOnStageCommit(
         final long stagedSequence,
+        final StagedTransition exitTransition,
         final String stagedPath,
         final long previewSelectionsAtStart,
         final long previewSessionGenerationAtStart,
@@ -6425,12 +6428,13 @@ public class CapacitorUpdaterPlugin extends Plugin {
     ) {
         synchronized (this.previewSelectionLock) {
             synchronized (this) {
+                final long expectedSequence = exitTransition != null ? exitTransition.activeSequence : stagedSequence;
                 if (
                     this.previewSelections.get() != previewSelectionsAtStart ||
                     this.previewSessionGeneration.get() != previewSessionGenerationAtStart ||
                     (this.lastFinalizedPreviewSelectionToken == previewSelectionsAtStart &&
                         this.lastFinalizedPreviewSessionGeneration == previewSessionGenerationAtStart) ||
-                    this.bundleStagingSequence != stagedSequence
+                    this.bundleStagingSequence != expectedSequence
                 ) {
                     return false;
                 }
@@ -6475,6 +6479,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             () ->
                 this.finishPreviewExitOnStageCommit(
                     stagedSequence.longValue(),
+                    exitTransition,
                     stagedPath,
                     previewSelectionsAtStart,
                     previewSessionGenerationAtStart,
@@ -6498,7 +6503,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
             return true;
         }
         synchronized (this) {
-            if (this.reloadRetiredByDifferentStage.get() || this.bundleStagingSequence != stagedSequence || exitTransition == null) {
+            final long expectedSequence = exitTransition != null ? exitTransition.activeSequence : stagedSequence;
+            if (this.reloadRetiredByDifferentStage.get() || this.bundleStagingSequence != expectedSequence || exitTransition == null) {
                 return false;
             }
             if (exitTransition.committed) {
@@ -6600,6 +6606,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             // preview and session state as they are.
             this.finishPreviewExitOnStageCommit(
                 stagedSequence,
+                exitTransition,
                 stagedPath,
                 previewSelectionsAtStart,
                 previewSessionGenerationAtStart,
@@ -6743,6 +6750,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             // finalize and no session to end. The session ends under the same lock as the check.
             this.finishPreviewExitOnStageCommit(
                 stagedSequence,
+                exitTransition,
                 stagedPath,
                 previewSelectionsAtStart,
                 previewSessionGenerationAtStart,
@@ -8035,7 +8043,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
     }
 
     private boolean transitionStillOwnsCurrentStageLocked(final StagedTransition transition) {
-        return transition != null && (this.activeStagedTransition == transition || this.bundleStagingSequence == transition.token);
+        return transition != null && (this.activeStagedTransition == transition || this.bundleStagingSequence == transition.activeSequence);
     }
 
     private synchronized boolean transitionStillOwnsCurrentStage(final StagedTransition transition) {
@@ -8530,7 +8538,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
         if (this.lastDispatchSkippedSuperseded.get()) {
             final boolean retiredByDifferentStage;
             synchronized (this) {
-                retiredByDifferentStage = this.activeStagedTransition != transition || this.bundleStagingSequence != transition.token;
+                retiredByDifferentStage =
+                    this.activeStagedTransition != transition || this.bundleStagingSequence != transition.activeSequence;
             }
             return this.handleSupersededStagedTransition(transition, retiredByDifferentStage);
         }
@@ -8600,6 +8609,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         } else {
             this.restoreStateAfterStagingFailure(oldestFailed.previousState, clearedNextBundleId);
         }
+        final long rollbackSequence = ++this.bundleStagingSequence;
         if (restored != null && !restored.failed) {
             final String expectedPath = oldestFailed.previousState != null ? oldestFailed.previousState.currentBundlePath : null;
             final String actualPath = this.implementation != null ? this.implementation.getCurrentBundlePath() : null;
@@ -8618,18 +8628,21 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     rollbackCallbacks.add(restoredRollback);
                 }
                 this.discardPredecessorChainLocked(restored);
-            } else if (restored.deferredCommitOnRegainOwnership) {
-                restored.deferredCommitOnRegainOwnership = false;
-                this.activeStagedTransition = null;
-                restored.committed = true;
-                final Runnable restoredSideEffects = this.consumeTransitionOnCommitLocked(restored);
-                if (restoredSideEffects != null) {
-                    rollbackCallbacks.add(restoredSideEffects);
+            } else {
+                // Preserve ownership identity for the restored predecessor across the rollback sequence advance.
+                restored.activeSequence = rollbackSequence;
+                if (restored.deferredCommitOnRegainOwnership) {
+                    restored.deferredCommitOnRegainOwnership = false;
+                    this.activeStagedTransition = null;
+                    restored.committed = true;
+                    final Runnable restoredSideEffects = this.consumeTransitionOnCommitLocked(restored);
+                    if (restoredSideEffects != null) {
+                        rollbackCallbacks.add(restoredSideEffects);
+                    }
+                    this.discardPredecessorChainLocked(restored);
                 }
-                this.discardPredecessorChainLocked(restored);
             }
         }
-        final long rollbackSequence = ++this.bundleStagingSequence;
         this.inFlightDispatchesForSequence = 0;
         synchronized (this.readyGuardLock) {
             this.dispatchGeneration++;
