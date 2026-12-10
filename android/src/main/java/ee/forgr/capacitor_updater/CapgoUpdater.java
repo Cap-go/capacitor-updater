@@ -5081,7 +5081,7 @@ public class CapgoUpdater {
         if (bundleToNotify != null) {
             this.sendStats("set_next", bundleToNotify.getVersionName(), this.getCurrentBundle().getVersionName());
             final Map<String, Object> payload = new HashMap<>();
-            payload.put("bundle", bundleToNotify.toJSONMap());
+            payload.put("bundle", InternalUtils.mapToJSObject(bundleToNotify.toJSONMap()));
             this.notifyListeners("setNext", payload);
         }
         return true;
