@@ -90,7 +90,7 @@ assert.deepEqual(tried, ['model-410', 'model-ok']);
 assert.equal(recovered, '## Fixed\n\n- Fixed release notes.');
 
 const fallbackMd = buildFallbackChangelog([
-  'chore(release): 8.55.0',
+  'chore(release): 8.54.3',
   'docs: update doc',
   'feat: HTTP/3 bundle downloads via HttpEngine (#1028)',
   'fix(android): bump plugin version',
