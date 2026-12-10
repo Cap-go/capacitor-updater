@@ -450,7 +450,7 @@ This is not a problem for the default behavior of background update, since it wo
 
 Keep the app on the web assets shipped in the submitted native binary throughout Apple App Store and Google Play review. Applying a live update during review can reload the app, interrupt the reviewer's session, or change the behavior they are reviewing.
 
-Capgo Cloud blocks update requests from known Apple and Google datacenter networks by default to prevent live updates from reaching review devices on those networks. Keep the app's **Block provider infrastructure requests** setting enabled. This only keeps review devices on the web assets of the build under review, so the reviewer sees exactly what was submitted. It does not change the app's features, and it must not be used to show reviewers something different from what users get. This protection runs on Capgo's server and depends on recognizing the request's network; it does not detect every review session or pause updates for all users while a store review is in progress.
+Capgo Cloud blocks update requests from known Apple and Google datacenter networks by default to prevent live updates from reaching review devices on those networks. Keep the app's **Block provider infrastructure requests** setting enabled. Its purpose is to keep review devices on the web assets of the build under review, so the reviewer sees what was submitted. It does not change the app's features, and it must not be used to show reviewers something different from what users get. This protection runs on Capgo's server and depends on recognizing the request's network; it does not detect every review session or pause updates for all users while a store review is in progress. It also cannot stop a bundle that a device downloaded earlier, on another network, from being applied later, for example on the next background transition. Prevent already downloaded or queued bundles from being applied during review as described below.
 
 If you self-host, manage updates manually, or disable this protection, you must provide your own way to prevent live updates from disturbing review. The same applies if review traffic does not use a recognized network. For example, pause update delivery for the submitted native version or use a dedicated channel that serves no live updates until review is complete. In manual flows, guard calls such as `download()`, `next()`, and `set()`, and prevent already downloaded or queued bundles from being applied during review. Hiding an update message does not prevent the update itself.
 
@@ -458,9 +458,9 @@ Before submitting, test a fresh install and an upgrade from the previous store v
 
 #### Good practice for App Store review
 
-Do not tell the user the app is updating. In any UI the user can see, including copy on top of the splash screen, settings, and buttons, do not say "update", "live update", "remote update", "OTA", "downloading", or "installing". A progress bar is fine when its label describes tailoring the experience, for example "Tailoring your experience…". Calling that wait an update reads as the app installing behavior that was not in the reviewed binary.
+Be honest about live updates in the UI. Since [Guideline 2.5.19](#disclose-live-updates-guideline-2519), hiding them is the risk, not mentioning them. Describe live updates in Settings or About as shown above. If you show progress while a bundle downloads, label it plainly, for example "Downloading the latest fixes…". Do not disguise the download as something else.
 
-Do not add a button such as "Update the app" or "Apply update" to trigger the bundle. If you need the user to continue, the furthest the UI should go is asking them to reopen the app, for example "Please reopen the app". Do not say that reopening applies an update.
+Keep the update flow unobtrusive. The default background update applies on the next launch and needs no UI. Do not block use of the app until the user applies a bundle, and do not force the update (see the `Force update` note above). If you ask the user to reopen the app, you may say that it applies the latest fixes. Never present a live update as a new feature: new features ship in a native build that goes through App Review.
 
 For the iOS plugin version that removes the `autoSplashscreen` code App Review flags, see [Instant apply](#instant-apply-always-atinstall-onlaunch).
 
@@ -2925,7 +2925,7 @@ CapacitorUpdater.addListener('updaterEvent', (event) => {
 });
 ```
 
-On iOS, a progress bar is fine. Do not label it as an update, a live update, a remote update, or a download, and do not add an "Apply update" button. Describe the wait as tailoring the experience, for example "Tailoring your experience…". If the user must continue, ask them to reopen the app. See [Good practice for App Store review](#good-practice-for-app-store-review).
+On iOS, a progress bar is fine. Label it plainly, for example "Downloading the latest fixes…", and do not block use of the app until the user applies the bundle. If the user must continue, ask them to reopen the app. See [Good practice for App Store review](#good-practice-for-app-store-review) and [Disclose live updates](#disclose-live-updates-guideline-2519).
 
 ### Inspiration
 
