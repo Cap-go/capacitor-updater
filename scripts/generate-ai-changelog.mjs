@@ -6,10 +6,40 @@
 
 import { execFileSync } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
-const DEFAULT_MODEL = '@cf/moonshotai/kimi-k2.7-code';
+// Workers AI catalog: created 2026-08-17, no planned deprecation.
+// Override with --model or CLOUDFLARE_AI_MODEL.
+export const DEFAULT_MODEL = '@cf/qwen/qwen3.8-27b';
 
-function parseArgs(argv) {
+// Active fallback models used if the primary model is unavailable, deprecated (410),
+// rate-limited (429), or returns a transient server error.
+export const FALLBACK_MODELS = [
+  '@cf/deepseek-ai/deepseek-v4.1-flash-1017',
+  '@cf/zai-org/glm-4.7-flash',
+  '@cf/google/gemma-4-26b-a4b-it',
+  '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
+];
+
+// Hybrid reasoning models think by default; disabling thinking prevents reasoning
+// tokens from exhausting the output budget before the changelog is written.
+export const THINKING_MODEL_PREFIXES = [
+  '@cf/deepseek-ai/deepseek-v4',
+  '@cf/google/gemma-4',
+  '@cf/qwen/qwen3',
+  '@cf/zai-org/glm-',
+];
+
+export class ChangelogAiRequestError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.name = 'ChangelogAiRequestError';
+    this.status = status;
+  }
+}
+
+export function parseArgs(argv) {
   const args = { fromTag: process.env.FROM_TAG, toTag: process.env.TO_TAG };
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--from-tag') args.fromTag = argv[++i];
@@ -19,11 +49,44 @@ function parseArgs(argv) {
   return args;
 }
 
+export function buildModelCandidates({
+  explicitModel,
+  envModel = process.env.CLOUDFLARE_AI_MODEL,
+  defaultModel = DEFAULT_MODEL,
+  fallbackModels = FALLBACK_MODELS,
+} = {}) {
+  const seen = new Set();
+  const candidates = [];
+  for (const raw of [explicitModel, envModel, defaultModel, ...fallbackModels]) {
+    const model = typeof raw === 'string' ? raw.trim() : '';
+    if (model && !seen.has(model)) {
+      seen.add(model);
+      candidates.push(model);
+    }
+  }
+  return candidates;
+}
+
+export function buildRequestBody(prompt, model) {
+  const isThinkingModel = THINKING_MODEL_PREFIXES.some((prefix) => model.startsWith(prefix));
+  return {
+    ...(isThinkingModel ? { chat_template_kwargs: { enable_thinking: false } } : {}),
+    max_tokens: 4096,
+    messages: [{ role: 'user', content: prompt }],
+  };
+}
+
+export function shouldRetryWithFallbackModel(status) {
+  if (!Number.isFinite(status) || status === 0) return true;
+  if (status === 401 || status === 403) return false;
+  return status === 400 || status === 404 || status === 408 || status === 410 || status === 429 || status >= 500;
+}
+
 function git(args) {
   return execFileSync('git', args, { encoding: 'utf8' }).trim();
 }
 
-function resolveTags({ fromTag, toTag }) {
+export function resolveTags({ fromTag, toTag }) {
   const currentTag =
     toTag ??
     (process.env.GITHUB_REF?.startsWith('refs/tags/') ? process.env.GITHUB_REF.replace('refs/tags/', '') : null);
@@ -51,18 +114,21 @@ function resolveTags({ fromTag, toTag }) {
   return { previousTag: git([...describeArgs, `${currentTag}^`]), currentTag };
 }
 
-function buildPrompt(previousTag, currentTag) {
-  const commits = git(['log', `${previousTag}..${currentTag}`, '--pretty=format:%s']);
-  const diffLines = git(['diff', '--stat', `${previousTag}..${currentTag}`]).split('\n');
-  const diffStat = diffLines.at(-1)?.trim() ?? '';
+function getCommitSubjects(previousTag, currentTag) {
+  return git(['log', `${previousTag}..${currentTag}`, '--pretty=format:%s'])
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean);
+}
 
+export function buildPrompt(previousTag, currentTag, commitsText, diffStat) {
   return `You are a technical writer creating a changelog for a software project.
 
 There are changes in the git repository between two points:
 - From tag: ${previousTag}
 - To tag: ${currentTag}
 - Commits:
-${commits || '(none)'}
+${commitsText || '(none)'}
 - Diff summary: ${diffStat || '(no file changes)'}
 
 ## Instructions:
@@ -89,12 +155,67 @@ ${commits || '(none)'}
 Output ONLY the changelog content in markdown format. Do NOT include any explanatory text, metadata, introductory phrases like "Based on the git analysis" or "Here's the changelog", or concluding remarks. Start IMMEDIATELY with the changelog categories and items (e.g., "## Added"). Do not include version numbers or dates. Do not preface your response with any text whatsoever.`;
 }
 
-async function generateChangelog(prompt, model) {
+function classifyCommit(subject) {
+  if (/^chore\(release\):/i.test(subject) || /^docs:\s*update doc$/i.test(subject)) {
+    return null;
+  }
+  const match = /^([a-z]+)(?:\(([^)]+)\))?(!)?:\s*(.+)$/i.exec(subject);
+  if (!match) {
+    return { section: 'Changed', text: subject };
+  }
+  const [, rawType, scope, breaking, description] = match;
+  const type = rawType.toLowerCase();
+  const formatted = scope ? `**${scope}**: ${description}` : description;
+  if (breaking) {
+    return { section: 'Breaking Changes', text: formatted };
+  }
+  if (type === 'feat') {
+    return { section: 'Added', text: formatted };
+  }
+  if (type === 'fix') {
+    return { section: 'Fixed', text: formatted };
+  }
+  if (type === 'security') {
+    return { section: 'Security', text: formatted };
+  }
+  return { section: 'Changed', text: formatted };
+}
+
+export function buildFallbackChangelog(commitSubjects) {
+  const sections = new Map([
+    ['Breaking Changes', []],
+    ['Added', []],
+    ['Fixed', []],
+    ['Security', []],
+    ['Changed', []],
+  ]);
+
+  for (const subject of commitSubjects) {
+    const classified = classifyCommit(subject);
+    if (!classified) continue;
+    sections.get(classified.section).push(`- ${classified.text}`);
+  }
+
+  const blocks = [];
+  for (const [heading, items] of sections.entries()) {
+    if (items.length > 0) {
+      blocks.push(`## ${heading}\n\n${items.join('\n')}`);
+    }
+  }
+
+  if (blocks.length === 0) {
+    return '## Changed\n\n- Maintenance release.';
+  }
+
+  return blocks.join('\n\n');
+}
+
+export async function generateChangelog(prompt, model, fetchImpl = fetch) {
   const accountId = process.env.CLOUDFLARE_ACCOUNT_ID;
   const apiToken = process.env.CLOUDFLARE_API_TOKEN;
 
   if (!accountId || !apiToken) {
-    throw new Error('CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN are required.');
+    throw new ChangelogAiRequestError(401, 'CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN are required.');
   }
 
   const configuredTimeoutMs = Number(process.env.CHANGELOG_AI_TIMEOUT_MS || 60000);
@@ -102,29 +223,67 @@ async function generateChangelog(prompt, model) {
     ? Math.min(600000, Math.max(1000, Math.trunc(configuredTimeoutMs)))
     : 60000;
   const url = `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/run/${model}`;
-  const response = await fetch(url, {
+  const response = await fetchImpl(url, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${apiToken}`,
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({
-      messages: [{ role: 'user', content: prompt }],
-    }),
+    body: JSON.stringify(buildRequestBody(prompt, model)),
     signal: AbortSignal.timeout(timeoutMs),
   });
 
-  const payload = await response.json();
+  const bodyText = await response.text();
+  let payload = {};
+  try {
+    payload = bodyText ? JSON.parse(bodyText) : {};
+  } catch {
+    payload = {};
+  }
+
   if (!response.ok || !payload.success) {
-    throw new Error(`Cloudflare AI request failed with status ${response.status}`);
+    const detail = Array.isArray(payload.errors)
+      ? payload.errors
+          .map((entry) => entry?.message)
+          .filter(Boolean)
+          .join('; ')
+      : '';
+    const suffix = detail ? ` (${detail})` : bodyText ? ` (${bodyText.slice(0, 200)})` : '';
+    throw new ChangelogAiRequestError(
+      response.status,
+      `Cloudflare AI request failed with status ${response.status}${suffix}`,
+    );
   }
 
   const content = payload.result?.choices?.[0]?.message?.content ?? payload.result?.response;
-  if (!content || typeof content !== 'string') {
-    throw new Error('Cloudflare AI returned an empty changelog response');
+  if (!content || typeof content !== 'string' || !content.trim()) {
+    throw new ChangelogAiRequestError(502, 'Cloudflare AI returned an empty changelog response');
   }
 
   return content.trim();
+}
+
+export async function generateChangelogWithFallback(prompt, models, generator = generateChangelog) {
+  let lastError;
+  for (const model of models) {
+    console.error(`Trying Cloudflare AI model ${model}`);
+    try {
+      return await generator(prompt, model);
+    } catch (error) {
+      lastError = error;
+      const status =
+        error instanceof ChangelogAiRequestError
+          ? error.status
+          : Number(error instanceof Error ? error.message.match(/status (\d+)/)?.[1] : 0);
+      if (!shouldRetryWithFallbackModel(status)) {
+        throw error;
+      }
+      console.error(
+        `Model ${model} failed (${error instanceof Error ? error.message : 'Unknown error'}); trying next fallback.`,
+      );
+    }
+  }
+  throw lastError ?? new Error('Cloudflare AI request failed');
 }
 
 function writeGithubOutput({ result, fromTag, toTag }) {
@@ -143,20 +302,40 @@ function writeGithubOutput({ result, fromTag, toTag }) {
   }
 }
 
-const args = parseArgs(process.argv.slice(2));
-const model = args.model ?? process.env.CLOUDFLARE_AI_MODEL ?? DEFAULT_MODEL;
-const { previousTag, currentTag } = resolveTags(args);
-const prompt = buildPrompt(previousTag, currentTag);
+async function main() {
+  const args = parseArgs(process.argv.slice(2));
+  const envFallbacks =
+    process.env.CHANGELOG_AI_FALLBACK_MODELS?.split(',')
+      .map((entry) => entry.trim())
+      .filter(Boolean) ?? [];
+  const models = buildModelCandidates({
+    explicitModel: args.model,
+    envModel: process.env.CLOUDFLARE_AI_MODEL,
+    defaultModel: DEFAULT_MODEL,
+    fallbackModels: envFallbacks.length > 0 ? envFallbacks : FALLBACK_MODELS,
+  });
+  const { previousTag, currentTag } = resolveTags(args);
+  const commitSubjects = getCommitSubjects(previousTag, currentTag);
+  const diffLines = git(['diff', '--stat', `${previousTag}..${currentTag}`]).split('\n');
+  const diffStat = diffLines.at(-1)?.trim() ?? '';
+  const prompt = buildPrompt(previousTag, currentTag, commitSubjects.join('\n'), diffStat);
 
-console.error(`Generating changelog with ${model}`);
-console.error(`Range: ${previousTag}..${currentTag}`);
-writeGithubOutput({ fromTag: previousTag, toTag: currentTag });
+  console.error(`Generating changelog (models: ${models.join(', ')})`);
+  console.error(`Range: ${previousTag}..${currentTag}`);
+  writeGithubOutput({ fromTag: previousTag, toTag: currentTag });
 
-try {
-  const result = await generateChangelog(prompt, model);
-  writeGithubOutput({ result });
-} catch (error) {
-  const message = error instanceof Error ? error.message : 'Unknown error';
-  console.error(`Changelog generation failed: ${message}`);
-  process.exit(1);
+  try {
+    const result = await generateChangelogWithFallback(prompt, models);
+    writeGithubOutput({ result });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Unknown error';
+    console.error(`::warning::Cloudflare AI changelog failed (${message}); falling back to commit summary.`);
+    const fallbackResult = buildFallbackChangelog(commitSubjects);
+    writeGithubOutput({ result: fallbackResult });
+  }
+}
+
+const isDirectRun = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
+if (isDirectRun) {
+  await main();
 }
