@@ -159,11 +159,17 @@ function classifyCommit(subject) {
   if (/^chore\(release\):/i.test(subject) || /^docs:\s*update doc$/i.test(subject)) {
     return null;
   }
-  const match = /^([a-z]+)(?:\(([^)]+)\))?(!)?:\s*(.+)$/i.exec(subject);
-  if (!match) {
+  const colonIdx = subject.indexOf(':');
+  if (colonIdx <= 0) {
     return { section: 'Changed', text: subject };
   }
-  const [, rawType, scope, breaking, description] = match;
+  const header = subject.slice(0, colonIdx);
+  const description = subject.slice(colonIdx + 1).trim();
+  const match = /^([a-z]+)(?:\(([^)]+)\))?(!)?$/i.exec(header);
+  if (!match || !description) {
+    return { section: 'Changed', text: subject };
+  }
+  const [, rawType, scope, breaking] = match;
   const type = rawType.toLowerCase();
   const formatted = scope ? `**${scope}**: ${description}` : description;
   if (breaking) {
@@ -210,6 +216,35 @@ export function buildFallbackChangelog(commitSubjects) {
   return blocks.join('\n\n');
 }
 
+function formatErrorSuffix(payload, bodyText) {
+  if (Array.isArray(payload.errors)) {
+    const detail = payload.errors
+      .map((entry) => entry?.message)
+      .filter(Boolean)
+      .join('; ');
+    if (detail) {
+      return ` (${detail})`;
+    }
+  }
+  if (bodyText) {
+    return ` (${bodyText.slice(0, 200)})`;
+  }
+  return '';
+}
+
+function extractErrorStatus(error) {
+  if (error instanceof ChangelogAiRequestError) {
+    return error.status;
+  }
+  if (error instanceof Error) {
+    const statusMatch = /status (\d+)/.exec(error.message);
+    if (statusMatch) {
+      return Number(statusMatch[1]);
+    }
+  }
+  return 0;
+}
+
 export async function generateChangelog(prompt, model, fetchImpl = fetch) {
   const accountId = process.env.CLOUDFLARE_ACCOUNT_ID;
   const apiToken = process.env.CLOUDFLARE_API_TOKEN;
@@ -242,13 +277,7 @@ export async function generateChangelog(prompt, model, fetchImpl = fetch) {
   }
 
   if (!response.ok || !payload.success) {
-    const detail = Array.isArray(payload.errors)
-      ? payload.errors
-          .map((entry) => entry?.message)
-          .filter(Boolean)
-          .join('; ')
-      : '';
-    const suffix = detail ? ` (${detail})` : bodyText ? ` (${bodyText.slice(0, 200)})` : '';
+    const suffix = formatErrorSuffix(payload, bodyText);
     throw new ChangelogAiRequestError(
       response.status,
       `Cloudflare AI request failed with status ${response.status}${suffix}`,
@@ -264,26 +293,25 @@ export async function generateChangelog(prompt, model, fetchImpl = fetch) {
 }
 
 export async function generateChangelogWithFallback(prompt, models, generator = generateChangelog) {
-  let lastError;
-  for (const model of models) {
+  async function tryModelAt(index, lastError) {
+    if (index >= models.length) {
+      throw lastError ?? new Error('Cloudflare AI request failed');
+    }
+    const model = models[index];
     console.error(`Trying Cloudflare AI model ${model}`);
     try {
       return await generator(prompt, model);
     } catch (error) {
-      lastError = error;
-      const status =
-        error instanceof ChangelogAiRequestError
-          ? error.status
-          : Number(error instanceof Error ? error.message.match(/status (\d+)/)?.[1] : 0);
+      const status = extractErrorStatus(error);
       if (!shouldRetryWithFallbackModel(status)) {
         throw error;
       }
-      console.error(
-        `Model ${model} failed (${error instanceof Error ? error.message : 'Unknown error'}); trying next fallback.`,
-      );
+      const message = error instanceof Error ? error.message : 'Unknown error';
+      console.error(`Model ${model} failed (${message}); trying next fallback.`);
+      return tryModelAt(index + 1, error);
     }
   }
-  throw lastError ?? new Error('Cloudflare AI request failed');
+  return tryModelAt(0, null);
 }
 
 function writeGithubOutput({ result, fromTag, toTag }) {
