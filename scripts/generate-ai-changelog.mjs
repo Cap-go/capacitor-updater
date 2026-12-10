@@ -216,6 +216,12 @@ export function buildFallbackChangelog(commitSubjects) {
   return blocks.join('\n\n');
 }
 
+function sanitizeForLog(value) {
+  return String(value)
+    .replace(/[\r\n]/g, ' ')
+    .trim();
+}
+
 function formatErrorSuffix(payload, bodyText) {
   if (Array.isArray(payload.errors)) {
     const detail = payload.errors
@@ -223,11 +229,11 @@ function formatErrorSuffix(payload, bodyText) {
       .filter(Boolean)
       .join('; ');
     if (detail) {
-      return ` (${detail})`;
+      return ` (${sanitizeForLog(detail)})`;
     }
   }
   if (bodyText) {
-    return ` (${bodyText.slice(0, 200)})`;
+    return ` (${sanitizeForLog(bodyText.slice(0, 200))})`;
   }
   return '';
 }
@@ -298,7 +304,7 @@ export async function generateChangelogWithFallback(prompt, models, generator = 
       throw lastError ?? new Error('Cloudflare AI request failed');
     }
     const model = models[index];
-    console.error(`Trying Cloudflare AI model ${model}`);
+    console.error(`Trying Cloudflare AI model ${sanitizeForLog(model)}`);
     try {
       return await generator(prompt, model);
     } catch (error) {
@@ -306,8 +312,8 @@ export async function generateChangelogWithFallback(prompt, models, generator = 
       if (!shouldRetryWithFallbackModel(status)) {
         throw error;
       }
-      const message = error instanceof Error ? error.message : 'Unknown error';
-      console.error(`Model ${model} failed (${message}); trying next fallback.`);
+      const message = sanitizeForLog(error instanceof Error ? error.message : 'Unknown error');
+      console.error(`Model ${sanitizeForLog(model)} failed (${message}); trying next fallback.`);
       return tryModelAt(index + 1, error);
     }
   }
@@ -348,15 +354,15 @@ async function main() {
   const diffStat = diffLines.at(-1)?.trim() ?? '';
   const prompt = buildPrompt(previousTag, currentTag, commitSubjects.join('\n'), diffStat);
 
-  console.error(`Generating changelog (models: ${models.join(', ')})`);
-  console.error(`Range: ${previousTag}..${currentTag}`);
+  console.error(`Generating changelog (models: ${sanitizeForLog(models.join(', '))})`);
+  console.error(`Range: ${sanitizeForLog(previousTag)}..${sanitizeForLog(currentTag)}`);
   writeGithubOutput({ fromTag: previousTag, toTag: currentTag });
 
   try {
     const result = await generateChangelogWithFallback(prompt, models);
     writeGithubOutput({ result });
   } catch (error) {
-    const message = error instanceof Error ? error.message : 'Unknown error';
+    const message = sanitizeForLog(error instanceof Error ? error.message : 'Unknown error');
     console.error(`::warning::Cloudflare AI changelog failed (${message}); falling back to commit summary.`);
     const fallbackResult = buildFallbackChangelog(commitSubjects);
     writeGithubOutput({ result: fallbackResult });
