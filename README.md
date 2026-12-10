@@ -460,7 +460,7 @@ Before submitting, test a fresh install and an upgrade from the previous store v
 
 Be honest about live updates in the UI. Since [Guideline 2.5.19](#disclose-live-updates-guideline-2519), hiding them is the risk, not mentioning them. Describe live updates in Settings or About as shown above. If you show progress while a bundle downloads, label it plainly, for example "Downloading the latest fixes…". Do not disguise the download as something else.
 
-Keep the update flow unobtrusive. The default background update applies on the next launch and needs no UI. Do not block use of the app until the user applies a bundle, and do not force the update (see the `Force update` note above). If you ask the user to reopen the app, you may say that it applies the latest fixes. Never present a live update as a new feature: new features ship in a native build that goes through App Review.
+Keep the update flow unobtrusive. With the default settings, a downloaded bundle is applied when the app moves to the background or on the next launch, so it needs no UI. Do not block use of the app until the user applies a bundle, and do not force the update (see the `Force update` note above). If you ask the user to reopen the app, you may say that it applies the latest fixes. Never present a live update as a new feature: new features ship in a native build that goes through App Review.
 
 For the iOS plugin version that removes the `autoSplashscreen` code App Review flags, see [Instant apply](#instant-apply-always-atinstall-onlaunch).
 
@@ -2925,7 +2925,7 @@ CapacitorUpdater.addListener('updaterEvent', (event) => {
 });
 ```
 
-On iOS, a progress bar is fine. Label it plainly, for example "Downloading the latest fixes…", and do not block use of the app until the user applies the bundle. If the user must continue, ask them to reopen the app. See [Good practice for App Store review](#good-practice-for-app-store-review) and [Disclose live updates](#disclose-live-updates-guideline-2519).
+On iOS, a progress bar is fine. Label it plainly, for example "Downloading the latest fixes…", and do not block use of the app until the user applies the bundle. If the user must continue, ask them to reopen the app, but only once the bundle is queued. With `autoUpdate: "onlyDownload"`, a completed download is not queued automatically, so call `next()` first or reopening will not apply it. See [Good practice for App Store review](#good-practice-for-app-store-review) and [Disclose live updates](#disclose-live-updates-guideline-2519).
 
 ### Inspiration
 
