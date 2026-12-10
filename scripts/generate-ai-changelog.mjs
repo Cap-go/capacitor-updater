@@ -37,10 +37,11 @@ export const DEFAULT_TOTAL_BUDGET_MS = 90000;
 export const DEFAULT_REQUEST_TIMEOUT_MS = 25000;
 
 export class ChangelogAiRequestError extends Error {
-  constructor(status, message) {
+  constructor(status, message, errorCodes = []) {
     super(message);
     this.name = 'ChangelogAiRequestError';
     this.status = status;
+    this.errorCodes = errorCodes;
   }
 }
 
@@ -81,9 +82,14 @@ export function buildRequestBody(prompt, model) {
   };
 }
 
-export function shouldRetryWithFallbackModel(status) {
+const CLOUDFLARE_MODEL_ACCESS_DENIED_CODE = 5035;
+
+export function shouldRetryWithFallbackModel(status, errorCodes = []) {
   if (!Number.isFinite(status) || status === 0) return true;
-  if (status === 401 || status === 403) return false;
+  if (status === 401) return false;
+  if (status === 403) {
+    return Array.isArray(errorCodes) && errorCodes.includes(CLOUDFLARE_MODEL_ACCESS_DENIED_CODE);
+  }
   return status === 400 || status === 404 || status === 408 || status === 410 || status === 429 || status >= 500;
 }
 
@@ -243,6 +249,13 @@ function formatErrorSuffix(payload, bodyText) {
   return '';
 }
 
+function extractCloudflareErrorCodes(payload) {
+  if (!Array.isArray(payload.errors)) {
+    return [];
+  }
+  return payload.errors.map((entry) => Number(entry?.code)).filter(Number.isFinite);
+}
+
 function extractErrorStatus(error) {
   if (error instanceof ChangelogAiRequestError) {
     return error.status;
@@ -297,9 +310,11 @@ export async function generateChangelog(prompt, model, fetchImpl = fetch, timeou
 
   if (!response.ok || !payload.success) {
     const suffix = formatErrorSuffix(payload, bodyText);
+    const errorCodes = extractCloudflareErrorCodes(payload);
     throw new ChangelogAiRequestError(
       response.status,
       `Cloudflare AI request failed with status ${response.status}${suffix}`,
+      errorCodes,
     );
   }
 
@@ -345,7 +360,8 @@ export async function generateChangelogWithFallback(
       return await generator(prompt, model, attemptTimeoutMs);
     } catch (error) {
       const status = extractErrorStatus(error);
-      if (!shouldRetryWithFallbackModel(status)) {
+      const errorCodes = error instanceof ChangelogAiRequestError ? error.errorCodes : [];
+      if (!shouldRetryWithFallbackModel(status, errorCodes)) {
         throw error;
       }
       const message = sanitizeForLog(error instanceof Error ? error.message : 'Unknown error');

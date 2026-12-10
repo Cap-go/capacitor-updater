@@ -78,17 +78,47 @@ assert.equal(shouldRetryWithFallbackModel(429), true);
 assert.equal(shouldRetryWithFallbackModel(503), true);
 assert.equal(shouldRetryWithFallbackModel(401), false);
 assert.equal(shouldRetryWithFallbackModel(403), false);
+assert.equal(shouldRetryWithFallbackModel(403, [10000]), false);
+assert.equal(shouldRetryWithFallbackModel(403, [5035]), true);
 
 const tried = [];
-const recovered = await generateChangelogWithFallback('prompt', ['model-410', 'model-ok'], async (_p, m) => {
-  tried.push(m);
-  if (m === 'model-410') {
-    throw new ChangelogAiRequestError(410, 'Cloudflare AI request failed with status 410 (Model deprecated)');
-  }
-  return '## Fixed\n\n- Fixed release notes.';
-});
-assert.deepEqual(tried, ['model-410', 'model-ok']);
+const recovered = await generateChangelogWithFallback(
+  'prompt',
+  ['model-410', 'model-403-5035', 'model-ok'],
+  async (_p, m) => {
+    tried.push(m);
+    if (m === 'model-410') {
+      throw new ChangelogAiRequestError(410, 'Cloudflare AI request failed with status 410 (Model deprecated)');
+    }
+    if (m === 'model-403-5035') {
+      throw new ChangelogAiRequestError(
+        403,
+        'Cloudflare AI request failed with status 403 (Paid plan required)',
+        [5035],
+      );
+    }
+    return '## Fixed\n\n- Fixed release notes.';
+  },
+  { totalBudgetMs: 90000, perRequestTimeoutMs: 25000, now: () => 0 },
+);
+assert.deepEqual(tried, ['model-410', 'model-403-5035', 'model-ok']);
 assert.equal(recovered, '## Fixed\n\n- Fixed release notes.');
+
+await assert.rejects(
+  () =>
+    generateChangelogWithFallback(
+      'prompt',
+      ['model-403-auth', 'model-never'],
+      async (_p, m) => {
+        if (m === 'model-403-auth') {
+          throw new ChangelogAiRequestError(403, 'Forbidden', [10000]);
+        }
+        return 'should not reach';
+      },
+      { totalBudgetMs: 90000, perRequestTimeoutMs: 25000, now: () => 0 },
+    ),
+  /Forbidden/,
+);
 
 assert.ok(DEFAULT_TOTAL_BUDGET_MS < 120000, 'Total AI retry budget must stay under the 2-minute workflow step timeout');
 let fakeNow = 0;
