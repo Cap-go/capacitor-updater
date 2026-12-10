@@ -404,6 +404,8 @@ Live updates of JavaScript, HTML, and CSS are allowed on Google Play and the App
 
 JavaScript loaded at runtime must still respect the rest of the Play policies. Capacitor-updater only ships that JavaScript bundle. It cannot change native code, permissions, or the store binary.
 
+Show the same in-app live update disclosure described in [Disclose live updates](#disclose-live-updates-guideline-2519), so Android users get the same information as iOS users.
+
 #### App Store
 
 Section **3.3.1(B) Executable Code** of the [Apple Developer Program License Agreement](https://developer.apple.com/support/terms/apple-developer-program-license-agreement/) allows interpreted code:
@@ -412,7 +414,31 @@ Section **3.3.1(B) Executable Code** of the [Apple Developer Program License Agr
 
 A bundle that keeps the app's reviewed purpose, stays in the sandbox, and does not open a store for other apps is inside that rule.
 
-A reviewer can still misread the binary or the launch UI and reject the build. On iOS that usually arrives as [Guideline 2.5.2](https://developer.apple.com/app-store/review/guidelines/#software-requirements). It is rare. Reply in the store console and explain that the plugin downloads interpreted JavaScript, HTML, and CSS for the existing WebView, which the rules above permit, and that it does not download native executable code. Following the recommendations in this README is what keeps that from happening: ship a plugin build new enough that the old `autoSplashscreen` selector code is gone, and do not mention updates, live updates, or remote updates anywhere in the app.
+A reviewer can still misread the binary or the launch UI and reject the build. On iOS that usually arrives as [Guideline 2.5.2](https://developer.apple.com/app-store/review/guidelines/#software-requirements). It is rare. Reply in the store console and explain that the plugin downloads interpreted JavaScript, HTML, and CSS for the existing WebView, which the rules above permit, and that it does not download native executable code. Following the recommendations in this README is what keeps that from happening: ship a plugin build new enough that the old `autoSplashscreen` selector code is gone, and disclose live updates as described below.
+
+#### Disclose live updates (Guideline 2.5.19)
+
+On October 16, 2026 Apple added [Guideline 2.5.19](https://developer.apple.com/app-store/review/guidelines/#software-requirements) ([Apple news post](https://developer.apple.com/news/?id=92th7e5i)): apps must not include hidden, dormant, or undocumented features, and the app's functionality must be clear to end users and App Review. Hiding features is grounds for removal of the app and termination of the developer account. [Guideline 2.3.1(a)](https://developer.apple.com/app-store/review/guidelines/#accurate-metadata) also requires changes to be described with specificity in the Notes for Review. Live updates stay allowed under 3.3.1(B) and 2.5.2, but they must not be kept secret. Older advice to avoid mentioning updates in the app no longer applies.
+
+Do all of the following:
+
+- **Tell users in the app.** Add a short line where users look for app info, such as the Settings, About, or Info screen. A reviewer must reach it in a few taps without a special account state. Use the app's existing translations and styling. Suggested text:
+
+  > **Live updates**
+  >
+  > {App} uses Capgo live updates to deliver bug fixes and small improvements between App Store and Google Play releases. Live updates only change the app's web content. New features and permissions always come through a store update.
+
+  If the screen does not already show it, also show the running versions, for example `Version {native}` and, when a live update is installed, `· update {bundle}`. Read them from `CapacitorUpdater.current()` and `CapacitorUpdater.getBuiltinVersion()`.
+
+- **Tell App Review.** Add this block to App Store Connect > App Review Information > Notes on every submission, after any existing test steps or demo account details:
+
+  ```text
+  Live updates disclosure (Capgo):
+  {App} is built with Capacitor and uses Capgo (capgo.app), a live update service, so we can ship bug fixes quickly between App Store releases. Live updates only replace the app's web layer (HTML, CSS and JavaScript run by WKWebView). They never download or run native code, never change the app's primary purpose, and never add features or permissions that were not reviewed. Any change to native code, permissions or the app's purpose ships as a new build through App Review. The app states this to users in {where, e.g. Settings > About}. This follows section 3.3.1(B) of the Apple Developer Program License Agreement and App Review Guidelines 2.5.2 and 2.5.19.
+  ```
+
+- **Never use live updates to hide or unlock unreviewed features.** Do not ship dormant code in the reviewed build and switch it on later with a bundle, a channel, or a remote flag. Features, permission prompts, and changes to the app's purpose go through a new native build and App Review.
+- **Never detect reviewers.** Do not change what the app shows or does based on whether it thinks a reviewer is using it. Reviewers must see the same app that users get.
 
 To further remain in compliance with Apple's guidelines, we suggest that App Store-distributed apps don't enable the `Force update` scenario, since in the [App Store Review Guidelines](https://developer.apple.com/app-store/review/guidelines/) it is written that:
 
@@ -424,7 +450,7 @@ This is not a problem for the default behavior of background update, since it wo
 
 Keep the app on the web assets shipped in the submitted native binary throughout Apple App Store and Google Play review. Applying a live update during review can reload the app, interrupt the reviewer's session, or change the behavior they are reviewing.
 
-Capgo Cloud blocks update requests from known Apple and Google datacenter networks by default to prevent live updates from reaching review devices on those networks. Keep the app's **Block provider infrastructure requests** setting enabled. This protection runs on Capgo's server and depends on recognizing the request's network; it does not detect every review session or pause updates for all users while a store review is in progress.
+Capgo Cloud blocks update requests from known Apple and Google datacenter networks by default to prevent live updates from reaching review devices on those networks. Keep the app's **Block provider infrastructure requests** setting enabled. This only keeps review devices on the web assets of the build under review, so the reviewer sees exactly what was submitted. It does not change the app's features, and it must not be used to show reviewers something different from what users get. This protection runs on Capgo's server and depends on recognizing the request's network; it does not detect every review session or pause updates for all users while a store review is in progress.
 
 If you self-host, manage updates manually, or disable this protection, you must provide your own way to prevent live updates from disturbing review. The same applies if review traffic does not use a recognized network. For example, pause update delivery for the submitted native version or use a dedicated channel that serves no live updates until review is complete. In manual flows, guard calls such as `download()`, `next()`, and `set()`, and prevent already downloaded or queued bundles from being applied during review. Hiding an update message does not prevent the update itself.
 
