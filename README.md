@@ -108,6 +108,8 @@ Read the full [Capacitor Updater plugin documentation](https://capgo.app/docs/pl
 ## Community
 Join the [discord](https://discord.gg/VnYRvBfgA6) to get help.
 
+<a id="compatibility"></a>
+
 ## Capacitor version compatibility
 
 | Plugin version | Capacitor compatibility | Maintained        |
@@ -151,6 +153,8 @@ Add the `NSPrivacyAccessedAPICategoryUserDefaults` dictionary key to your [Priva
 ```
 
 We recommend to declare [`CA92.1`](https://developer.apple.com/documentation/bundleresources/privacy_manifest_files/describing_use_of_required_reason_api#4278401) as the reason for accessing the [`UserDefaults`](https://developer.apple.com/documentation/foundation/userdefaults) API.
+
+<a id="installation"></a>
 
 ## Install the Capacitor Updater plugin
 
@@ -633,6 +637,8 @@ First follow the migration guide of Capacitor:
 The minimum iOS version is now **15.0** to match Capacitor 7/8 requirements.
 
 The plugin has no third-party iOS dependencies besides Capacitor: ZIP extraction uses a built-in reader on top of Apple's native `Compression` framework, and networking uses `URLSession`.
+
+<a id="api"></a>
 
 ## Capacitor Updater plugin API
 
