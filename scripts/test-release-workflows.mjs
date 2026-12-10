@@ -6,6 +6,7 @@ import path from 'node:path';
 import {
   ChangelogAiRequestError,
   DEFAULT_MODEL,
+  DEFAULT_TOTAL_BUDGET_MS,
   FALLBACK_MODELS,
   buildFallbackChangelog,
   buildModelCandidates,
@@ -197,6 +198,28 @@ try {
       }),
     /Unauthorized/,
   );
+
+  assert.ok(DEFAULT_TOTAL_BUDGET_MS < 120000, 'Total AI retry budget must stay under the 2-minute workflow step timeout');
+  let fakeNow = 0;
+  const budgetedCalls = [];
+  await assert.rejects(
+    () =>
+      generateChangelogWithFallback(
+        'prompt',
+        ['slow-1', 'slow-2', 'never-started'],
+        async (_p, m, timeoutMs) => {
+          budgetedCalls.push({ model: m, timeoutMs });
+          fakeNow += 50000;
+          throw new ChangelogAiRequestError(503, 'Service unavailable');
+        },
+        { totalBudgetMs: 90000, perRequestTimeoutMs: 60000, now: () => fakeNow },
+      ),
+    /Service unavailable/,
+  );
+  assert.deepEqual(budgetedCalls, [
+    { model: 'slow-1', timeoutMs: 60000 },
+    { model: 'slow-2', timeoutMs: 40000 },
+  ]);
 
   const fallbackMd = buildFallbackChangelog([
     'chore(release): 9.1.1',

@@ -31,6 +31,11 @@ export const THINKING_MODEL_PREFIXES = [
   '@cf/zai-org/glm-',
 ];
 
+// Stay well under build.yml's 2-minute step timeout so the commit-summary fallback
+// always finishes before the runner cancels the step.
+export const DEFAULT_TOTAL_BUDGET_MS = 90000;
+export const DEFAULT_REQUEST_TIMEOUT_MS = 25000;
+
 export class ChangelogAiRequestError extends Error {
   constructor(status, message) {
     super(message);
@@ -251,7 +256,15 @@ function extractErrorStatus(error) {
   return 0;
 }
 
-export async function generateChangelog(prompt, model, fetchImpl = fetch) {
+export function resolveTimeoutMs(rawValue, fallbackMs, maxMs = 600000) {
+  const parsed = Number(rawValue || fallbackMs);
+  if (!Number.isFinite(parsed)) {
+    return fallbackMs;
+  }
+  return Math.min(maxMs, Math.max(1000, Math.trunc(parsed)));
+}
+
+export async function generateChangelog(prompt, model, fetchImpl = fetch, timeoutMsOverride = null) {
   const accountId = process.env.CLOUDFLARE_ACCOUNT_ID;
   const apiToken = process.env.CLOUDFLARE_API_TOKEN;
 
@@ -259,10 +272,10 @@ export async function generateChangelog(prompt, model, fetchImpl = fetch) {
     throw new ChangelogAiRequestError(401, 'CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN are required.');
   }
 
-  const configuredTimeoutMs = Number(process.env.CHANGELOG_AI_TIMEOUT_MS || 60000);
-  const timeoutMs = Number.isFinite(configuredTimeoutMs)
-    ? Math.min(600000, Math.max(1000, Math.trunc(configuredTimeoutMs)))
-    : 60000;
+  const timeoutMs =
+    timeoutMsOverride === null
+      ? resolveTimeoutMs(process.env.CHANGELOG_AI_TIMEOUT_MS, DEFAULT_REQUEST_TIMEOUT_MS)
+      : resolveTimeoutMs(timeoutMsOverride, DEFAULT_REQUEST_TIMEOUT_MS);
   const url = `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/run/${model}`;
   const response = await fetchImpl(url, {
     method: 'POST',
@@ -298,15 +311,38 @@ export async function generateChangelog(prompt, model, fetchImpl = fetch) {
   return content.trim();
 }
 
-export async function generateChangelogWithFallback(prompt, models, generator = generateChangelog) {
+export async function generateChangelogWithFallback(
+  prompt,
+  models,
+  generator = (p, m, timeoutMs) => generateChangelog(p, m, fetch, timeoutMs),
+  options = {},
+) {
+  const totalBudgetMs = resolveTimeoutMs(
+    options.totalBudgetMs ?? process.env.CHANGELOG_AI_TOTAL_TIMEOUT_MS,
+    DEFAULT_TOTAL_BUDGET_MS,
+    110000,
+  );
+  const perRequestTimeoutMs = resolveTimeoutMs(
+    options.perRequestTimeoutMs ?? process.env.CHANGELOG_AI_TIMEOUT_MS,
+    DEFAULT_REQUEST_TIMEOUT_MS,
+    totalBudgetMs,
+  );
+  const now = options.now ?? Date.now;
+  const deadlineMs = now() + totalBudgetMs;
+
   async function tryModelAt(index, lastError) {
     if (index >= models.length) {
       throw lastError ?? new Error('Cloudflare AI request failed');
     }
+    const remainingMs = deadlineMs - now();
+    if (remainingMs < 1000) {
+      throw lastError ?? new ChangelogAiRequestError(408, 'Cloudflare AI changelog time budget exhausted');
+    }
     const model = models[index];
+    const attemptTimeoutMs = Math.min(perRequestTimeoutMs, remainingMs);
     console.error(`Trying Cloudflare AI model ${sanitizeForLog(model)}`);
     try {
-      return await generator(prompt, model);
+      return await generator(prompt, model, attemptTimeoutMs);
     } catch (error) {
       const status = extractErrorStatus(error);
       if (!shouldRetryWithFallbackModel(status)) {
