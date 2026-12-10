@@ -183,9 +183,9 @@ jobs:
           path: |
             ~/Library/Caches/org.swift.swiftpm
             ${{ runner.temp }}/ios-device-dd
-          key: ${{ runner.os }}-ios-device-${{ hashFiles('Package.swift', 'Package.resolved', 'ios/Sources/**', 'ios/Tests/**') }}
+          key: ${{ runner.os }}-ios-device-${{ hashFiles('Package.swift') }}-${{ hashFiles('Package.resolved', 'ios/Sources/**', 'ios/Tests/**') }}
           restore-keys: |
-            ${{ runner.os }}-ios-device-
+            ${{ runner.os }}-ios-device-${{ hashFiles('Package.swift') }}-
       - name: Check plugin wiring
         run: bun run check:wiring
       - name: Check Cap 9 deprecated APIs
