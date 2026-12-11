@@ -2300,12 +2300,14 @@ describe('protected path & merge commit git regressions', () => {
       expect(fs.existsSync(path.join(tmpRepo, 'build', 'preexisting.js'))).toBe(true);
       expect(fs.readFileSync(path.join(tmpRepo, '.gitignore'), 'utf8')).toBe('build/\n');
 
-      // 7. resetWorkingTree treats ENOTDIR below a restored base file (src/keep -> src/keep/b.ts) as absent
+      // 7. resetWorkingTree treats ENOTDIR below a restored base file (src/keep -> src/keep/nested/b.ts) as absent
+      // for both createdPaths and createdDirs post-reset verification checks.
       fs.rmSync(path.join(tmpRepo, 'src', 'keep'));
-      fs.mkdirSync(path.join(tmpRepo, 'src', 'keep'), { recursive: true });
-      fs.writeFileSync(path.join(tmpRepo, 'src', 'keep', 'b.ts'), 'export const b = 1;\n');
+      fs.mkdirSync(path.join(tmpRepo, 'src', 'keep', 'nested'), { recursive: true });
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'keep', 'nested', 'b.ts'), 'export const b = 1;\n');
       const enotdirReset = resetWorkingTree('main', ignoreBaseSha, [], {
-        createdPaths: ['src/keep/b.ts'],
+        createdPaths: ['src/keep/nested/b.ts'],
+        createdDirs: ['src/keep/nested'],
       });
       expect(enotdirReset.ok).toBe(true);
       expect(fs.lstatSync(path.join(tmpRepo, 'src', 'keep')).isFile()).toBe(true);

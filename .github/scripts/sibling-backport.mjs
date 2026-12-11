@@ -1388,52 +1388,38 @@ function runCmdBoundedStreams(
     // Allow a small raw capture cushion past maxStdoutBytes so secrets crossing the
     // truncation boundary are redacted in full before final byte slicing.
     const rawStdoutCaptureLimit = maxStdoutBytes + 2048;
+    const postExitDrainMs = 250;
     const stdoutChunks = [];
     let stdoutBytes = 0;
-    let stdoutTruncated = false;
 
     const stderrChunks = [];
     let stderrBytes = 0;
-    let timedOut = false;
+    // Record ONLY the first event that requested cancellation ('truncation' vs 'timeout')
+    // so a timed-out command can never be reclassified as a successful truncation.
+    let cancelReason = null;
     let spawnError = null;
     let settled = false;
+    let exitedCode = null;
+    let hasExited = false;
     let forceKillTimer = null;
+    let postExitTimer = null;
 
     const child = spawn(cmd, args, {
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 
-    const killChild = () => {
-      if (child.killed || child.exitCode !== null) {
-        return;
+    const destroyStreams = () => {
+      try {
+        child.stdout?.destroy();
+      } catch {
+        // Ignore stream destroy errors.
       }
       try {
-        child.kill('SIGTERM');
+        child.stderr?.destroy();
       } catch {
-        // Ignore kill race if process already exited.
-      }
-      if (!forceKillTimer) {
-        forceKillTimer = setTimeout(() => {
-          if (child.exitCode === null) {
-            try {
-              child.kill('SIGKILL');
-            } catch {
-              // Ignore kill race.
-            }
-          }
-        }, 500);
-        forceKillTimer.unref?.();
+        // Ignore stream destroy errors.
       }
     };
-
-    const timer =
-      Number.isFinite(timeoutMs) && timeoutMs > 0
-        ? setTimeout(() => {
-            timedOut = true;
-            killChild();
-          }, timeoutMs)
-        : null;
-    timer?.unref?.();
 
     const finish = (code) => {
       if (settled) {
@@ -1446,23 +1432,27 @@ function runCmdBoundedStreams(
       if (forceKillTimer) {
         clearTimeout(forceKillTimer);
       }
+      if (postExitTimer) {
+        clearTimeout(postExitTimer);
+      }
 
       const rawStdout = Buffer.concat(stdoutChunks).toString('utf8');
       const redactedStdout = redactSecrets(rawStdout, secrets);
       const rawStderr = Buffer.concat(stderrChunks).toString('utf8').trim();
       const redactedStderr = redactSecrets(rawStderr, secrets);
 
-      if (stdoutTruncated) {
+      if (cancelReason === 'truncation') {
         const redactedBuf = Buffer.from(redactedStdout, 'utf8');
         const text = sliceUtf8ByBytes(redactedBuf, Math.min(redactedBuf.length, maxStdoutBytes));
         resolve({ ok: true, stdout: text, truncated: true, error: '' });
         return;
       }
 
-      if (spawnError || timedOut || code !== 0) {
-        const errMsg = timedOut
-          ? `${cmd} timed out after ${timeoutMs}ms`
-          : spawnError?.message || redactedStderr || `${cmd} exited with status ${code}`;
+      if (spawnError || cancelReason === 'timeout' || code !== 0) {
+        const errMsg =
+          cancelReason === 'timeout'
+            ? `${cmd} timed out after ${timeoutMs}ms`
+            : spawnError?.message || redactedStderr || `${cmd} exited with status ${code}`;
         resolve({
           ok: false,
           stdout: '',
@@ -1478,6 +1468,51 @@ function runCmdBoundedStreams(
       resolve({ ok: true, stdout: text, truncated, error: '' });
     };
 
+    const killChild = () => {
+      if (hasExited || child.exitCode !== null) {
+        destroyStreams();
+        finish(exitedCode ?? child.exitCode);
+        return;
+      }
+      if (!child.killed) {
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          // Ignore kill race if process already exited.
+        }
+      }
+      if (!forceKillTimer) {
+        forceKillTimer = setTimeout(() => {
+          if (!hasExited && child.exitCode === null) {
+            try {
+              child.kill('SIGKILL');
+            } catch {
+              // Ignore kill race.
+            }
+          }
+          destroyStreams();
+          finish(exitedCode ?? child.exitCode);
+        }, 500);
+        forceKillTimer.unref?.();
+      }
+    };
+
+    const timer =
+      Number.isFinite(timeoutMs) && timeoutMs > 0
+        ? setTimeout(() => {
+            if (hasExited || child.exitCode !== null) {
+              destroyStreams();
+              finish(exitedCode ?? child.exitCode);
+              return;
+            }
+            if (!cancelReason) {
+              cancelReason = 'timeout';
+            }
+            killChild();
+          }, timeoutMs)
+        : null;
+    timer?.unref?.();
+
     child.stdout.on('data', (chunk) => {
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       if (stdoutBytes < rawStdoutCaptureLimit) {
@@ -1486,8 +1521,8 @@ function runCmdBoundedStreams(
         stdoutChunks.push(slice);
         stdoutBytes += slice.length;
       }
-      if (!stdoutTruncated && stdoutBytes >= rawStdoutCaptureLimit) {
-        stdoutTruncated = true;
+      if (!cancelReason && stdoutBytes >= rawStdoutCaptureLimit) {
+        cancelReason = 'truncation';
         killChild();
       }
     });
@@ -1504,13 +1539,28 @@ function runCmdBoundedStreams(
       }
     });
 
+    child.on('exit', (code) => {
+      hasExited = true;
+      exitedCode = code;
+      if (!settled && !postExitTimer) {
+        // Bound post-exit pipe drain so a descendant helper holding stderr/stdout open
+        // cannot stall collection past the child's exit or trigger a false timeout.
+        postExitTimer = setTimeout(() => {
+          destroyStreams();
+          finish(exitedCode);
+        }, postExitDrainMs);
+        postExitTimer.unref?.();
+      }
+    });
+
     child.on('error', (err) => {
       spawnError = err;
+      destroyStreams();
       finish(null);
     });
 
     child.on('close', (code) => {
-      finish(code);
+      finish(code ?? exitedCode);
     });
   });
 }
@@ -3095,6 +3145,7 @@ export async function main() {
     fs.mkdtempSync(path.join(tmpBase, 'sibling-backport-bundle-'));
   const cleanupLocalBundle = !process.env.BUNDLE_OUTPUT_DIR;
   const pendingActions = [];
+  let deferredInstallError = null;
 
   try {
     for (const peer of selectedPeers) {
@@ -3315,19 +3366,21 @@ export async function main() {
             break;
           }
           console.log('Installing @openai/codex via bun...');
+          const installTimeoutMs = Math.min(VERIFY_TIMEOUT_MS, installBudgetMs);
           const installRes = runCmd('bun', ['add', '-g', '@openai/codex'], {
             allowFailure: true,
-            timeout: Math.min(VERIFY_TIMEOUT_MS, installBudgetMs),
+            timeout: installTimeoutMs,
             env: buildVerificationEnv(process.env),
             secrets,
           });
           if (!installRes.ok) {
-            if (installRes.timedOut) {
+            const budgetExhausted = jobDeadlineMs - Date.now() <= CODEX_LAUNCH_RESERVE_MS;
+            if (installRes.timedOut && budgetExhausted) {
               console.log(
-                `Skipping ${peer.peerRepo}@${shortSha}: Codex install exceeded remaining job time budget.`,
+                `Skipping ${peer.peerRepo}@${shortSha}: Codex install consumed remaining job time budget.`,
               );
               appendStepSummary(
-                `- **${peer.peerRepo}** (\`${shortSha}\`): Skipped because Codex install exceeded the remaining job time budget.`,
+                `- **${peer.peerRepo}** (\`${shortSha}\`): Skipped because Codex install consumed the remaining job time budget.`,
               );
               break;
             }
@@ -3337,7 +3390,14 @@ export async function main() {
                 .join('\n'),
               secrets,
             );
-            throw new Error(`Command failed (bun add -g @openai/codex): ${detail}`);
+            const installErrMsg = `Command failed (bun add -g @openai/codex): ${detail}`;
+            console.error(installErrMsg);
+            appendStepSummary(
+              `- **${peer.peerRepo}** (\`${shortSha}\`): ❌ Codex install failed (${detail || 'timed out before job budget was exhausted'}).`,
+            );
+            // Defer throwing until after any already-queued actions are written to manifest.json.
+            deferredInstallError = new Error(installErrMsg);
+            break;
           }
           codexInstalled = true;
         }
@@ -3568,6 +3628,10 @@ export async function main() {
       }
     } else {
       writeGithubOutput('has_actions', 'false');
+    }
+
+    if (deferredInstallError) {
+      throw deferredInstallError;
     }
   } finally {
     if (cleanupLocalBundle) {
