@@ -1279,14 +1279,14 @@ export function buildPrBody({
     : '';
 
   const incompleteHistoryNotice = !cursorAdvanced
-    ? `> ⚠️ Incomplete peer history coverage: the previously stored \`lastReviewedPeerSha\` was not reachable in peer history, so only a bounded fallback window was scanned. \`.github/sibling-sync.json\` was intentionally **not** advanced — please review any older peer commits before updating the cursor.`
+    ? `> ⚠️ Sync cursor preserved: \`.github/sibling-sync.json\` was intentionally **not** advanced because either peer history coverage was incomplete, Codex did not exit cleanly, or the agent outcome was not \`PORTED\`. Please review before updating the cursor.`
     : '';
 
   const whatLine = isCursorOnly
     ? `Record [${peer.peerRepo}@${shortSha}](https://github.com/${peer.peerRepo}/commit/${peerHeadSha}) as reviewed (\`NOT_APPLICABLE\`) in \`.github/sibling-sync.json\` with no plugin source changes.`
     : cursorAdvanced
       ? `Backport applicable shared-scope fixes/improvements from [${peer.peerRepo}@${shortSha}](https://github.com/${peer.peerRepo}/commit/${peerHeadSha}) and advance \`.github/sibling-sync.json\`.`
-      : `Backport applicable shared-scope fixes/improvements from [${peer.peerRepo}@${shortSha}](https://github.com/${peer.peerRepo}/commit/${peerHeadSha}) (cursor preserved due to incomplete fallback history coverage).`;
+      : `Backport applicable shared-scope fixes/improvements from [${peer.peerRepo}@${shortSha}](https://github.com/${peer.peerRepo}/commit/${peerHeadSha}) (cursor preserved for manual verification).`;
 
   const whyLine = isCursorOnly
     ? `Codex verified that the candidate peer commits do not apply to this repository's shared scope (${outcome.message || 'no applicable changes'}). Persisting the cursor prevents repeated daily AI runs on the same commits.`
@@ -1297,7 +1297,7 @@ export function buildPrBody({
     `- **Summary:** ${outcome.message || 'No summary message provided.'}`,
     cursorAdvanced
       ? `- Updated \`.github/sibling-sync.json\` \`lastReviewedPeerSha\` to \`${peerHeadSha}\`.`
-      : `- Preserved existing \`.github/sibling-sync.json\` \`lastReviewedPeerSha\` because fallback history coverage was incomplete.`,
+      : `- Preserved existing \`.github/sibling-sync.json\` \`lastReviewedPeerSha\` pending manual review.`,
   ];
 
   const notTestedLines = isCursorOnly
@@ -1737,9 +1737,11 @@ export async function main() {
         continue;
       }
 
-      // Advance sync cursor ONLY when full commit history from the prior cursor was scanned.
+      // Advance sync cursor ONLY when full history was scanned AND Codex succeeded with PORTED.
+      const canAdvanceSourceCursor =
+        completeHistory && codexRes.ok && outcome.status === 'PORTED';
       let cursorAdvanced = false;
-      if (completeHistory) {
+      if (canAdvanceSourceCursor) {
         const updatedConfig = JSON.parse(fs.readFileSync(configPath, 'utf8'));
         const peerEntry = updatedConfig.peers.find(
           (entry) => entry.peerRepo.toLowerCase() === peer.peerRepo.toLowerCase(),
@@ -1752,7 +1754,7 @@ export async function main() {
         }
       } else {
         console.log(
-          `${peer.peerRepo}@${shortSha}: incomplete fallback history (${mode}); preserving existing lastReviewedPeerSha.`,
+          `${peer.peerRepo}@${shortSha}: preserving existing lastReviewedPeerSha (completeHistory=${completeHistory}, codexOk=${codexRes.ok}, outcome=${outcome.status}).`,
         );
       }
 
