@@ -318,7 +318,7 @@ export function filterCandidateCommits(commits, selfRepo, diagnostics = null) {
             diagnostics.ambiguousMixedMerges.push({
               sha: commit.sha,
               subject,
-              files: [...retainedTouchSet].sort(),
+              files: [...retainedTouchSet].sort((a, b) => a.localeCompare(b)),
             });
           }
         }
