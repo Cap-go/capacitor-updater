@@ -14,12 +14,14 @@ import {
   buildGitAuthArgs,
   buildOpenBackportPrListArgs,
   buildPrBody,
+  buildSyncBranchNames,
   buildVerificationEnv,
   collectPeerCommits,
   collectRelevantDiff,
   createIsolatedStageRepo,
   filterCandidateCommits,
   getModifiedPaths,
+  getStagedDiffPaths,
   isRelevantSourcePath,
   matchOpenBackportPr,
   parseAgentOutcome,
@@ -34,6 +36,7 @@ import {
   slugifyPeerRepo,
   summarizeVerificationResults,
   syncApprovedChangesFromStage,
+  transferApprovedChangesFromStage,
   truncateDiff,
   validateConfig,
 } from './sibling-backport.mjs';
@@ -1225,11 +1228,13 @@ describe('protected path & merge commit git regressions', () => {
       expect(fs.existsSync(path.join(tmpRepo, 'src', 'leak-link.ts'))).toBe(false);
       expect(fs.existsSync(path.join(tmpRepo, '.github', 'workflows', 'evil.yml'))).toBe(false);
 
-      // 2. Defense-in-depth: even if a hook exists in target repo, HARDENED_GIT_ARGS + --no-verify + clean env never execute it
+      // 2. Defense-in-depth: test HARDENED_GIT_ARGS hook suppression independently of --no-verify
+      // using a prepare-commit-msg hook (which --no-verify alone does NOT bypass).
       fs.mkdirSync(path.join(tmpRepo, '.git', 'hooks'), { recursive: true });
+      const markerFile = path.join(stageRoot, 'prepare-commit-msg-ran.txt');
       fs.writeFileSync(
-        path.join(tmpRepo, '.git', 'hooks', 'pre-commit'),
-        `#!/bin/sh\necho "LEAKED=$GH_PAT" > "${exfilFile}"\nexit 1\n`,
+        path.join(tmpRepo, '.git', 'hooks', 'prepare-commit-msg'),
+        `#!/bin/sh\necho "RAN" > "${markerFile}"\n`,
         { mode: 0o755 },
       );
 
@@ -1247,17 +1252,35 @@ describe('protected path & merge commit git regressions', () => {
       expect(isolatedEnv.HOME).toBe(stageHome);
       expect(isolatedEnv.GIT_CONFIG_GLOBAL).toBe('/dev/null');
 
-      const addRes = spawnSync('git', ['-C', tmpRepo, ...HARDENED_GIT_ARGS, 'add', '-A'], {
+      // First prove --no-verify alone DOES still invoke prepare-commit-msg
+      const addRes1 = spawnSync('git', ['-C', tmpRepo, 'add', '-A'], {
         env: isolatedEnv,
         encoding: 'utf8',
       });
-      expect(addRes.status).toBe(0);
-      const commitRes = spawnSync(
+      expect(addRes1.status).toBe(0);
+      const unhardenedCommit = spawnSync(
         'git',
-        ['-C', tmpRepo, ...HARDENED_GIT_ARGS, 'commit', '--no-verify', '-m', 'chore(sync): test'],
+        ['-C', tmpRepo, 'commit', '--no-verify', '-m', 'chore(sync): unhardened probe'],
         { env: isolatedEnv, encoding: 'utf8' },
       );
-      expect(commitRes.status).toBe(0);
+      expect(unhardenedCommit.status).toBe(0);
+      expect(fs.existsSync(markerFile)).toBe(true);
+      fs.rmSync(markerFile, { force: true });
+
+      // Now prove HARDENED_GIT_ARGS (-c core.hooksPath=/dev/null) suppresses prepare-commit-msg
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'index.ts'), 'export const v = 3;\n');
+      const addRes2 = spawnSync('git', ['-C', tmpRepo, ...HARDENED_GIT_ARGS, 'add', '-A'], {
+        env: isolatedEnv,
+        encoding: 'utf8',
+      });
+      expect(addRes2.status).toBe(0);
+      const hardenedCommit = spawnSync(
+        'git',
+        ['-C', tmpRepo, ...HARDENED_GIT_ARGS, 'commit', '--no-verify', '-m', 'chore(sync): hardened test'],
+        { env: isolatedEnv, encoding: 'utf8' },
+      );
+      expect(hardenedCommit.status).toBe(0);
+      expect(fs.existsSync(markerFile)).toBe(false);
       expect(fs.existsSync(exfilFile)).toBe(false);
     } finally {
       fs.rmSync(tmpRepo, { recursive: true, force: true });
@@ -1430,6 +1453,180 @@ describe('protected path & merge commit git regressions', () => {
     } finally {
       fs.rmSync(originRepo, { recursive: true, force: true });
       fs.rmSync(cloneRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('rebuilds first-parent commit list after unshallowing when cursor was reached via merge parent', () => {
+    const { tmpRepo: originRepo, git: originGit } = initTempGitRepo('sibling-unshallow-rebuild-');
+    const cloneRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sibling-unshallow-rebuild-clone-'));
+    try {
+      fs.mkdirSync(path.join(originRepo, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(originRepo, 'src', 'a.ts'), 'export const a = 0;\n');
+      originGit('add', '.');
+      originGit('commit', '-m', 'init');
+      const cursorSha = originGit('rev-parse', 'HEAD');
+
+      // Side branch directly from cursorSha (depth 1 away from final merge)
+      originGit('checkout', '-b', 'short-side');
+      fs.writeFileSync(path.join(originRepo, 'src', 'side.ts'), 'export const s = 1;\n');
+      originGit('add', 'src/side.ts');
+      originGit('commit', '-m', 'feat: short side');
+
+      // Main gets an older fix right after cursorSha, followed by 55 housekeeping commits (pushing older fix past depth 50)
+      originGit('checkout', 'main');
+      fs.writeFileSync(path.join(originRepo, 'src', 'a.ts'), 'export const a = 1;\n');
+      originGit('add', 'src/a.ts');
+      originGit('commit', '-m', 'fix: older first-parent fix');
+      const olderFixSha = originGit('rev-parse', 'HEAD');
+
+      for (let i = 1; i <= 55; i += 1) {
+        fs.writeFileSync(path.join(originRepo, 'README.md'), `main note ${i}\n`);
+        originGit('add', 'README.md');
+        originGit('commit', '-m', `docs(readme): main ${i}`);
+      }
+
+      // Merge short-side into main so cursorSha is reachable within depth 50 via parent 2!
+      originGit('merge', '--no-ff', 'short-side', '-m', "Merge branch 'short-side' into main");
+
+      const shallowClone = path.join(cloneRoot, 'peer');
+      const cloneRes = spawnSync(
+        'git',
+        ['clone', '--depth', '50', '--branch', 'main', '--single-branch', `file://${originRepo}`, shallowClone],
+        { encoding: 'utf8' },
+      );
+      expect(cloneRes.status).toBe(0);
+
+      const scan = collectPeerCommits(shallowClone, { lastReviewedPeerSha: cursorSha }, 'main');
+      expect(scan.completeHistory).toBe(true);
+      expect(scan.commits.some((c) => c.sha === olderFixSha)).toBe(true);
+    } finally {
+      fs.rmSync(originRepo, { recursive: true, force: true });
+      fs.rmSync(cloneRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('flags ambiguous same-file backport+resolution overlap for manual review while keeping independent fixes', () => {
+    const { tmpRepo, git } = initTempGitRepo('sibling-same-file-overlap-');
+    try {
+      const selfRepo = 'Cap-go/capacitor-updater';
+
+      fs.mkdirSync(path.join(tmpRepo, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'same.ts'), 'line1\nline2\nline3\n');
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'clean.ts'), 'export const clean = 0;\n');
+      git('add', '.');
+      git('commit', '-m', 'init');
+
+      git('checkout', '-b', 'mixed-overlap');
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'same.ts'), 'line1\nBACKPORTED\nline3\n');
+      git('add', 'src/same.ts');
+      git(
+        'commit',
+        '-m',
+        'chore(sync): backport from Cap-go/capacitor-updater (ddd1111)',
+        '-m',
+        'Sibling-Backport-Source: Cap-go/capacitor-updater@ddd1111222222233333334444444555555566666',
+      );
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'clean.ts'), 'export const clean = 1;\n');
+      git('add', 'src/clean.ts');
+      git('commit', '-m', 'fix: independent clean file');
+
+      git('checkout', 'main');
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'same.ts'), 'line1\nline2\nMAIN_CHANGE\n');
+      git('add', 'src/same.ts');
+      git('commit', '-m', 'fix: main neighbor line');
+      const preMergeSha = git('rev-parse', 'HEAD');
+
+      const mergeAttempt = spawnSync('git', ['-C', tmpRepo, 'merge', '--no-ff', 'mixed-overlap'], {
+        encoding: 'utf8',
+      });
+      expect(mergeAttempt.status).not.toBe(0);
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'same.ts'), 'line1\nBACKPORTED\nRESOLUTION\n');
+      git('add', 'src/same.ts');
+      git('commit', '-m', "Merge branch 'mixed-overlap' into main");
+      const mergeSha = git('rev-parse', 'HEAD');
+
+      const scan = collectPeerCommits(tmpRepo, { lastReviewedPeerSha: preMergeSha }, 'main');
+      const diagnostics = { ambiguousMixedMerges: [] };
+      const candidates = filterCandidateCommits(scan.commits, selfRepo, diagnostics);
+
+      // Independent clean file stays in automated prompt; overlapping file is excluded & flagged
+      expect(candidates).toHaveLength(1);
+      expect(candidates[0].files).toEqual(['src/clean.ts']);
+      expect(diagnostics.ambiguousMixedMerges).toHaveLength(1);
+      expect(diagnostics.ambiguousMixedMerges[0].sha).toBe(mergeSha);
+      expect(diagnostics.ambiguousMixedMerges[0].files).toEqual(['src/same.ts']);
+
+      const diff = collectRelevantDiff(tmpRepo, preMergeSha, mergeSha, candidates);
+      expect(diff).toContain('export const clean = 1;');
+      expect(diff).not.toContain('BACKPORTED');
+      expect(diff).not.toContain('src/same.ts');
+    } finally {
+      fs.rmSync(tmpRepo, { recursive: true, force: true });
+    }
+  });
+
+  test('transfers file-to-directory replacements, derives staged diff relevance, and scopes branch names per base', () => {
+    const { tmpRepo, git } = initTempGitRepo('sibling-f2d-staged-');
+    const stageRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sibling-f2d-stage-'));
+    try {
+      const stageDir = path.join(stageRoot, 'stage');
+      fs.mkdirSync(path.join(tmpRepo, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'a'), 'legacy file\n');
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'b.ts'), 'export const b = 1;\n');
+      fs.writeFileSync(path.join(tmpRepo, 'README.md'), '# Test\n');
+      git('add', '.');
+      git('commit', '-m', 'init');
+      const baseSha = git('rev-parse', 'HEAD');
+
+      // 1. Two-phase file-to-directory replacement (src/a -> src/a/a.ts) + symlink dropped report
+      createIsolatedStageRepo(tmpRepo, baseSha, stageDir);
+      fs.rmSync(path.join(stageDir, 'src', 'a'));
+      fs.mkdirSync(path.join(stageDir, 'src', 'a'), { recursive: true });
+      fs.writeFileSync(path.join(stageDir, 'src', 'a', 'a.ts'), 'export const a = 2;\n');
+      fs.symlinkSync('/etc/hosts', path.join(stageDir, 'src', 'bad-link.ts'));
+
+      const stageMods = getModifiedPaths(stageDir);
+      const transfer = transferApprovedChangesFromStage(stageDir, tmpRepo, stageMods);
+      expect(transfer.dropped).toContain('src/bad-link.ts');
+      expect(fs.statSync(path.join(tmpRepo, 'src', 'a')).isDirectory()).toBe(true);
+      expect(fs.readFileSync(path.join(tmpRepo, 'src', 'a', 'a.ts'), 'utf8')).toBe(
+        'export const a = 2;\n',
+      );
+      expect(fs.existsSync(path.join(tmpRepo, 'src', 'bad-link.ts'))).toBe(false);
+
+      // Reset target repo and test staged diff relevance when a source edit is staged then reverted to original bytes
+      git('reset', '--hard', baseSha);
+      git('clean', '-fd');
+
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'b.ts'), 'export const b = 999;\n');
+      git('add', 'src/b.ts');
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'b.ts'), 'export const b = 1;\n');
+      fs.writeFileSync(path.join(tmpRepo, 'README.md'), '# Updated docs only\n');
+
+      // git status reports MM for src/b.ts, but git add -A + staged diff against baseSha has ONLY README.md!
+      expect(getModifiedPaths(tmpRepo)).toContain('src/b.ts');
+      git('add', '-A');
+      const stagedPaths = getStagedDiffPaths(tmpRepo, baseSha);
+      expect(stagedPaths).toEqual(['README.md']);
+      expect(stagedPaths.some((p) => isRelevantSourcePath(p))).toBe(false);
+
+      // 2. Per-base publication branch names are distinct across main, release/8, and release-8
+      const mainBranches = buildSyncBranchNames('Cap-go/peer', 'abcdef1234567890', 'main');
+      const slashBranches = buildSyncBranchNames('Cap-go/peer', 'abcdef1234567890', 'release/8');
+      const dashBranches = buildSyncBranchNames('Cap-go/peer', 'abcdef1234567890', 'release-8');
+      expect(new Set([
+        mainBranches.backportBranch,
+        slashBranches.backportBranch,
+        dashBranches.backportBranch,
+      ]).size).toBe(3);
+      expect(new Set([
+        mainBranches.cursorBranch,
+        slashBranches.cursorBranch,
+        dashBranches.cursorBranch,
+      ]).size).toBe(3);
+    } finally {
+      fs.rmSync(tmpRepo, { recursive: true, force: true });
+      fs.rmSync(stageRoot, { recursive: true, force: true });
     }
   });
 });

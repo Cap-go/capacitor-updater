@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -196,7 +197,7 @@ function isSyncMergeCommit(commit) {
  * A -> B -> A ping-pong loops (including merge-committed backport PRs),
  * housekeeping churn, and non-source changes.
  */
-export function filterCandidateCommits(commits, selfRepo) {
+export function filterCandidateCommits(commits, selfRepo, diagnostics = null) {
   if (!Array.isArray(commits)) {
     return [];
   }
@@ -210,10 +211,7 @@ export function filterCandidateCommits(commits, selfRepo) {
   const seenShas = new Set();
 
   const pushUnique = (candidate) => {
-    const key =
-      typeof candidate?.sha === 'string' && candidate.sha
-        ? `${candidate.mergeResolutionOnly ? 'merge-res:' : ''}${candidate.sha}`
-        : null;
+    const key = typeof candidate?.sha === 'string' && candidate.sha ? candidate.sha : null;
     if (key && seenShas.has(key)) {
       return;
     }
@@ -267,9 +265,10 @@ export function filterCandidateCommits(commits, selfRepo) {
         // 2. Changed files untouched by excluded backport/housekeeping commits use the exact
         //    merge commit diff (parent1..merge) restricted to those files, capturing both clean
         //    independent fixes and conflict resolutions without leaking excluded backports.
-        // 3. Changed files touched by BOTH an excluded commit and a retained commit/resolution
-        //    emit only the retained constituent patch(es) and any --cc conflict resolution on
-        //    those overlapping files.
+        // 3. Changed files touched by BOTH an excluded commit AND a retained commit or --cc
+        //    conflict resolution cannot be separated safely without risking leaking inherited
+        //    backport lines or offering merge-discarded edits; suppress them from automated
+        //    patches and record them for manual review (preserving the sync cursor).
         const mergeChangedRelevant = [...new Set(files.filter((file) => isRelevantSourcePath(file)))];
         if (mergeChangedRelevant.length === 0) {
           continue;
@@ -296,28 +295,30 @@ export function filterCandidateCommits(commits, selfRepo) {
         }
 
         if (overlapFileSet.size > 0) {
+          const retainedTouchSet = new Set();
           for (const subCandidate of filterCandidateCommits(mergedCommits, selfRepo)) {
-            const subOverlapFiles = (subCandidate.files || []).filter((f) =>
-              overlapFileSet.has(f),
-            );
-            if (subOverlapFiles.length > 0) {
-              pushUnique({
-                ...subCandidate,
-                files: subOverlapFiles,
-              });
+            for (const f of subCandidate.files || []) {
+              if (overlapFileSet.has(f)) {
+                retainedTouchSet.add(f);
+              }
             }
           }
-          const overlapResolutionFiles = (
-            Array.isArray(commit.mergeResolutionFiles) ? commit.mergeResolutionFiles : []
-          ).filter((file) => overlapFileSet.has(file));
-          if (overlapResolutionFiles.length > 0) {
-            pushUnique({
+          for (const f of Array.isArray(commit.mergeResolutionFiles)
+            ? commit.mergeResolutionFiles
+            : []) {
+            if (overlapFileSet.has(f)) {
+              retainedTouchSet.add(f);
+            }
+          }
+          if (
+            retainedTouchSet.size > 0 &&
+            diagnostics &&
+            Array.isArray(diagnostics.ambiguousMixedMerges)
+          ) {
+            diagnostics.ambiguousMixedMerges.push({
               sha: commit.sha,
-              parents: Array.isArray(commit.parents) ? commit.parents : [],
-              subject: `${subject} (merge conflict resolution)`,
-              body: typeof commit.body === 'string' ? commit.body : '',
-              files: overlapResolutionFiles,
-              mergeResolutionOnly: true,
+              subject,
+              files: [...retainedTouchSet].sort(),
             });
           }
         }
@@ -780,6 +781,35 @@ export function getModifiedPaths(cwd = process.cwd(), secrets = []) {
   return [...paths];
 }
 
+export function getStagedDiffPaths(cwd = process.cwd(), baseSha = 'HEAD', secrets = []) {
+  const res = runCmd(
+    'git',
+    ['-C', cwd, ...HARDENED_GIT_ARGS, 'diff', '--cached', '--name-only', '-z', baseSha],
+    { env: buildVerificationEnv(process.env), secrets },
+  );
+  if (!res.ok || !res.stdout) {
+    return [];
+  }
+  return [...new Set(res.stdout.split('\0').filter((file) => file.length > 0))];
+}
+
+export function buildSyncBranchNames(peerRepo, peerHeadSha, baseBranch = 'main') {
+  const peerSlug = slugifyPeerRepo(peerRepo);
+  const shortSha = String(peerHeadSha || '').slice(0, 7);
+  const rawBase = String(baseBranch || 'main').trim() || 'main';
+  const baseSlugRaw = rawBase
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 32);
+  const baseHash = crypto.createHash('sha256').update(rawBase).digest('hex').slice(0, 6);
+  const basePart = rawBase === 'main' ? 'main' : `${baseSlugRaw || 'base'}-${baseHash}`;
+  return {
+    backportBranch: `sync/backport-${basePart}-${peerSlug}-${shortSha}`,
+    cursorBranch: `sync/reviewed-${basePart}-${peerSlug}-${shortSha}`,
+  };
+}
+
 export function revertPath(filePath, baseSha = 'HEAD', secrets = [], cwd = process.cwd()) {
   const normalized = String(filePath).replace(/\\/g, '/');
   const cleanEnv = buildVerificationEnv(process.env);
@@ -1116,6 +1146,25 @@ export function collectPeerCommits(peerDir, peer, peerBranch, gitAuthArgs = [], 
   const lastSha = typeof peer.lastReviewedPeerSha === 'string' ? peer.lastReviewedPeerSha.trim() : '';
   let rangeBase = null;
 
+  const resolveRangeBase = () => {
+    if (!lastSha || !SHA_PATTERN.test(lastSha)) {
+      return null;
+    }
+    const hasCommit = runCmd('git', ['-C', peerDir, 'cat-file', '-e', `${lastSha}^{commit}`], {
+      allowFailure: true,
+      secrets,
+    }).ok;
+    if (!hasCommit) {
+      return null;
+    }
+    const isAncestor = runCmd(
+      'git',
+      ['-C', peerDir, 'merge-base', '--is-ancestor', lastSha, 'HEAD'],
+      { allowFailure: true, secrets },
+    ).ok;
+    return isAncestor ? lastSha : null;
+  };
+
   if (lastSha && SHA_PATTERN.test(lastSha)) {
     let hasCommit = runCmd('git', ['-C', peerDir, 'cat-file', '-e', `${lastSha}^{commit}`], {
       allowFailure: true,
@@ -1138,51 +1187,44 @@ export function collectPeerCommits(peerDir, peer, peerBranch, gitAuthArgs = [], 
         allowFailure: true,
         secrets,
       });
-      hasCommit = runCmd('git', ['-C', peerDir, 'cat-file', '-e', `${lastSha}^{commit}`], {
-        allowFailure: true,
-        secrets,
-      }).ok;
     }
 
-    if (hasCommit) {
-      const isAncestor = runCmd(
-        'git',
-        ['-C', peerDir, 'merge-base', '--is-ancestor', lastSha, 'HEAD'],
-        { allowFailure: true, secrets },
-      ).ok;
-      if (isAncestor) {
-        rangeBase = lastSha;
-      }
+    rangeBase = resolveRangeBase();
+  }
+
+  const readFirstParentLog = (base) => {
+    const logArgs = [
+      '-C',
+      peerDir,
+      'log',
+      '-z',
+      '-m',
+      '--first-parent',
+      '--reverse',
+      '--name-only',
+      '--format=%x1e%H%x1c%P%x1f%s%x1f%b%x1d',
+    ];
+    let currentMode = 'range';
+
+    if (base) {
+      logArgs.push(`${base}..HEAD`);
+    } else if (typeof peer.recordedAt === 'string' && !Number.isNaN(Date.parse(peer.recordedAt))) {
+      currentMode = 'since-recordedAt';
+      logArgs.push(`--since=${peer.recordedAt}`, '-n', '30');
+    } else {
+      currentMode = 'recent-fallback';
+      logArgs.push('-n', '20');
     }
-  }
 
-  const logArgs = [
-    '-C',
-    peerDir,
-    'log',
-    '-z',
-    '-m',
-    '--first-parent',
-    '--reverse',
-    '--name-only',
-    '--format=%x1e%H%x1c%P%x1f%s%x1f%b%x1d',
-  ];
-  let mode = 'range';
+    const logRes = runCmd('git', logArgs, { secrets });
+    return {
+      rawCommits: parseGitLog(logRes.stdout),
+      mode: currentMode,
+    };
+  };
 
-  if (rangeBase) {
-    logArgs.push(`${rangeBase}..HEAD`);
-  } else if (typeof peer.recordedAt === 'string' && !Number.isNaN(Date.parse(peer.recordedAt))) {
-    mode = 'since-recordedAt';
-    logArgs.push(`--since=${peer.recordedAt}`, '-n', '30');
-  } else {
-    mode = 'recent-fallback';
-    logArgs.push('-n', '20');
-  }
-
-  const logRes = runCmd('git', logArgs, { secrets });
-  const rawCommits = parseGitLog(logRes.stdout);
-  let completeHistory = Boolean(rangeBase);
-  const hasMergeCommit = rawCommits.some((commit) => commit.parents.length > 1);
+  let { rawCommits, mode } = readFirstParentLog(rangeBase);
+  let hasMergeCommit = rawCommits.some((commit) => commit.parents.length > 1);
 
   const isPeerRepoShallow = () =>
     runCmd('git', ['-C', peerDir, 'rev-parse', '--is-shallow-repository'], {
@@ -1191,15 +1233,22 @@ export function collectPeerCommits(peerDir, peer, peerBranch, gitAuthArgs = [], 
     }).stdout.trim() === 'true';
 
   if (hasMergeCommit && isPeerRepoShallow()) {
-    // A depth-50 clone can contain rangeBase yet truncate a merged side branch's commits,
-    // hiding Sibling-Backport-Source provenance. Unshallow before inspecting merge commits.
+    // A depth-50 clone can contain rangeBase via a merge's second parent while omitting older
+    // first-parent commits OR truncating a merged side branch. Unshallow and recompute the
+    // range and commit list so no older commits or provenance trailers are missed.
     runCmd(
       'git',
       [...gitAuthArgs, '-C', peerDir, 'fetch', '--unshallow', 'origin', peerBranch],
       { allowFailure: true, secrets },
     );
+    if (!isPeerRepoShallow()) {
+      rangeBase = resolveRangeBase();
+      ({ rawCommits, mode } = readFirstParentLog(rangeBase));
+      hasMergeCommit = rawCommits.some((commit) => commit.parents.length > 1);
+    }
   }
 
+  let completeHistory = Boolean(rangeBase);
   const stillShallowAfterFetch = hasMergeCommit ? isPeerRepoShallow() : false;
   if (stillShallowAfterFetch) {
     completeHistory = false;
@@ -1269,31 +1318,6 @@ export function collectRelevantDiff(peerDir, _rangeBase, _peerHeadSha, candidate
     }
     const commitFiles = [...new Set((commit.files || []).filter(isRelevantSourcePath))];
     if (commitFiles.length === 0) {
-      continue;
-    }
-    if (commit.mergeResolutionOnly) {
-      const resDiff = runCmd(
-        'git',
-        [
-          '-C',
-          peerDir,
-          'diff-tree',
-          '-r',
-          '--cc',
-          '--no-commit-id',
-          '--patch',
-          '--no-color',
-          commit.sha,
-          '--',
-          ...commitFiles,
-        ],
-        { allowFailure: true, secrets },
-      );
-      if (resDiff.ok && resDiff.stdout.trim()) {
-        chunks.push(
-          `=== Merge conflict resolution ${commit.sha}: ${commit.subject} ===\n${resDiff.stdout.trimEnd()}`,
-        );
-      }
       continue;
     }
     const showRes = runCmd(
@@ -1448,7 +1472,7 @@ export function createIsolatedStageRepo(sourceDir, baseSha, stageDir, secrets = 
   scrubRepoGitCredentials(resolvedStage, secrets);
 }
 
-export function syncApprovedChangesFromStage(stageDir, targetDir, modifiedPaths) {
+export function transferApprovedChangesFromStage(stageDir, targetDir, modifiedPaths) {
   const resolvedStage = path.resolve(stageDir);
   const resolvedTarget = path.resolve(targetDir);
   const realStage = fs.realpathSync(resolvedStage);
@@ -1457,6 +1481,10 @@ export function syncApprovedChangesFromStage(stageDir, targetDir, modifiedPaths)
   const targetPrefix = `${resolvedTarget}${path.sep}`;
   const realStagePrefix = `${realStage}${path.sep}`;
   const realTargetPrefix = `${realTarget}${path.sep}`;
+
+  const deletions = [];
+  const copies = [];
+  const dropped = [];
   const transferred = [];
 
   for (const rawPath of modifiedPaths || []) {
@@ -1477,12 +1505,16 @@ export function syncApprovedChangesFromStage(stageDir, targetDir, modifiedPaths)
       normalized.startsWith('node_modules/') ||
       isProtectedDisallowedPath(normalized)
     ) {
+      if (normalized) {
+        dropped.push(normalized);
+      }
       continue;
     }
 
     const srcPath = path.resolve(resolvedStage, normalized);
     const dstPath = path.resolve(resolvedTarget, normalized);
     if (!srcPath.startsWith(stagePrefix) || !dstPath.startsWith(targetPrefix)) {
+      dropped.push(normalized);
       continue;
     }
 
@@ -1494,29 +1526,70 @@ export function syncApprovedChangesFromStage(stageDir, targetDir, modifiedPaths)
     }
 
     if (!srcStat) {
-      if (fs.existsSync(dstPath)) {
-        fs.rmSync(dstPath, { force: true });
-        transferred.push(normalized);
+      deletions.push({ normalized, dstPath });
+      continue;
+    }
+
+    if (srcStat.isSymbolicLink()) {
+      console.log(`Skipping non-regular/symlink staged path: ${normalized}`);
+      dropped.push(normalized);
+      continue;
+    }
+
+    if (srcStat.isDirectory()) {
+      // File-to-directory replacement (e.g., tracked `src/a` replaced by `src/a/a.ts`):
+      // remove the target's regular file/symlink in phase 1 before creating `src/a/a.ts`.
+      let dstStat = null;
+      try {
+        dstStat = fs.lstatSync(dstPath);
+      } catch {
+        dstStat = null;
+      }
+      if (dstStat && !dstStat.isDirectory()) {
+        deletions.push({ normalized, dstPath });
       }
       continue;
     }
 
-    if (srcStat.isSymbolicLink() || !srcStat.isFile()) {
-      console.log(`Skipping non-regular/symlink staged path: ${normalized}`);
+    if (!srcStat.isFile()) {
+      console.log(`Skipping non-regular staged path: ${normalized}`);
+      dropped.push(normalized);
       continue;
     }
 
     const realSrc = fs.realpathSync(srcPath);
     if (!realSrc.startsWith(realStagePrefix)) {
       console.log(`Skipping stage path resolving outside stage root: ${normalized}`);
+      dropped.push(normalized);
       continue;
     }
 
+    copies.push({ normalized, srcPath, dstPath, mode: srcStat.mode & 0o777 });
+  }
+
+  // Phase 1: apply tracked deletions & file-to-directory removals before copying replacement files.
+  for (const { normalized, dstPath } of deletions) {
+    try {
+      const dstStat = fs.lstatSync(dstPath);
+      if (dstStat.isDirectory()) {
+        fs.rmSync(dstPath, { recursive: true, force: true });
+      } else {
+        fs.rmSync(dstPath, { force: true });
+      }
+      transferred.push(normalized);
+    } catch {
+      // Destination already absent.
+    }
+  }
+
+  // Phase 2: copy approved regular files.
+  for (const { normalized, srcPath, dstPath, mode } of copies) {
     const dstParent = path.dirname(dstPath);
     fs.mkdirSync(dstParent, { recursive: true });
     const realDstParent = fs.realpathSync(dstParent);
     if (realDstParent !== realTarget && !realDstParent.startsWith(realTargetPrefix)) {
       console.log(`Skipping target path resolving outside repo root: ${normalized}`);
+      dropped.push(normalized);
       continue;
     }
 
@@ -1530,11 +1603,15 @@ export function syncApprovedChangesFromStage(stageDir, targetDir, modifiedPaths)
     }
 
     fs.copyFileSync(srcPath, dstPath);
-    fs.chmodSync(dstPath, srcStat.mode & 0o777);
+    fs.chmodSync(dstPath, mode);
     transferred.push(normalized);
   }
 
-  return transferred;
+  return { transferred, dropped };
+}
+
+export function syncApprovedChangesFromStage(stageDir, targetDir, modifiedPaths) {
+  return transferApprovedChangesFromStage(stageDir, targetDir, modifiedPaths).transferred;
 }
 
 export function summarizeVerificationResults(results, fullNativeVerified = false) {
@@ -1938,16 +2015,46 @@ export async function main() {
         continue;
       }
 
-      const { commits, rangeBase, mode, completeHistory } = collectPeerCommits(
+      const { commits, rangeBase, mode, completeHistory: rawCompleteHistory } = collectPeerCommits(
         peerDir,
         peer,
         peerBranch,
         gitAuthArgs,
         secrets,
       );
-      const candidateCommits = filterCandidateCommits(commits, config.selfRepo);
+      const filterDiagnostics = { ambiguousMixedMerges: [] };
+      const candidateCommits = filterCandidateCommits(commits, config.selfRepo, filterDiagnostics);
+      const hasAmbiguousMixedMerge = filterDiagnostics.ambiguousMixedMerges.length > 0;
+      const completeHistory = rawCompleteHistory && !hasAmbiguousMixedMerge;
 
       if (candidateCommits.length === 0) {
+        if (hasAmbiguousMixedMerge && !dryRun) {
+          const title = `Manual sibling backport review needed from ${peer.peerRepo}`;
+          const overlapSummary = filterDiagnostics.ambiguousMixedMerges
+            .map(
+              (item) =>
+                `- [\`${item.sha.slice(0, 7)}\`](https://github.com/${peer.peerRepo}/commit/${item.sha}) ${item.subject} (\`${item.files.join(', ')}\`)`,
+            )
+            .join('\n');
+          const body = [
+            `Peer: \`${peer.peerRepo}\``,
+            `Peer HEAD: \`${peerHeadSha}\``,
+            '',
+            'A mixed merge commit touched the same file(s) in both an excluded origin backport and an independent change/conflict resolution. Because these overlapping edits cannot be separated automatically without risking ping-pong loops or merge-discarded hunks, manual review is required and the sync cursor was preserved.',
+            '',
+            '### Ambiguous Mixed-Merge Files',
+            overlapSummary,
+          ].join('\n');
+          upsertNeedsAttentionIssue({
+            ghRepo,
+            peerRepo: peer.peerRepo,
+            peerHeadSha,
+            title,
+            body,
+            secrets,
+          });
+          continue;
+        }
         console.log(
           `${peer.peerRepo}@${shortSha}: 0 relevant source commits (${commits.length} total scanned via ${mode}, 0 AI tokens).`,
         );
@@ -1957,9 +2064,11 @@ export async function main() {
         continue;
       }
 
-      const peerSlug = slugifyPeerRepo(peer.peerRepo);
-      const branchName = `sync/backport-${peerSlug}-${shortSha}`;
-      const cursorBranch = `sync/reviewed-${peerSlug}-${shortSha}`;
+      const { backportBranch: branchName, cursorBranch } = buildSyncBranchNames(
+        peer.peerRepo,
+        peerHeadSha,
+        prBaseBranch,
+      );
 
       const duplicatePr = findOpenBackportPr(
         ghRepo,
@@ -2265,46 +2374,94 @@ export async function main() {
         continue;
       }
 
-      const verification = runLocalVerification(
-        pkgModifiedByAgent,
-        baseSha,
-        secrets,
-        jobDeadlineMs,
+      // Transfer ONLY the approved regular-file patch into a fresh isolated verification checkout
+      // so checks run on the exact approved patch (with any untrusted symlinks already excluded).
+      const verifyDir = path.join(runTmpDir, 'verify-repo');
+      createIsolatedStageRepo(process.cwd(), baseSha, verifyDir, secrets);
+      const preVerifyTransfer = transferApprovedChangesFromStage(
         stageDir,
-        stageHome,
+        verifyDir,
+        modifiedAfterAgent,
       );
-      // Re-enforce protected path & package.json invariants after verification/formatting.
-      revertDisallowedEdits(originalPkgText, baseSha, secrets, stageDir);
-
-      const finalStageModified = getModifiedPaths(stageDir, secrets);
-      touchedWorktree = true;
-      const transferredPaths = syncApprovedChangesFromStage(
-        stageDir,
-        process.cwd(),
-        finalStageModified,
-      );
-
-      if (transferredPaths.length === 0 || getModifiedPaths(process.cwd(), secrets).length === 0) {
+      if (preVerifyTransfer.transferred.length === 0) {
         console.log(
-          `${peer.peerRepo}@${shortSha}: No approved source changes remained after isolated verification and sanitization.`,
+          `${peer.peerRepo}@${shortSha}: No approved regular-file changes remained after stage sanitization.`,
         );
         appendStepSummary(
-          `- **${peer.peerRepo}** (\`${shortSha}\`): No approved source changes remained after isolated verification.`,
+          `- **${peer.peerRepo}** (\`${shortSha}\`): No approved regular-file changes remained after stage sanitization.`,
         );
         continue;
       }
 
-      const hasTransferredRelevantSource = transferredPaths.some((filePath) =>
+      let verification = runLocalVerification(
+        pkgModifiedByAgent,
+        baseSha,
+        secrets,
+        jobDeadlineMs,
+        verifyDir,
+        stageHome,
+      );
+      // Re-enforce protected path & package.json invariants after verification/formatting.
+      revertDisallowedEdits(originalPkgText, baseSha, secrets, verifyDir);
+
+      const finalVerifyModified = getModifiedPaths(verifyDir, secrets);
+      touchedWorktree = true;
+      const finalTransfer = transferApprovedChangesFromStage(
+        verifyDir,
+        process.cwd(),
+        finalVerifyModified,
+      );
+
+      if (finalTransfer.dropped.length > 0) {
+        // Verification produced a symlink or disallowed path that was dropped on transfer, so
+        // the transferred patch differs from what was verified; mark verification incomplete.
+        verification = {
+          ...verification,
+          passed: false,
+          incomplete: true,
+          fullNativeVerified: false,
+          results: [
+            ...verification.results,
+            {
+              name: 'approved-patch transfer',
+              status: 'failed',
+              output: `Dropped unapproved path(s) during transfer: ${finalTransfer.dropped.join(', ')}`,
+            },
+          ],
+        };
+      }
+
+      // Stage the approved patch first and derive source relevance strictly from the actual
+      // staged diff against baseSha (not the raw copy list), then add the cursor separately
+      // only if all safety gates pass.
+      runCmd('git', [...HARDENED_GIT_ARGS, 'checkout', '-B', branchName], {
+        env: commitEnv,
+        secrets,
+      });
+      runCmd('git', [...HARDENED_GIT_ARGS, 'add', '-A'], { env: commitEnv, secrets });
+
+      const stagedDiffPaths = getStagedDiffPaths(process.cwd(), baseSha, secrets);
+      if (stagedDiffPaths.length === 0) {
+        console.log(
+          `${peer.peerRepo}@${shortSha}: No staged repository diff remained after isolated verification and sanitization.`,
+        );
+        appendStepSummary(
+          `- **${peer.peerRepo}** (\`${shortSha}\`): No staged repository diff remained after isolated verification.`,
+        );
+        continue;
+      }
+
+      const hasStagedRelevantSource = stagedDiffPaths.some((filePath) =>
         isRelevantSourcePath(filePath),
       );
 
       // Advance sync cursor ONLY when full history was scanned, Codex exited cleanly with PORTED,
-      // at least one relevant source file changed, AND local verification completed without failure.
+      // at least one relevant source file is in the staged diff, AND local verification passed.
       const canAdvanceSourceCursor = shouldAdvanceSourceCursor({
         completeHistory,
         codexOk: codexRes.ok,
         outcomeStatus: outcome.status,
-        hasRelevantSourceChanges: hasTransferredRelevantSource,
+        hasRelevantSourceChanges: hasStagedRelevantSource,
         verificationPassed: verification.passed,
       });
       let cursorAdvanced = false;
@@ -2317,17 +2474,21 @@ export async function main() {
           peerEntry.lastReviewedPeerSha = peerHeadSha;
           peerEntry.recordedAt = new Date().toISOString();
           fs.writeFileSync(configPath, `${JSON.stringify(updatedConfig, null, 2)}\n`, 'utf8');
+          runCmd('git', [...HARDENED_GIT_ARGS, 'add', '--', configPath], {
+            env: commitEnv,
+            secrets,
+          });
           cursorAdvanced = true;
         }
       } else {
         console.log(
-          `${peer.peerRepo}@${shortSha}: preserving existing lastReviewedPeerSha (completeHistory=${completeHistory}, codexOk=${codexRes.ok}, outcome=${outcome.status}, hasRelevantSource=${hasTransferredRelevantSource}, verificationPassed=${verification.passed}).`,
+          `${peer.peerRepo}@${shortSha}: preserving existing lastReviewedPeerSha (completeHistory=${completeHistory}, codexOk=${codexRes.ok}, outcome=${outcome.status}, hasStagedRelevantSource=${hasStagedRelevantSource}, verificationPassed=${verification.passed}).`,
         );
       }
 
       const hasConflictingOutcome =
         outcome.status === 'NOT_APPLICABLE' ||
-        (outcome.status === 'PORTED' && !hasTransferredRelevantSource);
+        (outcome.status === 'PORTED' && !hasStagedRelevantSource);
       const needsAttention =
         !verification.passed ||
         outcome.status === 'NEEDS_MANUAL' ||
@@ -2335,12 +2496,6 @@ export async function main() {
         !completeHistory ||
         !codexRes.ok;
       const openAsDraft = shouldOpenAsDraft({ needsAttention, verification });
-
-      runCmd('git', [...HARDENED_GIT_ARGS, 'checkout', '-B', branchName], {
-        env: commitEnv,
-        secrets,
-      });
-      runCmd('git', [...HARDENED_GIT_ARGS, 'add', '-A'], { env: commitEnv, secrets });
 
       const commitMessage = [
         `chore(sync): backport changes from ${peer.peerRepo}@${shortSha}`,
@@ -2378,7 +2533,7 @@ export async function main() {
         codexRes,
         isCursorOnly: false,
         cursorAdvanced,
-        hasRelevantSourceChanges: hasTransferredRelevantSource,
+        hasRelevantSourceChanges: hasStagedRelevantSource,
       });
 
       const prLabels = needsAttention
