@@ -642,8 +642,6 @@ export default config;
 
 </docgen-config>
 
-## API
-
 <!-- capgo-related-plugins:start -->
 ## Related Capgo Plugins
 
@@ -656,6 +654,8 @@ If you only need one isolated capability from this plugin without the full featu
 - [`@capgo/capacitor-app-update`](https://github.com/Cap-go/capacitor-app-update) ([docs](https://capgo.app/docs/plugins/app-update/)) — Focused alternative if you only need native Google Play In-App Updates (immediate/flexible) and Apple App Store version checks (`getAppUpdateInfo`, `performImmediateUpdate`, `startFlexibleUpdate`) without OTA live updates, channels, or bundle rollback.
 
 <!-- capgo-related-plugins:end -->
+
+## API
 
 <docgen-index>
 <!--Auto-generated, compact index-->
