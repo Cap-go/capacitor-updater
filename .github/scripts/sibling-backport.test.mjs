@@ -2307,4 +2307,46 @@ describe('protected path & merge commit git regressions', () => {
       fs.rmSync(workTmp, { recursive: true, force: true });
     }
   }, 30_000);
+
+  test('applyValidatedFileOps rejects noncanonical, case-variant, and symlink-aliased protected paths', () => {
+    const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'sibling-path-canon-'));
+    try {
+      fs.mkdirSync(path.join(tmpRepo, '.git'), { recursive: true });
+      fs.mkdirSync(path.join(tmpRepo, '.github', 'workflows'), { recursive: true });
+      fs.mkdirSync(path.join(tmpRepo, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(tmpRepo, '.git', 'config'), '[core]\n\trepositoryformatversion = 0\n');
+      fs.writeFileSync(path.join(tmpRepo, '.github', 'workflows', 'ci.yml'), 'name: CI\n');
+      fs.symlinkSync(path.join(tmpRepo, '.git'), path.join(tmpRepo, 'src', 'git-link'));
+
+      const payload = Buffer.from('pwned\n').toString('base64');
+      const maliciousPaths = [
+        './.git/config',
+        '././.git/config',
+        '.git/./config',
+        '.GIT/config',
+        './.github/workflows/evil.yml',
+        '././.github/workflows/evil.yml',
+        '.github/./workflows/evil.yml',
+        '.github/workflows',
+        '.github/./scripts/sibling-backport.mjs',
+        'src/./a.ts',
+        'src//a.ts',
+        'src/../.git/config',
+        'src/git-link/config',
+      ];
+
+      const res = applyValidatedFileOps(
+        tmpRepo,
+        maliciousPaths.map((p) => ({ op: 'write', path: p, contentBase64: payload, mode: 0o644 })),
+      );
+      expect(res.transferred).toEqual([]);
+      expect(res.dropped).toEqual(maliciousPaths);
+      expect(fs.readFileSync(path.join(tmpRepo, '.git', 'config'), 'utf8')).toContain(
+        'repositoryformatversion = 0',
+      );
+      expect(fs.existsSync(path.join(tmpRepo, '.github', 'workflows', 'evil.yml'))).toBe(false);
+    } finally {
+      fs.rmSync(tmpRepo, { recursive: true, force: true });
+    }
+  });
 });

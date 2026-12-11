@@ -754,12 +754,15 @@ function runCmd(cmd, args, options = {}) {
 }
 
 function isProtectedDisallowedPath(filePath) {
-  const normalized = String(filePath || '').replace(/\\/g, '/');
+  const normalized = String(filePath || '').replaceAll('\\', '/');
+  const lower = normalized.toLowerCase();
   return (
-    normalized === 'CHANGELOG.md' ||
-    normalized === '.github/sibling-sync.json' ||
-    normalized.startsWith('.github/workflows/') ||
-    normalized.startsWith('.github/scripts/')
+    lower === 'changelog.md' ||
+    lower === '.github/sibling-sync.json' ||
+    lower === '.github/workflows' ||
+    lower.startsWith('.github/workflows/') ||
+    lower === '.github/scripts' ||
+    lower.startsWith('.github/scripts/')
   );
 }
 
@@ -1651,20 +1654,34 @@ export function createIsolatedStageRepo(sourceDir, baseSha, stageDir, secrets = 
   scrubRepoGitCredentials(resolvedStage, secrets);
 }
 
-function isSafeRelativeTransferPath(normalized) {
-  return Boolean(
-    normalized &&
-      !normalized.startsWith('/') &&
-      normalized !== '..' &&
-      !normalized.startsWith('../') &&
-      !normalized.includes('/../') &&
-      !normalized.endsWith('/..') &&
-      normalized !== '.git' &&
-      !normalized.startsWith('.git/') &&
-      normalized !== 'node_modules' &&
-      !normalized.startsWith('node_modules/') &&
-      !isProtectedDisallowedPath(normalized),
-  );
+function isSafeRelativeTransferPath(rawPath) {
+  if (typeof rawPath !== 'string' || !rawPath || rawPath.includes('\0')) {
+    return false;
+  }
+  const normalized = rawPath.replaceAll('\\', '/');
+  if (normalized.startsWith('/') || /^[A-Za-z]:/.test(normalized)) {
+    return false;
+  }
+  const segments = normalized.split('/');
+  if (segments.some((seg) => seg === '' || seg === '.' || seg === '..')) {
+    return false;
+  }
+  const firstLower = segments[0].toLowerCase();
+  if (firstLower === '.git' || firstLower === 'node_modules') {
+    return false;
+  }
+  return !isProtectedDisallowedPath(normalized);
+}
+
+function canonicalizeRelativeTransferPath(rawPath) {
+  if (typeof rawPath !== 'string') {
+    return null;
+  }
+  const normalized = rawPath.replaceAll('\\', '/');
+  if (!isSafeRelativeTransferPath(normalized)) {
+    return null;
+  }
+  return normalized;
 }
 
 export function collectBundleFileOps(stageDir, targetRefDir, modifiedPaths) {
@@ -1685,17 +1702,25 @@ export function collectBundleFileOps(stageDir, targetRefDir, modifiedPaths) {
     if (typeof rawPath !== 'string') {
       continue;
     }
-    const normalized = rawPath.replace(/\\/g, '/').replace(/^\.\//, '');
-    if (!isSafeRelativeTransferPath(normalized)) {
-      if (normalized) {
-        dropped.push(normalized);
+    const normalized = canonicalizeRelativeTransferPath(rawPath);
+    if (!normalized) {
+      if (rawPath) {
+        dropped.push(rawPath);
       }
       continue;
     }
 
     const srcPath = path.resolve(resolvedStage, normalized);
     const dstPath = path.resolve(resolvedTarget, normalized);
-    if (!srcPath.startsWith(stagePrefix) || !dstPath.startsWith(targetPrefix)) {
+    const relFromStage = path.relative(resolvedStage, srcPath).replaceAll('\\', '/');
+    const relFromTarget = path.relative(resolvedTarget, dstPath).replaceAll('\\', '/');
+    if (
+      !srcPath.startsWith(stagePrefix) ||
+      !dstPath.startsWith(targetPrefix) ||
+      relFromStage !== normalized ||
+      relFromTarget !== normalized ||
+      !isSafeRelativeTransferPath(relFromTarget)
+    ) {
       dropped.push(normalized);
       continue;
     }
@@ -1815,15 +1840,20 @@ export function applyValidatedFileOps(targetDir, fileOps, originalPkgText = null
     if (!op || typeof op !== 'object' || typeof op.path !== 'string') {
       continue;
     }
-    const normalized = op.path.replace(/\\/g, '/').replace(/^\.\//, '');
-    if (!isSafeRelativeTransferPath(normalized)) {
-      if (normalized) {
-        dropped.push(normalized);
+    const normalized = canonicalizeRelativeTransferPath(op.path);
+    if (!normalized) {
+      if (op.path) {
+        dropped.push(op.path);
       }
       continue;
     }
     const dstPath = path.resolve(resolvedTarget, normalized);
-    if (!dstPath.startsWith(targetPrefix)) {
+    const relFromTarget = path.relative(resolvedTarget, dstPath).replaceAll('\\', '/');
+    if (
+      !dstPath.startsWith(targetPrefix) ||
+      relFromTarget !== normalized ||
+      !isSafeRelativeTransferPath(relFromTarget)
+    ) {
       dropped.push(normalized);
       continue;
     }
@@ -1909,6 +1939,14 @@ export function applyValidatedFileOps(targetDir, fileOps, originalPkgText = null
         dropped.push(normalized);
         continue;
       }
+      const realRelPath = path
+        .relative(realTarget, path.join(realDstParent, path.basename(dstPath)))
+        .replaceAll('\\', '/');
+      if (!isSafeRelativeTransferPath(realRelPath)) {
+        console.log(`Skipping target path resolving to protected location: ${normalized}`);
+        dropped.push(normalized);
+        continue;
+      }
 
       try {
         const dstStat = fs.lstatSync(dstPath);
@@ -1922,7 +1960,7 @@ export function applyValidatedFileOps(targetDir, fileOps, originalPkgText = null
       }
 
       let buf = Buffer.from(contentBase64, 'base64');
-      if (normalized === 'package.json' && originalPkgText !== null) {
+      if (realRelPath.toLowerCase() === 'package.json' && originalPkgText !== null) {
         const sanitized = sanitizeProtectedPackageJson(originalPkgText, buf.toString('utf8'));
         buf = Buffer.from(sanitized, 'utf8');
       }
