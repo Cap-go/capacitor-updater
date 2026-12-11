@@ -3133,6 +3133,7 @@ export async function main() {
     console.log(msg);
     appendStepSummary(`## Sibling Backport Sync\n\n${msg}`);
     writeGithubOutput('has_actions', 'false');
+    writeGithubOutput('prepare_failed', 'false');
     return;
   }
 
@@ -3603,6 +3604,7 @@ export async function main() {
       }
     }
 
+    writeGithubOutput('prepare_failed', deferredInstallError ? 'true' : 'false');
     if (pendingActions.length > 0) {
       fs.mkdirSync(bundleDir, { recursive: true });
       fs.writeFileSync(
@@ -3631,7 +3633,13 @@ export async function main() {
     }
 
     if (deferredInstallError) {
-      throw deferredInstallError;
+      if (syncMode === 'prepare' && pendingActions.length > 0 && Boolean(process.env.GITHUB_OUTPUT)) {
+        console.error(
+          'Prepare step queued valid actions before Codex install failed; exiting cleanly so the workflow can upload and publish the bundle, while reporting failure via the final status check.',
+        );
+      } else {
+        throw deferredInstallError;
+      }
     }
   } finally {
     if (cleanupLocalBundle) {

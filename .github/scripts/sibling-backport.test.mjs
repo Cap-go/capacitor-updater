@@ -554,6 +554,7 @@ describe('sibling-backport.yml workflow template', () => {
     });
     expect(job.outputs).toEqual({
       has_actions: '${{ steps.prepare.outputs.has_actions }}',
+      prepare_failed: '${{ steps.prepare.outputs.prepare_failed }}',
     });
 
     // Unprivileged sync/prepare job must NEVER receive PERSONAL_ACCESS_TOKEN
@@ -605,6 +606,17 @@ describe('sibling-backport.yml workflow template', () => {
       SYNC_MODE: 'publish',
       BUNDLE_INPUT_DIR: '${{ runner.temp }}/sibling-backport-bundle',
     });
+
+    // Separate final status job surfaces deferred prepare failures without blocking upload/publish of valid queued bundles
+    const statusJob = doc.jobs.status;
+    expect(statusJob.needs).toEqual(['sync', 'publish']);
+    expect(statusJob.if).toBe("${{ !cancelled() && needs.sync.outputs.prepare_failed == 'true' }}");
+    expect(statusJob['runs-on']).toBe('ubuntu-latest');
+    expect(statusJob['timeout-minutes']).toBe(2);
+    expect(statusJob.permissions).toEqual({});
+    expect(JSON.stringify(statusJob)).not.toContain('PERSONAL_ACCESS_TOKEN');
+    expect(JSON.stringify(statusJob)).not.toContain('OPENAI_API_TOKEN');
+    expect(statusJob.steps[0].run).toContain('exit 1');
   });
 });
 

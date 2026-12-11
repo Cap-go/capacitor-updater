@@ -38,6 +38,7 @@ jobs:
       pull-requests: read
     outputs:
       has_actions: ${{ steps.prepare.outputs.has_actions }}
+      prepare_failed: ${{ steps.prepare.outputs.prepare_failed }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -109,3 +110,15 @@ jobs:
           SYNC_MODE: publish
           BUNDLE_INPUT_DIR: ${{ runner.temp }}/sibling-backport-bundle
         run: node .github/scripts/sibling-backport.mjs
+
+  status:
+    needs: [sync, publish]
+    if: ${{ !cancelled() && needs.sync.outputs.prepare_failed == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: Report deferred prepare failure
+        run: |
+          echo "::error::Sibling backport prepare encountered a deferred Codex install failure after queueing valid actions; queued bundle was still handed off to publish. See the sync job summary for details."
+          exit 1
