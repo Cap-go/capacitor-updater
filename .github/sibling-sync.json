@@ -1,0 +1,19 @@
+{
+  "selfRepo": "Cap-go/capacitor-updater",
+  "selfPlugin": "@capgo/capacitor-updater",
+  "peers": [
+    {
+      "peerRepo": "Cap-go/capacitor-app-update",
+      "peerBranch": "main",
+      "peerPlugin": "@capgo/capacitor-app-update",
+      "role": "parent",
+      "sharedScope": [
+        "Google Play Core In-App Updates (getAppUpdateInfo, performImmediateUpdate, startFlexibleUpdate, completeFlexibleUpdate)",
+        "iOS App Store version lookup and store redirect"
+      ],
+      "outOfScope": [],
+      "lastReviewedPeerSha": "3070f8b2384b2f631e9149c2f792e4cb1d0f4fd8",
+      "recordedAt": "2026-12-11T12:00:00.000Z"
+    }
+  ]
+}

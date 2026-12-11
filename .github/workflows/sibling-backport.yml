@@ -1,0 +1,62 @@
+name: Sibling Backport Sync
+
+concurrency:
+  group: sibling-backport-${{ github.repository }}
+  cancel-in-progress: false
+
+on:
+  schedule:
+    - cron: '20 3 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Inspect candidate sibling commits without invoking AI or opening PRs'
+        required: false
+        type: boolean
+        default: false
+      peer_repo:
+        description: 'Optional Cap-go/<repo> filter to sync only one configured peer'
+        required: false
+        type: string
+        default: ''
+      model:
+        description: 'Optional OpenAI model override (defaults to vars.SIBLING_BACKPORT_MODEL or gpt-5.4)'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    # Keep this job capped at 10 minutes; never raise it unless explicitly asked.
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24.x
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Run sibling backport sync
+        env:
+          GH_TOKEN: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
+          GH_PAT: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+          PEER_FILTER: ${{ inputs.peer_repo || '' }}
+          BACKPORT_MODEL: ${{ inputs.model || vars.SIBLING_BACKPORT_MODEL || 'gpt-5.4' }}
+        run: node .github/scripts/sibling-backport.mjs
