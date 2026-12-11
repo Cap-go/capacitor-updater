@@ -9,8 +9,13 @@ import { pathToFileURL } from 'node:url';
 const DEFAULT_CONFIG_PATH = '.github/sibling-sync.json';
 const DEFAULT_MODEL = 'gpt-5.4';
 const DEFAULT_MAX_DIFF_BYTES = 48_000;
+const MAX_PROMPT_FILES_PER_COMMIT = 25;
+const JOB_BUDGET_MS = 510_000;
 const CODEX_TIMEOUT_MS = 360_000;
+const CODEX_POST_RESERVE_MS = 120_000;
+const MIN_CODEX_TIMEOUT_MS = 30_000;
 const VERIFY_TIMEOUT_MS = 180_000;
+const VERIFY_PUBLISH_RESERVE_MS = 45_000;
 
 const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const SHA_PATTERN = /^[0-9a-f]{7,40}$/i;
@@ -174,48 +179,123 @@ export function filterCandidateCommits(commits, selfRepo) {
   });
 }
 
+const SENTINEL_STATUSES = ['NOT_APPLICABLE', 'NEEDS_MANUAL', 'PORTED'];
+
+function isEmphasisChar(ch) {
+  return ch === '*' || ch === '_' || ch === '`';
+}
+
+function stripLeadingListMarkers(line) {
+  let i = 0;
+  while (i < line.length) {
+    while (i < line.length && (line[i] === ' ' || line[i] === '\t')) {
+      i += 1;
+    }
+    const ch = line[i];
+    if (ch === '>') {
+      i += 1;
+      continue;
+    }
+    if (ch === '-' || ch === '*' || ch === '+') {
+      let j = i + 1;
+      while (j < line.length && (line[j] === '-' || line[j] === '*' || line[j] === '+')) {
+        j += 1;
+      }
+      // Treat as a list bullet only when followed by whitespace (do not strip `**PORTED:**`).
+      if (j < line.length && (line[j] === ' ' || line[j] === '\t')) {
+        i = j;
+        continue;
+      }
+    }
+    break;
+  }
+  return line.slice(i).trim();
+}
+
+function stripOuterEmphasis(text) {
+  let s = text.trim();
+  for (let pass = 0; pass < 4 && s.length >= 2; pass += 1) {
+    let stripped = false;
+    for (const delim of ['**', '__', '*', '_', '`']) {
+      if (
+        s.length > delim.length * 2 &&
+        s.startsWith(delim) &&
+        s.endsWith(delim) &&
+        s.indexOf(delim, delim.length) === s.length - delim.length
+      ) {
+        s = s.slice(delim.length, -delim.length).trim();
+        stripped = true;
+        break;
+      }
+    }
+    if (!stripped) {
+      break;
+    }
+  }
+  return s;
+}
+
 /**
- * Parses the final Codex sentinel line: PORTED:, NOT_APPLICABLE:, or NEEDS_MANUAL:.
+ * Parses ONLY the final nonblank Codex sentinel line: PORTED:, NOT_APPLICABLE:, or NEEDS_MANUAL:.
+ * Uses strictly linear scanning/trimming with zero backtracking whitespace/emphasis regexes.
  */
 export function parseAgentOutcome(outputText) {
-  if (typeof outputText !== 'string' || !outputText.trim()) {
+  if (typeof outputText !== 'string') {
     return { status: 'UNKNOWN', message: '' };
   }
 
-  const lines = outputText
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
-
-  for (let i = lines.length - 1; i >= 0; i -= 1) {
-    let candidate = lines[i].replace(/^(?:[-*+>]+\s*)+/, '').trim();
-
-    if (
-      (candidate.startsWith('**') && candidate.endsWith('**') && candidate.length > 4) ||
-      (candidate.startsWith('`') && candidate.endsWith('`') && candidate.length > 2)
-    ) {
-      candidate = candidate.startsWith('**')
-        ? candidate.slice(2, -2).trim()
-        : candidate.slice(1, -1).trim();
-    }
-
-    const match = candidate.match(
-      /^(?:\*{1,2}|`)?(PORTED|NOT_APPLICABLE|NEEDS_MANUAL)(?:\*{1,2}|`)?\s*:\s*(.*)$/,
-    );
-    if (match) {
-      const status = match[1];
-      const message = match[2]
-        .replace(/^\*{1,2}\s*/, '')
-        .replace(/\s*\*{1,2}$/, '')
-        .trim();
-      return { status, message };
+  const rawLines = outputText.split(/\r?\n/);
+  let lastLine = '';
+  for (let i = rawLines.length - 1; i >= 0; i -= 1) {
+    const trimmed = rawLines[i].trim();
+    if (trimmed) {
+      lastLine = trimmed;
+      break;
     }
   }
+  if (!lastLine) {
+    return { status: 'UNKNOWN', message: '' };
+  }
 
-  return {
-    status: 'UNKNOWN',
-    message: lines[lines.length - 1] || '',
-  };
+  const candidate = stripOuterEmphasis(stripLeadingListMarkers(lastLine));
+
+  let pos = 0;
+  let openedDelim = '';
+  while (pos < candidate.length && isEmphasisChar(candidate[pos]) && openedDelim.length < 3) {
+    openedDelim += candidate[pos];
+    pos += 1;
+  }
+
+  const matchedStatus = SENTINEL_STATUSES.find((token) => candidate.startsWith(token, pos));
+  if (!matchedStatus) {
+    return { status: 'UNKNOWN', message: lastLine };
+  }
+
+  pos += matchedStatus.length;
+  let closedOpening = false;
+  while (pos < candidate.length && isEmphasisChar(candidate[pos])) {
+    pos += 1;
+    closedOpening = true;
+  }
+  while (pos < candidate.length && (candidate[pos] === ' ' || candidate[pos] === '\t')) {
+    pos += 1;
+  }
+  if (candidate[pos] !== ':') {
+    return { status: 'UNKNOWN', message: lastLine };
+  }
+  pos += 1;
+
+  while (pos < candidate.length && isEmphasisChar(candidate[pos])) {
+    pos += 1;
+    closedOpening = true;
+  }
+
+  let message = candidate.slice(pos).trim();
+  if (openedDelim && !closedOpening && message.endsWith(openedDelim)) {
+    message = message.slice(0, -openedDelim.length).trim();
+  }
+
+  return { status: matchedStatus, message };
 }
 
 /**
@@ -274,8 +354,12 @@ export function buildBackportPrompt({ config, peer, candidateCommits, diffText, 
   const commitLines = (candidateCommits || [])
     .map((commit) => {
       const shortSha = String(commit.sha || '').slice(0, 7);
-      const relevantFiles = (commit.files || []).filter(isRelevantSourcePath);
-      return `- ${shortSha} ${commit.subject || '(no subject)'} [${relevantFiles.join(', ')}]`;
+      const relevantFiles = [...new Set((commit.files || []).filter(isRelevantSourcePath))];
+      const shownFiles = relevantFiles.slice(0, MAX_PROMPT_FILES_PER_COMMIT);
+      const hiddenCount = relevantFiles.length - shownFiles.length;
+      const filesSummary =
+        hiddenCount > 0 ? `${shownFiles.join(', ')} (+${hiddenCount} more)` : shownFiles.join(', ');
+      return `- ${shortSha} ${commit.subject || '(no subject)'} [${filesSummary}]`;
     })
     .join('\n');
 
@@ -492,65 +576,114 @@ function runCmd(cmd, args, options = {}) {
   };
 }
 
-function getModifiedPaths() {
-  const res = runCmd('git', ['status', '--porcelain', '-z']);
+function isProtectedDisallowedPath(filePath) {
+  const normalized = String(filePath || '').replace(/\\/g, '/');
+  return (
+    normalized === 'CHANGELOG.md' ||
+    normalized === '.github/sibling-sync.json' ||
+    normalized.startsWith('.github/workflows/') ||
+    normalized.startsWith('.github/scripts/')
+  );
+}
+
+export function getModifiedPaths(cwd = process.cwd(), secrets = []) {
+  const res = runCmd(
+    'git',
+    ['-C', cwd, 'status', '--porcelain', '--no-renames', '--untracked-files=all', '-z'],
+    { secrets },
+  );
   if (!res.stdout) {
     return [];
   }
   const tokens = res.stdout.split('\0').filter(Boolean);
-  const paths = [];
+  const paths = new Set();
   for (let i = 0; i < tokens.length; i += 1) {
     const entry = tokens[i];
     const status = entry.slice(0, 2);
     const filePath = entry.slice(3);
     if (filePath) {
-      paths.push(filePath);
+      paths.add(filePath);
     }
-    // Renames/copies emit an extra NUL-terminated path entry.
+    // Defense in depth: if rename/copy entries ever appear, include both destination and source paths.
     if (status.includes('R') || status.includes('C')) {
+      const origPath = tokens[i + 1];
+      if (origPath) {
+        paths.add(origPath);
+      }
       i += 1;
     }
   }
-  return paths;
+  return [...paths];
 }
 
-function revertPath(filePath) {
-  const tracked = runCmd('git', ['ls-files', '--error-unmatch', '--', filePath], {
-    allowFailure: true,
-  });
-  if (tracked.ok) {
-    runCmd('git', ['checkout', 'HEAD', '--', filePath], { allowFailure: true });
+export function revertPath(filePath, baseSha = 'HEAD', secrets = [], cwd = process.cwd()) {
+  const normalized = String(filePath).replace(/\\/g, '/');
+  const existedInBase = runCmd(
+    'git',
+    ['-C', cwd, 'cat-file', '-e', `${baseSha}:${normalized}`],
+    { allowFailure: true, secrets },
+  ).ok;
+
+  if (existedInBase) {
+    runCmd('git', ['-C', cwd, 'checkout', baseSha, '--', filePath], { secrets });
   } else {
-    fs.rmSync(filePath, { recursive: true, force: true });
+    runCmd('git', ['-C', cwd, 'rm', '-f', '--cached', '--ignore-unmatch', '--', filePath], {
+      allowFailure: true,
+      secrets,
+    });
+    fs.rmSync(path.resolve(cwd, filePath), { recursive: true, force: true });
   }
 }
 
-function revertDisallowedEdits(originalPkgText) {
-  const modified = getModifiedPaths();
+export function revertDisallowedEdits(
+  originalPkgText,
+  baseSha = 'HEAD',
+  secrets = [],
+  cwd = process.cwd(),
+) {
+  const modified = getModifiedPaths(cwd, secrets);
   for (const filePath of modified) {
     const normalized = filePath.replace(/\\/g, '/');
-    if (
-      normalized === 'CHANGELOG.md' ||
-      normalized === '.github/sibling-sync.json' ||
-      normalized.startsWith('.github/workflows/') ||
-      normalized.startsWith('.github/scripts/')
-    ) {
+    if (isProtectedDisallowedPath(normalized)) {
       console.log(`Reverting disallowed edit to ${normalized}`);
-      revertPath(filePath);
-      continue;
+      revertPath(filePath, baseSha, secrets, cwd);
     }
+  }
 
-    if (normalized === 'package.json' && originalPkgText !== null && fs.existsSync('package.json')) {
-      const currentPkgText = fs.readFileSync('package.json', 'utf8');
+  const pkgPath = path.join(cwd, 'package.json');
+  if (originalPkgText !== null) {
+    const pkgModified = modified.some((p) => p.replace(/\\/g, '/') === 'package.json');
+    if (!fs.existsSync(pkgPath)) {
+      console.log('Restoring deleted package.json from base commit');
+      revertPath('package.json', baseSha, secrets, cwd);
+    } else if (pkgModified) {
+      const currentPkgText = fs.readFileSync(pkgPath, 'utf8');
       const sanitized = sanitizeProtectedPackageJson(originalPkgText, currentPkgText);
       if (sanitized === originalPkgText) {
         console.log('Reverting protected-only edits to package.json');
-        revertPath('package.json');
+        revertPath('package.json', baseSha, secrets, cwd);
       } else if (sanitized !== currentPkgText) {
         console.log('Restored protected fields (name/version/metadata) in package.json');
-        fs.writeFileSync('package.json', sanitized, 'utf8');
+        fs.writeFileSync(pkgPath, sanitized, 'utf8');
+        runCmd('git', ['-C', cwd, 'reset', '--', 'package.json'], {
+          allowFailure: true,
+          secrets,
+        });
       }
     }
+
+    if (!fs.existsSync(pkgPath)) {
+      throw new Error('Failed to restore deleted package.json');
+    }
+  }
+
+  const remainingProtected = getModifiedPaths(cwd, secrets).filter((filePath) =>
+    isProtectedDisallowedPath(filePath),
+  );
+  if (remainingProtected.length > 0) {
+    throw new Error(
+      `Protected path(s) remained modified after revert: ${remainingProtected.join(', ')}`,
+    );
   }
 }
 
@@ -688,25 +821,55 @@ function upsertNeedsAttentionIssue({ ghRepo, peerRepo, peerHeadSha, title, body,
   return { opened: false, url: null, fallbackToSummary: true };
 }
 
-function findDuplicateOpenPr(ghRepo, peerHeadSha, branchName, secrets) {
-  const res = runCmd(
-    'gh',
-    [
-      'pr',
-      'list',
-      '--repo',
-      ghRepo,
-      '--state',
-      'open',
-      '--label',
-      'sibling-backport',
-      '--limit',
-      '100',
-      '--json',
-      'number,url,body,headRefName',
-    ],
-    { allowFailure: true, secrets },
+export function buildOpenBackportPrListArgs(ghRepo, prBaseBranch) {
+  return [
+    'pr',
+    'list',
+    '--repo',
+    ghRepo,
+    '--base',
+    prBaseBranch,
+    '--state',
+    'open',
+    '--limit',
+    '100',
+    '--json',
+    'number,url,body,headRefName',
+  ];
+}
+
+export function matchOpenBackportPr(prs, { peerHeadSha, backportBranch, cursorBranch }) {
+  if (!Array.isArray(prs)) {
+    return null;
+  }
+  const shaLower = String(peerHeadSha || '').toLowerCase();
+  return (
+    prs.find((pr) => {
+      if (!pr || typeof pr !== 'object') {
+        return false;
+      }
+      const bodyLower = String(pr.body || '').toLowerCase();
+      return (
+        (Boolean(shaLower) && bodyLower.includes(shaLower)) ||
+        (Boolean(backportBranch) && pr.headRefName === backportBranch) ||
+        (Boolean(cursorBranch) && pr.headRefName === cursorBranch)
+      );
+    }) || null
   );
+}
+
+function findOpenBackportPr(
+  ghRepo,
+  prBaseBranch,
+  peerHeadSha,
+  backportBranch,
+  cursorBranch,
+  secrets,
+) {
+  const res = runCmd('gh', buildOpenBackportPrListArgs(ghRepo, prBaseBranch), {
+    allowFailure: true,
+    secrets,
+  });
 
   if (!res.ok || !res.stdout.trim()) {
     return null;
@@ -714,13 +877,7 @@ function findDuplicateOpenPr(ghRepo, peerHeadSha, branchName, secrets) {
 
   try {
     const prs = JSON.parse(res.stdout);
-    const shaLower = peerHeadSha.toLowerCase();
-    return (
-      prs.find((pr) => {
-        const bodyLower = String(pr.body || '').toLowerCase();
-        return bodyLower.includes(shaLower) || pr.headRefName === branchName;
-      }) || null
-    );
+    return matchOpenBackportPr(prs, { peerHeadSha, backportBranch, cursorBranch });
   } catch {
     return null;
   }
@@ -769,7 +926,7 @@ export function buildCursorCommitMessage(peerRepo, peerHeadSha, { skipCi }) {
   return [subject, '', `Sibling-Backport-Source: ${peerRepo}@${peerHeadSha}`].join('\n');
 }
 
-function collectPeerCommits(peerDir, peer, peerBranch, gitAuthArgs, secrets) {
+export function collectPeerCommits(peerDir, peer, peerBranch, gitAuthArgs = [], secrets = []) {
   const lastSha = typeof peer.lastReviewedPeerSha === 'string' ? peer.lastReviewedPeerSha.trim() : '';
   let rangeBase = null;
 
@@ -813,7 +970,16 @@ function collectPeerCommits(peerDir, peer, peerBranch, gitAuthArgs, secrets) {
     }
   }
 
-  const logArgs = ['-C', peerDir, 'log', '--reverse', '--name-only', '--format=%x1e%H%x1f%s%x1f%b%x1d'];
+  const logArgs = [
+    '-C',
+    peerDir,
+    'log',
+    '-m',
+    '--first-parent',
+    '--reverse',
+    '--name-only',
+    '--format=%x1e%H%x1f%s%x1f%b%x1d',
+  ];
   let mode = 'range';
 
   if (rangeBase) {
@@ -831,6 +997,7 @@ function collectPeerCommits(peerDir, peer, peerBranch, gitAuthArgs, secrets) {
     commits: parseGitLog(logRes.stdout),
     rangeBase,
     mode,
+    completeHistory: Boolean(rangeBase),
   };
 }
 
@@ -854,6 +1021,8 @@ export function collectRelevantDiff(peerDir, _rangeBase, _peerHeadSha, candidate
         '-C',
         peerDir,
         'show',
+        '-m',
+        '--first-parent',
         '--patch',
         '--no-color',
         '--format==== Commit %H: %s ===',
@@ -882,7 +1051,7 @@ export function buildCodexEnv(baseEnv, openaiApiKey, bunBinDir) {
   return codexEnv;
 }
 
-export function buildCodexExecArgs({ model, peerDir, outFile, prompt }) {
+export function buildCodexExecArgs({ model, peerDir, outFile }) {
   return [
     'exec',
     '--sandbox',
@@ -893,7 +1062,7 @@ export function buildCodexExecArgs({ model, peerDir, outFile, prompt }) {
     peerDir,
     '--output-last-message',
     outFile,
-    prompt,
+    '-',
   ];
 }
 
@@ -934,7 +1103,7 @@ export function shouldOpenAsDraft({ needsAttention, verification }) {
   return Boolean(needsAttention || !verification?.fullNativeVerified);
 }
 
-function runLocalVerification(packageJsonModifiedByAgent, secrets) {
+function runLocalVerification(packageJsonModifiedByAgent, baseSha, secrets, deadlineMs) {
   const results = [];
   const verifyEnv = buildVerificationEnv(process.env);
   let pkgScripts = {};
@@ -947,30 +1116,70 @@ function runLocalVerification(packageJsonModifiedByAgent, secrets) {
     pkgScripts = {};
   }
 
-  let installRes = runCmd('bun', ['install', '--frozen-lockfile'], {
-    allowFailure: true,
-    timeout: VERIFY_TIMEOUT_MS,
-    env: verifyEnv,
-    secrets,
-  });
-  if (!installRes.ok) {
-    installRes = runCmd('bun', ['install'], {
+  const remainingMs = () =>
+    typeof deadlineMs === 'number' ? deadlineMs - Date.now() : VERIFY_TIMEOUT_MS;
+
+  const runStep = (name, cmd, args) => {
+    const remaining = remainingMs();
+    if (remaining < VERIFY_PUBLISH_RESERVE_MS) {
+      results.push({
+        name,
+        status: 'skipped',
+        output: 'Skipped to reserve time for PR publication',
+      });
+      return { skipped: true, ok: false };
+    }
+    const stepTimeout = Math.min(VERIFY_TIMEOUT_MS, remaining);
+    const res = runCmd(cmd, args, {
       allowFailure: true,
-      timeout: VERIFY_TIMEOUT_MS,
+      timeout: stepTimeout,
       env: verifyEnv,
       secrets,
     });
+    results.push({
+      name,
+      status: res.ok ? 'passed' : 'failed',
+      output: res.ok ? '' : tailLines(`${res.stderr}\n${res.stdout}`),
+    });
+    return { skipped: false, ok: res.ok, res };
+  };
+
+  const installRemaining = remainingMs();
+  if (installRemaining < VERIFY_PUBLISH_RESERVE_MS) {
+    results.push({
+      name: 'bun install',
+      status: 'skipped',
+      output: 'Skipped to reserve time for PR publication',
+    });
+  } else {
+    let installRes = runCmd('bun', ['install', '--frozen-lockfile'], {
+      allowFailure: true,
+      timeout: Math.min(VERIFY_TIMEOUT_MS, installRemaining),
+      env: verifyEnv,
+      secrets,
+    });
+    if (!installRes.ok) {
+      const retryRemaining = remainingMs();
+      if (retryRemaining >= VERIFY_PUBLISH_RESERVE_MS) {
+        installRes = runCmd('bun', ['install'], {
+          allowFailure: true,
+          timeout: Math.min(VERIFY_TIMEOUT_MS, retryRemaining),
+          env: verifyEnv,
+          secrets,
+        });
+      }
+    }
+    results.push({
+      name: 'bun install',
+      status: installRes.ok ? 'passed' : 'failed',
+      output: installRes.ok ? '' : tailLines(`${installRes.stderr}\n${installRes.stdout}`),
+    });
   }
-  results.push({
-    name: 'bun install',
-    status: installRes.ok ? 'passed' : 'failed',
-    output: installRes.ok ? '' : tailLines(`${installRes.stderr}\n${installRes.stdout}`),
-  });
 
   if (!packageJsonModifiedByAgent) {
-    for (const filePath of getModifiedPaths()) {
+    for (const filePath of getModifiedPaths(process.cwd(), secrets)) {
       if (LOCKFILE_RE.test(filePath.replace(/\\/g, '/'))) {
-        revertPath(filePath);
+        revertPath(filePath, baseSha, secrets);
       }
     }
   }
@@ -979,90 +1188,30 @@ function runLocalVerification(packageJsonModifiedByAgent, secrets) {
   let fullNativeVerified = false;
 
   if (isMac && pkgScripts.fmt) {
-    const fmtRes = runCmd('bun', ['run', 'fmt'], {
-      allowFailure: true,
-      timeout: VERIFY_TIMEOUT_MS,
-      env: verifyEnv,
-      secrets,
-    });
-    results.push({
-      name: 'bun run fmt',
-      status: fmtRes.ok ? 'passed' : 'failed',
-      output: fmtRes.ok ? '' : tailLines(`${fmtRes.stderr}\n${fmtRes.stdout}`),
-    });
+    runStep('bun run fmt', 'bun', ['run', 'fmt']);
   } else {
     if (pkgScripts.prettier) {
-      const prettierRes = runCmd('bun', ['run', 'prettier', '--', '--write'], {
-        allowFailure: true,
-        timeout: VERIFY_TIMEOUT_MS,
-        env: verifyEnv,
-        secrets,
-      });
-      results.push({
-        name: 'bun run prettier -- --write',
-        status: prettierRes.ok ? 'passed' : 'failed',
-        output: prettierRes.ok ? '' : tailLines(`${prettierRes.stderr}\n${prettierRes.stdout}`),
-      });
+      runStep('bun run prettier -- --write', 'bun', ['run', 'prettier', '--', '--write']);
     }
     if (pkgScripts.eslint) {
-      const eslintFixRes = runCmd('bun', ['run', 'eslint', '--', '--fix'], {
-        allowFailure: true,
-        timeout: VERIFY_TIMEOUT_MS,
-        env: verifyEnv,
-        secrets,
-      });
-      results.push({
-        name: 'bun run eslint -- --fix',
-        status: eslintFixRes.ok ? 'passed' : 'failed',
-        output: eslintFixRes.ok ? '' : tailLines(`${eslintFixRes.stderr}\n${eslintFixRes.stdout}`),
-      });
+      runStep('bun run eslint -- --fix', 'bun', ['run', 'eslint', '--', '--fix']);
     }
   }
 
   if (isMac && pkgScripts.verify) {
-    const verifyRes = runCmd('bun', ['run', 'verify'], {
-      allowFailure: true,
-      timeout: VERIFY_TIMEOUT_MS,
-      env: verifyEnv,
-      secrets,
-    });
-    fullNativeVerified = verifyRes.ok;
-    results.push({
-      name: 'bun run verify',
-      status: verifyRes.ok ? 'passed' : 'failed',
-      output: verifyRes.ok ? '' : tailLines(`${verifyRes.stderr}\n${verifyRes.stdout}`),
-    });
+    const verifyStep = runStep('bun run verify', 'bun', ['run', 'verify']);
+    fullNativeVerified = verifyStep.ok;
   } else {
     const webVerifyScript = pkgScripts['verify:web'] ? 'verify:web' : pkgScripts.build ? 'build' : null;
     if (webVerifyScript) {
-      const buildRes = runCmd('bun', ['run', webVerifyScript], {
-        allowFailure: true,
-        timeout: VERIFY_TIMEOUT_MS,
-        env: verifyEnv,
-        secrets,
-      });
-      results.push({
-        name: `bun run ${webVerifyScript}`,
-        status: buildRes.ok ? 'passed' : 'failed',
-        output: buildRes.ok ? '' : tailLines(`${buildRes.stderr}\n${buildRes.stdout}`),
-      });
+      runStep(`bun run ${webVerifyScript}`, 'bun', ['run', webVerifyScript]);
     } else {
       results.push({ name: 'bun run build', status: 'skipped', output: 'No build script in package.json' });
     }
   }
 
   if (pkgScripts.eslint) {
-    const lintRes = runCmd('bun', ['run', 'eslint'], {
-      allowFailure: true,
-      timeout: VERIFY_TIMEOUT_MS,
-      env: verifyEnv,
-      secrets,
-    });
-    results.push({
-      name: 'bun run eslint',
-      status: lintRes.ok ? 'passed' : 'failed',
-      output: lintRes.ok ? '' : tailLines(`${lintRes.stderr}\n${lintRes.stdout}`),
-    });
+    runStep('bun run eslint', 'bun', ['run', 'eslint']);
   } else {
     results.push({ name: 'bun run eslint', status: 'skipped', output: 'No eslint script in package.json' });
   }
@@ -1090,7 +1239,15 @@ function formatCommitMarkdownList(commits, peerRepo) {
     .join('\n');
 }
 
-export function buildPrBody({ peer, peerHeadSha, candidateCommits, outcome, verification, codexRes }) {
+export function buildPrBody({
+  peer,
+  peerHeadSha,
+  candidateCommits,
+  outcome,
+  verification,
+  codexRes,
+  isCursorOnly = false,
+}) {
   const shortSha = peerHeadSha.slice(0, 7);
   const statusEmoji = {
     passed: '✅',
@@ -1099,7 +1256,11 @@ export function buildPrBody({ peer, peerHeadSha, candidateCommits, outcome, veri
   };
 
   const verifyLines = verification.results
-    .map((item) => `- ${statusEmoji[item.status] || 'ℹ️'} \`${item.name}\`: **${item.status}**`)
+    .map((item) => {
+      const suffix =
+        item.status === 'skipped' && item.output ? ` (${item.output})` : '';
+      return `- ${statusEmoji[item.status] || 'ℹ️'} \`${item.name}\`: **${item.status}**${suffix}`;
+    })
     .join('\n');
 
   const failureDetails = verification.results
@@ -1111,7 +1272,11 @@ export function buildPrBody({ peer, peerHeadSha, candidateCommits, outcome, veri
     ? `> ⚠️ Codex exited with status ${codexRes.status ?? 'unknown'}${codexRes.timedOut ? ' (timed out)' : ''}; this PR is opened as a draft for manual review.`
     : '';
 
-  const isCursorOnly = outcome.status === 'NOT_APPLICABLE';
+  const hasConflictingOutcome = !isCursorOnly && outcome?.status === 'NOT_APPLICABLE';
+  const conflictNotice = hasConflictingOutcome
+    ? `> ⚠️ Conflicting agent outcome: Codex reported \`NOT_APPLICABLE\`, yet the working tree contains repository changes. This PR is opened as a draft with \`needs-attention\` for manual review.`
+    : '';
+
   const whatLine = isCursorOnly
     ? `Record [${peer.peerRepo}@${shortSha}](https://github.com/${peer.peerRepo}/commit/${peerHeadSha}) as reviewed (\`NOT_APPLICABLE\`) in \`.github/sibling-sync.json\` with no plugin source changes.`
     : `Backport applicable shared-scope fixes/improvements from [${peer.peerRepo}@${shortSha}](https://github.com/${peer.peerRepo}/commit/${peerHeadSha}) and advance \`.github/sibling-sync.json\`.`;
@@ -1152,6 +1317,9 @@ export function buildPrBody({ peer, peerHeadSha, candidateCommits, outcome, veri
   if (codexNotice) {
     lines.push('', codexNotice);
   }
+  if (conflictNotice) {
+    lines.push('', conflictNotice);
+  }
 
   lines.push(
     '',
@@ -1159,7 +1327,10 @@ export function buildPrBody({ peer, peerHeadSha, candidateCommits, outcome, veri
     formatCommitMarkdownList(candidateCommits, peer.peerRepo),
     '',
     '## Testing',
-    verifyLines || '- ⏭️ No local JS/TS build or lint checks needed for cursor-only update.',
+    verifyLines ||
+      (isCursorOnly
+        ? '- ⏭️ No local JS/TS build or lint checks needed for cursor-only update.'
+        : '- ⏭️ Local JS/TS build and lint checks were not run.'),
     '',
     '## Not Tested',
     ...notTestedLines,
@@ -1179,6 +1350,7 @@ export function buildPrBody({ peer, peerHeadSha, candidateCommits, outcome, veri
 }
 
 export async function main() {
+  const jobDeadlineMs = Date.now() + JOB_BUDGET_MS;
   const configPath = process.env.SIBLING_SYNC_CONFIG || DEFAULT_CONFIG_PATH;
   if (!fs.existsSync(configPath)) {
     throw new Error(`Configuration file not found: ${configPath}`);
@@ -1196,8 +1368,10 @@ export async function main() {
   const { args: gitAuthArgs, extraSecrets } = buildGitAuthArgs(ghPat);
   const secrets = [ghPat, openaiApiKey, ...extraSecrets].filter(Boolean);
 
-  ensureGitIdentity();
-  scrubRepoGitCredentials(process.cwd(), secrets);
+  if (!dryRun) {
+    ensureGitIdentity();
+    scrubRepoGitCredentials(process.cwd(), secrets);
+  }
 
   const baseRef = runCmd('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { secrets }).stdout.trim();
   let baseSha = runCmd('git', ['rev-parse', 'HEAD'], { secrets }).stdout.trim();
@@ -1231,6 +1405,7 @@ export async function main() {
     const runTmpDir = fs.mkdtempSync(path.join(tmpBase, 'sibling-backport-'));
     const peerDir = path.join(runTmpDir, 'peer');
     const outFile = path.join(runTmpDir, 'codex-last-message.txt');
+    let touchedWorktree = false;
 
     try {
       console.log(`\n=== Checking peer ${peer.peerRepo} (${peerBranch}) ===`);
@@ -1257,7 +1432,13 @@ export async function main() {
         continue;
       }
 
-      const { commits, rangeBase, mode } = collectPeerCommits(peerDir, peer, peerBranch, gitAuthArgs, secrets);
+      const { commits, rangeBase, mode, completeHistory } = collectPeerCommits(
+        peerDir,
+        peer,
+        peerBranch,
+        gitAuthArgs,
+        secrets,
+      );
       const candidateCommits = filterCandidateCommits(commits, config.selfRepo);
 
       if (candidateCommits.length === 0) {
@@ -1272,8 +1453,16 @@ export async function main() {
 
       const peerSlug = slugifyPeerRepo(peer.peerRepo);
       const branchName = `sync/backport-${peerSlug}-${shortSha}`;
+      const cursorBranch = `sync/reviewed-${peerSlug}-${shortSha}`;
 
-      const duplicatePr = findDuplicateOpenPr(ghRepo, peerHeadSha, branchName, secrets);
+      const duplicatePr = findOpenBackportPr(
+        ghRepo,
+        prBaseBranch,
+        peerHeadSha,
+        branchName,
+        cursorBranch,
+        secrets,
+      );
       if (duplicatePr) {
         console.log(
           `Skipping ${peer.peerRepo}@${shortSha}: open PR #${duplicatePr.number} already exists (${duplicatePr.url}).`,
@@ -1296,6 +1485,14 @@ export async function main() {
           ].join('\n'),
         );
         continue;
+      }
+
+      if (jobDeadlineMs - Date.now() < VERIFY_PUBLISH_RESERVE_MS) {
+        console.log(`Skipping ${peer.peerRepo}@${shortSha}: insufficient job time budget remaining.`);
+        appendStepSummary(
+          `- **${peer.peerRepo}** (\`${shortSha}\`): Skipped to stay within the 10-minute job budget.`,
+        );
+        break;
       }
 
       ensureLabels(ghRepo, secrets);
@@ -1335,6 +1532,13 @@ export async function main() {
         peerDir,
       });
 
+      const preExistingMods = getModifiedPaths(process.cwd(), secrets);
+      if (preExistingMods.length > 0) {
+        throw new Error(
+          `Refusing to mutate dirty working tree (${preExistingMods.length} uncommitted path(s): ${preExistingMods.slice(0, 10).join(', ')}). Commit or stash local changes first.`,
+        );
+      }
+
       if (!codexInstalled) {
         console.log('Installing @openai/codex via bun...');
         runCmd('bun', ['add', '-g', '@openai/codex'], {
@@ -1354,27 +1558,34 @@ export async function main() {
 
       const { bin: codexBin, bunBinDir } = resolveCodexBinary();
       const codexEnv = buildCodexEnv(process.env, openaiApiKey, bunBinDir);
+      const codexTimeoutMs = Math.min(
+        CODEX_TIMEOUT_MS,
+        Math.max(MIN_CODEX_TIMEOUT_MS, jobDeadlineMs - Date.now() - CODEX_POST_RESERVE_MS),
+      );
 
+      touchedWorktree = true;
       console.log(`Running Codex (${model}) for ${peer.peerRepo}@${shortSha}...`);
       const codexRes = runCmd(
         codexBin,
-        buildCodexExecArgs({ model, peerDir, outFile, prompt }),
+        buildCodexExecArgs({ model, peerDir, outFile }),
         {
           allowFailure: true,
-          timeout: CODEX_TIMEOUT_MS,
+          timeout: codexTimeoutMs,
+          input: prompt,
           env: codexEnv,
           secrets,
         },
       );
 
-      const lastMessage = fs.existsSync(outFile)
+      const rawLastMessage = fs.existsSync(outFile)
         ? fs.readFileSync(outFile, 'utf8')
         : codexRes.stdout;
+      const lastMessage = redactSecrets(rawLastMessage, secrets);
       const outcome = parseAgentOutcome(lastMessage);
 
-      revertDisallowedEdits(originalPkgText);
+      revertDisallowedEdits(originalPkgText, baseSha, secrets);
 
-      const modifiedAfterAgent = getModifiedPaths();
+      const modifiedAfterAgent = getModifiedPaths(process.cwd(), secrets);
       const hasRelevantSourceChanges = modifiedAfterAgent.some((filePath) =>
         isRelevantSourcePath(filePath),
       );
@@ -1382,7 +1593,17 @@ export async function main() {
         (filePath) => filePath.replace(/\\/g, '/') === 'package.json',
       );
 
-      if (outcome.status === 'NOT_APPLICABLE' && !hasRelevantSourceChanges) {
+      if (codexRes.ok && outcome.status === 'NOT_APPLICABLE' && !hasRelevantSourceChanges) {
+        if (!completeHistory) {
+          console.log(
+            `${peer.peerRepo}@${shortSha}: NOT_APPLICABLE (${outcome.message}), but history coverage was incomplete (${mode}); leaving .github/sibling-sync.json cursor unchanged.`,
+          );
+          appendStepSummary(
+            `- **${peer.peerRepo}** (\`${shortSha}\`): \`NOT_APPLICABLE\` (${outcome.message || 'No applicable changes.'}) — incomplete history coverage (\`${mode}\`); cursor left unchanged.`,
+          );
+          continue;
+        }
+
         console.log(`${peer.peerRepo}@${shortSha}: NOT_APPLICABLE — ${outcome.message}`);
         // Persist reviewed peer SHA so subsequent scheduled runs do not re-spend AI tokens on the same commits.
         resetWorkingTree(baseRef, baseSha, secrets);
@@ -1423,7 +1644,6 @@ export async function main() {
           const prCursorCommitMsg = buildCursorCommitMessage(peer.peerRepo, peerHeadSha, {
             skipCi: false,
           });
-          const cursorBranch = `sync/reviewed-${peerSlug}-${shortSha}`;
           runCmd('git', ['checkout', '-B', cursorBranch], { secrets });
           runCmd('git', ['commit', '--amend', '-m', prCursorCommitMsg], { secrets });
           runCmd(
@@ -1439,6 +1659,7 @@ export async function main() {
             outcome,
             verification: { passed: true, results: [] },
             codexRes,
+            isCursorOnly: true,
           });
           const cursorPrArgs = [
             'pr',
@@ -1515,9 +1736,13 @@ export async function main() {
         fs.writeFileSync(configPath, `${JSON.stringify(updatedConfig, null, 2)}\n`, 'utf8');
       }
 
-      const verification = runLocalVerification(pkgModifiedByAgent, secrets);
+      const verification = runLocalVerification(pkgModifiedByAgent, baseSha, secrets, jobDeadlineMs);
+      const hasConflictingOutcome = outcome.status === 'NOT_APPLICABLE';
       const needsAttention =
-        !verification.passed || outcome.status === 'NEEDS_MANUAL' || !codexRes.ok;
+        !verification.passed ||
+        outcome.status === 'NEEDS_MANUAL' ||
+        hasConflictingOutcome ||
+        !codexRes.ok;
       const openAsDraft = shouldOpenAsDraft({ needsAttention, verification });
 
       runCmd('git', ['checkout', '-B', branchName], { secrets });
@@ -1546,6 +1771,7 @@ export async function main() {
         outcome,
         verification,
         codexRes,
+        isCursorOnly: false,
       });
 
       const prLabels = needsAttention
@@ -1588,7 +1814,9 @@ export async function main() {
         `- **${peer.peerRepo}** (\`${shortSha}\`): Opened ${openAsDraft ? 'draft ' : ''}PR ${prUrl} (\`${outcome.status}\`).`,
       );
     } finally {
-      resetWorkingTree(baseRef, baseSha, secrets);
+      if (touchedWorktree) {
+        resetWorkingTree(baseRef, baseSha, secrets);
+      }
       fs.rmSync(runTmpDir, { recursive: true, force: true });
     }
   }
