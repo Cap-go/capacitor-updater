@@ -828,6 +828,32 @@ export function collectRelevantDiff(peerDir, _rangeBase, _peerHeadSha, candidate
   return chunks.join('\n\n');
 }
 
+export function buildCodexEnv(baseEnv, openaiApiKey, bunBinDir) {
+  const codexEnv = { ...baseEnv };
+  delete codexEnv.GH_PAT;
+  delete codexEnv.GH_TOKEN;
+  delete codexEnv.GITHUB_TOKEN;
+  codexEnv.CODEX_API_KEY = openaiApiKey;
+  codexEnv.OPENAI_API_KEY = openaiApiKey;
+  codexEnv.PATH = `${bunBinDir}${path.delimiter}${baseEnv.PATH || ''}`;
+  return codexEnv;
+}
+
+export function buildCodexExecArgs({ model, peerDir, outFile, prompt }) {
+  return [
+    'exec',
+    '--sandbox',
+    'workspace-write',
+    '--model',
+    model,
+    '--add-dir',
+    peerDir,
+    '--output-last-message',
+    outFile,
+    prompt,
+  ];
+}
+
 function resolveCodexBinary() {
   const bunBinDir = process.env.BUN_INSTALL
     ? path.join(process.env.BUN_INSTALL, 'bin')
@@ -1257,29 +1283,12 @@ export async function main() {
         : null;
 
       const { bin: codexBin, bunBinDir } = resolveCodexBinary();
-      const codexEnv = { ...process.env };
-      delete codexEnv.GH_PAT;
-      delete codexEnv.GH_TOKEN;
-      delete codexEnv.GITHUB_TOKEN;
-      codexEnv.OPENAI_API_KEY = openaiApiKey;
-      codexEnv.PATH = `${bunBinDir}${path.delimiter}${process.env.PATH || ''}`;
+      const codexEnv = buildCodexEnv(process.env, openaiApiKey, bunBinDir);
 
       console.log(`Running Codex (${model}) for ${peer.peerRepo}@${shortSha}...`);
       const codexRes = runCmd(
         codexBin,
-        [
-          'exec',
-          '--full-auto',
-          '--sandbox',
-          'workspace-write',
-          '--model',
-          model,
-          '--add-dir',
-          peerDir,
-          '--output-last-message',
-          outFile,
-          prompt,
-        ],
+        buildCodexExecArgs({ model, peerDir, outFile, prompt }),
         {
           allowFailure: true,
           timeout: CODEX_TIMEOUT_MS,
