@@ -791,39 +791,41 @@ function collectPeerCommits(peerDir, peer, peerBranch, secrets) {
   };
 }
 
-function collectRelevantDiff(peerDir, rangeBase, peerHeadSha, candidateCommits, secrets) {
-  const fileSet = new Set();
-  for (const commit of candidateCommits) {
-    for (const file of commit.files || []) {
-      if (isRelevantSourcePath(file)) {
-        fileSet.add(file);
-      }
+export function collectRelevantDiff(peerDir, _rangeBase, _peerHeadSha, candidateCommits, secrets = []) {
+  // Always construct the diff strictly from filtered candidate commits so excluded
+  // backport commits touching the same files never leak back into the prompt.
+  const ordered = [...candidateCommits].reverse();
+  const chunks = [];
+
+  for (const commit of ordered) {
+    if (!commit?.sha) {
+      continue;
+    }
+    const commitFiles = [...new Set((commit.files || []).filter(isRelevantSourcePath))];
+    if (commitFiles.length === 0) {
+      continue;
+    }
+    const showRes = runCmd(
+      'git',
+      [
+        '-C',
+        peerDir,
+        'show',
+        '--patch',
+        '--no-color',
+        '--format==== Commit %H: %s ===',
+        commit.sha,
+        '--',
+        ...commitFiles,
+      ],
+      { allowFailure: true, secrets },
+    );
+    if (showRes.ok && showRes.stdout.trim()) {
+      chunks.push(showRes.stdout.trimEnd());
     }
   }
-  const files = [...fileSet];
-  if (files.length === 0) {
-    return '';
-  }
 
-  if (rangeBase) {
-    const diffRes = runCmd('git', ['-C', peerDir, 'diff', `${rangeBase}..${peerHeadSha}`, '--', ...files], {
-      allowFailure: true,
-      secrets,
-    });
-    if (diffRes.ok) {
-      return diffRes.stdout;
-    }
-  }
-
-  const shas = candidateCommits.map((c) => c.sha).filter(Boolean);
-  if (shas.length === 0) {
-    return '';
-  }
-  const showRes = runCmd('git', ['-C', peerDir, 'show', '--patch', ...shas, '--', ...files], {
-    allowFailure: true,
-    secrets,
-  });
-  return showRes.ok ? showRes.stdout : '';
+  return chunks.join('\n\n');
 }
 
 function resolveCodexBinary() {
@@ -939,7 +941,8 @@ function formatCommitMarkdownList(commits, peerRepo) {
     .join('\n');
 }
 
-function buildPrBody({ peer, peerHeadSha, candidateCommits, outcome, verification, codexRes }) {
+export function buildPrBody({ peer, peerHeadSha, candidateCommits, outcome, verification, codexRes }) {
+  const shortSha = peerHeadSha.slice(0, 7);
   const statusEmoji = {
     passed: '✅',
     failed: '❌',
@@ -955,18 +958,46 @@ function buildPrBody({ peer, peerHeadSha, candidateCommits, outcome, verificatio
     .map((item) => `<details>\n<summary>${item.name} output</summary>\n\n\`\`\`\n${item.output}\n\`\`\`\n</details>`)
     .join('\n\n');
 
-  const codexNotice = !codexRes.ok
+  const codexNotice = codexRes && !codexRes.ok
     ? `> ⚠️ Codex exited with status ${codexRes.status ?? 'unknown'}${codexRes.timedOut ? ' (timed out)' : ''}; this PR is opened as a draft for manual review.`
     : '';
+
+  const isCursorOnly = outcome.status === 'NOT_APPLICABLE';
+  const whatLine = isCursorOnly
+    ? `Record [${peer.peerRepo}@${shortSha}](https://github.com/${peer.peerRepo}/commit/${peerHeadSha}) as reviewed (\`NOT_APPLICABLE\`) in \`.github/sibling-sync.json\` with no plugin source changes.`
+    : `Backport applicable shared-scope fixes/improvements from [${peer.peerRepo}@${shortSha}](https://github.com/${peer.peerRepo}/commit/${peerHeadSha}) and advance \`.github/sibling-sync.json\`.`;
+
+  const whyLine = isCursorOnly
+    ? `Codex verified that the candidate peer commits do not apply to this repository's shared scope (${outcome.message || 'no applicable changes'}). Persisting the cursor prevents repeated daily AI runs on the same commits.`
+    : `Keep shared native/TypeScript behavior aligned with sibling plugin \`${peer.peerPlugin || peer.peerRepo}\` while respecting this plugin's scope boundaries.`;
+
+  const howLines = [
+    `- **Outcome:** \`${outcome.status}\``,
+    `- **Summary:** ${outcome.message || 'No summary message provided.'}`,
+    `- Updated \`.github/sibling-sync.json\` \`lastReviewedPeerSha\` to \`${peerHeadSha}\`.`,
+  ];
+
+  const notTestedLines = isCursorOnly
+    ? [
+        '- Native iOS (`xcodebuild`), Android (`./gradlew`), and device runtime tests were not run because only `.github/sibling-sync.json` changed.',
+      ]
+    : [
+        '- Native iOS (`xcodebuild` / `verify:ios`), native Android (`./gradlew` / `verify:android`), and on-device runtime tests do not run inside the `ubuntu-latest` sync job; they are exercised by this PR\'s CI workflows and reviewer checks.',
+      ];
 
   const lines = [
     `## Sibling Backport from [${peer.peerRepo}](https://github.com/${peer.peerRepo})`,
     '',
     `Sibling-Backport-Source: ${peer.peerRepo}@${peerHeadSha}`,
     '',
-    '### Agent Summary',
-    `- **Outcome:** \`${outcome.status}\``,
-    `- **Notes:** ${outcome.message || 'No summary message provided.'}`,
+    '## What',
+    whatLine,
+    '',
+    '## Why',
+    whyLine,
+    '',
+    '## How',
+    ...howLines,
   ];
 
   if (codexNotice) {
@@ -978,8 +1009,11 @@ function buildPrBody({ peer, peerHeadSha, candidateCommits, outcome, verificatio
     '### Candidate Peer Commits',
     formatCommitMarkdownList(candidateCommits, peer.peerRepo),
     '',
-    '### Local Verification',
-    verifyLines,
+    '## Testing',
+    verifyLines || '- ⏭️ No local JS/TS build or lint checks needed for cursor-only update.',
+    '',
+    '## Not Tested',
+    ...notTestedLines,
   );
 
   if (failureDetails) {
@@ -1015,7 +1049,7 @@ export async function main() {
   ensureGitIdentity();
 
   const baseRef = runCmd('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { secrets }).stdout.trim();
-  const baseSha = runCmd('git', ['rev-parse', 'HEAD'], { secrets }).stdout.trim();
+  let baseSha = runCmd('git', ['rev-parse', 'HEAD'], { secrets }).stdout.trim();
   const prBaseBranch = baseRef && baseRef !== 'HEAD' ? baseRef : 'main';
 
   const selectedPeers = config.peers.filter((peer) => {
@@ -1211,9 +1245,85 @@ export async function main() {
 
       if (outcome.status === 'NOT_APPLICABLE' && !hasRelevantSourceChanges) {
         console.log(`${peer.peerRepo}@${shortSha}: NOT_APPLICABLE — ${outcome.message}`);
-        appendStepSummary(
-          `- **${peer.peerRepo}** (\`${shortSha}\`): \`NOT_APPLICABLE\` — ${outcome.message || 'No applicable changes.'}`,
+        // Persist reviewed peer SHA so subsequent scheduled runs do not re-spend AI tokens on the same commits.
+        resetWorkingTree(baseRef, baseSha, secrets);
+        const updatedCursorConfig = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+        const cursorPeerEntry = updatedCursorConfig.peers.find(
+          (entry) => entry.peerRepo.toLowerCase() === peer.peerRepo.toLowerCase(),
         );
+        if (cursorPeerEntry) {
+          cursorPeerEntry.lastReviewedPeerSha = peerHeadSha;
+          cursorPeerEntry.recordedAt = new Date().toISOString();
+          fs.writeFileSync(configPath, `${JSON.stringify(updatedCursorConfig, null, 2)}\n`, 'utf8');
+        }
+
+        const pushRemote = ghPat
+          ? `https://x-access-token:${ghPat}@github.com/${ghRepo}.git`
+          : 'origin';
+        const cursorCommitMsg = [
+          `chore(sync): mark ${peer.peerRepo}@${shortSha} reviewed (not applicable) [skip ci]`,
+          '',
+          `Sibling-Backport-Source: ${peer.peerRepo}@${peerHeadSha}`,
+        ].join('\n');
+
+        runCmd('git', ['add', configPath], { secrets });
+        runCmd('git', ['commit', '-m', cursorCommitMsg], { secrets });
+
+        const directPush = runCmd('git', ['push', pushRemote, `HEAD:refs/heads/${prBaseBranch}`], {
+          allowFailure: true,
+          secrets,
+        });
+
+        if (directPush.ok) {
+          baseSha = runCmd('git', ['rev-parse', 'HEAD'], { secrets }).stdout.trim();
+          appendStepSummary(
+            `- **${peer.peerRepo}** (\`${shortSha}\`): \`NOT_APPLICABLE\` — cursor persisted to \`${prBaseBranch}\` (${outcome.message || 'No applicable changes.'}).`,
+          );
+        } else {
+          const cursorBranch = `sync/reviewed-${peerSlug}-${shortSha}`;
+          runCmd('git', ['checkout', '-B', cursorBranch], { secrets });
+          runCmd('git', ['push', '--force', pushRemote, `HEAD:refs/heads/${cursorBranch}`], {
+            secrets,
+          });
+          const cursorPrTitle = `chore(sync): mark ${peer.peerRepo}@${shortSha} reviewed (not applicable)`;
+          const cursorPrBody = buildPrBody({
+            peer,
+            peerHeadSha,
+            candidateCommits,
+            outcome,
+            verification: { passed: true, results: [] },
+            codexRes,
+          });
+          const cursorPrArgs = [
+            'pr',
+            'create',
+            '--repo',
+            ghRepo,
+            '--base',
+            prBaseBranch,
+            '--head',
+            cursorBranch,
+            '--title',
+            cursorPrTitle,
+            '--body',
+            cursorPrBody,
+            '--label',
+            'sibling-backport',
+            '--label',
+            'automated',
+          ];
+          let cursorPrRes = runCmd('gh', cursorPrArgs, { allowFailure: true, secrets });
+          if (!cursorPrRes.ok) {
+            const fallbackArgs = cursorPrArgs.filter(
+              (arg, idx) => arg !== '--label' && cursorPrArgs[idx - 1] !== '--label',
+            );
+            cursorPrRes = runCmd('gh', fallbackArgs, { secrets });
+          }
+          const cursorPrUrl = cursorPrRes.stdout.trim();
+          appendStepSummary(
+            `- **${peer.peerRepo}** (\`${shortSha}\`): \`NOT_APPLICABLE\` — opened cursor PR ${cursorPrUrl} (${outcome.message || 'No applicable changes.'}).`,
+          );
+        }
         continue;
       }
 
