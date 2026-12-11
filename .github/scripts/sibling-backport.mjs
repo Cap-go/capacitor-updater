@@ -2055,6 +2055,29 @@ export async function main() {
           });
           continue;
         }
+        if (!rawCompleteHistory) {
+          const truncatedMerges = commits.filter((c) => c.sideHistoryTruncated).length;
+          const reason =
+            truncatedMerges > 0
+              ? `incomplete history coverage (${truncatedMerges} merge commit(s) had truncated side-branch history after unshallow attempt; mode=${mode})`
+              : `incomplete history coverage (mode=${mode})`;
+          console.warn(
+            `${peer.peerRepo}@${shortSha}: ${reason}; 0 safe candidate commits admitted and sync cursor preserved.`,
+          );
+          appendStepSummary(
+            `- **${peer.peerRepo}** (\`${shortSha}\`): ⚠️ ${reason} — 0 safe candidate commits admitted; sync cursor preserved (0 AI tokens).`,
+          );
+          continue;
+        }
+        if (hasAmbiguousMixedMerge) {
+          console.warn(
+            `${peer.peerRepo}@${shortSha}: [DRY RUN] ${filterDiagnostics.ambiguousMixedMerges.length} ambiguous mixed-merge file overlap(s) require manual review; sync cursor preserved.`,
+          );
+          appendStepSummary(
+            `- **${peer.peerRepo}** (\`${shortSha}\`): ⚠️ [DRY RUN] ${filterDiagnostics.ambiguousMixedMerges.length} ambiguous mixed-merge file overlap(s) require manual review; sync cursor preserved.`,
+          );
+          continue;
+        }
         console.log(
           `${peer.peerRepo}@${shortSha}: 0 relevant source commits (${commits.length} total scanned via ${mode}, 0 AI tokens).`,
         );
