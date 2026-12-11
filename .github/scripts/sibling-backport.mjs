@@ -726,7 +726,50 @@ function findDuplicateOpenPr(ghRepo, peerHeadSha, branchName, secrets) {
   }
 }
 
-function collectPeerCommits(peerDir, peer, peerBranch, secrets) {
+export function buildGitAuthArgs(ghPat) {
+  if (!ghPat) {
+    return { args: [], extraSecrets: [] };
+  }
+  const basic = Buffer.from(`x-access-token:${ghPat}`, 'utf8').toString('base64');
+  return {
+    args: ['-c', `http.https://github.com/.extraheader=AUTHORIZATION: basic ${basic}`],
+    extraSecrets: [basic],
+  };
+}
+
+export function scrubRepoGitCredentials(repoDir, secrets = []) {
+  runCmd('git', ['-C', repoDir, 'config', '--unset-all', 'http.https://github.com/.extraheader'], {
+    allowFailure: true,
+    secrets,
+  });
+  runCmd('git', ['-C', repoDir, 'config', '--unset-all', 'http.extraheader'], {
+    allowFailure: true,
+    secrets,
+  });
+  const urlRes = runCmd('git', ['-C', repoDir, 'config', '--get', 'remote.origin.url'], {
+    allowFailure: true,
+    secrets,
+  });
+  if (urlRes.ok && urlRes.stdout.trim()) {
+    const cleaned = urlRes.stdout.trim().replace(/^(https?:\/\/)[^@\s/]+@/i, '$1');
+    if (cleaned !== urlRes.stdout.trim()) {
+      runCmd('git', ['-C', repoDir, 'remote', 'set-url', 'origin', cleaned], {
+        allowFailure: true,
+        secrets,
+      });
+    }
+  }
+}
+
+export function buildCursorCommitMessage(peerRepo, peerHeadSha, { skipCi }) {
+  const shortSha = peerHeadSha.slice(0, 7);
+  const subject = skipCi
+    ? `chore(sync): mark ${peerRepo}@${shortSha} reviewed (not applicable) [skip ci]`
+    : `chore(sync): mark ${peerRepo}@${shortSha} reviewed (not applicable)`;
+  return [subject, '', `Sibling-Backport-Source: ${peerRepo}@${peerHeadSha}`].join('\n');
+}
+
+function collectPeerCommits(peerDir, peer, peerBranch, gitAuthArgs, secrets) {
   const lastSha = typeof peer.lastReviewedPeerSha === 'string' ? peer.lastReviewedPeerSha.trim() : '';
   let rangeBase = null;
 
@@ -737,7 +780,7 @@ function collectPeerCommits(peerDir, peer, peerBranch, secrets) {
     }).ok;
 
     if (!hasCommit) {
-      runCmd('git', ['-C', peerDir, 'fetch', '--deepen=200', 'origin', peerBranch], {
+      runCmd('git', [...gitAuthArgs, '-C', peerDir, 'fetch', '--deepen=200', 'origin', peerBranch], {
         allowFailure: true,
         secrets,
       });
@@ -748,7 +791,7 @@ function collectPeerCommits(peerDir, peer, peerBranch, secrets) {
     }
 
     if (!hasCommit) {
-      runCmd('git', ['-C', peerDir, 'fetch', '--unshallow', 'origin', peerBranch], {
+      runCmd('git', [...gitAuthArgs, '-C', peerDir, 'fetch', '--unshallow', 'origin', peerBranch], {
         allowFailure: true,
         secrets,
       });
@@ -1130,9 +1173,11 @@ export async function main() {
   const dryRun = String(process.env.DRY_RUN || 'false').toLowerCase() === 'true';
   const peerFilter = (process.env.PEER_FILTER || '').trim().toLowerCase();
   const model = (process.env.BACKPORT_MODEL || DEFAULT_MODEL).trim() || DEFAULT_MODEL;
-  const secrets = [ghPat, openaiApiKey].filter(Boolean);
+  const { args: gitAuthArgs, extraSecrets } = buildGitAuthArgs(ghPat);
+  const secrets = [ghPat, openaiApiKey, ...extraSecrets].filter(Boolean);
 
   ensureGitIdentity();
+  scrubRepoGitCredentials(process.cwd(), secrets);
 
   const baseRef = runCmd('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { secrets }).stdout.trim();
   let baseSha = runCmd('git', ['rev-parse', 'HEAD'], { secrets }).stdout.trim();
@@ -1170,13 +1215,11 @@ export async function main() {
     try {
       console.log(`\n=== Checking peer ${peer.peerRepo} (${peerBranch}) ===`);
 
-      const cloneUrl = ghPat
-        ? `https://x-access-token:${ghPat}@github.com/${peer.peerRepo}.git`
-        : `https://github.com/${peer.peerRepo}.git`;
+      const cloneUrl = `https://github.com/${peer.peerRepo}.git`;
 
       runCmd(
         'git',
-        ['clone', '--depth', '50', '--branch', peerBranch, '--single-branch', cloneUrl, peerDir],
+        [...gitAuthArgs, 'clone', '--depth', '50', '--branch', peerBranch, '--single-branch', cloneUrl, peerDir],
         { secrets },
       );
 
@@ -1194,7 +1237,7 @@ export async function main() {
         continue;
       }
 
-      const { commits, rangeBase, mode } = collectPeerCommits(peerDir, peer, peerBranch, secrets);
+      const { commits, rangeBase, mode } = collectPeerCommits(peerDir, peer, peerBranch, gitAuthArgs, secrets);
       const candidateCommits = filterCandidateCommits(commits, config.selfRepo);
 
       if (candidateCommits.length === 0) {
@@ -1282,6 +1325,10 @@ export async function main() {
         ? fs.readFileSync('package.json', 'utf8')
         : null;
 
+      // Scrub any persisted Git credentials from both checkouts before invoking Codex.
+      scrubRepoGitCredentials(peerDir, secrets);
+      scrubRepoGitCredentials(process.cwd(), secrets);
+
       const { bin: codexBin, bunBinDir } = resolveCodexBinary();
       const codexEnv = buildCodexEnv(process.env, openaiApiKey, bunBinDir);
 
@@ -1326,22 +1373,22 @@ export async function main() {
           fs.writeFileSync(configPath, `${JSON.stringify(updatedCursorConfig, null, 2)}\n`, 'utf8');
         }
 
-        const pushRemote = ghPat
-          ? `https://x-access-token:${ghPat}@github.com/${ghRepo}.git`
-          : 'origin';
-        const cursorCommitMsg = [
-          `chore(sync): mark ${peer.peerRepo}@${shortSha} reviewed (not applicable) [skip ci]`,
-          '',
-          `Sibling-Backport-Source: ${peer.peerRepo}@${peerHeadSha}`,
-        ].join('\n');
+        const pushRemote = `https://github.com/${ghRepo}.git`;
+        const cursorCommitMsg = buildCursorCommitMessage(peer.peerRepo, peerHeadSha, {
+          skipCi: true,
+        });
 
         runCmd('git', ['add', configPath], { secrets });
         runCmd('git', ['commit', '-m', cursorCommitMsg], { secrets });
 
-        const directPush = runCmd('git', ['push', pushRemote, `HEAD:refs/heads/${prBaseBranch}`], {
-          allowFailure: true,
-          secrets,
-        });
+        const directPush = runCmd(
+          'git',
+          [...gitAuthArgs, 'push', pushRemote, `HEAD:refs/heads/${prBaseBranch}`],
+          {
+            allowFailure: true,
+            secrets,
+          },
+        );
 
         if (directPush.ok) {
           baseSha = runCmd('git', ['rev-parse', 'HEAD'], { secrets }).stdout.trim();
@@ -1349,11 +1396,18 @@ export async function main() {
             `- **${peer.peerRepo}** (\`${shortSha}\`): \`NOT_APPLICABLE\` — cursor persisted to \`${prBaseBranch}\` (${outcome.message || 'No applicable changes.'}).`,
           );
         } else {
+          // Drop [skip ci] on fallback PR commits so required PR checks run and do not stay pending.
+          const prCursorCommitMsg = buildCursorCommitMessage(peer.peerRepo, peerHeadSha, {
+            skipCi: false,
+          });
           const cursorBranch = `sync/reviewed-${peerSlug}-${shortSha}`;
           runCmd('git', ['checkout', '-B', cursorBranch], { secrets });
-          runCmd('git', ['push', '--force', pushRemote, `HEAD:refs/heads/${cursorBranch}`], {
-            secrets,
-          });
+          runCmd('git', ['commit', '--amend', '-m', prCursorCommitMsg], { secrets });
+          runCmd(
+            'git',
+            [...gitAuthArgs, 'push', '--force', pushRemote, `HEAD:refs/heads/${cursorBranch}`],
+            { secrets },
+          );
           const cursorPrTitle = `chore(sync): mark ${peer.peerRepo}@${shortSha} reviewed (not applicable)`;
           const cursorPrBody = buildPrBody({
             peer,
@@ -1454,12 +1508,12 @@ export async function main() {
 
       runCmd('git', ['commit', '-m', commitMessage], { secrets });
 
-      const pushRemote = ghPat
-        ? `https://x-access-token:${ghPat}@github.com/${ghRepo}.git`
-        : 'origin';
-      runCmd('git', ['push', '--force', pushRemote, `HEAD:refs/heads/${branchName}`], {
-        secrets,
-      });
+      const pushRemote = `https://github.com/${ghRepo}.git`;
+      runCmd(
+        'git',
+        [...gitAuthArgs, 'push', '--force', pushRemote, `HEAD:refs/heads/${branchName}`],
+        { secrets },
+      );
 
       const prTitle = `chore(sync): backport changes from ${peer.peerRepo}@${shortSha}`;
       const prBody = buildPrBody({
