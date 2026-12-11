@@ -434,6 +434,7 @@ describe('auxiliary pure helpers', () => {
     expect(parsed).toHaveLength(2);
     expect(parsed[0]).toEqual({
       sha: '1234567890abcdef1234567890abcdef12345678',
+      parents: [],
       subject: 'fix(ios): guard nil',
       body: 'Line 1\n\nSibling-Backport-Source: Cap-go/foo@9999999',
       files: ['ios/Sources/Plugin.swift', 'README.md'],
@@ -959,6 +960,121 @@ describe('protected path & merge commit git regressions', () => {
       const fallbackResult = collectPeerCommits(tmpRepo, { lastReviewedPeerSha: '' }, 'main');
       expect(fallbackResult.completeHistory).toBe(false);
       expect(baseSha).toBeTruthy();
+    } finally {
+      fs.rmSync(tmpRepo, { recursive: true, force: true });
+    }
+  });
+
+  test('preserves Sibling-Backport-Source provenance across merge-committed backport PRs and mixed merges', () => {
+    const { tmpRepo, git } = initTempGitRepo('sibling-backport-merge-prov-');
+    try {
+      const selfRepo = 'Cap-go/capacitor-updater';
+
+      fs.mkdirSync(path.join(tmpRepo, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'index.ts'), 'export const v = 1;\n');
+      git('add', '.');
+      git('commit', '-m', 'init');
+      const baseSha = git('rev-parse', 'HEAD');
+
+      // 1. Pure generated backport PR merged with a GitHub-style merge commit
+      git('checkout', '-b', 'sync/backport-capacitor-updater-1111111');
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'index.ts'), 'export const v = 2;\n');
+      git('add', '.');
+      git(
+        'commit',
+        '-m',
+        'chore(sync): backport changes from Cap-go/capacitor-updater (1111111)',
+        '-m',
+        'Sibling-Backport-Source: Cap-go/capacitor-updater@1111111222222233333334444444555555566666',
+      );
+      git('checkout', 'main');
+      git(
+        'merge',
+        '--no-ff',
+        'sync/backport-capacitor-updater-1111111',
+        '-m',
+        'Merge pull request #1 from Cap-go/sync/backport-capacitor-updater-1111111',
+        '-m',
+        'chore(sync): backport changes from Cap-go/capacitor-updater (1111111)',
+      );
+      const afterBackportMergeSha = git('rev-parse', 'HEAD');
+
+      const backportScan = collectPeerCommits(
+        tmpRepo,
+        { lastReviewedPeerSha: baseSha },
+        'main',
+      );
+      expect(backportScan.commits).toHaveLength(1);
+      expect(backportScan.commits[0].parents).toHaveLength(2);
+      expect(backportScan.commits[0].mergedCommits).toHaveLength(1);
+      expect(filterCandidateCommits(backportScan.commits, selfRepo)).toEqual([]);
+
+      // 2. Backport PR with an extra human lint fixup commit merged with a merge commit
+      git('checkout', '-b', 'sync/backport-capacitor-updater-2222222');
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'index.ts'), 'export const v = 3;\n');
+      git('add', '.');
+      git(
+        'commit',
+        '-m',
+        'chore(sync): backport changes from Cap-go/capacitor-updater (2222222)',
+        '-m',
+        'Sibling-Backport-Source: Cap-go/capacitor-updater@2222222333333344444445555555666666677777',
+      );
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'index.ts'), 'export const v = 3; // formatted\n');
+      git('add', '.');
+      git('commit', '-m', 'style: format backport');
+      git('checkout', 'main');
+      git(
+        'merge',
+        '--no-ff',
+        'sync/backport-capacitor-updater-2222222',
+        '-m',
+        'Merge pull request #2 from Cap-go/sync/backport-capacitor-updater-2222222',
+        '-m',
+        'chore(sync): backport changes from Cap-go/capacitor-updater (2222222)',
+      );
+      const afterFixupBackportMergeSha = git('rev-parse', 'HEAD');
+
+      const fixupScan = collectPeerCommits(
+        tmpRepo,
+        { lastReviewedPeerSha: afterBackportMergeSha },
+        'main',
+      );
+      expect(filterCandidateCommits(fixupScan.commits, selfRepo)).toEqual([]);
+
+      // 3. Mixed long-lived branch merge containing 1 backport from selfRepo + 1 genuine fix
+      git('checkout', '-b', 'develop');
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'index.ts'), 'export const v = 4;\n');
+      git('add', '.');
+      git(
+        'commit',
+        '-m',
+        'chore(sync): backport changes from Cap-go/capacitor-updater (3333333)',
+        '-m',
+        'Sibling-Backport-Source: Cap-go/capacitor-updater@3333333444444455555556666666777777788888',
+      );
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'new-fix.ts'), 'export const fixed = true;\n');
+      git('add', '.');
+      git('commit', '-m', 'fix: handle timeout edge case');
+      const genuineFixSha = git('rev-parse', 'HEAD');
+      git('checkout', 'main');
+      git('merge', '--no-ff', 'develop', '-m', "Merge branch 'develop' into main");
+
+      const mixedScan = collectPeerCommits(
+        tmpRepo,
+        { lastReviewedPeerSha: afterFixupBackportMergeSha },
+        'main',
+      );
+      const mixedCandidates = filterCandidateCommits(mixedScan.commits, selfRepo);
+      expect(mixedCandidates.map((c) => c.sha)).toEqual([genuineFixSha]);
+      const mixedDiff = collectRelevantDiff(
+        tmpRepo,
+        afterFixupBackportMergeSha,
+        git('rev-parse', 'HEAD'),
+        mixedCandidates,
+      );
+      expect(mixedDiff).toContain('export const fixed = true;');
+      expect(mixedDiff).not.toContain('export const v = 4;');
     } finally {
       fs.rmSync(tmpRepo, { recursive: true, force: true });
     }

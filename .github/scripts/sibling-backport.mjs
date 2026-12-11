@@ -144,9 +144,48 @@ export function isRelevantSourcePath(filePath) {
   return false;
 }
 
+function hasPingPongProvenance(commit, pingPongRe) {
+  if (!pingPongRe || !commit || typeof commit !== 'object') {
+    return false;
+  }
+  const subject = typeof commit.subject === 'string' ? commit.subject.trim() : '';
+  const body = typeof commit.body === 'string' ? commit.body : '';
+  return pingPongRe.test(subject) || pingPongRe.test(body);
+}
+
+function isHousekeepingSubject(subject) {
+  const trimmed = typeof subject === 'string' ? subject.trim() : '';
+  return HOUSEKEEPING_SUBJECT_PATTERNS.some((pattern) => pattern.test(trimmed));
+}
+
+function isSyncMergeCommit(commit) {
+  if (!commit || typeof commit !== 'object') {
+    return false;
+  }
+  const subject = typeof commit.subject === 'string' ? commit.subject.trim() : '';
+  const body = typeof commit.body === 'string' ? commit.body : '';
+  const isMerge =
+    (Array.isArray(commit.parents) && commit.parents.length > 1) || /^Merge\b/i.test(subject);
+  if (!isMerge) {
+    return false;
+  }
+  if (/\bMerge pull request #\d+ from [^/\s]+\/sync\/(?:backport|reviewed)-/i.test(subject)) {
+    return true;
+  }
+  if (/\bMerge branch ['"]?sync\/(?:backport|reviewed)-/i.test(subject)) {
+    return true;
+  }
+  const firstBodyLine = body
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0);
+  return Boolean(firstBodyLine && /^chore\(sync\):/i.test(firstBodyLine));
+}
+
 /**
  * Filters peer commits down to genuine backport candidates, preventing
- * A -> B -> A ping-pong loops, housekeeping churn, and non-source changes.
+ * A -> B -> A ping-pong loops (including merge-committed backport PRs),
+ * housekeeping churn, and non-source changes.
  */
 export function filterCandidateCommits(commits, selfRepo) {
   if (!Array.isArray(commits)) {
@@ -158,25 +197,72 @@ export function filterCandidateCommits(commits, selfRepo) {
       ? new RegExp(`Sibling-Backport-Source:\\s*${escapeRegExp(selfRepo.trim())}@`, 'i')
       : null;
 
-  return commits.filter((commit) => {
+  const accepted = [];
+  const seenShas = new Set();
+
+  const pushUnique = (candidate) => {
+    const key = typeof candidate?.sha === 'string' && candidate.sha ? candidate.sha : null;
+    if (key && seenShas.has(key)) {
+      return;
+    }
+    if (key) {
+      seenShas.add(key);
+    }
+    accepted.push(candidate);
+  };
+
+  for (const commit of commits) {
     if (!commit || typeof commit !== 'object') {
-      return false;
+      continue;
     }
 
     const subject = typeof commit.subject === 'string' ? commit.subject.trim() : '';
-    const body = typeof commit.body === 'string' ? commit.body : '';
     const files = Array.isArray(commit.files) ? commit.files : [];
 
-    if (pingPongRe && (pingPongRe.test(subject) || pingPongRe.test(body))) {
-      return false;
+    if (hasPingPongProvenance(commit, pingPongRe)) {
+      continue;
     }
 
-    if (HOUSEKEEPING_SUBJECT_PATTERNS.some((pattern) => pattern.test(subject))) {
-      return false;
+    if (isHousekeepingSubject(subject)) {
+      continue;
     }
 
-    return files.some((file) => isRelevantSourcePath(file));
-  });
+    const mergedCommits = Array.isArray(commit.mergedCommits) ? commit.mergedCommits : [];
+    if (mergedCommits.length > 0) {
+      const hasAnyPingPong = mergedCommits.some((mc) => hasPingPongProvenance(mc, pingPongRe));
+      const allMergedArePingPongOrHousekeeping = mergedCommits.every(
+        (mc) => hasPingPongProvenance(mc, pingPongRe) || isHousekeepingSubject(mc?.subject),
+      );
+      const allMergedAreHousekeeping = mergedCommits.every((mc) =>
+        isHousekeepingSubject(mc?.subject),
+      );
+
+      if (hasAnyPingPong) {
+        if (allMergedArePingPongOrHousekeeping || isSyncMergeCommit(commit)) {
+          continue;
+        }
+        // Mixed merge (e.g., a long-lived branch containing both a backport from selfRepo
+        // and unrelated fixes): expand only the non-backport merged commits so origin
+        // patches never bounce back while genuine fixes are still considered.
+        for (const subCandidate of filterCandidateCommits(mergedCommits, selfRepo)) {
+          pushUnique(subCandidate);
+        }
+        continue;
+      }
+
+      if (allMergedAreHousekeeping && isSyncMergeCommit(commit)) {
+        continue;
+      }
+    } else if (isSyncMergeCommit(commit)) {
+      continue;
+    }
+
+    if (files.some((file) => isRelevantSourcePath(file))) {
+      pushUnique(commit);
+    }
+  }
+
+  return accepted;
 }
 
 const SENTINEL_STATUSES = ['NOT_APPLICABLE', 'NEEDS_MANUAL', 'PORTED'];
@@ -420,7 +506,8 @@ export function buildBackportPrompt({ config, peer, candidateCommits, diffText, 
 }
 
 /**
- * Parses `git log --name-only --format=%x1e%H%x1f%s%x1f%b%x1d` output.
+ * Parses `git log --name-only --format=%x1e%H%x1c%P%x1f%s%x1f%b%x1d`
+ * (or legacy `%x1e%H%x1f%s%x1f%b%x1d`) output.
  */
 export function parseGitLog(rawLog) {
   if (typeof rawLog !== 'string' || !rawLog.trim()) {
@@ -433,7 +520,9 @@ export function parseGitLog(rawLog) {
     .map((entry) => {
       const [metaPart = '', filesPart = ''] = entry.split('\x1d');
       const cleanMeta = metaPart.replace(/^\0+|\0+$/g, '');
-      const [sha = '', subject = '', ...bodyParts] = cleanMeta.split('\x1f');
+      const [shaPart = '', subject = '', ...bodyParts] = cleanMeta.split('\x1f');
+      const [sha = '', parentsRaw = ''] = shaPart.split('\x1c');
+      const parents = parentsRaw.trim() ? parentsRaw.trim().split(/\s+/).filter(Boolean) : [];
       const body = bodyParts.join('\x1f').trim();
       const rawFiles = filesPart.includes('\0')
         ? filesPart.replace(/^\0?\r?\n/, '').split('\0')
@@ -441,6 +530,7 @@ export function parseGitLog(rawLog) {
       const files = [...new Set(rawFiles.filter((file) => file.length > 0))];
       return {
         sha: sha.trim(),
+        parents,
         subject: subject.trim(),
         body,
         files,
@@ -979,7 +1069,7 @@ export function collectPeerCommits(peerDir, peer, peerBranch, gitAuthArgs = [], 
     '--first-parent',
     '--reverse',
     '--name-only',
-    '--format=%x1e%H%x1f%s%x1f%b%x1d',
+    '--format=%x1e%H%x1c%P%x1f%s%x1f%b%x1d',
   ];
   let mode = 'range';
 
@@ -994,8 +1084,35 @@ export function collectPeerCommits(peerDir, peer, peerBranch, gitAuthArgs = [], 
   }
 
   const logRes = runCmd('git', logArgs, { secrets });
+  const commits = parseGitLog(logRes.stdout).map((commit) => {
+    if (commit.parents.length <= 1) {
+      return commit;
+    }
+    const mergedLogRes = runCmd(
+      'git',
+      [
+        '-C',
+        peerDir,
+        'log',
+        '-z',
+        '--no-merges',
+        '--reverse',
+        '--name-only',
+        '--format=%x1e%H%x1c%P%x1f%s%x1f%b%x1d',
+        `${commit.parents[0]}..${commit.sha}`,
+      ],
+      { allowFailure: true, secrets },
+    );
+    const mergedCommits =
+      mergedLogRes.ok && mergedLogRes.stdout ? parseGitLog(mergedLogRes.stdout) : [];
+    return {
+      ...commit,
+      mergedCommits,
+    };
+  });
+
   return {
-    commits: parseGitLog(logRes.stdout),
+    commits,
     rangeBase,
     mode,
     completeHistory: Boolean(rangeBase),
