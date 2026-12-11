@@ -1,6 +1,8 @@
-# Capacitor updater
+# Capacitor Updater Plugin: Live Updates (OTA) for Capacitor Apps
 
 Ship live updates to your Capacitor app: push JavaScript, HTML and CSS fixes to users right away without waiting for store review, with Capgo Cloud or your own server.
+
+`@capgo/capacitor-updater` is a Capacitor plugin for iOS and Android that delivers over-the-air (OTA) live updates, usable in Ionic and plain Capacitor apps.
 
 This plugin is the live update layer of [Capgo](https://capgo.app/), the AI-ready platform to build, ship, and maintain Capacitor apps: Capacitor skills and MCP servers for AI coding agents (Claude Code, Codex, Cursor, Copilot, Gemini CLI), [maintained Capacitor plugins](https://capgo.app/plugins/), [cloud native iOS/Android builds](https://capgo.app/native-build/) with App Store and Google Play publishing, live updates with channels and rollback, and release monitoring.
 
@@ -9,7 +11,7 @@ This plugin is the live update layer of [Capgo](https://capgo.app/), the AI-read
 <div align="center">
   <p><b>Capgo</b>: the AI-ready platform to build, ship, and maintain Capacitor apps. Ship live updates to your users instantly, without waiting for app store review.</p>
   <h2><a href="https://capgo.app/register/?ref=plugin_updater_v7">➡️ Get started for free</a></h2>
-  <p>14-day unlimited free trial. No credit card required</p>
+  <p>14-day free trial. No credit card required</p>
   <p><a href="https://capgo.app/consulting/?ref=plugin_updater_v7">Missing a feature? We'll build the plugin for you 💪</a></p>
 </div>
 
@@ -55,7 +57,7 @@ Capgo provides skills and a hosted MCP server so AI coding agents can set up and
 - **Platforms**: iOS and Android. Web is a stub for development.
 
 [![Discord](https://badgen.net/badge/icon/discord?icon=discord&label)](https://discord.com/invite/VnYRvBfgA6)
-<a href="https://discord.com/invite/VnYRvBfgA6"><img src="https://img.shields.io/discord/912707985829163099?color=%237289DA&label=Discord" alt="Discord">
+<a href="https://discord.com/invite/VnYRvBfgA6"><img src="https://img.shields.io/discord/912707985829163099?color=%237289DA&label=Discord" alt="Discord"></a>
 [![npm](https://img.shields.io/npm/dm/@capgo/capacitor-updater)](https://www.npmjs.com/package/@capgo/capacitor-updater)
 [![GitHub latest commit](https://badgen.net/github/last-commit/Cap-go/capacitor-updater/main)](https://GitHub.com/Cap-go/capacitor-updater/commit/)
 [![https://good-labs.github.io/greater-good-affirmation/assets/images/badge.svg](https://good-labs.github.io/greater-good-affirmation/assets/images/badge.svg)](https://good-labs.github.io/greater-good-affirmation)
@@ -111,94 +113,15 @@ You have 3 ways possible :
 - Use manual methods to zip, upload, download, from JS to do it when you want.
 
 ## Documentation
-The most complete [documentation here](https://capgo.app/docs/).
+
+Read the full [Capacitor Updater plugin documentation](https://capgo.app/docs/plugins/updater/) on the Capgo docs.
 
 ## Community
 Join the [discord](https://discord.gg/VnYRvBfgA6) to get help.
 
-## Migration to v9
+<a id="compatibility"></a>
 
-This version requires Capacitor 9.0.0 or later within major version 9, including the iOS listener override fix.
-Both CocoaPods and Swift Package Manager integrations require iOS 16 or later.
-
-This major version follows Capacitor major version 9. It removes every API deprecated in v8 and turns on stricter defaults.
-
-First follow the migration guide of Capacitor:
-
-[https://capacitorjs.com/docs/next/updating/9-0](https://capacitorjs.com/docs/next/updating/9-0)
-
-### Removed APIs
-
-- **Per-event listeners**: `addListener('download', ...)`, `addListener('appReady', ...)`, and every other per-event listener were removed. The plugin now emits only `updaterEvent`. Listen to it and switch on `event.type`; `event.data` is the payload the old listener received:
-
-  ```typescript
-  // Before (v8)
-  CapacitorUpdater.addListener('download', (info) => console.log(info.percent));
-  CapacitorUpdater.addListener('appReady', (info) => console.log(info.status));
-
-  // After (v9)
-  CapacitorUpdater.addListener('updaterEvent', (event) => {
-    switch (event.type) {
-      case 'download':
-        console.log(event.data.percent);
-        break;
-      case 'appReady':
-        console.log(event.data.status);
-        break;
-    }
-  });
-  ```
-
-  Native code no longer sends the per-event names, so a listener registered with an old name never fires.
-- **`majorAvailable` event and `MajorAvailableEvent` type**: use the `breakingAvailable` type of `updaterEvent` and `BreakingAvailableEvent`.
-- **`LatestVersion.major`**: use `LatestVersion.breaking`.
-- **`directUpdate` config**: use the `autoUpdate` string modes. The plugin ignores `directUpdate` and logs an error at startup when it is still set.
-
-  | v8 config | v9 config |
-  | --- | --- |
-  | `autoUpdate: true, directUpdate: false` | `autoUpdate: true` (or `"atBackground"`) |
-  | `autoUpdate: true, directUpdate: true` | `autoUpdate: "always"` |
-  | `autoUpdate: true, directUpdate: "always"` | `autoUpdate: "always"` |
-  | `autoUpdate: true, directUpdate: "atInstall"` | `autoUpdate: "atInstall"` |
-  | `autoUpdate: true, directUpdate: "onLaunch"` | `autoUpdate: "onLaunch"` |
-- **Base64 encrypted checksums**: the native code only accepts the hex checksum format that the Capgo CLI has produced since plugin versions 5.30.0, 6.30.0 and 7.30.0. Re-upload bundles made with an older CLI. The CRC32 checksum labels were removed too: SHA-256 is the only supported checksum.
-- **Encrypted checksums that sign only the decrypted bundle**: for encrypted bundles and encrypted delta files, v9 checks the downloaded encrypted bytes against the signed checksum before it decrypts anything. The checksum must sign the SHA-256 of the bundle (or file) followed by the SHA-256 of the encrypted bytes. The Capgo CLI produces this format when it detects `@capgo/capacitor-updater` 9 in the project: upload encrypted bundles with `npx @capgo/cli@latest`, and re-upload encrypted bundles made with an older CLI. Unencrypted bundles are not affected.
-
-  This format only works on v9. A v8 app that receives an encrypted bundle signed this way fails its checksum check, deletes the download, and stays on its current bundle until the native app is upgraded to v9. If v8 apps are still in the field, make sure they never receive these bundles. For example, keep them on a channel that only serves bundles uploaded for v8.
-- **Android `CapgoUpdater.autoReset()`** without arguments: call `autoReset(currentNativeBuildVersion)`.
-
-### New defaults
-
-| Option | v8 default | v9 default | Keep the v8 behavior |
-| --- | --- | --- | --- |
-| `builtinMinimum` | `false` | `true` | `builtinMinimum: false` if you version web bundles independently of the native app |
-| `persistCustomId` | `false` | `true` | `persistCustomId: false` to keep the custom ID for the current session only |
-
-`httpsOnly` stays `true` (the default since 8.54.0).
-
-## Migration to v8
-
-This major version is here to follow Capacitor major version 8
-
-First follow the migration guide of Capacitor:
-
-[https://capacitorjs.com/docs/updating/8-0](https://capacitorjs.com/docs/updating/8-0/)
-
-## Migration to v7.34
-
-- **Channel storage change**: `setChannel()` now stores channel assignments locally on the device instead of in the cloud. This provides better offline support and reduces backend load.
-  - Channel assignments persist between app restarts
-  - Use `unsetChannel()` to clear the local assignment and revert to `defaultChannel`
-  - Old devices (< v7.34.0) use now a KV storage to prevent overload the primary DB of Capgo
-- **New event**: Listen to the `channelPrivate` event to handle cases where a user tries to assign themselves to a private channel (one that doesn't allow self-assignment). See example in the `setChannel()` documentation above.
-
-## Migration to v7
-
-The minimum iOS version is now **15.0** to match Capacitor 7/8 requirements.
-
-The plugin has no third-party iOS dependencies besides Capacitor: ZIP extraction uses a built-in reader on top of Apple's native `Compression` framework, and networking uses `URLSession`.
-
-## Compatibility
+## Capacitor version compatibility
 
 | Plugin version | Capacitor compatibility | Maintained        |
 | -------------- | ----------------------- | ----------------- |
@@ -242,7 +165,9 @@ Add the `NSPrivacyAccessedAPICategoryUserDefaults` dictionary key to your [Priva
 
 We recommend to declare [`CA92.1`](https://developer.apple.com/documentation/bundleresources/privacy_manifest_files/describing_use_of_required_reason_api#4278401) as the reason for accessing the [`UserDefaults`](https://developer.apple.com/documentation/foundation/userdefaults) API.
 
-## Installation
+<a id="installation"></a>
+
+## Install the Capacitor Updater plugin
 
 You can use our AI-Assisted Setup to install the plugin. Add the Capgo skills to your AI tool using the following command:
 
@@ -642,7 +567,91 @@ export default config;
 
 </docgen-config>
 
-## API
+## Migration to v9
+
+This version requires Capacitor 9.0.0 or later within major version 9, including the iOS listener override fix.
+Both CocoaPods and Swift Package Manager integrations require iOS 16 or later.
+
+This major version follows Capacitor major version 9. It removes every API deprecated in v8 and turns on stricter defaults.
+
+First follow the migration guide of Capacitor:
+
+[https://capacitorjs.com/docs/next/updating/9-0](https://capacitorjs.com/docs/next/updating/9-0)
+
+### Removed APIs
+
+- **Per-event listeners**: `addListener('download', ...)`, `addListener('appReady', ...)`, and every other per-event listener were removed. The plugin now emits only `updaterEvent`. Listen to it and switch on `event.type`; `event.data` is the payload the old listener received:
+
+  ```typescript
+  // Before (v8)
+  CapacitorUpdater.addListener('download', (info) => console.log(info.percent));
+  CapacitorUpdater.addListener('appReady', (info) => console.log(info.status));
+
+  // After (v9)
+  CapacitorUpdater.addListener('updaterEvent', (event) => {
+    switch (event.type) {
+      case 'download':
+        console.log(event.data.percent);
+        break;
+      case 'appReady':
+        console.log(event.data.status);
+        break;
+    }
+  });
+  ```
+
+  Native code no longer sends the per-event names, so a listener registered with an old name never fires.
+- **`majorAvailable` event and `MajorAvailableEvent` type**: use the `breakingAvailable` type of `updaterEvent` and `BreakingAvailableEvent`.
+- **`LatestVersion.major`**: use `LatestVersion.breaking`.
+- **`directUpdate` config**: use the `autoUpdate` string modes. The plugin ignores `directUpdate` and logs an error at startup when it is still set.
+
+  | v8 config | v9 config |
+  | --- | --- |
+  | `autoUpdate: true, directUpdate: false` | `autoUpdate: true` (or `"atBackground"`) |
+  | `autoUpdate: true, directUpdate: true` | `autoUpdate: "always"` |
+  | `autoUpdate: true, directUpdate: "always"` | `autoUpdate: "always"` |
+  | `autoUpdate: true, directUpdate: "atInstall"` | `autoUpdate: "atInstall"` |
+  | `autoUpdate: true, directUpdate: "onLaunch"` | `autoUpdate: "onLaunch"` |
+- **Base64 encrypted checksums**: the native code only accepts the hex checksum format that the Capgo CLI has produced since plugin versions 5.30.0, 6.30.0 and 7.30.0. Re-upload bundles made with an older CLI. The CRC32 checksum labels were removed too: SHA-256 is the only supported checksum.
+- **Encrypted checksums that sign only the decrypted bundle**: for encrypted bundles and encrypted delta files, v9 checks the downloaded encrypted bytes against the signed checksum before it decrypts anything. The checksum must sign the SHA-256 of the bundle (or file) followed by the SHA-256 of the encrypted bytes. The Capgo CLI produces this format when it detects `@capgo/capacitor-updater` 9 in the project: upload encrypted bundles with `npx @capgo/cli@latest`, and re-upload encrypted bundles made with an older CLI. Unencrypted bundles are not affected.
+
+  This format only works on v9. A v8 app that receives an encrypted bundle signed this way fails its checksum check, deletes the download, and stays on its current bundle until the native app is upgraded to v9. If v8 apps are still in the field, make sure they never receive these bundles. For example, keep them on a channel that only serves bundles uploaded for v8.
+- **Android `CapgoUpdater.autoReset()`** without arguments: call `autoReset(currentNativeBuildVersion)`.
+
+### New defaults
+
+| Option | v8 default | v9 default | Keep the v8 behavior |
+| --- | --- | --- | --- |
+| `builtinMinimum` | `false` | `true` | `builtinMinimum: false` if you version web bundles independently of the native app |
+| `persistCustomId` | `false` | `true` | `persistCustomId: false` to keep the custom ID for the current session only |
+
+`httpsOnly` stays `true` (the default since 8.54.0).
+
+## Migration to v8
+
+This major version is here to follow Capacitor major version 8
+
+First follow the migration guide of Capacitor:
+
+[https://capacitorjs.com/docs/updating/8-0](https://capacitorjs.com/docs/updating/8-0/)
+
+## Migration to v7.34
+
+- **Channel storage change**: `setChannel()` now stores channel assignments locally on the device instead of in the cloud. This provides better offline support and reduces backend load.
+  - Channel assignments persist between app restarts
+  - Use `unsetChannel()` to clear the local assignment and revert to `defaultChannel`
+  - Old devices (< v7.34.0) use now a KV storage to prevent overload the primary DB of Capgo
+- **New event**: Listen to the `channelPrivate` event to handle cases where a user tries to assign themselves to a private channel (one that doesn't allow self-assignment). See example in the `setChannel()` documentation above.
+
+## Migration to v7
+
+The minimum iOS version is now **15.0** to match Capacitor 7/8 requirements.
+
+The plugin has no third-party iOS dependencies besides Capacitor: ZIP extraction uses a built-in reader on top of Apple's native `Compression` framework, and networking uses `URLSession`.
+
+<a id="api"></a>
+
+## Capacitor Updater plugin API
 
 <docgen-index>
 <!--Auto-generated, compact index-->
