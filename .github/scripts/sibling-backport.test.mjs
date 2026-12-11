@@ -1160,12 +1160,16 @@ describe('protected path & merge commit git regressions', () => {
         { lastReviewedPeerSha: afterFixupBackportMergeSha },
         'main',
       );
+      const mixedMergeSha = git('rev-parse', 'HEAD');
       const mixedCandidates = filterCandidateCommits(mixedScan.commits, selfRepo);
-      expect(mixedCandidates.map((c) => c.sha)).toEqual([genuineFixSha]);
+      expect(mixedCandidates).toHaveLength(1);
+      expect(mixedCandidates[0].sha).toBe(mixedMergeSha);
+      expect(mixedCandidates[0].files).toEqual(['src/new-fix.ts']);
+      expect(genuineFixSha).toBeTruthy();
       const mixedDiff = collectRelevantDiff(
         tmpRepo,
         afterFixupBackportMergeSha,
-        git('rev-parse', 'HEAD'),
+        mixedMergeSha,
         mixedCandidates,
       );
       expect(mixedDiff).toContain('export const fixed = true;');
@@ -1261,7 +1265,7 @@ describe('protected path & merge commit git regressions', () => {
     }
   });
 
-  test('retains conflict-resolution edits on mixed merges without reintroducing excluded backports', () => {
+  test('retains conflict-resolution edits on mixed merges and drops --ours superseded edits without reintroducing excluded backports', () => {
     const { tmpRepo, git } = initTempGitRepo('sibling-mixed-conflict-');
     try {
       const selfRepo = 'Cap-go/capacitor-updater';
@@ -1272,7 +1276,7 @@ describe('protected path & merge commit git regressions', () => {
       git('add', '.');
       git('commit', '-m', 'init');
 
-      // Side branch: 1 tagged backport from selfRepo + 1 independent fix that will conflict
+      // Case 1: Custom conflict resolution differing from both parents
       git('checkout', '-b', 'mixed-branch');
       fs.writeFileSync(path.join(tmpRepo, 'src', 'backport.ts'), 'export const bp = "backported";\n');
       git('add', 'src/backport.ts');
@@ -1286,7 +1290,6 @@ describe('protected path & merge commit git regressions', () => {
       fs.writeFileSync(path.join(tmpRepo, 'src', 'shared.ts'), 'export const val = "side";\n');
       git('add', 'src/shared.ts');
       git('commit', '-m', 'fix: side update');
-      const sideFixSha = git('rev-parse', 'HEAD');
 
       // Main edits src/shared.ts to create a merge conflict
       git('checkout', 'main');
@@ -1307,14 +1310,51 @@ describe('protected path & merge commit git regressions', () => {
       const scan = collectPeerCommits(tmpRepo, { lastReviewedPeerSha: preMergeSha }, 'main');
       expect(scan.completeHistory).toBe(true);
       const candidates = filterCandidateCommits(scan.commits, selfRepo);
-      expect(candidates.some((c) => c.sha === sideFixSha && !c.mergeResolutionOnly)).toBe(true);
-      expect(candidates.some((c) => c.sha === mergeSha && c.mergeResolutionOnly)).toBe(true);
+      expect(candidates).toHaveLength(1);
+      expect(candidates[0].sha).toBe(mergeSha);
+      expect(candidates[0].files).toEqual(['src/shared.ts']);
 
       const diff = collectRelevantDiff(tmpRepo, preMergeSha, mergeSha, candidates);
       expect(diff).toContain('resolution');
-      expect(diff).toContain('side');
+      expect(diff).not.toContain('side');
       expect(diff).not.toContain('backported');
       expect(diff).not.toContain('src/backport.ts');
+
+      // Case 2: Conflict resolved by choosing first parent (--ours) -> superseded side edit must NOT be offered
+      git('checkout', '-b', 'mixed-ours-branch');
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'backport.ts'), 'export const bp = "backported-2";\n');
+      git('add', 'src/backport.ts');
+      git(
+        'commit',
+        '-m',
+        'chore(sync): backport from Cap-go/capacitor-updater (ccc1111)',
+        '-m',
+        'Sibling-Backport-Source: Cap-go/capacitor-updater@ccc1111222222233333334444444555555566666',
+      );
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'shared.ts'), 'export const val = "superseded-side";\n');
+      git('add', 'src/shared.ts');
+      git('commit', '-m', 'fix: superseded side update');
+
+      git('checkout', 'main');
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'shared.ts'), 'export const val = "kept-main";\n');
+      git('add', 'src/shared.ts');
+      git('commit', '-m', 'fix: main wins');
+      const preOursMergeSha = git('rev-parse', 'HEAD');
+
+      const oursMergeAttempt = spawnSync(
+        'git',
+        ['-C', tmpRepo, 'merge', '--no-ff', 'mixed-ours-branch'],
+        { encoding: 'utf8' },
+      );
+      expect(oursMergeAttempt.status).not.toBe(0);
+      git('checkout', '--ours', '--', 'src/shared.ts');
+      git('add', 'src/shared.ts');
+      git('commit', '-m', "Merge branch 'mixed-ours-branch' keeping ours");
+
+      const oursScan = collectPeerCommits(tmpRepo, { lastReviewedPeerSha: preOursMergeSha }, 'main');
+      expect(oursScan.completeHistory).toBe(true);
+      const oursCandidates = filterCandidateCommits(oursScan.commits, selfRepo);
+      expect(oursCandidates).toEqual([]);
     } finally {
       fs.rmSync(tmpRepo, { recursive: true, force: true });
     }

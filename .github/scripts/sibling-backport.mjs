@@ -260,24 +260,66 @@ export function filterCandidateCommits(commits, selfRepo) {
           continue;
         }
         // Mixed merge (e.g., a long-lived branch containing both a backport from selfRepo
-        // and unrelated fixes): expand only the non-backport merged commits, plus any
-        // conflict-resolution edits introduced strictly by the merge commit (--cc),
-        // without restoring the aggregate merge patch that includes the excluded backport.
-        for (const subCandidate of filterCandidateCommits(mergedCommits, selfRepo)) {
-          pushUnique(subCandidate);
+        // and unrelated fixes): partition the files that actually changed in the merge commit
+        // (commit.files, i.e., parent1..merge) so:
+        // 1. Files dropped during conflict resolution (e.g., --ours keeping parent1) are never
+        //    offered as superseded constituent patches.
+        // 2. Changed files untouched by excluded backport/housekeeping commits use the exact
+        //    merge commit diff (parent1..merge) restricted to those files, capturing both clean
+        //    independent fixes and conflict resolutions without leaking excluded backports.
+        // 3. Changed files touched by BOTH an excluded commit and a retained commit/resolution
+        //    emit only the retained constituent patch(es) and any --cc conflict resolution on
+        //    those overlapping files.
+        const mergeChangedRelevant = [...new Set(files.filter((file) => isRelevantSourcePath(file)))];
+        if (mergeChangedRelevant.length === 0) {
+          continue;
         }
-        const relevantResolutionFiles = (
-          Array.isArray(commit.mergeResolutionFiles) ? commit.mergeResolutionFiles : []
-        ).filter((file) => isRelevantSourcePath(file));
-        if (relevantResolutionFiles.length > 0) {
+        const excludedMergedFiles = new Set();
+        for (const mc of mergedCommits) {
+          if (hasPingPongProvenance(mc, pingPongRe) || isHousekeepingSubject(mc?.subject)) {
+            for (const f of Array.isArray(mc?.files) ? mc.files : []) {
+              excludedMergedFiles.add(f);
+            }
+          }
+        }
+
+        const mergeSafeFiles = mergeChangedRelevant.filter((f) => !excludedMergedFiles.has(f));
+        const overlapFileSet = new Set(
+          mergeChangedRelevant.filter((f) => excludedMergedFiles.has(f)),
+        );
+
+        if (mergeSafeFiles.length > 0) {
           pushUnique({
-            sha: commit.sha,
-            parents: Array.isArray(commit.parents) ? commit.parents : [],
-            subject: `${subject} (merge conflict resolution)`,
-            body: typeof commit.body === 'string' ? commit.body : '',
-            files: relevantResolutionFiles,
-            mergeResolutionOnly: true,
+            ...commit,
+            files: mergeSafeFiles,
           });
+        }
+
+        if (overlapFileSet.size > 0) {
+          for (const subCandidate of filterCandidateCommits(mergedCommits, selfRepo)) {
+            const subOverlapFiles = (subCandidate.files || []).filter((f) =>
+              overlapFileSet.has(f),
+            );
+            if (subOverlapFiles.length > 0) {
+              pushUnique({
+                ...subCandidate,
+                files: subOverlapFiles,
+              });
+            }
+          }
+          const overlapResolutionFiles = (
+            Array.isArray(commit.mergeResolutionFiles) ? commit.mergeResolutionFiles : []
+          ).filter((file) => overlapFileSet.has(file));
+          if (overlapResolutionFiles.length > 0) {
+            pushUnique({
+              sha: commit.sha,
+              parents: Array.isArray(commit.parents) ? commit.parents : [],
+              subject: `${subject} (merge conflict resolution)`,
+              body: typeof commit.body === 'string' ? commit.body : '',
+              files: overlapResolutionFiles,
+              mergeResolutionOnly: true,
+            });
+          }
         }
         continue;
       }
