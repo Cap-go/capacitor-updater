@@ -429,16 +429,16 @@ export function parseGitLog(rawLog) {
 
   return rawLog
     .split('\x1e')
-    .map((entry) => entry.trim())
-    .filter(Boolean)
+    .filter((entry) => entry.replace(/\0/g, '').trim().length > 0)
     .map((entry) => {
       const [metaPart = '', filesPart = ''] = entry.split('\x1d');
-      const [sha = '', subject = '', ...bodyParts] = metaPart.split('\x1f');
+      const cleanMeta = metaPart.replace(/^\0+|\0+$/g, '');
+      const [sha = '', subject = '', ...bodyParts] = cleanMeta.split('\x1f');
       const body = bodyParts.join('\x1f').trim();
-      const files = filesPart
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .filter(Boolean);
+      const rawFiles = filesPart.includes('\0')
+        ? filesPart.split('\0').map((token) => token.replace(/^[\r\n]+|[\r\n]+$/g, ''))
+        : filesPart.split(/\r?\n/).map((line) => line.trim());
+      const files = [...new Set(rawFiles.filter(Boolean))];
       return {
         sha: sha.trim(),
         subject: subject.trim(),
@@ -974,6 +974,7 @@ export function collectPeerCommits(peerDir, peer, peerBranch, gitAuthArgs = [], 
     '-C',
     peerDir,
     'log',
+    '-z',
     '-m',
     '--first-parent',
     '--reverse',
