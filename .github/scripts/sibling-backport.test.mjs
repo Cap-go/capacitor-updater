@@ -1975,6 +1975,31 @@ describe('protected path & merge commit git regressions', () => {
         largeSha,
       ]);
       expect(deadlineDiff).toContain('Skipped patch collection due to job time budget');
+
+      // 4. Git stderr warnings (e.g., invalid .gitattributes lines) do NOT consume stdout's maxBuffer budget
+      const badAttrLines = Array.from({ length: 700 }, (_, i) => `!badpattern_${i} text`).join('\n');
+      fs.writeFileSync(path.join(tmpRepo, '.gitattributes'), `${badAttrLines}\n`);
+      const mediumBody = Array.from(
+        { length: 450 },
+        (_, i) => `export const warn_line_${i} = "${'y'.repeat(60)}";`,
+      ).join('\n');
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'with-warnings.ts'), `${mediumBody}\n`);
+      git('add', '.gitattributes', 'src/with-warnings.ts');
+      git('commit', '-m', 'fix: add file alongside noisy gitattributes');
+      const warnSha = git('rev-parse', 'HEAD');
+
+      const warnDiag = { failedPatchCommits: [] };
+      const warnDiff = collectRelevantDiff(
+        tmpRepo,
+        largeSha,
+        warnSha,
+        [{ sha: warnSha, subject: 'fix: add file alongside noisy gitattributes', files: ['src/with-warnings.ts'] }],
+        [dummySecret],
+        warnDiag,
+      );
+      expect(warnDiag.failedPatchCommits).toEqual([]);
+      expect(warnDiff).toContain('warn_line_0');
+      expect(warnDiff).toContain('warn_line_449');
     } finally {
       fs.rmSync(tmpRepo, { recursive: true, force: true });
     }
@@ -2125,6 +2150,7 @@ describe('protected path & merge commit git regressions', () => {
         env: {
           ...process.env,
           PATH: `${binDir}${path.delimiter}${origPath}`,
+          SIBLING_SYNC_CONFIG: path.join(tmpRepo, '.github', 'sibling-sync.json'),
           SYNC_MODE: 'publish',
           BUNDLE_INPUT_DIR: bundleDir,
           GITHUB_REPOSITORY: 'Cap-go/self',
@@ -2134,7 +2160,7 @@ describe('protected path & merge commit git regressions', () => {
       expect(cliRes.status).not.toBe(0);
       expect(cliRes.stderr).toContain('Publication failed to apply prepared patch');
 
-      // 4. When checkout cleanup is blocked by .git/index.lock, publishActionBundle stops immediately
+      // 4. Pre-reset failure: when .git/index.lock exists before apply, publishActionBundle stops immediately
       fs.writeFileSync(summaryFile, '');
       fs.writeFileSync(indexLockPath, 'locked\n');
       try {
@@ -2159,6 +2185,116 @@ describe('protected path & merge commit git regressions', () => {
       } finally {
         fs.rmSync(indexLockPath, { force: true });
       }
+
+      // 5. Post-partial-apply rollback failure: allow initial reset and deletion to succeed,
+      // then fail the rollback reset and assert publisher stops without processing the second action.
+      const realGitPath = spawnSync('which', ['git'], { encoding: 'utf8' }).stdout.trim();
+      const rollbackBinDir = path.join(workTmp, 'rollback-fail-bin');
+      fs.mkdirSync(rollbackBinDir, { recursive: true });
+      fs.copyFileSync(ghStubPath, path.join(rollbackBinDir, 'gh'));
+      fs.chmodSync(path.join(rollbackBinDir, 'gh'), 0o755);
+      const gitWrapperPath = path.join(rollbackBinDir, 'git');
+      fs.writeFileSync(
+        gitWrapperPath,
+        [
+          '#!/bin/sh',
+          // Once src/removable.ts has been deleted by applyValidatedFileOps, simulate index.lock failure on rollback checkout/reset
+          `if [ ! -e "${path.join(tmpRepo, 'src', 'removable.ts')}" ]; then`,
+          '  for arg in "$@"; do',
+          '    if [ "$arg" = "checkout" ] || [ "$arg" = "reset" ]; then',
+          '      echo "fatal: Unable to create index.lock: File exists." >&2',
+          '      exit 128',
+          '    fi',
+          '  done',
+          'fi',
+          `exec "${realGitPath}" "$@"`,
+          '',
+        ].join('\n'),
+        { mode: 0o755 },
+      );
+
+      fs.writeFileSync(summaryFile, '');
+      process.env.PATH = `${rollbackBinDir}${path.delimiter}${origPath}`;
+      try {
+        expect(() =>
+          publishActionBundle(bundleDir, {
+            config: {
+              selfRepo: 'Cap-go/self',
+              peers: [{ peerRepo: 'Cap-go/peer-fail' }, { peerRepo: 'Cap-go/peer-ok' }],
+            },
+            configPath: '.github/sibling-sync.json',
+            ghRepo: 'Cap-go/self',
+            prBaseBranch: 'main',
+            baseRef: 'main',
+            baseSha,
+            gitAuthArgs: [],
+            secrets: [],
+          }),
+        ).toThrow(/checkout cleanup failed.*may still contain part of the patch/i);
+        const rollbackFailSummary = fs.readFileSync(summaryFile, 'utf8');
+        expect(rollbackFailSummary).toContain('may still contain part of the patch');
+        expect(rollbackFailSummary).not.toContain('checkout discarded');
+        expect(rollbackFailSummary).not.toContain('Independent action should still publish');
+      } finally {
+        process.env.PATH = `${binDir}${path.delimiter}${origPath}`;
+        // Restore src/removable.ts for subsequent checks
+        const restoreRes = resetWorkingTree('main', baseSha, []);
+        expect(restoreRes.ok).toBe(true);
+      }
+
+      // 6. Rollback removes action-created files even if restored .gitignore re-ignores them,
+      // while preserving pre-existing ignored files in the checkout.
+      fs.writeFileSync(path.join(tmpRepo, '.gitignore'), 'build/\n');
+      git('add', '.gitignore');
+      git('commit', '-m', 'ignore build directory');
+      const ignoreBaseSha = git('rev-parse', 'HEAD');
+
+      fs.mkdirSync(path.join(tmpRepo, 'build'), { recursive: true });
+      fs.writeFileSync(path.join(tmpRepo, 'build', 'preexisting.js'), '// keep me\n');
+
+      const ignoreBundleDir = path.join(workTmp, 'ignore-bundle');
+      fs.mkdirSync(ignoreBundleDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(ignoreBundleDir, 'manifest.json'),
+        JSON.stringify({
+          version: 1,
+          baseSha: ignoreBaseSha,
+          prBaseBranch: 'main',
+          actions: [
+            {
+              type: 'backport-pr',
+              peerRepo: 'Cap-go/peer-fail',
+              peerHeadSha: ignoreBaseSha,
+              baseSha: ignoreBaseSha,
+              prBaseBranch: 'main',
+              fileOps: [
+                { op: 'write', path: '.gitignore', contentBase64: Buffer.from('# unignored\n').toString('base64'), mode: 0o644 },
+                { op: 'write', path: 'build/action-created.js', contentBase64: Buffer.from('// created by failed action\n').toString('base64'), mode: 0o644 },
+                { op: 'delete', path: 'src/keep/child.ts' },
+              ],
+            },
+          ],
+        }),
+      );
+
+      const ignoreRes = publishActionBundle(ignoreBundleDir, {
+        config: {
+          selfRepo: 'Cap-go/self',
+          peers: [{ peerRepo: 'Cap-go/peer-fail' }],
+        },
+        configPath: '.github/sibling-sync.json',
+        ghRepo: 'Cap-go/self',
+        prBaseBranch: 'main',
+        baseRef: 'main',
+        baseSha: ignoreBaseSha,
+        gitAuthArgs: [],
+        secrets: [],
+      });
+      expect(ignoreRes.applyFailures).toHaveLength(1);
+      expect(ignoreRes.applyFailures[0].cleanupOk).toBe(true);
+      expect(fs.existsSync(path.join(tmpRepo, 'build', 'action-created.js'))).toBe(false);
+      expect(fs.existsSync(path.join(tmpRepo, 'build', 'preexisting.js'))).toBe(true);
+      expect(fs.readFileSync(path.join(tmpRepo, '.gitignore'), 'utf8')).toBe('build/\n');
     } finally {
       process.chdir(origCwd);
       process.env.PATH = origPath;
@@ -2170,5 +2306,5 @@ describe('protected path & merge commit git regressions', () => {
       fs.rmSync(tmpRepo, { recursive: true, force: true });
       fs.rmSync(workTmp, { recursive: true, force: true });
     }
-  });
+  }, 30_000);
 });

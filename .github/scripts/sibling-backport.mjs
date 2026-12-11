@@ -17,8 +17,10 @@ const CODEX_POST_RESERVE_MS = 120_000;
 const MIN_CODEX_TIMEOUT_MS = 30_000;
 const VERIFY_TIMEOUT_MS = 180_000;
 const VERIFY_PUBLISH_RESERVE_MS = 45_000;
-const DIFF_COLLECTION_RESERVE_MS = VERIFY_PUBLISH_RESERVE_MS + MIN_CODEX_TIMEOUT_MS;
+const CODEX_LAUNCH_RESERVE_MS = MIN_CODEX_TIMEOUT_MS + CODEX_POST_RESERVE_MS;
+const DIFF_COLLECTION_RESERVE_MS = CODEX_LAUNCH_RESERVE_MS;
 const GIT_SHOW_TIMEOUT_MS = 30_000;
+const GIT_SHOW_STDERR_READ_LIMIT = 8192;
 
 const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const SHA_PATTERN = /^[0-9a-f]{7,40}$/i;
@@ -1370,36 +1372,65 @@ export function collectPeerCommits(peerDir, peer, peerBranch, gitAuthArgs = [], 
 }
 
 function runGitShowBounded(args, maxBytes, secrets = [], timeoutMs = GIT_SHOW_TIMEOUT_MS) {
-  const result = runCmd('git', args, {
-    allowFailure: true,
-    timeout: timeoutMs,
-    maxBuffer: maxBytes,
-    secrets,
-  });
+  // Isolate stderr to a tiny temp file so Git warnings (e.g., .gitattributes warnings)
+  // cannot share or exhaust stdout's maxBuffer budget, while stdout remains bounded
+  // in-memory via maxBuffer so large patches never write gigabytes to disk.
+  const stderrFile = path.join(
+    os.tmpdir(),
+    `sibling-git-stderr-${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}.tmp`,
+  );
+  let stderrFd = null;
+  try {
+    stderrFd = fs.openSync(stderrFile, 'w+');
+    const result = runCmd('git', args, {
+      allowFailure: true,
+      stdio: ['ignore', 'pipe', stderrFd],
+      timeout: timeoutMs,
+      maxBuffer: maxBytes,
+      secrets,
+    });
 
-  // Intentional stdout budget truncation: spawnSync kills Git once stdout exceeds maxBuffer
-  // and surfaces ENOBUFS with the captured stdout prefix (already redacted by runCmd).
-  const isStdoutBudgetTruncation =
-    result.errorCode === 'ENOBUFS' &&
-    result.stdoutBytes >= maxBytes &&
-    result.stderrBytes < maxBytes;
+    const isStdoutBudgetTruncation =
+      result.errorCode === 'ENOBUFS' && result.stdoutBytes >= maxBytes;
 
-  if (!result.ok && !isStdoutBudgetTruncation) {
-    return {
-      ok: false,
-      stdout: '',
-      truncated: false,
-      error: redactSecrets(
-        result.error || result.stderr.trim() || `git exited with status ${result.status}`,
-        secrets,
-      ),
-    };
+    if (!result.ok && !isStdoutBudgetTruncation) {
+      let stderrSnippet = '';
+      try {
+        const stat = fs.fstatSync(stderrFd);
+        const readLen = Math.min(stat.size, GIT_SHOW_STDERR_READ_LIMIT);
+        if (readLen > 0) {
+          const buf = Buffer.alloc(readLen);
+          const bytesRead = fs.readSync(stderrFd, buf, 0, readLen, 0);
+          stderrSnippet = buf.subarray(0, bytesRead).toString('utf8').trim();
+        }
+      } catch {
+        stderrSnippet = '';
+      }
+      return {
+        ok: false,
+        stdout: '',
+        truncated: false,
+        error: redactSecrets(
+          result.error || stderrSnippet || `git exited with status ${result.status}`,
+          secrets,
+        ),
+      };
+    }
+
+    const redactedBuf = Buffer.from(result.stdout || '', 'utf8');
+    const truncated = isStdoutBudgetTruncation || redactedBuf.length > maxBytes;
+    const text = sliceUtf8ByBytes(redactedBuf, Math.min(redactedBuf.length, maxBytes));
+    return { ok: true, stdout: text, truncated, error: '' };
+  } finally {
+    if (stderrFd !== null) {
+      try {
+        fs.closeSync(stderrFd);
+      } catch {
+        // Ignore close errors during cleanup.
+      }
+    }
+    fs.rmSync(stderrFile, { force: true });
   }
-
-  const redactedBuf = Buffer.from(result.stdout || '', 'utf8');
-  const truncated = isStdoutBudgetTruncation || redactedBuf.length > maxBytes;
-  const text = sliceUtf8ByBytes(redactedBuf, Math.min(redactedBuf.length, maxBytes));
-  return { ok: true, stdout: text, truncated, error: '' };
 }
 
 export function collectRelevantDiff(
@@ -1768,6 +1799,17 @@ export function applyValidatedFileOps(targetDir, fileOps, originalPkgText = null
   const writes = [];
   const dropped = [];
   const transferred = [];
+  const createdPathSet = new Set();
+  const createdDirSet = new Set();
+
+  const pathExistsLstat = (absPath) => {
+    try {
+      fs.lstatSync(absPath);
+      return true;
+    } catch {
+      return false;
+    }
+  };
 
   for (const op of fileOps || []) {
     if (!op || typeof op !== 'object' || typeof op.path !== 'string') {
@@ -1793,6 +1835,24 @@ export function applyValidatedFileOps(targetDir, fileOps, originalPkgText = null
         dstPath,
         contentBase64: op.contentBase64,
         mode: Number.isInteger(op.mode) ? op.mode & 0o777 : 0o644,
+        existedBefore: pathExistsLstat(dstPath),
+        missingAncestorsBefore: (() => {
+          const missing = [];
+          let cur = path.dirname(normalized);
+          while (cur && cur !== '.' && cur !== '/') {
+            const absDir = path.resolve(resolvedTarget, cur);
+            if (!absDir.startsWith(targetPrefix) || pathExistsLstat(absDir)) {
+              break;
+            }
+            missing.push(cur);
+            const parent = path.dirname(cur);
+            if (parent === cur) {
+              break;
+            }
+            cur = parent;
+          }
+          return missing;
+        })(),
       });
     } else {
       dropped.push(normalized);
@@ -1827,10 +1887,22 @@ export function applyValidatedFileOps(targetDir, fileOps, originalPkgText = null
   }
 
   // Phase 2: write approved regular files (re-sanitizing package.json against originalPkgText).
-  for (const { normalized, dstPath, contentBase64, mode } of writes) {
+  for (const {
+    normalized,
+    dstPath,
+    contentBase64,
+    mode,
+    existedBefore,
+    missingAncestorsBefore,
+  } of writes) {
     try {
       const dstParent = path.dirname(dstPath);
       fs.mkdirSync(dstParent, { recursive: true });
+      for (const dirRel of missingAncestorsBefore) {
+        if (pathExistsLstat(path.resolve(resolvedTarget, dirRel))) {
+          createdDirSet.add(dirRel);
+        }
+      }
       const realDstParent = fs.realpathSync(dstParent);
       if (realDstParent !== realTarget && !realDstParent.startsWith(realTargetPrefix)) {
         console.log(`Skipping target path resolving outside repo root: ${normalized}`);
@@ -1856,6 +1928,9 @@ export function applyValidatedFileOps(targetDir, fileOps, originalPkgText = null
       }
 
       fs.writeFileSync(dstPath, buf);
+      if (!existedBefore) {
+        createdPathSet.add(normalized);
+      }
       fs.chmodSync(dstPath, mode);
       transferred.push(normalized);
     } catch (err) {
@@ -1864,7 +1939,12 @@ export function applyValidatedFileOps(targetDir, fileOps, originalPkgText = null
     }
   }
 
-  return { transferred, dropped };
+  return {
+    transferred,
+    dropped,
+    createdPaths: [...createdPathSet],
+    createdDirs: [...createdDirSet],
+  };
 }
 
 export function transferApprovedChangesFromStage(stageDir, targetDir, modifiedPaths) {
@@ -2046,11 +2126,60 @@ function runLocalVerification(
   return summarizeVerificationResults(results, fullNativeVerified);
 }
 
-export function resetWorkingTree(baseRef, baseSha, secrets = []) {
+export function resetWorkingTree(
+  baseRef,
+  baseSha,
+  secrets = [],
+  { createdPaths = [], createdDirs = [] } = {},
+) {
   const cleanEnv = buildVerificationEnv(process.env);
   const failures = [];
   const checkoutTarget = baseRef === 'HEAD' ? baseSha : baseRef;
   const formatCmdFailure = (res) => res.error || res.stderr.trim() || `status ${res.status}`;
+  const repoRoot = path.resolve(process.cwd());
+  const repoPrefix = `${repoRoot}${path.sep}`;
+
+  // Remove any action-created files/directories explicitly before & verify after git rollback
+  // so files newly written into a directory that becomes re-ignored when .gitignore is restored
+  // cannot silently survive `git clean -fd`, while pre-existing ignored files remain untouched.
+  const safeCreatedPaths = [...new Set(createdPaths || [])].filter((rel) =>
+    isSafeRelativeTransferPath(rel),
+  );
+  const safeCreatedDirs = [...new Set(createdDirs || [])]
+    .filter((rel) => isSafeRelativeTransferPath(rel))
+    .sort((a, b) => b.length - a.length || a.localeCompare(b));
+
+  for (const relPath of safeCreatedPaths) {
+    const absPath = path.resolve(repoRoot, relPath);
+    if (!absPath.startsWith(repoPrefix)) {
+      continue;
+    }
+    try {
+      fs.rmSync(absPath, { force: true });
+    } catch (err) {
+      failures.push(
+        `failed to remove action-created path ${relPath}: ${redactSecrets(err?.message || String(err), secrets)}`,
+      );
+    }
+  }
+  for (const relDir of safeCreatedDirs) {
+    const absDir = path.resolve(repoRoot, relDir);
+    if (!absDir.startsWith(repoPrefix)) {
+      continue;
+    }
+    try {
+      const st = fs.lstatSync(absDir);
+      if (st.isDirectory()) {
+        fs.rmdirSync(absDir);
+      }
+    } catch (err) {
+      if (!err || err.code !== 'ENOENT') {
+        failures.push(
+          `failed to remove action-created directory ${relDir}: ${redactSecrets(err?.message || String(err), secrets)}`,
+        );
+      }
+    }
+  }
 
   const checkoutRes = runCmd('git', [...HARDENED_GIT_ARGS, 'checkout', '--force', checkoutTarget], {
     allowFailure: true,
@@ -2087,6 +2216,39 @@ export function resetWorkingTree(baseRef, baseSha, secrets = []) {
   if (!headRes.ok || headRes.stdout.trim() !== baseSha) {
     const actualHead = headRes.ok ? headRes.stdout.trim() : formatCmdFailure(headRes);
     failures.push(`HEAD verification failed (expected ${baseSha}, got ${actualHead})`);
+  }
+
+  for (const relPath of safeCreatedPaths) {
+    const absPath = path.resolve(repoRoot, relPath);
+    if (!absPath.startsWith(repoPrefix)) {
+      continue;
+    }
+    try {
+      fs.lstatSync(absPath);
+      failures.push(`action-created path still present after cleanup: ${relPath}`);
+    } catch (err) {
+      if (err && err.code !== 'ENOENT') {
+        failures.push(
+          `failed to verify removal of ${relPath}: ${redactSecrets(err?.message || String(err), secrets)}`,
+        );
+      }
+    }
+  }
+  for (const relDir of safeCreatedDirs) {
+    const absDir = path.resolve(repoRoot, relDir);
+    if (!absDir.startsWith(repoPrefix)) {
+      continue;
+    }
+    try {
+      fs.lstatSync(absDir);
+      failures.push(`action-created directory still present after cleanup: ${relDir}`);
+    } catch (err) {
+      if (err && err.code !== 'ENOENT') {
+        failures.push(
+          `failed to verify removal of directory ${relDir}: ${redactSecrets(err?.message || String(err), secrets)}`,
+        );
+      }
+    }
   }
 
   try {
@@ -2385,6 +2547,8 @@ export function publishActionBundle(
     let touched = false;
     let skipFinallyReset = false;
     let actionError = null;
+    let actionCreatedPaths = [];
+    let actionCreatedDirs = [];
     try {
       if (action.type === 'cursor-update') {
         if (action.completeHistory !== true || action.outcome?.status !== 'NOT_APPLICABLE') {
@@ -2499,11 +2663,16 @@ export function publishActionBundle(
           Array.isArray(action.fileOps) ? action.fileOps : [],
           originalPkgText,
         );
+        actionCreatedPaths = applyRes.createdPaths || [];
+        actionCreatedDirs = applyRes.createdDirs || [];
         if (applyRes.dropped.length > 0) {
           // Abort publication cleanly on any partial apply failure (e.g., disk full or permission error)
           // so a deletion half is never committed without its replacement. Confirm cleanup BEFORE
           // reporting that the checkout was discarded or continuing to any subsequent action.
-          const cleanupRes = resetWorkingTree(baseRef, baseSha, secrets);
+          const cleanupRes = resetWorkingTree(baseRef, baseSha, secrets, {
+            createdPaths: actionCreatedPaths,
+            createdDirs: actionCreatedDirs,
+          });
           skipFinallyReset = true;
           applyFailures.push({
             peerRepo: peer.peerRepo,
@@ -2677,7 +2846,10 @@ export function publishActionBundle(
       throw err;
     } finally {
       if (touched && !skipFinallyReset) {
-        const cleanupRes = resetWorkingTree(baseRef, baseSha, secrets);
+        const cleanupRes = resetWorkingTree(baseRef, baseSha, secrets, {
+          createdPaths: actionCreatedPaths,
+          createdDirs: actionCreatedDirs,
+        });
         if (!cleanupRes.ok) {
           const cleanupMsg = `Checkout cleanup failed after processing ${peer.peerRepo}@${shortSha}: ${cleanupRes.error}. The checkout may still contain part of the patch.`;
           console.error(cleanupMsg);
@@ -2946,14 +3118,6 @@ export async function main() {
           continue;
         }
 
-        if (jobDeadlineMs - Date.now() < DIFF_COLLECTION_RESERVE_MS) {
-          console.log(`Skipping ${peer.peerRepo}@${shortSha}: insufficient job time budget remaining.`);
-          appendStepSummary(
-            `- **${peer.peerRepo}** (\`${shortSha}\`): Skipped to stay within the 10-minute job budget.`,
-          );
-          break;
-        }
-
         if (!openaiApiKey) {
           pendingActions.push({
             type: 'needs-attention-issue',
@@ -2974,6 +3138,14 @@ export async function main() {
           });
           console.log(`OPENAI_API_KEY missing for ${peer.peerRepo}@${shortSha}; queued needs-attention issue.`);
           continue;
+        }
+
+        if (jobDeadlineMs - Date.now() < CODEX_LAUNCH_RESERVE_MS) {
+          console.log(`Skipping ${peer.peerRepo}@${shortSha}: insufficient job time budget remaining.`);
+          appendStepSummary(
+            `- **${peer.peerRepo}** (\`${shortSha}\`): Skipped to stay within the 10-minute job budget.`,
+          );
+          break;
         }
 
         const diffDiagnostics = { failedPatchCommits: [] };
@@ -3004,8 +3176,19 @@ export async function main() {
         }
 
         if (!codexInstalled) {
+          const installBudgetMs = jobDeadlineMs - Date.now() - CODEX_LAUNCH_RESERVE_MS;
+          if (installBudgetMs <= 0) {
+            console.log(
+              `Skipping ${peer.peerRepo}@${shortSha}: insufficient job time budget remaining for Codex install.`,
+            );
+            appendStepSummary(
+              `- **${peer.peerRepo}** (\`${shortSha}\`): Skipped to stay within the 10-minute job budget.`,
+            );
+            break;
+          }
           console.log('Installing @openai/codex via bun...');
           runCmd('bun', ['add', '-g', '@openai/codex'], {
+            timeout: Math.min(VERIFY_TIMEOUT_MS, Math.max(10_000, installBudgetMs)),
             env: buildVerificationEnv(process.env),
             secrets,
           });
@@ -3027,11 +3210,22 @@ export async function main() {
         fs.mkdirSync(path.join(stageHome, '.codex'), { recursive: true });
         createIsolatedStageRepo(process.cwd(), baseSha, stageDir, secrets);
 
+        const remainingBeforeCodexMs = jobDeadlineMs - Date.now();
+        if (remainingBeforeCodexMs < CODEX_LAUNCH_RESERVE_MS) {
+          console.log(
+            `Skipping ${peer.peerRepo}@${shortSha}: insufficient job time budget remaining before Codex launch.`,
+          );
+          appendStepSummary(
+            `- **${peer.peerRepo}** (\`${shortSha}\`): Skipped to stay within the 10-minute job budget.`,
+          );
+          break;
+        }
+
         const { bin: codexBin, bunBinDir } = resolveCodexBinary();
         const codexEnv = buildCodexEnv(process.env, openaiApiKey, bunBinDir, { homeDir: stageHome });
         const codexTimeoutMs = Math.min(
           CODEX_TIMEOUT_MS,
-          Math.max(MIN_CODEX_TIMEOUT_MS, jobDeadlineMs - Date.now() - CODEX_POST_RESERVE_MS),
+          remainingBeforeCodexMs - CODEX_POST_RESERVE_MS,
         );
 
         console.log(`Running Codex (${model}) for ${peer.peerRepo}@${shortSha}...`);
