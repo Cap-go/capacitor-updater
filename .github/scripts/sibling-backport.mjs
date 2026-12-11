@@ -210,7 +210,10 @@ export function filterCandidateCommits(commits, selfRepo) {
   const seenShas = new Set();
 
   const pushUnique = (candidate) => {
-    const key = typeof candidate?.sha === 'string' && candidate.sha ? candidate.sha : null;
+    const key =
+      typeof candidate?.sha === 'string' && candidate.sha
+        ? `${candidate.mergeResolutionOnly ? 'merge-res:' : ''}${candidate.sha}`
+        : null;
     if (key && seenShas.has(key)) {
       return;
     }
@@ -236,6 +239,12 @@ export function filterCandidateCommits(commits, selfRepo) {
       continue;
     }
 
+    if (commit.sideHistoryTruncated) {
+      // Do not classify or emit a merge commit whose merged side-branch history is truncated;
+      // collectPeerCommits already marks completeHistory = false so the cursor is preserved.
+      continue;
+    }
+
     const mergedCommits = Array.isArray(commit.mergedCommits) ? commit.mergedCommits : [];
     if (mergedCommits.length > 0) {
       const hasAnyPingPong = mergedCommits.some((mc) => hasPingPongProvenance(mc, pingPongRe));
@@ -251,10 +260,24 @@ export function filterCandidateCommits(commits, selfRepo) {
           continue;
         }
         // Mixed merge (e.g., a long-lived branch containing both a backport from selfRepo
-        // and unrelated fixes): expand only the non-backport merged commits so origin
-        // patches never bounce back while genuine fixes are still considered.
+        // and unrelated fixes): expand only the non-backport merged commits, plus any
+        // conflict-resolution edits introduced strictly by the merge commit (--cc),
+        // without restoring the aggregate merge patch that includes the excluded backport.
         for (const subCandidate of filterCandidateCommits(mergedCommits, selfRepo)) {
           pushUnique(subCandidate);
+        }
+        const relevantResolutionFiles = (
+          Array.isArray(commit.mergeResolutionFiles) ? commit.mergeResolutionFiles : []
+        ).filter((file) => isRelevantSourcePath(file));
+        if (relevantResolutionFiles.length > 0) {
+          pushUnique({
+            sha: commit.sha,
+            parents: Array.isArray(commit.parents) ? commit.parents : [],
+            subject: `${subject} (merge conflict resolution)`,
+            body: typeof commit.body === 'string' ? commit.body : '',
+            files: relevantResolutionFiles,
+            mergeResolutionOnly: true,
+          });
         }
         continue;
       }
@@ -946,19 +969,31 @@ export function buildOpenBackportPrListArgs(ghRepo, prBaseBranch) {
   ];
 }
 
-export function matchOpenBackportPr(prs, { peerHeadSha, backportBranch, cursorBranch }) {
+export function matchOpenBackportPr(
+  prs,
+  { peerRepo, peerHeadSha, backportBranch, cursorBranch },
+) {
   if (!Array.isArray(prs)) {
     return null;
   }
-  const shaLower = String(peerHeadSha || '').toLowerCase();
+  const cleanPeer = typeof peerRepo === 'string' ? peerRepo.trim() : '';
+  const cleanSha = typeof peerHeadSha === 'string' ? peerHeadSha.trim() : '';
+  const provenanceRe =
+    cleanPeer && cleanSha
+      ? new RegExp(
+          `^\\s*Sibling-Backport-Source:\\s*${escapeRegExp(cleanPeer)}@${escapeRegExp(cleanSha)}\\s*$`,
+          'im',
+        )
+      : null;
+
   return (
     prs.find((pr) => {
       if (!pr || typeof pr !== 'object') {
         return false;
       }
-      const bodyLower = String(pr.body || '').toLowerCase();
+      const body = typeof pr.body === 'string' ? pr.body : '';
       return (
-        (Boolean(shaLower) && bodyLower.includes(shaLower)) ||
+        (Boolean(provenanceRe) && provenanceRe.test(body)) ||
         (Boolean(backportBranch) && pr.headRefName === backportBranch) ||
         (Boolean(cursorBranch) && pr.headRefName === cursorBranch)
       );
@@ -969,6 +1004,7 @@ export function matchOpenBackportPr(prs, { peerHeadSha, backportBranch, cursorBr
 function findOpenBackportPr(
   ghRepo,
   prBaseBranch,
+  peerRepo,
   peerHeadSha,
   backportBranch,
   cursorBranch,
@@ -985,7 +1021,7 @@ function findOpenBackportPr(
 
   try {
     const prs = JSON.parse(res.stdout);
-    return matchOpenBackportPr(prs, { peerHeadSha, backportBranch, cursorBranch });
+    return matchOpenBackportPr(prs, { peerRepo, peerHeadSha, backportBranch, cursorBranch });
   } catch {
     return null;
   }
@@ -1102,7 +1138,32 @@ export function collectPeerCommits(peerDir, peer, peerBranch, gitAuthArgs = [], 
   }
 
   const logRes = runCmd('git', logArgs, { secrets });
-  const commits = parseGitLog(logRes.stdout).map((commit) => {
+  const rawCommits = parseGitLog(logRes.stdout);
+  let completeHistory = Boolean(rangeBase);
+  const hasMergeCommit = rawCommits.some((commit) => commit.parents.length > 1);
+
+  const isPeerRepoShallow = () =>
+    runCmd('git', ['-C', peerDir, 'rev-parse', '--is-shallow-repository'], {
+      allowFailure: true,
+      secrets,
+    }).stdout.trim() === 'true';
+
+  if (hasMergeCommit && isPeerRepoShallow()) {
+    // A depth-50 clone can contain rangeBase yet truncate a merged side branch's commits,
+    // hiding Sibling-Backport-Source provenance. Unshallow before inspecting merge commits.
+    runCmd(
+      'git',
+      [...gitAuthArgs, '-C', peerDir, 'fetch', '--unshallow', 'origin', peerBranch],
+      { allowFailure: true, secrets },
+    );
+  }
+
+  const stillShallowAfterFetch = hasMergeCommit ? isPeerRepoShallow() : false;
+  if (stillShallowAfterFetch) {
+    completeHistory = false;
+  }
+
+  const commits = rawCommits.map((commit) => {
     if (commit.parents.length <= 1) {
       return commit;
     }
@@ -1121,11 +1182,28 @@ export function collectPeerCommits(peerDir, peer, peerBranch, gitAuthArgs = [], 
       ],
       { allowFailure: true, secrets },
     );
+    const sideHistoryTruncated = !mergedLogRes.ok || stillShallowAfterFetch;
+    if (sideHistoryTruncated) {
+      completeHistory = false;
+    }
     const mergedCommits =
       mergedLogRes.ok && mergedLogRes.stdout ? parseGitLog(mergedLogRes.stdout) : [];
+
+    const resolutionFilesRes = runCmd(
+      'git',
+      ['-C', peerDir, 'diff-tree', '-r', '--cc', '--no-commit-id', '--name-only', '-z', commit.sha],
+      { allowFailure: true, secrets },
+    );
+    const mergeResolutionFiles =
+      resolutionFilesRes.ok && resolutionFilesRes.stdout
+        ? [...new Set(resolutionFilesRes.stdout.split('\0').filter((file) => file.length > 0))]
+        : [];
+
     return {
       ...commit,
       mergedCommits,
+      mergeResolutionFiles,
+      sideHistoryTruncated,
     };
   });
 
@@ -1133,7 +1211,7 @@ export function collectPeerCommits(peerDir, peer, peerBranch, gitAuthArgs = [], 
     commits,
     rangeBase,
     mode,
-    completeHistory: Boolean(rangeBase),
+    completeHistory,
   };
 }
 
@@ -1149,6 +1227,31 @@ export function collectRelevantDiff(peerDir, _rangeBase, _peerHeadSha, candidate
     }
     const commitFiles = [...new Set((commit.files || []).filter(isRelevantSourcePath))];
     if (commitFiles.length === 0) {
+      continue;
+    }
+    if (commit.mergeResolutionOnly) {
+      const resDiff = runCmd(
+        'git',
+        [
+          '-C',
+          peerDir,
+          'diff-tree',
+          '-r',
+          '--cc',
+          '--no-commit-id',
+          '--patch',
+          '--no-color',
+          commit.sha,
+          '--',
+          ...commitFiles,
+        ],
+        { allowFailure: true, secrets },
+      );
+      if (resDiff.ok && resDiff.stdout.trim()) {
+        chunks.push(
+          `=== Merge conflict resolution ${commit.sha}: ${commit.subject} ===\n${resDiff.stdout.trimEnd()}`,
+        );
+      }
       continue;
     }
     const showRes = runCmd(
@@ -1392,8 +1495,37 @@ export function syncApprovedChangesFromStage(stageDir, targetDir, modifiedPaths)
   return transferred;
 }
 
+export function summarizeVerificationResults(results, fullNativeVerified = false) {
+  const list = Array.isArray(results) ? results : [];
+  const hasFailed = list.some((step) => step?.status === 'failed');
+  const incomplete = list.some((step) => Boolean(step?.deadlineSkipped));
+  const passed = !hasFailed && !incomplete;
+  return {
+    passed,
+    incomplete,
+    fullNativeVerified: passed && Boolean(fullNativeVerified),
+    results: list,
+  };
+}
+
+export function shouldAdvanceSourceCursor({
+  completeHistory,
+  codexOk,
+  outcomeStatus,
+  hasRelevantSourceChanges,
+  verificationPassed,
+}) {
+  return Boolean(
+    completeHistory &&
+      codexOk &&
+      outcomeStatus === 'PORTED' &&
+      hasRelevantSourceChanges &&
+      verificationPassed,
+  );
+}
+
 export function shouldOpenAsDraft({ needsAttention, verification }) {
-  return Boolean(needsAttention || !verification?.fullNativeVerified);
+  return Boolean(needsAttention || !verification?.passed || !verification?.fullNativeVerified);
 }
 
 function runLocalVerification(
@@ -1426,9 +1558,10 @@ function runLocalVerification(
       results.push({
         name,
         status: 'skipped',
-        output: 'Skipped to reserve time for PR publication',
+        deadlineSkipped: true,
+        output: 'Skipped due to job deadline to reserve time for PR publication',
       });
-      return { skipped: true, ok: false };
+      return { skipped: true, deadlineSkipped: true, ok: false };
     }
     const stepTimeout = Math.min(VERIFY_TIMEOUT_MS, remaining);
     const res = runCmd(cmd, args, {
@@ -1443,7 +1576,7 @@ function runLocalVerification(
       status: res.ok ? 'passed' : 'failed',
       output: res.ok ? '' : tailLines(`${res.stderr}\n${res.stdout}`),
     });
-    return { skipped: false, ok: res.ok, res };
+    return { skipped: false, deadlineSkipped: false, ok: res.ok, res };
   };
 
   const installRemaining = remainingMs();
@@ -1451,7 +1584,8 @@ function runLocalVerification(
     results.push({
       name: 'bun install',
       status: 'skipped',
-      output: 'Skipped to reserve time for PR publication',
+      deadlineSkipped: true,
+      output: 'Skipped due to job deadline to reserve time for PR publication',
     });
   } else {
     let installRes = runCmd('bun', ['install', '--frozen-lockfile'], {
@@ -1520,8 +1654,7 @@ function runLocalVerification(
     results.push({ name: 'bun run eslint', status: 'skipped', output: 'No eslint script in package.json' });
   }
 
-  const passed = results.every((step) => step.status !== 'failed');
-  return { passed, fullNativeVerified, results };
+  return summarizeVerificationResults(results, fullNativeVerified);
 }
 
 function resetWorkingTree(baseRef, baseSha, secrets) {
@@ -1562,6 +1695,7 @@ export function buildPrBody({
   codexRes,
   isCursorOnly = false,
   cursorAdvanced = true,
+  hasRelevantSourceChanges = true,
 }) {
   const shortSha = peerHeadSha.slice(0, 7);
   const statusEmoji = {
@@ -1587,13 +1721,17 @@ export function buildPrBody({
     ? `> ⚠️ Codex exited with status ${codexRes.status ?? 'unknown'}${codexRes.timedOut ? ' (timed out)' : ''}; this PR is opened as a draft for manual review.`
     : '';
 
-  const hasConflictingOutcome = !isCursorOnly && outcome?.status === 'NOT_APPLICABLE';
-  const conflictNotice = hasConflictingOutcome
+  const hasNotApplicableConflict = !isCursorOnly && outcome?.status === 'NOT_APPLICABLE';
+  const hasPortedWithoutSourceConflict =
+    !isCursorOnly && outcome?.status === 'PORTED' && hasRelevantSourceChanges === false;
+  const conflictNotice = hasNotApplicableConflict
     ? `> ⚠️ Conflicting agent outcome: Codex reported \`NOT_APPLICABLE\`, yet the working tree contains repository changes. This PR is opened as a draft with \`needs-attention\` for manual review.`
-    : '';
+    : hasPortedWithoutSourceConflict
+      ? `> ⚠️ Conflicting agent outcome: Codex reported \`PORTED\`, yet no relevant plugin source files were modified (only non-source files changed). This PR is opened as a draft with \`needs-attention\` and the sync cursor was preserved.`
+      : '';
 
   const incompleteHistoryNotice = !cursorAdvanced
-    ? `> ⚠️ Sync cursor preserved: \`.github/sibling-sync.json\` was intentionally **not** advanced because either peer history coverage was incomplete, Codex did not exit cleanly, or the agent outcome was not \`PORTED\`. Please review before updating the cursor.`
+    ? `> ⚠️ Sync cursor preserved: \`.github/sibling-sync.json\` was intentionally **not** advanced because one or more safety gates were not satisfied (complete peer history, clean Codex \`PORTED\` exit, relevant source file changes, and passing/complete local verification). Please review before updating the cursor.`
     : '';
 
   const whatLine = isCursorOnly
@@ -1784,6 +1922,7 @@ export async function main() {
       const duplicatePr = findOpenBackportPr(
         ghRepo,
         prBaseBranch,
+        peer.peerRepo,
         peerHeadSha,
         branchName,
         cursorBranch,
@@ -2113,9 +2252,19 @@ export async function main() {
         continue;
       }
 
-      // Advance sync cursor ONLY when full history was scanned AND Codex succeeded with PORTED.
-      const canAdvanceSourceCursor =
-        completeHistory && codexRes.ok && outcome.status === 'PORTED';
+      const hasTransferredRelevantSource = transferredPaths.some((filePath) =>
+        isRelevantSourcePath(filePath),
+      );
+
+      // Advance sync cursor ONLY when full history was scanned, Codex exited cleanly with PORTED,
+      // at least one relevant source file changed, AND local verification completed without failure.
+      const canAdvanceSourceCursor = shouldAdvanceSourceCursor({
+        completeHistory,
+        codexOk: codexRes.ok,
+        outcomeStatus: outcome.status,
+        hasRelevantSourceChanges: hasTransferredRelevantSource,
+        verificationPassed: verification.passed,
+      });
       let cursorAdvanced = false;
       if (canAdvanceSourceCursor) {
         const updatedConfig = JSON.parse(fs.readFileSync(configPath, 'utf8'));
@@ -2130,11 +2279,13 @@ export async function main() {
         }
       } else {
         console.log(
-          `${peer.peerRepo}@${shortSha}: preserving existing lastReviewedPeerSha (completeHistory=${completeHistory}, codexOk=${codexRes.ok}, outcome=${outcome.status}).`,
+          `${peer.peerRepo}@${shortSha}: preserving existing lastReviewedPeerSha (completeHistory=${completeHistory}, codexOk=${codexRes.ok}, outcome=${outcome.status}, hasRelevantSource=${hasTransferredRelevantSource}, verificationPassed=${verification.passed}).`,
         );
       }
 
-      const hasConflictingOutcome = outcome.status === 'NOT_APPLICABLE';
+      const hasConflictingOutcome =
+        outcome.status === 'NOT_APPLICABLE' ||
+        (outcome.status === 'PORTED' && !hasTransferredRelevantSource);
       const needsAttention =
         !verification.passed ||
         outcome.status === 'NEEDS_MANUAL' ||
@@ -2185,6 +2336,7 @@ export async function main() {
         codexRes,
         isCursorOnly: false,
         cursorAdvanced,
+        hasRelevantSourceChanges: hasTransferredRelevantSource,
       });
 
       const prLabels = needsAttention

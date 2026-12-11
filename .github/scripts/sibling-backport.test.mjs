@@ -29,8 +29,10 @@ import {
   revertPath,
   sanitizeProtectedPackageJson,
   scrubRepoGitCredentials,
+  shouldAdvanceSourceCursor,
   shouldOpenAsDraft,
   slugifyPeerRepo,
+  summarizeVerificationResults,
   syncApprovedChangesFromStage,
   truncateDiff,
   validateConfig,
@@ -45,15 +47,9 @@ function parseYaml(yamlText) {
   if (typeof Bun !== 'undefined' && Bun.YAML && typeof Bun.YAML.parse === 'function') {
     return Bun.YAML.parse(yamlText);
   }
-  const py = spawnSync(
-    'python3',
-    ['-c', 'import json, sys, yaml; print(json.dumps(yaml.safe_load(sys.stdin.read())))'],
-    { input: yamlText, encoding: 'utf8' },
+  throw new Error(
+    'Running sibling-backport.test.mjs requires Bun >= 1.2.21 with built-in YAML 1.2 support (Bun.YAML.parse).',
   );
-  if (py.status !== 0) {
-    throw new Error(`YAML parse failed: ${py.stderr || py.stdout}`);
-  }
-  return JSON.parse(py.stdout);
 }
 
 describe('isRelevantSourcePath', () => {
@@ -711,7 +707,7 @@ describe('buildPrBody (Codex P1 regression)', () => {
     expect(cursorBody).not.toContain('Conflicting agent outcome');
   });
 
-  test('findOpenBackportPr queries without --label filter and matches by body SHA, backportBranch, or cursorBranch', () => {
+  test('findOpenBackportPr queries without --label filter and matches exact provenance line or sync branch only', () => {
     const args = buildOpenBackportPrListArgs('Cap-go/capacitor-updater', 'main');
     expect(args).toContain('--base');
     expect(args).toContain('main');
@@ -719,9 +715,15 @@ describe('buildPrBody (Codex P1 regression)', () => {
 
     const prs = [
       {
+        number: 9,
+        url: 'https://github.com/Cap-go/capacitor-updater/pull/9',
+        body: 'Related upstream commit: https://github.com/Cap-go/peer/commit/abcdef1234567890',
+        headRefName: 'feat/unrelated-pr',
+      },
+      {
         number: 10,
         url: 'https://github.com/Cap-go/capacitor-updater/pull/10',
-        body: 'Sibling-Backport-Source: Cap-go/peer@abcdef1234567890',
+        body: '## Summary\n\nSibling-Backport-Source: Cap-go/peer@abcdef1234567890\n',
         headRefName: 'custom-branch',
       },
       {
@@ -738,16 +740,29 @@ describe('buildPrBody (Codex P1 regression)', () => {
       },
     ];
 
+    // Ordinary PR #9 that merely mentions the SHA must NOT match; exact provenance PR #10 must match.
     expect(
       matchOpenBackportPr(prs, {
+        peerRepo: 'Cap-go/peer',
         peerHeadSha: 'ABCDEF1234567890',
         backportBranch: 'sync/backport-peer-abcdef1',
         cursorBranch: 'sync/reviewed-peer-abcdef1',
       })?.number,
     ).toBe(10);
 
+    // Ordinary PR #9 alone must return null.
+    expect(
+      matchOpenBackportPr([prs[0]], {
+        peerRepo: 'Cap-go/peer',
+        peerHeadSha: 'abcdef1234567890',
+        backportBranch: 'sync/backport-peer-abcdef1',
+        cursorBranch: 'sync/reviewed-peer-abcdef1',
+      }),
+    ).toBeNull();
+
     expect(
       matchOpenBackportPr(prs, {
+        peerRepo: 'Cap-go/peer',
         peerHeadSha: '0000000000000000',
         backportBranch: 'sync/backport-peer-9999999',
         cursorBranch: 'sync/reviewed-peer-9999999',
@@ -756,11 +771,88 @@ describe('buildPrBody (Codex P1 regression)', () => {
 
     expect(
       matchOpenBackportPr(prs, {
+        peerRepo: 'Cap-go/peer',
         peerHeadSha: '0000000000000000',
         backportBranch: 'sync/backport-peer-8888888',
         cursorBranch: 'sync/reviewed-peer-8888888',
       })?.number,
     ).toBe(12);
+  });
+
+  test('treats deadline-skipped verification as incomplete and guards source cursor advancement', () => {
+    const deadlineSummary = summarizeVerificationResults(
+      [
+        { name: 'bun install', status: 'passed', output: '' },
+        { name: 'bun run verify', status: 'passed', output: '' },
+        {
+          name: 'bun run eslint',
+          status: 'skipped',
+          deadlineSkipped: true,
+          output: 'Skipped due to job deadline to reserve time for PR publication',
+        },
+      ],
+      true,
+    );
+    expect(deadlineSummary.incomplete).toBe(true);
+    expect(deadlineSummary.passed).toBe(false);
+    expect(deadlineSummary.fullNativeVerified).toBe(false);
+    expect(shouldOpenAsDraft({ needsAttention: !deadlineSummary.passed, verification: deadlineSummary })).toBe(true);
+
+    // Non-applicable missing script skip still passes cleanly
+    const naSummary = summarizeVerificationResults(
+      [
+        { name: 'bun install', status: 'passed', output: '' },
+        { name: 'bun run verify', status: 'passed', output: '' },
+        { name: 'bun run eslint', status: 'skipped', output: 'No eslint script in package.json' },
+      ],
+      true,
+    );
+    expect(naSummary.incomplete).toBe(false);
+    expect(naSummary.passed).toBe(true);
+    expect(naSummary.fullNativeVerified).toBe(true);
+
+    // Source cursor must NOT advance without relevant source changes OR when verification fails/is incomplete
+    expect(
+      shouldAdvanceSourceCursor({
+        completeHistory: true,
+        codexOk: true,
+        outcomeStatus: 'PORTED',
+        hasRelevantSourceChanges: false,
+        verificationPassed: true,
+      }),
+    ).toBe(false);
+    expect(
+      shouldAdvanceSourceCursor({
+        completeHistory: true,
+        codexOk: true,
+        outcomeStatus: 'PORTED',
+        hasRelevantSourceChanges: true,
+        verificationPassed: false,
+      }),
+    ).toBe(false);
+    expect(
+      shouldAdvanceSourceCursor({
+        completeHistory: true,
+        codexOk: true,
+        outcomeStatus: 'PORTED',
+        hasRelevantSourceChanges: true,
+        verificationPassed: true,
+      }),
+    ).toBe(true);
+
+    const noSourceBody = buildPrBody({
+      peer: { peerRepo: 'Cap-go/peer', peerPlugin: '@capgo/peer' },
+      peerHeadSha: '1234567890abcdef1234567890abcdef12345678',
+      candidateCommits: [{ sha: '1234567890abcdef', subject: 'fix: test', files: ['src/a.ts'] }],
+      outcome: { status: 'PORTED', message: 'Updated docs.' },
+      verification: naSummary,
+      codexRes: { ok: true, status: 0, timedOut: false },
+      isCursorOnly: false,
+      cursorAdvanced: false,
+      hasRelevantSourceChanges: false,
+    });
+    expect(noSourceBody).toContain('no relevant plugin source files were modified');
+    expect(noSourceBody).toContain('Sync cursor preserved');
   });
 
   test('scrubs persisted git credentials and omits [skip ci] on fallback cursor PR commits', () => {
@@ -1166,6 +1258,138 @@ describe('protected path & merge commit git regressions', () => {
     } finally {
       fs.rmSync(tmpRepo, { recursive: true, force: true });
       fs.rmSync(stageRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('retains conflict-resolution edits on mixed merges without reintroducing excluded backports', () => {
+    const { tmpRepo, git } = initTempGitRepo('sibling-mixed-conflict-');
+    try {
+      const selfRepo = 'Cap-go/capacitor-updater';
+
+      fs.mkdirSync(path.join(tmpRepo, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'backport.ts'), 'export const bp = "base";\n');
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'shared.ts'), 'export const val = "base";\n');
+      git('add', '.');
+      git('commit', '-m', 'init');
+
+      // Side branch: 1 tagged backport from selfRepo + 1 independent fix that will conflict
+      git('checkout', '-b', 'mixed-branch');
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'backport.ts'), 'export const bp = "backported";\n');
+      git('add', 'src/backport.ts');
+      git(
+        'commit',
+        '-m',
+        'chore(sync): backport from Cap-go/capacitor-updater (aaa1111)',
+        '-m',
+        'Sibling-Backport-Source: Cap-go/capacitor-updater@aaa1111222222233333334444444555555566666',
+      );
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'shared.ts'), 'export const val = "side";\n');
+      git('add', 'src/shared.ts');
+      git('commit', '-m', 'fix: side update');
+      const sideFixSha = git('rev-parse', 'HEAD');
+
+      // Main edits src/shared.ts to create a merge conflict
+      git('checkout', 'main');
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'shared.ts'), 'export const val = "main-edit";\n');
+      git('add', 'src/shared.ts');
+      git('commit', '-m', 'fix: main update');
+      const preMergeSha = git('rev-parse', 'HEAD');
+
+      const mergeAttempt = spawnSync('git', ['-C', tmpRepo, 'merge', '--no-ff', 'mixed-branch'], {
+        encoding: 'utf8',
+      });
+      expect(mergeAttempt.status).not.toBe(0);
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'shared.ts'), 'export const val = "resolution";\n');
+      git('add', 'src/shared.ts');
+      git('commit', '-m', "Merge branch 'mixed-branch' into main");
+      const mergeSha = git('rev-parse', 'HEAD');
+
+      const scan = collectPeerCommits(tmpRepo, { lastReviewedPeerSha: preMergeSha }, 'main');
+      expect(scan.completeHistory).toBe(true);
+      const candidates = filterCandidateCommits(scan.commits, selfRepo);
+      expect(candidates.some((c) => c.sha === sideFixSha && !c.mergeResolutionOnly)).toBe(true);
+      expect(candidates.some((c) => c.sha === mergeSha && c.mergeResolutionOnly)).toBe(true);
+
+      const diff = collectRelevantDiff(tmpRepo, preMergeSha, mergeSha, candidates);
+      expect(diff).toContain('resolution');
+      expect(diff).toContain('side');
+      expect(diff).not.toContain('backported');
+      expect(diff).not.toContain('src/backport.ts');
+    } finally {
+      fs.rmSync(tmpRepo, { recursive: true, force: true });
+    }
+  });
+
+  test('unshallows shallow clones before classifying merges and refuses truncated side history if unshallow fails', () => {
+    const { tmpRepo: originRepo, git: originGit } = initTempGitRepo('sibling-shallow-origin-');
+    const cloneRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sibling-shallow-clones-'));
+    try {
+      const selfRepo = 'Cap-go/capacitor-updater';
+
+      fs.mkdirSync(path.join(originRepo, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(originRepo, 'src', 'backport.ts'), 'export const v = 0;\n');
+      fs.writeFileSync(path.join(originRepo, 'src', 'noise.ts'), 'export const n = 0;\n');
+      originGit('add', '.');
+      originGit('commit', '-m', 'init');
+      const cursorSha = originGit('rev-parse', 'HEAD');
+
+      // Side branch: 1 tagged backport from selfRepo followed by 55 housekeeping commits (exceeding depth 50)
+      originGit('checkout', '-b', 'long-side');
+      fs.writeFileSync(path.join(originRepo, 'src', 'backport.ts'), 'export const v = 1;\n');
+      originGit('add', 'src/backport.ts');
+      originGit(
+        'commit',
+        '-m',
+        'chore(sync): backport from Cap-go/capacitor-updater (bbb1111)',
+        '-m',
+        'Sibling-Backport-Source: Cap-go/capacitor-updater@bbb1111222222233333334444444555555566666',
+      );
+      for (let i = 1; i <= 55; i += 1) {
+        fs.writeFileSync(path.join(originRepo, 'README.md'), `doc iteration ${i}\n`);
+        originGit('add', 'README.md');
+        originGit('commit', '-m', `docs(readme): note ${i}`);
+      }
+      originGit('checkout', 'main');
+      originGit('merge', '--no-ff', 'long-side', '-m', "Merge branch 'long-side' into main");
+
+      // Case A: depth-50 shallow clone with reachable file:// origin -> unshallows and detects the buried backport
+      const shallowReachable = path.join(cloneRoot, 'shallow-reachable');
+      const cloneA = spawnSync(
+        'git',
+        ['clone', '--depth', '50', '--branch', 'main', '--single-branch', `file://${originRepo}`, shallowReachable],
+        { encoding: 'utf8' },
+      );
+      expect(cloneA.status).toBe(0);
+      const scanA = collectPeerCommits(
+        shallowReachable,
+        { lastReviewedPeerSha: cursorSha },
+        'main',
+      );
+      expect(scanA.completeHistory).toBe(true);
+      expect(filterCandidateCommits(scanA.commits, selfRepo)).toEqual([]);
+
+      // Case B: depth-50 shallow clone with broken origin -> unshallow fails, reports incompleteHistory & drops truncated merge
+      const shallowBroken = path.join(cloneRoot, 'shallow-broken');
+      const cloneB = spawnSync(
+        'git',
+        ['clone', '--depth', '50', '--branch', 'main', '--single-branch', `file://${originRepo}`, shallowBroken],
+        { encoding: 'utf8' },
+      );
+      expect(cloneB.status).toBe(0);
+      spawnSync('git', ['-C', shallowBroken, 'remote', 'set-url', 'origin', 'file:///nonexistent-capgo-remote'], {
+        encoding: 'utf8',
+      });
+      const scanB = collectPeerCommits(
+        shallowBroken,
+        { lastReviewedPeerSha: cursorSha },
+        'main',
+      );
+      expect(scanB.completeHistory).toBe(false);
+      expect(scanB.commits[0].sideHistoryTruncated).toBe(true);
+      expect(filterCandidateCommits(scanB.commits, selfRepo)).toEqual([]);
+    } finally {
+      fs.rmSync(originRepo, { recursive: true, force: true });
+      fs.rmSync(cloneRoot, { recursive: true, force: true });
     }
   });
 });
