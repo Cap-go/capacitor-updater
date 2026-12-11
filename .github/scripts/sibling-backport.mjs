@@ -1247,6 +1247,7 @@ export function buildPrBody({
   verification,
   codexRes,
   isCursorOnly = false,
+  cursorAdvanced = true,
 }) {
   const shortSha = peerHeadSha.slice(0, 7);
   const statusEmoji = {
@@ -1277,9 +1278,15 @@ export function buildPrBody({
     ? `> ⚠️ Conflicting agent outcome: Codex reported \`NOT_APPLICABLE\`, yet the working tree contains repository changes. This PR is opened as a draft with \`needs-attention\` for manual review.`
     : '';
 
+  const incompleteHistoryNotice = !cursorAdvanced
+    ? `> ⚠️ Incomplete peer history coverage: the previously stored \`lastReviewedPeerSha\` was not reachable in peer history, so only a bounded fallback window was scanned. \`.github/sibling-sync.json\` was intentionally **not** advanced — please review any older peer commits before updating the cursor.`
+    : '';
+
   const whatLine = isCursorOnly
     ? `Record [${peer.peerRepo}@${shortSha}](https://github.com/${peer.peerRepo}/commit/${peerHeadSha}) as reviewed (\`NOT_APPLICABLE\`) in \`.github/sibling-sync.json\` with no plugin source changes.`
-    : `Backport applicable shared-scope fixes/improvements from [${peer.peerRepo}@${shortSha}](https://github.com/${peer.peerRepo}/commit/${peerHeadSha}) and advance \`.github/sibling-sync.json\`.`;
+    : cursorAdvanced
+      ? `Backport applicable shared-scope fixes/improvements from [${peer.peerRepo}@${shortSha}](https://github.com/${peer.peerRepo}/commit/${peerHeadSha}) and advance \`.github/sibling-sync.json\`.`
+      : `Backport applicable shared-scope fixes/improvements from [${peer.peerRepo}@${shortSha}](https://github.com/${peer.peerRepo}/commit/${peerHeadSha}) (cursor preserved due to incomplete fallback history coverage).`;
 
   const whyLine = isCursorOnly
     ? `Codex verified that the candidate peer commits do not apply to this repository's shared scope (${outcome.message || 'no applicable changes'}). Persisting the cursor prevents repeated daily AI runs on the same commits.`
@@ -1288,7 +1295,9 @@ export function buildPrBody({
   const howLines = [
     `- **Outcome:** \`${outcome.status}\``,
     `- **Summary:** ${outcome.message || 'No summary message provided.'}`,
-    `- Updated \`.github/sibling-sync.json\` \`lastReviewedPeerSha\` to \`${peerHeadSha}\`.`,
+    cursorAdvanced
+      ? `- Updated \`.github/sibling-sync.json\` \`lastReviewedPeerSha\` to \`${peerHeadSha}\`.`
+      : `- Preserved existing \`.github/sibling-sync.json\` \`lastReviewedPeerSha\` because fallback history coverage was incomplete.`,
   ];
 
   const notTestedLines = isCursorOnly
@@ -1319,6 +1328,9 @@ export function buildPrBody({
   }
   if (conflictNotice) {
     lines.push('', conflictNotice);
+  }
+  if (incompleteHistoryNotice) {
+    lines.push('', incompleteHistoryNotice);
   }
 
   lines.push(
@@ -1725,15 +1737,23 @@ export async function main() {
         continue;
       }
 
-      // Update sync cursor for this peer in .github/sibling-sync.json.
-      const updatedConfig = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-      const peerEntry = updatedConfig.peers.find(
-        (entry) => entry.peerRepo.toLowerCase() === peer.peerRepo.toLowerCase(),
-      );
-      if (peerEntry) {
-        peerEntry.lastReviewedPeerSha = peerHeadSha;
-        peerEntry.recordedAt = new Date().toISOString();
-        fs.writeFileSync(configPath, `${JSON.stringify(updatedConfig, null, 2)}\n`, 'utf8');
+      // Advance sync cursor ONLY when full commit history from the prior cursor was scanned.
+      let cursorAdvanced = false;
+      if (completeHistory) {
+        const updatedConfig = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+        const peerEntry = updatedConfig.peers.find(
+          (entry) => entry.peerRepo.toLowerCase() === peer.peerRepo.toLowerCase(),
+        );
+        if (peerEntry) {
+          peerEntry.lastReviewedPeerSha = peerHeadSha;
+          peerEntry.recordedAt = new Date().toISOString();
+          fs.writeFileSync(configPath, `${JSON.stringify(updatedConfig, null, 2)}\n`, 'utf8');
+          cursorAdvanced = true;
+        }
+      } else {
+        console.log(
+          `${peer.peerRepo}@${shortSha}: incomplete fallback history (${mode}); preserving existing lastReviewedPeerSha.`,
+        );
       }
 
       const verification = runLocalVerification(pkgModifiedByAgent, baseSha, secrets, jobDeadlineMs);
@@ -1742,6 +1762,7 @@ export async function main() {
         !verification.passed ||
         outcome.status === 'NEEDS_MANUAL' ||
         hasConflictingOutcome ||
+        !completeHistory ||
         !codexRes.ok;
       const openAsDraft = shouldOpenAsDraft({ needsAttention, verification });
 
@@ -1772,6 +1793,7 @@ export async function main() {
         verification,
         codexRes,
         isCursorOnly: false,
+        cursorAdvanced,
       });
 
       const prLabels = needsAttention
