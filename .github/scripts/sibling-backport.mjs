@@ -2050,6 +2050,7 @@ export function resetWorkingTree(baseRef, baseSha, secrets = []) {
   const cleanEnv = buildVerificationEnv(process.env);
   const failures = [];
   const checkoutTarget = baseRef === 'HEAD' ? baseSha : baseRef;
+  const formatCmdFailure = (res) => res.error || res.stderr.trim() || `status ${res.status}`;
 
   const checkoutRes = runCmd('git', [...HARDENED_GIT_ARGS, 'checkout', '--force', checkoutTarget], {
     allowFailure: true,
@@ -2057,9 +2058,7 @@ export function resetWorkingTree(baseRef, baseSha, secrets = []) {
     secrets,
   });
   if (!checkoutRes.ok) {
-    failures.push(
-      `git checkout --force ${checkoutTarget}: ${checkoutRes.error || checkoutRes.stderr.trim() || `status ${checkoutRes.status}`}`,
-    );
+    failures.push(`git checkout --force ${checkoutTarget}: ${formatCmdFailure(checkoutRes)}`);
   }
 
   const resetRes = runCmd('git', [...HARDENED_GIT_ARGS, 'reset', '--hard', baseSha], {
@@ -2068,9 +2067,7 @@ export function resetWorkingTree(baseRef, baseSha, secrets = []) {
     secrets,
   });
   if (!resetRes.ok) {
-    failures.push(
-      `git reset --hard ${baseSha}: ${resetRes.error || resetRes.stderr.trim() || `status ${resetRes.status}`}`,
-    );
+    failures.push(`git reset --hard ${baseSha}: ${formatCmdFailure(resetRes)}`);
   }
 
   const cleanRes = runCmd('git', [...HARDENED_GIT_ARGS, 'clean', '-fd'], {
@@ -2079,9 +2076,7 @@ export function resetWorkingTree(baseRef, baseSha, secrets = []) {
     secrets,
   });
   if (!cleanRes.ok) {
-    failures.push(
-      `git clean -fd: ${cleanRes.error || cleanRes.stderr.trim() || `status ${cleanRes.status}`}`,
-    );
+    failures.push(`git clean -fd: ${formatCmdFailure(cleanRes)}`);
   }
 
   const headRes = runCmd('git', [...HARDENED_GIT_ARGS, 'rev-parse', 'HEAD'], {
@@ -2090,9 +2085,8 @@ export function resetWorkingTree(baseRef, baseSha, secrets = []) {
     secrets,
   });
   if (!headRes.ok || headRes.stdout.trim() !== baseSha) {
-    failures.push(
-      `HEAD verification failed (expected ${baseSha}, got ${headRes.ok ? headRes.stdout.trim() : headRes.error || headRes.stderr.trim() || `status ${headRes.status}`})`,
-    );
+    const actualHead = headRes.ok ? headRes.stdout.trim() : formatCmdFailure(headRes);
+    failures.push(`HEAD verification failed (expected ${baseSha}, got ${actualHead})`);
   }
 
   try {
@@ -2316,10 +2310,14 @@ export function publishActionBundle(
     : null;
   let publishedCount = 0;
   const applyFailures = [];
+  let pendingCleanupError = null;
 
   ensureLabels(ghRepo, secrets);
 
   for (const action of actions) {
+    if (pendingCleanupError) {
+      throw pendingCleanupError;
+    }
     if (!action || typeof action !== 'object') {
       continue;
     }
@@ -2687,11 +2685,18 @@ export function publishActionBundle(
             `- **${peer.peerRepo}** (\`${shortSha}\`): ❌ Checkout cleanup failed (\`${cleanupRes.error}\`) — **the checkout may still contain part of the patch**; stopped processing further actions.`,
           );
           if (!actionError) {
-            throw new Error(cleanupMsg);
+            pendingCleanupError = new Error(cleanupMsg);
           }
         }
       }
     }
+    if (pendingCleanupError) {
+      throw pendingCleanupError;
+    }
+  }
+
+  if (pendingCleanupError) {
+    throw pendingCleanupError;
   }
 
   return { publishedCount, applyFailures };
