@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -1374,69 +1374,157 @@ export function collectPeerCommits(peerDir, peer, peerBranch, gitAuthArgs = [], 
   };
 }
 
-function runGitShowBounded(args, maxBytes, secrets = [], timeoutMs = GIT_SHOW_TIMEOUT_MS) {
-  // Isolate stderr to a tiny temp file so Git warnings (e.g., .gitattributes warnings)
-  // cannot share or exhaust stdout's maxBuffer budget, while stdout remains bounded
-  // in-memory via maxBuffer so large patches never write gigabytes to disk.
-  const stderrFile = path.join(
-    os.tmpdir(),
-    `sibling-git-stderr-${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}.tmp`,
-  );
-  let stderrFd = null;
-  try {
-    stderrFd = fs.openSync(stderrFile, 'w+');
-    const result = runCmd('git', args, {
-      allowFailure: true,
-      stdio: ['ignore', 'pipe', stderrFd],
-      timeout: timeoutMs,
-      maxBuffer: maxBytes,
-      secrets,
+function runCmdBoundedStreams(
+  cmd,
+  args,
+  {
+    maxStdoutBytes = DEFAULT_MAX_DIFF_BYTES + 4096,
+    maxStderrBytes = GIT_SHOW_STDERR_READ_LIMIT,
+    timeoutMs = GIT_SHOW_TIMEOUT_MS,
+    secrets = [],
+  } = {},
+) {
+  return new Promise((resolve) => {
+    // Allow a small raw capture cushion past maxStdoutBytes so secrets crossing the
+    // truncation boundary are redacted in full before final byte slicing.
+    const rawStdoutCaptureLimit = maxStdoutBytes + 2048;
+    const stdoutChunks = [];
+    let stdoutBytes = 0;
+    let stdoutTruncated = false;
+
+    const stderrChunks = [];
+    let stderrBytes = 0;
+    let timedOut = false;
+    let spawnError = null;
+    let settled = false;
+    let forceKillTimer = null;
+
+    const child = spawn(cmd, args, {
+      stdio: ['ignore', 'pipe', 'pipe'],
     });
 
-    const isStdoutBudgetTruncation =
-      result.errorCode === 'ENOBUFS' && result.stdoutBytes >= maxBytes;
-
-    if (!result.ok && !isStdoutBudgetTruncation) {
-      let stderrSnippet = '';
-      try {
-        const stat = fs.fstatSync(stderrFd);
-        const readLen = Math.min(stat.size, GIT_SHOW_STDERR_READ_LIMIT);
-        if (readLen > 0) {
-          const buf = Buffer.alloc(readLen);
-          const bytesRead = fs.readSync(stderrFd, buf, 0, readLen, 0);
-          stderrSnippet = buf.subarray(0, bytesRead).toString('utf8').trim();
-        }
-      } catch {
-        stderrSnippet = '';
+    const killChild = () => {
+      if (child.killed || child.exitCode !== null) {
+        return;
       }
-      return {
-        ok: false,
-        stdout: '',
-        truncated: false,
-        error: redactSecrets(
-          result.error || stderrSnippet || `git exited with status ${result.status}`,
-          secrets,
-        ),
-      };
-    }
-
-    const redactedBuf = Buffer.from(result.stdout || '', 'utf8');
-    const truncated = isStdoutBudgetTruncation || redactedBuf.length > maxBytes;
-    const text = sliceUtf8ByBytes(redactedBuf, Math.min(redactedBuf.length, maxBytes));
-    return { ok: true, stdout: text, truncated, error: '' };
-  } finally {
-    if (stderrFd !== null) {
       try {
-        fs.closeSync(stderrFd);
+        child.kill('SIGTERM');
       } catch {
-        // Ignore close errors during cleanup.
+        // Ignore kill race if process already exited.
       }
-    }
-    fs.rmSync(stderrFile, { force: true });
-  }
+      if (!forceKillTimer) {
+        forceKillTimer = setTimeout(() => {
+          if (child.exitCode === null) {
+            try {
+              child.kill('SIGKILL');
+            } catch {
+              // Ignore kill race.
+            }
+          }
+        }, 500);
+        forceKillTimer.unref?.();
+      }
+    };
+
+    const timer =
+      Number.isFinite(timeoutMs) && timeoutMs > 0
+        ? setTimeout(() => {
+            timedOut = true;
+            killChild();
+          }, timeoutMs)
+        : null;
+    timer?.unref?.();
+
+    const finish = (code) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      if (timer) {
+        clearTimeout(timer);
+      }
+      if (forceKillTimer) {
+        clearTimeout(forceKillTimer);
+      }
+
+      const rawStdout = Buffer.concat(stdoutChunks).toString('utf8');
+      const redactedStdout = redactSecrets(rawStdout, secrets);
+      const rawStderr = Buffer.concat(stderrChunks).toString('utf8').trim();
+      const redactedStderr = redactSecrets(rawStderr, secrets);
+
+      if (stdoutTruncated) {
+        const redactedBuf = Buffer.from(redactedStdout, 'utf8');
+        const text = sliceUtf8ByBytes(redactedBuf, Math.min(redactedBuf.length, maxStdoutBytes));
+        resolve({ ok: true, stdout: text, truncated: true, error: '' });
+        return;
+      }
+
+      if (spawnError || timedOut || code !== 0) {
+        const errMsg = timedOut
+          ? `${cmd} timed out after ${timeoutMs}ms`
+          : spawnError?.message || redactedStderr || `${cmd} exited with status ${code}`;
+        resolve({
+          ok: false,
+          stdout: '',
+          truncated: false,
+          error: redactSecrets(errMsg, secrets),
+        });
+        return;
+      }
+
+      const redactedBuf = Buffer.from(redactedStdout, 'utf8');
+      const truncated = redactedBuf.length > maxStdoutBytes;
+      const text = sliceUtf8ByBytes(redactedBuf, Math.min(redactedBuf.length, maxStdoutBytes));
+      resolve({ ok: true, stdout: text, truncated, error: '' });
+    };
+
+    child.stdout.on('data', (chunk) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (stdoutBytes < rawStdoutCaptureLimit) {
+        const remaining = rawStdoutCaptureLimit - stdoutBytes;
+        const slice = buf.length > remaining ? buf.subarray(0, remaining) : buf;
+        stdoutChunks.push(slice);
+        stdoutBytes += slice.length;
+      }
+      if (!stdoutTruncated && stdoutBytes >= rawStdoutCaptureLimit) {
+        stdoutTruncated = true;
+        killChild();
+      }
+    });
+
+    child.stderr.on('data', (chunk) => {
+      // Drain stderr continuously so the child never blocks on a full pipe, while
+      // discarding bytes past maxStderrBytes so neither RAM nor disk grows unbounded.
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (stderrBytes < maxStderrBytes) {
+        const remaining = maxStderrBytes - stderrBytes;
+        const slice = buf.length > remaining ? buf.subarray(0, remaining) : buf;
+        stderrChunks.push(slice);
+        stderrBytes += slice.length;
+      }
+    });
+
+    child.on('error', (err) => {
+      spawnError = err;
+      finish(null);
+    });
+
+    child.on('close', (code) => {
+      finish(code);
+    });
+  });
 }
 
-export function collectRelevantDiff(
+function runGitShowBounded(args, maxBytes, secrets = [], timeoutMs = GIT_SHOW_TIMEOUT_MS) {
+  return runCmdBoundedStreams('git', args, {
+    maxStdoutBytes: maxBytes,
+    maxStderrBytes: GIT_SHOW_STDERR_READ_LIMIT,
+    timeoutMs,
+    secrets,
+  });
+}
+
+export async function collectRelevantDiff(
   peerDir,
   _rangeBase,
   _peerHeadSha,
@@ -1447,7 +1535,7 @@ export function collectRelevantDiff(
 ) {
   // Always construct the diff strictly from filtered candidate commits so excluded
   // backport commits touching the same files never leak back into the prompt.
-  // Stop collecting stdout at the byte budget via maxBuffer (no full-patch temp files),
+  // Stream stdout and stderr independently with in-memory byte bounds (zero temp files),
   // redact secrets before returning, and respect the job deadline so collection cannot
   // starve Codex or publication.
   const ordered = [...candidateCommits].reverse();
@@ -1483,7 +1571,7 @@ export function collectRelevantDiff(
       showTimeoutMs = Math.min(GIT_SHOW_TIMEOUT_MS, Math.max(1_000, remainingForDiffMs));
     }
 
-    const showRes = runGitShowBounded(
+    const showRes = await runGitShowBounded(
       [
         '--literal-pathspecs',
         '-C',
@@ -1965,10 +2053,12 @@ export function applyValidatedFileOps(targetDir, fileOps, originalPkgText = null
         buf = Buffer.from(sanitized, 'utf8');
       }
 
-      fs.writeFileSync(dstPath, buf);
+      // Register newly created targets before writeFileSync so even a partial write
+      // (e.g., EFBIG / ENOSPC leaving a truncated file on disk) is cleaned up on rollback.
       if (!existedBefore) {
         createdPathSet.add(normalized);
       }
+      fs.writeFileSync(dstPath, buf);
       fs.chmodSync(dstPath, mode);
       transferred.push(normalized);
     } catch (err) {
@@ -2265,7 +2355,7 @@ export function resetWorkingTree(
       fs.lstatSync(absPath);
       failures.push(`action-created path still present after cleanup: ${relPath}`);
     } catch (err) {
-      if (err && err.code !== 'ENOENT') {
+      if (err && err.code !== 'ENOENT' && err.code !== 'ENOTDIR') {
         failures.push(
           `failed to verify removal of ${relPath}: ${redactSecrets(err?.message || String(err), secrets)}`,
         );
@@ -2281,7 +2371,7 @@ export function resetWorkingTree(
       fs.lstatSync(absDir);
       failures.push(`action-created directory still present after cleanup: ${relDir}`);
     } catch (err) {
-      if (err && err.code !== 'ENOENT') {
+      if (err && err.code !== 'ENOENT' && err.code !== 'ENOTDIR') {
         failures.push(
           `failed to verify removal of directory ${relDir}: ${redactSecrets(err?.message || String(err), secrets)}`,
         );
@@ -3187,7 +3277,7 @@ export async function main() {
         }
 
         const diffDiagnostics = { failedPatchCommits: [] };
-        const diffText = collectRelevantDiff(
+        const diffText = await collectRelevantDiff(
           peerDir,
           rangeBase,
           peerHeadSha,
@@ -3225,11 +3315,30 @@ export async function main() {
             break;
           }
           console.log('Installing @openai/codex via bun...');
-          runCmd('bun', ['add', '-g', '@openai/codex'], {
-            timeout: Math.min(VERIFY_TIMEOUT_MS, Math.max(10_000, installBudgetMs)),
+          const installRes = runCmd('bun', ['add', '-g', '@openai/codex'], {
+            allowFailure: true,
+            timeout: Math.min(VERIFY_TIMEOUT_MS, installBudgetMs),
             env: buildVerificationEnv(process.env),
             secrets,
           });
+          if (!installRes.ok) {
+            if (installRes.timedOut) {
+              console.log(
+                `Skipping ${peer.peerRepo}@${shortSha}: Codex install exceeded remaining job time budget.`,
+              );
+              appendStepSummary(
+                `- **${peer.peerRepo}** (\`${shortSha}\`): Skipped because Codex install exceeded the remaining job time budget.`,
+              );
+              break;
+            }
+            const detail = redactSecrets(
+              [installRes.error, installRes.stderr.trim(), installRes.stdout.trim()]
+                .filter(Boolean)
+                .join('\n'),
+              secrets,
+            );
+            throw new Error(`Command failed (bun add -g @openai/codex): ${detail}`);
+          }
           codexInstalled = true;
         }
 

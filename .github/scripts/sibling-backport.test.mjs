@@ -609,7 +609,7 @@ describe('sibling-backport.yml workflow template', () => {
 });
 
 describe('collectRelevantDiff (Codex P2 regression)', () => {
-  test('excludes hunks from filtered-out backport commits even when they touch the same file', () => {
+  test('excludes hunks from filtered-out backport commits even when they touch the same file', async () => {
     const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'sibling-diff-test-'));
     try {
       const git = (...args) => {
@@ -646,7 +646,7 @@ describe('collectRelevantDiff (Codex P2 regression)', () => {
       const filtered = [
         { sha: headSha, subject: 'fix(core): fix b value', body: '', files: ['src/index.ts'] },
       ];
-      const diff = collectRelevantDiff(tmpRepo, baseSha, headSha, filtered);
+      const diff = await collectRelevantDiff(tmpRepo, baseSha, headSha, filtered);
       expect(diff).toContain('INCLUDED_FIX_MARKER');
       expect(diff).not.toContain('+export const a = 1; // EXCLUDED_BACKPORT_MARKER');
     } finally {
@@ -1021,7 +1021,7 @@ describe('protected path & merge commit git regressions', () => {
     }
   });
 
-  test('collectPeerCommits and collectRelevantDiff capture conflict-resolved merge commits and completeHistory flag', () => {
+  test('collectPeerCommits and collectRelevantDiff capture conflict-resolved merge commits and completeHistory flag', async () => {
     const { tmpRepo, git } = initTempGitRepo('sibling-merge-test-');
     try {
       fs.mkdirSync(path.join(tmpRepo, 'src'), { recursive: true });
@@ -1067,7 +1067,7 @@ describe('protected path & merge commit git regressions', () => {
       expect(rangeResult.commits[0].sha).toBe(mergeHeadSha);
       expect(rangeResult.commits[0].files).toContain('src/index.ts');
 
-      const diff = collectRelevantDiff(tmpRepo, preMergeMainSha, mergeHeadSha, rangeResult.commits);
+      const diff = await collectRelevantDiff(tmpRepo, preMergeMainSha, mergeHeadSha, rangeResult.commits);
       expect(diff).toContain('resolved-conflict-fix');
 
       // Non-ASCII and trailing-newline filenames must be preserved verbatim under -z
@@ -1083,7 +1083,7 @@ describe('protected path & merge commit git regressions', () => {
       expect(unicodeResult.commits).toHaveLength(1);
       expect(unicodeResult.commits[0].files).toContain('src/café.ts');
       expect(unicodeResult.commits[0].files).toContain('src/trailing\n');
-      const unicodeDiff = collectRelevantDiff(
+      const unicodeDiff = await collectRelevantDiff(
         tmpRepo,
         mergeHeadSha,
         git('rev-parse', 'HEAD'),
@@ -1101,7 +1101,7 @@ describe('protected path & merge commit git regressions', () => {
     }
   });
 
-  test('preserves Sibling-Backport-Source provenance across merge-committed backport PRs and mixed merges', () => {
+  test('preserves Sibling-Backport-Source provenance across merge-committed backport PRs and mixed merges', async () => {
     const { tmpRepo, git } = initTempGitRepo('sibling-backport-merge-prov-');
     try {
       const selfRepo = 'Cap-go/capacitor-updater';
@@ -1207,7 +1207,7 @@ describe('protected path & merge commit git regressions', () => {
       expect(mixedCandidates[0].sha).toBe(mixedMergeSha);
       expect(mixedCandidates[0].files).toEqual(['src/new-fix.ts']);
       expect(genuineFixSha).toBeTruthy();
-      const mixedDiff = collectRelevantDiff(
+      const mixedDiff = await collectRelevantDiff(
         tmpRepo,
         afterFixupBackportMergeSha,
         mixedMergeSha,
@@ -1328,7 +1328,7 @@ describe('protected path & merge commit git regressions', () => {
     }
   });
 
-  test('retains conflict-resolution edits on mixed merges and drops --ours superseded edits without reintroducing excluded backports', () => {
+  test('retains conflict-resolution edits on mixed merges and drops --ours superseded edits without reintroducing excluded backports', async () => {
     const { tmpRepo, git } = initTempGitRepo('sibling-mixed-conflict-');
     try {
       const selfRepo = 'Cap-go/capacitor-updater';
@@ -1377,7 +1377,7 @@ describe('protected path & merge commit git regressions', () => {
       expect(candidates[0].sha).toBe(mergeSha);
       expect(candidates[0].files).toEqual(['src/shared.ts']);
 
-      const diff = collectRelevantDiff(tmpRepo, preMergeSha, mergeSha, candidates);
+      const diff = await collectRelevantDiff(tmpRepo, preMergeSha, mergeSha, candidates);
       expect(diff).toContain('resolution');
       expect(diff).not.toContain('side');
       expect(diff).not.toContain('backported');
@@ -1545,7 +1545,7 @@ describe('protected path & merge commit git regressions', () => {
     }
   });
 
-  test('flags ambiguous same-file backport+resolution overlap for manual review while keeping independent fixes', () => {
+  test('flags ambiguous same-file backport+resolution overlap for manual review while keeping independent fixes', async () => {
     const { tmpRepo, git } = initTempGitRepo('sibling-same-file-overlap-');
     try {
       const selfRepo = 'Cap-go/capacitor-updater';
@@ -1596,7 +1596,7 @@ describe('protected path & merge commit git regressions', () => {
       expect(diagnostics.ambiguousMixedMerges[0].sha).toBe(mergeSha);
       expect(diagnostics.ambiguousMixedMerges[0].files).toEqual(['src/same.ts']);
 
-      const diff = collectRelevantDiff(tmpRepo, preMergeSha, mergeSha, candidates);
+      const diff = await collectRelevantDiff(tmpRepo, preMergeSha, mergeSha, candidates);
       expect(diff).toContain('export const clean = 1;');
       expect(diff).not.toContain('BACKPORTED');
       expect(diff).not.toContain('src/same.ts');
@@ -1670,7 +1670,7 @@ describe('protected path & merge commit git regressions', () => {
     }
   });
 
-  test('excludes both endpoints of tagged renames, flags nested-merge overlaps, uses literal pathspecs, and handles staged renames & transfer edge cases', () => {
+  test('excludes both endpoints of tagged renames, flags nested-merge overlaps, uses literal pathspecs, and handles staged renames & transfer edge cases', async () => {
     const { tmpRepo, git } = initTempGitRepo('sibling-rename-nested-');
     const stageRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sibling-edge-stage-'));
     try {
@@ -1721,7 +1721,7 @@ describe('protected path & merge commit git regressions', () => {
       expect(renameCandidates).toHaveLength(1);
       expect(renameCandidates[0].files).toEqual(['src/a[1].ts']);
 
-      const literalDiff = collectRelevantDiff(tmpRepo, preRenameMergeSha, renameMergeSha, renameCandidates);
+      const literalDiff = await collectRelevantDiff(tmpRepo, preRenameMergeSha, renameMergeSha, renameCandidates);
       expect(literalDiff).toContain('INDEPENDENT_GLOB');
       expect(literalDiff).not.toContain('BACKPORT_A1');
       expect(literalDiff).not.toContain('src/old.ts');
@@ -1839,7 +1839,7 @@ describe('protected path & merge commit git regressions', () => {
 
       // 7. collectRelevantDiff reports failed patch collection explicitly in diagnostics and diff output
       const diffDiag = { failedPatchCommits: [] };
-      const failedDiff = collectRelevantDiff(
+      const failedDiff = await collectRelevantDiff(
         tmpRepo,
         dirBaseSha,
         dirBaseSha,
@@ -1887,7 +1887,7 @@ describe('protected path & merge commit git regressions', () => {
     }
   });
 
-  test('collectRelevantDiff redacts secrets, bounds huge patches via maxBuffer, and respects job deadline', () => {
+  test('collectRelevantDiff redacts secrets, bounds huge patches via maxBuffer, and respects job deadline', async () => {
     const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'sibling-diff-bounds-'));
     const git = (...args) => {
       const res = spawnSync('git', ['-C', tmpRepo, ...args], { encoding: 'utf8' });
@@ -1923,7 +1923,7 @@ describe('protected path & merge commit git regressions', () => {
       const secretSha = git('rev-parse', 'HEAD');
 
       const secretDiag = { failedPatchCommits: [] };
-      const redactedDiff = collectRelevantDiff(
+      const redactedDiff = await collectRelevantDiff(
         tmpRepo,
         baseSha,
         secretSha,
@@ -1944,7 +1944,7 @@ describe('protected path & merge commit git regressions', () => {
       const largeSha = git('rev-parse', 'HEAD');
 
       const largeDiag = { failedPatchCommits: [] };
-      const boundedDiff = collectRelevantDiff(
+      const boundedDiff = await collectRelevantDiff(
         tmpRepo,
         secretSha,
         largeSha,
@@ -1958,7 +1958,7 @@ describe('protected path & merge commit git regressions', () => {
 
       // 3. Exhausted job deadline skips remaining commits and records them in failedPatchCommits
       const deadlineDiag = { failedPatchCommits: [] };
-      const deadlineDiff = collectRelevantDiff(
+      const deadlineDiff = await collectRelevantDiff(
         tmpRepo,
         baseSha,
         largeSha,
@@ -1989,7 +1989,7 @@ describe('protected path & merge commit git regressions', () => {
       const warnSha = git('rev-parse', 'HEAD');
 
       const warnDiag = { failedPatchCommits: [] };
-      const warnDiff = collectRelevantDiff(
+      const warnDiff = await collectRelevantDiff(
         tmpRepo,
         largeSha,
         warnSha,
@@ -2198,8 +2198,8 @@ describe('protected path & merge commit git regressions', () => {
         gitWrapperPath,
         [
           '#!/bin/sh',
-          // Once src/removable.ts has been deleted by applyValidatedFileOps, simulate index.lock failure on rollback checkout/reset
-          `if [ ! -e "${path.join(tmpRepo, 'src', 'removable.ts')}" ]; then`,
+          '# Once src/removable.ts has been deleted by applyValidatedFileOps, simulate index.lock failure on rollback checkout/reset',
+          'if [ ! -e "$SIBLING_TEST_MARKER_FILE" ]; then',
           '  for arg in "$@"; do',
           '    if [ "$arg" = "checkout" ] || [ "$arg" = "reset" ]; then',
           '      echo "fatal: Unable to create index.lock: File exists." >&2',
@@ -2207,7 +2207,7 @@ describe('protected path & merge commit git regressions', () => {
           '    fi',
           '  done',
           'fi',
-          `exec "${realGitPath}" "$@"`,
+          'exec "$SIBLING_TEST_REAL_GIT" "$@"',
           '',
         ].join('\n'),
         { mode: 0o755 },
@@ -2215,6 +2215,8 @@ describe('protected path & merge commit git regressions', () => {
 
       fs.writeFileSync(summaryFile, '');
       process.env.PATH = `${rollbackBinDir}${path.delimiter}${origPath}`;
+      process.env.SIBLING_TEST_MARKER_FILE = path.join(tmpRepo, 'src', 'removable.ts');
+      process.env.SIBLING_TEST_REAL_GIT = realGitPath;
       try {
         expect(() =>
           publishActionBundle(bundleDir, {
@@ -2236,6 +2238,8 @@ describe('protected path & merge commit git regressions', () => {
         expect(rollbackFailSummary).not.toContain('checkout discarded');
         expect(rollbackFailSummary).not.toContain('Independent action should still publish');
       } finally {
+        delete process.env.SIBLING_TEST_MARKER_FILE;
+        delete process.env.SIBLING_TEST_REAL_GIT;
         process.env.PATH = `${binDir}${path.delimiter}${origPath}`;
         // Restore src/removable.ts for subsequent checks
         const restoreRes = resetWorkingTree('main', baseSha, []);
@@ -2295,6 +2299,16 @@ describe('protected path & merge commit git regressions', () => {
       expect(fs.existsSync(path.join(tmpRepo, 'build', 'action-created.js'))).toBe(false);
       expect(fs.existsSync(path.join(tmpRepo, 'build', 'preexisting.js'))).toBe(true);
       expect(fs.readFileSync(path.join(tmpRepo, '.gitignore'), 'utf8')).toBe('build/\n');
+
+      // 7. resetWorkingTree treats ENOTDIR below a restored base file (src/keep -> src/keep/b.ts) as absent
+      fs.rmSync(path.join(tmpRepo, 'src', 'keep'));
+      fs.mkdirSync(path.join(tmpRepo, 'src', 'keep'), { recursive: true });
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'keep', 'b.ts'), 'export const b = 1;\n');
+      const enotdirReset = resetWorkingTree('main', ignoreBaseSha, [], {
+        createdPaths: ['src/keep/b.ts'],
+      });
+      expect(enotdirReset.ok).toBe(true);
+      expect(fs.lstatSync(path.join(tmpRepo, 'src', 'keep')).isFile()).toBe(true);
     } finally {
       process.chdir(origCwd);
       process.env.PATH = origPath;
