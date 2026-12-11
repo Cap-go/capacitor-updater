@@ -73,6 +73,7 @@ jobs:
           name: sibling-backport-bundle
           path: ${{ runner.temp }}/sibling-backport-bundle
           retention-days: 1
+          overwrite: true
           if-no-files-found: error
 
   publish:

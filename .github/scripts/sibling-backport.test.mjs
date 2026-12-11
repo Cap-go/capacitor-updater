@@ -28,6 +28,7 @@ import {
   matchOpenBackportPr,
   parseAgentOutcome,
   parseGitLog,
+  publishActionBundle,
   redactSecrets,
   revertDisallowedEdits,
   revertPath,
@@ -583,6 +584,7 @@ describe('sibling-backport.yml workflow template', () => {
     });
 
     expect(steps[4].uses).toBe('actions/upload-artifact@v7');
+    expect(steps[4].with.overwrite).toBe(true);
 
     // Separate privileged publish job consumes only the validated bundle and never installs Bun or executes generated code
     const publishJob = doc.jobs.publish;
@@ -1763,7 +1765,7 @@ describe('protected path & merge commit git regressions', () => {
       expect(nestedDiagnostics.ambiguousMixedMerges).toHaveLength(1);
       expect(nestedDiagnostics.ambiguousMixedMerges[0].files).toEqual(['src/shared.ts']);
 
-      // PR body must list ambiguous mixed-merge SHA and files even when safe candidates remain
+      // PR body must list the full merge commit link and src/shared.ts INSIDE the ambiguous-files subsection
       const prBodyWithAmbiguous = buildPrBody({
         peer: { peerRepo: 'Cap-go/peer', peerPlugin: '@capgo/peer' },
         peerHeadSha: outerMergeSha,
@@ -1774,9 +1776,13 @@ describe('protected path & merge commit git regressions', () => {
         cursorAdvanced: false,
         ambiguousMixedMerges: nestedDiagnostics.ambiguousMixedMerges,
       });
-      expect(prBodyWithAmbiguous).toContain('Ambiguous Mixed-Merge Files');
-      expect(prBodyWithAmbiguous).toContain('src/shared.ts');
-      expect(prBodyWithAmbiguous).toContain(outerMergeSha.slice(0, 7));
+      const ambiguousStart = prBodyWithAmbiguous.indexOf('### Ambiguous Mixed-Merge Files');
+      const candidateStart = prBodyWithAmbiguous.indexOf('### Candidate Peer Commits');
+      expect(ambiguousStart).toBeGreaterThan(-1);
+      expect(candidateStart).toBeGreaterThan(ambiguousStart);
+      const ambiguousSubsection = prBodyWithAmbiguous.slice(ambiguousStart, candidateStart);
+      expect(ambiguousSubsection).toContain(`https://github.com/Cap-go/peer/commit/${outerMergeSha}`);
+      expect(ambiguousSubsection).toContain('src/shared.ts');
 
       // 3. Staged rename from src/safe.ts -> README.md (unchanged content) counts BOTH paths with --no-renames
       const baseBeforeMove = git('rev-parse', 'HEAD');
@@ -1805,20 +1811,74 @@ describe('protected path & merge commit git regressions', () => {
       expect(symBundle.dropped).toContain('src/keep');
       expect(symBundle.dropped).toContain('src/keep/link.ts');
 
-      // 5. Failed deletion (EACCES) must be recorded in dropped, never ignored as absent
-      const roDir = path.join(tmpRepo, 'src', 'readonly-dir');
-      fs.mkdirSync(roDir, { recursive: true });
-      const lockedFile = path.join(roDir, 'locked.ts');
-      fs.writeFileSync(lockedFile, 'export const locked = 1;\n');
-      fs.chmodSync(roDir, 0o555);
+      // 5. Directory-to-file replacement (src/dir/child.ts -> regular file src/dir) treats ENOTDIR as valid deletion
+      fs.mkdirSync(path.join(tmpRepo, 'src', 'dir'), { recursive: true });
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'dir', 'child.ts'), 'export const c = 1;\n');
+      git('add', 'src/dir/child.ts');
+      git('commit', '-m', 'add src/dir/child.ts');
+      const dirBaseSha = git('rev-parse', 'HEAD');
+
+      const d2fStage = path.join(stageRoot, 'd2f-stage');
+      createIsolatedStageRepo(tmpRepo, dirBaseSha, d2fStage);
+      fs.rmSync(path.join(d2fStage, 'src', 'dir'), { recursive: true, force: true });
+      fs.writeFileSync(path.join(d2fStage, 'src', 'dir'), 'export const flat = true;\n');
+
+      const d2fMods = getModifiedPaths(d2fStage);
+      const d2fBundle = collectBundleFileOps(d2fStage, tmpRepo, d2fMods);
+      expect(d2fBundle.dropped).toEqual([]);
+      expect(d2fBundle.fileOps.some((op) => op.op === 'delete' && op.path === 'src/dir/child.ts')).toBe(true);
+      expect(d2fBundle.fileOps.some((op) => op.op === 'write' && op.path === 'src/dir')).toBe(true);
+
+      // 6. Deterministic, privilege-independent deletion failure (ENOTDIR under regular file src/keep) is recorded in dropped
+      const applyFail = applyValidatedFileOps(tmpRepo, [
+        { op: 'delete', path: 'src/keep/child.ts' },
+      ]);
+      expect(applyFail.dropped).toContain('src/keep/child.ts');
+      expect(applyFail.transferred).not.toContain('src/keep/child.ts');
+
+      // 7. collectRelevantDiff reports failed patch collection explicitly in diagnostics and diff output
+      const diffDiag = { failedPatchCommits: [] };
+      const failedDiff = collectRelevantDiff(
+        tmpRepo,
+        dirBaseSha,
+        dirBaseSha,
+        [{ sha: 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef', subject: 'missing commit', files: ['src/safe.ts'] }],
+        [],
+        diffDiag,
+      );
+      expect(diffDiag.failedPatchCommits).toHaveLength(1);
+      expect(failedDiff).toContain('failed to collect diff');
+
+      // 8. publishActionBundle refuses a dirty working tree before calling resetWorkingTree
+      const bundleDir = path.join(stageRoot, 'dirty-bundle');
+      fs.mkdirSync(bundleDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(bundleDir, 'manifest.json'),
+        JSON.stringify({
+          version: 1,
+          baseSha: dirBaseSha,
+          prBaseBranch: 'main',
+          actions: [{ type: 'cursor-update', peerRepo: 'Cap-go/peer', peerHeadSha: dirBaseSha }],
+        }),
+      );
+      const origCwd = process.cwd();
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'dirty.ts'), 'export const dirty = true;\n');
+      process.chdir(tmpRepo);
       try {
-        const applyFail = applyValidatedFileOps(tmpRepo, [
-          { op: 'delete', path: 'src/readonly-dir/locked.ts' },
-        ]);
-        expect(applyFail.dropped).toContain('src/readonly-dir/locked.ts');
-        expect(applyFail.transferred).not.toContain('src/readonly-dir/locked.ts');
+        expect(() =>
+          publishActionBundle(bundleDir, {
+            config: { selfRepo: 'Cap-go/self', peers: [{ peerRepo: 'Cap-go/peer' }] },
+            configPath: '.github/sibling-sync.json',
+            ghRepo: 'Cap-go/self',
+            prBaseBranch: 'main',
+            baseRef: 'main',
+            baseSha: dirBaseSha,
+            gitAuthArgs: [],
+            secrets: [],
+          }),
+        ).toThrow(/Refusing to mutate dirty working tree/);
       } finally {
-        fs.chmodSync(roDir, 0o755);
+        process.chdir(origCwd);
       }
     } finally {
       fs.rmSync(tmpRepo, { recursive: true, force: true });
