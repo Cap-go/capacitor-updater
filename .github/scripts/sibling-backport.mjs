@@ -43,7 +43,7 @@ const HOUSEKEEPING_SUBJECT_PATTERNS = [
   /^docs\(readme\):/i,
 ];
 
-const PROTECTED_PACKAGE_FIELDS = ['name', 'version', 'repository', 'homepage', 'bugs'];
+const PROTECTED_PACKAGE_FIELDS = ['name', 'version', 'repository', 'homepage', 'bugs', 'scripts'];
 
 function escapeRegExp(value) {
   return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -919,12 +919,24 @@ function tailLines(text, maxLines = 40) {
   return lines.slice(-maxLines).join('\n');
 }
 
+export function buildVerificationEnv(baseEnv) {
+  const cleanEnv = {};
+  for (const [key, value] of Object.entries(baseEnv || {})) {
+    if (/(?:TOKEN|SECRET|API_KEY|PASSWORD|AUTH|CREDENTIAL)/i.test(key) || /(?:^|_)PAT(?:$|_)/i.test(key)) {
+      continue;
+    }
+    cleanEnv[key] = value;
+  }
+  return cleanEnv;
+}
+
 export function shouldOpenAsDraft({ needsAttention, verification }) {
   return Boolean(needsAttention || !verification?.fullNativeVerified);
 }
 
 function runLocalVerification(packageJsonModifiedByAgent, secrets) {
   const results = [];
+  const verifyEnv = buildVerificationEnv(process.env);
   let pkgScripts = {};
   try {
     if (fs.existsSync('package.json')) {
@@ -938,12 +950,14 @@ function runLocalVerification(packageJsonModifiedByAgent, secrets) {
   let installRes = runCmd('bun', ['install', '--frozen-lockfile'], {
     allowFailure: true,
     timeout: VERIFY_TIMEOUT_MS,
+    env: verifyEnv,
     secrets,
   });
   if (!installRes.ok) {
     installRes = runCmd('bun', ['install'], {
       allowFailure: true,
       timeout: VERIFY_TIMEOUT_MS,
+      env: verifyEnv,
       secrets,
     });
   }
@@ -968,6 +982,7 @@ function runLocalVerification(packageJsonModifiedByAgent, secrets) {
     const fmtRes = runCmd('bun', ['run', 'fmt'], {
       allowFailure: true,
       timeout: VERIFY_TIMEOUT_MS,
+      env: verifyEnv,
       secrets,
     });
     results.push({
@@ -980,6 +995,7 @@ function runLocalVerification(packageJsonModifiedByAgent, secrets) {
       const prettierRes = runCmd('bun', ['run', 'prettier', '--', '--write'], {
         allowFailure: true,
         timeout: VERIFY_TIMEOUT_MS,
+        env: verifyEnv,
         secrets,
       });
       results.push({
@@ -992,6 +1008,7 @@ function runLocalVerification(packageJsonModifiedByAgent, secrets) {
       const eslintFixRes = runCmd('bun', ['run', 'eslint', '--', '--fix'], {
         allowFailure: true,
         timeout: VERIFY_TIMEOUT_MS,
+        env: verifyEnv,
         secrets,
       });
       results.push({
@@ -1006,6 +1023,7 @@ function runLocalVerification(packageJsonModifiedByAgent, secrets) {
     const verifyRes = runCmd('bun', ['run', 'verify'], {
       allowFailure: true,
       timeout: VERIFY_TIMEOUT_MS,
+      env: verifyEnv,
       secrets,
     });
     fullNativeVerified = verifyRes.ok;
@@ -1020,6 +1038,7 @@ function runLocalVerification(packageJsonModifiedByAgent, secrets) {
       const buildRes = runCmd('bun', ['run', webVerifyScript], {
         allowFailure: true,
         timeout: VERIFY_TIMEOUT_MS,
+        env: verifyEnv,
         secrets,
       });
       results.push({
@@ -1036,6 +1055,7 @@ function runLocalVerification(packageJsonModifiedByAgent, secrets) {
     const lintRes = runCmd('bun', ['run', 'eslint'], {
       allowFailure: true,
       timeout: VERIFY_TIMEOUT_MS,
+      env: verifyEnv,
       secrets,
     });
     results.push({
@@ -1317,7 +1337,10 @@ export async function main() {
 
       if (!codexInstalled) {
         console.log('Installing @openai/codex via bun...');
-        runCmd('bun', ['add', '-g', '@openai/codex'], { secrets });
+        runCmd('bun', ['add', '-g', '@openai/codex'], {
+          env: buildVerificationEnv(process.env),
+          secrets,
+        });
         codexInstalled = true;
       }
 
