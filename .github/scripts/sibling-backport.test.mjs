@@ -30,6 +30,7 @@ import {
   parseGitLog,
   publishActionBundle,
   redactSecrets,
+  resetWorkingTree,
   revertDisallowedEdits,
   revertPath,
   sanitizeProtectedPackageJson,
@@ -1883,6 +1884,291 @@ describe('protected path & merge commit git regressions', () => {
     } finally {
       fs.rmSync(tmpRepo, { recursive: true, force: true });
       fs.rmSync(stageRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('collectRelevantDiff redacts secrets, bounds huge patches via maxBuffer, and respects job deadline', () => {
+    const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'sibling-diff-bounds-'));
+    const git = (...args) => {
+      const res = spawnSync('git', ['-C', tmpRepo, ...args], { encoding: 'utf8' });
+      if (res.status !== 0) {
+        throw new Error(`git ${args.join(' ')} failed: ${res.stderr}`);
+      }
+      return res.stdout.trim();
+    };
+
+    try {
+      git('init', '-b', 'main');
+      git('config', 'user.name', 'Test Bot');
+      git('config', 'user.email', 'test@example.com');
+      fs.mkdirSync(path.join(tmpRepo, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'app.ts'), 'export const init = 1;\n');
+      git('add', '.');
+      git('commit', '-m', 'init');
+      const baseSha = git('rev-parse', 'HEAD');
+
+      // 1. Secret redaction with an adjacent source line preserved in the diff
+      const dummySecret = 'ghp_DUMMY_TEST_SECRET_VALUE_9876543210';
+      fs.writeFileSync(
+        path.join(tmpRepo, 'src', 'app.ts'),
+        [
+          'export const init = 1;',
+          `const leaked = "${dummySecret}";`,
+          'export const adjacentSourceLine = "keep-me-intact";',
+          '',
+        ].join('\n'),
+      );
+      git('add', 'src/app.ts');
+      git('commit', '-m', 'fix: add config line');
+      const secretSha = git('rev-parse', 'HEAD');
+
+      const secretDiag = { failedPatchCommits: [] };
+      const redactedDiff = collectRelevantDiff(
+        tmpRepo,
+        baseSha,
+        secretSha,
+        [{ sha: secretSha, subject: 'fix: add config line', files: ['src/app.ts'] }],
+        [dummySecret],
+        secretDiag,
+      );
+      expect(secretDiag.failedPatchCommits).toEqual([]);
+      expect(redactedDiff).not.toContain(dummySecret);
+      expect(redactedDiff).toContain('[REDACTED]');
+      expect(redactedDiff).toContain('adjacentSourceLine = "keep-me-intact"');
+
+      // 2. Huge patch (> 120 KiB) hits maxBuffer ENOBUFS intentional truncation without failing coverage
+      const bigBody = Array.from({ length: 2400 }, (_, i) => `export const line_${i} = "${'x'.repeat(50)}";`).join('\n');
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'large.ts'), `${bigBody}\n`);
+      git('add', 'src/large.ts');
+      git('commit', '-m', 'feat: large generated source file');
+      const largeSha = git('rev-parse', 'HEAD');
+
+      const largeDiag = { failedPatchCommits: [] };
+      const boundedDiff = collectRelevantDiff(
+        tmpRepo,
+        secretSha,
+        largeSha,
+        [{ sha: largeSha, subject: 'feat: large generated source file', files: ['src/large.ts'] }],
+        [dummySecret],
+        largeDiag,
+      );
+      expect(largeDiag.failedPatchCommits).toEqual([]);
+      expect(boundedDiff).toContain('commit patch truncated');
+      expect(Buffer.byteLength(boundedDiff, 'utf8')).toBeLessThanOrEqual(52_500);
+
+      // 3. Exhausted job deadline skips remaining commits and records them in failedPatchCommits
+      const deadlineDiag = { failedPatchCommits: [] };
+      const deadlineDiff = collectRelevantDiff(
+        tmpRepo,
+        baseSha,
+        largeSha,
+        [
+          { sha: largeSha, subject: 'feat: large generated source file', files: ['src/large.ts'] },
+          { sha: secretSha, subject: 'fix: add config line', files: ['src/app.ts'] },
+        ],
+        [dummySecret],
+        deadlineDiag,
+        Date.now() + 1_000,
+      );
+      expect(deadlineDiag.failedPatchCommits.map((item) => item.sha)).toEqual([
+        secretSha,
+        largeSha,
+      ]);
+      expect(deadlineDiff).toContain('Skipped patch collection due to job time budget');
+    } finally {
+      fs.rmSync(tmpRepo, { recursive: true, force: true });
+    }
+  });
+
+  test('resetWorkingTree verifies cleanup and publishActionBundle fails on partial-apply or cleanup errors', () => {
+    const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'sibling-publish-cleanup-'));
+    const workTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sibling-publish-bundle-'));
+    const binDir = path.join(workTmp, 'bin');
+    const summaryFile = path.join(workTmp, 'summary.md');
+    const git = (...args) => {
+      const res = spawnSync('git', ['-C', tmpRepo, ...args], { encoding: 'utf8' });
+      if (res.status !== 0) {
+        throw new Error(`git ${args.join(' ')} failed: ${res.stderr}`);
+      }
+      return res.stdout.trim();
+    };
+
+    const origCwd = process.cwd();
+    const origPath = process.env.PATH || '';
+    const origSummary = process.env.GITHUB_STEP_SUMMARY;
+
+    try {
+      fs.mkdirSync(binDir, { recursive: true });
+      const ghStubPath = path.join(binDir, 'gh');
+      fs.writeFileSync(
+        ghStubPath,
+        [
+          '#!/bin/sh',
+          'if [ "$1" = "pr" ] && [ "$2" = "list" ]; then echo "[]"; exit 0; fi',
+          'if [ "$1" = "api" ]; then echo "false"; exit 0; fi',
+          'exit 0',
+          '',
+        ].join('\n'),
+        { mode: 0o755 },
+      );
+
+      git('init', '-b', 'main');
+      git('config', 'user.name', 'Test Bot');
+      git('config', 'user.email', 'test@example.com');
+      fs.mkdirSync(path.join(tmpRepo, 'src'), { recursive: true });
+      fs.mkdirSync(path.join(tmpRepo, '.github'), { recursive: true });
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'removable.ts'), 'export const keep = true;\n');
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'keep'), 'regular file blocking child delete\n');
+      fs.writeFileSync(
+        path.join(tmpRepo, '.github', 'sibling-sync.json'),
+        `${JSON.stringify(
+          {
+            selfRepo: 'Cap-go/self',
+            selfPlugin: '@capgo/self',
+            role: 'subset',
+            peers: [
+              { peerRepo: 'Cap-go/peer-fail', peerPlugin: '@capgo/peer-fail', sharedScope: 'x' },
+              { peerRepo: 'Cap-go/peer-ok', peerPlugin: '@capgo/peer-ok', sharedScope: 'x' },
+            ],
+          },
+          null,
+          2,
+        )}\n`,
+      );
+      git('add', '.');
+      git('commit', '-m', 'init');
+      const baseSha = git('rev-parse', 'HEAD');
+
+      // 1. resetWorkingTree detects .git/index.lock failure and confirms success once lock is removed
+      process.chdir(tmpRepo);
+      fs.rmSync(path.join(tmpRepo, 'src', 'removable.ts'));
+      const indexLockPath = path.join(tmpRepo, '.git', 'index.lock');
+      fs.writeFileSync(indexLockPath, 'locked\n');
+      const lockedReset = resetWorkingTree('main', baseSha, []);
+      expect(lockedReset.ok).toBe(false);
+      expect(lockedReset.error).toContain('git checkout');
+      expect(lockedReset.error).toContain('git reset');
+      expect(fs.existsSync(path.join(tmpRepo, 'src', 'removable.ts'))).toBe(false);
+
+      fs.rmSync(indexLockPath, { force: true });
+      const cleanReset = resetWorkingTree('main', baseSha, []);
+      expect(cleanReset.ok).toBe(true);
+      expect(fs.existsSync(path.join(tmpRepo, 'src', 'removable.ts'))).toBe(true);
+
+      // 2. publishActionBundle reports partial apply failure separately while still publishing independent actions
+      const bundleDir = path.join(workTmp, 'bundle');
+      fs.mkdirSync(bundleDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(bundleDir, 'manifest.json'),
+        JSON.stringify({
+          version: 1,
+          baseSha,
+          prBaseBranch: 'main',
+          actions: [
+            {
+              type: 'backport-pr',
+              peerRepo: 'Cap-go/peer-fail',
+              peerHeadSha: baseSha,
+              baseSha,
+              prBaseBranch: 'main',
+              fileOps: [
+                { op: 'delete', path: 'src/removable.ts' },
+                { op: 'delete', path: 'src/keep/child.ts' },
+              ],
+            },
+            {
+              type: 'needs-attention-issue',
+              peerRepo: 'Cap-go/peer-ok',
+              peerHeadSha: baseSha,
+              baseSha,
+              prBaseBranch: 'main',
+              title: 'Independent action should still publish',
+              body: 'Body text',
+            },
+          ],
+        }),
+      );
+
+      process.env.PATH = `${binDir}${path.delimiter}${origPath}`;
+      process.env.GITHUB_STEP_SUMMARY = summaryFile;
+      fs.writeFileSync(summaryFile, '');
+
+      const publishRes = publishActionBundle(bundleDir, {
+        config: {
+          selfRepo: 'Cap-go/self',
+          peers: [{ peerRepo: 'Cap-go/peer-fail' }, { peerRepo: 'Cap-go/peer-ok' }],
+        },
+        configPath: '.github/sibling-sync.json',
+        ghRepo: 'Cap-go/self',
+        prBaseBranch: 'main',
+        baseRef: 'main',
+        baseSha,
+        gitAuthArgs: [],
+        secrets: [],
+      });
+
+      expect(publishRes.publishedCount).toBe(1);
+      expect(publishRes.applyFailures).toHaveLength(1);
+      expect(publishRes.applyFailures[0].peerRepo).toBe('Cap-go/peer-fail');
+      expect(publishRes.applyFailures[0].dropped).toContain('src/keep/child.ts');
+      expect(publishRes.applyFailures[0].cleanupOk).toBe(true);
+      expect(fs.existsSync(path.join(tmpRepo, 'src', 'removable.ts'))).toBe(true);
+      const summaryText = fs.readFileSync(summaryFile, 'utf8');
+      expect(summaryText).toContain('checkout discarded');
+      expect(summaryText).toContain('Independent action should still publish');
+
+      // 3. CLI caller (SYNC_MODE=publish) exits non-zero when any prepared patch fails to apply
+      const scriptPath = path.join(__dirname, 'sibling-backport.mjs');
+      const cliRes = spawnSync('node', [scriptPath], {
+        cwd: tmpRepo,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          PATH: `${binDir}${path.delimiter}${origPath}`,
+          SYNC_MODE: 'publish',
+          BUNDLE_INPUT_DIR: bundleDir,
+          GITHUB_REPOSITORY: 'Cap-go/self',
+          GITHUB_STEP_SUMMARY: summaryFile,
+        },
+      });
+      expect(cliRes.status).not.toBe(0);
+      expect(cliRes.stderr).toContain('Publication failed to apply prepared patch');
+
+      // 4. When checkout cleanup is blocked by .git/index.lock, publishActionBundle stops immediately
+      fs.writeFileSync(summaryFile, '');
+      fs.writeFileSync(indexLockPath, 'locked\n');
+      try {
+        expect(() =>
+          publishActionBundle(bundleDir, {
+            config: {
+              selfRepo: 'Cap-go/self',
+              peers: [{ peerRepo: 'Cap-go/peer-fail' }, { peerRepo: 'Cap-go/peer-ok' }],
+            },
+            configPath: '.github/sibling-sync.json',
+            ghRepo: 'Cap-go/self',
+            prBaseBranch: 'main',
+            baseRef: 'main',
+            baseSha,
+            gitAuthArgs: [],
+            secrets: [],
+          }),
+        ).toThrow(/Failed to reset checkout/);
+        const lockedSummary = fs.readFileSync(summaryFile, 'utf8');
+        expect(lockedSummary).not.toContain('checkout discarded');
+        expect(lockedSummary).not.toContain('Independent action should still publish');
+      } finally {
+        fs.rmSync(indexLockPath, { force: true });
+      }
+    } finally {
+      process.chdir(origCwd);
+      process.env.PATH = origPath;
+      if (origSummary === undefined) {
+        delete process.env.GITHUB_STEP_SUMMARY;
+      } else {
+        process.env.GITHUB_STEP_SUMMARY = origSummary;
+      }
+      fs.rmSync(tmpRepo, { recursive: true, force: true });
+      fs.rmSync(workTmp, { recursive: true, force: true });
     }
   });
 });

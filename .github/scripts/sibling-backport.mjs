@@ -17,6 +17,8 @@ const CODEX_POST_RESERVE_MS = 120_000;
 const MIN_CODEX_TIMEOUT_MS = 30_000;
 const VERIFY_TIMEOUT_MS = 180_000;
 const VERIFY_PUBLISH_RESERVE_MS = 45_000;
+const DIFF_COLLECTION_RESERVE_MS = VERIFY_PUBLISH_RESERVE_MS + MIN_CODEX_TIMEOUT_MS;
+const GIT_SHOW_TIMEOUT_MS = 30_000;
 
 const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const SHA_PATTERN = /^[0-9a-f]{7,40}$/i;
@@ -717,9 +719,14 @@ function runCmd(cmd, args, options = {}) {
     ...spawnOpts,
   });
 
-  const stdout = redactSecrets(result.stdout || '', secrets);
-  const stderr = redactSecrets(result.stderr || '', secrets);
-  const timedOut = result.error?.code === 'ETIMEDOUT';
+  const rawStdout = result.stdout || '';
+  const rawStderr = result.stderr || '';
+  const stdoutBytes = Buffer.byteLength(rawStdout, 'utf8');
+  const stderrBytes = Buffer.byteLength(rawStderr, 'utf8');
+  const stdout = redactSecrets(rawStdout, secrets);
+  const stderr = redactSecrets(rawStderr, secrets);
+  const errorCode = result.error?.code || null;
+  const timedOut = errorCode === 'ETIMEDOUT';
   const ok = !result.error && result.status === 0;
 
   if (!ok && !allowFailure) {
@@ -735,6 +742,9 @@ function runCmd(cmd, args, options = {}) {
     status: result.status,
     signal: result.signal,
     timedOut,
+    errorCode,
+    stdoutBytes,
+    stderrBytes,
     stdout,
     stderr,
     error: result.error ? redactSecrets(result.error.message, secrets) : null,
@@ -1359,57 +1369,37 @@ export function collectPeerCommits(peerDir, peer, peerBranch, gitAuthArgs = [], 
   };
 }
 
-function runGitShowBounded(args, maxBytes, secrets = []) {
-  const tmpFile = path.join(
-    os.tmpdir(),
-    `sibling-diff-${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}.tmp`,
-  );
-  let fd = null;
-  try {
-    fd = fs.openSync(tmpFile, 'w+');
-    const result = runCmd('git', args, {
-      allowFailure: true,
-      stdio: ['ignore', fd, 'pipe'],
-      timeout: 30_000,
-      maxBuffer: 1024 * 1024,
-      secrets,
-    });
-    if (!result.ok) {
-      return {
-        ok: false,
-        stdout: '',
-        truncated: false,
-        error: redactSecrets(
-          result.error || result.stderr.trim() || `git exited with status ${result.status}`,
-          secrets,
-        ),
-      };
-    }
+function runGitShowBounded(args, maxBytes, secrets = [], timeoutMs = GIT_SHOW_TIMEOUT_MS) {
+  const result = runCmd('git', args, {
+    allowFailure: true,
+    timeout: timeoutMs,
+    maxBuffer: maxBytes,
+    secrets,
+  });
 
-    const stat = fs.fstatSync(fd);
-    const readLen = Math.min(stat.size, maxBytes);
-    const buf = Buffer.alloc(readLen);
-    let offset = 0;
-    while (offset < readLen) {
-      const n = fs.readSync(fd, buf, offset, readLen - offset, offset);
-      if (n <= 0) {
-        break;
-      }
-      offset += n;
-    }
-    const truncated = stat.size > maxBytes;
-    const text = sliceUtf8ByBytes(buf.subarray(0, offset), offset);
-    return { ok: true, stdout: text, truncated, error: '' };
-  } finally {
-    if (fd !== null) {
-      try {
-        fs.closeSync(fd);
-      } catch {
-        // Ignore close error on cleanup.
-      }
-    }
-    fs.rmSync(tmpFile, { force: true });
+  // Intentional stdout budget truncation: spawnSync kills Git once stdout exceeds maxBuffer
+  // and surfaces ENOBUFS with the captured stdout prefix (already redacted by runCmd).
+  const isStdoutBudgetTruncation =
+    result.errorCode === 'ENOBUFS' &&
+    result.stdoutBytes >= maxBytes &&
+    result.stderrBytes < maxBytes;
+
+  if (!result.ok && !isStdoutBudgetTruncation) {
+    return {
+      ok: false,
+      stdout: '',
+      truncated: false,
+      error: redactSecrets(
+        result.error || result.stderr.trim() || `git exited with status ${result.status}`,
+        secrets,
+      ),
+    };
   }
+
+  const redactedBuf = Buffer.from(result.stdout || '', 'utf8');
+  const truncated = isStdoutBudgetTruncation || redactedBuf.length > maxBytes;
+  const text = sliceUtf8ByBytes(redactedBuf, Math.min(redactedBuf.length, maxBytes));
+  return { ok: true, stdout: text, truncated, error: '' };
 }
 
 export function collectRelevantDiff(
@@ -1419,11 +1409,13 @@ export function collectRelevantDiff(
   candidateCommits,
   secrets = [],
   diagnostics = null,
+  deadlineMs = null,
 ) {
   // Always construct the diff strictly from filtered candidate commits so excluded
   // backport commits touching the same files never leak back into the prompt.
-  // Stream Git output through a bounded file read so large --no-renames patches never
-  // hit Node's spawnSync maxBuffer (ENOBUFS) and failures are reported explicitly.
+  // Stop collecting stdout at the byte budget via maxBuffer (no full-patch temp files),
+  // redact secrets before returning, and respect the job deadline so collection cannot
+  // starve Codex or publication.
   const ordered = [...candidateCommits].reverse();
   const chunks = [];
   const perCommitMaxBytes = DEFAULT_MAX_DIFF_BYTES + 4096;
@@ -1436,6 +1428,27 @@ export function collectRelevantDiff(
     if (commitFiles.length === 0) {
       continue;
     }
+
+    let showTimeoutMs = GIT_SHOW_TIMEOUT_MS;
+    if (Number.isFinite(deadlineMs)) {
+      const remainingForDiffMs = deadlineMs - Date.now() - DIFF_COLLECTION_RESERVE_MS;
+      if (remainingForDiffMs <= 0) {
+        const budgetError = 'Skipped patch collection due to job time budget';
+        if (diagnostics && Array.isArray(diagnostics.failedPatchCommits)) {
+          diagnostics.failedPatchCommits.push({
+            sha: commit.sha,
+            subject: commit.subject || '',
+            error: budgetError,
+          });
+        }
+        chunks.push(
+          `=== Commit ${commit.sha}: ${commit.subject || '(no subject)'} ===\n[ERROR: failed to collect diff (${budgetError}); inspect this commit directly in peerDir]`,
+        );
+        continue;
+      }
+      showTimeoutMs = Math.min(GIT_SHOW_TIMEOUT_MS, Math.max(1_000, remainingForDiffMs));
+    }
+
     const showRes = runGitShowBounded(
       [
         '--literal-pathspecs',
@@ -1454,6 +1467,7 @@ export function collectRelevantDiff(
       ],
       perCommitMaxBytes,
       secrets,
+      showTimeoutMs,
     );
     if (!showRes.ok) {
       if (diagnostics && Array.isArray(diagnostics.failedPatchCommits)) {
@@ -2032,23 +2046,70 @@ function runLocalVerification(
   return summarizeVerificationResults(results, fullNativeVerified);
 }
 
-function resetWorkingTree(baseRef, baseSha, secrets) {
+export function resetWorkingTree(baseRef, baseSha, secrets = []) {
   const cleanEnv = buildVerificationEnv(process.env);
-  runCmd('git', [...HARDENED_GIT_ARGS, 'checkout', '--force', baseRef === 'HEAD' ? baseSha : baseRef], {
+  const failures = [];
+  const checkoutTarget = baseRef === 'HEAD' ? baseSha : baseRef;
+
+  const checkoutRes = runCmd('git', [...HARDENED_GIT_ARGS, 'checkout', '--force', checkoutTarget], {
     allowFailure: true,
     env: cleanEnv,
     secrets,
   });
-  runCmd('git', [...HARDENED_GIT_ARGS, 'reset', '--hard', baseSha], {
+  if (!checkoutRes.ok) {
+    failures.push(
+      `git checkout --force ${checkoutTarget}: ${checkoutRes.error || checkoutRes.stderr.trim() || `status ${checkoutRes.status}`}`,
+    );
+  }
+
+  const resetRes = runCmd('git', [...HARDENED_GIT_ARGS, 'reset', '--hard', baseSha], {
     allowFailure: true,
     env: cleanEnv,
     secrets,
   });
-  runCmd('git', [...HARDENED_GIT_ARGS, 'clean', '-fd'], {
+  if (!resetRes.ok) {
+    failures.push(
+      `git reset --hard ${baseSha}: ${resetRes.error || resetRes.stderr.trim() || `status ${resetRes.status}`}`,
+    );
+  }
+
+  const cleanRes = runCmd('git', [...HARDENED_GIT_ARGS, 'clean', '-fd'], {
     allowFailure: true,
     env: cleanEnv,
     secrets,
   });
+  if (!cleanRes.ok) {
+    failures.push(
+      `git clean -fd: ${cleanRes.error || cleanRes.stderr.trim() || `status ${cleanRes.status}`}`,
+    );
+  }
+
+  const headRes = runCmd('git', [...HARDENED_GIT_ARGS, 'rev-parse', 'HEAD'], {
+    allowFailure: true,
+    env: cleanEnv,
+    secrets,
+  });
+  if (!headRes.ok || headRes.stdout.trim() !== baseSha) {
+    failures.push(
+      `HEAD verification failed (expected ${baseSha}, got ${headRes.ok ? headRes.stdout.trim() : headRes.error || headRes.stderr.trim() || `status ${headRes.status}`})`,
+    );
+  }
+
+  try {
+    const remainingMods = getModifiedPaths(process.cwd(), secrets);
+    if (remainingMods.length > 0) {
+      failures.push(
+        `working tree still dirty (${remainingMods.length} path(s): ${remainingMods.slice(0, 10).join(', ')})`,
+      );
+    }
+  } catch (err) {
+    failures.push(`status check failed: ${redactSecrets(err?.message || String(err), secrets)}`);
+  }
+
+  if (failures.length > 0) {
+    return { ok: false, error: redactSecrets(failures.join('; '), secrets) };
+  }
+  return { ok: true, error: '' };
 }
 
 function formatCommitMarkdownList(commits, peerRepo) {
@@ -2230,14 +2291,14 @@ export function publishActionBundle(
   const manifestPath = path.join(bundleDir, 'manifest.json');
   if (!fs.existsSync(manifestPath)) {
     console.log(`No publication bundle manifest found at ${manifestPath}; nothing to publish.`);
-    return { publishedCount: 0 };
+    return { publishedCount: 0, applyFailures: [] };
   }
 
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
   const actions = Array.isArray(manifest?.actions) ? manifest.actions : [];
   if (actions.length === 0) {
     console.log('Publication bundle contains 0 actions.');
-    return { publishedCount: 0 };
+    return { publishedCount: 0, applyFailures: [] };
   }
 
   const preExistingMods = getModifiedPaths(process.cwd(), secrets);
@@ -2254,6 +2315,7 @@ export function publishActionBundle(
     ? fs.readFileSync('package.json', 'utf8')
     : null;
   let publishedCount = 0;
+  const applyFailures = [];
 
   ensureLabels(ghRepo, secrets);
 
@@ -2323,6 +2385,8 @@ export function publishActionBundle(
     }
 
     let touched = false;
+    let skipFinallyReset = false;
+    let actionError = null;
     try {
       if (action.type === 'cursor-update') {
         if (action.completeHistory !== true || action.outcome?.status !== 'NOT_APPLICABLE') {
@@ -2334,7 +2398,13 @@ export function publishActionBundle(
         // Always route cursor updates from the unprivileged prepare job through a reviewed PR
         // (never direct-pushing to the base branch without human review).
         touched = true;
-        resetWorkingTree(baseRef, baseSha, secrets);
+        const preReset = resetWorkingTree(baseRef, baseSha, secrets);
+        if (!preReset.ok) {
+          skipFinallyReset = true;
+          throw new Error(
+            `Failed to reset checkout to ${baseRef}@${baseSha} before publishing ${peer.peerRepo}@${shortSha}: ${preReset.error}`,
+          );
+        }
         const updatedCursorConfig = JSON.parse(fs.readFileSync(configPath, 'utf8'));
         const cursorPeerEntry = updatedCursorConfig.peers.find(
           (entry) => entry.peerRepo.toLowerCase() === peer.peerRepo.toLowerCase(),
@@ -2418,7 +2488,13 @@ export function publishActionBundle(
 
       if (action.type === 'backport-pr') {
         touched = true;
-        resetWorkingTree(baseRef, baseSha, secrets);
+        const preReset = resetWorkingTree(baseRef, baseSha, secrets);
+        if (!preReset.ok) {
+          skipFinallyReset = true;
+          throw new Error(
+            `Failed to reset checkout to ${baseRef}@${baseSha} before publishing ${peer.peerRepo}@${shortSha}: ${preReset.error}`,
+          );
+        }
 
         const applyRes = applyValidatedFileOps(
           process.cwd(),
@@ -2427,9 +2503,27 @@ export function publishActionBundle(
         );
         if (applyRes.dropped.length > 0) {
           // Abort publication cleanly on any partial apply failure (e.g., disk full or permission error)
-          // so a deletion half is never committed without its replacement; finally resets the checkout.
+          // so a deletion half is never committed without its replacement. Confirm cleanup BEFORE
+          // reporting that the checkout was discarded or continuing to any subsequent action.
+          const cleanupRes = resetWorkingTree(baseRef, baseSha, secrets);
+          skipFinallyReset = true;
+          applyFailures.push({
+            peerRepo: peer.peerRepo,
+            peerHeadSha,
+            dropped: applyRes.dropped,
+            cleanupOk: cleanupRes.ok,
+            cleanupError: cleanupRes.error || null,
+          });
+          if (!cleanupRes.ok) {
+            const msg = `Aborting publication for ${peer.peerRepo}@${shortSha}: failed/dropped path(s) while applying validated patch (${applyRes.dropped.join(', ')}), and checkout cleanup failed (${cleanupRes.error}). The checkout may still contain part of the patch; stopped processing further actions.`;
+            console.error(msg);
+            appendStepSummary(
+              `- **${peer.peerRepo}** (\`${shortSha}\`): ❌ Aborted publication because patch application failed on \`${applyRes.dropped.join(', ')}\`, and checkout cleanup failed (\`${cleanupRes.error}\`) — **the checkout may still contain part of the patch**; stopped processing further actions (cursor preserved).`,
+            );
+            throw new Error(msg);
+          }
           console.error(
-            `Aborting publication for ${peer.peerRepo}@${shortSha}: failed/dropped path(s) while applying validated patch: ${applyRes.dropped.join(', ')}`,
+            `Aborting publication for ${peer.peerRepo}@${shortSha}: failed/dropped path(s) while applying validated patch: ${applyRes.dropped.join(', ')} (checkout cleanup confirmed).`,
           );
           appendStepSummary(
             `- **${peer.peerRepo}** (\`${shortSha}\`): ❌ Aborted publication because patch application failed on: \`${applyRes.dropped.join(', ')}\` (checkout discarded; cursor preserved).`,
@@ -2580,14 +2674,43 @@ export function publishActionBundle(
         );
         publishedCount += 1;
       }
+    } catch (err) {
+      actionError = err;
+      throw err;
     } finally {
-      if (touched) {
-        resetWorkingTree(baseRef, baseSha, secrets);
+      if (touched && !skipFinallyReset) {
+        const cleanupRes = resetWorkingTree(baseRef, baseSha, secrets);
+        if (!cleanupRes.ok) {
+          const cleanupMsg = `Checkout cleanup failed after processing ${peer.peerRepo}@${shortSha}: ${cleanupRes.error}. The checkout may still contain part of the patch.`;
+          console.error(cleanupMsg);
+          appendStepSummary(
+            `- **${peer.peerRepo}** (\`${shortSha}\`): ❌ Checkout cleanup failed (\`${cleanupRes.error}\`) — **the checkout may still contain part of the patch**; stopped processing further actions.`,
+          );
+          if (!actionError) {
+            throw new Error(cleanupMsg);
+          }
+        }
       }
     }
   }
 
-  return { publishedCount };
+  return { publishedCount, applyFailures };
+}
+
+function assertNoPublishApplyFailures(publishRes) {
+  const failures = Array.isArray(publishRes?.applyFailures) ? publishRes.applyFailures : [];
+  if (failures.length === 0) {
+    return;
+  }
+  const summary = failures
+    .map(
+      (item) =>
+        `${item.peerRepo}@${String(item.peerHeadSha || '').slice(0, 7)} (${(item.dropped || []).join(', ')})`,
+    )
+    .join('; ');
+  throw new Error(
+    `Publication failed to apply prepared patch for ${failures.length} action(s): ${summary}`,
+  );
 }
 
 export async function main() {
@@ -2625,7 +2748,7 @@ export async function main() {
       throw new Error('SYNC_MODE=publish requires BUNDLE_INPUT_DIR.');
     }
     appendStepSummary(`## Sibling Backport Publish (\`${ghRepo}\`)\n`);
-    publishActionBundle(bundleInputDir, {
+    const publishRes = publishActionBundle(bundleInputDir, {
       config,
       configPath,
       ghRepo,
@@ -2635,6 +2758,7 @@ export async function main() {
       gitAuthArgs,
       secrets,
     });
+    assertNoPublishApplyFailures(publishRes);
     return;
   }
 
@@ -2817,7 +2941,7 @@ export async function main() {
           continue;
         }
 
-        if (jobDeadlineMs - Date.now() < VERIFY_PUBLISH_RESERVE_MS) {
+        if (jobDeadlineMs - Date.now() < DIFF_COLLECTION_RESERVE_MS) {
           console.log(`Skipping ${peer.peerRepo}@${shortSha}: insufficient job time budget remaining.`);
           appendStepSummary(
             `- **${peer.peerRepo}** (\`${shortSha}\`): Skipped to stay within the 10-minute job budget.`,
@@ -2855,6 +2979,7 @@ export async function main() {
           candidateCommits,
           secrets,
           diffDiagnostics,
+          jobDeadlineMs,
         );
         const hasPatchCollectionFailure = diffDiagnostics.failedPatchCommits.length > 0;
         const effectiveCompleteHistory = completeHistory && !hasPatchCollectionFailure;
@@ -3081,7 +3206,7 @@ export async function main() {
       );
       writeGithubOutput('has_actions', 'true');
       if (syncMode === 'all') {
-        publishActionBundle(bundleDir, {
+        const publishRes = publishActionBundle(bundleDir, {
           config,
           configPath,
           ghRepo,
@@ -3091,6 +3216,7 @@ export async function main() {
           gitAuthArgs,
           secrets,
         });
+        assertNoPublishApplyFailures(publishRes);
       } else {
         console.log(`Prepared ${pendingActions.length} validated publication action(s) in ${bundleDir}.`);
       }
