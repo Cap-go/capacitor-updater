@@ -1,0 +1,966 @@
+import { describe, expect, test } from 'bun:test';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import {
+  buildBackportPrompt,
+  buildCodexEnv,
+  buildCodexExecArgs,
+  buildCursorCommitMessage,
+  buildGitAuthArgs,
+  buildOpenBackportPrListArgs,
+  buildPrBody,
+  buildVerificationEnv,
+  collectPeerCommits,
+  collectRelevantDiff,
+  filterCandidateCommits,
+  getModifiedPaths,
+  isRelevantSourcePath,
+  matchOpenBackportPr,
+  parseAgentOutcome,
+  parseGitLog,
+  redactSecrets,
+  revertDisallowedEdits,
+  revertPath,
+  sanitizeProtectedPackageJson,
+  scrubRepoGitCredentials,
+  shouldOpenAsDraft,
+  slugifyPeerRepo,
+  truncateDiff,
+  validateConfig,
+} from './sibling-backport.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const WORKFLOW_PATH = fs.existsSync(path.resolve(__dirname, '../workflows/sibling-backport.yml'))
+  ? path.resolve(__dirname, '../workflows/sibling-backport.yml')
+  : path.join(__dirname, 'sibling-backport.yml');
+
+function parseYaml(yamlText) {
+  if (typeof Bun !== 'undefined' && Bun.YAML && typeof Bun.YAML.parse === 'function') {
+    return Bun.YAML.parse(yamlText);
+  }
+  const py = spawnSync(
+    'python3',
+    ['-c', 'import json, sys, yaml; print(json.dumps(yaml.safe_load(sys.stdin.read())))'],
+    { input: yamlText, encoding: 'utf8' },
+  );
+  if (py.status !== 0) {
+    throw new Error(`YAML parse failed: ${py.stderr || py.stdout}`);
+  }
+  return JSON.parse(py.stdout);
+}
+
+describe('isRelevantSourcePath', () => {
+  test('returns true for TypeScript, iOS, Android, and build config files', () => {
+    const relevant = [
+      'src/index.ts',
+      'src/definitions.ts',
+      'src/web.ts',
+      'ios/Sources/SocialLoginPlugin/SocialLoginPlugin.swift',
+      'ios/Tests/SocialLoginPluginTests/SocialLoginPluginTests.swift',
+      'ios/Plugin/Plugin.m',
+      'android/src/main/java/ee/forgr/capacitor/social/SocialLoginPlugin.java',
+      'android/src/main/AndroidManifest.xml',
+      'android/build.gradle',
+      'android/build.gradle.kts',
+      'android/consumer-proguard-rules.pro',
+      'Package.swift',
+      'CapgoCapacitorSocialLogin.podspec',
+      'rollup.config.mjs',
+      'rollup.config.js',
+      'tsconfig.json',
+      'tsconfig.build.json',
+      './src/utils.ts',
+    ];
+
+    for (const filePath of relevant) {
+      expect(isRelevantSourcePath(filePath)).toBe(true);
+    }
+  });
+
+  test('returns false for workflows, docs, example apps, assets, dist, lockfiles, and package.json', () => {
+    const ignored = [
+      '.github/workflows/ci.yml',
+      '.github/workflows/sibling-backport.yml',
+      '.github/sibling-sync.json',
+      '.github/scripts/sibling-backport.mjs',
+      'README.md',
+      'CHANGELOG.md',
+      'LICENSE',
+      'LICENSE.md',
+      'example-app/src/main.ts',
+      'example-app/ios/App/App/AppDelegate.swift',
+      'example/src/index.ts',
+      'docs/getting-started.md',
+      'assets/banner.png',
+      'dist/plugin.js',
+      'dist/esm/index.d.ts',
+      'package.json',
+      'package-lock.json',
+      'bun.lock',
+      'bun.lockb',
+      'yarn.lock',
+      'pnpm-lock.yaml',
+      'ios/Podfile.lock',
+      'ios/Pods/SomePod/File.swift',
+      'ios/.build/debug/Module.swift',
+      'ios/README.md',
+      'android/build/outputs/aar/release.aar',
+      'android/.gradle/cache.bin',
+      'Package.resolved',
+      '../outside/src/index.ts',
+      '',
+      null,
+      undefined,
+    ];
+
+    for (const filePath of ignored) {
+      expect(isRelevantSourcePath(filePath)).toBe(false);
+    }
+  });
+});
+
+describe('filterCandidateCommits', () => {
+  const selfRepo = 'Cap-go/capacitor-google-login';
+
+  test('drops ping-pong commits originating from selfRepo (case-insensitive)', () => {
+    const commits = [
+      {
+        sha: '1111111',
+        subject: 'fix(ios): avoid nil crash on sign-in',
+        body: 'Sibling-Backport-Source: cap-go/capacitor-google-login@aaaaaaa1111111',
+        files: ['ios/Sources/Plugin.swift'],
+      },
+      {
+        sha: '2222222',
+        subject: 'fix: backport Sibling-Backport-Source: Cap-go/capacitor-google-login@bbbbbbb',
+        body: '',
+        files: ['src/index.ts'],
+      },
+      {
+        sha: '3333333',
+        subject: 'fix(android): handle cancelled intent cleanly',
+        body: 'Sibling-Backport-Source: Cap-go/capacitor-apple-login@ccccccc',
+        files: ['android/src/main/java/Plugin.java'],
+      },
+    ];
+
+    const filtered = filterCandidateCommits(commits, selfRepo);
+    expect(filtered.map((c) => c.sha)).toEqual(['3333333']);
+  });
+
+  test('drops release, sync, and readme housekeeping commits', () => {
+    const commits = [
+      {
+        sha: 'aaa1111',
+        subject: 'chore(release): 8.5.9',
+        body: '',
+        files: ['package.json', 'android/build.gradle'],
+      },
+      {
+        sha: 'aaa2222',
+        subject: 'chore(sync): backport changes from Cap-go/other@1234567',
+        body: '',
+        files: ['src/index.ts'],
+      },
+      {
+        sha: 'aaa3333',
+        subject: 'chore: record sibling sync cursor',
+        body: '',
+        files: ['src/index.ts'],
+      },
+      {
+        sha: 'aaa4444',
+        subject: 'docs(readme): update install snippet',
+        body: '',
+        files: ['README.md', 'src/definitions.ts'],
+      },
+      {
+        sha: 'aaa5555',
+        subject: 'feat(ios): support Capacitor 9 bridge lifecycle',
+        body: '',
+        files: ['ios/Sources/GoogleLoginPlugin.swift', 'README.md'],
+      },
+    ];
+
+    const filtered = filterCandidateCommits(commits, selfRepo);
+    expect(filtered.map((c) => c.sha)).toEqual(['aaa5555']);
+  });
+
+  test('drops commits with no relevant source files and keeps real fix/feat commits', () => {
+    const commits = [
+      {
+        sha: 'bbb1111',
+        subject: 'ci: bump checkout action',
+        body: '',
+        files: ['.github/workflows/ci.yml'],
+      },
+      {
+        sha: 'bbb2222',
+        subject: 'chore: update dependencies',
+        body: '',
+        files: ['package.json', 'bun.lock'],
+      },
+      {
+        sha: 'bbb3333',
+        subject: 'docs: add example app screen',
+        body: '',
+        files: ['example-app/src/app.ts', 'docs/guide.md', 'CHANGELOG.md'],
+      },
+      {
+        sha: 'bbb4444',
+        subject: 'fix(android): bump Google Play Services auth version',
+        body: '',
+        files: ['android/build.gradle'],
+      },
+      {
+        sha: 'bbb5555',
+        subject: 'feat: expose idToken nonce option',
+        body: '',
+        files: ['src/definitions.ts', 'src/web.ts', 'package.json'],
+      },
+    ];
+
+    const filtered = filterCandidateCommits(commits, selfRepo);
+    expect(filtered.map((c) => c.sha)).toEqual(['bbb4444', 'bbb5555']);
+  });
+});
+
+describe('parseAgentOutcome', () => {
+  test('parses PORTED, NOT_APPLICABLE, and NEEDS_MANUAL sentinel lines', () => {
+    expect(
+      parseAgentOutcome('Applied fix to iOS plugin.\n\nPORTED: Backported iOS crash guard'),
+    ).toEqual({
+      status: 'PORTED',
+      message: 'Backported iOS crash guard',
+    });
+
+    expect(
+      parseAgentOutcome('NOT_APPLICABLE: Changes only touch Facebook OAuth provider.'),
+    ).toEqual({
+      status: 'NOT_APPLICABLE',
+      message: 'Changes only touch Facebook OAuth provider.',
+    });
+
+    expect(
+      parseAgentOutcome('NEEDS_MANUAL: Android activity result APIs diverged significantly.'),
+    ).toEqual({
+      status: 'NEEDS_MANUAL',
+      message: 'Android activity result APIs diverged significantly.',
+    });
+  });
+
+  test('handles markdown formatting and prefers the final sentinel line', () => {
+    const output = [
+      'Checked instructions (PORTED / NOT_APPLICABLE / NEEDS_MANUAL).',
+      '- Earlier note: NOT_APPLICABLE: initial thought before checking Swift file',
+      '**PORTED:** Fixed Swift 6 sendable warning in `AuthPlugin.swift`',
+    ].join('\n');
+
+    expect(parseAgentOutcome(output)).toEqual({
+      status: 'PORTED',
+      message: 'Fixed Swift 6 sendable warning in `AuthPlugin.swift`',
+    });
+
+    expect(parseAgentOutcome('`NOT_APPLICABLE: Parent-only Apple TV provider`')).toEqual({
+      status: 'NOT_APPLICABLE',
+      message: 'Parent-only Apple TV provider',
+    });
+  });
+
+  test('falls back to UNKNOWN when sentinel is absent or input is empty', () => {
+    expect(parseAgentOutcome('Finished inspecting files without concluding.')).toEqual({
+      status: 'UNKNOWN',
+      message: 'Finished inspecting files without concluding.',
+    });
+    expect(parseAgentOutcome('')).toEqual({ status: 'UNKNOWN', message: '' });
+    expect(parseAgentOutcome(null)).toEqual({ status: 'UNKNOWN', message: '' });
+  });
+
+  test('inspects ONLY the final nonblank line and ignores earlier NOT_APPLICABLE sentinels', () => {
+    const output = [
+      'Initial analysis:',
+      'NOT_APPLICABLE: Looked unrelated at first glance.',
+      'Actually found a real bug in ios/Sources/Plugin.swift, applying fix now...',
+      '',
+      '   ',
+    ].join('\n');
+
+    expect(parseAgentOutcome(output)).toEqual({
+      status: 'UNKNOWN',
+      message: 'Actually found a real bug in ios/Sources/Plugin.swift, applying fix now...',
+    });
+  });
+
+  test('handles 20,000 trailing spaces and emphasis runs in linear time', () => {
+    const padding = ' '.repeat(20_000);
+    const start = performance.now();
+    expect(parseAgentOutcome(`PORTED: Backported fix${padding}`)).toEqual({
+      status: 'PORTED',
+      message: 'Backported fix',
+    });
+    expect(parseAgentOutcome(`**NOT_APPLICABLE:**${padding}`)).toEqual({
+      status: 'NOT_APPLICABLE',
+      message: '',
+    });
+    expect(parseAgentOutcome(`${'- '.repeat(10_000)}no sentinel${padding}`)).toEqual({
+      status: 'UNKNOWN',
+      message: `${'- '.repeat(10_000)}no sentinel`,
+    });
+    const elapsedMs = performance.now() - start;
+    expect(elapsedMs).toBeLessThan(200);
+  });
+});
+
+describe('buildBackportPrompt', () => {
+  const sampleCommits = [
+    {
+      sha: 'abcdef1234567890',
+      subject: 'fix(ios): prevent nil viewController crash',
+      body: '',
+      files: ['ios/Sources/Plugin.swift', 'README.md'],
+    },
+  ];
+
+  test('builds subset-direction guardrails restricting outOfScope parent-only APIs', () => {
+    const prompt = buildBackportPrompt({
+      config: {
+        selfRepo: 'Cap-go/capacitor-google-login',
+        selfPlugin: '@capgo/capacitor-google-login',
+      },
+      peer: {
+        peerRepo: 'Cap-go/capacitor-social-login',
+        peerPlugin: '@capgo/capacitor-social-login',
+        role: 'subset',
+        sharedScope: ['Google Sign-In iOS/Android/Web', 'Capacitor 9 compatibility'],
+        outOfScope: ['Facebook Login', 'Apple Sign-In', 'Twitter OAuth'],
+      },
+      candidateCommits: sampleCommits,
+      diffText: 'diff --git a/ios/Sources/Plugin.swift b/ios/Sources/Plugin.swift\n+guard let vc else { return }',
+      peerDir: '/tmp/peer-checkout',
+    });
+
+    expect(prompt).toContain('SUBSET plugin receiving changes from its broader PARENT plugin');
+    expect(prompt).toContain('Google Sign-In iOS/Android/Web, Capacitor 9 compatibility');
+    expect(prompt).toContain('NEVER import, add, or expose outOfScope parent-only APIs');
+    expect(prompt).toContain('Facebook Login, Apple Sign-In, Twitter OAuth');
+    expect(prompt).toContain('Preserve this repository\'s `package.json` `name` and `version`');
+    expect(prompt).toContain('/tmp/peer-checkout');
+    expect(prompt).toContain('PORTED:');
+    expect(prompt).toContain('NOT_APPLICABLE:');
+    expect(prompt).toContain('NEEDS_MANUAL:');
+  });
+
+  test('builds parent-direction guardrails protecting parent-only APIs', () => {
+    const prompt = buildBackportPrompt({
+      config: {
+        selfRepo: 'Cap-go/capacitor-social-login',
+        selfPlugin: '@capgo/capacitor-social-login',
+      },
+      peer: {
+        peerRepo: 'Cap-go/capacitor-google-login',
+        peerPlugin: '@capgo/capacitor-google-login',
+        role: 'parent',
+        sharedScope: 'Google provider authentication flow',
+        outOfScope: 'Facebook and Apple providers',
+      },
+      candidateCommits: sampleCommits,
+      diffText: '+fixed edge case',
+      peerDir: '/tmp/peer-subset',
+    });
+
+    expect(prompt).toContain('broader PARENT plugin receiving changes from a focused SUBSET plugin');
+    expect(prompt).toContain('NEVER remove, narrow, or break parent-only APIs');
+    expect(prompt).toContain('Google provider authentication flow');
+    expect(prompt).toContain('Facebook and Apple providers');
+    expect(prompt).toContain('/tmp/peer-subset');
+  });
+
+  test('caps per-commit file list in prompt at 25 files with (+N more)', () => {
+    const manyFiles = Array.from({ length: 32 }, (_, idx) => `src/file-${idx + 1}.ts`);
+    const prompt = buildBackportPrompt({
+      config: { selfRepo: 'Cap-go/a', selfPlugin: '@capgo/a' },
+      peer: { peerRepo: 'Cap-go/b', peerPlugin: '@capgo/b', role: 'subset' },
+      candidateCommits: [{ sha: 'abcdef1234567890', subject: 'refactor: huge touch', body: '', files: manyFiles }],
+      diffText: '',
+      peerDir: '/tmp/peer',
+    });
+
+    expect(prompt).toContain('src/file-25.ts (+7 more)');
+    expect(prompt).not.toContain('src/file-26.ts');
+  });
+});
+
+describe('truncateDiff', () => {
+  test('returns diff unchanged when within maxBytes', () => {
+    const diff = 'diff --git a/src/index.ts b/src/index.ts\n+export const x = 1;\n';
+    expect(truncateDiff(diff, 1024)).toBe(diff);
+  });
+
+  test('caps output strictly to maxBytes including multi-byte UTF-8 characters', () => {
+    const line = '+const msg = "héllo 🚀 日本語";\n';
+    const bigDiff = line.repeat(500);
+    const limit = 1000;
+    const truncated = truncateDiff(bigDiff, limit);
+
+    expect(Buffer.byteLength(truncated, 'utf8')).toBeLessThanOrEqual(limit);
+    expect(truncated).toContain('diff truncated at 1000 bytes');
+    expect(truncated).not.toContain('\uFFFD');
+  });
+
+  test('respects very small byte limits without overflowing', () => {
+    const bigDiff = '🚀'.repeat(50);
+    const truncated = truncateDiff(bigDiff, 15);
+
+    expect(Buffer.byteLength(truncated, 'utf8')).toBeLessThanOrEqual(15);
+    expect(truncated).not.toContain('\uFFFD');
+  });
+});
+
+describe('auxiliary pure helpers', () => {
+  test('parseGitLog parses multi-line commit bodies and file lists cleanly', () => {
+    const raw = [
+      '\x1e1234567890abcdef1234567890abcdef12345678\x1ffix(ios): guard nil\x1fLine 1\n\nSibling-Backport-Source: Cap-go/foo@9999999\x1d',
+      'ios/Sources/Plugin.swift',
+      'README.md',
+      '\x1eabcdef1234567890abcdef1234567890abcdef12\x1ffeat: add flag\x1f\x1d',
+      'src/definitions.ts',
+    ].join('\n');
+
+    const parsed = parseGitLog(raw);
+    expect(parsed).toHaveLength(2);
+    expect(parsed[0]).toEqual({
+      sha: '1234567890abcdef1234567890abcdef12345678',
+      subject: 'fix(ios): guard nil',
+      body: 'Line 1\n\nSibling-Backport-Source: Cap-go/foo@9999999',
+      files: ['ios/Sources/Plugin.swift', 'README.md'],
+    });
+    expect(parsed[1].files).toEqual(['src/definitions.ts']);
+  });
+
+  test('sanitizeProtectedPackageJson preserves dependency updates while restoring identity/version', () => {
+    const original = JSON.stringify(
+      {
+        name: '@capgo/capacitor-google-login',
+        version: '1.2.3',
+        dependencies: { a: '^1.0.0' },
+      },
+      null,
+      2,
+    );
+
+    const versionOnlyBump = JSON.stringify(
+      {
+        name: '@capgo/capacitor-social-login',
+        version: '9.9.9',
+        dependencies: { a: '^1.0.0' },
+      },
+      null,
+      2,
+    );
+    expect(sanitizeProtectedPackageJson(original, versionOnlyBump)).toBe(original);
+
+    const depPlusVersion = JSON.stringify(
+      {
+        name: '@capgo/capacitor-social-login',
+        version: '9.9.9',
+        dependencies: { a: '^1.0.0', b: '^2.0.0' },
+      },
+      null,
+      2,
+    );
+    const sanitized = JSON.parse(sanitizeProtectedPackageJson(original, depPlusVersion));
+    expect(sanitized.name).toBe('@capgo/capacitor-google-login');
+    expect(sanitized.version).toBe('1.2.3');
+    expect(sanitized.dependencies).toEqual({ a: '^1.0.0', b: '^2.0.0' });
+  });
+
+  test('validateConfig accepts valid config and rejects malformed entries', () => {
+    expect(
+      validateConfig({
+        selfRepo: 'Cap-go/capacitor-google-login',
+        selfPlugin: '@capgo/capacitor-google-login',
+        peers: [
+          {
+            peerRepo: 'Cap-go/capacitor-social-login',
+            lastReviewedPeerSha: 'abcdef1234567890',
+          },
+        ],
+      }).selfRepo,
+    ).toBe('Cap-go/capacitor-google-login');
+
+    expect(() => validateConfig({ selfRepo: 'invalid', selfPlugin: 'x', peers: [] })).toThrow();
+    expect(() =>
+      validateConfig({
+        selfRepo: 'Cap-go/a',
+        selfPlugin: '@capgo/a',
+        peers: [{ peerRepo: 'bad-repo' }],
+      }),
+    ).toThrow();
+  });
+
+  test('slugifyPeerRepo and redactSecrets behave safely', () => {
+    expect(slugifyPeerRepo('Cap-go/Capacitor_Social.Login')).toBe('capacitor-social-login');
+    expect(redactSecrets('https://x-access-token:ghp_secret123@github.com/a/b', ['ghp_secret123'])).toBe(
+      'https://x-access-token:[REDACTED]@github.com/a/b',
+    );
+  });
+});
+
+describe('sibling-backport.yml workflow template', () => {
+  test('is valid YAML and matches required Capgo CI contract', () => {
+    const rawYaml = fs.readFileSync(WORKFLOW_PATH, 'utf8');
+    expect(rawYaml).toContain(
+      '# Keep this job capped at 10 minutes; never raise it unless explicitly asked.',
+    );
+
+    const doc = parseYaml(rawYaml);
+    expect(doc.name).toBe('Sibling Backport Sync');
+    expect(doc.concurrency).toEqual({
+      group: 'sibling-backport-${{ github.repository }}',
+      'cancel-in-progress': false,
+    });
+
+    expect(doc.on.schedule).toHaveLength(1);
+    expect(typeof doc.on.schedule[0].cron).toBe('string');
+    expect(doc.on.schedule[0].cron.trim().length).toBeGreaterThan(0);
+    expect(doc.on.workflow_dispatch.inputs.dry_run.type).toBe('boolean');
+    expect(doc.on.workflow_dispatch.inputs.dry_run.default).toBe(false);
+    expect(doc.on.workflow_dispatch.inputs.peer_repo.type).toBe('string');
+    expect(doc.on.workflow_dispatch.inputs.peer_repo.default).toBe('');
+    expect(doc.on.workflow_dispatch.inputs.model.type).toBe('string');
+    expect(doc.on.workflow_dispatch.inputs.model.default).toBe('');
+
+    expect(doc.permissions).toEqual({
+      contents: 'read',
+    });
+
+    const job = doc.jobs.sync;
+    expect(job['runs-on']).toBe('ubuntu-latest');
+    expect(job['timeout-minutes']).toBe(10);
+
+    const steps = job.steps;
+    expect(steps[0].uses).toBe('actions/checkout@v7');
+    expect(steps[0].with['fetch-depth']).toBe(0);
+    expect(steps[0].with.token).toBeUndefined();
+    expect(steps[0].with['persist-credentials']).toBe(false);
+
+    expect(steps[1].uses).toBe('actions/setup-node@v6');
+    expect(steps[1].with['node-version']).toBe('24.x');
+
+    expect(steps[2].uses).toBe('oven-sh/setup-bun@v2');
+
+    const runStep = steps[3];
+    expect(runStep.run).toBe('node .github/scripts/sibling-backport.mjs');
+    expect(runStep.env).toEqual({
+      GH_TOKEN: '${{ secrets.PERSONAL_ACCESS_TOKEN }}',
+      GH_PAT: '${{ secrets.PERSONAL_ACCESS_TOKEN }}',
+      OPENAI_API_KEY: '${{ secrets.OPENAI_API_TOKEN }}',
+      GITHUB_REPOSITORY: '${{ github.repository }}',
+      DRY_RUN: "${{ inputs.dry_run || 'false' }}",
+      PEER_FILTER: "${{ inputs.peer_repo || '' }}",
+      BACKPORT_MODEL: "${{ inputs.model || vars.SIBLING_BACKPORT_MODEL || 'gpt-5.4' }}",
+    });
+  });
+});
+
+describe('collectRelevantDiff (Codex P2 regression)', () => {
+  test('excludes hunks from filtered-out backport commits even when they touch the same file', () => {
+    const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'sibling-diff-test-'));
+    try {
+      const git = (...args) => {
+        const res = spawnSync('git', ['-C', tmpRepo, ...args], { encoding: 'utf8' });
+        if (res.status !== 0) throw new Error(res.stderr || res.stdout);
+        return res.stdout.trim();
+      };
+      git('init', '-b', 'main');
+      git('config', 'user.name', 'Test');
+      git('config', 'user.email', 'test@example.com');
+      fs.mkdirSync(path.join(tmpRepo, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'index.ts'), 'export const a = 1;\nexport const b = 2;\n');
+      git('add', '.');
+      git('commit', '-m', 'init');
+      const baseSha = git('rev-parse', 'HEAD');
+
+      // Excluded backport commit touching src/index.ts
+      fs.writeFileSync(
+        path.join(tmpRepo, 'src', 'index.ts'),
+        'export const a = 1; // EXCLUDED_BACKPORT_MARKER\nexport const b = 2;\n',
+      );
+      git('add', '.');
+      git('commit', '-m', 'chore(sync): backport from self\n\nSibling-Backport-Source: Cap-go/self@deadbeef');
+
+      // Relevant commit touching the same src/index.ts
+      fs.writeFileSync(
+        path.join(tmpRepo, 'src', 'index.ts'),
+        'export const a = 1; // EXCLUDED_BACKPORT_MARKER\nexport const b = 3; // INCLUDED_FIX_MARKER\n',
+      );
+      git('add', '.');
+      git('commit', '-m', 'fix(core): fix b value');
+      const headSha = git('rev-parse', 'HEAD');
+
+      const filtered = [
+        { sha: headSha, subject: 'fix(core): fix b value', body: '', files: ['src/index.ts'] },
+      ];
+      const diff = collectRelevantDiff(tmpRepo, baseSha, headSha, filtered);
+      expect(diff).toContain('INCLUDED_FIX_MARKER');
+      expect(diff).not.toContain('+export const a = 1; // EXCLUDED_BACKPORT_MARKER');
+    } finally {
+      fs.rmSync(tmpRepo, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('buildPrBody (Codex P1 regression)', () => {
+  test('includes required What, Why, How, Testing, and Not Tested sections', () => {
+    const body = buildPrBody({
+      peer: { peerRepo: 'Cap-go/capacitor-app-update', peerPlugin: '@capgo/capacitor-app-update' },
+      peerHeadSha: '1234567890abcdef1234567890abcdef12345678',
+      candidateCommits: [
+        { sha: '1234567890abcdef', subject: 'fix(android): guard null update info', body: '', files: ['android/src/Main.java'] },
+      ],
+      outcome: { status: 'PORTED', message: 'Ported Android null guard.' },
+      verification: {
+        passed: true,
+        results: [
+          { name: 'bun install', status: 'passed', output: '' },
+          { name: 'bun run build', status: 'passed', output: '' },
+          { name: 'bun run eslint', status: 'passed', output: '' },
+        ],
+      },
+      codexRes: { ok: true, status: 0, timedOut: false },
+      isCursorOnly: false,
+    });
+
+    expect(body).toContain('## What');
+    expect(body).toContain('## Why');
+    expect(body).toContain('## How');
+    expect(body).toContain('## Testing');
+    expect(body).toContain('## Not Tested');
+    expect(body).toContain('xcodebuild');
+    expect(body).toContain('Sibling-Backport-Source: Cap-go/capacitor-app-update@1234567890abcdef1234567890abcdef12345678');
+  });
+
+  test('keeps source-changing backport PRs in draft until full native verification runs', () => {
+    expect(shouldOpenAsDraft({ needsAttention: false, verification: { passed: true, fullNativeVerified: false } })).toBe(true);
+    expect(shouldOpenAsDraft({ needsAttention: true, verification: { passed: true, fullNativeVerified: true } })).toBe(true);
+    expect(shouldOpenAsDraft({ needsAttention: false, verification: { passed: true, fullNativeVerified: true } })).toBe(false);
+  });
+
+  test('authenticates Codex via CODEX_API_KEY and omits unsupported --full-auto flag', () => {
+    const env = buildCodexEnv(
+      { PATH: '/usr/bin', GH_PAT: 'secret-pat', GH_TOKEN: 'secret-tok', GITHUB_TOKEN: 'secret-gh' },
+      'sk-test-key',
+      '/home/runner/.bun/bin',
+    );
+    expect(env.CODEX_API_KEY).toBe('sk-test-key');
+    expect(env.OPENAI_API_KEY).toBe('sk-test-key');
+    expect(env.GH_PAT).toBeUndefined();
+    expect(env.GH_TOKEN).toBeUndefined();
+    expect(env.GITHUB_TOKEN).toBeUndefined();
+
+    const args = buildCodexExecArgs({
+      model: 'gpt-5.4',
+      peerDir: '/tmp/peer',
+      outFile: '/tmp/out.txt',
+    });
+    expect(args).not.toContain('--full-auto');
+    expect(args).toContain('--sandbox');
+    expect(args).toContain('workspace-write');
+    expect(args[args.length - 1]).toBe('-');
+  });
+
+  test('buildPrBody with isCursorOnly: false and NOT_APPLICABLE notes conflicting outcome instead of claiming cursor-only', () => {
+    const body = buildPrBody({
+      peer: { peerRepo: 'Cap-go/capacitor-app-update', peerPlugin: '@capgo/capacitor-app-update' },
+      peerHeadSha: '1234567890abcdef1234567890abcdef12345678',
+      candidateCommits: [
+        { sha: '1234567890abcdef', subject: 'fix(ios): fix crash', body: '', files: ['ios/Sources/Main.swift'] },
+      ],
+      outcome: { status: 'NOT_APPLICABLE', message: 'Claimed not applicable.' },
+      verification: { passed: true, results: [] },
+      codexRes: { ok: true, status: 0, timedOut: false },
+      isCursorOnly: false,
+    });
+
+    expect(body).toContain('Conflicting agent outcome');
+    expect(body).not.toContain('with no plugin source changes');
+    expect(body).not.toContain('because only `.github/sibling-sync.json` changed');
+    expect(body).not.toContain('for cursor-only update');
+
+    const cursorBody = buildPrBody({
+      peer: { peerRepo: 'Cap-go/capacitor-app-update', peerPlugin: '@capgo/capacitor-app-update' },
+      peerHeadSha: '1234567890abcdef1234567890abcdef12345678',
+      candidateCommits: [
+        { sha: '1234567890abcdef', subject: 'fix(ios): parent only', body: '', files: ['ios/Sources/Main.swift'] },
+      ],
+      outcome: { status: 'NOT_APPLICABLE', message: 'Parent-only feature.' },
+      verification: { passed: true, results: [] },
+      codexRes: { ok: true, status: 0, timedOut: false },
+      isCursorOnly: true,
+    });
+
+    expect(cursorBody).toContain('with no plugin source changes');
+    expect(cursorBody).not.toContain('Conflicting agent outcome');
+  });
+
+  test('findOpenBackportPr queries without --label filter and matches by body SHA, backportBranch, or cursorBranch', () => {
+    const args = buildOpenBackportPrListArgs('Cap-go/capacitor-updater', 'main');
+    expect(args).toContain('--base');
+    expect(args).toContain('main');
+    expect(args).not.toContain('--label');
+
+    const prs = [
+      {
+        number: 10,
+        url: 'https://github.com/Cap-go/capacitor-updater/pull/10',
+        body: 'Sibling-Backport-Source: Cap-go/peer@abcdef1234567890',
+        headRefName: 'custom-branch',
+      },
+      {
+        number: 11,
+        url: 'https://github.com/Cap-go/capacitor-updater/pull/11',
+        body: 'Manual cursor PR without labels',
+        headRefName: 'sync/reviewed-peer-9999999',
+      },
+      {
+        number: 12,
+        url: 'https://github.com/Cap-go/capacitor-updater/pull/12',
+        body: 'Backport PR without labels',
+        headRefName: 'sync/backport-peer-8888888',
+      },
+    ];
+
+    expect(
+      matchOpenBackportPr(prs, {
+        peerHeadSha: 'ABCDEF1234567890',
+        backportBranch: 'sync/backport-peer-abcdef1',
+        cursorBranch: 'sync/reviewed-peer-abcdef1',
+      })?.number,
+    ).toBe(10);
+
+    expect(
+      matchOpenBackportPr(prs, {
+        peerHeadSha: '0000000000000000',
+        backportBranch: 'sync/backport-peer-9999999',
+        cursorBranch: 'sync/reviewed-peer-9999999',
+      })?.number,
+    ).toBe(11);
+
+    expect(
+      matchOpenBackportPr(prs, {
+        peerHeadSha: '0000000000000000',
+        backportBranch: 'sync/backport-peer-8888888',
+        cursorBranch: 'sync/reviewed-peer-8888888',
+      })?.number,
+    ).toBe(12);
+  });
+
+  test('scrubs persisted git credentials and omits [skip ci] on fallback cursor PR commits', () => {
+    const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'sibling-cred-test-'));
+    try {
+      spawnSync('git', ['-C', tmpRepo, 'init', '-b', 'main'], { encoding: 'utf8' });
+      spawnSync('git', ['-C', tmpRepo, 'remote', 'add', 'origin', 'https://x-access-token:ghp_secret123@github.com/Cap-go/test.git'], { encoding: 'utf8' });
+      spawnSync('git', ['-C', tmpRepo, 'config', 'http.https://github.com/.extraheader', 'AUTHORIZATION: basic Zm9v'], { encoding: 'utf8' });
+
+      scrubRepoGitCredentials(tmpRepo, ['ghp_secret123', 'Zm9v']);
+
+      const cfg = fs.readFileSync(path.join(tmpRepo, '.git', 'config'), 'utf8');
+      expect(cfg).not.toContain('ghp_secret123');
+      expect(cfg).not.toContain('extraheader');
+      expect(cfg).toContain('https://github.com/Cap-go/test.git');
+    } finally {
+      fs.rmSync(tmpRepo, { recursive: true, force: true });
+    }
+
+    const auth = buildGitAuthArgs('ghp_testpat');
+    expect(auth.args[0]).toBe('-c');
+    expect(auth.extraSecrets).toHaveLength(1);
+
+    const directMsg = buildCursorCommitMessage('Cap-go/capacitor-app-update', '1234567890abcdef', { skipCi: true });
+    const prMsg = buildCursorCommitMessage('Cap-go/capacitor-app-update', '1234567890abcdef', { skipCi: false });
+    expect(directMsg).toContain('[skip ci]');
+    expect(prMsg).not.toContain('[skip ci]');
+    expect(prMsg).toContain('Sibling-Backport-Source: Cap-go/capacitor-app-update@1234567890abcdef');
+  });
+
+  test('strips workflow secrets from verification subprocess environments', () => {
+    const clean = buildVerificationEnv({
+      PATH: '/usr/bin',
+      HOME: '/home/runner',
+      GH_PAT: 'ghp_123',
+      GH_TOKEN: 'ghp_123',
+      GITHUB_TOKEN: 'ghs_456',
+      OPENAI_API_KEY: 'sk_789',
+      CODEX_API_KEY: 'sk_789',
+      NPM_TOKEN: 'npm_000',
+    });
+    expect(clean.PATH).toBe('/usr/bin');
+    expect(clean.HOME).toBe('/home/runner');
+    expect(clean.GH_PAT).toBeUndefined();
+    expect(clean.GH_TOKEN).toBeUndefined();
+    expect(clean.GITHUB_TOKEN).toBeUndefined();
+    expect(clean.OPENAI_API_KEY).toBeUndefined();
+    expect(clean.CODEX_API_KEY).toBeUndefined();
+    expect(clean.NPM_TOKEN).toBeUndefined();
+  });
+});
+
+describe('protected path & merge commit git regressions', () => {
+  function initTempGitRepo(prefix) {
+    const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+    const git = (...args) => {
+      const res = spawnSync('git', ['-C', tmpRepo, ...args], { encoding: 'utf8' });
+      if (res.status !== 0) {
+        throw new Error(`git ${args.join(' ')} failed: ${res.stderr || res.stdout}`);
+      }
+      return res.stdout.trim();
+    };
+    git('init', '-b', 'main');
+    git('config', 'user.name', 'Test');
+    git('config', 'user.email', 'test@example.com');
+    return { tmpRepo, git };
+  }
+
+  test('catches staged workflow rename, staged workflow deletion, new staged workflow, and deleted package.json', () => {
+    const { tmpRepo, git } = initTempGitRepo('sibling-guard-test-');
+    try {
+      const workflowRel = '.github/workflows/test.yml';
+      const workflowContent = 'name: Test CI\non: push\n';
+      const originalPkgText = JSON.stringify(
+        { name: '@capgo/test-plugin', version: '1.0.0', dependencies: { a: '^1.0.0' } },
+        null,
+        2,
+      );
+
+      fs.mkdirSync(path.join(tmpRepo, '.github', 'workflows'), { recursive: true });
+      fs.mkdirSync(path.join(tmpRepo, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(tmpRepo, workflowRel), workflowContent);
+      fs.writeFileSync(path.join(tmpRepo, 'package.json'), `${originalPkgText}\n`);
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'index.ts'), 'export const v = 1;\n');
+      git('add', '.');
+      git('commit', '-m', 'init');
+      const baseSha = git('rev-parse', 'HEAD');
+
+      // 1. Staged rename of .github/workflows/test.yml -> src/moved.yml
+      git('mv', workflowRel, 'src/moved.yml');
+      const pathsOnRename = getModifiedPaths(tmpRepo);
+      expect(pathsOnRename).toContain(workflowRel);
+      expect(pathsOnRename).toContain('src/moved.yml');
+
+      revertDisallowedEdits(`${originalPkgText}\n`, baseSha, [], tmpRepo);
+      expect(fs.readFileSync(path.join(tmpRepo, workflowRel), 'utf8')).toBe(workflowContent);
+      expect(getModifiedPaths(tmpRepo)).not.toContain(workflowRel);
+
+      // Clean up src/moved.yml for next scenario
+      revertPath('src/moved.yml', baseSha, [], tmpRepo);
+      expect(getModifiedPaths(tmpRepo)).toEqual([]);
+
+      // 2. Staged deletion of .github/workflows/test.yml + staged new malicious workflow
+      git('rm', workflowRel);
+      fs.mkdirSync(path.join(tmpRepo, '.github', 'workflows'), { recursive: true });
+      fs.writeFileSync(path.join(tmpRepo, '.github', 'workflows', 'evil.yml'), 'name: Evil\n');
+      git('add', '.github/workflows/evil.yml');
+
+      revertDisallowedEdits(`${originalPkgText}\n`, baseSha, [], tmpRepo);
+      expect(fs.existsSync(path.join(tmpRepo, workflowRel))).toBe(true);
+      expect(fs.readFileSync(path.join(tmpRepo, workflowRel), 'utf8')).toBe(workflowContent);
+      expect(fs.existsSync(path.join(tmpRepo, '.github', 'workflows', 'evil.yml'))).toBe(false);
+      expect(getModifiedPaths(tmpRepo)).toEqual([]);
+
+      // 3. Staged deletion of package.json
+      git('rm', 'package.json');
+      expect(fs.existsSync(path.join(tmpRepo, 'package.json'))).toBe(false);
+
+      revertDisallowedEdits(`${originalPkgText}\n`, baseSha, [], tmpRepo);
+      expect(fs.existsSync(path.join(tmpRepo, 'package.json'))).toBe(true);
+      expect(fs.readFileSync(path.join(tmpRepo, 'package.json'), 'utf8')).toBe(`${originalPkgText}\n`);
+      expect(getModifiedPaths(tmpRepo)).toEqual([]);
+    } finally {
+      fs.rmSync(tmpRepo, { recursive: true, force: true });
+    }
+  });
+
+  test('collectPeerCommits and collectRelevantDiff capture conflict-resolved merge commits and completeHistory flag', () => {
+    const { tmpRepo, git } = initTempGitRepo('sibling-merge-test-');
+    try {
+      fs.mkdirSync(path.join(tmpRepo, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'index.ts'), 'export const mode = "base";\n');
+      git('add', '.');
+      git('commit', '-m', 'init');
+      const baseSha = git('rev-parse', 'HEAD');
+
+      // Create side branch modifying src/index.ts
+      git('checkout', '-b', 'feature');
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'index.ts'), 'export const mode = "feature";\n');
+      git('add', '.');
+      git('commit', '-m', 'feat: feature mode');
+
+      // Advance main with a conflicting edit to src/index.ts
+      git('checkout', 'main');
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'index.ts'), 'export const mode = "main";\n');
+      git('add', '.');
+      git('commit', '-m', 'fix: main mode');
+      const preMergeMainSha = git('rev-parse', 'HEAD');
+
+      // Merge feature with conflict resolution introducing a combined edit
+      const mergeAttempt = spawnSync('git', ['-C', tmpRepo, 'merge', '--no-ff', 'feature'], {
+        encoding: 'utf8',
+      });
+      expect(mergeAttempt.status).not.toBe(0);
+      fs.writeFileSync(
+        path.join(tmpRepo, 'src', 'index.ts'),
+        'export const mode = "resolved-conflict-fix";\n',
+      );
+      git('add', 'src/index.ts');
+      git('commit', '-m', 'Merge branch feature with conflict resolution');
+      const mergeHeadSha = git('rev-parse', 'HEAD');
+
+      // Range from preMergeMainSha..HEAD should capture the merge commit, its file, and its diff
+      const rangeResult = collectPeerCommits(
+        tmpRepo,
+        { lastReviewedPeerSha: preMergeMainSha },
+        'main',
+      );
+      expect(rangeResult.completeHistory).toBe(true);
+      expect(rangeResult.commits).toHaveLength(1);
+      expect(rangeResult.commits[0].sha).toBe(mergeHeadSha);
+      expect(rangeResult.commits[0].files).toContain('src/index.ts');
+
+      const diff = collectRelevantDiff(tmpRepo, preMergeMainSha, mergeHeadSha, rangeResult.commits);
+      expect(diff).toContain('resolved-conflict-fix');
+
+      // Non-ASCII and trailing-newline filenames must be preserved verbatim under -z
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'café.ts'), 'export const cafe = "espresso";\n');
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'trailing\n'), 'export const nl = "preserved";\n');
+      git('add', '--', 'src/café.ts', 'src/trailing\n');
+      git('commit', '-m', 'feat: add non-ascii and trailing-newline files');
+      const unicodeResult = collectPeerCommits(
+        tmpRepo,
+        { lastReviewedPeerSha: mergeHeadSha },
+        'main',
+      );
+      expect(unicodeResult.commits).toHaveLength(1);
+      expect(unicodeResult.commits[0].files).toContain('src/café.ts');
+      expect(unicodeResult.commits[0].files).toContain('src/trailing\n');
+      const unicodeDiff = collectRelevantDiff(
+        tmpRepo,
+        mergeHeadSha,
+        git('rev-parse', 'HEAD'),
+        unicodeResult.commits,
+      );
+      expect(unicodeDiff).toContain('espresso');
+      expect(unicodeDiff).toContain('preserved');
+
+      // Fallback mode without valid lastReviewedPeerSha must report completeHistory: false
+      const fallbackResult = collectPeerCommits(tmpRepo, { lastReviewedPeerSha: '' }, 'main');
+      expect(fallbackResult.completeHistory).toBe(false);
+      expect(baseSha).toBeTruthy();
+    } finally {
+      fs.rmSync(tmpRepo, { recursive: true, force: true });
+    }
+  });
+});
