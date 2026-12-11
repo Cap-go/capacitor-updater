@@ -98,8 +98,8 @@ export function isRelevantSourcePath(filePath) {
     return false;
   }
 
-  const normalized = filePath.replace(/\\/g, '/').replace(/^\.\//, '').trim();
-  if (!normalized || normalized.startsWith('/') || normalized.includes('../')) {
+  const normalized = filePath.replace(/\\/g, '/').replace(/^\.\//, '');
+  if (!normalized || !normalized.trim() || normalized.startsWith('/') || normalized.includes('../')) {
     return false;
   }
 
@@ -436,9 +436,9 @@ export function parseGitLog(rawLog) {
       const [sha = '', subject = '', ...bodyParts] = cleanMeta.split('\x1f');
       const body = bodyParts.join('\x1f').trim();
       const rawFiles = filesPart.includes('\0')
-        ? filesPart.split('\0').map((token) => token.replace(/^[\r\n]+|[\r\n]+$/g, ''))
+        ? filesPart.replace(/^\0?\r?\n/, '').split('\0')
         : filesPart.split(/\r?\n/).map((line) => line.trim());
-      const files = [...new Set(rawFiles.filter(Boolean))];
+      const files = [...new Set(rawFiles.filter((file) => file.length > 0))];
       return {
         sha: sha.trim(),
         subject: subject.trim(),
