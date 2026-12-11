@@ -50,6 +50,15 @@ const HOUSEKEEPING_SUBJECT_PATTERNS = [
 
 const PROTECTED_PACKAGE_FIELDS = ['name', 'version', 'repository', 'homepage', 'bugs', 'scripts'];
 
+export const HARDENED_GIT_ARGS = [
+  '-c',
+  'core.hooksPath=/dev/null',
+  '-c',
+  'core.fsmonitor=false',
+  '-c',
+  'core.sshCommand=false',
+];
+
 function escapeRegExp(value) {
   return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -679,8 +688,8 @@ function isProtectedDisallowedPath(filePath) {
 export function getModifiedPaths(cwd = process.cwd(), secrets = []) {
   const res = runCmd(
     'git',
-    ['-C', cwd, 'status', '--porcelain', '--no-renames', '--untracked-files=all', '-z'],
-    { secrets },
+    ['-C', cwd, ...HARDENED_GIT_ARGS, 'status', '--porcelain', '--no-renames', '--untracked-files=all', '-z'],
+    { env: buildVerificationEnv(process.env), secrets },
   );
   if (!res.stdout) {
     return [];
@@ -708,19 +717,28 @@ export function getModifiedPaths(cwd = process.cwd(), secrets = []) {
 
 export function revertPath(filePath, baseSha = 'HEAD', secrets = [], cwd = process.cwd()) {
   const normalized = String(filePath).replace(/\\/g, '/');
+  const cleanEnv = buildVerificationEnv(process.env);
   const existedInBase = runCmd(
     'git',
-    ['-C', cwd, 'cat-file', '-e', `${baseSha}:${normalized}`],
-    { allowFailure: true, secrets },
+    ['-C', cwd, ...HARDENED_GIT_ARGS, 'cat-file', '-e', `${baseSha}:${normalized}`],
+    { allowFailure: true, env: cleanEnv, secrets },
   ).ok;
 
   if (existedInBase) {
-    runCmd('git', ['-C', cwd, 'checkout', baseSha, '--', filePath], { secrets });
-  } else {
-    runCmd('git', ['-C', cwd, 'rm', '-f', '--cached', '--ignore-unmatch', '--', filePath], {
-      allowFailure: true,
+    runCmd('git', ['-C', cwd, ...HARDENED_GIT_ARGS, 'checkout', baseSha, '--', filePath], {
+      env: cleanEnv,
       secrets,
     });
+  } else {
+    runCmd(
+      'git',
+      ['-C', cwd, ...HARDENED_GIT_ARGS, 'rm', '-f', '--cached', '--ignore-unmatch', '--', filePath],
+      {
+        allowFailure: true,
+        env: cleanEnv,
+        secrets,
+      },
+    );
     fs.rmSync(path.resolve(cwd, filePath), { recursive: true, force: true });
   }
 }
@@ -1158,14 +1176,14 @@ export function collectRelevantDiff(peerDir, _rangeBase, _peerHeadSha, candidate
   return chunks.join('\n\n');
 }
 
-export function buildCodexEnv(baseEnv, openaiApiKey, bunBinDir) {
-  const codexEnv = { ...baseEnv };
-  delete codexEnv.GH_PAT;
-  delete codexEnv.GH_TOKEN;
-  delete codexEnv.GITHUB_TOKEN;
+export function buildCodexEnv(baseEnv, openaiApiKey, bunBinDir, { homeDir } = {}) {
+  const codexEnv = buildVerificationEnv(baseEnv, { homeDir });
   codexEnv.CODEX_API_KEY = openaiApiKey;
   codexEnv.OPENAI_API_KEY = openaiApiKey;
-  codexEnv.PATH = `${bunBinDir}${path.delimiter}${baseEnv.PATH || ''}`;
+  if (homeDir) {
+    codexEnv.CODEX_HOME = path.join(homeDir, '.codex');
+  }
+  codexEnv.PATH = `${bunBinDir}${path.delimiter}${baseEnv?.PATH || ''}`;
   return codexEnv;
 }
 
@@ -1206,28 +1224,193 @@ function tailLines(text, maxLines = 40) {
   return lines.slice(-maxLines).join('\n');
 }
 
-export function buildVerificationEnv(baseEnv) {
+export function buildVerificationEnv(baseEnv, { homeDir } = {}) {
   const cleanEnv = {};
+  const bunInstall =
+    baseEnv?.BUN_INSTALL ||
+    (baseEnv?.HOME ? path.join(baseEnv.HOME, '.bun') : path.join(os.homedir(), '.bun'));
+
   for (const [key, value] of Object.entries(baseEnv || {})) {
-    if (/(?:TOKEN|SECRET|API_KEY|PASSWORD|AUTH|CREDENTIAL)/i.test(key) || /(?:^|_)PAT(?:$|_)/i.test(key)) {
+    if (
+      /(?:TOKEN|SECRET|API_KEY|PASSWORD|CREDENTIAL|AUTHORIZATION)/i.test(key) ||
+      /(?:^|_)(?:PAT|AUTH)(?:$|_)/i.test(key)
+    ) {
       continue;
     }
     cleanEnv[key] = value;
   }
+
+  if (bunInstall) {
+    cleanEnv.BUN_INSTALL = bunInstall;
+  }
+  if (homeDir) {
+    cleanEnv.HOME = homeDir;
+    cleanEnv.XDG_CONFIG_HOME = path.join(homeDir, '.config');
+    cleanEnv.XDG_CACHE_HOME = path.join(homeDir, '.cache');
+    cleanEnv.GIT_CONFIG_NOSYSTEM = '1';
+    cleanEnv.GIT_CONFIG_GLOBAL = '/dev/null';
+  }
   return cleanEnv;
+}
+
+export function createIsolatedStageRepo(sourceDir, baseSha, stageDir, secrets = []) {
+  const resolvedSource = path.resolve(sourceDir);
+  const resolvedStage = path.resolve(stageDir);
+  fs.mkdirSync(resolvedStage, { recursive: true });
+
+  const sourceHeadRes = runCmd(
+    'git',
+    ['-C', resolvedSource, ...HARDENED_GIT_ARGS, 'rev-parse', 'HEAD'],
+    { allowFailure: true, secrets },
+  );
+  const sourceHead = sourceHeadRes.ok ? sourceHeadRes.stdout.trim() : '';
+
+  if (sourceHead && sourceHead === baseSha) {
+    runCmd('git', ['-C', resolvedStage, ...HARDENED_GIT_ARGS, 'init'], { secrets });
+    runCmd(
+      'git',
+      [
+        '-C',
+        resolvedStage,
+        ...HARDENED_GIT_ARGS,
+        'fetch',
+        '--no-tags',
+        '--depth=1',
+        resolvedSource,
+        'HEAD',
+      ],
+      { secrets },
+    );
+    runCmd(
+      'git',
+      ['-C', resolvedStage, ...HARDENED_GIT_ARGS, 'checkout', '--detach', 'FETCH_HEAD'],
+      { secrets },
+    );
+  } else {
+    fs.rmSync(resolvedStage, { recursive: true, force: true });
+    runCmd(
+      'git',
+      [...HARDENED_GIT_ARGS, 'clone', '--no-hardlinks', '--no-checkout', '--local', resolvedSource, resolvedStage],
+      { secrets },
+    );
+    runCmd(
+      'git',
+      ['-C', resolvedStage, ...HARDENED_GIT_ARGS, 'checkout', '--detach', baseSha],
+      { secrets },
+    );
+  }
+
+  scrubRepoGitCredentials(resolvedStage, secrets);
+}
+
+export function syncApprovedChangesFromStage(stageDir, targetDir, modifiedPaths) {
+  const resolvedStage = path.resolve(stageDir);
+  const resolvedTarget = path.resolve(targetDir);
+  const realStage = fs.realpathSync(resolvedStage);
+  const realTarget = fs.realpathSync(resolvedTarget);
+  const stagePrefix = `${resolvedStage}${path.sep}`;
+  const targetPrefix = `${resolvedTarget}${path.sep}`;
+  const realStagePrefix = `${realStage}${path.sep}`;
+  const realTargetPrefix = `${realTarget}${path.sep}`;
+  const transferred = [];
+
+  for (const rawPath of modifiedPaths || []) {
+    if (typeof rawPath !== 'string') {
+      continue;
+    }
+    const normalized = rawPath.replace(/\\/g, '/').replace(/^\.\//, '');
+    if (
+      !normalized ||
+      normalized.startsWith('/') ||
+      normalized === '..' ||
+      normalized.startsWith('../') ||
+      normalized.includes('/../') ||
+      normalized.endsWith('/..') ||
+      normalized === '.git' ||
+      normalized.startsWith('.git/') ||
+      normalized === 'node_modules' ||
+      normalized.startsWith('node_modules/') ||
+      isProtectedDisallowedPath(normalized)
+    ) {
+      continue;
+    }
+
+    const srcPath = path.resolve(resolvedStage, normalized);
+    const dstPath = path.resolve(resolvedTarget, normalized);
+    if (!srcPath.startsWith(stagePrefix) || !dstPath.startsWith(targetPrefix)) {
+      continue;
+    }
+
+    let srcStat = null;
+    try {
+      srcStat = fs.lstatSync(srcPath);
+    } catch {
+      srcStat = null;
+    }
+
+    if (!srcStat) {
+      if (fs.existsSync(dstPath)) {
+        fs.rmSync(dstPath, { force: true });
+        transferred.push(normalized);
+      }
+      continue;
+    }
+
+    if (srcStat.isSymbolicLink() || !srcStat.isFile()) {
+      console.log(`Skipping non-regular/symlink staged path: ${normalized}`);
+      continue;
+    }
+
+    const realSrc = fs.realpathSync(srcPath);
+    if (!realSrc.startsWith(realStagePrefix)) {
+      console.log(`Skipping stage path resolving outside stage root: ${normalized}`);
+      continue;
+    }
+
+    const dstParent = path.dirname(dstPath);
+    fs.mkdirSync(dstParent, { recursive: true });
+    const realDstParent = fs.realpathSync(dstParent);
+    if (realDstParent !== realTarget && !realDstParent.startsWith(realTargetPrefix)) {
+      console.log(`Skipping target path resolving outside repo root: ${normalized}`);
+      continue;
+    }
+
+    try {
+      const dstStat = fs.lstatSync(dstPath);
+      if (dstStat.isSymbolicLink() || dstStat.isDirectory()) {
+        fs.rmSync(dstPath, { recursive: true, force: true });
+      }
+    } catch {
+      // Destination does not exist yet.
+    }
+
+    fs.copyFileSync(srcPath, dstPath);
+    fs.chmodSync(dstPath, srcStat.mode & 0o777);
+    transferred.push(normalized);
+  }
+
+  return transferred;
 }
 
 export function shouldOpenAsDraft({ needsAttention, verification }) {
   return Boolean(needsAttention || !verification?.fullNativeVerified);
 }
 
-function runLocalVerification(packageJsonModifiedByAgent, baseSha, secrets, deadlineMs) {
+function runLocalVerification(
+  packageJsonModifiedByAgent,
+  baseSha,
+  secrets,
+  deadlineMs,
+  cwd = process.cwd(),
+  homeDir = undefined,
+) {
   const results = [];
-  const verifyEnv = buildVerificationEnv(process.env);
+  const verifyEnv = buildVerificationEnv(process.env, { homeDir });
   let pkgScripts = {};
+  const pkgFile = path.join(cwd, 'package.json');
   try {
-    if (fs.existsSync('package.json')) {
-      const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+    if (fs.existsSync(pkgFile)) {
+      const pkg = JSON.parse(fs.readFileSync(pkgFile, 'utf8'));
       pkgScripts = pkg.scripts || {};
     }
   } catch {
@@ -1249,6 +1432,7 @@ function runLocalVerification(packageJsonModifiedByAgent, baseSha, secrets, dead
     }
     const stepTimeout = Math.min(VERIFY_TIMEOUT_MS, remaining);
     const res = runCmd(cmd, args, {
+      cwd,
       allowFailure: true,
       timeout: stepTimeout,
       env: verifyEnv,
@@ -1271,6 +1455,7 @@ function runLocalVerification(packageJsonModifiedByAgent, baseSha, secrets, dead
     });
   } else {
     let installRes = runCmd('bun', ['install', '--frozen-lockfile'], {
+      cwd,
       allowFailure: true,
       timeout: Math.min(VERIFY_TIMEOUT_MS, installRemaining),
       env: verifyEnv,
@@ -1280,6 +1465,7 @@ function runLocalVerification(packageJsonModifiedByAgent, baseSha, secrets, dead
       const retryRemaining = remainingMs();
       if (retryRemaining >= VERIFY_PUBLISH_RESERVE_MS) {
         installRes = runCmd('bun', ['install'], {
+          cwd,
           allowFailure: true,
           timeout: Math.min(VERIFY_TIMEOUT_MS, retryRemaining),
           env: verifyEnv,
@@ -1295,9 +1481,9 @@ function runLocalVerification(packageJsonModifiedByAgent, baseSha, secrets, dead
   }
 
   if (!packageJsonModifiedByAgent) {
-    for (const filePath of getModifiedPaths(process.cwd(), secrets)) {
+    for (const filePath of getModifiedPaths(cwd, secrets)) {
       if (LOCKFILE_RE.test(filePath.replace(/\\/g, '/'))) {
-        revertPath(filePath, baseSha, secrets);
+        revertPath(filePath, baseSha, secrets, cwd);
       }
     }
   }
@@ -1339,12 +1525,22 @@ function runLocalVerification(packageJsonModifiedByAgent, baseSha, secrets, dead
 }
 
 function resetWorkingTree(baseRef, baseSha, secrets) {
-  runCmd('git', ['checkout', '--force', baseRef === 'HEAD' ? baseSha : baseRef], {
+  const cleanEnv = buildVerificationEnv(process.env);
+  runCmd('git', [...HARDENED_GIT_ARGS, 'checkout', '--force', baseRef === 'HEAD' ? baseSha : baseRef], {
     allowFailure: true,
+    env: cleanEnv,
     secrets,
   });
-  runCmd('git', ['reset', '--hard', baseSha], { allowFailure: true, secrets });
-  runCmd('git', ['clean', '-fd'], { allowFailure: true, secrets });
+  runCmd('git', [...HARDENED_GIT_ARGS, 'reset', '--hard', baseSha], {
+    allowFailure: true,
+    env: cleanEnv,
+    secrets,
+  });
+  runCmd('git', [...HARDENED_GIT_ARGS, 'clean', '-fd'], {
+    allowFailure: true,
+    env: cleanEnv,
+    secrets,
+  });
 }
 
 function formatCommitMarkdownList(commits, peerRepo) {
@@ -1682,23 +1878,33 @@ export async function main() {
         ? fs.readFileSync('package.json', 'utf8')
         : null;
 
-      // Scrub any persisted Git credentials from both checkouts before invoking Codex.
+      // Scrub any persisted Git credentials from both checkouts before creating the isolated stage.
       scrubRepoGitCredentials(peerDir, secrets);
       scrubRepoGitCredentials(process.cwd(), secrets);
 
+      // Isolate both Codex and verification inside a disposable stage checkout and HOME
+      // so untrusted code cannot plant .git/hooks, .git/config, or ~/.gitconfig entries
+      // that execute during subsequent credentialed Git commands in the parent repo.
+      const stageDir = path.join(runTmpDir, 'stage-repo');
+      const stageHome = path.join(runTmpDir, 'stage-home');
+      fs.mkdirSync(path.join(stageHome, '.config'), { recursive: true });
+      fs.mkdirSync(path.join(stageHome, '.cache'), { recursive: true });
+      fs.mkdirSync(path.join(stageHome, '.codex'), { recursive: true });
+      createIsolatedStageRepo(process.cwd(), baseSha, stageDir, secrets);
+
       const { bin: codexBin, bunBinDir } = resolveCodexBinary();
-      const codexEnv = buildCodexEnv(process.env, openaiApiKey, bunBinDir);
+      const codexEnv = buildCodexEnv(process.env, openaiApiKey, bunBinDir, { homeDir: stageHome });
       const codexTimeoutMs = Math.min(
         CODEX_TIMEOUT_MS,
         Math.max(MIN_CODEX_TIMEOUT_MS, jobDeadlineMs - Date.now() - CODEX_POST_RESERVE_MS),
       );
 
-      touchedWorktree = true;
       console.log(`Running Codex (${model}) for ${peer.peerRepo}@${shortSha}...`);
       const codexRes = runCmd(
         codexBin,
         buildCodexExecArgs({ model, peerDir, outFile }),
         {
+          cwd: stageDir,
           allowFailure: true,
           timeout: codexTimeoutMs,
           input: prompt,
@@ -1713,15 +1919,16 @@ export async function main() {
       const lastMessage = redactSecrets(rawLastMessage, secrets);
       const outcome = parseAgentOutcome(lastMessage);
 
-      revertDisallowedEdits(originalPkgText, baseSha, secrets);
+      revertDisallowedEdits(originalPkgText, baseSha, secrets, stageDir);
 
-      const modifiedAfterAgent = getModifiedPaths(process.cwd(), secrets);
+      const modifiedAfterAgent = getModifiedPaths(stageDir, secrets);
       const hasRelevantSourceChanges = modifiedAfterAgent.some((filePath) =>
         isRelevantSourcePath(filePath),
       );
       const pkgModifiedByAgent = modifiedAfterAgent.some(
         (filePath) => filePath.replace(/\\/g, '/') === 'package.json',
       );
+      const commitEnv = buildVerificationEnv(process.env);
 
       if (codexRes.ok && outcome.status === 'NOT_APPLICABLE' && !hasRelevantSourceChanges) {
         if (!completeHistory) {
@@ -1736,6 +1943,7 @@ export async function main() {
 
         console.log(`${peer.peerRepo}@${shortSha}: NOT_APPLICABLE — ${outcome.message}`);
         // Persist reviewed peer SHA so subsequent scheduled runs do not re-spend AI tokens on the same commits.
+        touchedWorktree = true;
         resetWorkingTree(baseRef, baseSha, secrets);
         const updatedCursorConfig = JSON.parse(fs.readFileSync(configPath, 'utf8'));
         const cursorPeerEntry = updatedCursorConfig.peers.find(
@@ -1752,12 +1960,15 @@ export async function main() {
           skipCi: true,
         });
 
-        runCmd('git', ['add', configPath], { secrets });
-        runCmd('git', ['commit', '-m', cursorCommitMsg], { secrets });
+        runCmd('git', [...HARDENED_GIT_ARGS, 'add', configPath], { env: commitEnv, secrets });
+        runCmd('git', [...HARDENED_GIT_ARGS, 'commit', '--no-verify', '-m', cursorCommitMsg], {
+          env: commitEnv,
+          secrets,
+        });
 
         const directPush = runCmd(
           'git',
-          [...gitAuthArgs, 'push', pushRemote, `HEAD:refs/heads/${prBaseBranch}`],
+          [...HARDENED_GIT_ARGS, ...gitAuthArgs, 'push', '--no-verify', pushRemote, `HEAD:refs/heads/${prBaseBranch}`],
           {
             allowFailure: true,
             secrets,
@@ -1765,7 +1976,10 @@ export async function main() {
         );
 
         if (directPush.ok) {
-          baseSha = runCmd('git', ['rev-parse', 'HEAD'], { secrets }).stdout.trim();
+          baseSha = runCmd('git', [...HARDENED_GIT_ARGS, 'rev-parse', 'HEAD'], {
+            env: commitEnv,
+            secrets,
+          }).stdout.trim();
           appendStepSummary(
             `- **${peer.peerRepo}** (\`${shortSha}\`): \`NOT_APPLICABLE\` — cursor persisted to \`${prBaseBranch}\` (${outcome.message || 'No applicable changes.'}).`,
           );
@@ -1774,11 +1988,26 @@ export async function main() {
           const prCursorCommitMsg = buildCursorCommitMessage(peer.peerRepo, peerHeadSha, {
             skipCi: false,
           });
-          runCmd('git', ['checkout', '-B', cursorBranch], { secrets });
-          runCmd('git', ['commit', '--amend', '-m', prCursorCommitMsg], { secrets });
+          runCmd('git', [...HARDENED_GIT_ARGS, 'checkout', '-B', cursorBranch], {
+            env: commitEnv,
+            secrets,
+          });
           runCmd(
             'git',
-            [...gitAuthArgs, 'push', '--force', pushRemote, `HEAD:refs/heads/${cursorBranch}`],
+            [...HARDENED_GIT_ARGS, 'commit', '--no-verify', '--amend', '-m', prCursorCommitMsg],
+            { env: commitEnv, secrets },
+          );
+          runCmd(
+            'git',
+            [
+              ...HARDENED_GIT_ARGS,
+              ...gitAuthArgs,
+              'push',
+              '--no-verify',
+              '--force',
+              pushRemote,
+              `HEAD:refs/heads/${cursorBranch}`,
+            ],
             { secrets },
           );
           const cursorPrTitle = `chore(sync): mark ${peer.peerRepo}@${shortSha} reviewed (not applicable)`;
@@ -1855,6 +2084,35 @@ export async function main() {
         continue;
       }
 
+      const verification = runLocalVerification(
+        pkgModifiedByAgent,
+        baseSha,
+        secrets,
+        jobDeadlineMs,
+        stageDir,
+        stageHome,
+      );
+      // Re-enforce protected path & package.json invariants after verification/formatting.
+      revertDisallowedEdits(originalPkgText, baseSha, secrets, stageDir);
+
+      const finalStageModified = getModifiedPaths(stageDir, secrets);
+      touchedWorktree = true;
+      const transferredPaths = syncApprovedChangesFromStage(
+        stageDir,
+        process.cwd(),
+        finalStageModified,
+      );
+
+      if (transferredPaths.length === 0 || getModifiedPaths(process.cwd(), secrets).length === 0) {
+        console.log(
+          `${peer.peerRepo}@${shortSha}: No approved source changes remained after isolated verification and sanitization.`,
+        );
+        appendStepSummary(
+          `- **${peer.peerRepo}** (\`${shortSha}\`): No approved source changes remained after isolated verification.`,
+        );
+        continue;
+      }
+
       // Advance sync cursor ONLY when full history was scanned AND Codex succeeded with PORTED.
       const canAdvanceSourceCursor =
         completeHistory && codexRes.ok && outcome.status === 'PORTED';
@@ -1876,7 +2134,6 @@ export async function main() {
         );
       }
 
-      const verification = runLocalVerification(pkgModifiedByAgent, baseSha, secrets, jobDeadlineMs);
       const hasConflictingOutcome = outcome.status === 'NOT_APPLICABLE';
       const needsAttention =
         !verification.passed ||
@@ -1886,8 +2143,11 @@ export async function main() {
         !codexRes.ok;
       const openAsDraft = shouldOpenAsDraft({ needsAttention, verification });
 
-      runCmd('git', ['checkout', '-B', branchName], { secrets });
-      runCmd('git', ['add', '-A'], { secrets });
+      runCmd('git', [...HARDENED_GIT_ARGS, 'checkout', '-B', branchName], {
+        env: commitEnv,
+        secrets,
+      });
+      runCmd('git', [...HARDENED_GIT_ARGS, 'add', '-A'], { env: commitEnv, secrets });
 
       const commitMessage = [
         `chore(sync): backport changes from ${peer.peerRepo}@${shortSha}`,
@@ -1895,12 +2155,23 @@ export async function main() {
         `Sibling-Backport-Source: ${peer.peerRepo}@${peerHeadSha}`,
       ].join('\n');
 
-      runCmd('git', ['commit', '-m', commitMessage], { secrets });
+      runCmd('git', [...HARDENED_GIT_ARGS, 'commit', '--no-verify', '-m', commitMessage], {
+        env: commitEnv,
+        secrets,
+      });
 
       const pushRemote = `https://github.com/${ghRepo}.git`;
       runCmd(
         'git',
-        [...gitAuthArgs, 'push', '--force', pushRemote, `HEAD:refs/heads/${branchName}`],
+        [
+          ...HARDENED_GIT_ARGS,
+          ...gitAuthArgs,
+          'push',
+          '--no-verify',
+          '--force',
+          pushRemote,
+          `HEAD:refs/heads/${branchName}`,
+        ],
         { secrets },
       );
 

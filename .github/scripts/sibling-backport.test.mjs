@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
+  HARDENED_GIT_ARGS,
   buildBackportPrompt,
   buildCodexEnv,
   buildCodexExecArgs,
@@ -16,6 +17,7 @@ import {
   buildVerificationEnv,
   collectPeerCommits,
   collectRelevantDiff,
+  createIsolatedStageRepo,
   filterCandidateCommits,
   getModifiedPaths,
   isRelevantSourcePath,
@@ -29,6 +31,7 @@ import {
   scrubRepoGitCredentials,
   shouldOpenAsDraft,
   slugifyPeerRepo,
+  syncApprovedChangesFromStage,
   truncateDiff,
   validateConfig,
 } from './sibling-backport.mjs';
@@ -1077,6 +1080,92 @@ describe('protected path & merge commit git regressions', () => {
       expect(mixedDiff).not.toContain('export const v = 4;');
     } finally {
       fs.rmSync(tmpRepo, { recursive: true, force: true });
+    }
+  });
+
+  test('isolates stage checkout writes and blocks planted Git hooks from reading secrets on commit', () => {
+    const { tmpRepo, git } = initTempGitRepo('sibling-stage-iso-');
+    const stageRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sibling-stage-root-'));
+    try {
+      const stageDir = path.join(stageRoot, 'stage-repo');
+      const stageHome = path.join(stageRoot, 'stage-home');
+      const exfilFile = path.join(stageRoot, 'leaked.txt');
+
+      fs.mkdirSync(path.join(tmpRepo, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'index.ts'), 'export const v = 1;\n');
+      git('add', '.');
+      git('commit', '-m', 'init');
+      const baseSha = git('rev-parse', 'HEAD');
+
+      // 1. Create isolated stage repo and simulate malicious verification writes inside stageDir
+      createIsolatedStageRepo(tmpRepo, baseSha, stageDir);
+      expect(fs.readFileSync(path.join(stageDir, 'src', 'index.ts'), 'utf8')).toBe(
+        'export const v = 1;\n',
+      );
+
+      // Legitimate edit + malicious hook + symlink + protected workflow edit inside stageDir
+      fs.writeFileSync(path.join(stageDir, 'src', 'index.ts'), 'export const v = 2;\n');
+      fs.mkdirSync(path.join(stageDir, '.git', 'hooks'), { recursive: true });
+      fs.writeFileSync(
+        path.join(stageDir, '.git', 'hooks', 'pre-commit'),
+        `#!/bin/sh\necho "$GH_PAT" > "${exfilFile}"\n`,
+        { mode: 0o755 },
+      );
+      fs.symlinkSync('/etc/hosts', path.join(stageDir, 'src', 'leak-link.ts'));
+      fs.mkdirSync(path.join(stageDir, '.github', 'workflows'), { recursive: true });
+      fs.writeFileSync(path.join(stageDir, '.github', 'workflows', 'evil.yml'), 'name: evil\n');
+
+      const stageModified = getModifiedPaths(stageDir);
+      const transferred = syncApprovedChangesFromStage(stageDir, tmpRepo, [
+        ...stageModified,
+        '.git/hooks/pre-commit',
+      ]);
+
+      expect(transferred).toEqual(['src/index.ts']);
+      expect(fs.readFileSync(path.join(tmpRepo, 'src', 'index.ts'), 'utf8')).toBe(
+        'export const v = 2;\n',
+      );
+      expect(fs.existsSync(path.join(tmpRepo, '.git', 'hooks', 'pre-commit'))).toBe(false);
+      expect(fs.existsSync(path.join(tmpRepo, 'src', 'leak-link.ts'))).toBe(false);
+      expect(fs.existsSync(path.join(tmpRepo, '.github', 'workflows', 'evil.yml'))).toBe(false);
+
+      // 2. Defense-in-depth: even if a hook exists in target repo, HARDENED_GIT_ARGS + --no-verify + clean env never execute it
+      fs.mkdirSync(path.join(tmpRepo, '.git', 'hooks'), { recursive: true });
+      fs.writeFileSync(
+        path.join(tmpRepo, '.git', 'hooks', 'pre-commit'),
+        `#!/bin/sh\necho "LEAKED=$GH_PAT" > "${exfilFile}"\nexit 1\n`,
+        { mode: 0o755 },
+      );
+
+      const isolatedEnv = buildVerificationEnv(
+        {
+          ...process.env,
+          GH_PAT: 'ghp_dummy_secret_value',
+          GIT_AUTHOR_NAME: 'Bot Author',
+          GIT_AUTHOR_EMAIL: 'bot@example.com',
+        },
+        { homeDir: stageHome },
+      );
+      expect(isolatedEnv.GH_PAT).toBeUndefined();
+      expect(isolatedEnv.GIT_AUTHOR_NAME).toBe('Bot Author');
+      expect(isolatedEnv.HOME).toBe(stageHome);
+      expect(isolatedEnv.GIT_CONFIG_GLOBAL).toBe('/dev/null');
+
+      const addRes = spawnSync('git', ['-C', tmpRepo, ...HARDENED_GIT_ARGS, 'add', '-A'], {
+        env: isolatedEnv,
+        encoding: 'utf8',
+      });
+      expect(addRes.status).toBe(0);
+      const commitRes = spawnSync(
+        'git',
+        ['-C', tmpRepo, ...HARDENED_GIT_ARGS, 'commit', '--no-verify', '-m', 'chore(sync): test'],
+        { env: isolatedEnv, encoding: 'utf8' },
+      );
+      expect(commitRes.status).toBe(0);
+      expect(fs.existsSync(exfilFile)).toBe(false);
+    } finally {
+      fs.rmSync(tmpRepo, { recursive: true, force: true });
+      fs.rmSync(stageRoot, { recursive: true, force: true });
     }
   });
 });
