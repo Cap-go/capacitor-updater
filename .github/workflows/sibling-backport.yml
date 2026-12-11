@@ -33,6 +33,11 @@ jobs:
     runs-on: ubuntu-latest
     # Keep this job capped at 10 minutes; never raise it unless explicitly asked.
     timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      has_actions: ${{ steps.prepare.outputs.has_actions }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -48,13 +53,58 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
 
-      - name: Run sibling backport sync
+      - name: Prepare and verify sibling backports
+        id: prepare
         env:
-          GH_TOKEN: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
-          GH_PAT: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           DRY_RUN: ${{ inputs.dry_run || 'false' }}
           PEER_FILTER: ${{ inputs.peer_repo || '' }}
           BACKPORT_MODEL: ${{ inputs.model || vars.SIBLING_BACKPORT_MODEL || 'gpt-5.4' }}
+          SYNC_MODE: prepare
+          BUNDLE_OUTPUT_DIR: ${{ runner.temp }}/sibling-backport-bundle
+        run: node .github/scripts/sibling-backport.mjs
+
+      - name: Upload validated backport bundle
+        if: steps.prepare.outputs.has_actions == 'true' && inputs.dry_run != true
+        uses: actions/upload-artifact@v7
+        with:
+          name: sibling-backport-bundle
+          path: ${{ runner.temp }}/sibling-backport-bundle
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    needs: [sync]
+    if: needs.sync.outputs.has_actions == 'true' && inputs.dry_run != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24.x
+
+      - name: Download validated backport bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: sibling-backport-bundle
+          path: ${{ runner.temp }}/sibling-backport-bundle
+
+      - name: Publish validated sibling backports
+        env:
+          GH_TOKEN: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
+          GH_PAT: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          SYNC_MODE: publish
+          BUNDLE_INPUT_DIR: ${{ runner.temp }}/sibling-backport-bundle
         run: node .github/scripts/sibling-backport.mjs

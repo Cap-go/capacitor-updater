@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 
 import {
   HARDENED_GIT_ARGS,
+  applyValidatedFileOps,
   buildBackportPrompt,
   buildCodexEnv,
   buildCodexExecArgs,
@@ -16,6 +17,7 @@ import {
   buildPrBody,
   buildSyncBranchNames,
   buildVerificationEnv,
+  collectBundleFileOps,
   collectPeerCommits,
   collectRelevantDiff,
   createIsolatedStageRepo,
@@ -544,6 +546,16 @@ describe('sibling-backport.yml workflow template', () => {
     const job = doc.jobs.sync;
     expect(job['runs-on']).toBe('ubuntu-latest');
     expect(job['timeout-minutes']).toBe(10);
+    expect(job.permissions).toEqual({
+      contents: 'read',
+      'pull-requests': 'read',
+    });
+    expect(job.outputs).toEqual({
+      has_actions: '${{ steps.prepare.outputs.has_actions }}',
+    });
+
+    // Unprivileged sync/prepare job must NEVER receive PERSONAL_ACCESS_TOKEN
+    expect(JSON.stringify(job)).not.toContain('PERSONAL_ACCESS_TOKEN');
 
     const steps = job.steps;
     expect(steps[0].uses).toBe('actions/checkout@v7');
@@ -557,15 +569,38 @@ describe('sibling-backport.yml workflow template', () => {
     expect(steps[2].uses).toBe('oven-sh/setup-bun@v2');
 
     const runStep = steps[3];
+    expect(runStep.id).toBe('prepare');
     expect(runStep.run).toBe('node .github/scripts/sibling-backport.mjs');
     expect(runStep.env).toEqual({
-      GH_TOKEN: '${{ secrets.PERSONAL_ACCESS_TOKEN }}',
-      GH_PAT: '${{ secrets.PERSONAL_ACCESS_TOKEN }}',
+      GH_TOKEN: '${{ github.token }}',
       OPENAI_API_KEY: '${{ secrets.OPENAI_API_TOKEN }}',
       GITHUB_REPOSITORY: '${{ github.repository }}',
       DRY_RUN: "${{ inputs.dry_run || 'false' }}",
       PEER_FILTER: "${{ inputs.peer_repo || '' }}",
       BACKPORT_MODEL: "${{ inputs.model || vars.SIBLING_BACKPORT_MODEL || 'gpt-5.4' }}",
+      SYNC_MODE: 'prepare',
+      BUNDLE_OUTPUT_DIR: '${{ runner.temp }}/sibling-backport-bundle',
+    });
+
+    expect(steps[4].uses).toBe('actions/upload-artifact@v7');
+
+    // Separate privileged publish job consumes only the validated bundle and never installs Bun or executes generated code
+    const publishJob = doc.jobs.publish;
+    expect(publishJob.needs).toEqual(['sync']);
+    expect(publishJob['runs-on']).toBe('ubuntu-latest');
+    expect(publishJob['timeout-minutes']).toBe(5);
+    expect(publishJob.permissions).toEqual({ contents: 'read' });
+    expect(JSON.stringify(publishJob)).not.toContain('OPENAI_API_TOKEN');
+    expect(JSON.stringify(publishJob)).not.toContain('setup-bun');
+    expect(publishJob.steps[0].uses).toBe('actions/checkout@v7');
+    expect(publishJob.steps[0].with['persist-credentials']).toBe(false);
+    expect(publishJob.steps[2].uses).toBe('actions/download-artifact@v8');
+    expect(publishJob.steps[3].env).toEqual({
+      GH_TOKEN: '${{ secrets.PERSONAL_ACCESS_TOKEN }}',
+      GH_PAT: '${{ secrets.PERSONAL_ACCESS_TOKEN }}',
+      GITHUB_REPOSITORY: '${{ github.repository }}',
+      SYNC_MODE: 'publish',
+      BUNDLE_INPUT_DIR: '${{ runner.temp }}/sibling-backport-bundle',
     });
   });
 });
@@ -1230,11 +1265,12 @@ describe('protected path & merge commit git regressions', () => {
 
       // 2. Defense-in-depth: test HARDENED_GIT_ARGS hook suppression independently of --no-verify
       // using a prepare-commit-msg hook (which --no-verify alone does NOT bypass).
+      // Pass marker path via environment variable to avoid shell interpolation issues.
       fs.mkdirSync(path.join(tmpRepo, '.git', 'hooks'), { recursive: true });
       const markerFile = path.join(stageRoot, 'prepare-commit-msg-ran.txt');
       fs.writeFileSync(
         path.join(tmpRepo, '.git', 'hooks', 'prepare-commit-msg'),
-        `#!/bin/sh\necho "RAN" > "${markerFile}"\n`,
+        '#!/bin/sh\necho "RAN" > "$HOOK_MARKER_FILE"\n',
         { mode: 0o755 },
       );
 
@@ -1244,6 +1280,7 @@ describe('protected path & merge commit git regressions', () => {
           GH_PAT: 'ghp_dummy_secret_value',
           GIT_AUTHOR_NAME: 'Bot Author',
           GIT_AUTHOR_EMAIL: 'bot@example.com',
+          HOOK_MARKER_FILE: markerFile,
         },
         { homeDir: stageHome },
       );
@@ -1624,6 +1661,165 @@ describe('protected path & merge commit git regressions', () => {
         slashBranches.cursorBranch,
         dashBranches.cursorBranch,
       ]).size).toBe(3);
+    } finally {
+      fs.rmSync(tmpRepo, { recursive: true, force: true });
+      fs.rmSync(stageRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('excludes both endpoints of tagged renames, flags nested-merge overlaps, uses literal pathspecs, and handles staged renames & transfer edge cases', () => {
+    const { tmpRepo, git } = initTempGitRepo('sibling-rename-nested-');
+    const stageRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sibling-edge-stage-'));
+    try {
+      const selfRepo = 'Cap-go/capacitor-updater';
+
+      // 1. Tagged rename (src/old.ts -> src/new.ts) + literal pathspec metacharacters (src/a[1].ts vs src/a1.ts)
+      fs.mkdirSync(path.join(tmpRepo, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'old.ts'), 'export const oldVal = 1;\nexport const extra = 2;\n');
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'a1.ts'), 'export const a1 = "base";\n');
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'a[1].ts'), 'export const ab = "base";\n');
+      git('add', '.');
+      git('commit', '-m', 'init');
+
+      git('checkout', '-b', 'rename-and-glob');
+      git('mv', 'src/old.ts', 'src/new.ts');
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'a1.ts'), 'export const a1 = "BACKPORT_A1";\n');
+      git('add', '.');
+      git(
+        'commit',
+        '-m',
+        'chore(sync): backport rename and a1 from Cap-go/capacitor-updater (eee1111)',
+        '-m',
+        'Sibling-Backport-Source: Cap-go/capacitor-updater@eee1111222222233333334444444555555566666',
+      );
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'a[1].ts'), 'export const ab = "INDEPENDENT_GLOB";\n');
+      git('add', 'src/a[1].ts');
+      git('commit', '-m', 'fix: update bracket file');
+
+      git('checkout', 'main');
+      fs.writeFileSync(
+        path.join(tmpRepo, 'src', 'old.ts'),
+        'export const completelyRewritten = "main";\nexport const line2 = "different";\nexport const line3 = "content";\n',
+      );
+      git('add', 'src/old.ts');
+      git('commit', '-m', 'fix: main rewrites old.ts');
+      const preRenameMergeSha = git('rev-parse', 'HEAD');
+
+      spawnSync('git', ['-C', tmpRepo, 'merge', '--no-ff', '--no-commit', 'rename-and-glob'], {
+        encoding: 'utf8',
+      });
+      git('checkout', 'rename-and-glob', '--', 'src/new.ts');
+      git('rm', '-f', '--ignore-unmatch', 'src/old.ts');
+      git('commit', '-m', "Merge branch 'rename-and-glob' taking side");
+      const renameMergeSha = git('rev-parse', 'HEAD');
+
+      const renameScan = collectPeerCommits(tmpRepo, { lastReviewedPeerSha: preRenameMergeSha }, 'main');
+      const renameCandidates = filterCandidateCommits(renameScan.commits, selfRepo);
+      expect(renameCandidates).toHaveLength(1);
+      expect(renameCandidates[0].files).toEqual(['src/a[1].ts']);
+
+      const literalDiff = collectRelevantDiff(tmpRepo, preRenameMergeSha, renameMergeSha, renameCandidates);
+      expect(literalDiff).toContain('INDEPENDENT_GLOB');
+      expect(literalDiff).not.toContain('BACKPORT_A1');
+      expect(literalDiff).not.toContain('src/old.ts');
+
+      // 2. Nested merge adjustment on a file touched by a tagged backport must be flagged in diagnostics
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'shared.ts'), 'export const s = "base";\n');
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'safe.ts'), 'export const ok = 0;\n');
+      git('add', 'src/shared.ts', 'src/safe.ts');
+      git('commit', '-m', 'add shared and safe');
+      const preNestedSha = git('rev-parse', 'HEAD');
+
+      git('checkout', '-b', 'outer-side');
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'shared.ts'), 'export const s = "backported";\n');
+      git('add', 'src/shared.ts');
+      git(
+        'commit',
+        '-m',
+        'chore(sync): backport shared from Cap-go/capacitor-updater (fff1111)',
+        '-m',
+        'Sibling-Backport-Source: Cap-go/capacitor-updater@fff1111222222233333334444444555555566666',
+      );
+      git('checkout', '-b', 'inner-side', preNestedSha);
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'safe.ts'), 'export const ok = 1;\n');
+      git('add', 'src/safe.ts');
+      git('commit', '-m', 'fix: safe change on inner branch');
+      git('checkout', 'outer-side');
+      // Evil nested merge that adjusts src/shared.ts independently during nested merge
+      git('merge', '--no-ff', '--no-commit', 'inner-side');
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'shared.ts'), 'export const s = "nested-adjusted";\n');
+      git('add', 'src/shared.ts');
+      git('commit', '-m', "Merge branch 'inner-side' into outer-side with adjustment");
+
+      git('checkout', 'main');
+      git('merge', '--no-ff', 'outer-side', '-m', "Merge branch 'outer-side' into main");
+      const outerMergeSha = git('rev-parse', 'HEAD');
+
+      const nestedScan = collectPeerCommits(tmpRepo, { lastReviewedPeerSha: preNestedSha }, 'main');
+      const nestedDiagnostics = { ambiguousMixedMerges: [] };
+      const nestedCandidates = filterCandidateCommits(nestedScan.commits, selfRepo, nestedDiagnostics);
+      expect(nestedCandidates).toHaveLength(1);
+      expect(nestedCandidates[0].files).toEqual(['src/safe.ts']);
+      expect(nestedDiagnostics.ambiguousMixedMerges).toHaveLength(1);
+      expect(nestedDiagnostics.ambiguousMixedMerges[0].files).toEqual(['src/shared.ts']);
+
+      // PR body must list ambiguous mixed-merge SHA and files even when safe candidates remain
+      const prBodyWithAmbiguous = buildPrBody({
+        peer: { peerRepo: 'Cap-go/peer', peerPlugin: '@capgo/peer' },
+        peerHeadSha: outerMergeSha,
+        candidateCommits: nestedCandidates,
+        outcome: { status: 'PORTED', message: 'Ported safe.ts' },
+        verification: { passed: true, fullNativeVerified: false, results: [] },
+        codexRes: { ok: true, status: 0, timedOut: false },
+        cursorAdvanced: false,
+        ambiguousMixedMerges: nestedDiagnostics.ambiguousMixedMerges,
+      });
+      expect(prBodyWithAmbiguous).toContain('Ambiguous Mixed-Merge Files');
+      expect(prBodyWithAmbiguous).toContain('src/shared.ts');
+      expect(prBodyWithAmbiguous).toContain(outerMergeSha.slice(0, 7));
+
+      // 3. Staged rename from src/safe.ts -> README.md (unchanged content) counts BOTH paths with --no-renames
+      const baseBeforeMove = git('rev-parse', 'HEAD');
+      git('mv', 'src/safe.ts', 'README.md');
+      const movedStaged = getStagedDiffPaths(tmpRepo, baseBeforeMove);
+      expect(movedStaged).toContain('src/safe.ts');
+      expect(movedStaged).toContain('README.md');
+      expect(movedStaged.some((p) => isRelevantSourcePath(p))).toBe(true);
+      git('reset', '--hard', baseBeforeMove);
+
+      // 4. Reject deletion half of a symlink-only file-to-directory replacement (src/keep -> src/keep/link.ts)
+      fs.writeFileSync(path.join(tmpRepo, 'src', 'keep'), 'original file\n');
+      git('add', 'src/keep');
+      git('commit', '-m', 'add src/keep');
+      const keepBaseSha = git('rev-parse', 'HEAD');
+
+      const symlinkStage = path.join(stageRoot, 'symlink-stage');
+      createIsolatedStageRepo(tmpRepo, keepBaseSha, symlinkStage);
+      fs.rmSync(path.join(symlinkStage, 'src', 'keep'));
+      fs.mkdirSync(path.join(symlinkStage, 'src', 'keep'), { recursive: true });
+      fs.symlinkSync('/etc/hosts', path.join(symlinkStage, 'src', 'keep', 'link.ts'));
+
+      const symMods = getModifiedPaths(symlinkStage);
+      const symBundle = collectBundleFileOps(symlinkStage, tmpRepo, symMods);
+      expect(symBundle.fileOps).toEqual([]);
+      expect(symBundle.dropped).toContain('src/keep');
+      expect(symBundle.dropped).toContain('src/keep/link.ts');
+
+      // 5. Failed deletion (EACCES) must be recorded in dropped, never ignored as absent
+      const roDir = path.join(tmpRepo, 'src', 'readonly-dir');
+      fs.mkdirSync(roDir, { recursive: true });
+      const lockedFile = path.join(roDir, 'locked.ts');
+      fs.writeFileSync(lockedFile, 'export const locked = 1;\n');
+      fs.chmodSync(roDir, 0o555);
+      try {
+        const applyFail = applyValidatedFileOps(tmpRepo, [
+          { op: 'delete', path: 'src/readonly-dir/locked.ts' },
+        ]);
+        expect(applyFail.dropped).toContain('src/readonly-dir/locked.ts');
+        expect(applyFail.transferred).not.toContain('src/readonly-dir/locked.ts');
+      } finally {
+        fs.chmodSync(roDir, 0o755);
+      }
     } finally {
       fs.rmSync(tmpRepo, { recursive: true, force: true });
       fs.rmSync(stageRoot, { recursive: true, force: true });
