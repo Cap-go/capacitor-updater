@@ -850,6 +850,10 @@ function tailLines(text, maxLines = 40) {
   return lines.slice(-maxLines).join('\n');
 }
 
+export function shouldOpenAsDraft({ needsAttention, verification }) {
+  return Boolean(needsAttention || !verification?.fullNativeVerified);
+}
+
 function runLocalVerification(packageJsonModifiedByAgent, secrets) {
   const results = [];
   let pkgScripts = {};
@@ -888,19 +892,75 @@ function runLocalVerification(packageJsonModifiedByAgent, secrets) {
     }
   }
 
-  if (pkgScripts.build) {
-    const buildRes = runCmd('bun', ['run', 'build'], {
+  const isMac = process.platform === 'darwin';
+  let fullNativeVerified = false;
+
+  if (isMac && pkgScripts.fmt) {
+    const fmtRes = runCmd('bun', ['run', 'fmt'], {
       allowFailure: true,
       timeout: VERIFY_TIMEOUT_MS,
       secrets,
     });
     results.push({
-      name: 'bun run build',
-      status: buildRes.ok ? 'passed' : 'failed',
-      output: buildRes.ok ? '' : tailLines(`${buildRes.stderr}\n${buildRes.stdout}`),
+      name: 'bun run fmt',
+      status: fmtRes.ok ? 'passed' : 'failed',
+      output: fmtRes.ok ? '' : tailLines(`${fmtRes.stderr}\n${fmtRes.stdout}`),
     });
   } else {
-    results.push({ name: 'bun run build', status: 'skipped', output: 'No build script in package.json' });
+    if (pkgScripts.prettier) {
+      const prettierRes = runCmd('bun', ['run', 'prettier', '--', '--write'], {
+        allowFailure: true,
+        timeout: VERIFY_TIMEOUT_MS,
+        secrets,
+      });
+      results.push({
+        name: 'bun run prettier -- --write',
+        status: prettierRes.ok ? 'passed' : 'failed',
+        output: prettierRes.ok ? '' : tailLines(`${prettierRes.stderr}\n${prettierRes.stdout}`),
+      });
+    }
+    if (pkgScripts.eslint) {
+      const eslintFixRes = runCmd('bun', ['run', 'eslint', '--', '--fix'], {
+        allowFailure: true,
+        timeout: VERIFY_TIMEOUT_MS,
+        secrets,
+      });
+      results.push({
+        name: 'bun run eslint -- --fix',
+        status: eslintFixRes.ok ? 'passed' : 'failed',
+        output: eslintFixRes.ok ? '' : tailLines(`${eslintFixRes.stderr}\n${eslintFixRes.stdout}`),
+      });
+    }
+  }
+
+  if (isMac && pkgScripts.verify) {
+    const verifyRes = runCmd('bun', ['run', 'verify'], {
+      allowFailure: true,
+      timeout: VERIFY_TIMEOUT_MS,
+      secrets,
+    });
+    fullNativeVerified = verifyRes.ok;
+    results.push({
+      name: 'bun run verify',
+      status: verifyRes.ok ? 'passed' : 'failed',
+      output: verifyRes.ok ? '' : tailLines(`${verifyRes.stderr}\n${verifyRes.stdout}`),
+    });
+  } else {
+    const webVerifyScript = pkgScripts['verify:web'] ? 'verify:web' : pkgScripts.build ? 'build' : null;
+    if (webVerifyScript) {
+      const buildRes = runCmd('bun', ['run', webVerifyScript], {
+        allowFailure: true,
+        timeout: VERIFY_TIMEOUT_MS,
+        secrets,
+      });
+      results.push({
+        name: `bun run ${webVerifyScript}`,
+        status: buildRes.ok ? 'passed' : 'failed',
+        output: buildRes.ok ? '' : tailLines(`${buildRes.stderr}\n${buildRes.stdout}`),
+      });
+    } else {
+      results.push({ name: 'bun run build', status: 'skipped', output: 'No build script in package.json' });
+    }
   }
 
   if (pkgScripts.eslint) {
@@ -919,7 +979,7 @@ function runLocalVerification(packageJsonModifiedByAgent, secrets) {
   }
 
   const passed = results.every((step) => step.status !== 'failed');
-  return { passed, results };
+  return { passed, fullNativeVerified, results };
 }
 
 function resetWorkingTree(baseRef, baseSha, secrets) {
@@ -1372,6 +1432,7 @@ export async function main() {
       const verification = runLocalVerification(pkgModifiedByAgent, secrets);
       const needsAttention =
         !verification.passed || outcome.status === 'NEEDS_MANUAL' || !codexRes.ok;
+      const openAsDraft = shouldOpenAsDraft({ needsAttention, verification });
 
       runCmd('git', ['checkout', '-B', branchName], { secrets });
       runCmd('git', ['add', '-A'], { secrets });
@@ -1419,7 +1480,7 @@ export async function main() {
         '--body',
         prBody,
       ];
-      if (needsAttention) {
+      if (openAsDraft) {
         prArgs.push('--draft');
       }
       for (const label of prLabels) {
@@ -1436,9 +1497,9 @@ export async function main() {
       }
 
       const prUrl = prRes.stdout.trim();
-      console.log(`Opened ${needsAttention ? 'draft ' : ''}PR: ${prUrl}`);
+      console.log(`Opened ${openAsDraft ? 'draft ' : ''}PR: ${prUrl}`);
       appendStepSummary(
-        `- **${peer.peerRepo}** (\`${shortSha}\`): Opened ${needsAttention ? 'draft ' : ''}PR ${prUrl} (\`${outcome.status}\`).`,
+        `- **${peer.peerRepo}** (\`${shortSha}\`): Opened ${openAsDraft ? 'draft ' : ''}PR ${prUrl} (\`${outcome.status}\`).`,
       );
     } finally {
       resetWorkingTree(baseRef, baseSha, secrets);
