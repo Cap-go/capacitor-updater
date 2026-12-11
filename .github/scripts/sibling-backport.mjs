@@ -1367,20 +1367,20 @@ function runGitShowBounded(args, maxBytes, secrets = []) {
   let fd = null;
   try {
     fd = fs.openSync(tmpFile, 'w+');
-    const result = spawnSync('git', args, {
+    const result = runCmd('git', args, {
+      allowFailure: true,
       stdio: ['ignore', fd, 'pipe'],
-      encoding: 'utf8',
       timeout: 30_000,
       maxBuffer: 1024 * 1024,
+      secrets,
     });
-    const stderr = redactSecrets(result.stderr || '', secrets);
-    if (result.error || result.status !== 0) {
+    if (!result.ok) {
       return {
         ok: false,
         stdout: '',
         truncated: false,
         error: redactSecrets(
-          result.error?.message || stderr.trim() || `git exited with status ${result.status}`,
+          result.error || result.stderr.trim() || `git exited with status ${result.status}`,
           secrets,
         ),
       };
