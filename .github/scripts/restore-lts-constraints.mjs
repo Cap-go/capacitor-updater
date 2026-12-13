@@ -113,22 +113,22 @@ export function rewriteExamplePackageJson(pkg, target) {
 export function patchAndroidBuildGradle(src, android) {
   let out = src;
   out = out.replace(
-    /compileSdk(?:Version)?(?:\s*=)?\s*project\.hasProperty\('compileSdkVersion'\) \? rootProject\.ext\.compileSdkVersion : \d+/,
+    /compileSdk(?:Version)?(?:\s*=)?\s*rootProject\.hasProperty\('compileSdkVersion'\) \? rootProject\.ext\.compileSdkVersion : \d+/,
     (match) => match.replace(/: \d+$/, `: ${android.compileSdk}`),
   );
   out = out.replace(
-    /minSdkVersion(?:\s*=)?\s*project\.hasProperty\('minSdkVersion'\) \? rootProject\.ext\.minSdkVersion : \d+/,
+    /minSdkVersion(?:\s*=)?\s*rootProject\.hasProperty\('minSdkVersion'\) \? rootProject\.ext\.minSdkVersion : \d+/,
     (match) => match.replace(/: \d+$/, `: ${android.minSdk}`),
   );
   out = out.replace(
-    /targetSdkVersion(?:\s*=)?\s*project\.hasProperty\('targetSdkVersion'\) \? rootProject\.ext\.targetSdkVersion : \d+/,
+    /targetSdkVersion(?:\s*=)?\s*rootProject\.hasProperty\('targetSdkVersion'\) \? rootProject\.ext\.targetSdkVersion : \d+/,
     (match) => match.replace(/: \d+$/, `: ${android.targetSdk}`),
   );
   out = out.replace(/sourceCompatibility JavaVersion\.VERSION_\d+/, `sourceCompatibility JavaVersion.VERSION_${android.java}`);
   out = out.replace(/targetCompatibility JavaVersion\.VERSION_\d+/, `targetCompatibility JavaVersion.VERSION_${android.java}`);
   if (android.appcompat) {
     out = out.replace(
-      /(androidxAppCompatVersion = project\.hasProperty\('androidxAppCompatVersion'\) \? rootProject\.ext\.androidxAppCompatVersion : )'[^']+'/,
+      /(androidxAppCompatVersion = rootProject\.hasProperty\('androidxAppCompatVersion'\) \? rootProject\.ext\.androidxAppCompatVersion : )'[^']+'/,
       `$1'${android.appcompat}'`,
     );
   }
@@ -293,9 +293,9 @@ function selfTest() {
 
   const gradle = patchAndroidBuildGradle(
     `
-    compileSdk project.hasProperty('compileSdkVersion') ? rootProject.ext.compileSdkVersion : 36
-    minSdkVersion project.hasProperty('minSdkVersion') ? rootProject.ext.minSdkVersion : 24
-    targetSdkVersion project.hasProperty('targetSdkVersion') ? rootProject.ext.targetSdkVersion : 36
+    compileSdk rootProject.hasProperty('compileSdkVersion') ? rootProject.ext.compileSdkVersion : 36
+    minSdkVersion rootProject.hasProperty('minSdkVersion') ? rootProject.ext.minSdkVersion : 24
+    targetSdkVersion rootProject.hasProperty('targetSdkVersion') ? rootProject.ext.targetSdkVersion : 36
     sourceCompatibility JavaVersion.VERSION_21
     targetCompatibility JavaVersion.VERSION_21
     classpath 'com.android.tools.build:gradle:8.13.0'
@@ -310,7 +310,7 @@ function selfTest() {
   assert.match(gradle, /gradle:8\.7\.2/);
 
   const appcompatGradle = patchAndroidBuildGradle(
-    `androidxAppCompatVersion = project.hasProperty('androidxAppCompatVersion') ? rootProject.ext.androidxAppCompatVersion : '1.8.0'`,
+    `androidxAppCompatVersion = rootProject.hasProperty('androidxAppCompatVersion') ? rootProject.ext.androidxAppCompatVersion : '1.8.0'`,
     { appcompat: '1.7.1' },
   );
   assert.match(appcompatGradle, /: '1\.7\.1'$/);
