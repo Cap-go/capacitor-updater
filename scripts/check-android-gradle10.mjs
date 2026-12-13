@@ -21,7 +21,7 @@ if (/\bproject\.hasProperty\s*\(/.test(src)) {
 }
 
 for (const line of src.split(/\r?\n/)) {
-  if (/^\s*exceptionFormat\s+"/.test(line) && !/^\s*exceptionFormat\s*=/.test(line)) {
+  if (/^\s*exceptionFormat\s+(['"])/.test(line)) {
     violations.push(`android/build.gradle: use exceptionFormat = "..." assignment syntax (${line.trim()})`);
   }
 }
