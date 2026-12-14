@@ -280,7 +280,14 @@ try {
   assert.equal(publishCheckoutStep?.with?.['persist-credentials'], false, 'publish checkout must set persist-credentials: false');
   const publishText = JSON.stringify(publishJob);
   const publishStepsText = JSON.stringify(publishJob.steps);
-  assert.ok(String(publishJob.if || '').includes('always()'), 'publish job if must start with always() so skipped backport-v8 does not skip publish');
+  for (const jobName of ['backport-cascade', 'backport-v9-to-v8-prepare', 'backport-v9-to-v8-publish']) {
+    const jobIf = String(backportWorkflow.jobs[jobName]?.if || '').trim();
+    assert.ok(
+      jobIf.startsWith('!cancelled() &&'),
+      `${jobName} if must start with !cancelled() && so skipped ancestors still allow downstream jobs while manual cancellation stops them`,
+    );
+    assert.ok(!jobIf.includes('always()'), `${jobName} if must not use always()`);
+  }
   assert.ok(!publishText.includes('OPENAI_API_TOKEN'), 'publish job must never receive OPENAI_API_TOKEN');
   assert.ok(!publishStepsText.includes('setup-bun') && !/\bbun\b/.test(publishStepsText), 'publish job must not run bun on untrusted candidate code');
   assert.ok(publishText.includes('--publish-artifact'), 'publish job must publish prepared artifact');

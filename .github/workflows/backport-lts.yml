@@ -138,7 +138,7 @@ jobs:
   backport-cascade:
     needs: [matrix, backport-v8]
     if: >-
-      always() &&
+      !cancelled() &&
       needs.matrix.result == 'success' &&
       (needs.backport-v8.result == 'success' || needs.backport-v8.result == 'skipped') &&
       needs.matrix.outputs.cascade_branches != '[]'
@@ -184,7 +184,7 @@ jobs:
   backport-v9-to-v8-prepare:
     needs: [matrix, backport-v8]
     if: >-
-      always() &&
+      !cancelled() &&
       needs.matrix.result == 'success' &&
       (needs.backport-v8.result == 'success' || needs.backport-v8.result == 'skipped') &&
       needs.matrix.outputs.run_v9_backport == 'true'
@@ -261,7 +261,7 @@ jobs:
   backport-v9-to-v8-publish:
     needs: [matrix, backport-v9-to-v8-prepare]
     if: >-
-      always() &&
+      !cancelled() &&
       needs.matrix.result == 'success' &&
       needs.backport-v9-to-v8-prepare.result == 'success' &&
       needs.backport-v9-to-v8-prepare.outputs.has_artifact == 'true' &&
