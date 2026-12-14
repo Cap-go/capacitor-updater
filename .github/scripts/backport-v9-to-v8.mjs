@@ -1580,6 +1580,7 @@ export function runBackportV9ToV8(options = {}) {
 
   const handleBudgetShortfall = ({ sha, subject, reason, logLine, issueDetail }) => {
     if (dryRun) {
+      deferred.push({ sha, reason, count: null, dryRun: true });
       console.log(`[dry-run] ${logLine || `Would defer ${sha.slice(0, 8)} (${reason})`}`);
       return 'deferred';
     }
@@ -2060,7 +2061,11 @@ export function runBackportV9ToV8(options = {}) {
       status = 'open-pr-exists';
     } else if (dryRunNeedsCodex.length > 0) {
       status = 'dry-run-needs-codex';
-    } else if (stateChanged || skipped.length > 0) {
+    } else if (skipped.length > 0) {
+      status = 'prepared-skips';
+    } else if (deferred.length > 0) {
+      status = dryRun ? 'dry-run-deferred' : 'prepared-deferred';
+    } else if (stateChanged) {
       status = 'prepared-skips';
     }
     return {
@@ -2068,6 +2073,7 @@ export function runBackportV9ToV8(options = {}) {
       ...(openPrFound ? { prNumber: openPrFound } : {}),
       createdPrs,
       skipped,
+      deferred,
       dryRunNeedsCodex,
       hasArtifact: !dryRun && Boolean(stateChanged || preparedPr || preparedIssue || preparedFatalError),
     };
@@ -2087,10 +2093,12 @@ export function runBackportV9ToV8(options = {}) {
     status = 'open-pr-exists';
   } else if (dryRunNeedsCodex.length > 0) {
     status = 'dry-run-needs-codex';
-  } else if (skipped.length > 0 || persistedEndState) {
+  } else if (skipped.length > 0) {
     status = 'recorded-skips';
   } else if (deferred.length > 0) {
-    status = 'deferred';
+    status = dryRun ? 'dry-run-deferred' : 'deferred';
+  } else if (persistedEndState) {
+    status = 'recorded-skips';
   }
 
   return {
@@ -2098,6 +2106,7 @@ export function runBackportV9ToV8(options = {}) {
     ...(openPrFound ? { prNumber: openPrFound } : {}),
     createdPrs,
     skipped,
+    deferred,
     dryRunNeedsCodex,
   };
 }
@@ -2123,19 +2132,47 @@ function assertPreparedTargetFresh({ repoRoot, targetBranch, targetConfig, baseV
   }
 }
 
-function mergeQueueStates(remoteState, incomingState) {
+function mergeStateEntry(remoteEntry, incomingEntry) {
+  if (!remoteEntry || typeof remoteEntry !== 'object') {
+    return incomingEntry;
+  }
+  if (!incomingEntry || typeof incomingEntry !== 'object') {
+    return remoteEntry;
+  }
+  const remoteStatus = remoteEntry.status || 'done';
+  const incomingStatus = incomingEntry.status || 'done';
+  if (incomingStatus === 'deferred' && remoteStatus !== 'deferred') {
+    return remoteEntry;
+  }
+  if (incomingStatus === 'deferred' && remoteStatus === 'deferred') {
+    const remoteCount = Number(remoteEntry.budgetDeferCount || 0);
+    const incomingCount = Number(incomingEntry.budgetDeferCount || 0);
+    return {
+      ...remoteEntry,
+      ...incomingEntry,
+      budgetDeferCount: Math.max(remoteCount, incomingCount),
+    };
+  }
+  return incomingEntry;
+}
+
+export function mergeQueueStates(remoteState, incomingState) {
   if (!remoteState || typeof remoteState !== 'object') {
     return incomingState;
   }
   const remoteEntries = remoteState.entries && typeof remoteState.entries === 'object' ? remoteState.entries : {};
   const incomingEntries =
     incomingState.entries && typeof incomingState.entries === 'object' ? incomingState.entries : {};
+  const mergedEntries = { ...remoteEntries };
+  for (const [sha, incomingEntry] of Object.entries(incomingEntries)) {
+    mergedEntries[sha] = mergeStateEntry(remoteEntries[sha], incomingEntry);
+  }
   return {
     ...remoteState,
     ...incomingState,
     lastReviewedMainSha: incomingState.lastReviewedMainSha || remoteState.lastReviewedMainSha || null,
     updatedAt: incomingState.updatedAt || remoteState.updatedAt || null,
-    entries: { ...remoteEntries, ...incomingEntries },
+    entries: mergedEntries,
   };
 }
 
@@ -2459,6 +2496,39 @@ function selfTest() {
     classifyCommitForSkip({ sha: 'def7778889990', subject: 'fix: deferred', changedFiles: ['src/web.ts'], state: sampleState, backportedShas: sampleBackported, explicitCommit: true }).skip,
     false,
   );
+  assert.equal(
+    classifyCommitForSkip({
+      sha: 'def7778889990',
+      subject: 'fix: deferred overridden by skipCommits',
+      changedFiles: ['src/web.ts'],
+      state: sampleState,
+      backportedShas: sampleBackported,
+      skipCommits: ['def7778889990'],
+      explicitCommit: false,
+    }).reason,
+    'config-skip-list',
+  );
+  const mergedQueue = mergeQueueStates(
+    {
+      lastReviewedMainSha: '1111111',
+      entries: {
+        termSha: { status: 'backported', method: 'pr-merged' },
+        deferSha: { status: 'deferred', budgetDeferCount: 2, reason: 'earlier' },
+        toSkipSha: { status: 'deferred', budgetDeferCount: 1, reason: 'earlier' },
+      },
+    },
+    {
+      lastReviewedMainSha: '2222222',
+      entries: {
+        termSha: { status: 'deferred', budgetDeferCount: 1, reason: 'stale-overlap' },
+        deferSha: { status: 'deferred', budgetDeferCount: 1, reason: 'smaller-overlap' },
+        toSkipSha: { status: 'skipped', method: 'codex', reason: 'codex-not-applicable' },
+      },
+    },
+  );
+  assert.equal(mergedQueue.entries.termSha.status, 'backported');
+  assert.equal(mergedQueue.entries.deferSha.budgetDeferCount, 2);
+  assert.equal(mergedQueue.entries.toSkipSha.status, 'skipped');
   assert.equal(
     classifyCommitForSkip({ sha: 'abcdef1234567', subject: 'fix: already done', changedFiles: ['src/web.ts'], state: sampleState, backportedShas: sampleBackported, explicitCommit: true }).reason,
     'already-recorded:backported',
@@ -3314,6 +3384,76 @@ function selfTest() {
         }),
       /Ambiguous empty Codex result/,
     );
+
+    const dryDeferResJ = runBackportV9ToV8({
+      repoRoot: fxJ.workDir,
+      configPath: fxJ.cfgPath,
+      commitSha: fixShaJ,
+      dryRun: true,
+      skipPush: true,
+      skipBuildChecks: true,
+      totalBudgetMs: 30_000,
+    });
+    assert.equal(dryDeferResJ.status, 'dry-run-deferred');
+    assert.equal(dryDeferResJ.deferred.length, 1);
+    assert.equal(dryDeferResJ.deferred[0].sha, fixShaJ);
+    assert.equal(dryDeferResJ.deferred[0].dryRun, true);
+
+    const artifactDefDirJ = path.join(dirJ, 'artifact-defer');
+    const prepDef1J = runBackportV9ToV8({
+      repoRoot: fxJ.workDir,
+      configPath: fxJ.cfgPath,
+      prepareOnly: true,
+      outputDir: artifactDefDirJ,
+      skipPush: true,
+      skipBuildChecks: true,
+      totalBudgetMs: 150_000,
+      verifyReserveMs: 120_000,
+      maxBudgetDefers: 2,
+    });
+    assert.equal(prepDef1J.status, 'prepared-deferred');
+    assert.equal(prepDef1J.hasArtifact, true);
+    assert.equal(prepDef1J.deferred.length, 1);
+    assert.equal(prepDef1J.deferred[0].sha, fixShaJ);
+    assert.equal(prepDef1J.deferred[0].count, 1);
+    const pubDef1J = publishPreparedBackport({
+      repoRoot: publishCloneJ,
+      artifactDir: artifactDefDirJ,
+      configPath: fxJ.cfgPath,
+      skipPush: false,
+    });
+    assert.equal(pubDef1J.status, 'recorded-skips');
+    const remoteDef1J = readJsonFromGitRef(publishCloneJ, 'origin/backport/v9-to-v8-state', '.github/v9-backport-state.json');
+    assert.equal(remoteDef1J.entries[fixShaJ].status, 'deferred');
+    assert.equal(remoteDef1J.entries[fixShaJ].budgetDeferCount, 1);
+
+    const prepDef2J = runBackportV9ToV8({
+      repoRoot: fxJ.workDir,
+      configPath: fxJ.cfgPath,
+      prepareOnly: true,
+      outputDir: artifactDefDirJ,
+      skipPush: true,
+      skipBuildChecks: true,
+      totalBudgetMs: 150_000,
+      verifyReserveMs: 120_000,
+      maxBudgetDefers: 2,
+    });
+    assert.equal(prepDef2J.status, 'prepared-error');
+    assert.equal(prepDef2J.hasArtifact, true);
+    assert.throws(
+      () =>
+        publishPreparedBackport({
+          repoRoot: publishCloneJ,
+          artifactDir: artifactDefDirJ,
+          configPath: fxJ.cfgPath,
+          skipPush: false,
+        }),
+      /Budget defer limit \(2\) exceeded/,
+    );
+    const remoteDef2J = readJsonFromGitRef(publishCloneJ, 'origin/backport/v9-to-v8-state', '.github/v9-backport-state.json');
+    assert.equal(remoteDef2J.entries[fixShaJ].status, 'deferred');
+    assert.equal(remoteDef2J.entries[fixShaJ].budgetDeferCount, 2);
+
     const tamperedDirJ = path.join(dirJ, 'artifact-tampered');
     fs.mkdirSync(tamperedDirJ, { recursive: true });
     fs.writeFileSync(
