@@ -325,6 +325,7 @@ const PROCESS_GROUP_SUPERVISOR_SRC = `(() => {
   let spawnErr = null;
   let exitCode = null;
   let exitSignal = null;
+  let cleanupConfirmed = true;
   let timer = null;
   let waitingGroup = false;
   let emitted = false;
@@ -344,8 +345,6 @@ const PROCESS_GROUP_SUPERVISOR_SRC = `(() => {
   const buildPayload = () => {
     const outBuf = Buffer.concat(outChunks);
     const errBuf = Buffer.concat(errChunks);
-    const stdout = spec.binaryOutput ? outBuf.toString('base64') : outBuf.toString('utf8');
-    const stderr = errBuf.toString('utf8');
     let error = null;
     let signal = exitSignal;
     if (spawnErr) {
@@ -361,8 +360,9 @@ const PROCESS_GROUP_SUPERVISOR_SRC = `(() => {
       status: timedOut || maxBufferErr || spawnErr ? null : exitCode,
       signal,
       error,
-      stdout,
-      stderr,
+      stdoutB64: outBuf.toString('base64'),
+      stderrB64: errBuf.toString('base64'),
+      cleanupConfirmed,
     };
   };
 
@@ -388,7 +388,13 @@ const PROCESS_GROUP_SUPERVISOR_SRC = `(() => {
     waitingGroup = true;
     const poll = () => {
       killGroup();
-      if (!isGroupAlive() || Date.now() >= deadline) {
+      if (!isGroupAlive()) {
+        cleanupConfirmed = true;
+        done();
+        return;
+      }
+      if (Date.now() >= deadline) {
+        cleanupConfirmed = false;
         done();
         return;
       }
@@ -398,6 +404,7 @@ const PROCESS_GROUP_SUPERVISOR_SRC = `(() => {
   };
 
   const abortAndWaitForTree = () => {
+    cleanupConfirmed = false;
     if (timer) {
       clearTimeout(timer);
       timer = null;
@@ -482,74 +489,101 @@ const PROCESS_GROUP_SUPERVISOR_SRC = `(() => {
   }, Number(spec.timeout));
 })();`;
 
+function encodeSupervisorInput(rawInput) {
+  if (rawInput === undefined || rawInput === null) {
+    return { input: null, inputEncoding: 'utf8' };
+  }
+  if (Buffer.isBuffer(rawInput)) {
+    return { input: rawInput.toString('base64'), inputEncoding: 'base64' };
+  }
+  return { input: String(rawInput), inputEncoding: 'utf8' };
+}
+
+function decodeSupervisorStream(b64, binaryOutput) {
+  const buf = Buffer.from(String(b64 || ''), 'base64');
+  return binaryOutput ? buf : buf.toString('utf8');
+}
+
+function parseSupervisorResult(supRes, binaryOutput) {
+  const emptyOut = binaryOutput ? Buffer.alloc(0) : '';
+  const rawSupOut = typeof supRes.stdout === 'string' ? supRes.stdout.trim() : '';
+  if (supRes.status !== 0 || supRes.error || !rawSupOut) {
+    return {
+      ok: false,
+      status: supRes.status,
+      signal: supRes.signal ?? 'SIGKILL',
+      error: supRes.error ? String(supRes.error.message || supRes.error) : `Process supervisor exited ${supRes.status}`,
+      stdout: emptyOut,
+      stderr: typeof supRes.stderr === 'string' ? supRes.stderr : '',
+      cleanupConfirmed: false,
+    };
+  }
+  try {
+    const parsed = JSON.parse(rawSupOut);
+    return {
+      ok: parsed.status === 0 && !parsed.error,
+      status: parsed.status,
+      signal: parsed.signal ?? null,
+      error: parsed.error ?? null,
+      stdout: decodeSupervisorStream(parsed.stdoutB64, binaryOutput),
+      stderr: decodeSupervisorStream(parsed.stderrB64, false),
+      cleanupConfirmed: parsed.cleanupConfirmed === true,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      status: null,
+      signal: supRes.signal ?? 'SIGKILL',
+      error: `Supervisor parse failed: ${err instanceof Error ? err.message : String(err)}`,
+      stdout: emptyOut,
+      stderr: supRes.stderr ?? '',
+      cleanupConfirmed: false,
+    };
+  }
+}
+
+function runWithProcessGroupTimeout(cmd, args, effectiveOpts, binaryOutput, supervisorTimeoutMs) {
+  const rawMaxBuffer = effectiveOpts.maxBuffer ?? 20 * 1024 * 1024;
+  const maxEncodedPerStream = Math.ceil(rawMaxBuffer / 3) * 4;
+  const supervisorMaxBuffer = maxEncodedPerStream * 2 + 1024 * 1024;
+  const encodedInput = encodeSupervisorInput(effectiveOpts.input);
+  const spec = {
+    cmd,
+    args,
+    cwd: effectiveOpts.cwd,
+    env: effectiveOpts.env ?? process.env,
+    timeout: effectiveOpts.timeout,
+    maxBuffer: rawMaxBuffer,
+    input: encodedInput.input,
+    inputEncoding: encodedInput.inputEncoding,
+  };
+  const outerTimeout = Math.min(600_000, supervisorTimeoutMs ?? effectiveOpts.timeout + 15_000);
+  const supRes = spawnSync(process.execPath, ['-e', PROCESS_GROUP_SUPERVISOR_SRC], {
+    input: JSON.stringify(spec),
+    encoding: 'utf8',
+    env: buildSanitizedToolEnv(),
+    maxBuffer: supervisorMaxBuffer,
+    timeout: outerTimeout,
+    killSignal: 'SIGKILL',
+  });
+  return parseSupervisorResult(supRes, binaryOutput);
+}
+
 function tryRun(cmd, args, opts = {}) {
+  const binaryOutput = opts.encoding === null;
+  const { supervisorTimeoutMs, ...spawnOpts } = opts;
   const effectiveOpts = {
     encoding: 'utf8',
     stdio: 'pipe',
     maxBuffer: 20 * 1024 * 1024,
-    ...opts,
+    ...spawnOpts,
   };
   if (effectiveOpts.timeout !== undefined && effectiveOpts.killSignal === undefined) {
     effectiveOpts.killSignal = 'SIGKILL';
   }
 
   if (process.platform !== 'win32' && typeof effectiveOpts.timeout === 'number' && effectiveOpts.timeout > 0) {
-    const spec = {
-      cmd,
-      args,
-      cwd: effectiveOpts.cwd,
-      env: effectiveOpts.env ?? process.env,
-      timeout: effectiveOpts.timeout,
-      maxBuffer: effectiveOpts.maxBuffer ?? 20 * 1024 * 1024,
-      binaryOutput: effectiveOpts.encoding === null,
-      input:
-        effectiveOpts.input === undefined || effectiveOpts.input === null
-          ? null
-          : Buffer.isBuffer(effectiveOpts.input)
-            ? effectiveOpts.input.toString('base64')
-            : String(effectiveOpts.input),
-      inputEncoding: Buffer.isBuffer(effectiveOpts.input) ? 'base64' : 'utf8',
-    };
-    const supRes = spawnSync(process.execPath, ['-e', PROCESS_GROUP_SUPERVISOR_SRC], {
-      input: JSON.stringify(spec),
-      encoding: 'utf8',
-      env: buildSanitizedToolEnv(),
-      maxBuffer: Math.max(64 * 1024 * 1024, (effectiveOpts.maxBuffer ?? 20 * 1024 * 1024) * 3),
-      timeout: Math.min(600_000, effectiveOpts.timeout + 15_000),
-      killSignal: 'SIGKILL',
-    });
-    const rawSupOut = typeof supRes.stdout === 'string' ? supRes.stdout.trim() : '';
-    if (supRes.status === 0 && !supRes.error && rawSupOut) {
-      try {
-        const parsed = JSON.parse(rawSupOut);
-        const stdoutVal = spec.binaryOutput ? Buffer.from(parsed.stdout || '', 'base64') : (parsed.stdout ?? '');
-        return {
-          ok: parsed.status === 0 && !parsed.error,
-          status: parsed.status,
-          signal: parsed.signal ?? null,
-          error: parsed.error ?? null,
-          stdout: stdoutVal,
-          stderr: parsed.stderr ?? '',
-        };
-      } catch (err) {
-        return {
-          ok: false,
-          status: null,
-          signal: supRes.signal ?? 'SIGKILL',
-          error: `Supervisor parse failed: ${err instanceof Error ? err.message : String(err)}`,
-          stdout: spec.binaryOutput ? Buffer.alloc(0) : '',
-          stderr: supRes.stderr ?? '',
-        };
-      }
-    }
-    return {
-      ok: false,
-      status: supRes.status,
-      signal: supRes.signal ?? 'SIGKILL',
-      error: supRes.error ? String(supRes.error.message || supRes.error) : `Process supervisor exited ${supRes.status}`,
-      stdout: spec.binaryOutput ? Buffer.alloc(0) : '',
-      stderr: typeof supRes.stderr === 'string' ? supRes.stderr : '',
-    };
+    return runWithProcessGroupTimeout(cmd, args, effectiveOpts, binaryOutput, supervisorTimeoutMs);
   }
 
   const res = spawnSync(cmd, args, effectiveOpts);
@@ -561,6 +595,7 @@ function tryRun(cmd, args, opts = {}) {
     error: res.error ? String(res.error.message || res.error) : null,
     stdout: res.stdout ?? '',
     stderr: rawStderr,
+    cleanupConfirmed: !(res.error && res.error.code === 'ETIMEDOUT'),
   };
 }
 
@@ -743,7 +778,7 @@ export function flattenPaginatedJsonPages(rawStdout) {
   }
   const parsed = JSON.parse(trimmed);
   if (!Array.isArray(parsed)) {
-    throw new Error('Expected JSON array from paginated GitHub API response');
+    throw new TypeError('Expected JSON array from paginated GitHub API response');
   }
   return parsed.flatMap((page) => (Array.isArray(page) ? page : [page]));
 }
@@ -970,7 +1005,7 @@ export function snapshotWorkingTreeState(repoRoot) {
   const diff = runGit(['diff', '--binary', 'HEAD'], { cwd: repoRoot });
   const cachedDiff = runGit(['diff', '--cached', '--binary', 'HEAD'], { cwd: repoRoot });
   const untrackedOut = runGit(['ls-files', '--others', '--exclude-standard', '-z'], { cwd: repoRoot });
-  const untrackedFiles = untrackedOut.split('\0').filter(Boolean).sort();
+  const untrackedFiles = untrackedOut.split('\0').filter(Boolean).sort((a, b) => a.localeCompare(b));
   const untrackedHashes = {};
   for (const relPath of untrackedFiles) {
     const absPath = path.join(repoRoot, relPath);
@@ -1123,22 +1158,23 @@ function createOrUpdateIssue(repo, title, body, searchTitle, env) {
   return created.ok ? created.stdout.trim() : null;
 }
 
-function runSanitizedBunStep({ repoRoot, args, label, toolEnv, startTime, totalBudgetMs }) {
+function runSanitizedBunStep({ repoRoot, args, label, toolEnv, startTime, totalBudgetMs, runCommand = tryRun }) {
   const timeout = remainingStepTimeoutMs(startTime, totalBudgetMs);
   if (timeout === null) {
-    return { ok: false, error: `Insufficient remaining workflow budget before ${label}` };
+    return { ok: false, cleanupConfirmed: true, error: `Insufficient remaining workflow budget before ${label}` };
   }
-  const res = tryRun('bun', args, { cwd: repoRoot, env: toolEnv, timeout });
+  const res = runCommand('bun', args, { cwd: repoRoot, env: toolEnv, timeout });
   if (!res.ok) {
     return {
       ok: false,
+      cleanupConfirmed: res.cleanupConfirmed !== false,
       error: `${label} failed: ${formatCommandOutput(res, 800)}`,
     };
   }
-  return { ok: true, error: null };
+  return { ok: true, cleanupConfirmed: true, error: null };
 }
 
-function ensureBaseDependencies({ repoRoot, startTime, totalBudgetMs, depTracker }) {
+function ensureBaseDependencies({ repoRoot, startTime, totalBudgetMs, depTracker, runCommand = tryRun }) {
   const nodeModulesPath = path.join(repoRoot, 'node_modules');
   const currentDepsKey = computeDepsFingerprint(repoRoot);
   if (fs.existsSync(nodeModulesPath)) {
@@ -1146,7 +1182,7 @@ function ensureBaseDependencies({ repoRoot, startTime, totalBudgetMs, depTracker
       if (depTracker && depTracker.installedKey === null) {
         depTracker.installedKey = currentDepsKey;
       }
-      return { ok: true, error: null };
+      return { ok: true, cleanupConfirmed: true, error: null };
     }
     fs.rmSync(nodeModulesPath, { recursive: true, force: true });
     depTracker.installedKey = null;
@@ -1163,12 +1199,86 @@ function ensureBaseDependencies({ repoRoot, startTime, totalBudgetMs, depTracker
     toolEnv,
     startTime,
     totalBudgetMs,
+    runCommand,
   });
+  if (!installRes.ok && installRes.cleanupConfirmed === false) {
+    return {
+      ok: false,
+      cleanupConfirmed: false,
+      error: `Refusing to reuse checkout after unconfirmed process cleanup: ${installRes.error}`,
+    };
+  }
   if (!installRes.ok) {
     installRes = runSanitizedBunStep({
       repoRoot,
       args: ['install', '--ignore-scripts'],
       label: 'Base bun install --ignore-scripts',
+      toolEnv,
+      startTime,
+      totalBudgetMs,
+      runCommand,
+    });
+  }
+  if (!installRes.ok) {
+    if (installRes.cleanupConfirmed === false) {
+      return {
+        ok: false,
+        cleanupConfirmed: false,
+        error: `Refusing to reuse checkout after unconfirmed process cleanup: ${installRes.error}`,
+      };
+    }
+    return installRes;
+  }
+  if (depTracker) {
+    depTracker.installedKey = computeDepsFingerprint(repoRoot);
+  }
+  return { ok: true, cleanupConfirmed: true, error: null };
+}
+
+function installCandidateDependencies({ repoRoot, depsChanged, toolEnv, startTime, totalBudgetMs, depTracker }) {
+  const nodeModulesPath = path.join(repoRoot, 'node_modules');
+  const hasNodeModules = fs.existsSync(nodeModulesPath);
+  const currentDepsKey = computeDepsFingerprint(repoRoot);
+  const keyMismatch = Boolean(depTracker && depTracker.installedKey !== currentDepsKey);
+
+  if (!depsChanged && hasNodeModules && !keyMismatch) {
+    return { ok: true, cleanupConfirmed: true, error: null };
+  }
+  if (hasNodeModules && (depsChanged || keyMismatch)) {
+    fs.rmSync(nodeModulesPath, { recursive: true, force: true });
+  }
+  if (depTracker) {
+    depTracker.installedKey = 'dirty';
+  }
+  if (depsChanged) {
+    const updateLockRes = runSanitizedBunStep({
+      repoRoot,
+      args: ['install', '--ignore-scripts'],
+      label: 'bun install --ignore-scripts',
+      toolEnv,
+      startTime,
+      totalBudgetMs,
+    });
+    if (!updateLockRes.ok) {
+      return updateLockRes;
+    }
+  }
+  let installRes = runSanitizedBunStep({
+    repoRoot,
+    args: ['install', '--frozen-lockfile', '--ignore-scripts'],
+    label: 'bun install --frozen-lockfile --ignore-scripts',
+    toolEnv,
+    startTime,
+    totalBudgetMs,
+  });
+  if (!installRes.ok && installRes.cleanupConfirmed === false) {
+    return installRes;
+  }
+  if (!installRes.ok && !depsChanged) {
+    installRes = runSanitizedBunStep({
+      repoRoot,
+      args: ['install', '--ignore-scripts'],
+      label: 'bun install --ignore-scripts',
       toolEnv,
       startTime,
       totalBudgetMs,
@@ -1180,7 +1290,7 @@ function ensureBaseDependencies({ repoRoot, startTime, totalBudgetMs, depTracker
   if (depTracker) {
     depTracker.installedKey = computeDepsFingerprint(repoRoot);
   }
-  return { ok: true, error: null };
+  return { ok: true, cleanupConfirmed: true, error: null };
 }
 
 function verifyCandidateBuildAndWiring({
@@ -1198,7 +1308,7 @@ function verifyCandidateBuildAndWiring({
   restoreProtectedPaths(repoRoot, baseRef, protectedPaths);
   const dirtyCheck = runGit(['status', '--porcelain'], { cwd: repoRoot }).trim();
   if (!dirtyCheck) {
-    return { ok: true, empty: true, markers: [], error: null, versionInfo: null, depsChanged: false };
+    return { ok: true, empty: true, markers: [], error: null, versionInfo: null, depsChanged: false, cleanupConfirmed: true };
   }
 
   let versionInfo = null;
@@ -1213,6 +1323,7 @@ function verifyCandidateBuildAndWiring({
       error: `Constraint restore failed: ${err instanceof Error ? err.message : String(err)}`,
       versionInfo: null,
       depsChanged: false,
+      cleanupConfirmed: true,
     };
   }
 
@@ -1229,6 +1340,7 @@ function verifyCandidateBuildAndWiring({
       error: `Detected Capacitor 9-only markers: ${summary}`,
       versionInfo,
       depsChanged: false,
+      cleanupConfirmed: true,
     };
   }
 
@@ -1238,64 +1350,19 @@ function verifyCandidateBuildAndWiring({
 
   if (!skipBuildChecks) {
     const toolEnv = buildSanitizedToolEnv();
-    const fail = (err, stepMarkers = []) => ({
+    const fail = (err, stepMarkers = [], cleanupConfirmed = true) => ({
       ok: false,
       empty: false,
       markers: stepMarkers,
       error: err,
       versionInfo,
       depsChanged,
+      cleanupConfirmed,
     });
 
-    const nodeModulesPath = path.join(repoRoot, 'node_modules');
-    const hasNodeModules = fs.existsSync(nodeModulesPath);
-    const currentDepsKey = computeDepsFingerprint(repoRoot);
-    const keyMismatch = Boolean(depTracker && depTracker.installedKey !== currentDepsKey);
-
-    if (depsChanged || !hasNodeModules || keyMismatch) {
-      if (hasNodeModules && (depsChanged || keyMismatch)) {
-        fs.rmSync(nodeModulesPath, { recursive: true, force: true });
-      }
-      if (depTracker) {
-        depTracker.installedKey = 'dirty';
-      }
-      if (depsChanged) {
-        const updateLockRes = runSanitizedBunStep({
-          repoRoot,
-          args: ['install', '--ignore-scripts'],
-          label: 'bun install --ignore-scripts',
-          toolEnv,
-          startTime,
-          totalBudgetMs,
-        });
-        if (!updateLockRes.ok) {
-          return fail(updateLockRes.error);
-        }
-      }
-      let installRes = runSanitizedBunStep({
-        repoRoot,
-        args: ['install', '--frozen-lockfile', '--ignore-scripts'],
-        label: 'bun install --frozen-lockfile --ignore-scripts',
-        toolEnv,
-        startTime,
-        totalBudgetMs,
-      });
-      if (!installRes.ok && !depsChanged) {
-        installRes = runSanitizedBunStep({
-          repoRoot,
-          args: ['install', '--ignore-scripts'],
-          label: 'bun install --ignore-scripts',
-          toolEnv,
-          startTime,
-          totalBudgetMs,
-        });
-      }
-      if (!installRes.ok) {
-        return fail(installRes.error);
-      }
-      if (depTracker) {
-        depTracker.installedKey = computeDepsFingerprint(repoRoot);
-      }
+    const installRes = installCandidateDependencies({ repoRoot, depsChanged, toolEnv, startTime, totalBudgetMs, depTracker });
+    if (!installRes.ok) {
+      return fail(installRes.error, [], installRes.cleanupConfirmed !== false);
     }
 
     for (const [args, label] of [
@@ -1304,7 +1371,7 @@ function verifyCandidateBuildAndWiring({
     ]) {
       const stepRes = runSanitizedBunStep({ repoRoot, args, label, toolEnv, startTime, totalBudgetMs });
       if (!stepRes.ok) {
-        return fail(stepRes.error);
+        return fail(stepRes.error, [], stepRes.cleanupConfirmed !== false);
       }
     }
 
@@ -1312,7 +1379,18 @@ function verifyCandidateBuildAndWiring({
     if (prettierWriteTimeout === null) {
       return fail('Insufficient remaining workflow budget before bun run prettier -- --write');
     }
-    tryRun('bun', ['run', 'prettier', '--', '--write'], { cwd: repoRoot, env: toolEnv, timeout: prettierWriteTimeout });
+    const prettierRes = tryRun('bun', ['run', 'prettier', '--', '--write'], {
+      cwd: repoRoot,
+      env: toolEnv,
+      timeout: prettierWriteTimeout,
+    });
+    if (prettierRes.cleanupConfirmed === false) {
+      return fail(
+        `Refusing to reuse checkout after unconfirmed process cleanup during bun run prettier -- --write: ${formatCommandOutput(prettierRes, 800)}`,
+        [],
+        false,
+      );
+    }
 
     for (const [args, label] of [
       [['run', 'eslint'], 'bun run eslint'],
@@ -1320,7 +1398,7 @@ function verifyCandidateBuildAndWiring({
     ]) {
       const stepRes = runSanitizedBunStep({ repoRoot, args, label, toolEnv, startTime, totalBudgetMs });
       if (!stepRes.ok) {
-        return fail(stepRes.error);
+        return fail(stepRes.error, [], stepRes.cleanupConfirmed !== false);
       }
     }
   }
@@ -1340,10 +1418,11 @@ function verifyCandidateBuildAndWiring({
       error: stagedValidation.error,
       versionInfo,
       depsChanged,
+      cleanupConfirmed: true,
     };
   }
 
-  return { ok: true, empty: false, markers: [], error: null, versionInfo, depsChanged };
+  return { ok: true, empty: false, markers: [], error: null, versionInfo, depsChanged, cleanupConfirmed: true };
 }
 
 function buildCodexBackportPrompt({ sha, subject, fullMessage, stat, patchPreview, attempt1Reason }) {
@@ -1872,7 +1951,7 @@ export function runBackportV9ToV8(options = {}) {
     updatedAt: rawState?.updatedAt || null,
     entries: { ...(rawState?.entries || {}) },
   };
-  const initialEntries = JSON.parse(JSON.stringify(rawState?.entries || {}));
+  const initialEntries = rawState?.entries ? structuredClone(rawState.entries) : {};
   const initialLastReviewedMainSha = rawState?.lastReviewedMainSha || v9Cfg.startAfter;
   const changedEntryShas = new Set();
   let lastReviewedChanged = false;
@@ -2121,10 +2200,22 @@ export function runBackportV9ToV8(options = {}) {
     let attempt1Reason = '';
 
     // Attempt 1: deterministic cherry-pick
+    let cleanupAborted = false;
     const pickRes = tryRunGit(['cherry-pick', '--no-commit', sha], { cwd: repoRoot });
     let pickUsable = pickRes.ok;
     let initialConflicts = [];
     if (!pickUsable) {
+      if (pickRes.cleanupConfirmed === false) {
+        const pickErr = `Refusing to reuse checkout after unconfirmed process cleanup during git cherry-pick of ${sha.slice(0, 8)}: ${formatCommandOutput(pickRes, 500)}`;
+        handleCandidateError({
+          sha,
+          title: `⚠️ v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+          body: `Cherry-pick for \`${sha}\` (${subject}) onto \`${targetBranch}\` could not confirm child-process cleanup:\n\`\`\`\n${pickErr}\n\`\`\``,
+          searchTitle: `v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+          errorMessage: pickErr,
+        });
+        break;
+      }
       initialConflicts = tryRunGit(['diff', '--name-only', '--diff-filter=U'], { cwd: repoRoot })
         .stdout.trim()
         .split('\n')
@@ -2169,6 +2260,16 @@ export function runBackportV9ToV8(options = {}) {
         method = 'cherry-pick';
         versionInfo = checkRes.versionInfo;
         candidateDepsChanged = checkRes.depsChanged;
+      } else if (checkRes.cleanupConfirmed === false) {
+        cleanupAborted = true;
+        const cleanupErr = `Refusing to reuse checkout after unconfirmed process cleanup during verification of ${sha.slice(0, 8)}: ${checkRes.error}`;
+        handleCandidateError({
+          sha,
+          title: `⚠️ v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+          body: `Verification of \`${sha}\` (${subject}) onto \`${targetBranch}\` stopped because timed-out process cleanup was unconfirmed:\n\`\`\`\n${cleanupErr}\n\`\`\``,
+          searchTitle: `v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+          errorMessage: cleanupErr,
+        });
       } else {
         attempt1Reason = checkRes.error;
         console.log(`Cherry-pick failed verification for ${sha.slice(0, 8)}: ${attempt1Reason}`);
@@ -2180,6 +2281,9 @@ export function runBackportV9ToV8(options = {}) {
         : `git cherry-pick failed: ${formatCommandOutput(pickRes, 500)}`;
       console.log(`Cherry-pick conflict for ${sha.slice(0, 8)}: ${attempt1Reason}`);
       resetBranchToBase(repoRoot, baseRef, depTracker, baseDepsKey);
+    }
+    if (cleanupAborted) {
+      break;
     }
 
     // Attempt 2: Codex adaptation fallback
@@ -2275,8 +2379,13 @@ export function runBackportV9ToV8(options = {}) {
         codexApiKey,
       });
       if (!codexRes.ok) {
-        const failureMsg = `Codex failed for ${sha.slice(0, 8)}: ${formatCommandOutput(codexRes, 800)}`;
-        resetBranchToBase(repoRoot, baseRef, depTracker, baseDepsKey);
+        const cleanupBlocked = codexRes.cleanupConfirmed === false;
+        const failureMsg = cleanupBlocked
+          ? `Refusing to reuse checkout after unconfirmed process cleanup during Codex for ${sha.slice(0, 8)}: ${formatCommandOutput(codexRes, 800)}`
+          : `Codex failed for ${sha.slice(0, 8)}: ${formatCommandOutput(codexRes, 800)}`;
+        if (!cleanupBlocked) {
+          resetBranchToBase(repoRoot, baseRef, depTracker, baseDepsKey);
+        }
         handleCandidateError({
           sha,
           title: `⚠️ v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
@@ -2341,8 +2450,13 @@ export function runBackportV9ToV8(options = {}) {
         continue;
       }
       if (!codexCheck.ok) {
-        const errMsg = `Codex adaptation failed verification for ${sha.slice(0, 8)}: ${codexCheck.error}`;
-        resetBranchToBase(repoRoot, baseRef, depTracker, baseDepsKey);
+        const cleanupBlocked = codexCheck.cleanupConfirmed === false;
+        const errMsg = cleanupBlocked
+          ? `Refusing to reuse checkout after unconfirmed process cleanup during Codex verification for ${sha.slice(0, 8)}: ${codexCheck.error}`
+          : `Codex adaptation failed verification for ${sha.slice(0, 8)}: ${codexCheck.error}`;
+        if (!cleanupBlocked) {
+          resetBranchToBase(repoRoot, baseRef, depTracker, baseDepsKey);
+        }
         handleCandidateError({
           sha,
           title: `⚠️ v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
@@ -2573,7 +2687,7 @@ function canonicalJsonValue(val) {
   }
   if (val && typeof val === 'object') {
     const sorted = {};
-    for (const key of Object.keys(val).sort()) {
+    for (const key of Object.keys(val).sort((a, b) => a.localeCompare(b))) {
       if (val[key] !== undefined) {
         sorted[key] = canonicalJsonValue(val[key]);
       }
@@ -2629,7 +2743,7 @@ export function mergeQueueStates(remoteState, incomingState) {
     return {
       lastReviewedMainSha: incomingState?.lastReviewedMainSha || incomingState?.baseLastReviewedMainSha || null,
       updatedAt: incomingState?.updatedAt || null,
-      entries: { ...(incomingState?.entries || {}) },
+      entries: incomingState?.entries ? { ...incomingState.entries } : {},
     };
   }
   const remoteEntries = remoteState.entries && typeof remoteState.entries === 'object' ? remoteState.entries : {};
@@ -2637,13 +2751,11 @@ export function mergeQueueStates(remoteState, incomingState) {
     incomingState?.entries && typeof incomingState.entries === 'object' ? incomingState.entries : {};
   const mergedEntries = { ...remoteEntries };
   for (const [sha, incomingEntry] of Object.entries(incomingEntries)) {
-    const hasBase = Boolean(baseEntries && Object.prototype.hasOwnProperty.call(baseEntries, sha));
+    const hasBase = Boolean(baseEntries && Object.hasOwn(baseEntries, sha));
     const baseEntry = hasBase ? baseEntries[sha] : null;
     mergedEntries[sha] = mergeStateEntry(remoteEntries[sha], incomingEntry, baseEntry, hasBase);
   }
-  const hasBaseLastReviewed = Boolean(
-    incomingState && Object.prototype.hasOwnProperty.call(incomingState, 'baseLastReviewedMainSha'),
-  );
+  const hasBaseLastReviewed = Boolean(incomingState && Object.hasOwn(incomingState, 'baseLastReviewedMainSha'));
   let mergedLastReviewed = remoteState.lastReviewedMainSha || null;
   if (incomingState?.lastReviewedMainSha) {
     if (
@@ -2724,7 +2836,13 @@ export function publishPreparedBackport(options = {}) {
 
   const incomingState = artifact.stateDelta || artifact.state;
   if (artifact.stateChanged && incomingState) {
-    const existingRemoteState = readJsonFromGitRef(repoRoot, `origin/${stateBranch}`, stateFile);
+    let existingRemoteState = readJsonFromGitRef(repoRoot, `origin/${stateBranch}`, stateFile);
+    if (!existingRemoteState && skipPush) {
+      existingRemoteState = readJsonFromGitRef(repoRoot, stateBranch, stateFile);
+    }
+    if (!existingRemoteState) {
+      existingRemoteState = readJsonFromGitRef(repoRoot, `origin/${targetBranch}`, stateFile);
+    }
     const baseRemoteState = existingRemoteState || {
       lastReviewedMainSha:
         incomingState.lastReviewedMainSha || incomingState.baseLastReviewedMainSha || v9Cfg.startAfter,
@@ -3085,8 +3203,14 @@ function selfTest() {
   // Strict CLI flag parsing
   assert.deepEqual(parseCliArgs([]), { mode: 'run', prepareOnly: false, outputDir: '' });
   assert.deepEqual(parseCliArgs(['--self-test']), { mode: 'self-test' });
-  assert.deepEqual(parseCliArgs(['--publish-artifact', '/tmp/art']), { mode: 'publish-artifact', artifactDir: '/tmp/art' });
-  assert.deepEqual(parseCliArgs(['--publish-artifact=/tmp/art2']), { mode: 'publish-artifact', artifactDir: '/tmp/art2' });
+  assert.deepEqual(parseCliArgs(['--publish-artifact', 'artifact-dir-a']), {
+    mode: 'publish-artifact',
+    artifactDir: 'artifact-dir-a',
+  });
+  assert.deepEqual(parseCliArgs(['--publish-artifact=artifact-dir-b']), {
+    mode: 'publish-artifact',
+    artifactDir: 'artifact-dir-b',
+  });
   assert.throws(() => parseCliArgs(['--publish-artifact']), /--publish-artifact requires a directory path/);
   assert.throws(() => parseCliArgs(['--publish-artifact=']), /--publish-artifact requires a directory path/);
   assert.throws(() => parseCliArgs(['--publish-artifact', '--prepare-only']), /--publish-artifact requires a directory path/);
@@ -3271,11 +3395,11 @@ function selfTest() {
   // 4. Integration tests in temp git repo
   const tmpRoot = createPrivateTempDir('v9-backport-selftest-');
   try {
-    // 3b. Process-group termination & wait-for-exit on timeout prevents lingering grandchildren
+    // 3b. Process-group termination & immediate descendant exit probe on timeout, outer timeout unconfirmed cleanup, and base64 NUL-byte stream transport
     const startedMarker = path.join(tmpRoot, 'grandchild-started.txt');
     const orphanMarker = path.join(tmpRoot, 'grandchild-should-not-exist.txt');
     const gcCode =
-      'const fs = require("node:fs"); fs.writeFileSync(process.argv[1], "started"); setTimeout(() => fs.writeFileSync(process.argv[2], "leaked"), 700);';
+      'const fs = require("node:fs"); fs.writeFileSync(process.argv[1], String(process.pid)); setTimeout(() => fs.writeFileSync(process.argv[2], "leaked"), 700);';
     const parentLauncher =
       'const { spawn } = require("node:child_process"); spawn(process.execPath, ["-e", process.argv[1], process.argv[2], process.argv[3]], { stdio: "inherit" }); setTimeout(() => {}, 10000);';
     const treeRes = tryRun(
@@ -3285,13 +3409,39 @@ function selfTest() {
     );
     assert.equal(treeRes.ok, false);
     assert.equal(treeRes.signal, 'SIGKILL');
+    assert.equal(treeRes.cleanupConfirmed, true);
     assert.equal(fs.existsSync(startedMarker), true, 'Grandchild must start before timeout');
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 750);
-    assert.equal(fs.existsSync(orphanMarker), false, 'Timed-out grandchild must be terminated before tryRun returns');
+    const grandchildPid = Number(fs.readFileSync(startedMarker, 'utf8').trim());
+    assert.ok(Number.isInteger(grandchildPid) && grandchildPid > 0, 'Grandchild PID must be recorded');
+    assert.throws(
+      () => process.kill(grandchildPid, 0),
+      (err) => err?.code === 'ESRCH',
+      'Grandchild process must already be terminated immediately when tryRun returns',
+    );
+    assert.equal(fs.existsSync(orphanMarker), false, 'Timed-out grandchild must not write before or at tryRun return');
+
+    const outerTimeoutRes = tryRun(process.execPath, ['-e', 'setTimeout(() => {}, 5000);'], {
+      timeout: 2000,
+      supervisorTimeoutMs: 120,
+    });
+    assert.equal(outerTimeoutRes.ok, false);
+    assert.equal(outerTimeoutRes.cleanupConfirmed, false, 'Outer supervisor timeout must report cleanupConfirmed=false');
+
+    const nulStreamSize = 400 * 1024;
+    const nulRes = tryRun(
+      process.execPath,
+      ['-e', `process.stdout.write(Buffer.alloc(${nulStreamSize}, 0));`],
+      { timeout: 5000, maxBuffer: 512 * 1024, encoding: null },
+    );
+    assert.equal(nulRes.ok, true);
+    assert.equal(Buffer.isBuffer(nulRes.stdout), true);
+    assert.equal(nulRes.stdout.length, nulStreamSize, 'Base64 supervisor framing must preserve NUL-heavy payloads within maxBuffer');
+    assert.equal(nulRes.cleanupConfirmed, true);
 
     const fastTimedRes = tryRun(process.execPath, ['-e', 'process.stdout.write("timed-ok");'], { timeout: 5000 });
     assert.equal(fastTimedRes.ok, true);
     assert.equal(fastTimedRes.stdout, 'timed-ok');
+    assert.equal(fastTimedRes.cleanupConfirmed, true);
 
     // 4a. Clean cherry-pick + skips persisted on orphan state branch (never on v8 or PR commit)
     const dirA = path.join(tmpRoot, 'case-a');
@@ -3574,7 +3724,7 @@ function selfTest() {
         'import fs from "node:fs";',
         'const args = process.argv.slice(2);',
         'if (args[0] === "install" && args.includes("--frozen-lockfile")) { console.error("frozen lockfile mismatch"); process.exit(1); }',
-        'if (args[0] === "install") { fs.mkdirSync("node_modules", { recursive: true }); fs.writeFileSync("bun.lock", "{\\"lockfileVersion\\":2,\\"rewritten\\":true}\\n"); process.exit(0); }',
+        `if (args[0] === "install") { fs.mkdirSync("node_modules", { recursive: true }); fs.writeFileSync("bun.lock", ${JSON.stringify('{"lockfileVersion":2,"rewritten":true}\n')}); process.exit(0); }`,
         'process.exit(0);',
       ].join('\n'),
     );
@@ -4323,7 +4473,7 @@ function selfTest() {
         `const logPath = ${JSON.stringify(ghLogPath)};`,
         `const failFlag = ${JSON.stringify(ghFailModePath)};`,
         'const args = process.argv.slice(2);',
-        'fs.appendFileSync(logPath, args.join(" ") + "\\n");',
+        'fs.appendFileSync(logPath, `${args.join(" ")}${String.fromCharCode(10)}`);',
         'if (args[0] === "api" && args.some((a) => String(a).includes("/pulls?"))) { console.log(JSON.stringify([[{ number: 501, head: { ref: ' +
           JSON.stringify(branchK) +
           ', sha: ' +
@@ -4384,6 +4534,79 @@ function selfTest() {
     } finally {
       process.env.PATH = prevPathK;
     }
+
+    // 4l. Creating a brand-new state branch must preserve fallback v8 queue entries + unconfirmed cleanup halts caller retries
+    const dirL = path.join(tmpRoot, 'case-l');
+    fs.mkdirSync(dirL, { recursive: true });
+    const fxL = createFixtureRepo(dirL);
+    const legacySkippedShaL = 'cccccccccccccccccccccccccccccccccccccccc';
+    runGit(['checkout', 'v8'], { cwd: fxL.workDir });
+    fxL.write(
+      '.github/v9-backport-state.json',
+      `${JSON.stringify(
+        {
+          lastReviewedMainSha: fxL.startAfterSha,
+          updatedAt: '2026-01-01T00:00:00.000Z',
+          entries: {
+            [legacySkippedShaL]: {
+              status: 'skipped',
+              method: 'skip',
+              reason: 'legacy-v8-state',
+              subject: 'chore: pre-state-branch decision',
+            },
+          },
+        },
+        null,
+        2,
+      )}\n`,
+    );
+    runGit(['add', '.github/v9-backport-state.json'], { cwd: fxL.workDir });
+    runGit(['commit', '-m', 'chore: seed legacy v8 state'], { cwd: fxL.workDir });
+    runGit(['push', 'origin', 'v8'], { cwd: fxL.workDir });
+
+    runGit(['checkout', 'main'], { cwd: fxL.workDir });
+    fxL.write('CHANGELOG.md', '## 9.0.7\n');
+    runGit(['add', 'CHANGELOG.md'], { cwd: fxL.workDir });
+    runGit(['commit', '-m', 'chore(release): 9.0.7'], { cwd: fxL.workDir });
+    const releaseShaL = runGit(['rev-parse', 'HEAD'], { cwd: fxL.workDir }).trim();
+    runGit(['push', 'origin', 'main'], { cwd: fxL.workDir });
+
+    const artifactDirL = path.join(dirL, 'art-bootstrap');
+    const prepResL = runBackportV9ToV8({
+      repoRoot: fxL.workDir,
+      configPath: fxL.cfgPath,
+      prepareOnly: true,
+      outputDir: artifactDirL,
+      skipPush: true,
+      skipBuildChecks: true,
+    });
+    assert.equal(prepResL.status, 'prepared-skips');
+    const publishCloneL = path.join(dirL, 'publish-clone');
+    runGit(['clone', fxL.remoteDir, publishCloneL]);
+    const pubResL = publishPreparedBackport({
+      repoRoot: publishCloneL,
+      artifactDir: artifactDirL,
+      configPath: fxL.cfgPath,
+      skipPush: false,
+    });
+    assert.equal(pubResL.status, 'recorded-skips');
+    const bootstrappedStateL = readJsonFromGitRef(publishCloneL, 'origin/backport/v9-to-v8-state', '.github/v9-backport-state.json');
+    assert.equal(bootstrappedStateL.entries[legacySkippedShaL]?.status, 'skipped', 'v8 fallback state entries must survive initial state branch creation');
+    assert.equal(bootstrappedStateL.entries[releaseShaL]?.status, 'skipped');
+
+    let baseInstallAttemptsL = 0;
+    const unconfirmedDepResL = ensureBaseDependencies({
+      repoRoot: fxL.workDir,
+      startTime: Date.now(),
+      totalBudgetMs: 120_000,
+      runCommand: () => {
+        baseInstallAttemptsL += 1;
+        return { ok: false, cleanupConfirmed: false, error: 'timed out' };
+      },
+    });
+    assert.equal(baseInstallAttemptsL, 1, 'ensureBaseDependencies must not retry when cleanupConfirmed is false');
+    assert.equal(unconfirmedDepResL.ok, false);
+    assert.equal(unconfirmedDepResL.cleanupConfirmed, false);
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
