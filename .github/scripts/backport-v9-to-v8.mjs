@@ -919,10 +919,17 @@ function runCodexAdaptation({ repoRoot, model, prompt, timeoutMs, codexBin, code
       TMPDIR: codexTmpDir,
       CODEX_API_KEY: resolvedKey,
     };
-    const cmd = codexBin || 'bunx';
-    const args = codexBin
-      ? ['exec', '--sandbox', 'workspace-write', '--ephemeral', '-m', model, '-']
-      : ['--bun', '@openai/codex', 'exec', '--sandbox', 'workspace-write', '--ephemeral', '-m', model, '-'];
+    let cmd = codexBin || 'bunx';
+    let args;
+    if (codexBin && /\.mjs$/i.test(codexBin)) {
+      cmd = process.execPath;
+      args = [codexBin];
+    } else if (codexBin) {
+      args = ['exec', '--sandbox', 'workspace-write', '--ephemeral', '-m', model, '-'];
+    } else {
+      cmd = 'bunx';
+      args = ['--bun', '@openai/codex', 'exec', '--sandbox', 'workspace-write', '--ephemeral', '-m', model, '-'];
+    }
     return tryRun(cmd, args, {
       cwd: repoRoot,
       input: prompt,
