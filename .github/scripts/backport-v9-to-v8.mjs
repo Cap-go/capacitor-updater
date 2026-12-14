@@ -473,23 +473,33 @@ function buildCodexBackportPrompt({ sha, subject, fullMessage, stat, patchPrevie
   ].join('\n');
 }
 
-function runCodexAdaptation({ repoRoot, model, prompt, timeoutMs, codexBin }) {
-  const codexEnv = {
-    PATH: process.env.PATH || '',
-    HOME: process.env.HOME || '',
-    TMPDIR: process.env.TMPDIR || os.tmpdir(),
-    OPENAI_API_KEY: process.env.OPENAI_API_KEY || '',
-  };
-  const cmd = codexBin || 'bunx';
-  const args = codexBin
-    ? ['exec', '--sandbox', 'workspace-write', '--ephemeral', '-m', model, '-']
-    : ['--bun', '@openai/codex', 'exec', '--sandbox', 'workspace-write', '--ephemeral', '-m', model, '-'];
-  return tryRun(cmd, args, {
-    cwd: repoRoot,
-    input: prompt,
-    env: codexEnv,
-    timeout: timeoutMs,
-  });
+function runCodexAdaptation({ repoRoot, model, prompt, timeoutMs, codexBin, openAiKey }) {
+  const codexTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'capgo-codex-'));
+  try {
+    try {
+      fs.chmodSync(codexTmpDir, 0o700);
+    } catch {
+      // Ignore chmod failures on filesystems that do not support POSIX modes.
+    }
+    const codexEnv = {
+      PATH: process.env.PATH || '',
+      HOME: process.env.HOME || '',
+      TMPDIR: codexTmpDir,
+      OPENAI_API_KEY: openAiKey ?? process.env.OPENAI_API_KEY ?? '',
+    };
+    const cmd = codexBin || 'bunx';
+    const args = codexBin
+      ? ['exec', '--sandbox', 'workspace-write', '--ephemeral', '-m', model, '-']
+      : ['--bun', '@openai/codex', 'exec', '--sandbox', 'workspace-write', '--ephemeral', '-m', model, '-'];
+    return tryRun(cmd, args, {
+      cwd: repoRoot,
+      input: prompt,
+      env: codexEnv,
+      timeout: timeoutMs,
+    });
+  } finally {
+    fs.rmSync(codexTmpDir, { recursive: true, force: true });
+  }
 }
 
 function writeStateFile(repoRoot, stateFile, state) {
@@ -842,6 +852,7 @@ export function runBackportV9ToV8(options = {}) {
         prompt,
         timeoutMs: budgetForCodex,
         codexBin,
+        openAiKey,
       });
       if (!codexRes.ok) {
         const failureMsg = `Codex failed for ${sha.slice(0, 8)}: ${(codexRes.stderr || codexRes.stdout).slice(0, 800)}`;
