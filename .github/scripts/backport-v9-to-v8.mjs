@@ -308,6 +308,180 @@ function run(cmd, args, opts = {}) {
   });
 }
 
+const PROCESS_GROUP_SUPERVISOR_SRC = `(() => {
+  const fs = require('node:fs');
+  const { spawn } = require('node:child_process');
+  const spec = JSON.parse(fs.readFileSync(0, 'utf8'));
+  const outChunks = [];
+  const errChunks = [];
+  const maxBuffer = Number(spec.maxBuffer) || 20 * 1024 * 1024;
+  let outBytes = 0;
+  let errBytes = 0;
+  let child = null;
+  let pgid = 0;
+  let childExited = false;
+  let timedOut = false;
+  let maxBufferErr = null;
+  let spawnErr = null;
+  let exitCode = null;
+  let exitSignal = null;
+  let timer = null;
+  let waitingGroup = false;
+  let emitted = false;
+
+  const finish = (payload) => {
+    if (emitted) return;
+    emitted = true;
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    process.stdout.write(JSON.stringify(payload), () => {
+      process.exit(0);
+    });
+  };
+
+  const buildPayload = () => {
+    const outBuf = Buffer.concat(outChunks);
+    const errBuf = Buffer.concat(errChunks);
+    const stdout = spec.binaryOutput ? outBuf.toString('base64') : outBuf.toString('utf8');
+    const stderr = errBuf.toString('utf8');
+    let error = null;
+    let signal = exitSignal;
+    if (spawnErr) {
+      error = 'spawn ' + spec.cmd + ' ' + (spawnErr.code || spawnErr.message || String(spawnErr));
+    } else if (timedOut) {
+      error = 'spawnSync ' + spec.cmd + ' ETIMEDOUT';
+      signal = signal || 'SIGKILL';
+    } else if (maxBufferErr) {
+      error = maxBufferErr;
+      signal = signal || 'SIGKILL';
+    }
+    return {
+      status: timedOut || maxBufferErr || spawnErr ? null : exitCode,
+      signal,
+      error,
+      stdout,
+      stderr,
+    };
+  };
+
+  const killGroup = () => {
+    if (pgid > 0 && pgid !== process.pid) {
+      try { process.kill(-pgid, 'SIGKILL'); } catch { /* group already exited */ }
+      try { process.kill(pgid, 'SIGKILL'); } catch { /* process already exited */ }
+    }
+  };
+
+  const isGroupAlive = () => {
+    if (pgid <= 0 || pgid === process.pid) return false;
+    try {
+      process.kill(-pgid, 0);
+      return true;
+    } catch (err) {
+      return Boolean(err && err.code === 'EPERM');
+    }
+  };
+
+  const waitForGroupGone = (deadline, done) => {
+    if (waitingGroup) return;
+    waitingGroup = true;
+    const poll = () => {
+      killGroup();
+      if (!isGroupAlive() || Date.now() >= deadline) {
+        done();
+        return;
+      }
+      setTimeout(poll, 15);
+    };
+    poll();
+  };
+
+  const abortAndWaitForTree = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    killGroup();
+    if (childExited) {
+      if (child && child.stdout) child.stdout.destroy();
+      if (child && child.stderr) child.stderr.destroy();
+      waitForGroupGone(Date.now() + 5000, () => finish(buildPayload()));
+    }
+  };
+
+  child = spawn(spec.cmd, spec.args || [], {
+    cwd: spec.cwd,
+    env: spec.env,
+    detached: true,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  pgid = child.pid || 0;
+
+  if (child.stdin) {
+    child.stdin.on('error', () => {});
+    if (spec.input !== null && spec.input !== undefined) {
+      const inBuf = spec.inputEncoding === 'base64'
+        ? Buffer.from(spec.input, 'base64')
+        : Buffer.from(spec.input, 'utf8');
+      child.stdin.end(inBuf);
+    } else {
+      child.stdin.end();
+    }
+  }
+
+  const pushChunk = (chunks, len, chunk) => {
+    const nextLen = len + chunk.length;
+    if (nextLen > maxBuffer) {
+      if (!maxBufferErr) {
+        maxBufferErr = 'spawnSync ' + spec.cmd + ' ENOBUFS';
+        abortAndWaitForTree();
+      }
+      return len;
+    }
+    chunks.push(chunk);
+    return nextLen;
+  };
+
+  if (child.stdout) {
+    child.stdout.on('data', (chunk) => {
+      outBytes = pushChunk(outChunks, outBytes, chunk);
+    });
+  }
+  if (child.stderr) {
+    child.stderr.on('data', (chunk) => {
+      errBytes = pushChunk(errChunks, errBytes, chunk);
+    });
+  }
+
+  child.on('error', (err) => {
+    spawnErr = err;
+    finish(buildPayload());
+  });
+
+  child.on('exit', (code, signal) => {
+    childExited = true;
+    exitCode = code;
+    exitSignal = signal;
+    if (timedOut || maxBufferErr) {
+      abortAndWaitForTree();
+    }
+  });
+
+  child.on('close', (code, signal) => {
+    if (exitCode === null && code !== null) exitCode = code;
+    if (!exitSignal && signal) exitSignal = signal;
+    if (!timedOut && !maxBufferErr && !spawnErr) {
+      finish(buildPayload());
+    }
+  });
+
+  timer = setTimeout(() => {
+    timedOut = true;
+    abortAndWaitForTree();
+  }, Number(spec.timeout));
+})();`;
+
 function tryRun(cmd, args, opts = {}) {
   const effectiveOpts = {
     encoding: 'utf8',
@@ -318,6 +492,66 @@ function tryRun(cmd, args, opts = {}) {
   if (effectiveOpts.timeout !== undefined && effectiveOpts.killSignal === undefined) {
     effectiveOpts.killSignal = 'SIGKILL';
   }
+
+  if (process.platform !== 'win32' && typeof effectiveOpts.timeout === 'number' && effectiveOpts.timeout > 0) {
+    const spec = {
+      cmd,
+      args,
+      cwd: effectiveOpts.cwd,
+      env: effectiveOpts.env ?? process.env,
+      timeout: effectiveOpts.timeout,
+      maxBuffer: effectiveOpts.maxBuffer ?? 20 * 1024 * 1024,
+      binaryOutput: effectiveOpts.encoding === null,
+      input:
+        effectiveOpts.input === undefined || effectiveOpts.input === null
+          ? null
+          : Buffer.isBuffer(effectiveOpts.input)
+            ? effectiveOpts.input.toString('base64')
+            : String(effectiveOpts.input),
+      inputEncoding: Buffer.isBuffer(effectiveOpts.input) ? 'base64' : 'utf8',
+    };
+    const supRes = spawnSync(process.execPath, ['-e', PROCESS_GROUP_SUPERVISOR_SRC], {
+      input: JSON.stringify(spec),
+      encoding: 'utf8',
+      env: buildSanitizedToolEnv(),
+      maxBuffer: Math.max(64 * 1024 * 1024, (effectiveOpts.maxBuffer ?? 20 * 1024 * 1024) * 3),
+      timeout: Math.min(600_000, effectiveOpts.timeout + 15_000),
+      killSignal: 'SIGKILL',
+    });
+    const rawSupOut = typeof supRes.stdout === 'string' ? supRes.stdout.trim() : '';
+    if (supRes.status === 0 && !supRes.error && rawSupOut) {
+      try {
+        const parsed = JSON.parse(rawSupOut);
+        const stdoutVal = spec.binaryOutput ? Buffer.from(parsed.stdout || '', 'base64') : (parsed.stdout ?? '');
+        return {
+          ok: parsed.status === 0 && !parsed.error,
+          status: parsed.status,
+          signal: parsed.signal ?? null,
+          error: parsed.error ?? null,
+          stdout: stdoutVal,
+          stderr: parsed.stderr ?? '',
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          status: null,
+          signal: supRes.signal ?? 'SIGKILL',
+          error: `Supervisor parse failed: ${err instanceof Error ? err.message : String(err)}`,
+          stdout: spec.binaryOutput ? Buffer.alloc(0) : '',
+          stderr: supRes.stderr ?? '',
+        };
+      }
+    }
+    return {
+      ok: false,
+      status: supRes.status,
+      signal: supRes.signal ?? 'SIGKILL',
+      error: supRes.error ? String(supRes.error.message || supRes.error) : `Process supervisor exited ${supRes.status}`,
+      stdout: spec.binaryOutput ? Buffer.alloc(0) : '',
+      stderr: typeof supRes.stderr === 'string' ? supRes.stderr : '',
+    };
+  }
+
   const res = spawnSync(cmd, args, effectiveOpts);
   const rawStderr = typeof res.stderr === 'string' ? res.stderr : res.stderr ? res.stderr.toString('utf8') : '';
   return {
@@ -502,16 +736,47 @@ export function classifyCommitForSkip({
   return { skip: false, reason: null };
 }
 
+export function flattenPaginatedJsonPages(rawStdout) {
+  const trimmed = String(rawStdout || '').trim();
+  if (!trimmed) {
+    return [];
+  }
+  const parsed = JSON.parse(trimmed);
+  if (!Array.isArray(parsed)) {
+    throw new Error('Expected JSON array from paginated GitHub API response');
+  }
+  return parsed.flatMap((page) => (Array.isArray(page) ? page : [page]));
+}
+
+export function normalizeApiPullRequest(pr) {
+  if (!pr || typeof pr !== 'object') {
+    return pr;
+  }
+  const headRefName = pr.headRefName ?? pr.head?.ref ?? '';
+  const headRefOid = pr.headRefOid ?? pr.head?.sha ?? '';
+  return {
+    ...pr,
+    headRefName: String(headRefName || ''),
+    headRefOid: String(headRefOid || ''),
+    labels: Array.isArray(pr.labels) ? pr.labels : [],
+  };
+}
+
 export function matchOpenManagedBackportPr(prs, targetBranch) {
   if (!Array.isArray(prs)) {
     return null;
   }
   const branchPrefix = `backport/v9-to-${targetBranch}-`;
-  for (const pr of prs) {
+  for (const rawPr of prs) {
+    const pr = normalizeApiPullRequest(rawPr);
     const headRefName = String(pr?.headRefName || '');
     const labels = Array.isArray(pr?.labels) ? pr.labels.map((l) => (typeof l === 'string' ? l : l?.name)) : [];
     if (headRefName.startsWith(branchPrefix) || labels.includes('v9-backport')) {
-      return { number: String(pr.number || ''), headRefName };
+      return {
+        number: String(pr.number || ''),
+        headRefName,
+        ...(pr.headRefOid ? { headRefOid: pr.headRefOid } : {}),
+      };
     }
   }
   return null;
@@ -520,8 +785,13 @@ export function matchOpenManagedBackportPr(prs, targetBranch) {
 function findOpenManagedBackportPr(repoSlug, targetBranch, ghEnv, secretsToRedact = []) {
   const res = tryRun(
     'gh',
-    ['pr', 'list', '--repo', repoSlug, '--base', targetBranch, '--state', 'open', '--json', 'number,headRefName,labels'],
-    { env: ghEnv, timeout: 30_000 },
+    [
+      'api',
+      '--paginate',
+      '--slurp',
+      `repos/${repoSlug}/pulls?state=open&base=${encodeURIComponent(targetBranch)}&per_page=100`,
+    ],
+    { env: ghEnv, timeout: 60_000 },
   );
   if (!res.ok) {
     throw new Error(
@@ -530,9 +800,9 @@ function findOpenManagedBackportPr(repoSlug, targetBranch, ghEnv, secretsToRedac
   }
   let prs;
   try {
-    prs = JSON.parse(res.stdout || '[]');
+    prs = flattenPaginatedJsonPages(res.stdout || '[]');
   } catch (err) {
-    throw new Error(`Invalid JSON from gh pr list: ${err instanceof Error ? err.message : String(err)}`);
+    throw new Error(`Invalid JSON from gh api pulls lookup: ${err instanceof Error ? err.message : String(err)}`);
   }
   return matchOpenManagedBackportPr(prs, targetBranch);
 }
@@ -559,7 +829,22 @@ export function classifyPrListStates(prs) {
 function lookupBackportPrState(repoSlug, targetBranch, branchName, ghEnv, secretsToRedact = []) {
   const res = tryRun(
     'gh',
-    ['pr', 'list', '--repo', repoSlug, '--base', targetBranch, '--head', branchName, '--state', 'all', '--json', 'number,state,mergedAt'],
+    [
+      'pr',
+      'list',
+      '--repo',
+      repoSlug,
+      '--base',
+      targetBranch,
+      '--head',
+      branchName,
+      '--state',
+      'all',
+      '--limit',
+      '100',
+      '--json',
+      'number,state,mergedAt',
+    ],
     { env: ghEnv, timeout: 30_000 },
   );
   if (!res.ok) {
@@ -678,6 +963,41 @@ export function resetBranchToBase(repoRoot, baseRef, depTracker = null, baseDeps
     fs.rmSync(path.join(repoRoot, 'node_modules'), { recursive: true, force: true });
     depTracker.installedKey = null;
   }
+}
+
+export function snapshotWorkingTreeState(repoRoot) {
+  const status = runGit(['status', '--porcelain', '-uall'], { cwd: repoRoot });
+  const diff = runGit(['diff', '--binary', 'HEAD'], { cwd: repoRoot });
+  const cachedDiff = runGit(['diff', '--cached', '--binary', 'HEAD'], { cwd: repoRoot });
+  const untrackedOut = runGit(['ls-files', '--others', '--exclude-standard', '-z'], { cwd: repoRoot });
+  const untrackedFiles = untrackedOut.split('\0').filter(Boolean).sort();
+  const untrackedHashes = {};
+  for (const relPath of untrackedFiles) {
+    const absPath = path.join(repoRoot, relPath);
+    try {
+      const stat = fs.lstatSync(absPath);
+      if (stat.isSymbolicLink()) {
+        untrackedHashes[relPath] = `symlink:${fs.readlinkSync(absPath)}`;
+      } else if (stat.isFile()) {
+        untrackedHashes[relPath] = crypto.createHash('sha256').update(fs.readFileSync(absPath)).digest('hex');
+      } else {
+        untrackedHashes[relPath] = `mode:${stat.mode}`;
+      }
+    } catch {
+      untrackedHashes[relPath] = 'missing';
+    }
+  }
+  return { status, diff, cachedDiff, untrackedHashes };
+}
+
+export function didWorkingTreeChange(before, after) {
+  if (!before || !after) {
+    return true;
+  }
+  if (before.status !== after.status || before.diff !== after.diff || before.cachedDiff !== after.cachedDiff) {
+    return true;
+  }
+  return JSON.stringify(before.untrackedHashes || {}) !== JSON.stringify(after.untrackedHashes || {});
 }
 
 function readJsonFromGitRef(repoRoot, ref, filePath) {
@@ -1200,6 +1520,44 @@ export function persistStateToStateBranch({
   return { ok: true, changed: true, commitSha, error: null };
 }
 
+function observeRemoteBranchHead({
+  repoRoot,
+  branchName,
+  skipRemoteFetch = false,
+  ghToken = '',
+  secretsToRedact = [],
+  fallbackHeadSha = '',
+}) {
+  if (!skipRemoteFetch) {
+    const lsRes = tryRunGitRemote(['ls-remote', '--heads', 'origin', `refs/heads/${branchName}`], {
+      cwd: repoRoot,
+      ghToken,
+      secretsToRedact,
+    });
+    if (!lsRes.ok) {
+      const detail = redactSecrets(formatCommandOutput(lsRes, 500), secretsToRedact);
+      throw new Error(`Failed to inspect remote branch ${branchName}: ${detail}`);
+    }
+    const firstLine = String(lsRes.stdout || '')
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find(Boolean);
+    if (!firstLine) {
+      return '';
+    }
+    const remoteSha = firstLine.split(/\s+/)[0] || '';
+    return VALID_SHA_RE.test(remoteSha) ? remoteSha : '';
+  }
+  const localRemoteRef = tryRunGit(['rev-parse', '--verify', `refs/remotes/origin/${branchName}^{commit}`], {
+    cwd: repoRoot,
+  });
+  if (localRemoteRef.ok && VALID_SHA_RE.test(localRemoteRef.stdout.trim())) {
+    return localRemoteRef.stdout.trim();
+  }
+  const cleanFallback = String(fallbackHeadSha || '').trim();
+  return VALID_SHA_RE.test(cleanFallback) ? cleanFallback : '';
+}
+
 function commitPushAndOpenPr({
   repoRoot,
   baseRef,
@@ -1221,6 +1579,7 @@ function commitPushAndOpenPr({
   secretsToRedact,
   depTracker,
   baseDepsKey,
+  expectedRemoteHeadSha,
 }) {
   runGit(['add', '-A'], { cwd: repoRoot });
   const finalStageCheck = validateStagedDiff({
@@ -1242,12 +1601,11 @@ function commitPushAndOpenPr({
     return { branch: branchName, sha, method, version: versionInfo?.toVersion || null, dryRun: true };
   }
 
-  tryRunGitRemote(['fetch', '--no-tags', 'origin', `refs/heads/${branchName}:refs/remotes/origin/${branchName}`], {
-    cwd: repoRoot,
-    ghToken,
-    secretsToRedact,
-  });
-  runGitRemote(['push', '--force-with-lease', 'origin', `HEAD:refs/heads/${branchName}`], {
+  const leaseArg =
+    expectedRemoteHeadSha === undefined
+      ? '--force-with-lease'
+      : `--force-with-lease=refs/heads/${branchName}:${expectedRemoteHeadSha}`;
+  runGitRemote(['push', leaseArg, 'origin', `HEAD:refs/heads/${branchName}`], {
     cwd: repoRoot,
     ghToken,
     secretsToRedact,
@@ -1259,13 +1617,27 @@ function commitPushAndOpenPr({
       ['pr', 'list', '--repo', repoSlug, '--base', targetBranch, '--head', branchName, '--state', 'open', '--json', 'number', '-q', '.[0].number'],
       { cwd: repoRoot, env: ghEnv, timeout: 30_000 },
     );
-    let prNumber = existingRes.ok ? existingRes.stdout.trim() : '';
+    if (!existingRes.ok) {
+      throw new Error(
+        `Pushed backport branch ${branchName}, but failed to query existing open PRs: ${redactSecrets(formatCommandOutput(existingRes, 500), secretsToRedact)}`,
+      );
+    }
+    let prNumber = existingRes.stdout.trim();
     if (prNumber) {
-      tryRun('gh', ['pr', 'edit', prNumber, '--repo', repoSlug, '--title', prTitle, '--body', prBody], {
-        cwd: repoRoot,
-        env: ghEnv,
-        timeout: 30_000,
-      });
+      const editRes = tryRun(
+        'gh',
+        ['pr', 'edit', prNumber, '--repo', repoSlug, '--title', prTitle, '--body', prBody],
+        {
+          cwd: repoRoot,
+          env: ghEnv,
+          timeout: 30_000,
+        },
+      );
+      if (!editRes.ok) {
+        throw new Error(
+          `Pushed backport branch ${branchName}, but failed to update metadata for existing PR #${prNumber}: ${redactSecrets(formatCommandOutput(editRes, 500), secretsToRedact)}`,
+        );
+      }
     } else {
       const createRes = tryRun(
         'gh',
@@ -1292,18 +1664,28 @@ function commitPushAndOpenPr({
         { cwd: repoRoot, env: ghEnv, timeout: 30_000 },
       );
       if (!createRes.ok) {
-        run(
+        const retryCreateRes = tryRun(
           'gh',
           ['pr', 'create', '--repo', repoSlug, '--base', targetBranch, '--head', branchName, '--title', prTitle, '--body', prBody],
           { cwd: repoRoot, env: ghEnv, timeout: 30_000 },
         );
+        if (!retryCreateRes.ok) {
+          throw new Error(
+            `Pushed backport branch ${branchName}, but failed to create PR: ${redactSecrets(formatCommandOutput(retryCreateRes, 500), secretsToRedact)}`,
+          );
+        }
       }
       const lookup = tryRun(
         'gh',
         ['pr', 'list', '--repo', repoSlug, '--base', targetBranch, '--head', branchName, '--state', 'open', '--json', 'number', '-q', '.[0].number'],
         { cwd: repoRoot, env: ghEnv, timeout: 30_000 },
       );
-      prNumber = lookup.ok ? lookup.stdout.trim() : '';
+      if (!lookup.ok) {
+        throw new Error(
+          `Created PR from ${branchName}, but failed to read PR number: ${redactSecrets(formatCommandOutput(lookup, 500), secretsToRedact)}`,
+        );
+      }
+      prNumber = lookup.stdout.trim();
     }
     console.log(`Opened/updated v8 backport PR #${prNumber || '(unknown)'} from ${branchName}.`);
     return { branch: branchName, sha, method, prNumber, version: versionInfo?.toVersion || null };
@@ -1490,6 +1872,10 @@ export function runBackportV9ToV8(options = {}) {
     updatedAt: rawState?.updatedAt || null,
     entries: { ...(rawState?.entries || {}) },
   };
+  const initialEntries = JSON.parse(JSON.stringify(rawState?.entries || {}));
+  const initialLastReviewedMainSha = rawState?.lastReviewedMainSha || v9Cfg.startAfter;
+  const changedEntryShas = new Set();
+  let lastReviewedChanged = false;
 
   if (!VALID_SHA_RE.test(state.lastReviewedMainSha)) {
     throw new Error(`Invalid lastReviewedMainSha: ${state.lastReviewedMainSha}`);
@@ -1578,6 +1964,22 @@ export function runBackportV9ToV8(options = {}) {
     throw new Error(cleanErr);
   };
 
+  const recordStateEntry = (entrySha, entryValue) => {
+    state.entries[entrySha] = entryValue;
+    state.updatedAt = new Date().toISOString();
+    changedEntryShas.add(entrySha);
+    stateChanged = true;
+  };
+
+  const recordLastReviewed = (reviewedSha) => {
+    if (!resolvedExplicitSha) {
+      state.lastReviewedMainSha = reviewedSha;
+      state.updatedAt = new Date().toISOString();
+      lastReviewedChanged = true;
+      stateChanged = true;
+    }
+  };
+
   const handleBudgetShortfall = ({ sha, subject, reason, logLine, issueDetail }) => {
     if (dryRun) {
       deferred.push({ sha, reason, count: null, dryRun: true });
@@ -1585,6 +1987,7 @@ export function runBackportV9ToV8(options = {}) {
       return 'deferred';
     }
     const count = bumpBudgetDeferInState(state, sha, subject, reason);
+    changedEntryShas.add(sha);
     stateChanged = true;
     if (count >= maxBudgetDefers) {
       handleCandidateError({
@@ -1632,20 +2035,15 @@ export function runBackportV9ToV8(options = {}) {
       const isInV8 = skipDecision.reason === 'already-in-v8';
       const existing = state.entries[sha];
       if (!existing || existing.status === 'deferred' || (isInV8 && existing.status !== 'backported')) {
-        state.entries[sha] = {
+        recordStateEntry(sha, {
           status: isInV8 ? 'backported' : 'skipped',
           method: isInV8 ? 'git' : 'skip',
           reason: skipDecision.reason,
           subject,
           updatedAt: new Date().toISOString(),
-        };
-        stateChanged = true;
+        });
       }
-      if (!resolvedExplicitSha) {
-        state.lastReviewedMainSha = sha;
-        state.updatedAt = new Date().toISOString();
-        stateChanged = true;
-      }
+      recordLastReviewed(sha);
       skipped.push({ sha, reason: skipDecision.reason });
       continue;
     }
@@ -1656,17 +2054,15 @@ export function runBackportV9ToV8(options = {}) {
       const prState = lookupPrState(branchName);
       if (prState.status === 'merged') {
         console.log(`Skipping ${sha.slice(0, 8)} (backport PR #${prState.prNumber || '?'} already merged into ${targetBranch}).`);
-        state.entries[sha] = {
+        recordStateEntry(sha, {
           status: 'backported',
           method: 'pr-merged',
           reason: 'pr-merged',
           prNumber: prState.prNumber,
           subject,
           updatedAt: new Date().toISOString(),
-        };
-        state.lastReviewedMainSha = sha;
-        state.updatedAt = new Date().toISOString();
-        stateChanged = true;
+        });
+        recordLastReviewed(sha);
         skipped.push({ sha, reason: 'pr-merged' });
         continue;
       }
@@ -1677,17 +2073,15 @@ export function runBackportV9ToV8(options = {}) {
       }
       if (prState.status === 'closed-unmerged') {
         console.log(`Skipping ${sha.slice(0, 8)} (pr-closed-unmerged: PR #${prState.prNumber || '?'}).`);
-        state.entries[sha] = {
+        recordStateEntry(sha, {
           status: 'rejected',
           method: 'skip',
           reason: 'pr-closed-unmerged',
           prNumber: prState.prNumber,
           subject,
           updatedAt: new Date().toISOString(),
-        };
-        state.lastReviewedMainSha = sha;
-        state.updatedAt = new Date().toISOString();
-        stateChanged = true;
+        });
+        recordLastReviewed(sha);
         flushStateIfNeeded({ strict: true });
         skipped.push({ sha, reason: 'pr-closed-unmerged' });
         continue;
@@ -1710,6 +2104,14 @@ export function runBackportV9ToV8(options = {}) {
 
     const baseRef = `origin/${targetBranch}`;
     const baseV8Sha = runGit(['rev-parse', baseRef], { cwd: repoRoot }).trim();
+    const expectedRemoteHeadSha = observeRemoteBranchHead({
+      repoRoot,
+      branchName,
+      skipRemoteFetch,
+      ghToken,
+      secretsToRedact,
+      fallbackHeadSha: openPr && openPr.headRefName === branchName ? openPr.headRefOid || '' : '',
+    });
     runGit(['checkout', '-B', branchName, baseRef], { cwd: repoRoot });
 
     console.log(`\n=== Attempting backport of ${sha.slice(0, 8)}: ${subject} ===`);
@@ -1752,18 +2154,14 @@ export function runBackportV9ToV8(options = {}) {
       if (checkRes.ok && checkRes.empty) {
         console.log(`Skipping ${sha.slice(0, 8)} (no-effective-changes after restoring protected paths).`);
         resetBranchToBase(repoRoot, baseRef, depTracker, baseDepsKey);
-        state.entries[sha] = {
+        recordStateEntry(sha, {
           status: 'skipped',
           method: 'skip',
           reason: 'no-effective-changes',
           subject,
           updatedAt: new Date().toISOString(),
-        };
-        if (!resolvedExplicitSha) {
-          state.lastReviewedMainSha = sha;
-        }
-        state.updatedAt = new Date().toISOString();
-        stateChanged = true;
+        });
+        recordLastReviewed(sha);
         skipped.push({ sha, reason: 'no-effective-changes' });
         continue;
       }
@@ -1866,6 +2264,7 @@ export function runBackportV9ToV8(options = {}) {
         attempt1Reason,
       });
 
+      const treeBeforeCodex = snapshotWorkingTreeState(repoRoot);
       console.log(`Running Codex (${model}) fallback for ${sha.slice(0, 8)} (timeout ${Math.round(budgetForCodex / 1000)}s)...`);
       const codexRes = runCodexAdaptation({
         repoRoot,
@@ -1888,7 +2287,8 @@ export function runBackportV9ToV8(options = {}) {
         break;
       }
 
-      const codexDirtyBeforeRestore = runGit(['status', '--porcelain'], { cwd: repoRoot }).trim();
+      const treeAfterCodex = snapshotWorkingTreeState(repoRoot);
+      const codexMadeEdits = didWorkingTreeChange(treeBeforeCodex, treeAfterCodex);
       const codexCheck = verifyCandidateBuildAndWiring({
         repoRoot,
         baseRef,
@@ -1903,10 +2303,17 @@ export function runBackportV9ToV8(options = {}) {
       });
       if (codexCheck.ok && codexCheck.empty) {
         const skipDecisionMatch = parseCodexSkipDecision(`${codexRes.stdout}\n${codexRes.stderr}`);
-        if (codexDirtyBeforeRestore || !skipDecisionMatch) {
-          const reasonDetail = codexDirtyBeforeRestore
-            ? 'Codex modified only protected files (all edits were discarded by constraint restore) without an explicit skip decision'
-            : 'Codex made no file edits and did not output an explicit `BACKPORT_DECISION: NOT_APPLICABLE` or `BACKPORT_DECISION: ALREADY_COVERED` line';
+        if (codexMadeEdits || !skipDecisionMatch) {
+          let reasonDetail;
+          if (codexMadeEdits && skipDecisionMatch) {
+            reasonDetail = `Codex modified only protected files (all edits were discarded by constraint restore) despite outputting \`BACKPORT_DECISION: ${skipDecisionMatch.decision}\``;
+          } else if (codexMadeEdits) {
+            reasonDetail =
+              'Codex modified only protected files (all edits were discarded by constraint restore) without producing valid non-protected changes';
+          } else {
+            reasonDetail =
+              'Codex made no file edits and did not output an explicit `BACKPORT_DECISION: NOT_APPLICABLE` or `BACKPORT_DECISION: ALREADY_COVERED` line';
+          }
           resetBranchToBase(repoRoot, baseRef, depTracker, baseDepsKey);
           handleCandidateError({
             sha,
@@ -1921,18 +2328,14 @@ export function runBackportV9ToV8(options = {}) {
           skipDecisionMatch.decision === 'ALREADY_COVERED' ? 'codex-already-covered' : 'codex-not-applicable';
         console.log(`Codex determined ${sha.slice(0, 8)} is ${skipReason}; skipping.`);
         resetBranchToBase(repoRoot, baseRef, depTracker, baseDepsKey);
-        state.entries[sha] = {
+        recordStateEntry(sha, {
           status: 'skipped',
           method: 'codex',
           reason: skipReason,
           subject,
           updatedAt: new Date().toISOString(),
-        };
-        if (!resolvedExplicitSha) {
-          state.lastReviewedMainSha = sha;
-        }
-        state.updatedAt = new Date().toISOString();
-        stateChanged = true;
+        });
+        recordLastReviewed(sha);
         flushStateIfNeeded({ strict: true });
         skipped.push({ sha, reason: skipReason });
         continue;
@@ -1985,6 +2388,8 @@ export function runBackportV9ToV8(options = {}) {
         sha,
         subject,
         branchName,
+        explicitDispatch: Boolean(resolvedExplicitSha),
+        expectedRemoteHeadSha,
         method,
         versionInfo,
         model,
@@ -2023,6 +2428,7 @@ export function runBackportV9ToV8(options = {}) {
       secretsToRedact,
       depTracker,
       baseDepsKey,
+      expectedRemoteHeadSha,
     });
     createdPrs.push(createdPr);
 
@@ -2033,13 +2439,30 @@ export function runBackportV9ToV8(options = {}) {
 
   if (prepareOnly) {
     if (!dryRun && (stateChanged || preparedPr || preparedIssue || preparedFatalError)) {
+      const deltaEntries = {};
+      const baseDeltaEntries = {};
+      for (const changedSha of changedEntryShas) {
+        deltaEntries[changedSha] = state.entries[changedSha];
+        baseDeltaEntries[changedSha] = initialEntries[changedSha] ?? null;
+      }
+      const stateDelta = stateChanged
+        ? {
+            baseLastReviewedMainSha: initialLastReviewedMainSha,
+            lastReviewedMainSha: lastReviewedChanged ? state.lastReviewedMainSha : null,
+            updatedAt: state.updatedAt,
+            baseEntries: baseDeltaEntries,
+            entries: deltaEntries,
+          }
+        : null;
       const payload = {
-        version: 1,
+        version: 2,
         targetBranch,
         stateBranch,
         stateFile,
         stateChanged,
-        state: stateChanged ? state : null,
+        stateDelta,
+        skippedCount: skipped.length,
+        deferredCount: deferred.length,
         pr: preparedPr,
         patchFile: preparedPr ? 'candidate.patch' : null,
         issue: preparedIssue,
@@ -2132,18 +2555,53 @@ function assertPreparedTargetFresh({ repoRoot, targetBranch, targetConfig, baseV
   }
 }
 
-function mergeStateEntry(remoteEntry, incomingEntry) {
+const STATE_STATUS_RANK = {
+  deferred: 1,
+  skipped: 2,
+  rejected: 2,
+  backported: 3,
+  done: 3,
+};
+
+function statusRank(status) {
+  return STATE_STATUS_RANK[status || 'done'] || 0;
+}
+
+function canonicalJsonValue(val) {
+  if (Array.isArray(val)) {
+    return val.map(canonicalJsonValue);
+  }
+  if (val && typeof val === 'object') {
+    const sorted = {};
+    for (const key of Object.keys(val).sort()) {
+      if (val[key] !== undefined) {
+        sorted[key] = canonicalJsonValue(val[key]);
+      }
+    }
+    return sorted;
+  }
+  return val;
+}
+
+function canonicalEntryJson(entry) {
+  if (!entry || typeof entry !== 'object') {
+    return 'null';
+  }
+  return JSON.stringify(canonicalJsonValue(entry));
+}
+
+function mergeStateEntry(remoteEntry, incomingEntry, baseEntry = null, hasBase = false) {
   if (!remoteEntry || typeof remoteEntry !== 'object') {
     return incomingEntry;
   }
   if (!incomingEntry || typeof incomingEntry !== 'object') {
     return remoteEntry;
   }
+  if (hasBase && canonicalEntryJson(remoteEntry) === canonicalEntryJson(baseEntry)) {
+    return incomingEntry;
+  }
   const remoteStatus = remoteEntry.status || 'done';
   const incomingStatus = incomingEntry.status || 'done';
-  if (incomingStatus === 'deferred' && remoteStatus !== 'deferred') {
-    return remoteEntry;
-  }
   if (incomingStatus === 'deferred' && remoteStatus === 'deferred') {
     const remoteCount = Number(remoteEntry.budgetDeferCount || 0);
     const incomingCount = Number(incomingEntry.budgetDeferCount || 0);
@@ -2153,25 +2611,52 @@ function mergeStateEntry(remoteEntry, incomingEntry) {
       budgetDeferCount: Math.max(remoteCount, incomingCount),
     };
   }
+  const remoteRank = statusRank(remoteStatus);
+  const incomingRank = statusRank(incomingStatus);
+  if (remoteRank !== incomingRank) {
+    return remoteRank > incomingRank ? remoteEntry : incomingEntry;
+  }
+  if (hasBase) {
+    return remoteEntry;
+  }
   return incomingEntry;
 }
 
 export function mergeQueueStates(remoteState, incomingState) {
+  const baseEntries =
+    incomingState?.baseEntries && typeof incomingState.baseEntries === 'object' ? incomingState.baseEntries : null;
   if (!remoteState || typeof remoteState !== 'object') {
-    return incomingState;
+    return {
+      lastReviewedMainSha: incomingState?.lastReviewedMainSha || incomingState?.baseLastReviewedMainSha || null,
+      updatedAt: incomingState?.updatedAt || null,
+      entries: { ...(incomingState?.entries || {}) },
+    };
   }
   const remoteEntries = remoteState.entries && typeof remoteState.entries === 'object' ? remoteState.entries : {};
   const incomingEntries =
-    incomingState.entries && typeof incomingState.entries === 'object' ? incomingState.entries : {};
+    incomingState?.entries && typeof incomingState.entries === 'object' ? incomingState.entries : {};
   const mergedEntries = { ...remoteEntries };
   for (const [sha, incomingEntry] of Object.entries(incomingEntries)) {
-    mergedEntries[sha] = mergeStateEntry(remoteEntries[sha], incomingEntry);
+    const hasBase = Boolean(baseEntries && Object.prototype.hasOwnProperty.call(baseEntries, sha));
+    const baseEntry = hasBase ? baseEntries[sha] : null;
+    mergedEntries[sha] = mergeStateEntry(remoteEntries[sha], incomingEntry, baseEntry, hasBase);
+  }
+  const hasBaseLastReviewed = Boolean(
+    incomingState && Object.prototype.hasOwnProperty.call(incomingState, 'baseLastReviewedMainSha'),
+  );
+  let mergedLastReviewed = remoteState.lastReviewedMainSha || null;
+  if (incomingState?.lastReviewedMainSha) {
+    if (
+      !mergedLastReviewed ||
+      !hasBaseLastReviewed ||
+      mergedLastReviewed === incomingState.baseLastReviewedMainSha
+    ) {
+      mergedLastReviewed = incomingState.lastReviewedMainSha;
+    }
   }
   return {
-    ...remoteState,
-    ...incomingState,
-    lastReviewedMainSha: incomingState.lastReviewedMainSha || remoteState.lastReviewedMainSha || null,
-    updatedAt: incomingState.updatedAt || remoteState.updatedAt || null,
+    lastReviewedMainSha: mergedLastReviewed,
+    updatedAt: incomingState?.updatedAt || remoteState.updatedAt || null,
     entries: mergedEntries,
   };
 }
@@ -2237,9 +2722,16 @@ export function publishPreparedBackport(options = {}) {
     });
   }
 
-  if (artifact.stateChanged && artifact.state) {
+  const incomingState = artifact.stateDelta || artifact.state;
+  if (artifact.stateChanged && incomingState) {
     const existingRemoteState = readJsonFromGitRef(repoRoot, `origin/${stateBranch}`, stateFile);
-    const mergedState = mergeQueueStates(existingRemoteState, artifact.state);
+    const baseRemoteState = existingRemoteState || {
+      lastReviewedMainSha:
+        incomingState.lastReviewedMainSha || incomingState.baseLastReviewedMainSha || v9Cfg.startAfter,
+      updatedAt: incomingState.updatedAt || null,
+      entries: {},
+    };
+    const mergedState = mergeQueueStates(baseRemoteState, incomingState);
     const persistRes = persistStateToStateBranch({
       repoRoot,
       stateBranch,
@@ -2278,10 +2770,18 @@ export function publishPreparedBackport(options = {}) {
     if (pr.method !== 'cherry-pick' && pr.method !== 'codex') {
       throw new Error(`Invalid method in prepared PR artifact: ${pr.method}`);
     }
+    const explicitDispatch = pr.explicitDispatch === true;
+    const expectedRemoteHeadSha =
+      typeof pr.expectedRemoteHeadSha === 'string' ? pr.expectedRemoteHeadSha.trim() : '';
+    if (expectedRemoteHeadSha !== '' && !VALID_SHA_RE.test(expectedRemoteHeadSha)) {
+      throw new Error(`Invalid expectedRemoteHeadSha in prepared PR artifact: ${pr.expectedRemoteHeadSha}`);
+    }
 
     const openPr = findOpenPr(targetBranch);
-    if (openPr && openPr.headRefName !== pr.branchName) {
-      console.log(`Open v9-backport PR #${openPr.number || '?'} (${openPr.headRefName}) already exists; skipping publish.`);
+    if (openPr && (!explicitDispatch || openPr.headRefName !== pr.branchName)) {
+      console.log(
+        `Open v9-backport PR #${openPr.number || '?'} (${openPr.headRefName}) already exists; skipping ${explicitDispatch ? 'conflicting' : 'scheduled'} publish.`,
+      );
       return { status: 'open-pr-exists', prNumber: String(openPr.number || ''), createdPrs: [] };
     }
 
@@ -2336,6 +2836,7 @@ export function publishPreparedBackport(options = {}) {
       repoSlug,
       ghEnv,
       secretsToRedact,
+      expectedRemoteHeadSha,
     });
   }
 
@@ -2343,8 +2844,24 @@ export function publishPreparedBackport(options = {}) {
     throw new Error(redactSecrets(artifact.fatalError, secretsToRedact));
   }
 
+  const incomingEntries = Object.values(incomingState?.entries || {});
+  const isDeferredOnlyState =
+    !publishedPr &&
+    artifact.stateChanged &&
+    ((Number(artifact.deferredCount || 0) > 0 && Number(artifact.skippedCount || 0) === 0) ||
+      (incomingEntries.length > 0 && incomingEntries.every((entry) => entry?.status === 'deferred')));
+
+  let publishStatus = 'nothing-new';
+  if (publishedPr) {
+    publishStatus = 'created-pr';
+  } else if (isDeferredOnlyState) {
+    publishStatus = 'recorded-deferred';
+  } else if (artifact.stateChanged) {
+    publishStatus = 'recorded-skips';
+  }
+
   return {
-    status: publishedPr ? 'created-pr' : artifact.stateChanged ? 'recorded-skips' : 'nothing-new',
+    status: publishStatus,
     createdPrs: publishedPr ? [publishedPr] : [],
   };
 }
@@ -2529,6 +3046,57 @@ function selfTest() {
   assert.equal(mergedQueue.entries.termSha.status, 'backported');
   assert.equal(mergedQueue.entries.deferSha.budgetDeferCount, 2);
   assert.equal(mergedQueue.entries.toSkipSha.status, 'skipped');
+
+  // 3-way stateDelta merge rules: unchanged entries not clobbered, higher-rank remote preserved on conflict
+  const mergedDeltaConflict = mergeQueueStates(
+    {
+      lastReviewedMainSha: '3333333',
+      entries: {
+        xSha: { status: 'backported', method: 'git', reason: 'already-in-v8' },
+        zSha: { status: 'rejected', reason: 'pr-closed-unmerged' },
+      },
+    },
+    {
+      baseLastReviewedMainSha: '1111111',
+      lastReviewedMainSha: '2222222',
+      baseEntries: {
+        xSha: { status: 'rejected', reason: 'pr-closed-unmerged' },
+        ySha: null,
+        zSha: { status: 'rejected', reason: 'pr-closed-unmerged' },
+      },
+      entries: {
+        xSha: { status: 'skipped', method: 'codex', reason: 'codex-not-applicable' },
+        ySha: { status: 'skipped', method: 'skip', reason: 'release-or-ci-chore' },
+        zSha: { status: 'skipped', method: 'codex', reason: 'explicit-override' },
+      },
+    },
+  );
+  assert.equal(mergedDeltaConflict.entries.xSha.status, 'backported', 'Concurrent remote backported must beat stale skipped');
+  assert.equal(mergedDeltaConflict.entries.ySha.status, 'skipped');
+  assert.equal(mergedDeltaConflict.entries.zSha.status, 'skipped', 'Unmodified remote entry accepts incoming update');
+  assert.equal(mergedDeltaConflict.lastReviewedMainSha, '3333333', 'Concurrent remote lastReviewedMainSha must be kept');
+
+  const mergedExplicitDelta = mergeQueueStates(
+    { lastReviewedMainSha: '3333333', entries: {} },
+    { baseLastReviewedMainSha: '1111111', lastReviewedMainSha: null, baseEntries: {}, entries: { ySha: { status: 'skipped' } } },
+  );
+  assert.equal(mergedExplicitDelta.lastReviewedMainSha, '3333333');
+
+  // Strict CLI flag parsing
+  assert.deepEqual(parseCliArgs([]), { mode: 'run', prepareOnly: false, outputDir: '' });
+  assert.deepEqual(parseCliArgs(['--self-test']), { mode: 'self-test' });
+  assert.deepEqual(parseCliArgs(['--publish-artifact', '/tmp/art']), { mode: 'publish-artifact', artifactDir: '/tmp/art' });
+  assert.deepEqual(parseCliArgs(['--publish-artifact=/tmp/art2']), { mode: 'publish-artifact', artifactDir: '/tmp/art2' });
+  assert.throws(() => parseCliArgs(['--publish-artifact']), /--publish-artifact requires a directory path/);
+  assert.throws(() => parseCliArgs(['--publish-artifact=']), /--publish-artifact requires a directory path/);
+  assert.throws(() => parseCliArgs(['--publish-artifact', '--prepare-only']), /--publish-artifact requires a directory path/);
+  assert.throws(() => parseCliArgs(['--prepare-only', '--output-dir=']), /--output-dir requires a directory path/);
+  const selfScriptPath = fileURLToPath(import.meta.url);
+  for (const badArgs of [['--publish-artifact'], ['--publish-artifact=']]) {
+    const cliFail = tryRun(process.execPath, [selfScriptPath, ...badArgs], { timeout: 10_000 });
+    assert.equal(cliFail.ok, false, `Expected CLI failure for ${badArgs.join(' ')}`);
+    assert.match(cliFail.stderr, /--publish-artifact requires a directory path/);
+  }
   assert.equal(
     classifyCommitForSkip({ sha: 'abcdef1234567', subject: 'fix: already done', changedFiles: ['src/web.ts'], state: sampleState, backportedShas: sampleBackported, explicitCommit: true }).reason,
     'already-recorded:backported',
@@ -2603,6 +3171,23 @@ function selfTest() {
   assert.equal(matchOpenManagedBackportPr([{ number: 77, headRefName: 'backport/v9-to-v8-12345678', labels: [] }], 'v8')?.number, '77');
   assert.equal(matchOpenManagedBackportPr([{ number: 78, headRefName: 'manual-branch', labels: [{ name: 'v9-backport' }] }], 'v8')?.number, '78');
   assert.equal(matchOpenManagedBackportPr([{ number: 79, headRefName: 'feat/unrelated', labels: [] }], 'v8'), null);
+  const page1Unrelated = Array.from({ length: 35 }, (_, idx) => ({
+    number: 1000 + idx,
+    head: { ref: `feat/unrelated-${idx}`, sha: `000000000000000000000000000000000000${String(idx).padStart(4, '0')}` },
+    labels: [],
+  }));
+  const paginatedMatch = matchOpenManagedBackportPr(
+    flattenPaginatedJsonPages(
+      JSON.stringify([
+        page1Unrelated,
+        [{ number: 99, head: { ref: 'backport/v9-to-v8-abcd1234', sha: 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef' }, labels: [] }],
+      ]),
+    ),
+    'v8',
+  );
+  assert.equal(paginatedMatch?.number, '99');
+  assert.equal(paginatedMatch?.headRefOid, 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef');
+  assert.equal(matchOpenManagedBackportPr(flattenPaginatedJsonPages('[[]]'), 'v8'), null);
 
   assert.equal(classifyPrListStates([{ number: 10, state: 'CLOSED', mergedAt: null }]).status, 'closed-unmerged');
   assert.equal(
@@ -2686,6 +3271,28 @@ function selfTest() {
   // 4. Integration tests in temp git repo
   const tmpRoot = createPrivateTempDir('v9-backport-selftest-');
   try {
+    // 3b. Process-group termination & wait-for-exit on timeout prevents lingering grandchildren
+    const startedMarker = path.join(tmpRoot, 'grandchild-started.txt');
+    const orphanMarker = path.join(tmpRoot, 'grandchild-should-not-exist.txt');
+    const gcCode =
+      'const fs = require("node:fs"); fs.writeFileSync(process.argv[1], "started"); setTimeout(() => fs.writeFileSync(process.argv[2], "leaked"), 700);';
+    const parentLauncher =
+      'const { spawn } = require("node:child_process"); spawn(process.execPath, ["-e", process.argv[1], process.argv[2], process.argv[3]], { stdio: "inherit" }); setTimeout(() => {}, 10000);';
+    const treeRes = tryRun(
+      process.execPath,
+      ['-e', parentLauncher, gcCode, startedMarker, orphanMarker],
+      { timeout: 400 },
+    );
+    assert.equal(treeRes.ok, false);
+    assert.equal(treeRes.signal, 'SIGKILL');
+    assert.equal(fs.existsSync(startedMarker), true, 'Grandchild must start before timeout');
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 750);
+    assert.equal(fs.existsSync(orphanMarker), false, 'Timed-out grandchild must be terminated before tryRun returns');
+
+    const fastTimedRes = tryRun(process.execPath, ['-e', 'process.stdout.write("timed-ok");'], { timeout: 5000 });
+    assert.equal(fastTimedRes.ok, true);
+    assert.equal(fastTimedRes.stdout, 'timed-ok');
+
     // 4a. Clean cherry-pick + skips persisted on orphan state branch (never on v8 or PR commit)
     const dirA = path.join(tmpRoot, 'case-a');
     fs.mkdirSync(dirA, { recursive: true });
@@ -2917,9 +3524,82 @@ function selfTest() {
           codexBin: protectedOnlyCodexPath,
           codexApiKey: 'test-openai-key',
         }),
-      /modified only protected files/,
+      /modified only protected files.*despite outputting/,
     );
     assert.equal(readJsonFromGitRef(fxD.workDir, 'backport/v9-to-v8-state', '.github/v9-backport-state.json'), null);
+
+    // Base install lockfile rewrite before Codex must NOT cause false protected-file edit rejection
+    const dirD2 = path.join(tmpRoot, 'case-d2');
+    fs.mkdirSync(dirD2, { recursive: true });
+    const fxD2 = createFixtureRepo(dirD2);
+    runGit(['checkout', 'v8'], { cwd: fxD2.workDir });
+    fxD2.write('bun.lock', '{"lockfileVersion":2,"base":true}\n');
+    fxD2.write(
+      'package.json',
+      `${JSON.stringify(
+        {
+          name: '@capgo/capacitor-updater',
+          version: '8.54.3',
+          scripts: { build: 'node -e "process.exit(0)"', 'check:wiring': 'node -e "process.exit(0)"' },
+          devDependencies: { '@capacitor/core': '^8.0.0' },
+          peerDependencies: { '@capacitor/core': '^8.0.0' },
+        },
+        null,
+        2,
+      )}\n`,
+    );
+    runGit(['add', 'bun.lock', 'package.json'], { cwd: fxD2.workDir });
+    runGit(['commit', '-m', 'chore: add v8 lockfile'], { cwd: fxD2.workDir });
+    runGit(['push', 'origin', 'v8'], { cwd: fxD2.workDir });
+
+    runGit(['checkout', 'main'], { cwd: fxD2.workDir });
+    fxD2.write('src/plugin.ts', 'export const emit = () => "updaterEvent";\n');
+    runGit(['add', 'src/plugin.ts'], { cwd: fxD2.workDir });
+    runGit(['commit', '-m', 'feat!: v9-only with lockfile drift on v8'], { cwd: fxD2.workDir });
+    const d2Sha = runGit(['rev-parse', 'HEAD'], { cwd: fxD2.workDir }).trim();
+    runGit(['push', 'origin', 'main'], { cwd: fxD2.workDir });
+
+    const noopV9CodexD2 = path.join(tmpRoot, 'noop-v9-d2.mjs');
+    fs.writeFileSync(
+      noopV9CodexD2,
+      '#!/usr/bin/env node\nconsole.log("BACKPORT_DECISION: NOT_APPLICABLE - v9-only");\n',
+      { mode: 0o755 },
+    );
+    const fakeBunBinDir = path.join(dirD2, 'fake-bin');
+    fs.mkdirSync(fakeBunBinDir, { recursive: true });
+    const fakeBunJs = path.join(dirD2, 'fake-bun.mjs');
+    fs.writeFileSync(
+      fakeBunJs,
+      [
+        'import fs from "node:fs";',
+        'const args = process.argv.slice(2);',
+        'if (args[0] === "install" && args.includes("--frozen-lockfile")) { console.error("frozen lockfile mismatch"); process.exit(1); }',
+        'if (args[0] === "install") { fs.mkdirSync("node_modules", { recursive: true }); fs.writeFileSync("bun.lock", "{\\"lockfileVersion\\":2,\\"rewritten\\":true}\\n"); process.exit(0); }',
+        'process.exit(0);',
+      ].join('\n'),
+    );
+    fs.writeFileSync(
+      path.join(fakeBunBinDir, 'bun'),
+      `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(fakeBunJs)} "$@"\n`,
+      { mode: 0o755 },
+    );
+    const prevPathD2 = process.env.PATH || '';
+    process.env.PATH = `${fakeBunBinDir}${path.delimiter}${prevPathD2}`;
+    try {
+      const resD2 = runBackportV9ToV8({
+        repoRoot: fxD2.workDir,
+        configPath: fxD2.cfgPath,
+        skipPush: true,
+        skipBuildChecks: false,
+        codexBin: noopV9CodexD2,
+        codexApiKey: 'test-openai-key',
+      });
+      assert.equal(resD2.status, 'recorded-skips');
+      assert.equal(resD2.skipped[0].sha, d2Sha);
+      assert.equal(resD2.skipped[0].reason, 'codex-not-applicable');
+    } finally {
+      process.env.PATH = prevPathD2;
+    }
 
     const noopCodexPath = path.join(tmpRoot, 'noop-codex.mjs');
     fs.writeFileSync(
@@ -3422,7 +4102,7 @@ function selfTest() {
       configPath: fxJ.cfgPath,
       skipPush: false,
     });
-    assert.equal(pubDef1J.status, 'recorded-skips');
+    assert.equal(pubDef1J.status, 'recorded-deferred');
     const remoteDef1J = readJsonFromGitRef(publishCloneJ, 'origin/backport/v9-to-v8-state', '.github/v9-backport-state.json');
     assert.equal(remoteDef1J.entries[fixShaJ].status, 'deferred');
     assert.equal(remoteDef1J.entries[fixShaJ].budgetDeferCount, 1);
@@ -3470,6 +4150,240 @@ function selfTest() {
         }),
       /Invalid artifact stateBranch/,
     );
+
+    // 4k. State delta isolation, scheduled open-PR overwrite prevention, explicit head lease, & gh pr edit failure
+    const dirK = path.join(tmpRoot, 'case-k');
+    fs.mkdirSync(dirK, { recursive: true });
+    const fxK = createFixtureRepo(dirK);
+    const shaXK = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+    runGit(['checkout', 'main'], { cwd: fxK.workDir });
+    fxK.write('CHANGELOG.md', '## 9.0.6\n');
+    runGit(['add', 'CHANGELOG.md'], { cwd: fxK.workDir });
+    runGit(['commit', '-m', 'chore(release): 9.0.6'], { cwd: fxK.workDir });
+    const shaYK = runGit(['rev-parse', 'HEAD'], { cwd: fxK.workDir }).trim();
+    fxK.write('src/plugin.ts', 'export const mode = "lease-test";\n');
+    runGit(['add', 'src/plugin.ts'], { cwd: fxK.workDir });
+    runGit(['commit', '-m', 'fix(web): lease & delta test'], { cwd: fxK.workDir });
+    const fixShaK = runGit(['rev-parse', 'HEAD'], { cwd: fxK.workDir }).trim();
+    runGit(['push', 'origin', 'main'], { cwd: fxK.workDir });
+
+    persistStateToStateBranch({
+      repoRoot: fxK.workDir,
+      stateBranch: 'backport/v9-to-v8-state',
+      targetBranch: 'v8',
+      stateFile: '.github/v9-backport-state.json',
+      state: {
+        lastReviewedMainSha: fxK.startAfterSha,
+        updatedAt: '2026-01-01T00:00:00.000Z',
+        entries: {
+          [shaXK]: { status: 'rejected', method: 'skip', reason: 'pr-closed-unmerged', subject: 'old X' },
+        },
+      },
+      skipPush: false,
+    });
+
+    const artifactK1 = path.join(dirK, 'art-sched-1');
+    const prepK1 = runBackportV9ToV8({
+      repoRoot: fxK.workDir,
+      configPath: fxK.cfgPath,
+      prepareOnly: true,
+      outputDir: artifactK1,
+      skipPush: true,
+      skipBuildChecks: true,
+    });
+    assert.equal(prepK1.status, 'prepared-pr');
+    const resJsonK1 = JSON.parse(fs.readFileSync(path.join(artifactK1, 'result.json'), 'utf8'));
+    assert.equal(resJsonK1.stateDelta.entries[shaXK], undefined, 'Unchanged snapshot entry X must not be emitted');
+    assert.equal(resJsonK1.stateDelta.entries[shaYK]?.status, 'skipped');
+    assert.equal(resJsonK1.pr.explicitDispatch, false);
+    assert.equal(resJsonK1.pr.expectedRemoteHeadSha, '');
+
+    // Concurrent explicit run upgrades X -> backported before art-sched-1 publishes
+    persistStateToStateBranch({
+      repoRoot: fxK.workDir,
+      stateBranch: 'backport/v9-to-v8-state',
+      targetBranch: 'v8',
+      stateFile: '.github/v9-backport-state.json',
+      state: {
+        lastReviewedMainSha: fxK.startAfterSha,
+        updatedAt: '2026-01-02T00:00:00.000Z',
+        entries: {
+          [shaXK]: { status: 'backported', method: 'git', reason: 'already-in-v8', subject: 'old X' },
+        },
+      },
+      skipPush: false,
+    });
+
+    const publishCloneK = path.join(dirK, 'publish-clone');
+    runGit(['clone', fxK.remoteDir, publishCloneK]);
+    runGit(['config', 'user.name', 'Publish Bot'], { cwd: publishCloneK });
+    runGit(['config', 'user.email', 'publish@example.invalid'], { cwd: publishCloneK });
+
+    const branchK = `backport/v9-to-v8-${fixShaK.slice(0, 8)}`;
+    const blockedSched = publishPreparedBackport({
+      repoRoot: publishCloneK,
+      artifactDir: artifactK1,
+      configPath: fxK.cfgPath,
+      skipPush: true,
+      findOpenPr: () => ({ number: '501', headRefName: branchK }),
+    });
+    assert.equal(blockedSched.status, 'open-pr-exists');
+
+    const pubK1 = publishPreparedBackport({
+      repoRoot: publishCloneK,
+      artifactDir: artifactK1,
+      configPath: fxK.cfgPath,
+      skipPush: false,
+    });
+    assert.equal(pubK1.status, 'created-pr');
+    const stateAfterK1 = readJsonFromGitRef(publishCloneK, 'origin/backport/v9-to-v8-state', '.github/v9-backport-state.json');
+    assert.equal(stateAfterK1.entries[shaXK].status, 'backported', 'Concurrent remote X=backported must survive Y skip publish');
+    assert.equal(stateAfterK1.entries[shaYK].status, 'skipped');
+
+    // Explicit dispatch observes H1, then maintainer pushes H2 -> both stale scheduled and explicit artifacts must fail lease without clobbering H2
+    const headH1 = runGit(['rev-parse', 'HEAD'], { cwd: publishCloneK }).trim();
+    const artifactExp1 = path.join(dirK, 'art-exp-1');
+    runBackportV9ToV8({
+      repoRoot: fxK.workDir,
+      configPath: fxK.cfgPath,
+      commitSha: fixShaK,
+      prepareOnly: true,
+      outputDir: artifactExp1,
+      skipPush: true,
+      skipBuildChecks: true,
+      lookupPrState: () => ({ status: 'none', prNumber: null }),
+    });
+    const expJson1 = JSON.parse(fs.readFileSync(path.join(artifactExp1, 'result.json'), 'utf8'));
+    assert.equal(expJson1.pr.explicitDispatch, true);
+    assert.equal(expJson1.pr.expectedRemoteHeadSha, headH1);
+
+    const maintainerCloneK = path.join(dirK, 'maintainer-clone');
+    runGit(['clone', fxK.remoteDir, maintainerCloneK]);
+    runGit(['config', 'user.name', 'Maintainer'], { cwd: maintainerCloneK });
+    runGit(['config', 'user.email', 'maintainer@example.invalid'], { cwd: maintainerCloneK });
+    runGit(['checkout', '-B', branchK, `origin/${branchK}`], { cwd: maintainerCloneK });
+    fs.writeFileSync(path.join(maintainerCloneK, 'src/maintainer-note.ts'), 'export const manualEdit = true;\n');
+    runGit(['add', 'src/maintainer-note.ts'], { cwd: maintainerCloneK });
+    runGit(['commit', '-m', 'fix: manual tweak on backport branch'], { cwd: maintainerCloneK });
+    runGit(['push', 'origin', branchK], { cwd: maintainerCloneK });
+    const headH2 = runGit(['rev-parse', 'HEAD'], { cwd: maintainerCloneK }).trim();
+
+    // Scheduled artifact with empty expectedRemoteHeadSha cannot clobber branch even if findOpenPr missed it
+    assert.throws(
+      () =>
+        publishPreparedBackport({
+          repoRoot: publishCloneK,
+          artifactDir: artifactK1,
+          configPath: fxK.cfgPath,
+          skipPush: false,
+          findOpenPr: () => null,
+        }),
+      /git push failed/,
+    );
+
+    assert.throws(
+      () =>
+        publishPreparedBackport({
+          repoRoot: publishCloneK,
+          artifactDir: artifactExp1,
+          configPath: fxK.cfgPath,
+          skipPush: false,
+          findOpenPr: () => ({ number: '501', headRefName: branchK, headRefOid: headH1 }),
+        }),
+      /git push failed/,
+    );
+    runGitRemote(['fetch', 'origin', `refs/heads/${branchK}:refs/remotes/origin/${branchK}`], { cwd: publishCloneK });
+    assert.equal(runGit(['rev-parse', `origin/${branchK}`], { cwd: publishCloneK }).trim(), headH2, 'Maintainer commit H2 must be preserved');
+
+    // Re-prepare against H2 and verify gh pr edit failure reporting & retry
+    const artifactExp2 = path.join(dirK, 'art-exp-2');
+    runBackportV9ToV8({
+      repoRoot: fxK.workDir,
+      configPath: fxK.cfgPath,
+      commitSha: fixShaK,
+      prepareOnly: true,
+      outputDir: artifactExp2,
+      skipPush: true,
+      skipBuildChecks: true,
+      lookupPrState: () => ({ status: 'none', prNumber: null }),
+    });
+    const expJson2 = JSON.parse(fs.readFileSync(path.join(artifactExp2, 'result.json'), 'utf8'));
+    assert.equal(expJson2.pr.expectedRemoteHeadSha, headH2);
+
+    const fakeGhBinDir = path.join(dirK, 'fake-gh-bin');
+    fs.mkdirSync(fakeGhBinDir, { recursive: true });
+    const ghLogPath = path.join(dirK, 'gh-calls.log');
+    const ghFailModePath = path.join(dirK, 'gh-fail-edit.flag');
+    fs.writeFileSync(ghFailModePath, '1');
+    const fakeGhJs = path.join(dirK, 'fake-gh.mjs');
+    fs.writeFileSync(
+      fakeGhJs,
+      [
+        'import fs from "node:fs";',
+        `const logPath = ${JSON.stringify(ghLogPath)};`,
+        `const failFlag = ${JSON.stringify(ghFailModePath)};`,
+        'const args = process.argv.slice(2);',
+        'fs.appendFileSync(logPath, args.join(" ") + "\\n");',
+        'if (args[0] === "api" && args.some((a) => String(a).includes("/pulls?"))) { console.log(JSON.stringify([[{ number: 501, head: { ref: ' +
+          JSON.stringify(branchK) +
+          ', sha: ' +
+          JSON.stringify(headH2) +
+          ' }, labels: [] }]])); process.exit(0); }',
+        'if (args[0] === "api") { console.log("{}"); process.exit(0); }',
+        'if (args[0] === "pr" && args[1] === "list") { console.log("501"); process.exit(0); }',
+        'if (args[0] === "pr" && args[1] === "edit") { if (fs.existsSync(failFlag)) { console.error("mock edit outage"); process.exit(1); } process.exit(0); }',
+        'process.exit(2);',
+      ].join('\n'),
+    );
+    fs.writeFileSync(
+      path.join(fakeGhBinDir, 'gh'),
+      `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(fakeGhJs)} "$@"\n`,
+      { mode: 0o755 },
+    );
+    const prevPathK = process.env.PATH || '';
+    process.env.PATH = `${fakeGhBinDir}${path.delimiter}${prevPathK}`;
+    try {
+      assert.throws(
+        () =>
+          publishPreparedBackport({
+            repoRoot: publishCloneK,
+            artifactDir: artifactExp2,
+            configPath: fxK.cfgPath,
+            skipPush: false,
+            ghToken: 'test-gh-token',
+            repoSlug: 'Cap-go/capacitor-updater',
+          }),
+        /Pushed backport branch .* failed to update metadata for existing PR #501/,
+      );
+
+      fs.unlinkSync(ghFailModePath);
+      const artifactExp3 = path.join(dirK, 'art-exp-3');
+      runBackportV9ToV8({
+        repoRoot: fxK.workDir,
+        configPath: fxK.cfgPath,
+        commitSha: fixShaK,
+        prepareOnly: true,
+        outputDir: artifactExp3,
+        skipPush: true,
+        skipBuildChecks: true,
+        lookupPrState: () => ({ status: 'none', prNumber: null }),
+      });
+      const retryPubK = publishPreparedBackport({
+        repoRoot: publishCloneK,
+        artifactDir: artifactExp3,
+        configPath: fxK.cfgPath,
+        skipPush: false,
+        ghToken: 'test-gh-token',
+        repoSlug: 'Cap-go/capacitor-updater',
+      });
+      assert.equal(retryPubK.status, 'created-pr');
+      assert.equal(retryPubK.createdPrs[0].prNumber, '501');
+      const ghCalls = fs.readFileSync(ghLogPath, 'utf8');
+      assert.match(ghCalls, /pr edit 501/);
+      assert.ok(!ghCalls.includes('pr create'), 'Retry after failed gh pr edit must update existing PR rather than creating another');
+    } finally {
+      process.env.PATH = prevPathK;
+    }
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
@@ -3477,16 +4391,40 @@ function selfTest() {
   console.log('backport-v9-to-v8 self-test passed');
 }
 
-function getCliFlagValue(argv, flagName) {
+export function parseCliFlag(argv, flagName) {
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === flagName) {
-      return argv[i + 1] ?? '';
+      const next = argv[i + 1];
+      const value = next !== undefined && !String(next).startsWith('--') ? String(next).trim() : '';
+      return { present: true, value };
     }
     if (argv[i].startsWith(`${flagName}=`)) {
-      return argv[i].slice(flagName.length + 1);
+      return { present: true, value: argv[i].slice(flagName.length + 1).trim() };
     }
   }
-  return '';
+  return { present: false, value: '' };
+}
+
+export function parseCliArgs(argv) {
+  const publishFlag = parseCliFlag(argv, '--publish-artifact');
+  if (publishFlag.present) {
+    if (!publishFlag.value) {
+      throw new Error('--publish-artifact requires a directory path');
+    }
+    return { mode: 'publish-artifact', artifactDir: publishFlag.value };
+  }
+  if (argv.includes('--self-test')) {
+    return { mode: 'self-test' };
+  }
+  const prepareOnly = argv.includes('--prepare-only');
+  const outputFlag = parseCliFlag(argv, '--output-dir');
+  if (outputFlag.present && !outputFlag.value) {
+    throw new Error('--output-dir requires a directory path');
+  }
+  if (prepareOnly && !outputFlag.value) {
+    throw new Error('--prepare-only requires --output-dir <dir>');
+  }
+  return { mode: 'run', prepareOnly, outputDir: outputFlag.value };
 }
 
 function isEntrypoint(metaUrl, argv1) {
@@ -3506,17 +4444,14 @@ function isEntrypoint(metaUrl, argv1) {
 
 const isDirectRun = isEntrypoint(import.meta.url, process.argv[1]);
 if (isDirectRun) {
-  const argv = process.argv.slice(2);
-  if (argv.includes('--self-test')) {
+  const parsedArgs = parseCliArgs(process.argv.slice(2));
+  if (parsedArgs.mode === 'publish-artifact') {
+    publishPreparedBackport({ artifactDir: parsedArgs.artifactDir });
+    process.exit(0);
+  }
+  if (parsedArgs.mode === 'self-test') {
     selfTest();
     process.exit(0);
   }
-  const publishArtifactDir = getCliFlagValue(argv, '--publish-artifact');
-  if (publishArtifactDir) {
-    publishPreparedBackport({ artifactDir: publishArtifactDir });
-    process.exit(0);
-  }
-  const prepareOnly = argv.includes('--prepare-only');
-  const outputDir = getCliFlagValue(argv, '--output-dir');
-  runBackportV9ToV8({ prepareOnly, outputDir });
+  runBackportV9ToV8({ prepareOnly: parsedArgs.prepareOnly, outputDir: parsedArgs.outputDir });
 }
