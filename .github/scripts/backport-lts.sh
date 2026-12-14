@@ -118,7 +118,7 @@ else
   # the branch changed them, so take them from sourceBranch before the restore (which leaves example-app alone).
   git checkout "$SOURCE_REF" -- example-app/android/variables.gradle
   SOURCE_EXAMPLE_AGP="$(git show "${SOURCE_REF}:example-app/android/build.gradle" | sed -n "s/.*classpath 'com\.android\.tools\.build:gradle:\([^']*\)'.*/\1/p" | head -1)"
-  if [ -n "$SOURCE_EXAMPLE_AGP" ]; then
+  if [[ -n "$SOURCE_EXAMPLE_AGP" ]]; then
     sed -i.bak "s/classpath 'com\.android\.tools\.build:gradle:[^']*'/classpath 'com.android.tools.build:gradle:${SOURCE_EXAMPLE_AGP}'/" example-app/android/build.gradle
     rm -f example-app/android/build.gradle.bak
   fi

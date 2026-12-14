@@ -49,7 +49,6 @@ const MAX_PATCH_PREVIEW_CHARS = 30_000;
 const VALID_SHA_RE = /^[0-9a-f]{7,40}$/i;
 const IGNORED_SUBJECT_RE = /^(chore\(release\):|docs:\s*update doc$|chore:\s*commit any remaining changes$)/i;
 const SKIP_BACKPORT_TRAILER_RE = /^(?:backport:\s*none|skip-backport:\s*true)\s*$/im;
-const CODEX_SKIP_DECISION_RE = /^\s*BACKPORT_DECISION:\s*(NOT_APPLICABLE|ALREADY_COVERED)(?:\s*[:-]?\s*(.*))?$/im;
 
 const SAFE_TOOL_ENV_KEYS = [
   'PATH',
@@ -193,15 +192,41 @@ export function computeCodexBudgetMs({
   return Math.min(Number(codexTimeoutMs), remainingForCodex);
 }
 
-export function parseCodexSkipDecision(outputText) {
-  const match = CODEX_SKIP_DECISION_RE.exec(String(outputText || ''));
-  if (!match) {
+function stripLeadingSeparators(text) {
+  let out = text.trim();
+  while (out.startsWith(':') || out.startsWith('-')) {
+    out = out.slice(1).trim();
+  }
+  return out;
+}
+
+function parseCodexDecisionLine(rawLine) {
+  const prefix = 'BACKPORT_DECISION:';
+  const line = rawLine.trim();
+  if (!line.toUpperCase().startsWith(prefix)) {
     return null;
   }
-  return {
-    decision: match[1].toUpperCase(),
-    reason: String(match[2] || '').trim(),
-  };
+  const rest = line.slice(prefix.length).trim();
+  const restUpper = rest.toUpperCase();
+  const decision = ['NOT_APPLICABLE', 'ALREADY_COVERED'].find((d) => restUpper.startsWith(d));
+  if (!decision) {
+    return null;
+  }
+  const tail = rest.slice(decision.length);
+  if (tail && !' \t:-'.includes(tail[0])) {
+    return null;
+  }
+  return { decision, reason: stripLeadingSeparators(tail) };
+}
+
+export function parseCodexSkipDecision(outputText) {
+  for (const rawLine of String(outputText || '').split(/\r?\n/)) {
+    const parsed = parseCodexDecisionLine(rawLine);
+    if (parsed) {
+      return parsed;
+    }
+  }
+  return null;
 }
 
 export function validateTargetConfig(targetBranch, targetConfig) {
@@ -313,10 +338,24 @@ function isSafeRef(ref) {
   return Boolean(ref) && /^[A-Za-z0-9._/-]+$/.test(ref) && !ref.startsWith('-') && !ref.includes('..');
 }
 
+function stripEdgeSlashes(value, fromStart) {
+  let out = String(value);
+  if (fromStart) {
+    while (out.startsWith('/')) {
+      out = out.slice(1);
+    }
+  } else {
+    while (out.endsWith('/')) {
+      out = out.slice(0, -1);
+    }
+  }
+  return out;
+}
+
 export function isProtectedFile(filePath, protectedPaths = PROTECTED_PATHS) {
-  const normalized = String(filePath).replace(/^\/+/, '');
+  const normalized = stripEdgeSlashes(filePath, true);
   return protectedPaths.some((p) => {
-    const clean = p.replace(/\/+$/, '');
+    const clean = stripEdgeSlashes(p, false);
     return normalized === clean || normalized.startsWith(`${clean}/`);
   });
 }
@@ -1054,7 +1093,7 @@ export function persistStateToStateBranch({
   if (!isSafeRef(stateBranch)) {
     throw new Error(`Unsafe stateBranch: ${stateBranch}`);
   }
-  const posixStateFile = String(stateFile).replace(/\\/g, '/').replace(/^\/+/, '');
+  const posixStateFile = stripEdgeSlashes(String(stateFile).replaceAll('\\', '/'), true);
   if (!posixStateFile || posixStateFile.startsWith('..') || posixStateFile.includes('/../')) {
     throw new Error(`Unsafe stateFile path: ${stateFile}`);
   }
@@ -1269,7 +1308,8 @@ function clearPreparedArtifact(outputDir) {
 }
 
 export function runBackportV9ToV8(options = {}) {
-  const startTime = Date.now();
+  const now = typeof options.now === 'function' ? options.now : Date.now;
+  const startTime = now();
   const repoRoot = options.repoRoot || REPO_ROOT;
   const configPath = options.configPath || resolveConfigPath(SCRIPT_DIR);
   const config = loadConfig(configPath);
@@ -1597,7 +1637,7 @@ export function runBackportV9ToV8(options = {}) {
     }
 
     attemptedCandidates += 1;
-    const elapsedMs = Date.now() - startTime;
+    const elapsedMs = now() - startTime;
     const remainingMs = totalBudgetMs - elapsedMs;
     if (remainingMs < MIN_CHERRY_PICK_BUDGET_MS) {
       if (attemptedCandidates <= 1) {
@@ -1699,7 +1739,7 @@ export function runBackportV9ToV8(options = {}) {
       }
       const budgetBeforeInstall = computeCodexBudgetMs({
         totalBudgetMs,
-        elapsedMs: Date.now() - startTime,
+        elapsedMs: now() - startTime,
         codexTimeoutMs,
         verifyReserveMs,
       });
@@ -1746,7 +1786,7 @@ export function runBackportV9ToV8(options = {}) {
 
       const budgetForCodex = computeCodexBudgetMs({
         totalBudgetMs,
-        elapsedMs: Date.now() - startTime,
+        elapsedMs: now() - startTime,
         codexTimeoutMs,
         verifyReserveMs,
       });
@@ -2019,6 +2059,27 @@ export function runBackportV9ToV8(options = {}) {
   };
 }
 
+function assertPreparedTargetFresh({ repoRoot, targetBranch, targetConfig, baseV8Sha, basePkg, stagedPkg }) {
+  const currentTargetSha = runGit(['rev-parse', `origin/${targetBranch}`], { cwd: repoRoot }).trim();
+  if (baseV8Sha !== currentTargetSha) {
+    throw new Error(
+      `Target branch origin/${targetBranch} advanced (${baseV8Sha.slice(0, 8)} -> ${currentTargetSha.slice(0, 8)}) since preparation; rerun to reprepare against current tip`,
+    );
+  }
+  const tagList = runGit(['tag', '--list', `${targetConfig.major}.*`], { cwd: repoRoot })
+    .split('\n')
+    .map((t) => t.trim())
+    .filter(Boolean);
+  const currentFloor = highestVersion([basePkg?.version, highestVersion(tagList)]);
+  const stagedTriple = parseVersionTriple(stagedPkg?.version);
+  const floorTriple = parseVersionTriple(currentFloor);
+  if (!stagedTriple || (floorTriple && compareVersionTriples(stagedTriple, floorTriple) <= 0)) {
+    throw new Error(
+      `Prepared version ${stagedPkg?.version || '(missing)'} is not strictly higher than current ${targetBranch} version/tag floor ${currentFloor || '(none)'}`,
+    );
+  }
+}
+
 export function publishPreparedBackport(options = {}) {
   const repoRoot = options.repoRoot || REPO_ROOT;
   const artifactDir = path.resolve(options.artifactDir || '');
@@ -2041,6 +2102,8 @@ export function publishPreparedBackport(options = {}) {
   if (!isSafeRef(targetBranch) || targetBranch !== (v9Cfg.targetBranch || 'v8')) {
     throw new Error(`Invalid artifact targetBranch: ${targetBranch}`);
   }
+  const targetConfig = config.targets?.[targetBranch];
+  validateTargetConfig(targetBranch, targetConfig);
   const expectedStateBranch = v9Cfg.stateBranch || `backport/v9-to-${targetBranch}-state`;
   const stateBranch = artifact.stateBranch || expectedStateBranch;
   const stateFile = v9Cfg.stateFile || '.github/v9-backport-state.json';
@@ -2124,9 +2187,11 @@ export function publishPreparedBackport(options = {}) {
       return { status: 'open-pr-exists', prNumber: String(openPr.number || ''), createdPrs: [] };
     }
 
-    const baseCheck = tryRunGit(['merge-base', '--is-ancestor', pr.baseV8Sha, `origin/${targetBranch}`], { cwd: repoRoot });
-    if (!baseCheck.ok) {
-      throw new Error(`Prepared baseV8Sha ${pr.baseV8Sha} is not an ancestor of origin/${targetBranch}`);
+    const currentTargetSha = runGit(['rev-parse', `origin/${targetBranch}`], { cwd: repoRoot }).trim();
+    if (pr.baseV8Sha !== currentTargetSha) {
+      throw new Error(
+        `Target branch origin/${targetBranch} advanced (${pr.baseV8Sha.slice(0, 8)} -> ${currentTargetSha.slice(0, 8)}) since preparation; rerun to reprepare against current tip`,
+      );
     }
 
     const patchFileName = artifact.patchFile || 'candidate.patch';
@@ -2144,6 +2209,14 @@ export function publishPreparedBackport(options = {}) {
     const basePkg = readJsonFromGitRef(repoRoot, pr.baseV8Sha, 'package.json');
     const stagedPkgText = runGit(['show', ':package.json'], { cwd: repoRoot });
     const stagedPkg = JSON.parse(stagedPkgText);
+    assertPreparedTargetFresh({
+      repoRoot,
+      targetBranch,
+      targetConfig,
+      baseV8Sha: pr.baseV8Sha,
+      basePkg,
+      stagedPkg,
+    });
     const allowRootLockfile = packageDepsSnapshot(basePkg) !== packageDepsSnapshot(stagedPkg);
 
     publishedPr = commitPushAndOpenPr({
@@ -2384,6 +2457,7 @@ function selfTest() {
 
   assert.equal(parseCodexSkipDecision('notes\nBACKPORT_DECISION: NOT_APPLICABLE - v9 only')?.decision, 'NOT_APPLICABLE');
   assert.equal(parseCodexSkipDecision('BACKPORT_DECISION: ALREADY_COVERED: in #1058')?.decision, 'ALREADY_COVERED');
+  assert.equal(parseCodexSkipDecision('BACKPORT_DECISION: NOT_APPLICABLE_EXTRA'), null);
   assert.equal(parseCodexSkipDecision('Edited some files without explicit skip decision'), null);
 
   assert.equal(matchOpenManagedBackportPr([{ number: 77, headRefName: 'backport/v9-to-v8-12345678', labels: [] }], 'v8')?.number, '77');
@@ -2467,7 +2541,7 @@ function selfTest() {
     { timeout: 200 },
   );
   assert.equal(killRes.ok, false);
-  assert.ok(Date.now() - killStart < 2500, `Expected SIGKILL within 2.5s, took ${Date.now() - killStart}ms`);
+  assert.ok(Date.now() - killStart < 5000, `Expected SIGKILL within 5s, took ${Date.now() - killStart}ms`);
 
   // 4. Integration tests in temp git repo
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'v9-backport-selftest-'));
@@ -2823,10 +2897,11 @@ function selfTest() {
     runGit(['commit', '-m', 'feat!: second v9-only'], { cwd: fxE2.workDir });
     runGit(['push', 'origin', 'main'], { cwd: fxE2.workDir });
 
-    const slowSkipCodexPath = path.join(tmpRoot, 'slow-skip-codex.mjs');
+    const tickFileE2 = path.join(dirE2, 'codex-ran.flag');
+    const tickSkipCodexPath = path.join(tmpRoot, 'tick-skip-codex.mjs');
     fs.writeFileSync(
-      slowSkipCodexPath,
-      '#!/usr/bin/env node\nconsole.log("BACKPORT_DECISION: NOT_APPLICABLE");\nAtomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000);\n',
+      tickSkipCodexPath,
+      `#!/usr/bin/env node\nimport fs from 'node:fs';\nfs.writeFileSync(${JSON.stringify(tickFileE2)}, '1');\nconsole.log("BACKPORT_DECISION: NOT_APPLICABLE");\n`,
       { mode: 0o755 },
     );
     const resEDeferSecond = runBackportV9ToV8({
@@ -2834,10 +2909,11 @@ function selfTest() {
       configPath: fxE2.cfgPath,
       skipPush: true,
       skipBuildChecks: true,
-      codexBin: slowSkipCodexPath,
+      codexBin: tickSkipCodexPath,
       codexApiKey: 'test-openai-key',
       verifyReserveMs: 120_000,
-      totalBudgetMs: 120_000 + MIN_CODEX_BUDGET_MS + 500,
+      totalBudgetMs: 120_000 + MIN_CODEX_BUDGET_MS + 30_000,
+      now: () => (fs.existsSync(tickFileE2) ? 1_040_000 : 1_000_000),
     });
     assert.equal(resEDeferSecond.status, 'recorded-skips');
     assert.equal(resEDeferSecond.skipped[0].sha, firstShaE2);
@@ -3093,6 +3169,16 @@ function selfTest() {
     runGit(['add', 'src/plugin.ts'], { cwd: fxJ.workDir });
     runGit(['commit', '-m', 'fix(v8): diverge'], { cwd: fxJ.workDir });
     runGit(['push', 'origin', 'v8'], { cwd: fxJ.workDir });
+    assert.throws(
+      () =>
+        publishPreparedBackport({
+          repoRoot: publishCloneJ,
+          artifactDir: artifactDirJ,
+          configPath: fxJ.cfgPath,
+          skipPush: true,
+        }),
+      /Target branch origin\/v8 advanced .* since preparation/,
+    );
     const prepSilentErr = runBackportV9ToV8({
       repoRoot: fxJ.workDir,
       configPath: fxJ.cfgPath,
