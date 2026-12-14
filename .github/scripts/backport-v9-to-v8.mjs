@@ -469,7 +469,9 @@ export function classifyCommitForSkip({
   const recorded = state?.entries?.[sha];
   if (recorded) {
     const recordedStatus = recorded.status || 'done';
-    const retryable = explicitCommit && (recordedStatus === 'skipped' || recordedStatus === 'rejected');
+    const retryable =
+      recordedStatus === 'deferred' ||
+      (explicitCommit && (recordedStatus === 'skipped' || recordedStatus === 'rejected'));
     if (!retryable) {
       return { skip: true, reason: `already-recorded:${recordedStatus}` };
     }
@@ -1529,6 +1531,7 @@ export function runBackportV9ToV8(options = {}) {
   let preparedFatalError = null;
   const createdPrs = [];
   const skipped = [];
+  const deferred = [];
   const dryRunNeedsCodex = [];
 
   const flushStateIfNeeded = ({ strict = true } = {}) => {
@@ -1576,6 +1579,10 @@ export function runBackportV9ToV8(options = {}) {
   };
 
   const handleBudgetShortfall = ({ sha, subject, reason, logLine, issueDetail }) => {
+    if (dryRun) {
+      console.log(`[dry-run] ${logLine || `Would defer ${sha.slice(0, 8)} (${reason})`}`);
+      return 'deferred';
+    }
     const count = bumpBudgetDeferInState(state, sha, subject, reason);
     stateChanged = true;
     if (count >= maxBudgetDefers) {
@@ -1590,6 +1597,7 @@ export function runBackportV9ToV8(options = {}) {
       return 'escalated';
     }
     flushStateIfNeeded({ strict: true });
+    deferred.push({ sha, reason, count });
     console.log(
       logLine ||
         `Deferred ${sha.slice(0, 8)} (${reason}; ${count}/${maxBudgetDefers} budget defers): ${subject}`,
@@ -1598,7 +1606,7 @@ export function runBackportV9ToV8(options = {}) {
   };
 
   for (const sha of candidates) {
-    if (!resolvedExplicitSha && state.entries[sha]) {
+    if (!resolvedExplicitSha && state.entries[sha] && state.entries[sha].status !== 'deferred') {
       continue;
     }
 
@@ -1622,7 +1630,7 @@ export function runBackportV9ToV8(options = {}) {
       console.log(`Skipping ${sha.slice(0, 8)} (${skipDecision.reason}): ${subject}`);
       const isInV8 = skipDecision.reason === 'already-in-v8';
       const existing = state.entries[sha];
-      if (!existing || (isInV8 && existing.status !== 'backported')) {
+      if (!existing || existing.status === 'deferred' || (isInV8 && existing.status !== 'backported')) {
         state.entries[sha] = {
           status: isInV8 ? 'backported' : 'skipped',
           method: isInV8 ? 'git' : 'skip',
@@ -2081,6 +2089,8 @@ export function runBackportV9ToV8(options = {}) {
     status = 'dry-run-needs-codex';
   } else if (skipped.length > 0 || persistedEndState) {
     status = 'recorded-skips';
+  } else if (deferred.length > 0) {
+    status = 'deferred';
   }
 
   return {
@@ -2421,6 +2431,7 @@ function selfTest() {
       abcdef1234567: { status: 'backported' },
       skip111222333: { status: 'skipped', reason: 'codex-not-applicable' },
       rej4445556667: { status: 'rejected', reason: 'pr-closed-unmerged' },
+      def7778889990: { status: 'deferred', reason: 'codex-budget-before-install', budgetDeferCount: 1 },
     },
   };
   const sampleBackported = new Set(['111122223333']);
@@ -2438,6 +2449,14 @@ function selfTest() {
   );
   assert.equal(
     classifyCommitForSkip({ sha: 'rej4445556667', subject: 'fix: retryable reject', changedFiles: ['src/web.ts'], state: sampleState, backportedShas: sampleBackported, explicitCommit: true }).skip,
+    false,
+  );
+  assert.equal(
+    classifyCommitForSkip({ sha: 'def7778889990', subject: 'fix: deferred', changedFiles: ['src/web.ts'], state: sampleState, backportedShas: sampleBackported, explicitCommit: false }).skip,
+    false,
+  );
+  assert.equal(
+    classifyCommitForSkip({ sha: 'def7778889990', subject: 'fix: deferred', changedFiles: ['src/web.ts'], state: sampleState, backportedShas: sampleBackported, explicitCommit: true }).skip,
     false,
   );
   assert.equal(
@@ -2916,7 +2935,27 @@ function selfTest() {
     assert.equal(bumpBudgetDeferInState({ entries: {} }, swiftShaE, 'subject', 'test'), 1);
     assert.equal(bumpBudgetDeferInState({ entries: { [swiftShaE]: { budgetDeferCount: 1 } } }, swiftShaE, 'subject', 'test'), 2);
 
-    // First budget shortfall on swiftShaE with maxBudgetDefers=1 must escalate (throw)
+    // Multi-run defer -> retry -> escalate lifecycle with maxBudgetDefers=2
+    const resEDefer1 = runBackportV9ToV8({
+      repoRoot: fxE.workDir,
+      configPath: fxE.cfgPath,
+      skipPush: true,
+      skipBuildChecks: true,
+      totalBudgetMs: 150_000,
+      verifyReserveMs: 120_000,
+      maxBudgetDefers: 2,
+      lookupPrState: (branch) =>
+        branch.endsWith(conflictShaE.slice(0, 8))
+          ? { status: 'closed-unmerged', prNumber: '999' }
+          : { status: 'none', prNumber: null },
+    });
+    assert.equal(resEDefer1.status, 'recorded-skips');
+    const savedStateE = readJsonFromGitRef(fxE.workDir, 'backport/v9-to-v8-state', '.github/v9-backport-state.json');
+    assert.equal(savedStateE.entries[conflictShaE].status, 'rejected');
+    assert.equal(savedStateE.entries[swiftShaE].status, 'deferred');
+    assert.equal(savedStateE.entries[swiftShaE].budgetDeferCount, 1);
+
+    // Second run must retry deferred swiftShaE (not skip it), bump count to 2, and escalate
     assert.throws(
       () =>
         runBackportV9ToV8({
@@ -2926,18 +2965,13 @@ function selfTest() {
           skipBuildChecks: true,
           totalBudgetMs: 150_000,
           verifyReserveMs: 120_000,
-          maxBudgetDefers: 1,
-          lookupPrState: (branch) =>
-            branch.endsWith(conflictShaE.slice(0, 8))
-              ? { status: 'closed-unmerged', prNumber: '999' }
-              : { status: 'none', prNumber: null },
+          maxBudgetDefers: 2,
         }),
-      /Budget defer limit \(1\) exceeded/,
+      /Budget defer limit \(2\) exceeded/,
     );
-    const savedStateE = readJsonFromGitRef(fxE.workDir, 'backport/v9-to-v8-state', '.github/v9-backport-state.json');
-    assert.equal(savedStateE.entries[conflictShaE].status, 'rejected');
-    assert.equal(savedStateE.entries[swiftShaE].status, 'deferred');
-    assert.equal(savedStateE.entries[swiftShaE].budgetDeferCount, 1);
+    const savedStateE2 = readJsonFromGitRef(fxE.workDir, 'backport/v9-to-v8-state', '.github/v9-backport-state.json');
+    assert.equal(savedStateE2.entries[swiftShaE].status, 'deferred');
+    assert.equal(savedStateE2.entries[swiftShaE].budgetDeferCount, 2);
 
     // Second attempted candidate running out of budget after first candidate succeeded/skipped must defer cleanly (exit 0)
     const dirE2 = path.join(tmpRoot, 'case-e2');
