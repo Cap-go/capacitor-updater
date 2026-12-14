@@ -4583,6 +4583,8 @@ function selfTest() {
     assert.equal(prepResL.status, 'prepared-skips');
     const publishCloneL = path.join(dirL, 'publish-clone');
     runGit(['clone', fxL.remoteDir, publishCloneL]);
+    runGit(['config', 'user.name', 'Publish Bot'], { cwd: publishCloneL });
+    runGit(['config', 'user.email', 'publish@example.invalid'], { cwd: publishCloneL });
     const pubResL = publishPreparedBackport({
       repoRoot: publishCloneL,
       artifactDir: artifactDirL,
