@@ -247,14 +247,37 @@ try {
   assert.equal(backportConfig.v9Backport.sourceBranch, 'main');
   assert.equal(backportConfig.v9Backport.targetBranch, 'v8');
   assert.ok(backportConfig.v9Backport.codexTimeoutMs <= 600000, 'codexTimeoutMs must stay within 10m');
+  assert.equal(backportConfig.v9Backport.stateBranch, 'backport/v9-backport-state');
+  assert.ok(Array.isArray(backportConfig.v9Backport.skipCommits) && backportConfig.v9Backport.skipCommits.length > 0);
 
   assert.equal(backportWorkflow.concurrency?.['cancel-in-progress'], false);
+  assert.equal(backportWorkflow.on.workflow_dispatch?.inputs?.force_retry?.type, 'boolean');
   assert.deepEqual(backportWorkflow.on.workflow_run?.workflows, ['Bump version']);
   assert.deepEqual(backportWorkflow.on.workflow_run?.branches, ['v8']);
   for (const [jobName, job] of Object.entries(backportWorkflow.jobs)) {
     assert.ok(job['timeout-minutes'] > 0 && job['timeout-minutes'] <= 10, `${jobName} must cap timeout-minutes <= 10`);
   }
   assert.ok(!v9Script.includes('--full-auto'), 'backport-v9-to-v8.mjs must not pass unsupported --full-auto to Codex');
+  assert.ok(v9Script.includes('CODEX_API_KEY: apiKey'), 'Codex must receive CODEX_API_KEY for authentication');
+  assert.ok(v9Script.includes('VERIFICATION_RESERVE_MS'), 'Codex budget must reserve time for post-Codex verification');
+  assert.match(v9Script, /resolveBackportModel\(/, 'Backport model must fall through empty BACKPORT_MODEL');
+  assert.ok(v9Script.includes('persistStateToStateBranch'), 'v9 backport state must not be pushed directly to v8');
+
+  const backportLtsScript = readFileSync(new URL('.github/scripts/backport-lts.sh', root), 'utf8');
+  const mergeConflictDryRun = backportLtsScript.slice(
+    backportLtsScript.indexOf('Unable to complete merge'),
+    backportLtsScript.indexOf('ensure_sync_labels', backportLtsScript.indexOf('Unable to complete merge')),
+  );
+  assert.ok(mergeConflictDryRun.includes('DRY_RUN'), 'merge conflict path must skip GitHub writes when DRY_RUN=true');
+  assert.ok(backportLtsScript.includes('new commits on v8 only update'), 'cascade must ignore v8-only state file commits');
+
+  const v9Checkout = backportWorkflow.jobs['backport-v9-to-v8'].steps.find((step) => step.name === 'Checkout');
+  assert.equal(v9Checkout.with['persist-credentials'], false);
+  const v9BackportStep = backportWorkflow.jobs['backport-v9-to-v8'].steps.find(
+    (step) => step.name === 'Backport post-v9 main commits onto v8',
+  );
+  assert.equal(v9BackportStep.env.CODEX_API_KEY, '${{ secrets.OPENAI_API_TOKEN }}');
+  assert.equal(v9BackportStep.env.FORCE_RETRY, '${{ inputs.force_retry || false }}');
 
   console.log(
     'Release regressions passed: exact/idempotent LTS tags, tag/package mismatches, npm dist-tag routing (latest, next, beta, lts-vN), refused tags, native metadata, AI changelog fallback, LTS backport pipeline config, and GitHub release flags.',

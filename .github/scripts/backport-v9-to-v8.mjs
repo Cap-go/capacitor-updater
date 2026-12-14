@@ -30,7 +30,10 @@ const REPO_ROOT = path.resolve(SCRIPT_DIR, '..', '..');
 
 const TOTAL_BUDGET_MS = 480_000;
 const MIN_CODEX_BUDGET_MS = 90_000;
+const VERIFICATION_RESERVE_MS = 120_000;
+const VERIFY_CMD_TIMEOUT_MS = 60_000;
 const MAX_PATCH_PREVIEW_CHARS = 30_000;
+const BACKPORT_SKIP_V8_TRAILER_RE = /^Backport-Skip-v8:\s*yes\s*$/im;
 const VALID_SHA_RE = /^[0-9a-f]{7,40}$/i;
 const IGNORED_SUBJECT_RE = /^(chore\(release\):|docs:\s*update doc$|chore:\s*commit any remaining changes$)/i;
 
@@ -149,6 +152,38 @@ export function extractBackportedShas(logText) {
   return shas;
 }
 
+export function buildMinimalChildEnv(extra = {}) {
+  return {
+    PATH: process.env.PATH || '',
+    HOME: process.env.HOME || '',
+    USER: process.env.USER || '',
+    LANG: process.env.LANG || 'C.UTF-8',
+    ...extra,
+  };
+}
+
+export function resolveBackportModel(options = {}, env = process.env, v9Cfg = {}) {
+  const chosen = (options.model || env.BACKPORT_MODEL || v9Cfg.model || 'gpt-5.4').trim();
+  return chosen || 'gpt-5.4';
+}
+
+function isCommitListedInSkipList(sha, skipCommits = []) {
+  const lower = String(sha || '').toLowerCase();
+  if (!lower) {
+    return false;
+  }
+  for (const entry of skipCommits) {
+    const needle = String(entry || '').toLowerCase();
+    if (!needle) {
+      continue;
+    }
+    if (lower === needle || lower.startsWith(needle) || needle.startsWith(lower)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function isShaInSet(sha, shaSet) {
   const lower = String(sha || '').toLowerCase();
   if (!lower) {
@@ -168,13 +203,31 @@ function isShaInSet(sha, shaSet) {
 export function classifyCommitForSkip({
   sha,
   subject,
+  fullMessage,
   changedFiles,
   state,
   backportedShas,
   protectedPaths = PROTECTED_PATHS,
+  skipCommits = [],
+  forceRetry = false,
+  explicitCommit = false,
 }) {
+  if (fullMessage && BACKPORT_SKIP_V8_TRAILER_RE.test(fullMessage)) {
+    return { skip: true, reason: 'backport-skip-trailer' };
+  }
+  if (isCommitListedInSkipList(sha, skipCommits)) {
+    return { skip: true, reason: 'configured-skip-commit' };
+  }
   if (state?.entries?.[sha]) {
-    return { skip: true, reason: `already-recorded:${state.entries[sha].status || 'done'}` };
+    const recorded = state.entries[sha];
+    if (recorded.status === 'rejected') {
+      return { skip: true, reason: 'rejected-by-maintainer' };
+    }
+    if (forceRetry && explicitCommit && recorded.status === 'skipped') {
+      // Explicit COMMIT_SHA + force_retry overrides a prior skip record.
+    } else {
+      return { skip: true, reason: `already-recorded:${recorded.status || 'done'}` };
+    }
   }
   if (isShaInSet(sha, backportedShas)) {
     return { skip: true, reason: 'already-in-v8' };
@@ -344,6 +397,22 @@ function createOrUpdateIssue(repo, title, body, searchTitle, env) {
   return created.ok ? created.stdout.trim() : null;
 }
 
+function ensureBunInstall(repoRoot, childEnv) {
+  const hasNodeModules = fs.existsSync(path.join(repoRoot, 'node_modules'));
+  if (hasNodeModules) {
+    return { ok: true };
+  }
+  let installRes = tryRun('bun', ['install', '--frozen-lockfile'], {
+    cwd: repoRoot,
+    env: childEnv,
+    timeout: VERIFY_CMD_TIMEOUT_MS,
+  });
+  if (!installRes.ok) {
+    installRes = tryRun('bun', ['install'], { cwd: repoRoot, env: childEnv, timeout: VERIFY_CMD_TIMEOUT_MS });
+  }
+  return installRes;
+}
+
 function verifyCandidateBuildAndWiring({
   repoRoot,
   baseRef,
@@ -352,6 +421,7 @@ function verifyCandidateBuildAndWiring({
   nextBaseVersion,
   protectedPaths,
   skipBuildChecks,
+  childEnv = buildMinimalChildEnv(),
 }) {
   restoreProtectedPaths(repoRoot, baseRef, protectedPaths);
   const dirtyCheck = run('git', ['status', '--porcelain'], { cwd: repoRoot }).trim();
@@ -380,9 +450,17 @@ function verifyCandidateBuildAndWiring({
     if (depsChanged || !hasNodeModules) {
       let installRes = depsChanged
         ? { ok: false }
-        : tryRun('bun', ['install', '--frozen-lockfile'], { cwd: repoRoot });
+        : tryRun('bun', ['install', '--frozen-lockfile'], {
+            cwd: repoRoot,
+            env: childEnv,
+            timeout: VERIFY_CMD_TIMEOUT_MS,
+          });
       if (!installRes.ok) {
-        installRes = tryRun('bun', ['install'], { cwd: repoRoot });
+        installRes = tryRun('bun', ['install'], {
+          cwd: repoRoot,
+          env: childEnv,
+          timeout: VERIFY_CMD_TIMEOUT_MS,
+        });
       }
       if (!installRes.ok) {
         return {
@@ -395,7 +473,11 @@ function verifyCandidateBuildAndWiring({
       }
     }
 
-    const buildRes = tryRun('bun', ['run', 'build'], { cwd: repoRoot });
+    const buildRes = tryRun('bun', ['run', 'build'], {
+      cwd: repoRoot,
+      env: childEnv,
+      timeout: VERIFY_CMD_TIMEOUT_MS,
+    });
     if (!buildRes.ok) {
       return {
         ok: false,
@@ -406,7 +488,11 @@ function verifyCandidateBuildAndWiring({
       };
     }
 
-    const wiringRes = tryRun('bun', ['run', 'check:wiring'], { cwd: repoRoot });
+    const wiringRes = tryRun('bun', ['run', 'check:wiring'], {
+      cwd: repoRoot,
+      env: childEnv,
+      timeout: VERIFY_CMD_TIMEOUT_MS,
+    });
     if (!wiringRes.ok) {
       return {
         ok: false,
@@ -417,8 +503,16 @@ function verifyCandidateBuildAndWiring({
       };
     }
 
-    tryRun('bun', ['run', 'prettier', '--', '--write'], { cwd: repoRoot });
-    const eslintRes = tryRun('bun', ['run', 'eslint'], { cwd: repoRoot });
+    tryRun('bun', ['run', 'prettier', '--', '--write'], {
+      cwd: repoRoot,
+      env: childEnv,
+      timeout: VERIFY_CMD_TIMEOUT_MS,
+    });
+    const eslintRes = tryRun('bun', ['run', 'eslint'], {
+      cwd: repoRoot,
+      env: childEnv,
+      timeout: VERIFY_CMD_TIMEOUT_MS,
+    });
     if (!eslintRes.ok) {
       return {
         ok: false,
@@ -428,7 +522,11 @@ function verifyCandidateBuildAndWiring({
         versionInfo,
       };
     }
-    const prettierRes = tryRun('bun', ['run', 'prettier', '--', '--check'], { cwd: repoRoot });
+    const prettierRes = tryRun('bun', ['run', 'prettier', '--', '--check'], {
+      cwd: repoRoot,
+      env: childEnv,
+      timeout: VERIFY_CMD_TIMEOUT_MS,
+    });
     if (!prettierRes.ok) {
       return {
         ok: false,
@@ -481,11 +579,12 @@ function runCodexAdaptation({ repoRoot, model, prompt, timeoutMs, codexBin, open
     } catch {
       // Ignore chmod failures on filesystems that do not support POSIX modes.
     }
+    const apiKey = openAiKey ?? process.env.CODEX_API_KEY ?? process.env.OPENAI_API_KEY ?? '';
     const codexEnv = {
       PATH: process.env.PATH || '',
       HOME: process.env.HOME || '',
       TMPDIR: codexTmpDir,
-      OPENAI_API_KEY: openAiKey ?? process.env.OPENAI_API_KEY ?? '',
+      CODEX_API_KEY: apiKey,
     };
     const cmd = codexBin || 'bunx';
     const args = codexBin
@@ -536,14 +635,19 @@ function createBackportPrBody({ sha, subject, method, versionInfo, v8Branch, mod
   ].join('\n');
 }
 
-function persistSkippedStateToTargetBranch({
+function persistStateToStateBranch({
   repoRoot,
   targetBranch,
+  stateBranch,
   stateFile,
   state,
   remote = 'origin',
 }) {
-  run('git', ['checkout', '-B', `backport/v9-state-${targetBranch}`, `${remote}/${targetBranch}`], { cwd: repoRoot });
+  const stateRemoteRef = `${remote}/${stateBranch}`;
+  const bootstrapRef = tryRun('git', ['rev-parse', '--verify', stateRemoteRef], { cwd: repoRoot }).ok
+    ? stateRemoteRef
+    : `${remote}/${targetBranch}`;
+  run('git', ['checkout', '-B', stateBranch, bootstrapRef], { cwd: repoRoot });
   writeStateFile(repoRoot, stateFile, state);
   run('git', ['add', stateFile], { cwd: repoRoot });
   const staged = run('git', ['diff', '--cached', '--name-only'], { cwd: repoRoot }).trim();
@@ -553,13 +657,49 @@ function persistSkippedStateToTargetBranch({
   run('git', ['commit', '-m', `chore(ci): record reviewed main commits for ${targetBranch} backport [skip ci]`], {
     cwd: repoRoot,
   });
-  const pushRes = tryRun('git', ['push', remote, `HEAD:${targetBranch}`], { cwd: repoRoot });
+  const pushRes = tryRun('git', ['push', remote, `HEAD:${stateBranch}`], { cwd: repoRoot });
   if (!pushRes.ok) {
-    console.warn(`Warning: could not push state update to ${remote}/${targetBranch}: ${pushRes.stderr}`);
+    console.warn(`Warning: could not push state update to ${remote}/${stateBranch}: ${pushRes.stderr}`);
     return false;
   }
-  console.log(`Recorded skipped commits in ${stateFile} on ${targetBranch}.`);
+  console.log(`Recorded skipped commits in ${stateFile} on ${stateBranch}.`);
   return true;
+}
+
+function persistSkippedStateToTargetBranch(opts) {
+  return persistStateToStateBranch(opts);
+}
+
+function isClosedUnmergedBackportPr(repoSlug, targetBranch, branchName, ghEnv) {
+  const listed = tryRun(
+    'gh',
+    [
+      'pr',
+      'list',
+      '--repo',
+      repoSlug,
+      '--base',
+      targetBranch,
+      '--head',
+      branchName,
+      '--state',
+      'closed',
+      '--json',
+      'mergedAt,number',
+      '-q',
+      '.[0]',
+    ],
+    { env: ghEnv },
+  );
+  if (!listed.ok || !listed.stdout.trim() || listed.stdout.trim() === 'null') {
+    return false;
+  }
+  try {
+    const row = JSON.parse(listed.stdout);
+    return row && row.mergedAt == null;
+  } catch {
+    return false;
+  }
 }
 
 export function runBackportV9ToV8(options = {}) {
@@ -580,15 +720,20 @@ export function runBackportV9ToV8(options = {}) {
   }
 
   const stateFile = v9Cfg.stateFile || '.github/v9-backport-state.json';
+  const stateBranch = v9Cfg.stateBranch || 'backport/v9-backport-state';
+  const skipCommits = [...(v9Cfg.skipCommits || [])];
   const protectedPaths = [...new Set([...PROTECTED_PATHS, stateFile])];
-  const model = (options.model ?? process.env.BACKPORT_MODEL ?? v9Cfg.model ?? 'gpt-5.4').trim() || 'gpt-5.4';
+  const model = resolveBackportModel(options, process.env, v9Cfg);
   const codexTimeoutMs = Number(options.codexTimeoutMs ?? v9Cfg.codexTimeoutMs ?? 360_000);
   const maxCommitsPerRun = Number(options.maxCommitsPerRun ?? process.env.MAX_COMMITS_PER_RUN ?? v9Cfg.maxCommitsPerRun ?? 1);
   const totalBudgetMs = Number(options.totalBudgetMs ?? TOTAL_BUDGET_MS);
   const dryRun = options.dryRun ?? process.env.DRY_RUN === 'true';
   const explicitCommit = (options.commitSha ?? process.env.COMMIT_SHA ?? '').trim();
+  const forceRetry =
+    options.forceRetry ?? (process.env.FORCE_RETRY === 'true' || process.env.FORCE_RETRY === '1');
   const ghToken = options.ghToken ?? process.env.GH_TOKEN ?? '';
-  const openAiKey = options.openAiKey ?? process.env.OPENAI_API_KEY ?? '';
+  const openAiKey = options.openAiKey ?? process.env.CODEX_API_KEY ?? process.env.OPENAI_API_KEY ?? '';
+  const childEnv = buildMinimalChildEnv();
   const repoSlug = options.repoSlug ?? process.env.GITHUB_REPOSITORY ?? '';
   const skipRemoteFetch = Boolean(options.skipRemoteFetch);
   const skipPush = Boolean(options.skipPush);
@@ -602,6 +747,11 @@ export function runBackportV9ToV8(options = {}) {
 
   if (!skipRemoteFetch) {
     run('git', ['fetch', 'origin', sourceBranch, targetBranch, '--tags'], { cwd: repoRoot });
+    tryRun(
+      'git',
+      ['fetch', 'origin', `refs/heads/${stateBranch}:refs/remotes/origin/${stateBranch}`],
+      { cwd: repoRoot },
+    );
   }
 
   if (config.mainUntil) {
@@ -628,7 +778,10 @@ export function runBackportV9ToV8(options = {}) {
     }
   }
 
-  const rawState = readJsonFromGitRef(repoRoot, `origin/${targetBranch}`, stateFile);
+  const stateRemoteRef = tryRun('git', ['rev-parse', '--verify', `origin/${stateBranch}`], { cwd: repoRoot }).ok
+    ? `origin/${stateBranch}`
+    : `origin/${targetBranch}`;
+  const rawState = readJsonFromGitRef(repoRoot, stateRemoteRef, stateFile);
   const state = {
     lastReviewedMainSha: rawState?.lastReviewedMainSha || v9Cfg.startAfter,
     updatedAt: rawState?.updatedAt || null,
@@ -687,16 +840,51 @@ export function runBackportV9ToV8(options = {}) {
 
   for (const sha of candidates) {
     const subject = run('git', ['log', '-1', '--format=%s', sha], { cwd: repoRoot }).trim();
+    const fullMessage = run('git', ['log', '-1', '--format=%B', sha], { cwd: repoRoot }).trim();
     const changedOut = run('git', ['diff-tree', '--no-commit-id', '--name-only', '-r', sha], { cwd: repoRoot }).trim();
     const changedFiles = changedOut ? changedOut.split('\n').filter(Boolean) : [];
+
+    const branchName = `backport/v9-to-${targetBranch}-${sha.slice(0, 8)}`;
+    if (
+      !state.entries[sha] &&
+      !forceRetry &&
+      ghToken &&
+      repoSlug &&
+      !dryRun &&
+      isClosedUnmergedBackportPr(repoSlug, targetBranch, branchName, ghEnv)
+    ) {
+      console.log(`Skipping ${sha.slice(0, 8)} (rejected-by-maintainer): closed PR without merge for ${branchName}`);
+      state.entries[sha] = {
+        status: 'rejected',
+        method: 'manual',
+        reason: 'closed-unmerged-pr',
+        subject,
+        updatedAt: new Date().toISOString(),
+      };
+      if (!explicitCommit) {
+        state.lastReviewedMainSha = sha;
+        state.updatedAt = new Date().toISOString();
+        stateChanged = true;
+      }
+      skipped.push({ sha, reason: 'rejected-by-maintainer' });
+      if (!dryRun && !skipPush && stateChanged) {
+        persistStateToStateBranch({ repoRoot, targetBranch, stateBranch, stateFile, state });
+        stateChanged = false;
+      }
+      continue;
+    }
 
     const skipDecision = classifyCommitForSkip({
       sha,
       subject,
+      fullMessage,
       changedFiles,
       state,
       backportedShas,
       protectedPaths,
+      skipCommits,
+      forceRetry,
+      explicitCommit: Boolean(explicitCommit),
     });
     if (skipDecision.skip) {
       console.log(`Skipping ${sha.slice(0, 8)} (${skipDecision.reason}): ${subject}`);
@@ -726,7 +914,6 @@ export function runBackportV9ToV8(options = {}) {
       break;
     }
 
-    const branchName = `backport/v9-to-${targetBranch}-${sha.slice(0, 8)}`;
     const baseRef = `origin/${targetBranch}`;
     run('git', ['checkout', '-B', branchName, baseRef], { cwd: repoRoot });
 
@@ -762,6 +949,7 @@ export function runBackportV9ToV8(options = {}) {
         nextBaseVersion,
         protectedPaths,
         skipBuildChecks,
+        childEnv,
       });
       if (checkRes.ok && checkRes.empty) {
         console.log(`Skipping ${sha.slice(0, 8)} (no-effective-changes after restoring protected paths).`);
@@ -805,20 +993,31 @@ export function runBackportV9ToV8(options = {}) {
         continue;
       }
       const remainingBudgetMs = totalBudgetMs - (Date.now() - startTime);
-      if (remainingBudgetMs < MIN_CODEX_BUDGET_MS) {
-        console.log(`Insufficient budget (${Math.round(remainingBudgetMs / 1000)}s) left for Codex on ${sha.slice(0, 8)}; deferring.`);
+      const remainingForCodexMs = remainingBudgetMs - VERIFICATION_RESERVE_MS;
+      if (remainingForCodexMs < MIN_CODEX_BUDGET_MS) {
+        console.log(
+          `Insufficient budget (${Math.round(remainingForCodexMs / 1000)}s after ${Math.round(VERIFICATION_RESERVE_MS / 1000)}s verification reserve) left for Codex on ${sha.slice(0, 8)}; deferring.`,
+        );
         break;
       }
-      const budgetForCodex = Math.min(codexTimeoutMs, remainingBudgetMs);
+      const budgetForCodex = Math.min(codexTimeoutMs, remainingForCodexMs);
+      if (!skipBuildChecks) {
+        const installBeforeCodex = ensureBunInstall(repoRoot, childEnv);
+        if (!installBeforeCodex.ok) {
+          throw new Error(
+            `bun install before Codex failed: ${(installBeforeCodex.stderr || installBeforeCodex.stdout).slice(0, 800)}`,
+          );
+        }
+      }
       if (!openAiKey && !codexBin) {
         if (stateChanged && !dryRun && !skipPush) {
-          persistSkippedStateToTargetBranch({ repoRoot, targetBranch, stateFile, state });
+          persistStateToStateBranch({ repoRoot, targetBranch, stateBranch, stateFile, state });
         }
         if (!dryRun && !skipPush && ghToken && repoSlug) {
           createOrUpdateIssue(
             repoSlug,
             `⚠️ v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
-            `Automatic cherry-pick of \`${sha}\` (${subject}) into \`${targetBranch}\` failed and \`OPENAI_API_KEY\` is unavailable for Codex fallback.\n\nReason:\n\`\`\`\n${attempt1Reason}\n\`\`\``,
+            `Automatic cherry-pick of \`${sha}\` (${subject}) into \`${targetBranch}\` failed and Codex credentials are unavailable for fallback.\n\nReason:\n\`\`\`\n${attempt1Reason}\n\`\`\``,
             `v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
             ghEnv,
           );
@@ -858,7 +1057,7 @@ export function runBackportV9ToV8(options = {}) {
         const failureMsg = `Codex failed for ${sha.slice(0, 8)}: ${(codexRes.stderr || codexRes.stdout).slice(0, 800)}`;
         resetBranchToBase(repoRoot, baseRef);
         if (stateChanged && !dryRun && !skipPush) {
-          persistSkippedStateToTargetBranch({ repoRoot, targetBranch, stateFile, state });
+          persistStateToStateBranch({ repoRoot, targetBranch, stateBranch, stateFile, state });
         }
         if (!dryRun && !skipPush && ghToken && repoSlug) {
           createOrUpdateIssue(
@@ -880,6 +1079,7 @@ export function runBackportV9ToV8(options = {}) {
         nextBaseVersion,
         protectedPaths,
         skipBuildChecks,
+        childEnv,
       });
       if (codexCheck.ok && codexCheck.empty) {
         console.log(`Codex determined ${sha.slice(0, 8)} is not applicable / already covered on ${targetBranch}; skipping.`);
@@ -897,12 +1097,15 @@ export function runBackportV9ToV8(options = {}) {
         state.updatedAt = new Date().toISOString();
         stateChanged = true;
         skipped.push({ sha, reason: 'codex-not-applicable' });
+        if (!dryRun && !skipPush) {
+          persistStateToStateBranch({ repoRoot, targetBranch, stateBranch, stateFile, state });
+        }
         continue;
       }
       if (!codexCheck.ok) {
         resetBranchToBase(repoRoot, baseRef);
         if (stateChanged && !dryRun && !skipPush) {
-          persistSkippedStateToTargetBranch({ repoRoot, targetBranch, stateFile, state });
+          persistStateToStateBranch({ repoRoot, targetBranch, stateBranch, stateFile, state });
         }
         if (!dryRun && !skipPush && ghToken && repoSlug) {
           createOrUpdateIssue(
@@ -1019,7 +1222,7 @@ export function runBackportV9ToV8(options = {}) {
     if (dryRun || skipPush) {
       console.log(`[dry-run] Recorded ${skipped.length} skipped commit(s) in ${stateFile}; no backport PR needed.`);
     } else {
-      persistSkippedStateToTargetBranch({ repoRoot, targetBranch, stateFile, state });
+      persistStateToStateBranch({ repoRoot, targetBranch, stateBranch, stateFile, state });
     }
   }
 
@@ -1212,6 +1415,36 @@ function selfTest() {
   assert.ok(shas.has('97397c88'));
   assert.equal(highestVersion(['8.54.3', '8.54.10', '8.55.0', 'invalid']), '8.55.0');
 
+  assert.equal(resolveBackportModel({}, { BACKPORT_MODEL: '' }, { model: 'gpt-5.4' }), 'gpt-5.4');
+  assert.equal(resolveBackportModel({ model: 'custom-model' }, { BACKPORT_MODEL: '' }, { model: 'gpt-5.4' }), 'custom-model');
+  assert.equal(
+    classifyCommitForSkip({
+      sha: 'abc123def456',
+      subject: 'ci: pipeline',
+      changedFiles: ['package.json'],
+      state: { entries: {} },
+      backportedShas: new Set(),
+      skipCommits: ['abc123def456'],
+    }).reason,
+    'configured-skip-commit',
+  );
+  assert.equal(
+    classifyCommitForSkip({
+      sha: 'deadbeef0001',
+      subject: 'fix: retry me',
+      fullMessage: 'fix: retry me\n\nBody',
+      changedFiles: ['src/web.ts'],
+      state: { entries: { deadbeef0001: { status: 'skipped' } } },
+      backportedShas: new Set(),
+      forceRetry: true,
+      explicitCommit: true,
+    }).skip,
+    false,
+  );
+  const secretChildEnv = buildMinimalChildEnv();
+  assert.equal(secretChildEnv.GH_TOKEN, undefined);
+  assert.equal(secretChildEnv.OPENAI_API_KEY, undefined);
+
   // 4. Integration tests in temp git repo
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'v9-backport-selftest-'));
   try {
@@ -1279,6 +1512,7 @@ function selfTest() {
         '#!/usr/bin/env node',
         'import fs from "node:fs";',
         'if (process.env.GH_TOKEN) { console.error("GH_TOKEN leaked to codex"); process.exit(2); }',
+        'if (!process.env.CODEX_API_KEY) { console.error("CODEX_API_KEY missing from codex env"); process.exit(2); }',
         'const prompt = fs.readFileSync(0, "utf8");',
         'if (!prompt.includes("Capacitor 8 LTS compatibility rules")) { process.exit(3); }',
         'fs.writeFileSync("src/plugin.ts", "export const mode = \\"v8-adapted\\";\\n");',

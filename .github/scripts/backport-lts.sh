@@ -58,6 +58,29 @@ if git merge-base --is-ancestor "$SOURCE_REF" "origin/${TARGET_BRANCH}"; then
   exit 0
 fi
 
+# v9 backport state updates must not cascade into empty LTS patch releases on v5/v6/v7.
+if [[ "$SOURCE_BRANCH" == "v8" ]]; then
+  V9_STATE_FILE="$(jq -r '.v9Backport.stateFile // ".github/v9-backport-state.json"' "$SCRIPT_STASH/lts-backport.json")"
+  NEW_ON_V8="$(git rev-list "origin/${TARGET_BRANCH}..origin/${SOURCE_BRANCH}" || true)"
+  if [[ -n "$NEW_ON_V8" ]]; then
+  ONLY_STATE="true"
+  while IFS= read -r commit; do
+    [[ -z "$commit" ]] && continue
+    while IFS= read -r file; do
+      [[ -z "$file" ]] && continue
+      if [[ "$file" != "$V9_STATE_FILE" ]]; then
+        ONLY_STATE="false"
+        break 2
+      fi
+    done < <(git diff-tree --no-commit-id --name-only -r "$commit" || true)
+  done <<< "$NEW_ON_V8"
+  if [[ "$ONLY_STATE" == "true" ]]; then
+    echo "No backport needed for ${TARGET_BRANCH}; new commits on v8 only update ${V9_STATE_FILE}"
+    exit 0
+  fi
+  fi
+fi
+
 git checkout -B "$SYNC_BRANCH" "origin/${TARGET_BRANCH}"
 
 SOURCE_VERSION="$(git show "${SOURCE_REF}:package.json" | node -e "let s='';process.stdin.on('data',d=>s+=d);process.stdin.on('end',()=>console.log(JSON.parse(s).version))")"
@@ -80,6 +103,10 @@ fi
 UNMERGED="$(git diff --name-only --diff-filter=U || true)"
 if [ -n "$UNMERGED" ] || [ "$USED_PREFERRED_MERGE" != "true" ]; then
   echo "Unable to complete merge of ${SOURCE_BRANCH} into ${TARGET_BRANCH}"
+  if [[ "${DRY_RUN:-false}" == "true" ]]; then
+    echo "[dry-run] Merge conflict detected; skipping GitHub labels and issues"
+    exit 1
+  fi
   ensure_sync_labels "${GITHUB_REPOSITORY}"
   create_or_update_conflict_issue "${GITHUB_REPOSITORY}" \
     "⚠️ LTS backport to ${TARGET_BRANCH} needs manual conflict resolution" \
@@ -143,6 +170,10 @@ git add -A
 if [ -n "$(git diff --name-only --diff-filter=U || true)" ]; then
   echo "Constraint restore left unresolved files"
   git diff --name-only --diff-filter=U
+  if [[ "${DRY_RUN:-false}" == "true" ]]; then
+    echo "[dry-run] Unresolved constraints; skipping GitHub labels, push, and PR creation"
+    exit 1
+  fi
   ensure_sync_labels "${GITHUB_REPOSITORY}"
   git commit -am "chore: WIP backport ${SOURCE_VERSION} from ${SOURCE_BRANCH} onto ${TARGET_BRANCH} (unresolved constraints)" || true
   git push origin "$SYNC_BRANCH" --force
