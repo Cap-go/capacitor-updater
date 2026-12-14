@@ -11,7 +11,8 @@
     "skipCommits": [],
     "model": "gpt-5.4",
     "codexTimeoutMs": 360000,
-    "maxCommitsPerRun": 1
+    "maxCommitsPerRun": 1,
+    "maxBudgetDefers": 3
   },
   "targets": {
     "v5": {

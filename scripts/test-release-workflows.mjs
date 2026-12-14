@@ -304,6 +304,8 @@ try {
   assert.ok(v9Script.includes('validateStagedDiff'), 'backport-v9-to-v8.mjs must validate final staged diff');
   assert.ok(v9Script.includes('killSignal'), 'backport-v9-to-v8.mjs must enforce hard killSignal on timeouts');
   assert.ok(v9Script.includes('createPrivateTempDir'), 'backport-v9-to-v8.mjs must use private temp dirs for Sonar-safe paths');
+  assert.ok(v9Script.includes('bumpBudgetDeferInState'), 'backport-v9-to-v8.mjs must track repeated budget defers in queue state');
+  assert.ok(backportConfig.v9Backport?.maxBudgetDefers >= 1, 'v9Backport.maxBudgetDefers must be configured');
   assert.ok(v9Script.includes("'.github/actions'"), 'backport-v9-to-v8.mjs must protect .github/actions');
 
   const rootDir = fileURLToPath(root);

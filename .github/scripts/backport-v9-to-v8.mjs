@@ -43,6 +43,7 @@ const TOTAL_BUDGET_MS = 450_000;
 const VERIFY_RESERVE_MS = 120_000;
 const MIN_CODEX_BUDGET_MS = 90_000;
 const MIN_CHERRY_PICK_BUDGET_MS = 60_000;
+const DEFAULT_MAX_BUDGET_DEFERS = 3;
 const DEFAULT_CMD_TIMEOUT_MS = 120_000;
 const MIN_STEP_TIMEOUT_MS = 15_000;
 const MAX_PATCH_PREVIEW_CHARS = 30_000;
@@ -171,6 +172,22 @@ export function formatCommandOutput(res, maxChars = 800) {
     body = tailLen > 0 ? `...${body.slice(-tailLen)}` : '';
   }
   return `${prefix}${body}`.trim();
+}
+
+export function bumpBudgetDeferInState(state, sha, subject, reason) {
+  const existing = state.entries?.[sha] && typeof state.entries[sha] === 'object' ? state.entries[sha] : {};
+  const count = Number(existing.budgetDeferCount || 0) + 1;
+  state.entries[sha] = {
+    ...existing,
+    status: 'deferred',
+    method: 'budget-defer',
+    reason,
+    budgetDeferCount: count,
+    subject: subject || existing.subject,
+    updatedAt: new Date().toISOString(),
+  };
+  state.updatedAt = new Date().toISOString();
+  return count;
 }
 
 export function resolveBackportModel({ optionModel, envModel, configModel } = {}) {
@@ -1344,6 +1361,11 @@ export function runBackportV9ToV8(options = {}) {
   const maxCommitsPerRun = Number.isFinite(parsedMaxCommits) && parsedMaxCommits > 0 ? parsedMaxCommits : 1;
   const totalBudgetMs = Number(options.totalBudgetMs ?? TOTAL_BUDGET_MS);
   const verifyReserveMs = Number(options.verifyReserveMs ?? VERIFY_RESERVE_MS);
+  const parsedMaxBudgetDefers = Number(options.maxBudgetDefers ?? v9Cfg.maxBudgetDefers ?? DEFAULT_MAX_BUDGET_DEFERS);
+  const maxBudgetDefers =
+    Number.isFinite(parsedMaxBudgetDefers) && parsedMaxBudgetDefers >= 1
+      ? Math.floor(parsedMaxBudgetDefers)
+      : DEFAULT_MAX_BUDGET_DEFERS;
   const dryRun = options.dryRun ?? process.env.DRY_RUN === 'true';
   const prepareOnly = Boolean(options.prepareOnly);
   const outputDir = options.outputDir ? path.resolve(options.outputDir) : '';
@@ -1501,7 +1523,6 @@ export function runBackportV9ToV8(options = {}) {
 
   let stateChanged = false;
   let openPrFound = null;
-  let attemptedCandidates = 0;
   let preparedPr = null;
   let preparedPatchText = '';
   let preparedIssue = null;
@@ -1552,6 +1573,28 @@ export function runBackportV9ToV8(options = {}) {
       createOrUpdateIssue(repoSlug, title, cleanBody, searchTitle, ghEnv);
     }
     throw new Error(cleanErr);
+  };
+
+  const handleBudgetShortfall = ({ sha, subject, reason, logLine, issueDetail }) => {
+    const count = bumpBudgetDeferInState(state, sha, subject, reason);
+    stateChanged = true;
+    if (count >= maxBudgetDefers) {
+      handleCandidateError({
+        sha,
+        title: `⚠️ v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+        body:
+          `Commit \`${sha}\` (${subject}) repeatedly hit insufficient workflow budget (${count} defers, limit ${maxBudgetDefers}; last reason: ${reason}).\n\n${issueDetail || ''}`.trim(),
+        searchTitle: `v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+        errorMessage: `Budget defer limit (${maxBudgetDefers}) exceeded for ${sha.slice(0, 8)}: ${reason}`,
+      });
+      return 'escalated';
+    }
+    flushStateIfNeeded({ strict: true });
+    console.log(
+      logLine ||
+        `Deferred ${sha.slice(0, 8)} (${reason}; ${count}/${maxBudgetDefers} budget defers): ${subject}`,
+    );
+    return 'deferred';
   };
 
   for (const sha of candidates) {
@@ -1642,21 +1685,17 @@ export function runBackportV9ToV8(options = {}) {
       }
     }
 
-    attemptedCandidates += 1;
     const elapsedMs = now() - startTime;
     const remainingMs = totalBudgetMs - elapsedMs;
     if (remainingMs < MIN_CHERRY_PICK_BUDGET_MS) {
-      if (attemptedCandidates <= 1) {
-        handleCandidateError({
-          sha,
-          title: `⚠️ v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
-          body: `Insufficient remaining workflow budget (${Math.round(remainingMs / 1000)}s) before attempting \`${sha}\` (${subject}) onto \`${targetBranch}\`.`,
-          searchTitle: `v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
-          errorMessage: `Insufficient budget (${Math.round(remainingMs / 1000)}s) to attempt first candidate ${sha.slice(0, 8)}`,
-        });
-        break;
-      }
-      console.log(`Stopping before ${sha.slice(0, 8)} to stay within ${Math.round(totalBudgetMs / 1000)}s workflow budget.`);
+      const detail = `Insufficient remaining workflow budget (${Math.round(remainingMs / 1000)}s) before attempting onto \`${targetBranch}\`.`;
+      handleBudgetShortfall({
+        sha,
+        subject,
+        reason: 'workflow-budget-before-attempt',
+        issueDetail: detail,
+        logLine: `Stopping before ${sha.slice(0, 8)} (${Math.round(remainingMs / 1000)}s left in ${Math.round(totalBudgetMs / 1000)}s budget).`,
+      });
       break;
     }
 
@@ -1750,19 +1789,13 @@ export function runBackportV9ToV8(options = {}) {
         verifyReserveMs,
       });
       if (budgetBeforeInstall < MIN_CODEX_BUDGET_MS) {
-        if (attemptedCandidates <= 1) {
-          handleCandidateError({
-            sha,
-            title: `⚠️ v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
-            body: `Deterministic cherry-pick of \`${sha}\` (${subject}) onto \`${targetBranch}\` could not be used and insufficient budget (${Math.round(budgetBeforeInstall / 1000)}s after ${Math.round(verifyReserveMs / 1000)}s verification reserve) remained for Codex fallback.\n\nAttempt 1:\n\`\`\`\n${attempt1Reason}\n\`\`\``,
-            searchTitle: `v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
-            errorMessage: `Insufficient budget (${Math.round(budgetBeforeInstall / 1000)}s after ${Math.round(verifyReserveMs / 1000)}s verification reserve) left for Codex on first candidate ${sha.slice(0, 8)}`,
-          });
-          break;
-        }
-        console.log(
-          `Insufficient budget (${Math.round(budgetBeforeInstall / 1000)}s after ${Math.round(verifyReserveMs / 1000)}s verification reserve) left for Codex on ${sha.slice(0, 8)}; deferring.`,
-        );
+        handleBudgetShortfall({
+          sha,
+          subject,
+          reason: 'codex-budget-before-install',
+          issueDetail: `Deterministic cherry-pick could not be used and insufficient budget (${Math.round(budgetBeforeInstall / 1000)}s after ${Math.round(verifyReserveMs / 1000)}s verification reserve) remained for Codex fallback.\n\nAttempt 1:\n\`\`\`\n${attempt1Reason}\n\`\`\``,
+          logLine: `Insufficient budget (${Math.round(budgetBeforeInstall / 1000)}s after ${Math.round(verifyReserveMs / 1000)}s verification reserve) left for Codex on ${sha.slice(0, 8)}; deferring.`,
+        });
         break;
       }
       if (!codexApiKey && !codexBin) {
@@ -1797,19 +1830,13 @@ export function runBackportV9ToV8(options = {}) {
         verifyReserveMs,
       });
       if (budgetForCodex < MIN_CODEX_BUDGET_MS) {
-        if (attemptedCandidates <= 1) {
-          handleCandidateError({
-            sha,
-            title: `⚠️ v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
-            body: `Insufficient budget (${Math.round(budgetForCodex / 1000)}s after dependency install and ${Math.round(verifyReserveMs / 1000)}s verification reserve) left for Codex on \`${sha}\` (${subject}).`,
-            searchTitle: `v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
-            errorMessage: `Insufficient budget (${Math.round(budgetForCodex / 1000)}s after install and ${Math.round(verifyReserveMs / 1000)}s verification reserve) left for Codex on first candidate ${sha.slice(0, 8)}`,
-          });
-          break;
-        }
-        console.log(
-          `Insufficient budget (${Math.round(budgetForCodex / 1000)}s after install and ${Math.round(verifyReserveMs / 1000)}s verification reserve) left for Codex on ${sha.slice(0, 8)}; deferring.`,
-        );
+        handleBudgetShortfall({
+          sha,
+          subject,
+          reason: 'codex-budget-after-install',
+          issueDetail: `Insufficient budget (${Math.round(budgetForCodex / 1000)}s after dependency install and ${Math.round(verifyReserveMs / 1000)}s verification reserve) left for Codex.`,
+          logLine: `Insufficient budget (${Math.round(budgetForCodex / 1000)}s after install and ${Math.round(verifyReserveMs / 1000)}s verification reserve) left for Codex on ${sha.slice(0, 8)}; deferring.`,
+        });
         break;
       }
 
@@ -2886,7 +2913,10 @@ function selfTest() {
     assert.match(resE.dryRunNeedsCodex[1].reason, /Detected Capacitor 9-only markers: ios\/Sources\/CapacitorUpdaterPlugin\/NewV9File\.swift/);
     assert.equal(readJsonFromGitRef(fxE.workDir, 'backport/v9-to-v8-state', '.github/v9-backport-state.json'), null);
 
-    // First attempted commit (swiftShaE after conflictShaE rejected) running out of Codex budget must throw!
+    assert.equal(bumpBudgetDeferInState({ entries: {} }, swiftShaE, 'subject', 'test'), 1);
+    assert.equal(bumpBudgetDeferInState({ entries: { [swiftShaE]: { budgetDeferCount: 1 } } }, swiftShaE, 'subject', 'test'), 2);
+
+    // First budget shortfall on swiftShaE with maxBudgetDefers=1 must escalate (throw)
     assert.throws(
       () =>
         runBackportV9ToV8({
@@ -2896,16 +2926,18 @@ function selfTest() {
           skipBuildChecks: true,
           totalBudgetMs: 150_000,
           verifyReserveMs: 120_000,
+          maxBudgetDefers: 1,
           lookupPrState: (branch) =>
             branch.endsWith(conflictShaE.slice(0, 8))
               ? { status: 'closed-unmerged', prNumber: '999' }
               : { status: 'none', prNumber: null },
         }),
-      /Insufficient budget .* on first candidate/,
+      /Budget defer limit \(1\) exceeded/,
     );
     const savedStateE = readJsonFromGitRef(fxE.workDir, 'backport/v9-to-v8-state', '.github/v9-backport-state.json');
     assert.equal(savedStateE.entries[conflictShaE].status, 'rejected');
-    assert.equal(savedStateE.entries[swiftShaE], undefined);
+    assert.equal(savedStateE.entries[swiftShaE].status, 'deferred');
+    assert.equal(savedStateE.entries[swiftShaE].budgetDeferCount, 1);
 
     // Second attempted candidate running out of budget after first candidate succeeded/skipped must defer cleanly (exit 0)
     const dirE2 = path.join(tmpRoot, 'case-e2');
