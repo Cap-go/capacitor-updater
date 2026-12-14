@@ -255,6 +255,21 @@ export function validateTargetConfig(targetBranch, targetConfig) {
   }
 }
 
+function privateTempRoot() {
+  const runnerTemp = String(process.env.RUNNER_TEMP || '').trim();
+  return runnerTemp || os.tmpdir();
+}
+
+export function createPrivateTempDir(prefix) {
+  const dir = fs.mkdtempSync(path.join(privateTempRoot(), prefix));
+  try {
+    fs.chmodSync(dir, 0o700);
+  } catch {
+    // Ignore chmod failures on filesystems that do not support POSIX modes.
+  }
+  return dir;
+}
+
 function remainingStepTimeoutMs(startTime, totalBudgetMs) {
   if (!startTime || !totalBudgetMs) {
     return DEFAULT_CMD_TIMEOUT_MS;
@@ -1023,13 +1038,8 @@ function buildCodexBackportPrompt({ sha, subject, fullMessage, stat, patchPrevie
 
 function runCodexAdaptation({ repoRoot, model, prompt, timeoutMs, codexBin, codexApiKey, openAiKey }) {
   const resolvedKey = codexApiKey ?? openAiKey ?? (process.env.CODEX_API_KEY || process.env.OPENAI_API_KEY || '');
-  const codexTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'capgo-codex-'));
+  const codexTmpDir = createPrivateTempDir('capgo-codex-');
   try {
-    try {
-      fs.chmodSync(codexTmpDir, 0o700);
-    } catch {
-      // Ignore chmod failures on filesystems that do not support POSIX modes.
-    }
     const codexEnv = {
       ...buildSanitizedToolEnv(),
       TMPDIR: codexTmpDir,
@@ -1119,14 +1129,9 @@ export function persistStateToStateBranch({
     input: serializedState,
   }).trim();
 
-  const indexTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'capgo-git-idx-'));
+  const indexTmpDir = createPrivateTempDir('capgo-git-idx-');
   let treeSha = '';
   try {
-    try {
-      fs.chmodSync(indexTmpDir, 0o700);
-    } catch {
-      // Ignore chmod failures on filesystems that do not support POSIX modes.
-    }
     const tempIndexFile = path.join(indexTmpDir, 'index');
     const indexEnv = { ...buildSanitizedToolEnv(), GIT_INDEX_FILE: tempIndexFile };
     if (parentSha) {
@@ -2544,7 +2549,7 @@ function selfTest() {
   assert.ok(Date.now() - killStart < 5000, `Expected SIGKILL within 5s, took ${Date.now() - killStart}ms`);
 
   // 4. Integration tests in temp git repo
-  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'v9-backport-selftest-'));
+  const tmpRoot = createPrivateTempDir('v9-backport-selftest-');
   try {
     // 4a. Clean cherry-pick + skips persisted on orphan state branch (never on v8 or PR commit)
     const dirA = path.join(tmpRoot, 'case-a');

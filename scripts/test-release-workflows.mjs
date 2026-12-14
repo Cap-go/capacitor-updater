@@ -269,7 +269,8 @@ try {
   const prepareCheckoutStep = prepareJob.steps.find((step) => step.uses?.startsWith('actions/checkout@'));
   assert.equal(prepareCheckoutStep?.with?.['persist-credentials'], false, 'prepare checkout must set persist-credentials: false');
   const prepareText = JSON.stringify(prepareJob);
-  assert.ok(prepareText.includes('apparmor_restrict_unprivileged_userns'), 'prepare job must configure unprivileged userns on Linux');
+  assert.ok(prepareText.includes('apparmor_restrict_unprivileged_userns'), 'prepare job must relax AppArmor userns on Linux');
+  assert.ok(prepareText.includes('unprivileged_userns_clone'), 'prepare job must enable unprivileged userns clone on Linux');
   assert.ok(!prepareText.includes('PERSONAL_ACCESS_TOKEN'), 'prepare job must never receive PERSONAL_ACCESS_TOKEN');
   assert.ok(!prepareText.includes('insteadOf'), 'prepare job must not persist credentials via git config insteadOf');
   assert.ok(!prepareText.includes('git config --global'), 'prepare job must not persist global git credentials');
@@ -294,6 +295,7 @@ try {
   assert.ok(v9Script.includes('BACKPORT_DECISION'), 'backport-v9-to-v8.mjs must require explicit structured skip decision');
   assert.ok(v9Script.includes('validateStagedDiff'), 'backport-v9-to-v8.mjs must validate final staged diff');
   assert.ok(v9Script.includes('killSignal'), 'backport-v9-to-v8.mjs must enforce hard killSignal on timeouts');
+  assert.ok(v9Script.includes('createPrivateTempDir'), 'backport-v9-to-v8.mjs must use private temp dirs for Sonar-safe paths');
 
   const rootDir = fileURLToPath(root);
   const selfTestScripts = ['.github/scripts/restore-lts-constraints.mjs'];
