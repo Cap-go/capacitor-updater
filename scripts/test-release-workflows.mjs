@@ -291,6 +291,11 @@ try {
   assert.ok(!publishText.includes('OPENAI_API_TOKEN'), 'publish job must never receive OPENAI_API_TOKEN');
   assert.ok(!publishStepsText.includes('setup-bun') && !/\bbun\b/.test(publishStepsText), 'publish job must not run bun on untrusted candidate code');
   assert.ok(publishText.includes('--publish-artifact'), 'publish job must publish prepared artifact');
+  assert.deepEqual(publishJob.needs, ['matrix', 'backport-v8', 'backport-v9-to-v8-prepare']);
+  assert.ok(
+    publishText.includes("needs.backport-v8.result == 'success' || needs.backport-v8.result == 'skipped'"),
+    'publish job must run when backport-v8 is skipped (workflow_dispatch on v5/v6/v7 with v9_backport)',
+  );
 
   for (const [jobName, job] of Object.entries(backportWorkflow.jobs)) {
     assert.ok(job['timeout-minutes'] > 0 && job['timeout-minutes'] <= 10, `${jobName} must cap timeout-minutes <= 10`);

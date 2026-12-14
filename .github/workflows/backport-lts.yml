@@ -259,10 +259,11 @@ jobs:
           if-no-files-found: error
 
   backport-v9-to-v8-publish:
-    needs: [matrix, backport-v9-to-v8-prepare]
+    needs: [matrix, backport-v8, backport-v9-to-v8-prepare]
     if: >-
       !cancelled() &&
       needs.matrix.result == 'success' &&
+      (needs.backport-v8.result == 'success' || needs.backport-v8.result == 'skipped') &&
       needs.backport-v9-to-v8-prepare.result == 'success' &&
       needs.backport-v9-to-v8-prepare.outputs.has_artifact == 'true' &&
       inputs.dry_run != true &&
