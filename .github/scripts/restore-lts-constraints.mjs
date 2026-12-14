@@ -502,11 +502,15 @@ function isEntrypoint(metaUrl, argv1) {
   if (!argv1) {
     return false;
   }
+  let candidateUrl;
   try {
-    return metaUrl === pathToFileURL(realpathSync(resolve(argv1))).href;
+    candidateUrl = pathToFileURL(realpathSync(resolve(argv1))).href;
   } catch {
-    return metaUrl === pathToFileURL(resolve(argv1)).href;
+    candidateUrl = pathToFileURL(resolve(argv1)).href;
   }
+  return process.platform === 'win32'
+    ? metaUrl.toLowerCase() === candidateUrl.toLowerCase()
+    : metaUrl === candidateUrl;
 }
 
 const isDirectRun = isEntrypoint(import.meta.url, process.argv[1]);

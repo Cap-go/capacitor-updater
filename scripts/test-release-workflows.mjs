@@ -251,34 +251,63 @@ try {
   assert.ok(Array.isArray(backportConfig.v9Backport.skipCommits));
   assert.ok(backportConfig.v9Backport.codexTimeoutMs <= 600000, 'codexTimeoutMs must stay within 10m');
 
-  assert.equal(backportWorkflow.concurrency?.['cancel-in-progress'], false);
+  assert.equal(backportWorkflow.concurrency, undefined, 'Concurrency must live per job rather than canceling across unrelated main pushes');
   assert.deepEqual(backportWorkflow.on.workflow_run?.workflows, ['Bump version']);
   assert.deepEqual(backportWorkflow.on.workflow_run?.branches, ['v8']);
-  const v9CheckoutStep = backportWorkflow.jobs['backport-v9-to-v8']?.steps?.find((step) =>
-    step.uses?.startsWith('actions/checkout@'),
+
+  for (const jobName of ['backport-v8', 'backport-cascade', 'backport-v9-to-v8-prepare', 'backport-v9-to-v8-publish']) {
+    const job = backportWorkflow.jobs[jobName];
+    assert.ok(job, `Missing ${jobName} job`);
+    assert.equal(job.concurrency?.['cancel-in-progress'], false, `${jobName} concurrency must keep cancel-in-progress: false`);
+  }
+  assert.ok(
+    String(backportWorkflow.jobs['backport-cascade'].concurrency?.group || '').includes('${{ matrix.branch }}'),
+    'backport-cascade concurrency group must be per matrix.branch',
   );
-  assert.equal(v9CheckoutStep?.with?.['persist-credentials'], false, 'backport-v9-to-v8 checkout must set persist-credentials: false');
+
+  const prepareJob = backportWorkflow.jobs['backport-v9-to-v8-prepare'];
+  const prepareCheckoutStep = prepareJob.steps.find((step) => step.uses?.startsWith('actions/checkout@'));
+  assert.equal(prepareCheckoutStep?.with?.['persist-credentials'], false, 'prepare checkout must set persist-credentials: false');
+  const prepareText = JSON.stringify(prepareJob);
+  assert.ok(prepareText.includes('apparmor_restrict_unprivileged_userns'), 'prepare job must configure unprivileged userns on Linux');
+  assert.ok(!prepareText.includes('PERSONAL_ACCESS_TOKEN'), 'prepare job must never receive PERSONAL_ACCESS_TOKEN');
+  assert.ok(!prepareText.includes('insteadOf'), 'prepare job must not persist credentials via git config insteadOf');
+  assert.ok(!prepareText.includes('git config --global'), 'prepare job must not persist global git credentials');
+
+  const publishJob = backportWorkflow.jobs['backport-v9-to-v8-publish'];
+  const publishCheckoutStep = publishJob.steps.find((step) => step.uses?.startsWith('actions/checkout@'));
+  assert.equal(publishCheckoutStep?.with?.['persist-credentials'], false, 'publish checkout must set persist-credentials: false');
+  const publishText = JSON.stringify(publishJob);
+  const publishStepsText = JSON.stringify(publishJob.steps);
+  assert.ok(!publishText.includes('OPENAI_API_TOKEN'), 'publish job must never receive OPENAI_API_TOKEN');
+  assert.ok(!publishStepsText.includes('setup-bun') && !/\bbun\b/.test(publishStepsText), 'publish job must not run bun on untrusted candidate code');
+  assert.ok(publishText.includes('--publish-artifact'), 'publish job must publish prepared artifact');
+
   for (const [jobName, job] of Object.entries(backportWorkflow.jobs)) {
     assert.ok(job['timeout-minutes'] > 0 && job['timeout-minutes'] <= 10, `${jobName} must cap timeout-minutes <= 10`);
   }
-  const v9JobText = JSON.stringify(backportWorkflow.jobs['backport-v9-to-v8'] ?? {});
-  assert.ok(!v9JobText.includes('insteadOf'), 'backport-v9-to-v8 must not persist credentials via git config insteadOf');
-  assert.ok(!v9JobText.includes('git config --global'), 'backport-v9-to-v8 must not persist global git credentials');
   assert.ok(!v9Script.includes('--full-auto'), 'backport-v9-to-v8.mjs must not pass unsupported --full-auto to Codex');
   assert.ok(v9Script.includes('CODEX_API_KEY'), 'backport-v9-to-v8.mjs must authenticate Codex via CODEX_API_KEY');
+  assert.ok(v9Script.includes('core.hooksPath=/dev/null'), 'backport-v9-to-v8.mjs must disable repo git hooks');
+  assert.ok(v9Script.includes('formatCommandOutput'), 'backport-v9-to-v8.mjs must capture combined command tails and timeouts');
   assert.ok(v9Script.includes('--topo-order'), 'backport-v9-to-v8.mjs must walk commits in topological order');
   assert.ok(v9Script.includes('BACKPORT_DECISION'), 'backport-v9-to-v8.mjs must require explicit structured skip decision');
   assert.ok(v9Script.includes('validateStagedDiff'), 'backport-v9-to-v8.mjs must validate final staged diff');
   assert.ok(v9Script.includes('killSignal'), 'backport-v9-to-v8.mjs must enforce hard killSignal on timeouts');
 
   const rootDir = fileURLToPath(root);
-  for (const selfTestScript of ['.github/scripts/restore-lts-constraints.mjs', '.github/scripts/backport-v9-to-v8.mjs']) {
-    const res = spawnSync('node', [selfTestScript, '--self-test'], {
+  const selfTestScripts = ['.github/scripts/restore-lts-constraints.mjs'];
+  if (process.platform !== 'win32') {
+    selfTestScripts.push('.github/scripts/backport-v9-to-v8.mjs');
+  }
+  for (const selfTestScript of selfTestScripts) {
+    const res = spawnSync(process.execPath, [selfTestScript, '--self-test'], {
       cwd: rootDir,
       encoding: 'utf8',
       timeout: 120000,
     });
     assert.equal(res.status, 0, `${selfTestScript} --self-test failed:\n${res.stderr || res.stdout}`);
+    assert.match(res.stdout, /self-test passed/, `${selfTestScript} --self-test did not report completion:\n${res.stdout}\n${res.stderr}`);
   }
 
   console.log(

@@ -1,9 +1,5 @@
 name: Backport main to LTS
 
-concurrency:
-  group: backport-lts
-  cancel-in-progress: false
-
 on:
   schedule:
     # Daily at 6 AM UTC, same window as capacitor-plus sync
@@ -105,6 +101,9 @@ jobs:
   backport-v8:
     needs: matrix
     if: needs.matrix.outputs.run_v8 == 'true'
+    concurrency:
+      group: backport-lts-v8
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -143,6 +142,9 @@ jobs:
       needs.matrix.result == 'success' &&
       (needs.backport-v8.result == 'success' || needs.backport-v8.result == 'skipped') &&
       needs.matrix.outputs.cascade_branches != '[]'
+    concurrency:
+      group: backport-lts-${{ matrix.branch }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -179,13 +181,86 @@ jobs:
           TARGET_BRANCH: ${{ matrix.branch }}
         run: bash .github/scripts/backport-lts.sh "$TARGET_BRANCH"
 
-  backport-v9-to-v8:
+  backport-v9-to-v8-prepare:
     needs: [matrix, backport-v8]
     if: >-
       always() &&
       needs.matrix.result == 'success' &&
       (needs.backport-v8.result == 'success' || needs.backport-v8.result == 'skipped') &&
       needs.matrix.outputs.run_v9_backport == 'true'
+    concurrency:
+      group: backport-v9-to-v8-prepare
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      has_artifact: ${{ steps.prepare.outputs.has_artifact }}
+    steps:
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 26.x
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - name: Self-test post-v9 backport
+        run: node .github/scripts/backport-v9-to-v8.mjs --self-test
+      - name: Configure Git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+      - name: Enable unprivileged user namespaces for Codex sandbox
+        if: runner.os == 'Linux'
+        run: |
+          if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          fi
+      - name: Prepare post-v9 main backport for v8
+        id: prepare
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CODEX_API_KEY: ${{ secrets.OPENAI_API_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+          COMMIT_SHA: ${{ inputs.commit_sha || '' }}
+          BACKPORT_MODEL: ${{ inputs.model || '' }}
+          BACKPORT_ARTIFACT_DIR: ${{ runner.temp }}/v9-backport-artifact
+        run: |
+          set -euo pipefail
+          node .github/scripts/backport-v9-to-v8.mjs --prepare-only --output-dir "$BACKPORT_ARTIFACT_DIR"
+          if [ -f "$BACKPORT_ARTIFACT_DIR/result.json" ]; then
+            echo 'has_artifact=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'has_artifact=false' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Upload prepared backport artifact
+        if: steps.prepare.outputs.has_artifact == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: v9-backport-prepared
+          path: ${{ runner.temp }}/v9-backport-artifact
+          retention-days: 1
+          if-no-files-found: error
+
+  backport-v9-to-v8-publish:
+    needs: [matrix, backport-v9-to-v8-prepare]
+    if: >-
+      needs.matrix.result == 'success' &&
+      needs.backport-v9-to-v8-prepare.result == 'success' &&
+      needs.backport-v9-to-v8-prepare.outputs.has_artifact == 'true' &&
+      inputs.dry_run != true &&
+      inputs.dry_run != 'true'
+    concurrency:
+      group: backport-v9-to-v8-publish
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -202,22 +277,18 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-          token: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
-      - uses: oven-sh/setup-bun@v2
+      - name: Download prepared backport artifact
+        uses: actions/download-artifact@v8
         with:
-          bun-version: 1.4.5
-      - name: Self-test post-v9 backport
-        run: node .github/scripts/backport-v9-to-v8.mjs --self-test
+          name: v9-backport-prepared
+          path: ${{ runner.temp }}/v9-backport-artifact
       - name: Configure Git
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-      - name: Backport post-v9 main commits onto v8
+      - name: Publish prepared v9 backport
         env:
           GH_TOKEN: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
-          CODEX_API_KEY: ${{ secrets.OPENAI_API_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-          DRY_RUN: ${{ inputs.dry_run || false }}
-          COMMIT_SHA: ${{ inputs.commit_sha || '' }}
-          BACKPORT_MODEL: ${{ inputs.model || '' }}
-        run: node .github/scripts/backport-v9-to-v8.mjs
+          BACKPORT_ARTIFACT_DIR: ${{ runner.temp }}/v9-backport-artifact
+        run: node .github/scripts/backport-v9-to-v8.mjs --publish-artifact "$BACKPORT_ARTIFACT_DIR"
