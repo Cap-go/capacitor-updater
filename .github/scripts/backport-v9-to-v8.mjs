@@ -2201,7 +2201,8 @@ export function runBackportV9ToV8(options = {}) {
 
     // Attempt 1: deterministic cherry-pick
     let cleanupAborted = false;
-    const pickRes = tryRunGit(['cherry-pick', '--no-commit', sha], { cwd: repoRoot, timeout: DEFAULT_CMD_TIMEOUT_MS });
+    const pickTimeoutMs = remainingStepTimeoutMs(startTime, totalBudgetMs) ?? DEFAULT_CMD_TIMEOUT_MS;
+    const pickRes = tryRunGit(['cherry-pick', '--no-commit', sha], { cwd: repoRoot, timeout: pickTimeoutMs });
     let pickUsable = pickRes.ok;
     let initialConflicts = [];
     if (!pickUsable) {
