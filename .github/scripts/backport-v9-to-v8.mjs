@@ -2201,7 +2201,7 @@ export function runBackportV9ToV8(options = {}) {
 
     // Attempt 1: deterministic cherry-pick
     let cleanupAborted = false;
-    const pickRes = tryRunGit(['cherry-pick', '--no-commit', sha], { cwd: repoRoot });
+    const pickRes = tryRunGit(['cherry-pick', '--no-commit', sha], { cwd: repoRoot, timeout: DEFAULT_CMD_TIMEOUT_MS });
     let pickUsable = pickRes.ok;
     let initialConflicts = [];
     if (!pickUsable) {
@@ -3420,12 +3420,39 @@ function selfTest() {
     );
     assert.equal(fs.existsSync(orphanMarker), false, 'Timed-out grandchild must not write before or at tryRun return');
 
-    const outerTimeoutRes = tryRun(process.execPath, ['-e', 'setTimeout(() => {}, 5000);'], {
-      timeout: 2000,
-      supervisorTimeoutMs: 120,
-    });
-    assert.equal(outerTimeoutRes.ok, false);
-    assert.equal(outerTimeoutRes.cleanupConfirmed, false, 'Outer supervisor timeout must report cleanupConfirmed=false');
+    const outerPidFile = path.join(tmpRoot, 'outer-timeout.pid');
+    try {
+      const outerTimeoutRes = tryRun(
+        process.execPath,
+        [
+          '-e',
+          'require("node:fs").writeFileSync(process.argv[1], String(process.pid)); setTimeout(() => {}, 1500);',
+          outerPidFile,
+        ],
+        {
+          timeout: 2000,
+          supervisorTimeoutMs: 120,
+        },
+      );
+      assert.equal(outerTimeoutRes.ok, false);
+      assert.equal(outerTimeoutRes.cleanupConfirmed, false, 'Outer supervisor timeout must report cleanupConfirmed=false');
+    } finally {
+      if (fs.existsSync(outerPidFile)) {
+        const outerPid = Number(fs.readFileSync(outerPidFile, 'utf8').trim());
+        if (Number.isInteger(outerPid) && outerPid > 1 && outerPid !== process.pid) {
+          try {
+            process.kill(-outerPid, 'SIGKILL');
+          } catch {
+            /* group already exited */
+          }
+          try {
+            process.kill(outerPid, 'SIGKILL');
+          } catch {
+            /* process already exited */
+          }
+        }
+      }
+    }
 
     const nulStreamSize = 400 * 1024;
     const nulRes = tryRun(
