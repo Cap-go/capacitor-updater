@@ -308,6 +308,84 @@ function run(cmd, args, opts = {}) {
   });
 }
 
+const DEAD_LINUX_PROC_STATES = new Set(['Z', 'X', 'x']);
+
+export function parseLinuxProcStat(statText) {
+  const raw = String(statText || '');
+  const closeParen = raw.lastIndexOf(')');
+  if (closeParen === -1) {
+    return null;
+  }
+  const fields = raw
+    .slice(closeParen + 1)
+    .trim()
+    .split(/\s+/);
+  if (fields.length < 3) {
+    return null;
+  }
+  const state = fields[0];
+  const ppid = Number(fields[1]);
+  const pgrp = Number(fields[2]);
+  if (!state || !Number.isInteger(ppid) || !Number.isInteger(pgrp)) {
+    return null;
+  }
+  return { state, ppid, pgrp };
+}
+
+function isProcGoneErr(err) {
+  return err?.code === 'ENOENT' || err?.code === 'ESRCH';
+}
+
+function isSingleLinuxTaskDead(pid, tid) {
+  try {
+    const statText = fs.readFileSync(`/proc/${pid}/task/${tid}/stat`, 'utf8');
+    const parsed = parseLinuxProcStat(statText);
+    return Boolean(parsed && DEAD_LINUX_PROC_STATES.has(parsed.state));
+  } catch (err) {
+    return isProcGoneErr(err);
+  }
+}
+
+function isLinuxProcTaskTreeDead(pid) {
+  let tids;
+  try {
+    tids = fs.readdirSync(`/proc/${pid}/task`);
+  } catch (err) {
+    return isProcGoneErr(err);
+  }
+  for (const tid of tids) {
+    if (/^\d+$/.test(tid) && !isSingleLinuxTaskDead(pid, tid)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function isProcessTerminated(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    throw new TypeError('PID must be a positive integer');
+  }
+  try {
+    process.kill(pid, 0);
+  } catch (err) {
+    return err?.code === 'ESRCH';
+  }
+  if (process.platform !== 'linux') {
+    return false;
+  }
+  try {
+    const selfStat = fs.readFileSync('/proc/self/stat', 'utf8');
+    if (!selfStat.startsWith(`${process.pid} `)) {
+      return false;
+    }
+    const statText = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const parsed = parseLinuxProcStat(statText);
+    return Boolean(parsed && DEAD_LINUX_PROC_STATES.has(parsed.state) && isLinuxProcTaskTreeDead(pid));
+  } catch (err) {
+    return isProcGoneErr(err);
+  }
+}
+
 const PROCESS_GROUP_SUPERVISOR_SRC = `(() => {
   const fs = require('node:fs');
   const { spawn } = require('node:child_process');
@@ -366,6 +444,71 @@ const PROCESS_GROUP_SUPERVISOR_SRC = `(() => {
     };
   };
 
+  const DEAD_PROC_STATES = new Set(['Z', 'X', 'x']);
+
+  const isProcGone = (err) => Boolean(err && (err.code === 'ENOENT' || err.code === 'ESRCH'));
+
+  const parseProcStat = (statText) => {
+    const closeParen = statText.lastIndexOf(')');
+    if (closeParen === -1) return null;
+    const fields = statText.slice(closeParen + 1).trim().split(/\\s+/);
+    if (fields.length < 3) return null;
+    const state = fields[0];
+    const pgrp = Number(fields[2]);
+    return state && Number.isInteger(pgrp) ? { state, pgrp } : null;
+  };
+
+  const isProcTaskTreeDead = (pidStr) => {
+    let tids;
+    try {
+      tids = fs.readdirSync('/proc/' + pidStr + '/task');
+    } catch (err) {
+      return isProcGone(err);
+    }
+    for (const tid of tids) {
+      if (!/^\\d+$/.test(tid)) continue;
+      try {
+        const taskStat = fs.readFileSync('/proc/' + pidStr + '/task/' + tid + '/stat', 'utf8');
+        const parsed = parseProcStat(taskStat);
+        if (!parsed || !DEAD_PROC_STATES.has(parsed.state)) return false;
+      } catch (err) {
+        if (!isProcGone(err)) return false;
+      }
+    }
+    return true;
+  };
+
+  const isLinuxGroupOnlyZombies = () => {
+    if (process.platform !== 'linux') return false;
+    try {
+      const selfStat = fs.readFileSync('/proc/self/stat', 'utf8');
+      if (!selfStat.startsWith(String(process.pid) + ' ') || !parseProcStat(selfStat)) {
+        return false;
+      }
+      const procEntries = fs.readdirSync('/proc');
+      let sawZombieInGroup = false;
+      for (const name of procEntries) {
+        if (!/^\\d+$/.test(name)) continue;
+        let procStat;
+        try {
+          procStat = fs.readFileSync('/proc/' + name + '/stat', 'utf8');
+        } catch (err) {
+          if (isProcGone(err) || (err && (err.code === 'EACCES' || err.code === 'EPERM'))) continue;
+          return false;
+        }
+        const parsed = parseProcStat(procStat);
+        if (!parsed || parsed.pgrp !== pgid) continue;
+        if (!DEAD_PROC_STATES.has(parsed.state) || !isProcTaskTreeDead(name)) {
+          return false;
+        }
+        sawZombieInGroup = true;
+      }
+      return sawZombieInGroup;
+    } catch {
+      return false;
+    }
+  };
+
   const killGroup = () => {
     if (pgid > 0 && pgid !== process.pid) {
       try { process.kill(-pgid, 'SIGKILL'); } catch { /* group already exited */ }
@@ -373,25 +516,37 @@ const PROCESS_GROUP_SUPERVISOR_SRC = `(() => {
     }
   };
 
-  const isGroupAlive = () => {
-    if (pgid <= 0 || pgid === process.pid) return false;
+  const checkGroupState = () => {
+    if (pgid <= 0 || pgid === process.pid) return 'gone';
     try {
       process.kill(-pgid, 0);
-      return true;
     } catch (err) {
-      return Boolean(err && err.code === 'EPERM');
+      return err && err.code === 'EPERM' ? 'alive' : 'gone';
     }
+    return isLinuxGroupOnlyZombies() ? 'zombies-only' : 'alive';
   };
 
   const waitForGroupGone = (deadline, done) => {
     if (waitingGroup) return;
     waitingGroup = true;
+    let consecutiveZombieScans = 0;
     const poll = () => {
       killGroup();
-      if (!isGroupAlive()) {
+      const state = checkGroupState();
+      if (state === 'gone') {
         cleanupConfirmed = true;
         done();
         return;
+      }
+      if (state === 'zombies-only') {
+        consecutiveZombieScans += 1;
+        if (consecutiveZombieScans >= 2) {
+          cleanupConfirmed = true;
+          done();
+          return;
+        }
+      } else {
+        consecutiveZombieScans = 0;
       }
       if (Date.now() >= deadline) {
         cleanupConfirmed = false;
@@ -3212,15 +3367,36 @@ function selfTest() {
     mode: 'publish-artifact',
     artifactDir: 'artifact-dir-b',
   });
+  assert.deepEqual(parseCliArgs(['--prepare-only', '--output-dir', 'artifact-dir-a']), {
+    mode: 'run',
+    prepareOnly: true,
+    outputDir: 'artifact-dir-a',
+  });
+  assert.deepEqual(parseCliArgs(['--prepare-only', '--output-dir=artifact-dir-b']), {
+    mode: 'run',
+    prepareOnly: true,
+    outputDir: 'artifact-dir-b',
+  });
   assert.throws(() => parseCliArgs(['--publish-artifact']), /--publish-artifact requires a directory path/);
   assert.throws(() => parseCliArgs(['--publish-artifact=']), /--publish-artifact requires a directory path/);
   assert.throws(() => parseCliArgs(['--publish-artifact', '--prepare-only']), /--publish-artifact requires a directory path/);
   assert.throws(() => parseCliArgs(['--prepare-only', '--output-dir=']), /--output-dir requires a directory path/);
+  assert.throws(() => parseCliArgs(['--prepare-only', '--output-dir']), /--output-dir requires a directory path/);
+  assert.throws(() => parseCliArgs(['--prepare-only']), /--prepare-only requires --output-dir <dir>/);
+  assert.throws(() => parseCliArgs(['--output-dir', 'artifact-dir-a']), /--output-dir requires --prepare-only/);
+  assert.throws(() => parseCliArgs(['--self-tset']), /Unknown CLI argument: --self-tset/);
+  assert.throws(() => parseCliArgs(['extra-arg']), /Unknown CLI argument: extra-arg/);
+  assert.throws(() => parseCliArgs(['--self-test', '--prepare-only']), /--self-test cannot be combined/);
+  assert.throws(() => parseCliArgs(['--publish-artifact', 'artifact-dir-a', '--self-test']), /--publish-artifact cannot be combined/);
   const selfScriptPath = fileURLToPath(import.meta.url);
-  for (const badArgs of [['--publish-artifact'], ['--publish-artifact=']]) {
+  for (const [badArgs, pattern] of [
+    [['--publish-artifact'], /--publish-artifact requires a directory path/],
+    [['--publish-artifact='], /--publish-artifact requires a directory path/],
+    [['--self-tset'], /Unknown CLI argument: --self-tset/],
+  ]) {
     const cliFail = tryRun(process.execPath, [selfScriptPath, ...badArgs], { timeout: 10_000 });
     assert.equal(cliFail.ok, false, `Expected CLI failure for ${badArgs.join(' ')}`);
-    assert.match(cliFail.stderr, /--publish-artifact requires a directory path/);
+    assert.match(cliFail.stderr, pattern);
   }
   assert.equal(
     classifyCommitForSkip({ sha: 'abcdef1234567', subject: 'fix: already done', changedFiles: ['src/web.ts'], state: sampleState, backportedShas: sampleBackported, explicitCommit: true }).reason,
@@ -3414,12 +3590,16 @@ function selfTest() {
     assert.equal(fs.existsSync(startedMarker), true, 'Grandchild must start before timeout');
     const grandchildPid = Number(fs.readFileSync(startedMarker, 'utf8').trim());
     assert.ok(Number.isInteger(grandchildPid) && grandchildPid > 0, 'Grandchild PID must be recorded');
-    assert.throws(
-      () => process.kill(grandchildPid, 0),
-      (err) => err?.code === 'ESRCH',
+    assert.equal(
+      isProcessTerminated(grandchildPid),
+      true,
       'Grandchild process must already be terminated immediately when tryRun returns',
     );
     assert.equal(fs.existsSync(orphanMarker), false, 'Timed-out grandchild must not write before or at tryRun return');
+    assert.deepEqual(parseLinuxProcStat('1234 (node) Z 1 1230 1230 0 -1'), { state: 'Z', ppid: 1, pgrp: 1230 });
+    assert.deepEqual(parseLinuxProcStat('5678 (bun (worker) 1) D 1 5670 5670'), { state: 'D', ppid: 1, pgrp: 5670 });
+    assert.equal(parseLinuxProcStat('malformed'), null);
+    assert.equal(isProcessTerminated(process.pid), false);
 
     const outerPidFile = path.join(tmpRoot, 'outer-timeout.pid');
     try {
@@ -4644,40 +4824,78 @@ function selfTest() {
   console.log('backport-v9-to-v8 self-test passed');
 }
 
-export function parseCliFlag(argv, flagName) {
-  for (let i = 0; i < argv.length; i += 1) {
-    if (argv[i] === flagName) {
-      const next = argv[i + 1];
-      const value = next !== undefined && !String(next).startsWith('--') ? String(next).trim() : '';
-      return { present: true, value };
+function consumeOptionValue(argv, index, flagName) {
+  const arg = argv[index];
+  if (arg === flagName) {
+    const next = argv[index + 1];
+    const trimmed = next !== undefined && !String(next).startsWith('--') ? String(next).trim() : '';
+    if (!trimmed) {
+      throw new Error(`${flagName} requires a directory path`);
     }
-    if (argv[i].startsWith(`${flagName}=`)) {
-      return { present: true, value: argv[i].slice(flagName.length + 1).trim() };
-    }
+    return { value: trimmed, nextIndex: index + 1 };
   }
-  return { present: false, value: '' };
+  const prefix = `${flagName}=`;
+  if (arg.startsWith(prefix)) {
+    const trimmed = arg.slice(prefix.length).trim();
+    if (!trimmed) {
+      throw new Error(`${flagName} requires a directory path`);
+    }
+    return { value: trimmed, nextIndex: index };
+  }
+  return null;
+}
+
+function resolveParsedCliMode({ selfTestMode, prepareOnly, artifactDir, outputDir }) {
+  if (artifactDir) {
+    if (selfTestMode || prepareOnly || outputDir) {
+      throw new Error('--publish-artifact cannot be combined with other flags');
+    }
+    return { mode: 'publish-artifact', artifactDir };
+  }
+  if (selfTestMode) {
+    if (prepareOnly || outputDir) {
+      throw new Error('--self-test cannot be combined with other flags');
+    }
+    return { mode: 'self-test' };
+  }
+  if (prepareOnly !== Boolean(outputDir)) {
+    throw new Error(prepareOnly ? '--prepare-only requires --output-dir <dir>' : '--output-dir requires --prepare-only');
+  }
+  return { mode: 'run', prepareOnly, outputDir };
 }
 
 export function parseCliArgs(argv) {
-  const publishFlag = parseCliFlag(argv, '--publish-artifact');
-  if (publishFlag.present) {
-    if (!publishFlag.value) {
-      throw new Error('--publish-artifact requires a directory path');
+  let selfTestMode = false;
+  let prepareOnly = false;
+  let artifactDir = '';
+  let outputDir = '';
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = String(argv[i] ?? '');
+    if (arg === '--self-test') {
+      selfTestMode = true;
+      continue;
     }
-    return { mode: 'publish-artifact', artifactDir: publishFlag.value };
+    if (arg === '--prepare-only') {
+      prepareOnly = true;
+      continue;
+    }
+    const publishVal = consumeOptionValue(argv, i, '--publish-artifact');
+    if (publishVal) {
+      artifactDir = publishVal.value;
+      i = publishVal.nextIndex;
+      continue;
+    }
+    const outputVal = consumeOptionValue(argv, i, '--output-dir');
+    if (outputVal) {
+      outputDir = outputVal.value;
+      i = outputVal.nextIndex;
+      continue;
+    }
+    throw new Error(`Unknown CLI argument: ${arg}`);
   }
-  if (argv.includes('--self-test')) {
-    return { mode: 'self-test' };
-  }
-  const prepareOnly = argv.includes('--prepare-only');
-  const outputFlag = parseCliFlag(argv, '--output-dir');
-  if (outputFlag.present && !outputFlag.value) {
-    throw new Error('--output-dir requires a directory path');
-  }
-  if (prepareOnly && !outputFlag.value) {
-    throw new Error('--prepare-only requires --output-dir <dir>');
-  }
-  return { mode: 'run', prepareOnly, outputDir: outputFlag.value };
+
+  return resolveParsedCliMode({ selfTestMode, prepareOnly, artifactDir, outputDir });
 }
 
 function isEntrypoint(metaUrl, argv1) {
