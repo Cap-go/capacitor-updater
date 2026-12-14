@@ -67,6 +67,7 @@ const SAFE_TOOL_ENV_KEYS = [
 
 export const PROTECTED_PATHS = [
   '.github/workflows',
+  '.github/actions',
   '.github/scripts',
   '.github/lts-backport.json',
   '.github/sibling-sync.json',
@@ -1017,7 +1018,7 @@ function buildCodexBackportPrompt({ sha, subject, fullMessage, stat, patchPrevie
     '1. Keep Capacitor 8 event delivery: use per-event `notifyListeners(...)` / `notifyListenersOnMain(...)`. NEVER use Capacitor 9 `updaterEvent`, `UPDATER_EVENT`, `updaterEventPayload`, or `UpdaterEvent`.',
     '2. Keep Capacitor 8 config/API behavior: keep `directUpdate`, `majorAvailable`, `LatestVersion.major`, base64 checksum support, and `builtinMinimum` / `persistCustomId` defaults (`false`).',
     '3. Keep Capacitor 8 pins (`@capacitor/*` ^8.0.0, SwiftPM `capacitor-swift-pm`, podspec `~> 8.0`, AGP 8.13.0, minSdk 24, compileSdk/targetSdk 36).',
-    '4. NEVER modify protected paths: .github/workflows/, .github/scripts/, .github/lts-backport.json, .github/sibling-sync.json, .github/v9-backport-state.json, scripts/test-release-workflows.mjs, example-app/android/, example-app/ios/, android/gradle/, android/gradlew, android/gradlew.bat, CHANGELOG.md, bun.lock, example-app/bun.lock.',
+    '4. NEVER modify protected paths: .github/workflows/, .github/actions/, .github/scripts/, .github/lts-backport.json, .github/sibling-sync.json, .github/v9-backport-state.json, scripts/test-release-workflows.mjs, example-app/android/, example-app/ios/, android/gradle/, android/gradlew, android/gradlew.bat, CHANGELOG.md, bun.lock, example-app/bun.lock.',
     '5. Do NOT bump package.json or native pluginVersion numbers yourself — the backport script applies version bumps after you finish.',
     '6. If the commit is strictly Capacitor 9-only, a main-only CI/pipeline change, or its fix is already present on v8 (for example #1051 or #1057 already landed in v8 #1058), make NO file edits, leave the working tree completely clean, and output a line starting with `BACKPORT_DECISION: NOT_APPLICABLE` or `BACKPORT_DECISION: ALREADY_COVERED` followed by a brief reason.',
     '7. If you apply edits, run `bun run build` and `bun run check:wiring` to verify before finishing.',
@@ -2085,6 +2086,22 @@ function assertPreparedTargetFresh({ repoRoot, targetBranch, targetConfig, baseV
   }
 }
 
+function mergeQueueStates(remoteState, incomingState) {
+  if (!remoteState || typeof remoteState !== 'object') {
+    return incomingState;
+  }
+  const remoteEntries = remoteState.entries && typeof remoteState.entries === 'object' ? remoteState.entries : {};
+  const incomingEntries =
+    incomingState.entries && typeof incomingState.entries === 'object' ? incomingState.entries : {};
+  return {
+    ...remoteState,
+    ...incomingState,
+    lastReviewedMainSha: incomingState.lastReviewedMainSha || remoteState.lastReviewedMainSha || null,
+    updatedAt: incomingState.updatedAt || remoteState.updatedAt || null,
+    entries: { ...remoteEntries, ...incomingEntries },
+  };
+}
+
 export function publishPreparedBackport(options = {}) {
   const repoRoot = options.repoRoot || REPO_ROOT;
   const artifactDir = path.resolve(options.artifactDir || '');
@@ -2147,12 +2164,14 @@ export function publishPreparedBackport(options = {}) {
   }
 
   if (artifact.stateChanged && artifact.state) {
+    const existingRemoteState = readJsonFromGitRef(repoRoot, `origin/${stateBranch}`, stateFile);
+    const mergedState = mergeQueueStates(existingRemoteState, artifact.state);
     const persistRes = persistStateToStateBranch({
       repoRoot,
       stateBranch,
       targetBranch,
       stateFile,
-      state: artifact.state,
+      state: mergedState,
       ghToken,
       skipPush,
       secretsToRedact,
@@ -3140,6 +3159,27 @@ function selfTest() {
     runGit(['clone', fxJ.remoteDir, publishCloneJ]);
     runGit(['config', 'user.name', 'Publish Bot'], { cwd: publishCloneJ });
     runGit(['config', 'user.email', 'publish@example.invalid'], { cwd: publishCloneJ });
+    const concurrentShaJ = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    const seedResJ = persistStateToStateBranch({
+      repoRoot: fxJ.workDir,
+      stateBranch: 'backport/v9-to-v8-state',
+      targetBranch: 'v8',
+      stateFile: '.github/v9-backport-state.json',
+      state: {
+        lastReviewedMainSha: concurrentShaJ,
+        updatedAt: '2026-01-01T00:00:00.000Z',
+        entries: {
+          [concurrentShaJ]: {
+            status: 'skipped',
+            method: 'skip',
+            reason: 'concurrent-run',
+            subject: 'chore: concurrent entry',
+          },
+        },
+      },
+      skipPush: false,
+    });
+    assert.equal(seedResJ.ok, true);
     const pubResJ = publishPreparedBackport({
       repoRoot: publishCloneJ,
       artifactDir: artifactDirJ,
@@ -3149,6 +3189,7 @@ function selfTest() {
     assert.equal(pubResJ.status, 'created-pr');
     assert.equal(pubResJ.createdPrs[0].sha, fixShaJ);
     const remoteStateJ = readJsonFromGitRef(publishCloneJ, 'origin/backport/v9-to-v8-state', '.github/v9-backport-state.json');
+    assert.equal(remoteStateJ.entries[concurrentShaJ]?.reason, 'concurrent-run');
     assert.equal(remoteStateJ.entries[releaseShaJ].status, 'skipped');
     const publishedLogJ = runGit(['log', '-1', '--format=%B', `origin/backport/v9-to-v8-${fixShaJ.slice(0, 8)}`], {
       cwd: publishCloneJ,

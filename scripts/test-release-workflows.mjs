@@ -280,6 +280,7 @@ try {
   assert.equal(publishCheckoutStep?.with?.['persist-credentials'], false, 'publish checkout must set persist-credentials: false');
   const publishText = JSON.stringify(publishJob);
   const publishStepsText = JSON.stringify(publishJob.steps);
+  assert.ok(String(publishJob.if || '').includes('always()'), 'publish job if must start with always() so skipped backport-v8 does not skip publish');
   assert.ok(!publishText.includes('OPENAI_API_TOKEN'), 'publish job must never receive OPENAI_API_TOKEN');
   assert.ok(!publishStepsText.includes('setup-bun') && !/\bbun\b/.test(publishStepsText), 'publish job must not run bun on untrusted candidate code');
   assert.ok(publishText.includes('--publish-artifact'), 'publish job must publish prepared artifact');
@@ -296,6 +297,7 @@ try {
   assert.ok(v9Script.includes('validateStagedDiff'), 'backport-v9-to-v8.mjs must validate final staged diff');
   assert.ok(v9Script.includes('killSignal'), 'backport-v9-to-v8.mjs must enforce hard killSignal on timeouts');
   assert.ok(v9Script.includes('createPrivateTempDir'), 'backport-v9-to-v8.mjs must use private temp dirs for Sonar-safe paths');
+  assert.ok(v9Script.includes("'.github/actions'"), 'backport-v9-to-v8.mjs must protect .github/actions');
 
   const rootDir = fileURLToPath(root);
   const selfTestScripts = ['.github/scripts/restore-lts-constraints.mjs'];

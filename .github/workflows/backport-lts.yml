@@ -261,6 +261,7 @@ jobs:
   backport-v9-to-v8-publish:
     needs: [matrix, backport-v9-to-v8-prepare]
     if: >-
+      always() &&
       needs.matrix.result == 'success' &&
       needs.backport-v9-to-v8-prepare.result == 'success' &&
       needs.backport-v9-to-v8-prepare.outputs.has_artifact == 'true' &&
