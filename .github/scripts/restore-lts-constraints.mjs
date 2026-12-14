@@ -7,7 +7,7 @@
  *   node restore-lts-constraints.mjs --target v7 [--current-version 7.54.2]
  *   node restore-lts-constraints.mjs --self-test
  */
-import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -186,10 +186,27 @@ export function patchPodspec(src, target) {
 }
 
 export function patchPluginVersion(src, fromVersion, toVersion) {
-  if (!fromVersion || fromVersion === toVersion) {
+  if (!toVersion) {
     return src;
   }
-  return src.split(fromVersion).join(toVersion);
+  const patterns = [
+    /(\bprivate\s+let\s+pluginVersion:\s*String\s*=\s*")[^"]+(")/g,
+    /(\bprivate\s+final\s+String\s+pluginVersion\s*=\s*")[^"]+(";)/g,
+    /(\bstatic\s+final\s+String\s+PLUGIN_VERSION\s*=\s*")[^"]+(";)/g,
+  ];
+  let out = src;
+  let matched = false;
+  for (const pattern of patterns) {
+    if (pattern.test(out)) {
+      pattern.lastIndex = 0;
+      out = out.replace(pattern, `$1${toVersion}$2`);
+      matched = true;
+    }
+  }
+  if (!matched && fromVersion && fromVersion !== toVersion) {
+    return src.split(fromVersion).join(toVersion);
+  }
+  return out;
 }
 
 function writeJson(path, value) {
@@ -412,11 +429,38 @@ function selfTest() {
 
   const native = patchPluginVersion('private let pluginVersion: String = "8.51.15"', '8.51.15', '7.51.15');
   assert.equal(native, 'private let pluginVersion: String = "7.51.15"');
+  assert.equal(
+    patchPluginVersion('private let pluginVersion: String = "8.52.1"', '8.54.3', '7.54.4'),
+    'private let pluginVersion: String = "7.54.4"',
+  );
+  assert.equal(
+    patchPluginVersion(
+      'private static final class VersionHolder {\n    private final String pluginVersion = "8.54.3";\n}\nstatic final String PLUGIN_VERSION = new VersionHolder().pluginVersion;',
+      '8.54.3',
+      '8.54.4',
+    ),
+    'private static final class VersionHolder {\n    private final String pluginVersion = "8.54.4";\n}\nstatic final String PLUGIN_VERSION = new VersionHolder().pluginVersion;',
+  );
+  assert.equal(
+    patchPluginVersion(
+      'static final String PLUGIN_VERSION = "8.52.1";\nprivate final String pluginVersion = PLUGIN_VERSION;',
+      '8.54.4',
+      '8.54.4',
+    ),
+    'static final String PLUGIN_VERSION = "8.54.4";\nprivate final String pluginVersion = PLUGIN_VERSION;',
+  );
 
   const config = loadConfig();
   assert.ok(config.targets.v5 && config.targets.v6 && config.targets.v7 && config.targets.v8);
   assert.equal(config.targets.v8.capacitorRange, '^8.0.0');
   assert.equal(config.targets.v6.android.minSdk, 23);
+  assert.equal(config.targets.v8.sourceBranch, 'main');
+  assert.equal(config.targets.v7.sourceBranch, 'v8');
+  assert.equal(config.targets.v6.sourceBranch, 'v8');
+  assert.equal(config.targets.v5.sourceBranch, 'v8');
+  assert.ok(config.v9Backport, 'v9Backport config must be defined');
+  assert.match(config.v9Backport.startAfter, /^[0-9a-f]{40}$/, 'v9Backport.startAfter must be a full commit SHA');
+  assert.ok(config.v9Backport.codexTimeoutMs <= 600000, 'codexTimeoutMs must respect 10m timeout cap');
 
   const stashDir = join(tmpdir(), `lts-restore-stash-${process.pid}`);
   mkdirSync(stashDir, { recursive: true });
@@ -454,9 +498,20 @@ function parseArgs(argv) {
   return args;
 }
 
-const args = parseArgs(process.argv.slice(2));
-const isDirectRun = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
-if (args.selfTest || args.target || isDirectRun) {
+function isEntrypoint(metaUrl, argv1) {
+  if (!argv1) {
+    return false;
+  }
+  try {
+    return metaUrl === pathToFileURL(realpathSync(resolve(argv1))).href;
+  } catch {
+    return metaUrl === pathToFileURL(resolve(argv1)).href;
+  }
+}
+
+const isDirectRun = isEntrypoint(import.meta.url, process.argv[1]);
+if (isDirectRun) {
+  const args = parseArgs(process.argv.slice(2));
   if (args.selfTest) {
     selfTest();
     process.exit(0);

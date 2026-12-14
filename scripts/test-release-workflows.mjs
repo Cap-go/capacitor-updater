@@ -233,8 +233,31 @@ try {
   assert.ok(fallbackMd.includes('## Fixed') && fallbackMd.includes('- **ios**: avoid deadlock on reload'));
   assert.ok(!fallbackMd.includes('chore(release)'));
 
+  // Verify LTS backport workflow and configuration invariants.
+  const backportWorkflow = Bun.YAML.parse(readFileSync(new URL('.github/workflows/backport-lts.yml', root), 'utf8'));
+  const backportConfig = JSON.parse(readFileSync(new URL('.github/lts-backport.json', root), 'utf8'));
+  const v9Script = readFileSync(new URL('.github/scripts/backport-v9-to-v8.mjs', root), 'utf8');
+
+  assert.equal(backportConfig.mainUntil, '7057a2037ff50a28b15e458db5fa4704c66ea095');
+  assert.equal(backportConfig.targets.v8.sourceBranch, 'main');
+  for (const branch of ['v5', 'v6', 'v7']) {
+    assert.equal(backportConfig.targets[branch].sourceBranch, 'v8', `${branch} must cascade from v8`);
+  }
+  assert.match(backportConfig.v9Backport.startAfter, /^[0-9a-f]{40}$/);
+  assert.equal(backportConfig.v9Backport.sourceBranch, 'main');
+  assert.equal(backportConfig.v9Backport.targetBranch, 'v8');
+  assert.ok(backportConfig.v9Backport.codexTimeoutMs <= 600000, 'codexTimeoutMs must stay within 10m');
+
+  assert.equal(backportWorkflow.concurrency?.['cancel-in-progress'], false);
+  assert.deepEqual(backportWorkflow.on.workflow_run?.workflows, ['Bump version']);
+  assert.deepEqual(backportWorkflow.on.workflow_run?.branches, ['v8']);
+  for (const [jobName, job] of Object.entries(backportWorkflow.jobs)) {
+    assert.ok(job['timeout-minutes'] > 0 && job['timeout-minutes'] <= 10, `${jobName} must cap timeout-minutes <= 10`);
+  }
+  assert.ok(!v9Script.includes('--full-auto'), 'backport-v9-to-v8.mjs must not pass unsupported --full-auto to Codex');
+
   console.log(
-    'Release regressions passed: exact/idempotent LTS tags, tag/package mismatches, npm dist-tag routing (latest, next, beta, lts-vN), refused tags, native metadata, AI changelog fallback, and GitHub release flags.',
+    'Release regressions passed: exact/idempotent LTS tags, tag/package mismatches, npm dist-tag routing (latest, next, beta, lts-vN), refused tags, native metadata, AI changelog fallback, LTS backport pipeline config, and GitHub release flags.',
   );
 } finally {
   rmSync(fixture, { recursive: true, force: true });
