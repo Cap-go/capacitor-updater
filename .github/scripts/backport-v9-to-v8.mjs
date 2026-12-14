@@ -934,6 +934,16 @@ function runCodexAdaptation({ repoRoot, model, prompt, timeoutMs, codexBin, code
   }
 }
 
+function readTextNormalized(filePath) {
+  return fs.readFileSync(filePath, 'utf8').replace(/\r\n/g, '\n');
+}
+
+function writeStateFile(repoRoot, stateFile, state) {
+  const absPath = path.join(repoRoot, stateFile);
+  fs.mkdirSync(path.dirname(absPath), { recursive: true });
+  fs.writeFileSync(absPath, `${JSON.stringify(state, null, 2)}\n`);
+}
+
 function createBackportPrBody({ sha, subject, method, versionInfo, v8Branch, model, stateBranch }) {
   const methodSummary =
     method === 'cherry-pick'
@@ -2049,8 +2059,8 @@ function selfTest() {
     assert.equal(resA.skipped.length, 2);
     assert.equal(resA.createdPrs[0].method, 'cherry-pick');
     assert.equal(resA.createdPrs[0].version, '8.54.4');
-    assert.equal(fs.readFileSync(path.join(fxA.workDir, '.github/workflows/test.yml'), 'utf8'), 'name: test-v8\n');
-    assert.equal(fs.readFileSync(path.join(fxA.workDir, 'src/plugin.ts'), 'utf8'), 'export const mode = "fixed";\n');
+    assert.equal(readTextNormalized(path.join(fxA.workDir, '.github/workflows/test.yml')), 'name: test-v8\n');
+    assert.equal(readTextNormalized(path.join(fxA.workDir, 'src/plugin.ts')), 'export const mode = "fixed";\n');
     assert.equal(JSON.parse(fs.readFileSync(path.join(fxA.workDir, 'package.json'), 'utf8')).version, '8.54.4');
     assert.match(fs.readFileSync(path.join(fxA.workDir, 'ios/Sources/CapacitorUpdaterPlugin/CapacitorUpdaterPlugin.swift'), 'utf8'), /"8\.54\.4"/);
     assert.match(fs.readFileSync(path.join(fxA.workDir, 'android/src/main/java/ee/forgr/capacitor_updater/CapacitorUpdaterPlugin.java'), 'utf8'), /"8\.54\.4"/);
@@ -2141,8 +2151,8 @@ function selfTest() {
     });
     assert.equal(resB.status, 'created-pr');
     assert.equal(resB.createdPrs[0].method, 'codex');
-    assert.equal(fs.readFileSync(path.join(fxB.workDir, 'src/plugin.ts'), 'utf8'), 'export const mode = "v8-adapted";\n');
-    assert.equal(fs.readFileSync(path.join(fxB.workDir, '.github/workflows/test.yml'), 'utf8'), 'name: test-v8\n');
+    assert.equal(readTextNormalized(path.join(fxB.workDir, 'src/plugin.ts')), 'export const mode = "v8-adapted";\n');
+    assert.equal(readTextNormalized(path.join(fxB.workDir, '.github/workflows/test.yml')), 'name: test-v8\n');
     assert.equal(JSON.parse(fs.readFileSync(path.join(fxB.workDir, 'package.json'), 'utf8')).version, '8.54.4');
     const logB = run('git', ['log', '-1', '--format=%B'], { cwd: fxB.workDir });
     assert.match(logB, new RegExp(`Backported-from: ${fixShaB}`));
