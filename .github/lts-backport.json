@@ -7,14 +7,13 @@
     "targetBranch": "v8",
     "startAfter": "10873b5e355b3d7570197948f3b8255ea1e71897",
     "stateFile": ".github/v9-backport-state.json",
-    "stateBranch": "backport/v9-backport-state",
+    "stateBranch": "backport/v9-to-v8-state",
+    "skipCommits": [
+      "b63ea83d44dc0492d5a678f111ccc92a524ecd8b"
+    ],
     "model": "gpt-5.4",
     "codexTimeoutMs": 360000,
-    "maxCommitsPerRun": 1,
-    "skipCommits": [
-      "b63ea83d44dc0492d5a678f111ccc92a524ecd8b",
-      "2fc6680ab9928f6d3a080b7147fb5a442f756008"
-    ]
+    "maxCommitsPerRun": 1
   },
   "targets": {
     "v5": {

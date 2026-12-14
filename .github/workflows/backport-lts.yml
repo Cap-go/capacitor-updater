@@ -54,11 +54,6 @@ on:
         required: false
         default: ''
         type: string
-      force_retry:
-        description: 'Re-run v8 backport for commit_sha even if it was previously skipped'
-        required: false
-        default: false
-        type: boolean
 
 jobs:
   matrix:
@@ -206,13 +201,8 @@ jobs:
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
-          token: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
           persist-credentials: false
-      - name: Configure git credentials
-        env:
-          GH_TOKEN: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
-        run: |
-          git config --global url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "https://github.com/"
+          token: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.5
@@ -225,11 +215,9 @@ jobs:
       - name: Backport post-v9 main commits onto v8
         env:
           GH_TOKEN: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_TOKEN }}
           CODEX_API_KEY: ${{ secrets.OPENAI_API_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           DRY_RUN: ${{ inputs.dry_run || false }}
           COMMIT_SHA: ${{ inputs.commit_sha || '' }}
           BACKPORT_MODEL: ${{ inputs.model || '' }}
-          FORCE_RETRY: ${{ inputs.force_retry || false }}
         run: node .github/scripts/backport-v9-to-v8.mjs

@@ -58,26 +58,13 @@ if git merge-base --is-ancestor "$SOURCE_REF" "origin/${TARGET_BRANCH}"; then
   exit 0
 fi
 
-# v9 backport state updates must not cascade into empty LTS patch releases on v5/v6/v7.
-if [[ "$SOURCE_BRANCH" == "v8" ]]; then
-  V9_STATE_FILE="$(jq -r '.v9Backport.stateFile // ".github/v9-backport-state.json"' "$SCRIPT_STASH/lts-backport.json")"
-  NEW_ON_V8="$(git rev-list "origin/${TARGET_BRANCH}..origin/${SOURCE_BRANCH}" || true)"
-  if [[ -n "$NEW_ON_V8" ]]; then
-  ONLY_STATE="true"
-  while IFS= read -r commit; do
-    [[ -z "$commit" ]] && continue
-    while IFS= read -r file; do
-      [[ -z "$file" ]] && continue
-      if [[ "$file" != "$V9_STATE_FILE" ]]; then
-        ONLY_STATE="false"
-        break 2
-      fi
-    done < <(git diff-tree --no-commit-id --name-only -r "$commit" || true)
-  done <<< "$NEW_ON_V8"
-  if [[ "$ONLY_STATE" == "true" ]]; then
-    echo "No backport needed for ${TARGET_BRANCH}; new commits on v8 only update ${V9_STATE_FILE}"
+STATE_FILE="$(jq -r '.v9Backport.stateFile // ".github/v9-backport-state.json"' "$SCRIPT_STASH/lts-backport.json")"
+MERGE_BASE="$(git merge-base "origin/${TARGET_BRANCH}" "$SOURCE_REF" || true)"
+if [[ -n "$MERGE_BASE" ]]; then
+  CHANGED_SINCE_BASE="$(git diff --name-only "$MERGE_BASE" "$SOURCE_REF" | sed '/^$/d')"
+  if [[ -n "$CHANGED_SINCE_BASE" ]] && [[ -z "$(printf '%s\n' "$CHANGED_SINCE_BASE" | grep -vxF "$STATE_FILE" || true)" ]]; then
+    echo "No backport needed for ${TARGET_BRANCH}; only ${STATE_FILE} changed in ${SOURCE_REF}"
     exit 0
-  fi
   fi
 fi
 
@@ -104,7 +91,7 @@ UNMERGED="$(git diff --name-only --diff-filter=U || true)"
 if [ -n "$UNMERGED" ] || [ "$USED_PREFERRED_MERGE" != "true" ]; then
   echo "Unable to complete merge of ${SOURCE_BRANCH} into ${TARGET_BRANCH}"
   if [[ "${DRY_RUN:-false}" == "true" ]]; then
-    echo "[dry-run] Merge conflict detected; skipping GitHub labels and issues"
+    echo "[dry-run] Merge conflict detected for ${TARGET_BRANCH}; skipping GitHub issue/label mutations"
     exit 1
   fi
   ensure_sync_labels "${GITHUB_REPOSITORY}"
@@ -171,7 +158,7 @@ if [ -n "$(git diff --name-only --diff-filter=U || true)" ]; then
   echo "Constraint restore left unresolved files"
   git diff --name-only --diff-filter=U
   if [[ "${DRY_RUN:-false}" == "true" ]]; then
-    echo "[dry-run] Unresolved constraints; skipping GitHub labels, push, and PR creation"
+    echo "[dry-run] Unresolved constraints detected for ${TARGET_BRANCH}; skipping branch push and PR creation"
     exit 1
   fi
   ensure_sync_labels "${GITHUB_REPOSITORY}"
