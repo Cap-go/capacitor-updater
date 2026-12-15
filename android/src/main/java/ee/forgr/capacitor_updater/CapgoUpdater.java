@@ -3693,7 +3693,7 @@ public class CapgoUpdater {
     }
 
     /**
-     * Stages { bundle} as the preview fallback to reload, and returns the bundle path it stored:
+     * Stages {@code bundle} as the preview fallback to reload, and returns the bundle path it stored:
      * what a page that loaded that fallback shows, whatever the current bundle preference reads later.
      * Null when nothing was staged. The path is captured with the staging, so a preview exit compares a
      * newer load against exactly what it staged.
