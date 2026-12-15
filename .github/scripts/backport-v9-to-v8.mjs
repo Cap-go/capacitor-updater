@@ -3476,13 +3476,23 @@ export function runBackportV9ToV8(options = {}) {
       } else if (checkRes.budgetExhausted) {
         cleanupAborted = true;
         const cleanupRes = resetCandidateCheckout(sha, 'after budget check');
-        handleBudgetShortfall({
-          sha,
-          subject,
-          reason: 'workflow-budget-during-verify',
-          issueDetail: `Candidate verification ran out of workflow budget: ${checkRes.error}${cleanupRes.bodySuffix}`,
-          logLine: `Stopping after verification exhausted workflow budget for ${sha.slice(0, 8)}.`,
-        });
+        if (!cleanupRes.ok) {
+          handleCandidateError({
+            sha,
+            title: `⚠️ v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+            body: `Candidate verification for \`${sha}\` (${subject}) onto \`${targetBranch}\` exhausted workflow budget and checkout cleanup failed:\n\`\`\`\n${checkRes.error}\n\`\`\`${cleanupRes.bodySuffix}`,
+            searchTitle: `v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+            errorMessage: `Candidate verification exhausted workflow budget for ${sha.slice(0, 8)}: ${checkRes.error}${cleanupRes.errSuffix}`,
+          });
+        } else {
+          handleBudgetShortfall({
+            sha,
+            subject,
+            reason: 'workflow-budget-during-verify',
+            issueDetail: `Candidate verification ran out of workflow budget: ${checkRes.error}`,
+            logLine: `Stopping after verification exhausted workflow budget for ${sha.slice(0, 8)}.`,
+          });
+        }
       } else {
         attempt1Reason = checkRes.error;
         console.log(`Cherry-pick failed verification for ${sha.slice(0, 8)}: ${attempt1Reason}`);
@@ -3750,13 +3760,23 @@ export function runBackportV9ToV8(options = {}) {
         }
         if (codexCheck.budgetExhausted) {
           const cleanupRes = resetCandidateCheckout(sha, 'after Codex verify budget check');
-          handleBudgetShortfall({
-            sha,
-            subject,
-            reason: 'workflow-budget-during-codex-verify',
-            issueDetail: `Post-Codex candidate verification ran out of workflow budget: ${codexCheck.error}${cleanupRes.bodySuffix}`,
-            logLine: `Stopping after post-Codex verification exhausted workflow budget for ${sha.slice(0, 8)}.`,
-          });
+          if (!cleanupRes.ok) {
+            handleCandidateError({
+              sha,
+              title: `⚠️ v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+              body: `Post-Codex candidate verification for \`${sha}\` (${subject}) onto \`${targetBranch}\` exhausted workflow budget and checkout cleanup failed:\n\`\`\`\n${codexCheck.error}\n\`\`\`${cleanupRes.bodySuffix}`,
+              searchTitle: `v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+              errorMessage: `Post-Codex candidate verification exhausted workflow budget for ${sha.slice(0, 8)}: ${codexCheck.error}${cleanupRes.errSuffix}`,
+            });
+          } else {
+            handleBudgetShortfall({
+              sha,
+              subject,
+              reason: 'workflow-budget-during-codex-verify',
+              issueDetail: `Post-Codex candidate verification ran out of workflow budget: ${codexCheck.error}`,
+              logLine: `Stopping after post-Codex verification exhausted workflow budget for ${sha.slice(0, 8)}.`,
+            });
+          }
           break;
         }
         const cleanupBlocked = codexCheck.cleanupConfirmed === false;
@@ -6706,6 +6726,135 @@ function assertQueueFetchAndSafetyGuards(tmpRoot) {
     assert.equal(fs.existsSync(path.join(createdNestedGitDir, '.git')), true);
   } finally {
     fs.rmSync(createdNestedGitDir, { recursive: true, force: true });
+  }
+
+  // Subtest I: budget-exhausted verification with failed checkout cleanup must escalate instead of deferring
+  const dirBudgetCleanup = path.join(dirRetryIgn, 'budget-cleanup-failure');
+  fs.mkdirSync(dirBudgetCleanup, { recursive: true });
+  const fxBudgetCleanup = createFixtureRepo(dirBudgetCleanup);
+  fxBudgetCleanup.write('src/budget-cleanup.ts', 'export const budgetCleanup = true;\n');
+  runGit(['add', 'src/budget-cleanup.ts'], { cwd: fxBudgetCleanup.workDir });
+  runGit(['commit', '-m', 'feat(web): trigger build budget check with nested repo'], { cwd: fxBudgetCleanup.workDir });
+  runGit(['push', 'origin', 'main'], { cwd: fxBudgetCleanup.workDir });
+
+  const nestedBudgetDir = path.join(fxBudgetCleanup.workDir, 'nested-budget-repo');
+  const fakeBudgetBunDir = path.join(dirBudgetCleanup, 'fake-bin');
+  fs.mkdirSync(fakeBudgetBunDir, { recursive: true });
+  const fakeBudgetBunJs = path.join(dirBudgetCleanup, 'fake-bun.mjs');
+  fs.writeFileSync(
+    fakeBudgetBunJs,
+    [
+      'import { execFileSync } from "node:child_process";',
+      'import fs from "node:fs";',
+      'const args = process.argv.slice(2);',
+      'if (args[0] === "install") { fs.mkdirSync("node_modules", { recursive: true }); process.exit(0); }',
+      'if (args[0] === "run" && args[1] === "build") { execFileSync("git", ["init", "nested-budget-repo"], { stdio: "inherit" }); process.exit(0); }',
+      'process.exit(0);',
+    ].join('\n'),
+  );
+  fs.writeFileSync(
+    path.join(fakeBudgetBunDir, 'bun'),
+    `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(fakeBudgetBunJs)} "$@"\n`,
+    { mode: 0o755 },
+  );
+
+  const prevPathBudget = process.env.PATH || '';
+  process.env.PATH = `${fakeBudgetBunDir}${path.delimiter}${prevPathBudget}`;
+  try {
+    assert.throws(
+      () =>
+        runBackportV9ToV8({
+          repoRoot: fxBudgetCleanup.workDir,
+          configPath: fxBudgetCleanup.cfgPath,
+          prepareOnly: false,
+          skipPush: true,
+          skipBuildChecks: false,
+          now: () => (fs.existsSync(nestedBudgetDir) ? 600_000 : 1_000),
+        }),
+      (err) =>
+        /exhausted workflow budget/.test(err?.message || '') && /nested-budget-repo\//.test(err?.message || ''),
+    );
+    assert.equal(fs.existsSync(path.join(nestedBudgetDir, '.git')), true);
+
+    fs.rmSync(nestedBudgetDir, { recursive: true, force: true });
+    fs.rmSync(path.join(fxBudgetCleanup.workDir, 'node_modules'), { recursive: true, force: true });
+    runGit(['checkout', '-f', 'main'], { cwd: fxBudgetCleanup.workDir });
+    runGit(['clean', '-fd'], { cwd: fxBudgetCleanup.workDir });
+
+    const artBudgetPrep = path.join(dirBudgetCleanup, 'art-budget-cleanup');
+    const prepBudgetRes = runBackportV9ToV8({
+      repoRoot: fxBudgetCleanup.workDir,
+      configPath: fxBudgetCleanup.cfgPath,
+      prepareOnly: true,
+      outputDir: artBudgetPrep,
+      skipPush: true,
+      skipBuildChecks: false,
+      now: () => (fs.existsSync(nestedBudgetDir) ? 600_000 : 1_000),
+    });
+    assert.equal(prepBudgetRes.status, 'prepared-error');
+    assert.equal(prepBudgetRes.hasArtifact, true);
+    assert.match(prepBudgetRes.recoveryError || '', /nested-budget-repo\//);
+    const budgetPayload = JSON.parse(fs.readFileSync(path.join(artBudgetPrep, 'result.json'), 'utf8'));
+    assert.equal(budgetPayload.pr, null);
+    assert.equal(budgetPayload.stateChanged, false);
+    assert.match(budgetPayload.fatalError || '', /exhausted workflow budget/);
+    assert.match(budgetPayload.fatalError || '', /nested-budget-repo\//);
+    assert.match(budgetPayload.recoveryError || '', /nested-budget-repo\//);
+    assert.match(budgetPayload.issue?.body || '', /exhausted workflow budget/);
+    assert.match(budgetPayload.issue?.body || '', /nested-budget-repo\//);
+    assert.equal(fs.existsSync(path.join(nestedBudgetDir, '.git')), true);
+
+    // Also verify post-Codex verification budget exhaustion with failed checkout cleanup escalates instead of deferring
+    const dirCodexBudget = path.join(dirRetryIgn, 'codex-budget-cleanup-failure');
+    fs.mkdirSync(dirCodexBudget, { recursive: true });
+    const fxCodexBudget = createFixtureRepo(dirCodexBudget);
+    runGit(['checkout', 'v8'], { cwd: fxCodexBudget.workDir });
+    fxCodexBudget.write('src/plugin.ts', 'export const mode = "v8-codex-budget";\n');
+    runGit(['add', 'src/plugin.ts'], { cwd: fxCodexBudget.workDir });
+    runGit(['commit', '-m', 'fix(v8): diverge for codex budget cleanup test'], { cwd: fxCodexBudget.workDir });
+    runGit(['push', 'origin', 'v8'], { cwd: fxCodexBudget.workDir });
+
+    runGit(['checkout', 'main'], { cwd: fxCodexBudget.workDir });
+    fxCodexBudget.write('src/plugin.ts', 'export const mode = "main-codex-budget";\n');
+    runGit(['add', 'src/plugin.ts'], { cwd: fxCodexBudget.workDir });
+    runGit(['commit', '-m', 'fix(web): conflict for codex budget cleanup test'], { cwd: fxCodexBudget.workDir });
+    runGit(['push', 'origin', 'main'], { cwd: fxCodexBudget.workDir });
+
+    const fakeCodexBudgetBin = path.join(dirCodexBudget, 'fake-codex-budget.mjs');
+    fs.writeFileSync(
+      fakeCodexBudgetBin,
+      [
+        '#!/usr/bin/env node',
+        'import fs from "node:fs";',
+        'fs.writeFileSync("src/plugin.ts", "export const mode = \\"adapted-codex-budget\\";\\n");',
+        'console.log("BACKPORT_DECISION: BACKPORTED - adapted around conflict");',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+    const nestedCodexBudgetDir = path.join(fxCodexBudget.workDir, 'nested-budget-repo');
+    try {
+      assert.throws(
+        () =>
+          runBackportV9ToV8({
+            repoRoot: fxCodexBudget.workDir,
+            configPath: fxCodexBudget.cfgPath,
+            prepareOnly: false,
+            skipPush: true,
+            skipBuildChecks: false,
+            codexBin: fakeCodexBudgetBin,
+            codexApiKey: 'test-openai-key',
+            now: () => (fs.existsSync(nestedCodexBudgetDir) ? 600_000 : 1_000),
+          }),
+        (err) =>
+          /exhausted workflow budget/.test(err?.message || '') && /nested-budget-repo\//.test(err?.message || ''),
+      );
+      assert.equal(fs.existsSync(path.join(nestedCodexBudgetDir, '.git')), true);
+    } finally {
+      fs.rmSync(nestedCodexBudgetDir, { recursive: true, force: true });
+    }
+  } finally {
+    process.env.PATH = prevPathBudget;
+    fs.rmSync(nestedBudgetDir, { recursive: true, force: true });
   }
 
   // Sibling addition inside an ignored directory must succeed while exact-match collision must abort before cherry-pick
