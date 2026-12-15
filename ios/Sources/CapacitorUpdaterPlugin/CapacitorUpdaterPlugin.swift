@@ -4443,6 +4443,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         """
     }
 
+    // iOS < 14 fallback for v5/v6 LTS branches: evaluateJavaScript cannot await Promises,
+    // so this path is intentionally fire-and-forget once the Capacitor bridge is available
+    // (sync bridge-not-ready throws still trigger retry). Keeping cancelSplashscreenTimeout()
+    // on .hide avoids falsely setting autoSplashscreenTimedOut and disabling direct updates.
     private func splashscreenLegacyBridgeScript(for action: SplashscreenAction) -> String {
         let optionsJSON = self.splashscreenOptionsJSON(methodName: action.methodName)
         return """
