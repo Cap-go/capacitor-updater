@@ -1382,10 +1382,12 @@ export function detectV9OnlyMarkers(diffText) {
 export function validateStagedDiff({
   repoRoot,
   baseRef,
+  targetRef = null,
   protectedPaths = PROTECTED_PATHS,
   allowRootLockfile = false,
 }) {
-  const stagedFilesOut = runGit(['diff', '--cached', '--name-only', baseRef], { cwd: repoRoot }).trim();
+  const nameArgs = targetRef ? ['diff', '--name-only', baseRef, targetRef] : ['diff', '--cached', '--name-only', baseRef];
+  const stagedFilesOut = runGit(nameArgs, { cwd: repoRoot }).trim();
   const stagedFiles = stagedFilesOut ? stagedFilesOut.split('\n').filter(Boolean) : [];
   if (stagedFiles.length === 0) {
     return { ok: false, error: 'Final staged diff is empty', files: stagedFiles, markers: [] };
@@ -1405,7 +1407,8 @@ export function validateStagedDiff({
       markers: [],
     };
   }
-  const diffOut = runGit(['diff', '--cached', baseRef], { cwd: repoRoot });
+  const diffArgs = targetRef ? ['diff', baseRef, targetRef] : ['diff', '--cached', baseRef];
+  const diffOut = runGit(diffArgs, { cwd: repoRoot });
   const markers = detectV9OnlyMarkers(diffOut);
   if (markers.length > 0) {
     const summary = markers.map((m) => `${m.file} (${m.rule}): ${m.line}`).slice(0, 5).join('; ');
@@ -2806,13 +2809,14 @@ function writePreparedArtifact({ outputDir, payload, patchText }) {
   fs.mkdirSync(outputDir, { recursive: true });
   const resultPath = path.join(outputDir, 'result.json');
   const patchPath = path.join(outputDir, 'candidate.patch');
+  const hasPatch = Buffer.isBuffer(patchText) ? patchText.length > 0 : Boolean(patchText);
   fs.rmSync(resultPath, { force: true });
   fs.rmSync(patchPath, { force: true });
-  if (patchText) {
+  if (hasPatch) {
     fs.writeFileSync(patchPath, patchText);
   }
   fs.writeFileSync(resultPath, `${JSON.stringify(payload, null, 2)}\n`);
-  return { resultPath, patchPath: patchText ? patchPath : null };
+  return { resultPath, patchPath: hasPatch ? patchPath : null };
 }
 
 function resolvePreparedArtifactFilesToClear(outputDir, filesToRemove) {
@@ -2917,7 +2921,11 @@ export function runBackportV9ToV8(options = {}) {
   const validateFinalStagedDiff = options.validateStagedDiff || validateStagedDiff;
   const capturePreparedPatch =
     options.capturePreparedPatch ||
-    (({ repoRoot: dir, baseRef: ref }) => runGit(['diff', '--cached', '--binary', ref], { cwd: dir }));
+    (({ repoRoot: dir, baseRef: ref, treeRef }) =>
+      runGit(treeRef ? ['diff', '--binary', ref, treeRef] : ['diff', '--cached', '--binary', ref], {
+        cwd: dir,
+        encoding: null,
+      }));
 
   if (!isSafeRef(sourceBranch) || !isSafeRef(targetBranch) || !isSafeRef(stateBranch)) {
     throw new Error(`Unsafe branch name: source=${sourceBranch} target=${targetBranch} state=${stateBranch}`);
@@ -3060,7 +3068,7 @@ export function runBackportV9ToV8(options = {}) {
   let stateChanged = false;
   let openPrFound = null;
   let preparedPr = null;
-  let preparedPatchText = '';
+  let preparedPatchText = null;
   let preparedIssue = null;
   let preparedFatalError = null;
   let preparedRecoveryError = null;
@@ -3068,6 +3076,28 @@ export function runBackportV9ToV8(options = {}) {
   const skipped = [];
   const deferred = [];
   const dryRunNeedsCodex = [];
+
+  const recordRecoveryFailure = (message) => {
+    const cleanRecovery = redactSecrets(message, secretsToRedact);
+    preparedRecoveryError = preparedRecoveryError ? `${preparedRecoveryError}; ${cleanRecovery}` : cleanRecovery;
+    console.error(cleanRecovery);
+    return cleanRecovery;
+  };
+
+  const resetCandidateCheckout = (sha, contextLabel, targetBaseRef = `origin/${targetBranch}`) => {
+    const resetRes = tryResetBranchToBase(repoRoot, targetBaseRef, depTracker, baseDepsKey);
+    if (resetRes.ok) {
+      return { ok: true, error: null, errSuffix: '', bodySuffix: '' };
+    }
+    const recoveryErr = `Checkout cleanup failed (${contextLabel}) for ${sha.slice(0, 8)} while resetting to ${targetBaseRef}: ${resetRes.error}`;
+    recordRecoveryFailure(recoveryErr);
+    return {
+      ok: false,
+      error: resetRes.error,
+      errSuffix: ` (checkout cleanup failed while resetting to ${targetBaseRef}: ${resetRes.error})`,
+      bodySuffix: `\n\nCheckout cleanup failed while resetting to \`${targetBaseRef}\`:\n\`\`\`\n${resetRes.error}\n\`\`\``,
+    };
+  };
 
   const flushStateIfNeeded = ({ strict = true } = {}) => {
     if (!stateChanged || dryRun || prepareOnly) {
@@ -3402,7 +3432,18 @@ export function runBackportV9ToV8(options = {}) {
       });
       if (checkRes.ok && checkRes.empty) {
         console.log(`Skipping ${sha.slice(0, 8)} (no-effective-changes after restoring protected paths).`);
-        resetBranchToBase(repoRoot, baseRef, depTracker, baseDepsKey);
+        const cleanupRes = resetCandidateCheckout(sha, 'after no-effective-changes check');
+        if (!cleanupRes.ok) {
+          cleanupAborted = true;
+          handleCandidateError({
+            sha,
+            title: `⚠️ v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+            body: `Checkout cleanup failed after confirming \`${sha}\` (${subject}) had no effective changes onto \`${targetBranch}\`; stopping without reusing checkout.${cleanupRes.bodySuffix}`,
+            searchTitle: `v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+            errorMessage: `Refusing to reuse checkout after no-effective-changes check for ${sha.slice(0, 8)}${cleanupRes.errSuffix}`,
+          });
+          break;
+        }
         recordStateEntry(sha, {
           status: 'skipped',
           method: 'skip',
@@ -3430,38 +3471,64 @@ export function runBackportV9ToV8(options = {}) {
         });
       } else if (checkRes.basePrerequisiteFailure) {
         cleanupAborted = true;
-        resetBranchToBase(repoRoot, baseRef, depTracker, baseDepsKey);
-        handleBaseLockfileFailure({ sha, subject, error: checkRes.error });
+        const cleanupRes = resetCandidateCheckout(sha, 'after base lockfile check');
+        handleBaseLockfileFailure({ sha, subject, error: `${checkRes.error}${cleanupRes.errSuffix}` });
       } else if (checkRes.budgetExhausted) {
         cleanupAborted = true;
-        resetBranchToBase(repoRoot, baseRef, depTracker, baseDepsKey);
+        const cleanupRes = resetCandidateCheckout(sha, 'after budget check');
         handleBudgetShortfall({
           sha,
           subject,
           reason: 'workflow-budget-during-verify',
-          issueDetail: `Candidate verification ran out of workflow budget: ${checkRes.error}`,
+          issueDetail: `Candidate verification ran out of workflow budget: ${checkRes.error}${cleanupRes.bodySuffix}`,
           logLine: `Stopping after verification exhausted workflow budget for ${sha.slice(0, 8)}.`,
         });
       } else {
         attempt1Reason = checkRes.error;
         console.log(`Cherry-pick failed verification for ${sha.slice(0, 8)}: ${attempt1Reason}`);
-        resetBranchToBase(repoRoot, baseRef, depTracker, baseDepsKey);
+        const cleanupRes = resetCandidateCheckout(sha, 'after cherry-pick verification failure');
+        if (!cleanupRes.ok) {
+          cleanupAborted = true;
+          handleCandidateError({
+            sha,
+            title: `⚠️ v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+            body: `Cherry-pick verification failed for \`${sha}\` (${subject}) onto \`${targetBranch}\` and checkout cleanup failed before Codex fallback:\n\`\`\`\n${attempt1Reason}\n\`\`\`${cleanupRes.bodySuffix}`,
+            searchTitle: `v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+            errorMessage: `Cherry-pick verification failed for ${sha.slice(0, 8)} (${attempt1Reason})${cleanupRes.errSuffix}`,
+          });
+        }
       }
     } else if (pickKilled) {
       attempt1Reason = `git cherry-pick interrupted: ${formatCommandOutput(pickRes, 500)}`;
       console.log(`Cherry-pick interrupted for ${sha.slice(0, 8)}: ${attempt1Reason}`);
+      let resetFailed = false;
+      let resetFailureSuffix = '';
+      let resetFailureBody = '';
       try {
         clearStaleGitIndexLock(repoRoot);
-        resetBranchToBase(repoRoot, baseRef, depTracker, baseDepsKey);
+        const cleanupRes = resetCandidateCheckout(sha, 'after interrupted cherry-pick');
+        if (!cleanupRes.ok) {
+          resetFailed = true;
+          resetFailureSuffix = cleanupRes.errSuffix;
+          resetFailureBody = cleanupRes.bodySuffix;
+        }
       } catch (resetErr) {
+        resetFailed = true;
+        const resetMsg = resetErr instanceof Error ? resetErr.message : String(resetErr);
+        recordRecoveryFailure(
+          `Failed to reset checkout after interrupted cherry-pick for ${sha.slice(0, 8)}: ${resetMsg}`,
+        );
+        resetFailureSuffix = ` (checkout cleanup failed: ${resetMsg})`;
+        resetFailureBody = `\n\nCheckout cleanup failed:\n\`\`\`\n${resetMsg}\n\`\`\``;
+      }
+      if (resetFailed) {
         cleanupAborted = true;
-        const resetMsg = `Failed to reset checkout after interrupted cherry-pick for ${sha.slice(0, 8)}: ${resetErr instanceof Error ? resetErr.message : String(resetErr)}`;
         handleCandidateError({
           sha,
           title: `⚠️ v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
-          body: `Cherry-pick for \`${sha}\` (${subject}) onto \`${targetBranch}\` was interrupted and checkout reset failed:\n\`\`\`\n${resetMsg}\n\`\`\``,
+          body: `Cherry-pick for \`${sha}\` (${subject}) onto \`${targetBranch}\` was interrupted and checkout reset failed:\n\`\`\`\n${attempt1Reason}\n\`\`\`${resetFailureBody}`,
           searchTitle: `v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
-          errorMessage: resetMsg,
+          errorMessage: `Failed to reset checkout after interrupted cherry-pick for ${sha.slice(0, 8)}: ${attempt1Reason}${resetFailureSuffix}`,
         });
       }
     } else {
@@ -3469,7 +3536,17 @@ export function runBackportV9ToV8(options = {}) {
         ? `Merge conflicts in: ${initialConflicts.join(', ')}`
         : `git cherry-pick failed: ${formatCommandOutput(pickRes, 500)}`;
       console.log(`Cherry-pick conflict for ${sha.slice(0, 8)}: ${attempt1Reason}`);
-      resetBranchToBase(repoRoot, baseRef, depTracker, baseDepsKey);
+      const cleanupRes = resetCandidateCheckout(sha, 'after cherry-pick conflict');
+      if (!cleanupRes.ok) {
+        cleanupAborted = true;
+        handleCandidateError({
+          sha,
+          title: `⚠️ v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+          body: `Cherry-pick conflict for \`${sha}\` (${subject}) onto \`${targetBranch}\` could not be cleaned up before Codex fallback:\n\`\`\`\n${attempt1Reason}\n\`\`\`${cleanupRes.bodySuffix}`,
+          searchTitle: `v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+          errorMessage: `Cherry-pick conflict for ${sha.slice(0, 8)} (${attempt1Reason})${cleanupRes.errSuffix}`,
+        });
+      }
     }
     if (cleanupAborted) {
       break;
@@ -3586,15 +3663,15 @@ export function runBackportV9ToV8(options = {}) {
         const failureMsg = cleanupBlocked
           ? `Refusing to reuse checkout after unconfirmed process cleanup during Codex for ${sha.slice(0, 8)}: ${formatCommandOutput(codexRes, 800)}`
           : `Codex failed for ${sha.slice(0, 8)}: ${formatCommandOutput(codexRes, 800)}`;
-        if (!cleanupBlocked) {
-          resetBranchToBase(repoRoot, baseRef, depTracker, baseDepsKey);
-        }
+        const cleanupRes = !cleanupBlocked
+          ? resetCandidateCheckout(sha, 'after Codex failure')
+          : { ok: true, errSuffix: '', bodySuffix: '' };
         handleCandidateError({
           sha,
           title: `⚠️ v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
-          body: `Both cherry-pick and Codex (${model}) fallback failed for \`${sha}\` (${subject}) onto \`${targetBranch}\`.\n\nAttempt 1:\n\`\`\`\n${attempt1Reason}\n\`\`\`\n\nCodex failure:\n\`\`\`\n${failureMsg}\n\`\`\``,
+          body: `Both cherry-pick and Codex (${model}) fallback failed for \`${sha}\` (${subject}) onto \`${targetBranch}\`.\n\nAttempt 1:\n\`\`\`\n${attempt1Reason}\n\`\`\`\n\nCodex failure:\n\`\`\`\n${failureMsg}\n\`\`\`${cleanupRes.bodySuffix}`,
           searchTitle: `v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
-          errorMessage: failureMsg,
+          errorMessage: `${failureMsg}${cleanupRes.errSuffix}`,
         });
         break;
       }
@@ -3629,20 +3706,30 @@ export function runBackportV9ToV8(options = {}) {
             reasonDetail =
               'Codex made no file edits and did not output an explicit `BACKPORT_DECISION: NOT_APPLICABLE` or `BACKPORT_DECISION: ALREADY_COVERED` line';
           }
-          resetBranchToBase(repoRoot, baseRef, depTracker, baseDepsKey);
+          const cleanupRes = resetCandidateCheckout(sha, 'after ambiguous empty Codex result');
           handleCandidateError({
             sha,
             title: `⚠️ v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
-            body: `Codex (${model}) produced an ambiguous empty adaptation for \`${sha}\` (${subject}) onto \`${targetBranch}\` and was NOT marked skipped so it remains retryable.\n\nReason:\n\`\`\`\n${reasonDetail}\n\`\`\``,
+            body: `Codex (${model}) produced an ambiguous empty adaptation for \`${sha}\` (${subject}) onto \`${targetBranch}\` and was NOT marked skipped so it remains retryable.\n\nReason:\n\`\`\`\n${reasonDetail}\n\`\`\`${cleanupRes.bodySuffix}`,
             searchTitle: `v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
-            errorMessage: `Ambiguous empty Codex result for ${sha.slice(0, 8)}: ${reasonDetail}`,
+            errorMessage: `Ambiguous empty Codex result for ${sha.slice(0, 8)}: ${reasonDetail}${cleanupRes.errSuffix}`,
           });
           break;
         }
         const skipReason =
           skipDecisionMatch.decision === 'ALREADY_COVERED' ? 'codex-already-covered' : 'codex-not-applicable';
         console.log(`Codex determined ${sha.slice(0, 8)} is ${skipReason}; skipping.`);
-        resetBranchToBase(repoRoot, baseRef, depTracker, baseDepsKey);
+        const cleanupRes = resetCandidateCheckout(sha, 'after Codex skip');
+        if (!cleanupRes.ok) {
+          handleCandidateError({
+            sha,
+            title: `⚠️ v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+            body: `Codex (${model}) classified \`${sha}\` (${subject}) as ${skipReason} onto \`${targetBranch}\`, but checkout cleanup failed; stopping without reusing checkout.${cleanupRes.bodySuffix}`,
+            searchTitle: `v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+            errorMessage: `Refusing to reuse checkout after Codex skip (${skipReason}) for ${sha.slice(0, 8)}${cleanupRes.errSuffix}`,
+          });
+          break;
+        }
         recordStateEntry(sha, {
           status: 'skipped',
           method: 'codex',
@@ -3657,17 +3744,17 @@ export function runBackportV9ToV8(options = {}) {
       }
       if (!codexCheck.ok) {
         if (codexCheck.basePrerequisiteFailure) {
-          resetBranchToBase(repoRoot, baseRef, depTracker, baseDepsKey);
-          handleBaseLockfileFailure({ sha, subject, error: codexCheck.error });
+          const cleanupRes = resetCandidateCheckout(sha, 'after Codex base lockfile check');
+          handleBaseLockfileFailure({ sha, subject, error: `${codexCheck.error}${cleanupRes.errSuffix}` });
           break;
         }
         if (codexCheck.budgetExhausted) {
-          resetBranchToBase(repoRoot, baseRef, depTracker, baseDepsKey);
+          const cleanupRes = resetCandidateCheckout(sha, 'after Codex verify budget check');
           handleBudgetShortfall({
             sha,
             subject,
             reason: 'workflow-budget-during-codex-verify',
-            issueDetail: `Post-Codex candidate verification ran out of workflow budget: ${codexCheck.error}`,
+            issueDetail: `Post-Codex candidate verification ran out of workflow budget: ${codexCheck.error}${cleanupRes.bodySuffix}`,
             logLine: `Stopping after post-Codex verification exhausted workflow budget for ${sha.slice(0, 8)}.`,
           });
           break;
@@ -3676,15 +3763,15 @@ export function runBackportV9ToV8(options = {}) {
         const errMsg = cleanupBlocked
           ? `Refusing to reuse checkout after unconfirmed process cleanup during Codex verification for ${sha.slice(0, 8)}: ${codexCheck.error}`
           : `Codex adaptation failed verification for ${sha.slice(0, 8)}: ${codexCheck.error}`;
-        if (!cleanupBlocked) {
-          resetBranchToBase(repoRoot, baseRef, depTracker, baseDepsKey);
-        }
+        const cleanupRes = !cleanupBlocked
+          ? resetCandidateCheckout(sha, 'after Codex verification failure')
+          : { ok: true, errSuffix: '', bodySuffix: '' };
         handleCandidateError({
           sha,
           title: `⚠️ v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
-          body: `Codex (${model}) adaptation for \`${sha}\` (${subject}) onto \`${targetBranch}\` failed verification:\n\`\`\`\n${codexCheck.error}\n\`\`\``,
+          body: `Codex (${model}) adaptation for \`${sha}\` (${subject}) onto \`${targetBranch}\` failed verification:\n\`\`\`\n${codexCheck.error}\n\`\`\`${cleanupRes.bodySuffix}`,
           searchTitle: `v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
-          errorMessage: errMsg,
+          errorMessage: `${errMsg}${cleanupRes.errSuffix}`,
         });
         break;
       }
@@ -3700,13 +3787,16 @@ export function runBackportV9ToV8(options = {}) {
     const prBody = createBackportPrBody({ sha, subject, method, versionInfo, v8Branch: targetBranch, model, stateBranch });
 
     if (prepareOnly) {
-      stageAllSafely(repoRoot, { baseRef, preExistingIgnored, startingHeadState });
+      assertNoExposedIgnoredBeforeStaging(repoRoot, baseRef, preExistingIgnored, startingHeadState);
       let stageFailure = null;
-      let stageFailurePrefix = 'Final staged diff validation failed';
+      let stageFailurePrefix = 'Final staging failed';
       try {
+        const stagedTreeSha = runGit(['write-tree'], { cwd: repoRoot }).trim();
+        stageFailurePrefix = 'Final staged diff validation failed';
         const finalStageCheck = validateFinalStagedDiff({
           repoRoot,
           baseRef,
+          targetRef: stagedTreeSha,
           protectedPaths,
           allowRootLockfile: candidateDepsChanged,
         });
@@ -3714,7 +3804,15 @@ export function runBackportV9ToV8(options = {}) {
           stageFailure = finalStageCheck.error;
         } else {
           stageFailurePrefix = 'Prepared patch capture failed';
-          preparedPatchText = capturePreparedPatch({ repoRoot, baseRef });
+          const capturedPatch = capturePreparedPatch({ repoRoot, baseRef, treeRef: stagedTreeSha });
+          const patchLen = Buffer.isBuffer(capturedPatch)
+            ? capturedPatch.length
+            : Buffer.byteLength(String(capturedPatch || ''), 'utf8');
+          if (patchLen === 0) {
+            stageFailure = 'Captured prepared patch is empty (0 bytes)';
+          } else {
+            preparedPatchText = capturedPatch;
+          }
         }
       } catch (stageOrCaptureErr) {
         stageFailure = stageOrCaptureErr instanceof Error ? stageOrCaptureErr.message : String(stageOrCaptureErr);
@@ -3737,8 +3835,7 @@ export function runBackportV9ToV8(options = {}) {
           const rawRecovery = !resetRes.ok
             ? `Checkout recovery stopped after ${stageFailurePrefix.toLowerCase()} for ${sha.slice(0, 8)}: reset to ${baseRef} failed; checkout was not restored to ${targetLabel}: ${resetRes.error}`
             : `Checkout recovery reset ${baseRef} after ${stageFailurePrefix.toLowerCase()} for ${sha.slice(0, 8)}, but failed to restore starting checkout ${targetLabel}: ${restoreRes.error}`;
-          preparedRecoveryError = redactSecrets(rawRecovery, secretsToRedact);
-          console.error(preparedRecoveryError);
+          recordRecoveryFailure(rawRecovery);
         }
         handleCandidateError({
           sha,
@@ -3772,8 +3869,7 @@ export function runBackportV9ToV8(options = {}) {
         const rawErr = !resetRes.ok
           ? `Prepared backport artifact for ${sha.slice(0, 8)}, but reset to ${baseRef} failed and checkout was not restored to ${targetLabel}: ${resetRes.error}`
           : `Prepared backport artifact for ${sha.slice(0, 8)}, but failed to restore starting checkout ${targetLabel}: ${restoreRes.error}`;
-        preparedRecoveryError = redactSecrets(rawErr, secretsToRedact);
-        console.error(preparedRecoveryError);
+        recordRecoveryFailure(rawErr);
       }
       break;
     }
@@ -4197,6 +4293,11 @@ export function publishPreparedBackport(options = {}) {
   }
 
   let publishedPr = null;
+  if (artifact.pr && artifact.fatalError && !escalationCheck.superseded) {
+    throw new Error(
+      `Refusing to publish PR artifact with publish-blocking fatalError: ${redactSecrets(artifact.fatalError, secretsToRedact)}`,
+    );
+  }
   if (artifact.pr) {
     const pr = artifact.pr;
     if (!VALID_SHA_RE.test(String(pr.sha || '')) || !VALID_SHA_RE.test(String(pr.baseV8Sha || ''))) {
@@ -6252,23 +6353,28 @@ function assertQueueFetchAndSafetyGuards(tmpRoot) {
   const fatalOpenPrPayload = JSON.parse(fs.readFileSync(path.join(artFatalOpenPr, 'result.json'), 'utf8'));
   fatalOpenPrPayload.fatalError = 'Simulated publish-blocking fatal error';
   fs.writeFileSync(path.join(artFatalOpenPr, 'result.json'), `${JSON.stringify(fatalOpenPrPayload, null, 2)}\n`);
-  assert.throws(
-    () =>
-      publishPreparedBackport({
-        repoRoot: fxPrepRestore.workDir,
-        artifactDir: artFatalOpenPr,
-        configPath: fxPrepRestore.cfgPath,
-        skipRemoteFetch: true,
-        skipPush: true,
-        findOpenPr: () => ({ number: 999, headRefName: 'backport/v9-to-v8-other' }),
-      }),
-    /Simulated publish-blocking fatal error/,
-  );
-  assert.equal(
-    tryRunGit(['rev-parse', '--verify', candPrepRestoreBranch], { cwd: fxPrepRestore.workDir }).ok,
-    false,
-    'open-pr-exists fatalError throw must not create the backport branch before throwing',
-  );
+  for (const openPrFinder of [
+    () => ({ number: 999, headRefName: 'backport/v9-to-v8-other' }),
+    undefined,
+  ]) {
+    assert.throws(
+      () =>
+        publishPreparedBackport({
+          repoRoot: fxPrepRestore.workDir,
+          artifactDir: artFatalOpenPr,
+          configPath: fxPrepRestore.cfgPath,
+          skipRemoteFetch: true,
+          skipPush: true,
+          ...(openPrFinder ? { findOpenPr: openPrFinder } : {}),
+        }),
+      /Refusing to publish PR artifact with publish-blocking fatalError:.*Simulated publish-blocking fatal error/,
+    );
+    assert.equal(
+      tryRunGit(['rev-parse', '--verify', candPrepRestoreBranch], { cwd: fxPrepRestore.workDir }).ok,
+      false,
+      'conflicting pr + fatalError artifact must be rejected before creating the candidate branch',
+    );
+  }
 
   // Subtest B: validation-failure path fails restoreStartingHead and reports both original error and checkout failure
   const competingWtVal = path.join(dirPrepRestore, 'competing-wt-val');
@@ -6456,6 +6562,150 @@ function assertQueueFetchAndSafetyGuards(tmpRoot) {
   } finally {
     fs.rmSync(nestedRepoDir, { recursive: true, force: true });
     scrubPrepRestoreWorkDir();
+  }
+
+  // Subtest E3a: unstaging index after write-tree must still validate and capture the immutable staged tree
+  const artImmutableTree = path.join(dirPrepRestore, 'art-immutable-tree');
+  const immutableTreeRes = runBackportV9ToV8({
+    repoRoot: fxPrepRestore.workDir,
+    configPath: fxPrepRestore.cfgPath,
+    prepareOnly: true,
+    outputDir: artImmutableTree,
+    skipPush: true,
+    skipBuildChecks: true,
+    validateStagedDiff: (args) => {
+      runGit(['reset', 'HEAD'], { cwd: fxPrepRestore.workDir });
+      return validateStagedDiff(args);
+    },
+  });
+  assert.equal(immutableTreeRes.status, 'prepared-pr');
+  assert.equal(immutableTreeRes.hasArtifact, true);
+  const immPatch = fs.readFileSync(path.join(artImmutableTree, 'candidate.patch'), 'utf8');
+  assert.match(immPatch, /src\/prep-restore\.ts/);
+
+  // Subtest E3b: zero-byte patch capture must be rejected and recovered rather than reporting a prepared PR
+  const artEmptyCapture = path.join(dirPrepRestore, 'art-empty-capture');
+  const emptyCaptureRes = runBackportV9ToV8({
+    repoRoot: fxPrepRestore.workDir,
+    configPath: fxPrepRestore.cfgPath,
+    prepareOnly: true,
+    outputDir: artEmptyCapture,
+    skipPush: true,
+    skipBuildChecks: true,
+    capturePreparedPatch: () => Buffer.alloc(0),
+  });
+  assert.equal(emptyCaptureRes.status, 'prepared-error');
+  assert.equal(emptyCaptureRes.hasArtifact, true);
+  const emptyCapPayload = JSON.parse(fs.readFileSync(path.join(artEmptyCapture, 'result.json'), 'utf8'));
+  assert.equal(emptyCapPayload.pr, null);
+  assert.equal(fs.existsSync(path.join(artEmptyCapture, 'candidate.patch')), false);
+  assert.match(
+    emptyCapPayload.fatalError || '',
+    /Prepared patch capture failed.*Captured prepared patch is empty \(0 bytes\)/,
+  );
+  assert.equal(runGit(['symbolic-ref', '--short', 'HEAD'], { cwd: fxPrepRestore.workDir }).trim(), 'main');
+  assert.equal(runGit(['status', '--porcelain'], { cwd: fxPrepRestore.workDir }).trim(), '');
+
+  // Subtest G: non-UTF-8 Latin-1 file bytes must be preserved end-to-end across prepare and publish
+  const dirLatin1 = path.join(dirRetryIgn, 'latin1-raw-bytes-repo');
+  fs.mkdirSync(dirLatin1, { recursive: true });
+  const fxLatin1 = createFixtureRepo(dirLatin1);
+  runGit(['checkout', 'main'], { cwd: fxLatin1.workDir });
+  const latin1Bytes = Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x0a]);
+  fs.mkdirSync(path.join(fxLatin1.workDir, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(fxLatin1.workDir, 'src', 'latin1.txt'), latin1Bytes);
+  runGit(['add', 'src/latin1.txt'], { cwd: fxLatin1.workDir });
+  runGit(['commit', '-m', 'feat(web): preserve raw latin1 bytes'], { cwd: fxLatin1.workDir });
+  const latin1Sha = runGit(['rev-parse', 'HEAD'], { cwd: fxLatin1.workDir }).trim();
+  const latin1Branch = `backport/v9-to-v8-${latin1Sha.slice(0, 8)}`;
+  runGit(['push', 'origin', 'main'], { cwd: fxLatin1.workDir });
+
+  const artLatin1 = path.join(dirLatin1, 'art-latin1');
+  const latin1PrepRes = runBackportV9ToV8({
+    repoRoot: fxLatin1.workDir,
+    configPath: fxLatin1.cfgPath,
+    prepareOnly: true,
+    outputDir: artLatin1,
+    skipPush: true,
+    skipBuildChecks: true,
+  });
+  assert.equal(latin1PrepRes.status, 'prepared-pr');
+  const latin1PatchBuf = fs.readFileSync(path.join(artLatin1, 'candidate.patch'));
+  assert.equal(latin1PatchBuf.includes(latin1Bytes), true, 'candidate.patch must preserve raw non-UTF-8 bytes');
+  assert.equal(
+    latin1PatchBuf.includes(Buffer.from([0xef, 0xbf, 0xbd])),
+    false,
+    'candidate.patch must not contain UTF-8 replacement characters',
+  );
+  const latin1PubRes = publishPreparedBackport({
+    repoRoot: fxLatin1.workDir,
+    artifactDir: artLatin1,
+    configPath: fxLatin1.cfgPath,
+    skipRemoteFetch: true,
+    skipPush: true,
+  });
+  assert.equal(latin1PubRes.status, 'created-pr');
+  const publishedLatin1 = runGit(['show', `${latin1Branch}:src/latin1.txt`], {
+    cwd: fxLatin1.workDir,
+    encoding: null,
+  });
+  assert.equal(Buffer.compare(publishedLatin1, latin1Bytes), 0, 'published tree must preserve exact non-UTF-8 bytes');
+
+  // Subtest H: failed Codex creating an untracked nested Git repo must preserve Codex failure and refuse checkout reuse
+  const dirCodexNested = path.join(dirRetryIgn, 'codex-nested-repo-cleanup');
+  fs.mkdirSync(dirCodexNested, { recursive: true });
+  const fxCodexNested = createFixtureRepo(dirCodexNested);
+  runGit(['checkout', 'v8'], { cwd: fxCodexNested.workDir });
+  fxCodexNested.write('src/plugin.ts', 'export const mode = "v8-nested";\n');
+  runGit(['add', 'src/plugin.ts'], { cwd: fxCodexNested.workDir });
+  runGit(['commit', '-m', 'fix(v8): diverge for codex nested repo test'], { cwd: fxCodexNested.workDir });
+  runGit(['push', 'origin', 'v8'], { cwd: fxCodexNested.workDir });
+
+  runGit(['checkout', 'main'], { cwd: fxCodexNested.workDir });
+  fxCodexNested.write('src/plugin.ts', 'export const mode = "main-nested";\n');
+  runGit(['add', 'src/plugin.ts'], { cwd: fxCodexNested.workDir });
+  runGit(['commit', '-m', 'fix(web): conflict for codex nested repo test'], { cwd: fxCodexNested.workDir });
+  runGit(['push', 'origin', 'main'], { cwd: fxCodexNested.workDir });
+
+  const nestedCodexBin = path.join(dirCodexNested, 'fake-codex-nested.mjs');
+  fs.writeFileSync(
+    nestedCodexBin,
+    [
+      '#!/usr/bin/env node',
+      "import { execFileSync } from 'node:child_process';",
+      "execFileSync('git', ['init', 'nested-codex-repo'], { stdio: 'inherit' });",
+      "console.error('codex simulated failure with leftover nested repo');",
+      'process.exit(1);',
+    ].join('\n'),
+    { mode: 0o755 },
+  );
+  const artCodexNested = path.join(dirCodexNested, 'art-codex-nested');
+  const createdNestedGitDir = path.join(fxCodexNested.workDir, 'nested-codex-repo');
+  try {
+    const codexNestedRes = runBackportV9ToV8({
+      repoRoot: fxCodexNested.workDir,
+      configPath: fxCodexNested.cfgPath,
+      prepareOnly: true,
+      outputDir: artCodexNested,
+      skipPush: true,
+      skipBuildChecks: true,
+      codexBin: nestedCodexBin,
+      codexApiKey: 'test-openai-key',
+    });
+    assert.equal(codexNestedRes.status, 'prepared-error');
+    assert.equal(codexNestedRes.hasArtifact, true);
+    assert.match(codexNestedRes.recoveryError || '', /nested-codex-repo\//);
+    const codexNestedPayload = JSON.parse(fs.readFileSync(path.join(artCodexNested, 'result.json'), 'utf8'));
+    assert.equal(codexNestedPayload.pr, null);
+    assert.match(codexNestedPayload.fatalError || '', /Codex failed for/);
+    assert.match(codexNestedPayload.fatalError || '', /codex simulated failure with leftover nested repo/);
+    assert.match(codexNestedPayload.fatalError || '', /nested-codex-repo\//);
+    assert.match(codexNestedPayload.recoveryError || '', /nested-codex-repo\//);
+    assert.match(codexNestedPayload.issue?.body || '', /codex simulated failure with leftover nested repo/);
+    assert.match(codexNestedPayload.issue?.body || '', /nested-codex-repo\//);
+    assert.equal(fs.existsSync(path.join(createdNestedGitDir, '.git')), true);
+  } finally {
+    fs.rmSync(createdNestedGitDir, { recursive: true, force: true });
   }
 
   // Sibling addition inside an ignored directory must succeed while exact-match collision must abort before cherry-pick
