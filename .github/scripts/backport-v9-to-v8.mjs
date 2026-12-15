@@ -1760,16 +1760,16 @@ function observeRemoteBranchHead({
   branchName,
   skipRemoteFetch = false,
   ghToken = '',
-  timeout = DEFAULT_CMD_TIMEOUT_MS,
   secretsToRedact = [],
   fallbackHeadSha = '',
+  timeoutMs = DEFAULT_CMD_TIMEOUT_MS,
 }) {
   if (!skipRemoteFetch) {
     const lsRes = tryRunGitRemote(['ls-remote', '--heads', 'origin', `refs/heads/${branchName}`], {
       cwd: repoRoot,
       ghToken,
-      timeout,
       secretsToRedact,
+      timeout: timeoutMs,
     });
     if (!lsRes.ok) {
       const detail = redactSecrets(formatCommandOutput(lsRes, 500), secretsToRedact);
@@ -2341,14 +2341,15 @@ export function runBackportV9ToV8(options = {}) {
 
     const baseRef = `origin/${targetBranch}`;
     const baseV8Sha = runGit(['rev-parse', baseRef], { cwd: repoRoot }).trim();
+    const stepTimeoutMs = remainingStepTimeoutMs(startTime, totalBudgetMs, now);
     const expectedRemoteHeadSha = observeRemoteBranchHead({
       repoRoot,
       branchName,
       skipRemoteFetch,
       ghToken,
-      timeout: Math.min(DEFAULT_CMD_TIMEOUT_MS, remainingMs),
       secretsToRedact,
       fallbackHeadSha: openPr && openPr.headRefName === branchName ? openPr.headRefOid || '' : '',
+      timeoutMs: stepTimeoutMs ?? DEFAULT_CMD_TIMEOUT_MS,
     });
     const pickTimeoutMs = remainingStepTimeoutMs(startTime, totalBudgetMs, now);
     if (pickTimeoutMs === null) {
