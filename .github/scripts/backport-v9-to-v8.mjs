@@ -1452,7 +1452,11 @@ export function tryResetBranchToBase(repoRoot, baseRef, depTracker = null, baseD
     return { ok: false, error: formatCommandOutput(cleanRes, 500) };
   }
   if (depTracker && depTracker.installedKey !== null && depTracker.installedKey !== baseDepsKey) {
-    fs.rmSync(path.join(repoRoot, 'node_modules'), { recursive: true, force: true });
+    try {
+      fs.rmSync(path.join(repoRoot, 'node_modules'), { recursive: true, force: true });
+    } catch (rmErr) {
+      return { ok: false, error: rmErr instanceof Error ? rmErr.message : String(rmErr) };
+    }
     depTracker.installedKey = null;
   }
   return { ok: true, error: null };
@@ -1475,19 +1479,13 @@ function appendPrepareOnlyRecoveryDetails({
 }) {
   let nextErrMsg = errMsg;
   let nextBody = body;
+  const targetLabel = startingHeadState?.branch || startingHeadState?.sha?.slice(0, 8) || 'HEAD';
   if (resetRes && !resetRes.ok) {
-    nextErrMsg += ` (recovery reset ${baseRef} failed: ${resetRes.error})`;
-    nextBody += `\n\nRecovery reset \`${baseRef}\` failed:\n\`\`\`\n${resetRes.error}\n\`\`\``;
-  }
-  if (restoreRes && !restoreRes.ok) {
-    const targetLabel = startingHeadState?.branch || startingHeadState?.sha?.slice(0, 8) || 'HEAD';
-    if (resetRes?.ok) {
-      nextErrMsg += ` (failed to restore starting checkout ${targetLabel}: ${restoreRes.error})`;
-      nextBody += `\n\nRecovery reset \`${baseRef}\` but failed to restore starting checkout \`${targetLabel}\`:\n\`\`\`\n${restoreRes.error}\n\`\`\``;
-    } else {
-      nextErrMsg += ` (failed to restore starting checkout ${targetLabel}: ${restoreRes.error})`;
-      nextBody += `\n\nFailed to restore starting checkout \`${targetLabel}\`:\n\`\`\`\n${restoreRes.error}\n\`\`\``;
-    }
+    nextErrMsg += ` (recovery stopped: reset to ${baseRef} failed; checkout was not restored to ${targetLabel}: ${resetRes.error})`;
+    nextBody += `\n\nRecovery stopped: reset to \`${baseRef}\` failed; checkout was not restored to \`${targetLabel}\`:\n\`\`\`\n${resetRes.error}\n\`\`\``;
+  } else if (restoreRes && !restoreRes.ok) {
+    nextErrMsg += ` (recovery reset ${baseRef} but failed to restore starting checkout ${targetLabel}: ${restoreRes.error})`;
+    nextBody += `\n\nRecovery reset \`${baseRef}\` but failed to restore starting checkout \`${targetLabel}\`:\n\`\`\`\n${restoreRes.error}\n\`\`\``;
   }
   return { errMsg: nextErrMsg, body: nextBody };
 }
@@ -3691,7 +3689,7 @@ export function runBackportV9ToV8(options = {}) {
       });
       if (!finalStageCheck.ok) {
         const resetRes = tryResetBranchToBase(repoRoot, baseRef, depTracker, baseDepsKey);
-        const restoreRes = restoreStartingHead(repoRoot, startingHeadState);
+        const restoreRes = resetRes.ok ? restoreStartingHead(repoRoot, startingHeadState) : null;
         let errMsg = `Final staged diff validation failed for ${sha.slice(0, 8)}: ${finalStageCheck.error}`;
         let body = `Final staged diff validation failed for \`${sha}\` (${subject}) onto \`${targetBranch}\`:\n\`\`\`\n${finalStageCheck.error}\n\`\`\``;
         ({ errMsg, body } = appendPrepareOnlyRecoveryDetails({
@@ -3729,20 +3727,13 @@ export function runBackportV9ToV8(options = {}) {
       };
       createdPrs.push({ branch: branchName, sha, method, version: versionInfo?.toVersion || null, prepared: true });
       const resetRes = tryResetBranchToBase(repoRoot, baseRef, depTracker, baseDepsKey);
-      const restoreRes = restoreStartingHead(repoRoot, startingHeadState);
+      const restoreRes = resetRes.ok ? restoreStartingHead(repoRoot, startingHeadState) : null;
       if (!resetRes.ok || !restoreRes.ok) {
-        const recoveryParts = [];
-        if (!resetRes.ok) {
-          recoveryParts.push(`failed to reset ${baseRef}: ${resetRes.error}`);
-        }
-        if (!restoreRes.ok) {
-          const targetLabel = startingHeadState?.branch || startingHeadState?.sha?.slice(0, 8) || 'HEAD';
-          recoveryParts.push(`failed to restore starting checkout ${targetLabel}: ${restoreRes.error}`);
-        }
-        preparedFatalError = redactSecrets(
-          `Prepared backport artifact for ${sha.slice(0, 8)}, but ${recoveryParts.join('; ')}`,
-          secretsToRedact,
-        );
+        const targetLabel = startingHeadState?.branch || startingHeadState?.sha?.slice(0, 8) || 'HEAD';
+        const rawErr = !resetRes.ok
+          ? `Prepared backport artifact for ${sha.slice(0, 8)}, but reset to ${baseRef} failed and checkout was not restored to ${targetLabel}: ${resetRes.error}`
+          : `Prepared backport artifact for ${sha.slice(0, 8)}, but failed to restore starting checkout ${targetLabel}: ${restoreRes.error}`;
+        preparedFatalError = redactSecrets(rawErr, secretsToRedact);
         console.error(preparedFatalError);
       }
       break;
@@ -6180,6 +6171,11 @@ function assertQueueFetchAndSafetyGuards(tmpRoot) {
       }),
     /Prepared backport artifact for .*failed to restore starting checkout main:/,
   );
+  assert.equal(
+    tryRunGit(['rev-parse', '--verify', candPrepRestoreBranch], { cwd: fxPrepRestore.workDir }).ok,
+    false,
+    'open-pr-exists early error must not create the backport branch before throwing',
+  );
   assert.throws(
     () =>
       publishPreparedBackport({
@@ -6249,13 +6245,24 @@ function assertQueueFetchAndSafetyGuards(tmpRoot) {
     assert.equal(prepResetValRes.status, 'prepared-error');
     assert.equal(prepResetValRes.hasArtifact, true);
     const resetValPayload = JSON.parse(fs.readFileSync(path.join(artResetValFail, 'result.json'), 'utf8'));
+    assert.equal(resetValPayload.pr, null);
+    assert.equal(fs.existsSync(path.join(artResetValFail, 'candidate.patch')), false);
+    assert.equal(fs.existsSync(heldLockResetVal), true);
     assert.match(resetValPayload.fatalError || '', /Simulated final staged diff rejection/);
-    assert.match(resetValPayload.fatalError || '', /recovery reset .* failed/i);
+    assert.match(
+      resetValPayload.fatalError || '',
+      /recovery stopped: reset to .* failed; checkout was not restored to main:/,
+    );
     assert.match(resetValPayload.issue?.body || '', /Simulated final staged diff rejection/);
-    assert.match(resetValPayload.issue?.body || '', /Recovery reset/);
+    assert.match(
+      resetValPayload.issue?.body || '',
+      /Recovery stopped: reset to `.*` failed; checkout was not restored to `main`:/,
+    );
   } finally {
     fs.rmSync(heldLockResetVal, { force: true });
-    tryRunGit(['checkout', 'main'], { cwd: fxPrepRestore.workDir });
+    tryRunGit(['reset', '--hard', 'origin/v8'], { cwd: fxPrepRestore.workDir });
+    tryRunGit(['clean', '-fd'], { cwd: fxPrepRestore.workDir });
+    runGit(['checkout', 'main'], { cwd: fxPrepRestore.workDir });
   }
 
   // Subtest D: prepared-PR path must preserve artifact when post-prepare reset fails (index.lock)
@@ -6282,11 +6289,18 @@ function assertQueueFetchAndSafetyGuards(tmpRoot) {
     const resetPrPayload = JSON.parse(fs.readFileSync(path.join(artResetPrFail, 'result.json'), 'utf8'));
     assert.equal(resetPrPayload.pr?.sha, candPrepRestoreSha);
     assert.equal(resetPrPayload.patchFile, 'candidate.patch');
-    assert.match(resetPrPayload.fatalError || '', /failed to reset/);
+    assert.equal(resetPrPayload.issue, null);
+    assert.equal(fs.existsSync(heldLockResetPr), true);
+    assert.match(
+      resetPrPayload.fatalError || '',
+      /Prepared backport artifact for .*reset to .* failed and checkout was not restored to main:/,
+    );
     assert.match(fs.readFileSync(path.join(artResetPrFail, 'candidate.patch'), 'utf8'), /src\/prep-restore\.ts/);
   } finally {
     fs.rmSync(heldLockResetPr, { force: true });
-    tryRunGit(['checkout', 'main'], { cwd: fxPrepRestore.workDir });
+    tryRunGit(['reset', '--hard', 'origin/v8'], { cwd: fxPrepRestore.workDir });
+    tryRunGit(['clean', '-fd'], { cwd: fxPrepRestore.workDir });
+    runGit(['checkout', 'main'], { cwd: fxPrepRestore.workDir });
   }
 
   // Sibling addition inside an ignored directory must succeed while exact-match collision must abort before cherry-pick
