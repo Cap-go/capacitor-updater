@@ -1441,14 +1441,55 @@ export function clearStaleGitIndexLock(repoRoot) {
   fs.rmSync(path.resolve(repoRoot, relLock), { force: true });
 }
 
-export function resetBranchToBase(repoRoot, baseRef, depTracker = null, baseDepsKey = null) {
+export function tryResetBranchToBase(repoRoot, baseRef, depTracker = null, baseDepsKey = null) {
   tryRunGit(['cherry-pick', '--abort'], { cwd: repoRoot });
-  runGit(['reset', '--hard', baseRef], { cwd: repoRoot });
-  runGit(['clean', '-fd'], { cwd: repoRoot });
+  const resetRes = tryRunGit(['reset', '--hard', baseRef], { cwd: repoRoot });
+  if (!resetRes.ok) {
+    return { ok: false, error: formatCommandOutput(resetRes, 500) };
+  }
+  const cleanRes = tryRunGit(['clean', '-fd'], { cwd: repoRoot });
+  if (!cleanRes.ok) {
+    return { ok: false, error: formatCommandOutput(cleanRes, 500) };
+  }
   if (depTracker && depTracker.installedKey !== null && depTracker.installedKey !== baseDepsKey) {
     fs.rmSync(path.join(repoRoot, 'node_modules'), { recursive: true, force: true });
     depTracker.installedKey = null;
   }
+  return { ok: true, error: null };
+}
+
+export function resetBranchToBase(repoRoot, baseRef, depTracker = null, baseDepsKey = null) {
+  const resetRes = tryResetBranchToBase(repoRoot, baseRef, depTracker, baseDepsKey);
+  if (!resetRes.ok) {
+    throw new Error(`git reset/clean to ${baseRef} failed: ${resetRes.error}`);
+  }
+}
+
+function appendPrepareOnlyRecoveryDetails({
+  errMsg,
+  body,
+  resetRes,
+  restoreRes,
+  baseRef,
+  startingHeadState,
+}) {
+  let nextErrMsg = errMsg;
+  let nextBody = body;
+  if (resetRes && !resetRes.ok) {
+    nextErrMsg += ` (recovery reset ${baseRef} failed: ${resetRes.error})`;
+    nextBody += `\n\nRecovery reset \`${baseRef}\` failed:\n\`\`\`\n${resetRes.error}\n\`\`\``;
+  }
+  if (restoreRes && !restoreRes.ok) {
+    const targetLabel = startingHeadState?.branch || startingHeadState?.sha?.slice(0, 8) || 'HEAD';
+    if (resetRes?.ok) {
+      nextErrMsg += ` (failed to restore starting checkout ${targetLabel}: ${restoreRes.error})`;
+      nextBody += `\n\nRecovery reset \`${baseRef}\` but failed to restore starting checkout \`${targetLabel}\`:\n\`\`\`\n${restoreRes.error}\n\`\`\``;
+    } else {
+      nextErrMsg += ` (failed to restore starting checkout ${targetLabel}: ${restoreRes.error})`;
+      nextBody += `\n\nFailed to restore starting checkout \`${targetLabel}\`:\n\`\`\`\n${restoreRes.error}\n\`\`\``;
+    }
+  }
+  return { errMsg: nextErrMsg, body: nextBody };
 }
 
 export function snapshotWorkingTreeState(repoRoot) {
@@ -2562,13 +2603,11 @@ export function commitPushAndOpenPr({
     runGit(['commit', '-m', commitMsg], { cwd: repoRoot });
   } catch (preCommitErr) {
     if (stageAll) {
-      try {
-        resetBranchToBase(repoRoot, baseRef, depTracker, baseDepsKey);
-      } catch (resetErr) {
-        const primaryMsg = preCommitErr instanceof Error ? preCommitErr.message : String(preCommitErr);
-        const resetMsg = resetErr instanceof Error ? resetErr.message : String(resetErr);
+      const primaryMsg = preCommitErr instanceof Error ? preCommitErr.message : String(preCommitErr);
+      const resetRes = tryResetBranchToBase(repoRoot, baseRef, depTracker, baseDepsKey);
+      if (!resetRes.ok) {
         throw new Error(
-          `${primaryMsg} (direct rollback via resetBranchToBase(${baseRef}) failed; changes may still be staged: ${resetMsg})`,
+          `${primaryMsg} (direct rollback via resetBranchToBase(${baseRef}) failed; changes may still be staged: ${resetRes.error})`,
         );
       }
       throw preCommitErr;
@@ -3651,15 +3690,18 @@ export function runBackportV9ToV8(options = {}) {
         allowRootLockfile: candidateDepsChanged,
       });
       if (!finalStageCheck.ok) {
-        resetBranchToBase(repoRoot, baseRef, depTracker, baseDepsKey);
+        const resetRes = tryResetBranchToBase(repoRoot, baseRef, depTracker, baseDepsKey);
         const restoreRes = restoreStartingHead(repoRoot, startingHeadState);
         let errMsg = `Final staged diff validation failed for ${sha.slice(0, 8)}: ${finalStageCheck.error}`;
         let body = `Final staged diff validation failed for \`${sha}\` (${subject}) onto \`${targetBranch}\`:\n\`\`\`\n${finalStageCheck.error}\n\`\`\``;
-        if (!restoreRes.ok) {
-          const targetLabel = startingHeadState?.branch || startingHeadState?.sha?.slice(0, 8) || 'HEAD';
-          errMsg += ` (recovery reset ${baseRef} but failed to restore starting checkout ${targetLabel}: ${restoreRes.error})`;
-          body += `\n\nRecovery reset \`${baseRef}\` but failed to restore starting checkout \`${targetLabel}\`:\n\`\`\`\n${restoreRes.error}\n\`\`\``;
-        }
+        ({ errMsg, body } = appendPrepareOnlyRecoveryDetails({
+          errMsg,
+          body,
+          resetRes,
+          restoreRes,
+          baseRef,
+          startingHeadState,
+        }));
         handleCandidateError({
           sha,
           title: `⚠️ v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
@@ -3686,12 +3728,19 @@ export function runBackportV9ToV8(options = {}) {
         prBody,
       };
       createdPrs.push({ branch: branchName, sha, method, version: versionInfo?.toVersion || null, prepared: true });
-      resetBranchToBase(repoRoot, baseRef, depTracker, baseDepsKey);
+      const resetRes = tryResetBranchToBase(repoRoot, baseRef, depTracker, baseDepsKey);
       const restoreRes = restoreStartingHead(repoRoot, startingHeadState);
-      if (!restoreRes.ok) {
-        const targetLabel = startingHeadState?.branch || startingHeadState?.sha?.slice(0, 8) || 'HEAD';
+      if (!resetRes.ok || !restoreRes.ok) {
+        const recoveryParts = [];
+        if (!resetRes.ok) {
+          recoveryParts.push(`failed to reset ${baseRef}: ${resetRes.error}`);
+        }
+        if (!restoreRes.ok) {
+          const targetLabel = startingHeadState?.branch || startingHeadState?.sha?.slice(0, 8) || 'HEAD';
+          recoveryParts.push(`failed to restore starting checkout ${targetLabel}: ${restoreRes.error}`);
+        }
         preparedFatalError = redactSecrets(
-          `Prepared backport artifact for ${sha.slice(0, 8)}, but failed to restore starting checkout ${targetLabel}: ${restoreRes.error}`,
+          `Prepared backport artifact for ${sha.slice(0, 8)}, but ${recoveryParts.join('; ')}`,
           secretsToRedact,
         );
         console.error(preparedFatalError);
@@ -6178,6 +6227,65 @@ function assertQueueFetchAndSafetyGuards(tmpRoot) {
   } finally {
     tryRunGit(['worktree', 'remove', '--force', competingWtVal], { cwd: fxPrepRestore.workDir });
     tryRunGit(['worktree', 'prune'], { cwd: fxPrepRestore.workDir });
+    tryRunGit(['checkout', 'main'], { cwd: fxPrepRestore.workDir });
+  }
+
+  // Subtest C: validation failure must still write result.json when recovery reset fails (index.lock)
+  const heldLockResetVal = path.join(fxPrepRestore.workDir, '.git', 'index.lock');
+  const artResetValFail = path.join(dirPrepRestore, 'art-reset-val-fail');
+  try {
+    const prepResetValRes = runBackportV9ToV8({
+      repoRoot: fxPrepRestore.workDir,
+      configPath: fxPrepRestore.cfgPath,
+      prepareOnly: true,
+      outputDir: artResetValFail,
+      skipPush: true,
+      skipBuildChecks: true,
+      validateStagedDiff: () => {
+        fs.writeFileSync(heldLockResetVal, 'held by another git process\n');
+        return { ok: false, error: 'Simulated final staged diff rejection' };
+      },
+    });
+    assert.equal(prepResetValRes.status, 'prepared-error');
+    assert.equal(prepResetValRes.hasArtifact, true);
+    const resetValPayload = JSON.parse(fs.readFileSync(path.join(artResetValFail, 'result.json'), 'utf8'));
+    assert.match(resetValPayload.fatalError || '', /Simulated final staged diff rejection/);
+    assert.match(resetValPayload.fatalError || '', /recovery reset .* failed/i);
+    assert.match(resetValPayload.issue?.body || '', /Simulated final staged diff rejection/);
+    assert.match(resetValPayload.issue?.body || '', /Recovery reset/);
+  } finally {
+    fs.rmSync(heldLockResetVal, { force: true });
+    tryRunGit(['checkout', 'main'], { cwd: fxPrepRestore.workDir });
+  }
+
+  // Subtest D: prepared-PR path must preserve artifact when post-prepare reset fails (index.lock)
+  const heldLockResetPr = path.join(fxPrepRestore.workDir, '.git', 'index.lock');
+  const artResetPrFail = path.join(dirPrepRestore, 'art-reset-pr-fail');
+  try {
+    const prepResetPrRes = runBackportV9ToV8({
+      repoRoot: fxPrepRestore.workDir,
+      configPath: fxPrepRestore.cfgPath,
+      prepareOnly: true,
+      outputDir: artResetPrFail,
+      skipPush: true,
+      skipBuildChecks: true,
+      validateStagedDiff: (args) => {
+        const check = validateStagedDiff(args);
+        if (check.ok) {
+          fs.writeFileSync(heldLockResetPr, 'held by another git process\n');
+        }
+        return check;
+      },
+    });
+    assert.equal(prepResetPrRes.status, 'prepared-error');
+    assert.equal(prepResetPrRes.hasArtifact, true);
+    const resetPrPayload = JSON.parse(fs.readFileSync(path.join(artResetPrFail, 'result.json'), 'utf8'));
+    assert.equal(resetPrPayload.pr?.sha, candPrepRestoreSha);
+    assert.equal(resetPrPayload.patchFile, 'candidate.patch');
+    assert.match(resetPrPayload.fatalError || '', /failed to reset/);
+    assert.match(fs.readFileSync(path.join(artResetPrFail, 'candidate.patch'), 'utf8'), /src\/prep-restore\.ts/);
+  } finally {
+    fs.rmSync(heldLockResetPr, { force: true });
     tryRunGit(['checkout', 'main'], { cwd: fxPrepRestore.workDir });
   }
 
