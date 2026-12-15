@@ -15,7 +15,7 @@
       "ea25dd49beffc475f1b2ed438192de06acf8c359",
       "3c64943efb4303eab0a8a6141389f49f474dffdb"
     ],
-    "$skipCommitsComment": "97397c88 (#1030) and ea25dd49 (#1031) are Maestro iOS/Android CI scripts tied to protected .github/workflows/test.yml; d13e4175 (#1011) is v9 lockfile/formatter maintenance; 31f026b0 (#1051) and 3c64943e (#1057) already landed on v8 via #1058 (289b230d).",
+    "$skipCommitsComment": "97397c88 (#1030) is a Maestro iOS CI refactor tied to protected .github/workflows/test.yml, and ea25dd49 (#1031) is its Maestro/test follow-up (scripts/maestro, package.json, ios/Tests); d13e4175 (#1011) is v9 lockfile/formatter maintenance; the production fixes from 31f026b0 (#1051) and 3c64943e (#1057) already landed on v8 via #1058 (289b230d), while their main-only workflow/iOS test additions are not needed on v8.",
     "model": "gpt-5.4",
     "codexTimeoutMs": 360000,
     "maxCommitsPerRun": 1,
