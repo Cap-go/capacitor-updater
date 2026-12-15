@@ -102,6 +102,20 @@ if [ -n "$UNMERGED" ] || [ "$USED_PREFERRED_MERGE" != "true" ]; then
   exit 1
 fi
 
+if [[ "$SOURCE_BRANCH" != "main" ]]; then
+  # Older LTS branches can retain branch-only hunks (such as old Capacitor 5/6 iOS 13.4
+  # fallbacks) across a clean 3-way merge alongside v8's replacements. Keep shared plugin
+  # sources, tests, and scripts identical to sourceBranch; restore-lts-constraints.mjs
+  # re-applies major-specific pluginVersion values next.
+  for path in src ios android/src scripts; do
+    git rm -r -q --ignore-unmatch -- "$path"
+    rm -rf "$path"
+    if git cat-file -e "${SOURCE_REF}:${path}" 2>/dev/null; then
+      git checkout "$SOURCE_REF" -- "$path"
+    fi
+  done
+fi
+
 if [[ "$KEEP_NATIVE_PROJECTS" == "true" ]]; then
   # Newer branches follow a newer Capacitor template and toolchain that older Capacitor majors do not build
   # with. Keep the LTS branch's own native example projects and Gradle wrappers; the plugin source, web

@@ -1483,6 +1483,7 @@ public class CapacitorUpdaterUnitTest {
         method.invoke(plugin, bundle, msg, false);
     }
 
+    @SuppressWarnings("deprecation")
     private static void assertBlockedOnMonitor(final Thread contender, final Object monitor, final Thread owner) throws Exception {
         // Host JVM unit tests have management APIs at runtime, but Android's compile stubs omit them.
         final Object threads = Class.forName("java.lang.management.ManagementFactory").getMethod("getThreadMXBean").invoke(null);
@@ -1494,13 +1495,13 @@ public class CapacitorUpdaterUnitTest {
         final String expectedLock = monitor.getClass().getName() + "@" + Integer.toHexString(System.identityHashCode(monitor));
         final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
         while (System.nanoTime() < deadline) {
-            final Object info = getThreadInfo.invoke(threads, contender.threadId());
+            final Object info = getThreadInfo.invoke(threads, contender.getId());
             if (info == null) {
                 fail("Competing operation finished without blocking on the expected monitor");
             }
             if (
                 getState.invoke(info) == Thread.State.BLOCKED &&
-                (long) getOwner.invoke(info) == owner.threadId() &&
+                (long) getOwner.invoke(info) == owner.getId() &&
                 expectedLock.equals(getLock.invoke(info))
             ) {
                 return;
