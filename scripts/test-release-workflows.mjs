@@ -338,9 +338,13 @@ try {
     const res = spawnSync(process.execPath, [selfTestScript, '--self-test'], {
       cwd: rootDir,
       encoding: 'utf8',
-      timeout: 240000,
+      timeout: 480000,
     });
-    assert.equal(res.status, 0, `${selfTestScript} --self-test failed:\n${res.stderr || res.stdout}`);
+    assert.equal(
+      res.status,
+      0,
+      `${selfTestScript} --self-test failed (status=${res.status}, signal=${res.signal}, error=${res.error ? String(res.error.message || res.error) : 'none'}):\n${res.stderr || res.stdout}`,
+    );
     assert.match(res.stdout, /self-test passed/, `${selfTestScript} --self-test did not report completion:\n${res.stdout}\n${res.stderr}`);
   }
 

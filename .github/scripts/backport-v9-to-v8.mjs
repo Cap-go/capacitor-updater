@@ -734,6 +734,24 @@ const PROCESS_GROUP_SUPERVISOR_SRC = `(() => {
     }
   };
 
+  const readyMarkerBuf =
+    typeof spec.startTimeoutAfterStdout === 'string' && spec.startTimeoutAfterStdout.length > 0
+      ? Buffer.from(spec.startTimeoutAfterStdout, 'utf8')
+      : null;
+  let readySeen = !readyMarkerBuf;
+
+  const armCommandTimeout = () => {
+    if (emitted || timedOut || maxBufferErr || spawnErr || childExited) return;
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    timer = setTimeout(() => {
+      timedOut = true;
+      abortAndWaitForTree();
+    }, Number(spec.timeout));
+  };
+
   const childEnv = spec.runToken ? { ...spec.env, [TOKEN_ENV_KEY]: spec.runToken } : spec.env;
   child = spawn(spec.cmd, spec.args || [], {
     cwd: spec.cwd,
@@ -771,6 +789,10 @@ const PROCESS_GROUP_SUPERVISOR_SRC = `(() => {
   if (child.stdout) {
     child.stdout.on('data', (chunk) => {
       outBytes = pushChunk(outChunks, outBytes, chunk);
+      if (!readySeen && !maxBufferErr && readyMarkerBuf && Buffer.concat(outChunks).includes(readyMarkerBuf)) {
+        readySeen = true;
+        armCommandTimeout();
+      }
     });
   }
   if (child.stderr) {
@@ -806,10 +828,14 @@ const PROCESS_GROUP_SUPERVISOR_SRC = `(() => {
     }
   });
 
-  timer = setTimeout(() => {
-    timedOut = true;
-    abortAndWaitForTree();
-  }, Number(spec.timeout));
+  if (readySeen) {
+    armCommandTimeout();
+  } else {
+    timer = setTimeout(() => {
+      timedOut = true;
+      abortAndWaitForTree();
+    }, Math.max(Number(spec.timeout), Number(spec.readyWaitMs) || 10000));
+  }
 })();`;
 
 function encodeSupervisorInput(rawInput) {
@@ -949,7 +975,7 @@ export function runWithProcessGroupTimeout(
   effectiveOpts,
   binaryOutput,
   supervisorTimeoutMs,
-  { platform = process.platform, subreaperAvailable } = {},
+  { platform = process.platform, subreaperAvailable, startTimeoutAfterStdout = null } = {},
 ) {
   const isLinux = platform === 'linux';
   const useLinuxSubreaper = isLinux ? (subreaperAvailable ?? isLinuxSupervisorSubreaperAvailable()) : false;
@@ -974,6 +1000,9 @@ export function runWithProcessGroupTimeout(
   const maxEncodedPerStream = Math.ceil(rawMaxBuffer / 3) * 4;
   const supervisorMaxBuffer = maxEncodedPerStream * 2 + 1024 * 1024;
   const encodedInput = encodeSupervisorInput(effectiveOpts.input);
+  const readyMarker =
+    typeof startTimeoutAfterStdout === 'string' && startTimeoutAfterStdout.length > 0 ? startTimeoutAfterStdout : null;
+  const readyWaitMs = readyMarker ? 10_000 : 0;
   const spec = {
     cmd,
     args,
@@ -984,8 +1013,9 @@ export function runWithProcessGroupTimeout(
     input: encodedInput.input,
     inputEncoding: encodedInput.inputEncoding,
     runToken: crypto.randomBytes(16).toString('hex'),
+    ...(readyMarker ? { startTimeoutAfterStdout: readyMarker, readyWaitMs } : {}),
   };
-  const outerTimeout = Math.min(600_000, supervisorTimeoutMs ?? effectiveOpts.timeout + 15_000);
+  const outerTimeout = Math.min(600_000, supervisorTimeoutMs ?? effectiveOpts.timeout + readyWaitMs + 15_000);
   const supCmd = useLinuxSubreaper ? '/usr/bin/python3' : process.execPath;
   const supArgs = useLinuxSubreaper
     ? ['-I', '-c', LINUX_SUBREAPER_EXEC_PY, process.execPath, '-e', PROCESS_GROUP_SUPERVISOR_SRC]
@@ -1010,7 +1040,7 @@ export function runWithProcessGroupTimeout(
 
 export function tryRun(cmd, args, opts = {}) {
   const binaryOutput = opts.encoding === null;
-  const { supervisorTimeoutMs, ...spawnOpts } = opts;
+  const { supervisorTimeoutMs, startTimeoutAfterStdout, ...spawnOpts } = opts;
   const effectiveOpts = {
     encoding: 'utf8',
     stdio: 'pipe',
@@ -1022,7 +1052,9 @@ export function tryRun(cmd, args, opts = {}) {
   }
 
   if (process.platform !== 'win32' && typeof effectiveOpts.timeout === 'number' && effectiveOpts.timeout > 0) {
-    return runWithProcessGroupTimeout(cmd, args, effectiveOpts, binaryOutput, supervisorTimeoutMs);
+    return runWithProcessGroupTimeout(cmd, args, effectiveOpts, binaryOutput, supervisorTimeoutMs, {
+      startTimeoutAfterStdout,
+    });
   }
 
   const res = spawnSync(cmd, args, effectiveOpts);
@@ -7374,18 +7406,26 @@ function selfTest() {
     // 3b. Process-group termination & immediate descendant exit probe on timeout, outer timeout unconfirmed cleanup, and base64 NUL-byte stream transport
     const startedMarker = path.join(tmpRoot, 'grandchild-started.txt');
     const orphanMarker = path.join(tmpRoot, 'grandchild-should-not-exist.txt');
-    const gcCode =
-      'const fs = require("node:fs"); fs.writeFileSync(process.argv[1], String(process.pid)); setTimeout(() => fs.writeFileSync(process.argv[2], "leaked"), 700);';
+    const gcCode = [
+      'const fs = require("node:fs");',
+      'const tmpFile = process.argv[1] + ".tmp";',
+      'fs.writeFileSync(tmpFile, String(process.pid));',
+      'fs.renameSync(tmpFile, process.argv[1]);',
+      'process.stdout.write("READY\\n");',
+      'setTimeout(() => fs.writeFileSync(process.argv[2], "leaked"), 10000);',
+    ].join(' ');
     const parentLauncher =
-      'const { spawn } = require("node:child_process"); spawn(process.execPath, ["-e", process.argv[1], process.argv[2], process.argv[3]], { stdio: "inherit" }); setTimeout(() => {}, 10000);';
+      'const { spawn } = require("node:child_process"); spawn(process.execPath, ["-e", process.argv[1], process.argv[2], process.argv[3]], { stdio: "inherit" }); setTimeout(() => {}, 20000);';
     const treeRes = tryRun(
       process.execPath,
       ['-e', parentLauncher, gcCode, startedMarker, orphanMarker],
-      { timeout: 400 },
+      { timeout: 200, startTimeoutAfterStdout: 'READY\n' },
     );
     assert.equal(treeRes.ok, false);
     assert.equal(treeRes.signal, 'SIGKILL');
+    assert.match(treeRes.error || '', /ETIMEDOUT/);
     assert.equal(treeRes.cleanupConfirmed, true);
+    assert.match(treeRes.stdout || '', /READY\n/);
     assert.equal(fs.existsSync(startedMarker), true, 'Grandchild must start before timeout');
     const grandchildPid = Number(fs.readFileSync(startedMarker, 'utf8').trim());
     assert.ok(Number.isInteger(grandchildPid) && grandchildPid > 0, 'Grandchild PID must be recorded');
