@@ -47,6 +47,7 @@ const DEFAULT_MAX_BUDGET_DEFERS = 3;
 const DEFAULT_CMD_TIMEOUT_MS = 120_000;
 const MIN_STEP_TIMEOUT_MS = 15_000;
 const MAX_PATCH_PREVIEW_CHARS = 30_000;
+export const CODEX_CLI_PACKAGE = '@openai/codex@0.177.4';
 const VALID_SHA_RE = /^[0-9a-f]{7,40}$/i;
 const IGNORED_SUBJECT_RE = /^(chore\(release\):|docs:\s*update doc$|chore:\s*commit any remaining changes$)/i;
 const SKIP_BACKPORT_TRAILER_RE = /^(?:backport:\s*none|skip-backport:\s*true)\s*$/im;
@@ -288,11 +289,11 @@ export function createPrivateTempDir(prefix) {
   return dir;
 }
 
-function remainingStepTimeoutMs(startTime, totalBudgetMs) {
+function remainingStepTimeoutMs(startTime, totalBudgetMs, nowFn = Date.now) {
   if (!startTime || !totalBudgetMs) {
     return DEFAULT_CMD_TIMEOUT_MS;
   }
-  const remaining = totalBudgetMs - (Date.now() - startTime);
+  const remaining = totalBudgetMs - (nowFn() - startTime);
   if (remaining < MIN_STEP_TIMEOUT_MS) {
     return null;
   }
@@ -493,7 +494,7 @@ const PROCESS_GROUP_SUPERVISOR_SRC = `(() => {
         try {
           procStat = fs.readFileSync('/proc/' + name + '/stat', 'utf8');
         } catch (err) {
-          if (isProcGone(err) || (err && (err.code === 'EACCES' || err.code === 'EPERM'))) continue;
+          if (isProcGone(err)) continue;
           return false;
         }
         const parsed = parseProcStat(procStat);
@@ -1622,7 +1623,7 @@ function runCodexAdaptation({ repoRoot, model, prompt, timeoutMs, codexBin, code
     const cmd = codexBin || 'bunx';
     const args = codexBin
       ? ['exec', '--sandbox', 'workspace-write', '--ephemeral', '-m', model, '-']
-      : ['--bun', '@openai/codex', 'exec', '--sandbox', 'workspace-write', '--ephemeral', '-m', model, '-'];
+      : ['--bun', CODEX_CLI_PACKAGE, 'exec', '--sandbox', 'workspace-write', '--ephemeral', '-m', model, '-'];
     return tryRun(cmd, args, {
       cwd: repoRoot,
       input: prompt,
@@ -1759,6 +1760,7 @@ function observeRemoteBranchHead({
   branchName,
   skipRemoteFetch = false,
   ghToken = '',
+  timeout = DEFAULT_CMD_TIMEOUT_MS,
   secretsToRedact = [],
   fallbackHeadSha = '',
 }) {
@@ -1766,6 +1768,7 @@ function observeRemoteBranchHead({
     const lsRes = tryRunGitRemote(['ls-remote', '--heads', 'origin', `refs/heads/${branchName}`], {
       cwd: repoRoot,
       ghToken,
+      timeout,
       secretsToRedact,
     });
     if (!lsRes.ok) {
@@ -2343,9 +2346,21 @@ export function runBackportV9ToV8(options = {}) {
       branchName,
       skipRemoteFetch,
       ghToken,
+      timeout: Math.min(DEFAULT_CMD_TIMEOUT_MS, remainingMs),
       secretsToRedact,
       fallbackHeadSha: openPr && openPr.headRefName === branchName ? openPr.headRefOid || '' : '',
     });
+    const pickTimeoutMs = remainingStepTimeoutMs(startTime, totalBudgetMs, now);
+    if (pickTimeoutMs === null) {
+      handleBudgetShortfall({
+        sha,
+        subject,
+        reason: 'workflow-budget-before-cherry-pick',
+        issueDetail: `Insufficient remaining workflow budget before cherry-picking onto \`${targetBranch}\`.`,
+        logLine: `Stopping before cherry-pick of ${sha.slice(0, 8)} (insufficient remaining budget).`,
+      });
+      break;
+    }
     runGit(['checkout', '-B', branchName, baseRef], { cwd: repoRoot });
 
     console.log(`\n=== Attempting backport of ${sha.slice(0, 8)}: ${subject} ===`);
@@ -2356,7 +2371,6 @@ export function runBackportV9ToV8(options = {}) {
 
     // Attempt 1: deterministic cherry-pick
     let cleanupAborted = false;
-    const pickTimeoutMs = remainingStepTimeoutMs(startTime, totalBudgetMs) ?? DEFAULT_CMD_TIMEOUT_MS;
     const pickRes = tryRunGit(['cherry-pick', '--no-commit', sha], { cwd: repoRoot, timeout: pickTimeoutMs });
     let pickUsable = pickRes.ok;
     let initialConflicts = [];
@@ -3463,6 +3477,13 @@ function selfTest() {
 
   assert.equal(computeCodexBudgetMs({ totalBudgetMs: 450_000, elapsedMs: 0, codexTimeoutMs: 360_000, verifyReserveMs: 120_000 }), 330_000);
   assert.equal(computeCodexBudgetMs({ totalBudgetMs: 450_000, elapsedMs: 250_000, codexTimeoutMs: 360_000, verifyReserveMs: 120_000 }), 80_000);
+  assert.match(CODEX_CLI_PACKAGE, /^@openai\/codex@\d+\.\d+\.\d+$/, 'CODEX_CLI_PACKAGE must be pinned to an exact version');
+  assert.equal(remainingStepTimeoutMs(1000, 100_000, () => 90_000), null);
+  assert.equal(remainingStepTimeoutMs(1000, 100_000, () => 50_000), 51_000);
+  assert.ok(
+    PROCESS_GROUP_SUPERVISOR_SRC.includes('if (isProcGone(err)) continue;'),
+    'Linux zombie scan must fail closed on EACCES/EPERM',
+  );
 
   assert.equal(parseCodexSkipDecision('notes\nBACKPORT_DECISION: NOT_APPLICABLE - v9 only')?.decision, 'NOT_APPLICABLE');
   assert.equal(parseCodexSkipDecision('BACKPORT_DECISION: ALREADY_COVERED: in #1058')?.decision, 'ALREADY_COVERED');
