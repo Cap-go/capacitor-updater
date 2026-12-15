@@ -215,6 +215,13 @@ public struct CryptoCipher {
         return sessionKeyParts.count == 2 && !sessionKeyParts[0].isEmpty && !sessionKeyParts[1].isEmpty
     }
 
+    static func validateDecryptionKey(publicKey: String, sessionKey: String) throws {
+        guard !publicKey.isEmpty else {
+            return
+        }
+        _ = try prepareDecryptionKey(publicKey: publicKey, sessionKey: sessionKey)
+    }
+
     public static func decryptFile(filePath: URL, publicKey: String, sessionKey: String, version: String) throws {
         if publicKey.isEmpty || !isValidSessionKey(sessionKey) {
             logger.info("Encryption not set, no public key or session, ignored")
