@@ -1478,7 +1478,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         final boolean httpsOnly = this.getConfig().getBoolean("httpsOnly", true);
         this.implementation.httpsOnly = httpsOnly;
         DownloadService.setHttpsOnly(httpsOnly);
-        this.implementation.builtinMinimum = this.getConfig().getBoolean("builtinMinimum", true);
+        this.implementation.builtinMinimum = builtinMinimumFromConfig(this.getConfig(), Boolean.TRUE.equals(this.allowPreview));
         // Do not crash at load: requests to a non-https URL fail later with the same message.
         this.warnIfNotHttps("updateUrl", this.updateUrl);
         this.warnIfNotHttps("statsUrl", this.implementation.statsUrl);
@@ -3348,6 +3348,15 @@ public class CapacitorUpdaterPlugin extends Plugin {
     }
 
     /** Resolves autoUpdate from the plugin config. Shared with the headless update check. */
+    /**
+     * builtinMinimum is on by default, except in preview container apps (allowPreview): their previews load other
+     * apps' bundles, whose versions say nothing about the container's own native version. An explicit builtinMinimum
+     * in the config always wins.
+     */
+    static boolean builtinMinimumFromConfig(final PluginConfig pluginConfig, final boolean allowPreview) {
+        return pluginConfig.getBoolean("builtinMinimum", !allowPreview);
+    }
+
     static String autoUpdateModeFromConfig(final PluginConfig pluginConfig, final Logger logger) {
         final JSONObject rawConfig = pluginConfig.getConfigJSON();
         if (logger != null && rawConfig != null && rawConfig.has(REMOVED_DIRECT_UPDATE_CONFIG_KEY)) {

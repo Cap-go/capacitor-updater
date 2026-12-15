@@ -536,7 +536,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         implementation.allowHttpsToHttpRedirect = getConfig().getBoolean("allowHttpsToHttpRedirect", false)
         implementation.http3Enabled = getConfig().getBoolean("http3", true)
         implementation.httpsOnly = getConfig().getBoolean("httpsOnly", true)
-        implementation.builtinMinimum = getConfig().getBoolean("builtinMinimum", true)
+        implementation.builtinMinimum = Self.builtinMinimum(from: getConfig(), allowPreview: allowPreview)
         resetWhenUpdate = getConfig().getBoolean("resetWhenUpdate", true)
         #if CAPGO_UPDATER_SHAKE_MENU
         shakeMenuEnabled = getConfig().getBoolean("shakeMenu", false)
@@ -4632,6 +4632,13 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     #if CAPGO_UPDATER_SHAKE_MENU
+    /// `builtinMinimum` is on by default, except in preview container apps (`allowPreview`): their previews load
+    /// other apps' bundles, whose versions say nothing about the container's own native version. An explicit
+    /// `builtinMinimum` in the config always wins.
+    static func builtinMinimum(from config: PluginConfig, allowPreview: Bool) -> Bool {
+        config.getBoolean("builtinMinimum", !allowPreview)
+    }
+
     static func normalizedShakeMenuGesture(_ value: String?) -> String {
         guard let value, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return shakeMenuGestureShake

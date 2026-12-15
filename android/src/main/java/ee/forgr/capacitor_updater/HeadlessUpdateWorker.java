@@ -581,8 +581,8 @@ public class HeadlessUpdateWorker extends Worker {
         appId = InternalUtils.getRootConfigString(context, "appId", appId);
         updater.appId = config.getString("appId", appId);
         updater.setPublicKey(config.getString("publicKey", ""));
-        // Same default as CapacitorUpdaterPlugin#load: on unless the app opts out.
-        updater.builtinMinimum = config.getBoolean("builtinMinimum", true);
+        // Same default as CapacitorUpdaterPlugin#load: on unless the app opts out or is a preview container.
+        updater.builtinMinimum = CapacitorUpdaterPlugin.builtinMinimumFromConfig(config, config.getBoolean("allowPreview", false));
 
         DownloadService.setAllowHttpsToHttpRedirect(config.getBoolean("allowHttpsToHttpRedirect", false));
         Http3.setEnabled(config.getBoolean("http3", true));
