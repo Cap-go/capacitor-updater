@@ -1344,20 +1344,47 @@ function createOrUpdateIssue(repo, title, body, searchTitle, env) {
   return created.ok ? created.stdout.trim() : null;
 }
 
+const FROZEN_LOCKFILE_MISMATCH_PATTERNS = [
+  /lockfile had changes/i,
+  /lockfile is frozen/i,
+  /frozen lockfile/i,
+  /requires a lockfile/i,
+  /lockfile mismatch/i,
+  /lockfile is out of (?:date|sync)/i,
+  /out of (?:date|sync) lockfile/i,
+  /missing lockfile/i,
+  /cannot find lockfile/i,
+];
+
+export function isFrozenLockfileMismatchError(rawOutput) {
+  const text = String(rawOutput || '');
+  if (
+    !text ||
+    /ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|FailedToOpenSocket|Insufficient remaining workflow budget/i.test(
+      text,
+    )
+  ) {
+    return false;
+  }
+  return FROZEN_LOCKFILE_MISMATCH_PATTERNS.some((pattern) => pattern.test(text));
+}
+
 function runSanitizedBunStep({ repoRoot, args, label, toolEnv, startTime, totalBudgetMs, runCommand = tryRun }) {
   const timeout = remainingStepTimeoutMs(startTime, totalBudgetMs);
   if (timeout === null) {
-    return { ok: false, cleanupConfirmed: true, error: `Insufficient remaining workflow budget before ${label}` };
+    return { ok: false, cleanupConfirmed: true, rawOutput: '', error: `Insufficient remaining workflow budget before ${label}` };
   }
   const res = runCommand('bun', args, { cwd: repoRoot, env: toolEnv, timeout });
   if (!res.ok) {
+    const rawOutput = formatCommandOutput(res, 800);
     return {
       ok: false,
       cleanupConfirmed: res.cleanupConfirmed !== false,
-      error: `${label} failed: ${formatCommandOutput(res, 800)}`,
+      rawOutput,
+      error: `${label} failed: ${rawOutput}`,
     };
   }
-  return { ok: true, cleanupConfirmed: true, error: null };
+  return { ok: true, cleanupConfirmed: true, rawOutput: '', error: null };
 }
 
 function ensureBaseDependencies({ repoRoot, startTime, totalBudgetMs, depTracker, runCommand = tryRun }) {
@@ -1378,7 +1405,7 @@ function ensureBaseDependencies({ repoRoot, startTime, totalBudgetMs, depTracker
   if (depTracker) {
     depTracker.installedKey = 'dirty';
   }
-  let installRes = runSanitizedBunStep({
+  const installRes = runSanitizedBunStep({
     repoRoot,
     args: ['install', '--frozen-lockfile', '--ignore-scripts'],
     label: 'Base bun install --frozen-lockfile --ignore-scripts',
@@ -1387,30 +1414,20 @@ function ensureBaseDependencies({ repoRoot, startTime, totalBudgetMs, depTracker
     totalBudgetMs,
     runCommand,
   });
-  if (!installRes.ok && installRes.cleanupConfirmed === false) {
-    return {
-      ok: false,
-      cleanupConfirmed: false,
-      error: `Refusing to reuse checkout after unconfirmed process cleanup: ${installRes.error}`,
-    };
-  }
-  if (!installRes.ok) {
-    installRes = runSanitizedBunStep({
-      repoRoot,
-      args: ['install', '--ignore-scripts'],
-      label: 'Base bun install --ignore-scripts',
-      toolEnv,
-      startTime,
-      totalBudgetMs,
-      runCommand,
-    });
-  }
   if (!installRes.ok) {
     if (installRes.cleanupConfirmed === false) {
       return {
         ok: false,
         cleanupConfirmed: false,
         error: `Refusing to reuse checkout after unconfirmed process cleanup: ${installRes.error}`,
+      };
+    }
+    if (isFrozenLockfileMismatchError(installRes.rawOutput)) {
+      return {
+        ok: false,
+        cleanupConfirmed: true,
+        basePrerequisiteFailure: true,
+        error: `Base branch lockfile is out of sync (Base bun install --frozen-lockfile --ignore-scripts failed): ${installRes.error}`,
       };
     }
     return installRes;
@@ -1461,7 +1478,7 @@ function installCandidateDependencies({ repoRoot, depsChanged, toolEnv, startTim
     if (installRes.cleanupConfirmed === false) {
       return installRes;
     }
-    if (!depsChanged) {
+    if (!depsChanged && isFrozenLockfileMismatchError(installRes.rawOutput)) {
       return {
         ok: false,
         cleanupConfirmed: true,
@@ -2405,25 +2422,25 @@ export function runBackportV9ToV8(options = {}) {
 
     const baseRef = `origin/${targetBranch}`;
     const baseV8Sha = runGit(['rev-parse', baseRef], { cwd: repoRoot }).trim();
-    const stepTimeoutMs = remainingStepTimeoutMs(startTime, totalBudgetMs, now);
     const remoteHeadRes = observeRemoteBranchHead({
       repoRoot,
       branchName,
       skipRemoteFetch,
       ghToken,
-      timeout: stepTimeoutMs ?? DEFAULT_CMD_TIMEOUT_MS,
+      timeout: Math.min(DEFAULT_CMD_TIMEOUT_MS, remainingMs),
       secretsToRedact,
       fallbackHeadSha: openPr && openPr.headRefName === branchName ? openPr.headRefOid || '' : '',
       runRemote: options.runGitRemote || tryRunGitRemote,
     });
     if (!remoteHeadRes.ok) {
-      if (remoteHeadRes.timedOut) {
+      const remainingAfterLookup = totalBudgetMs - (now() - startTime);
+      if (remoteHeadRes.timedOut && remainingAfterLookup < MIN_STEP_TIMEOUT_MS) {
         handleBudgetShortfall({
           sha,
           subject,
           reason: 'workflow-budget-during-remote-lookup',
-          issueDetail: `Remote branch lookup for \`${branchName}\` timed out within the remaining attempt budget: ${remoteHeadRes.error}`,
-          logLine: `Stopping after remote lookup timed out for ${sha.slice(0, 8)}.`,
+          issueDetail: `Remote branch lookup for \`${branchName}\` timed out and exhausted the remaining workflow budget: ${remoteHeadRes.error}`,
+          logLine: `Stopping after remote lookup timed out for ${sha.slice(0, 8)} (workflow budget exhausted).`,
         });
         break;
       }
@@ -2608,6 +2625,10 @@ export function runBackportV9ToV8(options = {}) {
       if (!skipBuildChecks) {
         const depRes = ensureBaseDependencies({ repoRoot, startTime, totalBudgetMs, depTracker });
         if (!depRes.ok) {
+          if (depRes.basePrerequisiteFailure) {
+            handleBaseLockfileFailure({ sha, subject, error: depRes.error });
+            break;
+          }
           handleCandidateError({
             sha,
             title: `⚠️ v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
@@ -3471,6 +3492,7 @@ function assertStaleV8LockfilePrerequisite(tmpRoot) {
   const fakeBunDir = path.join(dirD3, 'fake-bin');
   fs.mkdirSync(fakeBunDir, { recursive: true });
   const failFrozenFlag = path.join(dirD3, 'fail-frozen.flag');
+  const failOtherFlag = path.join(dirD3, 'fail-other.flag');
   const unfrozenCalledFlag = path.join(dirD3, 'unfrozen-called.flag');
   const codexCalledFlag = path.join(dirD3, 'codex-called.flag');
   fs.writeFileSync(failFrozenFlag, '1');
@@ -3481,7 +3503,8 @@ function assertStaleV8LockfilePrerequisite(tmpRoot) {
       'import fs from "node:fs";',
       'const args = process.argv.slice(2);',
       'if (args[0] === "install" && args.includes("--frozen-lockfile")) {',
-      `  if (fs.existsSync(${JSON.stringify(failFrozenFlag)})) { console.error("frozen lockfile mismatch"); process.exit(1); }`,
+      `  if (fs.existsSync(${JSON.stringify(failFrozenFlag)})) { console.error("error: lockfile had changes, but lockfile is frozen"); process.exit(1); }`,
+      `  if (fs.existsSync(${JSON.stringify(failOtherFlag)})) { console.error("HTTP 503 Service Unavailable"); process.exit(1); }`,
       '  fs.mkdirSync("node_modules", { recursive: true });',
       '  process.exit(0);',
       '}',
@@ -3505,9 +3528,26 @@ function assertStaleV8LockfilePrerequisite(tmpRoot) {
     { mode: 0o755 },
   );
 
+  // Conflicting candidate repo sharing the same base lockfile must ALSO fail in ensureBaseDependencies before calling Codex
+  const dirD3Conflict = path.join(dirD3, 'conflict-repo');
+  fs.mkdirSync(dirD3Conflict, { recursive: true });
+  const fxD3Conflict = createFixtureRepo(dirD3Conflict);
+  runGit(['checkout', 'v8'], { cwd: fxD3Conflict.workDir });
+  fxD3Conflict.write('bun.lock', baseLockContent);
+  fxD3Conflict.write('src/plugin.ts', 'export const mode = "v8-base";\n');
+  runGit(['add', 'bun.lock', 'src/plugin.ts'], { cwd: fxD3Conflict.workDir });
+  runGit(['commit', '-m', 'chore: add v8 lockfile & diverge plugin.ts'], { cwd: fxD3Conflict.workDir });
+  runGit(['push', 'origin', 'v8'], { cwd: fxD3Conflict.workDir });
+  runGit(['checkout', 'main'], { cwd: fxD3Conflict.workDir });
+  fxD3Conflict.write('src/plugin.ts', 'export const mode = "main-conflict";\n');
+  runGit(['add', 'src/plugin.ts'], { cwd: fxD3Conflict.workDir });
+  runGit(['commit', '-m', 'fix(web): conflicting source change'], { cwd: fxD3Conflict.workDir });
+  runGit(['push', 'origin', 'main'], { cwd: fxD3Conflict.workDir });
+
   const prevPath = process.env.PATH || '';
   process.env.PATH = `${fakeBunDir}${path.delimiter}${prevPath}`;
   try {
+    // 1. Clean cherry-pick with stale lockfile fails as base prerequisite without calling Codex
     assert.throws(
       () =>
         runBackportV9ToV8({
@@ -3524,7 +3564,43 @@ function assertStaleV8LockfilePrerequisite(tmpRoot) {
     assert.equal(fs.existsSync(codexCalledFlag), false, 'Stale v8 bun.lock must fail as base prerequisite without calling Codex');
     assert.equal(fs.readFileSync(path.join(fxD3.workDir, 'bun.lock'), 'utf8'), baseLockContent);
 
+    // 2. Conflicting cherry-pick with stale lockfile fails in ensureBaseDependencies before calling Codex
+    assert.throws(
+      () =>
+        runBackportV9ToV8({
+          repoRoot: fxD3Conflict.workDir,
+          configPath: fxD3Conflict.cfgPath,
+          skipPush: true,
+          skipBuildChecks: false,
+          codexBin: codexSentinel,
+          codexApiKey: 'test-openai-key',
+        }),
+      /Base branch lockfile is out of sync/,
+    );
+    assert.equal(fs.existsSync(unfrozenCalledFlag), false);
+    assert.equal(fs.existsSync(codexCalledFlag), false, 'Conflicting cherry-pick with stale v8 bun.lock must fail before invoking Codex');
+
+    // 3. Transient network/HTTP install error must NOT be misclassified as out-of-sync lockfile
     fs.rmSync(failFrozenFlag, { force: true });
+    fs.writeFileSync(failOtherFlag, '1');
+    assert.throws(
+      () =>
+        runBackportV9ToV8({
+          repoRoot: fxD3.workDir,
+          configPath: fxD3.cfgPath,
+          skipPush: true,
+          skipBuildChecks: false,
+          codexBin: codexSentinel,
+          codexApiKey: 'test-openai-key',
+        }),
+      (err) =>
+        /HTTP 503 Service Unavailable/.test(String(err?.message || '')) &&
+        !/Base branch lockfile is out of sync/.test(String(err?.message || '')),
+    );
+    assert.equal(fs.existsSync(codexCalledFlag), false);
+
+    // 4. When frozen install succeeds, source-only candidate completes cleanly
+    fs.rmSync(failOtherFlag, { force: true });
     const resOk = runBackportV9ToV8({
       repoRoot: fxD3.workDir,
       configPath: fxD3.cfgPath,
@@ -3794,6 +3870,15 @@ function selfTest() {
   assert.equal(mergedQueue.entries.termSha.status, 'backported');
   assert.equal(mergedQueue.entries.deferSha.budgetDeferCount, 2);
   assert.equal(mergedQueue.entries.toSkipSha.status, 'skipped');
+
+  assert.equal(isFrozenLockfileMismatchError('error: lockfile had changes, but lockfile is frozen'), true);
+  assert.equal(isFrozenLockfileMismatchError('error: --frozen-lockfile requires a lockfile'), true);
+  assert.equal(isFrozenLockfileMismatchError('frozen lockfile mismatch'), true);
+  assert.equal(isFrozenLockfileMismatchError('error: FailedToOpenSocket'), false);
+  assert.equal(isFrozenLockfileMismatchError('ECONNRESET'), false);
+  assert.equal(isFrozenLockfileMismatchError('[error: spawnSync bun ETIMEDOUT]'), false);
+  assert.equal(isFrozenLockfileMismatchError('HTTP 503 Service Unavailable'), false);
+  assert.equal(isFrozenLockfileMismatchError(''), false);
 
   // 3-way stateDelta merge rules: unchanged entries not clobbered, higher-rank remote preserved on conflict
   const mergedDeltaConflict = mergeQueueStates(
@@ -4413,8 +4498,7 @@ function selfTest() {
       [
         'import fs from "node:fs";',
         'const args = process.argv.slice(2);',
-        'if (args[0] === "install" && args.includes("--frozen-lockfile")) { console.error("frozen lockfile mismatch"); process.exit(1); }',
-        `if (args[0] === "install") { fs.mkdirSync("node_modules", { recursive: true }); fs.writeFileSync("bun.lock", ${JSON.stringify('{"lockfileVersion":2,"rewritten":true}\n')}); process.exit(0); }`,
+        `if (args[0] === "install" && args.includes("--frozen-lockfile")) { fs.mkdirSync("node_modules", { recursive: true }); fs.writeFileSync("bun.lock", ${JSON.stringify('{"lockfileVersion":2,"rewritten":true}\n')}); process.exit(0); }`,
         'process.exit(0);',
       ].join('\n'),
     );
