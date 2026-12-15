@@ -1575,35 +1575,45 @@ function findCandidateIgnoredCollisions(repoRoot, sha, preExistingIgnored) {
   return changed.filter((relPath) => doesPathCollideWithIgnored(repoRoot, relPath, preExistingIgnored));
 }
 
-export function restoreStartingHead(repoRoot, startingHeadState, { movedStartingBranchTip = null } = {}) {
+export function restoreStartingHead(repoRoot, startingHeadState) {
   if (!startingHeadState?.sha) {
     return { ok: true, error: null };
   }
-  let res;
-  if (startingHeadState.branch) {
-    if (movedStartingBranchTip) {
-      const currentRefRes = tryRunGit(
-        ['rev-parse', '--verify', '--quiet', `refs/heads/${startingHeadState.branch}^{commit}`],
-        { cwd: repoRoot },
-      );
-      const currentTip = currentRefRes.ok ? currentRefRes.stdout.trim() : '';
-      if (currentTip === movedStartingBranchTip) {
-        res = tryRunGit(['checkout', '--no-overwrite-ignore', '-B', startingHeadState.branch, startingHeadState.sha], {
-          cwd: repoRoot,
-        });
-      } else {
-        res = tryRunGit(['checkout', '--no-overwrite-ignore', startingHeadState.branch], { cwd: repoRoot });
-      }
-    } else {
-      res = tryRunGit(['checkout', '--no-overwrite-ignore', startingHeadState.branch], { cwd: repoRoot });
-    }
-  } else {
-    res = tryRunGit(['checkout', '--no-overwrite-ignore', '--detach', startingHeadState.sha], { cwd: repoRoot });
-  }
+  const res = startingHeadState.branch
+    ? tryRunGit(['checkout', '--no-overwrite-ignore', startingHeadState.branch], { cwd: repoRoot })
+    : tryRunGit(['checkout', '--no-overwrite-ignore', '--detach', startingHeadState.sha], { cwd: repoRoot });
   return {
     ok: res.ok,
     error: res.ok ? null : formatCommandOutput(res, 500),
   };
+}
+
+function assertNoExposedIgnoredBeforeStaging(repoRoot, baseRef, preExistingIgnored, startingHeadState) {
+  const exposedIgnored = findExposedIgnoredFiles(repoRoot, preExistingIgnored);
+  if (exposedIgnored.length === 0) {
+    return;
+  }
+  const primaryMsg = `Candidate changes exposed previously ignored local files as untracked (${exposedIgnored.slice(0, 5).join(', ')}); run in a clean checkout instead.`;
+  tryRunGit(['cherry-pick', '--abort'], { cwd: repoRoot });
+  const resetRes = tryRunGit(['reset', '--hard', baseRef], { cwd: repoRoot });
+  if (!resetRes.ok) {
+    throw new Error(
+      `${primaryMsg} (recovery stopped: git reset --hard ${baseRef} failed; checkout was not restored: ${formatCommandOutput(resetRes, 500)})`,
+    );
+  }
+  const restoreRes = restoreStartingHead(repoRoot, startingHeadState);
+  if (!restoreRes.ok) {
+    const targetLabel = startingHeadState?.branch || startingHeadState?.sha?.slice(0, 8) || 'HEAD';
+    throw new Error(
+      `${primaryMsg} (recovery reset ${baseRef} but failed to restore starting checkout ${targetLabel}: ${restoreRes.error})`,
+    );
+  }
+  throw new Error(primaryMsg);
+}
+
+function stageAllSafely(repoRoot, { baseRef, preExistingIgnored, startingHeadState }) {
+  assertNoExposedIgnoredBeforeStaging(repoRoot, baseRef, preExistingIgnored, startingHeadState);
+  runGit(['add', '-A'], { cwd: repoRoot });
 }
 
 export function assertCleanTrackedCheckout(
@@ -2064,7 +2074,6 @@ function verifyCandidateBuildAndWiring({
   nowFn = Date.now,
   preExistingIgnored = { files: new Set(), dirs: [], size: 0 },
   startingHeadState = null,
-  movedStartingBranchTip = null,
 }) {
   restoreProtectedPaths(repoRoot, baseRef, protectedPaths);
   const dirtyCheck = runGit(['status', '--porcelain'], { cwd: repoRoot }).trim();
@@ -2072,25 +2081,7 @@ function verifyCandidateBuildAndWiring({
     return { ok: true, empty: true, markers: [], error: null, versionInfo: null, depsChanged: false, cleanupConfirmed: true };
   }
 
-  const exposedIgnored = findExposedIgnoredFiles(repoRoot, preExistingIgnored);
-  if (exposedIgnored.length > 0) {
-    const primaryMsg = `Candidate changes exposed previously ignored local files as untracked (${exposedIgnored.slice(0, 5).join(', ')}); run in a clean checkout instead.`;
-    tryRunGit(['cherry-pick', '--abort'], { cwd: repoRoot });
-    const resetRes = tryRunGit(['reset', '--hard', baseRef], { cwd: repoRoot });
-    if (!resetRes.ok) {
-      throw new Error(
-        `${primaryMsg} (recovery stopped: git reset --hard ${baseRef} failed; checkout was not restored: ${formatCommandOutput(resetRes, 500)})`,
-      );
-    }
-    const restoreRes = restoreStartingHead(repoRoot, startingHeadState, { movedStartingBranchTip });
-    if (!restoreRes.ok) {
-      const targetLabel = startingHeadState?.branch || startingHeadState?.sha?.slice(0, 8) || 'HEAD';
-      throw new Error(
-        `${primaryMsg} (recovery reset ${baseRef} but failed to restore starting checkout ${targetLabel}: ${restoreRes.error})`,
-      );
-    }
-    throw new Error(primaryMsg);
-  }
+  assertNoExposedIgnoredBeforeStaging(repoRoot, baseRef, preExistingIgnored, startingHeadState);
 
   let versionInfo = null;
   try {
@@ -2109,7 +2100,7 @@ function verifyCandidateBuildAndWiring({
   }
 
   // Stage all changes (including new files) so diff --cached catches markers in newly created files too.
-  runGit(['add', '-A'], { cwd: repoRoot });
+  stageAllSafely(repoRoot, { baseRef, preExistingIgnored, startingHeadState });
   const initialMarkerDiff = runGit(['diff', '--cached', baseRef], { cwd: repoRoot });
   const markers = detectV9OnlyMarkers(initialMarkerDiff);
   if (markers.length > 0) {
@@ -2213,7 +2204,7 @@ function verifyCandidateBuildAndWiring({
     }
   }
 
-  runGit(['add', '-A'], { cwd: repoRoot });
+  stageAllSafely(repoRoot, { baseRef, preExistingIgnored, startingHeadState });
   const stagedValidation = validateStagedDiff({
     repoRoot,
     baseRef,
@@ -2548,8 +2539,13 @@ export function commitPushAndOpenPr({
   depTracker,
   baseDepsKey,
   expectedRemoteHeadSha,
+  preExistingIgnored = null,
+  startingHeadState = null,
   validateDiff = validateStagedDiff,
 }) {
+  if (stageAll && preExistingIgnored) {
+    assertNoExposedIgnoredBeforeStaging(repoRoot, baseRef, preExistingIgnored, startingHeadState);
+  }
   try {
     if (stageAll) {
       runGit(['add', '-A'], { cwd: repoRoot });
@@ -2578,6 +2574,20 @@ export function commitPushAndOpenPr({
       throw preCommitErr;
     }
     rollbackStagedPublish(repoRoot, baseRef, preCommitErr);
+  }
+
+  if (stageAll) {
+    try {
+      runGit(['checkout', '--no-overwrite-ignore', '-B', branchName, 'HEAD'], { cwd: repoRoot });
+    } catch (branchSwitchErr) {
+      const restoreRes = restoreStartingHead(repoRoot, startingHeadState);
+      if (!restoreRes.ok) {
+        const switchMsg = branchSwitchErr instanceof Error ? branchSwitchErr.message : String(branchSwitchErr);
+        const targetLabel = startingHeadState?.branch || startingHeadState?.sha?.slice(0, 8) || 'HEAD';
+        throw new Error(`${switchMsg} (failed to restore starting checkout ${targetLabel}: ${restoreRes.error})`);
+      }
+      throw branchSwitchErr;
+    }
   }
 
   if (dryRun || skipPush) {
@@ -3275,19 +3285,6 @@ export function runBackportV9ToV8(options = {}) {
       }
       throw new Error(primaryMsg);
     }
-    try {
-      runGit(['checkout', '--no-overwrite-ignore', '-B', branchName, 'HEAD'], { cwd: repoRoot });
-    } catch (branchSwitchErr) {
-      const restoreRes = restoreStartingHead(repoRoot, startingHeadState);
-      if (!restoreRes.ok) {
-        const switchMsg = branchSwitchErr instanceof Error ? branchSwitchErr.message : String(branchSwitchErr);
-        const targetLabel = startingHeadState?.branch || startingHeadState?.sha?.slice(0, 8) || 'HEAD';
-        throw new Error(`${switchMsg} (failed to restore starting checkout ${targetLabel}: ${restoreRes.error})`);
-      }
-      throw branchSwitchErr;
-    }
-    const installedBranchTip = runGit(['rev-parse', 'HEAD'], { cwd: repoRoot }).trim();
-    const movedStartingBranchTip = startingHeadState.branch === branchName ? installedBranchTip : null;
 
     console.log(`\n=== Attempting backport of ${sha.slice(0, 8)}: ${subject} ===`);
     let method = null;
@@ -3343,7 +3340,6 @@ export function runBackportV9ToV8(options = {}) {
         nowFn: now,
         preExistingIgnored,
         startingHeadState,
-        movedStartingBranchTip,
       });
       if (checkRes.ok && checkRes.empty) {
         console.log(`Skipping ${sha.slice(0, 8)} (no-effective-changes after restoring protected paths).`);
@@ -3560,7 +3556,6 @@ export function runBackportV9ToV8(options = {}) {
         nowFn: now,
         preExistingIgnored,
         startingHeadState,
-        movedStartingBranchTip,
       });
       if (codexCheck.ok && codexCheck.empty) {
         const skipDecisionMatch = parseCodexSkipDecision(`${codexRes.stdout}\n${codexRes.stderr}`);
@@ -3646,7 +3641,7 @@ export function runBackportV9ToV8(options = {}) {
     const prBody = createBackportPrBody({ sha, subject, method, versionInfo, v8Branch: targetBranch, model, stateBranch });
 
     if (prepareOnly) {
-      runGit(['add', '-A'], { cwd: repoRoot });
+      stageAllSafely(repoRoot, { baseRef, preExistingIgnored, startingHeadState });
       const finalStageCheck = validateStagedDiff({
         repoRoot,
         baseRef,
@@ -3656,6 +3651,7 @@ export function runBackportV9ToV8(options = {}) {
       if (!finalStageCheck.ok) {
         const errMsg = `Final staged diff validation failed for ${sha.slice(0, 8)}: ${finalStageCheck.error}`;
         resetBranchToBase(repoRoot, baseRef, depTracker, baseDepsKey);
+        restoreStartingHead(repoRoot, startingHeadState);
         handleCandidateError({
           sha,
           title: `⚠️ v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
@@ -3683,6 +3679,7 @@ export function runBackportV9ToV8(options = {}) {
       };
       createdPrs.push({ branch: branchName, sha, method, version: versionInfo?.toVersion || null, prepared: true });
       resetBranchToBase(repoRoot, baseRef, depTracker, baseDepsKey);
+      restoreStartingHead(repoRoot, startingHeadState);
       break;
     }
 
@@ -3712,6 +3709,8 @@ export function runBackportV9ToV8(options = {}) {
       depTracker,
       baseDepsKey,
       expectedRemoteHeadSha,
+      preExistingIgnored,
+      startingHeadState,
     });
     createdPrs.push(createdPr);
 
@@ -5953,9 +5952,9 @@ function assertQueueFetchAndSafetyGuards(tmpRoot) {
     'artifactDir must stay intact after validateStagedDiff rollback',
   );
 
-  // Worktree-locked candidate branch failure after detaching at v8 must restore starting branch without touching other worktree
+  // Worktree-locked candidate branch failure (requiring reset on Git 2.43+) after commit must restore starting branch without touching other worktree
   const lockedWorktreeDir = path.join(dirRetryIgn, 'locked-branch-worktree');
-  runGit(['worktree', 'add', '-B', sameBranchName, lockedWorktreeDir, 'v8'], { cwd: fxRetryIgn.workDir });
+  runGit(['worktree', 'add', '-B', sameBranchName, lockedWorktreeDir, 'main'], { cwd: fxRetryIgn.workDir });
   try {
     const lockedWorktreeBefore = runGit(['rev-parse', 'HEAD'], { cwd: lockedWorktreeDir }).trim();
     assert.throws(
@@ -5963,18 +5962,18 @@ function assertQueueFetchAndSafetyGuards(tmpRoot) {
         runBackportV9ToV8({
           repoRoot: fxRetryIgn.workDir,
           configPath: fxRetryIgn.cfgPath,
-          prepareOnly: true,
-          outputDir: path.join(dirRetryIgn, 'art-locked-wt'),
+          prepareOnly: false,
           skipPush: true,
           skipBuildChecks: true,
         }),
-      /already used by worktree|git checkout failed/,
+      /already used by worktree|already checked out at|cannot force update|git .* failed|Command failed: git/,
     );
     assert.equal(
       runGit(['symbolic-ref', '--short', 'HEAD'], { cwd: fxRetryIgn.workDir }).trim(),
       'main',
       'Caller checkout must be restored to starting branch when candidate branch switch fails',
     );
+    assert.equal(runGit(['status', '--porcelain'], { cwd: fxRetryIgn.workDir }).trim(), '');
     assert.equal(runGit(['rev-parse', 'HEAD'], { cwd: lockedWorktreeDir }).trim(), lockedWorktreeBefore);
   } finally {
     tryRunGit(['worktree', 'remove', '--force', lockedWorktreeDir], { cwd: fxRetryIgn.workDir });
@@ -6020,7 +6019,7 @@ function assertQueueFetchAndSafetyGuards(tmpRoot) {
     runGit(['checkout', 'v8'], { cwd: pubCommitFailClone });
   }
 
-  // Pre-pick recovery must preserve an externally advanced starting branch, while reset recovery rewinds only unadvanced tips
+  // Detached candidate preparation + restoreStartingHead must never rewind an externally advanced starting branch
   const dirAdv = path.join(dirRetryIgn, 'advance-starting-branch-repo');
   fs.mkdirSync(dirAdv, { recursive: true });
   const fxAdv = createFixtureRepo(dirAdv);
@@ -6032,36 +6031,17 @@ function assertQueueFetchAndSafetyGuards(tmpRoot) {
   runGit(['commit', '-m', 'feat: external advance B'], { cwd: fxAdv.workDir });
   const tipAdvB = runGit(['rev-parse', 'HEAD'], { cwd: fxAdv.workDir }).trim();
   runGit(['update-ref', 'refs/heads/main', tipAdvA], { cwd: fxAdv.workDir });
-  runGit(['checkout', '--detach', v8TipAdv], { cwd: fxAdv.workDir });
+  runGit(['checkout', '--no-overwrite-ignore', '--detach', v8TipAdv], { cwd: fxAdv.workDir });
   runGit(['update-ref', 'refs/heads/main', tipAdvB], { cwd: fxAdv.workDir });
-  const prePickRestore = restoreStartingHead(
-    fxAdv.workDir,
-    { branch: 'main', sha: tipAdvA },
-    { movedStartingBranchTip: null },
-  );
-  assert.equal(prePickRestore.ok, true);
+  runGit(['reset', '--hard', v8TipAdv], { cwd: fxAdv.workDir });
+  const restoreAdvanced = restoreStartingHead(fxAdv.workDir, { branch: 'main', sha: tipAdvA });
+  assert.equal(restoreAdvanced.ok, true);
   assert.equal(runGit(['symbolic-ref', '--short', 'HEAD'], { cwd: fxAdv.workDir }).trim(), 'main');
-  assert.equal(runGit(['rev-parse', 'main'], { cwd: fxAdv.workDir }).trim(), tipAdvB, 'Pre-pick restore must not rewind main');
-
-  runGit(['checkout', '--detach', v8TipAdv], { cwd: fxAdv.workDir });
-  runGit(['update-ref', 'refs/heads/main', tipAdvB], { cwd: fxAdv.workDir });
-  const movedAndAdvancedRestore = restoreStartingHead(
-    fxAdv.workDir,
-    { branch: 'main', sha: tipAdvA },
-    { movedStartingBranchTip: v8TipAdv },
+  assert.equal(
+    runGit(['rev-parse', 'main'], { cwd: fxAdv.workDir }).trim(),
+    tipAdvB,
+    'restoreStartingHead must reattach to main without rewinding external advance B',
   );
-  assert.equal(movedAndAdvancedRestore.ok, true);
-  assert.equal(runGit(['rev-parse', 'main'], { cwd: fxAdv.workDir }).trim(), tipAdvB, 'Externally advanced branch must not rewind');
-
-  runGit(['checkout', '--detach', v8TipAdv], { cwd: fxAdv.workDir });
-  runGit(['update-ref', 'refs/heads/main', v8TipAdv], { cwd: fxAdv.workDir });
-  const movedUnadvancedRestore = restoreStartingHead(
-    fxAdv.workDir,
-    { branch: 'main', sha: tipAdvA },
-    { movedStartingBranchTip: v8TipAdv },
-  );
-  assert.equal(movedUnadvancedRestore.ok, true);
-  assert.equal(runGit(['rev-parse', 'main'], { cwd: fxAdv.workDir }).trim(), tipAdvA, 'Script-moved unadvanced branch must restore saved tip');
 
   const failedRestore = restoreStartingHead(fxAdv.workDir, { branch: 'nonexistent-branch-for-failure', sha: tipAdvA });
   assert.equal(failedRestore.ok, false);
@@ -6101,6 +6081,72 @@ function assertQueueFetchAndSafetyGuards(tmpRoot) {
   assert.match(sibPatch, /scratch-dir\/cand\.txt/);
   assert.doesNotMatch(sibPatch, /scratch-dir\/local\.txt/);
   assert.equal(fs.readFileSync(sibLocalPath, 'utf8'), 'sibling-local-keep\n');
+  assert.equal(runGit(['symbolic-ref', '--short', 'HEAD'], { cwd: fxSib.workDir }).trim(), 'v8');
+
+  // Formatter/verification removing an ignore rule before final staging must abort without staging or deleting local file
+  const dirFmtExpose = path.join(dirRetryIgn, 'formatter-expose-repo');
+  fs.mkdirSync(dirFmtExpose, { recursive: true });
+  const fxFmt = createFixtureRepo(dirFmtExpose);
+  runGit(['checkout', 'v8'], { cwd: fxFmt.workDir });
+  fxFmt.write('.gitignore', 'node_modules/\nscratch-dir/\n');
+  runGit(['add', '.gitignore'], { cwd: fxFmt.workDir });
+  runGit(['commit', '-m', 'chore(v8): ignore scratch-dir before formatter'], { cwd: fxFmt.workDir });
+  runGit(['push', 'origin', 'v8'], { cwd: fxFmt.workDir });
+
+  runGit(['checkout', 'main'], { cwd: fxFmt.workDir });
+  fxFmt.write('scratch-dir/cand.txt', 'sibling-from-main\n');
+  runGit(['add', 'scratch-dir/cand.txt'], { cwd: fxFmt.workDir });
+  runGit(['commit', '-m', 'feat(web): add sibling file for formatter expose test'], { cwd: fxFmt.workDir });
+  runGit(['push', 'origin', 'main'], { cwd: fxFmt.workDir });
+
+  runGit(['checkout', 'v8'], { cwd: fxFmt.workDir });
+  const fmtLocalPath = path.join(fxFmt.workDir, 'scratch-dir', 'local.txt');
+  fs.mkdirSync(path.dirname(fmtLocalPath), { recursive: true });
+  fs.writeFileSync(fmtLocalPath, 'formatter-must-keep\n');
+  const fakeBunDirFmt = path.join(dirFmtExpose, 'fake-bin');
+  fs.mkdirSync(fakeBunDirFmt, { recursive: true });
+  const fakeBunJsFmt = path.join(dirFmtExpose, 'fake-bun.mjs');
+  fs.writeFileSync(
+    fakeBunJsFmt,
+    [
+      'import fs from "node:fs";',
+      'const args = process.argv.slice(2);',
+      'if (args[0] === "install") { fs.mkdirSync("node_modules", { recursive: true }); process.exit(0); }',
+      'if (args[0] === "run" && args[1] === "prettier" && args.includes("--write")) {',
+      '  fs.writeFileSync(".gitignore", "node_modules/\\n");',
+      '  process.exit(0);',
+      '}',
+      'process.exit(0);',
+    ].join('\n'),
+  );
+  fs.writeFileSync(
+    path.join(fakeBunDirFmt, 'bun'),
+    `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(fakeBunJsFmt)} "$@"\n`,
+    { mode: 0o755 },
+  );
+  const fmtArtDir = path.join(dirFmtExpose, 'art-fmt-expose');
+  const prevPathFmt = process.env.PATH || '';
+  process.env.PATH = `${fakeBunDirFmt}${path.delimiter}${prevPathFmt}`;
+  try {
+    assert.throws(
+      () =>
+        runBackportV9ToV8({
+          repoRoot: fxFmt.workDir,
+          configPath: fxFmt.cfgPath,
+          prepareOnly: true,
+          outputDir: fmtArtDir,
+          skipPush: true,
+          skipBuildChecks: false,
+        }),
+      /Candidate changes exposed previously ignored local files as untracked.*scratch-dir\/local\.txt/,
+    );
+  } finally {
+    process.env.PATH = prevPathFmt;
+  }
+  assert.equal(fs.readFileSync(fmtLocalPath, 'utf8'), 'formatter-must-keep\n');
+  assert.equal(runGit(['symbolic-ref', '--short', 'HEAD'], { cwd: fxFmt.workDir }).trim(), 'v8');
+  assert.equal(runGit(['status', '--porcelain'], { cwd: fxFmt.workDir }).trim(), '');
+  assert.equal(fs.existsSync(path.join(fmtArtDir, 'candidate.patch')), false);
 
   // Exact-match collision on scratch.txt and scratch-dir/local.txt must reject before cherry-pick overwrites either file
   const dirCherryCollision = path.join(dirRetryIgn, 'cherry-collision-repo');
