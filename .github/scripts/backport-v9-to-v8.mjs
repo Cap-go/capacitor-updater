@@ -919,6 +919,7 @@ export function isLinuxSupervisorSubreaperAvailable() {
   const probe = spawnSync('/usr/bin/python3', ['-I', '-c', LINUX_SUBREAPER_PROBE_PY], {
     encoding: 'utf8',
     env: buildSanitizedToolEnv(),
+    cwd: privateTempRoot(),
     timeout: 5000,
     stdio: 'pipe',
   });
@@ -992,6 +993,7 @@ export function runWithProcessGroupTimeout(
     input: JSON.stringify(spec),
     encoding: 'utf8',
     env: buildSanitizedToolEnv(),
+    cwd: useLinuxSubreaper ? privateTempRoot() : effectiveOpts.cwd,
     maxBuffer: supervisorMaxBuffer,
     timeout: outerTimeout,
     killSignal: 'SIGKILL',
