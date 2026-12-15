@@ -1,6 +1,6 @@
 {
-  "lastReviewedMainSha": "180775cdcb73f375e4507e4f1f826c20d2b830fd",
-  "updatedAt": "2026-12-15T15:39:03.200Z",
+  "lastReviewedMainSha": "6f5ef6e4e43098cd64561e753e0d5d9ee12df22c",
+  "updatedAt": "2026-12-15T23:45:37.615Z",
   "entries": {
     "180775cdcb73f375e4507e4f1f826c20d2b830fd": {
       "status": "skipped",
@@ -8,6 +8,55 @@
       "reason": "release-or-ci-chore",
       "subject": "chore(release): 9.0.2 (#1043)",
       "updatedAt": "2026-12-15T15:39:03.200Z"
+    },
+    "97397c88efdd2bfe833d6defaa8b67b749f03466": {
+      "status": "backported",
+      "method": "git",
+      "reason": "already-in-v8",
+      "subject": "ci(maestro): make iOS direct update flows deterministic and trim app setup (#1030)",
+      "updatedAt": "2026-12-15T23:45:37.565Z"
+    },
+    "74cf59e47c8fb29b44b007d1d5d8301208efa238": {
+      "status": "skipped",
+      "method": "skip",
+      "reason": "release-or-ci-chore",
+      "subject": "chore(release): 9.0.3",
+      "updatedAt": "2026-12-15T23:45:37.574Z"
+    },
+    "d13e41758d89fd743e11fbd639014f8df2f6c568": {
+      "status": "skipped",
+      "method": "skip",
+      "reason": "config-skip-list",
+      "subject": "chore(deps): lock file maintenance (#1011)",
+      "updatedAt": "2026-12-15T23:45:37.583Z"
+    },
+    "31f026b0a060b04b7333a0eb1515a0c9063aa747": {
+      "status": "skipped",
+      "method": "skip",
+      "reason": "config-skip-list",
+      "subject": "fix(release): keep the Android plugin version where the release bump rewrites it (#1051)",
+      "updatedAt": "2026-12-15T23:45:37.591Z"
+    },
+    "f72b8b2b2ab6e62228231f0743354b6cd243a4e6": {
+      "status": "skipped",
+      "method": "skip",
+      "reason": "release-or-ci-chore",
+      "subject": "chore(release): 9.0.4",
+      "updatedAt": "2026-12-15T23:45:37.598Z"
+    },
+    "ea25dd49beffc475f1b2ed438192de06acf8c359": {
+      "status": "skipped",
+      "method": "skip",
+      "reason": "config-skip-list",
+      "subject": "fix(maestro): detect dead apps and relaunch at once during direct updates (#1031)",
+      "updatedAt": "2026-12-15T23:45:37.607Z"
+    },
+    "6f5ef6e4e43098cd64561e753e0d5d9ee12df22c": {
+      "status": "skipped",
+      "method": "skip",
+      "reason": "release-or-ci-chore",
+      "subject": "chore(release): 9.0.5",
+      "updatedAt": "2026-12-15T23:45:37.615Z"
     }
   }
 }
