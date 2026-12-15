@@ -6119,6 +6119,13 @@ function assertQueueFetchAndSafetyGuards(tmpRoot) {
   const candPrepRestoreBranch = `backport/v9-to-v8-${candPrepRestoreSha.slice(0, 8)}`;
   runGit(['push', 'origin', 'main'], { cwd: fxPrepRestore.workDir });
 
+  const scrubPrepRestoreWorkDir = () => {
+    tryRunGit(['worktree', 'prune'], { cwd: fxPrepRestore.workDir });
+    tryResetBranchToBase(fxPrepRestore.workDir, 'origin/v8');
+    runGit(['checkout', 'main'], { cwd: fxPrepRestore.workDir });
+    tryRunGit(['reset', '--hard', 'HEAD'], { cwd: fxPrepRestore.workDir });
+  };
+
   // Subtest A: prepared-PR path fails restoreStartingHead because competing worktree checked out main while detached at v8
   const competingWtPr = path.join(dirPrepRestore, 'competing-wt-pr');
   const artRestorePr = path.join(dirPrepRestore, 'art-restore-pr');
@@ -6154,8 +6161,7 @@ function assertQueueFetchAndSafetyGuards(tmpRoot) {
     );
   } finally {
     tryRunGit(['worktree', 'remove', '--force', competingWtPr], { cwd: fxPrepRestore.workDir });
-    tryRunGit(['worktree', 'prune'], { cwd: fxPrepRestore.workDir });
-    tryRunGit(['checkout', 'main'], { cwd: fxPrepRestore.workDir });
+    scrubPrepRestoreWorkDir();
   }
 
   // Publish on the preserved artifact must surface fatalError even if open-pr-exists or after committing the unaffected branch
@@ -6192,8 +6198,9 @@ function assertQueueFetchAndSafetyGuards(tmpRoot) {
     runGit(['show', `${candPrepRestoreBranch}:src/prep-restore.ts`], { cwd: fxPrepRestore.workDir }),
     /prepRestore = 1/,
   );
-  runGit(['checkout', 'main'], { cwd: fxPrepRestore.workDir });
+  scrubPrepRestoreWorkDir();
   runGit(['branch', '-D', candPrepRestoreBranch], { cwd: fxPrepRestore.workDir });
+  scrubPrepRestoreWorkDir();
 
   // Subtest B: validation-failure path fails restoreStartingHead and reports both original error and checkout failure
   const competingWtVal = path.join(dirPrepRestore, 'competing-wt-val');
@@ -6222,8 +6229,7 @@ function assertQueueFetchAndSafetyGuards(tmpRoot) {
     assert.match(valPayload.issue?.body || '', /failed to restore starting checkout `main`/);
   } finally {
     tryRunGit(['worktree', 'remove', '--force', competingWtVal], { cwd: fxPrepRestore.workDir });
-    tryRunGit(['worktree', 'prune'], { cwd: fxPrepRestore.workDir });
-    tryRunGit(['checkout', 'main'], { cwd: fxPrepRestore.workDir });
+    scrubPrepRestoreWorkDir();
   }
 
   // Subtest C: validation failure must still write result.json when recovery reset fails (index.lock)
@@ -6260,9 +6266,7 @@ function assertQueueFetchAndSafetyGuards(tmpRoot) {
     );
   } finally {
     fs.rmSync(heldLockResetVal, { force: true });
-    tryRunGit(['reset', '--hard', 'origin/v8'], { cwd: fxPrepRestore.workDir });
-    tryRunGit(['clean', '-fd'], { cwd: fxPrepRestore.workDir });
-    runGit(['checkout', 'main'], { cwd: fxPrepRestore.workDir });
+    scrubPrepRestoreWorkDir();
   }
 
   // Subtest D: prepared-PR path must preserve artifact when post-prepare reset fails (index.lock)
@@ -6298,9 +6302,7 @@ function assertQueueFetchAndSafetyGuards(tmpRoot) {
     assert.match(fs.readFileSync(path.join(artResetPrFail, 'candidate.patch'), 'utf8'), /src\/prep-restore\.ts/);
   } finally {
     fs.rmSync(heldLockResetPr, { force: true });
-    tryRunGit(['reset', '--hard', 'origin/v8'], { cwd: fxPrepRestore.workDir });
-    tryRunGit(['clean', '-fd'], { cwd: fxPrepRestore.workDir });
-    runGit(['checkout', 'main'], { cwd: fxPrepRestore.workDir });
+    scrubPrepRestoreWorkDir();
   }
 
   // Sibling addition inside an ignored directory must succeed while exact-match collision must abort before cherry-pick
