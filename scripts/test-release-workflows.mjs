@@ -312,6 +312,31 @@ try {
       String(publishJob.if || '').includes("needs.backport-v9-to-v8-prepare.outputs.has_artifact == 'true'"),
     'publish job must allow prepared artifact publication even if prepare recovery failed',
   );
+  assert.ok(
+    String(publishJob.if || '').includes('inputs.dry_run != true') &&
+      String(publishJob.if || '').includes("inputs.dry_run != 'true'"),
+    'publish job must be skipped for workflow_dispatch dry_run',
+  );
+  assert.ok(
+    String(prepareUploadStep.if || '').includes('inputs.dry_run != true') &&
+      String(prepareUploadStep.if || '').includes("inputs.dry_run != 'true'"),
+    'prepare artifact upload must be skipped for workflow_dispatch dry_run',
+  );
+  for (const jobName of ['backport-v8', 'backport-cascade']) {
+    const job = backportWorkflow.jobs[jobName];
+    const backportStep = job.steps.find((step) => String(step.run || '').includes('backport-lts.sh'));
+    assert.ok(backportStep, `${jobName} must run backport-lts.sh`);
+    assert.ok(
+      JSON.stringify(backportStep.env || {}).includes('DRY_RUN'),
+      `${jobName} backport step must pass DRY_RUN from workflow_dispatch dry_run input`,
+    );
+  }
+  const prepareBackportStep = prepareJob.steps.find((step) => step.id === 'prepare');
+  assert.ok(prepareBackportStep, 'prepare job must define id: prepare on backport step');
+  assert.ok(
+    JSON.stringify(prepareBackportStep.env || {}).includes('DRY_RUN'),
+    'prepare backport step must pass DRY_RUN from workflow_dispatch dry_run input',
+  );
 
   for (const [jobName, job] of Object.entries(backportWorkflow.jobs)) {
     assert.ok(job['timeout-minutes'] > 0 && job['timeout-minutes'] <= 10, `${jobName} must cap timeout-minutes <= 10`);
@@ -338,13 +363,9 @@ try {
     const res = spawnSync(process.execPath, [selfTestScript, '--self-test'], {
       cwd: rootDir,
       encoding: 'utf8',
-      timeout: 480000,
+      timeout: 120000,
     });
-    assert.equal(
-      res.status,
-      0,
-      `${selfTestScript} --self-test failed (status=${res.status}, signal=${res.signal}, error=${res.error ? String(res.error.message || res.error) : 'none'}):\n${res.stderr || res.stdout}`,
-    );
+    assert.equal(res.status, 0, `${selfTestScript} --self-test failed:\n${res.stderr || res.stdout}`);
     assert.match(res.stdout, /self-test passed/, `${selfTestScript} --self-test did not report completion:\n${res.stdout}\n${res.stderr}`);
   }
 

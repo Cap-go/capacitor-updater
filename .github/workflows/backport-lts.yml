@@ -253,7 +253,11 @@ jobs:
           exit "$prepare_exit"
       - name: Upload prepared backport artifact
         id: upload
-        if: "!cancelled() && steps.prepare.outputs.has_artifact == 'true'"
+        if: >-
+          !cancelled() &&
+          steps.prepare.outputs.has_artifact == 'true' &&
+          inputs.dry_run != true &&
+          inputs.dry_run != 'true'
         uses: actions/upload-artifact@v7
         with:
           name: v9-backport-prepared

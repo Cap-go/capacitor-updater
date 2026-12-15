@@ -834,7 +834,7 @@ const PROCESS_GROUP_SUPERVISOR_SRC = `(() => {
     timer = setTimeout(() => {
       timedOut = true;
       abortAndWaitForTree();
-    }, Math.max(Number(spec.timeout), Number(spec.readyWaitMs) || 10000));
+    }, Math.max(Number(spec.timeout), Number(spec.readyWaitMs) || 2000));
   }
 })();`;
 
@@ -1002,7 +1002,7 @@ export function runWithProcessGroupTimeout(
   const encodedInput = encodeSupervisorInput(effectiveOpts.input);
   const readyMarker =
     typeof startTimeoutAfterStdout === 'string' && startTimeoutAfterStdout.length > 0 ? startTimeoutAfterStdout : null;
-  const readyWaitMs = readyMarker ? 10_000 : 0;
+  const readyWaitMs = readyMarker ? 2_000 : 0;
   const spec = {
     cmd,
     args,
@@ -4607,14 +4607,14 @@ function assertOrdinaryExitCleansDetachedHelper(tmpRoot) {
     'const tmpFile = process.argv[1] + ".tmp";',
     'fs.writeFileSync(tmpFile, String(process.pid));',
     'fs.renameSync(tmpFile, process.argv[1]);',
-    'setTimeout(() => process.exit(0), 20000);',
+    'setTimeout(() => process.exit(0), 500);',
   ].join(' ');
   const bgLauncher = [
     'const fs = require("node:fs");',
     'const { spawn } = require("node:child_process");',
     'const child = spawn(process.execPath, ["-e", process.argv[1], process.argv[2]], { stdio: "ignore" });',
     'child.unref();',
-    'const deadline = Date.now() + 3000;',
+    'const deadline = Date.now() + 500;',
     'while (!fs.existsSync(process.argv[2]) && Date.now() < deadline) {}',
     'process.stdout.write("launcher-done");',
   ].join(' ');
@@ -4719,14 +4719,14 @@ function assertDetachedGrandchildCleanup(tmpRoot) {
     'const tmpFile = process.argv[1] + ".tmp";',
     'fs.writeFileSync(tmpFile, String(process.pid));',
     'fs.renameSync(tmpFile, process.argv[1]);',
-    'setTimeout(() => process.exit(0), 20000);',
+    'setTimeout(() => process.exit(0), 500);',
   ].join(' ');
   const gcLauncher = [
     'const fs = require("node:fs");',
     'const { spawn } = require("node:child_process");',
     'const child = spawn(process.execPath, ["-e", process.argv[1], process.argv[2]], { detached: true, stdio: "ignore" });',
     'child.unref();',
-    'const deadline = Date.now() + 3000;',
+    'const deadline = Date.now() + 500;',
     'while (!fs.existsSync(process.argv[2]) && Date.now() < deadline) {}',
     'process.stdout.write("detached-launcher-done");',
   ].join(' ');
@@ -7412,10 +7412,10 @@ function selfTest() {
       'fs.writeFileSync(tmpFile, String(process.pid));',
       'fs.renameSync(tmpFile, process.argv[1]);',
       'process.stdout.write("READY\\n");',
-      'setTimeout(() => fs.writeFileSync(process.argv[2], "leaked"), 10000);',
+      'setTimeout(() => fs.writeFileSync(process.argv[2], "leaked"), 700);',
     ].join(' ');
     const parentLauncher =
-      'const { spawn } = require("node:child_process"); spawn(process.execPath, ["-e", process.argv[1], process.argv[2], process.argv[3]], { stdio: "inherit" }); setTimeout(() => {}, 20000);';
+      'const { spawn } = require("node:child_process"); spawn(process.execPath, ["-e", process.argv[1], process.argv[2], process.argv[3]], { stdio: "inherit" }); setTimeout(() => {}, 10000);';
     const treeRes = tryRun(
       process.execPath,
       ['-e', parentLauncher, gcCode, startedMarker, orphanMarker],
