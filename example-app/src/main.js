@@ -914,7 +914,10 @@ function renderState() {
   elements.demoLastDownload.textContent = `Last download: ${state.lastDownload}`;
   renderDemoActionButtons();
 
+  // Web session comes first: Maestro's copyTextFrom keeps only the first 512 characters of an iOS element,
+  // and the full summary is longer than that.
   elements.e2eSummary.textContent =
+    `Web session: ${webSessionId} | ` +
     `Smoke sequence: ${smokeSequenceStatus} | ` +
     `Action marker: ${state.lastActionMarker} | ` +
     `M:${state.lastActionMarker} | ` +
