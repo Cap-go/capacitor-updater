@@ -10,6 +10,111 @@ final class InstallPerfTests: XCTestCase {
     private let runs = 3
     private let oldZipBuffer = 16 * 1024
 
+    func testNativeFileOperations() throws {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try manager.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: root) }
+        let source = root.appendingPathComponent("source")
+        let bytes = Data(repeating: 42, count: zipFileBytes)
+        try bytes.write(to: source)
+        let updater = CapgoUpdater()
+        updater.setLogger(Logger(withTag: "install", options: Logger.Options(level: .silent)))
+        defer { updater.shutdown() }
+        let zip = root.appendingPathComponent("fixture.zip")
+        try writeStoredZip(to: zip, fileCount: zipFiles, fileBytes: zipFileBytes)
+        for run in 0..<6 {
+            let links = root.appendingPathComponent("links")
+            try manager.createDirectory(at: links, withIntermediateDirectories: true)
+            let start = DispatchTime.now().uptimeNanoseconds
+            for index in 0..<zipFiles {
+                try updater.linkOrCopyImmutableFile(from: source, to: links.appendingPathComponent("\(index).js"))
+            }
+            let elapsed = DispatchTime.now().uptimeNanoseconds - start
+            let unzip = try timeUnzip(root: root, zipURL: zip, id: "archive", bufferSize: CryptoCipher.ioBufferBytes())
+            for index in 0..<zipFiles {
+                XCTAssertEqual(try Data(contentsOf: links.appendingPathComponent("\(index).js")), bytes)
+                var expected = Data(repeating: UInt8(index & 255), count: zipFileBytes)
+                expected[1] = UInt8(index >> 8)
+                XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("archive/f\(index).js")), expected)
+            }
+            try manager.removeItem(at: links)
+            print("NATIVE_INSTALL run=\(run) link_ns=\(elapsed) unzip_ms=\(unzip)")
+        }
+    }
+
+    func testColdManifestInstall() throws {
+        let server = try LoopbackHTTPServer()
+        defer { server.stop() }
+        let bytes = Data(repeating: 91, count: 65536)
+        let hasher = CryptoCipher.RunningChecksum()
+        hasher.update(bytes)
+        let hash = hasher.hex()
+        server.respond { _ in .init(status: 200, body: bytes) }
+        let updater = CapgoUpdater()
+        updater.httpsOnly = false
+        updater.setLogger(Logger(withTag: "cold-install", options: Logger.Options(level: .silent)))
+        defer { updater.shutdown() }
+        let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("capgo_downloads")
+        for run in 0..<6 {
+            let prefix = UUID().uuidString
+            let names = (0..<64).map { "\(prefix)-\($0).js" }
+            let manifest = names.map { name in
+                ManifestEntry(file_name: name, file_hash: hash, download_url: server.baseURL.appendingPathComponent(name).absoluteString)
+            }
+            defer {
+                for name in names { try? FileManager.default.removeItem(at: cache.appendingPathComponent("\(hash)_\(name)")) }
+            }
+            let start = DispatchTime.now().uptimeNanoseconds
+            let result = try updater.downloadManifest(manifest: manifest, version: "2.0.\(run)", sessionKey: "")
+            let elapsed = DispatchTime.now().uptimeNanoseconds - start
+            defer { _ = updater.delete(id: result.getId(), removeInfo: true) }
+            let directory = try updater.getBundleDirectory(id: result.getId())
+            for name in names {
+                XCTAssertEqual(try Data(contentsOf: directory.appendingPathComponent(name)), bytes)
+            }
+            print("COLD_INSTALL run=\(run) ns=\(elapsed)")
+        }
+    }
+
+    func testWarmManifestInstall() throws {
+        let manager = FileManager.default
+        let cache = manager.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("capgo_downloads")
+        try manager.createDirectory(at: cache, withIntermediateDirectories: true)
+        let updater = CapgoUpdater()
+        updater.setLogger(Logger(withTag: "warm-install", options: Logger.Options(level: .silent)))
+        var files = [URL]()
+        defer {
+            updater.shutdown()
+            for file in files { try? manager.removeItem(at: file) }
+        }
+        let prefix = UUID().uuidString
+        let payload = Data(repeating: 42, count: 2048)
+        let hasher = CryptoCipher.RunningChecksum()
+        hasher.update(payload)
+        let hash = hasher.hex()
+        var manifest = [ManifestEntry]()
+        for index in 0..<512 {
+            let name = "\(prefix)-\(index).js"
+            let source = cache.appendingPathComponent("\(hash)_\(name)")
+            try payload.write(to: source)
+            files.append(source)
+            manifest.append(ManifestEntry(file_name: "assets/\(name)", file_hash: hash, download_url: "http://["))
+        }
+        for run in 0..<6 {
+            let start = DispatchTime.now().uptimeNanoseconds
+            let result = try updater.downloadManifest(manifest: manifest, version: "1.0.\(run)", sessionKey: "")
+            let elapsed = DispatchTime.now().uptimeNanoseconds - start
+            defer { _ = updater.delete(id: result.getId(), removeInfo: true) }
+            let directory = try updater.getBundleDirectory(id: result.getId())
+            for entry in manifest {
+                let url = directory.appendingPathComponent(try XCTUnwrap(entry.file_name))
+                XCTAssertEqual(try Data(contentsOf: url), payload)
+            }
+            print("WARM_INSTALL run=\(run) ns=\(elapsed)")
+        }
+    }
+
     func testCompareZipAndManifestInstallBeforeAfter() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("capgo-install-perf-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

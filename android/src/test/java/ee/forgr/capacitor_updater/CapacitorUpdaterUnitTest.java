@@ -15909,8 +15909,10 @@ public class CapacitorUpdaterUnitTest {
         javax.crypto.Cipher enc = javax.crypto.Cipher.getInstance("AES/CBC/PKCS5Padding");
         enc.init(javax.crypto.Cipher.ENCRYPT_MODE, key, new javax.crypto.spec.IvParameterSpec(iv));
         Files.write(file.toPath(), enc.doFinal(plain));
-        CryptoCipher.decryptAesFile(file, key, iv);
+        java.security.MessageDigest digest = java.security.MessageDigest.getInstance("SHA-256");
+        CryptoCipher.decryptAesFile(file, file, key, iv, false, null, digest);
         assertArrayEquals(plain, Files.readAllBytes(file.toPath()));
+        assertEquals(CryptoCipher.calcChecksum(file), CryptoCipher.digestToHex(digest));
 
         File emptyPlain = dir.resolve("empty-plain.bin").toFile();
         enc.init(javax.crypto.Cipher.ENCRYPT_MODE, key, new javax.crypto.spec.IvParameterSpec(iv));

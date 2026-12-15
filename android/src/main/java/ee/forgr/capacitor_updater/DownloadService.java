@@ -1049,11 +1049,21 @@ public class DownloadService extends Worker {
         }
         try {
             final String assetPath = resolveBuiltinAssetPath(fileName);
-            final Boolean verdict = builtinHashVerdict(assets, assetPath, expectedHash);
-            if (Boolean.FALSE.equals(verdict)) {
+            BuiltinHashEntry entry = builtinHashes(assets).get(assetPath.substring("public/".length()));
+            if (
+                entry != null &&
+                !entry.hash.equalsIgnoreCase(expectedHash) &&
+                Boolean.FALSE.equals(builtinHashVerdictForEntry(assets, assetPath, entry, expectedHash))
+            ) {
                 return false;
             }
             try (InputStream in = assets.open(assetPath)) {
+                // AssetInputStream.available() reports the remaining uncompressed length on a fresh stream.
+                Boolean verdict = null;
+                if (entry != null && expectedHash != null && (entry.size < 0 || (entry.size > 0 && in.available() == entry.size))) {
+                    verdict = entry.hash.equalsIgnoreCase(expectedHash);
+                    if (!verdict) return false;
+                }
                 return verdict != null
                     ? copyStreamUnchecked(in, dest, shouldStop)
                     : copyStreamIfChecksumMatches(in, dest, expectedHash, shouldStop);
@@ -1324,6 +1334,8 @@ public class DownloadService extends Worker {
                 throw new IOException("Failed to create cache directory: " + cacheFolder.getAbsolutePath());
             }
 
+            final File canonicalDest = destFolder.getCanonicalFile();
+            final File canonicalBuiltin = builtinFolder.getCanonicalFile();
             int totalFiles = manifest.length();
             final AtomicBoolean hasError = new AtomicBoolean(false);
             final List<ManifestDownloadTask> tasks = new ArrayList<>();
@@ -1382,9 +1394,9 @@ public class DownloadService extends Worker {
                 File targetFile;
                 File builtinFile;
                 try {
-                    targetFile = resolveManifestTargetFile(destFolder, fileName);
-                    builtinFile = resolveManifestBuiltinFile(builtinFolder, fileName);
-                    if (!rememberManifestTarget(seenTargets, targetFile)) {
+                    targetFile = CapgoUpdater.resolveInsideCanonicalBase(canonicalDest, targetFileName);
+                    builtinFile = CapgoUpdater.resolveInsideCanonicalBase(canonicalBuiltin, targetFileName);
+                    if (!seenTargets.add(targetFile.getPath())) {
                         logger.error("Duplicate manifest target path: " + fileName);
                         sendStatsAsync("manifest_path_fail", version + ":" + fileName);
                         recordManifestFileFailure(
@@ -1430,8 +1442,10 @@ public class DownloadService extends Worker {
                 throw new IOException("Manifest contains invalid or duplicate file paths");
             }
 
+            Set<File> preparedParents = new HashSet<>();
             for (final ManifestDownloadTask task : tasks) {
-                if (!Objects.requireNonNull(task.targetFile.getParentFile()).exists() && !task.targetFile.getParentFile().mkdirs()) {
+                File parent = Objects.requireNonNull(task.targetFile.getParentFile());
+                if (preparedParents.add(parent) && !parent.isDirectory() && !parent.mkdirs()) {
                     logger.error("Failed to create parent directory for: " + task.targetFile.getAbsolutePath());
                     throw new IOException("Failed to create parent directory for: " + task.targetFile.getAbsolutePath());
                 }
@@ -1459,21 +1473,21 @@ public class DownloadService extends Worker {
                             return;
                         }
                         try {
-                            if (tryCopyBuiltinAsset(assets, task.fileName, task.targetFile, task.finalFileHash, shouldStop)) {
-                                if (logger != null) logger.debug("using builtin asset " + task.fileName);
-                            } else if (shouldStopTransfer(shouldStop)) {
-                                throw new IOException(DOWNLOAD_STOPPED_ERROR);
-                            } else if (tryCopyBuiltinFile(task.builtinFile, task.targetFile, task.finalFileHash, shouldStop)) {
-                                if (logger != null) logger.debug("using builtin file " + task.fileName);
-                            } else if (shouldStopTransfer(shouldStop)) {
-                                throw new IOException(DOWNLOAD_STOPPED_ERROR);
-                            } else if (
+                            if (
                                 tryCopyFromCache(task.cacheFile, task.targetFile, task.finalFileHash, shouldStop) ||
                                 (!shouldStopTransfer(shouldStop) &&
                                     task.legacyCacheFile != null &&
                                     tryCopyFromCache(task.legacyCacheFile, task.targetFile, task.finalFileHash, shouldStop))
                             ) {
                                 if (logger != null) logger.debug("already cached " + task.fileName);
+                            } else if (shouldStopTransfer(shouldStop)) {
+                                throw new IOException(DOWNLOAD_STOPPED_ERROR);
+                            } else if (tryCopyBuiltinAsset(assets, task.fileName, task.targetFile, task.finalFileHash, shouldStop)) {
+                                if (logger != null) logger.debug("using builtin asset " + task.fileName);
+                            } else if (shouldStopTransfer(shouldStop)) {
+                                throw new IOException(DOWNLOAD_STOPPED_ERROR);
+                            } else if (tryCopyBuiltinFile(task.builtinFile, task.targetFile, task.finalFileHash, shouldStop)) {
+                                if (logger != null) logger.debug("using builtin file " + task.fileName);
                             } else if (shouldStopTransfer(shouldStop)) {
                                 throw new IOException(DOWNLOAD_STOPPED_ERROR);
                             } else {
@@ -2189,11 +2203,17 @@ public class DownloadService extends Worker {
         }
         File parent = dest.getParentFile();
         if (parent != null && !parent.isDirectory() && !parent.mkdirs()) throw new IOException("Cannot create cache directory");
-        File temp = File.createTempFile("capgo-link-", ".tmp", parent);
+        String canonicalSource = source.getCanonicalPath();
         try {
-            if (!temp.delete()) throw new IOException("Cannot prepare cache link");
+            android.system.Os.link(canonicalSource, dest.getAbsolutePath());
+            return;
+        } catch (Exception unavailable) {
+            // Existing destinations require an atomic replacement. Other filesystems may only support copying.
+        }
+        File temp = new File(parent, "capgo-link-" + UUID.randomUUID() + ".tmp");
+        try {
             try {
-                android.system.Os.link(source.getCanonicalPath(), temp.getAbsolutePath());
+                android.system.Os.link(canonicalSource, temp.getAbsolutePath());
             } catch (Exception unsupported) {
                 try (FileInputStream input = new FileInputStream(source)) {
                     writeFileAtomic(dest, input, null, maxBytes, shouldStop);
@@ -2478,6 +2498,8 @@ public class DownloadService extends Worker {
         }
         File partial = manifestPartialFile(cacheFolder, getInputData().getString(ID), expectedHash, relativeName);
         File workFile = null;
+        MessageDigest plainDigest = null;
+        File fresh = null;
         boolean keepPartial = partial.isFile();
         // True while the bytes on disk come from more than one response; a bad result then earns a clean GET.
         boolean resumed = false;
@@ -2535,11 +2557,21 @@ public class DownloadService extends Worker {
                         throw new IOException("File exceeds maximum uncompressed size (" + transferMaxBytes + " bytes)");
                     }
                     try {
-                        writeHttpBody(partial, responseBody.byteStream(), writeCode, existing, shouldStop, null, transferMaxBytes);
+                        InputStream body = responseBody.byteStream();
+                        if (!isBrotli && !decryptionSession.isEncrypted() && !shouldAppendHttpBody(writeCode, existing)) {
+                            // A previous attempt can still hold an open descriptor to partial.
+                            fresh = File.createTempFile("capgo-plain-", ".tmp", finalTargetFile.getParentFile());
+                            plainDigest = MessageDigest.getInstance("SHA-256");
+                            body = new java.security.DigestInputStream(body, plainDigest);
+                        }
+                        writeHttpBody(fresh == null ? partial : fresh, body, writeCode, existing, shouldStop, null, transferMaxBytes);
                         keepPartial = true;
                     } catch (Exception e) {
                         String msg = e.getMessage();
                         keepPartial = msg == null || !msg.contains("exceeds maximum uncompressed size");
+                        if (fresh != null && keepPartial) {
+                            keepPartial = fresh.renameTo(partial);
+                        }
                         throw e;
                     }
                 }
@@ -2564,7 +2596,7 @@ public class DownloadService extends Worker {
                     throw new IOException(DOWNLOAD_STOPPED_ERROR);
                 }
                 boolean needDecrypt = decryptionSession.isEncrypted();
-                File source = partial;
+                File source = fresh == null ? partial : fresh;
                 if (needDecrypt) {
                     workFile = new File(cacheFolder, "work_" + UUID.randomUUID() + "_" + targetFile.getName() + ".tmp");
                     try {
@@ -2593,9 +2625,7 @@ public class DownloadService extends Worker {
                     if (isBrotli) {
                         decompressBrotli(source, finalTargetFile, targetFile.getName(), expectedHash, maxUncompressedBytes, shouldStop);
                     } else {
-                        try (FileInputStream fis = new FileInputStream(source)) {
-                            writeFileAtomic(finalTargetFile, fis, expectedHash, maxUncompressedBytes, shouldStop);
-                        }
+                        installPlainManifestFile(source, finalTargetFile, expectedHash, maxUncompressedBytes, shouldStop, plainDigest);
                     }
                 } catch (IOException e) {
                     String msg = e.getMessage();
@@ -2644,6 +2674,7 @@ public class DownloadService extends Worker {
         } catch (Exception e) {
             throw new IOException("Error in downloadAndVerify: " + e.getMessage(), e);
         } finally {
+            if (fresh != null && fresh.exists() && !fresh.delete()) fresh.deleteOnExit();
             if (workFile != null && workFile.exists() && !workFile.delete()) {
                 if (logger != null) logger.debug("Failed to delete decrypt work file");
             }
@@ -2655,6 +2686,36 @@ public class DownloadService extends Worker {
 
     static String safePartialToken(String fileName) {
         return CryptoCipher.shortPathKey(fileName);
+    }
+
+    // Only the private, freshly written file can be promoted. Resumed files need an isolated verified copy.
+    static void installPlainManifestFile(
+        File source,
+        File target,
+        String expectedHash,
+        long maxBytes,
+        BooleanSupplier shouldStop,
+        MessageDigest digest
+    ) throws IOException {
+        if (maxBytes > 0 && source.length() > maxBytes) {
+            throw new IOException("File exceeds maximum uncompressed size (" + maxBytes + " bytes)");
+        }
+        if (digest == null) {
+            try (FileInputStream input = new FileInputStream(source)) {
+                writeFileAtomic(target, input, expectedHash, maxBytes, shouldStop);
+            }
+            return;
+        }
+        String actual = CryptoCipher.digestToHex(digest);
+        if (!actual.equalsIgnoreCase(expectedHash)) {
+            throw new IOException("Checksum verification failed expected: " + expectedHash + " calculated: " + actual);
+        }
+        if (shouldStopTransfer(shouldStop)) throw new IOException(DOWNLOAD_STOPPED_ERROR);
+        if (!source.renameTo(target)) {
+            try (FileInputStream input = new FileInputStream(source)) {
+                writeFileAtomic(target, input, expectedHash, maxBytes, shouldStop);
+            }
+        }
     }
 
     // Scoped to one download so concurrent downloads of the same file never write one partial.

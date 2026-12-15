@@ -37,6 +37,37 @@ public class InstallPerfTest {
     private static final int OLD_HASH_BUFFER = 1024;
 
     @Test
+    public void parallelZipValidatesLimitsAndCrcAndCleansUp() throws Exception {
+        File root = Files.createTempDirectory("capgo-parallel").toFile();
+        perfTestRoot = root;
+        File zip = new File(root, "parallel.zip");
+        writeStoredZip(zip, 48, 2048);
+        CapgoUpdater updater = new CapgoUpdater(mock(Logger.class)) {
+            @Override
+            public void sendStats(String action) {}
+        };
+        updater.documentsDir = root;
+        File output = updater.unzip("test", zip, "good", 4096, 48 * 2048, 48);
+        assertEquals(48, countFiles(output));
+        for (int i = 0; i < 48; i++) {
+            byte[] expected = new byte[2048];
+            Arrays.fill(expected, (byte) i);
+            expected[1] = 0;
+            org.junit.Assert.assertArrayEquals(expected, Files.readAllBytes(new File(output, "www/f" + i + ".js").toPath()));
+        }
+        org.junit.Assert.assertThrows(IOException.class, () -> updater.unzip("test", zip, "size", 4096, 48 * 2048 - 1, 48));
+        org.junit.Assert.assertThrows(IOException.class, () -> updater.unzip("test", zip, "count", 4096, 48 * 2048, 47));
+        try (java.io.RandomAccessFile file = new java.io.RandomAccessFile(zip, "rw")) {
+            file.seek(500);
+            file.write(42);
+        }
+        org.junit.Assert.assertThrows(IOException.class, () -> updater.unzip("test", zip, "bad"));
+        for (String name : Arrays.asList("size", "count", "bad")) {
+            org.junit.Assert.assertFalse(new File(root, name).exists());
+        }
+    }
+
+    @Test
     public void compareZipAndManifestInstallBeforeAfter() throws Exception {
         CryptoCipher.setLogger(mock(Logger.class));
         DownloadService.setLogger(mock(Logger.class));

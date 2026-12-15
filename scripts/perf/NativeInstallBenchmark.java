@@ -1,0 +1,79 @@
+package ee.forgr.capacitor_updater;
+
+import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertTrue;
+
+import android.util.Log;
+import androidx.test.platform.app.InstrumentationRegistry;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.nio.file.Files;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
+import org.junit.Test;
+
+public class NativeInstallBenchmark {
+
+    @Test
+    public void measure() throws Exception {
+        File cache = InstrumentationRegistry.getInstrumentation().getTargetContext().getCacheDir();
+        File root = Files.createTempDirectory(cache.toPath(), "install").toFile();
+        File cached = null;
+        try {
+            CapgoUpdater updater = new CapgoUpdater(new Logger("install"));
+            updater.documentsDir = root;
+            updater.appContext = InstrumentationRegistry.getInstrumentation().getTargetContext();
+            File zip = new File(root, "fixture.zip");
+            byte[] data = new byte[65536];
+            new java.util.Random(37).nextBytes(data);
+            File source = new File(root, "source");
+            Files.write(source.toPath(), data);
+            String hash = CryptoCipher.calcChecksumOrThrow(source);
+            String name = java.util.UUID.randomUUID() + ".js";
+            cached = new File(cache, "capgo_downloads/" + hash + "_" + name);
+            Files.createDirectories(cached.getParentFile().toPath());
+            Files.write(cached.toPath(), data);
+            org.json.JSONArray manifest = new org.json.JSONArray();
+            for (int i = 0; i < 512; i++) {
+                manifest.put(new org.json.JSONObject().put("file_name", "dir" + i + "/" + name).put("file_hash", hash));
+            }
+            try (ZipOutputStream output = new ZipOutputStream(new FileOutputStream(zip))) {
+                for (int i = 0; i < 512; i++) {
+                    output.putNextEntry(new ZipEntry("assets/" + i + ".js"));
+                    output.write(data);
+                    output.closeEntry();
+                }
+            }
+            for (int run = 0; run < 6; run++) {
+                File links = new File(root, "links");
+                assertTrue(links.mkdir());
+                long start = System.nanoTime();
+                org.json.JSONArray missing = updater.getMissingBundleFiles(manifest, "");
+                long lookup = System.nanoTime() - start;
+                assertTrue(missing.length() == 0);
+                start = System.nanoTime();
+                for (int i = 0; i < 512; i++) DownloadService.linkOrCopyImmutableFile(source, new File(links, i + ".js"));
+                long linkTime = System.nanoTime() - start;
+                start = System.nanoTime();
+                File out = updater.unzip("test", zip, "extracted");
+                long zipTime = System.nanoTime() - start;
+                for (int i = 0; i < 512; i++) {
+                    assertArrayEquals(data, Files.readAllBytes(new File(links, i + ".js").toPath()));
+                    assertArrayEquals(data, Files.readAllBytes(new File(out, "assets/" + i + ".js").toPath()));
+                }
+                Log.i("CapgoBench", "run=" + run + " lookup_ns=" + lookup + " link_ns=" + linkTime + " unzip_ns=" + zipTime);
+                remove(links);
+                remove(out);
+            }
+        } finally {
+            if (cached != null) Files.deleteIfExists(cached.toPath());
+            remove(root);
+        }
+    }
+
+    private void remove(File file) {
+        File[] children = file.listFiles();
+        if (children != null) for (File child : children) remove(child);
+        assertTrue(file.delete());
+    }
+}

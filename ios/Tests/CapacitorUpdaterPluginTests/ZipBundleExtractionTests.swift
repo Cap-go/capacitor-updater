@@ -37,6 +37,26 @@ final class ZipBundleExtractionTests: XCTestCase {
         return data.prefix(count)
     }
 
+    func testParallelExtractionKeepsIndependentOffsetsAndRejectsTraversal() throws {
+        let base = root.appendingPathComponent("bundles")
+        var writer = TestZipWriter()
+        writer.addFile("index.html", Data("ok".utf8))
+        for index in 0..<48 {
+            let bytes = Data(repeating: UInt8(index), count: 8193 + index)
+            writer.addFile("assets/\(index).js", bytes, method: index.isMultiple(of: 2) ? .deflate : .stored)
+        }
+        let updater = makeUpdater()
+        try updater.saveDownloaded(sourceZip: writeZip(writer), id: "parallel", base: base, notify: false, bufferSize: 4096)
+        for index in 0..<48 {
+            let url = base.appendingPathComponent("parallel/assets/\(index).js")
+            XCTAssertEqual(try Data(contentsOf: url), Data(repeating: UInt8(index), count: 8193 + index))
+        }
+        writer.addFile("../outside", Data([42]))
+        let unsafe = try writeZip(writer, name: "unsafe.zip")
+        XCTAssertThrowsError(try updater.saveDownloaded(sourceZip: unsafe, id: "rejected", base: base, notify: false))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: base.appendingPathComponent("rejected").path))
+    }
+
     func testSaveDownloadedExtractsNestedFilesDirectoriesAndSymlinks() throws {
         let appJs = compressibleData(count: 120_000)
         var writer = TestZipWriter()

@@ -1715,6 +1715,10 @@ public class CapgoUpdater {
     }
 
     static File resolvePathInsideDirectory(final File baseDirectory, final String relativePath) throws IOException {
+        return resolveInsideCanonicalBase(baseDirectory.getCanonicalFile(), relativePath);
+    }
+
+    static File resolveInsideCanonicalBase(final File canonicalBase, final String relativePath) throws IOException {
         if (relativePath == null || relativePath.isEmpty()) {
             throw new IOException("Invalid empty path");
         }
@@ -1728,7 +1732,6 @@ public class CapgoUpdater {
             throw new IOException("Absolute paths are not allowed");
         }
 
-        final File canonicalBase = baseDirectory.getCanonicalFile();
         final File canonicalTarget = new File(canonicalBase, relativePath).getCanonicalFile();
         final String basePath = canonicalBase.getPath();
         final String targetPath = canonicalTarget.getPath();
@@ -1776,8 +1779,34 @@ public class CapgoUpdater {
         final File targetDirectory = resolvePathInsideDirectory(this.documentsDir, dest);
         boolean succeeded = false;
         try {
+            this.notifyDownload(id, 75);
+            if (
+                ParallelZip.extract(
+                    zipFile,
+                    targetDirectory,
+                    bufferSize,
+                    maxUnzipBytes,
+                    maxUnzipEntries,
+                    new java.util.function.IntConsumer() {
+                        int completed;
+                        int previous = 75;
+
+                        @Override
+                        public synchronized void accept(int total) {
+                            int percent = calcTotalPercent((++completed * 100) / total, 75, 90);
+                            if (percent > previous) {
+                                previous = percent;
+                                notifyDownload(id, percent);
+                            }
+                        }
+                    }
+                )
+            ) {
+                succeeded = true;
+                return targetDirectory;
+            }
             try (
-                final BufferedInputStream bis = new BufferedInputStream(new FileInputStream(zipFile));
+                final BufferedInputStream bis = new BufferedInputStream(new FileInputStream(zipFile), bufferSize);
                 final ZipInputStream zis = new ZipInputStream(bis)
             ) {
                 int count;
@@ -1787,7 +1816,6 @@ public class CapgoUpdater {
                 long totalUncompressedBytes = 0;
                 int entryCount = 0;
                 int percent = 0;
-                this.notifyDownload(id, 75);
 
                 ZipEntry entry;
                 while ((entry = zis.getNextEntry()) != null) {
@@ -2011,19 +2039,6 @@ public class CapgoUpdater {
             return false;
         }
 
-        if (DownloadService.builtinAssetMatches(this.context().getAssets(), fileName, fileHash)) {
-            return true;
-        }
-
-        try {
-            final File builtinFile = DownloadService.resolveManifestBuiltinFile(new File(this.context().getFilesDir(), "public"), fileName);
-            if (verifyChecksum(builtinFile, fileHash)) {
-                return true;
-            }
-        } catch (IOException ignored) {
-            // Invalid path; fall through to cache lookup.
-        }
-
         final boolean isBrotli = fileName.endsWith(".br");
         final String fileNameWithoutPath = new File(fileName).getName();
         final String cacheBaseName = isBrotli ? fileNameWithoutPath.substring(0, fileNameWithoutPath.length() - 3) : fileNameWithoutPath;
@@ -2039,8 +2054,21 @@ public class CapgoUpdater {
 
             if (isBrotli) {
                 final File legacyCacheFile = new File(cacheFolder, fileHash + "_" + fileNameWithoutPath);
-                return isReusableCacheFile(legacyCacheFile, fileHash);
+                if (isReusableCacheFile(legacyCacheFile, fileHash)) return true;
             }
+        }
+
+        if (DownloadService.builtinAssetMatches(this.context().getAssets(), fileName, fileHash)) {
+            return true;
+        }
+
+        try {
+            final File builtinFile = DownloadService.resolveManifestBuiltinFile(new File(this.context().getFilesDir(), "public"), fileName);
+            if (verifyChecksum(builtinFile, fileHash)) {
+                return true;
+            }
+        } catch (IOException ignored) {
+            // Invalid paths cannot be reused from the builtin folder.
         }
 
         return false;
@@ -3002,7 +3030,12 @@ public class CapgoUpdater {
                 if (CryptoCipher.isValidSessionKey(sessionKey)) {
                     try {
                         final CryptoCipher.BundleChecksum signed = CryptoCipher.decryptBundleChecksum(checksumRes, publicKey);
-                        CryptoCipher.decryptFile(downloaded, publicKey, sessionKey, signed.ciphertext);
+                        CryptoCipher.DecryptionSession session = new CryptoCipher.DecryptionSession(publicKey, sessionKey);
+                        if (session.isEncrypted()) {
+                            java.security.MessageDigest plaintext = java.security.MessageDigest.getInstance("SHA-256");
+                            session.decryptFile(downloaded, downloaded, signed.ciphertext, false, null, plaintext);
+                            checksum = CryptoCipher.digestToHex(plaintext);
+                        }
                         expectedChecksum = signed.plain;
                     } catch (final Exception decryptError) {
                         // Record the integrity failure before cleanup drops the row, so the next check charges a retry.
@@ -3013,7 +3046,7 @@ public class CapgoUpdater {
                         throw decryptError;
                     }
                 }
-                checksum = CryptoCipher.calcChecksum(downloaded);
+                if (checksum.isEmpty()) checksum = CryptoCipher.calcChecksum(downloaded);
                 CryptoCipher.logChecksumInfo("Calculated checksum", checksum);
                 CryptoCipher.logChecksumInfo("Expected checksum", expectedChecksum);
                 if (!expectedChecksum.equalsIgnoreCase(checksum)) {

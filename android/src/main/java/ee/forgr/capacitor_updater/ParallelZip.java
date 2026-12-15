@@ -1,0 +1,116 @@
+package ee.forgr.capacitor_updater;
+
+import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.file.Files;
+import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
+import java.util.Enumeration;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.IntConsumer;
+import java.util.zip.CRC32;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
+
+final class ParallelZip {
+
+    private ParallelZip() {}
+
+    // Bound the archive indexed in memory. Larger downloads retain the streaming reader.
+    static boolean extract(File source, File root, int bufferSize, long limit, int maxEntries, IntConsumer progress) throws IOException {
+        if (source.length() > 48L * 1024 * 1024 || root.exists() || bufferSize <= 0) return false;
+        try (ZipFile zip = new ZipFile(source)) {
+            if (zip.size() < 32) return false;
+            if (maxEntries > 0 && zip.size() > maxEntries) throw new IOException(
+                "Zip archive exceeds maximum entry count (" + maxEntries + ")"
+            );
+            if (!root.mkdirs()) throw new IOException("Cannot create extraction directory");
+            Set<File> parents = new HashSet<>();
+            Set<File> targets = new HashSet<>();
+            ArrayList<ZipEntry> entries = new ArrayList<>();
+            ArrayList<File> files = new ArrayList<>();
+            long total = 0;
+            Enumeration<? extends ZipEntry> enumeration = zip.entries();
+            while (enumeration.hasMoreElements()) {
+                ZipEntry entry = enumeration.nextElement();
+                File target = CapgoUpdater.resolveInsideCanonicalBase(root, entry.getName());
+                if (entry.getSize() < 0 || entry.getSize() > Long.MAX_VALUE - total || (limit > 0 && entry.getSize() > limit - total)) {
+                    throw new IOException("Zip archive exceeds maximum uncompressed size (" + limit + " bytes)");
+                }
+                total += entry.getSize();
+                File parent = entry.isDirectory() ? target : target.getParentFile();
+                if (parents.add(parent) && !parent.isDirectory() && !parent.mkdirs()) throw new IOException("Cannot create ZIP directory");
+                if (entry.isDirectory()) {
+                    if (entry.getSize() != 0) throw new IOException("Nonempty ZIP directory");
+                    continue;
+                }
+                if (!targets.add(target)) throw new IOException("Duplicate ZIP destination");
+                entries.add(entry);
+                files.add(target);
+            }
+            if (files.isEmpty()) throw new IOException("No files in ZIP");
+            int count = Math.min(4, Math.min(files.size(), Runtime.getRuntime().availableProcessors()));
+            ExecutorService pool = Executors.newFixedThreadPool(count);
+            AtomicInteger next = new AtomicInteger();
+            AtomicReference<IOException> failure = new AtomicReference<>();
+            ArrayList<CompletableFuture<Void>> workers = new ArrayList<>();
+            try {
+                for (int i = 0; i < count; i++) {
+                    workers.add(
+                        CompletableFuture.runAsync(() -> {
+                            byte[] buffer = new byte[bufferSize];
+                            try {
+                                while (failure.get() == null) {
+                                    int index = next.getAndIncrement();
+                                    if (index >= files.size()) return;
+                                    unpack(zip, entries.get(index), files.get(index), buffer);
+                                    progress.accept(files.size());
+                                }
+                            } catch (IOException error) {
+                                failure.compareAndSet(null, error);
+                            }
+                        }, pool)
+                    );
+                }
+            } finally {
+                pool.shutdown();
+                // Cleanup must never race a worker, even on cancellation or submission failure.
+                try {
+                    CompletableFuture.allOf(workers.toArray(new CompletableFuture<?>[0])).join();
+                } catch (CompletionException error) {
+                    throw new IOException("ZIP extraction failed", error.getCause());
+                }
+            }
+            if (failure.get() != null) throw failure.get();
+            return true;
+        }
+    }
+
+    // ZipFile does not guarantee the streaming reader's CRC check. Enforce both size and CRC here.
+    private static void unpack(ZipFile zip, ZipEntry entry, File target, byte[] buffer) throws IOException {
+        CRC32 crc = new CRC32();
+        long remaining = entry.getSize();
+        try (
+            InputStream input = zip.getInputStream(entry);
+            OutputStream output = Files.newOutputStream(target.toPath(), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
+        ) {
+            int read;
+            while ((read = input.read(buffer)) != -1) {
+                if (read > remaining) throw new IOException("ZIP entry exceeds declared size");
+                remaining -= read;
+                crc.update(buffer, 0, read);
+                output.write(buffer, 0, read);
+            }
+        }
+        if (remaining != 0 || crc.getValue() != entry.getCrc()) throw new IOException("ZIP entry size or CRC mismatch");
+    }
+}

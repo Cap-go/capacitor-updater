@@ -258,6 +258,17 @@ enum ZipCentralDirectory {
 
 /// Little-endian readers and bounded file reads for ZIP structures.
 enum ZipBytes {
+    // Extraction workers share a descriptor, never a seek position.
+    static func readExactly(handle: FileHandle, into buffer: UnsafeMutableRawPointer, at offset: UInt64, count: Int) throws {
+        var done = 0
+        while done < count {
+            let read = Darwin.pread(handle.fileDescriptor, buffer.advanced(by: done), count - done, off_t(offset) + off_t(done))
+            if read < 0 && errno == EINTR { continue }
+            guard read > 0 else { throw ZipError.unreadableArchive }
+            done += read
+        }
+    }
+
     static func readChunk(handle: FileHandle, fileSize: UInt64, at offset: UInt64, count: Int) throws -> Data {
         guard count >= 0, UInt64(count) <= fileSize, offset <= fileSize - UInt64(count) else {
             throw ZipError.invalidCentralDirectory
@@ -265,9 +276,9 @@ enum ZipBytes {
         if count == 0 {
             return Data()
         }
-        try handle.seek(toOffset: offset)
-        guard let data = try handle.read(upToCount: count), data.count == count else {
-            throw ZipError.unreadableArchive
+        var data = Data(count: count)
+        try data.withUnsafeMutableBytes { bytes in
+            try readExactly(handle: handle, into: bytes.baseAddress!, at: offset, count: count)
         }
         return data
     }

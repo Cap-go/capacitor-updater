@@ -8,7 +8,7 @@ import XCTest
 /// kernel completes connections into the backlog even while this process is starved of CPU. An NWListener only
 /// reports `.ready` asynchronously, and on loaded CI runners it was not ready within 5s, so a test could send its
 /// request to port 0. `stop()` closes the socket synchronously, so later connections are refused at once.
-private final class LoopbackHTTPServer {
+final class LoopbackHTTPServer {
     struct Response {
         var status: Int
         var body: Data
