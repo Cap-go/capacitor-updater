@@ -10,6 +10,13 @@ on:
     paths-ignore:
       - 'example-app/**'
       - '.github/**'
+  workflow_run:
+    workflows:
+      - Bump version
+    types:
+      - completed
+    branches:
+      - v8
   workflow_dispatch:
     inputs:
       branch:
@@ -23,38 +30,86 @@ on:
           - v6
           - v7
           - v8
+      v9_backport:
+        description: 'Also run post-v9 main -> v8 backport'
+        required: false
+        default: true
+        type: boolean
+      commit_sha:
+        description: 'Optional main commit SHA to backport to v8'
+        required: false
+        default: ''
+        type: string
+      dry_run:
+        description: 'Inspect candidate commits without pushing or opening PRs'
+        required: false
+        default: false
+        type: boolean
+      model:
+        description: 'Optional OpenAI model override for Codex fallback'
+        required: false
+        default: ''
+        type: string
 
 jobs:
   matrix:
-    if: github.event_name != 'push' || startsWith(github.event.head_commit.message, 'chore(release):')
+    if: >-
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'chore(release):')) ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
-      branches: ${{ steps.set.outputs.branches }}
+      run_v8: ${{ steps.set.outputs.run_v8 }}
+      cascade_branches: ${{ steps.set.outputs.cascade_branches }}
+      run_v9_backport: ${{ steps.set.outputs.run_v9_backport }}
     steps:
       - name: Resolve LTS targets
         id: set
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_BRANCH: ${{ inputs.branch }}
+          INPUT_V9_BACKPORT: ${{ inputs.v9_backport }}
+          INPUT_COMMIT_SHA: ${{ inputs.commit_sha }}
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ github.event.inputs.branch }}" != "all" ] && [ -n "${{ github.event.inputs.branch }}" ]; then
-            echo 'branches=["${{ github.event.inputs.branch }}"]' >> "$GITHUB_OUTPUT"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ "$INPUT_BRANCH" = "all" ]; then
+              echo 'run_v8=true' >> "$GITHUB_OUTPUT"
+              echo 'cascade_branches=["v5","v6","v7"]' >> "$GITHUB_OUTPUT"
+              echo "run_v9_backport=${INPUT_V9_BACKPORT}" >> "$GITHUB_OUTPUT"
+            elif [ "$INPUT_BRANCH" = "v8" ]; then
+              echo 'run_v8=true' >> "$GITHUB_OUTPUT"
+              echo 'cascade_branches=[]' >> "$GITHUB_OUTPUT"
+              echo "run_v9_backport=${INPUT_V9_BACKPORT}" >> "$GITHUB_OUTPUT"
+            else
+              echo 'run_v8=false' >> "$GITHUB_OUTPUT"
+              jq -cn --arg b "$INPUT_BRANCH" '[$b]' | sed 's/^/cascade_branches=/' >> "$GITHUB_OUTPUT"
+              if [ -n "$INPUT_COMMIT_SHA" ]; then
+                echo "run_v9_backport=${INPUT_V9_BACKPORT}" >> "$GITHUB_OUTPUT"
+              else
+                echo 'run_v9_backport=false' >> "$GITHUB_OUTPUT"
+              fi
+            fi
           else
-            echo 'branches=["v5","v6","v7","v8"]' >> "$GITHUB_OUTPUT"
+            echo 'run_v8=true' >> "$GITHUB_OUTPUT"
+            echo 'cascade_branches=["v5","v6","v7"]' >> "$GITHUB_OUTPUT"
+            echo 'run_v9_backport=true' >> "$GITHUB_OUTPUT"
           fi
 
-  backport:
+  backport-v8:
     needs: matrix
-    if: needs.matrix.outputs.branches != ''
+    if: needs.matrix.outputs.run_v8 == 'true'
+    concurrency:
+      group: backport-lts-v8
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
       pull-requests: write
       issues: write
-    strategy:
-      fail-fast: false
-      matrix:
-        branch: ${{ fromJSON(needs.matrix.outputs.branches) }}
     steps:
       - name: Setup Node.js
         uses: actions/setup-node@v7
@@ -74,7 +129,183 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-      - name: Backport main onto ${{ matrix.branch }}
+      - name: Backport main onto v8
         env:
           GH_TOKEN: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
-        run: bash .github/scripts/backport-lts.sh "${{ matrix.branch }}"
+          DRY_RUN: ${{ inputs.dry_run || false }}
+        run: bash .github/scripts/backport-lts.sh v8
+
+  backport-cascade:
+    needs: [matrix, backport-v8]
+    if: >-
+      !cancelled() &&
+      needs.matrix.result == 'success' &&
+      (needs.backport-v8.result == 'success' || needs.backport-v8.result == 'skipped') &&
+      needs.matrix.outputs.cascade_branches != '[]'
+    concurrency:
+      group: backport-lts-${{ matrix.branch }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    strategy:
+      fail-fast: false
+      matrix:
+        branch: ${{ fromJSON(needs.matrix.outputs.cascade_branches) }}
+    steps:
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 26.x
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - name: Self-test constraint restore
+        run: node .github/scripts/restore-lts-constraints.mjs --self-test
+      - name: Configure Git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+      - name: Backport v8 onto ${{ matrix.branch }}
+        env:
+          GH_TOKEN: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+          TARGET_BRANCH: ${{ matrix.branch }}
+        run: bash .github/scripts/backport-lts.sh "$TARGET_BRANCH"
+
+  backport-v9-to-v8-prepare:
+    needs: [matrix, backport-v8]
+    if: >-
+      !cancelled() &&
+      needs.matrix.result == 'success' &&
+      (needs.backport-v8.result == 'success' || needs.backport-v8.result == 'skipped') &&
+      needs.matrix.outputs.run_v9_backport == 'true'
+    concurrency:
+      group: backport-v9-to-v8-prepare
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      has_artifact: ${{ steps.prepare.outputs.has_artifact == 'true' && steps.upload.outcome == 'success' }}
+    steps:
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 26.x
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - name: Self-test post-v9 backport
+        run: node .github/scripts/backport-v9-to-v8.mjs --self-test
+      - name: Configure Git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+      - name: Enable Linux user namespaces for Codex bubblewrap
+        if: runner.os == 'Linux' && runner.environment == 'github-hosted'
+        run: |
+          set -euo pipefail
+          current_userns="$(sysctl -n kernel.unprivileged_userns_clone 2>/dev/null || true)"
+          if [ -n "$current_userns" ] && [ "$current_userns" != "1" ]; then
+            echo "Enabling kernel.unprivileged_userns_clone for bubblewrap."
+            sudo sysctl -w kernel.unprivileged_userns_clone=1
+          fi
+          current_apparmor="$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || true)"
+          if [ -n "$current_apparmor" ] && [ "$current_apparmor" != "0" ]; then
+            echo "Disabling kernel.apparmor_restrict_unprivileged_userns for bubblewrap."
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+      - name: Prepare post-v9 main backport for v8
+        id: prepare
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CODEX_API_KEY: ${{ secrets.OPENAI_API_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+          COMMIT_SHA: ${{ inputs.commit_sha || '' }}
+          BACKPORT_MODEL: ${{ inputs.model || '' }}
+          BACKPORT_ARTIFACT_DIR: ${{ runner.temp }}/v9-backport-artifact
+        run: |
+          set -euo pipefail
+          prepare_exit=0
+          node .github/scripts/backport-v9-to-v8.mjs --prepare-only --output-dir "$BACKPORT_ARTIFACT_DIR" || prepare_exit=$?
+          if [ -f "$BACKPORT_ARTIFACT_DIR/result.json" ]; then
+            echo 'has_artifact=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'has_artifact=false' >> "$GITHUB_OUTPUT"
+          fi
+          exit "$prepare_exit"
+      - name: Upload prepared backport artifact
+        id: upload
+        if: >-
+          !cancelled() &&
+          steps.prepare.outputs.has_artifact == 'true' &&
+          inputs.dry_run != true &&
+          inputs.dry_run != 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: v9-backport-prepared
+          path: ${{ runner.temp }}/v9-backport-artifact
+          retention-days: 1
+          if-no-files-found: error
+
+  backport-v9-to-v8-publish:
+    needs: [matrix, backport-v8, backport-v9-to-v8-prepare]
+    if: >-
+      !cancelled() &&
+      needs.matrix.result == 'success' &&
+      (needs.backport-v8.result == 'success' || needs.backport-v8.result == 'skipped') &&
+      (needs.backport-v9-to-v8-prepare.result == 'success' || needs.backport-v9-to-v8-prepare.result == 'failure') &&
+      needs.backport-v9-to-v8-prepare.outputs.has_artifact == 'true' &&
+      inputs.dry_run != true &&
+      inputs.dry_run != 'true'
+    concurrency:
+      group: backport-v9-to-v8-publish
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 26.x
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Download prepared backport artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: v9-backport-prepared
+          path: ${{ runner.temp }}/v9-backport-artifact
+      - name: Configure Git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+      - name: Publish prepared v9 backport
+        env:
+          GH_TOKEN: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          BACKPORT_ARTIFACT_DIR: ${{ runner.temp }}/v9-backport-artifact
+        run: node .github/scripts/backport-v9-to-v8.mjs --publish-artifact "$BACKPORT_ARTIFACT_DIR"
