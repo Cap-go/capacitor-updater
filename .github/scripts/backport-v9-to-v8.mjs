@@ -1210,9 +1210,17 @@ export function didWorkingTreeChange(before, after) {
   return JSON.stringify(before.untrackedHashes || {}) !== JSON.stringify(after.untrackedHashes || {});
 }
 
+function isMissingGitRefPath(res) {
+  const detail = `${res.stderr || ''}\n${res.error || ''}`;
+  return /bad revision|invalid object name|does not exist|exists on disk, but not in|path .* does not exist in|Not a valid object name/i.test(detail);
+}
+
 function readJsonFromGitRef(repoRoot, ref, filePath, { strict = false, expectObject = false } = {}) {
   const res = tryRunGit(['show', `${ref}:${filePath}`], { cwd: repoRoot });
   if (!res.ok) {
+    if (strict && !isMissingGitRefPath(res)) {
+      throw new Error(`Failed to read ${ref}:${filePath}: ${formatCommandOutput(res, 500)}`);
+    }
     return null;
   }
   let parsed;
