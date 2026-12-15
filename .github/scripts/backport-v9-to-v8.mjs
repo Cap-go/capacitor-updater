@@ -2861,6 +2861,8 @@ export function runBackportV9ToV8(options = {}) {
         ? lookupBackportPrState(repoSlug, targetBranch, branch, ghEnv, secretsToRedact)
         : { status: 'none', prNumber: null });
 
+  const validateFinalStagedDiff = options.validateStagedDiff || validateStagedDiff;
+
   if (!isSafeRef(sourceBranch) || !isSafeRef(targetBranch) || !isSafeRef(stateBranch)) {
     throw new Error(`Unsafe branch name: source=${sourceBranch} target=${targetBranch} state=${stateBranch}`);
   }
@@ -3642,20 +3644,26 @@ export function runBackportV9ToV8(options = {}) {
 
     if (prepareOnly) {
       stageAllSafely(repoRoot, { baseRef, preExistingIgnored, startingHeadState });
-      const finalStageCheck = validateStagedDiff({
+      const finalStageCheck = validateFinalStagedDiff({
         repoRoot,
         baseRef,
         protectedPaths,
         allowRootLockfile: candidateDepsChanged,
       });
       if (!finalStageCheck.ok) {
-        const errMsg = `Final staged diff validation failed for ${sha.slice(0, 8)}: ${finalStageCheck.error}`;
         resetBranchToBase(repoRoot, baseRef, depTracker, baseDepsKey);
-        restoreStartingHead(repoRoot, startingHeadState);
+        const restoreRes = restoreStartingHead(repoRoot, startingHeadState);
+        let errMsg = `Final staged diff validation failed for ${sha.slice(0, 8)}: ${finalStageCheck.error}`;
+        let body = `Final staged diff validation failed for \`${sha}\` (${subject}) onto \`${targetBranch}\`:\n\`\`\`\n${finalStageCheck.error}\n\`\`\``;
+        if (!restoreRes.ok) {
+          const targetLabel = startingHeadState?.branch || startingHeadState?.sha?.slice(0, 8) || 'HEAD';
+          errMsg += ` (recovery reset ${baseRef} but failed to restore starting checkout ${targetLabel}: ${restoreRes.error})`;
+          body += `\n\nRecovery reset \`${baseRef}\` but failed to restore starting checkout \`${targetLabel}\`:\n\`\`\`\n${restoreRes.error}\n\`\`\``;
+        }
         handleCandidateError({
           sha,
           title: `⚠️ v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
-          body: `Final staged diff validation failed for \`${sha}\` (${subject}) onto \`${targetBranch}\`:\n\`\`\`\n${finalStageCheck.error}\n\`\`\``,
+          body,
           searchTitle: `v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
           errorMessage: errMsg,
         });
@@ -3679,7 +3687,15 @@ export function runBackportV9ToV8(options = {}) {
       };
       createdPrs.push({ branch: branchName, sha, method, version: versionInfo?.toVersion || null, prepared: true });
       resetBranchToBase(repoRoot, baseRef, depTracker, baseDepsKey);
-      restoreStartingHead(repoRoot, startingHeadState);
+      const restoreRes = restoreStartingHead(repoRoot, startingHeadState);
+      if (!restoreRes.ok) {
+        const targetLabel = startingHeadState?.branch || startingHeadState?.sha?.slice(0, 8) || 'HEAD';
+        preparedFatalError = redactSecrets(
+          `Prepared backport artifact for ${sha.slice(0, 8)}, but failed to restore starting checkout ${targetLabel}: ${restoreRes.error}`,
+          secretsToRedact,
+        );
+        console.error(preparedFatalError);
+      }
       break;
     }
 
@@ -3777,6 +3793,7 @@ export function runBackportV9ToV8(options = {}) {
     return {
       status,
       ...(openPrFound ? { prNumber: openPrFound } : {}),
+      ...(preparedFatalError ? { fatalError: preparedFatalError } : {}),
       createdPrs,
       skipped,
       deferred,
@@ -4137,6 +4154,9 @@ export function publishPreparedBackport(options = {}) {
         console.log(
           `Open v9-backport PR #${openPr.number || '?'} (${openPr.headRefName}) already exists; skipping ${explicitDispatch ? 'conflicting' : 'scheduled'} publish.`,
         );
+        if (artifact.fatalError && !escalationCheck.superseded) {
+          throw new Error(redactSecrets(artifact.fatalError, secretsToRedact));
+        }
         return { status: 'open-pr-exists', prNumber: String(openPr.number || ''), createdPrs: [] };
       }
 
@@ -6046,6 +6066,120 @@ function assertQueueFetchAndSafetyGuards(tmpRoot) {
   const failedRestore = restoreStartingHead(fxAdv.workDir, { branch: 'nonexistent-branch-for-failure', sha: tipAdvA });
   assert.equal(failedRestore.ok, false);
   assert.ok(failedRestore.error && failedRestore.error.length > 0);
+
+  // Prepare-only checkout restoration failures (competing worktree) must report error while preserving artifact/error details
+  const dirPrepRestore = path.join(dirRetryIgn, 'prepare-only-restore-fail-repo');
+  fs.mkdirSync(dirPrepRestore, { recursive: true });
+  const fxPrepRestore = createFixtureRepo(dirPrepRestore);
+  runGit(['checkout', 'main'], { cwd: fxPrepRestore.workDir });
+  fxPrepRestore.write('src/prep-restore.ts', 'export const prepRestore = 1;\n');
+  runGit(['add', 'src/prep-restore.ts'], { cwd: fxPrepRestore.workDir });
+  runGit(['commit', '-m', 'feat(web): commit for prepare-only restore failure tests'], { cwd: fxPrepRestore.workDir });
+  const candPrepRestoreSha = runGit(['rev-parse', 'HEAD'], { cwd: fxPrepRestore.workDir }).trim();
+  const candPrepRestoreBranch = `backport/v9-to-v8-${candPrepRestoreSha.slice(0, 8)}`;
+  runGit(['push', 'origin', 'main'], { cwd: fxPrepRestore.workDir });
+
+  // Subtest A: prepared-PR path fails restoreStartingHead because competing worktree checked out main while detached at v8
+  const competingWtPr = path.join(dirPrepRestore, 'competing-wt-pr');
+  const artRestorePr = path.join(dirPrepRestore, 'art-restore-pr');
+  let prepRestorePrRes;
+  try {
+    prepRestorePrRes = runBackportV9ToV8({
+      repoRoot: fxPrepRestore.workDir,
+      configPath: fxPrepRestore.cfgPath,
+      prepareOnly: true,
+      outputDir: artRestorePr,
+      skipPush: true,
+      skipBuildChecks: true,
+      validateStagedDiff: (args) => {
+        runGit(['worktree', 'add', competingWtPr, 'main'], { cwd: fxPrepRestore.workDir });
+        return validateStagedDiff(args);
+      },
+    });
+    assert.equal(prepRestorePrRes.status, 'prepared-error');
+    assert.equal(prepRestorePrRes.hasArtifact, true);
+    assert.match(prepRestorePrRes.fatalError || '', /Prepared backport artifact for .*failed to restore starting checkout main:/);
+    const prPayload = JSON.parse(fs.readFileSync(path.join(artRestorePr, 'result.json'), 'utf8'));
+    assert.equal(prPayload.pr?.sha, candPrepRestoreSha);
+    assert.equal(prPayload.patchFile, 'candidate.patch');
+    assert.equal(prPayload.issue, null);
+    assert.match(prPayload.fatalError || '', /Prepared backport artifact for .*failed to restore starting checkout main:/);
+    const prPatchText = fs.readFileSync(path.join(artRestorePr, 'candidate.patch'), 'utf8');
+    assert.match(prPatchText, /src\/prep-restore\.ts/);
+    assert.equal(runGit(['status', '--porcelain'], { cwd: fxPrepRestore.workDir }).trim(), '');
+    assert.equal(tryRunGit(['symbolic-ref', '--short', '-q', 'HEAD'], { cwd: fxPrepRestore.workDir }).ok, false);
+    assert.equal(
+      runGit(['rev-parse', 'HEAD'], { cwd: fxPrepRestore.workDir }).trim(),
+      runGit(['rev-parse', 'origin/v8'], { cwd: fxPrepRestore.workDir }).trim(),
+    );
+  } finally {
+    tryRunGit(['worktree', 'remove', '--force', competingWtPr], { cwd: fxPrepRestore.workDir });
+    tryRunGit(['worktree', 'prune'], { cwd: fxPrepRestore.workDir });
+    tryRunGit(['checkout', 'main'], { cwd: fxPrepRestore.workDir });
+  }
+
+  // Publish on the preserved artifact must surface fatalError even if open-pr-exists or after committing the unaffected branch
+  assert.throws(
+    () =>
+      publishPreparedBackport({
+        repoRoot: fxPrepRestore.workDir,
+        artifactDir: artRestorePr,
+        configPath: fxPrepRestore.cfgPath,
+        skipRemoteFetch: true,
+        skipPush: true,
+        findOpenPr: () => ({ number: 999, headRefName: 'backport/v9-to-v8-other' }),
+      }),
+    /Prepared backport artifact for .*failed to restore starting checkout main:/,
+  );
+  assert.throws(
+    () =>
+      publishPreparedBackport({
+        repoRoot: fxPrepRestore.workDir,
+        artifactDir: artRestorePr,
+        configPath: fxPrepRestore.cfgPath,
+        skipRemoteFetch: true,
+        skipPush: true,
+      }),
+    /Prepared backport artifact for .*failed to restore starting checkout main:/,
+  );
+  assert.equal(tryRunGit(['rev-parse', '--verify', candPrepRestoreBranch], { cwd: fxPrepRestore.workDir }).ok, true);
+  assert.match(
+    runGit(['show', `${candPrepRestoreBranch}:src/prep-restore.ts`], { cwd: fxPrepRestore.workDir }),
+    /prepRestore = 1/,
+  );
+  runGit(['checkout', 'main'], { cwd: fxPrepRestore.workDir });
+  runGit(['branch', '-D', candPrepRestoreBranch], { cwd: fxPrepRestore.workDir });
+
+  // Subtest B: validation-failure path fails restoreStartingHead and reports both original error and checkout failure
+  const competingWtVal = path.join(dirPrepRestore, 'competing-wt-val');
+  const artRestoreVal = path.join(dirPrepRestore, 'art-restore-val');
+  try {
+    const prepRestoreValRes = runBackportV9ToV8({
+      repoRoot: fxPrepRestore.workDir,
+      configPath: fxPrepRestore.cfgPath,
+      prepareOnly: true,
+      outputDir: artRestoreVal,
+      skipPush: true,
+      skipBuildChecks: true,
+      validateStagedDiff: () => {
+        runGit(['worktree', 'add', competingWtVal, 'main'], { cwd: fxPrepRestore.workDir });
+        return { ok: false, error: 'Simulated final staged diff rejection' };
+      },
+    });
+    assert.equal(prepRestoreValRes.status, 'prepared-error');
+    assert.equal(prepRestoreValRes.hasArtifact, true);
+    const valPayload = JSON.parse(fs.readFileSync(path.join(artRestoreVal, 'result.json'), 'utf8'));
+    assert.equal(valPayload.pr, null);
+    assert.equal(fs.existsSync(path.join(artRestoreVal, 'candidate.patch')), false);
+    assert.match(valPayload.fatalError || '', /Simulated final staged diff rejection/);
+    assert.match(valPayload.fatalError || '', /failed to restore starting checkout main:/);
+    assert.match(valPayload.issue?.body || '', /Simulated final staged diff rejection/);
+    assert.match(valPayload.issue?.body || '', /failed to restore starting checkout `main`/);
+  } finally {
+    tryRunGit(['worktree', 'remove', '--force', competingWtVal], { cwd: fxPrepRestore.workDir });
+    tryRunGit(['worktree', 'prune'], { cwd: fxPrepRestore.workDir });
+    tryRunGit(['checkout', 'main'], { cwd: fxPrepRestore.workDir });
+  }
 
   // Sibling addition inside an ignored directory must succeed while exact-match collision must abort before cherry-pick
   const dirSibling = path.join(dirRetryIgn, 'sibling-ignored-dir-repo');
