@@ -8,6 +8,7 @@ on:
       - v5
       - v6
       - v7
+      - v8
     paths-ignore:
       - 'example-app/**'
       - '.github/**'
@@ -61,7 +62,7 @@ jobs:
         if: github.ref == 'refs/heads/development'
         run: bunx capacitor-plugin-standard-version@2.0.19 --prerelease alpha --skip.changelog
       - name: Tag existing version on LTS branches
-        if: github.ref == 'refs/heads/v5' || github.ref == 'refs/heads/v6' || github.ref == 'refs/heads/v7'
+        if: github.ref == 'refs/heads/v5' || github.ref == 'refs/heads/v6' || github.ref == 'refs/heads/v7' || github.ref == 'refs/heads/v8'
         run: |
           set -euo pipefail
           VERSION=$(node -p "require('./package.json').version")
