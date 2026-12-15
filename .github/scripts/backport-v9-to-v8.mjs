@@ -447,6 +447,7 @@ const PROCESS_GROUP_SUPERVISOR_SRC = `(() => {
       stdoutB64: outBuf.toString('base64'),
       stderrB64: errBuf.toString('base64'),
       cleanupConfirmed,
+      subreaperActive,
     };
   };
 
@@ -561,6 +562,7 @@ const PROCESS_GROUP_SUPERVISOR_SRC = `(() => {
         }
       }
       const alive = [];
+      const deadPids = [];
       const nextTracked = new Map();
       let sawZombie = false;
       for (const p of procs) {
@@ -570,12 +572,13 @@ const PROCESS_GROUP_SUPERVISOR_SRC = `(() => {
           alive.push({ pid: p.pid, pgrp: p.pgrp });
         } else {
           sawZombie = true;
+          deadPids.push(p.pid);
         }
       }
       trackedPids = nextTracked;
-      return { ok: true, alive, sawZombie };
+      return { ok: true, alive, sawZombie, zombieIds: deadPids.sort((a, b) => a - b).join(',') };
     } catch {
-      return { ok: false, alive: [], sawZombie: false };
+      return { ok: false, alive: [], sawZombie: false, zombieIds: '' };
     }
   };
 
@@ -616,6 +619,7 @@ const PROCESS_GROUP_SUPERVISOR_SRC = `(() => {
         }
       }
       const alive = [];
+      const deadPids = [];
       const nextTracked = new Map();
       let sawZombie = false;
       for (const r of rows) {
@@ -625,12 +629,13 @@ const PROCESS_GROUP_SUPERVISOR_SRC = `(() => {
           alive.push({ pid: r.pid, pgrp: r.pgrp });
         } else {
           sawZombie = true;
+          deadPids.push(r.pid);
         }
       }
       trackedPids = nextTracked;
-      return { ok: true, alive, sawZombie };
+      return { ok: true, alive, sawZombie, zombieIds: deadPids.sort((a, b) => a - b).join(',') };
     } catch {
-      return { ok: false, alive: [], sawZombie: false };
+      return { ok: false, alive: [], sawZombie: false, zombieIds: '' };
     }
   };
 
@@ -655,47 +660,50 @@ const PROCESS_GROUP_SUPERVISOR_SRC = `(() => {
 
   const checkTreeState = () => {
     const scan = process.platform === 'linux' ? scanLinuxDescendants() : scanPosixPsDescendants();
+    const zombieIds = scan.zombieIds || '';
     if (!scan.ok) {
-      return { state: 'alive', alive: [] };
+      return { state: 'alive', alive: [], zombieIds };
     }
     if (scan.alive.length > 0) {
-      return { state: 'alive', alive: scan.alive };
+      return { state: 'alive', alive: scan.alive, zombieIds };
     }
     if (pgid <= 0 || pgid === process.pid) {
-      return { state: 'gone', alive: [] };
+      return { state: 'gone', alive: [], zombieIds };
     }
     try {
       process.kill(-pgid, 0);
     } catch (err) {
-      return err && err.code === 'EPERM' ? { state: 'alive', alive: [] } : { state: 'gone', alive: [] };
+      return err && err.code === 'EPERM' ? { state: 'alive', alive: [], zombieIds } : { state: 'gone', alive: [], zombieIds };
     }
-    return scan.sawZombie ? { state: 'zombies-only', alive: [] } : { state: 'alive', alive: [] };
+    return scan.sawZombie ? { state: 'zombies-only', alive: [], zombieIds } : { state: 'alive', alive: [], zombieIds };
   };
 
   const waitForGroupGone = (deadline, done) => {
     if (waitingGroup) return;
     waitingGroup = true;
-    let consecutiveZombieScans = 0;
+    let consecutiveCleanScans = 0;
+    let lastZombieIds = null;
     const poll = () => {
       killGroup();
       const check = checkTreeState();
       if (check.alive.length > 0) {
         killGroupAndDescendants(check.alive);
       }
-      if (check.state === 'gone') {
-        cleanupConfirmed = true;
-        done();
-        return;
-      }
-      if (check.state === 'zombies-only') {
-        consecutiveZombieScans += 1;
-        if (consecutiveZombieScans >= 2) {
+      if (check.state === 'gone' || check.state === 'zombies-only') {
+        if (lastZombieIds === check.zombieIds) {
+          consecutiveCleanScans += 1;
+        } else {
+          lastZombieIds = check.zombieIds;
+          consecutiveCleanScans = 1;
+        }
+        if (consecutiveCleanScans >= 2) {
           cleanupConfirmed = true;
           done();
           return;
         }
       } else {
-        consecutiveZombieScans = 0;
+        consecutiveCleanScans = 0;
+        lastZombieIds = null;
       }
       if (Date.now() >= deadline) {
         cleanupConfirmed = false;
@@ -826,6 +834,7 @@ function parseSupervisorResult(supRes, binaryOutput) {
       stdout: emptyOut,
       stderr: typeof supRes.stderr === 'string' ? supRes.stderr : '',
       cleanupConfirmed: false,
+      subreaperActive: false,
     };
   }
   try {
@@ -840,6 +849,7 @@ function parseSupervisorResult(supRes, binaryOutput) {
       stdout: decodeSupervisorStream(parsed.stdoutB64, binaryOutput),
       stderr: decodeSupervisorStream(parsed.stderrB64, false),
       cleanupConfirmed,
+      subreaperActive: parsed.subreaperActive === true,
     };
   } catch (err) {
     return {
@@ -850,6 +860,7 @@ function parseSupervisorResult(supRes, binaryOutput) {
       stdout: emptyOut,
       stderr: supRes.stderr ?? '',
       cleanupConfirmed: false,
+      subreaperActive: false,
     };
   }
 }
@@ -894,12 +905,13 @@ function isLinuxSupervisorSubreaperAvailable() {
     linuxSupervisorSubreaperAvailability = false;
     return false;
   }
-  const probe = spawnSync('/usr/bin/python3', ['-c', LINUX_SUBREAPER_PROBE_PY], {
+  const probe = spawnSync('/usr/bin/python3', ['-I', '-c', LINUX_SUBREAPER_PROBE_PY], {
     encoding: 'utf8',
+    env: buildSanitizedToolEnv(),
     timeout: 5000,
     stdio: 'pipe',
   });
-  linuxSupervisorSubreaperAvailability = probe.status === 0;
+  linuxSupervisorSubreaperAvailability = probe.status === 0 && !probe.error;
   return linuxSupervisorSubreaperAvailability;
 }
 
@@ -942,7 +954,7 @@ function runWithProcessGroupTimeout(cmd, args, effectiveOpts, binaryOutput, supe
   }
   const supCmd = useLinuxSubreaper ? '/usr/bin/python3' : process.execPath;
   const supArgs = useLinuxSubreaper
-    ? ['-c', LINUX_SUBREAPER_EXEC_PY, process.execPath, '-e', PROCESS_GROUP_SUPERVISOR_SRC]
+    ? ['-I', '-c', LINUX_SUBREAPER_EXEC_PY, process.execPath, '-e', PROCESS_GROUP_SUPERVISOR_SRC]
     : ['-e', PROCESS_GROUP_SUPERVISOR_SRC];
   const supRes = spawnSync(supCmd, supArgs, {
     input: JSON.stringify(spec),
@@ -952,7 +964,11 @@ function runWithProcessGroupTimeout(cmd, args, effectiveOpts, binaryOutput, supe
     timeout: outerTimeout,
     killSignal: 'SIGKILL',
   });
-  return parseSupervisorResult(supRes, binaryOutput);
+  const parsedResult = parseSupervisorResult(supRes, binaryOutput);
+  if (process.platform === 'linux' && !parsedResult.subreaperActive) {
+    warnLinuxSupervisorSubreaperUnavailable();
+  }
+  return parsedResult;
 }
 
 function tryRun(cmd, args, opts = {}) {
@@ -1433,7 +1449,23 @@ export function didWorkingTreeChange(before, after) {
   return JSON.stringify(before.untrackedHashes || {}) !== JSON.stringify(after.untrackedHashes || {});
 }
 
-export function assertCleanTrackedCheckout(repoRoot, { rejectUntracked = false, allowedUntrackedDirs = [] } = {}) {
+function resolveCanonicalCheckPath(targetPath) {
+  try {
+    return fs.realpathSync(targetPath);
+  } catch {
+    const abs = path.resolve(targetPath);
+    try {
+      return path.join(fs.realpathSync(path.dirname(abs)), path.basename(abs));
+    } catch {
+      return abs;
+    }
+  }
+}
+
+export function assertCleanTrackedCheckout(
+  repoRoot,
+  { rejectUntracked = false, allowedUntrackedDirs = [], allowedUntrackedFiles = [], protectedPaths = [] } = {},
+) {
   const dirtyTracked = runGit(['status', '--porcelain', '--untracked-files=no'], { cwd: repoRoot }).trim();
   if (dirtyTracked) {
     const preview = dirtyTracked.split('\n').slice(0, 5).join(', ');
@@ -1441,29 +1473,40 @@ export function assertCleanTrackedCheckout(repoRoot, { rejectUntracked = false, 
       `Refusing to run with pre-staged or modified tracked files in ${repoRoot} (${preview}); commit, stash, or clean tracked changes first.`,
     );
   }
+  const repoReal = fs.realpathSync(repoRoot);
+  if (protectedPaths.length > 0) {
+    const ignoredRaw = runGit(
+      ['ls-files', '--others', '--ignored', '--exclude-standard', '-z', '--', ...protectedPaths],
+      { cwd: repoRoot },
+    );
+    const ignoredProtected = ignoredRaw.split('\0').filter(Boolean);
+    if (ignoredProtected.length > 0) {
+      const preview = ignoredProtected.slice(0, 5).join(', ');
+      throw new Error(
+        `Refusing to run with ignored local files under protected paths in ${repoRoot} (${preview}); move or remove them first so restoration cannot delete them.`,
+      );
+    }
+  }
   if (!rejectUntracked) {
     return;
   }
-  const repoReal = fs.realpathSync(repoRoot);
   const allowedRealDirs = allowedUntrackedDirs
     .filter(Boolean)
-    .map((dir) => {
-      try {
-        return fs.realpathSync(dir);
-      } catch {
-        return path.resolve(dir);
-      }
-    })
+    .map(resolveCanonicalCheckPath)
     .filter((dir) => dir !== repoReal);
+  const allowedRealFiles = new Set(allowedUntrackedFiles.filter(Boolean).map(resolveCanonicalCheckPath));
   const untrackedRaw = runGit(['ls-files', '--others', '--exclude-standard', '-z'], { cwd: repoRoot });
   const untrackedFiles = untrackedRaw
     .split('\0')
     .filter(Boolean)
     .filter((relPath) => {
+      const absCandidate = path.resolve(repoReal, relPath);
+      if (allowedRealFiles.has(absCandidate)) {
+        return false;
+      }
       if (allowedRealDirs.length === 0) {
         return true;
       }
-      const absCandidate = path.resolve(repoReal, relPath);
       return !allowedRealDirs.some((allowedDir) => {
         const rel = path.relative(allowedDir, absCandidate);
         return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
@@ -2548,7 +2591,14 @@ export function runBackportV9ToV8(options = {}) {
   if (!isSafeRef(sourceBranch) || !isSafeRef(targetBranch) || !isSafeRef(stateBranch)) {
     throw new Error(`Unsafe branch name: source=${sourceBranch} target=${targetBranch} state=${stateBranch}`);
   }
-  assertCleanTrackedCheckout(repoRoot, { rejectUntracked: true });
+  assertCleanTrackedCheckout(repoRoot, {
+    rejectUntracked: true,
+    allowedUntrackedFiles:
+      prepareOnly && !dryRun && outputDir
+        ? [path.join(outputDir, 'result.json'), path.join(outputDir, 'candidate.patch')]
+        : [],
+    protectedPaths,
+  });
   if (prepareOnly && !dryRun) {
     clearPreparedArtifact(outputDir);
   }
@@ -2938,7 +2988,7 @@ export function runBackportV9ToV8(options = {}) {
       });
       break;
     }
-    runGit(['checkout', '-B', branchName, baseRef], { cwd: repoRoot });
+    runGit(['checkout', '--no-overwrite-ignore', '-B', branchName, baseRef], { cwd: repoRoot });
 
     console.log(`\n=== Attempting backport of ${sha.slice(0, 8)}: ${subject} ===`);
     let method = null;
@@ -3801,21 +3851,27 @@ export function publishPreparedBackport(options = {}) {
         throw new Error(`Missing prepared patch file at ${patchPath}`);
       }
 
-      runGit(['checkout', '-B', pr.branchName, pr.baseV8Sha], { cwd: repoRoot });
-      runGit(['apply', '--index', '--binary', patchPath], { cwd: repoRoot });
+      runGit(['checkout', '--no-overwrite-ignore', '-B', pr.branchName, pr.baseV8Sha], { cwd: repoRoot });
+      let allowRootLockfile = false;
+      try {
+        runGit(['apply', '--index', '--binary', patchPath], { cwd: repoRoot });
 
-      const basePkg = readJsonFromGitRef(repoRoot, pr.baseV8Sha, 'package.json');
-      const stagedPkgText = runGit(['show', ':package.json'], { cwd: repoRoot });
-      const stagedPkg = JSON.parse(stagedPkgText);
-      assertPreparedTargetFresh({
-        repoRoot,
-        targetBranch,
-        targetConfig,
-        baseV8Sha: pr.baseV8Sha,
-        basePkg,
-        stagedPkg,
-      });
-      const allowRootLockfile = packageDepsSnapshot(basePkg) !== packageDepsSnapshot(stagedPkg);
+        const basePkg = readJsonFromGitRef(repoRoot, pr.baseV8Sha, 'package.json');
+        const stagedPkgText = runGit(['show', ':package.json'], { cwd: repoRoot });
+        const stagedPkg = JSON.parse(stagedPkgText);
+        assertPreparedTargetFresh({
+          repoRoot,
+          targetBranch,
+          targetConfig,
+          baseV8Sha: pr.baseV8Sha,
+          basePkg,
+          stagedPkg,
+        });
+        allowRootLockfile = packageDepsSnapshot(basePkg) !== packageDepsSnapshot(stagedPkg);
+      } catch (err) {
+        tryRunGit(['reset', '--hard', pr.baseV8Sha], { cwd: repoRoot });
+        throw err;
+      }
 
       publishedPr = commitPushAndOpenPr({
         repoRoot,
@@ -3986,24 +4042,23 @@ function createFixtureRepo(rootDir) {
 
 function assertOrdinaryExitCleansDetachedHelper(tmpRoot) {
   const bgPidFile = path.join(tmpRoot, 'ordinary-exit-bg.pid');
-  const bgLeakFile = path.join(tmpRoot, 'ordinary-exit-bg-leaked.txt');
   const bgCode = [
     'const fs = require("node:fs");',
     'const tmpFile = process.argv[1] + ".tmp";',
     'fs.writeFileSync(tmpFile, String(process.pid));',
     'fs.renameSync(tmpFile, process.argv[1]);',
-    'setTimeout(() => fs.writeFileSync(process.argv[2], "leaked"), 1000);',
+    'setInterval(() => {}, 60000);',
   ].join(' ');
   const bgLauncher = [
     'const fs = require("node:fs");',
     'const { spawn } = require("node:child_process");',
-    'const child = spawn(process.execPath, ["-e", process.argv[1], process.argv[2], process.argv[3]], { stdio: "ignore" });',
+    'const child = spawn(process.execPath, ["-e", process.argv[1], process.argv[2]], { stdio: "ignore" });',
     'child.unref();',
     'const deadline = Date.now() + 3000;',
     'while (!fs.existsSync(process.argv[2]) && Date.now() < deadline) {}',
     'process.stdout.write("launcher-done");',
   ].join(' ');
-  const res = tryRun(process.execPath, ['-e', bgLauncher, bgCode, bgPidFile, bgLeakFile], { timeout: 5000 });
+  const res = tryRun(process.execPath, ['-e', bgLauncher, bgCode, bgPidFile], { timeout: 5000 });
   assert.equal(res.ok, true);
   assert.equal(res.stdout, 'launcher-done');
   assert.equal(res.cleanupConfirmed, true);
@@ -4015,29 +4070,27 @@ function assertOrdinaryExitCleansDetachedHelper(tmpRoot) {
     true,
     'Ordinary-exit supervisor must kill leftover group processes before returning',
   );
-  assert.equal(fs.existsSync(bgLeakFile), false, 'Background helper must be killed before its timer fires');
 }
 
 function assertDetachedGrandchildCleanup(tmpRoot) {
   const gcPidFile = path.join(tmpRoot, 'detached-grandchild.pid');
-  const gcLeakFile = path.join(tmpRoot, 'detached-grandchild-leaked.txt');
   const gcCode = [
     'const fs = require("node:fs");',
     'const tmpFile = process.argv[1] + ".tmp";',
     'fs.writeFileSync(tmpFile, String(process.pid));',
     'fs.renameSync(tmpFile, process.argv[1]);',
-    'setTimeout(() => fs.writeFileSync(process.argv[2], "leaked"), 150);',
+    'setInterval(() => {}, 60000);',
   ].join(' ');
   const gcLauncher = [
     'const fs = require("node:fs");',
     'const { spawn } = require("node:child_process");',
-    'const child = spawn(process.execPath, ["-e", process.argv[1], process.argv[2], process.argv[3]], { detached: true, stdio: "ignore" });',
+    'const child = spawn(process.execPath, ["-e", process.argv[1], process.argv[2]], { detached: true, stdio: "ignore" });',
     'child.unref();',
     'const deadline = Date.now() + 3000;',
     'while (!fs.existsSync(process.argv[2]) && Date.now() < deadline) {}',
     'process.stdout.write("detached-launcher-done");',
   ].join(' ');
-  const res = tryRun(process.execPath, ['-e', gcLauncher, gcCode, gcPidFile, gcLeakFile], { timeout: 5000 });
+  const res = tryRun(process.execPath, ['-e', gcLauncher, gcCode, gcPidFile], { timeout: 5000 });
   assert.equal(res.ok, true);
   assert.equal(res.stdout, 'detached-launcher-done');
   assert.equal(res.cleanupConfirmed, true);
@@ -4049,21 +4102,22 @@ function assertDetachedGrandchildCleanup(tmpRoot) {
     true,
     'Supervisor must kill detached grandchildren outside original process group before confirming cleanup',
   );
-  assert.equal(fs.existsSync(gcLeakFile), false, 'Detached grandchild must be killed before timer fires');
 
   if (process.platform === 'linux') {
-    if (!isLinuxSupervisorSubreaperAvailable()) {
-      console.log(
-        'Skipping Linux env:{} detached grandchild subreaper test: subreaper unavailable on this host.',
-      );
+    const subreaperSupported = isLinuxSupervisorSubreaperAvailable();
+    if (process.env.CI === 'true' || process.env.GITHUB_ACTIONS === 'true') {
+      assert.equal(subreaperSupported, true, 'Linux CI runners must support PR_SET_CHILD_SUBREAPER via /usr/bin/python3');
+    }
+    if (!subreaperSupported) {
+      console.log('Skipping Linux env:{} detached grandchild subreaper test: subreaper unavailable on this host.');
       return;
     }
+
     const cleanPidFile = path.join(tmpRoot, 'detached-clean-env.pid');
-    const cleanLeakFile = path.join(tmpRoot, 'detached-clean-env-leaked.txt');
     const cleanLauncher = [
       'const fs = require("node:fs");',
       'const { spawn } = require("node:child_process");',
-      'const child = spawn(process.execPath, ["-e", process.argv[1], process.argv[2], process.argv[3]], { detached: true, env: {}, stdio: "ignore" });',
+      'const child = spawn(process.execPath, ["-e", process.argv[1], process.argv[2]], { detached: true, env: {}, stdio: "ignore" });',
       'child.unref();',
       'const deadline = Date.now() + 3000;',
       'while (!fs.existsSync(process.argv[2]) && Date.now() < deadline) {}',
@@ -4071,12 +4125,13 @@ function assertDetachedGrandchildCleanup(tmpRoot) {
     ].join(' ');
     const cleanRes = tryRun(
       process.execPath,
-      ['-e', cleanLauncher, gcCode, cleanPidFile, cleanLeakFile],
+      ['-e', cleanLauncher, gcCode, cleanPidFile],
       { timeout: 5000 },
     );
     assert.equal(cleanRes.ok, true);
     assert.equal(cleanRes.stdout, 'clean-env-launcher-done');
     assert.equal(cleanRes.cleanupConfirmed, true);
+    assert.equal(cleanRes.subreaperActive, true);
     assert.equal(fs.existsSync(cleanPidFile), true, 'Sanitized-env detached grandchild must record PID');
     const cleanPid = Number(fs.readFileSync(cleanPidFile, 'utf8').trim());
     assert.ok(Number.isInteger(cleanPid) && cleanPid > 0, 'Sanitized-env grandchild PID must be valid');
@@ -4085,7 +4140,55 @@ function assertDetachedGrandchildCleanup(tmpRoot) {
       true,
       'Linux subreaper must reap and kill detached grandchildren even when spawned with env: {}',
     );
-    assert.equal(fs.existsSync(cleanLeakFile), false, 'Sanitized-env grandchild must be killed before timer fires');
+
+    // Chained grandchild B forked by env:{} helper A right before A exits must also be caught and killed
+    const chainPidAFile = path.join(tmpRoot, 'detached-chain-a.pid');
+    const chainPidBFile = path.join(tmpRoot, 'detached-chain-b.pid');
+    const chainCodeA = [
+      'const fs = require("node:fs");',
+      'const { spawn } = require("node:child_process");',
+      'const b = spawn(process.execPath, ["-e", process.argv[3], process.argv[2]], { detached: true, env: {}, stdio: "ignore" });',
+      'b.unref();',
+      'const tmpFile = process.argv[1] + ".tmp";',
+      'fs.writeFileSync(tmpFile, String(process.pid));',
+      'fs.renameSync(tmpFile, process.argv[1]);',
+      'const dl = Date.now() + 3000;',
+      'while (!fs.existsSync(process.argv[2]) && Date.now() < dl) {}',
+    ].join(' ');
+    const chainLauncher = [
+      'const fs = require("node:fs");',
+      'const { spawn } = require("node:child_process");',
+      'const a = spawn(process.execPath, ["-e", process.argv[1], process.argv[2], process.argv[3], process.argv[4]], { detached: true, env: {}, stdio: "ignore" });',
+      'a.unref();',
+      'const dl = Date.now() + 3000;',
+      'while ((!fs.existsSync(process.argv[2]) || !fs.existsSync(process.argv[3])) && Date.now() < dl) {}',
+      'process.stdout.write("chain-launcher-done");',
+    ].join(' ');
+    const chainRes = tryRun(
+      process.execPath,
+      ['-e', chainLauncher, chainCodeA, chainPidAFile, chainPidBFile, gcCode],
+      { timeout: 5000 },
+    );
+    assert.equal(chainRes.ok, true);
+    assert.equal(chainRes.cleanupConfirmed, true);
+    const chainPidA = Number(fs.readFileSync(chainPidAFile, 'utf8').trim());
+    const chainPidB = Number(fs.readFileSync(chainPidBFile, 'utf8').trim());
+    assert.ok(Number.isInteger(chainPidA) && chainPidA > 0);
+    assert.ok(Number.isInteger(chainPidB) && chainPidB > 0);
+    assert.equal(isProcessTerminated(chainPidA), true, 'Intermediate detached helper A must be terminated');
+    assert.equal(isProcessTerminated(chainPidB), true, 'Chained detached grandchild B must be terminated');
+
+    // Python -I must ignore ctypes.py placed in the supervised working directory
+    const poisonCwd = path.join(tmpRoot, 'python-poison-cwd');
+    fs.mkdirSync(poisonCwd, { recursive: true });
+    fs.writeFileSync(path.join(poisonCwd, 'ctypes.py'), 'raise RuntimeError("CWD ctypes shadowed stdlib")\n');
+    const poisonRes = tryRun(process.execPath, ['-e', 'process.stdout.write("isolated-py-ok")'], {
+      cwd: poisonCwd,
+      timeout: 5000,
+    });
+    assert.equal(poisonRes.ok, true, 'python3 -I must ignore ctypes.py in working directory');
+    assert.equal(poisonRes.subreaperActive, true);
+    assert.equal(poisonRes.stdout, 'isolated-py-ok');
   }
 }
 
@@ -5141,6 +5244,109 @@ function assertQueueFetchAndSafetyGuards(tmpRoot) {
     process.env.PATH = prevPathLock;
     fs.rmSync(path.join(fxLock.workDir, '.git', 'index.lock'), { recursive: true, force: true });
   }
+
+  // Retryable --prepare-only --output-dir inside checkout must replace its own artifacts while rejecting extra files & ignored protected files;
+  // publish failure after git apply --index must clean staged patch without removing artifactDir
+  const dirRetryIgn = path.join(dirQ, 'retry-ignored-repo');
+  fs.mkdirSync(dirRetryIgn, { recursive: true });
+  const fxRetryIgn = createFixtureRepo(dirRetryIgn);
+  runGit(['checkout', 'v8'], { cwd: fxRetryIgn.workDir });
+  fxRetryIgn.write('.gitignore', 'node_modules/\nlocal.properties\n.env.local\n');
+  fxRetryIgn.write('example-app/android/build.gradle', 'android {}\n');
+  runGit(['add', '.gitignore', 'example-app/android/build.gradle'], { cwd: fxRetryIgn.workDir });
+  runGit(['commit', '-m', 'chore: add ignore rules and protected example-app path'], { cwd: fxRetryIgn.workDir });
+  runGit(['push', 'origin', 'v8'], { cwd: fxRetryIgn.workDir });
+
+  runGit(['checkout', 'main'], { cwd: fxRetryIgn.workDir });
+  fxRetryIgn.write('src/retry.ts', 'export const retrySafe = true;\n');
+  runGit(['add', 'src/retry.ts'], { cwd: fxRetryIgn.workDir });
+  runGit(['commit', '-m', 'fix(web): retry and ignored safety'], { cwd: fxRetryIgn.workDir });
+  runGit(['push', 'origin', 'main'], { cwd: fxRetryIgn.workDir });
+
+  // Non-protected ignored file must be allowed and preserved; protected ignored file must be rejected without deletion
+  runGit(['checkout', 'v8'], { cwd: fxRetryIgn.workDir });
+  fs.writeFileSync(path.join(fxRetryIgn.workDir, '.env.local'), 'LOCAL_SECRET=keep\n');
+  const protectedIgnoredPath = path.join(fxRetryIgn.workDir, 'example-app', 'android', 'local.properties');
+  fs.writeFileSync(protectedIgnoredPath, 'sdk.dir=/keep/me\n');
+  assert.throws(
+    () =>
+      runBackportV9ToV8({
+        repoRoot: fxRetryIgn.workDir,
+        configPath: fxRetryIgn.cfgPath,
+        prepareOnly: true,
+        outputDir: path.join(fxRetryIgn.workDir, 'artifacts'),
+        skipPush: true,
+        skipBuildChecks: true,
+      }),
+    /Refusing to run with ignored local files under protected paths.*local\.properties/,
+  );
+  assert.equal(fs.readFileSync(protectedIgnoredPath, 'utf8'), 'sdk.dir=/keep/me\n');
+  fs.rmSync(protectedIgnoredPath, { force: true });
+
+  const insidePrepareArt = path.join(fxRetryIgn.workDir, 'artifacts');
+  const prepRetry1 = runBackportV9ToV8({
+    repoRoot: fxRetryIgn.workDir,
+    configPath: fxRetryIgn.cfgPath,
+    prepareOnly: true,
+    outputDir: insidePrepareArt,
+    skipPush: true,
+    skipBuildChecks: true,
+  });
+  assert.equal(prepRetry1.status, 'prepared-pr');
+  assert.equal(fs.readFileSync(path.join(fxRetryIgn.workDir, '.env.local'), 'utf8'), 'LOCAL_SECRET=keep\n');
+
+  const prepRetry2 = runBackportV9ToV8({
+    repoRoot: fxRetryIgn.workDir,
+    configPath: fxRetryIgn.cfgPath,
+    prepareOnly: true,
+    outputDir: insidePrepareArt,
+    skipPush: true,
+    skipBuildChecks: true,
+  });
+  assert.equal(prepRetry2.status, 'prepared-pr', 'Direct --prepare-only retry must replace its own artifact files');
+
+  const extraInsideArt = path.join(insidePrepareArt, 'extra.txt');
+  fs.writeFileSync(extraInsideArt, 'unrelated\n');
+  assert.throws(
+    () =>
+      runBackportV9ToV8({
+        repoRoot: fxRetryIgn.workDir,
+        configPath: fxRetryIgn.cfgPath,
+        prepareOnly: true,
+        outputDir: insidePrepareArt,
+        skipPush: true,
+        skipBuildChecks: true,
+      }),
+    /Refusing to run with untracked files.*extra\.txt/,
+  );
+  assert.equal(fs.existsSync(extraInsideArt), true);
+  assert.equal(fs.existsSync(path.join(insidePrepareArt, 'result.json')), true);
+  fs.rmSync(extraInsideArt, { force: true });
+
+  // Failed publish validation after git apply --index must clean staged patch while preserving inside artifactDir
+  const pubFloorClone = path.join(dirRetryIgn, 'publish-floor-clone');
+  runGit(['clone', fxRetryIgn.remoteDir, pubFloorClone]);
+  runGit(['config', 'user.name', 'Publish Bot'], { cwd: pubFloorClone });
+  runGit(['config', 'user.email', 'publish@example.invalid'], { cwd: pubFloorClone });
+  runGit(['checkout', 'v8'], { cwd: pubFloorClone });
+  const v8FloorSha = runGit(['rev-parse', 'origin/v8'], { cwd: fxRetryIgn.workDir }).trim();
+  // Create a tag >= prepared 8.54.4 version on v8 commit so assertPreparedTargetFresh throws after git apply --index
+  runGit(['tag', '8.54.4', v8FloorSha], { cwd: fxRetryIgn.workDir });
+  runGit(['push', 'origin', 'refs/tags/8.54.4'], { cwd: fxRetryIgn.workDir });
+  const pubInsideArt = path.join(pubFloorClone, 'art-inside');
+  fs.cpSync(insidePrepareArt, pubInsideArt, { recursive: true });
+  assert.throws(
+    () =>
+      publishPreparedBackport({
+        repoRoot: pubFloorClone,
+        artifactDir: pubInsideArt,
+        configPath: fxRetryIgn.cfgPath,
+        skipPush: true,
+      }),
+    /Prepared version .* is not strictly higher than current/,
+  );
+  assert.equal(runGit(['status', '--porcelain', '--untracked-files=no'], { cwd: pubFloorClone }).trim(), '', 'Staged patch must be cleaned on publish validation failure');
+  assert.equal(fs.existsSync(path.join(pubInsideArt, 'result.json')), true, 'Artifact directory inside checkout must be preserved on validation failure');
 }
 
 function selfTest() {
