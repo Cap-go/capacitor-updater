@@ -6202,28 +6202,33 @@ class CapacitorUpdaterTests: XCTestCase {
 }
 
 private final class OnceSignal {
+    private static let pollInterval: TimeInterval = 0.001
     private let lock = NSLock()
-    private let group = DispatchGroup()
     private var signaled = false
 
-    init() {
-        group.enter()
+    private var isSignaled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return signaled
     }
 
     @discardableResult
     func signal() -> Bool {
         lock.lock()
-        let shouldLeave = !signaled
+        defer { lock.unlock() }
+        let changed = !signaled
         signaled = true
-        lock.unlock()
-        if shouldLeave {
-            group.leave()
-        }
-        return shouldLeave
+        return changed
     }
 
     func wait(timeout: DispatchTime) -> DispatchTimeoutResult {
-        group.wait(timeout: timeout)
+        while !isSignaled {
+            if DispatchTime.now() >= timeout {
+                return isSignaled ? .success : .timedOut
+            }
+            Thread.sleep(forTimeInterval: Self.pollInterval)
+        }
+        return .success
     }
 }
 
