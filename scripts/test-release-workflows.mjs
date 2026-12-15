@@ -3,6 +3,17 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import {
+  ChangelogAiRequestError,
+  DEFAULT_MODEL,
+  DEFAULT_TOTAL_BUDGET_MS,
+  FALLBACK_MODELS,
+  buildFallbackChangelog,
+  buildModelCandidates,
+  buildRequestBody,
+  generateChangelogWithFallback,
+  shouldRetryWithFallbackModel,
+} from './generate-ai-changelog.mjs';
 
 const root = new URL('../', import.meta.url);
 const bump = Bun.YAML.parse(readFileSync(new URL('.github/workflows/bump_version.yml', root), 'utf8'));
@@ -141,7 +152,90 @@ try {
   git('commit', '--allow-empty', '-m', 'fix: later LTS change without a version bump');
   const staleVersion = run('bash', ['-c', tagStep.run], { GITHUB_REF: 'refs/heads/v8', GITHUB_SHA: git('rev-parse', 'HEAD') });
   assert.equal(staleVersion.status, 1, 'a later v8 change must not silently reuse the release tag');
-  console.log('Release regressions passed: exact/idempotent LTS tags, tag/package mismatches, npm dist-tag routing (latest, next, beta, lts-vN), refused tags, native metadata, and GitHub release flags.');
+
+  // Verify AI changelog configuration and fallback behavior (retired kimi-k2.7-code / kimi-k2.6 return HTTP 410).
+  const retiredModels = new Set(['@cf/moonshotai/kimi-k2.7-code', '@cf/moonshotai/kimi-k2.6']);
+  assert.ok(!retiredModels.has(DEFAULT_MODEL), `DEFAULT_MODEL ${DEFAULT_MODEL} must not be a retired Workers AI model`);
+  assert.ok(FALLBACK_MODELS.length > 0, 'FALLBACK_MODELS must contain at least one backup model');
+  for (const fallback of FALLBACK_MODELS) {
+    assert.ok(!retiredModels.has(fallback), `FALLBACK_MODELS must not contain retired model ${fallback}`);
+  }
+  assert.deepEqual(
+    buildModelCandidates({
+      explicitModel: '@cf/custom/model',
+      envModel: DEFAULT_MODEL,
+      defaultModel: DEFAULT_MODEL,
+      fallbackModels: ['@cf/custom/model', '@cf/backup/model'],
+    }),
+    ['@cf/custom/model', DEFAULT_MODEL, '@cf/backup/model'],
+  );
+  assert.deepEqual(buildRequestBody('hello', '@cf/qwen/qwen3.8-27b').chat_template_kwargs, { enable_thinking: false });
+  assert.equal(buildRequestBody('hello', '@cf/meta/llama-3.3-70b-instruct-fp8-fast').chat_template_kwargs, undefined);
+  assert.equal(shouldRetryWithFallbackModel(410), true);
+  assert.equal(shouldRetryWithFallbackModel(429), true);
+  assert.equal(shouldRetryWithFallbackModel(503), true);
+  assert.equal(shouldRetryWithFallbackModel(401), false);
+  assert.equal(shouldRetryWithFallbackModel(403), false);
+
+  const tried = [];
+  const recovered = await generateChangelogWithFallback('prompt', ['model-410', 'model-ok'], async (_p, m) => {
+    tried.push(m);
+    if (m === 'model-410') {
+      throw new ChangelogAiRequestError(410, 'Cloudflare AI request failed with status 410 (Model deprecated)');
+    }
+    return '## Fixed\n\n- Fixed release notes.';
+  });
+  assert.deepEqual(tried, ['model-410', 'model-ok']);
+  assert.equal(recovered, '## Fixed\n\n- Fixed release notes.');
+
+  await assert.rejects(
+    () =>
+      generateChangelogWithFallback('prompt', ['model-401', 'model-never'], async (_p, m) => {
+        if (m === 'model-401') {
+          throw new ChangelogAiRequestError(401, 'Unauthorized');
+        }
+        return 'should not reach';
+      }),
+    /Unauthorized/,
+  );
+
+  assert.ok(DEFAULT_TOTAL_BUDGET_MS < 120000, 'Total AI retry budget must stay under the 2-minute workflow step timeout');
+  let fakeNow = 0;
+  const budgetedCalls = [];
+  await assert.rejects(
+    () =>
+      generateChangelogWithFallback(
+        'prompt',
+        ['slow-1', 'slow-2', 'never-started'],
+        async (_p, m, timeoutMs) => {
+          budgetedCalls.push({ model: m, timeoutMs });
+          fakeNow += 50000;
+          throw new ChangelogAiRequestError(503, 'Service unavailable');
+        },
+        { totalBudgetMs: 90000, perRequestTimeoutMs: 60000, now: () => fakeNow },
+      ),
+    /Service unavailable/,
+  );
+  assert.deepEqual(budgetedCalls, [
+    { model: 'slow-1', timeoutMs: 60000 },
+    { model: 'slow-2', timeoutMs: 40000 },
+  ]);
+
+  const fallbackMd = buildFallbackChangelog([
+    'chore(release): 9.1.1',
+    'docs: update doc',
+    'feat(android): add HTTP/3 downloads',
+    'fix(ios): avoid deadlock on reload',
+    'feat!: drop legacy listener',
+  ]);
+  assert.ok(fallbackMd.includes('## Breaking Changes') && fallbackMd.includes('- drop legacy listener'));
+  assert.ok(fallbackMd.includes('## Added') && fallbackMd.includes('- **android**: add HTTP/3 downloads'));
+  assert.ok(fallbackMd.includes('## Fixed') && fallbackMd.includes('- **ios**: avoid deadlock on reload'));
+  assert.ok(!fallbackMd.includes('chore(release)'));
+
+  console.log(
+    'Release regressions passed: exact/idempotent LTS tags, tag/package mismatches, npm dist-tag routing (latest, next, beta, lts-vN), refused tags, native metadata, AI changelog fallback, and GitHub release flags.',
+  );
 } finally {
   rmSync(fixture, { recursive: true, force: true });
 }
