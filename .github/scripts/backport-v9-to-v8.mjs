@@ -2405,25 +2405,25 @@ export function runBackportV9ToV8(options = {}) {
 
     const baseRef = `origin/${targetBranch}`;
     const baseV8Sha = runGit(['rev-parse', baseRef], { cwd: repoRoot }).trim();
+    const stepTimeoutMs = remainingStepTimeoutMs(startTime, totalBudgetMs, now);
     const remoteHeadRes = observeRemoteBranchHead({
       repoRoot,
       branchName,
       skipRemoteFetch,
       ghToken,
-      timeout: Math.min(DEFAULT_CMD_TIMEOUT_MS, remainingMs),
+      timeout: stepTimeoutMs ?? DEFAULT_CMD_TIMEOUT_MS,
       secretsToRedact,
       fallbackHeadSha: openPr && openPr.headRefName === branchName ? openPr.headRefOid || '' : '',
       runRemote: options.runGitRemote || tryRunGitRemote,
     });
     if (!remoteHeadRes.ok) {
-      const remainingAfterLookup = totalBudgetMs - (now() - startTime);
-      if (remoteHeadRes.timedOut && remainingAfterLookup < MIN_STEP_TIMEOUT_MS) {
+      if (remoteHeadRes.timedOut) {
         handleBudgetShortfall({
           sha,
           subject,
           reason: 'workflow-budget-during-remote-lookup',
-          issueDetail: `Remote branch lookup for \`${branchName}\` timed out and exhausted the remaining workflow budget: ${remoteHeadRes.error}`,
-          logLine: `Stopping after remote lookup timed out for ${sha.slice(0, 8)} (workflow budget exhausted).`,
+          issueDetail: `Remote branch lookup for \`${branchName}\` timed out within the remaining attempt budget: ${remoteHeadRes.error}`,
+          logLine: `Stopping after remote lookup timed out for ${sha.slice(0, 8)}.`,
         });
         break;
       }
