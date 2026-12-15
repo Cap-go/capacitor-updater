@@ -862,10 +862,62 @@ const LINUX_SUBREAPER_EXEC_PY = [
   '  libc.prctl.restype = ctypes.c_int',
   '  if libc.prctl(36, 1, 0, 0, 0) == 0:',
   '    os.environ["CAPGO_SUPERVISOR_SUBREAPER"] = "1"',
-  'except (OSError, AttributeError):',
-  '  pass',
+  '  else:',
+  '    print("Warning: prctl(PR_SET_CHILD_SUBREAPER) failed in supervisor bootstrap", file=sys.stderr)',
+  'except (OSError, AttributeError) as err:',
+  '  print("Warning: could not enable Linux supervisor subreaper: " + str(err), file=sys.stderr)',
   'os.execv(sys.argv[1], sys.argv[1:])',
 ].join('\n');
+
+const LINUX_SUBREAPER_PROBE_PY = [
+  'import ctypes, sys',
+  'try:',
+  '  libc = ctypes.CDLL(None)',
+  '  libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]',
+  '  libc.prctl.restype = ctypes.c_int',
+  '  sys.exit(0 if libc.prctl(36, 1, 0, 0, 0) == 0 else 2)',
+  'except Exception:',
+  '  sys.exit(1)',
+].join('\n');
+
+let linuxSupervisorSubreaperAvailability = null;
+let linuxSubreaperWarned = false;
+
+function isLinuxSupervisorSubreaperAvailable() {
+  if (process.platform !== 'linux') {
+    return false;
+  }
+  if (linuxSupervisorSubreaperAvailability !== null) {
+    return linuxSupervisorSubreaperAvailability;
+  }
+  if (!fs.existsSync('/usr/bin/python3')) {
+    linuxSupervisorSubreaperAvailability = false;
+    return false;
+  }
+  const probe = spawnSync('/usr/bin/python3', ['-c', LINUX_SUBREAPER_PROBE_PY], {
+    encoding: 'utf8',
+    timeout: 5000,
+    stdio: 'pipe',
+  });
+  linuxSupervisorSubreaperAvailability = probe.status === 0;
+  return linuxSupervisorSubreaperAvailability;
+}
+
+function warnLinuxSupervisorSubreaperUnavailable() {
+  if (linuxSubreaperWarned || process.platform !== 'linux') {
+    return;
+  }
+  linuxSubreaperWarned = true;
+  if (!fs.existsSync('/usr/bin/python3')) {
+    console.warn(
+      'Warning: Linux supervisor subreaper disabled (/usr/bin/python3 missing); detached children with empty env may not be reaped.',
+    );
+    return;
+  }
+  console.warn(
+    'Warning: Linux supervisor subreaper disabled (prctl PR_SET_CHILD_SUBREAPER failed or blocked); detached children with empty env may not be reaped.',
+  );
+}
 
 function runWithProcessGroupTimeout(cmd, args, effectiveOpts, binaryOutput, supervisorTimeoutMs) {
   const rawMaxBuffer = effectiveOpts.maxBuffer ?? 20 * 1024 * 1024;
@@ -884,7 +936,10 @@ function runWithProcessGroupTimeout(cmd, args, effectiveOpts, binaryOutput, supe
     runToken: crypto.randomBytes(16).toString('hex'),
   };
   const outerTimeout = Math.min(600_000, supervisorTimeoutMs ?? effectiveOpts.timeout + 15_000);
-  const useLinuxSubreaper = process.platform === 'linux' && fs.existsSync('/usr/bin/python3');
+  const useLinuxSubreaper = isLinuxSupervisorSubreaperAvailable();
+  if (process.platform === 'linux' && !useLinuxSubreaper) {
+    warnLinuxSupervisorSubreaperUnavailable();
+  }
   const supCmd = useLinuxSubreaper ? '/usr/bin/python3' : process.execPath;
   const supArgs = useLinuxSubreaper
     ? ['-c', LINUX_SUBREAPER_EXEC_PY, process.execPath, '-e', PROCESS_GROUP_SUPERVISOR_SRC]
@@ -2820,12 +2875,23 @@ export function runBackportV9ToV8(options = {}) {
 
     const baseRef = `origin/${targetBranch}`;
     const baseV8Sha = runGit(['rev-parse', baseRef], { cwd: repoRoot }).trim();
+    const remoteLookupTimeoutMs = remainingStepTimeoutMs(startTime, totalBudgetMs, now);
+    if (remoteLookupTimeoutMs === null) {
+      handleBudgetShortfall({
+        sha,
+        subject,
+        reason: 'workflow-budget-before-remote-lookup',
+        issueDetail: `Insufficient remaining workflow budget before remote head lookup for \`${branchName}\`.`,
+        logLine: `Stopping before remote lookup for ${sha.slice(0, 8)} (insufficient remaining budget).`,
+      });
+      break;
+    }
     const remoteHeadRes = observeRemoteBranchHead({
       repoRoot,
       branchName,
       skipRemoteFetch,
       ghToken,
-      timeout: Math.min(DEFAULT_CMD_TIMEOUT_MS, remainingMs),
+      timeout: remoteLookupTimeoutMs,
       secretsToRedact,
       fallbackHeadSha: openPr && openPr.headRefName === branchName ? openPr.headRefOid || '' : '',
       runRemote: options.runGitRemote || tryRunGitRemote,
@@ -3986,6 +4052,12 @@ function assertDetachedGrandchildCleanup(tmpRoot) {
   assert.equal(fs.existsSync(gcLeakFile), false, 'Detached grandchild must be killed before timer fires');
 
   if (process.platform === 'linux') {
+    if (!isLinuxSupervisorSubreaperAvailable()) {
+      console.log(
+        'Skipping Linux env:{} detached grandchild subreaper test: subreaper unavailable on this host.',
+      );
+      return;
+    }
     const cleanPidFile = path.join(tmpRoot, 'detached-clean-env.pid');
     const cleanLeakFile = path.join(tmpRoot, 'detached-clean-env-leaked.txt');
     const cleanLauncher = [
@@ -5395,14 +5467,13 @@ function selfTest() {
   assert.ok(shas.has('97397c88'));
   assert.equal(highestVersion(['8.54.3', '8.54.10', '8.55.0', 'invalid']), '8.55.0');
 
-  const killStart = Date.now();
   const killRes = tryRun(
     process.execPath,
     ['-e', 'process.on("SIGTERM", () => {}); setTimeout(() => {}, 10000);'],
     { timeout: 200 },
   );
   assert.equal(killRes.ok, false);
-  assert.ok(Date.now() - killStart < 5000, `Expected SIGKILL within 5s, took ${Date.now() - killStart}ms`);
+  assert.equal(killRes.signal, 'SIGKILL');
 
   // 4. Integration tests in temp git repo
   const tmpRoot = createPrivateTempDir('v9-backport-selftest-');
