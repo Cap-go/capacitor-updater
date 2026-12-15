@@ -635,7 +635,12 @@ const PROCESS_GROUP_SUPERVISOR_SRC = `(() => {
     if (exitCode === null && code !== null) exitCode = code;
     if (!exitSignal && signal) exitSignal = signal;
     if (!timedOut && !maxBufferErr && !spawnErr) {
-      finish(buildPayload());
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      cleanupConfirmed = false;
+      waitForGroupGone(Date.now() + 5000, () => finish(buildPayload()));
     }
   });
 
@@ -676,14 +681,16 @@ function parseSupervisorResult(supRes, binaryOutput) {
   }
   try {
     const parsed = JSON.parse(rawSupOut);
+    const cleanupConfirmed = parsed.cleanupConfirmed === true;
+    const error = parsed.error ?? (cleanupConfirmed ? null : 'Process group cleanup could not be confirmed after exit');
     return {
-      ok: parsed.status === 0 && !parsed.error,
+      ok: parsed.status === 0 && !error && cleanupConfirmed,
       status: parsed.status,
       signal: parsed.signal ?? null,
-      error: parsed.error ?? null,
+      error,
       stdout: decodeSupervisorStream(parsed.stdoutB64, binaryOutput),
       stderr: decodeSupervisorStream(parsed.stderrB64, false),
-      cleanupConfirmed: parsed.cleanupConfirmed === true,
+      cleanupConfirmed,
     };
   } catch (err) {
     return {
@@ -1146,6 +1153,18 @@ export function restoreProtectedPaths(repoRoot, baseRef, protectedPaths = PROTEC
   }
 }
 
+export function clearStaleGitIndexLock(repoRoot) {
+  const lockPathRes = tryRunGit(['rev-parse', '--git-path', 'index.lock'], { cwd: repoRoot });
+  if (!lockPathRes.ok) {
+    return;
+  }
+  const relLock = lockPathRes.stdout.trim();
+  if (!relLock) {
+    return;
+  }
+  fs.rmSync(path.resolve(repoRoot, relLock), { force: true });
+}
+
 export function resetBranchToBase(repoRoot, baseRef, depTracker = null, baseDepsKey = null) {
   tryRunGit(['cherry-pick', '--abort'], { cwd: repoRoot });
   runGit(['reset', '--hard', baseRef], { cwd: repoRoot });
@@ -1191,16 +1210,27 @@ export function didWorkingTreeChange(before, after) {
   return JSON.stringify(before.untrackedHashes || {}) !== JSON.stringify(after.untrackedHashes || {});
 }
 
-function readJsonFromGitRef(repoRoot, ref, filePath) {
+function readJsonFromGitRef(repoRoot, ref, filePath, { strict = false, expectObject = false } = {}) {
   const res = tryRunGit(['show', `${ref}:${filePath}`], { cwd: repoRoot });
   if (!res.ok) {
     return null;
   }
+  let parsed;
   try {
-    return JSON.parse(res.stdout);
-  } catch {
+    parsed = JSON.parse(res.stdout);
+  } catch (error) {
+    if (strict) {
+      throw new Error(`Invalid JSON in ${ref}:${filePath}: ${error instanceof Error ? error.message : String(error)}`);
+    }
     return null;
   }
+  if (expectObject && (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))) {
+    if (strict) {
+      throw new Error(`Expected JSON object in ${ref}:${filePath}`);
+    }
+    return null;
+  }
+  return parsed;
 }
 
 function packageDepsSnapshot(pkg) {
@@ -1419,7 +1449,7 @@ function installCandidateDependencies({ repoRoot, depsChanged, toolEnv, startTim
       return updateLockRes;
     }
   }
-  let installRes = runSanitizedBunStep({
+  const installRes = runSanitizedBunStep({
     repoRoot,
     args: ['install', '--frozen-lockfile', '--ignore-scripts'],
     label: 'bun install --frozen-lockfile --ignore-scripts',
@@ -1427,20 +1457,18 @@ function installCandidateDependencies({ repoRoot, depsChanged, toolEnv, startTim
     startTime,
     totalBudgetMs,
   });
-  if (!installRes.ok && installRes.cleanupConfirmed === false) {
-    return installRes;
-  }
-  if (!installRes.ok && !depsChanged) {
-    installRes = runSanitizedBunStep({
-      repoRoot,
-      args: ['install', '--ignore-scripts'],
-      label: 'bun install --ignore-scripts',
-      toolEnv,
-      startTime,
-      totalBudgetMs,
-    });
-  }
   if (!installRes.ok) {
+    if (installRes.cleanupConfirmed === false) {
+      return installRes;
+    }
+    if (!depsChanged) {
+      return {
+        ok: false,
+        cleanupConfirmed: true,
+        basePrerequisiteFailure: true,
+        error: `Base branch lockfile is out of sync (bun install --frozen-lockfile --ignore-scripts failed with unchanged dependencies): ${installRes.error}`,
+      };
+    }
     return installRes;
   }
   if (depTracker) {
@@ -1506,7 +1534,7 @@ function verifyCandidateBuildAndWiring({
 
   if (!skipBuildChecks) {
     const toolEnv = buildSanitizedToolEnv();
-    const fail = (err, stepMarkers = [], cleanupConfirmed = true) => ({
+    const fail = (err, stepMarkers = [], cleanupConfirmed = true, basePrerequisiteFailure = false) => ({
       ok: false,
       empty: false,
       markers: stepMarkers,
@@ -1514,11 +1542,12 @@ function verifyCandidateBuildAndWiring({
       versionInfo,
       depsChanged,
       cleanupConfirmed,
+      basePrerequisiteFailure,
     });
 
     const installRes = installCandidateDependencies({ repoRoot, depsChanged, toolEnv, startTime, totalBudgetMs, depTracker });
     if (!installRes.ok) {
-      return fail(installRes.error, [], installRes.cleanupConfirmed !== false);
+      return fail(installRes.error, [], installRes.cleanupConfirmed !== false, Boolean(installRes.basePrerequisiteFailure));
     }
 
     for (const [args, label] of [
@@ -1760,39 +1789,60 @@ function observeRemoteBranchHead({
   branchName,
   skipRemoteFetch = false,
   ghToken = '',
+  timeout = DEFAULT_CMD_TIMEOUT_MS,
   secretsToRedact = [],
   fallbackHeadSha = '',
-  timeoutMs = DEFAULT_CMD_TIMEOUT_MS,
+  runRemote = tryRunGitRemote,
 }) {
   if (!skipRemoteFetch) {
-    const lsRes = tryRunGitRemote(['ls-remote', '--heads', 'origin', `refs/heads/${branchName}`], {
+    const lsRes = runRemote(['ls-remote', '--heads', 'origin', `refs/heads/${branchName}`], {
       cwd: repoRoot,
       ghToken,
+      timeout,
       secretsToRedact,
-      timeout: timeoutMs,
     });
     if (!lsRes.ok) {
-      const detail = redactSecrets(formatCommandOutput(lsRes, 500), secretsToRedact);
-      throw new Error(`Failed to inspect remote branch ${branchName}: ${detail}`);
+      return {
+        ok: false,
+        timedOut: String(lsRes.error || '').includes('ETIMEDOUT'),
+        cleanupConfirmed: lsRes.cleanupConfirmed !== false,
+        error: redactSecrets(formatCommandOutput(lsRes, 500), secretsToRedact),
+        headSha: '',
+      };
     }
     const firstLine = String(lsRes.stdout || '')
       .split(/\r?\n/)
       .map((line) => line.trim())
       .find(Boolean);
-    if (!firstLine) {
-      return '';
-    }
-    const remoteSha = firstLine.split(/\s+/)[0] || '';
-    return VALID_SHA_RE.test(remoteSha) ? remoteSha : '';
+    const remoteSha = firstLine ? firstLine.split(/\s+/)[0] || '' : '';
+    return {
+      ok: true,
+      timedOut: false,
+      cleanupConfirmed: true,
+      error: null,
+      headSha: VALID_SHA_RE.test(remoteSha) ? remoteSha : '',
+    };
   }
   const localRemoteRef = tryRunGit(['rev-parse', '--verify', `refs/remotes/origin/${branchName}^{commit}`], {
     cwd: repoRoot,
   });
   if (localRemoteRef.ok && VALID_SHA_RE.test(localRemoteRef.stdout.trim())) {
-    return localRemoteRef.stdout.trim();
+    return {
+      ok: true,
+      timedOut: false,
+      cleanupConfirmed: true,
+      error: null,
+      headSha: localRemoteRef.stdout.trim(),
+    };
   }
   const cleanFallback = String(fallbackHeadSha || '').trim();
-  return VALID_SHA_RE.test(cleanFallback) ? cleanFallback : '';
+  return {
+    ok: true,
+    timedOut: false,
+    cleanupConfirmed: true,
+    error: null,
+    headSha: VALID_SHA_RE.test(cleanFallback) ? cleanFallback : '',
+  };
 }
 
 function commitPushAndOpenPr({
@@ -1808,6 +1858,7 @@ function commitPushAndOpenPr({
   prBody,
   protectedPaths,
   allowRootLockfile,
+  stageAll = true,
   dryRun,
   skipPush,
   ghToken,
@@ -1818,7 +1869,9 @@ function commitPushAndOpenPr({
   baseDepsKey,
   expectedRemoteHeadSha,
 }) {
-  runGit(['add', '-A'], { cwd: repoRoot });
+  if (stageAll) {
+    runGit(['add', '-A'], { cwd: repoRoot });
+  }
   const finalStageCheck = validateStagedDiff({
     repoRoot,
     baseRef,
@@ -2035,12 +2088,16 @@ export function runBackportV9ToV8(options = {}) {
   }
 
   if (!skipRemoteFetch) {
-    runGitRemote(['fetch', 'origin', sourceBranch, targetBranch, '--tags'], {
+    const runRemote = options.runGitRemote || tryRunGitRemote;
+    const fetchRes = runRemote(['fetch', 'origin', sourceBranch, targetBranch, '--tags'], {
       cwd: repoRoot,
       ghToken,
       secretsToRedact,
     });
-    tryRunGitRemote(['fetch', '--no-tags', 'origin', `refs/heads/${stateBranch}:refs/remotes/origin/${stateBranch}`], {
+    if (!fetchRes.ok) {
+      throw new Error(`git fetch failed: ${redactSecrets(formatCommandOutput(fetchRes, 800), secretsToRedact)}`);
+    }
+    runRemote(['fetch', '--no-tags', 'origin', `refs/heads/${stateBranch}:refs/remotes/origin/${stateBranch}`], {
       cwd: repoRoot,
       ghToken,
       secretsToRedact,
@@ -2097,12 +2154,12 @@ export function runBackportV9ToV8(options = {}) {
     }
   }
 
-  let rawState = readJsonFromGitRef(repoRoot, `origin/${stateBranch}`, stateFile);
+  let rawState = readJsonFromGitRef(repoRoot, `origin/${stateBranch}`, stateFile, { strict: true, expectObject: true });
   if (!rawState && skipPush) {
-    rawState = readJsonFromGitRef(repoRoot, stateBranch, stateFile);
+    rawState = readJsonFromGitRef(repoRoot, stateBranch, stateFile, { strict: true, expectObject: true });
   }
   if (!rawState) {
-    rawState = readJsonFromGitRef(repoRoot, `origin/${targetBranch}`, stateFile);
+    rawState = readJsonFromGitRef(repoRoot, `origin/${targetBranch}`, stateFile, { strict: true, expectObject: true });
   }
   const state = {
     lastReviewedMainSha: rawState?.lastReviewedMainSha || v9Cfg.startAfter,
@@ -2199,6 +2256,13 @@ export function runBackportV9ToV8(options = {}) {
       createOrUpdateIssue(repoSlug, title, cleanBody, searchTitle, ghEnv);
     }
     throw new Error(cleanErr);
+  };
+
+  const handleBaseLockfileFailure = ({ sha, subject, error }) => {
+    const title = `⚠️ v9 → ${targetBranch} backport blocked by stale ${targetBranch} lockfile`;
+    const searchTitle = `v9 → ${targetBranch} backport blocked by stale ${targetBranch} lockfile`;
+    const body = `Candidate verification for \`${sha}\` (${subject}) could not install frozen dependencies on \`${targetBranch}\` because \`bun.lock\` on \`${targetBranch}\` is out of sync.\n\nUpdate \`bun.lock\` on \`${targetBranch}\` before re-running.\n\nDetails:\n\`\`\`\n${error}\n\`\`\``;
+    handleCandidateError({ sha, title, body, searchTitle, errorMessage: error });
   };
 
   const recordStateEntry = (entrySha, entryValue) => {
@@ -2341,16 +2405,42 @@ export function runBackportV9ToV8(options = {}) {
 
     const baseRef = `origin/${targetBranch}`;
     const baseV8Sha = runGit(['rev-parse', baseRef], { cwd: repoRoot }).trim();
-    const stepTimeoutMs = remainingStepTimeoutMs(startTime, totalBudgetMs, now);
-    const expectedRemoteHeadSha = observeRemoteBranchHead({
+    const remoteHeadRes = observeRemoteBranchHead({
       repoRoot,
       branchName,
       skipRemoteFetch,
       ghToken,
+      timeout: Math.min(DEFAULT_CMD_TIMEOUT_MS, remainingMs),
       secretsToRedact,
       fallbackHeadSha: openPr && openPr.headRefName === branchName ? openPr.headRefOid || '' : '',
-      timeoutMs: stepTimeoutMs ?? DEFAULT_CMD_TIMEOUT_MS,
+      runRemote: options.runGitRemote || tryRunGitRemote,
     });
+    if (!remoteHeadRes.ok) {
+      const remainingAfterLookup = totalBudgetMs - (now() - startTime);
+      if (remoteHeadRes.timedOut && remainingAfterLookup < MIN_STEP_TIMEOUT_MS) {
+        handleBudgetShortfall({
+          sha,
+          subject,
+          reason: 'workflow-budget-during-remote-lookup',
+          issueDetail: `Remote branch lookup for \`${branchName}\` timed out and exhausted the remaining workflow budget: ${remoteHeadRes.error}`,
+          logLine: `Stopping after remote lookup timed out for ${sha.slice(0, 8)} (workflow budget exhausted).`,
+        });
+        break;
+      }
+      throw new Error(`Failed to inspect remote branch ${branchName}: ${remoteHeadRes.error}`);
+    }
+    const expectedRemoteHeadSha = remoteHeadRes.headSha;
+    if (!resolvedExplicitSha && expectedRemoteHeadSha) {
+      handleCandidateError({
+        sha,
+        subject,
+        title: `⚠️ v9 → ${targetBranch} backport needs explicit dispatch for ${sha.slice(0, 8)}`,
+        body: `Scheduled run observed existing remote branch \`${branchName}\` (${expectedRemoteHeadSha.slice(0, 8)}) for \`${sha}\` (${subject}). Dispatch explicitly with \`COMMIT_SHA\` to update an existing backport branch.`,
+        searchTitle: `v9 → ${targetBranch} backport needs explicit dispatch for ${sha.slice(0, 8)}`,
+        errorMessage: `Refusing to overwrite existing remote branch ${branchName} (${expectedRemoteHeadSha.slice(0, 8)}) in scheduled mode; dispatch explicitly with COMMIT_SHA to update it.`,
+      });
+      break;
+    }
     const pickTimeoutMs = remainingStepTimeoutMs(startTime, totalBudgetMs, now);
     if (pickTimeoutMs === null) {
       handleBudgetShortfall({
@@ -2375,6 +2465,7 @@ export function runBackportV9ToV8(options = {}) {
     const pickRes = tryRunGit(['cherry-pick', '--no-commit', sha], { cwd: repoRoot, timeout: pickTimeoutMs });
     let pickUsable = pickRes.ok;
     let initialConflicts = [];
+    const pickKilled = Boolean(pickRes.signal || String(pickRes.error || '').includes('ETIMEDOUT'));
     if (!pickUsable) {
       if (pickRes.cleanupConfirmed === false) {
         const pickErr = `Refusing to reuse checkout after unconfirmed process cleanup during git cherry-pick of ${sha.slice(0, 8)}: ${formatCommandOutput(pickRes, 500)}`;
@@ -2387,16 +2478,18 @@ export function runBackportV9ToV8(options = {}) {
         });
         break;
       }
-      initialConflicts = tryRunGit(['diff', '--name-only', '--diff-filter=U'], { cwd: repoRoot })
-        .stdout.trim()
-        .split('\n')
-        .filter(Boolean);
-      if (initialConflicts.length > 0 && initialConflicts.every((file) => isProtectedFile(file, protectedPaths))) {
-        restoreProtectedPaths(repoRoot, baseRef, protectedPaths);
-        tryRunGit(['cherry-pick', '--quit'], { cwd: repoRoot });
-        const leftover = tryRunGit(['diff', '--name-only', '--diff-filter=U'], { cwd: repoRoot }).stdout.trim();
-        if (!leftover) {
-          pickUsable = true;
+      if (!pickKilled) {
+        initialConflicts = tryRunGit(['diff', '--name-only', '--diff-filter=U'], { cwd: repoRoot })
+          .stdout.trim()
+          .split('\n')
+          .filter(Boolean);
+        if (initialConflicts.length > 0 && initialConflicts.every((file) => isProtectedFile(file, protectedPaths))) {
+          restoreProtectedPaths(repoRoot, baseRef, protectedPaths);
+          tryRunGit(['cherry-pick', '--quit'], { cwd: repoRoot });
+          const leftover = tryRunGit(['diff', '--name-only', '--diff-filter=U'], { cwd: repoRoot }).stdout.trim();
+          if (!leftover) {
+            pickUsable = true;
+          }
         }
       }
     }
@@ -2441,10 +2534,31 @@ export function runBackportV9ToV8(options = {}) {
           searchTitle: `v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
           errorMessage: cleanupErr,
         });
+      } else if (checkRes.basePrerequisiteFailure) {
+        cleanupAborted = true;
+        resetBranchToBase(repoRoot, baseRef, depTracker, baseDepsKey);
+        handleBaseLockfileFailure({ sha, subject, error: checkRes.error });
       } else {
         attempt1Reason = checkRes.error;
         console.log(`Cherry-pick failed verification for ${sha.slice(0, 8)}: ${attempt1Reason}`);
         resetBranchToBase(repoRoot, baseRef, depTracker, baseDepsKey);
+      }
+    } else if (pickKilled) {
+      attempt1Reason = `git cherry-pick interrupted: ${formatCommandOutput(pickRes, 500)}`;
+      console.log(`Cherry-pick interrupted for ${sha.slice(0, 8)}: ${attempt1Reason}`);
+      clearStaleGitIndexLock(repoRoot);
+      try {
+        resetBranchToBase(repoRoot, baseRef, depTracker, baseDepsKey);
+      } catch (resetErr) {
+        cleanupAborted = true;
+        const resetMsg = `Failed to reset checkout after interrupted cherry-pick for ${sha.slice(0, 8)}: ${resetErr instanceof Error ? resetErr.message : String(resetErr)}`;
+        handleCandidateError({
+          sha,
+          title: `⚠️ v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+          body: `Cherry-pick for \`${sha}\` (${subject}) onto \`${targetBranch}\` was interrupted and checkout reset failed:\n\`\`\`\n${resetMsg}\n\`\`\``,
+          searchTitle: `v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+          errorMessage: resetMsg,
+        });
       }
     } else {
       attempt1Reason = initialConflicts.length > 0
@@ -2621,6 +2735,11 @@ export function runBackportV9ToV8(options = {}) {
         continue;
       }
       if (!codexCheck.ok) {
+        if (codexCheck.basePrerequisiteFailure) {
+          resetBranchToBase(repoRoot, baseRef, depTracker, baseDepsKey);
+          handleBaseLockfileFailure({ sha, subject, error: codexCheck.error });
+          break;
+        }
         const cleanupBlocked = codexCheck.cleanupConfirmed === false;
         const errMsg = cleanupBlocked
           ? `Refusing to reuse checkout after unconfirmed process cleanup during Codex verification for ${sha.slice(0, 8)}: ${codexCheck.error}`
@@ -3007,12 +3126,18 @@ export function publishPreparedBackport(options = {}) {
 
   const incomingState = artifact.stateDelta || artifact.state;
   if (artifact.stateChanged && incomingState) {
-    let existingRemoteState = readJsonFromGitRef(repoRoot, `origin/${stateBranch}`, stateFile);
+    let existingRemoteState = readJsonFromGitRef(repoRoot, `origin/${stateBranch}`, stateFile, {
+      strict: true,
+      expectObject: true,
+    });
     if (!existingRemoteState && skipPush) {
-      existingRemoteState = readJsonFromGitRef(repoRoot, stateBranch, stateFile);
+      existingRemoteState = readJsonFromGitRef(repoRoot, stateBranch, stateFile, { strict: true, expectObject: true });
     }
     if (!existingRemoteState) {
-      existingRemoteState = readJsonFromGitRef(repoRoot, `origin/${targetBranch}`, stateFile);
+      existingRemoteState = readJsonFromGitRef(repoRoot, `origin/${targetBranch}`, stateFile, {
+        strict: true,
+        expectObject: true,
+      });
     }
     const baseRemoteState = existingRemoteState || {
       lastReviewedMainSha:
@@ -3064,6 +3189,11 @@ export function publishPreparedBackport(options = {}) {
       typeof pr.expectedRemoteHeadSha === 'string' ? pr.expectedRemoteHeadSha.trim() : '';
     if (expectedRemoteHeadSha !== '' && !VALID_SHA_RE.test(expectedRemoteHeadSha)) {
       throw new Error(`Invalid expectedRemoteHeadSha in prepared PR artifact: ${pr.expectedRemoteHeadSha}`);
+    }
+    if (!explicitDispatch && expectedRemoteHeadSha !== '') {
+      throw new Error(
+        `Scheduled artifact for ${pr.branchName} cannot carry non-empty expectedRemoteHeadSha (${expectedRemoteHeadSha.slice(0, 8)}); dispatch explicitly with COMMIT_SHA to update an existing branch`,
+      );
     }
 
     const openPr = findOpenPr(targetBranch);
@@ -3119,6 +3249,7 @@ export function publishPreparedBackport(options = {}) {
       prBody: pr.prBody,
       protectedPaths,
       allowRootLockfile,
+      stageAll: false,
       dryRun: false,
       skipPush,
       ghToken,
@@ -3265,6 +3396,334 @@ function createFixtureRepo(rootDir) {
   fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
 
   return { remoteDir, workDir, cfgPath, mainUntilSha, startAfterSha, write };
+}
+
+function assertOrdinaryExitCleansDetachedHelper(tmpRoot) {
+  const bgPidFile = path.join(tmpRoot, 'ordinary-exit-bg.pid');
+  const bgLeakFile = path.join(tmpRoot, 'ordinary-exit-bg-leaked.txt');
+  const bgCode = [
+    'const fs = require("node:fs");',
+    'const tmpFile = process.argv[1] + ".tmp";',
+    'fs.writeFileSync(tmpFile, String(process.pid));',
+    'fs.renameSync(tmpFile, process.argv[1]);',
+    'setTimeout(() => fs.writeFileSync(process.argv[2], "leaked"), 1000);',
+  ].join(' ');
+  const bgLauncher = [
+    'const fs = require("node:fs");',
+    'const { spawn } = require("node:child_process");',
+    'const child = spawn(process.execPath, ["-e", process.argv[1], process.argv[2], process.argv[3]], { stdio: "ignore" });',
+    'child.unref();',
+    'const deadline = Date.now() + 3000;',
+    'while (!fs.existsSync(process.argv[2]) && Date.now() < deadline) {}',
+    'process.stdout.write("launcher-done");',
+  ].join(' ');
+  const res = tryRun(process.execPath, ['-e', bgLauncher, bgCode, bgPidFile, bgLeakFile], { timeout: 5000 });
+  assert.equal(res.ok, true);
+  assert.equal(res.stdout, 'launcher-done');
+  assert.equal(res.cleanupConfirmed, true);
+  assert.equal(fs.existsSync(bgPidFile), true, 'Detached-stdio helper must record PID before launcher exits');
+  const bgPid = Number(fs.readFileSync(bgPidFile, 'utf8').trim());
+  assert.ok(Number.isInteger(bgPid) && bgPid > 0, 'Background helper PID must be recorded');
+  assert.equal(
+    isProcessTerminated(bgPid),
+    true,
+    'Ordinary-exit supervisor must kill leftover group processes before returning',
+  );
+  assert.equal(fs.existsSync(bgLeakFile), false, 'Background helper must be killed before its timer fires');
+}
+
+function assertStaleV8LockfilePrerequisite(tmpRoot) {
+  const dirD3 = path.join(tmpRoot, 'case-d3');
+  fs.mkdirSync(dirD3, { recursive: true });
+  const fxD3 = createFixtureRepo(dirD3);
+  runGit(['checkout', 'v8'], { cwd: fxD3.workDir });
+  const baseLockContent = '{"lockfileVersion":2,"base":true}\n';
+  fxD3.write('bun.lock', baseLockContent);
+  fxD3.write(
+    'package.json',
+    `${JSON.stringify(
+      {
+        name: '@capgo/capacitor-updater',
+        version: '8.54.3',
+        scripts: {
+          build: 'node -e "process.exit(0)"',
+          'check:wiring': 'node -e "process.exit(0)"',
+          eslint: 'node -e "process.exit(0)"',
+          prettier: 'node -e "process.exit(0)"',
+        },
+        devDependencies: { '@capacitor/core': '^8.0.0' },
+        peerDependencies: { '@capacitor/core': '^8.0.0' },
+      },
+      null,
+      2,
+    )}\n`,
+  );
+  runGit(['add', 'bun.lock', 'package.json'], { cwd: fxD3.workDir });
+  runGit(['commit', '-m', 'chore: add v8 lockfile for source test'], { cwd: fxD3.workDir });
+  runGit(['push', 'origin', 'v8'], { cwd: fxD3.workDir });
+
+  runGit(['checkout', 'main'], { cwd: fxD3.workDir });
+  fxD3.write('src/web.ts', 'export const fix = () => 1;\n');
+  runGit(['add', 'src/web.ts'], { cwd: fxD3.workDir });
+  runGit(['commit', '-m', 'fix(web): source-only change'], { cwd: fxD3.workDir });
+  runGit(['push', 'origin', 'main'], { cwd: fxD3.workDir });
+
+  const fakeBunDir = path.join(dirD3, 'fake-bin');
+  fs.mkdirSync(fakeBunDir, { recursive: true });
+  const failFrozenFlag = path.join(dirD3, 'fail-frozen.flag');
+  const unfrozenCalledFlag = path.join(dirD3, 'unfrozen-called.flag');
+  const codexCalledFlag = path.join(dirD3, 'codex-called.flag');
+  fs.writeFileSync(failFrozenFlag, '1');
+  const fakeBunJs = path.join(dirD3, 'fake-bun.mjs');
+  fs.writeFileSync(
+    fakeBunJs,
+    [
+      'import fs from "node:fs";',
+      'const args = process.argv.slice(2);',
+      'if (args[0] === "install" && args.includes("--frozen-lockfile")) {',
+      `  if (fs.existsSync(${JSON.stringify(failFrozenFlag)})) { console.error("frozen lockfile mismatch"); process.exit(1); }`,
+      '  fs.mkdirSync("node_modules", { recursive: true });',
+      '  process.exit(0);',
+      '}',
+      'if (args[0] === "install") {',
+      `  fs.writeFileSync(${JSON.stringify(unfrozenCalledFlag)}, "1");`,
+      '  fs.writeFileSync("bun.lock", "{\\"rewritten\\":true}\\n");',
+      '  process.exit(0);',
+      '}',
+      'process.exit(0);',
+    ].join('\n'),
+  );
+  fs.writeFileSync(
+    path.join(fakeBunDir, 'bun'),
+    `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(fakeBunJs)} "$@"\n`,
+    { mode: 0o755 },
+  );
+  const codexSentinel = path.join(dirD3, 'codex-sentinel.mjs');
+  fs.writeFileSync(
+    codexSentinel,
+    `#!/usr/bin/env node\nimport fs from "node:fs";\nfs.writeFileSync(${JSON.stringify(codexCalledFlag)}, "1");\n`,
+    { mode: 0o755 },
+  );
+
+  const prevPath = process.env.PATH || '';
+  process.env.PATH = `${fakeBunDir}${path.delimiter}${prevPath}`;
+  try {
+    assert.throws(
+      () =>
+        runBackportV9ToV8({
+          repoRoot: fxD3.workDir,
+          configPath: fxD3.cfgPath,
+          skipPush: true,
+          skipBuildChecks: false,
+          codexBin: codexSentinel,
+          codexApiKey: 'test-openai-key',
+        }),
+      /Base branch lockfile is out of sync/,
+    );
+    assert.equal(fs.existsSync(unfrozenCalledFlag), false, 'Candidate verification must not rewrite bun.lock when depsChanged is false');
+    assert.equal(fs.existsSync(codexCalledFlag), false, 'Stale v8 bun.lock must fail as base prerequisite without calling Codex');
+    assert.equal(fs.readFileSync(path.join(fxD3.workDir, 'bun.lock'), 'utf8'), baseLockContent);
+
+    fs.rmSync(failFrozenFlag, { force: true });
+    const resOk = runBackportV9ToV8({
+      repoRoot: fxD3.workDir,
+      configPath: fxD3.cfgPath,
+      skipPush: true,
+      skipBuildChecks: false,
+      codexBin: codexSentinel,
+      codexApiKey: 'test-openai-key',
+    });
+    assert.equal(resOk.createdPrs.length, 1);
+    assert.equal(resOk.createdPrs[0].method, 'cherry-pick');
+  } finally {
+    process.env.PATH = prevPath;
+  }
+}
+
+function assertRemoteLookupBudgetDeferral(tmpRoot) {
+  const dirN = path.join(tmpRoot, 'case-remote-timeout');
+  fs.mkdirSync(dirN, { recursive: true });
+  const fxN = createFixtureRepo(dirN);
+  runGit(['checkout', 'main'], { cwd: fxN.workDir });
+  fxN.write('src/web.ts', 'export const lookupBudgetTest = true;\n');
+  runGit(['add', 'src/web.ts'], { cwd: fxN.workDir });
+  runGit(['commit', '-m', 'fix(web): test remote lookup deferral'], { cwd: fxN.workDir });
+  const shaN = runGit(['rev-parse', 'HEAD'], { cwd: fxN.workDir }).trim();
+  runGit(['push', 'origin', 'main'], { cwd: fxN.workDir });
+
+  const artifactDirN = path.join(dirN, 'art-remote-timeout');
+  let fakeNow = 1_000_000;
+  const deferRes = runBackportV9ToV8({
+    repoRoot: fxN.workDir,
+    configPath: fxN.cfgPath,
+    prepareOnly: true,
+    outputDir: artifactDirN,
+    skipRemoteFetch: false,
+    skipPush: true,
+    skipBuildChecks: true,
+    totalBudgetMs: 80_000,
+    now: () => fakeNow,
+    runGitRemote: (args, opts) => {
+      if (args[0] === 'ls-remote') {
+        fakeNow += 70_000;
+        return {
+          ok: false,
+          status: null,
+          signal: 'SIGKILL',
+          error: 'spawnSync git ETIMEDOUT',
+          stdout: '',
+          stderr: '',
+          cleanupConfirmed: true,
+        };
+      }
+      return tryRunGitRemote(args, opts);
+    },
+  });
+  assert.equal(deferRes.status, 'prepared-deferred');
+  const deferredResult = JSON.parse(fs.readFileSync(path.join(artifactDirN, 'result.json'), 'utf8'));
+  assert.equal(deferredResult.deferredCount, 1);
+  assert.equal(deferredResult.stateDelta?.entries?.[shaN]?.status, 'deferred');
+  assert.equal(deferredResult.stateDelta?.entries?.[shaN]?.reason, 'workflow-budget-during-remote-lookup');
+
+  fakeNow = 1_000_000;
+  assert.throws(
+    () =>
+      runBackportV9ToV8({
+        repoRoot: fxN.workDir,
+        configPath: fxN.cfgPath,
+        prepareOnly: true,
+        outputDir: artifactDirN,
+        skipRemoteFetch: false,
+        skipPush: true,
+        skipBuildChecks: true,
+        totalBudgetMs: 80_000,
+        now: () => fakeNow,
+        runGitRemote: (args, opts) => {
+          if (args[0] === 'ls-remote') {
+            return {
+              ok: false,
+              status: 128,
+              signal: null,
+              error: null,
+              stdout: '',
+              stderr: 'fatal: repository access denied',
+              cleanupConfirmed: true,
+            };
+          }
+          return tryRunGitRemote(args, opts);
+        },
+      }),
+    /Failed to inspect remote branch/,
+  );
+}
+
+function assertArtifactPublishAndStateHardening(tmpRoot) {
+  const dirM = path.join(tmpRoot, 'case-m');
+  fs.mkdirSync(dirM, { recursive: true });
+  const fxM = createFixtureRepo(dirM);
+  runGit(['checkout', 'main'], { cwd: fxM.workDir });
+  fxM.write('src/index.ts', 'export const cleanPublish = true;\n');
+  runGit(['add', 'src/index.ts'], { cwd: fxM.workDir });
+  runGit(['commit', '-m', 'fix(web): clean artifact publish'], { cwd: fxM.workDir });
+  const shaM = runGit(['rev-parse', 'HEAD'], { cwd: fxM.workDir }).trim();
+  runGit(['push', 'origin', 'main'], { cwd: fxM.workDir });
+
+  const publishCloneM = path.join(dirM, 'publish-clone');
+  runGit(['clone', fxM.remoteDir, publishCloneM]);
+  runGit(['config', 'user.name', 'Publish Bot'], { cwd: publishCloneM });
+  runGit(['config', 'user.email', 'publish@example.invalid'], { cwd: publishCloneM });
+
+  // 1. Unignored --output-dir inside publish checkout must NOT leak into the committed PR tree
+  const insideArtifactDir = path.join(publishCloneM, 'unignored-artifacts');
+  const prepResM = runBackportV9ToV8({
+    repoRoot: fxM.workDir,
+    configPath: fxM.cfgPath,
+    prepareOnly: true,
+    outputDir: insideArtifactDir,
+    skipPush: true,
+    skipBuildChecks: true,
+  });
+  assert.equal(prepResM.status, 'prepared-pr');
+  const pubResM = publishPreparedBackport({
+    repoRoot: publishCloneM,
+    artifactDir: insideArtifactDir,
+    configPath: fxM.cfgPath,
+    skipPush: false,
+  });
+  assert.equal(pubResM.status, 'created-pr');
+  const branchM = `backport/v9-to-v8-${shaM.slice(0, 8)}`;
+  const committedFiles = runGit(['diff', '--name-only', 'origin/v8', `origin/${branchM}`], { cwd: publishCloneM })
+    .trim()
+    .split('\n')
+    .filter(Boolean);
+  assert.ok(committedFiles.includes('src/index.ts'));
+  assert.equal(
+    committedFiles.some((file) => file.startsWith('unignored-artifacts/')),
+    false,
+    'publishPreparedBackport must commit only the applied candidate patch',
+  );
+
+  // 2. Stale .git/index.lock cleanup lets resetBranchToBase recover cleanly
+  const staleLockPath = path.join(fxM.workDir, '.git', 'index.lock');
+  fs.writeFileSync(staleLockPath, 'stale-lock\n');
+  clearStaleGitIndexLock(fxM.workDir);
+  resetBranchToBase(fxM.workDir, 'origin/v8');
+  assert.equal(fs.existsSync(staleLockPath), false);
+
+  // 3. Corrupt JSON on backport/v9-to-v8-state must stop publishPreparedBackport before overwriting state
+  const badStateDir = path.join(dirM, 'bad-state-repo');
+  fs.mkdirSync(badStateDir, { recursive: true });
+  const fxBadState = createFixtureRepo(badStateDir);
+  runGit(['checkout', 'main'], { cwd: fxBadState.workDir });
+  fxBadState.write('CHANGELOG.md', '## 9.0.8\n');
+  runGit(['add', 'CHANGELOG.md'], { cwd: fxBadState.workDir });
+  runGit(['commit', '-m', 'chore(release): 9.0.8'], { cwd: fxBadState.workDir });
+  runGit(['push', 'origin', 'main'], { cwd: fxBadState.workDir });
+
+  const badStateArtDir = path.join(dirM, 'art-bad-state');
+  const prepSkipRes = runBackportV9ToV8({
+    repoRoot: fxBadState.workDir,
+    configPath: fxBadState.cfgPath,
+    prepareOnly: true,
+    outputDir: badStateArtDir,
+    skipPush: true,
+    skipBuildChecks: true,
+  });
+  assert.equal(prepSkipRes.status, 'prepared-skips');
+
+  const publishCloneBad = path.join(dirM, 'publish-clone-bad-state');
+  runGit(['clone', fxBadState.remoteDir, publishCloneBad]);
+  runGit(['config', 'user.name', 'Publish Bot'], { cwd: publishCloneBad });
+  runGit(['config', 'user.email', 'publish@example.invalid'], { cwd: publishCloneBad });
+
+  const badBlob = runGit(['hash-object', '-w', '--stdin'], { cwd: fxBadState.workDir, input: '{not-valid-json\n' }).trim();
+  const tempIdxDir = path.join(dirM, 'temp-idx');
+  fs.mkdirSync(tempIdxDir, { recursive: true });
+  const tempIdxEnv = { ...buildSanitizedToolEnv(), GIT_INDEX_FILE: path.join(tempIdxDir, 'index') };
+  runGit(['update-index', '--add', '--cacheinfo', `100644,${badBlob},.github/v9-backport-state.json`], {
+    cwd: fxBadState.workDir,
+    env: tempIdxEnv,
+  });
+  const badTree = runGit(['write-tree'], { cwd: fxBadState.workDir, env: tempIdxEnv }).trim();
+  const badCommit = runGit(['commit-tree', badTree, '-m', 'corrupt state'], { cwd: fxBadState.workDir }).trim();
+  runGit(['push', '--force', 'origin', `${badCommit}:refs/heads/backport/v9-to-v8-state`], { cwd: fxBadState.workDir });
+  runGit(['fetch', 'origin', 'backport/v9-to-v8-state'], { cwd: publishCloneBad });
+
+  assert.throws(
+    () =>
+      publishPreparedBackport({
+        repoRoot: publishCloneBad,
+        artifactDir: badStateArtDir,
+        configPath: fxBadState.cfgPath,
+        skipPush: false,
+      }),
+    /Invalid JSON/,
+  );
+  const remoteStateAfterBad = runGit(
+    ['ls-remote', 'origin', 'refs/heads/backport/v9-to-v8-state'],
+    { cwd: publishCloneBad },
+  ).trim().split(/\s+/)[0];
+  assert.equal(remoteStateAfterBad, badCommit, 'Corrupt queue state must abort publication without pushing');
 }
 
 function selfTest() {
@@ -3672,6 +4131,7 @@ function selfTest() {
     assert.equal(fastTimedRes.ok, true);
     assert.equal(fastTimedRes.stdout, 'timed-ok');
     assert.equal(fastTimedRes.cleanupConfirmed, true);
+    assertOrdinaryExitCleansDetachedHelper(tmpRoot);
 
     // 4a. Clean cherry-pick + skips persisted on orphan state branch (never on v8 or PR commit)
     const dirA = path.join(tmpRoot, 'case-a');
@@ -4459,6 +4919,7 @@ function selfTest() {
     assert.equal(dryDeferResJ.deferred[0].sha, fixShaJ);
     assert.equal(dryDeferResJ.deferred[0].dryRun, true);
 
+    runGit(['push', 'origin', `:refs/heads/backport/v9-to-v8-${fixShaJ.slice(0, 8)}`], { cwd: fxJ.workDir });
     const artifactDefDirJ = path.join(dirJ, 'artifact-defer');
     const prepDef1J = runBackportV9ToV8({
       repoRoot: fxJ.workDir,
@@ -4675,6 +5136,43 @@ function selfTest() {
     runGitRemote(['fetch', 'origin', `refs/heads/${branchK}:refs/remotes/origin/${branchK}`], { cwd: publishCloneK });
     assert.equal(runGit(['rev-parse', `origin/${branchK}`], { cwd: publishCloneK }).trim(), headH2, 'Maintainer commit H2 must be preserved');
 
+    // Scheduled prepare observing non-empty remote head H2 must refuse overwrite; publisher must reject scheduled non-empty lease
+    const artifactSchedExistingK = path.join(dirK, 'art-sched-existing');
+    const prepSchedExisting = runBackportV9ToV8({
+      repoRoot: fxK.workDir,
+      configPath: fxK.cfgPath,
+      prepareOnly: true,
+      outputDir: artifactSchedExistingK,
+      skipRemoteFetch: false,
+      skipPush: true,
+      skipBuildChecks: true,
+      findOpenPr: () => null,
+      lookupPrState: () => ({ status: 'none', prNumber: null }),
+    });
+    assert.equal(prepSchedExisting.status, 'prepared-error');
+    const schedExistingPayload = JSON.parse(fs.readFileSync(path.join(artifactSchedExistingK, 'result.json'), 'utf8'));
+    assert.match(schedExistingPayload.fatalError, /Refusing to overwrite existing remote branch/);
+
+    const artifactSchedBadLeaseK = path.join(dirK, 'art-sched-bad-lease');
+    fs.mkdirSync(artifactSchedBadLeaseK, { recursive: true });
+    fs.copyFileSync(path.join(artifactExp1, 'candidate.patch'), path.join(artifactSchedBadLeaseK, 'candidate.patch'));
+    fs.writeFileSync(
+      path.join(artifactSchedBadLeaseK, 'result.json'),
+      `${JSON.stringify({ ...expJson1, pr: { ...expJson1.pr, explicitDispatch: false } }, null, 2)}\n`,
+    );
+    assert.throws(
+      () =>
+        publishPreparedBackport({
+          repoRoot: publishCloneK,
+          artifactDir: artifactSchedBadLeaseK,
+          configPath: fxK.cfgPath,
+          skipPush: true,
+          findOpenPr: () => null,
+        }),
+      /Scheduled artifact for .* cannot carry non-empty expectedRemoteHeadSha/,
+    );
+    assert.equal(runGit(['rev-parse', `origin/${branchK}`], { cwd: publishCloneK }).trim(), headH2);
+
     // Re-prepare against H2 and verify gh pr edit failure reporting & retry
     const artifactExp2 = path.join(dirK, 'art-exp-2');
     runBackportV9ToV8({
@@ -4839,6 +5337,10 @@ function selfTest() {
     assert.equal(baseInstallAttemptsL, 1, 'ensureBaseDependencies must not retry when cleanupConfirmed is false');
     assert.equal(unconfirmedDepResL.ok, false);
     assert.equal(unconfirmedDepResL.cleanupConfirmed, false);
+
+    assertStaleV8LockfilePrerequisite(tmpRoot);
+    assertRemoteLookupBudgetDeferral(tmpRoot);
+    assertArtifactPublishAndStateHardening(tmpRoot);
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
