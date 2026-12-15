@@ -275,6 +275,17 @@ try {
   assert.ok(!prepareText.includes('insteadOf'), 'prepare job must not persist credentials via git config insteadOf');
   assert.ok(!prepareText.includes('git config --global'), 'prepare job must not persist global git credentials');
 
+  const prepareUploadStep = prepareJob.steps.find((step) => step.id === 'upload');
+  assert.ok(prepareUploadStep, 'prepare job must define id: upload on artifact upload step');
+  assert.ok(
+    String(prepareUploadStep.if || '').includes('!cancelled()') && !String(prepareUploadStep.if || '').includes('always()'),
+    'prepare upload step must gate with !cancelled() without always()',
+  );
+  assert.ok(
+    String(prepareJob.outputs?.has_artifact || '').includes("steps.upload.outcome == 'success'"),
+    'prepare job output has_artifact must require steps.upload.outcome == success',
+  );
+
   const publishJob = backportWorkflow.jobs['backport-v9-to-v8-publish'];
   const publishCheckoutStep = publishJob.steps.find((step) => step.uses?.startsWith('actions/checkout@'));
   assert.equal(publishCheckoutStep?.with?.['persist-credentials'], false, 'publish checkout must set persist-credentials: false');
@@ -295,6 +306,11 @@ try {
   assert.ok(
     publishText.includes("needs.backport-v8.result == 'success' || needs.backport-v8.result == 'skipped'"),
     'publish job must run when backport-v8 is skipped (workflow_dispatch on v5/v6/v7 with v9_backport)',
+  );
+  assert.ok(
+    String(publishJob.if || '').includes("needs.backport-v9-to-v8-prepare.result == 'failure'") &&
+      String(publishJob.if || '').includes("needs.backport-v9-to-v8-prepare.outputs.has_artifact == 'true'"),
+    'publish job must allow prepared artifact publication even if prepare recovery failed',
   );
 
   for (const [jobName, job] of Object.entries(backportWorkflow.jobs)) {

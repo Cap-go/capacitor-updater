@@ -197,7 +197,7 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
-      has_artifact: ${{ steps.prepare.outputs.has_artifact }}
+      has_artifact: ${{ steps.prepare.outputs.has_artifact == 'true' && steps.upload.outcome == 'success' }}
     steps:
       - name: Setup Node.js
         uses: actions/setup-node@v7
@@ -243,14 +243,17 @@ jobs:
           BACKPORT_ARTIFACT_DIR: ${{ runner.temp }}/v9-backport-artifact
         run: |
           set -euo pipefail
-          node .github/scripts/backport-v9-to-v8.mjs --prepare-only --output-dir "$BACKPORT_ARTIFACT_DIR"
+          prepare_exit=0
+          node .github/scripts/backport-v9-to-v8.mjs --prepare-only --output-dir "$BACKPORT_ARTIFACT_DIR" || prepare_exit=$?
           if [ -f "$BACKPORT_ARTIFACT_DIR/result.json" ]; then
             echo 'has_artifact=true' >> "$GITHUB_OUTPUT"
           else
             echo 'has_artifact=false' >> "$GITHUB_OUTPUT"
           fi
+          exit "$prepare_exit"
       - name: Upload prepared backport artifact
-        if: steps.prepare.outputs.has_artifact == 'true'
+        id: upload
+        if: "!cancelled() && steps.prepare.outputs.has_artifact == 'true'"
         uses: actions/upload-artifact@v7
         with:
           name: v9-backport-prepared
@@ -264,7 +267,7 @@ jobs:
       !cancelled() &&
       needs.matrix.result == 'success' &&
       (needs.backport-v8.result == 'success' || needs.backport-v8.result == 'skipped') &&
-      needs.backport-v9-to-v8-prepare.result == 'success' &&
+      (needs.backport-v9-to-v8-prepare.result == 'success' || needs.backport-v9-to-v8-prepare.result == 'failure') &&
       needs.backport-v9-to-v8-prepare.outputs.has_artifact == 'true' &&
       inputs.dry_run != true &&
       inputs.dry_run != 'true'

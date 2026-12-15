@@ -1451,6 +1451,22 @@ export function tryResetBranchToBase(repoRoot, baseRef, depTracker = null, baseD
   if (!cleanRes.ok) {
     return { ok: false, error: formatCommandOutput(cleanRes, 500) };
   }
+  const untrackedRes = tryRunGit(['ls-files', '--others', '--exclude-standard', '--directory', '-z'], {
+    cwd: repoRoot,
+  });
+  if (!untrackedRes.ok) {
+    return {
+      ok: false,
+      error: `Failed to inspect untracked entries after git clean -fd: ${formatCommandOutput(untrackedRes, 500)}`,
+    };
+  }
+  const remainingUntracked = untrackedRes.stdout.split('\0').filter(Boolean);
+  if (remainingUntracked.length > 0) {
+    return {
+      ok: false,
+      error: `git clean -fd left untracked entries in checkout (${remainingUntracked.slice(0, 5).join(', ')}); refusing to reuse checkout without force-deleting nested repositories`,
+    };
+  }
   if (depTracker && depTracker.installedKey !== null && depTracker.installedKey !== baseDepsKey) {
     try {
       fs.rmSync(path.join(repoRoot, 'node_modules'), { recursive: true, force: true });
@@ -2899,6 +2915,9 @@ export function runBackportV9ToV8(options = {}) {
         : { status: 'none', prNumber: null });
 
   const validateFinalStagedDiff = options.validateStagedDiff || validateStagedDiff;
+  const capturePreparedPatch =
+    options.capturePreparedPatch ||
+    (({ repoRoot: dir, baseRef: ref }) => runGit(['diff', '--cached', '--binary', ref], { cwd: dir }));
 
   if (!isSafeRef(sourceBranch) || !isSafeRef(targetBranch) || !isSafeRef(stateBranch)) {
     throw new Error(`Unsafe branch name: source=${sourceBranch} target=${targetBranch} state=${stateBranch}`);
@@ -3044,6 +3063,7 @@ export function runBackportV9ToV8(options = {}) {
   let preparedPatchText = '';
   let preparedIssue = null;
   let preparedFatalError = null;
+  let preparedRecoveryError = null;
   const createdPrs = [];
   const skipped = [];
   const deferred = [];
@@ -3681,17 +3701,29 @@ export function runBackportV9ToV8(options = {}) {
 
     if (prepareOnly) {
       stageAllSafely(repoRoot, { baseRef, preExistingIgnored, startingHeadState });
-      const finalStageCheck = validateFinalStagedDiff({
-        repoRoot,
-        baseRef,
-        protectedPaths,
-        allowRootLockfile: candidateDepsChanged,
-      });
-      if (!finalStageCheck.ok) {
+      let stageFailure = null;
+      let stageFailurePrefix = 'Final staged diff validation failed';
+      try {
+        const finalStageCheck = validateFinalStagedDiff({
+          repoRoot,
+          baseRef,
+          protectedPaths,
+          allowRootLockfile: candidateDepsChanged,
+        });
+        if (!finalStageCheck.ok) {
+          stageFailure = finalStageCheck.error;
+        } else {
+          stageFailurePrefix = 'Prepared patch capture failed';
+          preparedPatchText = capturePreparedPatch({ repoRoot, baseRef });
+        }
+      } catch (stageOrCaptureErr) {
+        stageFailure = stageOrCaptureErr instanceof Error ? stageOrCaptureErr.message : String(stageOrCaptureErr);
+      }
+      if (stageFailure !== null) {
         const resetRes = tryResetBranchToBase(repoRoot, baseRef, depTracker, baseDepsKey);
         const restoreRes = resetRes.ok ? restoreStartingHead(repoRoot, startingHeadState) : null;
-        let errMsg = `Final staged diff validation failed for ${sha.slice(0, 8)}: ${finalStageCheck.error}`;
-        let body = `Final staged diff validation failed for \`${sha}\` (${subject}) onto \`${targetBranch}\`:\n\`\`\`\n${finalStageCheck.error}\n\`\`\``;
+        let errMsg = `${stageFailurePrefix} for ${sha.slice(0, 8)}: ${stageFailure}`;
+        let body = `${stageFailurePrefix} for \`${sha}\` (${subject}) onto \`${targetBranch}\`:\n\`\`\`\n${stageFailure}\n\`\`\``;
         ({ errMsg, body } = appendPrepareOnlyRecoveryDetails({
           errMsg,
           body,
@@ -3700,6 +3732,14 @@ export function runBackportV9ToV8(options = {}) {
           baseRef,
           startingHeadState,
         }));
+        if (!resetRes.ok || !restoreRes.ok) {
+          const targetLabel = startingHeadState?.branch || startingHeadState?.sha?.slice(0, 8) || 'HEAD';
+          const rawRecovery = !resetRes.ok
+            ? `Checkout recovery stopped after ${stageFailurePrefix.toLowerCase()} for ${sha.slice(0, 8)}: reset to ${baseRef} failed; checkout was not restored to ${targetLabel}: ${resetRes.error}`
+            : `Checkout recovery reset ${baseRef} after ${stageFailurePrefix.toLowerCase()} for ${sha.slice(0, 8)}, but failed to restore starting checkout ${targetLabel}: ${restoreRes.error}`;
+          preparedRecoveryError = redactSecrets(rawRecovery, secretsToRedact);
+          console.error(preparedRecoveryError);
+        }
         handleCandidateError({
           sha,
           title: `⚠️ v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
@@ -3709,7 +3749,6 @@ export function runBackportV9ToV8(options = {}) {
         });
         break;
       }
-      preparedPatchText = runGit(['diff', '--cached', '--binary', baseRef], { cwd: repoRoot });
       preparedPr = {
         sha,
         subject,
@@ -3733,8 +3772,8 @@ export function runBackportV9ToV8(options = {}) {
         const rawErr = !resetRes.ok
           ? `Prepared backport artifact for ${sha.slice(0, 8)}, but reset to ${baseRef} failed and checkout was not restored to ${targetLabel}: ${resetRes.error}`
           : `Prepared backport artifact for ${sha.slice(0, 8)}, but failed to restore starting checkout ${targetLabel}: ${restoreRes.error}`;
-        preparedFatalError = redactSecrets(rawErr, secretsToRedact);
-        console.error(preparedFatalError);
+        preparedRecoveryError = redactSecrets(rawErr, secretsToRedact);
+        console.error(preparedRecoveryError);
       }
       break;
     }
@@ -3776,7 +3815,7 @@ export function runBackportV9ToV8(options = {}) {
   }
 
   if (prepareOnly) {
-    if (!dryRun && (stateChanged || preparedPr || preparedIssue || preparedFatalError)) {
+    if (!dryRun && (stateChanged || preparedPr || preparedIssue || preparedFatalError || preparedRecoveryError)) {
       const deltaEntries = {};
       const baseDeltaEntries = {};
       for (const changedSha of changedEntryShas) {
@@ -3806,6 +3845,7 @@ export function runBackportV9ToV8(options = {}) {
         patchFile: preparedPr ? 'candidate.patch' : null,
         issue: preparedIssue,
         fatalError: preparedFatalError,
+        ...(preparedRecoveryError ? { recoveryError: preparedRecoveryError } : {}),
       };
       const artifactPaths = writePreparedArtifact({
         outputDir,
@@ -3817,6 +3857,8 @@ export function runBackportV9ToV8(options = {}) {
     let status = 'nothing-new';
     if (preparedFatalError) {
       status = 'prepared-error';
+    } else if (preparedPr && preparedRecoveryError) {
+      status = 'prepared-pr-recovery-failed';
     } else if (preparedPr) {
       status = 'prepared-pr';
     } else if (openPrFound) {
@@ -3834,11 +3876,12 @@ export function runBackportV9ToV8(options = {}) {
       status,
       ...(openPrFound ? { prNumber: openPrFound } : {}),
       ...(preparedFatalError ? { fatalError: preparedFatalError } : {}),
+      ...(preparedRecoveryError ? { recoveryError: preparedRecoveryError } : {}),
       createdPrs,
       skipped,
       deferred,
       dryRunNeedsCodex,
-      hasArtifact: !dryRun && Boolean(stateChanged || preparedPr || preparedIssue || preparedFatalError),
+      hasArtifact: !dryRun && Boolean(stateChanged || preparedPr || preparedIssue || preparedFatalError || preparedRecoveryError),
     };
   }
 
@@ -6143,14 +6186,22 @@ function assertQueueFetchAndSafetyGuards(tmpRoot) {
         return validateStagedDiff(args);
       },
     });
-    assert.equal(prepRestorePrRes.status, 'prepared-error');
+    assert.equal(prepRestorePrRes.status, 'prepared-pr-recovery-failed');
     assert.equal(prepRestorePrRes.hasArtifact, true);
-    assert.match(prepRestorePrRes.fatalError || '', /Prepared backport artifact for .*failed to restore starting checkout main:/);
+    assert.equal(prepRestorePrRes.fatalError, undefined);
+    assert.match(
+      prepRestorePrRes.recoveryError || '',
+      /Prepared backport artifact for .*failed to restore starting checkout main:/,
+    );
     const prPayload = JSON.parse(fs.readFileSync(path.join(artRestorePr, 'result.json'), 'utf8'));
     assert.equal(prPayload.pr?.sha, candPrepRestoreSha);
     assert.equal(prPayload.patchFile, 'candidate.patch');
     assert.equal(prPayload.issue, null);
-    assert.match(prPayload.fatalError || '', /Prepared backport artifact for .*failed to restore starting checkout main:/);
+    assert.equal(prPayload.fatalError, null);
+    assert.match(
+      prPayload.recoveryError || '',
+      /Prepared backport artifact for .*failed to restore starting checkout main:/,
+    );
     const prPatchText = fs.readFileSync(path.join(artRestorePr, 'candidate.patch'), 'utf8');
     assert.match(prPatchText, /src\/prep-restore\.ts/);
     assert.equal(runGit(['status', '--porcelain'], { cwd: fxPrepRestore.workDir }).trim(), '');
@@ -6164,35 +6215,29 @@ function assertQueueFetchAndSafetyGuards(tmpRoot) {
     scrubPrepRestoreWorkDir();
   }
 
-  // Publish on the preserved artifact must surface fatalError even if open-pr-exists or after committing the unaffected branch
-  assert.throws(
-    () =>
-      publishPreparedBackport({
-        repoRoot: fxPrepRestore.workDir,
-        artifactDir: artRestorePr,
-        configPath: fxPrepRestore.cfgPath,
-        skipRemoteFetch: true,
-        skipPush: true,
-        findOpenPr: () => ({ number: 999, headRefName: 'backport/v9-to-v8-other' }),
-      }),
-    /Prepared backport artifact for .*failed to restore starting checkout main:/,
-  );
+  // Publish on the preserved artifact must succeed independently of preparation checkout recovery, while fatalError still blocks
+  const openPrPublishRes = publishPreparedBackport({
+    repoRoot: fxPrepRestore.workDir,
+    artifactDir: artRestorePr,
+    configPath: fxPrepRestore.cfgPath,
+    skipRemoteFetch: true,
+    skipPush: true,
+    findOpenPr: () => ({ number: 999, headRefName: 'backport/v9-to-v8-other' }),
+  });
+  assert.deepEqual(openPrPublishRes, { status: 'open-pr-exists', prNumber: '999', createdPrs: [] });
   assert.equal(
     tryRunGit(['rev-parse', '--verify', candPrepRestoreBranch], { cwd: fxPrepRestore.workDir }).ok,
     false,
-    'open-pr-exists early error must not create the backport branch before throwing',
+    'open-pr-exists early return must not create the backport branch',
   );
-  assert.throws(
-    () =>
-      publishPreparedBackport({
-        repoRoot: fxPrepRestore.workDir,
-        artifactDir: artRestorePr,
-        configPath: fxPrepRestore.cfgPath,
-        skipRemoteFetch: true,
-        skipPush: true,
-      }),
-    /Prepared backport artifact for .*failed to restore starting checkout main:/,
-  );
+  const createdPublishRes = publishPreparedBackport({
+    repoRoot: fxPrepRestore.workDir,
+    artifactDir: artRestorePr,
+    configPath: fxPrepRestore.cfgPath,
+    skipRemoteFetch: true,
+    skipPush: true,
+  });
+  assert.equal(createdPublishRes.status, 'created-pr');
   assert.equal(tryRunGit(['rev-parse', '--verify', candPrepRestoreBranch], { cwd: fxPrepRestore.workDir }).ok, true);
   assert.match(
     runGit(['show', `${candPrepRestoreBranch}:src/prep-restore.ts`], { cwd: fxPrepRestore.workDir }),
@@ -6201,6 +6246,29 @@ function assertQueueFetchAndSafetyGuards(tmpRoot) {
   scrubPrepRestoreWorkDir();
   runGit(['branch', '-D', candPrepRestoreBranch], { cwd: fxPrepRestore.workDir });
   scrubPrepRestoreWorkDir();
+
+  const artFatalOpenPr = path.join(dirPrepRestore, 'art-fatal-open-pr');
+  fs.cpSync(artRestorePr, artFatalOpenPr, { recursive: true });
+  const fatalOpenPrPayload = JSON.parse(fs.readFileSync(path.join(artFatalOpenPr, 'result.json'), 'utf8'));
+  fatalOpenPrPayload.fatalError = 'Simulated publish-blocking fatal error';
+  fs.writeFileSync(path.join(artFatalOpenPr, 'result.json'), `${JSON.stringify(fatalOpenPrPayload, null, 2)}\n`);
+  assert.throws(
+    () =>
+      publishPreparedBackport({
+        repoRoot: fxPrepRestore.workDir,
+        artifactDir: artFatalOpenPr,
+        configPath: fxPrepRestore.cfgPath,
+        skipRemoteFetch: true,
+        skipPush: true,
+        findOpenPr: () => ({ number: 999, headRefName: 'backport/v9-to-v8-other' }),
+      }),
+    /Simulated publish-blocking fatal error/,
+  );
+  assert.equal(
+    tryRunGit(['rev-parse', '--verify', candPrepRestoreBranch], { cwd: fxPrepRestore.workDir }).ok,
+    false,
+    'open-pr-exists fatalError throw must not create the backport branch before throwing',
+  );
 
   // Subtest B: validation-failure path fails restoreStartingHead and reports both original error and checkout failure
   const competingWtVal = path.join(dirPrepRestore, 'competing-wt-val');
@@ -6250,10 +6318,18 @@ function assertQueueFetchAndSafetyGuards(tmpRoot) {
     });
     assert.equal(prepResetValRes.status, 'prepared-error');
     assert.equal(prepResetValRes.hasArtifact, true);
+    assert.match(
+      prepResetValRes.recoveryError || '',
+      /reset to .* failed; checkout was not restored to main:/,
+    );
     const resetValPayload = JSON.parse(fs.readFileSync(path.join(artResetValFail, 'result.json'), 'utf8'));
     assert.equal(resetValPayload.pr, null);
     assert.equal(fs.existsSync(path.join(artResetValFail, 'candidate.patch')), false);
     assert.equal(fs.existsSync(heldLockResetVal), true);
+    assert.match(
+      resetValPayload.recoveryError || '',
+      /reset to .* failed; checkout was not restored to main:/,
+    );
     assert.match(resetValPayload.fatalError || '', /Simulated final staged diff rejection/);
     assert.match(
       resetValPayload.fatalError || '',
@@ -6269,7 +6345,7 @@ function assertQueueFetchAndSafetyGuards(tmpRoot) {
     scrubPrepRestoreWorkDir();
   }
 
-  // Subtest D: prepared-PR path must preserve artifact when post-prepare reset fails (index.lock)
+  // Subtest D: prepared-PR path must preserve artifact and report recoveryError separately when post-prepare reset fails (index.lock)
   const heldLockResetPr = path.join(fxPrepRestore.workDir, '.git', 'index.lock');
   const artResetPrFail = path.join(dirPrepRestore, 'art-reset-pr-fail');
   try {
@@ -6288,20 +6364,97 @@ function assertQueueFetchAndSafetyGuards(tmpRoot) {
         return check;
       },
     });
-    assert.equal(prepResetPrRes.status, 'prepared-error');
+    assert.equal(prepResetPrRes.status, 'prepared-pr-recovery-failed');
     assert.equal(prepResetPrRes.hasArtifact, true);
+    assert.equal(prepResetPrRes.fatalError, undefined);
     const resetPrPayload = JSON.parse(fs.readFileSync(path.join(artResetPrFail, 'result.json'), 'utf8'));
     assert.equal(resetPrPayload.pr?.sha, candPrepRestoreSha);
     assert.equal(resetPrPayload.patchFile, 'candidate.patch');
     assert.equal(resetPrPayload.issue, null);
+    assert.equal(resetPrPayload.fatalError, null);
     assert.equal(fs.existsSync(heldLockResetPr), true);
     assert.match(
-      resetPrPayload.fatalError || '',
+      resetPrPayload.recoveryError || '',
       /Prepared backport artifact for .*reset to .* failed and checkout was not restored to main:/,
     );
     assert.match(fs.readFileSync(path.join(artResetPrFail, 'candidate.patch'), 'utf8'), /src\/prep-restore\.ts/);
   } finally {
     fs.rmSync(heldLockResetPr, { force: true });
+    scrubPrepRestoreWorkDir();
+  }
+
+  // Subtest E1: thrown capturePreparedPatch must reset and restore starting checkout while preserving the error
+  const artCaptureThrow = path.join(dirPrepRestore, 'art-capture-throw');
+  const captureThrowRes = runBackportV9ToV8({
+    repoRoot: fxPrepRestore.workDir,
+    configPath: fxPrepRestore.cfgPath,
+    prepareOnly: true,
+    outputDir: artCaptureThrow,
+    skipPush: true,
+    skipBuildChecks: true,
+    capturePreparedPatch: () => {
+      throw new Error('git diff --binary ENOBUFS');
+    },
+  });
+  assert.equal(captureThrowRes.status, 'prepared-error');
+  assert.equal(captureThrowRes.hasArtifact, true);
+  assert.equal(captureThrowRes.recoveryError, undefined);
+  const captureThrowPayload = JSON.parse(fs.readFileSync(path.join(artCaptureThrow, 'result.json'), 'utf8'));
+  assert.equal(captureThrowPayload.pr, null);
+  assert.equal(fs.existsSync(path.join(artCaptureThrow, 'candidate.patch')), false);
+  assert.match(captureThrowPayload.fatalError || '', /Prepared patch capture failed.*git diff --binary ENOBUFS/);
+  assert.equal(captureThrowPayload.recoveryError, undefined);
+  assert.equal(runGit(['symbolic-ref', '--short', 'HEAD'], { cwd: fxPrepRestore.workDir }).trim(), 'main');
+  assert.equal(runGit(['status', '--porcelain'], { cwd: fxPrepRestore.workDir }).trim(), '');
+
+  // Subtest E2: thrown validateStagedDiff with held index.lock must preserve original error and report recovery stopped
+  const artValThrowLock = path.join(dirPrepRestore, 'art-val-throw-lock');
+  const heldLockValThrow = path.join(fxPrepRestore.workDir, '.git', 'index.lock');
+  try {
+    const valThrowRes = runBackportV9ToV8({
+      repoRoot: fxPrepRestore.workDir,
+      configPath: fxPrepRestore.cfgPath,
+      prepareOnly: true,
+      outputDir: artValThrowLock,
+      skipPush: true,
+      skipBuildChecks: true,
+      validateStagedDiff: () => {
+        fs.writeFileSync(heldLockValThrow, 'held during thrown validator\n');
+        throw new Error('Validator crashed unexpectedly');
+      },
+    });
+    assert.equal(valThrowRes.status, 'prepared-error');
+    assert.equal(valThrowRes.hasArtifact, true);
+    assert.match(valThrowRes.recoveryError || '', /reset to .* failed; checkout was not restored to main:/);
+    const valThrowPayload = JSON.parse(fs.readFileSync(path.join(artValThrowLock, 'result.json'), 'utf8'));
+    assert.match(valThrowPayload.fatalError || '', /Validator crashed unexpectedly/);
+    assert.match(valThrowPayload.fatalError || '', /recovery stopped: reset to .* failed; checkout was not restored to main:/);
+    assert.match(valThrowPayload.recoveryError || '', /reset to .* failed; checkout was not restored to main:/);
+    assert.equal(fs.existsSync(heldLockValThrow), true);
+  } finally {
+    fs.rmSync(heldLockValThrow, { force: true });
+    scrubPrepRestoreWorkDir();
+  }
+
+  // Subtest F: tryResetBranchToBase must clean ordinary untracked dirs but refuse checkout reuse when a nested Git repo remains
+  const ordUntrackedFile = path.join(fxPrepRestore.workDir, 'tmp-gen', 'out.txt');
+  fs.mkdirSync(path.dirname(ordUntrackedFile), { recursive: true });
+  fs.writeFileSync(ordUntrackedFile, 'temp build output\n');
+  const ordCleanRes = tryResetBranchToBase(fxPrepRestore.workDir, 'HEAD');
+  assert.equal(ordCleanRes.ok, true);
+  assert.equal(fs.existsSync(path.join(fxPrepRestore.workDir, 'tmp-gen')), false);
+
+  const nestedRepoDir = path.join(fxPrepRestore.workDir, 'nested-build-repo');
+  try {
+    fs.mkdirSync(nestedRepoDir, { recursive: true });
+    runGit(['init'], { cwd: nestedRepoDir });
+    const nestedResetRes = tryResetBranchToBase(fxPrepRestore.workDir, 'HEAD');
+    assert.equal(nestedResetRes.ok, false);
+    assert.match(nestedResetRes.error || '', /nested-build-repo\//);
+    assert.match(nestedResetRes.error || '', /refusing to reuse checkout/);
+    assert.equal(fs.existsSync(path.join(nestedRepoDir, '.git')), true);
+  } finally {
+    fs.rmSync(nestedRepoDir, { recursive: true, force: true });
     scrubPrepRestoreWorkDir();
   }
 
@@ -6592,6 +6745,43 @@ function selfTest() {
   assert.throws(() => parseCliArgs(['extra-arg']), /Unknown CLI argument: extra-arg/);
   assert.throws(() => parseCliArgs(['--self-test', '--prepare-only']), /--self-test cannot be combined/);
   assert.throws(() => parseCliArgs(['--publish-artifact', 'artifact-dir-a', '--self-test']), /--publish-artifact cannot be combined/);
+  assert.equal(resolvePrepareCliExitCode({ prepareOnly: true }, { status: 'prepared-pr', hasArtifact: true }), 0);
+  assert.equal(
+    resolvePrepareCliExitCode(
+      { prepareOnly: true },
+      { status: 'prepared-pr-recovery-failed', hasArtifact: true, recoveryError: 'failed' },
+    ),
+    1,
+  );
+  assert.equal(
+    resolvePrepareCliExitCode(
+      { prepareOnly: true },
+      { status: 'prepared-pr-recovery-failed', hasArtifact: false, recoveryError: 'failed' },
+    ),
+    1,
+  );
+  assert.equal(
+    resolvePrepareCliExitCode({ prepareOnly: true }, { status: 'prepared-error', hasArtifact: true, fatalError: 'fatal' }),
+    0,
+  );
+  assert.equal(
+    resolvePrepareCliExitCode({ prepareOnly: true }, { status: 'prepared-error', hasArtifact: false, fatalError: 'fatal' }),
+    1,
+  );
+  assert.equal(
+    resolvePrepareCliExitCode(
+      { prepareOnly: true },
+      { status: 'prepared-error', hasArtifact: true, fatalError: 'fatal', recoveryError: 'rec' },
+    ),
+    1,
+  );
+  assert.equal(
+    resolvePrepareCliExitCode(
+      { prepareOnly: false },
+      { status: 'prepared-error', hasArtifact: true, fatalError: 'fatal', recoveryError: 'rec' },
+    ),
+    0,
+  );
   const selfScriptPath = fileURLToPath(import.meta.url);
   for (const [badArgs, pattern] of [
     [['--publish-artifact'], /--publish-artifact requires a directory path/],
@@ -8210,6 +8400,19 @@ function isEntrypoint(metaUrl, argv1) {
     : metaUrl === candidateUrl;
 }
 
+export function resolvePrepareCliExitCode(parsedArgs, result) {
+  if (!parsedArgs?.prepareOnly) {
+    return 0;
+  }
+  if (result?.recoveryError) {
+    return 1;
+  }
+  if (result?.fatalError && !result?.hasArtifact) {
+    return 1;
+  }
+  return 0;
+}
+
 const isDirectRun = isEntrypoint(import.meta.url, process.argv[1]);
 if (isDirectRun) {
   const parsedArgs = parseCliArgs(process.argv.slice(2));
@@ -8221,5 +8424,9 @@ if (isDirectRun) {
     selfTest();
     process.exit(0);
   }
-  runBackportV9ToV8({ prepareOnly: parsedArgs.prepareOnly, outputDir: parsedArgs.outputDir });
+  const runRes = runBackportV9ToV8({ prepareOnly: parsedArgs.prepareOnly, outputDir: parsedArgs.outputDir });
+  const exitCode = resolvePrepareCliExitCode(parsedArgs, runRes);
+  if (exitCode !== 0) {
+    process.exitCode = exitCode;
+  }
 }
