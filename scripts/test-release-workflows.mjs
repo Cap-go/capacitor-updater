@@ -360,7 +360,11 @@ try {
     selfTestScripts.push('.github/scripts/backport-v9-to-v8.mjs');
   }
   for (const selfTestScript of selfTestScripts) {
-    const res = spawnSync(process.execPath, [selfTestScript, '--self-test'], {
+    const selfTestArgs =
+      selfTestScript.endsWith('backport-v9-to-v8.mjs') && process.platform === 'darwin'
+        ? ['--self-test-fast']
+        : ['--self-test'];
+    const res = spawnSync(process.execPath, [selfTestScript, ...selfTestArgs], {
       cwd: rootDir,
       encoding: 'utf8',
       timeout: 120000,

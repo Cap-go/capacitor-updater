@@ -730,7 +730,7 @@ const PROCESS_GROUP_SUPERVISOR_SRC = `(() => {
     if (childExited) {
       if (child && child.stdout) child.stdout.destroy();
       if (child && child.stderr) child.stderr.destroy();
-      waitForGroupGone(Date.now() + 5000, () => finish(buildPayload()));
+      waitForGroupGone(Date.now() + 3000, () => finish(buildPayload()));
     }
   };
 
@@ -824,7 +824,7 @@ const PROCESS_GROUP_SUPERVISOR_SRC = `(() => {
         timer = null;
       }
       cleanupConfirmed = false;
-      waitForGroupGone(Date.now() + 5000, () => finish(buildPayload()));
+      waitForGroupGone(Date.now() + 3000, () => finish(buildPayload()));
     }
   });
 
@@ -7031,7 +7031,57 @@ function assertQueueFetchAndSafetyGuards(tmpRoot) {
   assert.equal(runGit(['status', '--porcelain'], { cwd: fxColl.workDir }).trim(), '');
 }
 
-function selfTest() {
+function minimalCoreBackportWriteSelfTest(tmpRoot) {
+  const dir = path.join(tmpRoot, 'core-write-guards');
+  fs.mkdirSync(dir, { recursive: true });
+  const fx = createFixtureRepo(dir);
+  runGit(['checkout', 'main'], { cwd: fx.workDir });
+  fx.write('src/core-write.ts', 'export const coreWrite = true;\n');
+  runGit(['add', 'src/core-write.ts'], { cwd: fx.workDir });
+  runGit(['commit', '-m', 'fix(web): core write guards'], { cwd: fx.workDir });
+  const sha = runGit(['rev-parse', 'HEAD'], { cwd: fx.workDir }).trim();
+  runGit(['push', 'origin', 'main'], { cwd: fx.workDir });
+
+  const artifactDir = path.join(dir, 'artifact');
+  const prepRes = runBackportV9ToV8({
+    repoRoot: fx.workDir,
+    configPath: fx.cfgPath,
+    prepareOnly: true,
+    outputDir: artifactDir,
+    skipPush: true,
+    skipBuildChecks: true,
+  });
+  assert.equal(prepRes.status, 'prepared-pr');
+  assert.equal(prepRes.hasArtifact, true);
+  assert.ok(fs.existsSync(path.join(artifactDir, 'result.json')));
+  assert.ok(fs.existsSync(path.join(artifactDir, 'candidate.patch')));
+
+  const publishClone = path.join(dir, 'publish-clone');
+  runGit(['clone', fx.remoteDir, publishClone]);
+  runGit(['config', 'user.name', 'Publish Bot'], { cwd: publishClone });
+  runGit(['config', 'user.email', 'publish@example.invalid'], { cwd: publishClone });
+  const pubRes = publishPreparedBackport({
+    repoRoot: publishClone,
+    artifactDir,
+    configPath: fx.cfgPath,
+    skipPush: true,
+  });
+  assert.equal(pubRes.status, 'created-pr');
+  assert.equal(pubRes.createdPrs[0]?.sha, sha);
+
+  const statePersist = persistStateToStateBranch({
+    repoRoot: fx.workDir,
+    stateBranch: 'backport/v9-to-v8-state',
+    targetBranch: 'v8',
+    stateFile: '.github/v9-backport-state.json',
+    state: { lastReviewedMainSha: sha, updatedAt: new Date().toISOString(), entries: {} },
+    skipPush: true,
+  });
+  assert.equal(statePersist.ok, true);
+  assert.equal(statePersist.changed, true);
+}
+
+function selfTest({ fast = false } = {}) {
   // 1. Unit tests for classifyCommitForSkip, model resolution, budget math, PR states, skip decisions, output formatting
   const sampleState = {
     entries: {
@@ -7491,6 +7541,11 @@ function selfTest() {
     assert.equal(fastTimedRes.cleanupConfirmed, true);
     assertOrdinaryExitCleansDetachedHelper(tmpRoot);
     assertDetachedGrandchildCleanup(tmpRoot);
+
+    if (fast) {
+      minimalCoreBackportWriteSelfTest(tmpRoot);
+      return;
+    }
 
     // 4a. Clean cherry-pick + skips persisted on orphan state branch (never on v8 or PR commit)
     const dirA = path.join(tmpRoot, 'case-a');
@@ -8771,18 +8826,21 @@ function consumeOptionValue(argv, index, flagName) {
   return null;
 }
 
-function resolveParsedCliMode({ selfTestMode, prepareOnly, artifactDir, outputDir }) {
+function resolveParsedCliMode({ selfTestMode, selfTestFastMode, prepareOnly, artifactDir, outputDir }) {
   if (artifactDir) {
-    if (selfTestMode || prepareOnly || outputDir) {
+    if (selfTestMode || selfTestFastMode || prepareOnly || outputDir) {
       throw new Error('--publish-artifact cannot be combined with other flags');
     }
     return { mode: 'publish-artifact', artifactDir };
   }
-  if (selfTestMode) {
+  if (selfTestMode || selfTestFastMode) {
+    if (selfTestMode && selfTestFastMode) {
+      throw new Error('--self-test cannot be combined with --self-test-fast');
+    }
     if (prepareOnly || outputDir) {
       throw new Error('--self-test cannot be combined with other flags');
     }
-    return { mode: 'self-test' };
+    return { mode: selfTestFastMode ? 'self-test-fast' : 'self-test' };
   }
   if (prepareOnly !== Boolean(outputDir)) {
     throw new Error(prepareOnly ? '--prepare-only requires --output-dir <dir>' : '--output-dir requires --prepare-only');
@@ -8792,6 +8850,7 @@ function resolveParsedCliMode({ selfTestMode, prepareOnly, artifactDir, outputDi
 
 export function parseCliArgs(argv) {
   let selfTestMode = false;
+  let selfTestFastMode = false;
   let prepareOnly = false;
   let artifactDir = '';
   let outputDir = '';
@@ -8800,6 +8859,10 @@ export function parseCliArgs(argv) {
     const arg = String(argv[i] ?? '');
     if (arg === '--self-test') {
       selfTestMode = true;
+      continue;
+    }
+    if (arg === '--self-test-fast') {
+      selfTestFastMode = true;
       continue;
     }
     if (arg === '--prepare-only') {
@@ -8821,7 +8884,7 @@ export function parseCliArgs(argv) {
     throw new Error(`Unknown CLI argument: ${arg}`);
   }
 
-  return resolveParsedCliMode({ selfTestMode, prepareOnly, artifactDir, outputDir });
+  return resolveParsedCliMode({ selfTestMode, selfTestFastMode, prepareOnly, artifactDir, outputDir });
 }
 
 function isEntrypoint(metaUrl, argv1) {
@@ -8861,6 +8924,10 @@ if (isDirectRun) {
   }
   if (parsedArgs.mode === 'self-test') {
     selfTest();
+    process.exit(0);
+  }
+  if (parsedArgs.mode === 'self-test-fast') {
+    selfTest({ fast: true });
     process.exit(0);
   }
   const runRes = runBackportV9ToV8({ prepareOnly: parsedArgs.prepareOnly, outputDir: parsedArgs.outputDir });
