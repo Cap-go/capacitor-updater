@@ -1527,6 +1527,49 @@ function findExposedIgnoredFiles(repoRoot, preExistingIgnored) {
   );
 }
 
+function doesPathCollideWithIgnored(relPath, preExistingIgnored) {
+  if (!relPath || !preExistingIgnored || preExistingIgnored.size === 0) {
+    return false;
+  }
+  const clean = relPath.replace(/\/+$/, '');
+  const asDir = `${clean}/`;
+  if (preExistingIgnored.files.has(clean)) {
+    return true;
+  }
+  if (preExistingIgnored.dirs.some((dir) => dir === asDir || clean.startsWith(dir) || dir.startsWith(asDir))) {
+    return true;
+  }
+  for (const file of preExistingIgnored.files) {
+    if (file.startsWith(asDir) || clean.startsWith(`${file}/`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function findCandidateIgnoredCollisions(repoRoot, sha, preExistingIgnored) {
+  if (!preExistingIgnored || preExistingIgnored.size === 0) {
+    return [];
+  }
+  const changed = runGit(['diff-tree', '--no-commit-id', '--name-only', '-r', '--root', '-z', sha], { cwd: repoRoot })
+    .split('\0')
+    .filter(Boolean);
+  return changed.filter((relPath) => doesPathCollideWithIgnored(relPath, preExistingIgnored));
+}
+
+function restoreStartingHead(repoRoot, startingHeadState) {
+  if (!startingHeadState?.sha) {
+    return;
+  }
+  if (startingHeadState.branch) {
+    tryRunGit(['checkout', '--no-overwrite-ignore', '-B', startingHeadState.branch, startingHeadState.sha], {
+      cwd: repoRoot,
+    });
+  } else {
+    tryRunGit(['checkout', '--no-overwrite-ignore', '--detach', startingHeadState.sha], { cwd: repoRoot });
+  }
+}
+
 export function assertCleanTrackedCheckout(
   repoRoot,
   { rejectUntracked = false, allowedUntrackedDirs = [], allowedUntrackedFiles = [], protectedPaths = [] } = {},
@@ -1987,7 +2030,7 @@ function verifyCandidateBuildAndWiring({
   depTracker,
   nowFn = Date.now,
   preExistingIgnored = { files: new Set(), dirs: [], size: 0 },
-  startingHeadRef = '',
+  startingHeadState = null,
 }) {
   restoreProtectedPaths(repoRoot, baseRef, protectedPaths);
   const dirtyCheck = runGit(['status', '--porcelain'], { cwd: repoRoot }).trim();
@@ -1999,9 +2042,7 @@ function verifyCandidateBuildAndWiring({
   if (exposedIgnored.length > 0) {
     tryRunGit(['cherry-pick', '--abort'], { cwd: repoRoot });
     tryRunGit(['reset', '--hard', baseRef], { cwd: repoRoot });
-    if (startingHeadRef) {
-      tryRunGit(['checkout', '--no-overwrite-ignore', startingHeadRef], { cwd: repoRoot });
-    }
+    restoreStartingHead(repoRoot, startingHeadState);
     throw new Error(
       `Candidate changes exposed previously ignored local files as untracked (${exposedIgnored.slice(0, 5).join(', ')}); run in a clean checkout instead.`,
     );
@@ -2440,7 +2481,7 @@ export function rollbackStagedPublish(repoRoot, baseRef, primaryErr) {
   throw primaryErr instanceof Error ? primaryErr : new Error(String(primaryErr));
 }
 
-function commitPushAndOpenPr({
+export function commitPushAndOpenPr({
   repoRoot,
   baseRef,
   targetBranch,
@@ -2463,35 +2504,28 @@ function commitPushAndOpenPr({
   depTracker,
   baseDepsKey,
   expectedRemoteHeadSha,
+  validateDiff = validateStagedDiff,
 }) {
-  if (stageAll) {
-    runGit(['add', '-A'], { cwd: repoRoot });
-  }
-  const finalStageCheck = validateStagedDiff({
-    repoRoot,
-    baseRef,
-    protectedPaths,
-    allowRootLockfile,
-  });
-  if (!finalStageCheck.ok) {
+  try {
     if (stageAll) {
-      resetBranchToBase(repoRoot, baseRef, depTracker, baseDepsKey);
-      throw new Error(`Final staged diff validation failed for ${sha.slice(0, 8)}: ${finalStageCheck.error}`);
+      runGit(['add', '-A'], { cwd: repoRoot });
     }
-    rollbackStagedPublish(
+    const finalStageCheck = validateDiff({
       repoRoot,
       baseRef,
-      new Error(`Final staged diff validation failed for ${sha.slice(0, 8)}: ${finalStageCheck.error}`),
-    );
-  }
-
-  try {
-    runGit(['commit', '-m', commitMsg], { cwd: repoRoot });
-  } catch (commitErr) {
-    if (!stageAll) {
-      rollbackStagedPublish(repoRoot, baseRef, commitErr);
+      protectedPaths,
+      allowRootLockfile,
+    });
+    if (!finalStageCheck.ok) {
+      throw new Error(`Final staged diff validation failed for ${sha.slice(0, 8)}: ${finalStageCheck.error}`);
     }
-    throw commitErr;
+    runGit(['commit', '-m', commitMsg], { cwd: repoRoot });
+  } catch (preCommitErr) {
+    if (stageAll) {
+      resetBranchToBase(repoRoot, baseRef, depTracker, baseDepsKey);
+      throw preCommitErr;
+    }
+    rollbackStagedPublish(repoRoot, baseRef, preCommitErr);
   }
 
   if (dryRun || skipPush) {
@@ -2607,8 +2641,8 @@ function isRecognizedPreparedPayload(parsed) {
     typeof parsed.stateBranch === 'string' &&
     typeof parsed.stateFile === 'string' &&
     typeof parsed.stateChanged === 'boolean' &&
-    Object.prototype.hasOwnProperty.call(parsed, 'pr') &&
-    Object.prototype.hasOwnProperty.call(parsed, 'patchFile')
+    Object.hasOwn(parsed, 'pr') &&
+    Object.hasOwn(parsed, 'patchFile')
   );
 }
 
@@ -2666,20 +2700,24 @@ function writePreparedArtifact({ outputDir, payload, patchText }) {
   return { resultPath, patchPath: patchText ? patchPath : null };
 }
 
+function resolvePreparedArtifactFilesToClear(outputDir, filesToRemove) {
+  if (Array.isArray(filesToRemove)) {
+    return filesToRemove;
+  }
+  const inspected = inspectPriorPreparedArtifact(outputDir);
+  if (inspected.hasUnrecognizedArtifactFiles) {
+    throw new Error(
+      `Refusing to overwrite unrecognized files in output directory ${outputDir}; use an empty output directory or remove them first.`,
+    );
+  }
+  return inspected.files;
+}
+
 function clearPreparedArtifact(outputDir, filesToRemove = null) {
   if (!outputDir) {
     return;
   }
-  let targets = filesToRemove;
-  if (!targets) {
-    const inspected = inspectPriorPreparedArtifact(outputDir);
-    if (inspected.hasUnrecognizedArtifactFiles) {
-      throw new Error(
-        `Refusing to overwrite unrecognized files in output directory ${outputDir}; use an empty output directory or remove them first.`,
-      );
-    }
-    targets = inspected.files;
-  }
+  const targets = resolvePreparedArtifactFilesToClear(outputDir, filesToRemove);
   for (const target of targets) {
     fs.rmSync(target, { force: true });
   }
@@ -2778,9 +2816,9 @@ export function runBackportV9ToV8(options = {}) {
   if (prepareOnly && !dryRun && priorArtifact?.recognized) {
     clearPreparedArtifact(outputDir, priorArtifact.files);
   }
-  const startingHeadRef =
-    tryRunGit(['symbolic-ref', '--short', '-q', 'HEAD'], { cwd: repoRoot }).stdout.trim() ||
-    runGit(['rev-parse', 'HEAD'], { cwd: repoRoot }).trim();
+  const startingBranch = tryRunGit(['symbolic-ref', '--short', '-q', 'HEAD'], { cwd: repoRoot }).stdout.trim();
+  const startingHeadSha = runGit(['rev-parse', 'HEAD'], { cwd: repoRoot }).trim();
+  const startingHeadState = { branch: startingBranch || null, sha: startingHeadSha };
   const preExistingIgnored = listPreExistingIgnored(repoRoot);
 
   if (!skipRemoteFetch) {
@@ -3168,14 +3206,21 @@ export function runBackportV9ToV8(options = {}) {
       });
       break;
     }
-    runGit(['checkout', '--no-overwrite-ignore', '-B', branchName, baseRef], { cwd: repoRoot });
+    const ignoredCollisions = findCandidateIgnoredCollisions(repoRoot, sha, preExistingIgnored);
+    if (ignoredCollisions.length > 0) {
+      throw new Error(
+        `Refusing to cherry-pick ${sha.slice(0, 8)}: candidate touches paths colliding with pre-existing ignored local files (${ignoredCollisions.slice(0, 5).join(', ')}); move or remove them first so cherry-pick cannot overwrite them.`,
+      );
+    }
+    runGit(['checkout', '--no-overwrite-ignore', '--detach', baseRef], { cwd: repoRoot });
     const exposedAfterCheckout = findExposedIgnoredFiles(repoRoot, preExistingIgnored);
     if (exposedAfterCheckout.length > 0) {
-      tryRunGit(['checkout', '--no-overwrite-ignore', startingHeadRef], { cwd: repoRoot });
+      restoreStartingHead(repoRoot, startingHeadState);
       throw new Error(
         `Refusing to run: switching to ${baseRef} exposed previously ignored local files as untracked (${exposedAfterCheckout.slice(0, 5).join(', ')}); remove, move, or ignore them on ${targetBranch} first.`,
       );
     }
+    runGit(['checkout', '--no-overwrite-ignore', '-B', branchName, 'HEAD'], { cwd: repoRoot });
 
     console.log(`\n=== Attempting backport of ${sha.slice(0, 8)}: ${subject} ===`);
     let method = null;
@@ -3230,7 +3275,7 @@ export function runBackportV9ToV8(options = {}) {
         depTracker,
         nowFn: now,
         preExistingIgnored,
-        startingHeadRef,
+        startingHeadState,
       });
       if (checkRes.ok && checkRes.empty) {
         console.log(`Skipping ${sha.slice(0, 8)} (no-effective-changes after restoring protected paths).`);
@@ -3446,7 +3491,7 @@ export function runBackportV9ToV8(options = {}) {
         depTracker,
         nowFn: now,
         preExistingIgnored,
-        startingHeadRef,
+        startingHeadState,
       });
       if (codexCheck.ok && codexCheck.empty) {
         const skipDecisionMatch = parseCodexSkipDecision(`${codexRes.stdout}\n${codexRes.stderr}`);
@@ -5718,6 +5763,33 @@ function assertQueueFetchAndSafetyGuards(tmpRoot) {
   assert.equal(fs.readFileSync(scratchPath, 'utf8'), 'main ignored scratch\n');
   assert.equal(fs.readFileSync(scratchDirFilePath, 'utf8'), 'main ignored dir note\n');
   assert.equal(runGit(['symbolic-ref', '--short', 'HEAD'], { cwd: fxRetryIgn.workDir }).trim(), 'main');
+
+  // Same-branch tip preservation: if starting HEAD is already the candidate backport branch, failed switch must restore its tip
+  const retryCandidateSha = runGit(
+    ['log', '-1', '--grep=retry and ignored safety', '--format=%H', 'origin/main'],
+    { cwd: fxRetryIgn.workDir },
+  ).trim();
+  assert.ok(VALID_SHA_RE.test(retryCandidateSha));
+  const sameBranchName = `backport/v9-to-v8-${retryCandidateSha.slice(0, 8)}`;
+  const sameBranchTip = runGit(['rev-parse', 'HEAD'], { cwd: fxRetryIgn.workDir }).trim();
+  runGit(['checkout', '-B', sameBranchName], { cwd: fxRetryIgn.workDir });
+  assert.throws(
+    () =>
+      runBackportV9ToV8({
+        repoRoot: fxRetryIgn.workDir,
+        configPath: fxRetryIgn.cfgPath,
+        prepareOnly: true,
+        outputDir: path.join(dirRetryIgn, 'art-scratch-same-branch'),
+        skipPush: true,
+        skipBuildChecks: true,
+      }),
+    /exposed previously ignored local files as untracked.*scratch/,
+  );
+  assert.equal(runGit(['symbolic-ref', '--short', 'HEAD'], { cwd: fxRetryIgn.workDir }).trim(), sameBranchName);
+  assert.equal(runGit(['rev-parse', 'HEAD'], { cwd: fxRetryIgn.workDir }).trim(), sameBranchTip);
+  assert.equal(fs.readFileSync(scratchPath, 'utf8'), 'main ignored scratch\n');
+  runGit(['checkout', 'main'], { cwd: fxRetryIgn.workDir });
+  runGit(['branch', '-D', sameBranchName], { cwd: fxRetryIgn.workDir });
   fs.rmSync(scratchPath, { force: true });
   fs.rmSync(scratchDirPath, { recursive: true, force: true });
 
@@ -5770,6 +5842,83 @@ function assertQueueFetchAndSafetyGuards(tmpRoot) {
   } finally {
     fs.rmSync(heldLockPath, { force: true });
   }
+
+  // Thrown error during validateStagedDiff must also roll back staged patch before commit
+  runGit(['config', 'user.name', 'Publish Bot'], { cwd: pubCommitFailClone });
+  runGit(['config', 'user.email', 'publish@example.invalid'], { cwd: pubCommitFailClone });
+  runGit(['apply', '--index', '--binary', path.join(commitFailArt, 'candidate.patch')], { cwd: pubCommitFailClone });
+  const pubBaseV8Sha = runGit(['rev-parse', 'v8'], { cwd: pubCommitFailClone }).trim();
+  assert.throws(
+    () =>
+      commitPushAndOpenPr({
+        repoRoot: pubCommitFailClone,
+        baseRef: pubBaseV8Sha,
+        targetBranch: 'v8',
+        branchName: sameBranchName,
+        sha: retryCandidateSha,
+        method: 'cherry-pick',
+        commitMsg: 'chore(backport): test validateStagedDiff throw rollback',
+        protectedPaths: [],
+        allowRootLockfile: false,
+        stageAll: false,
+        dryRun: false,
+        skipPush: true,
+        validateDiff: () => {
+          throw new Error('simulated ENOBUFS in validateStagedDiff');
+        },
+      }),
+    /simulated ENOBUFS in validateStagedDiff/,
+  );
+  assert.equal(
+    runGit(['status', '--porcelain', '--untracked-files=no'], { cwd: pubCommitFailClone }).trim(),
+    '',
+    'validateStagedDiff exception must roll back staged patch',
+  );
+  assert.equal(
+    fs.existsSync(path.join(commitFailArt, 'result.json')),
+    true,
+    'artifactDir must stay intact after validateStagedDiff rollback',
+  );
+
+  // Candidate adding a path colliding with a pre-existing ignored local file must abort before cherry-pick overwrites it
+  const dirCherryCollision = path.join(dirRetryIgn, 'cherry-collision-repo');
+  fs.mkdirSync(dirCherryCollision, { recursive: true });
+  const fxColl = createFixtureRepo(dirCherryCollision);
+  runGit(['checkout', 'v8'], { cwd: fxColl.workDir });
+  fxColl.write('.gitignore', 'node_modules/\nscratch.txt\nscratch-dir/\n');
+  runGit(['add', '.gitignore'], { cwd: fxColl.workDir });
+  runGit(['commit', '-m', 'chore(v8): ignore scratch paths'], { cwd: fxColl.workDir });
+  runGit(['push', 'origin', 'v8'], { cwd: fxColl.workDir });
+
+  runGit(['checkout', 'main'], { cwd: fxColl.workDir });
+  fxColl.write('scratch.txt', 'candidate-overwrite\n');
+  fxColl.write('scratch-dir/cand.txt', 'candidate-dir-overwrite\n');
+  runGit(['add', 'scratch.txt', 'scratch-dir/cand.txt'], { cwd: fxColl.workDir });
+  runGit(['commit', '-m', 'feat(web): add files colliding with local ignored paths'], { cwd: fxColl.workDir });
+  runGit(['push', 'origin', 'main'], { cwd: fxColl.workDir });
+
+  runGit(['checkout', 'v8'], { cwd: fxColl.workDir });
+  const collScratchFile = path.join(fxColl.workDir, 'scratch.txt');
+  const collScratchDirFile = path.join(fxColl.workDir, 'scratch-dir', 'local.txt');
+  fs.writeFileSync(collScratchFile, 'local-ignored-keep\n');
+  fs.mkdirSync(path.dirname(collScratchDirFile), { recursive: true });
+  fs.writeFileSync(collScratchDirFile, 'local-dir-keep\n');
+  assert.throws(
+    () =>
+      runBackportV9ToV8({
+        repoRoot: fxColl.workDir,
+        configPath: fxColl.cfgPath,
+        prepareOnly: true,
+        outputDir: path.join(dirCherryCollision, 'art-collision'),
+        skipPush: true,
+        skipBuildChecks: true,
+      }),
+    /colliding with pre-existing ignored local files.*scratch\.txt/,
+  );
+  assert.equal(fs.readFileSync(collScratchFile, 'utf8'), 'local-ignored-keep\n');
+  assert.equal(fs.readFileSync(collScratchDirFile, 'utf8'), 'local-dir-keep\n');
+  assert.equal(runGit(['symbolic-ref', '--short', 'HEAD'], { cwd: fxColl.workDir }).trim(), 'v8');
+  assert.equal(runGit(['status', '--porcelain'], { cwd: fxColl.workDir }).trim(), '');
 }
 
 function selfTest() {
