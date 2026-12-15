@@ -4443,6 +4443,24 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         """
     }
 
+    // iOS < 14 fallback for v5/v6 LTS branches: evaluateJavaScript cannot await Promises,
+    // so this path is intentionally fire-and-forget once the Capacitor bridge is available
+    // (sync bridge-not-ready throws still trigger retry). Keeping cancelSplashscreenTimeout()
+    // on .hide avoids falsely setting autoSplashscreenTimedOut and disabling direct updates.
+    private func splashscreenLegacyBridgeScript(for action: SplashscreenAction) -> String {
+        let optionsJSON = self.splashscreenOptionsJSON(methodName: action.methodName)
+        return """
+        (function() {
+          var cap = window.Capacitor;
+          if (!cap || typeof cap.nativePromise !== 'function') {
+            throw new Error('Capacitor bridge not ready');
+          }
+          Promise.resolve(cap.nativePromise('\(self.splashscreenPluginName)', '\(action.methodName)', \(optionsJSON))).catch(function() {});
+          return true;
+        })();
+        """
+    }
+
     private func invokeSplashscreenAction(
         _ action: SplashscreenAction,
         retriesRemaining: Int,
@@ -4492,29 +4510,35 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
 
-        let script = self.splashscreenBridgeScript(for: action)
+        let handleCompletion: (Any?, Error?) -> Void = { [weak self] (_, error) in
+            guard let self = self, requestToken == self.splashscreenInvocationToken else {
+                return
+            }
+            if let error {
+                self.retrySplashscreenAction(
+                    action,
+                    retriesRemaining: retriesRemaining,
+                    requestToken: requestToken,
+                    message: "Failed to invoke SplashScreen \(action.methodName) via Capacitor bridge: \(error.localizedDescription)"
+                )
+                return
+            }
+            if action == .hide {
+                self.cancelSplashscreenTimeout()
+            }
+            self.logger.info("Called SplashScreen \(action.methodName) method")
+            self.logger.info(self.splashscreenCompletedMessage(methodName: action.methodName))
+        }
         let runInvocation = { [weak self] in
             guard let self = self, requestToken == self.splashscreenInvocationToken else {
                 return
             }
-            webView.capgo_callAsyncJavaScriptInPage(script, arguments: [:]) { [weak self] (_, error) in
-                guard let self = self, requestToken == self.splashscreenInvocationToken else {
-                    return
-                }
-                if let error {
-                    self.retrySplashscreenAction(
-                        action,
-                        retriesRemaining: retriesRemaining,
-                        requestToken: requestToken,
-                        message: "Failed to invoke SplashScreen \(action.methodName) via Capacitor bridge: \(error.localizedDescription)"
-                    )
-                    return
-                }
-                if action == .hide {
-                    self.cancelSplashscreenTimeout()
-                }
-                self.logger.info("Called SplashScreen \(action.methodName) method")
-                self.logger.info(self.splashscreenCompletedMessage(methodName: action.methodName))
+            if #available(iOS 14.0, *) {
+                let script = self.splashscreenBridgeScript(for: action)
+                webView.capgo_callAsyncJavaScriptInPage(script, arguments: [:], completionHandler: handleCompletion)
+            } else {
+                let legacyScript = self.splashscreenLegacyBridgeScript(for: action)
+                webView.evaluateJavaScript(legacyScript, completionHandler: handleCompletion)
             }
         }
 
@@ -5915,7 +5939,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                     self.implementation.reserveIncompleteDownloadRetry(version: latestVersionName)
                                 } else if storedForVersion.isEmpty
                                             && (self.implementation.incompleteDownloadRetryCount(version: latestVersionName) > 0
-                                                || self.implementation.isIntegrityBlockedVersion(version: latestVersionName)) {
+                                                    || self.implementation.isIntegrityBlockedVersion(version: latestVersionName)) {
                                     retryDownloadSlot = true
                                 }
                             }

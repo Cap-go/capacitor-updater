@@ -1045,6 +1045,9 @@ final class NetworkTransportTests: XCTestCase {
     }
 
     func testPreferHTTP3MarksOnlyHttpsDownloadsWhenEnabled() throws {
+        guard #available(iOS 14.5, *) else {
+            throw XCTSkip("HTTP/3 requires iOS 14.5+")
+        }
         let https = URLRequest(url: try XCTUnwrap(URL(string: "https://cdn.example.com/bundle.zip")))
         XCTAssertFalse(https.assumesHTTP3Capable)
         XCTAssertTrue(CapgoUpdater.preferHTTP3(https, enabled: true).assumesHTTP3Capable)
