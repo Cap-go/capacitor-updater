@@ -8,7 +8,14 @@
     "startAfter": "10873b5e355b3d7570197948f3b8255ea1e71897",
     "stateFile": ".github/v9-backport-state.json",
     "stateBranch": "backport/v9-to-v8-state",
-    "skipCommits": [],
+    "skipCommits": [
+      "97397c88efdd2bfe833d6defaa8b67b749f03466",
+      "d13e41758d89fd743e11fbd639014f8df2f6c568",
+      "31f026b0a060b04b7333a0eb1515a0c9063aa747",
+      "ea25dd49beffc475f1b2ed438192de06acf8c359",
+      "3c64943efb4303eab0a8a6141389f49f474dffdb"
+    ],
+    "$skipCommitsComment": "97397c88 (#1030) and ea25dd49 (#1031) are Maestro iOS/Android CI scripts tied to protected .github/workflows/test.yml; d13e4175 (#1011) is v9 lockfile/formatter maintenance; 31f026b0 (#1051) and 3c64943e (#1057) already landed on v8 via #1058 (289b230d).",
     "model": "gpt-5.4",
     "codexTimeoutMs": 360000,
     "maxCommitsPerRun": 1,
