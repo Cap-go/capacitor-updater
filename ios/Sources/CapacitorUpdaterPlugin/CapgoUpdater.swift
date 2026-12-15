@@ -550,7 +550,9 @@ import UIKit
             return request
         }
         var request = request
-        request.assumesHTTP3Capable = true
+        if #available(iOS 14.5, *) {
+            request.assumesHTTP3Capable = true
+        }
         return request
     }
 
@@ -600,7 +602,7 @@ import UIKit
         let request = secureDownload ? Self.preferHTTP3(request, enabled: self.http3Enabled) : request
         let downloadTask = resumeData.map { self.urlSession.downloadTask(withResumeData: $0, completionHandler: completion) }
             ?? self.urlSession.downloadTask(with: request, completionHandler: completion)
-        if secureDownload {
+        if secureDownload, #available(iOS 15.0, *) {
             downloadTask.delegate = self.downloadMetricsDelegate
         }
         let resumedBytes: Int64 = {
