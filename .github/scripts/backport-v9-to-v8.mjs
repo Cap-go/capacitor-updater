@@ -7544,6 +7544,7 @@ function selfTest({ fast = false } = {}) {
 
     if (fast) {
       minimalCoreBackportWriteSelfTest(tmpRoot);
+      console.log('backport-v9-to-v8 self-test passed');
       return;
     }
 
