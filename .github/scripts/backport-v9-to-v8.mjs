@@ -387,6 +387,20 @@ export function isProcessTerminated(pid) {
   }
 }
 
+export function advanceCleanupConfirmation(state, check) {
+  if (check.state === 'gone' || check.state === 'zombies-only') {
+    const sameScan = state.lastState === check.state && state.lastZombieIds === check.zombieIds;
+    const nextCount = sameScan ? state.consecutiveCleanScans + 1 : 1;
+    return {
+      confirmed: nextCount >= 2,
+      consecutiveCleanScans: nextCount,
+      lastState: check.state,
+      lastZombieIds: check.zombieIds,
+    };
+  }
+  return { confirmed: false, consecutiveCleanScans: 0, lastState: null, lastZombieIds: null };
+}
+
 const PROCESS_GROUP_SUPERVISOR_SRC = `(() => {
   const fs = require('node:fs');
   const { spawn, execFileSync } = require('node:child_process');
@@ -678,32 +692,23 @@ const PROCESS_GROUP_SUPERVISOR_SRC = `(() => {
     return scan.sawZombie ? { state: 'zombies-only', alive: [], zombieIds } : { state: 'alive', alive: [], zombieIds };
   };
 
+  const advanceCleanupConfirmation = ${advanceCleanupConfirmation.toString()};
+
   const waitForGroupGone = (deadline, done) => {
     if (waitingGroup) return;
     waitingGroup = true;
-    let consecutiveCleanScans = 0;
-    let lastZombieIds = null;
+    let settleState = { consecutiveCleanScans: 0, lastState: null, lastZombieIds: null };
     const poll = () => {
       killGroup();
       const check = checkTreeState();
       if (check.alive.length > 0) {
         killGroupAndDescendants(check.alive);
       }
-      if (check.state === 'gone' || check.state === 'zombies-only') {
-        if (lastZombieIds === check.zombieIds) {
-          consecutiveCleanScans += 1;
-        } else {
-          lastZombieIds = check.zombieIds;
-          consecutiveCleanScans = 1;
-        }
-        if (consecutiveCleanScans >= 2) {
-          cleanupConfirmed = true;
-          done();
-          return;
-        }
-      } else {
-        consecutiveCleanScans = 0;
-        lastZombieIds = null;
+      settleState = advanceCleanupConfirmation(settleState, check);
+      if (settleState.confirmed) {
+        cleanupConfirmed = true;
+        done();
+        return;
       }
       if (Date.now() >= deadline) {
         cleanupConfirmed = false;
@@ -822,7 +827,7 @@ function decodeSupervisorStream(b64, binaryOutput) {
   return binaryOutput ? buf : buf.toString('utf8');
 }
 
-function parseSupervisorResult(supRes, binaryOutput) {
+export function parseSupervisorResult(supRes, binaryOutput, { requireLinuxSubreaper = false } = {}) {
   const emptyOut = binaryOutput ? Buffer.alloc(0) : '';
   const rawSupOut = typeof supRes.stdout === 'string' ? supRes.stdout.trim() : '';
   if (supRes.status !== 0 || supRes.error || !rawSupOut) {
@@ -839,8 +844,13 @@ function parseSupervisorResult(supRes, binaryOutput) {
   }
   try {
     const parsed = JSON.parse(rawSupOut);
-    const cleanupConfirmed = parsed.cleanupConfirmed === true;
-    const error = parsed.error ?? (cleanupConfirmed ? null : 'Process group cleanup could not be confirmed after exit');
+    const subreaperActive = parsed.subreaperActive === true;
+    const cleanupConfirmed = parsed.cleanupConfirmed === true && (!requireLinuxSubreaper || subreaperActive);
+    const cleanupErr =
+      requireLinuxSubreaper && !subreaperActive
+        ? 'Linux PR_SET_CHILD_SUBREAPER could not be enabled; refusing to confirm detached descendant cleanup'
+        : 'Process group cleanup could not be confirmed after exit';
+    const error = parsed.error ?? (cleanupConfirmed ? null : cleanupErr);
     return {
       ok: parsed.status === 0 && !error && cleanupConfirmed,
       status: parsed.status,
@@ -849,7 +859,7 @@ function parseSupervisorResult(supRes, binaryOutput) {
       stdout: decodeSupervisorStream(parsed.stdoutB64, binaryOutput),
       stderr: decodeSupervisorStream(parsed.stderrB64, false),
       cleanupConfirmed,
-      subreaperActive: parsed.subreaperActive === true,
+      subreaperActive,
     };
   } catch (err) {
     return {
@@ -871,12 +881,13 @@ const LINUX_SUBREAPER_EXEC_PY = [
   '  libc = ctypes.CDLL(None)',
   '  libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]',
   '  libc.prctl.restype = ctypes.c_int',
-  '  if libc.prctl(36, 1, 0, 0, 0) == 0:',
-  '    os.environ["CAPGO_SUPERVISOR_SUBREAPER"] = "1"',
-  '  else:',
-  '    print("Warning: prctl(PR_SET_CHILD_SUBREAPER) failed in supervisor bootstrap", file=sys.stderr)',
+  '  if libc.prctl(36, 1, 0, 0, 0) != 0:',
+  '    print("Error: prctl(PR_SET_CHILD_SUBREAPER) failed in supervisor bootstrap", file=sys.stderr)',
+  '    sys.exit(126)',
+  '  os.environ["CAPGO_SUPERVISOR_SUBREAPER"] = "1"',
   'except (OSError, AttributeError) as err:',
-  '  print("Warning: could not enable Linux supervisor subreaper: " + str(err), file=sys.stderr)',
+  '  print("Error: could not enable Linux supervisor subreaper: " + str(err), file=sys.stderr)',
+  '  sys.exit(126)',
   'os.execv(sys.argv[1], sys.argv[1:])',
 ].join('\n');
 
@@ -894,7 +905,7 @@ const LINUX_SUBREAPER_PROBE_PY = [
 let linuxSupervisorSubreaperAvailability = null;
 let linuxSubreaperWarned = false;
 
-function isLinuxSupervisorSubreaperAvailable() {
+export function isLinuxSupervisorSubreaperAvailable() {
   if (process.platform !== 'linux') {
     return false;
   }
@@ -931,7 +942,32 @@ function warnLinuxSupervisorSubreaperUnavailable() {
   );
 }
 
-function runWithProcessGroupTimeout(cmd, args, effectiveOpts, binaryOutput, supervisorTimeoutMs) {
+export function runWithProcessGroupTimeout(
+  cmd,
+  args,
+  effectiveOpts,
+  binaryOutput,
+  supervisorTimeoutMs,
+  { platform = process.platform, subreaperAvailable } = {},
+) {
+  const isLinux = platform === 'linux';
+  const useLinuxSubreaper = isLinux ? (subreaperAvailable ?? isLinuxSupervisorSubreaperAvailable()) : false;
+  if (isLinux && !useLinuxSubreaper) {
+    if (platform === process.platform) {
+      warnLinuxSupervisorSubreaperUnavailable();
+    }
+    return {
+      ok: false,
+      status: null,
+      signal: null,
+      error:
+        'Linux PR_SET_CHILD_SUBREAPER could not be enabled; refusing to run supervised command without detached descendant cleanup',
+      stdout: binaryOutput ? Buffer.alloc(0) : '',
+      stderr: '',
+      cleanupConfirmed: false,
+      subreaperActive: false,
+    };
+  }
   const rawMaxBuffer = effectiveOpts.maxBuffer ?? 20 * 1024 * 1024;
   const maxEncodedPerStream = Math.ceil(rawMaxBuffer / 3) * 4;
   const supervisorMaxBuffer = maxEncodedPerStream * 2 + 1024 * 1024;
@@ -948,10 +984,6 @@ function runWithProcessGroupTimeout(cmd, args, effectiveOpts, binaryOutput, supe
     runToken: crypto.randomBytes(16).toString('hex'),
   };
   const outerTimeout = Math.min(600_000, supervisorTimeoutMs ?? effectiveOpts.timeout + 15_000);
-  const useLinuxSubreaper = isLinuxSupervisorSubreaperAvailable();
-  if (process.platform === 'linux' && !useLinuxSubreaper) {
-    warnLinuxSupervisorSubreaperUnavailable();
-  }
   const supCmd = useLinuxSubreaper ? '/usr/bin/python3' : process.execPath;
   const supArgs = useLinuxSubreaper
     ? ['-I', '-c', LINUX_SUBREAPER_EXEC_PY, process.execPath, '-e', PROCESS_GROUP_SUPERVISOR_SRC]
@@ -964,14 +996,16 @@ function runWithProcessGroupTimeout(cmd, args, effectiveOpts, binaryOutput, supe
     timeout: outerTimeout,
     killSignal: 'SIGKILL',
   });
-  const parsedResult = parseSupervisorResult(supRes, binaryOutput);
-  if (process.platform === 'linux' && !parsedResult.subreaperActive) {
+  const parsedResult = parseSupervisorResult(supRes, binaryOutput, {
+    requireLinuxSubreaper: isLinux,
+  });
+  if (isLinux && !parsedResult.subreaperActive && platform === process.platform) {
     warnLinuxSupervisorSubreaperUnavailable();
   }
   return parsedResult;
 }
 
-function tryRun(cmd, args, opts = {}) {
+export function tryRun(cmd, args, opts = {}) {
   const binaryOutput = opts.encoding === null;
   const { supervisorTimeoutMs, ...spawnOpts } = opts;
   const effectiveOpts = {
@@ -1462,6 +1496,37 @@ function resolveCanonicalCheckPath(targetPath) {
   }
 }
 
+function listPreExistingIgnored(repoRoot) {
+  const entries = runGit(['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z'], {
+    cwd: repoRoot,
+  })
+    .split('\0')
+    .filter(Boolean);
+  const files = new Set();
+  const dirs = [];
+  for (const entry of entries) {
+    if (entry.endsWith('/')) {
+      dirs.push(entry);
+    } else {
+      files.add(entry);
+    }
+  }
+  return { files, dirs, size: files.size + dirs.length };
+}
+
+function findExposedIgnoredFiles(repoRoot, preExistingIgnored) {
+  if (!preExistingIgnored || preExistingIgnored.size === 0) {
+    return [];
+  }
+  const untracked = runGit(['ls-files', '--others', '--exclude-standard', '-z'], { cwd: repoRoot })
+    .split('\0')
+    .filter(Boolean);
+  return untracked.filter(
+    (relPath) =>
+      preExistingIgnored.files.has(relPath) || preExistingIgnored.dirs.some((dir) => relPath.startsWith(dir)),
+  );
+}
+
 export function assertCleanTrackedCheckout(
   repoRoot,
   { rejectUntracked = false, allowedUntrackedDirs = [], allowedUntrackedFiles = [], protectedPaths = [] } = {},
@@ -1476,7 +1541,7 @@ export function assertCleanTrackedCheckout(
   const repoReal = fs.realpathSync(repoRoot);
   if (protectedPaths.length > 0) {
     const ignoredRaw = runGit(
-      ['ls-files', '--others', '--ignored', '--exclude-standard', '-z', '--', ...protectedPaths],
+      ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z', '--', ...protectedPaths],
       { cwd: repoRoot },
     );
     const ignoredProtected = ignoredRaw.split('\0').filter(Boolean);
@@ -1921,11 +1986,25 @@ function verifyCandidateBuildAndWiring({
   totalBudgetMs,
   depTracker,
   nowFn = Date.now,
+  preExistingIgnored = { files: new Set(), dirs: [], size: 0 },
+  startingHeadRef = '',
 }) {
   restoreProtectedPaths(repoRoot, baseRef, protectedPaths);
   const dirtyCheck = runGit(['status', '--porcelain'], { cwd: repoRoot }).trim();
   if (!dirtyCheck) {
     return { ok: true, empty: true, markers: [], error: null, versionInfo: null, depsChanged: false, cleanupConfirmed: true };
+  }
+
+  const exposedIgnored = findExposedIgnoredFiles(repoRoot, preExistingIgnored);
+  if (exposedIgnored.length > 0) {
+    tryRunGit(['cherry-pick', '--abort'], { cwd: repoRoot });
+    tryRunGit(['reset', '--hard', baseRef], { cwd: repoRoot });
+    if (startingHeadRef) {
+      tryRunGit(['checkout', '--no-overwrite-ignore', startingHeadRef], { cwd: repoRoot });
+    }
+    throw new Error(
+      `Candidate changes exposed previously ignored local files as untracked (${exposedIgnored.slice(0, 5).join(', ')}); run in a clean checkout instead.`,
+    );
   }
 
   let versionInfo = null;
@@ -2349,6 +2428,18 @@ function fetchRemoteStateBranch({
   return { absent: true };
 }
 
+export function rollbackStagedPublish(repoRoot, baseRef, primaryErr) {
+  const resetRes = tryRunGit(['reset', '--hard', baseRef], { cwd: repoRoot });
+  if (!resetRes.ok) {
+    const primaryMsg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
+    const resetMsg = formatCommandOutput(resetRes, 500);
+    throw new Error(
+      `${primaryMsg} (rollback via git reset --hard ${baseRef} failed; the patch may still be staged: ${resetMsg})`,
+    );
+  }
+  throw primaryErr instanceof Error ? primaryErr : new Error(String(primaryErr));
+}
+
 function commitPushAndOpenPr({
   repoRoot,
   baseRef,
@@ -2385,13 +2476,23 @@ function commitPushAndOpenPr({
   if (!finalStageCheck.ok) {
     if (stageAll) {
       resetBranchToBase(repoRoot, baseRef, depTracker, baseDepsKey);
-    } else {
-      runGit(['reset', '--hard', baseRef], { cwd: repoRoot });
+      throw new Error(`Final staged diff validation failed for ${sha.slice(0, 8)}: ${finalStageCheck.error}`);
     }
-    throw new Error(`Final staged diff validation failed for ${sha.slice(0, 8)}: ${finalStageCheck.error}`);
+    rollbackStagedPublish(
+      repoRoot,
+      baseRef,
+      new Error(`Final staged diff validation failed for ${sha.slice(0, 8)}: ${finalStageCheck.error}`),
+    );
   }
 
-  runGit(['commit', '-m', commitMsg], { cwd: repoRoot });
+  try {
+    runGit(['commit', '-m', commitMsg], { cwd: repoRoot });
+  } catch (commitErr) {
+    if (!stageAll) {
+      rollbackStagedPublish(repoRoot, baseRef, commitErr);
+    }
+    throw commitErr;
+  }
 
   if (dryRun || skipPush) {
     const titleFirstLine = commitMsg.split('\n')[0];
@@ -2491,6 +2592,67 @@ function commitPushAndOpenPr({
   return { branch: branchName, sha, method, version: versionInfo?.toVersion || null };
 }
 
+const PREPARED_ARTIFACT_TYPE = 'capgo-v9-backport-prepared';
+
+function isRecognizedPreparedPayload(parsed) {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return false;
+  }
+  if (parsed.artifactType === PREPARED_ARTIFACT_TYPE) {
+    return typeof parsed.targetBranch === 'string' && typeof parsed.stateBranch === 'string';
+  }
+  return (
+    parsed.version === 2 &&
+    typeof parsed.targetBranch === 'string' &&
+    typeof parsed.stateBranch === 'string' &&
+    typeof parsed.stateFile === 'string' &&
+    typeof parsed.stateChanged === 'boolean' &&
+    Object.prototype.hasOwnProperty.call(parsed, 'pr') &&
+    Object.prototype.hasOwnProperty.call(parsed, 'patchFile')
+  );
+}
+
+function lstatIfExists(targetPath) {
+  try {
+    return fs.lstatSync(targetPath);
+  } catch (err) {
+    if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) {
+      return null;
+    }
+    throw err;
+  }
+}
+
+function inspectPriorPreparedArtifact(outputDir) {
+  if (!outputDir) {
+    return { recognized: false, files: [], hasUnrecognizedArtifactFiles: false };
+  }
+  const resultPath = path.join(outputDir, 'result.json');
+  const patchPath = path.join(outputDir, 'candidate.patch');
+  const resultStat = lstatIfExists(resultPath);
+  const patchStat = lstatIfExists(patchPath);
+  if (!resultStat && !patchStat) {
+    return { recognized: false, files: [], hasUnrecognizedArtifactFiles: false };
+  }
+  if (!resultStat || !resultStat.isFile()) {
+    return { recognized: false, files: [], hasUnrecognizedArtifactFiles: true };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(resultPath, 'utf8'));
+  } catch {
+    return { recognized: false, files: [], hasUnrecognizedArtifactFiles: true };
+  }
+  if (!isRecognizedPreparedPayload(parsed)) {
+    return { recognized: false, files: [], hasUnrecognizedArtifactFiles: true };
+  }
+  if (patchStat && (!patchStat.isFile() || parsed.patchFile !== 'candidate.patch')) {
+    return { recognized: false, files: [], hasUnrecognizedArtifactFiles: true };
+  }
+  const files = patchStat ? [resultPath, patchPath] : [resultPath];
+  return { recognized: true, files, hasUnrecognizedArtifactFiles: false };
+}
+
 function writePreparedArtifact({ outputDir, payload, patchText }) {
   fs.mkdirSync(outputDir, { recursive: true });
   const resultPath = path.join(outputDir, 'result.json');
@@ -2504,12 +2666,23 @@ function writePreparedArtifact({ outputDir, payload, patchText }) {
   return { resultPath, patchPath: patchText ? patchPath : null };
 }
 
-function clearPreparedArtifact(outputDir) {
+function clearPreparedArtifact(outputDir, filesToRemove = null) {
   if (!outputDir) {
     return;
   }
-  fs.rmSync(path.join(outputDir, 'result.json'), { force: true });
-  fs.rmSync(path.join(outputDir, 'candidate.patch'), { force: true });
+  let targets = filesToRemove;
+  if (!targets) {
+    const inspected = inspectPriorPreparedArtifact(outputDir);
+    if (inspected.hasUnrecognizedArtifactFiles) {
+      throw new Error(
+        `Refusing to overwrite unrecognized files in output directory ${outputDir}; use an empty output directory or remove them first.`,
+      );
+    }
+    targets = inspected.files;
+  }
+  for (const target of targets) {
+    fs.rmSync(target, { force: true });
+  }
 }
 
 export function runBackportV9ToV8(options = {}) {
@@ -2591,17 +2764,24 @@ export function runBackportV9ToV8(options = {}) {
   if (!isSafeRef(sourceBranch) || !isSafeRef(targetBranch) || !isSafeRef(stateBranch)) {
     throw new Error(`Unsafe branch name: source=${sourceBranch} target=${targetBranch} state=${stateBranch}`);
   }
+  const priorArtifact = prepareOnly && !dryRun && outputDir ? inspectPriorPreparedArtifact(outputDir) : null;
+  if (priorArtifact?.hasUnrecognizedArtifactFiles) {
+    throw new Error(
+      `Refusing to overwrite unrecognized files in output directory ${outputDir}; use an empty output directory or remove them first.`,
+    );
+  }
   assertCleanTrackedCheckout(repoRoot, {
     rejectUntracked: true,
-    allowedUntrackedFiles:
-      prepareOnly && !dryRun && outputDir
-        ? [path.join(outputDir, 'result.json'), path.join(outputDir, 'candidate.patch')]
-        : [],
+    allowedUntrackedFiles: priorArtifact?.recognized ? priorArtifact.files : [],
     protectedPaths,
   });
-  if (prepareOnly && !dryRun) {
-    clearPreparedArtifact(outputDir);
+  if (prepareOnly && !dryRun && priorArtifact?.recognized) {
+    clearPreparedArtifact(outputDir, priorArtifact.files);
   }
+  const startingHeadRef =
+    tryRunGit(['symbolic-ref', '--short', '-q', 'HEAD'], { cwd: repoRoot }).stdout.trim() ||
+    runGit(['rev-parse', 'HEAD'], { cwd: repoRoot }).trim();
+  const preExistingIgnored = listPreExistingIgnored(repoRoot);
 
   if (!skipRemoteFetch) {
     const runRemote = options.runGitRemote || tryRunGitRemote;
@@ -2989,6 +3169,13 @@ export function runBackportV9ToV8(options = {}) {
       break;
     }
     runGit(['checkout', '--no-overwrite-ignore', '-B', branchName, baseRef], { cwd: repoRoot });
+    const exposedAfterCheckout = findExposedIgnoredFiles(repoRoot, preExistingIgnored);
+    if (exposedAfterCheckout.length > 0) {
+      tryRunGit(['checkout', '--no-overwrite-ignore', startingHeadRef], { cwd: repoRoot });
+      throw new Error(
+        `Refusing to run: switching to ${baseRef} exposed previously ignored local files as untracked (${exposedAfterCheckout.slice(0, 5).join(', ')}); remove, move, or ignore them on ${targetBranch} first.`,
+      );
+    }
 
     console.log(`\n=== Attempting backport of ${sha.slice(0, 8)}: ${subject} ===`);
     let method = null;
@@ -3042,6 +3229,8 @@ export function runBackportV9ToV8(options = {}) {
         totalBudgetMs,
         depTracker,
         nowFn: now,
+        preExistingIgnored,
+        startingHeadRef,
       });
       if (checkRes.ok && checkRes.empty) {
         console.log(`Skipping ${sha.slice(0, 8)} (no-effective-changes after restoring protected paths).`);
@@ -3256,6 +3445,8 @@ export function runBackportV9ToV8(options = {}) {
         totalBudgetMs,
         depTracker,
         nowFn: now,
+        preExistingIgnored,
+        startingHeadRef,
       });
       if (codexCheck.ok && codexCheck.empty) {
         const skipDecisionMatch = parseCodexSkipDecision(`${codexRes.stdout}\n${codexRes.stderr}`);
@@ -3433,6 +3624,7 @@ export function runBackportV9ToV8(options = {}) {
           }
         : null;
       const payload = {
+        artifactType: PREPARED_ARTIFACT_TYPE,
         version: 2,
         targetBranch,
         stateBranch,
@@ -3869,8 +4061,7 @@ export function publishPreparedBackport(options = {}) {
         });
         allowRootLockfile = packageDepsSnapshot(basePkg) !== packageDepsSnapshot(stagedPkg);
       } catch (err) {
-        tryRunGit(['reset', '--hard', pr.baseV8Sha], { cwd: repoRoot });
-        throw err;
+        rollbackStagedPublish(repoRoot, pr.baseV8Sha, err);
       }
 
       publishedPr = commitPushAndOpenPr({
@@ -4047,7 +4238,7 @@ function assertOrdinaryExitCleansDetachedHelper(tmpRoot) {
     'const tmpFile = process.argv[1] + ".tmp";',
     'fs.writeFileSync(tmpFile, String(process.pid));',
     'fs.renameSync(tmpFile, process.argv[1]);',
-    'setInterval(() => {}, 60000);',
+    'setTimeout(() => process.exit(0), 20000);',
   ].join(' ');
   const bgLauncher = [
     'const fs = require("node:fs");',
@@ -4073,13 +4264,93 @@ function assertOrdinaryExitCleansDetachedHelper(tmpRoot) {
 }
 
 function assertDetachedGrandchildCleanup(tmpRoot) {
+  // Deterministic two-scan settle verification (first clean scan must NOT confirm before a second identical clean scan)
+  let settle = { consecutiveCleanScans: 0, lastState: null, lastZombieIds: null };
+  settle = advanceCleanupConfirmation(settle, { state: 'gone', zombieIds: '' });
+  assert.equal(settle.confirmed, false, 'First clean scan must not confirm cleanup');
+  assert.equal(settle.consecutiveCleanScans, 1);
+  // Changing clean state (gone -> zombies-only) resets confirmation count
+  settle = advanceCleanupConfirmation(settle, { state: 'zombies-only', zombieIds: '' });
+  assert.equal(settle.confirmed, false);
+  assert.equal(settle.consecutiveCleanScans, 1);
+  // Late fork detected on confirming scan resets confirmation counter
+  settle = advanceCleanupConfirmation(settle, { state: 'alive', zombieIds: '' });
+  assert.equal(settle.confirmed, false);
+  assert.equal(settle.consecutiveCleanScans, 0);
+  // Changing zombie set resets consecutive count; matching second scan confirms
+  settle = advanceCleanupConfirmation(settle, { state: 'zombies-only', zombieIds: '101' });
+  assert.equal(settle.confirmed, false);
+  settle = advanceCleanupConfirmation(settle, { state: 'zombies-only', zombieIds: '101,102' });
+  assert.equal(settle.confirmed, false);
+  assert.equal(settle.consecutiveCleanScans, 1);
+  settle = advanceCleanupConfirmation(settle, { state: 'zombies-only', zombieIds: '101,102' });
+  assert.equal(settle.confirmed, true);
+
+  // parseSupervisorResult and runWithProcessGroupTimeout must fail closed on Linux when PR_SET_CHILD_SUBREAPER could not be enabled
+  const fakePayload = (subreaperActive) => ({
+    status: 0,
+    signal: null,
+    error: null,
+    stdout: JSON.stringify({
+      status: 0,
+      signal: null,
+      error: null,
+      stdoutB64: '',
+      stderrB64: '',
+      cleanupConfirmed: true,
+      subreaperActive,
+    }),
+    stderr: '',
+  });
+  const blockedSubreaper = parseSupervisorResult(fakePayload(false), false, { requireLinuxSubreaper: true });
+  assert.equal(blockedSubreaper.ok, false);
+  assert.equal(blockedSubreaper.cleanupConfirmed, false);
+  assert.match(blockedSubreaper.error, /Linux PR_SET_CHILD_SUBREAPER could not be enabled/);
+  const activeSubreaper = parseSupervisorResult(fakePayload(true), false, { requireLinuxSubreaper: true });
+  assert.equal(activeSubreaper.ok, true);
+  assert.equal(activeSubreaper.cleanupConfirmed, true);
+
+  const blockedBootstrap = parseSupervisorResult(
+    {
+      status: 126,
+      signal: null,
+      error: null,
+      stdout: '',
+      stderr: 'Error: prctl(PR_SET_CHILD_SUBREAPER) failed in supervisor bootstrap\n',
+    },
+    false,
+    { requireLinuxSubreaper: true },
+  );
+  assert.equal(blockedBootstrap.ok, false);
+  assert.equal(blockedBootstrap.cleanupConfirmed, false);
+  assert.equal(blockedBootstrap.subreaperActive, false);
+
+  const sentinelPath = path.join(tmpRoot, 'subreaper-must-not-run.txt');
+  const linuxBlockedRun = runWithProcessGroupTimeout(
+    process.execPath,
+    ['-e', 'require("node:fs").writeFileSync(process.argv[1], "ran")', sentinelPath],
+    { timeout: 5000 },
+    false,
+    undefined,
+    { platform: 'linux', subreaperAvailable: false },
+  );
+  assert.equal(linuxBlockedRun.ok, false);
+  assert.equal(linuxBlockedRun.cleanupConfirmed, false);
+  assert.equal(linuxBlockedRun.subreaperActive, false);
+  assert.match(linuxBlockedRun.error, /Linux PR_SET_CHILD_SUBREAPER could not be enabled/);
+  assert.equal(
+    fs.existsSync(sentinelPath),
+    false,
+    'Linux supervised command must not spawn when subreaper is unavailable',
+  );
+
   const gcPidFile = path.join(tmpRoot, 'detached-grandchild.pid');
   const gcCode = [
     'const fs = require("node:fs");',
     'const tmpFile = process.argv[1] + ".tmp";',
     'fs.writeFileSync(tmpFile, String(process.pid));',
     'fs.renameSync(tmpFile, process.argv[1]);',
-    'setInterval(() => {}, 60000);',
+    'setTimeout(() => process.exit(0), 20000);',
   ].join(' ');
   const gcLauncher = [
     'const fs = require("node:fs");',
@@ -4178,17 +4449,26 @@ function assertDetachedGrandchildCleanup(tmpRoot) {
     assert.equal(isProcessTerminated(chainPidA), true, 'Intermediate detached helper A must be terminated');
     assert.equal(isProcessTerminated(chainPidB), true, 'Chained detached grandchild B must be terminated');
 
-    // Python -I must ignore ctypes.py placed in the supervised working directory
+    // Run a fresh driver process directly inside poisonCwd so both python3 -I invocations execute with CWD = poisonCwd
     const poisonCwd = path.join(tmpRoot, 'python-poison-cwd');
     fs.mkdirSync(poisonCwd, { recursive: true });
     fs.writeFileSync(path.join(poisonCwd, 'ctypes.py'), 'raise RuntimeError("CWD ctypes shadowed stdlib")\n');
-    const poisonRes = tryRun(process.execPath, ['-e', 'process.stdout.write("isolated-py-ok")'], {
+    const moduleUrl = pathToFileURL(fileURLToPath(import.meta.url)).href;
+    const poisonDriver = [
+      `import { isLinuxSupervisorSubreaperAvailable, tryRun } from ${JSON.stringify(moduleUrl)};`,
+      'import assert from "node:assert/strict";',
+      'assert.equal(isLinuxSupervisorSubreaperAvailable(), true);',
+      'const r = tryRun(process.execPath, ["-e", "process.stdout.write(\\"isolated-py-ok\\")"], { timeout: 5000 });',
+      'assert.equal(r.ok, true);',
+      'assert.equal(r.subreaperActive, true);',
+      'assert.equal(r.stdout, "isolated-py-ok");',
+    ].join('\n');
+    const poisonRes = spawnSync(process.execPath, ['--input-type=module', '-e', poisonDriver], {
       cwd: poisonCwd,
-      timeout: 5000,
+      encoding: 'utf8',
+      timeout: 15000,
     });
-    assert.equal(poisonRes.ok, true, 'python3 -I must ignore ctypes.py in working directory');
-    assert.equal(poisonRes.subreaperActive, true);
-    assert.equal(poisonRes.stdout, 'isolated-py-ok');
+    assert.equal(poisonRes.status, 0, `Fresh driver in poisonCwd failed:\n${poisonRes.stderr || poisonRes.stdout}`);
   }
 }
 
@@ -5347,6 +5627,149 @@ function assertQueueFetchAndSafetyGuards(tmpRoot) {
   );
   assert.equal(runGit(['status', '--porcelain', '--untracked-files=no'], { cwd: pubFloorClone }).trim(), '', 'Staged patch must be cleaned on publish validation failure');
   assert.equal(fs.existsSync(path.join(pubInsideArt, 'result.json')), true, 'Artifact directory inside checkout must be preserved on validation failure');
+
+  const savedPrepareArt = path.join(dirRetryIgn, 'saved-artifacts');
+  fs.cpSync(insidePrepareArt, savedPrepareArt, { recursive: true });
+  fs.rmSync(insidePrepareArt, { recursive: true, force: true });
+
+  // Unrecognized result.json, standalone candidate.patch, or dangling symlink must be rejected WITHOUT deletion
+  const fakeToolArt = path.join(fxRetryIgn.workDir, 'other-tool-art');
+  fs.mkdirSync(fakeToolArt, { recursive: true });
+  const fakeResultPath = path.join(fakeToolArt, 'result.json');
+  fs.writeFileSync(fakeResultPath, '{"tool":"other-report","ok":true}\n');
+  assert.throws(
+    () =>
+      runBackportV9ToV8({
+        repoRoot: fxRetryIgn.workDir,
+        configPath: fxRetryIgn.cfgPath,
+        prepareOnly: true,
+        outputDir: fakeToolArt,
+        skipPush: true,
+        skipBuildChecks: true,
+      }),
+    /Refusing to overwrite unrecognized files in output directory/,
+  );
+  assert.equal(fs.readFileSync(fakeResultPath, 'utf8'), '{"tool":"other-report","ok":true}\n');
+  fs.rmSync(fakeToolArt, { recursive: true, force: true });
+
+  const soloPatchDir = path.join(fxRetryIgn.workDir, 'solo-patch-art');
+  fs.mkdirSync(soloPatchDir, { recursive: true });
+  const soloPatchPath = path.join(soloPatchDir, 'candidate.patch');
+  fs.writeFileSync(soloPatchPath, 'keep my manual patch\n');
+  assert.throws(
+    () =>
+      runBackportV9ToV8({
+        repoRoot: fxRetryIgn.workDir,
+        configPath: fxRetryIgn.cfgPath,
+        prepareOnly: true,
+        outputDir: soloPatchDir,
+        skipPush: true,
+        skipBuildChecks: true,
+      }),
+    /Refusing to overwrite unrecognized files in output directory/,
+  );
+  assert.equal(fs.readFileSync(soloPatchPath, 'utf8'), 'keep my manual patch\n');
+  fs.rmSync(soloPatchDir, { recursive: true, force: true });
+
+  const danglingArtDir = path.join(fxRetryIgn.workDir, 'dangling-art');
+  fs.mkdirSync(danglingArtDir, { recursive: true });
+  const danglingResultLink = path.join(danglingArtDir, 'result.json');
+  fs.symlinkSync(path.join(dirRetryIgn, 'nonexistent-target.json'), danglingResultLink);
+  assert.throws(
+    () =>
+      runBackportV9ToV8({
+        repoRoot: fxRetryIgn.workDir,
+        configPath: fxRetryIgn.cfgPath,
+        prepareOnly: true,
+        outputDir: danglingArtDir,
+        skipPush: true,
+        skipBuildChecks: true,
+      }),
+    /Refusing to overwrite unrecognized files in output directory/,
+  );
+  assert.equal(fs.lstatSync(danglingResultLink).isSymbolicLink(), true);
+  fs.rmSync(danglingArtDir, { recursive: true, force: true });
+
+  // Ignored file and directory on main whose ignore rules are absent on v8 must abort cleanly before staging/cleaning
+  fs.rmSync(path.join(fxRetryIgn.workDir, '.env.local'), { force: true });
+  runGit(['checkout', 'main'], { cwd: fxRetryIgn.workDir });
+  fxRetryIgn.write('.gitignore', 'node_modules/\nscratch.txt\nscratch-dir/\n');
+  runGit(['add', '.gitignore'], { cwd: fxRetryIgn.workDir });
+  runGit(['commit', '-m', 'chore(main): ignore scratch.txt and scratch-dir'], { cwd: fxRetryIgn.workDir });
+  runGit(['push', 'origin', 'main'], { cwd: fxRetryIgn.workDir });
+  const scratchPath = path.join(fxRetryIgn.workDir, 'scratch.txt');
+  fs.writeFileSync(scratchPath, 'main ignored scratch\n');
+  const scratchDirPath = path.join(fxRetryIgn.workDir, 'scratch-dir');
+  fs.mkdirSync(scratchDirPath, { recursive: true });
+  const scratchDirFilePath = path.join(scratchDirPath, 'note.txt');
+  fs.writeFileSync(scratchDirFilePath, 'main ignored dir note\n');
+  assert.throws(
+    () =>
+      runBackportV9ToV8({
+        repoRoot: fxRetryIgn.workDir,
+        configPath: fxRetryIgn.cfgPath,
+        prepareOnly: true,
+        outputDir: path.join(dirRetryIgn, 'art-scratch-exposed'),
+        skipPush: true,
+        skipBuildChecks: true,
+      }),
+    /exposed previously ignored local files as untracked.*scratch/,
+  );
+  assert.equal(fs.readFileSync(scratchPath, 'utf8'), 'main ignored scratch\n');
+  assert.equal(fs.readFileSync(scratchDirFilePath, 'utf8'), 'main ignored dir note\n');
+  assert.equal(runGit(['symbolic-ref', '--short', 'HEAD'], { cwd: fxRetryIgn.workDir }).trim(), 'main');
+  fs.rmSync(scratchPath, { force: true });
+  fs.rmSync(scratchDirPath, { recursive: true, force: true });
+
+  // git commit failure (missing git identity) during publishPreparedBackport must roll back staged patch while preserving artifactDir
+  const pubCommitFailClone = path.join(dirRetryIgn, 'publish-commit-fail-clone');
+  runGit(['clone', fxRetryIgn.remoteDir, pubCommitFailClone]);
+  runGit(['config', 'user.name', ''], { cwd: pubCommitFailClone });
+  runGit(['config', 'user.email', ''], { cwd: pubCommitFailClone });
+  runGit(['checkout', 'v8'], { cwd: pubCommitFailClone });
+  runGit(['tag', '-d', '8.54.4'], { cwd: pubCommitFailClone });
+  const commitFailArt = path.join(pubCommitFailClone, 'commit-fail-art');
+  fs.cpSync(savedPrepareArt, commitFailArt, { recursive: true });
+  assert.throws(
+    () =>
+      publishPreparedBackport({
+        repoRoot: pubCommitFailClone,
+        artifactDir: commitFailArt,
+        configPath: fxRetryIgn.cfgPath,
+        skipRemoteFetch: true,
+        skipPush: true,
+      }),
+    /Command failed: git .*commit|Author identity unknown|empty ident name/,
+  );
+  assert.equal(
+    runGit(['status', '--porcelain', '--untracked-files=no'], { cwd: pubCommitFailClone }).trim(),
+    '',
+    'git commit failure must roll back staged patch',
+  );
+  assert.equal(
+    fs.existsSync(path.join(commitFailArt, 'result.json')),
+    true,
+    'artifactDir must stay intact after commit rollback',
+  );
+
+  // rollbackStagedPublish failure (held index.lock) must report both primary and rollback errors without deleting lock
+  const heldLockPath = path.join(pubCommitFailClone, '.git', 'index.lock');
+  fs.writeFileSync(heldLockPath, 'held by another git process\n');
+  try {
+    assert.throws(
+      () => rollbackStagedPublish(pubCommitFailClone, 'v8', new Error('version floor failed')),
+      (err) => {
+        const msg = String(err?.message || '');
+        return (
+          msg.includes('version floor failed') &&
+          msg.includes('rollback via git reset --hard v8 failed; the patch may still be staged')
+        );
+      },
+    );
+    assert.equal(fs.existsSync(heldLockPath), true, 'rollbackStagedPublish must not delete index.lock owned elsewhere');
+  } finally {
+    fs.rmSync(heldLockPath, { force: true });
+  }
 }
 
 function selfTest() {
