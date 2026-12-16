@@ -37,6 +37,32 @@ public class InstallPerfTest {
     private static final int OLD_HASH_BUFFER = 1024;
 
     @Test
+    public void largeArchiveCountsDirectoryPayloadAgainstLimit() throws Exception {
+        File root = Files.createTempDirectory("capgo-payload").toFile();
+        perfTestRoot = root;
+        File zip = new File(root, "payload.zip");
+        try (ZipOutputStream out = new ZipOutputStream(new FileOutputStream(zip))) {
+            out.putNextEntry(new ZipEntry("assets/"));
+            out.write(new byte[8]);
+            out.closeEntry();
+            for (int i = 0; i < 32; i++) {
+                out.putNextEntry(new ZipEntry("assets/" + i));
+                out.write(i);
+                out.closeEntry();
+            }
+        }
+        CapgoUpdater updater = new CapgoUpdater(mock(Logger.class)) {
+            @Override
+            public void sendStats(String action) {}
+        };
+        updater.documentsDir = root;
+        File output = updater.unzip("test", zip, "payload", 4096, 40, 33);
+        assertEquals(32, countFiles(output));
+        org.junit.Assert.assertThrows(IOException.class, () -> updater.unzip("test", zip, "over", 4096, 39, 33));
+        org.junit.Assert.assertFalse(new File(root, "over").exists());
+    }
+
+    @Test
     public void largeArchivePreservesLastWriteForSameDestination() throws Exception {
         File root = Files.createTempDirectory("capgo-ordered").toFile();
         perfTestRoot = root;

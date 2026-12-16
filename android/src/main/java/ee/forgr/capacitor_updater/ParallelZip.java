@@ -49,14 +49,14 @@ final class ParallelZip {
                 File parent = entry.isDirectory() ? target : target.getParentFile();
                 parents.add(parent);
                 if (entry.isDirectory()) {
-                    if (entry.getSize() != 0) throw new IOException("Nonempty ZIP directory");
+                    if (entry.getSize() != 0) return false; // The streaming reader consumes and limits directory payloads.
                     continue;
                 }
                 if (!targets.add(target)) return false; // Preserve ordered overwrite in the streaming extractor.
                 entries.add(entry);
                 files.add(target);
             }
-            if (files.isEmpty()) throw new IOException("No files in ZIP");
+            if (files.isEmpty()) return false;
             if (!root.mkdirs()) throw new IOException("Cannot create extraction directory");
             for (File parent : parents) {
                 if (!parent.isDirectory() && !parent.mkdirs()) throw new IOException("Cannot create ZIP directory");

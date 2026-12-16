@@ -1681,6 +1681,20 @@ import UIKit
         try output.close()
     }
 
+    // Explicit directory entries and implicit ancestors can both be replaced by a later file.
+    private static func hasDirectoryCollision(_ directories: Set<URL>, targets: Set<String>, root: URL) -> Bool {
+        var checked = Set<String>()
+        let rootPath = root.standardizedFileURL.path
+        for directory in directories {
+            var path = directory.path
+            while path != rootPath && !path.isEmpty && checked.insert(path).inserted {
+                if targets.contains(path.folding(options: .caseInsensitive, locale: nil)) { return true }
+                path = (path as NSString).deletingLastPathComponent
+            }
+        }
+        return false
+    }
+
     // Only for a newly created, private staging directory and an archive without links.
     // Repeated destinations must retain archive order. Decide before creating any files.
     private func extractRegularFiles(_ archive: ZipArchiveReader, root: URL, bufferSize: Int, progress: (Int) -> Void) throws -> Bool {
@@ -1696,6 +1710,7 @@ import UIKit
                 files.append((entry, target))
             }
         }
+        if Self.hasDirectoryCollision(directories, targets: targets, root: root) { return false }
         for parent in directories {
             try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
             try Self.assertPhysicallyInsideDirectory(parent, root: root)

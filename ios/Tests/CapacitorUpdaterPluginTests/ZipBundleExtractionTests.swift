@@ -37,6 +37,26 @@ final class ZipBundleExtractionTests: XCTestCase {
         return data.prefix(count)
     }
 
+    func testLargeArchiveCanReplaceExplicitAndImplicitDirectories() throws {
+        let base = root.appendingPathComponent("bundles")
+        for explicit in [false, true] {
+            var writer = TestZipWriter()
+            writer.addFile("index.html", Data("ok".utf8))
+            if explicit {
+                writer.addDirectory("assets")
+            } else {
+                writer.addFile("assets/deep/old.js", Data([42]))
+            }
+            for index in 0..<32 {
+                writer.addFile("other/\(index).js", Data([42]))
+            }
+            writer.addFile("assets", Data("replacement".utf8))
+            let bundle = explicit ? "explicit" : "implicit"
+            try makeUpdater().saveDownloaded(sourceZip: writeZip(writer, name: bundle + ".zip"), id: bundle, base: base, notify: false)
+            XCTAssertEqual(try Data(contentsOf: base.appendingPathComponent(bundle + "/assets")), Data("replacement".utf8))
+        }
+    }
+
     func testLargeArchiveKeepsLastDuplicateInOrder() throws {
         let base = root.appendingPathComponent("bundles")
         var writer = TestZipWriter()
