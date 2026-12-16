@@ -9,6 +9,7 @@ import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.UUID;
 import org.json.JSONArray;
 
 public class DataManager {
@@ -16,9 +17,9 @@ public class DataManager {
     private static DataManager instance;
     private final Map<String, JSONArray> manifestsById = new HashMap<>();
 
-    // KEEP may discard a later request after its payload was saved. Bind both live
-    // and recovered workers to the digest in the retained WorkRequest.
-    private final Map<String, Map<String, byte[]>> queued = new HashMap<>();
+    // KEEP may discard a later request after its payload was saved. Only the original
+    // WorkRequest can use the live observer, even when a retry has identical bytes.
+    private final Map<String, Map<UUID, byte[]>> queued = new HashMap<>();
 
     private DataManager() {}
 
@@ -99,7 +100,11 @@ public class DataManager {
         return false;
     }
 
-    synchronized String persistManifest(Context context, String id) {
+    String persistManifest(Context context, String id) {
+        return persistManifest(context, id, null);
+    }
+
+    synchronized String persistManifest(Context context, String id, UUID requestId) {
         JSONArray manifest = getManifest(id);
         if (manifest == null) throw new IllegalStateException("Manifest is null");
         File directory = snapshotDirectory(context);
@@ -117,23 +122,22 @@ public class DataManager {
             } finally {
                 Files.deleteIfExists(temp.toPath());
             }
-            queued.computeIfAbsent(id, (key) -> new HashMap<>()).put(digest, bytes);
+            if (requestId != null) queued.computeIfAbsent(id, (key) -> new HashMap<>()).put(requestId, bytes);
             return digest;
         } catch (IOException e) {
             throw new IllegalStateException("Cannot save download manifest", e);
         }
     }
 
-    synchronized JSONArray queuedManifest(String id, String digest) throws IOException {
+    synchronized JSONArray queuedManifest(String id, String digest, UUID requestId) throws IOException {
         if (digest == null) return getManifest(id);
-        Map<String, byte[]> payloads = queued.get(id);
-        byte[] bytes = payloads == null ? null : payloads.get(digest);
+        Map<UUID, byte[]> payloads = queued.get(id);
+        byte[] bytes = payloads == null ? null : payloads.get(requestId);
         return bytes == null ? null : parseManifest(bytes);
     }
 
     synchronized JSONArray loadManifest(Context context, String id, String expectedDigest) throws IOException {
-        JSONArray current = queuedManifest(id, expectedDigest);
-        if (current != null || expectedDigest == null || id == null) return current;
+        if (expectedDigest == null || id == null) return getManifest(id);
         File directory = snapshotDirectory(context);
         if (directory == null) return null;
         if (!CryptoCipher.isSha256Hex(expectedDigest)) throw new IOException("Invalid manifest digest");

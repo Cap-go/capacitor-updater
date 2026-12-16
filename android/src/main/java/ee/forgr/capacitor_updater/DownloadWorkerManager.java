@@ -16,6 +16,8 @@ import androidx.work.WorkRequest;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -23,6 +25,7 @@ import java.util.concurrent.TimeoutException;
 
 public class DownloadWorkerManager {
 
+    private static final Set<String> pendingManifestEnqueues = ConcurrentHashMap.newKeySet();
     private static volatile Logger logger;
     private static final Object LOGGER_LOCK = new Object();
 
@@ -223,7 +226,6 @@ public class DownloadWorkerManager {
             inputs.putBoolean(DownloadService.QUEUED_PREVIEW, previewDownload);
             inputs.putBoolean(DownloadService.QUEUED_HTTPS_ONLY, DownloadService.httpsOnly);
             inputs.putBoolean(DownloadService.QUEUED_ALLOW_DOWNGRADE, DownloadService.isAllowHttpsToHttpRedirect());
-            inputs.putString(DataManager.MANIFEST_DIGEST, DataManager.getInstance().persistManifest(context, id));
         }
         Data inputData = inputs
             .putString(DownloadService.URL, url)
@@ -285,16 +287,42 @@ public class DownloadWorkerManager {
             workRequestBuilder.setBackoffCriteria(BackoffPolicy.LINEAR, WorkRequest.MIN_BACKOFF_MILLIS, TimeUnit.MILLISECONDS);
         }
 
-        OneTimeWorkRequest workRequest = workRequestBuilder.build();
+        if (!isManifest) {
+            manager.beginUniqueWork(uniqueWorkName, ExistingWorkPolicy.KEEP, workRequestBuilder.build()).enqueue();
+            return;
+        }
 
-        // Use beginUniqueWork to prevent duplicate downloads
-        manager
-            .beginUniqueWork(
-                uniqueWorkName,
-                ExistingWorkPolicy.KEEP, // Don't start if already running
-                workRequest
-            )
-            .enqueue();
+        // WorkManager commits enqueue asynchronously. Reserve the name through commit
+        // so concurrent retries cannot both see an empty queue and save their payloads.
+        if (!pendingManifestEnqueues.add(uniqueWorkName)) return;
+        boolean submitted = false;
+        try {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WORK_QUERY_TIMEOUT_SECONDS);
+            for (WorkInfo work : queryName(manager, uniqueWorkName, deadline)) {
+                if (!work.getState().isFinished()) return;
+            }
+            UUID requestId = UUID.randomUUID();
+            String digest = DataManager.getInstance().persistManifest(context, id, requestId);
+            OneTimeWorkRequest request = workRequestBuilder
+                .setId(requestId)
+                .setInputData(inputs.putString(DataManager.MANIFEST_DIGEST, digest).build())
+                .build();
+            manager
+                .beginUniqueWork(uniqueWorkName, ExistingWorkPolicy.KEEP, request)
+                .enqueue()
+                .getResult()
+                .addListener(() -> pendingManifestEnqueues.remove(uniqueWorkName), Runnable::run);
+            submitted = true;
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted checking queued manifest", interrupted);
+        } catch (RuntimeException error) {
+            throw error;
+        } catch (Exception error) {
+            throw new IllegalStateException("Cannot confirm queued manifest ownership", error);
+        } finally {
+            if (!submitted) pendingManifestEnqueues.remove(uniqueWorkName);
+        }
     }
 
     // A version can be another job's ID. Only the unique name establishes which tag is which.

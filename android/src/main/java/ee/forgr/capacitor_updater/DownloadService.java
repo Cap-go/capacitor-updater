@@ -1204,7 +1204,7 @@ public class DownloadService extends Worker {
             if (isManifest) {
                 String digest = getInputData().getString(DataManager.MANIFEST_DIGEST);
                 String receipt = null;
-                JSONArray manifest = DataManager.getInstance().queuedManifest(id, digest);
+                JSONArray manifest = DataManager.getInstance().queuedManifest(id, digest, getId());
                 if (manifest == null && digest != null) {
                     // The original observer cannot settle a charge after process death. Recover the
                     // matching scope by attempt ID before any policy check can refuse this run.

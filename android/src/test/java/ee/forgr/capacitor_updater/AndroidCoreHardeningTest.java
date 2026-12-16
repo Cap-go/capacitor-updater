@@ -1764,6 +1764,15 @@ public class AndroidCoreHardeningTest {
         try (org.mockito.MockedStatic<WorkManager> work = org.mockito.Mockito.mockStatic(WorkManager.class)) {
             work.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
             when(manager.beginUniqueWork(anyString(), any(), request.capture())).thenReturn(continuation);
+            WorkInfo retained = mock(WorkInfo.class);
+            when(retained.getState()).thenReturn(WorkInfo.State.ENQUEUED);
+            ListenableFuture<List<WorkInfo>> query = mock(ListenableFuture.class);
+            when(manager.getWorkInfosForUniqueWork("bundle_release.42_1.2.3")).thenReturn(query);
+            when(query.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of());
+            androidx.work.Operation operation = mock(androidx.work.Operation.class);
+            ListenableFuture<androidx.work.Operation.State.SUCCESS> committed = mock(ListenableFuture.class);
+            when(operation.getResult()).thenReturn(committed);
+            when(continuation.enqueue()).thenReturn(operation);
             Runnable enqueue = () ->
                 DownloadWorkerManager.enqueueDownload(
                     context,
@@ -1805,9 +1814,20 @@ public class AndroidCoreHardeningTest {
             // KEEP retains the first request while offline, even if a retry refreshed the URLs.
             data.setManifest(id, new JSONArray("[{\"file_name\":\"second.html\"}]"));
             enqueue.run();
-            assertEquals(2, request.getAllValues().size());
-            org.junit.Assert.assertNotEquals(digest, request.getValue().getWorkSpec().input.getString(DataManager.MANIFEST_DIGEST));
-            assertEquals(original.toString(), data.queuedManifest(id, digest).toString());
+            File group = new File(context.getNoBackupFilesDir(), "capgo_manifests/" + id + ".d");
+            assertEquals(1, group.list().length);
+            when(query.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of(retained));
+            org.mockito.ArgumentCaptor<Runnable> listener = org.mockito.ArgumentCaptor.forClass(Runnable.class);
+            verify(committed).addListener(listener.capture(), any());
+            listener.getValue().run();
+            for (int i = 0; i < 10; i++) {
+                data.setManifest(id, new JSONArray().put("url-" + i));
+                enqueue.run();
+            }
+            assertEquals(1, request.getAllValues().size());
+            assertEquals(1, group.list().length);
+            assertEquals(original.toString(), data.queuedManifest(id, digest, request.getValue().getId()).toString());
+            assertNull(data.queuedManifest(id, digest, UUID.randomUUID()));
             data.clearAllManifests();
             assertEquals(original.toString(), data.loadManifest(context, id, digest).toString());
 
@@ -2714,6 +2734,7 @@ public class AndroidCoreHardeningTest {
             manager.clearAllManifests(); // Process memory is gone, WorkManager inputs and app storage survive.
             assertThrows(IOException.class, () -> manager.loadManifest(context, id, "bad-digest"));
             assertNull(manager.loadManifest(context, "other-id", digest));
+            UUID retainedId = UUID.randomUUID();
             registry.appContext = context;
             try (org.mockito.MockedStatic<WorkManager> managers = org.mockito.Mockito.mockStatic(WorkManager.class)) {
                 WorkManager workManager = mock(WorkManager.class);
@@ -2729,7 +2750,35 @@ public class AndroidCoreHardeningTest {
                 assertNotNull(manager.loadManifest(context, id, digest));
                 verify(workManager).getWorkInfosForUniqueWork("bundle_" + id + "_5.0.0");
                 when(workManager.getWorkInfosByTag("5.0.0")).thenReturn(query);
-                when(queued.getId()).thenReturn(UUID.randomUUID());
+                when(queued.getId()).thenReturn(retainedId);
+                manager.setManifest(id, manifest);
+                when(workManager.beginUniqueWork(anyString(), any(), any(androidx.work.OneTimeWorkRequest.class))).thenReturn(
+                    mock(androidx.work.WorkContinuation.class)
+                );
+                DownloadWorkerManager.enqueueDownload(
+                    context,
+                    "https://example.com/update",
+                    id,
+                    docs.getAbsolutePath(),
+                    dest,
+                    "5.0.0",
+                    "",
+                    "",
+                    "",
+                    true,
+                    false,
+                    "app",
+                    "8",
+                    true,
+                    "store",
+                    "",
+                    "device",
+                    "build",
+                    "code",
+                    "os",
+                    "custom",
+                    "channel"
+                );
                 assertFalse(CapacitorUpdaterPlugin.isInstanceLoaded());
                 assertTrue(HeadlessUpdateWorker.hasLiveDownloadOwner(registry, "5.0.0", id));
                 assertFalse(HeadlessUpdateWorker.hasLiveDownloadOwner(registry, "5.0.0", "another001"));
@@ -2743,7 +2792,7 @@ public class AndroidCoreHardeningTest {
             File transfer = DownloadService.newPlainTransfer(DownloadService.manifestPartialFile(cache, id, hash, fileName));
             Files.write(transfer.toPath(), Arrays.copyOf(content, 5));
             WorkerParameters params = mock(WorkerParameters.class);
-            when(params.getId()).thenReturn(UUID.randomUUID());
+            when(params.getId()).thenReturn(retainedId);
             when(params.getProgressUpdater()).thenReturn(mock(androidx.work.ProgressUpdater.class));
             when(params.getInputData()).thenReturn(
                 new Data.Builder()
