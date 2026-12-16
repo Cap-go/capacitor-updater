@@ -4737,7 +4737,7 @@ public class CapacitorUpdaterUnitTest {
             looperMock.when(Looper::myLooper).thenReturn(null);
 
             final ImmediateThreadCapacitorUpdaterPlugin plugin = new ImmediateThreadCapacitorUpdaterPlugin();
-            final CapgoUpdater updater = persistentQueuedInstallUpdater();
+            final CapgoUpdater updater = spy(persistentQueuedInstallUpdater());
             assertTrue(updater.set("bundleB002"));
             final BundleInfo acknowledged = updater.getCurrentBundle();
             final BundleInfo newerSelection = new BundleInfo("bundleC003", "3.0.0", BundleStatus.PENDING, new Date(), "c");
@@ -4752,7 +4752,7 @@ public class CapacitorUpdaterUnitTest {
             plugin.notifyAppReady(ready);
             verify(ready).resolve(any(JSObject.class));
 
-            updater.currentBundle = newerSelection;
+            doReturn(newerSelection).when(updater).getCurrentBundle();
             invokeSendReadyToJs(plugin, null, "Direct update superseded by a newer reload");
 
             final JSObject payload = plugin.getNotifiedEventPayload("appReady");
@@ -4805,13 +4805,14 @@ public class CapacitorUpdaterUnitTest {
             );
             finish.setAccessible(true);
             final java.util.concurrent.atomic.AtomicBoolean finalized = new java.util.concurrent.atomic.AtomicBoolean();
+            final Runnable markFinalized = () -> finalized.set(true);
             assertFalse(
                 (Boolean) finish.invoke(
                     plugin,
                     "versions/fallback-id",
                     selections.get(),
                     sessionGeneration.get(),
-                    (Runnable) finalized::set
+                    markFinalized
                 )
             );
             assertFalse(finalized.get());
@@ -4824,7 +4825,7 @@ public class CapacitorUpdaterUnitTest {
                     "versions/fallback-id",
                     selections.get(),
                     sessionGeneration.get(),
-                    (Runnable) finalized::set
+                    markFinalized
                 )
             );
             assertTrue(finalized.get());
