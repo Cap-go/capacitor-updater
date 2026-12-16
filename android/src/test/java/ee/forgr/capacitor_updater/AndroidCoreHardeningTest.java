@@ -1835,7 +1835,7 @@ public class AndroidCoreHardeningTest {
             ListenableFuture<List<WorkInfo>> query = mock(ListenableFuture.class);
             when(manager.getWorkInfosForUniqueWork(anyString())).thenReturn(query);
             when(manager.getWorkInfosByTag(anyString())).thenReturn(query);
-            when(manager.getWorkInfosByTagLiveData(anyString())).thenReturn(new MutableLiveData<>());
+            when(manager.getWorkInfosForUniqueWorkLiveData(anyString())).thenReturn(new MutableLiveData<>());
             when(query.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of());
             org.mockito.ArgumentCaptor<androidx.work.OneTimeWorkRequest> request = org.mockito.ArgumentCaptor.forClass(
                 androidx.work.OneTimeWorkRequest.class
@@ -2008,7 +2008,7 @@ public class AndroidCoreHardeningTest {
 
         MutableLiveData<List<WorkInfo>> liveData = new MutableLiveData<>();
         WorkManager mockWm = mock(WorkManager.class);
-        when(mockWm.getWorkInfosByTagLiveData(id)).thenReturn(liveData);
+        when(mockWm.getWorkInfosForUniqueWorkLiveData("bundle_" + id + "_1.1.0")).thenReturn(liveData);
 
         Field futuresField = CapgoUpdater.class.getDeclaredField("downloadFutures");
         futuresField.setAccessible(true);
@@ -2063,7 +2063,7 @@ public class AndroidCoreHardeningTest {
             CompletableFuture<BundleInfo> deletingWaiter = new CompletableFuture<>();
             futures.put(deletingId, deletingWaiter);
             MutableLiveData<List<WorkInfo>> deletingLiveData = new MutableLiveData<>();
-            when(mockWm.getWorkInfosByTagLiveData(deletingId)).thenReturn(deletingLiveData);
+            when(mockWm.getWorkInfosForUniqueWorkLiveData("bundle_" + deletingId + "_1.2.0")).thenReturn(deletingLiveData);
 
             observe.invoke(updater, appContext, deletingId, "1.2.0", false, null);
             org.robolectric.shadows.ShadowLooper.runUiThreadTasksIncludingDelayedTasks();
@@ -2122,6 +2122,103 @@ public class AndroidCoreHardeningTest {
             assertFalse(temp.exists());
         } finally {
             manager.clearManifest(context, id);
+        }
+    }
+
+    @Test
+    public void reversedWorkCannotSettleRetainedWaiter() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        String id = "release001";
+        String version = "release002";
+        CapgoUpdater updater = new CapgoUpdater(new Logger("test"));
+        updater.appContext = context;
+        updater.documentsDir = temporary.newFolder("reversed");
+        updater.prefs = context.getSharedPreferences("reversed", Context.MODE_PRIVATE);
+        updater.editor = updater.prefs.edit();
+        Field field = CapgoUpdater.class.getDeclaredField("downloadFutures");
+        field.setAccessible(true);
+        CompletableFuture<BundleInfo> waiter = new CompletableFuture<>();
+        ((Map<String, CompletableFuture<BundleInfo>>) field.get(updater)).put(id, waiter);
+        WorkManager manager = mock(WorkManager.class);
+        try (org.mockito.MockedStatic<WorkManager> managers = org.mockito.Mockito.mockStatic(WorkManager.class)) {
+            managers.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
+            MutableLiveData<List<WorkInfo>> tags = new MutableLiveData<>();
+            MutableLiveData<List<WorkInfo>> own = new MutableLiveData<>();
+            when(manager.getWorkInfosByTagLiveData(id)).thenReturn(tags);
+            when(manager.getWorkInfosForUniqueWorkLiveData("bundle_release001_release002")).thenReturn(own);
+            Method observe = CapgoUpdater.class.getDeclaredMethod(
+                "observeWorkProgress",
+                Context.class,
+                String.class,
+                String.class,
+                boolean.class
+            );
+            observe.setAccessible(true);
+            observe.invoke(updater, context, id, version, false);
+            org.robolectric.shadows.ShadowLooper.runUiThreadTasksIncludingDelayedTasks();
+            WorkInfo peer = mock(WorkInfo.class);
+            WorkInfo retained = mock(WorkInfo.class);
+            for (WorkInfo work : List.of(peer, retained)) {
+                when(work.getId()).thenReturn(UUID.randomUUID());
+                when(work.getTags()).thenReturn(Set.of(id, version, "capacitor_updater_download"));
+                when(work.getProgress()).thenReturn(Data.EMPTY);
+            }
+            when(peer.getState()).thenReturn(WorkInfo.State.CANCELLED);
+            when(retained.getState()).thenReturn(WorkInfo.State.ENQUEUED);
+            own.setValue(List.of(retained));
+            tags.setValue(List.of(peer, retained));
+            assertFalse(waiter.isDone());
+            // A replacement in the same unique queue must not settle the retained UUID either.
+            own.setValue(List.of(peer));
+            assertFalse(waiter.isDone());
+            when(retained.getState()).thenReturn(WorkInfo.State.CANCELLED);
+            own.setValue(List.of(retained));
+            assertTrue(waiter.isCancelled());
+        } finally {
+            updater.shutdown(false);
+        }
+    }
+
+    @Test
+    public void cancellationIncludesSubmissionDuringLegacyLookup() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        DataManager data = DataManager.getInstance();
+        String id = "release_x";
+        WorkManager manager = mock(WorkManager.class);
+        try (org.mockito.MockedStatic<WorkManager> managers = org.mockito.Mockito.mockStatic(WorkManager.class)) {
+            managers.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
+            ListenableFuture<List<WorkInfo>> query = mock(ListenableFuture.class);
+            when(manager.getWorkInfosForUniqueWork(anyString())).thenReturn(query);
+            when(manager.getWorkInfosByTag(id)).thenReturn(query);
+            androidx.work.Operation operation = mock(androidx.work.Operation.class);
+            ListenableFuture<androidx.work.Operation.State.SUCCESS> done = mock(ListenableFuture.class);
+            when(operation.getResult()).thenReturn(done);
+            org.mockito.Mockito.doAnswer((inv) -> {
+                inv.<Runnable>getArgument(0).run();
+                return null;
+            })
+                .when(done)
+                .addListener(any(), any());
+            androidx.work.WorkContinuation continuation = mock(androidx.work.WorkContinuation.class);
+            when(continuation.enqueue()).thenReturn(operation);
+            when(manager.beginUniqueWork(anyString(), any(), any(androidx.work.OneTimeWorkRequest.class))).thenReturn(continuation);
+            String name = DownloadWorkerManager.uniqueDownloadName(id, "1.0");
+            when(manager.cancelUniqueWork(name)).thenReturn(operation);
+            AtomicInteger calls = new AtomicInteger();
+            when(query.get(any(Long.class), any(TimeUnit.class))).thenAnswer((inv) -> {
+                if (calls.getAndIncrement() == 0) {
+                    data.setManifest(id, new JSONArray().put("submitted"));
+                    enqueuePublicManifest(context, id, "1.0");
+                }
+                return List.of();
+            });
+            assertTrue(DownloadWorkerManager.cancelBundleDownloadAndAwait(context, id, "1.0"));
+            verify(continuation).enqueue();
+            verify(manager).cancelUniqueWork(name);
+            assertNull(data.getManifest(id));
+            assertFalse(DataManager.hasSnapshot(context, id));
+        } finally {
+            data.clearManifest(context, id);
         }
     }
 
@@ -2222,7 +2319,7 @@ public class AndroidCoreHardeningTest {
                     var survivor = requests.getValue();
                     String retained = survivor.getWorkSpec().input.getString(DataManager.MANIFEST_DIGEST);
                     MutableLiveData<List<WorkInfo>> live = new MutableLiveData<>();
-                    when(manager.getWorkInfosByTagLiveData(id)).thenReturn(live);
+                    when(manager.getWorkInfosForUniqueWorkLiveData("bundle_" + id + "_1.0")).thenReturn(live);
                     observe.invoke(updater, context, id, "1.0", false);
                     org.robolectric.shadows.ShadowLooper.runUiThreadTasksIncludingDelayedTasks();
                     if (await) assertTrue(DownloadWorkerManager.cancelBundleDownloadAndAwait(context, id, "1.0"));
@@ -2232,11 +2329,7 @@ public class AndroidCoreHardeningTest {
                     when(cancelled.getState()).thenReturn(WorkInfo.State.CANCELLED);
                     when(cancelled.getProgress()).thenReturn(Data.EMPTY);
                     when(cancelled.getTags()).thenReturn(first.getTags());
-                    WorkInfo peer = mock(WorkInfo.class);
-                    when(peer.getId()).thenReturn(survivor.getId());
-                    when(peer.getTags()).thenReturn(survivor.getTags());
-                    when(peer.getState()).thenReturn(WorkInfo.State.ENQUEUED);
-                    live.setValue(List.of(peer, cancelled));
+                    live.setValue(List.of(cancelled));
                     assertFalse(updater.hasPendingDownloadFinalizationForBundleId(id));
                     assertNull(data.queuedManifest(id, digest, first.getId()));
                     assertEquals(second.toString(), data.queuedManifest(id, retained, survivor.getId()).toString());
@@ -3318,7 +3411,7 @@ public class AndroidCoreHardeningTest {
 
             MutableLiveData<List<WorkInfo>> liveData = new MutableLiveData<>();
             WorkManager mockWm = mock(WorkManager.class);
-            when(mockWm.getWorkInfosByTagLiveData(id)).thenReturn(liveData);
+            when(mockWm.getWorkInfosForUniqueWorkLiveData("bundle_" + id + "_5.0.0")).thenReturn(liveData);
             Method observe = CapgoUpdater.class.getDeclaredMethod(
                 "observeWorkProgress",
                 Context.class,
@@ -3376,7 +3469,7 @@ public class AndroidCoreHardeningTest {
 
         MutableLiveData<List<WorkInfo>> liveData = new MutableLiveData<>();
         WorkManager mockWm = mock(WorkManager.class);
-        when(mockWm.getWorkInfosByTagLiveData(id)).thenReturn(liveData);
+        when(mockWm.getWorkInfosForUniqueWorkLiveData("bundle_" + id + "_3.0.0")).thenReturn(liveData);
 
         Method observe = CapgoUpdater.class.getDeclaredMethod(
             "observeWorkProgress",
@@ -3461,7 +3554,7 @@ public class AndroidCoreHardeningTest {
 
         MutableLiveData<List<WorkInfo>> liveData1 = new MutableLiveData<>();
         WorkManager mockWm = mock(WorkManager.class);
-        when(mockWm.getWorkInfosByTagLiveData(anyString())).thenReturn(liveData1);
+        when(mockWm.getWorkInfosForUniqueWorkLiveData(anyString())).thenReturn(liveData1);
 
         try (
             org.mockito.MockedStatic<WorkManager> wmStatic = org.mockito.Mockito.mockStatic(WorkManager.class);
@@ -3783,7 +3876,7 @@ public class AndroidCoreHardeningTest {
 
         MutableLiveData<List<WorkInfo>> liveData = new MutableLiveData<>();
         WorkManager mockWm = mock(WorkManager.class);
-        when(mockWm.getWorkInfosByTagLiveData(id)).thenReturn(liveData);
+        when(mockWm.getWorkInfosForUniqueWorkLiveData("bundle_" + id + "_6.0.0")).thenReturn(liveData);
 
         Method observe = CapgoUpdater.class.getDeclaredMethod(
             "observeWorkProgress",
@@ -5040,7 +5133,7 @@ public class AndroidCoreHardeningTest {
                 .cleanupManifestStagingAfterDownloadFailed(idUnreported, "dest1", true);
 
             MutableLiveData<List<WorkInfo>> live1 = new MutableLiveData<>();
-            when(mockWm.getWorkInfosByTagLiveData(idUnreported)).thenReturn(live1);
+            when(mockWm.getWorkInfosForUniqueWorkLiveData("bundle_" + idUnreported + "_9.0.0")).thenReturn(live1);
             dwmStatic
                 .when(() ->
                     DownloadWorkerManager.enqueueDownload(
@@ -5118,7 +5211,7 @@ public class AndroidCoreHardeningTest {
             String idReported = "rep0000002";
             updater.saveBundleInfo(idReported, new BundleInfo(idReported, "9.1.0", BundleStatus.DOWNLOADING, new Date(), ""));
             MutableLiveData<List<WorkInfo>> live2 = new MutableLiveData<>();
-            when(mockWm.getWorkInfosByTagLiveData(idReported)).thenReturn(live2);
+            when(mockWm.getWorkInfosForUniqueWorkLiveData("bundle_" + idReported + "_9.1.0")).thenReturn(live2);
             dwmStatic
                 .when(() ->
                     DownloadWorkerManager.enqueueDownload(
@@ -5250,7 +5343,7 @@ public class AndroidCoreHardeningTest {
 
         MutableLiveData<List<WorkInfo>> liveData = new MutableLiveData<>();
         WorkManager mockWm = mock(WorkManager.class);
-        when(mockWm.getWorkInfosByTagLiveData(id)).thenReturn(liveData);
+        when(mockWm.getWorkInfosForUniqueWorkLiveData("bundle_" + id + "_10.0.0")).thenReturn(liveData);
 
         Method observe = CapgoUpdater.class.getDeclaredMethod(
             "observeWorkProgress",
@@ -5356,7 +5449,7 @@ public class AndroidCoreHardeningTest {
 
         MutableLiveData<List<WorkInfo>> liveData = new MutableLiveData<>();
         WorkManager mockWm = mock(WorkManager.class);
-        when(mockWm.getWorkInfosByTagLiveData(id)).thenReturn(liveData);
+        when(mockWm.getWorkInfosForUniqueWorkLiveData("bundle_" + id + "_10.1.0")).thenReturn(liveData);
 
         Method observe = CapgoUpdater.class.getDeclaredMethod(
             "observeWorkProgress",
@@ -5465,7 +5558,7 @@ public class AndroidCoreHardeningTest {
 
         MutableLiveData<List<WorkInfo>> liveData = new MutableLiveData<>();
         WorkManager mockWm = mock(WorkManager.class);
-        when(mockWm.getWorkInfosByTagLiveData(id)).thenReturn(liveData);
+        when(mockWm.getWorkInfosForUniqueWorkLiveData("bundle_" + id + "_11.0.0")).thenReturn(liveData);
 
         Method observe = CapgoUpdater.class.getDeclaredMethod(
             "observeWorkProgress",

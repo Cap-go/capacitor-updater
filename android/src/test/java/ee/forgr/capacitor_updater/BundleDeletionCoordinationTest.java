@@ -646,7 +646,7 @@ public class BundleDeletionCoordinationTest {
             harness.start(updater, null, null);
             final String peer = "manual0001";
             doReturn(peer, "manual0002").when(updater).randomString();
-            when(harness.manager.getWorkInfosByTagLiveData(peer)).thenReturn(mock(LiveData.class));
+            when(harness.manager.getWorkInfosForUniqueWorkLiveData("bundle_" + peer + "_" + VERSION)).thenReturn(mock(LiveData.class));
             when(harness.context.getNoBackupFilesDir()).thenReturn(temporary.newFile());
             harness.onEnqueue = () -> DataManager.getInstance().persistManifest(harness.context, peer);
             final IOException failure = assertThrows(IOException.class, () ->
@@ -716,7 +716,9 @@ public class BundleDeletionCoordinationTest {
                 assertNull(DataManager.getInstance().getManifest(ID));
                 assertFalse(store.containsKey(ID + CapgoUpdater.MANIFEST_DEST_SUFFIX));
                 assertFalse(updater.hasPendingDownloadFinalizationForBundleId(ID));
-                verify(harness.manager.getWorkInfosByTagLiveData(ID)).removeObserver(harness.observer.get());
+                verify(harness.manager.getWorkInfosForUniqueWorkLiveData("bundle_" + ID + "_" + VERSION)).removeObserver(
+                    harness.observer.get()
+                );
             }
         }
     }
@@ -1168,7 +1170,7 @@ public class BundleDeletionCoordinationTest {
             when(context.getApplicationContext()).thenReturn(context);
             managers.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
             final LiveData<List<WorkInfo>> live = mock(LiveData.class);
-            when(manager.getWorkInfosByTagLiveData(ID)).thenReturn(live);
+            when(manager.getWorkInfosForUniqueWorkLiveData("bundle_" + ID + "_" + VERSION)).thenReturn(live);
             doAnswer((inv) -> {
                 observer.set(inv.getArgument(0));
                 return null;

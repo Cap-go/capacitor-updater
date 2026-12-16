@@ -115,9 +115,58 @@ public class DownloadWorkerManager {
     }
 
     static String uniqueDownloadName(String id, String version) {
-        // A single separator is unambiguous. Otherwise encode the boundary explicitly.
-        if (!id.contains("_") && !version.contains("_")) return legacyDownloadName(id, version);
-        return "bundle2_" + id.length() + "_" + id + "_" + version;
+        return ObservedWork.name(id, version);
+    }
+
+    // Tags cannot distinguish (A, B) from (B, A). Resolve the unique queue and
+    // pin its retained UUID so later work cannot finish this observer's waiter.
+    static final class ObservedWork {
+
+        final String name;
+        private UUID owner;
+
+        static String name(String id, String version) {
+            if (!id.contains("_") && !version.contains("_")) return "bundle_" + id + "_" + version;
+            return "bundle2_" + id.length() + "_" + id + "_" + version;
+        }
+
+        ObservedWork(WorkManager manager, String id, String version) {
+            String current = name(id, version);
+            if (id.contains("_") || version.contains("_")) {
+                try {
+                    var legacy = legacyRequests(
+                        manager,
+                        id,
+                        version,
+                        System.nanoTime() + TimeUnit.SECONDS.toNanos(WORK_QUERY_TIMEOUT_SECONDS)
+                    );
+                    if (!legacy.isEmpty()) {
+                        owner = legacy.get(0).getId();
+                        current = legacyDownloadName(id, version);
+                    }
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException("Interrupted identifying queued work", interrupted);
+                } catch (Exception error) {
+                    throw new IllegalStateException("Cannot identify queued work", error);
+                }
+            }
+            name = current;
+        }
+
+        WorkInfo select(List<WorkInfo> work) {
+            if (owner == null) {
+                for (WorkInfo item : work) {
+                    if (!item.getState().isFinished()) {
+                        owner = item.getId();
+                        return item;
+                    }
+                }
+                if (work.size() == 1) return work.get(0);
+            }
+            for (WorkInfo item : work) if (owner != null && owner.equals(item.getId())) return item;
+            return null;
+        }
     }
 
     /** Preserve the original JVM signature for callers without a preview session. */
@@ -561,14 +610,13 @@ public class DownloadWorkerManager {
             initializeIfNeeded(context.getApplicationContext());
             WorkManager manager = WorkManager.getInstance(context);
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WORK_QUERY_TIMEOUT_SECONDS);
-            DataManager data = DataManager.getInstance();
-            Runnable cleanup = data.cancellationCleanup(id, version, null);
             // Resolve ownership before cancelling anything. A legacy name may cover another pair.
             for (WorkInfo work : legacyRequests(manager, id, version, deadline)) {
                 manager.cancelWorkById(work.getId()).getResult().get(remainingNanos(deadline), TimeUnit.NANOSECONDS);
             }
-            manager.cancelUniqueWork(uniqueDownloadName(id, version)).getResult().get(remainingNanos(deadline), TimeUnit.NANOSECONDS);
-            cleanup.run();
+            var cancellation = submitCancellation(manager, id, version);
+            cancellation.operation().getResult().get(remainingNanos(deadline), TimeUnit.NANOSECONDS);
+            cancellation.cleanup().run();
             sweepCancelledSnapshots(manager, context, id, deadline);
             return true;
         } catch (InterruptedException e) {
@@ -670,6 +718,17 @@ public class DownloadWorkerManager {
         else sweep.run();
     }
 
+    private record Cancellation(androidx.work.Operation operation, Runnable cleanup) {}
+
+    private static Cancellation submitCancellation(WorkManager manager, String id, String version) {
+        DataManager data = DataManager.getInstance();
+        // Share the enqueue submission lock, never the asynchronous wait.
+        synchronized (data) {
+            Runnable cleanup = data.cancellationCleanup(id, version, null);
+            return new Cancellation(manager.cancelUniqueWork(uniqueDownloadName(id, version)), cleanup);
+        }
+    }
+
     public static void cancelBundleDownload(Context context, String id, String version) {
         String uniqueWorkName = uniqueDownloadName(id, version);
         if (!uniqueWorkName.equals(legacyDownloadName(id, version))) {
@@ -678,12 +737,12 @@ public class DownloadWorkerManager {
         }
         initializeIfNeeded(context.getApplicationContext());
         WorkManager workManager = WorkManager.getInstance(context);
-        Runnable cleanup = DataManager.getInstance().cancellationCleanup(id, version, null);
-        var result = workManager.cancelUniqueWork(uniqueWorkName).getResult();
+        var cancellation = submitCancellation(workManager, id, version);
+        var result = cancellation.operation().getResult();
         result.addListener(() -> {
             try {
                 result.get();
-                cleanup.run();
+                cancellation.cleanup().run();
                 sweepCancelledSnapshots(workManager, context, id, 0);
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();

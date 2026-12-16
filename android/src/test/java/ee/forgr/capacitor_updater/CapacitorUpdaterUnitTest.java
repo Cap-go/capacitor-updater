@@ -10544,8 +10544,8 @@ public class CapacitorUpdaterUnitTest {
             final androidx.lifecycle.LiveData<List<androidx.work.WorkInfo>> liveData = mock(androidx.lifecycle.LiveData.class);
             final AtomicReference<String> id = new AtomicReference<>();
             final AtomicReference<androidx.lifecycle.Observer<List<androidx.work.WorkInfo>>> observer = new AtomicReference<>();
-            when(manager.getWorkInfosByTagLiveData(anyString())).thenAnswer((inv) -> {
-                id.set(inv.getArgument(0));
+            when(manager.getWorkInfosForUniqueWorkLiveData(anyString())).thenAnswer((inv) -> {
+                id.set(inv.<String>getArgument(0).split("_", 3)[1]);
                 return liveData;
             });
             doAnswer((inv) -> {
@@ -12257,7 +12257,7 @@ public class CapacitorUpdaterUnitTest {
             final androidx.work.WorkManager manager = mock(androidx.work.WorkManager.class);
             workManagers.when(() -> androidx.work.WorkManager.getInstance(context)).thenReturn(manager);
             final androidx.lifecycle.LiveData<List<androidx.work.WorkInfo>> liveData = mock(androidx.lifecycle.LiveData.class);
-            when(manager.getWorkInfosByTagLiveData(anyString())).thenReturn(liveData);
+            when(manager.getWorkInfosForUniqueWorkLiveData(anyString())).thenReturn(liveData);
             final AtomicReference<androidx.lifecycle.Observer<List<androidx.work.WorkInfo>>> observer = new AtomicReference<>();
             doAnswer((inv) -> {
                 observer.set(inv.getArgument(0));
@@ -12940,7 +12940,9 @@ public class CapacitorUpdaterUnitTest {
             doNothing().when(updater).runPreDownloadSecurityGates(anyString(), anyString(), any());
             final androidx.work.WorkManager manager = mock(androidx.work.WorkManager.class);
             workManagers.when(() -> androidx.work.WorkManager.getInstance(context)).thenReturn(manager);
-            when(manager.getWorkInfosByTagLiveData(anyString())).thenThrow(new IllegalStateException("Observer registration failed"));
+            when(manager.getWorkInfosForUniqueWorkLiveData(anyString())).thenThrow(
+                new IllegalStateException("Observer registration failed")
+            );
             assertThrows(IllegalStateException.class, () ->
                 updater.downloadBackground(
                     "https://example.com/update.zip",
@@ -12973,7 +12975,7 @@ public class CapacitorUpdaterUnitTest {
         setPrivateField(updater, "mainHandler", handler);
         final androidx.work.WorkManager manager = mock(androidx.work.WorkManager.class);
         final androidx.lifecycle.LiveData<List<androidx.work.WorkInfo>> liveData = mock(androidx.lifecycle.LiveData.class);
-        when(manager.getWorkInfosByTagLiveData(anyString())).thenReturn(liveData);
+        when(manager.getWorkInfosForUniqueWorkLiveData(anyString())).thenReturn(liveData);
         final CountDownLatch firstReachedRegistration = new CountDownLatch(1);
         final CountDownLatch finishRegistration = new CountDownLatch(1);
         final java.util.concurrent.atomic.AtomicBoolean first = new java.util.concurrent.atomic.AtomicBoolean(true);
@@ -13139,8 +13141,8 @@ public class CapacitorUpdaterUnitTest {
             workManagers.when(() -> androidx.work.WorkManager.getInstance(context)).thenReturn(manager);
             final List<androidx.lifecycle.Observer<List<androidx.work.WorkInfo>>> observers = new ArrayList<>();
             final List<String> ids = new ArrayList<>();
-            when(manager.getWorkInfosByTagLiveData(anyString())).thenAnswer((inv) -> {
-                ids.add(inv.getArgument(0));
+            when(manager.getWorkInfosForUniqueWorkLiveData(anyString())).thenAnswer((inv) -> {
+                ids.add(inv.<String>getArgument(0).split("_", 3)[1]);
                 final androidx.lifecycle.LiveData<List<androidx.work.WorkInfo>> liveData = mock(androidx.lifecycle.LiveData.class);
                 doAnswer((observe) -> {
                     observers.add(observe.getArgument(0));
@@ -13240,9 +13242,9 @@ public class CapacitorUpdaterUnitTest {
                             "rejected-replacement"
                         );
                     } else if (outcome.contains("observer")) {
-                        when(manager.getWorkInfosByTagLiveData(anyString())).thenThrow(
-                            new IllegalStateException("Observer registration failed")
-                        );
+                        org.mockito.Mockito.doThrow(new IllegalStateException("Observer registration failed"))
+                            .when(manager)
+                            .getWorkInfosForUniqueWorkLiveData(anyString());
                     } else {
                         updater.downloadGate = () -> {
                             throw new IllegalStateException("Cleanup has not finished");

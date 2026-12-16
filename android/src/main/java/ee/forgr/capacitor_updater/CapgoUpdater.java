@@ -2464,9 +2464,9 @@ public class CapgoUpdater {
         final boolean awaitedByCaller = downloadFutures.containsKey(id);
         final AtomicBoolean terminalHandled = new AtomicBoolean(false);
         final AtomicBoolean launchReleasedWhileRetrying = new AtomicBoolean(false);
-        final LiveData<List<WorkInfo>> workInfosLiveData = WorkManager.getInstance(
-            context.getApplicationContext()
-        ).getWorkInfosByTagLiveData(id);
+        final WorkManager manager = WorkManager.getInstance(context.getApplicationContext());
+        final DownloadWorkerManager.ObservedWork observed = new DownloadWorkerManager.ObservedWork(manager, id, observedVersion);
+        final LiveData<List<WorkInfo>> workInfosLiveData = manager.getWorkInfosForUniqueWorkLiveData(observed.name);
         final DownloadFinalization finalization = this.registerDownloadFinalization(
             id,
             setNext && downloadContext == null && !awaitedByCaller
@@ -2678,14 +2678,7 @@ public class CapgoUpdater {
             observerRef[0] = (workInfos) -> {
                 if (workInfos == null || workInfos.isEmpty()) return;
 
-                // WorkManager returns every version tagged with this caller-supplied ID.
-                WorkInfo workInfo = null;
-                for (WorkInfo candidate : workInfos) {
-                    if (candidate.getTags().isEmpty() || candidate.getTags().contains(observedVersion)) {
-                        workInfo = candidate;
-                        break;
-                    }
-                }
+                WorkInfo workInfo = observed.select(workInfos);
                 if (workInfo == null) return;
                 Data progress = workInfo.getProgress();
 

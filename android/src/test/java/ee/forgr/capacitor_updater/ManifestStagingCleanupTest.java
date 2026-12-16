@@ -343,7 +343,7 @@ public class ManifestStagingCleanupTest {
                 .thenAnswer((invocation) -> null);
             final WorkManager workManager = mock(WorkManager.class);
             workManagerStatic.when(() -> WorkManager.getInstance(any(Context.class))).thenReturn(workManager);
-            when(workManager.getWorkInfosByTagLiveData(any(String.class))).thenReturn(liveData);
+            when(workManager.getWorkInfosForUniqueWorkLiveData(any(String.class))).thenReturn(liveData);
 
             final String newId = harness.updater.downloadBackground("https://example.com/update.zip", version, "", "", manifest, false);
             assertNotNull(newId);
@@ -403,7 +403,7 @@ public class ManifestStagingCleanupTest {
                 .thenAnswer((invocation) -> null);
             final WorkManager workManager = mock(WorkManager.class);
             workManagerStatic.when(() -> WorkManager.getInstance(any(Context.class))).thenReturn(workManager);
-            when(workManager.getWorkInfosByTagLiveData(bundleId)).thenReturn(liveData);
+            when(workManager.getWorkInfosForUniqueWorkLiveData("bundle_" + bundleId + "_3.0.0")).thenReturn(liveData);
 
             final Method observe = CapgoUpdater.class.getDeclaredMethod(
                 "observeWorkProgress",
@@ -447,7 +447,7 @@ public class ManifestStagingCleanupTest {
         try (MockedStatic<WorkManager> workManagerStatic = mockStatic(WorkManager.class)) {
             final WorkManager workManager = mock(WorkManager.class);
             workManagerStatic.when(() -> WorkManager.getInstance(any(Context.class))).thenReturn(workManager);
-            when(workManager.getWorkInfosByTagLiveData(bundleId)).thenReturn(liveData);
+            when(workManager.getWorkInfosForUniqueWorkLiveData("bundle_" + bundleId + "_4.0.0")).thenReturn(liveData);
 
             final Method observe = CapgoUpdater.class.getDeclaredMethod(
                 "observeWorkProgress",
