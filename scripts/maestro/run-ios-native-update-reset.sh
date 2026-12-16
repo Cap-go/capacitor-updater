@@ -217,8 +217,16 @@ build_ios_app() {
       bunx cap sync ios
   )
 
+  # A CocoaPods example app (v5) builds through the workspace that pod install generates.
+
+  local -a ios_container
+  if [[ -d "$EXAMPLE_DIR/ios/App/App.xcworkspace" ]]; then
+    ios_container=(-workspace "$EXAMPLE_DIR/ios/App/App.xcworkspace")
+  else
+    ios_container=(-project "$EXAMPLE_DIR/ios/App/App.xcodeproj")
+  fi
   xcodebuild \
-    -project "$EXAMPLE_DIR/ios/App/App.xcodeproj" \
+    "${ios_container[@]}" \
     -scheme App \
     -configuration Debug \
     -destination "id=$SIMULATOR_ID" \

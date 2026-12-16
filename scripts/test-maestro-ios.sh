@@ -337,8 +337,14 @@ if [[ "$SKIP_BUILD" != "1" ]]; then
   if [[ "$CLEAR_SWIFTPM_CAPACITOR_ARTIFACT_CACHE" == "1" ]]; then
     rm -rf "$HOME/Library/Caches/org.swift.swiftpm/artifacts"/https___github_com_ionic_team_capacitor_swift_pm_releases_download_8_0_0_*
   fi
+  # A CocoaPods example app (v5) builds through the workspace that pod install generates.
+  if [[ -d "$EXAMPLE_DIR/ios/App/App.xcworkspace" ]]; then
+    ios_container=(-workspace "$EXAMPLE_DIR/ios/App/App.xcworkspace")
+  else
+    ios_container=(-project "$EXAMPLE_DIR/ios/App/App.xcodeproj")
+  fi
   xcodebuild \
-    -project "$EXAMPLE_DIR/ios/App/App.xcodeproj" \
+    "${ios_container[@]}" \
     -scheme App \
     -configuration Debug \
     -destination "id=$SIMULATOR_ID" \

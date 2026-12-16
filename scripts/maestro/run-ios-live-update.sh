@@ -419,9 +419,17 @@ read_app_marketing_version() {
     fi
   fi
 
+  # A CocoaPods example app (v5) builds through the workspace that pod install generates.
+
+  local -a ios_container
+  if [[ -d "$EXAMPLE_DIR/ios/App/App.xcworkspace" ]]; then
+    ios_container=(-workspace "$EXAMPLE_DIR/ios/App/App.xcworkspace")
+  else
+    ios_container=(-project "$EXAMPLE_DIR/ios/App/App.xcodeproj")
+  fi
   APP_MARKETING_VERSION="$(
     xcodebuild \
-      -project "$EXAMPLE_DIR/ios/App/App.xcodeproj" \
+      "${ios_container[@]}" \
       -scheme App \
       -configuration Debug \
       -showBuildSettings 2>/dev/null |
@@ -667,8 +675,16 @@ build_and_install_scenario() {
     bun "$ROOT_DIR/scripts/maestro/prepare-ios-scenario.mjs" "$scenario_id"
     clear_swiftpm_capacitor_artifact_cache
 
+    # A CocoaPods example app (v5) builds through the workspace that pod install generates.
+
+    local -a ios_container
+    if [[ -d "$EXAMPLE_DIR/ios/App/App.xcworkspace" ]]; then
+      ios_container=(-workspace "$EXAMPLE_DIR/ios/App/App.xcworkspace")
+    else
+      ios_container=(-project "$EXAMPLE_DIR/ios/App/App.xcodeproj")
+    fi
     xcodebuild \
-      -project "$EXAMPLE_DIR/ios/App/App.xcodeproj" \
+      "${ios_container[@]}" \
       -scheme App \
       -configuration Debug \
       -destination "id=$SIMULATOR_ID" \
