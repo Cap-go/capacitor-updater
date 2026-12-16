@@ -1202,6 +1202,7 @@ public class DownloadService extends Worker {
 
             if (isManifest) {
                 String digest = getInputData().getString(DataManager.MANIFEST_DIGEST);
+                String receipt = null;
                 JSONArray manifest = DataManager.getInstance().getManifest(id);
                 if (manifest == null && digest != null) {
                     // The original observer cannot settle a charge after process death. Recover the
@@ -1214,6 +1215,13 @@ public class DownloadService extends Worker {
                     owner.prefs = context.getSharedPreferences(com.getcapacitor.plugin.WebView.WEBVIEW_PREFS_NAME, Context.MODE_PRIVATE);
                     owner.previewSession = id != null && id.equals(owner.pendingRetryChargeAttempt("preview:" + version));
                     restoreManifestPolicy(version, publicKey);
+                    if (!context.getFilesDir().getCanonicalFile().equals(new File(documentsDir).getCanonicalFile())) {
+                        throw new IOException("Unexpected recovery directory");
+                    }
+                    receipt = getId() + ":" + dest + ":" + digest;
+                    if (owner.acknowledgeManifestPublication(id, dest, version, receipt)) {
+                        return createSuccessResult(dest, version, sessionKey, checksum, true);
+                    }
                     manifest = DataManager.getInstance().loadManifest(getApplicationContext(), id, digest);
                 }
                 if (recoveredTransport == null || recoveredTransport.http3) Http3.init(getApplicationContext(), logger);
@@ -1223,10 +1231,6 @@ public class DownloadService extends Worker {
                     if (owner == null) {
                         handleManifestDownload(id, documentsDir, dest, version, sessionKey, publicKey, manifest);
                     } else {
-                        Context context = getApplicationContext();
-                        if (!context.getFilesDir().getCanonicalFile().equals(new File(documentsDir).getCanonicalFile())) {
-                            throw new IOException("Unexpected recovery directory");
-                        }
                         owner.setPublicKey(publicKey);
                         final JSONArray recovered = manifest;
                         owner.recoverManifestDownload(
@@ -1234,6 +1238,7 @@ public class DownloadService extends Worker {
                             dest,
                             version,
                             sessionKey,
+                            receipt,
                             () -> handleManifestDownload(id, documentsDir, dest, version, sessionKey, publicKey, recovered),
                             this::isStopped
                         );

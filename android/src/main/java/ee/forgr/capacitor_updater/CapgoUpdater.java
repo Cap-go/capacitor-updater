@@ -114,6 +114,7 @@ public class CapgoUpdater {
     static final int MAX_UNZIP_ENTRIES = 50_000;
     static final long DOWNLOAD_FUTURE_TIMEOUT_MINUTES = 10;
     static final String MANIFEST_STAGING_PREFIX = "capgo_manifest_";
+    private static final String RECOVERY_RECEIPT_SUFFIX = "_manifest_publication";
     static final String MANIFEST_DEST_SUFFIX = "_manifest_dest";
     /** ZIP archive name (under documentsDir) a background download renames its temp file to before unzip. */
     static final String ZIP_DEST_SUFFIX = "_zip_dest";
@@ -142,6 +143,7 @@ public class CapgoUpdater {
         final File bundle;
         final boolean headless;
         Runnable detachObserver;
+        String recoveryReceipt;
         final AtomicReference<DownloadTerminalDecision> terminalDecision;
         final CountDownLatch finished = new CountDownLatch(1);
         volatile boolean cancelled;
@@ -3051,6 +3053,33 @@ public class CapgoUpdater {
         }
     }
 
+    // WorkManager can replay a UUID after publication but before it persisted Result.success().
+    // Acknowledge only that publication. Never move files or change the bundle status on replay.
+    boolean acknowledgeManifestPublication(String id, String dest, String version, String receipt) {
+        if (id == null || version == null || !isManifestStagingFolderName(dest)) return false;
+        deleteLock.lock();
+        try {
+            if (!receipt.equals(prefs.getString(id + RECOVERY_RECEIPT_SUFFIX, null))) return false;
+            BundleInfo row = getBundleInfo(id);
+            if (
+                !id.equals(row.getId()) ||
+                !version.equals(row.getVersionName()) ||
+                (row.getStatus() != BundleStatus.PENDING && row.getStatus() != BundleStatus.SUCCESS) ||
+                !dest.equals(prefs.getString(id + MANIFEST_DEST_SUFFIX, dest)) ||
+                !bundleExists(id)
+            ) return false;
+            if (prefs.contains(id + MANIFEST_DEST_SUFFIX)) prefs
+                .edit()
+                .remove(id + MANIFEST_DEST_SUFFIX)
+                .commit();
+            DataManager.getInstance().clearManifest(context(), id);
+        } finally {
+            deleteLock.unlock();
+        }
+        retireChargedRetryAttempt(version, id, false);
+        return true;
+    }
+
     // A cold WorkManager retry has no surviving observer. Claim only its original row and
     // publish verified files as PENDING. A later eligible check owns any activation decision.
     void recoverManifestDownload(
@@ -3058,6 +3087,7 @@ public class CapgoUpdater {
         String dest,
         String version,
         String sessionKey,
+        String receipt,
         Runnable transfer,
         java.util.function.BooleanSupplier stopped
     ) throws IOException {
@@ -3069,6 +3099,7 @@ public class CapgoUpdater {
             }
             owner = registerDownloadFinalization(id, false);
             if (owner.cancelled) throw new IOException("Manifest attempt cancelled");
+            owner.recoveryReceipt = receipt;
             owner.running = Thread.currentThread();
         } finally {
             deleteLock.unlock();
@@ -3245,7 +3276,9 @@ public class CapgoUpdater {
                     return false;
                 }
                 // Replace the bundle metadata in a single checked commit before claiming FINALIZED.
-                if (!this.saveBundleInfo(id, next)) {
+                final String receipt = finalization == null ? null : finalization.recoveryReceipt;
+                final boolean saved = receipt == null ? this.saveBundleInfo(id, next) : this.saveBundleInfo(id, next, receipt);
+                if (!saved) {
                     if (finalization != null) {
                         finalization.abortPublishing();
                     }
@@ -6834,6 +6867,7 @@ public class CapgoUpdater {
                         final SharedPreferences.Editor prefsEditor = this.editPrefs();
                         if (prefsEditor != null) {
                             prefsEditor.remove(trueId + INFO_SUFFIX);
+                            prefsEditor.remove(trueId + RECOVERY_RECEIPT_SUFFIX);
                             prefsEditor.commit();
                         }
                     }
@@ -6910,6 +6944,10 @@ public class CapgoUpdater {
     }
 
     public boolean saveBundleInfo(final String id, final BundleInfo info) {
+        return saveBundleInfo(id, info, null);
+    }
+
+    private boolean saveBundleInfo(final String id, final BundleInfo info, final String receipt) {
         if (id == null || (info != null && (info.isBuiltin() || info.isUnknown()))) {
             logger.debug("Not saving info for bundle: [" + id + "] " + info);
             return false;
@@ -6919,6 +6957,12 @@ public class CapgoUpdater {
             final SharedPreferences.Editor prefsEditor = this.editPrefs();
             if (prefsEditor == null) {
                 return false;
+            }
+            // The receipt and PENDING row must survive the same crash boundary.
+            if (receipt != null) {
+                prefsEditor.putString(id + RECOVERY_RECEIPT_SUFFIX, receipt);
+            } else if (info == null || info.getStatus() == BundleStatus.DOWNLOADING || info.isDeleted() || info.isErrorStatus()) {
+                prefsEditor.remove(id + RECOVERY_RECEIPT_SUFFIX);
             }
             if (info == null) {
                 logger.debug("Removing info for bundle [" + id + "]");

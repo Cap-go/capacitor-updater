@@ -1940,6 +1940,7 @@ public class AndroidCoreHardeningTest {
                         dest,
                         version,
                         "",
+                        null,
                         () -> {
                             throw new AssertionError("Recovery started during cancellation");
                         },
@@ -2061,6 +2062,7 @@ public class AndroidCoreHardeningTest {
                 dest,
                 "5.0.0",
                 "",
+                null,
                 () -> {
                     assertFalse(CapgoUpdater.deleteLock.isHeldByCurrentThread());
                     assertFalse(index.exists());
@@ -2088,6 +2090,7 @@ public class AndroidCoreHardeningTest {
                 dest,
                 "5.0.0",
                 "",
+                null,
                 () -> {
                     throw new AssertionError("active bundle was reclaimed");
                 },
@@ -2116,6 +2119,7 @@ public class AndroidCoreHardeningTest {
                 dest,
                 version,
                 "",
+                null,
                 () -> {
                     owner.reconcileInterruptedDownloadsOnLaunch();
                     assertEquals(BundleStatus.DOWNLOADING, owner.getBundleInfo(id).getStatus());
@@ -2438,6 +2442,42 @@ public class AndroidCoreHardeningTest {
             assertFalse(new File(docs, "versions/" + id + "/stale.js").exists());
             assertArrayEquals(content, Files.readAllBytes(new File(docs, "versions/" + id + "/index.html").toPath()));
             assertNull(manager.loadManifest(context, id, digest));
+
+            // WorkManager may replay the same UUID after PENDING committed but before success was recorded.
+            String successor = "restart002";
+            assertTrue(
+                registry.saveBundleInfo(successor, new BundleInfo(successor, "5.0.0", BundleStatus.DOWNLOADING, new java.util.Date(), ""))
+            );
+            registry.saveManifestStagingDest(successor, "capgo_manifest_" + successor);
+            manager.setManifest(successor, manifest);
+            manager.persistManifest(context, successor);
+            manager.clearManifest(successor);
+            String published = registry.prefs.getString(id + "_info", null);
+            requestedRange.set(null);
+            manager.setManifest(id, manifest);
+            assertEquals(digest, manager.persistManifest(context, id));
+            manager.clearManifest(id);
+            registry.saveManifestStagingDest(id, dest);
+            assertTrue(new DownloadService(context, params).doWork() instanceof androidx.work.ListenableWorker.Result.Success);
+            assertNull(manager.loadManifest(context, id, digest));
+            assertFalse(registry.prefs.contains(id + CapgoUpdater.MANIFEST_DEST_SUFFIX));
+            assertTrue(new DownloadService(context, params).doWork() instanceof androidx.work.ListenableWorker.Result.Success);
+            assertNull(requestedRange.get());
+            assertEquals(published, registry.prefs.getString(id + "_info", null));
+            assertEquals(BundleStatus.DOWNLOADING, registry.getBundleInfo(successor).getStatus());
+            assertNotNull(manager.loadManifest(context, successor, digest));
+            manager.clearManifest(context, successor);
+            assertArrayEquals(content, Files.readAllBytes(new File(docs, "versions/" + id + "/index.html").toPath()));
+
+            UUID original = params.getId();
+            when(params.getId()).thenReturn(UUID.randomUUID());
+            assertTrue(new DownloadService(context, params).doWork() instanceof androidx.work.ListenableWorker.Result.Failure);
+            when(params.getId()).thenReturn(original);
+            assertTrue(registry.saveBundleInfo(id, registry.getBundleInfo(id).setStatus(BundleStatus.SUCCESS)));
+            assertTrue(new DownloadService(context, params).doWork() instanceof androidx.work.ListenableWorker.Result.Success);
+            assertEquals(BundleStatus.SUCCESS, registry.getBundleInfo(id).getStatus());
+            assertTrue(new File(docs, "versions/" + id + "/index.html").delete());
+            assertTrue(new DownloadService(context, params).doWork() instanceof androidx.work.ListenableWorker.Result.Failure);
         } finally {
             Http3.resetForTest();
             manager.clearManifest(context, id);
