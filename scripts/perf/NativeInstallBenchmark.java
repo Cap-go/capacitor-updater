@@ -15,6 +15,43 @@ import org.junit.Test;
 public class NativeInstallBenchmark {
 
     @Test
+    public void identicalNamesKeepArchiveOrderOnAndroid() throws Exception {
+        File cache = InstrumentationRegistry.getInstrumentation().getTargetContext().getCacheDir();
+        File root = Files.createTempDirectory(cache.toPath(), "duplicate").toFile();
+        try {
+            File archive = new File(root, "duplicate.zip");
+            try (ZipOutputStream output = new ZipOutputStream(new FileOutputStream(archive))) {
+                for (int i = 0; i < 33; i++) {
+                    output.putNextEntry(new ZipEntry("entry-" + i + ".js"));
+                    output.write(i);
+                    output.closeEntry();
+                }
+            }
+            // ZipOutputStream disallows repeated names. Change both the local and central names
+            // without touching the entry data, CRCs, record lengths or offsets.
+            byte[] bytes = Files.readAllBytes(archive.toPath());
+            byte[] name = "entry-32.js".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+            int changed = 0;
+            for (int i = 0; i <= bytes.length - name.length; i++) {
+                if (
+                    bytes[i] != name[0] || !java.util.Arrays.equals(name, java.util.Arrays.copyOfRange(bytes, i, i + name.length))
+                ) continue;
+                bytes[i + 7] = '1';
+                changed++;
+            }
+            org.junit.Assert.assertEquals(2, changed);
+            Files.write(archive.toPath(), bytes);
+            CapgoUpdater updater = new CapgoUpdater(new Logger("duplicate"));
+            updater.documentsDir = root;
+            updater.appContext = InstrumentationRegistry.getInstrumentation().getTargetContext();
+            File output = updater.unzip("test", archive, "extracted");
+            assertArrayEquals(new byte[] { 32 }, Files.readAllBytes(new File(output, "entry-31.js").toPath()));
+        } finally {
+            remove(root);
+        }
+    }
+
+    @Test
     public void measure() throws Exception {
         File cache = InstrumentationRegistry.getInstrumentation().getTargetContext().getCacheDir();
         File root = Files.createTempDirectory(cache.toPath(), "install").toFile();

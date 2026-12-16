@@ -19,6 +19,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.IntConsumer;
 import java.util.zip.CRC32;
 import java.util.zip.ZipEntry;
+import java.util.zip.ZipException;
 import java.util.zip.ZipFile;
 
 final class ParallelZip {
@@ -28,7 +29,16 @@ final class ParallelZip {
     // Bound the archive indexed in memory. Larger downloads retain the streaming reader.
     static boolean extract(File source, File root, int bufferSize, long limit, int maxEntries, IntConsumer progress) throws IOException {
         if (source.length() > 48L * 1024 * 1024 || root.exists() || bufferSize <= 0) return false;
-        try (ZipFile zip = new ZipFile(source)) {
+        final ZipFile zip;
+        try {
+            zip = new ZipFile(source);
+        } catch (ZipException error) {
+            // Android can reject exact duplicates while indexing, before destination preflight.
+            // Only that case can use the existing ordered reader. Other indexing errors remain fatal.
+            if (error.getMessage() != null && error.getMessage().startsWith("Duplicate entry name:")) return false;
+            throw error;
+        }
+        try (zip) {
             if (zip.size() < 32) return false;
             if (maxEntries > 0 && zip.size() > maxEntries) throw new IOException(
                 "Zip archive exceeds maximum entry count (" + maxEntries + ")"
