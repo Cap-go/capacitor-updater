@@ -1794,6 +1794,28 @@ public class CapgoUpdater {
         return this.cachedKeyId;
     }
 
+    File resolveZipEntry(File root, String name, boolean canonicalRoot) throws IOException {
+        try {
+            return canonicalRoot ? resolveInsideCanonicalBase(root, name) : resolvePathInsideDirectory(root, name);
+        } catch (IOException error) {
+            if (name.contains("\\")) {
+                logger.error("Unzip failed: Windows path not supported");
+                logger.debug("Invalid path: " + name);
+                sendStats("windows_path_fail");
+            } else {
+                sendStats("canonical_path_fail");
+            }
+            throw error;
+        }
+    }
+
+    void ensureZipDirectory(File directory) throws IOException {
+        if (!directory.isDirectory() && !directory.mkdirs()) {
+            sendStats("directory_path_fail");
+            throw new FileNotFoundException("Failed to ensure directory: " + directory.getAbsolutePath());
+        }
+    }
+
     File unzip(final String id, final File zipFile, final String dest) throws IOException {
         return unzip(id, zipFile, dest, CryptoCipher.ioBufferBytes());
     }
@@ -1823,6 +1845,7 @@ public class CapgoUpdater {
             this.notifyDownload(id, 75);
             if (
                 ParallelZip.extract(
+                    this,
                     zipFile,
                     targetDirectory,
                     bufferSize,
@@ -1864,26 +1887,10 @@ public class CapgoUpdater {
                     if (maxUnzipEntries > 0 && entryCount > maxUnzipEntries) {
                         throw new IOException("Zip archive exceeds maximum entry count (" + maxUnzipEntries + ")");
                     }
-                    final File file;
-                    try {
-                        file = resolvePathInsideDirectory(targetDirectory, entry.getName());
-                    } catch (IOException e) {
-                        if (entry.getName().contains("\\")) {
-                            logger.error("Unzip failed: Windows path not supported");
-                            logger.debug("Invalid path: " + entry.getName());
-                            this.sendStats("windows_path_fail");
-                        } else {
-                            this.sendStats("canonical_path_fail");
-                        }
-                        throw e;
-                    }
+                    final File file = resolveZipEntry(targetDirectory, entry.getName(), false);
                     final File dir = entry.isDirectory() ? file : file.getParentFile();
-
                     assert dir != null;
-                    if (!dir.isDirectory() && !dir.mkdirs()) {
-                        this.sendStats("directory_path_fail");
-                        throw new FileNotFoundException("Failed to ensure directory: " + dir.getAbsolutePath());
-                    }
+                    ensureZipDirectory(dir);
 
                     if (entry.isDirectory()) {
                         while ((count = zis.read(buffer)) != -1) {

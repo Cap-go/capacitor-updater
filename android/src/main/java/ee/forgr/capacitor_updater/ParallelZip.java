@@ -27,7 +27,15 @@ final class ParallelZip {
     private ParallelZip() {}
 
     // Bound the archive indexed in memory. Larger downloads retain the streaming reader.
-    static boolean extract(File source, File root, int bufferSize, long limit, int maxEntries, IntConsumer progress) throws IOException {
+    static boolean extract(
+        CapgoUpdater updater,
+        File source,
+        File root,
+        int bufferSize,
+        long limit,
+        int maxEntries,
+        IntConsumer progress
+    ) throws IOException {
         if (source.length() > 48L * 1024 * 1024 || root.exists() || bufferSize <= 0) return false;
         final ZipFile zip;
         try {
@@ -56,7 +64,7 @@ final class ParallelZip {
             Enumeration<? extends ZipEntry> enumeration = zip.entries();
             while (enumeration.hasMoreElements()) {
                 ZipEntry entry = enumeration.nextElement();
-                File target = CapgoUpdater.resolveInsideCanonicalBase(root, entry.getName());
+                File target = updater.resolveZipEntry(root, entry.getName(), true);
                 if (entry.getSize() < 0 || entry.getSize() > Long.MAX_VALUE - total || (limit > 0 && entry.getSize() > limit - total)) {
                     throw new IOException("Zip archive exceeds maximum uncompressed size (" + limit + " bytes)");
                 }
@@ -68,9 +76,12 @@ final class ParallelZip {
                 entries.add(entry);
                 files.add(target);
             }
-            if (!root.mkdirs()) throw new IOException("Cannot create extraction directory");
+            if (!root.mkdirs()) {
+                updater.sendStats("directory_path_fail");
+                throw new IOException("Cannot create extraction directory");
+            }
             for (File parent : parents) {
-                if (!parent.isDirectory() && !parent.mkdirs()) throw new IOException("Cannot create ZIP directory");
+                updater.ensureZipDirectory(parent);
             }
             int count = Math.min(4, Math.min(files.size(), Runtime.getRuntime().availableProcessors()));
             ExecutorService pool = Executors.newFixedThreadPool(count);

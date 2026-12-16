@@ -117,6 +117,40 @@ public class InstallPerfTest {
     }
 
     @Test
+    public void zipPathDiagnosticsMatchAcrossParallelThreshold() throws Exception {
+        File root = Files.createTempDirectory("capgo-zip-stats").toFile();
+        perfTestRoot = root;
+        List<String> events = new ArrayList<>();
+        CapgoUpdater updater = new CapgoUpdater(mock(Logger.class)) {
+            @Override
+            public void sendStats(String action) {
+                events.add(action);
+            }
+        };
+        updater.documentsDir = root;
+        for (int count : new int[] { 31, 32 }) {
+            assertZipFailure(updater, events, count, "assets\\index.js", "windows_path_fail");
+            assertZipFailure(updater, events, count, "../index.js", "canonical_path_fail");
+            assertZipFailure(updater, events, count, "x".repeat(256) + "/index.js", "directory_path_fail");
+        }
+    }
+
+    private void assertZipFailure(CapgoUpdater updater, List<String> events, int count, String path, String diagnostic) throws Exception {
+        events.clear();
+        File zip = new File(perfTestRoot, "invalid.zip");
+        try (ZipOutputStream out = new ZipOutputStream(new FileOutputStream(zip))) {
+            for (int i = 0; i < count; i++) {
+                out.putNextEntry(new ZipEntry(i == 0 ? path : "file" + i));
+                out.write(i);
+                out.closeEntry();
+            }
+        }
+        org.junit.Assert.assertThrows(IOException.class, () -> updater.unzip("test", zip, "output", 4096, 100, count));
+        assertEquals("entry count " + count, Arrays.asList(diagnostic, "unzip_fail"), events);
+        org.junit.Assert.assertFalse(new File(perfTestRoot, "output").exists());
+    }
+
+    @Test
     public void parallelZipValidatesLimitsAndCrcAndCleansUp() throws Exception {
         File root = Files.createTempDirectory("capgo-parallel").toFile();
         perfTestRoot = root;
