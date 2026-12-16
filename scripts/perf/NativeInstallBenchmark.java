@@ -41,7 +41,12 @@ public class NativeInstallBenchmark {
             }
             org.junit.Assert.assertEquals(2, changed);
             Files.write(archive.toPath(), bytes);
-            CapgoUpdater updater = new CapgoUpdater(new Logger("duplicate"));
+            CapgoUpdater updater = new CapgoUpdater(new Logger("duplicate")) {
+                @Override
+                public void sendStats(String action) {
+                    Log.i("CapgoBench", action);
+                }
+            };
             updater.documentsDir = root;
             updater.appContext = InstrumentationRegistry.getInstrumentation().getTargetContext();
             File output = updater.unzip("test", archive, "extracted");

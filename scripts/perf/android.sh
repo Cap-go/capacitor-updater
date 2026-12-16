@@ -14,6 +14,11 @@ for revision in "$BASE_SHA" "$HEAD_SHA"; do
   cp scripts/perf/NativeInstallBenchmark.java "$dir/android/src/androidTest/java/"
   (cd "$dir/android" && ./gradlew assembleDebugAndroidTest)
   if [[ "${BUILD_ONLY:-0}" == 1 ]]; then continue; fi
-  (cd "$dir/android" && ./gradlew connectedDebugAndroidTest)
+  if ! (cd "$dir/android" && ./gradlew connectedDebugAndroidTest); then
+    # The scratch directory is removed on exit, so surface the failing instrumentation case in CI.
+    find "$dir/android/build/outputs/androidTest-results" -name 'TEST-*.xml' -exec \
+      sed -n '/<failure/,/<\/failure>/p; /<error /,/<\/error>/p' {} \;
+    exit 1
+  fi
   grep -h 'CapgoBench.*run=' "$dir"/android/build/outputs/androidTest-results/connected/debug/*/logcat* || adb logcat -d -s CapgoBench:I
 done

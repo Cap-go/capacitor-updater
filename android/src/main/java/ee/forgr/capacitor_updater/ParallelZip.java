@@ -35,7 +35,12 @@ final class ParallelZip {
         } catch (ZipException error) {
             // Android can reject exact duplicates while indexing, before destination preflight.
             // Only that case can use the existing ordered reader. Other indexing errors remain fatal.
-            if (error.getMessage() != null && error.getMessage().startsWith("Duplicate entry name:")) return false;
+            String message = error.getMessage();
+            if (
+                "invalid CEN header (duplicate entry)".equals(message) || (message != null && message.startsWith("Duplicate entry name:"))
+            ) {
+                return false;
+            }
             throw error;
         }
         try (zip) {
