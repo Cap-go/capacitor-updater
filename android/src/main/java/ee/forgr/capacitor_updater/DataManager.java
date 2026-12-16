@@ -21,7 +21,9 @@ public class DataManager {
     // WorkRequest can use the live observer, even when a retry has identical bytes.
     private record QueuedManifest(String digest, byte[] bytes, File createdFile) {}
 
-    private final Map<String, Map<UUID, QueuedManifest>> queued = new HashMap<>();
+    private record QueuedRequest(String version, QueuedManifest payload) {}
+
+    private final Map<String, Map<UUID, QueuedRequest>> queued = new HashMap<>();
 
     private DataManager() {}
 
@@ -112,7 +114,11 @@ public class DataManager {
         return persistManifest(context, id, null, captureManifest(id));
     }
 
-    synchronized String persistManifest(Context context, String id, UUID requestId, byte[] bytes) {
+    String persistManifest(Context context, String id, UUID requestId, byte[] bytes) {
+        return persistManifest(context, id, requestId, bytes, null);
+    }
+
+    synchronized String persistManifest(Context context, String id, UUID requestId, byte[] bytes, String version) {
         File directory = snapshotDirectory(context);
         if (directory == null) throw new IllegalStateException("Manifest storage unavailable");
         try {
@@ -131,15 +137,16 @@ public class DataManager {
                 Files.deleteIfExists(temp.toPath());
             }
             if (requestId != null) {
-                Map<UUID, QueuedManifest> requests = queued.computeIfAbsent(id, (key) -> new HashMap<>());
+                Map<UUID, QueuedRequest> requests = queued.computeIfAbsent(id, (key) -> new HashMap<>());
                 QueuedManifest payload = new QueuedManifest(digest, bytes, createdFile);
-                for (QueuedManifest other : requests.values()) {
+                for (QueuedRequest request : requests.values()) {
+                    QueuedManifest other = request.payload();
                     if (other.digest().equals(digest)) {
                         payload = other;
                         break;
                     }
                 }
-                requests.put(requestId, payload);
+                requests.put(requestId, new QueuedRequest(version, payload));
             }
             return digest;
         } catch (IOException e) {
@@ -149,20 +156,57 @@ public class DataManager {
 
     synchronized JSONArray queuedManifest(String id, String digest, UUID requestId) throws IOException {
         if (digest == null) return getManifest(id);
-        Map<UUID, QueuedManifest> requests = queued.get(id);
-        QueuedManifest payload = requests == null ? null : requests.get(requestId);
+        Map<UUID, QueuedRequest> requests = queued.get(id);
+        QueuedRequest request = requests == null ? null : requests.get(requestId);
+        QueuedManifest payload = request == null ? null : request.payload();
         return payload == null || !payload.digest().equals(digest) ? null : parseManifest(payload.bytes());
     }
 
     synchronized void rollbackEnqueue(String id, UUID requestId) {
-        Map<UUID, QueuedManifest> requests = queued.get(id);
+        Map<UUID, QueuedRequest> requests = queued.get(id);
         if (requests == null) return;
-        QueuedManifest failed = requests.remove(requestId);
+        QueuedRequest removed = requests.remove(requestId);
+        if (removed == null) return;
+        QueuedManifest failed = removed.payload();
         if (requests.isEmpty()) queued.remove(id);
-        if (failed == null || failed.createdFile() == null || requests.containsValue(failed)) return;
+        if (
+            failed.createdFile() == null ||
+            requests
+                .values()
+                .stream()
+                .anyMatch((request) -> request.payload() == failed)
+        ) return;
         removeSnapshot(failed.createdFile());
         // A nonempty directory still belongs to another request.
         failed.createdFile().getParentFile().delete();
+    }
+
+    // Capture UUIDs before cancellation so a delayed completion cannot remove a retry.
+    synchronized Runnable cancellationCleanup(String id, String version, UUID exactRequest) {
+        Map<UUID, QueuedRequest> requests = queued.get(id);
+        java.util.List<UUID> cancelled = new java.util.ArrayList<>();
+        if (requests != null) {
+            requests.forEach((uuid, request) -> {
+                if (exactRequest != null ? exactRequest.equals(uuid) : version.equals(request.version())) cancelled.add(uuid);
+            });
+        }
+        JSONArray staged = getManifest(id);
+        return () -> {
+            synchronized (this) {
+                for (UUID uuid : cancelled) rollbackEnqueue(id, uuid);
+                if (!queued.containsKey(id)) discardStagedManifest(id, staged);
+            }
+        };
+    }
+
+    // After process death there is no UUID map. Keep disk snapshots until WorkManager
+    // confirms there are no survivors, including work for other versions of this ID.
+    synchronized boolean needsSnapshotSweep(Context context, String id) {
+        return !queued.containsKey(id) && getManifest(id) == null && hasSnapshot(context, id);
+    }
+
+    synchronized void clearIdleSnapshots(Context context, String id) {
+        if (needsSnapshotSweep(context, id)) clearManifest(context, id);
     }
 
     synchronized JSONArray loadManifest(Context context, String id, String expectedDigest) throws IOException {

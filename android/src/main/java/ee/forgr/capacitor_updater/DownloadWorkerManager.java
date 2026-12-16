@@ -359,7 +359,7 @@ public class DownloadWorkerManager {
             for (WorkInfo work : queryName(manager, uniqueWorkName, deadline)) {
                 if (!work.getState().isFinished()) return;
             }
-            String digest = data.persistManifest(context, id, requestId, manifest);
+            String digest = data.persistManifest(context, id, requestId, manifest, version);
             OneTimeWorkRequest request = workRequestBuilder
                 .setId(requestId)
                 .setInputData(inputs.putString(DataManager.MANIFEST_DIGEST, digest).build())
@@ -512,6 +512,7 @@ public class DownloadWorkerManager {
                 }
                 boolean release = true;
                 try {
+                    Runnable cleanup = DataManager.getInstance().cancellationCleanup(id, version, work.getId());
                     var result = manager.cancelWorkById(work.getId()).getResult();
                     try {
                         result.get(remaining, TimeUnit.NANOSECONDS);
@@ -521,7 +522,8 @@ public class DownloadWorkerManager {
                         release = false;
                         throw e;
                     }
-                    DataManager.getInstance().clearManifest(context, id);
+                    cleanup.run();
+                    sweepCancelledSnapshots(manager, context, id, deadline);
                     retire.accept(id);
                 } finally {
                     if (release) releaseCancellation(id);
@@ -551,12 +553,15 @@ public class DownloadWorkerManager {
             initializeIfNeeded(context.getApplicationContext());
             WorkManager manager = WorkManager.getInstance(context);
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WORK_QUERY_TIMEOUT_SECONDS);
+            DataManager data = DataManager.getInstance();
+            Runnable cleanup = data.cancellationCleanup(id, version, null);
             // Resolve ownership before cancelling anything. A legacy name may cover another pair.
             for (WorkInfo work : legacyRequests(manager, id, version, deadline)) {
                 manager.cancelWorkById(work.getId()).getResult().get(remainingNanos(deadline), TimeUnit.NANOSECONDS);
             }
             manager.cancelUniqueWork(uniqueDownloadName(id, version)).getResult().get(remainingNanos(deadline), TimeUnit.NANOSECONDS);
-            DataManager.getInstance().clearManifest(context, id);
+            cleanup.run();
+            sweepCancelledSnapshots(manager, context, id, deadline);
             return true;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -638,6 +643,25 @@ public class DownloadWorkerManager {
         }
     }
 
+    private static void sweepCancelledSnapshots(WorkManager manager, Context context, String id, long deadline) {
+        DataManager data = DataManager.getInstance();
+        if (!data.needsSnapshotSweep(context, id)) return;
+        var remaining = manager.getWorkInfosByTag(id);
+        Runnable sweep = () -> {
+            try {
+                List<WorkInfo> work = deadline == 0 ? remaining.get() : remaining.get(remainingNanos(deadline), TimeUnit.NANOSECONDS);
+                for (WorkInfo item : work) if (!item.getState().isFinished()) return;
+                data.clearIdleSnapshots(context, id);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            } catch (Exception ignored) {
+                // A later launch can retry when ownership is known.
+            }
+        };
+        if (deadline == 0) remaining.addListener(sweep, Runnable::run);
+        else sweep.run();
+    }
+
     public static void cancelBundleDownload(Context context, String id, String version) {
         String uniqueWorkName = uniqueDownloadName(id, version);
         if (!uniqueWorkName.equals(legacyDownloadName(id, version))) {
@@ -646,8 +670,19 @@ public class DownloadWorkerManager {
         }
         initializeIfNeeded(context.getApplicationContext());
         WorkManager workManager = WorkManager.getInstance(context);
-        workManager.cancelUniqueWork(uniqueWorkName);
-        DataManager.getInstance().clearManifest(context, id);
+        Runnable cleanup = DataManager.getInstance().cancellationCleanup(id, version, null);
+        var result = workManager.cancelUniqueWork(uniqueWorkName).getResult();
+        result.addListener(() -> {
+            try {
+                result.get();
+                cleanup.run();
+                sweepCancelledSnapshots(workManager, context, id, 0);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            } catch (java.util.concurrent.ExecutionException | java.util.concurrent.CancellationException ignored) {
+                // Work may still be active. Leave its snapshot for the launch sweep.
+            }
+        }, Runnable::run);
     }
 
     public static void cancelAllDownloads(Context context) {

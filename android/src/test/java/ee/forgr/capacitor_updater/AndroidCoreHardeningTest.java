@@ -1752,13 +1752,17 @@ public class AndroidCoreHardeningTest {
     }
 
     private void enqueuePublicManifest(Context context, String id) {
+        enqueuePublicManifest(context, id, "1.2.3");
+    }
+
+    private void enqueuePublicManifest(Context context, String id, String version) {
         DownloadWorkerManager.enqueueDownload(
             context,
             "https://example.com/update",
             id,
             temporary.getRoot().getPath(),
             "dest",
-            "1.2.3",
+            version,
             "",
             "",
             "",
@@ -2122,6 +2126,74 @@ public class AndroidCoreHardeningTest {
     }
 
     @Test
+    public void cancellingOneVersionKeepsOtherManifestForSameId() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        DataManager data = DataManager.getInstance();
+        String id = "release";
+        WorkManager manager = mock(WorkManager.class);
+        try (org.mockito.MockedStatic<WorkManager> managers = org.mockito.Mockito.mockStatic(WorkManager.class)) {
+            managers.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
+            ListenableFuture<List<WorkInfo>> query = mock(ListenableFuture.class);
+            when(manager.getWorkInfosForUniqueWork(anyString())).thenReturn(query);
+            when(query.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of());
+            androidx.work.Operation operation = mock(androidx.work.Operation.class);
+            ListenableFuture<androidx.work.Operation.State.SUCCESS> done = mock(ListenableFuture.class);
+            when(operation.getResult()).thenReturn(done);
+            org.mockito.Mockito.doAnswer((inv) -> {
+                inv.<Runnable>getArgument(0).run();
+                return null;
+            })
+                .when(done)
+                .addListener(any(), any());
+            androidx.work.WorkContinuation continuation = mock(androidx.work.WorkContinuation.class);
+            when(continuation.enqueue()).thenReturn(operation);
+            org.mockito.ArgumentCaptor<androidx.work.OneTimeWorkRequest> requests = org.mockito.ArgumentCaptor.forClass(
+                androidx.work.OneTimeWorkRequest.class
+            );
+            when(manager.beginUniqueWork(anyString(), any(), requests.capture())).thenReturn(continuation);
+            when(manager.cancelUniqueWork("bundle_release_1.0")).thenReturn(operation);
+            for (boolean await : List.of(false, true)) {
+                for (boolean shared : List.of(false, true)) {
+                    data.setManifest(id, new JSONArray().put("first"));
+                    enqueuePublicManifest(context, id, "1.0");
+                    var first = requests.getValue();
+                    String digest = first.getWorkSpec().input.getString(DataManager.MANIFEST_DIGEST);
+                    JSONArray second = new JSONArray().put(shared ? "first" : "second");
+                    data.setManifest(id, second);
+                    enqueuePublicManifest(context, id, "2.0");
+                    var survivor = requests.getValue();
+                    String retained = survivor.getWorkSpec().input.getString(DataManager.MANIFEST_DIGEST);
+                    if (await) assertTrue(DownloadWorkerManager.cancelBundleDownloadAndAwait(context, id, "1.0"));
+                    else DownloadWorkerManager.cancelBundleDownload(context, id, "1.0");
+                    assertNull(data.queuedManifest(id, digest, first.getId()));
+                    assertEquals(second.toString(), data.queuedManifest(id, retained, survivor.getId()).toString());
+                    data.clearAllManifests();
+                    assertEquals(second.toString(), data.loadManifest(context, id, retained).toString());
+                    if (!shared) assertNull(data.loadManifest(context, id, digest));
+                    data.clearManifest(context, id);
+                }
+            }
+
+            // After process death the disk group must survive until all same-ID work is finished.
+            data.setManifest(id, new JSONArray().put("cold"));
+            String saved = data.persistManifest(context, id);
+            data.clearAllManifests();
+            WorkInfo pending = mock(WorkInfo.class);
+            when(pending.getState()).thenReturn(WorkInfo.State.ENQUEUED);
+            ListenableFuture<List<WorkInfo>> remaining = mock(ListenableFuture.class);
+            when(manager.getWorkInfosByTag(id)).thenReturn(remaining);
+            when(remaining.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of(pending));
+            assertTrue(DownloadWorkerManager.cancelBundleDownloadAndAwait(context, id, "1.0"));
+            assertNotNull(data.loadManifest(context, id, saved));
+            when(pending.getState()).thenReturn(WorkInfo.State.SUCCEEDED);
+            assertTrue(DownloadWorkerManager.cancelBundleDownloadAndAwait(context, id, "1.0"));
+            assertNull(data.loadManifest(context, id, saved));
+        } finally {
+            data.clearManifest(context, id);
+        }
+    }
+
+    @Test
     public void deletingOneBundlePreservesUnrelatedDurableManifest() throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         DataManager data = DataManager.getInstance();
@@ -2134,6 +2206,9 @@ public class AndroidCoreHardeningTest {
             androidx.work.Operation cancellation = mock(androidx.work.Operation.class);
             when(cancellation.getResult()).thenReturn(mock(ListenableFuture.class));
             when(manager.cancelUniqueWork("bundle_" + selected + "_" + version)).thenReturn(cancellation);
+            ListenableFuture<List<WorkInfo>> remaining = mock(ListenableFuture.class);
+            when(manager.getWorkInfosByTag(selected)).thenReturn(remaining);
+            when(remaining.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of());
             data.setManifest(selected, new JSONArray());
             String selectedDigest = data.persistManifest(context, selected);
             data.setManifest(unrelated, new JSONArray());
@@ -2799,6 +2874,18 @@ public class AndroidCoreHardeningTest {
             ListenableFuture<List<WorkInfo>> query = mock(ListenableFuture.class);
             when(workManager.getWorkInfosForUniqueWork("bundle_" + id + "_5.0.0")).thenReturn(query);
             when(query.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of(finished));
+            when(workManager.getWorkInfosByTag(id)).thenReturn(query);
+            when(query.get()).thenReturn(List.of(finished));
+            androidx.work.Operation cancellation = mock(androidx.work.Operation.class);
+            ListenableFuture<androidx.work.Operation.State.SUCCESS> done = mock(ListenableFuture.class);
+            when(cancellation.getResult()).thenReturn(done);
+            when(workManager.cancelUniqueWork("bundle_" + id + "_5.0.0")).thenReturn(cancellation);
+            org.mockito.stubbing.Answer<Void> complete = (inv) -> {
+                inv.<Runnable>getArgument(0).run();
+                return null;
+            };
+            org.mockito.Mockito.doAnswer(complete).when(done).addListener(any(), any());
+            org.mockito.Mockito.doAnswer(complete).when(query).addListener(any(), any());
             registry.reconcileInterruptedDownloadsOnLaunch();
             assertEquals(BundleStatus.ERROR, registry.getBundleInfo(id).getStatus());
             assertFalse(DataManager.hasSnapshot(context, id));
