@@ -111,7 +111,79 @@ maestro_runtime_js() {
   node "$@"
 }
 
+# Maestro lists every Android device before each iOS run (avdmanager list avd, adb start-server,
+# emulator -list-avds) whenever it can reach an Android SDK. On macOS CI runners that cold probe
+# took 30-90 s of every iOS job, so iOS runs hide the Android SDK from Maestro.
+# Every variable Maestro 2.4.0 reads an Android SDK location from. All are unset for Maestro.
+IOS_MAESTRO_ANDROID_SDK_VARS=(ANDROID_HOME ANDROID_SDK_ROOT ANDROID_SDK_HOME ANDROID_SDK ANDROID)
+# The ones that name an SDK install root, whose tree is also removed from PATH. ANDROID_SDK_HOME
+# names the parent of .android and can be $HOME, which holds Maestro itself (~/.maestro/bin).
+IOS_MAESTRO_ANDROID_SDK_ROOT_VARS=(ANDROID_HOME ANDROID_SDK_ROOT ANDROID_SDK ANDROID)
+
+ios_maestro_path() {
+  local entry=""
+  local filtered=""
+  local sdk_var=""
+  local sdk_dir=""
+  local hidden=0
+  local -a entries=()
+  local -a kept=()
+
+  # The extra ':' keeps a trailing empty field, which read would otherwise drop. Empty fields
+  # (the working directory) are kept like any other entry.
+  IFS=':' read -r -a entries <<< "$PATH:"
+  for entry in "${entries[@]}"; do
+    hidden=0
+    for sdk_var in "${IOS_MAESTRO_ANDROID_SDK_ROOT_VARS[@]}"; do
+      sdk_dir="${!sdk_var:-}"
+      if [[ -n "$sdk_dir" && ( "$entry" == "${sdk_dir%/}" || "$entry" == "${sdk_dir%/}/"* ) ]]; then
+        hidden=1
+        break
+      fi
+    done
+    if ((hidden)) || [[ "$entry" == */platform-tools || "$entry" == */platform-tools/ ]]; then
+      continue
+    fi
+    kept+=("$entry")
+  done
+  filtered="$(IFS=':'; printf '%s' "${kept[*]}")"
+  printf '%s\n' "$filtered"
+}
+
+# Maestro also lists physical iPhones with `xcrun devicectl list devices` before it picks the
+# simulator. On hosted macOS runners each call took 15-60 s, and warming devicectl up first did
+# not help. These runs only target a simulator, so Maestro gets an xcrun that answers that one
+# query with no devices and forwards every other call to the real xcrun.
+IOS_MAESTRO_BIN_DIR="$(mktemp -d "${TMPDIR:-/tmp}/capgo-ios-maestro-bin.XXXXXX")"
+write_ios_maestro_xcrun() {
+  local bin_dir="$1"
+
+  cat >"$bin_dir/xcrun" <<'XCRUN'
+#!/bin/sh
+if [ "$#" -eq 5 ] && [ "$1" = devicectl ] && [ "$2" = --json-output ] && [ "$4" = list ] && [ "$5" = devices ]; then
+  printf '{"result":{"devices":[]}}\n' >"$3"
+  exit 0
+fi
+exec /usr/bin/xcrun "$@"
+XCRUN
+  chmod +x "$bin_dir/xcrun"
+}
+write_ios_maestro_xcrun "$IOS_MAESTRO_BIN_DIR"
+
+IOS_MAESTRO_ENV=(env)
+for ios_maestro_sdk_var in "${IOS_MAESTRO_ANDROID_SDK_VARS[@]}"; do
+  IOS_MAESTRO_ENV+=(-u "$ios_maestro_sdk_var")
+done
+IOS_MAESTRO_ENV+=("PATH=$IOS_MAESTRO_BIN_DIR:$(ios_maestro_path)")
+# Maestro probes the Android SDK on every run, even with `-p ios`: it starts avdmanager several
+# times through ANDROID_HOME and friends, which costs tens of seconds per call on CI runners.
+# These iOS-only scripts never need the Android SDK, so hide it. This runs only after
+# ios_maestro_path has read the SDK roots to drop their directories from Maestro's PATH.
+unset ANDROID_HOME ANDROID_SDK_ROOT ANDROID_SDK_HOME ANDROID_SDK ANDROID
+
 cleanup() {
+  rm -rf "$IOS_MAESTRO_BIN_DIR"
+
   if [[ -n "$SERVER_PID" ]] && kill -0 "$SERVER_PID" >/dev/null 2>&1; then
     kill "$SERVER_PID" >/dev/null 2>&1 || true
     wait "$SERVER_PID" 2>/dev/null || true
@@ -441,6 +513,16 @@ read_app_marketing_version() {
   return 0
 }
 
+# In CI the bootstrap may still be starting the Maestro driver when this script begins: the app install
+# and fault setup do not need it, so wait for it only right before the first app launch or Maestro
+# command.
+await_ios_bootstrap_driver() {
+  if [[ "${CAPGO_MAESTRO_IOS_DRIVER_PENDING:-0}" == "1" ]]; then
+    "$ROOT_DIR/scripts/maestro/ios-ci-bootstrap.sh" wait "${CAPGO_MAESTRO_IOS_DRIVER_WAIT_SECONDS:-300}" || return 1
+    CAPGO_MAESTRO_IOS_DRIVER_PENDING=0
+  fi
+}
+
 run_flow() {
   local label="$1"
   local flow_path="$2"
@@ -460,6 +542,7 @@ run_flow() {
   done
 
   mkdir -p "$flow_results_root"
+  await_ios_bootstrap_driver || return 1
   while [[ $attempt -le $MAESTRO_TEST_RETRIES ]]; do
     # Keep earlier failures even when a retry or an outer edge-case attempt is cancelled.
     flow_results_dir="$(mktemp -d "$flow_results_root/attempt-${attempt}.XXXXXX")"
@@ -470,7 +553,7 @@ run_flow() {
     set +e
     if ((${#maestro_args[@]} > 0)); then
       run_with_timeout "$MAESTRO_TIMEOUT_SECONDS" \
-        maestro test \
+        "${IOS_MAESTRO_ENV[@]}" maestro test \
           --config "$MAESTRO_WORKSPACE_CONFIG" \
           -p ios \
           --device "$SIMULATOR_ID" \
@@ -484,7 +567,7 @@ run_flow() {
           --test-output-dir "$flow_results_dir/artifacts" 2>&1 | tee "$output_file"
     else
       run_with_timeout "$MAESTRO_TIMEOUT_SECONDS" \
-        maestro test \
+        "${IOS_MAESTRO_ENV[@]}" maestro test \
           --config "$MAESTRO_WORKSPACE_CONFIG" \
           -p ios \
           --device "$SIMULATOR_ID" \
@@ -684,6 +767,10 @@ build_and_install_scenario() {
 }
 
 launch_example_app() {
+  # The app's first launch must not race the driver prewarm: while the XCUITest runner was still
+  # starting, the app's update check and stats reached the fake server about a minute late, the
+  # plugin reported timeout_error, and edge-kill-download never saw the bundle download start.
+  await_ios_bootstrap_driver || return 1
   xcrun simctl launch "$SIMULATOR_ID" "$APP_ID" >/dev/null
 }
 
@@ -1097,7 +1184,10 @@ mkdir -p "$RESULTS_DIR"
 
 echo "Using iOS device server URL: $DEVICE_SERVER_URL"
 
-if [[ "${CAPGO_MAESTRO_IOS_SKIP_BOOT:-0}" == "1" ]]; then
+if [[ "${CAPGO_MAESTRO_IOS_BOOTSTRAPPED:-0}" == "1" ]]; then
+  # scripts/maestro/ios-ci-bootstrap.sh already booted the simulator and disabled animations.
+  :
+elif [[ "${CAPGO_MAESTRO_IOS_SKIP_BOOT:-0}" == "1" ]]; then
   xcrun simctl boot "$SIMULATOR_ID" >/dev/null 2>&1 || true
   "$ROOT_DIR/scripts/maestro/disable-device-animations.sh" ios "$SIMULATOR_ID"
 else
