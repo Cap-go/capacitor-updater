@@ -21,7 +21,7 @@ public class DataManager {
     // WorkRequest can use the live observer, even when a retry has identical bytes.
     private record QueuedManifest(String digest, byte[] bytes, File createdFile) {}
 
-    private record QueuedRequest(String version, QueuedManifest payload) {}
+    private record QueuedRequest(String version, QueuedManifest payload, boolean submitted) {}
 
     private final Map<String, Map<UUID, QueuedRequest>> queued = new HashMap<>();
 
@@ -146,7 +146,7 @@ public class DataManager {
                         break;
                     }
                 }
-                requests.put(requestId, new QueuedRequest(version, payload));
+                requests.put(requestId, new QueuedRequest(version, payload, false));
             }
             return digest;
         } catch (IOException e) {
@@ -181,13 +181,26 @@ public class DataManager {
         failed.createdFile().getParentFile().delete();
     }
 
+    synchronized void markSubmitted(String id, UUID requestId) {
+        Map<UUID, QueuedRequest> requests = queued.get(id);
+        if (requests != null) {
+            requests.computeIfPresent(requestId, (key, request) -> new QueuedRequest(request.version(), request.payload(), true));
+        }
+    }
+
+    synchronized void retireObservedManifest(String id, String version, UUID requestId) {
+        cancellationCleanup(id, version, requestId).run();
+    }
+
     // Capture UUIDs before cancellation so a delayed completion cannot remove a retry.
     synchronized Runnable cancellationCleanup(String id, String version, UUID exactRequest) {
         Map<UUID, QueuedRequest> requests = queued.get(id);
         java.util.List<UUID> cancelled = new java.util.ArrayList<>();
         if (requests != null) {
             requests.forEach((uuid, request) -> {
-                if (exactRequest != null ? exactRequest.equals(uuid) : version.equals(request.version())) cancelled.add(uuid);
+                if (
+                    request.submitted() && (exactRequest != null ? exactRequest.equals(uuid) : version.equals(request.version()))
+                ) cancelled.add(uuid);
             });
         }
         JSONArray staged = getManifest(id);

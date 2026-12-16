@@ -2126,11 +2126,69 @@ public class AndroidCoreHardeningTest {
     }
 
     @Test
+    public void cancellationBeforeSubmissionCannotRetireUnsubmittedPayload() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        DataManager data = DataManager.getInstance();
+        String id = "unsubmitted";
+        WorkManager manager = mock(WorkManager.class);
+        try (org.mockito.MockedStatic<WorkManager> managers = org.mockito.Mockito.mockStatic(WorkManager.class)) {
+            managers.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
+            ListenableFuture<List<WorkInfo>> query = mock(ListenableFuture.class);
+            when(manager.getWorkInfosForUniqueWork(anyString())).thenReturn(query);
+            when(manager.getWorkInfosByTag(id)).thenReturn(query);
+            when(query.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of());
+            androidx.work.Operation operation = mock(androidx.work.Operation.class);
+            ListenableFuture<androidx.work.Operation.State.SUCCESS> done = mock(ListenableFuture.class);
+            when(operation.getResult()).thenReturn(done);
+            org.mockito.Mockito.doAnswer((inv) -> {
+                inv.<Runnable>getArgument(0).run();
+                return null;
+            })
+                .when(done)
+                .addListener(any(), any());
+            when(manager.cancelUniqueWork("bundle_unsubmitted_1.0")).thenReturn(operation);
+            androidx.work.WorkContinuation continuation = mock(androidx.work.WorkContinuation.class);
+            when(continuation.enqueue()).thenReturn(operation);
+            org.mockito.ArgumentCaptor<androidx.work.OneTimeWorkRequest> requests = org.mockito.ArgumentCaptor.forClass(
+                androidx.work.OneTimeWorkRequest.class
+            );
+            when(manager.beginUniqueWork(anyString(), any(), requests.capture())).thenAnswer((inv) -> {
+                assertTrue(DataManager.hasSnapshot(context, id));
+                assertTrue(DownloadWorkerManager.cancelBundleDownloadAndAwait(context, id, "1.0"));
+                return continuation;
+            });
+            data.setManifest(id, new JSONArray().put("pending"));
+            enqueuePublicManifest(context, id, "1.0");
+            verify(continuation).enqueue();
+            var request = requests.getValue();
+            String digest = request.getWorkSpec().input.getString(DataManager.MANIFEST_DIGEST);
+            assertNotNull(data.queuedManifest(id, digest, request.getId()));
+            data.clearAllManifests();
+            assertNotNull(data.loadManifest(context, id, digest));
+        } finally {
+            data.clearManifest(context, id);
+        }
+    }
+
+    @Test
     public void cancellingOneVersionKeepsOtherManifestForSameId() throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         DataManager data = DataManager.getInstance();
         String id = "release";
         WorkManager manager = mock(WorkManager.class);
+        CapgoUpdater updater = new CapgoUpdater(new Logger("test"));
+        updater.appContext = context;
+        updater.documentsDir = temporary.newFolder("shared-id");
+        updater.prefs = context.getSharedPreferences("shared-id", Context.MODE_PRIVATE);
+        updater.editor = updater.prefs.edit();
+        Method observe = CapgoUpdater.class.getDeclaredMethod(
+            "observeWorkProgress",
+            Context.class,
+            String.class,
+            String.class,
+            boolean.class
+        );
+        observe.setAccessible(true);
         try (org.mockito.MockedStatic<WorkManager> managers = org.mockito.Mockito.mockStatic(WorkManager.class)) {
             managers.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
             ListenableFuture<List<WorkInfo>> query = mock(ListenableFuture.class);
@@ -2163,8 +2221,23 @@ public class AndroidCoreHardeningTest {
                     enqueuePublicManifest(context, id, "2.0");
                     var survivor = requests.getValue();
                     String retained = survivor.getWorkSpec().input.getString(DataManager.MANIFEST_DIGEST);
+                    MutableLiveData<List<WorkInfo>> live = new MutableLiveData<>();
+                    when(manager.getWorkInfosByTagLiveData(id)).thenReturn(live);
+                    observe.invoke(updater, context, id, "1.0", false);
+                    org.robolectric.shadows.ShadowLooper.runUiThreadTasksIncludingDelayedTasks();
                     if (await) assertTrue(DownloadWorkerManager.cancelBundleDownloadAndAwait(context, id, "1.0"));
                     else DownloadWorkerManager.cancelBundleDownload(context, id, "1.0");
+                    WorkInfo cancelled = mock(WorkInfo.class);
+                    when(cancelled.getId()).thenReturn(first.getId());
+                    when(cancelled.getState()).thenReturn(WorkInfo.State.CANCELLED);
+                    when(cancelled.getProgress()).thenReturn(Data.EMPTY);
+                    when(cancelled.getTags()).thenReturn(first.getTags());
+                    WorkInfo peer = mock(WorkInfo.class);
+                    when(peer.getId()).thenReturn(survivor.getId());
+                    when(peer.getTags()).thenReturn(survivor.getTags());
+                    when(peer.getState()).thenReturn(WorkInfo.State.ENQUEUED);
+                    live.setValue(List.of(peer, cancelled));
+                    assertFalse(updater.hasPendingDownloadFinalizationForBundleId(id));
                     assertNull(data.queuedManifest(id, digest, first.getId()));
                     assertEquals(second.toString(), data.queuedManifest(id, retained, survivor.getId()).toString());
                     data.clearAllManifests();
@@ -2190,6 +2263,7 @@ public class AndroidCoreHardeningTest {
             assertNull(data.loadManifest(context, id, saved));
         } finally {
             data.clearManifest(context, id);
+            updater.shutdown(false);
         }
     }
 

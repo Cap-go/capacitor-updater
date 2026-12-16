@@ -143,7 +143,7 @@ public class CapgoUpdater {
         final File bundle;
         final boolean headless;
         Runnable detachObserver;
-        java.util.function.BiConsumer<Data, Boolean> failDownload;
+        java.util.function.BiConsumer<Data, WorkInfo> failDownload;
         String recoveryReceipt;
         final AtomicReference<DownloadTerminalDecision> terminalDecision;
         final CountDownLatch finished = new CountDownLatch(1);
@@ -2517,7 +2517,7 @@ public class CapgoUpdater {
             observedDownloadVersions.remove(id, observedVersion);
             // Cancel the in-flight WorkManager attempt and mark it recoverable/interrupted so no download
             // can finish without a finalization owner after shutdown() detaches this observer.
-            DataManager.getInstance().clearManifest(context, id);
+            DataManager.getInstance().retireObservedManifest(id, observedVersion, null);
             try {
                 DownloadWorkerManager.cancelBundleDownload(context, id, observedVersion);
             } catch (Exception ignored) {
@@ -2543,11 +2543,12 @@ public class CapgoUpdater {
         activeObserverTeardowns.add(teardownRef[0]);
         // A rejected enqueue has no WorkInfo. Share the observer's terminal gate
         // and failure handling so shutdown, cancellation and rejection settle once.
-        finalization.failDownload = (failedData, enqueueRejected) -> {
+        finalization.failDownload = (failedData, failedWork) -> {
+            boolean enqueueRejected = failedWork == null;
             if (!terminalHandled.compareAndSet(false, true)) return;
             removeObserver.run();
             observedDownloadVersions.remove(id, observedVersion);
-            if (!enqueueRejected) DataManager.getInstance().clearManifest(context, id);
+            if (!enqueueRejected) DataManager.getInstance().retireObservedManifest(id, observedVersion, failedWork.getId());
             String error = failedData.getString(DownloadService.ERROR);
             logger.error("Download failed");
             logger.debug("Error: " + error + ", State: " + WorkInfo.State.FAILED);
@@ -2677,7 +2678,15 @@ public class CapgoUpdater {
             observerRef[0] = (workInfos) -> {
                 if (workInfos == null || workInfos.isEmpty()) return;
 
-                WorkInfo workInfo = workInfos.get(0);
+                // WorkManager returns every version tagged with this caller-supplied ID.
+                WorkInfo workInfo = null;
+                for (WorkInfo candidate : workInfos) {
+                    if (candidate.getTags().isEmpty() || candidate.getTags().contains(observedVersion)) {
+                        workInfo = candidate;
+                        break;
+                    }
+                }
+                if (workInfo == null) return;
                 Data progress = workInfo.getProgress();
 
                 switch (workInfo.getState()) {
@@ -2717,7 +2726,7 @@ public class CapgoUpdater {
                         if (!terminalHandled.compareAndSet(false, true)) break;
                         removeObserver.run();
                         observedDownloadVersions.remove(id, observedVersion);
-                        DataManager.getInstance().clearManifest(context, id);
+                        DataManager.getInstance().retireObservedManifest(id, observedVersion, workInfo.getId());
                         logger.info("Download succeeded: " + workInfo.getState());
                         Data outputData = workInfo.getOutputData();
                         String dest = outputData.getString(DownloadService.FILEDEST);
@@ -2901,13 +2910,13 @@ public class CapgoUpdater {
                         );
                         break;
                     case FAILED:
-                        finalization.failDownload.accept(workInfo.getOutputData(), false);
+                        finalization.failDownload.accept(workInfo.getOutputData(), workInfo);
                         break;
                     case CANCELLED:
                         if (!terminalHandled.compareAndSet(false, true)) break;
                         removeObserver.run();
                         observedDownloadVersions.remove(id, observedVersion);
-                        DataManager.getInstance().clearManifest(context, id);
+                        DataManager.getInstance().retireObservedManifest(id, observedVersion, workInfo.getId());
                         retireDownloadFinalization(finalization);
                         io.execute(() -> this.cleanupManifestStagingAfterDownloadCancelled(id));
                         this.retireChargedRetryAttempt(observedVersion, id, false);
@@ -3011,7 +3020,7 @@ public class CapgoUpdater {
                             .putBoolean(DownloadService.IS_MANIFEST, manifest != null)
                             .putBoolean(DownloadService.PRE_REQUEST_REFUSAL, true)
                             .build(),
-                        true
+                        null
                     );
                 }
             );
@@ -3019,7 +3028,7 @@ public class CapgoUpdater {
                 DownloadWorkerManager.cancelBundleDownload(context, id, version);
             }
         } catch (final RuntimeException e) {
-            DataManager.getInstance().clearManifest(context, id);
+            DataManager.getInstance().discardStagedManifest(id, manifest);
             if (finalization != null) {
                 finalization.detachObserver.run();
                 deleteLock.lock();

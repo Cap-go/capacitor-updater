@@ -364,7 +364,15 @@ public class DownloadWorkerManager {
                 .setId(requestId)
                 .setInputData(inputs.putString(DataManager.MANIFEST_DIGEST, digest).build())
                 .build();
-            var result = manager.beginUniqueWork(uniqueWorkName, ExistingWorkPolicy.KEEP, request).enqueue().getResult();
+            var continuation = manager.beginUniqueWork(uniqueWorkName, ExistingWorkPolicy.KEEP, request);
+            androidx.work.Operation submission;
+            // A cancellation snapshot must see either an unsubmitted request or one
+            // already handed to WorkManager. Never wait for the operation under this lock.
+            synchronized (data) {
+                submission = continuation.enqueue();
+                data.markSubmitted(id, requestId);
+            }
+            var result = submission.getResult();
             result.addListener(() -> {
                 try {
                     // A completion listener only runs once the future is done.
