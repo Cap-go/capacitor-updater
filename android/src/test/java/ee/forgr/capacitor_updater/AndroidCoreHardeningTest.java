@@ -2014,6 +2014,85 @@ public class AndroidCoreHardeningTest {
 
     @Test
     @SuppressWarnings("unchecked")
+    public void underscorePairsEnqueueAndCancelIndependently() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        WorkManager manager = mock(WorkManager.class);
+        Map<String, WorkInfo> active = new java.util.HashMap<>();
+        androidx.work.Operation cancellation = mock(androidx.work.Operation.class);
+        when(cancellation.getResult()).thenReturn(mock(ListenableFuture.class));
+        try (org.mockito.MockedStatic<WorkManager> managers = org.mockito.Mockito.mockStatic(WorkManager.class)) {
+            managers.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
+            when(manager.beginUniqueWork(anyString(), any(), any(androidx.work.OneTimeWorkRequest.class))).thenAnswer((inv) -> {
+                androidx.work.OneTimeWorkRequest request = inv.getArgument(2);
+                WorkInfo info = mock(WorkInfo.class);
+                when(info.getId()).thenReturn(request.getId());
+                when(info.getTags()).thenReturn(request.getTags());
+                when(info.getState()).thenReturn(WorkInfo.State.ENQUEUED);
+                active.putIfAbsent(inv.getArgument(0), info);
+                return mock(androidx.work.WorkContinuation.class);
+            });
+            when(manager.getWorkInfosForUniqueWork(anyString())).thenAnswer((inv) -> {
+                WorkInfo item = active.get(inv.getArgument(0));
+                ListenableFuture<List<WorkInfo>> query = mock(ListenableFuture.class);
+                when(query.get(any(Long.class), any(TimeUnit.class))).thenReturn(item == null ? List.of() : List.of(item));
+                return query;
+            });
+            when(manager.cancelUniqueWork(anyString())).thenAnswer((inv) -> {
+                active.remove(inv.getArgument(0));
+                return cancellation;
+            });
+            enqueueZip(context, "release_ios", "stable");
+            UUID first = active.values().iterator().next().getId();
+            assertFalse(DownloadWorkerManager.hasUnfinishedRequest(context, "release", "ios_stable"));
+            enqueueZip(context, "release", "ios_stable");
+            assertEquals(2, active.size());
+            assertTrue(DownloadWorkerManager.cancelBundleDownloadAndAwait(context, "release", "ios_stable"));
+            assertEquals(1, active.size());
+            assertEquals(first, active.values().iterator().next().getId());
+
+            // A pre-upgrade request under the shared name belongs only to the first pair.
+            WorkInfo legacy = active.values().iterator().next();
+            active.clear();
+            active.put("bundle_release_ios_stable", legacy);
+            assertFalse(DownloadWorkerManager.hasUnfinishedRequest(context, "release", "ios_stable"));
+            assertTrue(DownloadWorkerManager.cancelBundleDownloadAndAwait(context, "release", "ios_stable"));
+            verify(manager, times(0)).cancelWorkById(first);
+            assertTrue(DownloadWorkerManager.hasUnfinishedRequest(context, "release_ios", "stable"));
+            when(manager.cancelWorkById(first)).thenReturn(cancellation);
+            assertTrue(DownloadWorkerManager.cancelBundleDownloadAndAwait(context, "release_ios", "stable"));
+            verify(manager).cancelWorkById(first);
+        }
+    }
+
+    private void enqueueZip(Context context, String id, String version) {
+        DownloadWorkerManager.enqueueDownload(
+            context,
+            "https://example.com/zip",
+            id,
+            temporary.getRoot().getPath(),
+            "dest",
+            version,
+            "",
+            "",
+            "",
+            false,
+            false,
+            "app",
+            "8",
+            true,
+            "store",
+            "",
+            "device",
+            "build",
+            "code",
+            "os",
+            "custom",
+            "channel"
+        );
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
     public void reversedUnderscoreTagsCannotCancelAnotherVersion() throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         String id = "release";
@@ -2044,6 +2123,17 @@ public class AndroidCoreHardeningTest {
             when(manager.getWorkInfosForUniqueWork("bundle_release_release_release")).thenReturn(query);
             assertEquals(DownloadWorkerManager.ActiveDownloadState.UNKNOWN, DownloadWorkerManager.getVersionDownloadState(context, id));
             assertFalse(DownloadWorkerManager.cancelVersionDownloadAndAwait(context, id));
+            DataManager data = DataManager.getInstance();
+            data.setManifest(id, new JSONArray());
+            data.persistManifest(context, id);
+            try {
+                assertTrue(DownloadWorkerManager.hasUnfinishedRequest(context, id, version));
+                assertFalse(DownloadWorkerManager.cancelBundleDownloadAndAwait(context, id, version));
+                assertTrue(DataManager.hasSnapshot(context, id));
+                verify(manager, times(0)).cancelUniqueWork(anyString());
+            } finally {
+                data.clearManifest(context, id);
+            }
             verify(manager, times(0)).cancelWorkById(any());
         }
     }

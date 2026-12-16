@@ -112,9 +112,8 @@ public class DownloadWorkerManager {
     }
 
     static String uniqueDownloadName(String id, String version) {
-        // Preserve queued work names unless swapping the two tags gives the same name.
-        String legacy = legacyDownloadName(id, version);
-        if (id.equals(version) || !legacy.equals(legacyDownloadName(version, id))) return legacy;
+        // A single separator is unambiguous. Otherwise encode the boundary explicitly.
+        if (!id.contains("_") && !version.contains("_")) return legacyDownloadName(id, version);
         return "bundle2_" + id.length() + "_" + id + "_" + version;
     }
 
@@ -299,31 +298,58 @@ public class DownloadWorkerManager {
             String name = uniqueDownloadName(id, version);
             if (matchesActiveWork(manager, work, name, deadline)) return id;
             String legacy = legacyDownloadName(id, version);
-            if (!name.equals(legacy) && matchesActiveWork(manager, work, legacy, deadline)) {
-                // Older requests have no way to distinguish the two tag roles.
-                throw new IllegalStateException("Ambiguous legacy download identity");
+            if (!name.equals(legacy) && matchesActiveWork(manager, work, legacy, deadline) && ownsLegacyWork(work, id, version)) {
+                return id;
             }
         }
         return null;
     }
 
-    private static boolean matchesActiveWork(WorkManager manager, WorkInfo work, String name, long deadline) throws Exception {
+    private static long remainingNanos(long deadline) throws TimeoutException {
         long remaining = deadline - System.nanoTime();
         if (remaining <= 0) throw new TimeoutException("Timed out identifying download");
-        List<WorkInfo> matches = manager.getWorkInfosForUniqueWork(name).get(remaining, TimeUnit.NANOSECONDS);
-        for (WorkInfo candidate : matches) {
+        return remaining;
+    }
+
+    private static List<WorkInfo> queryName(WorkManager manager, String name, long deadline) throws Exception {
+        return manager.getWorkInfosForUniqueWork(name).get(remainingNanos(deadline), TimeUnit.NANOSECONDS);
+    }
+
+    private static boolean matchesActiveWork(WorkManager manager, WorkInfo work, String name, long deadline) throws Exception {
+        for (WorkInfo candidate : queryName(manager, name, deadline)) {
             if (work.getId().equals(candidate.getId()) && !candidate.getState().isFinished()) return true;
         }
         return false;
     }
 
+    private static boolean ownsLegacyWork(WorkInfo work, String id, String version) {
+        Set<String> tags = work.getTags();
+        if (!tags.contains("capacitor_updater_download") || !tags.contains(id) || !tags.contains(version)) return false;
+        if (!id.equals(version) && legacyDownloadName(id, version).equals(legacyDownloadName(version, id))) {
+            // Neither the original name nor the unordered tags encode which role belongs to which value.
+            throw new IllegalStateException("Ambiguous legacy download identity");
+        }
+        return true;
+    }
+
+    private static List<WorkInfo> legacyRequests(WorkManager manager, String id, String version, long deadline) throws Exception {
+        String legacy = legacyDownloadName(id, version);
+        if (legacy.equals(uniqueDownloadName(id, version))) return java.util.Collections.emptyList();
+        List<WorkInfo> owned = new java.util.ArrayList<>();
+        for (WorkInfo work : queryName(manager, legacy, deadline)) {
+            if (!work.getState().isFinished() && ownsLegacyWork(work, id, version)) owned.add(work);
+        }
+        return owned;
+    }
+
     static boolean hasUnfinishedRequest(Context context, String id, String version) {
         try {
-            return WorkManager.getInstance(context)
-                .getWorkInfosForUniqueWork(uniqueDownloadName(id, version))
-                .get(WORK_QUERY_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-                .stream()
-                .anyMatch((work) -> !work.getState().isFinished() && work.getTags().contains("capacitor_updater_download"));
+            WorkManager manager = WorkManager.getInstance(context);
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WORK_QUERY_TIMEOUT_SECONDS);
+            for (WorkInfo work : queryName(manager, uniqueDownloadName(id, version), deadline)) {
+                if (!work.getState().isFinished() && work.getTags().contains("capacitor_updater_download")) return true;
+            }
+            return !legacyRequests(manager, id, version, deadline).isEmpty();
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } catch (Exception e) {
@@ -412,10 +438,13 @@ public class DownloadWorkerManager {
     static boolean cancelBundleDownloadAndAwait(Context context, String id, String version) {
         try {
             initializeIfNeeded(context.getApplicationContext());
-            WorkManager.getInstance(context)
-                .cancelUniqueWork(uniqueDownloadName(id, version))
-                .getResult()
-                .get(WORK_QUERY_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            WorkManager manager = WorkManager.getInstance(context);
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WORK_QUERY_TIMEOUT_SECONDS);
+            // Resolve ownership before cancelling anything. A legacy name may cover another pair.
+            for (WorkInfo work : legacyRequests(manager, id, version, deadline)) {
+                manager.cancelWorkById(work.getId()).getResult().get(remainingNanos(deadline), TimeUnit.NANOSECONDS);
+            }
+            manager.cancelUniqueWork(uniqueDownloadName(id, version)).getResult().get(remainingNanos(deadline), TimeUnit.NANOSECONDS);
             DataManager.getInstance().clearManifest(context, id);
             return true;
         } catch (InterruptedException e) {
@@ -500,6 +529,10 @@ public class DownloadWorkerManager {
 
     public static void cancelBundleDownload(Context context, String id, String version) {
         String uniqueWorkName = uniqueDownloadName(id, version);
+        if (!uniqueWorkName.equals(legacyDownloadName(id, version))) {
+            cancelExecutor.execute(() -> cancelBundleDownloadAndAwait(context, id, version));
+            return;
+        }
         initializeIfNeeded(context.getApplicationContext());
         WorkManager workManager = WorkManager.getInstance(context);
         workManager.cancelUniqueWork(uniqueWorkName);
