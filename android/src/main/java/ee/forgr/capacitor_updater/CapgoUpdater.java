@@ -141,6 +141,7 @@ public class CapgoUpdater {
 
         final File bundle;
         final boolean headless;
+        Runnable detachObserver;
         final AtomicReference<DownloadTerminalDecision> terminalDecision;
         final CountDownLatch finished = new CountDownLatch(1);
         volatile boolean cancelled;
@@ -2448,6 +2449,7 @@ public class CapgoUpdater {
                 }
             });
         };
+        finalization.detachObserver = removeObserver;
         teardownRef[0] = () -> {
             final boolean abandonedInFlight = terminalHandled.compareAndSet(false, true);
             removeObserver.run();
@@ -2976,6 +2978,7 @@ public class CapgoUpdater {
         } catch (final RuntimeException e) {
             DataManager.getInstance().clearManifest(context, id);
             if (finalization != null) {
+                finalization.detachObserver.run();
                 deleteLock.lock();
                 try {
                     finalization.cancelled = true;
@@ -2987,6 +2990,11 @@ public class CapgoUpdater {
                 }
             }
             observedDownloadVersions.remove(version);
+            // Manual callers already handle the error write within their deadline.
+            if (!downloadFutures.containsKey(id)) {
+                this.markDownloadErrorUnlessDeleted(id, version);
+                if (manifest != null) this.clearManifestStagingDest(id);
+            }
             completeBackgroundDownload(version, downloadContext, () -> {});
             throw e;
         }

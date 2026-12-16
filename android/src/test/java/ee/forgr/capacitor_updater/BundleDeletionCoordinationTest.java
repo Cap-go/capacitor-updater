@@ -579,6 +579,33 @@ public class BundleDeletionCoordinationTest {
     }
 
     @Test
+    public void failedManifestSnapshotMarksOnlyActiveBackgroundAttempts() throws Exception {
+        for (BundleStatus status : List.of(BundleStatus.DOWNLOADING, BundleStatus.DELETING, BundleStatus.DELETED)) {
+            final Map<String, String> store = new ConcurrentHashMap<>();
+            final CapgoUpdater updater = updater(temporary.newFolder().toPath(), store);
+            try (ObserverHarness harness = new ObserverHarness(updater, false)) {
+                doReturn(harness.context).when(updater).context();
+                // A regular file in place of the storage directory forces persistence to fail before enqueue.
+                when(harness.context.getNoBackupFilesDir()).thenReturn(temporary.newFile());
+                harness.onEnqueue = () -> {
+                    assertTrue(updater.saveBundleInfo(ID, new BundleInfo(ID, VERSION, status, new Date(), "")));
+                    DataManager.getInstance().persistManifest(harness.context, ID);
+                };
+                final java.lang.reflect.InvocationTargetException failure = assertThrows(
+                    java.lang.reflect.InvocationTargetException.class,
+                    () -> harness.start(updater, mock(JSONArray.class))
+                );
+                assertEquals("Cannot save download manifest", failure.getCause().getMessage());
+                assertEquals(status == BundleStatus.DOWNLOADING ? BundleStatus.ERROR : status, updater.getBundleInfo(ID).getStatus());
+                assertNull(DataManager.getInstance().getManifest(ID));
+                assertFalse(store.containsKey(ID + CapgoUpdater.MANIFEST_DEST_SUFFIX));
+                assertFalse(updater.hasPendingDownloadFinalizationForBundleId(ID));
+                verify(harness.manager.getWorkInfosByTagLiveData(ID)).removeObserver(harness.observer.get());
+            }
+        }
+    }
+
+    @Test
     public void deletionDuringEnqueueCancelsNewTaggedWork() throws Exception {
         assertEnqueueCancellation(true);
     }
@@ -1065,6 +1092,10 @@ public class BundleDeletionCoordinationTest {
         }
 
         void start(final CapgoUpdater updater) throws Exception {
+            start(updater, null);
+        }
+
+        void start(final CapgoUpdater updater, final JSONArray manifest) throws Exception {
             final Method download = CapgoUpdater.class.getDeclaredMethod(
                 "download",
                 String.class,
@@ -1086,7 +1117,7 @@ public class BundleDeletionCoordinationTest {
                 VERSION,
                 "",
                 "",
-                null,
+                manifest,
                 true,
                 new CapgoUpdater.BackgroundDownloadContext(0, true)
             );
