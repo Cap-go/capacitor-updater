@@ -3822,21 +3822,21 @@ public class CapgoUpdater {
                     logger.info("Version already downloading: " + version);
                     return BackgroundDownloadResult.NOT_STARTED;
                 }
-                Set<String> cancelled = DownloadWorkerManager.cancelOrphanedDownloads(
+                boolean recovered = DownloadWorkerManager.cancelOrphanedDownloads(
                     this.context(),
                     version,
                     (bundleId) ->
-                        this.isVersionDownloadObservedInThisProcess(version) || this.hasPendingDownloadFinalizationForBundleId(bundleId)
-                );
-                if (cancelled == null) return BackgroundDownloadResult.NOT_STARTED;
-                for (String orphanId : cancelled) {
-                    BundleInfo orphan = this.getBundleInfo(orphanId);
-                    if (orphan != null && orphan.getStatus() == BundleStatus.DOWNLOADING && version.equals(orphan.getVersionName())) {
-                        this.cleanupManifestStagingAfterDownloadCancelled(orphanId);
-                        this.markInterruptedDownloadBundle(orphanId);
-                        this.markDownloadErrorUnlessDeleted(orphanId, version);
+                        this.isVersionDownloadObservedInThisProcess(version) || this.hasPendingDownloadFinalizationForBundleId(bundleId),
+                    (orphanId) -> {
+                        BundleInfo orphan = this.getBundleInfo(orphanId);
+                        if (orphan != null && orphan.getStatus() == BundleStatus.DOWNLOADING && version.equals(orphan.getVersionName())) {
+                            this.cleanupManifestStagingAfterDownloadCancelled(orphanId);
+                            this.markInterruptedDownloadBundle(orphanId);
+                            this.markDownloadErrorUnlessDeleted(orphanId, version);
+                        }
                     }
-                }
+                );
+                if (!recovered) return BackgroundDownloadResult.NOT_STARTED;
                 if (this.isVersionDownloadObservedInThisProcess(version)) return BackgroundDownloadResult.NOT_STARTED;
             }
         }

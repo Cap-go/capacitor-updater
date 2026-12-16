@@ -1109,6 +1109,7 @@ public class DownloadService extends Worker {
         }
         setAllowHttpsToHttpRedirect(config.getBoolean("allowHttpsToHttpRedirect", false));
         setHttpsOnly(config.getBoolean("httpsOnly", true));
+        Http3.setEnabled(config.getBoolean("http3", true));
         if (!config.getBoolean("builtinMinimum", true)) return;
         String floor = config.getString("version", HeadlessUpdateWorker.getPackageInfo(context).versionName);
         int comparison = CapgoUpdater.compareCoreVersionStrings(version, floor);
@@ -1140,7 +1141,6 @@ public class DownloadService extends Worker {
         if (getInputData().hasKeyWithValueOfType(HTTP3, Boolean.class)) {
             Http3.restoreSavedOption(getInputData().getBoolean(HTTP3, true));
         }
-        Http3.init(getApplicationContext(), logger);
         boolean registeredManifestRun = false;
         boolean deleteManifestStagingAfterUnregister = false;
         if (isManifest && dest != null && !dest.isEmpty()) {
@@ -1164,6 +1164,7 @@ public class DownloadService extends Worker {
                     restoreManifestPolicy(version, publicKey);
                     manifest = DataManager.getInstance().loadManifest(getApplicationContext(), id, digest);
                 }
+                Http3.init(getApplicationContext(), logger);
                 // Keep the manifest in DataManager until CapgoUpdater observes terminal completion or cancels it,
                 // so a stop/retry after the final stop check never loses the manifest before WorkManager accepts it.
                 if (manifest != null) {
@@ -1180,6 +1181,7 @@ public class DownloadService extends Worker {
                     return createFailureResult("Manifest is null", version, dest, true);
                 }
             } else {
+                Http3.init(getApplicationContext(), logger);
                 handleSingleFileDownload(url, id, documentsDir, dest, version, sessionKey, checksum, publicKey);
                 return createSuccessResult(dest, version, sessionKey, checksum, false);
             }

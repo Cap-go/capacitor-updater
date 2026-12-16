@@ -215,38 +215,42 @@ public class DownloadWorkerManager {
     }
 
     // Take the work snapshot before checking ownership. A later manual enqueue has a different UUID.
-    // Null means recovery must defer, including when WorkManager cannot confirm cancellation.
-    static Set<String> cancelOrphanedDownloads(Context context, String version, java.util.function.Predicate<String> observed) {
+    // Retire each confirmed cancellation immediately, even if a later entry forces recovery to defer.
+    static boolean cancelOrphanedDownloads(
+        Context context,
+        String version,
+        java.util.function.Predicate<String> observed,
+        java.util.function.Consumer<String> retire
+    ) {
         try {
             WorkManager manager = WorkManager.getInstance(context);
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WORK_QUERY_TIMEOUT_SECONDS);
             List<WorkInfo> snapshot = manager.getWorkInfosByTag(version).get(WORK_QUERY_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-            Set<String> cancelled = new HashSet<>();
             for (WorkInfo work : snapshot) {
                 if (work.getState().isFinished()) continue;
-                if (!work.getTags().contains("capacitor_updater_download")) return null;
+                if (!work.getTags().contains("capacitor_updater_download")) return false;
                 String id = null;
                 for (String tag : work.getTags()) {
                     if (!version.equals(tag) && tag.matches("[A-Za-z0-9]{10}")) {
-                        if (id != null) return null;
+                        if (id != null) return false;
                         id = tag;
                     }
                 }
-                if (id == null || observed.test(id)) return null;
+                if (id == null || observed.test(id)) return false;
                 long remaining = deadline - System.nanoTime();
-                if (remaining <= 0) return null;
+                if (remaining <= 0) return false;
                 manager.cancelWorkById(work.getId()).getResult().get(remaining, TimeUnit.NANOSECONDS);
                 DataManager.getInstance().clearManifest(context, id);
-                cancelled.add(id);
+                retire.accept(id);
             }
-            return cancelled;
+            return true;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } catch (Exception e) {
             final Logger log = logger;
             if (log != null) log.error("Cannot cancel orphaned download: " + e.getMessage());
         }
-        return null;
+        return false;
     }
 
     public static void cancelVersionDownload(Context context, String version) {

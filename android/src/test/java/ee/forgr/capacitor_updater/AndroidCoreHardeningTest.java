@@ -1892,16 +1892,18 @@ public class AndroidCoreHardeningTest {
             when(cancellation.getResult()).thenReturn(mock(ListenableFuture.class));
             when(manager.cancelWorkById(uuid)).thenReturn(cancellation);
             data.setManifest(orphan, new JSONArray());
-            assertNull(DownloadWorkerManager.cancelOrphanedDownloads(context, version, (id) -> true));
+            List<String> retired = new java.util.ArrayList<>();
+            assertFalse(DownloadWorkerManager.cancelOrphanedDownloads(context, version, (id) -> true, retired::add));
             verify(manager, times(0)).cancelWorkById(any());
             assertNotNull(data.getManifest(orphan));
-            assertEquals(
-                Set.of(orphan),
-                DownloadWorkerManager.cancelOrphanedDownloads(context, version, (id) -> {
-                    data.setManifest(peer, new JSONArray());
-                    return false;
-                })
-            );
+            assertTrue(retired.isEmpty());
+            WorkInfo live = mock(WorkInfo.class);
+            when(live.getState()).thenReturn(WorkInfo.State.RUNNING);
+            when(live.getTags()).thenReturn(Set.of("capacitor_updater_download", version, peer));
+            when(query.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of(work, live));
+            data.setManifest(peer, new JSONArray());
+            assertFalse(DownloadWorkerManager.cancelOrphanedDownloads(context, version, peer::equals, retired::add));
+            assertEquals(List.of(orphan), retired);
             verify(manager).cancelWorkById(uuid);
             verify(manager, times(0)).cancelAllWorkByTag(anyString());
             assertNull(data.getManifest(orphan));
@@ -1979,6 +1981,7 @@ public class AndroidCoreHardeningTest {
 
     @Test
     public void restartedWorkerRestoresManifestAndResumesPrivateTransfer() throws Exception {
+        Http3.resetForTest();
         DownloadService.setHttpsOnly(true);
         DownloadService.setLogger(new Logger("test"));
         Context context = RuntimeEnvironment.getApplication();
@@ -2010,6 +2013,7 @@ public class AndroidCoreHardeningTest {
             PluginConfig config = mock(PluginConfig.class);
             when(cap.getPluginConfiguration("CapacitorUpdater")).thenReturn(config);
             when(config.getBoolean("httpsOnly", true)).thenReturn(false);
+            when(config.getBoolean("http3", true)).thenReturn(false);
             when(config.getBoolean("builtinMinimum", true)).thenReturn(true);
             when(
                 config.getString(org.mockito.ArgumentMatchers.eq("version"), org.mockito.ArgumentMatchers.nullable(String.class))
@@ -2031,6 +2035,7 @@ public class AndroidCoreHardeningTest {
             when(params.getProgressUpdater()).thenReturn(mock(androidx.work.ProgressUpdater.class));
             when(params.getInputData()).thenReturn(
                 new Data.Builder()
+                    .putBoolean(DownloadService.HTTP3, true)
                     .putString(DownloadService.ID, id)
                     .putString(DownloadService.DOCDIR, docs.getAbsolutePath())
                     .putString(DownloadService.FILEDEST, dest)
@@ -2048,11 +2053,13 @@ public class AndroidCoreHardeningTest {
                 androidx.work.ListenableWorker.Result.Success.class,
                 result.getClass()
             );
+            assertFalse(Http3.isEnabled());
             assertEquals("bytes=5-", requestedRange.get());
             assertArrayEquals(content, Files.readAllBytes(new File(docs, dest + "/index.html").toPath()));
             manager.clearManifest(context, id);
             assertNull(manager.loadManifest(context, id, digest));
         } finally {
+            Http3.resetForTest();
             manager.clearManifest(context, id);
         }
     }
