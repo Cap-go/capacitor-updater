@@ -424,6 +424,8 @@ public class HeadlessUpdateWorker extends Worker {
      */
     static boolean applyIfNoUi(final CapgoUpdater updater, final BundleInfo bundle, final Logger logger) {
         if (CapacitorUpdaterPlugin.isInstanceLoaded()) {
+            CapacitorUpdaterPlugin plugin = CapacitorUpdaterPlugin.currentPlugin();
+            if (plugin != null) plugin.installNextIfInBackground();
             return false;
         }
         final String delays = updater.prefs.getString(DelayUpdateUtils.DELAY_CONDITION_PREFERENCES, "[]");
@@ -575,11 +577,14 @@ public class HeadlessUpdateWorker extends Worker {
         // Same default as CapacitorUpdaterPlugin#load: on unless the app opts out.
         updater.builtinMinimum = config.getBoolean("builtinMinimum", true);
 
-        DownloadService.setAllowHttpsToHttpRedirect(config.getBoolean("allowHttpsToHttpRedirect", false));
-        Http3.setEnabled(config.getBoolean("http3", true));
-        final boolean httpsOnly = config.getBoolean("httpsOnly", true);
-        updater.httpsOnly = httpsOnly;
-        DownloadService.setHttpsOnly(httpsOnly);
+        updater.httpsOnly = config.getBoolean("httpsOnly", true);
+        synchronized (CapacitorUpdaterPlugin.INSTANCE_LOADED_LOCK) {
+            if (!CapacitorUpdaterPlugin.instanceLoaded) {
+                DownloadService.setAllowHttpsToHttpRedirect(config.getBoolean("allowHttpsToHttpRedirect", false));
+                Http3.setEnabled(config.getBoolean("http3", true));
+                DownloadService.setHttpsOnly(updater.httpsOnly);
+            }
+        }
         DownloadService.setLoggerIfAbsent(headlessLogger);
         DownloadWorkerManager.setLoggerIfAbsent(headlessLogger);
         CryptoCipher.setLoggerIfAbsent(headlessLogger);

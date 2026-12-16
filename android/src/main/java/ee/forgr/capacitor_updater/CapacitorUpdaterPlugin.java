@@ -53,6 +53,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.ref.WeakReference;
 import java.net.MalformedURLException;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
@@ -179,6 +180,22 @@ public class CapacitorUpdaterPlugin extends Plugin {
     // check then leaves installing to that instance instead of swapping bundles under it.
     static final Object INSTANCE_LOADED_LOCK = new Object();
     static volatile boolean instanceLoaded = false;
+
+    private static WeakReference<CapacitorUpdaterPlugin> loadedPlugin = new WeakReference<>(null);
+
+    static void registerLoadedPlugin(CapacitorUpdaterPlugin plugin) {
+        synchronized (INSTANCE_LOADED_LOCK) {
+            loadedPlugin = new WeakReference<>(plugin);
+            instanceLoaded = plugin != null;
+        }
+    }
+
+    static CapacitorUpdaterPlugin currentPlugin() {
+        synchronized (INSTANCE_LOADED_LOCK) {
+            CapacitorUpdaterPlugin plugin = loadedPlugin.get();
+            return instanceLoaded && plugin != null && !plugin.destroyed ? plugin : null;
+        }
+    }
 
     static boolean isInstanceLoaded() {
         synchronized (INSTANCE_LOADED_LOCK) {
@@ -1231,9 +1248,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
     public void load() {
         super.load();
         this.destroyed = false;
-        synchronized (INSTANCE_LOADED_LOCK) {
-            instanceLoaded = true;
-        }
+        registerLoadedPlugin(this);
 
         // Initialize logger with osLogging config
         // Default to true for both platforms to enable system logging by default
@@ -11814,7 +11829,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
         unregisterFlexibleInstallListener(this.appUpdateManager);
         synchronized (INSTANCE_LOADED_LOCK) {
-            instanceLoaded = false;
+            if (loadedPlugin.get() == this) registerLoadedPlugin(null);
         }
 
         try {

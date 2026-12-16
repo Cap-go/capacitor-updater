@@ -178,6 +178,9 @@ public class DownloadService extends Worker {
     public static final String DEVICE_ID = "device_id";
     public static final String CUSTOM_ID = "custom_id";
     public static final String VERSION_BUILD = "version_build";
+    static final String QUEUED_HTTPS_ONLY = "queued_https_only";
+    static final String QUEUED_ALLOW_DOWNGRADE = "queued_allow_downgrade";
+    static final String NATIVE_UPDATE_TIME = "native_update_time";
     public static final String VERSION_CODE = "version_code";
     public static final String VERSION_OS = "version_os";
     public static final String DEFAULT_CHANNEL = "default_channel";
@@ -1102,19 +1105,39 @@ public class DownloadService extends Worker {
         String queuedPublicKey
     ) throws android.content.pm.PackageManager.NameNotFoundException {
         Context context = getApplicationContext();
-        PluginConfig config = CapConfig.loadDefault(context).getPluginConfiguration("CapacitorUpdater");
-        String currentKey = CapacitorUpdaterPlugin.normalizeConfiguredPublicKey(config.getString("publicKey", ""));
-        if (!currentKey.equals(CapacitorUpdaterPlugin.normalizeConfiguredPublicKey(queuedPublicKey))) {
-            throw new PreRequestRefusalException("Manifest public key changed");
+        android.content.pm.PackageInfo installed = HeadlessUpdateWorker.getPackageInfo(context);
+        if (getInputData().getLong(NATIVE_UPDATE_TIME, -1) != installed.lastUpdateTime) {
+            throw new PreRequestRefusalException("Native installation changed");
         }
-        setAllowHttpsToHttpRedirect(config.getBoolean("allowHttpsToHttpRedirect", false));
-        setHttpsOnly(config.getBoolean("httpsOnly", true));
-        Http3.setEnabled(config.getBoolean("http3", true));
-        if (!config.getBoolean("builtinMinimum", true)) return;
-        String floor = config.getString("version", HeadlessUpdateWorker.getPackageInfo(context).versionName);
-        int comparison = CapgoUpdater.compareCoreVersionStrings(version, floor);
-        if (comparison != Integer.MIN_VALUE && comparison < 0) {
-            throw new PreRequestRefusalException("Bundle version " + version + " is below native version " + floor + " (builtinMinimum)");
+        synchronized (CapacitorUpdaterPlugin.INSTANCE_LOADED_LOCK) {
+            CapacitorUpdaterPlugin plugin = CapacitorUpdaterPlugin.currentPlugin();
+            if (plugin == null && CapacitorUpdaterPlugin.instanceLoaded) {
+                throw new PreRequestRefusalException("Bridge configuration unavailable");
+            }
+            PluginConfig config =
+                plugin == null ? CapConfig.loadDefault(context).getPluginConfiguration("CapacitorUpdater") : plugin.getConfig();
+            String currentKey = CapacitorUpdaterPlugin.normalizeConfiguredPublicKey(config.getString("publicKey", ""));
+            if (!currentKey.equals(CapacitorUpdaterPlugin.normalizeConfiguredPublicKey(queuedPublicKey))) {
+                throw new PreRequestRefusalException("Manifest public key changed");
+            }
+            if (config.getBoolean("builtinMinimum", true)) {
+                String floor = config.getString("version", installed.versionName);
+                int comparison = CapgoUpdater.compareCoreVersionStrings(version, floor);
+                if (comparison != Integer.MIN_VALUE && comparison < 0) {
+                    throw new PreRequestRefusalException(
+                        "Bundle version " + version + " is below native version " + floor + " (builtinMinimum)"
+                    );
+                }
+            }
+            // Only a cold process needs transport initialization. A live bridge owns the shared client.
+            if (plugin == null) {
+                // Packaged defaults must not relax restrictions imposed by the bridge at enqueue.
+                setAllowHttpsToHttpRedirect(
+                    getInputData().getBoolean(QUEUED_ALLOW_DOWNGRADE, false) && config.getBoolean("allowHttpsToHttpRedirect", false)
+                );
+                setHttpsOnly(getInputData().getBoolean(QUEUED_HTTPS_ONLY, true) || config.getBoolean("httpsOnly", true));
+                Http3.setEnabled(getInputData().getBoolean(HTTP3, true) && config.getBoolean("http3", true));
+            }
         }
     }
 

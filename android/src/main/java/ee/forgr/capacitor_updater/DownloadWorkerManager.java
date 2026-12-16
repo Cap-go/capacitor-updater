@@ -108,6 +108,10 @@ public class DownloadWorkerManager {
         return getVersionDownloadState(context, version) != ActiveDownloadState.INACTIVE;
     }
 
+    private static String uniqueDownloadName(String id, String version) {
+        return "bundle_" + id + "_" + version;
+    }
+
     public static void enqueueDownload(
         Context context,
         String url,
@@ -135,11 +139,18 @@ public class DownloadWorkerManager {
         initializeIfNeeded(context.getApplicationContext());
 
         // Use unique work name for this bundle to prevent duplicates
-        String uniqueWorkName = "bundle_" + id + "_" + version;
+        String uniqueWorkName = uniqueDownloadName(id, version);
 
         // Create input data
         Data.Builder inputs = new Data.Builder();
         if (isManifest) {
+            try {
+                inputs.putLong(DownloadService.NATIVE_UPDATE_TIME, HeadlessUpdateWorker.getPackageInfo(context).lastUpdateTime);
+            } catch (android.content.pm.PackageManager.NameNotFoundException e) {
+                throw new IllegalStateException("Cannot identify the installed app", e);
+            }
+            inputs.putBoolean(DownloadService.QUEUED_HTTPS_ONLY, DownloadService.httpsOnly);
+            inputs.putBoolean(DownloadService.QUEUED_ALLOW_DOWNGRADE, DownloadService.isAllowHttpsToHttpRedirect());
             inputs.putString(DataManager.MANIFEST_DIGEST, DataManager.getInstance().persistManifest(context, id));
         }
         Data inputData = inputs
@@ -239,6 +250,15 @@ public class DownloadWorkerManager {
                 if (id == null || observed.test(id)) return false;
                 long remaining = deadline - System.nanoTime();
                 if (remaining <= 0) return false;
+                // Both the ID and version are untyped tags. Verify their order against the unique work name.
+                List<WorkInfo> matches = manager
+                    .getWorkInfosForUniqueWork(uniqueDownloadName(id, version))
+                    .get(remaining, TimeUnit.NANOSECONDS);
+                if (
+                    matches.stream().noneMatch((candidate) -> work.getId().equals(candidate.getId()) && !candidate.getState().isFinished())
+                ) return false;
+                remaining = deadline - System.nanoTime();
+                if (remaining <= 0 || observed.test(id)) return false;
                 manager.cancelWorkById(work.getId()).getResult().get(remaining, TimeUnit.NANOSECONDS);
                 DataManager.getInstance().clearManifest(context, id);
                 retire.accept(id);
@@ -427,7 +447,7 @@ public class DownloadWorkerManager {
     }
 
     public static void cancelBundleDownload(Context context, String id, String version) {
-        String uniqueWorkName = "bundle_" + id + "_" + version;
+        String uniqueWorkName = uniqueDownloadName(id, version);
         initializeIfNeeded(context.getApplicationContext());
         WorkManager workManager = WorkManager.getInstance(context);
         workManager.cancelUniqueWork(uniqueWorkName);

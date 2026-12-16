@@ -37,7 +37,7 @@ public class HeadlessUpdateTest {
     @After
     public void resetInstanceFlag() {
         synchronized (CapacitorUpdaterPlugin.INSTANCE_LOADED_LOCK) {
-            CapacitorUpdaterPlugin.instanceLoaded = false;
+            CapacitorUpdaterPlugin.registerLoadedPlugin(null);
         }
         DownloadService.setHttpsOnly(true);
         DownloadService.setAllowHttpsToHttpRedirect(false);
@@ -93,6 +93,17 @@ public class HeadlessUpdateTest {
 
         assertTrue(HeadlessUpdateWorker.applyIfNoUi(updater, bundle, new Logger("test")));
         verify(updater).setNextBundle(null);
+    }
+
+    @Test
+    public void completedHeadlessDownloadDelegatesToCurrentBackgroundInstallGuard() {
+        CapacitorUpdaterPlugin plugin = mock(CapacitorUpdaterPlugin.class);
+        CapacitorUpdaterPlugin.registerLoadedPlugin(plugin);
+        CapgoUpdater owner = updaterWithDelays("[]");
+        BundleInfo bundle = new BundleInfo("id1", "1.0.1", BundleStatus.PENDING, "", "");
+        assertFalse(HeadlessUpdateWorker.applyIfNoUi(owner, bundle, new Logger("test")));
+        verify(plugin).installNextIfInBackground();
+        verify(owner, never()).set(any(BundleInfo.class));
     }
 
     @Test

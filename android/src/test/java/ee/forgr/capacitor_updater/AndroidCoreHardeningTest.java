@@ -1887,6 +1887,9 @@ public class AndroidCoreHardeningTest {
             when(work.getTags()).thenReturn(Set.of("capacitor_updater_download", version, orphan, DownloadService.class.getName()));
             ListenableFuture<List<WorkInfo>> query = mock(ListenableFuture.class);
             when(manager.getWorkInfosByTag(version)).thenReturn(query);
+            ListenableFuture<List<WorkInfo>> unique = mock(ListenableFuture.class);
+            when(manager.getWorkInfosForUniqueWork("bundle_" + orphan + "_" + version)).thenReturn(unique);
+            when(unique.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of(work));
             when(query.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of(work));
             androidx.work.Operation cancellation = mock(androidx.work.Operation.class);
             when(cancellation.getResult()).thenReturn(mock(ListenableFuture.class));
@@ -1897,6 +1900,17 @@ public class AndroidCoreHardeningTest {
             verify(manager, times(0)).cancelWorkById(any());
             assertNotNull(data.getManifest(orphan));
             assertTrue(retired.isEmpty());
+            // The version can itself look like an ID. A reversed pair of tags must never authorize cleanup.
+            when(manager.getWorkInfosByTag(peer)).thenReturn(query);
+            when(work.getTags()).thenReturn(Set.of("capacitor_updater_download", peer, orphan));
+            ListenableFuture<List<WorkInfo>> reversed = mock(ListenableFuture.class);
+            when(manager.getWorkInfosForUniqueWork("bundle_" + orphan + "_" + peer)).thenReturn(reversed);
+            when(reversed.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of());
+            assertFalse(DownloadWorkerManager.cancelOrphanedDownloads(context, peer, (id) -> false, retired::add));
+            verify(manager).getWorkInfosForUniqueWork("bundle_" + orphan + "_" + peer);
+            verify(manager, times(0)).cancelWorkById(any());
+            assertNotNull(data.getManifest(orphan));
+            when(work.getTags()).thenReturn(Set.of("capacitor_updater_download", version, orphan));
             WorkInfo live = mock(WorkInfo.class);
             when(live.getState()).thenReturn(WorkInfo.State.RUNNING);
             when(live.getTags()).thenReturn(Set.of("capacitor_updater_download", version, peer));
@@ -1926,7 +1940,43 @@ public class AndroidCoreHardeningTest {
         assertRejectedManifestRecovery("old-key", "", "1.0.0", "Manifest public key changed");
     }
 
+    @Test
+    public void nativeReplacementInvalidatesQueuedManifestEvenWithPermissiveDefaults() throws Exception {
+        assertRejectedManifestRecovery("", "", "1.0.0", "Native installation changed", true);
+    }
+
+    @Test
+    public void restoredManifestUsesLiveBridgeFloorWithoutChangingTransport() throws Exception {
+        CapacitorUpdaterPlugin plugin = mock(CapacitorUpdaterPlugin.class);
+        PluginConfig live = mock(PluginConfig.class);
+        when(plugin.getConfig()).thenReturn(live);
+        when(live.getBoolean("builtinMinimum", true)).thenReturn(true);
+        when(live.getString(org.mockito.ArgumentMatchers.eq("version"), org.mockito.ArgumentMatchers.nullable(String.class))).thenReturn(
+            "4.0.0"
+        );
+        CapacitorUpdaterPlugin.registerLoadedPlugin(plugin);
+        DownloadService.setHttpsOnly(true);
+        DownloadService.setAllowHttpsToHttpRedirect(false);
+        try {
+            assertRejectedManifestRecovery("", "", "1.0.0", "Bundle version 2.0.0 is below native version 4.0.0 (builtinMinimum)");
+            assertTrue(DownloadService.httpsOnly);
+            assertFalse(DownloadService.isAllowHttpsToHttpRedirect());
+        } finally {
+            CapacitorUpdaterPlugin.registerLoadedPlugin(null);
+        }
+    }
+
     private void assertRejectedManifestRecovery(String queuedKey, String currentKey, String floor, String expectedError) throws Exception {
+        assertRejectedManifestRecovery(queuedKey, currentKey, floor, expectedError, false);
+    }
+
+    private void assertRejectedManifestRecovery(
+        String queuedKey,
+        String currentKey,
+        String floor,
+        String expectedError,
+        boolean replaced
+    ) throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         String id = "upgrade001";
         DataManager data = DataManager.getInstance();
@@ -1940,7 +1990,8 @@ public class AndroidCoreHardeningTest {
             PluginConfig config = mock(PluginConfig.class);
             when(cap.getPluginConfiguration("CapacitorUpdater")).thenReturn(config);
             when(config.getString("publicKey", "")).thenReturn(currentKey);
-            when(config.getBoolean("httpsOnly", true)).thenReturn(true);
+            when(config.getBoolean("httpsOnly", true)).thenReturn(false);
+            when(config.getBoolean("allowHttpsToHttpRedirect", false)).thenReturn(true);
             when(config.getBoolean("builtinMinimum", true)).thenReturn(true);
             when(
                 config.getString(org.mockito.ArgumentMatchers.eq("version"), org.mockito.ArgumentMatchers.nullable(String.class))
@@ -1966,6 +2017,10 @@ public class AndroidCoreHardeningTest {
                     .putString(DownloadService.PUBLIC_KEY, queuedKey)
                     .putString(DownloadService.VERSION_BUILD, "1.0.0")
                     .putString(DownloadService.VERSION, "2.0.0")
+                    .putLong(
+                        DownloadService.NATIVE_UPDATE_TIME,
+                        HeadlessUpdateWorker.getPackageInfo(context).lastUpdateTime + (replaced ? 1 : 0)
+                    )
                     .putString(DataManager.MANIFEST_DIGEST, digest)
                     .putBoolean(DownloadService.IS_MANIFEST, true)
                     .build()
@@ -2035,6 +2090,7 @@ public class AndroidCoreHardeningTest {
             when(params.getProgressUpdater()).thenReturn(mock(androidx.work.ProgressUpdater.class));
             when(params.getInputData()).thenReturn(
                 new Data.Builder()
+                    .putBoolean(DownloadService.QUEUED_HTTPS_ONLY, false)
                     .putBoolean(DownloadService.HTTP3, true)
                     .putString(DownloadService.ID, id)
                     .putString(DownloadService.DOCDIR, docs.getAbsolutePath())
@@ -2043,6 +2099,7 @@ public class AndroidCoreHardeningTest {
                     .putString(DownloadService.SESSIONKEY, "")
                     .putString(DownloadService.PUBLIC_KEY, "")
                     .putString(DownloadService.CHECKSUM, "")
+                    .putLong(DownloadService.NATIVE_UPDATE_TIME, HeadlessUpdateWorker.getPackageInfo(context).lastUpdateTime)
                     .putString(DataManager.MANIFEST_DIGEST, digest)
                     .putBoolean(DownloadService.IS_MANIFEST, true)
                     .build()
