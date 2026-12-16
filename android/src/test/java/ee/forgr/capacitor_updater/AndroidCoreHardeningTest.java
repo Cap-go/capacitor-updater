@@ -2223,6 +2223,100 @@ public class AndroidCoreHardeningTest {
     }
 
     @Test
+    public void lateCancellationReleasesSubmittedManifest() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        DataManager data = DataManager.getInstance();
+        String id = "lateCancel";
+        var uuid = java.util.UUID.randomUUID();
+        WorkManager manager = mock(WorkManager.class);
+        try (var managers = org.mockito.Mockito.mockStatic(WorkManager.class)) {
+            managers.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
+            data.setManifest(id, new JSONArray().put("late"));
+            String digest = data.persistManifest(context, id, uuid, data.captureManifest(id), "1.0");
+            data.markSubmitted(id, uuid);
+            androidx.work.Operation operation = mock(androidx.work.Operation.class);
+            ListenableFuture<androidx.work.Operation.State.SUCCESS> done = mock(ListenableFuture.class);
+            when(manager.cancelUniqueWork("bundle_lateCancel_1.0")).thenReturn(operation);
+            when(operation.getResult()).thenReturn(done);
+            when(done.get(any(Long.class), any(TimeUnit.class))).thenThrow(new java.util.concurrent.TimeoutException());
+            assertFalse(DownloadWorkerManager.cancelBundleDownloadAndAwait(context, id, "1.0"));
+            assertNotNull(data.queuedManifest(id, digest, uuid));
+            assertTrue(DataManager.hasSnapshot(context, id));
+            var callback = org.mockito.ArgumentCaptor.forClass(Runnable.class);
+            verify(done).addListener(callback.capture(), any());
+            callback.getValue().run();
+            assertNull(data.queuedManifest(id, digest, uuid));
+            assertNull(data.getManifest(id));
+            assertFalse(DataManager.hasSnapshot(context, id));
+        } finally {
+            data.clearManifest(context, id);
+        }
+    }
+
+    @Test
+    public void failedCancelAllKeepsSubmittedManifest() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        DataManager data = DataManager.getInstance();
+        String id = "cancelFailed";
+        UUID request = UUID.randomUUID();
+        WorkManager manager = mock(WorkManager.class);
+        try (var managers = org.mockito.Mockito.mockStatic(WorkManager.class)) {
+            managers.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
+            data.setManifest(id, new JSONArray().put("active"));
+            String digest = data.persistManifest(context, id, request, data.captureManifest(id), "1.0");
+            data.markSubmitted(id, request);
+            androidx.work.Operation operation = mock(androidx.work.Operation.class);
+            ListenableFuture<androidx.work.Operation.State.SUCCESS> done = mock(ListenableFuture.class);
+            when(manager.cancelAllWorkByTag("capacitor_updater_download")).thenReturn(operation);
+            when(operation.getResult()).thenReturn(done);
+            when(done.get()).thenThrow(new java.util.concurrent.ExecutionException(new IOException("cancel failed")));
+            DownloadWorkerManager.cancelAllDownloads(context);
+            var callback = org.mockito.ArgumentCaptor.forClass(Runnable.class);
+            verify(done).addListener(callback.capture(), any());
+            callback.getValue().run();
+            assertNotNull(data.queuedManifest(id, digest, request));
+            assertNotNull(data.loadManifest(context, id, digest));
+        } finally {
+            data.clearManifest(context, id);
+        }
+    }
+
+    @Test
+    public void cancelAllPreservesUnsubmittedManifest() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        DataManager data = DataManager.getInstance();
+        String id = "cancelAll";
+        var first = java.util.UUID.randomUUID();
+        var next = java.util.UUID.randomUUID();
+        WorkManager manager = mock(WorkManager.class);
+        try (var managers = org.mockito.Mockito.mockStatic(WorkManager.class)) {
+            managers.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
+            data.setManifest(id, new JSONArray().put("first"));
+            String old = data.persistManifest(context, id, first, data.captureManifest(id), "1.0");
+            data.markSubmitted(id, first);
+            data.setManifest(id, new JSONArray().put("next"));
+            String digest = data.persistManifest(context, id, next, data.captureManifest(id), "2.0");
+            androidx.work.Operation operation = mock(androidx.work.Operation.class);
+            ListenableFuture<androidx.work.Operation.State.SUCCESS> done = mock(ListenableFuture.class);
+            when(manager.cancelAllWorkByTag("capacitor_updater_download")).thenReturn(operation);
+            when(operation.getResult()).thenReturn(done);
+            DownloadWorkerManager.cancelAllDownloads(context);
+            data.markSubmitted(id, next);
+            assertNotNull(data.queuedManifest(id, digest, next));
+            assertNotNull(data.queuedManifest(id, old, first));
+            var callback = org.mockito.ArgumentCaptor.forClass(Runnable.class);
+            verify(done).addListener(callback.capture(), any());
+            callback.getValue().run();
+            assertNull(data.queuedManifest(id, old, first));
+            assertNotNull(data.queuedManifest(id, digest, next));
+            assertNull(data.loadManifest(context, id, old));
+            assertNotNull(data.loadManifest(context, id, digest));
+        } finally {
+            data.clearManifest(context, id);
+        }
+    }
+
+    @Test
     public void cancellationBeforeSubmissionCannotRetireUnsubmittedPayload() throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         DataManager data = DataManager.getInstance();

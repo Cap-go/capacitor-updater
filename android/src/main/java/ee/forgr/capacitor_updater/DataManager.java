@@ -87,7 +87,7 @@ public class DataManager {
             String id = name.substring(0, name.length() - suffix.length());
             if (!isDownloadId(id) || getManifest(id) != null || DownloadWorkerManager.isBundleWorkUnfinished(context, id)) continue;
             synchronized (this) {
-                if (getManifest(id) == null) removeSnapshot(file);
+                if (getManifest(id) == null && !queued.containsKey(id)) removeSnapshot(file);
             }
         }
     }
@@ -199,7 +199,8 @@ public class DataManager {
         if (requests != null) {
             requests.forEach((uuid, request) -> {
                 if (
-                    request.submitted() && (exactRequest != null ? exactRequest.equals(uuid) : version.equals(request.version()))
+                    request.submitted() &&
+                    (exactRequest != null ? exactRequest.equals(uuid) : version == null || version.equals(request.version()))
                 ) cancelled.add(uuid);
             });
         }
@@ -257,13 +258,12 @@ public class DataManager {
         removeSnapshot(new File(directory, file.getName() + ".tmp"));
     }
 
-    synchronized void clearAllManifests(Context context) {
-        clearAllManifests();
-        File directory = snapshotDirectory(context);
-        File[] files = directory == null ? null : directory.listFiles();
-        if (files != null) {
-            for (File file : files) removeSnapshot(file);
+    synchronized Runnable allSubmittedCleanup() {
+        java.util.List<Runnable> cleanups = new java.util.ArrayList<>();
+        for (String id : queued.keySet()) {
+            cleanups.add(cancellationCleanup(id, null, null));
         }
+        return () -> cleanups.forEach(Runnable::run);
     }
 
     public static synchronized DataManager getInstance() {

@@ -570,12 +570,16 @@ public class DownloadWorkerManager {
                 boolean release = true;
                 try {
                     Runnable cleanup = DataManager.getInstance().cancellationCleanup(id, version, work.getId());
-                    var result = manager.cancelWorkById(work.getId()).getResult();
+                    var cancellation = new Cancellation(manager.cancelWorkById(work.getId()), cleanup);
                     try {
-                        result.get(remaining, TimeUnit.NANOSECONDS);
+                        cancellation.operation().getResult().get(remaining, TimeUnit.NANOSECONDS);
                     } catch (TimeoutException | InterruptedException e) {
                         // A caller timeout does not terminate the WorkManager operation.
-                        result.addListener(() -> releaseCancellation(id), Runnable::run);
+                        finishCancellationAsync(
+                            cancellation,
+                            () -> sweepCancelledSnapshots(manager, context, id, 0),
+                            () -> releaseCancellation(id)
+                        );
                         release = false;
                         throw e;
                     }
@@ -615,7 +619,13 @@ public class DownloadWorkerManager {
                 manager.cancelWorkById(work.getId()).getResult().get(remainingNanos(deadline), TimeUnit.NANOSECONDS);
             }
             var cancellation = submitCancellation(manager, id, version);
-            cancellation.operation().getResult().get(remainingNanos(deadline), TimeUnit.NANOSECONDS);
+            try {
+                cancellation.operation().getResult().get(remainingNanos(deadline), TimeUnit.NANOSECONDS);
+            } catch (TimeoutException | InterruptedException pending) {
+                // The caller's deadline does not cancel the WorkManager operation.
+                finishCancellationAsync(cancellation, () -> sweepCancelledSnapshots(manager, context, id, 0));
+                throw pending;
+            }
             cancellation.cleanup().run();
             sweepCancelledSnapshots(manager, context, id, deadline);
             return true;
@@ -738,16 +748,26 @@ public class DownloadWorkerManager {
         initializeIfNeeded(context.getApplicationContext());
         WorkManager workManager = WorkManager.getInstance(context);
         var cancellation = submitCancellation(workManager, id, version);
+        finishCancellationAsync(cancellation, () -> sweepCancelledSnapshots(workManager, context, id, 0));
+    }
+
+    private static void finishCancellationAsync(Cancellation cancellation, Runnable sweep) {
+        finishCancellationAsync(cancellation, sweep, () -> {});
+    }
+
+    private static void finishCancellationAsync(Cancellation cancellation, Runnable sweep, Runnable release) {
         var result = cancellation.operation().getResult();
         result.addListener(() -> {
             try {
                 result.get();
                 cancellation.cleanup().run();
-                sweepCancelledSnapshots(workManager, context, id, 0);
+                sweep.run();
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
             } catch (java.util.concurrent.ExecutionException | java.util.concurrent.CancellationException ignored) {
                 // Work may still be active. Leave its snapshot for the launch sweep.
+            } finally {
+                release.run();
             }
         }, Runnable::run);
     }
@@ -755,7 +775,13 @@ public class DownloadWorkerManager {
     public static void cancelAllDownloads(Context context) {
         initializeIfNeeded(context.getApplicationContext());
         WorkManager workManager = WorkManager.getInstance(context);
-        workManager.cancelAllWorkByTag("capacitor_updater_download");
-        DataManager.getInstance().clearAllManifests(context);
+        DataManager data = DataManager.getInstance();
+        Cancellation cancellation;
+        synchronized (data) {
+            Runnable cleanup = data.allSubmittedCleanup();
+            cancellation = new Cancellation(workManager.cancelAllWorkByTag("capacitor_updater_download"), cleanup);
+        }
+        // Reconcile cold snapshots off the WorkManager completion thread.
+        finishCancellationAsync(cancellation, () -> cancelExecutor.execute(() -> data.cleanupFinishedManifests(context)));
     }
 }
