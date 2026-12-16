@@ -37,6 +37,18 @@ final class ZipBundleExtractionTests: XCTestCase {
         return data.prefix(count)
     }
 
+    func testLargeArchiveKeepsLastDuplicateInOrder() throws {
+        let base = root.appendingPathComponent("bundles")
+        var writer = TestZipWriter()
+        writer.addFile("index.html", Data("first".utf8))
+        for index in 0..<32 {
+            writer.addFile("assets/\(index).js", Data([42]))
+        }
+        writer.addFile("index.html", Data("last".utf8))
+        try makeUpdater().saveDownloaded(sourceZip: writeZip(writer), id: "duplicates", base: base, notify: false)
+        XCTAssertEqual(try Data(contentsOf: base.appendingPathComponent("duplicates/index.html")), Data("last".utf8))
+    }
+
     func testParallelExtractionKeepsIndependentOffsetsAndRejectsTraversal() throws {
         let base = root.appendingPathComponent("bundles")
         var writer = TestZipWriter()

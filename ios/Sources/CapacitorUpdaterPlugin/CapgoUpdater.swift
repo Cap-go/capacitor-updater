@@ -1682,18 +1682,23 @@ import UIKit
     }
 
     // Only for a newly created, private staging directory and an archive without links.
-    // Exclusive file creation rejects aliases (including case-insensitive collisions).
-    private func extractRegularFiles(_ archive: ZipArchiveReader, root: URL, bufferSize: Int, progress: (Int) -> Void) throws {
+    // Repeated destinations must retain archive order. Decide before creating any files.
+    private func extractRegularFiles(_ archive: ZipArchiveReader, root: URL, bufferSize: Int, progress: (Int) -> Void) throws -> Bool {
+        var targets = Set<String>()
         var directories = Set<URL>()
         var files: [(ZipEntry, URL)] = []
         for entry in archive.entries {
             let target = try resolveZipEntry(path: entry.path, destUnZip: root)
             let parent = entry.type == .directory ? target : target.deletingLastPathComponent()
-            if directories.insert(parent).inserted {
-                try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
-                try Self.assertPhysicallyInsideDirectory(parent, root: root)
+            directories.insert(parent)
+            if entry.type == .file {
+                guard targets.insert(target.path.folding(options: .caseInsensitive, locale: nil)).inserted else { return false }
+                files.append((entry, target))
             }
-            if entry.type == .file { files.append((entry, target)) }
+        }
+        for parent in directories {
+            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+            try Self.assertPhysicallyInsideDirectory(parent, root: root)
         }
 
         let lock = NSLock()
@@ -1719,6 +1724,7 @@ import UIKit
             }
         }
         if let failure { throw failure }
+        return true
     }
 
     func saveDownloaded(sourceZip: URL, id: String, base: URL, notify: Bool, bufferSize: Int = CryptoCipher.ioBufferBytes()) throws {
@@ -1750,8 +1756,9 @@ import UIKit
         var processedEntries = 0
 
         do {
+            var extracted = false
             if totalEntries >= 32 && !archive.entries.contains(where: { $0.type == .symlink }) {
-                try extractRegularFiles(archive, root: destUnZip, bufferSize: bufferSize) { completed in
+                extracted = try extractRegularFiles(archive, root: destUnZip, bufferSize: bufferSize) { completed in
                     guard notify else { return }
                     let percent = self.calcTotalPercent(percent: completed * 100 / totalEntries, min: 75, max: 81)
                     if percent != unzipPercent {
@@ -1759,7 +1766,8 @@ import UIKit
                         self.notifyDownload(id: id, percent: percent)
                     }
                 }
-            } else {
+            }
+            if !extracted {
                 for entry in archive.entries {
                     try autoreleasepool {
                         let destPath = try resolveZipEntry(path: entry.path, destUnZip: destUnZip)

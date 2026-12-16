@@ -1,5 +1,12 @@
 package ee.forgr.capacitor_updater;
 
+import android.content.Context;
+import java.io.ByteArrayInputStream;
+import java.io.File;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.util.HashMap;
 import java.util.Map;
 import org.json.JSONArray;
@@ -10,6 +17,108 @@ public class DataManager {
     private final Map<String, JSONArray> manifestsById = new HashMap<>();
 
     private DataManager() {}
+
+    // Keep signed URLs out of backups and out of WorkManager's size-limited input data.
+    static final String MANIFEST_DIGEST = "manifest_digest";
+
+    private static File snapshotDirectory(Context context) {
+        File root = context.getNoBackupFilesDir();
+        return root == null ? null : new File(root, "capgo_manifests");
+    }
+
+    private static File snapshot(File directory, String id) {
+        if (!isDownloadId(id)) throw new IllegalArgumentException("Invalid manifest download ID");
+        return new File(directory, id + ".json");
+    }
+
+    private static boolean isDownloadId(String id) {
+        return id != null && id.matches("[a-zA-Z0-9_-]{1,128}");
+    }
+
+    private static void removeSnapshot(File file) {
+        try {
+            Files.deleteIfExists(file.toPath());
+        } catch (IOException ignored) {
+            // A later launch retries cleanup. Do not mask a terminal worker result.
+        }
+    }
+
+    // WorkManager may finish in a new process without the original completion observer.
+    void cleanupFinishedManifests(Context context) {
+        if (context == null) return;
+        File directory = snapshotDirectory(context);
+        File[] files = directory == null ? null : directory.listFiles();
+        if (files == null) return;
+        for (File file : files) {
+            String name = file.getName();
+            if (!name.endsWith(".json") && !name.endsWith(".json.tmp")) continue;
+            String id = name.substring(0, name.indexOf('.'));
+            if (!isDownloadId(id) || getManifest(id) != null || DownloadWorkerManager.isBundleWorkUnfinished(context, id)) continue;
+            synchronized (this) {
+                if (getManifest(id) == null) removeSnapshot(file);
+            }
+        }
+    }
+
+    synchronized String persistManifest(Context context, String id) {
+        JSONArray manifest = getManifest(id);
+        if (manifest == null) throw new IllegalStateException("Manifest is null");
+        File directory = snapshotDirectory(context);
+        if (directory == null) throw new IllegalStateException("Manifest storage unavailable");
+        try {
+            Files.createDirectories(directory.toPath());
+            byte[] bytes = manifest.toString().getBytes(StandardCharsets.UTF_8);
+            String digest = CryptoCipher.calcChecksumOrThrow(new ByteArrayInputStream(bytes));
+            File file = snapshot(directory, id);
+            File temp = new File(directory, file.getName() + ".tmp");
+            try {
+                Files.write(temp.toPath(), bytes);
+                Files.move(temp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } finally {
+                Files.deleteIfExists(temp.toPath());
+            }
+            return digest;
+        } catch (IOException e) {
+            throw new IllegalStateException("Cannot save download manifest", e);
+        }
+    }
+
+    synchronized JSONArray loadManifest(Context context, String id, String expectedDigest) throws IOException {
+        JSONArray current = getManifest(id);
+        if (current != null || expectedDigest == null || id == null) return current;
+        File directory = snapshotDirectory(context);
+        if (directory == null) return null;
+        File file = snapshot(directory, id);
+        if (!file.isFile()) return null;
+        byte[] bytes = Files.readAllBytes(file.toPath());
+        if (!expectedDigest.equals(CryptoCipher.calcChecksumOrThrow(new ByteArrayInputStream(bytes)))) {
+            throw new IOException("Saved manifest checksum mismatch");
+        }
+        try {
+            return new JSONArray(new String(bytes, StandardCharsets.UTF_8));
+        } catch (org.json.JSONException e) {
+            throw new IOException("Invalid saved manifest", e);
+        }
+    }
+
+    synchronized void clearManifest(Context context, String id) {
+        clearManifest(id);
+        if (!isDownloadId(id) || context == null) return;
+        File directory = snapshotDirectory(context);
+        if (directory == null) return;
+        File file = snapshot(directory, id);
+        removeSnapshot(file);
+        removeSnapshot(new File(directory, file.getName() + ".tmp"));
+    }
+
+    synchronized void clearAllManifests(Context context) {
+        clearAllManifests();
+        File directory = snapshotDirectory(context);
+        File[] files = directory == null ? null : directory.listFiles();
+        if (files != null) {
+            for (File file : files) removeSnapshot(file);
+        }
+    }
 
     public static synchronized DataManager getInstance() {
         if (instance == null) {

@@ -33,7 +33,6 @@ final class ParallelZip {
             if (maxEntries > 0 && zip.size() > maxEntries) throw new IOException(
                 "Zip archive exceeds maximum entry count (" + maxEntries + ")"
             );
-            if (!root.mkdirs()) throw new IOException("Cannot create extraction directory");
             Set<File> parents = new HashSet<>();
             Set<File> targets = new HashSet<>();
             ArrayList<ZipEntry> entries = new ArrayList<>();
@@ -48,16 +47,20 @@ final class ParallelZip {
                 }
                 total += entry.getSize();
                 File parent = entry.isDirectory() ? target : target.getParentFile();
-                if (parents.add(parent) && !parent.isDirectory() && !parent.mkdirs()) throw new IOException("Cannot create ZIP directory");
+                parents.add(parent);
                 if (entry.isDirectory()) {
                     if (entry.getSize() != 0) throw new IOException("Nonempty ZIP directory");
                     continue;
                 }
-                if (!targets.add(target)) throw new IOException("Duplicate ZIP destination");
+                if (!targets.add(target)) return false; // Preserve ordered overwrite in the streaming extractor.
                 entries.add(entry);
                 files.add(target);
             }
             if (files.isEmpty()) throw new IOException("No files in ZIP");
+            if (!root.mkdirs()) throw new IOException("Cannot create extraction directory");
+            for (File parent : parents) {
+                if (!parent.isDirectory() && !parent.mkdirs()) throw new IOException("Cannot create ZIP directory");
+            }
             int count = Math.min(4, Math.min(files.size(), Runtime.getRuntime().availableProcessors()));
             ExecutorService pool = Executors.newFixedThreadPool(count);
             AtomicInteger next = new AtomicInteger();

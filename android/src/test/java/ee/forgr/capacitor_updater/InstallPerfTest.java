@@ -37,6 +37,30 @@ public class InstallPerfTest {
     private static final int OLD_HASH_BUFFER = 1024;
 
     @Test
+    public void largeArchivePreservesLastWriteForSameDestination() throws Exception {
+        File root = Files.createTempDirectory("capgo-ordered").toFile();
+        perfTestRoot = root;
+        File zip = new File(root, "ordered.zip");
+        try (ZipOutputStream out = new ZipOutputStream(new FileOutputStream(zip))) {
+            for (int i = 0; i < 34; i++) {
+                String name = "files/" + i;
+                if (i == 0) name = "index.html";
+                if (i == 33) name = "./index.html";
+                out.putNextEntry(new ZipEntry(name));
+                out.write(i);
+                out.closeEntry();
+            }
+        }
+        CapgoUpdater updater = new CapgoUpdater(mock(Logger.class)) {
+            @Override
+            public void sendStats(String action) {}
+        };
+        updater.documentsDir = root;
+        File output = updater.unzip("test", zip, "ordered", 4096, 34, 34);
+        org.junit.Assert.assertArrayEquals(new byte[] { 33 }, Files.readAllBytes(new File(output, "index.html").toPath()));
+    }
+
+    @Test
     public void parallelZipValidatesLimitsAndCrcAndCleansUp() throws Exception {
         File root = Files.createTempDirectory("capgo-parallel").toFile();
         perfTestRoot = root;

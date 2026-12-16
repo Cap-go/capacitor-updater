@@ -1424,6 +1424,7 @@ public class CapgoUpdater {
             return;
         }
 
+        DataManager.getInstance().cleanupFinishedManifests(this.context());
         final Set<String> protectedDests = this.activeManifestStagingDests();
 
         for (final File entry : entries) {
@@ -2467,7 +2468,7 @@ public class CapgoUpdater {
             observedDownloadVersions.remove(observedVersion);
             // Cancel the in-flight WorkManager attempt and mark it recoverable/interrupted so no download
             // can finish without a finalization owner after shutdown() detaches this observer.
-            DataManager.getInstance().clearManifest(id);
+            DataManager.getInstance().clearManifest(context, id);
             try {
                 DownloadWorkerManager.cancelBundleDownload(context, id, observedVersion);
             } catch (Exception ignored) {
@@ -2538,7 +2539,7 @@ public class CapgoUpdater {
                         if (!terminalHandled.compareAndSet(false, true)) break;
                         removeObserver.run();
                         observedDownloadVersions.remove(observedVersion);
-                        DataManager.getInstance().clearManifest(id);
+                        DataManager.getInstance().clearManifest(context, id);
                         logger.info("Download succeeded: " + workInfo.getState());
                         Data outputData = workInfo.getOutputData();
                         String dest = outputData.getString(DownloadService.FILEDEST);
@@ -2725,7 +2726,7 @@ public class CapgoUpdater {
                         if (!terminalHandled.compareAndSet(false, true)) break;
                         removeObserver.run();
                         observedDownloadVersions.remove(observedVersion);
-                        DataManager.getInstance().clearManifest(id);
+                        DataManager.getInstance().clearManifest(context, id);
                         Data failedData = workInfo.getOutputData();
                         String error = failedData.getString(DownloadService.ERROR);
                         logger.error("Download failed");
@@ -2878,7 +2879,7 @@ public class CapgoUpdater {
                         if (!terminalHandled.compareAndSet(false, true)) break;
                         removeObserver.run();
                         observedDownloadVersions.remove(observedVersion);
-                        DataManager.getInstance().clearManifest(id);
+                        DataManager.getInstance().clearManifest(context, id);
                         retireDownloadFinalization(finalization);
                         io.execute(() -> this.cleanupManifestStagingAfterDownloadCancelled(id));
                         this.retireChargedRetryAttempt(observedVersion, id, false);
@@ -2973,7 +2974,7 @@ public class CapgoUpdater {
                 WorkManager.getInstance(context).cancelAllWorkByTag(id);
             }
         } catch (final RuntimeException e) {
-            DataManager.getInstance().clearManifest(id);
+            DataManager.getInstance().clearManifest(context, id);
             if (finalization != null) {
                 deleteLock.lock();
                 try {

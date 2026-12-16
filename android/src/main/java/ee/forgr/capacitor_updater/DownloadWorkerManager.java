@@ -138,7 +138,11 @@ public class DownloadWorkerManager {
         String uniqueWorkName = "bundle_" + id + "_" + version;
 
         // Create input data
-        Data inputData = new Data.Builder()
+        Data.Builder inputs = new Data.Builder();
+        if (isManifest) {
+            inputs.putString(DataManager.MANIFEST_DIGEST, DataManager.getInstance().persistManifest(context, id));
+        }
+        Data inputData = inputs
             .putString(DownloadService.URL, url)
             .putString(DownloadService.ID, id)
             .putString(DownloadService.DOCDIR, documentsDir)
@@ -268,9 +272,9 @@ public class DownloadWorkerManager {
         return downloadIds;
     }
 
-    private static void clearManifestIds(Set<String> downloadIds) {
+    private static void clearManifestIds(Context context, Set<String> downloadIds) {
         for (String downloadId : downloadIds) {
-            DataManager.getInstance().clearManifest(downloadId);
+            DataManager.getInstance().clearManifest(context, downloadId);
         }
     }
 
@@ -281,7 +285,7 @@ public class DownloadWorkerManager {
         WorkManager workManager = WorkManager.getInstance(context);
         Set<String> downloadIds = collectManifestIdsForVersion(workManager, version);
         workManager.cancelAllWorkByTag(version);
-        clearManifestIds(downloadIds);
+        clearManifestIds(context, downloadIds);
         if (awaitFinished) {
             awaitVersionWorkFinished(workManager, version);
         }
@@ -388,13 +392,13 @@ public class DownloadWorkerManager {
         initializeIfNeeded(context.getApplicationContext());
         WorkManager workManager = WorkManager.getInstance(context);
         workManager.cancelUniqueWork(uniqueWorkName);
-        DataManager.getInstance().clearManifest(id);
+        DataManager.getInstance().clearManifest(context, id);
     }
 
     public static void cancelAllDownloads(Context context) {
         initializeIfNeeded(context.getApplicationContext());
         WorkManager workManager = WorkManager.getInstance(context);
         workManager.cancelAllWorkByTag("capacitor_updater_download");
-        DataManager.getInstance().clearAllManifests();
+        DataManager.getInstance().clearAllManifests(context);
     }
 }

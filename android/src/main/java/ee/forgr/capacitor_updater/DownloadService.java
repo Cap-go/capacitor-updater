@@ -1137,7 +1137,11 @@ public class DownloadService extends Worker {
             if (isManifest) {
                 // Keep the manifest in DataManager until CapgoUpdater observes terminal completion or cancels it,
                 // so a stop/retry after the final stop check never loses the manifest before WorkManager accepts it.
-                JSONArray manifest = DataManager.getInstance().getManifest(id);
+                JSONArray manifest = DataManager.getInstance().loadManifest(
+                    getApplicationContext(),
+                    id,
+                    getInputData().getString(DataManager.MANIFEST_DIGEST)
+                );
                 if (manifest != null) {
                     handleManifestDownload(id, documentsDir, dest, version, sessionKey, publicKey, manifest);
                     return createSuccessResult(dest, version, sessionKey, checksum, true);

@@ -1851,6 +1851,95 @@ public class AndroidCoreHardeningTest {
     }
 
     @Test
+    public void launchCleanupPreservesPendingManifestAndRetiresFinishedWork() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        DataManager manager = DataManager.getInstance();
+        String id = "cleanup001";
+        manager.setManifest(id, new JSONArray());
+        String digest = manager.persistManifest(context, id);
+        manager.clearAllManifests();
+        try (org.mockito.MockedStatic<DownloadWorkerManager> work = org.mockito.Mockito.mockStatic(DownloadWorkerManager.class)) {
+            work.when(() -> DownloadWorkerManager.isBundleWorkUnfinished(context, id)).thenReturn(true, false);
+            manager.cleanupFinishedManifests(context);
+            assertNotNull(manager.loadManifest(context, id, digest));
+            manager.cleanupFinishedManifests(context);
+            assertNull(manager.loadManifest(context, id, digest));
+        } finally {
+            manager.clearManifest(context, id);
+        }
+    }
+
+    @Test
+    public void restartedWorkerRestoresManifestAndResumesPrivateTransfer() throws Exception {
+        DownloadService.setHttpsOnly(false);
+        DownloadService.setLogger(new Logger("test"));
+        Context context = RuntimeEnvironment.getApplication();
+        File docs = temporary.newFolder("restart");
+        String id = "restart001";
+        String dest = "capgo_manifest_restart001";
+        byte[] content = "recovered-after-restart".getBytes(StandardCharsets.UTF_8);
+        String hash = CryptoCipher.calcChecksum(new ByteArrayInputStream(content));
+        AtomicReference<String> requestedRange = new AtomicReference<>();
+        DataManager manager = DataManager.getInstance();
+        try (
+            TestHttpServer server = new TestHttpServer((line, headers, out) -> {
+                requestedRange.set(headers.get("range"));
+                String hdr =
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 5-" +
+                    (content.length - 1) +
+                    "/" +
+                    content.length +
+                    "\r\nContent-Length: " +
+                    (content.length - 5) +
+                    "\r\nConnection: close\r\n\r\n";
+                out.write(hdr.getBytes(StandardCharsets.US_ASCII));
+                out.write(content, 5, content.length - 5);
+            })
+        ) {
+            JSONArray manifest = new JSONArray(
+                "[{\"file_name\":\"index.html\",\"file_hash\":\"" + hash + "\",\"download_url\":\"" + server.url() + "\"}]"
+            );
+            manager.setManifest(id, manifest);
+            String digest = manager.persistManifest(context, id);
+            manager.clearAllManifests(); // Process memory is gone, WorkManager inputs and app storage survive.
+            assertThrows(IOException.class, () -> manager.loadManifest(context, id, "bad-digest"));
+            assertNull(manager.loadManifest(context, "other-id", digest));
+            File cache = new File(context.getCacheDir(), "capgo_downloads");
+            Files.createDirectories(cache.toPath());
+            File transfer = DownloadService.newPlainTransfer(DownloadService.manifestPartialFile(cache, id, hash, "index.html"));
+            Files.write(transfer.toPath(), Arrays.copyOf(content, 5));
+            WorkerParameters params = mock(WorkerParameters.class);
+            when(params.getId()).thenReturn(UUID.randomUUID());
+            when(params.getProgressUpdater()).thenReturn(mock(androidx.work.ProgressUpdater.class));
+            when(params.getInputData()).thenReturn(
+                new Data.Builder()
+                    .putString(DownloadService.ID, id)
+                    .putString(DownloadService.DOCDIR, docs.getAbsolutePath())
+                    .putString(DownloadService.FILEDEST, dest)
+                    .putString(DownloadService.VERSION, "5.0.0")
+                    .putString(DownloadService.SESSIONKEY, "")
+                    .putString(DownloadService.PUBLIC_KEY, "")
+                    .putString(DownloadService.CHECKSUM, "")
+                    .putString(DataManager.MANIFEST_DIGEST, digest)
+                    .putBoolean(DownloadService.IS_MANIFEST, true)
+                    .build()
+            );
+            androidx.work.ListenableWorker.Result result = new DownloadService(context, params).doWork();
+            assertEquals(
+                result.getOutputData().getString(DownloadService.ERROR),
+                androidx.work.ListenableWorker.Result.Success.class,
+                result.getClass()
+            );
+            assertEquals("bytes=5-", requestedRange.get());
+            assertArrayEquals(content, Files.readAllBytes(new File(docs, dest + "/index.html").toPath()));
+            manager.clearManifest(context, id);
+            assertNull(manager.loadManifest(context, id, digest));
+        } finally {
+            manager.clearManifest(context, id);
+        }
+    }
+
+    @Test
     public void manifestRemainsInDataManagerAfterDoWorkUntilObserverHandlesTerminalState() throws Exception {
         DownloadService.setHttpsOnly(false);
         DownloadService.setLogger(new Logger("test"));
