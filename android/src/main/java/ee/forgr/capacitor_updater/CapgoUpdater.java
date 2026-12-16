@@ -2990,11 +2990,13 @@ public class CapgoUpdater {
                 }
             }
             observedDownloadVersions.remove(version);
-            // Manual callers already handle the error write within their deadline.
-            if (!downloadFutures.containsKey(id)) {
-                this.markDownloadErrorUnlessDeleted(id, version);
-                if (manifest != null) this.clearManifestStagingDest(id);
+            // No worker will retire this staging record. Avoid a blocking commit on manual waiters.
+            if (manifest != null) {
+                final SharedPreferences.Editor cleanup = this.editPrefs();
+                if (cleanup != null) cleanup.remove(id + MANIFEST_DEST_SUFFIX).apply();
             }
+            // Manual callers already handle the error write within their deadline.
+            if (!downloadFutures.containsKey(id)) this.markDownloadErrorUnlessDeleted(id, version);
             completeBackgroundDownload(version, downloadContext, () -> {});
             throw e;
         }

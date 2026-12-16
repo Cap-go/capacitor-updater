@@ -579,6 +579,27 @@ public class BundleDeletionCoordinationTest {
     }
 
     @Test
+    public void failedManualSnapshotClearsStagingBeforeDeferredErrorWrite() throws Exception {
+        final Map<String, String> store = new ConcurrentHashMap<>();
+        final CapgoUpdater updater = updater(temporary.newFolder().toPath(), store);
+        try (ObserverHarness harness = new ObserverHarness(updater, false)) {
+            doReturn(harness.context).when(updater).context();
+            doReturn(ID, "manual0001").when(updater).randomString();
+            when(harness.context.getNoBackupFilesDir()).thenReturn(temporary.newFile());
+            harness.onEnqueue = () -> DataManager.getInstance().persistManifest(harness.context, ID);
+            final IOException failure = assertThrows(IOException.class, () ->
+                updater.downloadManifest("https://example.com/update", VERSION, "", "", new JSONArray())
+            );
+            assertEquals("Cannot save download manifest", failure.getCause().getMessage());
+            assertFalse(store.containsKey(ID + CapgoUpdater.MANIFEST_DEST_SUFFIX));
+            assertNull(DataManager.getInstance().getManifest(ID));
+            assertEquals(BundleStatus.DOWNLOADING, updater.getBundleInfo(ID).getStatus());
+            while (!harness.tasks.isEmpty()) harness.tasks.remove(0).run();
+            assertEquals(BundleStatus.ERROR, updater.getBundleInfo(ID).getStatus());
+        }
+    }
+
+    @Test
     public void failedManifestSnapshotMarksOnlyActiveBackgroundAttempts() throws Exception {
         for (BundleStatus status : List.of(BundleStatus.DOWNLOADING, BundleStatus.DELETING, BundleStatus.DELETED)) {
             final Map<String, String> store = new ConcurrentHashMap<>();
