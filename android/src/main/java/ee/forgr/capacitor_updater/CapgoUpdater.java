@@ -273,6 +273,9 @@ public class CapgoUpdater {
     // instead of writing the file; events handed over before the plugin claims ownership wait here.
     private static final Object statsOwnerLock = new Object();
     private static CapgoUpdater statsOwner = null;
+    // A worker can outlive an entire foreground session, including its release.
+    private static volatile long statsOwnershipGeneration;
+    private volatile long restoredStatsGeneration = statsOwnershipGeneration;
     private static final List<JSONObject> orphanedStats = new ArrayList<>();
 
     private static final class QueuedStatsEvent {
@@ -6350,6 +6353,7 @@ public class CapgoUpdater {
     }
 
     public void restorePendingStats() {
+        restoredStatsGeneration = statsOwnershipGeneration;
         File file = pendingStatsFile();
         if (file == null) {
             return;
@@ -6406,6 +6410,7 @@ public class CapgoUpdater {
         final List<JSONObject> adopted;
         synchronized (statsOwnerLock) {
             statsOwner = this;
+            restoredStatsGeneration = ++statsOwnershipGeneration;
             adopted = new ArrayList<>(orphanedStats);
             orphanedStats.clear();
         }
@@ -6428,6 +6433,7 @@ public class CapgoUpdater {
         synchronized (statsOwnerLock) {
             if (statsOwner == this) {
                 statsOwner = null;
+                statsOwnershipGeneration++;
             }
         }
     }
@@ -6628,6 +6634,19 @@ public class CapgoUpdater {
         persistStatsQueue(false);
     }
 
+    // Called under pendingStatsPersistLock. A stale worker cannot replace the
+    // foreground queue or resurrect restored entries already sent by the plugin.
+    private JSONArray mergePendingStats(File file, List<QueuedStatsEvent> local) throws Exception {
+        File source = file.exists() ? file : new File(file.getAbsolutePath() + ".bak");
+        JSONArray latest = source.exists() ? new JSONArray(readFileUtf8(source)) : new JSONArray();
+        Set<String> existing = new HashSet<>();
+        for (int i = 0; i < latest.length(); i++) existing.add(latest.getJSONObject(i).toString());
+        for (QueuedStatsEvent item : local) {
+            if (!item.restored && !existing.contains(item.event.toString()) && latest.length() < MAX_PENDING_STATS) latest.put(item.event);
+        }
+        return latest;
+    }
+
     private JSONArray persistStatsQueue(final boolean force) {
         File file = pendingStatsFile();
         if (file == null) {
@@ -6642,17 +6661,20 @@ public class CapgoUpdater {
             if (statsStopped.get() && !force) {
                 return null;
             }
-            JSONArray arr = new JSONArray();
+            List<QueuedStatsEvent> combined;
             synchronized (statsQueue) {
-                final List<QueuedStatsEvent> combined = new ArrayList<>(statsInFlight.size() + statsQueue.size());
-                combined.addAll(statsInFlight);
+                combined = new ArrayList<>(statsInFlight);
                 combined.addAll(statsQueue);
-                final int start = Math.max(0, combined.size() - MAX_PENDING_STATS);
-                for (int i = start; i < combined.size(); i++) {
-                    arr.put(combined.get(i).event);
-                }
             }
             try {
+                JSONArray arr = new JSONArray();
+                if (restoredStatsGeneration != statsOwnershipGeneration) {
+                    if (combined.stream().allMatch((item) -> item.restored)) return null;
+                    arr = mergePendingStats(file, combined);
+                } else {
+                    final int start = Math.max(0, combined.size() - MAX_PENDING_STATS);
+                    for (int i = start; i < combined.size(); i++) arr.put(combined.get(i).event);
+                }
                 if (arr.length() == 0) {
                     writeFileAtomically(file, "[]".getBytes(StandardCharsets.UTF_8));
                     File backup = new File(file.getAbsolutePath() + ".bak");
@@ -6755,7 +6777,7 @@ public class CapgoUpdater {
     }
 
     private void flushStatsQueue() {
-        if (statsStopped.get()) {
+        if (statsStopped.get() || restoredStatsGeneration != statsOwnershipGeneration) {
             return;
         }
         if (statsQueue.isEmpty()) {

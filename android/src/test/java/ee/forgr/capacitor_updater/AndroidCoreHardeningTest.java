@@ -1945,16 +1945,22 @@ public class AndroidCoreHardeningTest {
 
     @Test
     public void rejectedEnqueueSubmitsFrozenDuplicate() throws Exception {
-        assertParkedSubmission(false, false);
+        assertParkedSubmission(null);
     }
 
     @Test
     public void cancellationInvalidatesDispatchedDuplicateBeforeSubmission() throws Exception {
-        assertParkedSubmission(true, false);
-        assertParkedSubmission(true, true);
+        assertParkedSubmission("bundle");
+        assertParkedSubmission("all");
     }
 
-    private void assertParkedSubmission(boolean cancel, boolean all) throws Exception {
+    @Test
+    public void versionCancellationOnlyInvalidatesMatchingParkedSubmission() throws Exception {
+        assertParkedSubmission("1.2.3");
+        assertParkedSubmission("1.2.30");
+    }
+
+    private void assertParkedSubmission(String cancel) throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         String id = "fallbk.42";
         DataManager.getInstance().setManifest(id, new JSONArray("[{\"file_name\":\"index.html\"}]"));
@@ -1995,7 +2001,7 @@ public class AndroidCoreHardeningTest {
                 .when(accepted)
                 .addListener(any(), any());
             when(operation.getResult()).thenReturn(accepted);
-            if (cancel) {
+            if (cancel != null) {
                 Field field = DownloadWorkerManager.class.getDeclaredField("cancelExecutor");
                 field.setAccessible(true);
                 var executor = (java.util.concurrent.ExecutorService) field.get(null);
@@ -2005,18 +2011,23 @@ public class AndroidCoreHardeningTest {
                     callback.getValue().run();
                     when(manager.cancelUniqueWork("bundle_fallbk.42_1.2.3")).thenReturn(operation);
                     when(manager.cancelAllWorkByTag("capacitor_updater_download")).thenReturn(operation);
-                    if (all) DownloadWorkerManager.cancelAllDownloads(context);
-                    else DownloadWorkerManager.cancelBundleDownload(context, id, "1.2.3");
-                    assertEquals(0, done.getCount());
+                    if ("all".equals(cancel)) DownloadWorkerManager.cancelAllDownloads(context);
+                    else if ("bundle".equals(cancel)) DownloadWorkerManager.cancelBundleDownload(context, id, "1.2.3");
+                    else {
+                        when(manager.getWorkInfosByTag(cancel)).thenReturn(query);
+                        assertTrue(DownloadWorkerManager.cancelVersionDownloadAndAwait(context, cancel));
+                    }
+                    if ("all".equals(cancel) || "bundle".equals(cancel)) assertEquals(0, done.getCount());
                 } finally {
                     release.countDown();
                 }
                 executor.submit(() -> {}).get(3, TimeUnit.SECONDS);
-                verify(continuation).enqueue();
-                assertFalse(DataManager.hasSnapshot(context, id));
-                return;
-            }
-            callback.getValue().run();
+                if (!"1.2.30".equals(cancel)) {
+                    verify(continuation).enqueue();
+                    assertFalse(DataManager.hasSnapshot(context, id));
+                    return;
+                }
+            } else callback.getValue().run();
             assertTrue(done.await(3, TimeUnit.SECONDS));
             verify(continuation, times(2)).enqueue();
             var second = request.getValue();
@@ -3232,6 +3243,59 @@ public class AndroidCoreHardeningTest {
             owner.saveManifestStagingDest(id, dest);
             owner.failRecoveredManifest(id, dest, version, false, false);
             assertEquals(status, owner.getBundleInfo(id).getStatus());
+        }
+    }
+
+    @Test
+    public void headlessShutdownPreservesReportsFromInterveningPluginLifetime() throws Exception {
+        assertInterveningStatsOwner(false);
+    }
+
+    @Test
+    public void staleWorkerMergesNewStatsWithForegroundReports() throws Exception {
+        assertInterveningStatsOwner(true);
+    }
+
+    private void assertInterveningStatsOwner(boolean newEvent) throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        CapgoUpdater headless = new CapgoUpdater(new Logger("test"));
+        CapgoUpdater plugin = new CapgoUpdater(new Logger("test"));
+        CapgoUpdater restarted = new CapgoUpdater(new Logger("test"));
+        CapgoUpdater.configureStatsFlushForTests(null, false);
+        File directory = temporary.newFolder("shared-stats");
+        for (CapgoUpdater updater : List.of(headless, plugin, restarted)) {
+            updater.appContext = context;
+            updater.documentsDir = context.getFilesDir();
+            updater.noBackupDir = directory;
+            updater.prefs = context.getSharedPreferences("intervening-plugin", Context.MODE_PRIVATE);
+            updater.statsUrl = "https://example.com/stats";
+            updater.CAP_SERVER_PATH = com.getcapacitor.plugin.WebView.CAP_SERVER_PATH;
+        }
+        try {
+            headless.restorePendingStats();
+            String key = "capgo_recovered_failure_regular001";
+            plugin.prefs.edit().putString(key, "3.0.0").commit();
+            plugin.restorePendingStats();
+            plugin.claimStatsOwnership();
+            plugin.reconcileInterruptedDownloadsOnLaunch();
+            assertFalse(plugin.prefs.contains(key));
+            assertEquals(List.of("download_fail"), plugin.pendingStatsActionsForTests());
+            plugin.shutdown(true);
+            plugin.releaseStatsOwnership();
+            if (newEvent) assertTrue(headless.enqueueStats("set_next", "4.0.0", "", null, null));
+            headless.shutdownHeadless(false);
+            restarted.restorePendingStats();
+            restarted.reconcileInterruptedDownloadsOnLaunch();
+            assertEquals(
+                newEvent ? List.of("download_fail", "set_next") : List.of("download_fail"),
+                restarted.pendingStatsActionsForTests()
+            );
+        } finally {
+            plugin.releaseStatsOwnership();
+            plugin.shutdown(false);
+            headless.shutdown(false);
+            restarted.shutdown(false);
+            CapgoUpdater.resetStatsFlushForTests();
         }
     }
 

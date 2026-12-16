@@ -30,6 +30,12 @@ public class DownloadWorkerManager {
 
     private static final class PendingEnqueue {
 
+        final String version;
+
+        PendingEnqueue(String version) {
+            this.version = version;
+        }
+
         Runnable retry;
         PendingEnqueue successor;
         boolean deferred;
@@ -432,7 +438,7 @@ public class DownloadWorkerManager {
 
         // KEEP is shared by ZIP and manifest downloads. Reserve the name through
         // commit so neither can insert a different UUID during the other's lookup.
-        PendingEnqueue reservation = new PendingEnqueue();
+        PendingEnqueue reservation = new PendingEnqueue(version);
         Runnable submit = () ->
             submitReserved(
                 context,
@@ -708,6 +714,13 @@ public class DownloadWorkerManager {
 
     public static boolean cancelVersionDownloadAndAwait(Context context, String version) {
         initializeIfNeeded(context.getApplicationContext());
+        // A deferred retry may have no WorkInfo yet. Serialize invalidation with
+        // submission, then query WorkManager outside the lock for work already sent.
+        synchronized (DataManager.getInstance()) {
+            synchronized (pendingEnqueues) {
+                pendingEnqueues.values().removeIf((pending) -> pending.version.equals(version) && pending.cancelPendingRetry());
+            }
+        }
         return cancelOrphanedDownloads(context, version, (id) -> false, (id) -> {});
     }
 
