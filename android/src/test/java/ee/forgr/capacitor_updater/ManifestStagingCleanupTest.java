@@ -336,7 +336,8 @@ public class ManifestStagingCleanupTest {
                         any(String.class),
                         any(String.class),
                         any(String.class),
-                        anyBoolean()
+                        anyBoolean(),
+                        any()
                     )
                 )
                 .thenAnswer((invocation) -> null);

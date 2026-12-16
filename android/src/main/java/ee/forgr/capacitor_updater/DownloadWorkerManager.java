@@ -197,6 +197,60 @@ public class DownloadWorkerManager {
         String defaultChannel,
         boolean previewDownload
     ) {
+        enqueueDownload(
+            context,
+            url,
+            id,
+            documentsDir,
+            dest,
+            version,
+            sessionKey,
+            checksum,
+            publicKey,
+            isManifest,
+            isEmulator,
+            appId,
+            pluginVersion,
+            isProd,
+            installSource,
+            statsUrl,
+            deviceId,
+            versionBuild,
+            versionCode,
+            versionOs,
+            customId,
+            defaultChannel,
+            previewDownload,
+            () -> {}
+        );
+    }
+
+    static void enqueueDownload(
+        Context context,
+        String url,
+        String id,
+        String documentsDir,
+        String dest,
+        String version,
+        String sessionKey,
+        String checksum,
+        String publicKey,
+        boolean isManifest,
+        boolean isEmulator,
+        String appId,
+        String pluginVersion,
+        boolean isProd,
+        String installSource,
+        String statsUrl,
+        String deviceId,
+        String versionBuild,
+        String versionCode,
+        String versionOs,
+        String customId,
+        String defaultChannel,
+        boolean previewDownload,
+        Runnable enqueueFailed
+    ) {
         // Freeze the caller's payload before any queue lookup can block.
         DataManager data = DataManager.getInstance();
         byte[] manifest = isManifest ? data.captureManifest(id) : null;
@@ -317,11 +371,13 @@ public class DownloadWorkerManager {
                     result.get();
                 } catch (java.util.concurrent.ExecutionException | java.util.concurrent.CancellationException failure) {
                     data.rollbackEnqueue(id, requestId);
+                    pendingManifestEnqueues.remove(uniqueWorkName);
+                    enqueueFailed.run();
+                    return;
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
-                } finally {
-                    pendingManifestEnqueues.remove(uniqueWorkName);
                 }
+                pendingManifestEnqueues.remove(uniqueWorkName);
             }, Runnable::run);
             submitted = true;
         } catch (InterruptedException interrupted) {

@@ -143,6 +143,7 @@ public class CapgoUpdater {
         final File bundle;
         final boolean headless;
         Runnable detachObserver;
+        java.util.function.BiConsumer<Data, Boolean> failDownload;
         String recoveryReceipt;
         final AtomicReference<DownloadTerminalDecision> terminalDecision;
         final CountDownLatch finished = new CountDownLatch(1);
@@ -2540,6 +2541,142 @@ public class CapgoUpdater {
             cancelled.run();
         };
         activeObserverTeardowns.add(teardownRef[0]);
+        // A rejected enqueue has no WorkInfo. Share the observer's terminal gate
+        // and failure handling so shutdown, cancellation and rejection settle once.
+        finalization.failDownload = (failedData, enqueueRejected) -> {
+            if (!terminalHandled.compareAndSet(false, true)) return;
+            removeObserver.run();
+            observedDownloadVersions.remove(id, observedVersion);
+            if (!enqueueRejected) DataManager.getInstance().clearManifest(context, id);
+            String error = failedData.getString(DownloadService.ERROR);
+            logger.error("Download failed");
+            logger.debug("Error: " + error + ", State: " + WorkInfo.State.FAILED);
+            String failedVersion = failedData.getString(DownloadService.VERSION);
+            final String failedDest = failedData.getString(DownloadService.FILEDEST);
+            final boolean failedManifest = failedData.getBoolean(DownloadService.IS_MANIFEST, false);
+            final boolean failedIncompleteDrain = failedData.getBoolean(DownloadService.INCOMPLETE_DRAIN, false);
+            // A confirmed pre-request refusal never transferred: refund that attempt's retry charge once.
+            CapgoUpdater.this.retireChargedRetryAttempt(
+                observedVersion,
+                id,
+                failedData.getBoolean(DownloadService.PRE_REQUEST_REFUSAL, false)
+            );
+
+            dispatchDownloadFinalization(
+                finalization,
+                () -> {
+                    final AtomicBoolean failureReported = new AtomicBoolean(false);
+                    try {
+                        if (!failedIncompleteDrain) {
+                            CapgoUpdater.this.cleanupManifestStagingAfterDownloadFailed(id, failedDest, failedManifest);
+                        } else {
+                            logger.warn("Deferring failed manifest staging cleanup until next sweep because worker drain did not finish");
+                        }
+                        BundleInfo failedBundle = new BundleInfo(
+                            id,
+                            failedVersion,
+                            BundleStatus.ERROR,
+                            new Date(System.currentTimeMillis()),
+                            ""
+                        );
+                        deleteLock.lock();
+                        try {
+                            CapgoUpdater.this.markInterruptedDownloadBundle(id);
+                            saveBundleInfo(id, failedBundle);
+                        } finally {
+                            deleteLock.unlock();
+                        }
+                        // Cleanup download tracking for failed downloads
+                        if (!enqueueRejected) DownloadWorkerManager.cancelBundleDownload(context, id, failedVersion);
+                        Map<String, Object> ret = new HashMap<>();
+                        ret.put("version", failedVersion);
+                        if ("low_mem_fail".equals(error)) {
+                            sendStats("low_mem_fail", failedVersion);
+                        }
+                        if ("insufficient_disk_space".equals(error)) {
+                            sendStats("insufficient_disk_space", failedVersion);
+                        }
+                        ret.put("error", error != null ? error : "download_fail");
+                        sendStats("download_fail", failedVersion);
+                        notifyListeners("downloadFailed", ret);
+                        failureReported.set(true);
+
+                        // Complete the future with error status
+                        CompletableFuture<BundleInfo> failedFuture = downloadFutures.remove(id);
+                        if (failedFuture != null) {
+                            failedFuture.complete(failedBundle);
+                        }
+                        if (completionReported.compareAndSet(false, true)) {
+                            completeBackgroundDownload(observedVersion, downloadContext, () -> {
+                                if (!launchReleasedWhileRetrying.get()) {
+                                    notifyLaunchDownloadReady(awaitedByCaller, false, false, false, false, null, downloadContext);
+                                }
+                            });
+                        }
+                    } catch (Throwable t) {
+                        logger.error("Unexpected error finalizing failed download: " + t.getMessage());
+                        try {
+                            try {
+                                CapgoUpdater.this.markDownloadErrorUnlessDeleted(
+                                    id,
+                                    failedVersion != null ? failedVersion : observedVersion
+                                );
+                            } catch (Exception ignored) {
+                                // Best-effort error recording before settling waiters.
+                            }
+                            if (!failedIncompleteDrain) {
+                                try {
+                                    CapgoUpdater.this.clearManifestStagingDest(id);
+                                } catch (Exception ignored) {
+                                    // Best-effort staging metadata cleanup before settling waiters.
+                                }
+                            }
+                            try {
+                                CapgoUpdater.this.retireChargedRetryAttempt(observedVersion, id, false);
+                            } catch (Exception ignored) {
+                                // Best-effort retry retirement before settling waiters.
+                            }
+                        } finally {
+                            CompletableFuture<BundleInfo> failedFuture = downloadFutures.remove(id);
+                            if (failedFuture != null) {
+                                if (!failureReported.get()) {
+                                    unreportedDownloadFailures.add(id);
+                                }
+                                failedFuture.complete(
+                                    new BundleInfo(
+                                        id,
+                                        failedVersion != null ? failedVersion : observedVersion,
+                                        BundleStatus.ERROR,
+                                        new Date(System.currentTimeMillis()),
+                                        ""
+                                    )
+                                );
+                            }
+                            if (completionReported.compareAndSet(false, true)) {
+                                completeBackgroundDownload(observedVersion, downloadContext, () -> {
+                                    if (!launchReleasedWhileRetrying.get()) {
+                                        notifyLaunchDownloadReady(awaitedByCaller, false, false, false, false, null, downloadContext);
+                                    }
+                                });
+                            }
+                        }
+                    }
+                },
+                () -> {
+                    try {
+                        if (!failedIncompleteDrain) {
+                            try {
+                                cleanupIncompleteDownload(id, failedDest, failedManifest);
+                            } catch (Exception ignored) {
+                                // Best-effort cleanup before settling cancelled download.
+                            }
+                        }
+                    } finally {
+                        cancelled.run();
+                    }
+                }
+            );
+        };
         final Runnable attachObserver = () -> {
             if (observerRemoved.get()) {
                 return;
@@ -2771,157 +2908,7 @@ public class CapgoUpdater {
                         );
                         break;
                     case FAILED:
-                        if (!terminalHandled.compareAndSet(false, true)) break;
-                        removeObserver.run();
-                        observedDownloadVersions.remove(id, observedVersion);
-                        DataManager.getInstance().clearManifest(context, id);
-                        Data failedData = workInfo.getOutputData();
-                        String error = failedData.getString(DownloadService.ERROR);
-                        logger.error("Download failed");
-                        logger.debug("Error: " + error + ", State: " + workInfo.getState());
-                        String failedVersion = failedData.getString(DownloadService.VERSION);
-                        final String failedDest = failedData.getString(DownloadService.FILEDEST);
-                        final boolean failedManifest = failedData.getBoolean(DownloadService.IS_MANIFEST, false);
-                        final boolean failedIncompleteDrain = failedData.getBoolean(DownloadService.INCOMPLETE_DRAIN, false);
-                        // A confirmed pre-request refusal never transferred: refund that attempt's retry charge once.
-                        CapgoUpdater.this.retireChargedRetryAttempt(
-                            observedVersion,
-                            id,
-                            failedData.getBoolean(DownloadService.PRE_REQUEST_REFUSAL, false)
-                        );
-
-                        dispatchDownloadFinalization(
-                            finalization,
-                            () -> {
-                                final AtomicBoolean failureReported = new AtomicBoolean(false);
-                                try {
-                                    if (!failedIncompleteDrain) {
-                                        CapgoUpdater.this.cleanupManifestStagingAfterDownloadFailed(id, failedDest, failedManifest);
-                                    } else {
-                                        logger.warn(
-                                            "Deferring failed manifest staging cleanup until next sweep because worker drain did not finish"
-                                        );
-                                    }
-                                    BundleInfo failedBundle = new BundleInfo(
-                                        id,
-                                        failedVersion,
-                                        BundleStatus.ERROR,
-                                        new Date(System.currentTimeMillis()),
-                                        ""
-                                    );
-                                    deleteLock.lock();
-                                    try {
-                                        CapgoUpdater.this.markInterruptedDownloadBundle(id);
-                                        saveBundleInfo(id, failedBundle);
-                                    } finally {
-                                        deleteLock.unlock();
-                                    }
-                                    // Cleanup download tracking for failed downloads
-                                    DownloadWorkerManager.cancelBundleDownload(context, id, failedVersion);
-                                    Map<String, Object> ret = new HashMap<>();
-                                    ret.put("version", failedVersion);
-                                    if ("low_mem_fail".equals(error)) {
-                                        sendStats("low_mem_fail", failedVersion);
-                                    }
-                                    if ("insufficient_disk_space".equals(error)) {
-                                        sendStats("insufficient_disk_space", failedVersion);
-                                    }
-                                    ret.put("error", error != null ? error : "download_fail");
-                                    sendStats("download_fail", failedVersion);
-                                    notifyListeners("downloadFailed", ret);
-                                    failureReported.set(true);
-
-                                    // Complete the future with error status
-                                    CompletableFuture<BundleInfo> failedFuture = downloadFutures.remove(id);
-                                    if (failedFuture != null) {
-                                        failedFuture.complete(failedBundle);
-                                    }
-                                    if (completionReported.compareAndSet(false, true)) {
-                                        completeBackgroundDownload(observedVersion, downloadContext, () -> {
-                                            if (!launchReleasedWhileRetrying.get()) {
-                                                notifyLaunchDownloadReady(
-                                                    awaitedByCaller,
-                                                    false,
-                                                    false,
-                                                    false,
-                                                    false,
-                                                    null,
-                                                    downloadContext
-                                                );
-                                            }
-                                        });
-                                    }
-                                } catch (Throwable t) {
-                                    logger.error("Unexpected error finalizing failed download: " + t.getMessage());
-                                    try {
-                                        try {
-                                            CapgoUpdater.this.markDownloadErrorUnlessDeleted(
-                                                id,
-                                                failedVersion != null ? failedVersion : observedVersion
-                                            );
-                                        } catch (Exception ignored) {
-                                            // Best-effort error recording before settling waiters.
-                                        }
-                                        if (!failedIncompleteDrain) {
-                                            try {
-                                                CapgoUpdater.this.clearManifestStagingDest(id);
-                                            } catch (Exception ignored) {
-                                                // Best-effort staging metadata cleanup before settling waiters.
-                                            }
-                                        }
-                                        try {
-                                            CapgoUpdater.this.retireChargedRetryAttempt(observedVersion, id, false);
-                                        } catch (Exception ignored) {
-                                            // Best-effort retry retirement before settling waiters.
-                                        }
-                                    } finally {
-                                        CompletableFuture<BundleInfo> failedFuture = downloadFutures.remove(id);
-                                        if (failedFuture != null) {
-                                            if (!failureReported.get()) {
-                                                unreportedDownloadFailures.add(id);
-                                            }
-                                            failedFuture.complete(
-                                                new BundleInfo(
-                                                    id,
-                                                    failedVersion != null ? failedVersion : observedVersion,
-                                                    BundleStatus.ERROR,
-                                                    new Date(System.currentTimeMillis()),
-                                                    ""
-                                                )
-                                            );
-                                        }
-                                        if (completionReported.compareAndSet(false, true)) {
-                                            completeBackgroundDownload(observedVersion, downloadContext, () -> {
-                                                if (!launchReleasedWhileRetrying.get()) {
-                                                    notifyLaunchDownloadReady(
-                                                        awaitedByCaller,
-                                                        false,
-                                                        false,
-                                                        false,
-                                                        false,
-                                                        null,
-                                                        downloadContext
-                                                    );
-                                                }
-                                            });
-                                        }
-                                    }
-                                }
-                            },
-                            () -> {
-                                try {
-                                    if (!failedIncompleteDrain) {
-                                        try {
-                                            cleanupIncompleteDownload(id, failedDest, failedManifest);
-                                        } catch (Exception ignored) {
-                                            // Best-effort cleanup before settling cancelled download.
-                                        }
-                                    }
-                                } finally {
-                                    cancelled.run();
-                                }
-                            }
-                        );
+                        finalization.failDownload.accept(workInfo.getOutputData(), false);
                         break;
                     case CANCELLED:
                         if (!terminalHandled.compareAndSet(false, true)) break;
@@ -2996,6 +2983,7 @@ public class CapgoUpdater {
                 this.saveZipDest(id, dest);
             }
 
+            final DownloadFinalization owner = finalization;
             DownloadWorkerManager.enqueueDownload(
                 context,
                 url,
@@ -3019,7 +3007,20 @@ public class CapgoUpdater {
                 this.versionOs,
                 this.customId,
                 this.defaultChannel,
-                previewDownload
+                previewDownload,
+                () -> {
+                    DataManager.getInstance().discardStagedManifest(id, manifest);
+                    owner.failDownload.accept(
+                        new Data.Builder()
+                            .putString(DownloadService.VERSION, version)
+                            .putString(DownloadService.FILEDEST, dest)
+                            .putString(DownloadService.ERROR, "enqueue_failed")
+                            .putBoolean(DownloadService.IS_MANIFEST, manifest != null)
+                            .putBoolean(DownloadService.PRE_REQUEST_REFUSAL, true)
+                            .build(),
+                        true
+                    );
+                }
             );
             if (finalization.cancelled) {
                 DownloadWorkerManager.cancelBundleDownload(context, id, version);

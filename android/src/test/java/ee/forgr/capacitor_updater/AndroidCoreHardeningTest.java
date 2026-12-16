@@ -1805,6 +1805,73 @@ public class AndroidCoreHardeningTest {
     }
 
     @Test
+    public void rejectedManifestEnqueueSettlesManualAndBackgroundOwners() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        CapgoUpdater updater = spy(new CapgoUpdater(new Logger("test")));
+        updater.appContext = context;
+        updater.documentsDir = temporary.newFolder("rejected");
+        updater.prefs = context.getSharedPreferences("rejected-prefs", Context.MODE_PRIVATE);
+        updater.prefs.edit().clear().commit();
+        updater.editor = updater.prefs.edit();
+        updater.builtinMinimum = false;
+        updater.downloadFutureTimeoutMs = 2000;
+        String version = "5.0.0";
+        String url = "https://example.com/update";
+        JSONArray manifest = new JSONArray(
+            "[{\"file_name\":\"index.html\",\"file_hash\":\"" + "a".repeat(64) + "\",\"download_url\":\"https://example.com/index.html\"}]"
+        );
+        WorkManager manager = mock(WorkManager.class);
+        androidx.work.WorkContinuation continuation = mock(androidx.work.WorkContinuation.class);
+        String peer = "otherjob01";
+        DataManager data = DataManager.getInstance();
+        data.setManifest(peer, manifest);
+        String peerDigest = data.persistManifest(context, peer);
+        try (org.mockito.MockedStatic<WorkManager> work = org.mockito.Mockito.mockStatic(WorkManager.class)) {
+            work.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
+            ListenableFuture<List<WorkInfo>> query = mock(ListenableFuture.class);
+            when(manager.getWorkInfosForUniqueWork(anyString())).thenReturn(query);
+            when(manager.getWorkInfosByTag(anyString())).thenReturn(query);
+            when(manager.getWorkInfosByTagLiveData(anyString())).thenReturn(new MutableLiveData<>());
+            when(query.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of());
+            org.mockito.ArgumentCaptor<androidx.work.OneTimeWorkRequest> request = org.mockito.ArgumentCaptor.forClass(
+                androidx.work.OneTimeWorkRequest.class
+            );
+            when(manager.beginUniqueWork(anyString(), any(), request.capture())).thenReturn(continuation);
+            androidx.work.Operation operation = mock(androidx.work.Operation.class);
+            when(continuation.enqueue()).thenReturn(operation);
+            ListenableFuture<androidx.work.Operation.State.SUCCESS> result = mock(ListenableFuture.class);
+            when(operation.getResult()).thenReturn(result);
+            when(result.get()).thenThrow(new java.util.concurrent.ExecutionException(new IOException("enqueue failed")));
+            org.mockito.Mockito.doAnswer((inv) -> {
+                inv.<Runnable>getArgument(0).run();
+                return null;
+            })
+                .when(result)
+                .addListener(any(), any());
+
+            assertThrows(CapgoUpdater.ReportedDownloadFailureException.class, () ->
+                updater.downloadManifest(url, version, "", "", manifest)
+            );
+            String manual = request.getValue().getWorkSpec().input.getString(DownloadService.ID);
+            for (int i = 0; i < 3; i++) {
+                String id = i == 0 ? manual : updater.downloadBackground(url, version, "", "", manifest, true);
+                assertNotNull(id);
+                long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+                while (updater.hasPendingDownloadFinalizationForBundleId(id) && System.nanoTime() < until) Thread.sleep(5);
+                assertFalse(updater.hasPendingDownloadFinalizationForBundleId(id));
+                assertEquals(BundleStatus.ERROR, updater.getBundleInfo(id).getStatus());
+                assertNull(data.getManifest(id));
+                assertFalse(updater.prefs.contains(id + CapgoUpdater.MANIFEST_DEST_SUFFIX));
+                assertNotNull(data.loadManifest(context, peer, peerDigest));
+            }
+            verify(continuation, times(3)).enqueue();
+        } finally {
+            data.clearManifest(context, peer);
+            updater.shutdown(false);
+        }
+    }
+
+    @Test
     public void failedManifestEnqueuesReleaseTheirPayloadsBeforeRetry() throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         String id = "failed.42";
@@ -3240,7 +3307,8 @@ public class AndroidCoreHardeningTest {
                         any(),
                         any(),
                         any(),
-                        anyBoolean()
+                        anyBoolean(),
+                        any()
                     )
                 )
                 .thenAnswer((inv) -> {
@@ -3334,7 +3402,8 @@ public class AndroidCoreHardeningTest {
                         any(),
                         any(),
                         any(),
-                        anyBoolean()
+                        anyBoolean(),
+                        any()
                     )
                 )
                 .thenAnswer((inv) -> {
@@ -3417,7 +3486,8 @@ public class AndroidCoreHardeningTest {
                         any(),
                         any(),
                         any(),
-                        anyBoolean()
+                        anyBoolean(),
+                        any()
                     )
                 )
                 .thenAnswer((inv) -> {
@@ -4809,7 +4879,8 @@ public class AndroidCoreHardeningTest {
                         any(),
                         any(),
                         any(),
-                        anyBoolean()
+                        anyBoolean(),
+                        any()
                     )
                 )
                 .thenAnswer((inv) -> {
@@ -4886,7 +4957,8 @@ public class AndroidCoreHardeningTest {
                         any(),
                         any(),
                         any(),
-                        anyBoolean()
+                        anyBoolean(),
+                        any()
                     )
                 )
                 .thenAnswer((inv) -> {

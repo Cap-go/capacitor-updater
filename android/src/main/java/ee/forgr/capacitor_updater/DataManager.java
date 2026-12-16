@@ -238,6 +238,10 @@ public class DataManager {
         return this.manifestsById.remove(downloadId);
     }
 
+    synchronized void discardStagedManifest(String id, JSONArray expected) {
+        if (manifestsById.get(id) == expected) manifestsById.remove(id);
+    }
+
     public synchronized void clearManifest(String downloadId) {
         if (downloadId != null) {
             queued.remove(downloadId);
