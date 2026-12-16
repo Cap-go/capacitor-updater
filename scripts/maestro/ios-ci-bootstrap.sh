@@ -13,10 +13,6 @@
 #                                        (CAPGO_MAESTRO_IOS_DRIVER_PENDING=1).
 set -Eeuo pipefail
 
-# Maestro probes the Android SDK on every run, even with `-p ios`: it starts avdmanager several
-# times through ANDROID_HOME and friends, which costs tens of seconds per call on CI runners.
-unset ANDROID_HOME ANDROID_SDK_ROOT ANDROID_SDK_HOME ANDROID_SDK ANDROID
-
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 STATE_DIR="${CAPGO_MAESTRO_IOS_BOOTSTRAP_DIR:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}/capgo-maestro-ios-bootstrap}"
 STATUS_FILE="$STATE_DIR/status"
@@ -54,85 +50,6 @@ except subprocess.TimeoutExpired:
 PY
 }
 
-# First-boot iOS simulator daemons that the Maestro flows never use. On the 3-core macOS runners
-# healthd, fitnessintelligenced, apsd, icloudmailagent and the photo/media/Siri/Spotlight indexers
-# kept the load above 300 for minutes after `simctl boot` and starved the boot, the driver and the
-# flows. Booting them out of launchd_sim once the simulator has booted also stops launchd
-# relaunching them. diagnosticd, nsurlsessiond, installd and the WebKit services are left alone.
-TRIMMED_SIMULATOR_DAEMONS=(
-  com.apple.healthd
-  com.apple.healthappd
-  com.apple.healthrecordsd
-  com.apple.fitnessintelligenced
-  com.apple.fitnesscoachingd
-  com.apple.finhealthd
-  com.apple.apsd
-  com.apple.icloudmailagent
-  com.apple.photoanalysisd
-  com.apple.mediaanalysisd
-  com.apple.suggestd
-  com.apple.spotlightknowledged
-  com.apple.spotlightknowledged.updater
-  com.apple.knowledgeconstructiond
-  com.apple.siriknowledged
-  com.apple.triald
-  com.apple.parsecd
-)
-DAEMON_BOOTOUT_TIMEOUT_SECONDS=15
-
-bootout_simulator_daemon() {
-  local simulator_id="$1"
-  local label="$2"
-  local error_log="$3"
-  local domain=""
-
-  # Newer runtimes run these daemons in the user/foreground domain and only warn for system/.
-  for domain in system user/foreground; do
-    if run_with_timeout "$DAEMON_BOOTOUT_TIMEOUT_SECONDS" \
-      xcrun simctl spawn "$simulator_id" launchctl bootout "$domain/$label" >/dev/null 2>>"$error_log"; then
-      return 0
-    fi
-  done
-  return 1
-}
-
-trim_simulator_daemons() {
-  local simulator_id="$1"
-  local label=""
-  local booted_out=0
-  local started_at=$SECONDS
-  local error_log=""
-
-  error_log="$(mktemp "$STATE_DIR/daemon-bootout.XXXXXX")"
-  # One spawn at a time: parallel spawns queued behind each other on the loaded runner and added load.
-  for label in "${TRIMMED_SIMULATOR_DAEMONS[@]}"; do
-    : >"$error_log"
-    if bootout_simulator_daemon "$simulator_id" "$label" "$error_log"; then
-      booted_out=$((booted_out + 1))
-    else
-      echo "[bootstrap] kept $label: $(grep -v 'rdar://' "$error_log" | tail -n 1 | cut -c1-160)"
-    fi
-  done
-  rm -f "$error_log"
-  echo "[bootstrap] booted out $booted_out/${#TRIMMED_SIMULATOR_DAEMONS[@]} simulator daemons in $((SECONDS - started_at))s"
-}
-
-start_daemon_trim() {
-  local simulator_id="$1"
-
-  if [[ "${CAPGO_MAESTRO_IOS_KEEP_DAEMONS:-0}" == "1" ]]; then
-    echo "[bootstrap] simulator daemons kept (CAPGO_MAESTRO_IOS_KEEP_DAEMONS=1)"
-    return 0
-  fi
-  # Started once bootstatus returns: right after `simctl boot` launchd_sim does not take spawns yet,
-  # and the calls only queued up. It runs in the background so the boot stage never waits on it, and
-  # drops the inherited ERR trap so a daemon that cannot be booted out never fails the bootstrap.
-  (
-    trap - ERR
-    trim_simulator_daemons "$simulator_id"
-  ) &
-}
-
 stage_started() {
   CURRENT_STAGE="$1"
   echo "$CURRENT_STAGE" > "$STAGE_FILE"
@@ -152,17 +69,6 @@ run_bootstrap() {
   unset GITHUB_PATH GITHUB_ENV
   trap 'echo "failed:$CURRENT_STAGE" > "$STATUS_FILE.tmp" && mv "$STATUS_FILE.tmp" "$STATUS_FILE"' ERR
 
-  # Every maestro run lists physical iOS devices through devicectl (CoreDevice) before it picks the
-  # simulator, and CI spent 45-54s in that phase. Start CoreDevice now, while the simulator is picked
-  # and boots, and log how long that first call takes.
-  (
-    trap - ERR
-    set +e
-    started_at="$SECONDS"
-    run_with_timeout 120 xcrun devicectl list devices >/dev/null 2>&1
-    echo "[bootstrap] devicectl warm-up: exit $? after $((SECONDS - started_at))s"
-  ) &
-
   # Selecting (or creating) the simulator takes 40-90s on slow runners; doing it here lets the
   # foreground Maestro cache restore start right after checkout.
   stage_started "simulator select"
@@ -175,7 +81,6 @@ run_bootstrap() {
   stage_started "simulator boot"
   xcrun simctl boot "$simulator_id" >/dev/null 2>&1 || true
   run_with_timeout "$BOOT_TIMEOUT_SECONDS" xcrun simctl bootstatus "$simulator_id" -b >/dev/null
-  start_daemon_trim "$simulator_id"
   # Diagnostic: what keeps the runner busy right after the boot (load averages of 300-500 were logged).
   echo "[bootstrap] load after boot: $(sysctl -n vm.loadavg)"
   ps -Ao pcpu=,comm= | sort -rn | head -8 | sed 's/^/[bootstrap] top: /' || true
@@ -199,8 +104,11 @@ run_bootstrap() {
   stage_done
 
   stage_started "maestro driver"
+  # shellcheck source=scripts/maestro/ios-maestro-env.sh
+  source "$ROOT_DIR/scripts/maestro/ios-maestro-env.sh"
+  trap 'rm -rf "$IOS_MAESTRO_BIN_DIR"' EXIT
   MAESTRO_CLI_NO_ANALYTICS=1 run_with_timeout "$DRIVER_TIMEOUT_SECONDS" \
-    "$MAESTRO_BIN_DIR/maestro" test \
+    "${IOS_MAESTRO_ENV[@]}" "$MAESTRO_BIN_DIR/maestro" test \
     --config "$ROOT_DIR/.maestro/config.yaml" \
     -p ios \
     --device "$simulator_id" \

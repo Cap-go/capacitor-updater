@@ -6,13 +6,15 @@ import tempfile
 import unittest
 
 RUNNER = pathlib.Path(__file__).with_name('run-ios-live-update.sh').read_text()
+ENV_SCRIPT = pathlib.Path(__file__).with_name('ios-maestro-env.sh').read_text()
 
 
 def runner_function(name):
+    script = ENV_SCRIPT if name in ('ios_maestro_path', 'write_ios_maestro_xcrun') else RUNNER
     # Execute the checked-in function with fake device commands, without starting a simulator.
-    start = RUNNER.index(f'{name}() {{\n')
-    end = RUNNER.index('\n}\n', start) + 3
-    return RUNNER[start:end]
+    start = script.index(f'{name}() {{\n')
+    end = script.index('\n}\n', start) + 3
+    return script[start:end]
 
 
 FLOW_FIXTURE = r'''
@@ -126,6 +128,45 @@ sleep() { :; }
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.results / 'fake-capgo-server-ios.log').read_text(), 'server event\n')
 
+    def test_bootstrap_prewarms_only_the_selected_simulator(self):
+        simulator = 'AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE'
+        tools = self.root / '.maestro' / 'bin'
+        tools.mkdir(parents=True)
+        xcrun = tools / 'xcrun'
+        xcrun.write_text(f"""#!/bin/sh
+echo "$*" >> "$HOME/calls"
+if [ "$*" = "simctl list devices available" ]; then
+  echo "    iPhone 16e ({simulator}) (Shutdown)"
+fi
+""")
+        maestro = tools / 'maestro'
+        maestro.write_text("""#!/bin/sh
+set -eu
+test -z "${ANDROID_HOME:-}"
+case ":$PATH:" in *":$HOME/sdk/emulator:"*) exit 1 ;; esac
+echo "$*" > "$HOME/driver"
+xcrun devicectl --json-output "$HOME/devices.json" list devices
+""")
+        for tool in (xcrun, maestro):
+            tool.chmod(0o755)
+        (self.root / 'maestro-ready').touch()
+        result = subprocess.run(
+            ['bash', str(pathlib.Path(__file__).with_name('ios-ci-bootstrap.sh')), 'run'],
+            env={'PATH': f'{tools}:{self.root}/sdk/emulator:{os.environ["PATH"]}',
+                 'HOME': str(self.root), 'TMPDIR': str(self.root), 'ANDROID_HOME': str(self.root / 'sdk'),
+                 'CAPGO_MAESTRO_IOS_BOOTSTRAP_DIR': str(self.root)},
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.root / 'status').read_text().strip(), 'ok')
+        self.assertIn(f'--device {simulator}', (self.root / 'driver').read_text())
+        self.assertEqual((self.root / 'devices.json').read_text().strip(), '{"result":{"devices":[]}}')
+        calls = (self.root / 'calls').read_text()
+        self.assertIn(f'simctl bootstatus {simulator} -b', calls)
+        self.assertNotIn('devicectl', calls)
+        self.assertNotIn('bootout', calls)
+        self.assertFalse(list(self.root.glob('capgo-ios-maestro-bin.*')))
+
     def test_ios_maestro_path_keeps_empty_fields(self):
         result = self.run_shell(runner_function('ios_maestro_path') + r'''
 IOS_MAESTRO_ANDROID_SDK_ROOT_VARS=(ANDROID_HOME ANDROID_SDK_ROOT ANDROID_SDK ANDROID)
@@ -158,7 +199,7 @@ echo "$filtered"
 
     def test_ios_maestro_path_keeps_maestro_under_android_sdk_home(self):
         """ANDROID_SDK_HOME names the parent of .android, often $HOME, where Maestro installs."""
-        script = (pathlib.Path(__file__).parent / 'run-ios-live-update.sh').read_text()
+        script = ENV_SCRIPT
         arrays = ''.join(line + '\n' for line in script.splitlines() if line.startswith('IOS_MAESTRO_ANDROID_SDK_'))
         self.assertEqual(arrays.count('\n'), 2)
         result = self.run_shell(runner_function('ios_maestro_path') + arrays + r'''
@@ -172,14 +213,14 @@ echo "$filtered"
     def test_android_sdk_variables_are_unset_only_after_maestro_path_is_built(self):
         # ios_maestro_path reads the SDK roots to drop their directories; unsetting them first keeps those
         # directories (for example <sdk>/emulator) in Maestro's PATH.
-        lines = (pathlib.Path(__file__).parent / 'run-ios-live-update.sh').read_text().splitlines()
+        lines = ENV_SCRIPT.splitlines()
         path_line = lines.index('IOS_MAESTRO_ENV+=("PATH=$IOS_MAESTRO_BIN_DIR:$(ios_maestro_path)")')
         unset_lines = [i for i, line in enumerate(lines) if line.startswith('unset ANDROID_HOME')]
         self.assertEqual(len(unset_lines), 1, unset_lines)
         self.assertGreater(unset_lines[0], path_line)
 
     def test_ios_maestro_env_unsets_android_sdk_home(self):
-        script = (pathlib.Path(__file__).parent / 'run-ios-live-update.sh').read_text()
+        script = ENV_SCRIPT
         self.assertIn('IOS_MAESTRO_ANDROID_SDK_VARS=(ANDROID_HOME ANDROID_SDK_ROOT ANDROID_SDK_HOME ANDROID_SDK ANDROID)', script)
         self.assertIn('IOS_MAESTRO_ENV+=(-u "$ios_maestro_sdk_var")', script)
 
