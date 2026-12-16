@@ -200,6 +200,9 @@ public class DownloadService extends Worker {
     private static final ConcurrentHashMap<String, Set<ExecutorService>> ACTIVE_MANIFEST_EXECUTORS = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, AtomicInteger> ACTIVE_MANIFEST_STAGING_RUNS = new ConcurrentHashMap<>();
 
+    // A replacement run of the same UUID may start while stopped tasks are still draining.
+    private static final Set<File> ACTIVE_MANIFEST_PARTIALS = ConcurrentHashMap.newKeySet();
+
     static void registerManifestStagingRun(final String dest) {
         if (dest == null || dest.isEmpty()) {
             return;
@@ -1463,7 +1466,7 @@ public class DownloadService extends Worker {
                 throw new IOException("Failed to create cache directory: " + cacheFolder.getAbsolutePath());
             }
 
-            recoverPlainTransfers(cacheFolder, id);
+            recoverPlainTransfers(cacheFolder, getId().toString());
             final File canonicalDest = destFolder.getCanonicalFile();
             final File canonicalBuiltin = builtinFolder.getCanonicalFile();
             int totalFiles = manifest.length();
@@ -2626,7 +2629,7 @@ public class DownloadService extends Worker {
         if (!cacheFolder.exists() && !cacheFolder.mkdirs()) {
             throw new IOException("Failed to create cache directory: " + cacheFolder.getAbsolutePath());
         }
-        File partial = manifestPartialFile(cacheFolder, getInputData().getString(ID), expectedHash, relativeName);
+        File partial = manifestPartialFile(cacheFolder, getId().toString(), expectedHash, relativeName);
         File workFile = null;
         MessageDigest plainDigest = null;
         File fresh = null;
@@ -2634,6 +2637,7 @@ public class DownloadService extends Worker {
         // True while the bytes on disk come from more than one response; a bad result then earns a clean GET.
         boolean resumed = false;
         final long transferMaxBytes = maxManifestTransferBytes(isBrotli, decryptionSession.isEncrypted(), maxUncompressedBytes);
+        if (!ACTIVE_MANIFEST_PARTIALS.add(partial)) throw new DownloadRetryException("manifest_transfer_busy");
         try {
             long existing = partial.isFile() ? partial.length() : 0;
             if (transferMaxBytes > 0 && existing > transferMaxBytes) {
@@ -2803,12 +2807,16 @@ public class DownloadService extends Worker {
         } catch (Exception e) {
             throw new IOException("Error in downloadAndVerify: " + e.getMessage(), e);
         } finally {
-            finishPlainTransfer(fresh, partial, keepPartial);
-            if (workFile != null && workFile.exists() && !workFile.delete()) {
-                if (logger != null) logger.debug("Failed to delete decrypt work file");
-            }
-            if (!keepPartial && partial.exists() && !partial.delete()) {
-                if (logger != null) logger.debug("Failed to delete manifest partial " + partial.getName());
+            try {
+                finishPlainTransfer(fresh, partial, keepPartial);
+                if (workFile != null && workFile.exists() && !workFile.delete()) {
+                    if (logger != null) logger.debug("Failed to delete decrypt work file");
+                }
+                if (!keepPartial && partial.exists() && !partial.delete()) {
+                    if (logger != null) logger.debug("Failed to delete manifest partial " + partial.getName());
+                }
+            } finally {
+                ACTIVE_MANIFEST_PARTIALS.remove(partial);
             }
         }
     }
@@ -2834,8 +2842,8 @@ public class DownloadService extends Worker {
 
     // A killed worker cannot run its catch/finally. Recover its private transfers once before dispatching
     // this download's tasks. Resumed bytes always go through the isolated copy and checksum path.
-    static void recoverPlainTransfers(File cacheFolder, String downloadId) throws IOException {
-        String prefix = "partial_" + CryptoCipher.shortPathKey(downloadId) + "_";
+    static void recoverPlainTransfers(File cacheFolder, String requestId) throws IOException {
+        String prefix = "partial_" + CryptoCipher.shortPathKey(requestId) + "_";
         File[] transfers = cacheFolder.listFiles(
             (dir, name) -> name.startsWith(prefix) && name.contains(".tmp.fresh-") && name.endsWith(".tmp")
         );
@@ -2843,8 +2851,13 @@ public class DownloadService extends Worker {
         for (File transfer : transfers) {
             String name = transfer.getName();
             File partial = new File(cacheFolder, name.substring(0, name.indexOf(".fresh-")));
-            if (!transfer.renameTo(partial) && transfer.exists()) {
-                throw new IOException("Cannot recover interrupted manifest transfer");
+            if (!ACTIVE_MANIFEST_PARTIALS.add(partial)) continue;
+            try {
+                if (!transfer.renameTo(partial) && transfer.exists()) {
+                    throw new IOException("Cannot recover interrupted manifest transfer");
+                }
+            } finally {
+                ACTIVE_MANIFEST_PARTIALS.remove(partial);
             }
         }
     }
@@ -2879,9 +2892,9 @@ public class DownloadService extends Worker {
         }
     }
 
-    // Scoped to one download so concurrent downloads of the same file never write one partial.
-    static File manifestPartialFile(File cacheDir, String downloadId, String hash, String fileName) {
-        String owner = CryptoCipher.shortPathKey(downloadId == null ? "" : downloadId);
+    // WorkManager retains its UUID across retries. Bundle IDs can be shared across versions.
+    static File manifestPartialFile(File cacheDir, String requestId, String hash, String fileName) {
+        String owner = CryptoCipher.shortPathKey(requestId == null ? "" : requestId);
         String token = safePartialToken(fileName);
         if (CapgoUpdater.isSafeCacheHash(hash) && hash.length() == 64) {
             return new File(cacheDir, "partial_" + owner + "_" + hash + "_" + token + ".tmp");

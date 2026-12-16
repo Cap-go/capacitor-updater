@@ -1570,6 +1570,7 @@ public class AndroidCoreHardeningTest {
         DownloadService.setLogger(new Logger("test"));
         Context context = RuntimeEnvironment.getApplication();
         WorkerParameters params = mock(WorkerParameters.class);
+        when(params.getId()).thenReturn(UUID.randomUUID());
         when(params.getInputData()).thenReturn(
             new Data.Builder().putString(DownloadService.ID, "sizeLimit01").putString(DownloadService.VERSION, "1.0.0").build()
         );
@@ -1596,7 +1597,7 @@ public class AndroidCoreHardeningTest {
         };
         String expectedHash = CryptoCipher.calcChecksum(new ByteArrayInputStream(decodedBytes));
         File cacheFolder = new File(context.getCacheDir(), "capgo_downloads");
-        File expectedPartial = DownloadService.manifestPartialFile(cacheFolder, "sizeLimit01", expectedHash, "big.js.br");
+        File expectedPartial = DownloadService.manifestPartialFile(cacheFolder, service.getId().toString(), expectedHash, "big.js.br");
 
         Method downloadOnce = DownloadService.class.getDeclaredMethod(
             "downloadAndVerifyOnce",
@@ -3440,7 +3441,9 @@ public class AndroidCoreHardeningTest {
             Files.write(leftover.toPath(), new byte[] { 1 });
             File cache = new File(context.getCacheDir(), "capgo_downloads");
             Files.createDirectories(cache.toPath());
-            File transfer = DownloadService.newPlainTransfer(DownloadService.manifestPartialFile(cache, id, hash, fileName));
+            File transfer = DownloadService.newPlainTransfer(
+                DownloadService.manifestPartialFile(cache, retainedId.toString(), hash, fileName)
+            );
             Files.write(transfer.toPath(), Arrays.copyOf(content, 5));
             WorkerParameters params = mock(WorkerParameters.class);
             when(params.getId()).thenReturn(retainedId);
@@ -3557,6 +3560,116 @@ public class AndroidCoreHardeningTest {
             DownloadService.sharedClient = originalClient;
             Http3.resetForTest();
             manager.clearManifest(context, id);
+        }
+    }
+
+    private DownloadService queuedTransferWorker(
+        Context context,
+        File docs,
+        String id,
+        String version,
+        String dest,
+        String url,
+        byte[] content
+    ) throws Exception {
+        UUID request = UUID.randomUUID();
+        String hash = CryptoCipher.calcChecksum(new ByteArrayInputStream(content));
+        JSONArray manifest = new JSONArray().put(
+            new org.json.JSONObject().put("file_name", "index.html").put("file_hash", hash).put("download_url", url)
+        );
+        DataManager data = DataManager.getInstance();
+        data.setManifest(id, manifest);
+        String digest = data.persistManifest(context, id, request, data.captureManifest(id), version);
+        data.markSubmitted(id, request);
+        WorkerParameters params = mock(WorkerParameters.class);
+        when(params.getId()).thenReturn(request);
+        when(params.getProgressUpdater()).thenReturn(mock(androidx.work.ProgressUpdater.class));
+        when(params.getInputData()).thenReturn(
+            new Data.Builder()
+                .putString(DownloadService.ID, id)
+                .putString(DownloadService.DOCDIR, docs.getAbsolutePath())
+                .putString(DownloadService.FILEDEST, dest)
+                .putString(DownloadService.VERSION, version)
+                .putString(DownloadService.SESSIONKEY, "")
+                .putString(DownloadService.PUBLIC_KEY, "")
+                .putString(DownloadService.CHECKSUM, "")
+                .putString(DataManager.MANIFEST_DIGEST, digest)
+                .putBoolean(DownloadService.IS_MANIFEST, true)
+                .build()
+        );
+        return new DownloadService(context, params);
+    }
+
+    @Test
+    public void sharedBundleIdDoesNotStealLiveTransfer() throws Exception {
+        DownloadService.setHttpsOnly(false);
+        DownloadService.setLogger(new Logger("test"));
+        Context context = RuntimeEnvironment.getApplication();
+        File docs = temporary.newFolder("two-workers");
+        File cache = new File(context.getCacheDir(), "capgo_downloads");
+        String id = "shared-id";
+        byte[] first = new byte[65537];
+        new java.util.Random(27).nextBytes(first);
+        byte[] second = "second version".getBytes(StandardCharsets.UTF_8);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try (
+            TestHttpServer slow = new TestHttpServer((line, headers, out) -> {
+                out.write(
+                    ("HTTP/1.1 200 OK\r\nContent-Length: " + first.length + "\r\nConnection: close\r\n\r\n").getBytes(
+                        StandardCharsets.US_ASCII
+                    )
+                );
+                out.write(first, 0, first.length - 1);
+                out.flush();
+                try {
+                    if (!release.await(10, TimeUnit.SECONDS)) throw new IOException("second download stalled");
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException(interrupted);
+                }
+                out.write(first[first.length - 1]);
+            });
+            TestHttpServer fast = new TestHttpServer((line, headers, out) -> {
+                out.write(
+                    ("HTTP/1.1 200 OK\r\nContent-Length: " + second.length + "\r\nConnection: close\r\n\r\n").getBytes(
+                        StandardCharsets.US_ASCII
+                    )
+                );
+                out.write(second);
+            })
+        ) {
+            var a = queuedTransferWorker(context, docs, id, "1.0", "capgo_manifest_first00001", slow.url(), first);
+            var b = queuedTransferWorker(context, docs, id, "2.0", "capgo_manifest_other00001", fast.url(), second);
+            var result = executor.submit(a::doWork);
+            try {
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                String prefix = "partial_" + CryptoCipher.shortPathKey(a.getId().toString()) + "_";
+                File[] open;
+                do {
+                    open = cache.listFiles(
+                        (file) -> file.getName().startsWith(prefix) && file.getName().contains(".tmp.fresh-") && file.length() > 0
+                    );
+                    if (open != null && open.length > 0) break;
+                    Thread.sleep(5);
+                } while (!result.isDone() && System.nanoTime() < deadline);
+                assertTrue("first transfer should be open", open != null && open.length == 1);
+                assertTrue(b.doWork() instanceof androidx.work.ListenableWorker.Result.Success);
+                assertArrayEquals(second, Files.readAllBytes(new File(docs, "capgo_manifest_other00001/index.html").toPath()));
+                assertTrue("second worker moved the live transfer", open[0].isFile());
+                DownloadService.recoverPlainTransfers(cache, a.getId().toString());
+                assertTrue("a retry moved its still-active transfer", open[0].isFile());
+            } finally {
+                release.countDown();
+            }
+            assertTrue(result.get(5, TimeUnit.SECONDS) instanceof androidx.work.ListenableWorker.Result.Success);
+            assertArrayEquals(first, Files.readAllBytes(new File(docs, "capgo_manifest_first00001/index.html").toPath()));
+        } finally {
+            release.countDown();
+            executor.shutdownNow();
+            executor.awaitTermination(5, TimeUnit.SECONDS);
+            DataManager.getInstance().clearManifest(context, id);
+            DownloadService.setHttpsOnly(true);
         }
     }
 
@@ -4481,6 +4594,7 @@ public class AndroidCoreHardeningTest {
         DownloadService.setLogger(new Logger("test"));
         Context context = RuntimeEnvironment.getApplication();
         WorkerParameters params = mock(WorkerParameters.class);
+        when(params.getId()).thenReturn(UUID.randomUUID());
         when(params.getInputData()).thenReturn(
             new Data.Builder().putString(DownloadService.ID, "rawCap0001").putString(DownloadService.VERSION, "1.0.0").build()
         );
@@ -4506,7 +4620,7 @@ public class AndroidCoreHardeningTest {
         // 1. Chunked transfer (no Content-Length) exceeding maxUncompressedBytes aborts during raw transfer & deletes partial
         File target1 = new File(targetDir, "chunked.js");
         String hash1 = "1".repeat(64);
-        File partial1 = DownloadService.manifestPartialFile(cacheFolder, "rawCap0001", hash1, "chunked.js");
+        File partial1 = DownloadService.manifestPartialFile(cacheFolder, service.getId().toString(), hash1, "chunked.js");
         try (
             TestHttpServer server = new TestHttpServer((requestLine, headers, out) -> {
                 String hdr = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
@@ -4540,7 +4654,7 @@ public class AndroidCoreHardeningTest {
         // 2. Valid resumed 206 transfer where existing + new bytes exceeds maxUncompressedBytes aborts & deletes partial
         File target2 = new File(targetDir, "resumed.js");
         String hash2 = "2".repeat(64);
-        File partial2 = DownloadService.manifestPartialFile(cacheFolder, "rawCap0001", hash2, "resumed.js");
+        File partial2 = DownloadService.manifestPartialFile(cacheFolder, service.getId().toString(), hash2, "resumed.js");
         assertTrue(cacheFolder.exists() || cacheFolder.mkdirs());
         Files.write(partial2.toPath(), new byte[50]);
         try (
@@ -4629,7 +4743,7 @@ public class AndroidCoreHardeningTest {
         Arrays.fill(oversizedCipher, (byte) 0x77);
         String overHash = "4".repeat(64);
         File target4 = new File(targetDir, "oversized-secret.js");
-        File partial4 = DownloadService.manifestPartialFile(cacheFolder, "rawCap0001", overHash, "oversized-secret.js");
+        File partial4 = DownloadService.manifestPartialFile(cacheFolder, service.getId().toString(), overHash, "oversized-secret.js");
         try (
             TestHttpServer server = new TestHttpServer((requestLine, headers, out) -> {
                 String hdr = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
@@ -4662,7 +4776,12 @@ public class AndroidCoreHardeningTest {
         // 5. Resumed 206 encrypted non-Brotli transfer where existing (24B) + new (24B) > 32B wire cap aborts & deletes partial
         String overResHash = "5".repeat(64);
         File target5 = new File(targetDir, "oversized-resumed-secret.js");
-        File partial5 = DownloadService.manifestPartialFile(cacheFolder, "rawCap0001", overResHash, "oversized-resumed-secret.js");
+        File partial5 = DownloadService.manifestPartialFile(
+            cacheFolder,
+            service.getId().toString(),
+            overResHash,
+            "oversized-resumed-secret.js"
+        );
         Files.write(partial5.toPath(), new byte[24]);
         try (
             TestHttpServer server = new TestHttpServer((requestLine, headers, out) -> {
@@ -6135,6 +6254,7 @@ public class AndroidCoreHardeningTest {
         DownloadService.setLogger(new Logger("test"));
         Context context = RuntimeEnvironment.getApplication();
         WorkerParameters params = mock(WorkerParameters.class);
+        when(params.getId()).thenReturn(UUID.randomUUID());
         when(params.getInputData()).thenReturn(
             new Data.Builder().putString(DownloadService.ID, "enospcEnc1").putString(DownloadService.VERSION, "1.0.0").build()
         );
@@ -6161,7 +6281,7 @@ public class AndroidCoreHardeningTest {
         // 1. Resumed encrypted download hitting ENOSPC during decrypt must discard partial and propagate IOException (not DownloadRetryException).
         File target1 = new File(targetDir, "enospc.js");
         String hash1 = "a".repeat(64);
-        File partial1 = DownloadService.manifestPartialFile(cacheFolder, "enospcEnc1", hash1, "enospc.js");
+        File partial1 = DownloadService.manifestPartialFile(cacheFolder, service.getId().toString(), hash1, "enospc.js");
         Files.write(partial1.toPath(), "part1".getBytes(StandardCharsets.UTF_8));
         CryptoCipher.DecryptionSession enospcSession = mock(CryptoCipher.DecryptionSession.class);
         when(enospcSession.isEncrypted()).thenReturn(true);
@@ -6203,7 +6323,7 @@ public class AndroidCoreHardeningTest {
         // 2. Resumed encrypted download hitting ciphertext checksum mismatch must still wrap in DownloadRetryException for a clean retry.
         File target2 = new File(targetDir, "mismatch.js");
         String hash2 = "b".repeat(64);
-        File partial2 = DownloadService.manifestPartialFile(cacheFolder, "enospcEnc1", hash2, "mismatch.js");
+        File partial2 = DownloadService.manifestPartialFile(cacheFolder, service.getId().toString(), hash2, "mismatch.js");
         Files.write(partial2.toPath(), "part1".getBytes(StandardCharsets.UTF_8));
         CryptoCipher.DecryptionSession mismatchSession = mock(CryptoCipher.DecryptionSession.class);
         when(mismatchSession.isEncrypted()).thenReturn(true);

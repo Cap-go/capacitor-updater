@@ -246,6 +246,8 @@ public class ManifestNetworkReliabilityTest {
             when(context.getCacheDir()).thenReturn(root);
             DownloadService worker = mock(DownloadService.class, CALLS_REAL_METHODS);
             doReturn(context).when(worker).getApplicationContext();
+            java.util.UUID requestId = java.util.UUID.randomUUID();
+            doReturn(requestId).when(worker).getId();
             doReturn(new Data.Builder().putString(DownloadService.VERSION, "retry-test").putString(DownloadService.ID, "retry-id").build())
                 .when(worker)
                 .getInputData();
@@ -273,7 +275,7 @@ public class ManifestNetworkReliabilityTest {
             );
             method.setAccessible(true);
             java.io.FileOutputStream heldPartial = null;
-            File partial = DownloadService.manifestPartialFile(new File(root, "capgo_downloads"), "retry-id", hash, "index.html");
+            File partial = DownloadService.manifestPartialFile(new File(root, "capgo_downloads"), requestId.toString(), hash, "index.html");
             if (holdPartialOpen || firstStatus == -2 || firstStatus == -3) {
                 assertTrue(partial.getParentFile().mkdirs() || partial.getParentFile().isDirectory());
                 assertTrue(partial.createNewFile());
@@ -291,7 +293,7 @@ public class ManifestNetworkReliabilityTest {
                 Files.write(interrupted.toPath(), java.util.Arrays.copyOf(body, 10));
                 DownloadService.recoverPlainTransfers(cache, "another-id");
                 assertTrue(interrupted.exists());
-                DownloadService.recoverPlainTransfers(cache, "retry-id");
+                DownloadService.recoverPlainTransfers(cache, requestId.toString());
                 assertFalse(interrupted.exists());
             }
             if (firstStatus == -3) Files.write(partial.toPath(), body);
