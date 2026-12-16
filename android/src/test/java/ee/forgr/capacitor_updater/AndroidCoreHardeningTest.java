@@ -1808,8 +1808,23 @@ public class AndroidCoreHardeningTest {
         }
     }
 
+    private static void submitStagedManifest(Context context, String id, String version, UUID requestId) {
+        DataManager data = DataManager.getInstance();
+        data.persistManifest(context, id, requestId, data.captureManifest(id), version);
+        data.markSubmitted(id, requestId);
+    }
+
     @Test
     public void rejectedManifestEnqueueSettlesManualAndBackgroundOwners() throws Exception {
+        assertRejectedEnqueue(true);
+    }
+
+    @Test
+    public void rejectedZipEnqueueSettlesManualAndBackgroundOwners() throws Exception {
+        assertRejectedEnqueue(false);
+    }
+
+    private void assertRejectedEnqueue(boolean isManifest) throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         CapgoUpdater updater = spy(new CapgoUpdater(new Logger("test")));
         updater.appContext = context;
@@ -1853,12 +1868,23 @@ public class AndroidCoreHardeningTest {
                 .when(result)
                 .addListener(any(), any());
 
-            assertThrows(CapgoUpdater.ReportedDownloadFailureException.class, () ->
-                updater.downloadManifest(url, version, "", "", manifest)
-            );
+            assertThrows(CapgoUpdater.ReportedDownloadFailureException.class, () -> {
+                if (isManifest) updater.downloadManifest(url, version, "", "", manifest);
+                else updater.download(url, version, "", "a".repeat(64));
+            });
             String manual = request.getValue().getWorkSpec().input.getString(DownloadService.ID);
             for (int i = 0; i < 3; i++) {
-                String id = i == 0 ? manual : updater.downloadBackground(url, version, "", "", manifest, true);
+                String id =
+                    i == 0
+                        ? manual
+                        : updater.downloadBackground(
+                              url,
+                              version,
+                              "",
+                              isManifest ? "" : "a".repeat(64),
+                              isManifest ? manifest : null,
+                              true
+                          );
                 assertNotNull(id);
                 long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
                 while (updater.hasPendingDownloadFinalizationForBundleId(id) && System.nanoTime() < until) Thread.sleep(5);
@@ -1866,6 +1892,7 @@ public class AndroidCoreHardeningTest {
                 assertEquals(BundleStatus.ERROR, updater.getBundleInfo(id).getStatus());
                 assertNull(data.getManifest(id));
                 assertFalse(updater.prefs.contains(id + CapgoUpdater.MANIFEST_DEST_SUFFIX));
+                assertFalse(updater.prefs.contains(id + CapgoUpdater.ZIP_DEST_SUFFIX));
                 assertNotNull(data.loadManifest(context, peer, peerDigest));
             }
             verify(continuation, times(3)).enqueue();
@@ -2004,6 +2031,8 @@ public class AndroidCoreHardeningTest {
         String id = "failfb0001";
         updater.saveBundleInfo(id, new BundleInfo(id, "1.1.0", BundleStatus.DOWNLOADING, new Date(), ""));
         DataManager.getInstance().setManifest(id, new JSONArray("[{\"file_name\":\"index.html\"}]"));
+        UUID submittedId = UUID.randomUUID();
+        submitStagedManifest(appContext, id, "1.1.0", submittedId);
         doThrow(new RuntimeException("cleanup exploded")).when(updater).cleanupManifestStagingAfterDownloadFailed(id, "dest", true);
 
         MutableLiveData<List<WorkInfo>> liveData = new MutableLiveData<>();
@@ -2033,6 +2062,7 @@ public class AndroidCoreHardeningTest {
             org.robolectric.shadows.ShadowLooper.runUiThreadTasksIncludingDelayedTasks();
 
             WorkInfo failedInfo = mock(WorkInfo.class);
+            when(failedInfo.getId()).thenReturn(submittedId);
             when(failedInfo.getState()).thenReturn(WorkInfo.State.FAILED);
             when(failedInfo.getProgress()).thenReturn(Data.EMPTY);
             when(failedInfo.getOutputData()).thenReturn(
@@ -2224,6 +2254,15 @@ public class AndroidCoreHardeningTest {
 
     @Test
     public void newStageSurvivesOlderCancellation() throws Exception {
+        assertStageSurvivesCancellation(false);
+    }
+
+    @Test
+    public void newStageSurvivesColdCancellation() throws Exception {
+        assertStageSurvivesCancellation(true);
+    }
+
+    private void assertStageSurvivesCancellation(boolean cold) throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         DataManager data = DataManager.getInstance();
         String id = "sharedStage";
@@ -2232,6 +2271,7 @@ public class AndroidCoreHardeningTest {
             data.setManifest(id, new JSONArray().put("first"));
             data.persistManifest(context, id, first, data.captureManifest(id), "1.0");
             data.markSubmitted(id, first);
+            if (cold) data.clearAllManifests();
             JSONArray next = new JSONArray().put("next");
             data.setManifest(id, next);
             data.cancellationCleanup(id, "1.0", null).run();
@@ -2792,6 +2832,7 @@ public class AndroidCoreHardeningTest {
                 return cancellation;
             });
             data.setManifest(orphan, new JSONArray());
+            submitStagedManifest(context, orphan, version, uuid);
             List<String> retired = new java.util.ArrayList<>();
             assertFalse(DownloadWorkerManager.cancelOrphanedDownloads(context, version, (id) -> true, retired::add));
             verify(manager, times(0)).cancelWorkById(any());
@@ -3643,6 +3684,8 @@ public class AndroidCoreHardeningTest {
                 org.robolectric.shadows.ShadowLooper.runUiThreadTasksIncludingDelayedTasks();
 
                 WorkInfo succeededInfo = mock(WorkInfo.class);
+                UUID workerId = params.getId();
+                when(succeededInfo.getId()).thenReturn(workerId);
                 when(succeededInfo.getState()).thenReturn(WorkInfo.State.SUCCEEDED);
                 when(succeededInfo.getProgress()).thenReturn(Data.EMPTY);
                 when(succeededInfo.getOutputData()).thenReturn(workResult.getOutputData());
@@ -3671,6 +3714,8 @@ public class AndroidCoreHardeningTest {
         String id = "headls0001";
         updater.saveBundleInfo(id, new BundleInfo(id, "3.0.0", BundleStatus.DOWNLOADING, new Date(), ""));
         DataManager.getInstance().setManifest(id, new JSONArray("[{\"file_name\":\"index.html\"}]"));
+        UUID submittedId = UUID.randomUUID();
+        submitStagedManifest(appContext, id, "3.0.0", submittedId);
 
         MutableLiveData<List<WorkInfo>> liveData = new MutableLiveData<>();
         WorkManager mockWm = mock(WorkManager.class);

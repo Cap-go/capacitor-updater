@@ -163,7 +163,13 @@ public class DataManager {
     }
 
     synchronized JSONArray queuedManifest(String id, String digest, UUID requestId) throws IOException {
-        if (digest == null) return getManifest(id);
+        if (digest == null) {
+            // Legacy workers consume the staged array directly. Bind it when the worker reads it.
+            Stage stage = manifestsById.get(id);
+            if (stage == null || (stage.owner() != null && !stage.owner().equals(requestId))) return null;
+            manifestsById.put(id, new Stage(stage.value(), requestId));
+            return stage.value();
+        }
         Map<UUID, QueuedRequest> requests = queued.get(id);
         QueuedRequest request = requests == null ? null : requests.get(requestId);
         QueuedManifest payload = request == null ? null : request.payload();
@@ -218,7 +224,8 @@ public class DataManager {
                 for (UUID uuid : cancelled) rollbackEnqueue(id, uuid);
                 if (
                     staged != null &&
-                    (staged.owner() == null ? requests == null : cancelled.contains(staged.owner())) &&
+                    staged.owner() != null &&
+                    (staged.owner().equals(exactRequest) || cancelled.contains(staged.owner())) &&
                     manifestsById.get(id) == staged
                 ) manifestsById.remove(id);
             }

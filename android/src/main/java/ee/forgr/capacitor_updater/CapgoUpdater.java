@@ -2570,7 +2570,14 @@ public class CapgoUpdater {
                 () -> {
                     final AtomicBoolean failureReported = new AtomicBoolean(false);
                     try {
-                        if (!failedIncompleteDrain) {
+                        if (enqueueRejected && !failedManifest) {
+                            // No worker was created, so no archive can arrive after this rejection.
+                            String key = id + ZIP_DEST_SUFFIX;
+                            if (prefs != null && failedDest != null && failedDest.equals(prefs.getString(key, null))) prefs
+                                .edit()
+                                .remove(key)
+                                .apply();
+                        } else if (!failedIncompleteDrain) {
                             CapgoUpdater.this.cleanupManifestStagingAfterDownloadFailed(id, failedDest, failedManifest);
                         } else {
                             logger.warn("Deferring failed manifest staging cleanup until next sweep because worker drain did not finish");

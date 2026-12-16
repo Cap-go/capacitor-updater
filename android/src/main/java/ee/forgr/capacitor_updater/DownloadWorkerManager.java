@@ -410,31 +410,25 @@ public class DownloadWorkerManager {
         UUID requestId = UUID.randomUUID();
         boolean submitted = false;
         try {
-            if (!isManifest) {
-                var operation = manager.beginUniqueWork(uniqueWorkName, ExistingWorkPolicy.KEEP, workRequestBuilder.build()).enqueue();
-                operation.getResult().addListener(() -> pendingEnqueues.remove(uniqueWorkName), Runnable::run);
-                submitted = true;
-                return;
-            }
-            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WORK_QUERY_TIMEOUT_SECONDS);
-            for (WorkInfo work : queryName(manager, uniqueWorkName, deadline)) {
-                if (!work.getState().isFinished()) {
-                    data.discardStagedManifest(id, staged);
-                    return;
+            if (isManifest) {
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WORK_QUERY_TIMEOUT_SECONDS);
+                for (WorkInfo work : queryName(manager, uniqueWorkName, deadline)) {
+                    if (!work.getState().isFinished()) {
+                        data.discardStagedManifest(id, staged);
+                        return;
+                    }
                 }
+                String digest = data.persistManifest(context, id, requestId, manifest, version, staged);
+                workRequestBuilder.setId(requestId).setInputData(inputs.putString(DataManager.MANIFEST_DIGEST, digest).build());
             }
-            String digest = data.persistManifest(context, id, requestId, manifest, version, staged);
-            OneTimeWorkRequest request = workRequestBuilder
-                .setId(requestId)
-                .setInputData(inputs.putString(DataManager.MANIFEST_DIGEST, digest).build())
-                .build();
+            OneTimeWorkRequest request = workRequestBuilder.build();
             var continuation = manager.beginUniqueWork(uniqueWorkName, ExistingWorkPolicy.KEEP, request);
             androidx.work.Operation submission;
             // A cancellation snapshot must see either an unsubmitted request or one
             // already handed to WorkManager. Never wait for the operation under this lock.
             synchronized (data) {
                 submission = continuation.enqueue();
-                data.markSubmitted(id, requestId);
+                if (isManifest) data.markSubmitted(id, requestId);
             }
             var result = submission.getResult();
             result.addListener(() -> {
@@ -442,7 +436,7 @@ public class DownloadWorkerManager {
                     // A completion listener only runs once the future is done.
                     result.get();
                 } catch (java.util.concurrent.ExecutionException | java.util.concurrent.CancellationException failure) {
-                    data.rollbackEnqueue(id, requestId);
+                    if (isManifest) data.rollbackEnqueue(id, requestId);
                     pendingEnqueues.remove(uniqueWorkName);
                     enqueueFailed.run();
                     return;
