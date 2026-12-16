@@ -2541,6 +2541,34 @@ public class CapgoUpdater {
                 deleteLock.unlock();
             }
             observedDownloadVersions.remove(id, observedVersion);
+            final String dest = prefs == null ? null : prefs.getString(id + MANIFEST_DEST_SUFFIX, null);
+            if (isManifestStagingFolderName(dest)) {
+                java.util.UUID request = DataManager.getInstance().detachManifestObserver(id, observedVersion);
+                if (request != null) {
+                    try {
+                        DownloadWorkerManager.cancelDetachedManifest(context, id, request, () -> {
+                            deleteLock.lock();
+                            try {
+                                if (!matchesRecoveryRow(id, dest, observedVersion) || hasPendingDownloadFinalizationForBundleId(id)) return;
+                                markDownloadErrorUnlessDeleted(id, observedVersion);
+                                prefs
+                                    .edit()
+                                    .remove(id + MANIFEST_DEST_SUFFIX)
+                                    .commit();
+                            } finally {
+                                deleteLock.unlock();
+                            }
+                            deleteManifestStagingFolder(dest);
+                            retireChargedRetryAttempt(observedVersion, id, false);
+                        });
+                    } catch (RuntimeException failure) {
+                        logger.warn("Could not cancel detached manifest. Leaving it available for recovery.");
+                    } finally {
+                        cancelled.run();
+                    }
+                    return;
+                }
+            }
             // Cancel the in-flight WorkManager attempt and mark it recoverable/interrupted so no download
             // can finish without a finalization owner after shutdown() detaches this observer.
             // WorkManager may reject cancellation. Its success listener owns payload retirement.

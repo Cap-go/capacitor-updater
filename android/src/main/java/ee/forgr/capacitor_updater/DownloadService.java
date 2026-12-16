@@ -1255,7 +1255,21 @@ public class DownloadService extends Worker {
                 // so a stop/retry after the final stop check never loses the manifest before WorkManager accepts it.
                 if (manifest != null) {
                     if (owner == null) {
-                        handleManifestDownload(id, documentsDir, dest, version, sessionKey, publicKey, manifest);
+                        try {
+                            handleManifestDownload(id, documentsDir, dest, version, sessionKey, publicKey, manifest);
+                        } catch (Exception failure) {
+                            if (
+                                digest != null &&
+                                !isStopped() &&
+                                !DataManager.getInstance().hasManifestObserver(id, getId()) &&
+                                !(failure instanceof IncompleteShutdownException)
+                            ) return Result.retry();
+                            throw failure;
+                        }
+                        // Shutdown during transfer handed publication to the recovery path.
+                        if (
+                            digest != null && !isStopped() && !DataManager.getInstance().hasManifestObserver(id, getId())
+                        ) return Result.retry();
                     } else {
                         owner.setPublicKey(publicKey);
                         final JSONArray recovered = manifest;

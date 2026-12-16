@@ -816,6 +816,12 @@ public class DownloadWorkerManager {
         }
     }
 
+    static void cancelDetachedManifest(Context context, String id, UUID requestId, Runnable onCancelled) {
+        WorkManager manager = WorkManager.getInstance(context.getApplicationContext());
+        var cancellation = new Cancellation(manager.cancelWorkById(requestId), onCancelled);
+        finishCancellationAsync(cancellation, () -> sweepCancelledSnapshots(manager, context, id, 0), () -> {}, cancelExecutor);
+    }
+
     public static void cancelBundleDownload(Context context, String id, String version) {
         String uniqueWorkName = uniqueDownloadName(id, version);
         if (!uniqueWorkName.equals(legacyDownloadName(id, version))) {

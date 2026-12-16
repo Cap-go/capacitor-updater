@@ -3488,7 +3488,16 @@ public class AndroidCoreHardeningTest {
         }
     }
 
+    @Test
+    public void survivingWorkerPublishesAfterShutdownCancellationFails() throws Exception {
+        assertRestartedManifest("index.html", true, true);
+    }
+
     private void assertRestartedManifest(String fileName, boolean launchable) throws Exception {
+        assertRestartedManifest(fileName, launchable, false);
+    }
+
+    private void assertRestartedManifest(String fileName, boolean launchable, boolean failedCancellation) throws Exception {
         Http3.resetForTest();
         DownloadService.setHttpsOnly(true);
         DownloadService.setLogger(new Logger("test"));
@@ -3557,58 +3566,92 @@ public class AndroidCoreHardeningTest {
                 "[{\"file_name\":\"" + fileName + "\",\"file_hash\":\"" + hash + "\",\"download_url\":\"" + server.url() + "\"}]"
             );
             manager.setManifest(id, manifest);
-            String digest = manager.persistManifest(context, id);
-            manager.clearAllManifests(); // Process memory is gone, WorkManager inputs and app storage survive.
-            assertThrows(IOException.class, () -> manager.loadManifest(context, id, "bad-digest"));
-            assertNull(manager.loadManifest(context, "other-id", digest));
             UUID retainedId = UUID.randomUUID();
             registry.appContext = context;
-            try (org.mockito.MockedStatic<WorkManager> managers = org.mockito.Mockito.mockStatic(WorkManager.class)) {
-                WorkManager workManager = mock(WorkManager.class);
-                managers.when(() -> WorkManager.getInstance(context)).thenReturn(workManager);
-                WorkInfo queued = mock(WorkInfo.class);
-                when(queued.getState()).thenReturn(WorkInfo.State.ENQUEUED);
-                when(queued.getTags()).thenReturn(Set.of("capacitor_updater_download", id, "5.0.0"));
-                ListenableFuture<List<WorkInfo>> query = mock(ListenableFuture.class);
-                when(workManager.getWorkInfosForUniqueWork("bundle_" + id + "_5.0.0")).thenReturn(query);
-                when(query.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of(queued));
-                registry.reconcileInterruptedDownloadsOnLaunch();
-                assertEquals(BundleStatus.DOWNLOADING, registry.getBundleInfo(id).getStatus());
-                assertNotNull(manager.loadManifest(context, id, digest));
-                verify(workManager).getWorkInfosForUniqueWork("bundle_" + id + "_5.0.0");
-                when(workManager.getWorkInfosByTag("5.0.0")).thenReturn(query);
-                when(queued.getId()).thenReturn(retainedId);
-                manager.setManifest(id, manifest);
-                when(workManager.beginUniqueWork(anyString(), any(), any(androidx.work.OneTimeWorkRequest.class))).thenReturn(
-                    mock(androidx.work.WorkContinuation.class)
-                );
-                DownloadWorkerManager.enqueueDownload(
-                    context,
-                    "https://example.com/update",
-                    id,
-                    docs.getAbsolutePath(),
-                    dest,
-                    "5.0.0",
-                    "",
-                    "",
-                    "",
-                    true,
-                    false,
-                    "app",
-                    "8",
-                    true,
-                    "store",
-                    "",
-                    "device",
-                    "build",
-                    "code",
-                    "os",
-                    "custom",
-                    "channel"
-                );
-                assertFalse(CapacitorUpdaterPlugin.isInstanceLoaded());
-                assertTrue(HeadlessUpdateWorker.hasLiveDownloadOwner(registry, "5.0.0", id));
-                assertFalse(HeadlessUpdateWorker.hasLiveDownloadOwner(registry, "5.0.0", "another001"));
+            String digest;
+            if (failedCancellation) {
+                digest = manager.persistManifest(context, id, retainedId, manager.captureManifest(id), "5.0.0");
+                manager.markSubmitted(id, retainedId);
+                try (var managers = org.mockito.Mockito.mockStatic(WorkManager.class)) {
+                    WorkManager wm = mock(WorkManager.class);
+                    managers.when(() -> WorkManager.getInstance(context)).thenReturn(wm);
+                    when(wm.getWorkInfosForUniqueWorkLiveData("bundle_" + id + "_5.0.0")).thenReturn(new MutableLiveData<>());
+                    androidx.work.Operation cancellation = mock(androidx.work.Operation.class);
+                    ListenableFuture<androidx.work.Operation.State.SUCCESS> done = mock(ListenableFuture.class);
+                    when(cancellation.getResult()).thenReturn(done);
+                    when(wm.cancelWorkById(retainedId)).thenReturn(cancellation);
+                    when(done.get()).thenThrow(new java.util.concurrent.ExecutionException(new IOException("rejected")));
+                    Method observe = CapgoUpdater.class.getDeclaredMethod(
+                        "observeWorkProgress",
+                        Context.class,
+                        String.class,
+                        String.class,
+                        boolean.class
+                    );
+                    observe.setAccessible(true);
+                    observe.invoke(registry, context, id, "5.0.0", true);
+                    org.robolectric.shadows.ShadowLooper.runUiThreadTasksIncludingDelayedTasks();
+                    registry.shutdown(true);
+                    var callback = org.mockito.ArgumentCaptor.forClass(Runnable.class);
+                    verify(done).addListener(callback.capture(), any());
+                    callback.getValue().run();
+                    assertEquals(BundleStatus.DOWNLOADING, registry.getBundleInfo(id).getStatus());
+                    assertEquals(dest, registry.prefs.getString(id + CapgoUpdater.MANIFEST_DEST_SUFFIX, null));
+                    assertNotNull(manager.loadManifest(context, id, digest));
+                    assertNull(manager.queuedManifest(id, digest, retainedId));
+                }
+            } else {
+                digest = manager.persistManifest(context, id);
+                manager.clearAllManifests(); // Process memory is gone, WorkManager inputs and app storage survive.
+                assertThrows(IOException.class, () -> manager.loadManifest(context, id, "bad-digest"));
+                assertNull(manager.loadManifest(context, "other-id", digest));
+                try (org.mockito.MockedStatic<WorkManager> managers = org.mockito.Mockito.mockStatic(WorkManager.class)) {
+                    WorkManager workManager = mock(WorkManager.class);
+                    managers.when(() -> WorkManager.getInstance(context)).thenReturn(workManager);
+                    WorkInfo queued = mock(WorkInfo.class);
+                    when(queued.getState()).thenReturn(WorkInfo.State.ENQUEUED);
+                    when(queued.getTags()).thenReturn(Set.of("capacitor_updater_download", id, "5.0.0"));
+                    ListenableFuture<List<WorkInfo>> query = mock(ListenableFuture.class);
+                    when(workManager.getWorkInfosForUniqueWork("bundle_" + id + "_5.0.0")).thenReturn(query);
+                    when(query.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of(queued));
+                    registry.reconcileInterruptedDownloadsOnLaunch();
+                    assertEquals(BundleStatus.DOWNLOADING, registry.getBundleInfo(id).getStatus());
+                    assertNotNull(manager.loadManifest(context, id, digest));
+                    verify(workManager).getWorkInfosForUniqueWork("bundle_" + id + "_5.0.0");
+                    when(workManager.getWorkInfosByTag("5.0.0")).thenReturn(query);
+                    when(queued.getId()).thenReturn(retainedId);
+                    manager.setManifest(id, manifest);
+                    when(workManager.beginUniqueWork(anyString(), any(), any(androidx.work.OneTimeWorkRequest.class))).thenReturn(
+                        mock(androidx.work.WorkContinuation.class)
+                    );
+                    DownloadWorkerManager.enqueueDownload(
+                        context,
+                        "https://example.com/update",
+                        id,
+                        docs.getAbsolutePath(),
+                        dest,
+                        "5.0.0",
+                        "",
+                        "",
+                        "",
+                        true,
+                        false,
+                        "app",
+                        "8",
+                        true,
+                        "store",
+                        "",
+                        "device",
+                        "build",
+                        "code",
+                        "os",
+                        "custom",
+                        "channel"
+                    );
+                    assertFalse(CapacitorUpdaterPlugin.isInstanceLoaded());
+                    assertTrue(HeadlessUpdateWorker.hasLiveDownloadOwner(registry, "5.0.0", id));
+                    assertFalse(HeadlessUpdateWorker.hasLiveDownloadOwner(registry, "5.0.0", "another001"));
+                }
             }
             // Process death after moving files but before committing PENDING.
             File leftover = new File(docs, "versions/" + id + "/old.js");
@@ -4002,6 +4045,8 @@ public class AndroidCoreHardeningTest {
         String id = "headls0001";
         updater.saveBundleInfo(id, new BundleInfo(id, "3.0.0", BundleStatus.DOWNLOADING, new Date(), ""));
         DataManager.getInstance().setManifest(id, new JSONArray("[{\"file_name\":\"index.html\"}]"));
+        updater.CAP_SERVER_PATH = com.getcapacitor.plugin.WebView.CAP_SERVER_PATH;
+        updater.saveManifestStagingDest(id, "capgo_manifest_" + id);
         UUID submittedId = UUID.randomUUID();
         submitStagedManifest(appContext, id, "3.0.0", submittedId);
 
@@ -4024,17 +4069,27 @@ public class AndroidCoreHardeningTest {
             androidx.work.Operation cancellation = mock(androidx.work.Operation.class);
             ListenableFuture<androidx.work.Operation.State.SUCCESS> done = mock(ListenableFuture.class);
             when(cancellation.getResult()).thenReturn(done);
-            when(mockWm.cancelUniqueWork("bundle_" + id + "_3.0.0")).thenReturn(cancellation);
+            when(mockWm.cancelWorkById(submittedId)).thenReturn(cancellation);
             observe.invoke(updater, appContext, id, "3.0.0", true, null);
             org.robolectric.shadows.ShadowLooper.runUiThreadTasksIncludingDelayedTasks();
 
             assertTrue(updater.hasPendingDownloadFinalizationForBundleId(id));
             updater.shutdown(true);
 
-            verify(mockWm).cancelUniqueWork("bundle_" + id + "_3.0.0");
+            verify(mockWm).cancelWorkById(submittedId);
             var callback = org.mockito.ArgumentCaptor.forClass(Runnable.class);
             verify(done).addListener(callback.capture(), any());
-            assertNotNull(DataManager.getInstance().getManifest(id));
+            assertEquals(BundleStatus.DOWNLOADING, updater.getBundleInfo(id).getStatus());
+            assertEquals("capgo_manifest_" + id, updater.prefs.getString(id + CapgoUpdater.MANIFEST_DEST_SUFFIX, null));
+            ListenableFuture<List<WorkInfo>> remaining = mock(ListenableFuture.class);
+            when(mockWm.getWorkInfosByTag(id)).thenReturn(remaining);
+            when(remaining.get()).thenReturn(List.of());
+            org.mockito.Mockito.doAnswer((inv) -> {
+                inv.<Runnable>getArgument(0).run();
+                return null;
+            })
+                .when(remaining)
+                .addListener(any(), any());
             assertTrue(DataManager.hasSnapshot(appContext, id));
             callback.getValue().run();
             assertNull(DataManager.getInstance().getManifest(id));

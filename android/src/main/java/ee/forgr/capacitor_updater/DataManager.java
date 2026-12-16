@@ -178,6 +178,29 @@ public class DataManager {
         return payload == null || !payload.digest().equals(digest) ? null : parseManifest(payload.bytes());
     }
 
+    // Drop only the live observer binding. Keep the durable payload for recovery.
+    synchronized UUID detachManifestObserver(String id, String version) {
+        Map<UUID, QueuedRequest> requests = queued.get(id);
+        if (requests == null) return null;
+        var entries = requests.entrySet().iterator();
+        while (entries.hasNext()) {
+            var entry = entries.next();
+            if (!entry.getValue().submitted() || !version.equals(entry.getValue().version())) continue;
+            UUID uuid = entry.getKey();
+            entries.remove();
+            if (requests.isEmpty()) queued.remove(id);
+            Stage stage = manifestsById.get(id);
+            if (stage != null && uuid.equals(stage.owner())) manifestsById.remove(id);
+            return uuid;
+        }
+        return null;
+    }
+
+    synchronized boolean hasManifestObserver(String id, UUID requestId) {
+        var requests = queued.get(id);
+        return requests != null && requests.containsKey(requestId);
+    }
+
     synchronized void rollbackEnqueue(String id, UUID requestId) {
         Map<UUID, QueuedRequest> requests = queued.get(id);
         if (requests == null) return;
