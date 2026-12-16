@@ -34,6 +34,7 @@ EDGE_CASE_RETRIES="${CAPGO_MAESTRO_EDGE_CASE_RETRIES:-2}"
 source "$ROOT_DIR/scripts/maestro/edge-cases.sh"
 # shellcheck source=scripts/maestro/maestro-cli-pass.sh
 source "$ROOT_DIR/scripts/maestro/maestro-cli-pass.sh"
+# shellcheck source=scripts/maestro/ios-example-container.sh
 source "$ROOT_DIR/scripts/maestro/ios-example-container.sh"
 SCENARIO_SEQUENCE+=("${EDGE_CASE_IDS[@]}")
 APP_MARKETING_VERSION=""

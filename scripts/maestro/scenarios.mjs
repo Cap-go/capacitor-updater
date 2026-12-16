@@ -57,7 +57,7 @@ const directInstallScenario = (id, directUpdate, releaseCount = 2) => ({
   autoUpdate: true,
   directUpdate,
   builtinLabel: `${id}-builtin`,
-  env: directInstallConfig,
+  env: { ...directInstallConfig },
   releases: Array.from({ length: releaseCount }, (_, index) => ({
     version: `${id}-v${index + 1}`,
     label: `${id}-v${index + 1}`,

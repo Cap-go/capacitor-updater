@@ -7,6 +7,7 @@ MAESTRO_WORKSPACE_CONFIG="$ROOT_DIR/.maestro/config.yaml"
 source "$ROOT_DIR/scripts/maestro/start-fake-server.sh"
 # shellcheck source=scripts/maestro/maestro-cli-pass.sh
 source "$ROOT_DIR/scripts/maestro/maestro-cli-pass.sh"
+# shellcheck source=scripts/maestro/ios-example-container.sh
 source "$ROOT_DIR/scripts/maestro/ios-example-container.sh"
 EXAMPLE_DIR="$ROOT_DIR/example-app"
 RESULTS_DIR="${CAPGO_MAESTRO_RESULTS_DIR:-$ROOT_DIR/maestro-results-ios}"
