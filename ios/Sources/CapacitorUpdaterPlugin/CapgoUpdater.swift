@@ -1673,6 +1673,14 @@ import UIKit
         return (archive, totalUncompressedBytes)
     }
 
+    private static func extractRegularFile(_ archive: ZipArchiveReader, entry: ZipEntry, target: URL, bufferSize: Int) throws {
+        let descriptor = Darwin.open(target.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        guard descriptor >= 0 else { throw CustomError.cannotUnzip }
+        let output = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        try archive.extract(entry, bufferSize: bufferSize) { try output.write(contentsOf: $0) }
+        try output.close()
+    }
+
     // Only for a newly created, private staging directory and an archive without links.
     // Exclusive file creation rejects aliases (including case-insensitive collisions).
     private func extractRegularFiles(_ archive: ZipArchiveReader, root: URL, bufferSize: Int, progress: (Int) -> Void) throws {
@@ -1698,11 +1706,7 @@ import UIKit
                 do {
                     try autoreleasepool {
                         let (entry, target) = files[index]
-                        let descriptor = Darwin.open(target.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
-                        guard descriptor >= 0 else { throw CustomError.cannotUnzip }
-                        let output = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-                        try archive.extract(entry, bufferSize: bufferSize) { try output.write(contentsOf: $0) }
-                        try output.close()
+                        try Self.extractRegularFile(archive, entry: entry, target: target, bufferSize: bufferSize)
                     }
                     lock.withLock {
                         completed += 1

@@ -82,6 +82,12 @@ final class InstallPerfTests: XCTestCase {
         let cache = manager.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("capgo_downloads")
         try manager.createDirectory(at: cache, withIntermediateDirectories: true)
         let updater = CapgoUpdater()
+        // A cache miss must fail the benchmark without contacting an external host.
+        let server = try LoopbackHTTPServer()
+        defer { server.stop() }
+        server.respond { _ in .init(status: 404, body: Data()) }
+        let cacheMissURL = server.baseURL.absoluteString
+        updater.httpsOnly = false
         updater.setLogger(Logger(withTag: "warm-install", options: Logger.Options(level: .silent)))
         var files = [URL]()
         defer {
@@ -99,7 +105,7 @@ final class InstallPerfTests: XCTestCase {
             let source = cache.appendingPathComponent("\(hash)_\(name)")
             try payload.write(to: source)
             files.append(source)
-            manifest.append(ManifestEntry(file_name: "assets/\(name)", file_hash: hash, download_url: "http://["))
+            manifest.append(ManifestEntry(file_name: "assets/\(name)", file_hash: hash, download_url: cacheMissURL))
         }
         for run in 0..<6 {
             let start = DispatchTime.now().uptimeNanoseconds
@@ -127,9 +133,9 @@ final class InstallPerfTests: XCTestCase {
 
         var unzipBefore: [Int64] = []
         var unzipAfter: [Int64] = []
-        for i in 0..<runs {
-            unzipBefore.append(try timeUnzip(root: root, zipURL: zipURL, id: "unzip-before-\(i)", bufferSize: oldZipBuffer))
-            unzipAfter.append(try timeUnzip(root: root, zipURL: zipURL, id: "unzip-after-\(i)", bufferSize: CryptoCipher.ioBufferBytes()))
+        for index in 0..<runs {
+            unzipBefore.append(try timeUnzip(root: root, zipURL: zipURL, id: "unzip-before-\(index)", bufferSize: oldZipBuffer))
+            unzipAfter.append(try timeUnzip(root: root, zipURL: zipURL, id: "unzip-after-\(index)", bufferSize: CryptoCipher.ioBufferBytes()))
         }
 
         let builtin = root.appendingPathComponent("builtin")
@@ -137,11 +143,11 @@ final class InstallPerfTests: XCTestCase {
         var sources: [URL] = []
         var hashes: [String] = []
         var payload = Data(repeating: 0x11, count: manifestFileBytes)
-        for i in 0..<manifestFiles {
-            payload[0] = UInt8(i & 0xff)
-            payload[1] = UInt8((i >> 8) & 0xff)
-            payload[2] = UInt8((i >> 16) & 0xff)
-            let source = builtin.appendingPathComponent("f\(i).js")
+        for index in 0..<manifestFiles {
+            payload[0] = UInt8(index & 0xff)
+            payload[1] = UInt8((index >> 8) & 0xff)
+            payload[2] = UInt8((index >> 16) & 0xff)
+            let source = builtin.appendingPathComponent("f\(index).js")
             try payload.write(to: source)
             sources.append(source)
             hashes.append(CryptoCipher.calcChecksum(filePath: source))
@@ -149,15 +155,17 @@ final class InstallPerfTests: XCTestCase {
 
         var manifestBefore: [Int64] = []
         var manifestAfter: [Int64] = []
-        for i in 0..<runs {
-            manifestBefore.append(try timeManifestSequential1KiB(root: root, name: "manifest-before-\(i)", sources: sources, hashes: hashes))
-            manifestAfter.append(try timeManifestProduction(root: root, name: "manifest-after-\(i)", sources: sources, hashes: hashes))
+        for index in 0..<runs {
+            manifestBefore.append(try timeManifestSequential1KiB(root: root, name: "manifest-before-\(index)", sources: sources, hashes: hashes))
+            manifestAfter.append(try timeManifestProduction(root: root, name: "manifest-after-\(index)", sources: sources, hashes: hashes))
         }
 
         printResult(platform: "ios", scenario: "unzip_32mb_512files", before: unzipBefore, after: unzipAfter)
         printResult(platform: "ios", scenario: "manifest_10k_builtin_copy", before: manifestBefore, after: manifestAfter)
     }
+}
 
+extension InstallPerfTests {
     private func timeUnzip(root: URL, zipURL: URL, id: String, bufferSize: Int) throws -> Int64 {
         let updater = CapgoUpdater()
         updater.setLogger(Logger(withTag: "install-perf", options: Logger.Options(level: .silent)))
