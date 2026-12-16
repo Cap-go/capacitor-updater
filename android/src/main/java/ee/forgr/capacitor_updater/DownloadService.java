@@ -1214,14 +1214,16 @@ public class DownloadService extends Worker {
                     owner.CAP_SERVER_PATH = com.getcapacitor.plugin.WebView.CAP_SERVER_PATH;
                     owner.prefs = context.getSharedPreferences(com.getcapacitor.plugin.WebView.WEBVIEW_PREFS_NAME, Context.MODE_PRIVATE);
                     owner.previewSession = id != null && id.equals(owner.pendingRetryChargeAttempt("preview:" + version));
-                    restoreManifestPolicy(version, publicKey);
                     if (!context.getFilesDir().getCanonicalFile().equals(new File(documentsDir).getCanonicalFile())) {
                         throw new IOException("Unexpected recovery directory");
                     }
+                    // A committed publication needs no bridge, transfer or activation. Only an exact
+                    // receipt may return early. Reauthorize all unfinished work before loading its manifest.
                     receipt = getId() + ":" + dest + ":" + digest;
                     if (owner.acknowledgeManifestPublication(id, dest, version, receipt)) {
                         return createSuccessResult(dest, version, sessionKey, checksum, true);
                     }
+                    restoreManifestPolicy(version, publicKey);
                     manifest = DataManager.getInstance().loadManifest(getApplicationContext(), id, digest);
                 }
                 if (recoveredTransport == null || recoveredTransport.http3) Http3.init(getApplicationContext(), logger);

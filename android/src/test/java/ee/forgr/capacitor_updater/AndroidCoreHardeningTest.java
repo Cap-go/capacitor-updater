@@ -2159,6 +2159,17 @@ public class AndroidCoreHardeningTest {
     }
 
     @Test
+    public void unavailableBridgeStillBlocksUnfinishedManifestRecovery() throws Exception {
+        CapacitorUpdaterPlugin.instanceLoaded = true;
+        try {
+            assertNull(CapacitorUpdaterPlugin.currentPlugin());
+            assertRejectedManifestRecovery("", "", "1.0.0", "Bridge configuration unavailable");
+        } finally {
+            CapacitorUpdaterPlugin.registerLoadedPlugin(null);
+        }
+    }
+
+    @Test
     public void recoveredPolicyRefusalOnlyRefundsTheFirstAttempt() throws Exception {
         for (boolean preview : new boolean[] { false, true }) {
             CapgoUpdater registry = new CapgoUpdater(new Logger("test"));
@@ -2226,7 +2237,7 @@ public class AndroidCoreHardeningTest {
             when(params.getInputData()).thenReturn(
                 new Data.Builder()
                     .putString(DownloadService.ID, id)
-                    .putString(DownloadService.DOCDIR, temporary.newFolder().getAbsolutePath())
+                    .putString(DownloadService.DOCDIR, context.getFilesDir().getAbsolutePath())
                     .putString(DownloadService.FILEDEST, "capgo_manifest_upgrade001")
                     .putString(DownloadService.PUBLIC_KEY, queuedKey)
                     .putString(DownloadService.VERSION_BUILD, "1.0.0")
@@ -2457,11 +2468,18 @@ public class AndroidCoreHardeningTest {
             manager.setManifest(id, manifest);
             assertEquals(digest, manager.persistManifest(context, id));
             manager.clearManifest(id);
-            registry.saveManifestStagingDest(id, dest);
-            assertTrue(new DownloadService(context, params).doWork() instanceof androidx.work.ListenableWorker.Result.Success);
-            assertNull(manager.loadManifest(context, id, digest));
-            assertFalse(registry.prefs.contains(id + CapgoUpdater.MANIFEST_DEST_SUFFIX));
-            assertTrue(new DownloadService(context, params).doWork() instanceof androidx.work.ListenableWorker.Result.Success);
+            // The bridge may be tearing down when WorkManager asks for the committed result.
+            CapacitorUpdaterPlugin.instanceLoaded = true;
+            try {
+                assertNull(CapacitorUpdaterPlugin.currentPlugin());
+                registry.saveManifestStagingDest(id, dest);
+                assertTrue(new DownloadService(context, params).doWork() instanceof androidx.work.ListenableWorker.Result.Success);
+                assertNull(manager.loadManifest(context, id, digest));
+                assertFalse(registry.prefs.contains(id + CapgoUpdater.MANIFEST_DEST_SUFFIX));
+                assertTrue(new DownloadService(context, params).doWork() instanceof androidx.work.ListenableWorker.Result.Success);
+            } finally {
+                CapacitorUpdaterPlugin.registerLoadedPlugin(null);
+            }
             assertNull(requestedRange.get());
             assertEquals(published, registry.prefs.getString(id + "_info", null));
             assertEquals(BundleStatus.DOWNLOADING, registry.getBundleInfo(successor).getStatus());
