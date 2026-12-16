@@ -248,6 +248,18 @@ public class HeadlessUpdateWorker extends Worker {
                     return "skipped";
                 }
                 if (replaceExisting && !(BundleStatus.DOWNLOADING == existing.getStatus() && versionDownloadActive)) {
+                    // WorkManager may have completed while we queried ownership. Never use a stale
+                    // DOWNLOADING observation to reserve a retry or delete a newly published bundle.
+                    if (existing.getStatus() == BundleStatus.DOWNLOADING) {
+                        BundleInfo latestRow = updater.getBundleInfo(existing.getId());
+                        if (
+                            latestRow == null ||
+                            latestRow.getStatus() != BundleStatus.DOWNLOADING ||
+                            !version.equals(latestRow.getVersionName())
+                        ) {
+                            return "skipped";
+                        }
+                    }
                     // An ordinary deletion tombstone (a retired bundle) carries no retry history: removing it is
                     // cleanup, and the next transfer is a first download. Anything else is a charged retry.
                     final boolean retryHistory =
@@ -397,14 +409,10 @@ public class HeadlessUpdateWorker extends Worker {
         }
     }
 
-    /**
-     * Whether a live owner will finish the version's download: a pending finalization, work observed by this
-     * process, or (with a plugin instance loaded) persisted work the plugin owns or restarts itself. Persisted
-     * WorkManager work that nothing in this process observes was left by a killed process: nobody would verify,
-     * extract or queue its result, so the headless check recovers it (downloadBackground restarts orphaned work).
-     */
+    // A persisted manifest can finish without a plugin or observer. Check its exact request
+    // before reserving a retry or deleting the row, then check for a concurrent worker claim.
     static boolean hasLiveDownloadOwner(final CapgoUpdater updater, final String version, final String bundleId) {
-        if (updater.hasPendingDownloadFinalizationForBundleId(bundleId)) {
+        if (updater.hasQueuedManifest(bundleId, version) || updater.hasPendingDownloadFinalizationForBundleId(bundleId)) {
             return true;
         }
         final DownloadWorkerManager.ActiveDownloadState state = updater.getVersionDownloadState(version);

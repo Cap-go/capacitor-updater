@@ -862,7 +862,8 @@ public class CapgoUpdater {
         return this.getVersionDownloadState(version) != DownloadWorkerManager.ActiveDownloadState.INACTIVE;
     }
 
-    private boolean hasUnpublishedDownloadFinalizationUnderNextLock(final String id) {
+    // The map is mutated with both locks held. Readers must hold deleteLock or nextBundleLock.
+    private boolean hasUnpublishedDownloadFinalizationLocked(final String id) {
         if (id == null || id.isEmpty()) {
             return false;
         }
@@ -961,6 +962,10 @@ public class CapgoUpdater {
         );
     }
 
+    boolean hasQueuedManifest(String id, String version) {
+        return hasDurableManifest(id) && DownloadWorkerManager.hasUnfinishedRequest(context(), id, version);
+    }
+
     /**
      * Interrupted {@link BundleStatus#DOWNLOADING} records (e.g. process kill) emit {@code download_fail}
      * once on the next launch, then move to ERROR so a later update check can retry.
@@ -987,7 +992,7 @@ public class CapgoUpdater {
                 continue;
             }
             // Query WorkManager outside deleteLock. An offline request may have no live observer yet.
-            if (hasDurableManifest(info.getId()) && DownloadWorkerManager.hasUnfinishedRequest(context(), info.getId(), version)) continue;
+            if (hasQueuedManifest(info.getId(), version)) continue;
             final String reportedKey = INCOMPLETE_FAIL_REPORTED_PREFIX + info.getId();
             boolean reportFailure = false;
             // A headless download registers its finalization under deleteLock, possibly after a lock-free check.
@@ -3014,7 +3019,7 @@ public class CapgoUpdater {
     }
 
     // Called with deleteLock held. A late worker must not settle a new, deleted or published attempt.
-    private boolean matchesRecoverableManifest(String id, String dest, String version) {
+    private boolean matchesRecoveryRow(String id, String dest, String version) {
         if (id == null || version == null || !isManifestStagingFolderName(dest)) return false;
         BundleInfo row = getBundleInfo(id);
         return (
@@ -3026,8 +3031,7 @@ public class CapgoUpdater {
             !id.equals(getCurrentBundleId()) &&
             !id.equals(prefs.getString(NEXT_VERSION, null)) &&
             !id.equals(prefs.getString(FALLBACK_VERSION, null)) &&
-            !id.equals(prefs.getString(PREVIEW_FALLBACK_VERSION, null)) &&
-            !hasPendingDownloadFinalizationForBundleId(id)
+            !id.equals(prefs.getString(PREVIEW_FALLBACK_VERSION, null))
         );
     }
 
@@ -3035,7 +3039,7 @@ public class CapgoUpdater {
         retireChargedRetryAttempt(version, id, refund);
         deleteLock.lock();
         try {
-            if (!matchesRecoverableManifest(id, dest, version)) return;
+            if (!matchesRecoveryRow(id, dest, version) || hasPendingDownloadFinalizationForBundleId(id)) return;
             markDownloadErrorUnlessDeleted(id, version);
             if (!incompleteDrain) prefs
                 .edit()
@@ -3060,7 +3064,7 @@ public class CapgoUpdater {
         final DownloadFinalization owner;
         deleteLock.lock();
         try {
-            if (stopped.getAsBoolean() || !matchesRecoverableManifest(id, dest, version)) {
+            if (stopped.getAsBoolean() || !matchesRecoveryRow(id, dest, version) || hasPendingDownloadFinalizationForBundleId(id)) {
                 throw new IOException("Manifest attempt is no longer eligible");
             }
             owner = registerDownloadFinalization(id, false);
@@ -3073,14 +3077,23 @@ public class CapgoUpdater {
             // Reconstruct from verified cache entries and private partials, never publish leftover staging files.
             File staging = new File(documentsDir, dest);
             if (staging.exists()) deleteManifestStagingTree(staging);
-            // Death between rename and the PENDING commit leaves an unpublished directory.
-            // Rebuild it from verified inputs, never trust or merge its contents.
-            File root = new File(documentsDir, bundleDirectory);
-            File unpublished = new File(root, id);
-            if (!id.matches("[A-Za-z0-9]{10}") || isSymbolicLinkEntry(root) || isSymbolicLinkEntry(unpublished)) {
-                throw new IOException("Invalid recovery bundle path");
+            // Activation may have won before the claim. Detach only our unpublished files
+            // under the activation lock, then perform recursive cleanup outside it.
+            deleteLock.lock();
+            try {
+                if (owner.cancelled || stopped.getAsBoolean() || !matchesRecoveryRow(id, dest, version)) {
+                    throw new IOException("Manifest attempt is no longer eligible");
+                }
+                File root = new File(documentsDir, bundleDirectory);
+                File unpublished = new File(root, id);
+                if (!id.matches("[A-Za-z0-9]{10}") || isSymbolicLinkEntry(root) || isSymbolicLinkEntry(unpublished)) {
+                    throw new IOException("Invalid recovery bundle path");
+                }
+                if (unpublished.exists()) Files.move(unpublished.toPath(), staging.toPath());
+            } finally {
+                deleteLock.unlock();
             }
-            if (unpublished.exists()) deleteManifestStagingTree(unpublished);
+            if (staging.exists()) deleteManifestStagingTree(staging);
             transfer.run();
             if (stopped.getAsBoolean() || owner.cancelled || !finishDownload(id, dest, version, sessionKey, "", false, true, null, owner)) {
                 throw new IOException("Cannot publish recovered manifest");
@@ -4874,7 +4887,7 @@ public class CapgoUpdater {
         deleteLock.lock();
         try {
             final BundleInfo newBundle = this.getBundleInfo(id);
-            if ((id != null && this.isBundleBeingDeleted(id)) || newBundle.isDeleting()) {
+            if ((id != null && this.isBundleBeingDeleted(id)) || newBundle.isDeleting() || hasUnpublishedDownloadFinalizationLocked(id)) {
                 return false;
             }
             if (newBundle.isBuiltin()) {
@@ -4916,7 +4929,12 @@ public class CapgoUpdater {
     boolean stagePendingReload(final BundleInfo bundle) {
         deleteLock.lock();
         try {
-            if (bundle == null || bundle.isBuiltin() || !this.bundleExists(bundle.getId())) {
+            if (
+                bundle == null ||
+                bundle.isBuiltin() ||
+                hasUnpublishedDownloadFinalizationLocked(bundle.getId()) ||
+                !this.bundleExists(bundle.getId())
+            ) {
                 return false;
             }
             try {
@@ -4951,7 +4969,7 @@ public class CapgoUpdater {
             if (bundle.isBuiltin()) {
                 staged = new File("public");
             } else {
-                if (!this.bundleExists(bundle.getId())) {
+                if (hasUnpublishedDownloadFinalizationLocked(bundle.getId()) || !this.bundleExists(bundle.getId())) {
                     return null;
                 }
                 try {
@@ -7090,7 +7108,7 @@ public class CapgoUpdater {
                     this.trackedClearedNextBundleId.set(previousNext != null && !previousNext.isEmpty() ? previousNext : null);
                 }
             } else {
-                if (!BundleInfo.ID_BUILTIN.equals(next) && this.hasUnpublishedDownloadFinalizationUnderNextLock(next)) {
+                if (!BundleInfo.ID_BUILTIN.equals(next) && this.hasUnpublishedDownloadFinalizationLocked(next)) {
                     return false;
                 }
                 synchronized (bundleInfoLockFor(next)) {

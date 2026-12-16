@@ -2039,6 +2039,65 @@ public class AndroidCoreHardeningTest {
     }
 
     @Test
+    public void recoveryAndActivationCannotClaimTheSameDirectory() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        CapgoUpdater owner = new CapgoUpdater(new Logger("test"));
+        owner.appContext = context;
+        owner.documentsDir = context.getFilesDir();
+        owner.CAP_SERVER_PATH = com.getcapacitor.plugin.WebView.CAP_SERVER_PATH;
+        owner.prefs = context.getSharedPreferences(com.getcapacitor.plugin.WebView.WEBVIEW_PREFS_NAME, Context.MODE_PRIVATE);
+        owner.builtinMinimum = false;
+        String id = "restart002";
+        String dest = "capgo_manifest_" + id;
+        BundleInfo row = new BundleInfo(id, "5.0.0", BundleStatus.DOWNLOADING, new java.util.Date(), "");
+        assertTrue(owner.saveBundleInfo(id, row));
+        owner.saveManifestStagingDest(id, dest);
+        File index = new File(owner.documentsDir, "versions/" + id + "/index.html");
+        Files.createDirectories(index.getParentFile().toPath());
+        Files.write(index.toPath(), new byte[] { 1 });
+        assertThrows(IllegalStateException.class, () ->
+            owner.recoverManifestDownload(
+                id,
+                dest,
+                "5.0.0",
+                "",
+                () -> {
+                    assertFalse(CapgoUpdater.deleteLock.isHeldByCurrentThread());
+                    assertFalse(index.exists());
+                    assertFalse(owner.set(id));
+                    assertEquals(BundleStatus.DOWNLOADING, owner.getBundleInfo(id).getStatus());
+                    // Simulate the interval between moving the verified directory and committing PENDING.
+                    try {
+                        Files.createDirectories(index.getParentFile().toPath());
+                        Files.write(index.toPath(), new byte[] { 2 });
+                    } catch (IOException e) {
+                        throw new AssertionError(e);
+                    }
+                    assertFalse(owner.stagePendingReload(row));
+                    assertFalse(owner.set(id));
+                    throw new IllegalStateException("interrupted publication");
+                },
+                () -> false
+            )
+        );
+        // Activation wins before the next recovery claim. The active files must stay intact.
+        assertTrue(owner.stagePendingReload(row));
+        assertThrows(IOException.class, () ->
+            owner.recoverManifestDownload(
+                id,
+                dest,
+                "5.0.0",
+                "",
+                () -> {
+                    throw new AssertionError("active bundle was reclaimed");
+                },
+                () -> false
+            )
+        );
+        assertArrayEquals(new byte[] { 2 }, Files.readAllBytes(index.toPath()));
+    }
+
+    @Test
     public void failedRecoverySettlesItsOwnRowAfterLaunchSkipsActiveTransfer() throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         CapgoUpdater owner = new CapgoUpdater(new Logger("test"));
@@ -2327,6 +2386,11 @@ public class AndroidCoreHardeningTest {
                 assertEquals(BundleStatus.DOWNLOADING, registry.getBundleInfo(id).getStatus());
                 assertNotNull(manager.loadManifest(context, id, digest));
                 verify(workManager).getWorkInfosForUniqueWork("bundle_" + id + "_5.0.0");
+                when(workManager.getWorkInfosByTag("5.0.0")).thenReturn(query);
+                when(queued.getId()).thenReturn(UUID.randomUUID());
+                assertFalse(CapacitorUpdaterPlugin.isInstanceLoaded());
+                assertTrue(HeadlessUpdateWorker.hasLiveDownloadOwner(registry, "5.0.0", id));
+                assertFalse(HeadlessUpdateWorker.hasLiveDownloadOwner(registry, "5.0.0", "another001"));
             }
             // Process death after moving files but before committing PENDING.
             File leftover = new File(docs, "versions/" + id + "/old.js");
