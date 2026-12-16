@@ -430,6 +430,28 @@ public class BundleDeletionCoordinationTest {
     }
 
     @Test
+    public void emptyWorkerFailureReportsObservedVersionOnce() throws Exception {
+        CapgoUpdater updater = updater(temporary.newFolder().toPath(), new ConcurrentHashMap<>());
+        assertTrue(updater.saveBundleInfo(ID, new BundleInfo(ID, VERSION, BundleStatus.DOWNLOADING, new Date(), "")));
+        try (ObserverHarness harness = new ObserverHarness(updater)) {
+            WorkInfo failed = mock(WorkInfo.class);
+            when(failed.getState()).thenReturn(WorkInfo.State.FAILED);
+            when(failed.getProgress()).thenReturn(Data.EMPTY);
+            when(failed.getOutputData()).thenReturn(Data.EMPTY);
+            harness.observer.get().onChanged(List.of(failed));
+            harness.observer.get().onChanged(List.of(failed));
+            assertEquals(1, harness.tasks.size());
+            harness.tasks.remove(0).run();
+
+            verify(updater).sendStats("download_fail", VERSION);
+            verify(updater).notifyListeners("downloadFailed", Map.of("version", VERSION, "error", "download_fail"));
+            harness.downloads.verify(() -> DownloadWorkerManager.cancelBundleDownload(harness.context, ID, VERSION));
+            assertEquals(BundleStatus.ERROR, updater.getBundleInfo(ID).getStatus());
+            assertEquals(VERSION, updater.getBundleInfo(ID).getVersionName());
+        }
+    }
+
+    @Test
     public void checksumCleanupPreservesReportedManualDownloadFailure() throws Exception {
         assertSelfCleanupReportsFailure(false, true);
     }

@@ -2551,7 +2551,9 @@ public class CapgoUpdater {
             String error = failedData.getString(DownloadService.ERROR);
             logger.error("Download failed");
             logger.debug("Error: " + error + ", State: " + WorkInfo.State.FAILED);
-            String failedVersion = failedData.getString(DownloadService.VERSION);
+            // WorkManager can fail before the worker starts and return Data.EMPTY.
+            final String outputVersion = failedData.getString(DownloadService.VERSION);
+            final String failedVersion = outputVersion == null || outputVersion.isEmpty() ? observedVersion : outputVersion;
             final String failedDest = failedData.getString(DownloadService.FILEDEST);
             final boolean failedManifest = failedData.getBoolean(DownloadService.IS_MANIFEST, false);
             final boolean failedIncompleteDrain = failedData.getBoolean(DownloadService.INCOMPLETE_DRAIN, false);
@@ -2617,10 +2619,7 @@ public class CapgoUpdater {
                         logger.error("Unexpected error finalizing failed download: " + t.getMessage());
                         try {
                             try {
-                                CapgoUpdater.this.markDownloadErrorUnlessDeleted(
-                                    id,
-                                    failedVersion != null ? failedVersion : observedVersion
-                                );
+                                CapgoUpdater.this.markDownloadErrorUnlessDeleted(id, failedVersion);
                             } catch (Exception ignored) {
                                 // Best-effort error recording before settling waiters.
                             }
@@ -2643,13 +2642,7 @@ public class CapgoUpdater {
                                     unreportedDownloadFailures.add(id);
                                 }
                                 failedFuture.complete(
-                                    new BundleInfo(
-                                        id,
-                                        failedVersion != null ? failedVersion : observedVersion,
-                                        BundleStatus.ERROR,
-                                        new Date(System.currentTimeMillis()),
-                                        ""
-                                    )
+                                    new BundleInfo(id, failedVersion, BundleStatus.ERROR, new Date(System.currentTimeMillis()), "")
                                 );
                             }
                             if (completionReported.compareAndSet(false, true)) {
