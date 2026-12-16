@@ -18,6 +18,7 @@ def runner_function(name):
 FLOW_FIXTURE = r'''
 MAESTRO_TEST_RETRIES=2
 MAESTRO_TIMEOUT_SECONDS=10
+IOS_MAESTRO_ENV=(env)
 MAESTRO_WORKSPACE_CONFIG=fake-config
 SIMULATOR_ID=fake-device
 APP_ID=fake-app
@@ -75,7 +76,7 @@ class IOSFlowArtifactTests(unittest.TestCase):
 
     def run_flow(self, ending='pass', count=1):
         return self.run_shell(
-            FLOW_FIXTURE + runner_function('run_flow')
+            FLOW_FIXTURE + runner_function('await_ios_bootstrap_driver') + runner_function('run_flow')
             + '\nrun_flow legacy-true-first-release fake-flow\n' * count,
             ending,
         )
@@ -124,6 +125,91 @@ sleep() { :; }
 ''' + runner_function('start_fake_server') + '\nstart_fake_server\n')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.results / 'fake-capgo-server-ios.log').read_text(), 'server event\n')
+
+    def test_ios_maestro_path_keeps_empty_fields(self):
+        result = self.run_shell(runner_function('ios_maestro_path') + r'''
+IOS_MAESTRO_ANDROID_SDK_ROOT_VARS=(ANDROID_HOME ANDROID_SDK_ROOT ANDROID_SDK ANDROID)
+unset ANDROID_SDK_ROOT ANDROID_SDK_HOME ANDROID_SDK ANDROID
+echo "[$(ANDROID_HOME=/sdk PATH=:/usr/bin:/sdk/platform-tools::/bin ios_maestro_path)]"
+echo "[$(ANDROID_HOME=/sdk PATH=/usr/bin:/bin: ios_maestro_path)]"
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, '[:/usr/bin::/bin]\n[/usr/bin:/bin:]\n')
+
+    def test_ios_maestro_path_hides_android_sdk(self):
+        result = self.run_shell(runner_function('ios_maestro_path') + r'''
+IOS_MAESTRO_ANDROID_SDK_ROOT_VARS=(ANDROID_HOME ANDROID_SDK_ROOT ANDROID_SDK ANDROID)
+unset ANDROID_SDK_ROOT ANDROID_SDK_HOME ANDROID_SDK ANDROID
+filtered="$(ANDROID_HOME=/sdk PATH=/sdk/platform-tools:/usr/bin:/sdk:/sdk-extra/bin:/sdk/emulator:/opt/tools/platform-tools:/bin ios_maestro_path)"
+echo "$filtered"
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, '/usr/bin:/sdk-extra/bin:/bin\n')
+
+    def test_ios_maestro_path_hides_every_android_sdk_root_variable(self):
+        result = self.run_shell(runner_function('ios_maestro_path') + r'''
+IOS_MAESTRO_ANDROID_SDK_ROOT_VARS=(ANDROID_HOME ANDROID_SDK_ROOT ANDROID_SDK ANDROID)
+unset ANDROID_HOME ANDROID_SDK_ROOT ANDROID_SDK_HOME
+filtered="$(ANDROID_SDK_ROOT=/a ANDROID_SDK=/b ANDROID=/c PATH=/a/tools:/usr/bin:/b:/c/emulator:/bin ios_maestro_path)"
+echo "$filtered"
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, '/usr/bin:/bin\n')
+
+    def test_ios_maestro_path_keeps_maestro_under_android_sdk_home(self):
+        """ANDROID_SDK_HOME names the parent of .android, often $HOME, where Maestro installs."""
+        script = (pathlib.Path(__file__).parent / 'run-ios-live-update.sh').read_text()
+        arrays = ''.join(line + '\n' for line in script.splitlines() if line.startswith('IOS_MAESTRO_ANDROID_SDK_'))
+        self.assertEqual(arrays.count('\n'), 2)
+        result = self.run_shell(runner_function('ios_maestro_path') + arrays + r'''
+unset ANDROID_SDK_ROOT ANDROID_SDK ANDROID
+filtered="$(ANDROID_SDK_HOME=/home/me ANDROID_HOME=/home/me/Library/Android/sdk PATH=/home/me/.maestro/bin:/home/me/Library/Android/sdk/platform-tools:/usr/bin ios_maestro_path)"
+echo "$filtered"
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, '/home/me/.maestro/bin:/usr/bin\n')
+
+    def test_android_sdk_variables_are_unset_only_after_maestro_path_is_built(self):
+        # ios_maestro_path reads the SDK roots to drop their directories; unsetting them first keeps those
+        # directories (for example <sdk>/emulator) in Maestro's PATH.
+        lines = (pathlib.Path(__file__).parent / 'run-ios-live-update.sh').read_text().splitlines()
+        path_line = lines.index('IOS_MAESTRO_ENV+=("PATH=$IOS_MAESTRO_BIN_DIR:$(ios_maestro_path)")')
+        unset_lines = [i for i, line in enumerate(lines) if line.startswith('unset ANDROID_HOME')]
+        self.assertEqual(len(unset_lines), 1, unset_lines)
+        self.assertGreater(unset_lines[0], path_line)
+
+    def test_ios_maestro_env_unsets_android_sdk_home(self):
+        script = (pathlib.Path(__file__).parent / 'run-ios-live-update.sh').read_text()
+        self.assertIn('IOS_MAESTRO_ANDROID_SDK_VARS=(ANDROID_HOME ANDROID_SDK_ROOT ANDROID_SDK_HOME ANDROID_SDK ANDROID)', script)
+        self.assertIn('IOS_MAESTRO_ENV+=(-u "$ios_maestro_sdk_var")', script)
+
+    def test_maestro_xcrun_reports_no_physical_devices(self):
+        result = self.run_shell(runner_function('write_ios_maestro_xcrun') + f'''
+write_ios_maestro_xcrun "{self.root}"
+"{self.root}/xcrun" devicectl --json-output "{self.root}/devices.json" list devices
+cat "{self.root}/devices.json"
+grep -q 'exec /usr/bin/xcrun "$@"' "{self.root}/xcrun"
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, '{"result":{"devices":[]}}\n')
+
+    def test_maestro_xcrun_forwards_other_commands(self):
+        fake_bin = self.root / 'fake-usr-bin'
+        result = self.run_shell(runner_function('write_ios_maestro_xcrun') + f'''
+write_ios_maestro_xcrun "{self.root}"
+sed 's#/usr/bin/xcrun#{fake_bin}/xcrun#' "{self.root}/xcrun" > "{self.root}/xcrun-test"
+mkdir -p "{fake_bin}"
+printf '#!/bin/sh\necho "real xcrun $*"\n' > "{fake_bin}/xcrun"
+chmod +x "{fake_bin}/xcrun" "{self.root}/xcrun-test"
+"{self.root}/xcrun-test" simctl list -j
+"{self.root}/xcrun-test" devicectl device uninstall app --device x y
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, 'real xcrun simctl list -j\nreal xcrun devicectl device uninstall app --device x y\n')
+
+
+if __name__ == '__main__':
+    unittest.main()
 
 
 if __name__ == '__main__':
