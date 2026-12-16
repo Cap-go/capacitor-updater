@@ -12,6 +12,8 @@ import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import androidx.annotation.NonNull;
 import androidx.core.content.pm.PackageInfoCompat;
 import androidx.work.Constraints;
@@ -432,8 +434,12 @@ public class HeadlessUpdateWorker extends Worker {
      */
     static boolean applyIfNoUi(final CapgoUpdater updater, final BundleInfo bundle, final Logger logger) {
         if (CapacitorUpdaterPlugin.isInstanceLoaded()) {
-            CapacitorUpdaterPlugin plugin = CapacitorUpdaterPlugin.currentPlugin();
-            if (plugin != null) plugin.installNextIfInBackground();
+            // Headless completion can hold deleteLock. Builtin admission takes automaticInstallLock
+            // before deleteLock, so never enter plugin admission on this call stack.
+            new Handler(Looper.getMainLooper()).post(() -> {
+                CapacitorUpdaterPlugin plugin = CapacitorUpdaterPlugin.currentPlugin();
+                if (plugin != null) plugin.installNextIfInBackground();
+            });
             return false;
         }
         final String delays = updater.prefs.getString(DelayUpdateUtils.DELAY_CONDITION_PREFERENCES, "[]");
