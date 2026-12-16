@@ -281,8 +281,14 @@ public class DownloadWorkerManager {
     // A version can be another job's ID. Only the unique name establishes which tag is which.
     private static String activeBundleId(WorkManager manager, WorkInfo work, String version, long deadline) throws Exception {
         if (work.getState().isFinished() || !work.getTags().contains("capacitor_updater_download")) return null;
-        for (String id : work.getTags()) {
-            if (!id.matches("[A-Za-z0-9]{10}")) continue;
+        // Public callers supply their own IDs. Normally only the ID remains after
+        // removing known tags. WorkManager coalesces equal tags, so if the ID
+        // overlaps one of them, check the original set against the unique name.
+        Set<String> candidates = new HashSet<>(work.getTags());
+        candidates.remove(version);
+        candidates.remove("capacitor_updater_download");
+        candidates.remove(DownloadService.class.getName());
+        for (String id : candidates.isEmpty() ? work.getTags() : candidates) {
             long remaining = deadline - System.nanoTime();
             if (remaining <= 0) throw new TimeoutException("Timed out identifying download");
             List<WorkInfo> matches = manager

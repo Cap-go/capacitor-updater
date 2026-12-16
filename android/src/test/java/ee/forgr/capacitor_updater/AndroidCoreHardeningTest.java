@@ -1948,6 +1948,50 @@ public class AndroidCoreHardeningTest {
 
     @Test
     @SuppressWarnings("unchecked")
+    public void versionLookupAndCancellationAcceptCallerSuppliedIds() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        String version = "1.2.3";
+        try (org.mockito.MockedStatic<WorkManager> managers = org.mockito.Mockito.mockStatic(WorkManager.class)) {
+            for (String id : List.of(
+                "release-42",
+                "release_candidate",
+                version,
+                "capacitor_updater_download",
+                DownloadService.class.getName()
+            )) {
+                WorkManager manager = mock(WorkManager.class);
+                managers.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
+                WorkInfo work = mock(WorkInfo.class);
+                UUID uuid = UUID.randomUUID();
+                when(work.getId()).thenReturn(uuid);
+                when(work.getState()).thenReturn(WorkInfo.State.ENQUEUED);
+                when(work.getTags()).thenReturn(
+                    new java.util.HashSet<>(List.of("capacitor_updater_download", DownloadService.class.getName(), version, id))
+                );
+                ListenableFuture<List<WorkInfo>> query = mock(ListenableFuture.class);
+                when(query.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of(work));
+                when(manager.getWorkInfosByTag(version)).thenReturn(query);
+                ListenableFuture<List<WorkInfo>> unrelated = mock(ListenableFuture.class);
+                when(unrelated.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of());
+                when(manager.getWorkInfosForUniqueWork(anyString())).thenReturn(unrelated);
+                when(manager.getWorkInfosForUniqueWork("bundle_" + id + "_" + version)).thenReturn(query);
+                androidx.work.Operation cancellation = mock(androidx.work.Operation.class);
+                when(cancellation.getResult()).thenReturn(mock(ListenableFuture.class));
+                when(manager.cancelWorkById(uuid)).thenReturn(cancellation);
+
+                assertEquals(
+                    id,
+                    DownloadWorkerManager.ActiveDownloadState.ACTIVE,
+                    DownloadWorkerManager.getVersionDownloadState(context, version)
+                );
+                assertTrue(DownloadWorkerManager.cancelVersionDownloadAndAwait(context, version));
+                verify(manager).cancelWorkById(uuid);
+            }
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
     public void recoveryCancelsOnlySnapshotWorkAndDefersForLiveOwners() throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         String version = "2.0.0";
