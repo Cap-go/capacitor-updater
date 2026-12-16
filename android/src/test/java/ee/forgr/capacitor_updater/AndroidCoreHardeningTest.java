@@ -1751,6 +1751,99 @@ public class AndroidCoreHardeningTest {
         }
     }
 
+    private void enqueuePublicManifest(Context context, String id) {
+        DownloadWorkerManager.enqueueDownload(
+            context,
+            "https://example.com/update",
+            id,
+            temporary.getRoot().getPath(),
+            "dest",
+            "1.2.3",
+            "",
+            "",
+            "",
+            true,
+            false,
+            "app",
+            "8",
+            true,
+            "store",
+            "",
+            "device",
+            "build",
+            "code",
+            "os",
+            "custom",
+            "channel"
+        );
+    }
+
+    @Test
+    public void failedEnqueuePreservesSharedAndPreexistingSnapshots() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        DataManager data = DataManager.getInstance();
+        String id = "shared.42";
+        UUID accepted = UUID.randomUUID();
+        UUID failed = UUID.randomUUID();
+        try {
+            data.setManifest(id, new JSONArray().put("original"));
+            byte[] bytes = data.captureManifest(id);
+            String digest = data.persistManifest(context, id, failed, bytes);
+            data.persistManifest(context, id, accepted, bytes);
+            data.rollbackEnqueue(id, failed);
+            assertNull(data.queuedManifest(id, digest, failed));
+            assertNotNull(data.queuedManifest(id, digest, accepted));
+            assertNotNull(data.loadManifest(context, id, digest));
+
+            data.clearAllManifests();
+            data.persistManifest(context, id, failed, bytes);
+            data.rollbackEnqueue(id, failed);
+            assertNotNull(data.loadManifest(context, id, digest));
+        } finally {
+            data.clearManifest(context, id);
+        }
+    }
+
+    @Test
+    public void failedManifestEnqueuesReleaseTheirPayloadsBeforeRetry() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        String id = "failed.42";
+        DataManager data = DataManager.getInstance();
+        WorkManager manager = mock(WorkManager.class);
+        androidx.work.WorkContinuation continuation = mock(androidx.work.WorkContinuation.class);
+        org.mockito.ArgumentCaptor<androidx.work.OneTimeWorkRequest> request = org.mockito.ArgumentCaptor.forClass(
+            androidx.work.OneTimeWorkRequest.class
+        );
+        try (org.mockito.MockedStatic<WorkManager> work = org.mockito.Mockito.mockStatic(WorkManager.class)) {
+            work.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
+            ListenableFuture<List<WorkInfo>> query = mock(ListenableFuture.class);
+            when(manager.getWorkInfosForUniqueWork(anyString())).thenReturn(query);
+            when(query.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of());
+            when(manager.beginUniqueWork(anyString(), any(), request.capture())).thenReturn(continuation);
+            androidx.work.Operation operation = mock(androidx.work.Operation.class);
+            when(continuation.enqueue()).thenReturn(operation);
+            for (int i = 0; i < 4; i++) {
+                ListenableFuture<androidx.work.Operation.State.SUCCESS> result = mock(ListenableFuture.class);
+                when(operation.getResult()).thenReturn(result);
+                if (i < 3) when(result.get()).thenThrow(new java.util.concurrent.ExecutionException(new IOException("enqueue failed")));
+                org.mockito.Mockito.doAnswer((inv) -> {
+                    inv.<Runnable>getArgument(0).run();
+                    return null;
+                })
+                    .when(result)
+                    .addListener(any(), any());
+                data.setManifest(id, new JSONArray().put("url-" + i / 2));
+                enqueuePublicManifest(context, id);
+                assertEquals(i + 1, request.getAllValues().size());
+                String digest = request.getValue().getWorkSpec().input.getString(DataManager.MANIFEST_DIGEST);
+                assertEquals(i == 3, data.queuedManifest(id, digest, request.getValue().getId()) != null);
+                assertEquals(i == 3, DataManager.hasSnapshot(context, id));
+            }
+        } finally {
+            data.clearManifest(context, id);
+        }
+    }
+
     @Test
     public void legacyEnqueueDownloadQueuesNonPreviewManifest() throws Exception {
         Context context = RuntimeEnvironment.getApplication();
@@ -1773,31 +1866,16 @@ public class AndroidCoreHardeningTest {
             ListenableFuture<androidx.work.Operation.State.SUCCESS> committed = mock(ListenableFuture.class);
             when(operation.getResult()).thenReturn(committed);
             when(continuation.enqueue()).thenReturn(operation);
-            Runnable enqueue = () ->
-                DownloadWorkerManager.enqueueDownload(
-                    context,
-                    "https://example.com/update",
-                    id,
-                    temporary.getRoot().getPath(),
-                    "dest",
-                    "1.2.3",
-                    "",
-                    "",
-                    "",
-                    true,
-                    false,
-                    "app",
-                    "8",
-                    true,
-                    "store",
-                    "",
-                    "device",
-                    "build",
-                    "code",
-                    "os",
-                    "custom",
-                    "channel"
-                );
+            Runnable enqueue = () -> enqueuePublicManifest(context, id);
+            DataManager data = DataManager.getInstance();
+            JSONArray original = data.getManifest(id);
+            org.mockito.Mockito.doAnswer((invocation) -> {
+                data.setManifest(id, new JSONArray().put("concurrent retry"));
+                enqueue.run();
+                return List.of();
+            })
+                .when(query)
+                .get(any(Long.class), any(TimeUnit.class));
             enqueue.run();
             verify(continuation).enqueue();
             Data input = request.getValue().getWorkSpec().input;
@@ -1805,8 +1883,6 @@ public class AndroidCoreHardeningTest {
             assertFalse(input.getBoolean(DownloadService.QUEUED_PREVIEW, true));
             assertEquals(id, input.getString(DownloadService.ID));
             assertEquals("channel", input.getString(DownloadService.DEFAULT_CHANNEL));
-            DataManager data = DataManager.getInstance();
-            JSONArray original = data.getManifest(id);
             String digest = input.getString(DataManager.MANIFEST_DIGEST);
             assertNotNull(digest);
             assertEquals(original.toString(), data.loadManifest(context, id, digest).toString());
@@ -1816,7 +1892,7 @@ public class AndroidCoreHardeningTest {
             enqueue.run();
             File group = new File(context.getNoBackupFilesDir(), "capgo_manifests/" + id + ".d");
             assertEquals(1, group.list().length);
-            when(query.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of(retained));
+            org.mockito.Mockito.doReturn(List.of(retained)).when(query).get(any(Long.class), any(TimeUnit.class));
             org.mockito.ArgumentCaptor<Runnable> listener = org.mockito.ArgumentCaptor.forClass(Runnable.class);
             verify(committed).addListener(listener.capture(), any());
             listener.getValue().run();

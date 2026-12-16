@@ -197,6 +197,9 @@ public class DownloadWorkerManager {
         String defaultChannel,
         boolean previewDownload
     ) {
+        // Freeze the caller's payload before any queue lookup can block.
+        DataManager data = DataManager.getInstance();
+        byte[] manifest = isManifest ? data.captureManifest(id) : null;
         initializeIfNeeded(context.getApplicationContext());
 
         WorkManager manager = WorkManager.getInstance(context);
@@ -295,23 +298,31 @@ public class DownloadWorkerManager {
         // WorkManager commits enqueue asynchronously. Reserve the name through commit
         // so concurrent retries cannot both see an empty queue and save their payloads.
         if (!pendingManifestEnqueues.add(uniqueWorkName)) return;
+        UUID requestId = UUID.randomUUID();
         boolean submitted = false;
         try {
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WORK_QUERY_TIMEOUT_SECONDS);
             for (WorkInfo work : queryName(manager, uniqueWorkName, deadline)) {
                 if (!work.getState().isFinished()) return;
             }
-            UUID requestId = UUID.randomUUID();
-            String digest = DataManager.getInstance().persistManifest(context, id, requestId);
+            String digest = data.persistManifest(context, id, requestId, manifest);
             OneTimeWorkRequest request = workRequestBuilder
                 .setId(requestId)
                 .setInputData(inputs.putString(DataManager.MANIFEST_DIGEST, digest).build())
                 .build();
-            manager
-                .beginUniqueWork(uniqueWorkName, ExistingWorkPolicy.KEEP, request)
-                .enqueue()
-                .getResult()
-                .addListener(() -> pendingManifestEnqueues.remove(uniqueWorkName), Runnable::run);
+            var result = manager.beginUniqueWork(uniqueWorkName, ExistingWorkPolicy.KEEP, request).enqueue().getResult();
+            result.addListener(() -> {
+                try {
+                    // A completion listener only runs once the future is done.
+                    result.get();
+                } catch (java.util.concurrent.ExecutionException | java.util.concurrent.CancellationException failure) {
+                    data.rollbackEnqueue(id, requestId);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                } finally {
+                    pendingManifestEnqueues.remove(uniqueWorkName);
+                }
+            }, Runnable::run);
             submitted = true;
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
@@ -321,7 +332,10 @@ public class DownloadWorkerManager {
         } catch (Exception error) {
             throw new IllegalStateException("Cannot confirm queued manifest ownership", error);
         } finally {
-            if (!submitted) pendingManifestEnqueues.remove(uniqueWorkName);
+            if (!submitted) {
+                data.rollbackEnqueue(id, requestId);
+                pendingManifestEnqueues.remove(uniqueWorkName);
+            }
         }
     }
 

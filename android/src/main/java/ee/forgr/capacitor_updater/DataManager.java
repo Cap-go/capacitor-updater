@@ -19,7 +19,9 @@ public class DataManager {
 
     // KEEP may discard a later request after its payload was saved. Only the original
     // WorkRequest can use the live observer, even when a retry has identical bytes.
-    private final Map<String, Map<UUID, byte[]>> queued = new HashMap<>();
+    private record QueuedManifest(String digest, byte[] bytes, File createdFile) {}
+
+    private final Map<String, Map<UUID, QueuedManifest>> queued = new HashMap<>();
 
     private DataManager() {}
 
@@ -100,21 +102,27 @@ public class DataManager {
         return false;
     }
 
-    String persistManifest(Context context, String id) {
-        return persistManifest(context, id, null);
-    }
-
-    synchronized String persistManifest(Context context, String id, UUID requestId) {
+    synchronized byte[] captureManifest(String id) {
         JSONArray manifest = getManifest(id);
         if (manifest == null) throw new IllegalStateException("Manifest is null");
+        return manifest.toString().getBytes(StandardCharsets.UTF_8);
+    }
+
+    String persistManifest(Context context, String id) {
+        return persistManifest(context, id, null, captureManifest(id));
+    }
+
+    synchronized String persistManifest(Context context, String id, UUID requestId, byte[] bytes) {
         File directory = snapshotDirectory(context);
         if (directory == null) throw new IllegalStateException("Manifest storage unavailable");
         try {
             File group = snapshotGroup(directory, id);
             Files.createDirectories(group.toPath());
-            byte[] bytes = manifest.toString().getBytes(StandardCharsets.UTF_8);
             String digest = CryptoCipher.calcChecksumOrThrow(new ByteArrayInputStream(bytes));
             File file = new File(group, digest);
+            // A file already on disk may belong to a worker from another process.
+            // Only roll back a file created here, after the last live reference fails.
+            File createdFile = file.exists() ? null : file;
             File temp = new File(group, digest + ".tmp");
             try {
                 Files.write(temp.toPath(), bytes);
@@ -122,7 +130,17 @@ public class DataManager {
             } finally {
                 Files.deleteIfExists(temp.toPath());
             }
-            if (requestId != null) queued.computeIfAbsent(id, (key) -> new HashMap<>()).put(requestId, bytes);
+            if (requestId != null) {
+                Map<UUID, QueuedManifest> requests = queued.computeIfAbsent(id, (key) -> new HashMap<>());
+                QueuedManifest payload = new QueuedManifest(digest, bytes, createdFile);
+                for (QueuedManifest other : requests.values()) {
+                    if (other.digest().equals(digest)) {
+                        payload = other;
+                        break;
+                    }
+                }
+                requests.put(requestId, payload);
+            }
             return digest;
         } catch (IOException e) {
             throw new IllegalStateException("Cannot save download manifest", e);
@@ -131,9 +149,20 @@ public class DataManager {
 
     synchronized JSONArray queuedManifest(String id, String digest, UUID requestId) throws IOException {
         if (digest == null) return getManifest(id);
-        Map<UUID, byte[]> payloads = queued.get(id);
-        byte[] bytes = payloads == null ? null : payloads.get(requestId);
-        return bytes == null ? null : parseManifest(bytes);
+        Map<UUID, QueuedManifest> requests = queued.get(id);
+        QueuedManifest payload = requests == null ? null : requests.get(requestId);
+        return payload == null || !payload.digest().equals(digest) ? null : parseManifest(payload.bytes());
+    }
+
+    synchronized void rollbackEnqueue(String id, UUID requestId) {
+        Map<UUID, QueuedManifest> requests = queued.get(id);
+        if (requests == null) return;
+        QueuedManifest failed = requests.remove(requestId);
+        if (requests.isEmpty()) queued.remove(id);
+        if (failed == null || failed.createdFile() == null || requests.containsValue(failed)) return;
+        removeSnapshot(failed.createdFile());
+        // A nonempty directory still belongs to another request.
+        failed.createdFile().getParentFile().delete();
     }
 
     synchronized JSONArray loadManifest(Context context, String id, String expectedDigest) throws IOException {
