@@ -1084,7 +1084,18 @@ public class CapgoUpdater {
                     if (version.equals(prefs.getString(key, null))) acknowledged.remove(key);
                 }
             }
-            acknowledged.commit();
+            // SharedPreferences can update memory before commit reports a disk
+            // failure. Restore the dispatch gate before a flush can see that gap.
+            synchronized (statsQueue) {
+                if (!acknowledged.commit()) {
+                    SharedPreferences.Editor restore = prefs.edit();
+                    reports.forEach((id, version) -> {
+                        String key = RECOVERED_FAILURE_PREFIX + id;
+                        if (!prefs.contains(key)) restore.putString(key, version);
+                    });
+                    restore.apply();
+                }
+            }
         }
     }
 
@@ -6403,6 +6414,16 @@ public class CapgoUpdater {
         }
     }
 
+    void shutdownHeadless(boolean pluginRegistered) {
+        // A plugin can unregister before it finishes draining its stats file.
+        boolean handOver;
+        synchronized (statsOwnerLock) {
+            handOver = pluginRegistered || (statsOwner != null && statsOwner != this);
+        }
+        if (handOver) handOverPendingStats();
+        shutdown(!handOver);
+    }
+
     public void releaseStatsOwnership() {
         synchronized (statsOwnerLock) {
             if (statsOwner == this) {
@@ -6767,8 +6788,20 @@ public class CapgoUpdater {
                 statsFlushInFlight.set(false);
                 return;
             }
-            eventsToSend = new ArrayList<>(statsQueue);
-            statsQueue.clear();
+            // The report remains authoritative until the queue is durable and
+            // acknowledged. A failed write must never expose it to the sender.
+            eventsToSend = new ArrayList<>();
+            for (QueuedStatsEvent item : statsQueue) {
+                String id = recoveredFailureId(item.event);
+                if (id != null && prefs != null && prefs.contains(RECOVERED_FAILURE_PREFIX + id)) continue;
+                eventsToSend.add(item);
+            }
+            if (eventsToSend.isEmpty()) {
+                statsFlushInFlight.set(false);
+                return;
+            }
+            if (eventsToSend.size() == statsQueue.size()) statsQueue.clear();
+            else statsQueue.removeAll(eventsToSend);
             statsInFlight.clear();
             statsInFlight.addAll(eventsToSend);
         }

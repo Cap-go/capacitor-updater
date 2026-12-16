@@ -31,15 +31,25 @@ public class DownloadWorkerManager {
     private static final class PendingEnqueue {
 
         Runnable retry;
+        PendingEnqueue successor;
+        boolean deferred;
+        boolean submitted;
+
+        boolean cancelPendingRetry() {
+            retry = null;
+            successor = null;
+            // A first call still preparing its payload has not returned to its
+            // caller yet. Only parked calls and submitted work precede cancellation.
+            return deferred || submitted;
+        }
     }
 
-    private static void settleEnqueue(String name, boolean accepted) {
+    private static void settleEnqueue(String name, PendingEnqueue pending, boolean accepted) {
         Runnable retry;
         synchronized (pendingEnqueues) {
-            PendingEnqueue pending = pendingEnqueues.remove(name);
-            if (accepted || pending == null || pending.retry == null) return;
+            if (!pendingEnqueues.remove(name, pending) || accepted || pending.retry == null) return;
             retry = pending.retry;
-            pendingEnqueues.put(name, new PendingEnqueue());
+            pendingEnqueues.put(name, pending.successor);
         }
         // Never block WorkManager's completion thread on another WorkManager query.
         cancelExecutor.execute(retry);
@@ -422,15 +432,30 @@ public class DownloadWorkerManager {
 
         // KEEP is shared by ZIP and manifest downloads. Reserve the name through
         // commit so neither can insert a different UUID during the other's lookup.
+        PendingEnqueue reservation = new PendingEnqueue();
         Runnable submit = () ->
-            submitReserved(context, manager, uniqueWorkName, id, version, manifest, staged, inputs, workRequestBuilder, enqueueFailed);
+            submitReserved(
+                context,
+                manager,
+                reservation,
+                uniqueWorkName,
+                id,
+                version,
+                manifest,
+                staged,
+                inputs,
+                workRequestBuilder,
+                enqueueFailed
+            );
         boolean duplicate;
         synchronized (pendingEnqueues) {
             PendingEnqueue current = pendingEnqueues.get(uniqueWorkName);
             duplicate = current != null;
             if (!duplicate) {
-                pendingEnqueues.put(uniqueWorkName, new PendingEnqueue());
+                pendingEnqueues.put(uniqueWorkName, reservation);
             } else if (current.retry == null) {
+                reservation.deferred = true;
+                current.successor = reservation;
                 current.retry = () -> {
                     try {
                         submit.run();
@@ -451,6 +476,7 @@ public class DownloadWorkerManager {
     private static void submitReserved(
         Context context,
         WorkManager manager,
+        PendingEnqueue reservation,
         String uniqueWorkName,
         String id,
         String version,
@@ -471,7 +497,7 @@ public class DownloadWorkerManager {
                     if (!work.getState().isFinished()) {
                         data.discardStagedManifest(id, staged);
                         submitted = true;
-                        settleEnqueue(uniqueWorkName, true);
+                        settleEnqueue(uniqueWorkName, reservation, true);
                         return;
                     }
                 }
@@ -484,6 +510,12 @@ public class DownloadWorkerManager {
             // A cancellation snapshot must see either an unsubmitted request or one
             // already handed to WorkManager. Never wait for the operation under this lock.
             synchronized (data) {
+                // Cancellation and submission share this lock. A retry already
+                // dispatched to the executor must still own this exact reservation.
+                synchronized (pendingEnqueues) {
+                    if (pendingEnqueues.get(uniqueWorkName) != reservation) return;
+                    reservation.submitted = true;
+                }
                 submission = continuation.enqueue();
                 if (isManifest) data.markSubmitted(id, requestId);
             }
@@ -494,13 +526,13 @@ public class DownloadWorkerManager {
                     result.get();
                 } catch (java.util.concurrent.ExecutionException | java.util.concurrent.CancellationException failure) {
                     if (isManifest) data.rollbackEnqueue(id, requestId);
-                    settleEnqueue(uniqueWorkName, false);
+                    settleEnqueue(uniqueWorkName, reservation, false);
                     enqueueFailed.run();
                     return;
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
                 }
-                settleEnqueue(uniqueWorkName, true);
+                settleEnqueue(uniqueWorkName, reservation, true);
             }, Runnable::run);
             submitted = true;
         } catch (InterruptedException interrupted) {
@@ -513,7 +545,7 @@ public class DownloadWorkerManager {
         } finally {
             if (!submitted) {
                 if (isManifest) data.rollbackEnqueue(id, requestId);
-                settleEnqueue(uniqueWorkName, false);
+                settleEnqueue(uniqueWorkName, reservation, false);
             }
         }
     }
@@ -812,7 +844,12 @@ public class DownloadWorkerManager {
         // Share the enqueue submission lock, never the asynchronous wait.
         synchronized (data) {
             Runnable cleanup = data.cancellationCleanup(id, version, null);
-            return new Cancellation(manager.cancelUniqueWork(uniqueDownloadName(id, version)), cleanup);
+            String name = uniqueDownloadName(id, version);
+            synchronized (pendingEnqueues) {
+                PendingEnqueue pending = pendingEnqueues.get(name);
+                if (pending != null && pending.cancelPendingRetry()) pendingEnqueues.remove(name);
+            }
+            return new Cancellation(manager.cancelUniqueWork(name), cleanup);
         }
     }
 
@@ -866,6 +903,9 @@ public class DownloadWorkerManager {
         DataManager data = DataManager.getInstance();
         Cancellation cancellation;
         synchronized (data) {
+            synchronized (pendingEnqueues) {
+                pendingEnqueues.values().removeIf(PendingEnqueue::cancelPendingRetry);
+            }
             Runnable cleanup = data.allSubmittedCleanup();
             cancellation = new Cancellation(workManager.cancelAllWorkByTag("capacitor_updater_download"), cleanup);
         }

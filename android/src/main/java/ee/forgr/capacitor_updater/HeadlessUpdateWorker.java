@@ -401,12 +401,7 @@ public class HeadlessUpdateWorker extends Worker {
             // Once the plugin instance is up it owns the stats file: hand it our unsent events
             // instead of overwriting its newer file.
             synchronized (CapacitorUpdaterPlugin.INSTANCE_LOADED_LOCK) {
-                if (CapacitorUpdaterPlugin.instanceLoaded) {
-                    updater.handOverPendingStats();
-                    updater.shutdown(false);
-                } else {
-                    updater.shutdown(true);
-                }
+                updater.shutdownHeadless(CapacitorUpdaterPlugin.instanceLoaded);
             }
         }
     }

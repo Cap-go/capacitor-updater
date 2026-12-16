@@ -15279,8 +15279,8 @@ public class CapacitorUpdaterUnitTest {
             final CapgoUpdater headless = headlessWithPendingStat("set_next");
             assertEquals(1, headless.pendingStatsCount());
 
-            headless.handOverPendingStats();
-            headless.shutdown(false);
+            // Registration was cleared, but the plugin still owns the file.
+            headless.shutdownHeadless(false);
 
             assertEquals(0, headless.pendingStatsCount());
             assertEquals(1, live.pendingStatsCount());

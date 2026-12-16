@@ -1945,6 +1945,16 @@ public class AndroidCoreHardeningTest {
 
     @Test
     public void rejectedEnqueueSubmitsFrozenDuplicate() throws Exception {
+        assertParkedSubmission(false, false);
+    }
+
+    @Test
+    public void cancellationInvalidatesDispatchedDuplicateBeforeSubmission() throws Exception {
+        assertParkedSubmission(true, false);
+        assertParkedSubmission(true, true);
+    }
+
+    private void assertParkedSubmission(boolean cancel, boolean all) throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         String id = "fallbk.42";
         DataManager.getInstance().setManifest(id, new JSONArray("[{\"file_name\":\"index.html\"}]"));
@@ -1985,6 +1995,27 @@ public class AndroidCoreHardeningTest {
                 .when(accepted)
                 .addListener(any(), any());
             when(operation.getResult()).thenReturn(accepted);
+            if (cancel) {
+                Field field = DownloadWorkerManager.class.getDeclaredField("cancelExecutor");
+                field.setAccessible(true);
+                var executor = (java.util.concurrent.ExecutorService) field.get(null);
+                var release = new java.util.concurrent.CountDownLatch(1);
+                executor.submit(() -> release.await(5, TimeUnit.SECONDS));
+                try {
+                    callback.getValue().run();
+                    when(manager.cancelUniqueWork("bundle_fallbk.42_1.2.3")).thenReturn(operation);
+                    when(manager.cancelAllWorkByTag("capacitor_updater_download")).thenReturn(operation);
+                    if (all) DownloadWorkerManager.cancelAllDownloads(context);
+                    else DownloadWorkerManager.cancelBundleDownload(context, id, "1.2.3");
+                    assertEquals(0, done.getCount());
+                } finally {
+                    release.countDown();
+                }
+                executor.submit(() -> {}).get(3, TimeUnit.SECONDS);
+                verify(continuation).enqueue();
+                assertFalse(DataManager.hasSnapshot(context, id));
+                return;
+            }
             callback.getValue().run();
             assertTrue(done.await(3, TimeUnit.SECONDS));
             verify(continuation, times(2)).enqueue();
@@ -3232,6 +3263,29 @@ public class AndroidCoreHardeningTest {
             worker.noBackupDir = invalid;
             worker.reconcileInterruptedDownloadsOnLaunch();
             assertTrue(worker.prefs.contains(key));
+            OkHttpClient original = DownloadService.sharedClient;
+            OkHttpClient sender = mock(OkHttpClient.class);
+            try {
+                DownloadService.sharedClient = sender;
+                worker.flushStatsQueueForTests();
+                worker.noBackupDir = context.getNoBackupFilesDir();
+                SharedPreferences real = worker.prefs;
+                worker.prefs = mock(SharedPreferences.class, org.mockito.AdditionalAnswers.delegatesTo(real));
+                SharedPreferences.Editor rejected = mock(SharedPreferences.Editor.class, org.mockito.Mockito.RETURNS_SELF);
+                when(rejected.commit()).thenAnswer((inv) -> {
+                    real.edit().remove(key).commit();
+                    return false;
+                });
+                org.mockito.Mockito.doReturn(rejected, real.edit()).when(worker.prefs).edit();
+                worker.reconcileInterruptedDownloadsOnLaunch();
+                worker.prefs = real;
+                assertTrue(real.contains(key));
+                worker.flushStatsQueueForTests();
+                org.mockito.Mockito.verifyNoInteractions(sender);
+                assertEquals(List.of("download_fail"), worker.pendingStatsActionsForTests());
+            } finally {
+                DownloadService.sharedClient = original;
+            }
             worker.noBackupDir = context.getNoBackupFilesDir();
             worker.reconcileInterruptedDownloadsOnLaunch();
             assertFalse(worker.prefs.contains(key));

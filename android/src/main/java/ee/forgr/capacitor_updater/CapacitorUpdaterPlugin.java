@@ -11996,17 +11996,17 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
         if (this.implementation != null) {
             try {
-                this.implementation.releaseStatsOwnership();
-            } catch (Exception e) {
-                if (logger != null) {
-                    logger.error("Failed to release stats ownership: " + e.getMessage());
-                }
-            }
-            try {
                 this.implementation.shutdown();
             } catch (Exception e) {
                 if (logger != null) {
                     logger.error("Failed to shutdown implementation: " + e.getMessage());
+                }
+            }
+            try {
+                this.implementation.releaseStatsOwnership();
+            } catch (Exception e) {
+                if (logger != null) {
+                    logger.error("Failed to release stats ownership: " + e.getMessage());
                 }
             }
             this.implementation.activity = null;
