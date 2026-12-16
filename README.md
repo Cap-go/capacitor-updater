@@ -11,7 +11,7 @@ This plugin is the live update layer of [Capgo](https://capgo.app/), the AI-read
 <div align="center">
   <p><b>Capgo</b>: the AI-ready platform to build, ship, and maintain Capacitor apps. Ship live updates to your users instantly, without waiting for app store review.</p>
   <h2><a href="https://capgo.app/register/?ref=plugin_updater_v7">➡️ Get started for free</a></h2>
-  <p>14-day free trial. No credit card required</p>
+  <p>14-day free trial</p>
   <p><a href="https://capgo.app/consulting/?ref=plugin_updater_v7">Missing a feature? We'll build the plugin for you 💪</a></p>
 </div>
 
