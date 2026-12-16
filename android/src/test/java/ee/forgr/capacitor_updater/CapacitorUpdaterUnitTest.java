@@ -4746,6 +4746,7 @@ public class CapacitorUpdaterUnitTest {
             plugin.setLoggerForTesting(mock(Logger.class));
             setPrivateField(plugin, "appReadyTimeout", 50);
             setPrivateField(plugin, "autoSplashscreen", false);
+            invokePrivateVoidMethod(plugin, "armPendingNotifyAppReadyWait");
 
             final PluginCall ready = mock(PluginCall.class);
             when(ready.getData()).thenReturn(new JSObject());
@@ -4786,7 +4787,9 @@ public class CapacitorUpdaterUnitTest {
 
             setPrivateField(plugin, "liveReadyPage", readyPage.newInstance("versions/preview-id", 1, true));
             setNewestNavigatedReload(plugin, 2L);
-            ((java.util.concurrent.atomic.AtomicBoolean) getPrivateField(plugin, "lastReloadSuperseded")).set(true);
+            @SuppressWarnings("unchecked")
+            final ThreadLocal<Boolean> reloadSuperseded = (ThreadLocal<Boolean>) getPrivateField(plugin, "lastReloadSuperseded");
+            reloadSuperseded.set(true);
 
             final java.util.concurrent.atomic.AtomicLong selections = (java.util.concurrent.atomic.AtomicLong) getPrivateField(
                 plugin,
@@ -6961,9 +6964,9 @@ public class CapacitorUpdaterUnitTest {
 
     @Test
     public void testLateBarrierFallbackPostsOnceWhenTheBudgetEndsBeforeTheCap() throws Exception {
-        // The earlier load ends as soon as the worker waits behind it: the budget after it ends well
-        // before the cap.
-        assertLateBarrierFallbackPosts(0, 1);
+        // The earlier load ends as soon as the worker waits behind it: without a plugin-thread barrier,
+        // the reload still must not post navigation.
+        assertLateBarrierFallbackPosts(0, 0);
     }
 
     /**
@@ -6971,8 +6974,8 @@ public class CapacitorUpdaterUnitTest {
      * way when the worker starts waiting, and the test checks the worker waits behind it (parked in
      * awaitReloadDispatch while that load is on its way). The load then ends {@code endAfterParkedMs}
      * after that checkpoint; the wait started before it. The plugin thread never runs the barrier. The
-     * fallback posts the dispatch only when the budget after the earlier load ends before the cap; that
-     * post is never run, so the reload fails either way.
+     * The reload never posts without an active plugin-thread barrier; that post is never run, so the reload
+     * fails either way.
      */
     private void assertLateBarrierFallbackPosts(final long endAfterParkedMs, final int expectedPosts) throws Exception {
         try (MockedStatic<Looper> loopers = mockStatic(Looper.class)) {
@@ -7234,10 +7237,12 @@ public class CapacitorUpdaterUnitTest {
                 thread.setDaemon(true);
                 return thread;
             };
-            // One plugin thread: the older reload's barrier parks it, so the newer barrier never runs.
+            // One plugin thread runs each queued barrier in order.
             final Thread pluginThread = new Thread(() -> {
                 try {
-                    pluginQueue.take().run();
+                    for (int i = 0; i < 2; i++) {
+                        pluginQueue.take().run();
+                    }
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                 }
@@ -7269,14 +7274,14 @@ public class CapacitorUpdaterUnitTest {
                     Thread.onSpinWait();
                 }
                 assertEquals("the older worker waits on its dispatch", Thread.State.TIMED_WAITING, older.getState());
-                // The newer reload's barrier is stuck behind the older one: its dispatch is posted by
-                // the late-barrier fallback after its (short) budget, once the earlier page started.
+                // The newer reload's barrier waits behind the older one on the plugin thread, then posts
+                // its dispatch once the older barrier released.
                 plugin.reloadDispatchTimeoutMs = 1_000;
                 newer.start();
                 assertTrue(gate.pageStarted());
                 gate.cleanupDone((event) -> {});
-                final Runnable newerDispatch = mainQueue.poll(5, TimeUnit.SECONDS);
-                assertNotNull("the fallback posted the newer dispatch", newerDispatch);
+                final Runnable newerDispatch = mainQueue.poll(10, TimeUnit.SECONDS);
+                assertNotNull("the newer barrier posted its dispatch", newerDispatch);
                 // The newer dispatch takes the free place first and loads (or fails before loadUrl).
                 if (!newerNavigates) {
                     // The dispatch task records the hosting failure for the newer worker.
@@ -7631,33 +7636,45 @@ public class CapacitorUpdaterUnitTest {
                 }
             });
             worker.setDaemon(true);
+            @SuppressWarnings("unchecked")
+            final PageTransitionEventGate<Object> gate = (PageTransitionEventGate<Object>) getPrivateField(
+                plugin,
+                "pageTransitionEvents"
+            );
+            final Thread pluginThread = new Thread(() -> {
+                try {
+                    pluginQueue.take().run();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            pluginThread.setDaemon(true);
             worker.start();
             try {
                 final Runnable barrier = pluginQueue.poll(5, TimeUnit.SECONDS);
                 assertNotNull("the reload queued its plugin thread barrier", barrier);
                 assertNull("the reload must not navigate before the barrier is active", mainQueue.poll(100, TimeUnit.MILLISECONDS));
-                barrier.run();
+                pluginThread.start();
                 final Runnable dispatch = mainQueue.poll(5, TimeUnit.SECONDS);
                 assertNotNull("the barrier posted the dispatch", dispatch);
                 // This thread stands in for the main thread.
                 loopers.when(Looper::myLooper).thenReturn(main);
                 dispatch.run();
+                assertTrue(gate.pageStarted());
                 worker.join(5_000);
+                pluginThread.join(5_000);
                 assertFalse(worker.isAlive());
                 assertEquals(Boolean.TRUE, reloaded.get());
                 verify(webView).loadUrl(anyString());
                 verify(logger, atLeastOnce()).warn("Plugin thread busy, waiting for the barrier before dispatching the reload");
-                @SuppressWarnings("unchecked")
-                final PageTransitionEventGate<Object> gate = (PageTransitionEventGate<Object>) getPrivateField(
-                    plugin,
-                    "pageTransitionEvents"
-                );
                 assertTrue("the events are held until its page starts", gate.isHolding());
                 assertTrue("its navigation is tracked until its page starts", gate.isLoadOnItsWay());
-                assertTrue(gate.pageStarted());
             } finally {
+                gate.pageStarted();
                 worker.interrupt();
                 worker.join(2000);
+                pluginThread.interrupt();
+                pluginThread.join(2000);
             }
         }
     }
