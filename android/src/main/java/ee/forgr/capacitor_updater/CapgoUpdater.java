@@ -3064,6 +3064,16 @@ public class CapgoUpdater {
         );
     }
 
+    java.util.UUID recoveryRequestId;
+
+    private void cleanupRecoveredManifest(String id) {
+        // A cold worker has no local UUID map. Its own WorkInfo is still RUNNING.
+        DataManager data = DataManager.getInstance();
+        if (data.needsSnapshotSweep(context(), id) && !DownloadWorkerManager.isBundleWorkUnfinished(context(), id, recoveryRequestId)) {
+            data.clearIdleSnapshots(context(), id);
+        }
+    }
+
     void failRecoveredManifest(String id, String dest, String version, boolean refund, boolean incompleteDrain) {
         retireChargedRetryAttempt(version, id, refund);
         deleteLock.lock();
@@ -3076,10 +3086,10 @@ public class CapgoUpdater {
                 .edit()
                 .remove(id + MANIFEST_DEST_SUFFIX)
                 .commit();
-            DataManager.getInstance().clearManifest(context(), id);
         } finally {
             deleteLock.unlock();
         }
+        cleanupRecoveredManifest(id);
     }
 
     private boolean hasRecoveredEntryPoint(String id) {
@@ -3113,10 +3123,10 @@ public class CapgoUpdater {
                 .edit()
                 .remove(id + MANIFEST_DEST_SUFFIX)
                 .commit();
-            DataManager.getInstance().clearManifest(context(), id);
         } finally {
             deleteLock.unlock();
         }
+        cleanupRecoveredManifest(id);
         retireChargedRetryAttempt(version, id, false);
         return true;
     }
@@ -3175,7 +3185,7 @@ public class CapgoUpdater {
                 .remove(id + MANIFEST_DEST_SUFFIX)
                 .commit();
             retireChargedRetryAttempt(version, id, false);
-            DataManager.getInstance().clearManifest(context(), id);
+            cleanupRecoveredManifest(id);
         } finally {
             retireDownloadFinalization(owner);
         }

@@ -1223,6 +1223,7 @@ public class DownloadService extends Worker {
                     // matching scope by attempt ID before any policy check can refuse this run.
                     Context context = getApplicationContext();
                     owner = new CapgoUpdater(logger);
+                    owner.recoveryRequestId = getId();
                     owner.appContext = context;
                     owner.documentsDir = context.getFilesDir();
                     owner.CAP_SERVER_PATH = com.getcapacitor.plugin.WebView.CAP_SERVER_PATH;

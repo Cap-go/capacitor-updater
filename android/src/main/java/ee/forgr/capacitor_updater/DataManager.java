@@ -15,7 +15,10 @@ import org.json.JSONArray;
 public class DataManager {
 
     private static DataManager instance;
-    private final Map<String, JSONArray> manifestsById = new HashMap<>();
+
+    private record Stage(JSONArray value, UUID owner) {}
+
+    private final Map<String, Stage> manifestsById = new HashMap<>();
 
     // KEEP may discard a later request after its payload was saved. Only the original
     // WorkRequest can use the live observer, even when a retry has identical bytes.
@@ -119,6 +122,10 @@ public class DataManager {
     }
 
     synchronized String persistManifest(Context context, String id, UUID requestId, byte[] bytes, String version) {
+        return persistManifest(context, id, requestId, bytes, version, getManifest(id));
+    }
+
+    synchronized String persistManifest(Context context, String id, UUID requestId, byte[] bytes, String version, JSONArray staged) {
         File directory = snapshotDirectory(context);
         if (directory == null) throw new IllegalStateException("Manifest storage unavailable");
         try {
@@ -147,6 +154,7 @@ public class DataManager {
                     }
                 }
                 requests.put(requestId, new QueuedRequest(version, payload, false));
+                if (staged != null && staged == getManifest(id)) manifestsById.put(id, new Stage(staged, requestId));
             }
             return digest;
         } catch (IOException e) {
@@ -204,11 +212,15 @@ public class DataManager {
                 ) cancelled.add(uuid);
             });
         }
-        JSONArray staged = getManifest(id);
+        Stage staged = manifestsById.get(id);
         return () -> {
             synchronized (this) {
                 for (UUID uuid : cancelled) rollbackEnqueue(id, uuid);
-                if (!queued.containsKey(id)) discardStagedManifest(id, staged);
+                if (
+                    staged != null &&
+                    (staged.owner() == null ? requests == null : cancelled.contains(staged.owner())) &&
+                    manifestsById.get(id) == staged
+                ) manifestsById.remove(id);
             }
         };
     }
@@ -277,14 +289,15 @@ public class DataManager {
         if (downloadId == null || manifest == null) {
             return;
         }
-        this.manifestsById.put(downloadId, manifest);
+        this.manifestsById.put(downloadId, new Stage(manifest, null));
     }
 
     public synchronized JSONArray getManifest(String downloadId) {
         if (downloadId == null) {
             return null;
         }
-        return this.manifestsById.get(downloadId);
+        Stage stage = manifestsById.get(downloadId);
+        return stage == null ? null : stage.value();
     }
 
     public synchronized JSONArray getAndClearManifest(String downloadId) {
@@ -292,11 +305,12 @@ public class DataManager {
             return null;
         }
         queued.remove(downloadId);
-        return this.manifestsById.remove(downloadId);
+        Stage stage = manifestsById.remove(downloadId);
+        return stage == null ? null : stage.value();
     }
 
     synchronized void discardStagedManifest(String id, JSONArray expected) {
-        if (manifestsById.get(id) == expected) manifestsById.remove(id);
+        if (getManifest(id) == expected) manifestsById.remove(id);
     }
 
     public synchronized void clearManifest(String downloadId) {

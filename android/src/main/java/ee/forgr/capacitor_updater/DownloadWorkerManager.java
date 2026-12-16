@@ -25,7 +25,7 @@ import java.util.concurrent.TimeoutException;
 
 public class DownloadWorkerManager {
 
-    private static final Set<String> pendingManifestEnqueues = ConcurrentHashMap.newKeySet();
+    private static final Set<String> pendingEnqueues = ConcurrentHashMap.newKeySet();
     private static volatile Logger logger;
     private static final Object LOGGER_LOCK = new Object();
 
@@ -302,7 +302,12 @@ public class DownloadWorkerManager {
     ) {
         // Freeze the caller's payload before any queue lookup can block.
         DataManager data = DataManager.getInstance();
-        byte[] manifest = isManifest ? data.captureManifest(id) : null;
+        org.json.JSONArray staged;
+        byte[] manifest;
+        synchronized (data) {
+            staged = isManifest ? data.getManifest(id) : null;
+            manifest = isManifest ? data.captureManifest(id) : null;
+        }
         initializeIfNeeded(context.getApplicationContext());
 
         WorkManager manager = WorkManager.getInstance(context);
@@ -312,7 +317,10 @@ public class DownloadWorkerManager {
         if (!uniqueWorkName.equals(legacyDownloadName(id, version))) {
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WORK_QUERY_TIMEOUT_SECONDS);
             try {
-                if (!legacyRequests(manager, id, version, deadline).isEmpty()) return;
+                if (!legacyRequests(manager, id, version, deadline).isEmpty()) {
+                    if (isManifest) data.discardStagedManifest(id, staged);
+                    return;
+                }
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
                 throw new IllegalStateException("Interrupted checking legacy download", interrupted);
@@ -393,22 +401,29 @@ public class DownloadWorkerManager {
             workRequestBuilder.setBackoffCriteria(BackoffPolicy.LINEAR, WorkRequest.MIN_BACKOFF_MILLIS, TimeUnit.MILLISECONDS);
         }
 
-        if (!isManifest) {
-            manager.beginUniqueWork(uniqueWorkName, ExistingWorkPolicy.KEEP, workRequestBuilder.build()).enqueue();
+        // KEEP is shared by ZIP and manifest downloads. Reserve the name through
+        // commit so neither can insert a different UUID during the other's lookup.
+        if (!pendingEnqueues.add(uniqueWorkName)) {
+            if (isManifest) data.discardStagedManifest(id, staged);
             return;
         }
-
-        // WorkManager commits enqueue asynchronously. Reserve the name through commit
-        // so concurrent retries cannot both see an empty queue and save their payloads.
-        if (!pendingManifestEnqueues.add(uniqueWorkName)) return;
         UUID requestId = UUID.randomUUID();
         boolean submitted = false;
         try {
+            if (!isManifest) {
+                var operation = manager.beginUniqueWork(uniqueWorkName, ExistingWorkPolicy.KEEP, workRequestBuilder.build()).enqueue();
+                operation.getResult().addListener(() -> pendingEnqueues.remove(uniqueWorkName), Runnable::run);
+                submitted = true;
+                return;
+            }
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WORK_QUERY_TIMEOUT_SECONDS);
             for (WorkInfo work : queryName(manager, uniqueWorkName, deadline)) {
-                if (!work.getState().isFinished()) return;
+                if (!work.getState().isFinished()) {
+                    data.discardStagedManifest(id, staged);
+                    return;
+                }
             }
-            String digest = data.persistManifest(context, id, requestId, manifest, version);
+            String digest = data.persistManifest(context, id, requestId, manifest, version, staged);
             OneTimeWorkRequest request = workRequestBuilder
                 .setId(requestId)
                 .setInputData(inputs.putString(DataManager.MANIFEST_DIGEST, digest).build())
@@ -428,13 +443,13 @@ public class DownloadWorkerManager {
                     result.get();
                 } catch (java.util.concurrent.ExecutionException | java.util.concurrent.CancellationException failure) {
                     data.rollbackEnqueue(id, requestId);
-                    pendingManifestEnqueues.remove(uniqueWorkName);
+                    pendingEnqueues.remove(uniqueWorkName);
                     enqueueFailed.run();
                     return;
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
                 }
-                pendingManifestEnqueues.remove(uniqueWorkName);
+                pendingEnqueues.remove(uniqueWorkName);
             }, Runnable::run);
             submitted = true;
         } catch (InterruptedException interrupted) {
@@ -446,8 +461,8 @@ public class DownloadWorkerManager {
             throw new IllegalStateException("Cannot confirm queued manifest ownership", error);
         } finally {
             if (!submitted) {
-                data.rollbackEnqueue(id, requestId);
-                pendingManifestEnqueues.remove(uniqueWorkName);
+                if (isManifest) data.rollbackEnqueue(id, requestId);
+                pendingEnqueues.remove(uniqueWorkName);
             }
         }
     }
@@ -683,6 +698,10 @@ public class DownloadWorkerManager {
      * still returning from doWork. Unknown state counts as unfinished so callers keep their cleanup records.
      */
     public static boolean isBundleWorkUnfinished(Context context, String id) {
+        return isBundleWorkUnfinished(context, id, null);
+    }
+
+    static boolean isBundleWorkUnfinished(Context context, String id, UUID completed) {
         if (context == null || id == null || id.isEmpty()) {
             return false;
         }
@@ -692,7 +711,7 @@ public class DownloadWorkerManager {
                 .getWorkInfosByTag(id)
                 .get(WORK_QUERY_TIMEOUT_SECONDS, TimeUnit.SECONDS)
                 .stream()
-                .anyMatch((workInfo) -> !workInfo.getState().isFinished());
+                .anyMatch((workInfo) -> !workInfo.getState().isFinished() && (completed == null || !completed.equals(workInfo.getId())));
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             final Logger log = logger;

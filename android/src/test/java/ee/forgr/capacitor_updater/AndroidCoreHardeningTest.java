@@ -2223,6 +2223,69 @@ public class AndroidCoreHardeningTest {
     }
 
     @Test
+    public void newStageSurvivesOlderCancellation() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        DataManager data = DataManager.getInstance();
+        String id = "sharedStage";
+        UUID first = UUID.randomUUID();
+        try {
+            data.setManifest(id, new JSONArray().put("first"));
+            data.persistManifest(context, id, first, data.captureManifest(id), "1.0");
+            data.markSubmitted(id, first);
+            JSONArray next = new JSONArray().put("next");
+            data.setManifest(id, next);
+            data.cancellationCleanup(id, "1.0", null).run();
+            assertSame(next, data.getManifest(id));
+            assertArrayEquals(next.toString().getBytes(StandardCharsets.UTF_8), data.captureManifest(id));
+        } finally {
+            data.clearManifest(context, id);
+        }
+    }
+
+    @Test
+    public void zipAndManifestShareReservation() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        DataManager data = DataManager.getInstance();
+        String id = "mixedQueue";
+        WorkManager manager = mock(WorkManager.class);
+        try (var managers = org.mockito.Mockito.mockStatic(WorkManager.class)) {
+            managers.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
+            ListenableFuture<List<WorkInfo>> query = mock(ListenableFuture.class);
+            when(manager.getWorkInfosForUniqueWork(anyString())).thenReturn(query);
+            when(query.get(any(Long.class), any(TimeUnit.class))).thenAnswer((inv) -> {
+                enqueueZip(context, id, "1.0");
+                return List.of();
+            });
+            var continuation = mock(androidx.work.WorkContinuation.class);
+            when(manager.beginUniqueWork(anyString(), any(), any(androidx.work.OneTimeWorkRequest.class))).thenReturn(continuation);
+            androidx.work.Operation operation = mock(androidx.work.Operation.class);
+            ListenableFuture<androidx.work.Operation.State.SUCCESS> done = mock(ListenableFuture.class);
+            when(operation.getResult()).thenReturn(done);
+            when(continuation.enqueue()).thenReturn(operation);
+            org.mockito.Mockito.doAnswer((inv) -> {
+                inv.<Runnable>getArgument(0).run();
+                return null;
+            })
+                .when(done)
+                .addListener(any(), any());
+            data.setManifest(id, new JSONArray().put("manifest"));
+            enqueuePublicManifest(context, id, "1.0");
+            verify(continuation).enqueue();
+            ListenableFuture<androidx.work.Operation.State.SUCCESS> pending = mock(ListenableFuture.class);
+            when(operation.getResult()).thenReturn(pending);
+            enqueueZip(context, id, "1.0");
+            data.setManifest(id, new JSONArray().put("retry"));
+            enqueuePublicManifest(context, id, "1.0");
+            verify(continuation, times(2)).enqueue();
+            var callback = org.mockito.ArgumentCaptor.forClass(Runnable.class);
+            verify(pending).addListener(callback.capture(), any());
+            callback.getValue().run();
+        } finally {
+            data.clearManifest(context, id);
+        }
+    }
+
+    @Test
     public void lateCancellationReleasesSubmittedManifest() throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         DataManager data = DataManager.getInstance();
@@ -2547,7 +2610,18 @@ public class AndroidCoreHardeningTest {
                 when(info.getTags()).thenReturn(request.getTags());
                 when(info.getState()).thenReturn(WorkInfo.State.ENQUEUED);
                 active.putIfAbsent(inv.getArgument(0), info);
-                return mock(androidx.work.WorkContinuation.class);
+                var continuation = mock(androidx.work.WorkContinuation.class);
+                var operation = mock(androidx.work.Operation.class);
+                ListenableFuture<androidx.work.Operation.State.SUCCESS> done = mock(ListenableFuture.class);
+                when(operation.getResult()).thenReturn(done);
+                when(continuation.enqueue()).thenReturn(operation);
+                org.mockito.Mockito.doAnswer((call) -> {
+                    call.<Runnable>getArgument(0).run();
+                    return null;
+                })
+                    .when(done)
+                    .addListener(any(), any());
+                return continuation;
             });
             when(manager.getWorkInfosForUniqueWork(anyString())).thenAnswer((inv) -> {
                 WorkInfo item = active.get(inv.getArgument(0));
@@ -2925,7 +2999,7 @@ public class AndroidCoreHardeningTest {
         );
         CapacitorUpdaterPlugin.instanceLoaded = true;
         try {
-            androidx.work.ListenableWorker.Result failure = new DownloadService(context, params).doWork();
+            androidx.work.ListenableWorker.Result failure = runRecoveredWorker(context, params);
             assertTrue(failure instanceof androidx.work.ListenableWorker.Result.Failure);
             assertEquals("Bridge configuration unavailable", failure.getOutputData().getString(DownloadService.ERROR));
         } finally {
@@ -3170,6 +3244,33 @@ public class AndroidCoreHardeningTest {
         assertRestartedManifest("index.html/app.js", false);
     }
 
+    private androidx.work.ListenableWorker.Result runRecoveredWorker(
+        Context context,
+        WorkerParameters params,
+        UUID... peers
+    ) throws Exception {
+        try (var managers = org.mockito.Mockito.mockStatic(WorkManager.class)) {
+            WorkManager manager = mock(WorkManager.class);
+            managers.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
+            List<WorkInfo> active = new java.util.ArrayList<>();
+            WorkInfo current = mock(WorkInfo.class);
+            UUID requestId = params.getId();
+            when(current.getId()).thenReturn(requestId);
+            when(current.getState()).thenReturn(WorkInfo.State.RUNNING);
+            active.add(current);
+            for (UUID peer : peers) {
+                WorkInfo other = mock(WorkInfo.class);
+                when(other.getId()).thenReturn(peer);
+                when(other.getState()).thenReturn(WorkInfo.State.ENQUEUED);
+                active.add(other);
+            }
+            ListenableFuture<List<WorkInfo>> query = mock(ListenableFuture.class);
+            when(manager.getWorkInfosByTag(params.getInputData().getString(DownloadService.ID))).thenReturn(query);
+            when(query.get(any(Long.class), any(TimeUnit.class))).thenReturn(active);
+            return new DownloadService(context, params).doWork();
+        }
+    }
+
     private void assertRestartedManifest(String fileName, boolean launchable) throws Exception {
         Http3.resetForTest();
         DownloadService.setHttpsOnly(true);
@@ -3322,7 +3423,7 @@ public class AndroidCoreHardeningTest {
                     .putBoolean(DownloadService.IS_MANIFEST, true)
                     .build()
             );
-            androidx.work.ListenableWorker.Result result = new DownloadService(context, params).doWork();
+            androidx.work.ListenableWorker.Result result = runRecoveredWorker(context, params);
             assertEquals("bytes=5-", requestedRange.get());
             assertEquals("CapacitorUpdater/8.1.2 (app.queued) android/15", receivedUserAgent.get());
             assertEquals(List.of(60_000, 60_000, 60_000), getTimeouts.get());
@@ -3370,15 +3471,25 @@ public class AndroidCoreHardeningTest {
             manager.setManifest(id, manifest);
             assertEquals(digest, manager.persistManifest(context, id));
             manager.clearManifest(id);
+            UUID peer = UUID.randomUUID();
+            manager.setManifest(id, new JSONArray().put("peer"));
+            String peerDigest = manager.persistManifest(context, id, peer, manager.captureManifest(id), "6.0.0");
+            manager.markSubmitted(id, peer);
+            assertTrue(runRecoveredWorker(context, params) instanceof androidx.work.ListenableWorker.Result.Success);
+            assertNotNull(manager.queuedManifest(id, peerDigest, peer));
+            assertNotNull(manager.loadManifest(context, id, peerDigest));
+            manager.clearAllManifests();
+            assertTrue(runRecoveredWorker(context, params, peer) instanceof androidx.work.ListenableWorker.Result.Success);
+            assertNotNull(manager.loadManifest(context, id, peerDigest));
             // The bridge may be tearing down when WorkManager asks for the committed result.
             CapacitorUpdaterPlugin.instanceLoaded = true;
             try {
                 assertNull(CapacitorUpdaterPlugin.currentPlugin());
                 registry.saveManifestStagingDest(id, dest);
-                assertTrue(new DownloadService(context, params).doWork() instanceof androidx.work.ListenableWorker.Result.Success);
+                assertTrue(runRecoveredWorker(context, params) instanceof androidx.work.ListenableWorker.Result.Success);
                 assertNull(manager.loadManifest(context, id, digest));
                 assertFalse(registry.prefs.contains(id + CapgoUpdater.MANIFEST_DEST_SUFFIX));
-                assertTrue(new DownloadService(context, params).doWork() instanceof androidx.work.ListenableWorker.Result.Success);
+                assertTrue(runRecoveredWorker(context, params) instanceof androidx.work.ListenableWorker.Result.Success);
             } finally {
                 CapacitorUpdaterPlugin.registerLoadedPlugin(null);
             }
@@ -3391,16 +3502,16 @@ public class AndroidCoreHardeningTest {
 
             UUID original = params.getId();
             when(params.getId()).thenReturn(UUID.randomUUID());
-            assertTrue(new DownloadService(context, params).doWork() instanceof androidx.work.ListenableWorker.Result.Failure);
+            assertTrue(runRecoveredWorker(context, params) instanceof androidx.work.ListenableWorker.Result.Failure);
             when(params.getId()).thenReturn(original);
             assertTrue(registry.saveBundleInfo(id, registry.getBundleInfo(id).setStatus(BundleStatus.SUCCESS)));
-            assertTrue(new DownloadService(context, params).doWork() instanceof androidx.work.ListenableWorker.Result.Success);
+            assertTrue(runRecoveredWorker(context, params) instanceof androidx.work.ListenableWorker.Result.Success);
             assertEquals(BundleStatus.SUCCESS, registry.getBundleInfo(id).getStatus());
             File entryPoint = new File(docs, "versions/" + id + "/index.html");
             assertTrue(entryPoint.delete());
-            assertTrue(new DownloadService(context, params).doWork() instanceof androidx.work.ListenableWorker.Result.Failure);
+            assertTrue(runRecoveredWorker(context, params) instanceof androidx.work.ListenableWorker.Result.Failure);
             assertTrue(entryPoint.mkdir());
-            assertTrue(new DownloadService(context, params).doWork() instanceof androidx.work.ListenableWorker.Result.Failure);
+            assertTrue(runRecoveredWorker(context, params) instanceof androidx.work.ListenableWorker.Result.Failure);
         } finally {
             DownloadService.sharedClient = originalClient;
             Http3.resetForTest();
