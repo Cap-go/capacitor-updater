@@ -111,6 +111,58 @@ public class DownloadWorkerManager {
         return "bundle_" + id + "_" + version;
     }
 
+    /** Preserve the original JVM signature for callers without a preview session. */
+    public static void enqueueDownload(
+        Context context,
+        String url,
+        String id,
+        String documentsDir,
+        String dest,
+        String version,
+        String sessionKey,
+        String checksum,
+        String publicKey,
+        boolean isManifest,
+        boolean isEmulator,
+        String appId,
+        String pluginVersion,
+        boolean isProd,
+        String installSource,
+        String statsUrl,
+        String deviceId,
+        String versionBuild,
+        String versionCode,
+        String versionOs,
+        String customId,
+        String defaultChannel
+    ) {
+        enqueueDownload(
+            context,
+            url,
+            id,
+            documentsDir,
+            dest,
+            version,
+            sessionKey,
+            checksum,
+            publicKey,
+            isManifest,
+            isEmulator,
+            appId,
+            pluginVersion,
+            isProd,
+            installSource,
+            statsUrl,
+            deviceId,
+            versionBuild,
+            versionCode,
+            versionOs,
+            customId,
+            defaultChannel,
+            false
+        );
+    }
+
     public static void enqueueDownload(
         Context context,
         String url,

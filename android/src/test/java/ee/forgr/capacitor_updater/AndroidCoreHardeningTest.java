@@ -1752,6 +1752,54 @@ public class AndroidCoreHardeningTest {
     }
 
     @Test
+    public void legacyEnqueueDownloadQueuesNonPreviewManifest() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        String id = "legacy0001";
+        DataManager.getInstance().setManifest(id, new JSONArray("[{\"file_name\":\"index.html\"}]"));
+        WorkManager manager = mock(WorkManager.class);
+        androidx.work.WorkContinuation continuation = mock(androidx.work.WorkContinuation.class);
+        org.mockito.ArgumentCaptor<androidx.work.OneTimeWorkRequest> request = org.mockito.ArgumentCaptor.forClass(
+            androidx.work.OneTimeWorkRequest.class
+        );
+        try (org.mockito.MockedStatic<WorkManager> work = org.mockito.Mockito.mockStatic(WorkManager.class)) {
+            work.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
+            when(manager.beginUniqueWork(anyString(), any(), request.capture())).thenReturn(continuation);
+            DownloadWorkerManager.enqueueDownload(
+                context,
+                "https://example.com/update",
+                id,
+                temporary.getRoot().getPath(),
+                "dest",
+                "1.2.3",
+                "",
+                "",
+                "",
+                true,
+                false,
+                "app",
+                "8",
+                true,
+                "store",
+                "",
+                "device",
+                "build",
+                "code",
+                "os",
+                "custom",
+                "channel"
+            );
+            verify(continuation).enqueue();
+            Data input = request.getValue().getWorkSpec().input;
+            assertTrue(input.getBoolean(DownloadService.IS_MANIFEST, false));
+            assertFalse(input.getBoolean(DownloadService.QUEUED_PREVIEW, true));
+            assertEquals(id, input.getString(DownloadService.ID));
+            assertEquals("channel", input.getString(DownloadService.DEFAULT_CHANNEL));
+        } finally {
+            DataManager.getInstance().clearManifest(context, id);
+        }
+    }
+
+    @Test
     public void failedDownloadFallbackRecordsErrorAndProtectsDeletingBundle() throws Exception {
         Context appContext = RuntimeEnvironment.getApplication();
         File docs = temporary.newFolder("docs-failed-fallback");
