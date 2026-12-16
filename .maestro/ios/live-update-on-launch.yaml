@@ -1,7 +1,8 @@
 appId: app.capgo.updater
 ---
 - launchApp
-# A download that finishes after the launch splash deadline must remain queued.
+# CI runs this scenario with the launch splash deadline disabled, so the first release installs directly.
+# If a deadline is configured and the download finishes after it, the bundle must stay queued and install on relaunch.
 - extendedWaitUntil:
     visible: '${APPLIED_PATTERN}|${QUEUED_PATTERN}'
     timeout: 120000
