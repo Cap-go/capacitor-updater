@@ -272,16 +272,20 @@ jobs:
           bun add --no-save @capgo/cli@latest
           bunx --no-install capgo --version
           bun run generate:cli-crypto native-contract-tests/cli-fresh
+      - name: Archive compiled tests and fresh CLI fixtures
+        run: |
+          xcodebuild -version > "$CAPGO_IOS_DERIVED_DATA/xcode-version.txt"
+          # Preserve executable bits and framework symlinks across the artifact round trip.
+          COPYFILE_DISABLE=1 tar -czf "$RUNNER_TEMP/ios-test-build.tar.gz" \
+            .ci-ios-test-dd/Build/Products .ci-ios-test-dd/xcode-version.txt native-contract-tests/cli-fresh
       - name: Upload iOS test build and CLI fresh fixtures (attempt 1)
         id: upload_ios_test_build_1
         continue-on-error: true
         uses: actions/upload-artifact@v7
         with:
           name: ios-test-build
-          path: |
-            .ci-ios-test-dd
-            native-contract-tests/cli-fresh
-          include-hidden-files: true
+          path: ${{ runner.temp }}/ios-test-build.tar.gz
+          compression-level: 0
           if-no-files-found: error
       - name: Wait before retrying iOS test build upload
         if: steps.upload_ios_test_build_1.outcome == 'failure'
@@ -292,10 +296,8 @@ jobs:
         with:
           name: ios-test-build
           overwrite: true
-          path: |
-            .ci-ios-test-dd
-            native-contract-tests/cli-fresh
-          include-hidden-files: true
+          path: ${{ runner.temp }}/ios-test-build.tar.gz
+          compression-level: 0
           if-no-files-found: error
 
   test_ios:
@@ -366,12 +368,20 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: ios-test-build
-          path: .
-      - name: Cache SwiftPM
-        uses: actions/cache@v6
-        with:
-          path: ~/Library/Caches/org.swift.swiftpm
-          key: ${{ runner.os }}-swiftpm-${{ hashFiles('Package.swift', 'Package.resolved', 'ios/Sources/**', 'ios/Tests/**') }}
+          path: ${{ runner.temp }}/ios-test-build
+      - name: Restore compiled iOS tests and fresh CLI fixtures
+        run: |
+          tar -xzf "$RUNNER_TEMP/ios-test-build/ios-test-build.tar.gz"
+          if ! xcodebuild -version | diff -u "$CAPGO_IOS_DERIVED_DATA/xcode-version.txt" -; then
+            echo "Compiled tests require the same Xcode build on both runners." >&2
+            exit 1
+          fi
+          manifests=("$CAPGO_IOS_DERIVED_DATA"/Build/Products/*.xctestrun)
+          if [[ ${#manifests[@]} -ne 1 || ! -f "${manifests[0]}" ]]; then
+            echo "Expected exactly one compiled iOS test manifest" >&2
+            exit 1
+          fi
+          echo "CAPGO_IOS_XCTESTRUN=${manifests[0]}" >> "$GITHUB_ENV"
       - name: Run iOS native tests (${{ matrix.shard }})
         id: test_ios
         run: |

@@ -22,6 +22,16 @@ case "$ACTION" in
     ;;
 esac
 
+# CI shards can run the producer's compiled tests without resolving SwiftPM again.
+BUILD_SELECTION=(-scheme CapgoCapacitorUpdater)
+if [[ -n "${CAPGO_IOS_XCTESTRUN:-}" ]]; then
+  if [[ "$ACTION" != "test-without-building" || ! -f "$CAPGO_IOS_XCTESTRUN" ]]; then
+    echo "CAPGO_IOS_XCTESTRUN requires test-without-building and an existing manifest" >&2
+    exit 1
+  fi
+  BUILD_SELECTION=(-xctestrun "$CAPGO_IOS_XCTESTRUN")
+fi
+
 EXTRA_ARGS=()
 # A stable DerivedData path lets CI cache the compiled test bundle between runs.
 if [[ -n "${CAPGO_IOS_DERIVED_DATA:-}" ]]; then
@@ -48,7 +58,7 @@ if [[ "$ACTION" != "build-for-testing" && -n "${CI:-}" && "${CAPGO_IOS_RUN_PERF:
 fi
 
 xcodebuild "$ACTION" \
-  -scheme CapgoCapacitorUpdater \
+  "${BUILD_SELECTION[@]}" \
   -destination "id=${SIMULATOR_ID}" \
   ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
   "$@"
