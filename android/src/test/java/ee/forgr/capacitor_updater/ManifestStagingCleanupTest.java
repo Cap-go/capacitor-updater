@@ -306,8 +306,8 @@ public class ManifestStagingCleanupTest {
         ) {
             downloadWorkerStatic.when(() -> DownloadWorkerManager.isVersionDownloading(any(Context.class), eq(version))).thenReturn(true);
             downloadWorkerStatic
-                .when(() -> DownloadWorkerManager.cancelVersionDownloadAndAwait(any(Context.class), eq(version)))
-                .thenReturn(true);
+                .when(() -> DownloadWorkerManager.cancelOrphanedDownloads(any(Context.class), eq(version), any()))
+                .thenReturn(java.util.Collections.singleton(bundleId));
             downloadWorkerStatic
                 .when(() ->
                     DownloadWorkerManager.enqueueDownload(

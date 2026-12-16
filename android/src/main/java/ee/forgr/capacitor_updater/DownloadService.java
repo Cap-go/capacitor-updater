@@ -13,6 +13,8 @@ import androidx.annotation.Nullable;
 import androidx.work.Data;
 import androidx.work.Worker;
 import androidx.work.WorkerParameters;
+import com.getcapacitor.CapConfig;
+import com.getcapacitor.PluginConfig;
 import java.io.*;
 import java.io.FileInputStream;
 import java.net.HttpURLConnection;
@@ -1094,6 +1096,18 @@ public class DownloadService extends Worker {
         }
     }
 
+    // A persisted manifest may outlive the native build that admitted it.
+    private void checkCurrentManifestFloor(String version) throws android.content.pm.PackageManager.NameNotFoundException {
+        Context context = getApplicationContext();
+        PluginConfig config = CapConfig.loadDefault(context).getPluginConfiguration("CapacitorUpdater");
+        if (!config.getBoolean("builtinMinimum", true)) return;
+        String floor = config.getString("version", HeadlessUpdateWorker.getPackageInfo(context).versionName);
+        int comparison = CapgoUpdater.compareCoreVersionStrings(version, floor);
+        if (comparison != Integer.MIN_VALUE && comparison < 0) {
+            throw new PreRequestRefusalException("Bundle version " + version + " is below native version " + floor + " (builtinMinimum)");
+        }
+    }
+
     private String getInputString(String key, String fallback) {
         String value = getInputData().getString(key);
         return value != null ? value : fallback;
@@ -1135,13 +1149,11 @@ public class DownloadService extends Worker {
             }
 
             if (isManifest) {
+                String digest = getInputData().getString(DataManager.MANIFEST_DIGEST);
+                if (digest != null) checkCurrentManifestFloor(version);
                 // Keep the manifest in DataManager until CapgoUpdater observes terminal completion or cancels it,
                 // so a stop/retry after the final stop check never loses the manifest before WorkManager accepts it.
-                JSONArray manifest = DataManager.getInstance().loadManifest(
-                    getApplicationContext(),
-                    id,
-                    getInputData().getString(DataManager.MANIFEST_DIGEST)
-                );
+                JSONArray manifest = DataManager.getInstance().loadManifest(getApplicationContext(), id, digest);
                 if (manifest != null) {
                     handleManifestDownload(id, documentsDir, dest, version, sessionKey, publicKey, manifest);
                     return createSuccessResult(dest, version, sessionKey, checksum, true);

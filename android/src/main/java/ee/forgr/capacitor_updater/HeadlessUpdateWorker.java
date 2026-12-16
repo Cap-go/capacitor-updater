@@ -517,7 +517,7 @@ public class HeadlessUpdateWorker extends Worker {
         return previous != null && !previous.isEmpty() && !previous.equals(versionCode);
     }
 
-    private static PackageInfo getPackageInfo(final Context context) throws PackageManager.NameNotFoundException {
+    static PackageInfo getPackageInfo(final Context context) throws PackageManager.NameNotFoundException {
         final PackageManager packageManager = context.getPackageManager();
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             return packageManager.getPackageInfo(context.getPackageName(), PackageManager.PackageInfoFlags.of(0));

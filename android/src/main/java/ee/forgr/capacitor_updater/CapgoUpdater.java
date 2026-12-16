@@ -3822,34 +3822,19 @@ public class CapgoUpdater {
                     logger.info("Version already downloading: " + version);
                     return BackgroundDownloadResult.NOT_STARTED;
                 }
-                BundleInfo existingBundle = this.getBundleInfoByName(version);
-                if (existingBundle != null && existingBundle.isErrorStatus()) {
-                    // Cancel the failed download and allow retry
-                    if (!DownloadWorkerManager.cancelVersionDownloadAndAwait(this.context(), version)) {
-                        logger.error("Failed to cancel previous download before retry");
-                        return BackgroundDownloadResult.NOT_STARTED;
+                Set<String> cancelled = DownloadWorkerManager.cancelOrphanedDownloads(this.context(), version, () ->
+                    this.isVersionDownloadObservedInThisProcess(version)
+                );
+                if (cancelled == null) return BackgroundDownloadResult.NOT_STARTED;
+                for (String orphanId : cancelled) {
+                    BundleInfo orphan = this.getBundleInfo(orphanId);
+                    if (orphan != null && orphan.getStatus() == BundleStatus.DOWNLOADING && version.equals(orphan.getVersionName())) {
+                        this.cleanupManifestStagingAfterDownloadCancelled(orphanId);
+                        this.markInterruptedDownloadBundle(orphanId);
+                        this.markDownloadErrorUnlessDeleted(orphanId, version);
                     }
-                    logger.info("Retrying failed download for version: " + version);
-                } else {
-                    // Left over from a killed process: nothing would finish it or release the launch, so start over.
-                    if (!DownloadWorkerManager.cancelVersionDownloadAndAwait(this.context(), version)) {
-                        logger.error("Failed to cancel orphaned download before restarting it");
-                        return BackgroundDownloadResult.NOT_STARTED;
-                    }
-                    BundleInfo orphanedBundle = null;
-                    for (final BundleInfo info : this.list(true)) {
-                        if (info != null && info.getStatus() == BundleStatus.DOWNLOADING && version.equals(info.getVersionName())) {
-                            orphanedBundle = info;
-                            break;
-                        }
-                    }
-                    if (orphanedBundle != null) {
-                        this.cleanupManifestStagingAfterDownloadCancelled(orphanedBundle.getId());
-                        this.markInterruptedDownloadBundle(orphanedBundle.getId());
-                        this.saveBundleInfo(orphanedBundle.getId(), orphanedBundle.setStatus(BundleStatus.ERROR));
-                    }
-                    logger.info("Restarting download orphaned by a previous process for version: " + version);
                 }
+                if (this.isVersionDownloadObservedInThisProcess(version)) return BackgroundDownloadResult.NOT_STARTED;
             }
         }
 

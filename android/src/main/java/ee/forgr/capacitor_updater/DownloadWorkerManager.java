@@ -214,6 +214,42 @@ public class DownloadWorkerManager {
             .enqueue();
     }
 
+    // Take the work snapshot before checking ownership. A later manual enqueue has a different UUID.
+    // Null means recovery must defer, including when WorkManager cannot confirm cancellation.
+    static Set<String> cancelOrphanedDownloads(Context context, String version, java.util.function.BooleanSupplier observed) {
+        try {
+            WorkManager manager = WorkManager.getInstance(context);
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WORK_QUERY_TIMEOUT_SECONDS);
+            List<WorkInfo> snapshot = manager.getWorkInfosByTag(version).get(WORK_QUERY_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            if (observed.getAsBoolean()) return null;
+            Set<String> cancelled = new HashSet<>();
+            for (WorkInfo work : snapshot) {
+                if (work.getState().isFinished()) continue;
+                if (!work.getTags().contains("capacitor_updater_download")) return null;
+                String id = null;
+                for (String tag : work.getTags()) {
+                    if (!version.equals(tag) && tag.matches("[A-Za-z0-9]{10}")) {
+                        if (id != null) return null;
+                        id = tag;
+                    }
+                }
+                if (id == null) return null;
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0) return null;
+                manager.cancelWorkById(work.getId()).getResult().get(remaining, TimeUnit.NANOSECONDS);
+                DataManager.getInstance().clearManifest(context, id);
+                cancelled.add(id);
+            }
+            return cancelled;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (Exception e) {
+            final Logger log = logger;
+            if (log != null) log.error("Cannot cancel orphaned download: " + e.getMessage());
+        }
+        return null;
+    }
+
     public static void cancelVersionDownload(Context context, String version) {
         initializeIfNeeded(context.getApplicationContext());
         cancelExecutor.execute(() -> cancelVersionDownloadInternal(context, version, false));

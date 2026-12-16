@@ -603,6 +603,7 @@ public class BundleDeletionCoordinationTest {
                 .thenReturn(DownloadWorkerManager.ActiveDownloadState.ACTIVE);
             updater.downloadBackground("https://example.com/update", VERSION, "", "", new JSONArray());
             harness.downloads.verify(() -> DownloadWorkerManager.getVersionDownloadState(harness.context, VERSION));
+            harness.downloads.verify(() -> DownloadWorkerManager.cancelOrphanedDownloads(eq(harness.context), eq(VERSION), any()), never());
             harness.downloads.verify(() -> DownloadWorkerManager.cancelVersionDownloadAndAwait(harness.context, VERSION), never());
             harness.complete(WorkInfo.State.CANCELLED, "download.zip");
             assertFalse(updater.isVersionDownloadObservedInThisProcess(VERSION));

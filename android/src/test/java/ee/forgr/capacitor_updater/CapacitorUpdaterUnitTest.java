@@ -12460,15 +12460,15 @@ public class CapacitorUpdaterUnitTest {
                 } else if ("retry".equals(reason)) {
                     doReturn(updater.getBundleInfo("bundleA001").setStatus(BundleStatus.ERROR)).when(updater).getBundleInfoByName(version);
                 }
-                downloads.when(() -> DownloadWorkerManager.cancelVersionDownloadAndAwait(context, version)).thenReturn(false);
+                downloads.when(() -> DownloadWorkerManager.cancelOrphanedDownloads(eq(context), eq(version), any())).thenReturn(null);
             }
             download.run();
             verify(updater, never()).notifyDownload(anyString(), anyInt());
             assertTrue(((Map<?, ?>) getPrivateField(updater, "backgroundDownloadContexts")).isEmpty());
             if ("orphan".equals(reason) || "retry".equals(reason)) {
-                downloads.verify(() -> DownloadWorkerManager.cancelVersionDownloadAndAwait(context, version));
+                downloads.verify(() -> DownloadWorkerManager.cancelOrphanedDownloads(eq(context), eq(version), any()));
             } else if ("manual".equals(reason)) {
-                downloads.verify(() -> DownloadWorkerManager.cancelVersionDownloadAndAwait(context, version), never());
+                downloads.verify(() -> DownloadWorkerManager.cancelOrphanedDownloads(eq(context), eq(version), any()), never());
             }
             if (replaceCheck) {
                 assertNotSame(originalContext, newerContext.get());

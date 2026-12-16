@@ -1870,6 +1870,103 @@ public class AndroidCoreHardeningTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
+    public void recoveryCancelsOnlySnapshotWorkAndDefersForLiveOwners() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        String version = "2.0.0";
+        String orphan = "orphan0001";
+        String peer = "manual0001";
+        DataManager data = DataManager.getInstance();
+        try (org.mockito.MockedStatic<WorkManager> managers = org.mockito.Mockito.mockStatic(WorkManager.class)) {
+            WorkManager manager = mock(WorkManager.class);
+            managers.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
+            WorkInfo work = mock(WorkInfo.class);
+            UUID uuid = UUID.randomUUID();
+            when(work.getId()).thenReturn(uuid);
+            when(work.getState()).thenReturn(WorkInfo.State.RUNNING);
+            when(work.getTags()).thenReturn(Set.of("capacitor_updater_download", version, orphan, DownloadService.class.getName()));
+            ListenableFuture<List<WorkInfo>> query = mock(ListenableFuture.class);
+            when(manager.getWorkInfosByTag(version)).thenReturn(query);
+            when(query.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of(work));
+            androidx.work.Operation cancellation = mock(androidx.work.Operation.class);
+            when(cancellation.getResult()).thenReturn(mock(ListenableFuture.class));
+            when(manager.cancelWorkById(uuid)).thenReturn(cancellation);
+            data.setManifest(orphan, new JSONArray());
+            assertNull(DownloadWorkerManager.cancelOrphanedDownloads(context, version, () -> true));
+            verify(manager, times(0)).cancelWorkById(any());
+            assertNotNull(data.getManifest(orphan));
+            assertEquals(
+                Set.of(orphan),
+                DownloadWorkerManager.cancelOrphanedDownloads(context, version, () -> {
+                    data.setManifest(peer, new JSONArray());
+                    return false;
+                })
+            );
+            verify(manager).cancelWorkById(uuid);
+            verify(manager, times(0)).cancelAllWorkByTag(anyString());
+            assertNull(data.getManifest(orphan));
+            assertNotNull(data.getManifest(peer));
+        } finally {
+            data.clearManifest(context, peer);
+            data.clearManifest(context, orphan);
+        }
+    }
+
+    @Test
+    public void restartedManifestChecksCurrentNativeFloorBeforeRequest() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        String id = "upgrade001";
+        DataManager data = DataManager.getInstance();
+        AtomicInteger requests = new AtomicInteger();
+        try (
+            TestHttpServer server = new TestHttpServer((line, headers, out) -> requests.incrementAndGet());
+            org.mockito.MockedStatic<com.getcapacitor.CapConfig> configs = org.mockito.Mockito.mockStatic(com.getcapacitor.CapConfig.class)
+        ) {
+            com.getcapacitor.CapConfig cap = mock(com.getcapacitor.CapConfig.class);
+            configs.when(() -> com.getcapacitor.CapConfig.loadDefault(context)).thenReturn(cap);
+            PluginConfig config = mock(PluginConfig.class);
+            when(cap.getPluginConfiguration("CapacitorUpdater")).thenReturn(config);
+            when(config.getBoolean("builtinMinimum", true)).thenReturn(true);
+            when(
+                config.getString(org.mockito.ArgumentMatchers.eq("version"), org.mockito.ArgumentMatchers.nullable(String.class))
+            ).thenReturn("3.0.0");
+            data.setManifest(
+                id,
+                new JSONArray().put(
+                    new JSONObject()
+                        .put("file_name", "index.html")
+                        .put("file_hash", CryptoCipher.calcChecksum(new ByteArrayInputStream(new byte[0])))
+                        .put("download_url", server.url())
+                )
+            );
+            String digest = data.persistManifest(context, id);
+            data.clearAllManifests();
+            WorkerParameters params = mock(WorkerParameters.class);
+            when(params.getId()).thenReturn(UUID.randomUUID());
+            when(params.getInputData()).thenReturn(
+                new Data.Builder()
+                    .putString(DownloadService.ID, id)
+                    .putString(DownloadService.DOCDIR, temporary.newFolder().getAbsolutePath())
+                    .putString(DownloadService.FILEDEST, "capgo_manifest_upgrade001")
+                    .putString(DownloadService.VERSION_BUILD, "1.0.0")
+                    .putString(DownloadService.VERSION, "2.0.0")
+                    .putString(DataManager.MANIFEST_DIGEST, digest)
+                    .putBoolean(DownloadService.IS_MANIFEST, true)
+                    .build()
+            );
+            androidx.work.ListenableWorker.Result result = new DownloadService(context, params).doWork();
+            assertTrue(result instanceof androidx.work.ListenableWorker.Result.Failure);
+            assertEquals(
+                "Bundle version 2.0.0 is below native version 3.0.0 (builtinMinimum)",
+                result.getOutputData().getString(DownloadService.ERROR)
+            );
+            assertEquals(0, requests.get());
+        } finally {
+            data.clearManifest(context, id);
+        }
+    }
+
+    @Test
     public void restartedWorkerRestoresManifestAndResumesPrivateTransfer() throws Exception {
         DownloadService.setHttpsOnly(false);
         DownloadService.setLogger(new Logger("test"));
