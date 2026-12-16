@@ -963,7 +963,15 @@ import UIKit
         }
 
         removeFileIfPresent(at: tempPath)
-        try fileManager.moveItem(at: downloadedFileURL, to: tempPath)
+        do {
+            try fileManager.moveItem(at: downloadedFileURL, to: tempPath)
+        } catch {
+            guard tempPath.deletingLastPathComponent().path == cacheFolder.path,
+                  !fileManager.fileExists(atPath: cacheFolder.path) else { throw error }
+            // Cache cleanup can race an in-flight manifest. Recreate only on a missing path.
+            try fileManager.createDirectory(at: cacheFolder, withIntermediateDirectories: true)
+            try fileManager.moveItem(at: downloadedFileURL, to: tempPath)
+        }
     }
 
     private func persistPartialDownload(_ downloadResult: DownloadRequestResult, id: String, tempPath: URL, existingBytes: Int64) {
@@ -2923,7 +2931,6 @@ import UIKit
             )
         }
 
-        try FileManager.default.createDirectory(at: cacheFolder, withIntermediateDirectories: true, attributes: nil)
         let partialURL = Self.manifestPartialURL(cacheFolder: cacheFolder, downloadId: bundleId, hash: fileHash, fileName: fileName)
         let resumeData = resume.data
         resume.data = nil
@@ -2932,7 +2939,8 @@ import UIKit
             try? FileManager.default.removeItem(at: partialURL)
         }
         let existingBytes: Int64
-        if FileManager.default.fileExists(atPath: partialURL.path) {
+        let hasPartial = FileManager.default.fileExists(atPath: partialURL.path)
+        if hasPartial {
             existingBytes = Int64((try FileManager.default.attributesOfItem(atPath: partialURL.path)[.size] as? NSNumber)?.int64Value ?? 0)
         } else {
             existingBytes = 0
@@ -2979,6 +2987,7 @@ import UIKit
         }
 
         let statusCode = result.response?.statusCode ?? 200
+        var inputURL = partialURL
         var storeOffset = existingBytes
         if statusCode == 206 && existingBytes > 0 {
             switch Self.contentRangeStart(result.response?.value(forHTTPHeaderField: "Content-Range")) {
@@ -3017,10 +3026,18 @@ import UIKit
                     userInfo: [NSLocalizedDescriptionKey: "Manifest file response was empty for \(fileName) at url \(downloadUrl)"]
                 )
             }
-            try storeDownloadedFile(downloadedFileURL, at: partialURL, existingBytes: storeOffset, response: result.response)
+            // A complete plain GET already has a private URLSession file. Snapshot it
+            // directly, keeping the partial path for retries, ranges and transforms.
+            if statusCode == 200 && !hasPartial && !resumed && !isBrotli && !decryptionSession.isEncrypted {
+                inputURL = downloadedFileURL
+            } else {
+                try storeDownloadedFile(
+                    downloadedFileURL, at: partialURL, existingBytes: storeOffset, response: result.response
+                )
+            }
         }
 
-        guard FileManager.default.fileExists(atPath: partialURL.path) else {
+        guard inputURL != partialURL || FileManager.default.fileExists(atPath: partialURL.path) else {
             throw NSError(
                 domain: "ManifestDownloadError",
                 code: 3,
@@ -3078,10 +3095,10 @@ import UIKit
                 }
             } else {
                 // Isolate resumable bytes from outstanding writers before verification.
-                if clonefile(partialURL.path, destFilePath.path, 0) == 0 {
+                if clonefile(inputURL.path, destFilePath.path, 0) == 0 {
                     calculatedChecksum = try CryptoCipher.calcChecksumOrThrow(filePath: destFilePath)
                 } else {
-                    let handle = try FileHandle(forReadingFrom: partialURL)
+                    let handle = try FileHandle(forReadingFrom: inputURL)
                     defer { try? handle.close() }
                     let length = try handle.seekToEnd()
                     try handle.seek(toOffset: 0)
@@ -3093,7 +3110,7 @@ import UIKit
             CryptoCipher.logChecksumInfo(label: "Expected checksum", hexChecksum: fileHash)
             if calculatedChecksum.lowercased() != fileHash.lowercased() {
                 try? FileManager.default.removeItem(at: destFilePath)
-                try? FileManager.default.removeItem(at: partialURL)
+                if inputURL == partialURL { try? FileManager.default.removeItem(at: partialURL) }
                 let mismatch = NSError(domain: "ChecksumError", code: 1, userInfo: [NSLocalizedDescriptionKey: "Computed checksum is not equal to required checksum (\(calculatedChecksum) != \(fileHash)) for file \(fileName) at url \(downloadUrl)"])
                 if resumed { throw Self.resumeVerificationError(mismatch, fileName: fileName) }
                 self.sendStats(action: "download_manifest_checksum_fail", versionName: "\(version):\(destFileName)")
@@ -3107,7 +3124,7 @@ import UIKit
                     logger.debug("Delta cache write failed: \(error.localizedDescription)")
                 }
             }
-            try? FileManager.default.removeItem(at: partialURL)
+            if inputURL == partialURL { try? FileManager.default.removeItem(at: partialURL) }
 
             self.logger.debug("Bundle: \(bundleId), File: \(fileName), Brotli: \(isBrotli), Encrypted: \(decryptionSession.isEncrypted)")
         } catch {

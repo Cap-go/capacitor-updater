@@ -1432,6 +1432,58 @@ final class NetworkTransportTests: XCTestCase {
         }
     }
 
+    func testFreshManifestIsolatesVerifiedBytesFromDownloadWriter() throws {
+        let body = Data(UUID().uuidString.utf8)
+        let manager = FileManager.default
+        let source = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try body.write(to: source)
+        defer { try? manager.removeItem(at: source) }
+        let writer = try FileHandle(forWritingTo: source)
+        defer { try? writer.close() }
+        let hash = CryptoCipher.calcChecksum(filePath: source)
+        let cache = manager.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("capgo_downloads/\(hash)_index.html")
+        defer { try? manager.removeItem(at: cache) }
+        let url = server.baseURL.appendingPathComponent("index.html")
+        let updater = ScriptedResumeFallbackUpdater(targetURL: url)
+        _ = makeUpdater(updater)
+        defer { releaseUpdater(updater) }
+        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)
+        updater.outcomes[1] = CapgoUpdater.DownloadRequestResult(
+            fileURL: source, response: response, error: nil, timedOut: false, resumeData: nil
+        )
+        let installed = try updater.downloadManifest(
+            manifest: [ManifestEntry(file_name: "index.html", file_hash: hash, download_url: url.absoluteString)],
+            version: UUID().uuidString, sessionKey: ""
+        )
+        defer { _ = updater.delete(id: installed.getId()) }
+        XCTAssertFalse(manager.fileExists(atPath: source.path))
+        try writer.write(contentsOf: Data("changed".utf8))
+        let target = try updater.getBundleDirectory(id: installed.getId()).appendingPathComponent("index.html")
+        XCTAssertEqual(try Data(contentsOf: target), body)
+        XCTAssertEqual(try Data(contentsOf: cache), body)
+    }
+
+    func testFreshManifestRejectsWrongChecksumBeforeCaching() throws {
+        let url = server.baseURL.appendingPathComponent("index.html")
+        let updater = ScriptedResumeFallbackUpdater(targetURL: url)
+        _ = makeUpdater(updater)
+        defer { releaseUpdater(updater) }
+        updater.payload = Data("wrong bytes".utf8)
+        let hash = CryptoCipher.RunningChecksum()
+        hash.update(Data(UUID().uuidString.utf8))
+        let expected = hash.hex()
+        let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("capgo_downloads/\(expected)_index.html")
+        defer { try? FileManager.default.removeItem(at: cache) }
+        XCTAssertThrowsError(try updater.downloadManifest(
+            manifest: [ManifestEntry(file_name: "index.html", file_hash: expected, download_url: url.absoluteString)],
+            version: UUID().uuidString, sessionKey: ""
+        ))
+        XCTAssertEqual(updater.calls, [false])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cache.path))
+    }
+
     func testManifestFallsBackToCleanGetWhenAttempt3ResumeIsRejectedWith416() throws {
         let body = Data("<html>attempt3-clean-get-recovery-\(UUID().uuidString)</html>".utf8)
         let hashFile = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
