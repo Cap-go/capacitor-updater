@@ -1954,15 +1954,23 @@ public class AndroidCoreHardeningTest {
         when(live.getString(org.mockito.ArgumentMatchers.eq("version"), org.mockito.ArgumentMatchers.nullable(String.class))).thenReturn(
             "4.0.0"
         );
+        when(live.getBoolean("httpsOnly", true)).thenReturn(true);
+        when(live.getBoolean("http3", true)).thenReturn(false);
+        DownloadService.setHttpsOnly(false);
+        DownloadService.setAllowHttpsToHttpRedirect(true);
+        Http3.resetForTest();
         CapacitorUpdaterPlugin.registerLoadedPlugin(plugin);
-        DownloadService.setHttpsOnly(true);
-        DownloadService.setAllowHttpsToHttpRedirect(false);
         try {
+            assertSame(plugin, CapacitorUpdaterPlugin.currentPlugin());
+            assertTrue(DownloadService.httpsOnly);
+            assertFalse(DownloadService.isAllowHttpsToHttpRedirect());
+            assertFalse(Http3.isEnabled());
             assertRejectedManifestRecovery("", "", "1.0.0", "Bundle version 2.0.0 is below native version 4.0.0 (builtinMinimum)");
             assertTrue(DownloadService.httpsOnly);
             assertFalse(DownloadService.isAllowHttpsToHttpRedirect());
         } finally {
             CapacitorUpdaterPlugin.registerLoadedPlugin(null);
+            Http3.resetForTest();
         }
     }
 

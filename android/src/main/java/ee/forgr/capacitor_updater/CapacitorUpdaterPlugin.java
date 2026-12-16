@@ -185,6 +185,13 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     static void registerLoadedPlugin(CapacitorUpdaterPlugin plugin) {
         synchronized (INSTANCE_LOADED_LOCK) {
+            // Recovery consults this same lock. Publish the bridge only after its transport is ready.
+            if (plugin != null) {
+                PluginConfig config = plugin.getConfig();
+                DownloadService.setHttpsOnly(config.getBoolean("httpsOnly", true));
+                DownloadService.setAllowHttpsToHttpRedirect(config.getBoolean("allowHttpsToHttpRedirect", false));
+                Http3.setEnabled(config.getBoolean("http3", true));
+            }
             loadedPlugin = new WeakReference<>(plugin);
             instanceLoaded = plugin != null;
         }
@@ -1487,12 +1494,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         long responseTimeoutMillis = responseTimeoutSeconds > 0 ? (long) responseTimeoutSeconds * 1000L : 20_000L;
         this.implementation.timeout = (int) Math.min(Integer.MAX_VALUE, responseTimeoutMillis);
         DownloadService.applyHttpTimeouts(this.implementation.timeout);
-        DownloadService.setAllowHttpsToHttpRedirect(this.getConfig().getBoolean("allowHttpsToHttpRedirect", false));
-        Http3.setEnabled(this.getConfig().getBoolean("http3", true));
-        // httpsOnly overrides allowHttpsToHttpRedirect: no hop may leave https while it is on.
-        final boolean httpsOnly = this.getConfig().getBoolean("httpsOnly", true);
-        this.implementation.httpsOnly = httpsOnly;
-        DownloadService.setHttpsOnly(httpsOnly);
+        this.implementation.httpsOnly = this.getConfig().getBoolean("httpsOnly", true);
         this.implementation.builtinMinimum = this.getConfig().getBoolean("builtinMinimum", true);
         // Do not crash at load: requests to a non-https URL fail later with the same message.
         this.warnIfNotHttps("updateUrl", this.updateUrl);
