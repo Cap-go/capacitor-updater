@@ -196,8 +196,21 @@ public class DownloadWorkerManager {
     ) {
         initializeIfNeeded(context.getApplicationContext());
 
-        // Use unique work name for this bundle to prevent duplicates
+        WorkManager manager = WorkManager.getInstance(context);
         String uniqueWorkName = uniqueDownloadName(id, version);
+        // KEEP only deduplicates identical names. Check pre-upgrade work before
+        // replacing any manifest snapshot or scheduling under the new name.
+        if (!uniqueWorkName.equals(legacyDownloadName(id, version))) {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WORK_QUERY_TIMEOUT_SECONDS);
+            try {
+                if (!legacyRequests(manager, id, version, deadline).isEmpty()) return;
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("Interrupted checking legacy download", interrupted);
+            } catch (Exception error) {
+                throw new IllegalStateException("Cannot confirm legacy download ownership", error);
+            }
+        }
 
         // Create input data
         Data.Builder inputs = new Data.Builder();
@@ -275,7 +288,7 @@ public class DownloadWorkerManager {
         OneTimeWorkRequest workRequest = workRequestBuilder.build();
 
         // Use beginUniqueWork to prevent duplicate downloads
-        WorkManager.getInstance(context)
+        manager
             .beginUniqueWork(
                 uniqueWorkName,
                 ExistingWorkPolicy.KEEP, // Don't start if already running

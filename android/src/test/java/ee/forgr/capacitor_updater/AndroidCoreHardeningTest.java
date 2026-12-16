@@ -2054,7 +2054,12 @@ public class AndroidCoreHardeningTest {
             WorkInfo legacy = active.values().iterator().next();
             active.clear();
             active.put("bundle_release_ios_stable", legacy);
+            enqueueZip(context, "release_ios", "stable");
+            assertEquals(1, active.size());
+            assertEquals(first, active.values().iterator().next().getId());
             assertFalse(DownloadWorkerManager.hasUnfinishedRequest(context, "release", "ios_stable"));
+            enqueueZip(context, "release", "ios_stable");
+            assertEquals(2, active.size());
             assertTrue(DownloadWorkerManager.cancelBundleDownloadAndAwait(context, "release", "ios_stable"));
             verify(manager, times(0)).cancelWorkById(first);
             assertTrue(DownloadWorkerManager.hasUnfinishedRequest(context, "release_ios", "stable"));
@@ -2121,6 +2126,11 @@ public class AndroidCoreHardeningTest {
             // Legacy names encode both orderings identically. Defer rather than cancelling either.
             when(manager.getWorkInfosForUniqueWork(name)).thenReturn(empty);
             when(manager.getWorkInfosForUniqueWork("bundle_release_release_release")).thenReturn(query);
+            when(manager.beginUniqueWork(anyString(), any(), any(androidx.work.OneTimeWorkRequest.class))).thenReturn(
+                mock(androidx.work.WorkContinuation.class)
+            );
+            assertThrows(IllegalStateException.class, () -> enqueueZip(context, id, version));
+            verify(manager, times(0)).beginUniqueWork(anyString(), any(), any(androidx.work.OneTimeWorkRequest.class));
             assertEquals(DownloadWorkerManager.ActiveDownloadState.UNKNOWN, DownloadWorkerManager.getVersionDownloadState(context, id));
             assertFalse(DownloadWorkerManager.cancelVersionDownloadAndAwait(context, id));
             DataManager data = DataManager.getInstance();
