@@ -2333,6 +2333,20 @@ public class AndroidCoreHardeningTest {
 
     @Test
     public void restartedWorkerRestoresManifestAndResumesPrivateTransfer() throws Exception {
+        assertRestartedManifest("index.html", true);
+    }
+
+    @Test
+    public void restartedWorkerRejectsMissingEntryPointAfterFlattening() throws Exception {
+        assertRestartedManifest("www/app.js", false);
+    }
+
+    @Test
+    public void restartedWorkerRejectsDirectoryAsEntryPoint() throws Exception {
+        assertRestartedManifest("index.html/app.js", false);
+    }
+
+    private void assertRestartedManifest(String fileName, boolean launchable) throws Exception {
         Http3.resetForTest();
         DownloadService.setHttpsOnly(true);
         DownloadService.setLogger(new Logger("test"));
@@ -2380,7 +2394,7 @@ public class AndroidCoreHardeningTest {
                 config.getString(org.mockito.ArgumentMatchers.eq("version"), org.mockito.ArgumentMatchers.nullable(String.class))
             ).thenReturn("4.0.0");
             JSONArray manifest = new JSONArray(
-                "[{\"file_name\":\"index.html\",\"file_hash\":\"" + hash + "\",\"download_url\":\"" + server.url() + "\"}]"
+                "[{\"file_name\":\"" + fileName + "\",\"file_hash\":\"" + hash + "\",\"download_url\":\"" + server.url() + "\"}]"
             );
             manager.setManifest(id, manifest);
             String digest = manager.persistManifest(context, id);
@@ -2413,7 +2427,7 @@ public class AndroidCoreHardeningTest {
             Files.write(leftover.toPath(), new byte[] { 1 });
             File cache = new File(context.getCacheDir(), "capgo_downloads");
             Files.createDirectories(cache.toPath());
-            File transfer = DownloadService.newPlainTransfer(DownloadService.manifestPartialFile(cache, id, hash, "index.html"));
+            File transfer = DownloadService.newPlainTransfer(DownloadService.manifestPartialFile(cache, id, hash, fileName));
             Files.write(transfer.toPath(), Arrays.copyOf(content, 5));
             WorkerParameters params = mock(WorkerParameters.class);
             when(params.getId()).thenReturn(UUID.randomUUID());
@@ -2435,6 +2449,17 @@ public class AndroidCoreHardeningTest {
                     .build()
             );
             androidx.work.ListenableWorker.Result result = new DownloadService(context, params).doWork();
+            assertEquals("bytes=5-", requestedRange.get());
+            if (!launchable) {
+                assertTrue(result instanceof androidx.work.ListenableWorker.Result.Failure);
+                assertEquals(BundleStatus.ERROR, registry.getBundleInfo(id).getStatus());
+                assertFalse(new File(docs, "versions/" + id).exists());
+                assertFalse(registry.prefs.contains(id + "_manifest_publication"));
+                assertFalse(registry.prefs.contains(id + CapgoUpdater.MANIFEST_DEST_SUFFIX));
+                assertNull(manager.loadManifest(context, id, digest));
+                assertNull(registry.getNextBundle());
+                return;
+            }
             assertEquals(
                 result.getOutputData().getString(DownloadService.ERROR),
                 androidx.work.ListenableWorker.Result.Success.class,
@@ -2442,7 +2467,6 @@ public class AndroidCoreHardeningTest {
             );
             assertTrue(Http3.isEnabled());
             assertTrue(DownloadService.httpsOnly);
-            assertEquals("bytes=5-", requestedRange.get());
             registry.reconcileInterruptedDownloadsOnLaunch();
             assertEquals(BundleStatus.PENDING, registry.getBundleInfo(id).getStatus());
             assertTrue(registry.bundleExists(id));
@@ -2494,7 +2518,10 @@ public class AndroidCoreHardeningTest {
             assertTrue(registry.saveBundleInfo(id, registry.getBundleInfo(id).setStatus(BundleStatus.SUCCESS)));
             assertTrue(new DownloadService(context, params).doWork() instanceof androidx.work.ListenableWorker.Result.Success);
             assertEquals(BundleStatus.SUCCESS, registry.getBundleInfo(id).getStatus());
-            assertTrue(new File(docs, "versions/" + id + "/index.html").delete());
+            File entryPoint = new File(docs, "versions/" + id + "/index.html");
+            assertTrue(entryPoint.delete());
+            assertTrue(new DownloadService(context, params).doWork() instanceof androidx.work.ListenableWorker.Result.Failure);
+            assertTrue(entryPoint.mkdir());
             assertTrue(new DownloadService(context, params).doWork() instanceof androidx.work.ListenableWorker.Result.Failure);
         } finally {
             Http3.resetForTest();

@@ -3053,6 +3053,17 @@ public class CapgoUpdater {
         }
     }
 
+    private boolean hasRecoveredEntryPoint(String id) {
+        File root = new File(documentsDir, bundleDirectory);
+        File bundle = new File(root, id);
+        return (
+            id.matches("[A-Za-z0-9]{10}") &&
+            !isSymbolicLinkEntry(root) &&
+            !isSymbolicLinkEntry(bundle) &&
+            isRegularFileEntry(new File(bundle, "index.html"))
+        );
+    }
+
     // WorkManager can replay a UUID after publication but before it persisted Result.success().
     // Acknowledge only that publication. Never move files or change the bundle status on replay.
     boolean acknowledgeManifestPublication(String id, String dest, String version, String receipt) {
@@ -3066,7 +3077,8 @@ public class CapgoUpdater {
                 !version.equals(row.getVersionName()) ||
                 (row.getStatus() != BundleStatus.PENDING && row.getStatus() != BundleStatus.SUCCESS) ||
                 !dest.equals(prefs.getString(id + MANIFEST_DEST_SUFFIX, dest)) ||
-                !bundleExists(id)
+                !bundleExists(id) ||
+                !hasRecoveredEntryPoint(id)
             ) return false;
             if (prefs.contains(id + MANIFEST_DEST_SUFFIX)) prefs
                 .edit()
@@ -3277,6 +3289,11 @@ public class CapgoUpdater {
                 }
                 // Replace the bundle metadata in a single checked commit before claiming FINALIZED.
                 final String receipt = finalization == null ? null : finalization.recoveryReceipt;
+                // Check the final layout after flattening, before committing either PENDING or its receipt.
+                if (receipt != null && !hasRecoveredEntryPoint(id)) {
+                    finalization.abortPublishing();
+                    throw new IOException("Recovered manifest has no regular root index.html");
+                }
                 final boolean saved = receipt == null ? this.saveBundleInfo(id, next) : this.saveBundleInfo(id, next, receipt);
                 if (!saved) {
                     if (finalization != null) {
