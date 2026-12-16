@@ -579,6 +579,37 @@ public class BundleDeletionCoordinationTest {
     }
 
     @Test
+    public void failedSnapshotDoesNotOrphanAnotherAttemptOfSameVersion() throws Exception {
+        final CapgoUpdater updater = updater(temporary.newFolder().toPath(), new ConcurrentHashMap<>());
+        try (ObserverHarness harness = new ObserverHarness(updater, false)) {
+            doReturn(harness.context).when(updater).context();
+            harness.start(updater, null, null);
+            final String peer = "manual0001";
+            doReturn(peer, "manual0002").when(updater).randomString();
+            when(harness.manager.getWorkInfosByTagLiveData(peer)).thenReturn(mock(LiveData.class));
+            when(harness.context.getNoBackupFilesDir()).thenReturn(temporary.newFile());
+            harness.onEnqueue = () -> DataManager.getInstance().persistManifest(harness.context, peer);
+            final IOException failure = assertThrows(IOException.class, () ->
+                updater.downloadManifest("https://example.com/update", VERSION, "", "", new JSONArray())
+            );
+            assertEquals("Cannot save download manifest", failure.getCause().getMessage());
+            assertTrue(updater.isVersionDownloadObservedInThisProcess(VERSION));
+            while (!harness.tasks.isEmpty()) harness.tasks.remove(0).run();
+            final BundleInfo failed = updater.getBundleInfo(peer);
+            assertEquals(BundleStatus.ERROR, failed.getStatus());
+            doReturn(failed).when(updater).getBundleInfoByName(VERSION);
+            harness.downloads
+                .when(() -> DownloadWorkerManager.getVersionDownloadState(harness.context, VERSION))
+                .thenReturn(DownloadWorkerManager.ActiveDownloadState.ACTIVE);
+            updater.downloadBackground("https://example.com/update", VERSION, "", "", new JSONArray());
+            harness.downloads.verify(() -> DownloadWorkerManager.getVersionDownloadState(harness.context, VERSION));
+            harness.downloads.verify(() -> DownloadWorkerManager.cancelVersionDownloadAndAwait(harness.context, VERSION), never());
+            harness.complete(WorkInfo.State.CANCELLED, "download.zip");
+            assertFalse(updater.isVersionDownloadObservedInThisProcess(VERSION));
+        }
+    }
+
+    @Test
     public void failedManualSnapshotClearsStagingBeforeDeferredErrorWrite() throws Exception {
         final Map<String, String> store = new ConcurrentHashMap<>();
         final CapgoUpdater updater = updater(temporary.newFolder().toPath(), store);
@@ -1117,6 +1148,14 @@ public class BundleDeletionCoordinationTest {
         }
 
         void start(final CapgoUpdater updater, final JSONArray manifest) throws Exception {
+            start(updater, manifest, new CapgoUpdater.BackgroundDownloadContext(0, true));
+        }
+
+        void start(
+            final CapgoUpdater updater,
+            final JSONArray manifest,
+            final CapgoUpdater.BackgroundDownloadContext downloadContext
+        ) throws Exception {
             final Method download = CapgoUpdater.class.getDeclaredMethod(
                 "download",
                 String.class,
@@ -1140,7 +1179,7 @@ public class BundleDeletionCoordinationTest {
                 "",
                 manifest,
                 true,
-                new CapgoUpdater.BackgroundDownloadContext(0, true)
+                downloadContext
             );
         }
 

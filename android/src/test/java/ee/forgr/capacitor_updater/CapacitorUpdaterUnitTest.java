@@ -12456,7 +12456,7 @@ public class CapacitorUpdaterUnitTest {
             } else {
                 downloads.when(() -> DownloadWorkerManager.isVersionDownloading(context, version)).thenReturn(true);
                 if ("manual".equals(reason)) {
-                    ((Set<String>) getPrivateField(updater, "observedDownloadVersions")).add(version);
+                    ((Map<String, String>) getPrivateField(updater, "observedDownloadVersions")).put("bundleA001", version);
                 } else if ("retry".equals(reason)) {
                     doReturn(updater.getBundleInfo("bundleA001").setStatus(BundleStatus.ERROR)).when(updater).getBundleInfoByName(version);
                 }
@@ -13223,7 +13223,10 @@ public class CapacitorUpdaterUnitTest {
                     pendingReplacement.set(plugin.workers.remove(0));
                     if (outcome.contains("manual")) {
                         downloads.when(() -> DownloadWorkerManager.isVersionDownloading(context, "rejected-replacement")).thenReturn(true);
-                        ((Set<String>) getPrivateField(updater, "observedDownloadVersions")).add("rejected-replacement");
+                        ((Map<String, String>) getPrivateField(updater, "observedDownloadVersions")).put(
+                            "bundleA001",
+                            "rejected-replacement"
+                        );
                     } else if (outcome.contains("observer")) {
                         when(manager.getWorkInfosByTagLiveData(anyString())).thenThrow(
                             new IllegalStateException("Observer registration failed")

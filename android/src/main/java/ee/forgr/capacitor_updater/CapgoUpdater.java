@@ -303,9 +303,9 @@ public class CapgoUpdater {
         }
     }
 
-    // Versions whose WorkManager download is observed by this process. WorkManager persists work across a
-    // process kill, but the observer that finishes the download does not survive it.
-    private final Set<String> observedDownloadVersions = ConcurrentHashMap.newKeySet();
+    // Track each observer by bundle ID. Multiple attempts can share a version, and only the work
+    // survives a process restart.
+    private final Map<String, String> observedDownloadVersions = new ConcurrentHashMap<>();
     private final Set<Runnable> activeObserverTeardowns = ConcurrentHashMap.newKeySet();
     private final Map<String, BackgroundDownloadContext> backgroundDownloadContexts = new ConcurrentHashMap<>();
     private final Object backgroundDownloadRegistrationLock = new Object();
@@ -838,7 +838,7 @@ public class CapgoUpdater {
     }
 
     boolean isVersionDownloadObservedInThisProcess(final String version) {
-        return version != null && !version.isEmpty() && this.observedDownloadVersions.contains(version);
+        return version != null && !version.isEmpty() && this.observedDownloadVersions.containsValue(version);
     }
 
     DownloadWorkerManager.ActiveDownloadState getVersionDownloadState(final String version) {
@@ -2467,7 +2467,7 @@ public class CapgoUpdater {
             } finally {
                 deleteLock.unlock();
             }
-            observedDownloadVersions.remove(observedVersion);
+            observedDownloadVersions.remove(id, observedVersion);
             // Cancel the in-flight WorkManager attempt and mark it recoverable/interrupted so no download
             // can finish without a finalization owner after shutdown() detaches this observer.
             DataManager.getInstance().clearManifest(context, id);
@@ -2540,7 +2540,7 @@ public class CapgoUpdater {
                     case SUCCEEDED:
                         if (!terminalHandled.compareAndSet(false, true)) break;
                         removeObserver.run();
-                        observedDownloadVersions.remove(observedVersion);
+                        observedDownloadVersions.remove(id, observedVersion);
                         DataManager.getInstance().clearManifest(context, id);
                         logger.info("Download succeeded: " + workInfo.getState());
                         Data outputData = workInfo.getOutputData();
@@ -2727,7 +2727,7 @@ public class CapgoUpdater {
                     case FAILED:
                         if (!terminalHandled.compareAndSet(false, true)) break;
                         removeObserver.run();
-                        observedDownloadVersions.remove(observedVersion);
+                        observedDownloadVersions.remove(id, observedVersion);
                         DataManager.getInstance().clearManifest(context, id);
                         Data failedData = workInfo.getOutputData();
                         String error = failedData.getString(DownloadService.ERROR);
@@ -2880,7 +2880,7 @@ public class CapgoUpdater {
                     case CANCELLED:
                         if (!terminalHandled.compareAndSet(false, true)) break;
                         removeObserver.run();
-                        observedDownloadVersions.remove(observedVersion);
+                        observedDownloadVersions.remove(id, observedVersion);
                         DataManager.getInstance().clearManifest(context, id);
                         retireDownloadFinalization(finalization);
                         io.execute(() -> this.cleanupManifestStagingAfterDownloadCancelled(id));
@@ -2933,7 +2933,7 @@ public class CapgoUpdater {
             logger.error("No context, cannot observe work progress");
             return;
         }
-        observedDownloadVersions.add(version);
+        observedDownloadVersions.put(id, version);
         if (downloadContext != null) {
             this.backgroundDownloadContexts.put(version, downloadContext);
         }
@@ -2989,7 +2989,7 @@ public class CapgoUpdater {
                     deleteLock.unlock();
                 }
             }
-            observedDownloadVersions.remove(version);
+            observedDownloadVersions.remove(id, version);
             // No worker will retire this staging record. Avoid a blocking commit on manual waiters.
             if (manifest != null) {
                 final SharedPreferences.Editor cleanup = this.editPrefs();
@@ -3817,7 +3817,11 @@ public class CapgoUpdater {
                 return BackgroundDownloadResult.NOT_STARTED;
             }
             if (downloadState == DownloadWorkerManager.ActiveDownloadState.ACTIVE) {
-                // Check if there's an existing bundle with error status that we can retry
+                // An error row can belong to a different attempt. Never cancel a live peer to retry it.
+                if (!shouldRestartOrphanedDownload(this.isVersionDownloadObservedInThisProcess(version))) {
+                    logger.info("Version already downloading: " + version);
+                    return BackgroundDownloadResult.NOT_STARTED;
+                }
                 BundleInfo existingBundle = this.getBundleInfoByName(version);
                 if (existingBundle != null && existingBundle.isErrorStatus()) {
                     // Cancel the failed download and allow retry
@@ -3826,7 +3830,7 @@ public class CapgoUpdater {
                         return BackgroundDownloadResult.NOT_STARTED;
                     }
                     logger.info("Retrying failed download for version: " + version);
-                } else if (shouldRestartOrphanedDownload(observedDownloadVersions.contains(version))) {
+                } else {
                     // Left over from a killed process: nothing would finish it or release the launch, so start over.
                     if (!DownloadWorkerManager.cancelVersionDownloadAndAwait(this.context(), version)) {
                         logger.error("Failed to cancel orphaned download before restarting it");
@@ -3845,9 +3849,6 @@ public class CapgoUpdater {
                         this.saveBundleInfo(orphanedBundle.getId(), orphanedBundle.setStatus(BundleStatus.ERROR));
                     }
                     logger.info("Restarting download orphaned by a previous process for version: " + version);
-                } else {
-                    logger.info("Version already downloading: " + version);
-                    return BackgroundDownloadResult.NOT_STARTED;
                 }
             }
         }
