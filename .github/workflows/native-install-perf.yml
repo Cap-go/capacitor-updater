@@ -4,6 +4,12 @@ on:
     branches: [main]
     paths:
       - 'scripts/perf/**'
+      - 'android/src/main/java/ee/forgr/capacitor_updater/ParallelZip.java'
+      - 'android/src/main/java/ee/forgr/capacitor_updater/CapgoUpdater.java'
+      - 'android/src/main/java/ee/forgr/capacitor_updater/DownloadService.java'
+      - 'ios/Sources/CapacitorUpdaterPlugin/CapgoUpdater.swift'
+      - 'ios/Sources/CapacitorUpdaterPlugin/ZipArchiveReader.swift'
+      - 'ios/Sources/CapacitorUpdaterPlugin/ZipCentralDirectory.swift'
       - '.github/workflows/native-install-perf.yml'
       - 'ios/Tests/CapacitorUpdaterPluginTests/InstallPerfTests.swift'
 
