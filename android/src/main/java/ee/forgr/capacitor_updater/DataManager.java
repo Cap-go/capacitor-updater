@@ -21,6 +21,9 @@ public class DataManager {
     // Keep signed URLs out of backups and out of WorkManager's size-limited input data.
     static final String MANIFEST_DIGEST = "manifest_digest";
 
+    private static final String SNAPSHOT_SUFFIX = ".json";
+    private static final String TEMP_SUFFIX = SNAPSHOT_SUFFIX + ".tmp";
+
     private static File snapshotDirectory(Context context) {
         File root = context.getNoBackupFilesDir();
         return root == null ? null : new File(root, "capgo_manifests");
@@ -28,11 +31,23 @@ public class DataManager {
 
     private static File snapshot(File directory, String id) {
         if (!isDownloadId(id)) throw new IllegalArgumentException("Invalid manifest download ID");
-        return new File(directory, id + ".json");
+        return new File(directory, id + SNAPSHOT_SUFFIX);
     }
 
     private static boolean isDownloadId(String id) {
-        return id != null && id.matches("[a-zA-Z0-9_-]{1,128}");
+        // A caller ID must be one filename component, including after UTF-8 conversion.
+        // Leave room for the longest suffix within Android's 255-byte name limit.
+        return (
+            id != null &&
+            !id.isEmpty() &&
+            !id.equals(".") &&
+            !id.equals("..") &&
+            id.indexOf('/') < 0 &&
+            id.indexOf('\\') < 0 &&
+            id.indexOf('\0') < 0 &&
+            id.getBytes(StandardCharsets.UTF_8).length <= 255 - TEMP_SUFFIX.length() &&
+            StandardCharsets.UTF_8.newEncoder().canEncode(id)
+        );
     }
 
     private static void removeSnapshot(File file) {
@@ -51,8 +66,9 @@ public class DataManager {
         if (files == null) return;
         for (File file : files) {
             String name = file.getName();
-            if (!name.endsWith(".json") && !name.endsWith(".json.tmp")) continue;
-            String id = name.substring(0, name.indexOf('.'));
+            String suffix = name.endsWith(TEMP_SUFFIX) ? TEMP_SUFFIX : SNAPSHOT_SUFFIX;
+            if (!name.endsWith(suffix)) continue;
+            String id = name.substring(0, name.length() - suffix.length());
             if (!isDownloadId(id) || getManifest(id) != null || DownloadWorkerManager.isBundleWorkUnfinished(context, id)) continue;
             synchronized (this) {
                 if (getManifest(id) == null) removeSnapshot(file);

@@ -1754,7 +1754,7 @@ public class AndroidCoreHardeningTest {
     @Test
     public void legacyEnqueueDownloadQueuesNonPreviewManifest() throws Exception {
         Context context = RuntimeEnvironment.getApplication();
-        String id = "legacy0001";
+        String id = "release.42";
         DataManager.getInstance().setManifest(id, new JSONArray("[{\"file_name\":\"index.html\"}]"));
         WorkManager manager = mock(WorkManager.class);
         androidx.work.WorkContinuation continuation = mock(androidx.work.WorkContinuation.class);
@@ -1794,6 +1794,11 @@ public class AndroidCoreHardeningTest {
             assertFalse(input.getBoolean(DownloadService.QUEUED_PREVIEW, true));
             assertEquals(id, input.getString(DownloadService.ID));
             assertEquals("channel", input.getString(DownloadService.DEFAULT_CHANNEL));
+            DataManager data = DataManager.getInstance();
+            JSONArray original = data.getAndClearManifest(id);
+            String digest = input.getString(DataManager.MANIFEST_DIGEST);
+            assertNotNull(digest);
+            assertEquals(original.toString(), data.loadManifest(context, id, digest).toString());
         } finally {
             DataManager.getInstance().clearManifest(context, id);
         }
@@ -1899,19 +1904,36 @@ public class AndroidCoreHardeningTest {
     }
 
     @Test
+    public void manifestSnapshotsRequireOneSafeFilenameComponent() {
+        Context context = RuntimeEnvironment.getApplication();
+        DataManager data = DataManager.getInstance();
+        for (String id : List.of(".", "..", "../escape", "/absolute", "sub/file", "sub\\file", "null\0byte", "é".repeat(124))) {
+            data.setManifest(id, new JSONArray());
+            assertThrows(IllegalArgumentException.class, () -> data.persistManifest(context, id));
+            assertFalse(DataManager.hasSnapshot(context, id));
+            data.clearManifest(context, id);
+        }
+    }
+
+    @Test
     public void launchCleanupPreservesPendingManifestAndRetiresFinishedWork() throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         DataManager manager = DataManager.getInstance();
-        String id = "cleanup001";
+        String id = "cleanup.001.json";
+        File temp = new File(context.getNoBackupFilesDir(), "capgo_manifests/" + id + ".json.tmp");
         manager.setManifest(id, new JSONArray());
         String digest = manager.persistManifest(context, id);
         manager.clearAllManifests();
         try (org.mockito.MockedStatic<DownloadWorkerManager> work = org.mockito.Mockito.mockStatic(DownloadWorkerManager.class)) {
-            work.when(() -> DownloadWorkerManager.isBundleWorkUnfinished(context, id)).thenReturn(true, false);
+            assertTrue(temp.createNewFile());
+            work.when(() -> DownloadWorkerManager.isBundleWorkUnfinished(context, id)).thenReturn(true);
             manager.cleanupFinishedManifests(context);
             assertNotNull(manager.loadManifest(context, id, digest));
+            assertTrue(temp.exists());
+            work.when(() -> DownloadWorkerManager.isBundleWorkUnfinished(context, id)).thenReturn(false);
             manager.cleanupFinishedManifests(context);
             assertNull(manager.loadManifest(context, id, digest));
+            assertFalse(temp.exists());
         } finally {
             manager.clearManifest(context, id);
         }
