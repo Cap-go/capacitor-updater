@@ -2102,6 +2102,15 @@ public class AndroidCoreHardeningTest {
 
     @Test
     public void failedRecoverySettlesItsOwnRowAfterLaunchSkipsActiveTransfer() throws Exception {
+        assertFailedColdWorkerReport(false);
+    }
+
+    @Test
+    public void unchargedPreviewWorkerDoesNotReportFailureOnRegularLaunch() throws Exception {
+        assertFailedColdWorkerReport(true);
+    }
+
+    private void assertFailedColdWorkerReport(boolean preview) throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         CapgoUpdater owner = new CapgoUpdater(new Logger("test"));
         owner.appContext = context;
@@ -2142,6 +2151,7 @@ public class AndroidCoreHardeningTest {
                 .putString(DownloadService.VERSION, version)
                 .putLong(DownloadService.NATIVE_UPDATE_TIME, HeadlessUpdateWorker.getPackageInfo(context).lastUpdateTime)
                 .putString(DataManager.MANIFEST_DIGEST, digest)
+                .putBoolean(DownloadService.QUEUED_PREVIEW, preview)
                 .putBoolean(DownloadService.IS_MANIFEST, true)
                 .build()
         );
@@ -2160,7 +2170,7 @@ public class AndroidCoreHardeningTest {
         CapgoUpdater relaunched = spy(owner);
         relaunched.reconcileInterruptedDownloadsOnLaunch();
         relaunched.reconcileInterruptedDownloadsOnLaunch();
-        verify(relaunched, times(1)).sendStats("download_fail", version);
+        verify(relaunched, times(preview ? 0 : 1)).sendStats("download_fail", version);
         for (BundleStatus status : List.of(BundleStatus.DELETING, BundleStatus.DELETED, BundleStatus.PENDING)) {
             assertTrue(owner.saveBundleInfo(id, new BundleInfo(id, version, status, new java.util.Date(), "")));
             owner.saveManifestStagingDest(id, dest);
@@ -2835,7 +2845,8 @@ public class AndroidCoreHardeningTest {
                         any(),
                         any(),
                         any(),
-                        any()
+                        any(),
+                        anyBoolean()
                     )
                 )
                 .thenAnswer((inv) -> {
@@ -2928,7 +2939,8 @@ public class AndroidCoreHardeningTest {
                         any(),
                         any(),
                         any(),
-                        any()
+                        any(),
+                        anyBoolean()
                     )
                 )
                 .thenAnswer((inv) -> {
@@ -3010,7 +3022,8 @@ public class AndroidCoreHardeningTest {
                         any(),
                         any(),
                         any(),
-                        any()
+                        any(),
+                        anyBoolean()
                     )
                 )
                 .thenAnswer((inv) -> {
@@ -4401,7 +4414,8 @@ public class AndroidCoreHardeningTest {
                         any(),
                         any(),
                         any(),
-                        any()
+                        any(),
+                        anyBoolean()
                     )
                 )
                 .thenAnswer((inv) -> {
@@ -4477,7 +4491,8 @@ public class AndroidCoreHardeningTest {
                         any(),
                         any(),
                         any(),
-                        any()
+                        any(),
+                        anyBoolean()
                     )
                 )
                 .thenAnswer((inv) -> {

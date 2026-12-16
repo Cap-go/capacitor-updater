@@ -4511,6 +4511,17 @@ public class CapacitorUpdaterPlugin extends Plugin {
         final String checksum,
         final JSONArray manifest
     ) throws IOException {
+        return downloadBundle(url, version, sessionKey, checksum, manifest, this.implementation.previewSession);
+    }
+
+    private BundleInfo downloadBundle(
+        final String url,
+        final String version,
+        final String sessionKey,
+        final String checksum,
+        final JSONArray manifest,
+        final boolean previewDownload
+    ) throws IOException {
         if (!this.implementation.publicKey.isEmpty() && !CryptoCipher.isValidSessionKey(sessionKey)) {
             logger.error("Public key present but no valid session key provided");
             this.implementation.sendStats("session_key_required");
@@ -4526,7 +4537,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         // Manual/preview downloads must wait too — launch orphan sweep can delete their temps.
         waitForCleanupIfNeeded();
         if (manifest != null) {
-            return this.implementation.downloadManifest(url, version, sessionKey, checksum, manifest);
+            return this.implementation.downloadManifest(url, version, sessionKey, checksum, manifest, previewDownload);
         }
 
         return this.implementation.download(url, version, sessionKey, checksum);
@@ -7147,7 +7158,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
             version,
             payload.optString("sessionKey", ""),
             payload.optString("checksum", ""),
-            manifest
+            manifest,
+            true
         );
     }
 

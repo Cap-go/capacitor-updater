@@ -133,7 +133,8 @@ public class DownloadWorkerManager {
         String versionCode,
         String versionOs,
         String customId,
-        String defaultChannel
+        String defaultChannel,
+        boolean previewDownload
     ) {
         initializeIfNeeded(context.getApplicationContext());
 
@@ -148,6 +149,7 @@ public class DownloadWorkerManager {
             } catch (android.content.pm.PackageManager.NameNotFoundException e) {
                 throw new IllegalStateException("Cannot identify the installed app", e);
             }
+            inputs.putBoolean(DownloadService.QUEUED_PREVIEW, previewDownload);
             inputs.putBoolean(DownloadService.QUEUED_HTTPS_ONLY, DownloadService.httpsOnly);
             inputs.putBoolean(DownloadService.QUEUED_ALLOW_DOWNGRADE, DownloadService.isAllowHttpsToHttpRedirect());
             inputs.putString(DataManager.MANIFEST_DIGEST, DataManager.getInstance().persistManifest(context, id));

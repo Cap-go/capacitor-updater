@@ -178,6 +178,7 @@ public class DownloadService extends Worker {
     public static final String DEVICE_ID = "device_id";
     public static final String CUSTOM_ID = "custom_id";
     public static final String VERSION_BUILD = "version_build";
+    static final String QUEUED_PREVIEW = "queued_preview";
     static final String QUEUED_HTTPS_ONLY = "queued_https_only";
     static final String QUEUED_ALLOW_DOWNGRADE = "queued_allow_downgrade";
     static final String NATIVE_UPDATE_TIME = "native_update_time";
@@ -1213,7 +1214,10 @@ public class DownloadService extends Worker {
                     owner.documentsDir = context.getFilesDir();
                     owner.CAP_SERVER_PATH = com.getcapacitor.plugin.WebView.CAP_SERVER_PATH;
                     owner.prefs = context.getSharedPreferences(com.getcapacitor.plugin.WebView.WEBVIEW_PREFS_NAME, Context.MODE_PRIVATE);
-                    owner.previewSession = id != null && id.equals(owner.pendingRetryChargeAttempt("preview:" + version));
+                    // First attempts have no retry charge. Older requests can still recover scope from a charge.
+                    owner.previewSession =
+                        getInputData().getBoolean(QUEUED_PREVIEW, false) ||
+                        (id != null && id.equals(owner.pendingRetryChargeAttempt("preview:" + version)));
                     if (!context.getFilesDir().getCanonicalFile().equals(new File(documentsDir).getCanonicalFile())) {
                         throw new IOException("Unexpected recovery directory");
                     }
@@ -1327,6 +1331,7 @@ public class DownloadService extends Worker {
 
     private void sendStatsAsync(String action, String version, Map<String, String> metadata) {
         try {
+            if (getInputData().getBoolean(QUEUED_PREVIEW, false)) return;
             String statsUrl = getInputData().getString(STATS_URL);
             if (statsUrl == null || statsUrl.isEmpty()) {
                 return;

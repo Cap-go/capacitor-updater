@@ -2951,9 +2951,10 @@ public class CapgoUpdater {
         final String sessionKey,
         final String checksum,
         final JSONArray manifest,
-        final boolean setNext
+        final boolean setNext,
+        final BackgroundDownloadContext downloadContext
     ) {
-        this.download(id, url, dest, version, sessionKey, checksum, manifest, setNext, null);
+        this.download(id, url, dest, version, sessionKey, checksum, manifest, setNext, downloadContext, previewSession);
     }
 
     private void download(
@@ -2965,7 +2966,8 @@ public class CapgoUpdater {
         final String checksum,
         final JSONArray manifest,
         final boolean setNext,
-        final BackgroundDownloadContext downloadContext
+        final BackgroundDownloadContext downloadContext,
+        final boolean previewDownload
     ) {
         final Context context = this.context();
         if (context == null) {
@@ -3009,7 +3011,8 @@ public class CapgoUpdater {
                 this.versionCode,
                 this.versionOs,
                 this.customId,
-                this.defaultChannel
+                this.defaultChannel,
+                previewDownload
             );
             if (finalization.cancelled) {
                 DownloadWorkerManager.cancelBundleDownload(context, id, version);
@@ -4074,6 +4077,17 @@ public class CapgoUpdater {
         final String checksum,
         final JSONArray manifest
     ) throws IOException {
+        return downloadManifest(url, version, sessionKey, checksum, manifest, previewSession);
+    }
+
+    BundleInfo downloadManifest(
+        final String url,
+        final String version,
+        final String sessionKey,
+        final String checksum,
+        final JSONArray manifest,
+        final boolean previewDownload
+    ) throws IOException {
         this.requireSessionKeyForEncryptedUpdate(sessionKey);
         this.runDownloadGate();
         if (manifest == null) {
@@ -4099,7 +4113,7 @@ public class CapgoUpdater {
         this.notifyDownload(id, 5);
         final String dest = this.manifestStagingDest();
 
-        return this.awaitManualDownload(id, url, dest, version, sessionKey, checksum, manifest);
+        return this.awaitManualDownload(id, url, dest, version, sessionKey, checksum, manifest, previewDownload);
     }
 
     CompletableFuture<BundleInfo> newDownloadFuture() {
@@ -4115,6 +4129,19 @@ public class CapgoUpdater {
         final String checksum,
         final JSONArray manifest
     ) throws IOException {
+        return awaitManualDownload(id, url, dest, version, sessionKey, checksum, manifest, previewSession);
+    }
+
+    private BundleInfo awaitManualDownload(
+        final String id,
+        final String url,
+        final String dest,
+        final String version,
+        final String sessionKey,
+        final String checksum,
+        final JSONArray manifest,
+        final boolean previewDownload
+    ) throws IOException {
         // Shared atomic gate coordinates waiter timeout with finishDownload publication.
         final CompletableFuture<BundleInfo> downloadFuture = this.newDownloadFuture();
         final AtomicReference<DownloadTerminalDecision> terminalDecision = new AtomicReference<>(DownloadTerminalDecision.IN_PROGRESS);
@@ -4125,7 +4152,7 @@ public class CapgoUpdater {
         final long timeoutMs = Math.min(this.downloadFutureTimeoutMs, TimeUnit.MINUTES.toMillis(DOWNLOAD_FUTURE_TIMEOUT_MINUTES));
         final long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(0L, timeoutMs));
         try {
-            this.download(id, url, dest, version, sessionKey, checksum, manifest, false);
+            this.download(id, url, dest, version, sessionKey, checksum, manifest, false, null, previewDownload);
             final long remainingNanos = Math.max(0L, deadlineNanos - System.nanoTime());
             BundleInfo result = downloadFuture.get(remainingNanos, TimeUnit.NANOSECONDS);
             if (result.isErrorStatus()) {
