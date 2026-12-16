@@ -1,0 +1,8939 @@
+#!/usr/bin/env node
+/**
+ * Automated post-v9 backporter from main (Capacitor 9) onto v8 (Capacitor 8 LTS).
+ *
+ * Strategy:
+ * 1. Validate configuration upfront, ensure mainUntil is merged into v8, and ensure no managed
+ *    v9-backport PR is already open (unless updating the same branch via explicit COMMIT_SHA).
+ * 2. Read queue state from a dedicated orphan branch (`backport/v9-to-v8-state`) so state-only
+ *    updates never trigger v8 -> v5/v6/v7 cascades.
+ * 3. Walk main commits in topological parent-before-child order from v9Backport.startAfter.
+ * 4. Skip already-recorded commits, release chores, already-backported commits, closed-unmerged PRs,
+ *    skipCommits/trailers, and protected-path-only commits.
+ * 5. For each candidate: try clean `git cherry-pick --no-commit`, restore protected paths,
+ *    apply v8 constraints + bump patch version (falling back on constraint errors), validate final
+ *    staged diff for protected files & v9 markers, and run `bun` verification in a secret-free env.
+ * 6. If cherry-pick conflicts, introduces v9-only markers, or fails verification, install base v8
+ *    dependencies cleanly (`--ignore-scripts` and strict dep-fingerprint invalidation) before
+ *    entering the networkless Codex sandbox (`CODEX_API_KEY`, no `GH_TOKEN`).
+ * 7. Supports two-job privilege separation: `--prepare-only --output-dir <dir>` exports an
+ *    unprivileged patch + state artifact (`candidate.patch` + `result.json`), and
+ *    `--publish-artifact <dir>` validates, commits, pushes, and opens PRs/issues in a separate
+ *    fresh checkout with zero untrusted code execution or AI credentials.
+ *
+ * Usage:
+ *   node .github/scripts/backport-v9-to-v8.mjs
+ *   node .github/scripts/backport-v9-to-v8.mjs --prepare-only --output-dir <dir>
+ *   node .github/scripts/backport-v9-to-v8.mjs --publish-artifact <dir>
+ *   node .github/scripts/backport-v9-to-v8.mjs --self-test
+ */
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { applyConstraints, loadConfig, resolveConfigPath } from './restore-lts-constraints.mjs';
+
+const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(SCRIPT_DIR, '..', '..');
+
+const TOTAL_BUDGET_MS = 450_000;
+const VERIFY_RESERVE_MS = 120_000;
+const MIN_CODEX_BUDGET_MS = 90_000;
+const MIN_CHERRY_PICK_BUDGET_MS = 60_000;
+const DEFAULT_MAX_BUDGET_DEFERS = 3;
+const DEFAULT_CMD_TIMEOUT_MS = 120_000;
+const MIN_STEP_TIMEOUT_MS = 15_000;
+const MAX_PATCH_PREVIEW_CHARS = 30_000;
+export const CODEX_CLI_PACKAGE = '@openai/codex@0.177.4';
+const VALID_SHA_RE = /^[0-9a-f]{7,40}$/i;
+const IGNORED_SUBJECT_RE = /^(chore\(release\):|docs:\s*update doc$|chore:\s*commit any remaining changes$)/i;
+const SKIP_BACKPORT_TRAILER_RE = /^(?:backport:\s*none|skip-backport:\s*true)\s*$/im;
+
+const SAFE_TOOL_ENV_KEYS = [
+  'PATH',
+  'HOME',
+  'USER',
+  'TMPDIR',
+  'TEMP',
+  'TMP',
+  'LANG',
+  'LC_ALL',
+  'BUN_INSTALL',
+  'CI',
+  'TERM',
+  'SystemRoot',
+];
+
+export const PROTECTED_PATHS = [
+  '.github/workflows',
+  '.github/actions',
+  '.github/scripts',
+  '.github/lts-backport.json',
+  '.github/sibling-sync.json',
+  '.github/v9-backport-state.json',
+  'scripts/test-release-workflows.mjs',
+  'example-app/android',
+  'example-app/ios',
+  'android/gradle',
+  'android/gradlew',
+  'android/gradlew.bat',
+  'CHANGELOG.md',
+  'bun.lock',
+  'example-app/bun.lock',
+];
+
+const V9_MARKER_SCOPED_PREFIXES = ['src/', 'ios/Sources/', 'android/src/main/'];
+const V9_MARKER_EXACT_FILES = new Set(['Package.swift', 'CapgoCapacitorUpdater.podspec', 'package.json']);
+
+const V9_MARKER_RULES = [
+  { name: 'ionic-team/capacitor.git SwiftPM dependency', pattern: /ionic-team\/capacitor\.git/ },
+  { name: 'Capacitor 9 podspec dependency', pattern: /Capacitor',\s*'~>\s*9/ },
+  { name: 'Capacitor 9 npm dependency range', pattern: /"@capacitor\/[^"]+"\s*:\s*"\^9/ },
+  {
+    name: 'v9 updaterEvent listener API',
+    pattern:
+      /(?:\bUPDATER_EVENT\b|\bupdaterEventPayload\b|\bUpdaterEvent\b|\bCapacitorUpdaterPlugin\.updaterEvent\b|["']updaterEvent["'])/,
+  },
+  {
+    name: 'v9 directUpdate removal behavior',
+    pattern:
+      /(?:directUpdate is no longer supported|REMOVED_DIRECT_UPDATE_CONFIG_KEY|directUpdate config option was removed in 9\.0\.0)/,
+  },
+];
+
+export function buildSanitizedToolEnv(sourceEnv = process.env) {
+  const env = {};
+  for (const key of SAFE_TOOL_ENV_KEYS) {
+    if (sourceEnv[key] !== undefined) {
+      env[key] = sourceEnv[key];
+    }
+  }
+  return env;
+}
+
+export function buildGitRemoteEnv(ghToken, sourceEnv = process.env) {
+  const env = buildSanitizedToolEnv(sourceEnv);
+  if (sourceEnv.SSH_AUTH_SOCK !== undefined) {
+    env.SSH_AUTH_SOCK = sourceEnv.SSH_AUTH_SOCK;
+  }
+  if (ghToken) {
+    const basicAuth = Buffer.from(`x-access-token:${ghToken}`, 'utf8').toString('base64');
+    env.GIT_CONFIG_COUNT = '1';
+    env.GIT_CONFIG_KEY_0 = 'http.https://github.com/.extraheader';
+    env.GIT_CONFIG_VALUE_0 = `AUTHORIZATION: basic ${basicAuth}`;
+  }
+  return env;
+}
+
+function buildGhEnv(ghToken, sourceEnv = process.env) {
+  const env = buildSanitizedToolEnv(sourceEnv);
+  if (ghToken) {
+    env.GH_TOKEN = ghToken;
+  }
+  return env;
+}
+
+export function redactSecrets(text, secrets = []) {
+  let out = String(text ?? '');
+  for (const secret of secrets) {
+    const value = String(secret || '');
+    if (value.length >= 4) {
+      out = out.split(value).join('[REDACTED]');
+    }
+  }
+  return out;
+}
+
+export function formatCommandOutput(res, maxChars = 800) {
+  const prefixParts = [];
+  if (res?.error) {
+    prefixParts.push(`[error: ${String(res.error).trim()}]`);
+  }
+  if (res?.signal) {
+    prefixParts.push(`[signal: ${String(res.signal).trim()}]`);
+  }
+  const prefix = prefixParts.length > 0 ? `${prefixParts.join(' ')} ` : '';
+  const outStr = typeof res?.stdout === 'string' ? res.stdout.trim() : '';
+  const errStr = typeof res?.stderr === 'string' ? res.stderr.trim() : '';
+  let body = '';
+  if (outStr && errStr) {
+    body = `${errStr}\n${outStr}`;
+  } else {
+    body = errStr || outStr;
+  }
+  if (!body) {
+    return (prefix || `exit status ${res?.status ?? 'unknown'}`).trim().slice(0, maxChars);
+  }
+  const available = Math.max(0, maxChars - prefix.length);
+  if (body.length > available) {
+    const tailLen = Math.max(0, available - 3);
+    body = tailLen > 0 ? `...${body.slice(-tailLen)}` : '';
+  }
+  return `${prefix}${body}`.trim();
+}
+
+export function bumpBudgetDeferInState(state, sha, subject, reason) {
+  const existing = state.entries?.[sha] && typeof state.entries[sha] === 'object' ? state.entries[sha] : {};
+  const count = Number(existing.budgetDeferCount || 0) + 1;
+  state.entries[sha] = {
+    ...existing,
+    status: 'deferred',
+    method: 'budget-defer',
+    reason,
+    budgetDeferCount: count,
+    subject: subject || existing.subject,
+    updatedAt: new Date().toISOString(),
+  };
+  state.updatedAt = new Date().toISOString();
+  return count;
+}
+
+export function resolveBackportModel({ optionModel, envModel, configModel } = {}) {
+  for (const candidate of [optionModel, envModel, configModel]) {
+    const trimmed = String(candidate ?? '').trim();
+    if (trimmed) {
+      return trimmed;
+    }
+  }
+  return 'gpt-5.4';
+}
+
+export function computeCodexBudgetMs({
+  totalBudgetMs,
+  elapsedMs,
+  codexTimeoutMs,
+  verifyReserveMs = VERIFY_RESERVE_MS,
+}) {
+  const remainingForCodex = Number(totalBudgetMs) - Number(elapsedMs) - Number(verifyReserveMs);
+  return Math.min(Number(codexTimeoutMs), remainingForCodex);
+}
+
+function stripLeadingSeparators(text) {
+  let out = text.trim();
+  while (out.startsWith(':') || out.startsWith('-')) {
+    out = out.slice(1).trim();
+  }
+  return out;
+}
+
+function parseCodexDecisionLine(rawLine) {
+  const prefix = 'BACKPORT_DECISION:';
+  const line = rawLine.trim();
+  if (!line.toUpperCase().startsWith(prefix)) {
+    return null;
+  }
+  const rest = line.slice(prefix.length).trim();
+  const restUpper = rest.toUpperCase();
+  const decision = ['NOT_APPLICABLE', 'ALREADY_COVERED'].find((d) => restUpper.startsWith(d));
+  if (!decision) {
+    return null;
+  }
+  const tail = rest.slice(decision.length);
+  if (tail && !' \t:-'.includes(tail[0])) {
+    return null;
+  }
+  return { decision, reason: stripLeadingSeparators(tail) };
+}
+
+export function parseCodexSkipDecision(outputText) {
+  for (const rawLine of String(outputText || '').split(/\r?\n/)) {
+    const parsed = parseCodexDecisionLine(rawLine);
+    if (parsed) {
+      return parsed;
+    }
+  }
+  return null;
+}
+
+export function validateTargetConfig(targetBranch, targetConfig) {
+  if (!targetConfig || typeof targetConfig !== 'object') {
+    throw new Error(`Invalid targets.${targetBranch} configuration in lts-backport.json`);
+  }
+  if (typeof targetConfig.major !== 'number' || !Number.isInteger(targetConfig.major)) {
+    throw new Error(`Invalid targets.${targetBranch}.major in lts-backport.json`);
+  }
+  for (const field of ['capacitorRange', 'iosDeployment', 'iosPlatform', 'swiftPm']) {
+    if (!String(targetConfig[field] ?? '').trim()) {
+      throw new Error(`Missing targets.${targetBranch}.${field} in lts-backport.json`);
+    }
+  }
+  const android = targetConfig.android;
+  if (!android || typeof android !== 'object') {
+    throw new Error(`Missing targets.${targetBranch}.android in lts-backport.json`);
+  }
+  for (const field of ['minSdk', 'compileSdk']) {
+    if (typeof android[field] !== 'number' || !Number.isInteger(android[field])) {
+      throw new Error(`Invalid targets.${targetBranch}.android.${field} in lts-backport.json`);
+    }
+  }
+  if (!String(android.agp ?? '').trim()) {
+    throw new Error(`Missing targets.${targetBranch}.android.agp in lts-backport.json`);
+  }
+}
+
+function privateTempRoot() {
+  const runnerTemp = String(process.env.RUNNER_TEMP || '').trim();
+  return runnerTemp || os.tmpdir();
+}
+
+export function createPrivateTempDir(prefix) {
+  const dir = fs.mkdtempSync(path.join(privateTempRoot(), prefix));
+  try {
+    fs.chmodSync(dir, 0o700);
+  } catch {
+    // Ignore chmod failures on filesystems that do not support POSIX modes.
+  }
+  return dir;
+}
+
+function remainingStepTimeoutMs(startTime, totalBudgetMs, nowFn = Date.now) {
+  if (!startTime || !totalBudgetMs) {
+    return DEFAULT_CMD_TIMEOUT_MS;
+  }
+  const remaining = totalBudgetMs - (nowFn() - startTime);
+  if (remaining < MIN_STEP_TIMEOUT_MS) {
+    return null;
+  }
+  return Math.min(DEFAULT_CMD_TIMEOUT_MS, remaining);
+}
+
+function run(cmd, args, opts = {}) {
+  return execFileSync(cmd, args, {
+    encoding: 'utf8',
+    stdio: 'pipe',
+    maxBuffer: 20 * 1024 * 1024,
+    ...opts,
+  });
+}
+
+const DEAD_LINUX_PROC_STATES = new Set(['Z', 'X', 'x']);
+
+export function parseLinuxProcStat(statText) {
+  const raw = String(statText || '');
+  const closeParen = raw.lastIndexOf(')');
+  if (closeParen === -1) {
+    return null;
+  }
+  const fields = raw
+    .slice(closeParen + 1)
+    .trim()
+    .split(/\s+/);
+  if (fields.length < 3) {
+    return null;
+  }
+  const state = fields[0];
+  const ppid = Number(fields[1]);
+  const pgrp = Number(fields[2]);
+  if (!state || !Number.isInteger(ppid) || !Number.isInteger(pgrp)) {
+    return null;
+  }
+  return { state, ppid, pgrp };
+}
+
+function isProcGoneErr(err) {
+  return err?.code === 'ENOENT' || err?.code === 'ESRCH';
+}
+
+function isSingleLinuxTaskDead(pid, tid) {
+  try {
+    const statText = fs.readFileSync(`/proc/${pid}/task/${tid}/stat`, 'utf8');
+    const parsed = parseLinuxProcStat(statText);
+    return Boolean(parsed && DEAD_LINUX_PROC_STATES.has(parsed.state));
+  } catch (err) {
+    return isProcGoneErr(err);
+  }
+}
+
+function isLinuxProcTaskTreeDead(pid) {
+  let tids;
+  try {
+    tids = fs.readdirSync(`/proc/${pid}/task`);
+  } catch (err) {
+    return isProcGoneErr(err);
+  }
+  for (const tid of tids) {
+    if (/^\d+$/.test(tid) && !isSingleLinuxTaskDead(pid, tid)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function isProcessTerminated(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    throw new TypeError('PID must be a positive integer');
+  }
+  try {
+    process.kill(pid, 0);
+  } catch (err) {
+    return err?.code === 'ESRCH';
+  }
+  if (process.platform !== 'linux') {
+    return false;
+  }
+  try {
+    const selfStat = fs.readFileSync('/proc/self/stat', 'utf8');
+    if (!selfStat.startsWith(`${process.pid} `)) {
+      return false;
+    }
+    const statText = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const parsed = parseLinuxProcStat(statText);
+    return Boolean(parsed && DEAD_LINUX_PROC_STATES.has(parsed.state) && isLinuxProcTaskTreeDead(pid));
+  } catch (err) {
+    return isProcGoneErr(err);
+  }
+}
+
+export function advanceCleanupConfirmation(state, check) {
+  if (check.state === 'gone' || check.state === 'zombies-only') {
+    const sameScan = state.lastState === check.state && state.lastZombieIds === check.zombieIds;
+    const nextCount = sameScan ? state.consecutiveCleanScans + 1 : 1;
+    return {
+      confirmed: nextCount >= 2,
+      consecutiveCleanScans: nextCount,
+      lastState: check.state,
+      lastZombieIds: check.zombieIds,
+    };
+  }
+  return { confirmed: false, consecutiveCleanScans: 0, lastState: null, lastZombieIds: null };
+}
+
+const PROCESS_GROUP_SUPERVISOR_SRC = `(() => {
+  const fs = require('node:fs');
+  const { spawn, execFileSync } = require('node:child_process');
+  const spec = JSON.parse(fs.readFileSync(0, 'utf8'));
+  const subreaperActive = process.env.CAPGO_SUPERVISOR_SUBREAPER === '1';
+  delete process.env.CAPGO_SUPERVISOR_SUBREAPER;
+  const TOKEN_ENV_KEY = 'CAPGO_BACKPORT_SUPERVISOR_TOKEN';
+  const tokenEntry = spec.runToken ? TOKEN_ENV_KEY + '=' + spec.runToken : '';
+  let trackedPids = new Map();
+  const outChunks = [];
+  const errChunks = [];
+  const maxBuffer = Number(spec.maxBuffer) || 20 * 1024 * 1024;
+  let outBytes = 0;
+  let errBytes = 0;
+  let child = null;
+  let pgid = 0;
+  let childExited = false;
+  let timedOut = false;
+  let maxBufferErr = null;
+  let spawnErr = null;
+  let exitCode = null;
+  let exitSignal = null;
+  let cleanupConfirmed = true;
+  let timer = null;
+  let waitingGroup = false;
+  let emitted = false;
+
+  const finish = (payload) => {
+    if (emitted) return;
+    emitted = true;
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    process.stdout.write(JSON.stringify(payload), () => {
+      process.exit(0);
+    });
+  };
+
+  const buildPayload = () => {
+    const outBuf = Buffer.concat(outChunks);
+    const errBuf = Buffer.concat(errChunks);
+    let error = null;
+    let signal = exitSignal;
+    if (spawnErr) {
+      error = 'spawn ' + spec.cmd + ' ' + (spawnErr.code || spawnErr.message || String(spawnErr));
+    } else if (timedOut) {
+      error = 'spawnSync ' + spec.cmd + ' ETIMEDOUT';
+      signal = signal || 'SIGKILL';
+    } else if (maxBufferErr) {
+      error = maxBufferErr;
+      signal = signal || 'SIGKILL';
+    }
+    return {
+      status: timedOut || maxBufferErr || spawnErr ? null : exitCode,
+      signal,
+      error,
+      stdoutB64: outBuf.toString('base64'),
+      stderrB64: errBuf.toString('base64'),
+      cleanupConfirmed,
+      subreaperActive,
+    };
+  };
+
+  const DEAD_PROC_STATES = new Set(['Z', 'X', 'x']);
+
+  const isProcGone = (err) => Boolean(err && (err.code === 'ENOENT' || err.code === 'ESRCH'));
+
+  const parseProcStat = (statText) => {
+    const closeParen = statText.lastIndexOf(')');
+    if (closeParen === -1) return null;
+    const fields = statText.slice(closeParen + 1).trim().split(/\\s+/);
+    if (fields.length < 4) return null;
+    const state = fields[0];
+    const ppid = Number(fields[1]);
+    const pgrp = Number(fields[2]);
+    const session = Number(fields[3]);
+    const rawStart = fields.length > 19 ? Number(fields[19]) : null;
+    const starttime = rawStart !== null && Number.isFinite(rawStart) ? rawStart : null;
+    return state && Number.isInteger(ppid) && Number.isInteger(pgrp) && Number.isInteger(session)
+      ? { state, ppid, pgrp, session, starttime }
+      : null;
+  };
+
+  const isProcTaskTreeDead = (pidStr) => {
+    let tids;
+    try {
+      tids = fs.readdirSync('/proc/' + pidStr + '/task');
+    } catch (err) {
+      return isProcGone(err);
+    }
+    for (const tid of tids) {
+      if (!/^\\d+$/.test(tid)) continue;
+      try {
+        const taskStat = fs.readFileSync('/proc/' + pidStr + '/task/' + tid + '/stat', 'utf8');
+        const parsed = parseProcStat(taskStat);
+        if (!parsed || !DEAD_PROC_STATES.has(parsed.state)) return false;
+      } catch (err) {
+        if (!isProcGone(err)) return false;
+      }
+    }
+    return true;
+  };
+
+  const hasLinuxProcToken = (pidStr, myUid) => {
+    if (!tokenEntry) return false;
+    try {
+      if (myUid !== null && fs.statSync('/proc/' + pidStr).uid !== myUid) {
+        return false;
+      }
+      const envText = fs.readFileSync('/proc/' + pidStr + '/environ', 'utf8');
+      return envText.split('\\0').includes(tokenEntry);
+    } catch (err) {
+      if (isProcGone(err) || (err && (err.code === 'EACCES' || err.code === 'EPERM'))) {
+        return false;
+      }
+      return null;
+    }
+  };
+
+  const scanLinuxDescendants = () => {
+    try {
+      const selfStat = fs.readFileSync('/proc/self/stat', 'utf8');
+      const selfParsed = parseProcStat(selfStat);
+      if (!selfStat.startsWith(String(process.pid) + ' ') || !selfParsed) {
+        return { ok: false, alive: [], sawZombie: false };
+      }
+      const myUid = typeof process.getuid === 'function' ? process.getuid() : null;
+      const procEntries = fs.readdirSync('/proc');
+      const procs = [];
+      const matched = new Set();
+      if (pgid > 0) matched.add(pgid);
+      for (const name of procEntries) {
+        if (!/^\\d+$/.test(name)) continue;
+        const pid = Number(name);
+        if (pid === process.pid) continue;
+        let procStat;
+        try {
+          procStat = fs.readFileSync('/proc/' + name + '/stat', 'utf8');
+        } catch (err) {
+          if (isProcGone(err)) continue;
+          return { ok: false, alive: [], sawZombie: false };
+        }
+        const parsed = parseProcStat(procStat);
+        if (!parsed) continue;
+        const maybeNew =
+          selfParsed.starttime === null || parsed.starttime === null || parsed.starttime >= selfParsed.starttime;
+        const tokenHit = maybeNew ? hasLinuxProcToken(name, myUid) : false;
+        if (tokenHit === null) {
+          return { ok: false, alive: [], sawZombie: false };
+        }
+        procs.push({ pid, pidStr: name, ...parsed });
+        const trackedStart = trackedPids.get(pid);
+        const trackedMatch =
+          trackedPids.has(pid) && (trackedStart === null || parsed.starttime === null || trackedStart === parsed.starttime);
+        if (
+          trackedMatch ||
+          (pgid > 0 && (parsed.pgrp === pgid || parsed.session === pgid)) ||
+          (subreaperActive && parsed.ppid === process.pid) ||
+          tokenHit
+        ) {
+          matched.add(pid);
+        }
+      }
+      let added = true;
+      while (added) {
+        added = false;
+        for (const p of procs) {
+          if (!matched.has(p.pid) && matched.has(p.ppid)) {
+            matched.add(p.pid);
+            added = true;
+          }
+        }
+      }
+      const alive = [];
+      const deadPids = [];
+      const nextTracked = new Map();
+      let sawZombie = false;
+      for (const p of procs) {
+        if (!matched.has(p.pid)) continue;
+        nextTracked.set(p.pid, p.starttime);
+        if (!DEAD_PROC_STATES.has(p.state) || !isProcTaskTreeDead(p.pidStr)) {
+          alive.push({ pid: p.pid, pgrp: p.pgrp });
+        } else {
+          sawZombie = true;
+          deadPids.push(p.pid);
+        }
+      }
+      trackedPids = nextTracked;
+      return { ok: true, alive, sawZombie, zombieIds: deadPids.sort((a, b) => a - b).join(',') };
+    } catch {
+      return { ok: false, alive: [], sawZombie: false, zombieIds: '' };
+    }
+  };
+
+  const scanPosixPsDescendants = () => {
+    try {
+      const psBin = fs.existsSync('/bin/ps') ? '/bin/ps' : 'ps';
+      const out = execFileSync(psBin, ['axeww', '-o', 'pid=,ppid=,pgid=,stat=,command='], {
+        encoding: 'utf8',
+        maxBuffer: 20 * 1024 * 1024,
+      });
+      const rows = [];
+      const matched = new Set();
+      if (pgid > 0) matched.add(pgid);
+      for (const rawLine of out.split(/\\r?\\n/)) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        const m = /^(\\d+)\\s+(\\d+)\\s+(\\d+)\\s+(\\S+)\\s+(.*)$/.exec(line);
+        if (!m) continue;
+        const pid = Number(m[1]);
+        const ppid = Number(m[2]);
+        const pgrp = Number(m[3]);
+        const stat = m[4];
+        const rest = m[5];
+        if (pid === process.pid || (ppid === process.pid && pid !== pgid)) continue;
+        rows.push({ pid, ppid, pgrp, stat });
+        if (trackedPids.has(pid) || (pgid > 0 && pgrp === pgid) || (tokenEntry && rest.includes(tokenEntry))) {
+          matched.add(pid);
+        }
+      }
+      let added = true;
+      while (added) {
+        added = false;
+        for (const r of rows) {
+          if (!matched.has(r.pid) && matched.has(r.ppid)) {
+            matched.add(r.pid);
+            added = true;
+          }
+        }
+      }
+      const alive = [];
+      const deadPids = [];
+      const nextTracked = new Map();
+      let sawZombie = false;
+      for (const r of rows) {
+        if (!matched.has(r.pid)) continue;
+        nextTracked.set(r.pid, true);
+        if (!r.stat.startsWith('Z')) {
+          alive.push({ pid: r.pid, pgrp: r.pgrp });
+        } else {
+          sawZombie = true;
+          deadPids.push(r.pid);
+        }
+      }
+      trackedPids = nextTracked;
+      return { ok: true, alive, sawZombie, zombieIds: deadPids.sort((a, b) => a - b).join(',') };
+    } catch {
+      return { ok: false, alive: [], sawZombie: false, zombieIds: '' };
+    }
+  };
+
+  const killGroup = () => {
+    if (pgid > 0 && pgid !== process.pid) {
+      try { process.kill(-pgid, 'SIGKILL'); } catch { /* group already exited */ }
+      try { process.kill(pgid, 'SIGKILL'); } catch { /* process already exited */ }
+    }
+  };
+
+  const killGroupAndDescendants = (aliveList) => {
+    killGroup();
+    for (const target of aliveList) {
+      if (target.pid > 1 && target.pid !== process.pid && target.pid !== process.ppid) {
+        if (target.pgrp > 1 && target.pgrp === target.pid && target.pgrp !== pgid) {
+          try { process.kill(-target.pgrp, 'SIGKILL'); } catch { /* detached group exited */ }
+        }
+        try { process.kill(target.pid, 'SIGKILL'); } catch { /* descendant already exited */ }
+      }
+    }
+  };
+
+  const checkTreeState = () => {
+    const scan = process.platform === 'linux' ? scanLinuxDescendants() : scanPosixPsDescendants();
+    const zombieIds = scan.zombieIds || '';
+    if (!scan.ok) {
+      return { state: 'alive', alive: [], zombieIds };
+    }
+    if (scan.alive.length > 0) {
+      return { state: 'alive', alive: scan.alive, zombieIds };
+    }
+    if (pgid <= 0 || pgid === process.pid) {
+      return { state: 'gone', alive: [], zombieIds };
+    }
+    try {
+      process.kill(-pgid, 0);
+    } catch (err) {
+      return err && err.code === 'EPERM' ? { state: 'alive', alive: [], zombieIds } : { state: 'gone', alive: [], zombieIds };
+    }
+    return scan.sawZombie ? { state: 'zombies-only', alive: [], zombieIds } : { state: 'alive', alive: [], zombieIds };
+  };
+
+  const advanceCleanupConfirmation = ${advanceCleanupConfirmation.toString()};
+
+  const waitForGroupGone = (deadline, done) => {
+    if (waitingGroup) return;
+    waitingGroup = true;
+    let settleState = { consecutiveCleanScans: 0, lastState: null, lastZombieIds: null };
+    const poll = () => {
+      killGroup();
+      const check = checkTreeState();
+      if (check.alive.length > 0) {
+        killGroupAndDescendants(check.alive);
+      }
+      settleState = advanceCleanupConfirmation(settleState, check);
+      if (settleState.confirmed) {
+        cleanupConfirmed = true;
+        done();
+        return;
+      }
+      if (Date.now() >= deadline) {
+        cleanupConfirmed = false;
+        done();
+        return;
+      }
+      setTimeout(poll, 15);
+    };
+    poll();
+  };
+
+  const abortAndWaitForTree = () => {
+    cleanupConfirmed = false;
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    killGroup();
+    if (childExited) {
+      if (child && child.stdout) child.stdout.destroy();
+      if (child && child.stderr) child.stderr.destroy();
+      waitForGroupGone(Date.now() + 3000, () => finish(buildPayload()));
+    }
+  };
+
+  const readyMarkerBuf =
+    typeof spec.startTimeoutAfterStdout === 'string' && spec.startTimeoutAfterStdout.length > 0
+      ? Buffer.from(spec.startTimeoutAfterStdout, 'utf8')
+      : null;
+  let readySeen = !readyMarkerBuf;
+
+  const armCommandTimeout = () => {
+    if (emitted || timedOut || maxBufferErr || spawnErr || childExited) return;
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    timer = setTimeout(() => {
+      timedOut = true;
+      abortAndWaitForTree();
+    }, Number(spec.timeout));
+  };
+
+  const childEnv = spec.runToken ? { ...spec.env, [TOKEN_ENV_KEY]: spec.runToken } : spec.env;
+  child = spawn(spec.cmd, spec.args || [], {
+    cwd: spec.cwd,
+    env: childEnv,
+    detached: true,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  pgid = child.pid || 0;
+
+  if (child.stdin) {
+    child.stdin.on('error', () => {});
+    if (spec.input !== null && spec.input !== undefined) {
+      const inBuf = spec.inputEncoding === 'base64'
+        ? Buffer.from(spec.input, 'base64')
+        : Buffer.from(spec.input, 'utf8');
+      child.stdin.end(inBuf);
+    } else {
+      child.stdin.end();
+    }
+  }
+
+  const pushChunk = (chunks, len, chunk) => {
+    const nextLen = len + chunk.length;
+    if (nextLen > maxBuffer) {
+      if (!maxBufferErr) {
+        maxBufferErr = 'spawnSync ' + spec.cmd + ' ENOBUFS';
+        abortAndWaitForTree();
+      }
+      return len;
+    }
+    chunks.push(chunk);
+    return nextLen;
+  };
+
+  if (child.stdout) {
+    child.stdout.on('data', (chunk) => {
+      outBytes = pushChunk(outChunks, outBytes, chunk);
+      if (!readySeen && !maxBufferErr && readyMarkerBuf && Buffer.concat(outChunks).includes(readyMarkerBuf)) {
+        readySeen = true;
+        armCommandTimeout();
+      }
+    });
+  }
+  if (child.stderr) {
+    child.stderr.on('data', (chunk) => {
+      errBytes = pushChunk(errChunks, errBytes, chunk);
+    });
+  }
+
+  child.on('error', (err) => {
+    spawnErr = err;
+    finish(buildPayload());
+  });
+
+  child.on('exit', (code, signal) => {
+    childExited = true;
+    exitCode = code;
+    exitSignal = signal;
+    if (timedOut || maxBufferErr) {
+      abortAndWaitForTree();
+    }
+  });
+
+  child.on('close', (code, signal) => {
+    if (exitCode === null && code !== null) exitCode = code;
+    if (!exitSignal && signal) exitSignal = signal;
+    if (!timedOut && !maxBufferErr && !spawnErr) {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      cleanupConfirmed = false;
+      waitForGroupGone(Date.now() + 3000, () => finish(buildPayload()));
+    }
+  });
+
+  if (readySeen) {
+    armCommandTimeout();
+  } else {
+    timer = setTimeout(() => {
+      timedOut = true;
+      abortAndWaitForTree();
+    }, Math.max(Number(spec.timeout), Number(spec.readyWaitMs) || 2000));
+  }
+})();`;
+
+function encodeSupervisorInput(rawInput) {
+  if (rawInput === undefined || rawInput === null) {
+    return { input: null, inputEncoding: 'utf8' };
+  }
+  if (Buffer.isBuffer(rawInput)) {
+    return { input: rawInput.toString('base64'), inputEncoding: 'base64' };
+  }
+  return { input: String(rawInput), inputEncoding: 'utf8' };
+}
+
+function decodeSupervisorStream(b64, binaryOutput) {
+  const buf = Buffer.from(String(b64 || ''), 'base64');
+  return binaryOutput ? buf : buf.toString('utf8');
+}
+
+export function parseSupervisorResult(supRes, binaryOutput, { requireLinuxSubreaper = false } = {}) {
+  const emptyOut = binaryOutput ? Buffer.alloc(0) : '';
+  const rawSupOut = typeof supRes.stdout === 'string' ? supRes.stdout.trim() : '';
+  if (supRes.status !== 0 || supRes.error || !rawSupOut) {
+    return {
+      ok: false,
+      status: supRes.status,
+      signal: supRes.signal ?? 'SIGKILL',
+      error: supRes.error ? String(supRes.error.message || supRes.error) : `Process supervisor exited ${supRes.status}`,
+      stdout: emptyOut,
+      stderr: typeof supRes.stderr === 'string' ? supRes.stderr : '',
+      cleanupConfirmed: false,
+      subreaperActive: false,
+    };
+  }
+  try {
+    const parsed = JSON.parse(rawSupOut);
+    const subreaperActive = parsed.subreaperActive === true;
+    const cleanupConfirmed = parsed.cleanupConfirmed === true && (!requireLinuxSubreaper || subreaperActive);
+    const cleanupErr =
+      requireLinuxSubreaper && !subreaperActive
+        ? 'Linux PR_SET_CHILD_SUBREAPER could not be enabled; refusing to confirm detached descendant cleanup'
+        : 'Process group cleanup could not be confirmed after exit';
+    const error = parsed.error ?? (cleanupConfirmed ? null : cleanupErr);
+    return {
+      ok: parsed.status === 0 && !error && cleanupConfirmed,
+      status: parsed.status,
+      signal: parsed.signal ?? null,
+      error,
+      stdout: decodeSupervisorStream(parsed.stdoutB64, binaryOutput),
+      stderr: decodeSupervisorStream(parsed.stderrB64, false),
+      cleanupConfirmed,
+      subreaperActive,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      status: null,
+      signal: supRes.signal ?? 'SIGKILL',
+      error: `Supervisor parse failed: ${err instanceof Error ? err.message : String(err)}`,
+      stdout: emptyOut,
+      stderr: supRes.stderr ?? '',
+      cleanupConfirmed: false,
+      subreaperActive: false,
+    };
+  }
+}
+
+const LINUX_SUBREAPER_EXEC_PY = [
+  'import ctypes, os, sys',
+  'try:',
+  '  libc = ctypes.CDLL(None)',
+  '  libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]',
+  '  libc.prctl.restype = ctypes.c_int',
+  '  if libc.prctl(36, 1, 0, 0, 0) != 0:',
+  '    print("Error: prctl(PR_SET_CHILD_SUBREAPER) failed in supervisor bootstrap", file=sys.stderr)',
+  '    sys.exit(126)',
+  '  os.environ["CAPGO_SUPERVISOR_SUBREAPER"] = "1"',
+  'except (OSError, AttributeError) as err:',
+  '  print("Error: could not enable Linux supervisor subreaper: " + str(err), file=sys.stderr)',
+  '  sys.exit(126)',
+  'os.execv(sys.argv[1], sys.argv[1:])',
+].join('\n');
+
+const LINUX_SUBREAPER_PROBE_PY = [
+  'import ctypes, sys',
+  'try:',
+  '  libc = ctypes.CDLL(None)',
+  '  libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]',
+  '  libc.prctl.restype = ctypes.c_int',
+  '  sys.exit(0 if libc.prctl(36, 1, 0, 0, 0) == 0 else 2)',
+  'except Exception:',
+  '  sys.exit(1)',
+].join('\n');
+
+let linuxSupervisorSubreaperAvailability = null;
+let linuxSubreaperWarned = false;
+
+export function isLinuxSupervisorSubreaperAvailable() {
+  if (process.platform !== 'linux') {
+    return false;
+  }
+  if (linuxSupervisorSubreaperAvailability !== null) {
+    return linuxSupervisorSubreaperAvailability;
+  }
+  if (!fs.existsSync('/usr/bin/python3')) {
+    linuxSupervisorSubreaperAvailability = false;
+    return false;
+  }
+  const probe = spawnSync('/usr/bin/python3', ['-I', '-c', LINUX_SUBREAPER_PROBE_PY], {
+    encoding: 'utf8',
+    env: buildSanitizedToolEnv(),
+    cwd: privateTempRoot(),
+    timeout: 5000,
+    stdio: 'pipe',
+  });
+  linuxSupervisorSubreaperAvailability = probe.status === 0 && !probe.error;
+  return linuxSupervisorSubreaperAvailability;
+}
+
+function warnLinuxSupervisorSubreaperUnavailable() {
+  if (linuxSubreaperWarned || process.platform !== 'linux') {
+    return;
+  }
+  linuxSubreaperWarned = true;
+  if (!fs.existsSync('/usr/bin/python3')) {
+    console.warn(
+      'Warning: Linux supervisor subreaper disabled (/usr/bin/python3 missing); detached children with empty env may not be reaped.',
+    );
+    return;
+  }
+  console.warn(
+    'Warning: Linux supervisor subreaper disabled (prctl PR_SET_CHILD_SUBREAPER failed or blocked); detached children with empty env may not be reaped.',
+  );
+}
+
+export function runWithProcessGroupTimeout(
+  cmd,
+  args,
+  effectiveOpts,
+  binaryOutput,
+  supervisorTimeoutMs,
+  { platform = process.platform, subreaperAvailable, startTimeoutAfterStdout = null } = {},
+) {
+  const isLinux = platform === 'linux';
+  const useLinuxSubreaper = isLinux ? (subreaperAvailable ?? isLinuxSupervisorSubreaperAvailable()) : false;
+  if (isLinux && !useLinuxSubreaper) {
+    if (platform === process.platform) {
+      warnLinuxSupervisorSubreaperUnavailable();
+    }
+    return {
+      ok: false,
+      status: null,
+      signal: null,
+      error:
+        'Linux PR_SET_CHILD_SUBREAPER could not be enabled; refusing to run supervised command without detached descendant cleanup',
+      stdout: binaryOutput ? Buffer.alloc(0) : '',
+      stderr: '',
+      cleanupConfirmed: false,
+      subreaperActive: false,
+    };
+  }
+  const resolvedChildCwd = effectiveOpts.cwd ? path.resolve(String(effectiveOpts.cwd)) : process.cwd();
+  const rawMaxBuffer = effectiveOpts.maxBuffer ?? 20 * 1024 * 1024;
+  const maxEncodedPerStream = Math.ceil(rawMaxBuffer / 3) * 4;
+  const supervisorMaxBuffer = maxEncodedPerStream * 2 + 1024 * 1024;
+  const encodedInput = encodeSupervisorInput(effectiveOpts.input);
+  const readyMarker =
+    typeof startTimeoutAfterStdout === 'string' && startTimeoutAfterStdout.length > 0 ? startTimeoutAfterStdout : null;
+  const readyWaitMs = readyMarker ? 2_000 : 0;
+  const spec = {
+    cmd,
+    args,
+    cwd: resolvedChildCwd,
+    env: effectiveOpts.env ?? process.env,
+    timeout: effectiveOpts.timeout,
+    maxBuffer: rawMaxBuffer,
+    input: encodedInput.input,
+    inputEncoding: encodedInput.inputEncoding,
+    runToken: crypto.randomBytes(16).toString('hex'),
+    ...(readyMarker ? { startTimeoutAfterStdout: readyMarker, readyWaitMs } : {}),
+  };
+  const outerTimeout = Math.min(600_000, supervisorTimeoutMs ?? effectiveOpts.timeout + readyWaitMs + 15_000);
+  const supCmd = useLinuxSubreaper ? '/usr/bin/python3' : process.execPath;
+  const supArgs = useLinuxSubreaper
+    ? ['-I', '-c', LINUX_SUBREAPER_EXEC_PY, process.execPath, '-e', PROCESS_GROUP_SUPERVISOR_SRC]
+    : ['-e', PROCESS_GROUP_SUPERVISOR_SRC];
+  const supRes = spawnSync(supCmd, supArgs, {
+    input: JSON.stringify(spec),
+    encoding: 'utf8',
+    env: buildSanitizedToolEnv(),
+    cwd: useLinuxSubreaper ? privateTempRoot() : effectiveOpts.cwd,
+    maxBuffer: supervisorMaxBuffer,
+    timeout: outerTimeout,
+    killSignal: 'SIGKILL',
+  });
+  const parsedResult = parseSupervisorResult(supRes, binaryOutput, {
+    requireLinuxSubreaper: isLinux,
+  });
+  if (isLinux && !parsedResult.subreaperActive && platform === process.platform) {
+    warnLinuxSupervisorSubreaperUnavailable();
+  }
+  return parsedResult;
+}
+
+export function tryRun(cmd, args, opts = {}) {
+  const binaryOutput = opts.encoding === null;
+  const { supervisorTimeoutMs, startTimeoutAfterStdout, ...spawnOpts } = opts;
+  const effectiveOpts = {
+    encoding: 'utf8',
+    stdio: 'pipe',
+    maxBuffer: 20 * 1024 * 1024,
+    ...spawnOpts,
+  };
+  if (effectiveOpts.timeout !== undefined && effectiveOpts.killSignal === undefined) {
+    effectiveOpts.killSignal = 'SIGKILL';
+  }
+
+  if (process.platform !== 'win32' && typeof effectiveOpts.timeout === 'number' && effectiveOpts.timeout > 0) {
+    return runWithProcessGroupTimeout(cmd, args, effectiveOpts, binaryOutput, supervisorTimeoutMs, {
+      startTimeoutAfterStdout,
+    });
+  }
+
+  const res = spawnSync(cmd, args, effectiveOpts);
+  const rawStderr = typeof res.stderr === 'string' ? res.stderr : res.stderr ? res.stderr.toString('utf8') : '';
+  return {
+    ok: res.status === 0 && !res.error,
+    status: res.status,
+    signal: res.signal ?? null,
+    error: res.error ? String(res.error.message || res.error) : null,
+    stdout: res.stdout ?? '',
+    stderr: rawStderr,
+    cleanupConfirmed: !(res.error && res.error.code === 'ETIMEDOUT'),
+  };
+}
+
+function runGit(args, opts = {}) {
+  return run('git', ['-c', 'core.hooksPath=/dev/null', ...args], {
+    ...opts,
+    env: opts.env ?? buildSanitizedToolEnv(),
+  });
+}
+
+function tryRunGit(args, opts = {}) {
+  return tryRun('git', ['-c', 'core.hooksPath=/dev/null', ...args], {
+    ...opts,
+    env: opts.env ?? buildSanitizedToolEnv(),
+  });
+}
+
+function tryRunGitRemote(args, { cwd, ghToken = '', timeout = DEFAULT_CMD_TIMEOUT_MS, secretsToRedact = [] } = {}) {
+  const res = tryRun('git', ['-c', 'core.hooksPath=/dev/null', ...args], {
+    cwd,
+    env: buildGitRemoteEnv(ghToken),
+    timeout,
+  });
+  return {
+    ...res,
+    stdout: typeof res.stdout === 'string' ? redactSecrets(res.stdout, secretsToRedact) : res.stdout,
+    stderr: redactSecrets(res.stderr, secretsToRedact),
+    error: res.error ? redactSecrets(res.error, secretsToRedact) : null,
+  };
+}
+
+function runGitRemote(args, { cwd, ghToken = '', timeout = DEFAULT_CMD_TIMEOUT_MS, secretsToRedact = [] } = {}) {
+  const res = tryRunGitRemote(args, { cwd, ghToken, timeout, secretsToRedact });
+  if (!res.ok) {
+    const detail = redactSecrets(formatCommandOutput(res, 800), secretsToRedact);
+    throw new Error(`git ${args[0]} failed: ${detail}`);
+  }
+  return res.stdout;
+}
+
+function isSafeRef(ref) {
+  return Boolean(ref) && /^[A-Za-z0-9._/-]+$/.test(ref) && !ref.startsWith('-') && !ref.includes('..');
+}
+
+function stripEdgeSlashes(value, fromStart) {
+  let out = String(value);
+  if (fromStart) {
+    while (out.startsWith('/')) {
+      out = out.slice(1);
+    }
+  } else {
+    while (out.endsWith('/')) {
+      out = out.slice(0, -1);
+    }
+  }
+  return out;
+}
+
+export function isProtectedFile(filePath, protectedPaths = PROTECTED_PATHS) {
+  const normalized = stripEdgeSlashes(filePath, true);
+  return protectedPaths.some((p) => {
+    const clean = stripEdgeSlashes(p, false);
+    return normalized === clean || normalized.startsWith(`${clean}/`);
+  });
+}
+
+export function parseVersionTriple(version) {
+  const match = /^(\d+)\.(\d+)\.(\d+)$/.exec(String(version || '').trim());
+  if (!match) {
+    return null;
+  }
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+export function compareVersionTriples(a, b) {
+  for (let i = 0; i < 3; i += 1) {
+    if (a[i] !== b[i]) {
+      return a[i] - b[i];
+    }
+  }
+  return 0;
+}
+
+export function highestVersion(versions) {
+  let best = null;
+  let bestStr = null;
+  for (const raw of versions) {
+    const parsed = parseVersionTriple(raw);
+    if (!parsed) {
+      continue;
+    }
+    if (!best || compareVersionTriples(parsed, best) > 0) {
+      best = parsed;
+      bestStr = `${parsed[0]}.${parsed[1]}.${parsed[2]}`;
+    }
+  }
+  return bestStr;
+}
+
+export function extractBackportedShas(logText) {
+  const shas = new Set();
+  if (!logText) {
+    return shas;
+  }
+  const re = /(?:Backported-from:\s*|cherry picked from commit\s+)([0-9a-f]{7,40})/gi;
+  let match;
+  while ((match = re.exec(logText)) !== null) {
+    shas.add(match[1].toLowerCase());
+  }
+  return shas;
+}
+
+function isShaInSet(sha, shaSet) {
+  const lower = String(sha || '').toLowerCase();
+  if (!lower) {
+    return false;
+  }
+  if (shaSet.has(lower)) {
+    return true;
+  }
+  for (const known of shaSet) {
+    if (lower.startsWith(known) || known.startsWith(lower)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function classifyCommitForSkip({
+  sha,
+  subject,
+  fullMessage = '',
+  changedFiles,
+  state,
+  backportedShas,
+  skipCommits = [],
+  explicitCommit = false,
+  protectedPaths = PROTECTED_PATHS,
+}) {
+  const recorded = state?.entries?.[sha];
+  if (recorded) {
+    const recordedStatus = recorded.status || 'done';
+    const retryable =
+      recordedStatus === 'deferred' ||
+      (explicitCommit && (recordedStatus === 'skipped' || recordedStatus === 'rejected'));
+    if (!retryable) {
+      return { skip: true, reason: `already-recorded:${recordedStatus}` };
+    }
+  }
+  if (isShaInSet(sha, backportedShas)) {
+    return { skip: true, reason: 'already-in-v8' };
+  }
+  if (!explicitCommit) {
+    const skipSet = new Set(
+      (Array.isArray(skipCommits) ? skipCommits : []).map((s) => String(s || '').trim().toLowerCase()).filter(Boolean),
+    );
+    if (isShaInSet(sha, skipSet)) {
+      return { skip: true, reason: 'config-skip-list' };
+    }
+    if (SKIP_BACKPORT_TRAILER_RE.test(String(fullMessage || ''))) {
+      return { skip: true, reason: 'skip-backport-trailer' };
+    }
+  }
+  if (IGNORED_SUBJECT_RE.test(String(subject || '').trim())) {
+    return { skip: true, reason: 'release-or-ci-chore' };
+  }
+  if (!changedFiles || changedFiles.length === 0) {
+    return { skip: true, reason: 'empty-commit' };
+  }
+  if (changedFiles.every((file) => isProtectedFile(file, protectedPaths))) {
+    return { skip: true, reason: 'protected-paths-only' };
+  }
+  return { skip: false, reason: null };
+}
+
+export function flattenPaginatedJsonPages(rawStdout) {
+  const trimmed = String(rawStdout || '').trim();
+  if (!trimmed) {
+    return [];
+  }
+  const parsed = JSON.parse(trimmed);
+  if (!Array.isArray(parsed)) {
+    throw new TypeError('Expected JSON array from paginated GitHub API response');
+  }
+  return parsed.flatMap((page) => (Array.isArray(page) ? page : [page]));
+}
+
+export function normalizeApiPullRequest(pr) {
+  if (!pr || typeof pr !== 'object') {
+    return pr;
+  }
+  const headRefName = pr.headRefName ?? pr.head?.ref ?? '';
+  const headRefOid = pr.headRefOid ?? pr.head?.sha ?? '';
+  return {
+    ...pr,
+    headRefName: String(headRefName || ''),
+    headRefOid: String(headRefOid || ''),
+    labels: Array.isArray(pr.labels) ? pr.labels : [],
+  };
+}
+
+export function matchOpenManagedBackportPr(prs, targetBranch) {
+  if (!Array.isArray(prs)) {
+    return null;
+  }
+  const branchPrefix = `backport/v9-to-${targetBranch}-`;
+  for (const rawPr of prs) {
+    const pr = normalizeApiPullRequest(rawPr);
+    const headRefName = String(pr?.headRefName || '');
+    const labels = Array.isArray(pr?.labels) ? pr.labels.map((l) => (typeof l === 'string' ? l : l?.name)) : [];
+    if (headRefName.startsWith(branchPrefix) || labels.includes('v9-backport')) {
+      return {
+        number: String(pr.number || ''),
+        headRefName,
+        ...(pr.headRefOid ? { headRefOid: pr.headRefOid } : {}),
+      };
+    }
+  }
+  return null;
+}
+
+function findOpenManagedBackportPr(repoSlug, targetBranch, ghEnv, secretsToRedact = []) {
+  const res = tryRun(
+    'gh',
+    [
+      'api',
+      '--paginate',
+      '--slurp',
+      `repos/${repoSlug}/pulls?state=open&base=${encodeURIComponent(targetBranch)}&per_page=100`,
+    ],
+    { env: ghEnv, timeout: 60_000 },
+  );
+  if (!res.ok) {
+    throw new Error(
+      `Failed to query open ${targetBranch} backport PRs: ${redactSecrets(formatCommandOutput(res, 500), secretsToRedact)}`,
+    );
+  }
+  let prs;
+  try {
+    prs = flattenPaginatedJsonPages(res.stdout || '[]');
+  } catch (err) {
+    throw new Error(`Invalid JSON from gh api pulls lookup: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  return matchOpenManagedBackportPr(prs, targetBranch);
+}
+
+export function classifyPrListStates(prs) {
+  if (!Array.isArray(prs) || prs.length === 0) {
+    return { status: 'none', prNumber: null };
+  }
+  const merged = prs.find((p) => String(p?.state || '').toUpperCase() === 'MERGED' || Boolean(p?.mergedAt));
+  if (merged) {
+    return { status: 'merged', prNumber: String(merged.number || '') || null };
+  }
+  const open = prs.find((p) => String(p?.state || '').toUpperCase() === 'OPEN');
+  if (open) {
+    return { status: 'open', prNumber: String(open.number || '') || null };
+  }
+  const closed = prs.find((p) => String(p?.state || '').toUpperCase() === 'CLOSED');
+  if (closed) {
+    return { status: 'closed-unmerged', prNumber: String(closed.number || '') || null };
+  }
+  return { status: 'none', prNumber: null };
+}
+
+function lookupBackportPrState(repoSlug, targetBranch, branchName, ghEnv, secretsToRedact = []) {
+  const res = tryRun(
+    'gh',
+    [
+      'pr',
+      'list',
+      '--repo',
+      repoSlug,
+      '--base',
+      targetBranch,
+      '--head',
+      branchName,
+      '--state',
+      'all',
+      '--limit',
+      '100',
+      '--json',
+      'number,state,mergedAt',
+    ],
+    { env: ghEnv, timeout: 30_000 },
+  );
+  if (!res.ok) {
+    throw new Error(
+      `Failed to inspect PR history for ${branchName}: ${redactSecrets(formatCommandOutput(res, 500), secretsToRedact)}`,
+    );
+  }
+  let prs;
+  try {
+    prs = JSON.parse(res.stdout || '[]');
+  } catch (err) {
+    throw new Error(`Invalid JSON from gh pr list for ${branchName}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  return classifyPrListStates(prs);
+}
+
+function isV9MarkerScopedFile(filePath) {
+  const normalized = String(filePath || '').replace(/^\/+/, '');
+  if (V9_MARKER_EXACT_FILES.has(normalized)) {
+    return true;
+  }
+  return V9_MARKER_SCOPED_PREFIXES.some((prefix) => normalized.startsWith(prefix));
+}
+
+export function detectV9OnlyMarkers(diffText) {
+  const findings = [];
+  if (!diffText) {
+    return findings;
+  }
+  let currentFile = '';
+  for (const line of String(diffText).split('\n')) {
+    if (line.startsWith('diff --git ')) {
+      const match = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
+      currentFile = match ? match[2] : '';
+      continue;
+    }
+    if (line.startsWith('+++ b/')) {
+      currentFile = line.slice('+++ b/'.length).trim();
+      continue;
+    }
+    if (line.startsWith('+++') || !line.startsWith('+')) {
+      continue;
+    }
+    if (!isV9MarkerScopedFile(currentFile)) {
+      continue;
+    }
+    const added = line.slice(1);
+    for (const rule of V9_MARKER_RULES) {
+      if (rule.pattern.test(added)) {
+        findings.push({
+          file: currentFile,
+          rule: rule.name,
+          line: added.trim().slice(0, 140),
+        });
+      }
+    }
+  }
+  return findings;
+}
+
+export function validateStagedDiff({
+  repoRoot,
+  baseRef,
+  targetRef = null,
+  protectedPaths = PROTECTED_PATHS,
+  allowRootLockfile = false,
+}) {
+  const nameArgs = targetRef ? ['diff', '--name-only', baseRef, targetRef] : ['diff', '--cached', '--name-only', baseRef];
+  const stagedFilesOut = runGit(nameArgs, { cwd: repoRoot }).trim();
+  const stagedFiles = stagedFilesOut ? stagedFilesOut.split('\n').filter(Boolean) : [];
+  if (stagedFiles.length === 0) {
+    return { ok: false, error: 'Final staged diff is empty', files: stagedFiles, markers: [] };
+  }
+  const forbidden = stagedFiles.filter((file) => {
+    const normalized = String(file).replace(/^\/+/, '');
+    if (allowRootLockfile && normalized === 'bun.lock') {
+      return false;
+    }
+    return isProtectedFile(normalized, protectedPaths);
+  });
+  if (forbidden.length > 0) {
+    return {
+      ok: false,
+      error: `Protected file(s) staged after verification: ${forbidden.join(', ')}`,
+      files: stagedFiles,
+      markers: [],
+    };
+  }
+  const diffArgs = targetRef ? ['diff', baseRef, targetRef] : ['diff', '--cached', baseRef];
+  const diffOut = runGit(diffArgs, { cwd: repoRoot });
+  const markers = detectV9OnlyMarkers(diffOut);
+  if (markers.length > 0) {
+    const summary = markers.map((m) => `${m.file} (${m.rule}): ${m.line}`).slice(0, 5).join('; ');
+    return {
+      ok: false,
+      error: `Detected Capacitor 9-only markers in final staged diff: ${summary}`,
+      files: stagedFiles,
+      markers,
+    };
+  }
+  return { ok: true, error: null, files: stagedFiles, markers: [] };
+}
+
+export function restoreProtectedPaths(repoRoot, baseRef, protectedPaths = PROTECTED_PATHS) {
+  for (const relPath of protectedPaths) {
+    tryRunGit(['rm', '-rf', '--ignore-unmatch', '-q', '--', relPath], { cwd: repoRoot });
+    fs.rmSync(path.join(repoRoot, relPath), { recursive: true, force: true });
+    if (tryRunGit(['cat-file', '-e', `${baseRef}:${relPath}`], { cwd: repoRoot }).ok) {
+      runGit(['checkout', baseRef, '--', relPath], { cwd: repoRoot });
+    }
+  }
+}
+
+export function clearStaleGitIndexLock(repoRoot) {
+  const lockPathRes = tryRunGit(['rev-parse', '--git-path', 'index.lock'], { cwd: repoRoot });
+  if (!lockPathRes.ok) {
+    return;
+  }
+  const relLock = lockPathRes.stdout.trim();
+  if (!relLock) {
+    return;
+  }
+  fs.rmSync(path.resolve(repoRoot, relLock), { force: true });
+}
+
+export function tryResetBranchToBase(repoRoot, baseRef, depTracker = null, baseDepsKey = null) {
+  tryRunGit(['cherry-pick', '--abort'], { cwd: repoRoot });
+  const resetRes = tryRunGit(['reset', '--hard', baseRef], { cwd: repoRoot });
+  if (!resetRes.ok) {
+    return { ok: false, error: formatCommandOutput(resetRes, 500) };
+  }
+  const cleanRes = tryRunGit(['clean', '-fd'], { cwd: repoRoot });
+  if (!cleanRes.ok) {
+    return { ok: false, error: formatCommandOutput(cleanRes, 500) };
+  }
+  const untrackedRes = tryRunGit(['ls-files', '--others', '--exclude-standard', '--directory', '-z'], {
+    cwd: repoRoot,
+  });
+  if (!untrackedRes.ok) {
+    return {
+      ok: false,
+      error: `Failed to inspect untracked entries after git clean -fd: ${formatCommandOutput(untrackedRes, 500)}`,
+    };
+  }
+  const remainingUntracked = untrackedRes.stdout.split('\0').filter(Boolean);
+  if (remainingUntracked.length > 0) {
+    return {
+      ok: false,
+      error: `git clean -fd left untracked entries in checkout (${remainingUntracked.slice(0, 5).join(', ')}); refusing to reuse checkout without force-deleting nested repositories`,
+    };
+  }
+  if (depTracker && depTracker.installedKey !== null && depTracker.installedKey !== baseDepsKey) {
+    try {
+      fs.rmSync(path.join(repoRoot, 'node_modules'), { recursive: true, force: true });
+    } catch (rmErr) {
+      return { ok: false, error: rmErr instanceof Error ? rmErr.message : String(rmErr) };
+    }
+    depTracker.installedKey = null;
+  }
+  return { ok: true, error: null };
+}
+
+export function resetBranchToBase(repoRoot, baseRef, depTracker = null, baseDepsKey = null) {
+  const resetRes = tryResetBranchToBase(repoRoot, baseRef, depTracker, baseDepsKey);
+  if (!resetRes.ok) {
+    throw new Error(`git reset/clean to ${baseRef} failed: ${resetRes.error}`);
+  }
+}
+
+function appendPrepareOnlyRecoveryDetails({
+  errMsg,
+  body,
+  resetRes,
+  restoreRes,
+  baseRef,
+  startingHeadState,
+}) {
+  let nextErrMsg = errMsg;
+  let nextBody = body;
+  const targetLabel = startingHeadState?.branch || startingHeadState?.sha?.slice(0, 8) || 'HEAD';
+  if (resetRes && !resetRes.ok) {
+    nextErrMsg += ` (recovery stopped: reset to ${baseRef} failed; checkout was not restored to ${targetLabel}: ${resetRes.error})`;
+    nextBody += `\n\nRecovery stopped: reset to \`${baseRef}\` failed; checkout was not restored to \`${targetLabel}\`:\n\`\`\`\n${resetRes.error}\n\`\`\``;
+  } else if (restoreRes && !restoreRes.ok) {
+    nextErrMsg += ` (recovery reset ${baseRef} but failed to restore starting checkout ${targetLabel}: ${restoreRes.error})`;
+    nextBody += `\n\nRecovery reset \`${baseRef}\` but failed to restore starting checkout \`${targetLabel}\`:\n\`\`\`\n${restoreRes.error}\n\`\`\``;
+  }
+  return { errMsg: nextErrMsg, body: nextBody };
+}
+
+export function snapshotWorkingTreeState(repoRoot) {
+  const status = runGit(['status', '--porcelain', '-uall'], { cwd: repoRoot });
+  const diff = runGit(['diff', '--binary', 'HEAD'], { cwd: repoRoot });
+  const cachedDiff = runGit(['diff', '--cached', '--binary', 'HEAD'], { cwd: repoRoot });
+  const untrackedOut = runGit(['ls-files', '--others', '--exclude-standard', '-z'], { cwd: repoRoot });
+  const untrackedFiles = untrackedOut.split('\0').filter(Boolean).sort((a, b) => a.localeCompare(b));
+  const untrackedHashes = {};
+  for (const relPath of untrackedFiles) {
+    const absPath = path.join(repoRoot, relPath);
+    try {
+      const stat = fs.lstatSync(absPath);
+      if (stat.isSymbolicLink()) {
+        untrackedHashes[relPath] = `symlink:${fs.readlinkSync(absPath)}`;
+      } else if (stat.isFile()) {
+        untrackedHashes[relPath] = crypto.createHash('sha256').update(fs.readFileSync(absPath)).digest('hex');
+      } else {
+        untrackedHashes[relPath] = `mode:${stat.mode}`;
+      }
+    } catch {
+      untrackedHashes[relPath] = 'missing';
+    }
+  }
+  return { status, diff, cachedDiff, untrackedHashes };
+}
+
+export function didWorkingTreeChange(before, after) {
+  if (!before || !after) {
+    return true;
+  }
+  if (before.status !== after.status || before.diff !== after.diff || before.cachedDiff !== after.cachedDiff) {
+    return true;
+  }
+  return JSON.stringify(before.untrackedHashes || {}) !== JSON.stringify(after.untrackedHashes || {});
+}
+
+function resolveCanonicalCheckPath(targetPath) {
+  try {
+    return fs.realpathSync(targetPath);
+  } catch {
+    const abs = path.resolve(targetPath);
+    try {
+      return path.join(fs.realpathSync(path.dirname(abs)), path.basename(abs));
+    } catch {
+      return abs;
+    }
+  }
+}
+
+function listPreExistingIgnored(repoRoot) {
+  const entries = runGit(['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z'], {
+    cwd: repoRoot,
+  })
+    .split('\0')
+    .filter(Boolean);
+  const files = new Set();
+  const dirs = [];
+  for (const entry of entries) {
+    if (entry.endsWith('/')) {
+      dirs.push(entry);
+    } else {
+      files.add(entry);
+    }
+  }
+  return { files, dirs, size: files.size + dirs.length };
+}
+
+function findExposedIgnoredFiles(repoRoot, preExistingIgnored) {
+  if (!preExistingIgnored || preExistingIgnored.size === 0) {
+    return [];
+  }
+  const untracked = runGit(['ls-files', '--others', '--exclude-standard', '-z'], { cwd: repoRoot })
+    .split('\0')
+    .filter(Boolean);
+  return untracked.filter(
+    (relPath) =>
+      preExistingIgnored.files.has(relPath) || preExistingIgnored.dirs.some((dir) => relPath.startsWith(dir)),
+  );
+}
+
+function doesPathCollideWithIgnored(repoRoot, relPath, preExistingIgnored) {
+  if (!relPath || !preExistingIgnored || preExistingIgnored.size === 0) {
+    return false;
+  }
+  const clean = relPath.replace(/\/+$/, '');
+  const asDir = `${clean}/`;
+  if (preExistingIgnored.files.has(clean)) {
+    return true;
+  }
+  if (preExistingIgnored.dirs.some((dir) => dir === asDir || dir.startsWith(asDir))) {
+    return true;
+  }
+  for (const file of preExistingIgnored.files) {
+    if (file.startsWith(asDir) || clean.startsWith(`${file}/`)) {
+      return true;
+    }
+  }
+  const underIgnoredDir = preExistingIgnored.dirs.some((dir) => clean.startsWith(dir));
+  if (!underIgnoredDir) {
+    return false;
+  }
+  if (lstatIfExists(path.join(repoRoot, clean))) {
+    return true;
+  }
+  const parts = clean.split('/');
+  for (let i = 1; i < parts.length; i += 1) {
+    const ancestor = parts.slice(0, i).join('/');
+    const ancestorStat = lstatIfExists(path.join(repoRoot, ancestor));
+    if (ancestorStat && !ancestorStat.isDirectory()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function findCandidateIgnoredCollisions(repoRoot, sha, preExistingIgnored) {
+  if (!preExistingIgnored || preExistingIgnored.size === 0) {
+    return [];
+  }
+  const changed = runGit(['diff-tree', '--no-commit-id', '--name-only', '-r', '--root', '-z', sha], { cwd: repoRoot })
+    .split('\0')
+    .filter(Boolean);
+  return changed.filter((relPath) => doesPathCollideWithIgnored(repoRoot, relPath, preExistingIgnored));
+}
+
+export function restoreStartingHead(repoRoot, startingHeadState) {
+  if (!startingHeadState?.sha) {
+    return { ok: true, error: null };
+  }
+  const res = startingHeadState.branch
+    ? tryRunGit(['checkout', '--no-overwrite-ignore', startingHeadState.branch], { cwd: repoRoot })
+    : tryRunGit(['checkout', '--no-overwrite-ignore', '--detach', startingHeadState.sha], { cwd: repoRoot });
+  return {
+    ok: res.ok,
+    error: res.ok ? null : formatCommandOutput(res, 500),
+  };
+}
+
+function assertNoExposedIgnoredBeforeStaging(repoRoot, baseRef, preExistingIgnored, startingHeadState) {
+  const exposedIgnored = findExposedIgnoredFiles(repoRoot, preExistingIgnored);
+  if (exposedIgnored.length === 0) {
+    return;
+  }
+  const primaryMsg = `Candidate changes exposed previously ignored local files as untracked (${exposedIgnored.slice(0, 5).join(', ')}); run in a clean checkout instead.`;
+  tryRunGit(['cherry-pick', '--abort'], { cwd: repoRoot });
+  const resetRes = tryRunGit(['reset', '--hard', baseRef], { cwd: repoRoot });
+  if (!resetRes.ok) {
+    throw new Error(
+      `${primaryMsg} (recovery stopped: git reset --hard ${baseRef} failed; checkout was not restored: ${formatCommandOutput(resetRes, 500)})`,
+    );
+  }
+  const restoreRes = restoreStartingHead(repoRoot, startingHeadState);
+  if (!restoreRes.ok) {
+    const targetLabel = startingHeadState?.branch || startingHeadState?.sha?.slice(0, 8) || 'HEAD';
+    throw new Error(
+      `${primaryMsg} (recovery reset ${baseRef} but failed to restore starting checkout ${targetLabel}: ${restoreRes.error})`,
+    );
+  }
+  throw new Error(primaryMsg);
+}
+
+function stageAllSafely(repoRoot, { baseRef, preExistingIgnored, startingHeadState }) {
+  assertNoExposedIgnoredBeforeStaging(repoRoot, baseRef, preExistingIgnored, startingHeadState);
+  runGit(['add', '-A'], { cwd: repoRoot });
+}
+
+export function assertCleanTrackedCheckout(
+  repoRoot,
+  { rejectUntracked = false, allowedUntrackedDirs = [], allowedUntrackedFiles = [], protectedPaths = [] } = {},
+) {
+  const dirtyTracked = runGit(['status', '--porcelain', '--untracked-files=no'], { cwd: repoRoot }).trim();
+  if (dirtyTracked) {
+    const preview = dirtyTracked.split('\n').slice(0, 5).join(', ');
+    throw new Error(
+      `Refusing to run with pre-staged or modified tracked files in ${repoRoot} (${preview}); commit, stash, or clean tracked changes first.`,
+    );
+  }
+  const repoReal = fs.realpathSync(repoRoot);
+  if (protectedPaths.length > 0) {
+    const ignoredRaw = runGit(
+      ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z', '--', ...protectedPaths],
+      { cwd: repoRoot },
+    );
+    const ignoredProtected = ignoredRaw.split('\0').filter(Boolean);
+    if (ignoredProtected.length > 0) {
+      const preview = ignoredProtected.slice(0, 5).join(', ');
+      throw new Error(
+        `Refusing to run with ignored local files under protected paths in ${repoRoot} (${preview}); move or remove them first so restoration cannot delete them.`,
+      );
+    }
+  }
+  if (!rejectUntracked) {
+    return;
+  }
+  const allowedRealDirs = allowedUntrackedDirs
+    .filter(Boolean)
+    .map(resolveCanonicalCheckPath)
+    .filter((dir) => dir !== repoReal);
+  const allowedRealFiles = new Set(allowedUntrackedFiles.filter(Boolean).map(resolveCanonicalCheckPath));
+  const untrackedRaw = runGit(['ls-files', '--others', '--exclude-standard', '-z'], { cwd: repoRoot });
+  const untrackedFiles = untrackedRaw
+    .split('\0')
+    .filter(Boolean)
+    .filter((relPath) => {
+      const absCandidate = path.resolve(repoReal, relPath);
+      if (allowedRealFiles.has(absCandidate)) {
+        return false;
+      }
+      if (allowedRealDirs.length === 0) {
+        return true;
+      }
+      return !allowedRealDirs.some((allowedDir) => {
+        const rel = path.relative(allowedDir, absCandidate);
+        return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+      });
+    });
+  if (untrackedFiles.length > 0) {
+    const preview = untrackedFiles.slice(0, 5).join(', ');
+    throw new Error(
+      `Refusing to run with untracked files in ${repoRoot} (${preview}); remove, ignore, or move them outside the checkout first.`,
+    );
+  }
+}
+
+function isConfirmedAbsentGitRefPath(repoRoot, ref, filePath, showRes, runGitCmd) {
+  const refRes = runGitCmd(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], { cwd: repoRoot });
+  if (refRes.status === 1 && !refRes.error && !refRes.signal) {
+    if (String(refRes.stderr || '').trim()) {
+      throw new Error(
+        `Ref ${ref} could not be confirmed absent before reading ${filePath}: ${formatCommandOutput(refRes, 500)}`,
+      );
+    }
+    if (VALID_SHA_RE.test(String(ref || ''))) {
+      throw new Error(`Commit ${ref} could not be resolved before reading ${filePath}: ${formatCommandOutput(showRes, 500)}`);
+    }
+    const candidateRefs = [`refs/heads/${ref}`, `refs/remotes/${ref}`, `refs/tags/${ref}`, ref];
+    const refListRes = runGitCmd(
+      ['for-each-ref', '--format=%(refname) %(objectname)', ...candidateRefs],
+      { cwd: repoRoot },
+    );
+    if (!refListRes.ok || String(refListRes.stderr || '').trim()) {
+      throw new Error(`Failed to inspect refs for ${ref} before reading ${filePath}: ${formatCommandOutput(refListRes, 500)}`);
+    }
+    const exactRefs = new Set(candidateRefs);
+    const matchedExact = String(refListRes.stdout || '')
+      .split(/\r?\n/)
+      .map((line) => line.trim().split(' ')[0])
+      .some((refName) => exactRefs.has(refName));
+    if (matchedExact) {
+      throw new Error(
+        `Ref ${ref} exists but cannot be resolved to a commit before reading ${filePath}: ${formatCommandOutput(showRes, 500)}`,
+      );
+    }
+    return true;
+  }
+  if (!refRes.ok) {
+    throw new Error(`Failed to verify ref ${ref} before reading ${filePath}: ${formatCommandOutput(refRes, 500)}`);
+  }
+  const treeRes = runGitCmd(['ls-tree', '--name-only', ref, '--', filePath], { cwd: repoRoot });
+  if (!treeRes.ok) {
+    throw new Error(`Failed to inspect ${ref}:${filePath}: ${formatCommandOutput(treeRes, 500)}`);
+  }
+  return !String(treeRes.stdout || '').trim();
+}
+
+export function readJsonFromGitRef(
+  repoRoot,
+  ref,
+  filePath,
+  { strict = false, expectObject = false, maxBuffer, runGitCmd = tryRunGit } = {},
+) {
+  const showOpts = { cwd: repoRoot, ...(maxBuffer ? { maxBuffer } : {}) };
+  const res = runGitCmd(['show', `${ref}:${filePath}`], showOpts);
+  if (!res.ok) {
+    if (!strict || isConfirmedAbsentGitRefPath(repoRoot, ref, filePath, res, runGitCmd)) {
+      return null;
+    }
+    throw new Error(`Failed to read ${ref}:${filePath}: ${formatCommandOutput(res, 500)}`);
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(res.stdout);
+  } catch (error) {
+    if (strict) {
+      throw new Error(`Invalid JSON in ${ref}:${filePath}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    return null;
+  }
+  if (expectObject && (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))) {
+    if (strict) {
+      throw new Error(`Expected JSON object in ${ref}:${filePath}`);
+    }
+    return null;
+  }
+  return parsed;
+}
+
+function packageDepsSnapshot(pkg) {
+  return JSON.stringify({
+    dependencies: pkg?.dependencies ?? {},
+    optionalDependencies: pkg?.optionalDependencies ?? {},
+    devDependencies: pkg?.devDependencies ?? {},
+    peerDependencies: pkg?.peerDependencies ?? {},
+  });
+}
+
+export function computeDepsFingerprint(repoRoot) {
+  const hash = crypto.createHash('sha256');
+  const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
+  hash.update(packageDepsSnapshot(pkg));
+  hash.update('\0');
+  const lockPath = path.join(repoRoot, 'bun.lock');
+  if (fs.existsSync(lockPath)) {
+    hash.update(fs.readFileSync(lockPath));
+  }
+  return hash.digest('hex');
+}
+
+function computeRefDepsFingerprint(repoRoot, ref) {
+  const hash = crypto.createHash('sha256');
+  const pkg = readJsonFromGitRef(repoRoot, ref, 'package.json');
+  hash.update(packageDepsSnapshot(pkg));
+  hash.update('\0');
+  const lockRes = tryRunGit(['show', `${ref}:bun.lock`], {
+    cwd: repoRoot,
+    encoding: null,
+  });
+  if (lockRes.ok && lockRes.stdout) {
+    hash.update(lockRes.stdout);
+  }
+  return hash.digest('hex');
+}
+
+function pinBaseVersionBeforeRestore(repoRoot, baseV8Version) {
+  const pkgPath = path.join(repoRoot, 'package.json');
+  const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+  if (pkg.version !== baseV8Version) {
+    pkg.version = baseV8Version;
+    fs.writeFileSync(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`);
+  }
+}
+
+function readNextV8BaseVersion(repoRoot, targetBranch) {
+  const pkg = readJsonFromGitRef(repoRoot, `origin/${targetBranch}`, 'package.json');
+  const pkgVersion = pkg?.version || '8.0.0';
+  const tagsRes = tryRunGit(['tag', '-l', '8.*'], { cwd: repoRoot });
+  const tags = tagsRes.ok ? tagsRes.stdout.split('\n').map((s) => s.trim()).filter(Boolean) : [];
+  return highestVersion([pkgVersion, ...tags]) || pkgVersion;
+}
+
+function ensureLabels(repo, env) {
+  const labels = [
+    ['automated', '0e8a16', 'Fully automated workflow-managed change'],
+    ['needs-attention', 'b60205', 'Needs human follow-up'],
+    ['merge-conflict', 'd93f0b', 'Merge conflict detected during automation'],
+    ['lts-backport', '1d76db', 'Automated backport onto an LTS Capacitor branch'],
+    ['v9-backport', '5319e7', 'Automated backport from main (v9) onto v8'],
+  ];
+  for (const [name, color, description] of labels) {
+    if (!tryRun('gh', ['api', `repos/${repo}/labels/${name}`], { env, timeout: 30_000 }).ok) {
+      tryRun('gh', ['label', 'create', name, '--repo', repo, '--color', color, '--description', description], {
+        env,
+        timeout: 30_000,
+      });
+    }
+  }
+}
+
+function createOrUpdateIssue(repo, title, body, searchTitle, env) {
+  const hasIssuesRes = tryRun('gh', ['api', `repos/${repo}`, '--jq', '.has_issues'], { env, timeout: 30_000 });
+  if (!hasIssuesRes.ok || hasIssuesRes.stdout.trim() !== 'true') {
+    return null;
+  }
+  ensureLabels(repo, env);
+  const existing = tryRun(
+    'gh',
+    ['issue', 'list', '--repo', repo, '--state', 'open', '--search', `${searchTitle} in:title`, '--json', 'number', '-q', '.[0].number'],
+    { env, timeout: 30_000 },
+  );
+  if (existing.ok && existing.stdout.trim()) {
+    const num = existing.stdout.trim();
+    tryRun('gh', ['issue', 'comment', num, '--repo', repo, '--body', body], { env, timeout: 30_000 });
+    return num;
+  }
+  const created = tryRun(
+    'gh',
+    [
+      'issue',
+      'create',
+      '--repo',
+      repo,
+      '--title',
+      title,
+      '--body',
+      body,
+      '--label',
+      'lts-backport',
+      '--label',
+      'v9-backport',
+      '--label',
+      'merge-conflict',
+      '--label',
+      'needs-attention',
+    ],
+    { env, timeout: 30_000 },
+  );
+  return created.ok ? created.stdout.trim() : null;
+}
+
+const FROZEN_LOCKFILE_MISMATCH_PATTERNS = [
+  /lockfile had changes/i,
+  /lockfile is frozen/i,
+  /frozen lockfile/i,
+  /requires a lockfile/i,
+  /lockfile mismatch/i,
+  /lockfile is out of (?:date|sync)/i,
+  /out of (?:date|sync) lockfile/i,
+  /missing lockfile/i,
+  /cannot find lockfile/i,
+];
+
+export function isFrozenLockfileMismatchError(rawOutput) {
+  const text = String(rawOutput || '');
+  if (
+    !text ||
+    /ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|FailedToOpenSocket|Insufficient remaining workflow budget/i.test(
+      text,
+    )
+  ) {
+    return false;
+  }
+  return FROZEN_LOCKFILE_MISMATCH_PATTERNS.some((pattern) => pattern.test(text));
+}
+
+function isCommandTimeout(res) {
+  return Boolean(res && String(res.error || '').includes('ETIMEDOUT'));
+}
+
+function isBudgetExhaustedFailure(res, startTime, totalBudgetMs, nowFn = Date.now) {
+  if (!startTime || !totalBudgetMs || res?.cleanupConfirmed === false || !isCommandTimeout(res)) {
+    return false;
+  }
+  return totalBudgetMs - (nowFn() - startTime) < MIN_STEP_TIMEOUT_MS;
+}
+
+function runSanitizedBunStep({
+  repoRoot,
+  args,
+  label,
+  toolEnv,
+  startTime,
+  totalBudgetMs,
+  nowFn = Date.now,
+  runCommand = tryRun,
+}) {
+  const timeout = remainingStepTimeoutMs(startTime, totalBudgetMs, nowFn);
+  if (timeout === null) {
+    return {
+      ok: false,
+      cleanupConfirmed: true,
+      budgetExhausted: true,
+      frozenLockfileMismatch: false,
+      rawOutput: '',
+      error: `Insufficient remaining workflow budget before ${label}`,
+    };
+  }
+  const res = runCommand('bun', args, { cwd: repoRoot, env: toolEnv, timeout });
+  if (!res.ok) {
+    const fullOutput = [res.stdout, res.stderr, res.error].filter(Boolean).join('\n').trim();
+    const rawOutput = formatCommandOutput(res, 800);
+    return {
+      ok: false,
+      cleanupConfirmed: res.cleanupConfirmed !== false,
+      budgetExhausted: isBudgetExhaustedFailure(res, startTime, totalBudgetMs, nowFn),
+      frozenLockfileMismatch: isFrozenLockfileMismatchError(fullOutput),
+      rawOutput,
+      error: `${label} failed: ${rawOutput}`,
+    };
+  }
+  return { ok: true, cleanupConfirmed: true, budgetExhausted: false, frozenLockfileMismatch: false, rawOutput: '', error: null };
+}
+
+function ensureBaseDependencies({
+  repoRoot,
+  startTime,
+  totalBudgetMs,
+  depTracker,
+  nowFn = Date.now,
+  runCommand = tryRun,
+}) {
+  const nodeModulesPath = path.join(repoRoot, 'node_modules');
+  const currentDepsKey = computeDepsFingerprint(repoRoot);
+  if (fs.existsSync(nodeModulesPath)) {
+    if (!depTracker || depTracker.installedKey === currentDepsKey) {
+      return { ok: true, cleanupConfirmed: true, error: null };
+    }
+    fs.rmSync(nodeModulesPath, { recursive: true, force: true });
+    depTracker.installedKey = null;
+  }
+
+  const toolEnv = buildSanitizedToolEnv();
+  if (depTracker) {
+    depTracker.installedKey = 'dirty';
+  }
+  const installRes = runSanitizedBunStep({
+    repoRoot,
+    args: ['install', '--frozen-lockfile', '--ignore-scripts'],
+    label: 'Base bun install --frozen-lockfile --ignore-scripts',
+    toolEnv,
+    startTime,
+    totalBudgetMs,
+    nowFn,
+    runCommand,
+  });
+  if (!installRes.ok) {
+    if (installRes.cleanupConfirmed === false) {
+      return {
+        ok: false,
+        cleanupConfirmed: false,
+        budgetExhausted: false,
+        error: `Refusing to reuse checkout after unconfirmed process cleanup: ${installRes.error}`,
+      };
+    }
+    if (installRes.budgetExhausted) {
+      return installRes;
+    }
+    if (installRes.frozenLockfileMismatch) {
+      return {
+        ok: false,
+        cleanupConfirmed: true,
+        basePrerequisiteFailure: true,
+        budgetExhausted: false,
+        error: `Base branch lockfile is out of sync (Base bun install --frozen-lockfile --ignore-scripts failed): ${installRes.error}`,
+      };
+    }
+    return installRes;
+  }
+  if (depTracker) {
+    depTracker.installedKey = computeDepsFingerprint(repoRoot);
+  }
+  return { ok: true, cleanupConfirmed: true, error: null };
+}
+
+function installCandidateDependencies({
+  repoRoot,
+  depsChanged,
+  toolEnv,
+  startTime,
+  totalBudgetMs,
+  depTracker,
+  nowFn = Date.now,
+}) {
+  const nodeModulesPath = path.join(repoRoot, 'node_modules');
+  const hasNodeModules = fs.existsSync(nodeModulesPath);
+  const currentDepsKey = computeDepsFingerprint(repoRoot);
+  const keyMismatch = Boolean(depTracker && depTracker.installedKey !== currentDepsKey);
+
+  if (!depsChanged && hasNodeModules && !keyMismatch) {
+    return { ok: true, cleanupConfirmed: true, budgetExhausted: false, error: null };
+  }
+  if (hasNodeModules && (depsChanged || keyMismatch)) {
+    fs.rmSync(nodeModulesPath, { recursive: true, force: true });
+  }
+  if (depTracker) {
+    depTracker.installedKey = 'dirty';
+  }
+  if (depsChanged) {
+    const updateLockRes = runSanitizedBunStep({
+      repoRoot,
+      args: ['install', '--ignore-scripts'],
+      label: 'bun install --ignore-scripts',
+      toolEnv,
+      startTime,
+      totalBudgetMs,
+      nowFn,
+    });
+    if (!updateLockRes.ok) {
+      return updateLockRes;
+    }
+  }
+  const installRes = runSanitizedBunStep({
+    repoRoot,
+    args: ['install', '--frozen-lockfile', '--ignore-scripts'],
+    label: 'bun install --frozen-lockfile --ignore-scripts',
+    toolEnv,
+    startTime,
+    totalBudgetMs,
+    nowFn,
+  });
+  if (!installRes.ok) {
+    if (installRes.cleanupConfirmed === false || installRes.budgetExhausted) {
+      return installRes;
+    }
+    if (!depsChanged && installRes.frozenLockfileMismatch) {
+      return {
+        ok: false,
+        cleanupConfirmed: true,
+        basePrerequisiteFailure: true,
+        budgetExhausted: false,
+        error: `Base branch lockfile is out of sync (bun install --frozen-lockfile --ignore-scripts failed with unchanged dependencies): ${installRes.error}`,
+      };
+    }
+    return installRes;
+  }
+  if (depTracker) {
+    depTracker.installedKey = computeDepsFingerprint(repoRoot);
+  }
+  return { ok: true, cleanupConfirmed: true, budgetExhausted: false, error: null };
+}
+
+function verifyCandidateBuildAndWiring({
+  repoRoot,
+  baseRef,
+  targetConfig,
+  baseV8Version,
+  nextBaseVersion,
+  protectedPaths,
+  skipBuildChecks,
+  startTime,
+  totalBudgetMs,
+  depTracker,
+  nowFn = Date.now,
+  preExistingIgnored = { files: new Set(), dirs: [], size: 0 },
+  startingHeadState = null,
+}) {
+  restoreProtectedPaths(repoRoot, baseRef, protectedPaths);
+  const dirtyCheck = runGit(['status', '--porcelain'], { cwd: repoRoot }).trim();
+  if (!dirtyCheck) {
+    return { ok: true, empty: true, markers: [], error: null, versionInfo: null, depsChanged: false, cleanupConfirmed: true };
+  }
+
+  assertNoExposedIgnoredBeforeStaging(repoRoot, baseRef, preExistingIgnored, startingHeadState);
+
+  let versionInfo = null;
+  try {
+    pinBaseVersionBeforeRestore(repoRoot, baseV8Version);
+    versionInfo = applyConstraints(repoRoot, targetConfig, nextBaseVersion);
+  } catch (err) {
+    return {
+      ok: false,
+      empty: false,
+      markers: [],
+      error: `Constraint restore failed: ${err instanceof Error ? err.message : String(err)}`,
+      versionInfo: null,
+      depsChanged: false,
+      cleanupConfirmed: true,
+    };
+  }
+
+  // Stage all changes (including new files) so diff --cached catches markers in newly created files too.
+  stageAllSafely(repoRoot, { baseRef, preExistingIgnored, startingHeadState });
+  const initialMarkerDiff = runGit(['diff', '--cached', baseRef], { cwd: repoRoot });
+  const markers = detectV9OnlyMarkers(initialMarkerDiff);
+  if (markers.length > 0) {
+    const summary = markers.map((m) => `${m.file} (${m.rule}): ${m.line}`).slice(0, 5).join('; ');
+    return {
+      ok: false,
+      empty: false,
+      markers,
+      error: `Detected Capacitor 9-only markers: ${summary}`,
+      versionInfo,
+      depsChanged: false,
+      cleanupConfirmed: true,
+    };
+  }
+
+  const basePkg = readJsonFromGitRef(repoRoot, baseRef, 'package.json');
+  const currentPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
+  const depsChanged = packageDepsSnapshot(basePkg) !== packageDepsSnapshot(currentPkg);
+
+  if (!skipBuildChecks) {
+    const toolEnv = buildSanitizedToolEnv();
+    const fail = (
+      err,
+      { markers: stepMarkers = [], cleanupConfirmed = true, basePrerequisiteFailure = false, budgetExhausted = false } = {},
+    ) => ({
+      ok: false,
+      empty: false,
+      markers: stepMarkers,
+      error: err,
+      versionInfo,
+      depsChanged,
+      cleanupConfirmed,
+      basePrerequisiteFailure,
+      budgetExhausted,
+    });
+
+    const installRes = installCandidateDependencies({
+      repoRoot,
+      depsChanged,
+      toolEnv,
+      startTime,
+      totalBudgetMs,
+      depTracker,
+      nowFn,
+    });
+    if (!installRes.ok) {
+      return fail(installRes.error, {
+        cleanupConfirmed: installRes.cleanupConfirmed !== false,
+        basePrerequisiteFailure: Boolean(installRes.basePrerequisiteFailure),
+        budgetExhausted: Boolean(installRes.budgetExhausted),
+      });
+    }
+
+    for (const [args, label] of [
+      [['run', 'build'], 'bun run build'],
+      [['run', 'check:wiring'], 'bun run check:wiring'],
+    ]) {
+      const stepRes = runSanitizedBunStep({ repoRoot, args, label, toolEnv, startTime, totalBudgetMs, nowFn });
+      if (!stepRes.ok) {
+        return fail(stepRes.error, {
+          cleanupConfirmed: stepRes.cleanupConfirmed !== false,
+          budgetExhausted: Boolean(stepRes.budgetExhausted),
+        });
+      }
+    }
+
+    const prettierWriteTimeout = remainingStepTimeoutMs(startTime, totalBudgetMs, nowFn);
+    if (prettierWriteTimeout === null) {
+      return fail('Insufficient remaining workflow budget before bun run prettier -- --write', {
+        budgetExhausted: true,
+      });
+    }
+    const prettierRes = tryRun('bun', ['run', 'prettier', '--', '--write'], {
+      cwd: repoRoot,
+      env: toolEnv,
+      timeout: prettierWriteTimeout,
+    });
+    if (prettierRes.cleanupConfirmed === false) {
+      return fail(
+        `Refusing to reuse checkout after unconfirmed process cleanup during bun run prettier -- --write: ${formatCommandOutput(prettierRes, 800)}`,
+        { cleanupConfirmed: false },
+      );
+    }
+    if (!prettierRes.ok && isBudgetExhaustedFailure(prettierRes, startTime, totalBudgetMs, nowFn)) {
+      return fail(`bun run prettier -- --write failed: ${formatCommandOutput(prettierRes, 800)}`, {
+        budgetExhausted: true,
+      });
+    }
+
+    for (const [args, label] of [
+      [['run', 'eslint'], 'bun run eslint'],
+      [['run', 'prettier', '--', '--check'], 'bun run prettier -- --check'],
+    ]) {
+      const stepRes = runSanitizedBunStep({ repoRoot, args, label, toolEnv, startTime, totalBudgetMs, nowFn });
+      if (!stepRes.ok) {
+        return fail(stepRes.error, {
+          cleanupConfirmed: stepRes.cleanupConfirmed !== false,
+          budgetExhausted: Boolean(stepRes.budgetExhausted),
+        });
+      }
+    }
+  }
+
+  stageAllSafely(repoRoot, { baseRef, preExistingIgnored, startingHeadState });
+  const stagedValidation = validateStagedDiff({
+    repoRoot,
+    baseRef,
+    protectedPaths,
+    allowRootLockfile: depsChanged,
+  });
+  if (!stagedValidation.ok) {
+    return {
+      ok: false,
+      empty: false,
+      markers: stagedValidation.markers,
+      error: stagedValidation.error,
+      versionInfo,
+      depsChanged,
+      cleanupConfirmed: true,
+    };
+  }
+
+  return { ok: true, empty: false, markers: [], error: null, versionInfo, depsChanged, cleanupConfirmed: true };
+}
+
+function buildCodexBackportPrompt({ sha, subject, fullMessage, stat, patchPreview, attempt1Reason }) {
+  return [
+    `You are backporting commit ${sha} ("${subject}") from main (Capacitor 9) onto the v8 branch (Capacitor 8 LTS).`,
+    '',
+    'Attempt 1 (deterministic git cherry-pick) could not be used directly:',
+    attempt1Reason,
+    '',
+    'Capacitor 8 LTS compatibility rules (CRITICAL):',
+    '1. Keep Capacitor 8 event delivery: use per-event `notifyListeners(...)` / `notifyListenersOnMain(...)`. NEVER use Capacitor 9 `updaterEvent`, `UPDATER_EVENT`, `updaterEventPayload`, or `UpdaterEvent`.',
+    '2. Keep Capacitor 8 config/API behavior: keep `directUpdate`, `majorAvailable`, `LatestVersion.major`, base64 checksum support, and `builtinMinimum` / `persistCustomId` defaults (`false`).',
+    '3. Keep Capacitor 8 pins (`@capacitor/*` ^8.0.0, SwiftPM `capacitor-swift-pm`, podspec `~> 8.0`, AGP 8.13.0, minSdk 24, compileSdk/targetSdk 36).',
+    '4. NEVER modify protected paths: .github/workflows/, .github/actions/, .github/scripts/, .github/lts-backport.json, .github/sibling-sync.json, .github/v9-backport-state.json, scripts/test-release-workflows.mjs, example-app/android/, example-app/ios/, android/gradle/, android/gradlew, android/gradlew.bat, CHANGELOG.md, bun.lock, example-app/bun.lock.',
+    '5. Do NOT bump package.json or native pluginVersion numbers yourself — the backport script applies version bumps after you finish.',
+    '6. If the commit is strictly Capacitor 9-only, a main-only CI/pipeline change, or its fix is already present on v8 (for example #1051 or #1057 already landed in v8 #1058), make NO file edits, leave the working tree completely clean, and output a line starting with `BACKPORT_DECISION: NOT_APPLICABLE` or `BACKPORT_DECISION: ALREADY_COVERED` followed by a brief reason.',
+    '7. If you apply edits, run `bun run build` and `bun run check:wiring` to verify before finishing.',
+    '',
+    'Full commit message:',
+    fullMessage,
+    '',
+    'Changed files (--stat):',
+    stat,
+    '',
+    'If the patch below is truncated, inspect individual files via `git show <sha> -- <path>`.',
+    'Patch:',
+    '```diff',
+    patchPreview,
+    '```',
+  ].join('\n');
+}
+
+function runCodexAdaptation({ repoRoot, model, prompt, timeoutMs, codexBin, codexApiKey, openAiKey }) {
+  const resolvedKey = codexApiKey ?? openAiKey ?? (process.env.CODEX_API_KEY || process.env.OPENAI_API_KEY || '');
+  const codexTmpDir = createPrivateTempDir('capgo-codex-');
+  try {
+    const codexEnv = {
+      ...buildSanitizedToolEnv(),
+      TMPDIR: codexTmpDir,
+      CODEX_API_KEY: resolvedKey,
+    };
+    const cmd = codexBin || 'bunx';
+    const args = codexBin
+      ? ['exec', '--sandbox', 'workspace-write', '--ephemeral', '-m', model, '-']
+      : ['--bun', CODEX_CLI_PACKAGE, 'exec', '--sandbox', 'workspace-write', '--ephemeral', '-m', model, '-'];
+    return tryRun(cmd, args, {
+      cwd: repoRoot,
+      input: prompt,
+      env: codexEnv,
+      timeout: timeoutMs,
+    });
+  } finally {
+    fs.rmSync(codexTmpDir, { recursive: true, force: true });
+  }
+}
+
+function createBackportPrBody({ sha, subject, method, versionInfo, v8Branch, model, stateBranch }) {
+  const methodSummary =
+    method === 'cherry-pick'
+      ? `Clean \`git cherry-pick --no-commit\` of \`${sha.slice(0, 8)}\` from \`main\`, followed by \`restore-lts-constraints.mjs\``
+      : `Adapted \`${sha.slice(0, 8)}\` from \`main\` for Capacitor 8 using Codex (\`${model}\`) after deterministic cherry-pick could not apply cleanly, followed by \`restore-lts-constraints.mjs\``;
+  const verLine = versionInfo ? `\`${versionInfo.fromVersion}\` → \`${versionInfo.toVersion}\`` : 'Updated for v8';
+
+  return [
+    '## What',
+    `- Backports \`${sha.slice(0, 8)}\` (${subject}) from \`main\` onto \`${v8Branch}\``,
+    `- Updates \`${v8Branch}\` release version (${verLine})`,
+    `- Includes \`Backported-from: ${sha}\` and \`Backport-method: ${method}\` trailers (queue state tracked on \`${stateBranch}\`)`,
+    '',
+    '## Why',
+    '- Keeps the Capacitor 8 LTS line (`v8`, and downstream `v5`/`v6`/`v7` via cascade) up to date with post-v9 fixes from `main` without pulling in Capacitor 9 breaking runtime changes',
+    '',
+    '## How',
+    `- ${methodSummary}`,
+    '- Restored protected workflows, native example projects, and Capacitor 8 pins',
+    '',
+    '## Testing',
+    '- Automated `bun run build` and `bun run check:wiring` passed after constraint restore',
+    '- CI on this PR validates full platform builds and tests',
+    '',
+    '## Not Tested',
+    '- Live npm publish to `lts-v8` until this PR is reviewed and merged into `v8`',
+  ].join('\n');
+}
+
+export function persistStateToStateBranch({
+  repoRoot,
+  stateBranch,
+  targetBranch = 'v8',
+  stateFile,
+  state,
+  remote = 'origin',
+  ghToken = '',
+  skipPush = false,
+  secretsToRedact = [],
+}) {
+  if (!isSafeRef(stateBranch)) {
+    throw new Error(`Unsafe stateBranch: ${stateBranch}`);
+  }
+  const posixStateFile = stripEdgeSlashes(String(stateFile).replaceAll('\\', '/'), true);
+  if (!posixStateFile || posixStateFile.startsWith('..') || posixStateFile.includes('/../')) {
+    throw new Error(`Unsafe stateFile path: ${stateFile}`);
+  }
+
+  let parentSha = null;
+  const remoteRefRes = tryRunGit(['rev-parse', '--verify', `refs/remotes/${remote}/${stateBranch}^{commit}`], {
+    cwd: repoRoot,
+  });
+  if (remoteRefRes.ok && remoteRefRes.stdout.trim()) {
+    parentSha = remoteRefRes.stdout.trim();
+  } else {
+    const localRefRes = tryRunGit(['rev-parse', '--verify', `refs/heads/${stateBranch}^{commit}`], {
+      cwd: repoRoot,
+    });
+    if (localRefRes.ok && localRefRes.stdout.trim()) {
+      parentSha = localRefRes.stdout.trim();
+    }
+  }
+
+  const serializedState = `${JSON.stringify(state, null, 2)}\n`;
+  const blobSha = runGit(['hash-object', '-w', '--stdin'], {
+    cwd: repoRoot,
+    input: serializedState,
+  }).trim();
+
+  const indexTmpDir = createPrivateTempDir('capgo-git-idx-');
+  let treeSha = '';
+  try {
+    const tempIndexFile = path.join(indexTmpDir, 'index');
+    const indexEnv = { ...buildSanitizedToolEnv(), GIT_INDEX_FILE: tempIndexFile };
+    if (parentSha) {
+      runGit(['read-tree', parentSha], { cwd: repoRoot, env: indexEnv });
+    }
+    runGit(['update-index', '--add', '--cacheinfo', `100644,${blobSha},${posixStateFile}`], {
+      cwd: repoRoot,
+      env: indexEnv,
+    });
+    treeSha = runGit(['write-tree'], { cwd: repoRoot, env: indexEnv }).trim();
+  } finally {
+    fs.rmSync(indexTmpDir, { recursive: true, force: true });
+  }
+
+  if (parentSha) {
+    const parentTreeSha = runGit(['rev-parse', `${parentSha}^{tree}`], { cwd: repoRoot }).trim();
+    if (treeSha === parentTreeSha) {
+      return { ok: true, changed: false, commitSha: parentSha, error: null };
+    }
+  }
+
+  const commitMsg = `chore(ci): record v9-to-${targetBranch} backport state`;
+  const commitArgs = ['commit-tree', treeSha];
+  if (parentSha) {
+    commitArgs.push('-p', parentSha);
+  }
+  commitArgs.push('-m', commitMsg);
+  const commitSha = runGit(commitArgs, { cwd: repoRoot }).trim();
+
+  if (!skipPush) {
+    const pushRes = tryRunGitRemote(['push', remote, `${commitSha}:refs/heads/${stateBranch}`], {
+      cwd: repoRoot,
+      ghToken,
+      secretsToRedact,
+    });
+    if (!pushRes.ok) {
+      const error = redactSecrets(formatCommandOutput(pushRes, 800), secretsToRedact);
+      console.warn(`Warning: could not push state update to ${remote}/${stateBranch}: ${error}`);
+      return { ok: false, changed: true, commitSha: null, error };
+    }
+  }
+
+  runGit(['update-ref', `refs/heads/${stateBranch}`, commitSha], { cwd: repoRoot });
+  runGit(['update-ref', `refs/remotes/${remote}/${stateBranch}`, commitSha], { cwd: repoRoot });
+  console.log(`Recorded queue state in ${stateFile} on ${skipPush ? `local branch ${stateBranch}` : stateBranch}.`);
+  return { ok: true, changed: true, commitSha, error: null };
+}
+
+function observeRemoteBranchHead({
+  repoRoot,
+  branchName,
+  skipRemoteFetch = false,
+  ghToken = '',
+  timeout = DEFAULT_CMD_TIMEOUT_MS,
+  secretsToRedact = [],
+  fallbackHeadSha = '',
+  runRemote = tryRunGitRemote,
+}) {
+  if (!skipRemoteFetch) {
+    const lsRes = runRemote(['ls-remote', '--heads', 'origin', `refs/heads/${branchName}`], {
+      cwd: repoRoot,
+      ghToken,
+      timeout,
+      secretsToRedact,
+    });
+    if (!lsRes.ok) {
+      return {
+        ok: false,
+        timedOut: String(lsRes.error || '').includes('ETIMEDOUT'),
+        cleanupConfirmed: lsRes.cleanupConfirmed !== false,
+        error: redactSecrets(formatCommandOutput(lsRes, 500), secretsToRedact),
+        headSha: '',
+      };
+    }
+    const firstLine = String(lsRes.stdout || '')
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find(Boolean);
+    const remoteSha = firstLine ? firstLine.split(/\s+/)[0] || '' : '';
+    return {
+      ok: true,
+      timedOut: false,
+      cleanupConfirmed: true,
+      error: null,
+      headSha: VALID_SHA_RE.test(remoteSha) ? remoteSha : '',
+    };
+  }
+  const localRemoteRef = tryRunGit(['rev-parse', '--verify', `refs/remotes/origin/${branchName}^{commit}`], {
+    cwd: repoRoot,
+  });
+  if (localRemoteRef.ok && VALID_SHA_RE.test(localRemoteRef.stdout.trim())) {
+    return {
+      ok: true,
+      timedOut: false,
+      cleanupConfirmed: true,
+      error: null,
+      headSha: localRemoteRef.stdout.trim(),
+    };
+  }
+  const cleanFallback = String(fallbackHeadSha || '').trim();
+  return {
+    ok: true,
+    timedOut: false,
+    cleanupConfirmed: true,
+    error: null,
+    headSha: VALID_SHA_RE.test(cleanFallback) ? cleanFallback : '',
+  };
+}
+
+function fetchRemoteStateBranch({
+  repoRoot,
+  stateBranch,
+  ghToken = '',
+  secretsToRedact = [],
+  runRemote = tryRunGitRemote,
+}) {
+  const fetchRes = runRemote(
+    ['fetch', '--no-tags', 'origin', `+refs/heads/${stateBranch}:refs/remotes/origin/${stateBranch}`],
+    {
+      cwd: repoRoot,
+      ghToken,
+      secretsToRedact,
+    },
+  );
+  if (fetchRes.ok) {
+    return { absent: false };
+  }
+  const headRes = observeRemoteBranchHead({
+    repoRoot,
+    branchName: stateBranch,
+    skipRemoteFetch: false,
+    ghToken,
+    secretsToRedact,
+    runRemote,
+  });
+  const fetchDetail = redactSecrets(formatCommandOutput(fetchRes, 500), secretsToRedact);
+  if (!headRes.ok) {
+    throw new Error(`Failed to refresh queue state branch ${stateBranch}: ${fetchDetail}`);
+  }
+  if (headRes.headSha) {
+    throw new Error(
+      `Failed to refresh existing queue state branch ${stateBranch} (${headRes.headSha.slice(0, 8)}): ${fetchDetail}`,
+    );
+  }
+  const deleteRefRes = tryRunGit(['update-ref', '-d', `refs/remotes/origin/${stateBranch}`], { cwd: repoRoot });
+  if (!deleteRefRes.ok) {
+    const deleteDetail = redactSecrets(formatCommandOutput(deleteRefRes, 500), secretsToRedact);
+    throw new Error(`Failed to delete stale remote tracking ref refs/remotes/origin/${stateBranch}: ${deleteDetail}`);
+  }
+  return { absent: true };
+}
+
+export function rollbackStagedPublish(repoRoot, baseRef, primaryErr) {
+  const resetRes = tryRunGit(['reset', '--hard', baseRef], { cwd: repoRoot });
+  if (!resetRes.ok) {
+    const primaryMsg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
+    const resetMsg = formatCommandOutput(resetRes, 500);
+    throw new Error(
+      `${primaryMsg} (rollback via git reset --hard ${baseRef} failed; the patch may still be staged: ${resetMsg})`,
+    );
+  }
+  throw primaryErr instanceof Error ? primaryErr : new Error(String(primaryErr));
+}
+
+export function commitPushAndOpenPr({
+  repoRoot,
+  baseRef,
+  targetBranch,
+  branchName,
+  sha,
+  method,
+  versionInfo,
+  commitMsg,
+  prTitle,
+  prBody,
+  protectedPaths,
+  allowRootLockfile,
+  stageAll = true,
+  dryRun,
+  skipPush,
+  ghToken,
+  repoSlug,
+  ghEnv,
+  secretsToRedact,
+  depTracker,
+  baseDepsKey,
+  expectedRemoteHeadSha,
+  preExistingIgnored = null,
+  startingHeadState = null,
+  validateDiff = validateStagedDiff,
+}) {
+  if (stageAll && preExistingIgnored) {
+    assertNoExposedIgnoredBeforeStaging(repoRoot, baseRef, preExistingIgnored, startingHeadState);
+  }
+  try {
+    if (stageAll) {
+      runGit(['add', '-A'], { cwd: repoRoot });
+    }
+    const finalStageCheck = validateDiff({
+      repoRoot,
+      baseRef,
+      protectedPaths,
+      allowRootLockfile,
+    });
+    if (!finalStageCheck.ok) {
+      throw new Error(`Final staged diff validation failed for ${sha.slice(0, 8)}: ${finalStageCheck.error}`);
+    }
+    runGit(['commit', '-m', commitMsg], { cwd: repoRoot });
+  } catch (preCommitErr) {
+    if (stageAll) {
+      const primaryMsg = preCommitErr instanceof Error ? preCommitErr.message : String(preCommitErr);
+      const resetRes = tryResetBranchToBase(repoRoot, baseRef, depTracker, baseDepsKey);
+      if (!resetRes.ok) {
+        throw new Error(
+          `${primaryMsg} (direct rollback via resetBranchToBase(${baseRef}) failed; changes may still be staged: ${resetRes.error})`,
+        );
+      }
+      throw preCommitErr;
+    }
+    rollbackStagedPublish(repoRoot, baseRef, preCommitErr);
+  }
+
+  if (stageAll) {
+    try {
+      runGit(['checkout', '--no-overwrite-ignore', '-B', branchName, 'HEAD'], { cwd: repoRoot });
+    } catch (branchSwitchErr) {
+      const restoreRes = restoreStartingHead(repoRoot, startingHeadState);
+      if (!restoreRes.ok) {
+        const switchMsg = branchSwitchErr instanceof Error ? branchSwitchErr.message : String(branchSwitchErr);
+        const targetLabel = startingHeadState?.branch || startingHeadState?.sha?.slice(0, 8) || 'HEAD';
+        throw new Error(`${switchMsg} (failed to restore starting checkout ${targetLabel}: ${restoreRes.error})`);
+      }
+      throw branchSwitchErr;
+    }
+  }
+
+  if (dryRun || skipPush) {
+    const titleFirstLine = commitMsg.split('\n')[0];
+    console.log(`[dry-run] Prepared backport commit on ${branchName} (${method}, ${versionInfo?.toVersion}): ${titleFirstLine}`);
+    return { branch: branchName, sha, method, version: versionInfo?.toVersion || null, dryRun: true };
+  }
+
+  const leaseArg =
+    expectedRemoteHeadSha === undefined
+      ? '--force-with-lease'
+      : `--force-with-lease=refs/heads/${branchName}:${expectedRemoteHeadSha}`;
+  runGitRemote(['push', leaseArg, 'origin', `HEAD:refs/heads/${branchName}`], {
+    cwd: repoRoot,
+    ghToken,
+    secretsToRedact,
+  });
+  if (ghToken && repoSlug) {
+    ensureLabels(repoSlug, ghEnv);
+    const existingRes = tryRun(
+      'gh',
+      ['pr', 'list', '--repo', repoSlug, '--base', targetBranch, '--head', branchName, '--state', 'open', '--json', 'number', '-q', '.[0].number'],
+      { cwd: repoRoot, env: ghEnv, timeout: 30_000 },
+    );
+    if (!existingRes.ok) {
+      throw new Error(
+        `Pushed backport branch ${branchName}, but failed to query existing open PRs: ${redactSecrets(formatCommandOutput(existingRes, 500), secretsToRedact)}`,
+      );
+    }
+    let prNumber = existingRes.stdout.trim();
+    if (prNumber) {
+      const editRes = tryRun(
+        'gh',
+        ['pr', 'edit', prNumber, '--repo', repoSlug, '--title', prTitle, '--body', prBody],
+        {
+          cwd: repoRoot,
+          env: ghEnv,
+          timeout: 30_000,
+        },
+      );
+      if (!editRes.ok) {
+        throw new Error(
+          `Pushed backport branch ${branchName}, but failed to update metadata for existing PR #${prNumber}: ${redactSecrets(formatCommandOutput(editRes, 500), secretsToRedact)}`,
+        );
+      }
+    } else {
+      const createRes = tryRun(
+        'gh',
+        [
+          'pr',
+          'create',
+          '--repo',
+          repoSlug,
+          '--base',
+          targetBranch,
+          '--head',
+          branchName,
+          '--title',
+          prTitle,
+          '--body',
+          prBody,
+          '--label',
+          'lts-backport',
+          '--label',
+          'automated',
+          '--label',
+          'v9-backport',
+        ],
+        { cwd: repoRoot, env: ghEnv, timeout: 30_000 },
+      );
+      if (!createRes.ok) {
+        const retryCreateRes = tryRun(
+          'gh',
+          ['pr', 'create', '--repo', repoSlug, '--base', targetBranch, '--head', branchName, '--title', prTitle, '--body', prBody],
+          { cwd: repoRoot, env: ghEnv, timeout: 30_000 },
+        );
+        if (!retryCreateRes.ok) {
+          throw new Error(
+            `Pushed backport branch ${branchName}, but failed to create PR: ${redactSecrets(formatCommandOutput(retryCreateRes, 500), secretsToRedact)}`,
+          );
+        }
+      }
+      const lookup = tryRun(
+        'gh',
+        ['pr', 'list', '--repo', repoSlug, '--base', targetBranch, '--head', branchName, '--state', 'open', '--json', 'number', '-q', '.[0].number'],
+        { cwd: repoRoot, env: ghEnv, timeout: 30_000 },
+      );
+      if (!lookup.ok) {
+        throw new Error(
+          `Created PR from ${branchName}, but failed to read PR number: ${redactSecrets(formatCommandOutput(lookup, 500), secretsToRedact)}`,
+        );
+      }
+      prNumber = lookup.stdout.trim();
+    }
+    console.log(`Opened/updated v8 backport PR #${prNumber || '(unknown)'} from ${branchName}.`);
+    return { branch: branchName, sha, method, prNumber, version: versionInfo?.toVersion || null };
+  }
+  return { branch: branchName, sha, method, version: versionInfo?.toVersion || null };
+}
+
+const PREPARED_ARTIFACT_TYPE = 'capgo-v9-backport-prepared';
+
+function isRecognizedPreparedPayload(parsed) {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return false;
+  }
+  if (parsed.artifactType === PREPARED_ARTIFACT_TYPE) {
+    return typeof parsed.targetBranch === 'string' && typeof parsed.stateBranch === 'string';
+  }
+  return (
+    parsed.version === 2 &&
+    typeof parsed.targetBranch === 'string' &&
+    typeof parsed.stateBranch === 'string' &&
+    typeof parsed.stateFile === 'string' &&
+    typeof parsed.stateChanged === 'boolean' &&
+    Object.hasOwn(parsed, 'pr') &&
+    Object.hasOwn(parsed, 'patchFile')
+  );
+}
+
+function lstatIfExists(targetPath) {
+  try {
+    return fs.lstatSync(targetPath);
+  } catch (err) {
+    if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) {
+      return null;
+    }
+    throw err;
+  }
+}
+
+function inspectPriorPreparedArtifact(outputDir) {
+  if (!outputDir) {
+    return { recognized: false, files: [], hasUnrecognizedArtifactFiles: false };
+  }
+  const resultPath = path.join(outputDir, 'result.json');
+  const patchPath = path.join(outputDir, 'candidate.patch');
+  const resultStat = lstatIfExists(resultPath);
+  const patchStat = lstatIfExists(patchPath);
+  if (!resultStat && !patchStat) {
+    return { recognized: false, files: [], hasUnrecognizedArtifactFiles: false };
+  }
+  if (!resultStat || !resultStat.isFile()) {
+    return { recognized: false, files: [], hasUnrecognizedArtifactFiles: true };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(resultPath, 'utf8'));
+  } catch {
+    return { recognized: false, files: [], hasUnrecognizedArtifactFiles: true };
+  }
+  if (!isRecognizedPreparedPayload(parsed)) {
+    return { recognized: false, files: [], hasUnrecognizedArtifactFiles: true };
+  }
+  if (patchStat && (!patchStat.isFile() || parsed.patchFile !== 'candidate.patch')) {
+    return { recognized: false, files: [], hasUnrecognizedArtifactFiles: true };
+  }
+  const files = patchStat ? [resultPath, patchPath] : [resultPath];
+  return { recognized: true, files, hasUnrecognizedArtifactFiles: false };
+}
+
+function writePreparedArtifact({ outputDir, payload, patchText }) {
+  fs.mkdirSync(outputDir, { recursive: true });
+  const resultPath = path.join(outputDir, 'result.json');
+  const patchPath = path.join(outputDir, 'candidate.patch');
+  const hasPatch = Buffer.isBuffer(patchText) ? patchText.length > 0 : Boolean(patchText);
+  fs.rmSync(resultPath, { force: true });
+  fs.rmSync(patchPath, { force: true });
+  if (hasPatch) {
+    fs.writeFileSync(patchPath, patchText);
+  }
+  fs.writeFileSync(resultPath, `${JSON.stringify(payload, null, 2)}\n`);
+  return { resultPath, patchPath: hasPatch ? patchPath : null };
+}
+
+function resolvePreparedArtifactFilesToClear(outputDir, filesToRemove) {
+  if (Array.isArray(filesToRemove)) {
+    return filesToRemove;
+  }
+  const inspected = inspectPriorPreparedArtifact(outputDir);
+  if (inspected.hasUnrecognizedArtifactFiles) {
+    throw new Error(
+      `Refusing to overwrite unrecognized files in output directory ${outputDir}; use an empty output directory or remove them first.`,
+    );
+  }
+  return inspected.files;
+}
+
+function clearPreparedArtifact(outputDir, filesToRemove = null) {
+  if (!outputDir) {
+    return;
+  }
+  const targets = resolvePreparedArtifactFilesToClear(outputDir, filesToRemove);
+  for (const target of targets) {
+    fs.rmSync(target, { force: true });
+  }
+}
+
+export function runBackportV9ToV8(options = {}) {
+  const now = typeof options.now === 'function' ? options.now : Date.now;
+  const startTime = now();
+  const repoRoot = options.repoRoot || REPO_ROOT;
+  const configPath = options.configPath || resolveConfigPath(SCRIPT_DIR);
+  const config = loadConfig(configPath);
+  const v9Cfg = config.v9Backport;
+  if (!v9Cfg) {
+    throw new Error('Missing v9Backport configuration in lts-backport.json');
+  }
+
+  const sourceBranch = v9Cfg.sourceBranch || 'main';
+  const targetBranch = v9Cfg.targetBranch || 'v8';
+  const targetConfig = config.targets?.[targetBranch];
+  validateTargetConfig(targetBranch, targetConfig);
+
+  const stateFile = v9Cfg.stateFile || '.github/v9-backport-state.json';
+  const stateBranch = options.stateBranch || v9Cfg.stateBranch || `backport/v9-to-${targetBranch}-state`;
+  const skipCommits = Array.isArray(v9Cfg.skipCommits) ? v9Cfg.skipCommits : [];
+  const protectedPaths = [...new Set([...PROTECTED_PATHS, stateFile])];
+  const model = resolveBackportModel({
+    optionModel: options.model,
+    envModel: process.env.BACKPORT_MODEL,
+    configModel: v9Cfg.model,
+  });
+  const codexTimeoutMs = Number(options.codexTimeoutMs ?? v9Cfg.codexTimeoutMs ?? 360_000);
+  const envMaxCommits = String(process.env.MAX_COMMITS_PER_RUN ?? '').trim();
+  const parsedMaxCommits = Number(options.maxCommitsPerRun ?? (envMaxCommits || v9Cfg.maxCommitsPerRun || 1));
+  const maxCommitsPerRun = Number.isFinite(parsedMaxCommits) && parsedMaxCommits > 0 ? parsedMaxCommits : 1;
+  const totalBudgetMs = Number(options.totalBudgetMs ?? TOTAL_BUDGET_MS);
+  const verifyReserveMs = Number(options.verifyReserveMs ?? VERIFY_RESERVE_MS);
+  const parsedMaxBudgetDefers = Number(options.maxBudgetDefers ?? v9Cfg.maxBudgetDefers ?? DEFAULT_MAX_BUDGET_DEFERS);
+  const maxBudgetDefers =
+    Number.isFinite(parsedMaxBudgetDefers) && parsedMaxBudgetDefers >= 1
+      ? Math.floor(parsedMaxBudgetDefers)
+      : DEFAULT_MAX_BUDGET_DEFERS;
+  const dryRun = options.dryRun ?? process.env.DRY_RUN === 'true';
+  const prepareOnly = Boolean(options.prepareOnly);
+  const outputDir = options.outputDir ? path.resolve(options.outputDir) : '';
+  if (prepareOnly && !outputDir) {
+    throw new Error('--prepare-only requires --output-dir <dir>');
+  }
+
+  const explicitCommit = (options.commitSha ?? process.env.COMMIT_SHA ?? '').trim();
+  const ghToken = options.ghToken ?? process.env.GH_TOKEN ?? '';
+  const codexApiKey = String(
+    options.codexApiKey ?? options.openAiKey ?? (process.env.CODEX_API_KEY || process.env.OPENAI_API_KEY || ''),
+  ).trim();
+  const repoSlug = options.repoSlug ?? process.env.GITHUB_REPOSITORY ?? '';
+  const skipRemoteFetch = Boolean(options.skipRemoteFetch);
+  const skipPush = Boolean(options.skipPush);
+  const skipBuildChecks = Boolean(options.skipBuildChecks);
+  const codexBin = options.codexBin ?? process.env.CODEX_BIN ?? '';
+  const ghEnv = buildGhEnv(ghToken);
+  const secretsToRedact = [];
+  if (ghToken) {
+    secretsToRedact.push(ghToken, Buffer.from(`x-access-token:${ghToken}`, 'utf8').toString('base64'));
+  }
+  if (codexApiKey) {
+    secretsToRedact.push(codexApiKey);
+  }
+
+  const findOpenPr =
+    options.findOpenPr ||
+    ((branch) =>
+      !dryRun && !skipPush && ghToken && repoSlug
+        ? findOpenManagedBackportPr(repoSlug, branch, ghEnv, secretsToRedact)
+        : null);
+
+  const lookupPrState =
+    options.lookupPrState ||
+    ((branch) =>
+      !skipPush && ghToken && repoSlug
+        ? lookupBackportPrState(repoSlug, targetBranch, branch, ghEnv, secretsToRedact)
+        : { status: 'none', prNumber: null });
+
+  const validateFinalStagedDiff = options.validateStagedDiff || validateStagedDiff;
+  const capturePreparedPatch =
+    options.capturePreparedPatch ||
+    (({ repoRoot: dir, baseRef: ref, treeRef }) =>
+      runGit(treeRef ? ['diff', '--binary', ref, treeRef] : ['diff', '--cached', '--binary', ref], {
+        cwd: dir,
+        encoding: null,
+      }));
+
+  if (!isSafeRef(sourceBranch) || !isSafeRef(targetBranch) || !isSafeRef(stateBranch)) {
+    throw new Error(`Unsafe branch name: source=${sourceBranch} target=${targetBranch} state=${stateBranch}`);
+  }
+  const priorArtifact = prepareOnly && !dryRun && outputDir ? inspectPriorPreparedArtifact(outputDir) : null;
+  if (priorArtifact?.hasUnrecognizedArtifactFiles) {
+    throw new Error(
+      `Refusing to overwrite unrecognized files in output directory ${outputDir}; use an empty output directory or remove them first.`,
+    );
+  }
+  assertCleanTrackedCheckout(repoRoot, {
+    rejectUntracked: true,
+    allowedUntrackedFiles: priorArtifact?.recognized ? priorArtifact.files : [],
+    protectedPaths,
+  });
+  if (prepareOnly && !dryRun && priorArtifact?.recognized) {
+    clearPreparedArtifact(outputDir, priorArtifact.files);
+  }
+  const startingBranch = tryRunGit(['symbolic-ref', '--short', '-q', 'HEAD'], { cwd: repoRoot }).stdout.trim();
+  const startingHeadSha = runGit(['rev-parse', 'HEAD'], { cwd: repoRoot }).trim();
+  const startingHeadState = { branch: startingBranch || null, sha: startingHeadSha };
+  const preExistingIgnored = listPreExistingIgnored(repoRoot);
+
+  if (!skipRemoteFetch) {
+    const runRemote = options.runGitRemote || tryRunGitRemote;
+    const fetchRes = runRemote(['fetch', 'origin', sourceBranch, targetBranch, '--tags'], {
+      cwd: repoRoot,
+      ghToken,
+      secretsToRedact,
+    });
+    if (!fetchRes.ok) {
+      throw new Error(`git fetch failed: ${redactSecrets(formatCommandOutput(fetchRes, 800), secretsToRedact)}`);
+    }
+    fetchRemoteStateBranch({
+      repoRoot,
+      stateBranch,
+      ghToken,
+      secretsToRedact,
+      runRemote,
+    });
+  }
+
+  if (config.mainUntil) {
+    const ancestor = tryRunGit(['merge-base', '--is-ancestor', config.mainUntil, `origin/${targetBranch}`], {
+      cwd: repoRoot,
+    });
+    if (!ancestor.ok) {
+      console.log(
+        `Skipping v9 -> ${targetBranch} backport: mainUntil (${config.mainUntil.slice(0, 8)}) is not yet merged into origin/${targetBranch}. Run backport-${targetBranch} first.`,
+      );
+      return { status: 'waiting-for-main-until', createdPrs: [] };
+    }
+  }
+
+  let resolvedExplicitSha = null;
+  if (explicitCommit) {
+    if (!VALID_SHA_RE.test(explicitCommit)) {
+      throw new Error(`Invalid COMMIT_SHA "${explicitCommit}"`);
+    }
+    resolvedExplicitSha = runGit(['rev-parse', '--verify', `${explicitCommit}^{commit}`], { cwd: repoRoot }).trim();
+    const onSource = tryRunGit(['merge-base', '--is-ancestor', resolvedExplicitSha, `origin/${sourceBranch}`], {
+      cwd: repoRoot,
+    });
+    if (!onSource.ok) {
+      throw new Error(`COMMIT_SHA ${resolvedExplicitSha} is not on origin/${sourceBranch}`);
+    }
+    const beforeStart = tryRunGit(['merge-base', '--is-ancestor', resolvedExplicitSha, v9Cfg.startAfter], {
+      cwd: repoRoot,
+    });
+    if (beforeStart.ok) {
+      throw new Error(`COMMIT_SHA ${resolvedExplicitSha} is at or before startAfter ${v9Cfg.startAfter}`);
+    }
+    const parentsLine = runGit(['rev-list', '--parents', '-n', '1', resolvedExplicitSha], { cwd: repoRoot }).trim();
+    const parentParts = parentsLine.split(/\s+/).filter(Boolean);
+    if (parentParts.length > 2) {
+      throw new Error(
+        `COMMIT_SHA ${resolvedExplicitSha} is a merge commit (${parentParts.length - 1} parents); pass a single-parent commit SHA instead.`,
+      );
+    }
+  }
+
+  const openPr = findOpenPr(targetBranch);
+  if (openPr) {
+    const expectedExplicitBranch = resolvedExplicitSha ? `backport/v9-to-${targetBranch}-${resolvedExplicitSha.slice(0, 8)}` : null;
+    if (!(resolvedExplicitSha && openPr.headRefName === expectedExplicitBranch)) {
+      console.log(
+        `Open v9-backport PR #${openPr.number || '?'} (${openPr.headRefName}) already exists targeting ${targetBranch}; skipping.`,
+      );
+      return { status: 'open-pr-exists', prNumber: String(openPr.number || ''), createdPrs: [] };
+    }
+  }
+
+  let rawState = readJsonFromGitRef(repoRoot, `origin/${stateBranch}`, stateFile, { strict: true, expectObject: true });
+  if (!rawState && skipPush) {
+    rawState = readJsonFromGitRef(repoRoot, stateBranch, stateFile, { strict: true, expectObject: true });
+  }
+  if (!rawState) {
+    rawState = readJsonFromGitRef(repoRoot, `origin/${targetBranch}`, stateFile, { strict: true, expectObject: true });
+  }
+  const state = {
+    lastReviewedMainSha: rawState?.lastReviewedMainSha || v9Cfg.startAfter,
+    updatedAt: rawState?.updatedAt || null,
+    entries: { ...(rawState?.entries || {}) },
+  };
+  const initialEntries = rawState?.entries ? structuredClone(rawState.entries) : {};
+  const initialLastReviewedMainSha = rawState?.lastReviewedMainSha || v9Cfg.startAfter;
+  const changedEntryShas = new Set();
+  let lastReviewedChanged = false;
+
+  if (!VALID_SHA_RE.test(state.lastReviewedMainSha)) {
+    throw new Error(`Invalid lastReviewedMainSha: ${state.lastReviewedMainSha}`);
+  }
+
+  let candidates = [];
+  if (resolvedExplicitSha) {
+    candidates = [resolvedExplicitSha];
+  } else {
+    const revOut = runGit(
+      ['rev-list', '--topo-order', '--no-merges', '--reverse', `${v9Cfg.startAfter}..origin/${sourceBranch}`],
+      { cwd: repoRoot },
+    ).trim();
+    candidates = revOut ? revOut.split('\n').filter(Boolean) : [];
+  }
+
+  if (candidates.length === 0) {
+    console.log(`No new commits on origin/${sourceBranch} after ${v9Cfg.startAfter.slice(0, 8)}.`);
+    return { status: 'up-to-date', createdPrs: [] };
+  }
+
+  const v8LogRange = config.mainUntil ? `${config.mainUntil}..origin/${targetBranch}` : `origin/${targetBranch}`;
+  const v8LogRes = tryRunGit(['log', '--format=%B', v8LogRange], { cwd: repoRoot });
+  const backportedShas = extractBackportedShas(v8LogRes.ok ? v8LogRes.stdout : '');
+
+  const baseV8Pkg = readJsonFromGitRef(repoRoot, `origin/${targetBranch}`, 'package.json');
+  const baseV8Version = baseV8Pkg?.version || '8.0.0';
+  const nextBaseVersion = readNextV8BaseVersion(repoRoot, targetBranch);
+  const baseDepsKey = computeRefDepsFingerprint(repoRoot, `origin/${targetBranch}`);
+  const depTracker = { installedKey: null };
+
+  let stateChanged = false;
+  let openPrFound = null;
+  let preparedPr = null;
+  let preparedPatchText = null;
+  let preparedIssue = null;
+  let preparedFatalError = null;
+  let preparedRecoveryError = null;
+  const createdPrs = [];
+  const skipped = [];
+  const deferred = [];
+  const dryRunNeedsCodex = [];
+
+  const recordRecoveryFailure = (message) => {
+    const cleanRecovery = redactSecrets(message, secretsToRedact);
+    preparedRecoveryError = preparedRecoveryError ? `${preparedRecoveryError}; ${cleanRecovery}` : cleanRecovery;
+    console.error(cleanRecovery);
+    return cleanRecovery;
+  };
+
+  const resetCandidateCheckout = (sha, contextLabel, targetBaseRef = `origin/${targetBranch}`) => {
+    const resetRes = tryResetBranchToBase(repoRoot, targetBaseRef, depTracker, baseDepsKey);
+    if (resetRes.ok) {
+      return { ok: true, error: null, errSuffix: '', bodySuffix: '' };
+    }
+    const recoveryErr = `Checkout cleanup failed (${contextLabel}) for ${sha.slice(0, 8)} while resetting to ${targetBaseRef}: ${resetRes.error}`;
+    recordRecoveryFailure(recoveryErr);
+    return {
+      ok: false,
+      error: resetRes.error,
+      errSuffix: ` (checkout cleanup failed while resetting to ${targetBaseRef}: ${resetRes.error})`,
+      bodySuffix: `\n\nCheckout cleanup failed while resetting to \`${targetBaseRef}\`:\n\`\`\`\n${resetRes.error}\n\`\`\``,
+    };
+  };
+
+  const flushStateIfNeeded = ({ strict = true } = {}) => {
+    if (!stateChanged || dryRun || prepareOnly) {
+      return true;
+    }
+    const persistRes = persistStateToStateBranch({
+      repoRoot,
+      stateBranch,
+      targetBranch,
+      stateFile,
+      state,
+      ghToken,
+      skipPush,
+      secretsToRedact,
+    });
+    if (!persistRes.ok) {
+      if (strict) {
+        throw new Error(`Failed to persist backport queue state to ${stateBranch}: ${persistRes.error}`);
+      }
+      return false;
+    }
+    stateChanged = false;
+    return true;
+  };
+
+  const handleCandidateError = ({ sha, title, body, searchTitle, errorMessage, kind = null }) => {
+    const cleanErr = redactSecrets(errorMessage, secretsToRedact);
+    const cleanBody = redactSecrets(body, secretsToRedact);
+    if (prepareOnly) {
+      preparedIssue = {
+        sha,
+        ...(kind ? { kind } : {}),
+        title,
+        body: cleanBody,
+        searchTitle,
+      };
+      preparedFatalError = cleanErr;
+      return;
+    }
+    flushStateIfNeeded({ strict: false });
+    if (!dryRun && !skipPush && ghToken && repoSlug) {
+      createOrUpdateIssue(repoSlug, title, cleanBody, searchTitle, ghEnv);
+    }
+    throw new Error(cleanErr);
+  };
+
+  const handleBaseLockfileFailure = ({ sha, subject, error }) => {
+    const title = `⚠️ v9 → ${targetBranch} backport blocked by stale ${targetBranch} lockfile`;
+    const searchTitle = `v9 → ${targetBranch} backport blocked by stale ${targetBranch} lockfile`;
+    const body = `Candidate verification for \`${sha}\` (${subject}) could not install frozen dependencies on \`${targetBranch}\` because \`bun.lock\` on \`${targetBranch}\` is out of sync.\n\nUpdate \`bun.lock\` on \`${targetBranch}\` before re-running.\n\nDetails:\n\`\`\`\n${error}\n\`\`\``;
+    handleCandidateError({ sha, title, body, searchTitle, errorMessage: error });
+  };
+
+  const recordStateEntry = (entrySha, entryValue) => {
+    state.entries[entrySha] = entryValue;
+    state.updatedAt = new Date().toISOString();
+    changedEntryShas.add(entrySha);
+    stateChanged = true;
+  };
+
+  const recordLastReviewed = (reviewedSha) => {
+    if (!resolvedExplicitSha) {
+      state.lastReviewedMainSha = reviewedSha;
+      state.updatedAt = new Date().toISOString();
+      lastReviewedChanged = true;
+      stateChanged = true;
+    }
+  };
+
+  const handleBudgetShortfall = ({ sha, subject, reason, logLine, issueDetail }) => {
+    if (dryRun) {
+      deferred.push({ sha, reason, count: null, dryRun: true });
+      console.log(`[dry-run] ${logLine || `Would defer ${sha.slice(0, 8)} (${reason})`}`);
+      return 'deferred';
+    }
+    const count = bumpBudgetDeferInState(state, sha, subject, reason);
+    changedEntryShas.add(sha);
+    stateChanged = true;
+    if (count >= maxBudgetDefers) {
+      handleCandidateError({
+        sha,
+        kind: 'budget-defer-limit',
+        title: `⚠️ v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+        body:
+          `Commit \`${sha}\` (${subject}) repeatedly hit insufficient workflow budget (${count} defers, limit ${maxBudgetDefers}; last reason: ${reason}).\n\n${issueDetail || ''}`.trim(),
+        searchTitle: `v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+        errorMessage: `Budget defer limit (${maxBudgetDefers}) exceeded for ${sha.slice(0, 8)}: ${reason}`,
+      });
+      return 'escalated';
+    }
+    flushStateIfNeeded({ strict: true });
+    deferred.push({ sha, reason, count });
+    console.log(
+      logLine ||
+        `Deferred ${sha.slice(0, 8)} (${reason}; ${count}/${maxBudgetDefers} budget defers): ${subject}`,
+    );
+    return 'deferred';
+  };
+
+  for (const sha of candidates) {
+    if (!resolvedExplicitSha && state.entries[sha] && state.entries[sha].status !== 'deferred') {
+      continue;
+    }
+
+    const subject = runGit(['log', '-1', '--format=%s', sha], { cwd: repoRoot }).trim();
+    const fullMessage = runGit(['log', '-1', '--format=%B', sha], { cwd: repoRoot }).trim();
+    const changedOut = runGit(['diff-tree', '--no-commit-id', '--name-only', '-r', sha], { cwd: repoRoot }).trim();
+    const changedFiles = changedOut ? changedOut.split('\n').filter(Boolean) : [];
+
+    const skipDecision = classifyCommitForSkip({
+      sha,
+      subject,
+      fullMessage,
+      changedFiles,
+      state,
+      backportedShas,
+      skipCommits,
+      explicitCommit: Boolean(resolvedExplicitSha),
+      protectedPaths,
+    });
+    if (skipDecision.skip) {
+      console.log(`Skipping ${sha.slice(0, 8)} (${skipDecision.reason}): ${subject}`);
+      const isInV8 = skipDecision.reason === 'already-in-v8';
+      const existing = state.entries[sha];
+      if (!existing || existing.status === 'deferred' || (isInV8 && existing.status !== 'backported')) {
+        recordStateEntry(sha, {
+          status: isInV8 ? 'backported' : 'skipped',
+          method: isInV8 ? 'git' : 'skip',
+          reason: skipDecision.reason,
+          subject,
+          updatedAt: new Date().toISOString(),
+        });
+      }
+      recordLastReviewed(sha);
+      skipped.push({ sha, reason: skipDecision.reason });
+      continue;
+    }
+
+    const branchName = `backport/v9-to-${targetBranch}-${sha.slice(0, 8)}`;
+
+    if (!resolvedExplicitSha) {
+      const prState = lookupPrState(branchName);
+      if (prState.status === 'merged') {
+        console.log(`Skipping ${sha.slice(0, 8)} (backport PR #${prState.prNumber || '?'} already merged into ${targetBranch}).`);
+        recordStateEntry(sha, {
+          status: 'backported',
+          method: 'pr-merged',
+          reason: 'pr-merged',
+          prNumber: prState.prNumber,
+          subject,
+          updatedAt: new Date().toISOString(),
+        });
+        recordLastReviewed(sha);
+        skipped.push({ sha, reason: 'pr-merged' });
+        continue;
+      }
+      if (prState.status === 'open') {
+        console.log(`Open v9-backport PR #${prState.prNumber || '?'} already exists for ${branchName}; stopping.`);
+        openPrFound = prState.prNumber || 'open';
+        break;
+      }
+      if (prState.status === 'closed-unmerged') {
+        console.log(`Skipping ${sha.slice(0, 8)} (pr-closed-unmerged: PR #${prState.prNumber || '?'}).`);
+        recordStateEntry(sha, {
+          status: 'rejected',
+          method: 'skip',
+          reason: 'pr-closed-unmerged',
+          prNumber: prState.prNumber,
+          subject,
+          updatedAt: new Date().toISOString(),
+        });
+        recordLastReviewed(sha);
+        flushStateIfNeeded({ strict: true });
+        skipped.push({ sha, reason: 'pr-closed-unmerged' });
+        continue;
+      }
+    }
+
+    const elapsedMs = now() - startTime;
+    const remainingMs = totalBudgetMs - elapsedMs;
+    if (remainingMs < MIN_CHERRY_PICK_BUDGET_MS) {
+      const detail = `Insufficient remaining workflow budget (${Math.round(remainingMs / 1000)}s) before attempting onto \`${targetBranch}\`.`;
+      handleBudgetShortfall({
+        sha,
+        subject,
+        reason: 'workflow-budget-before-attempt',
+        issueDetail: detail,
+        logLine: `Stopping before ${sha.slice(0, 8)} (${Math.round(remainingMs / 1000)}s left in ${Math.round(totalBudgetMs / 1000)}s budget).`,
+      });
+      break;
+    }
+
+    const baseRef = `origin/${targetBranch}`;
+    const baseV8Sha = runGit(['rev-parse', baseRef], { cwd: repoRoot }).trim();
+    const remoteLookupTimeoutMs = remainingStepTimeoutMs(startTime, totalBudgetMs, now);
+    if (remoteLookupTimeoutMs === null) {
+      handleBudgetShortfall({
+        sha,
+        subject,
+        reason: 'workflow-budget-before-remote-lookup',
+        issueDetail: `Insufficient remaining workflow budget before remote head lookup for \`${branchName}\`.`,
+        logLine: `Stopping before remote lookup for ${sha.slice(0, 8)} (insufficient remaining budget).`,
+      });
+      break;
+    }
+    const remoteHeadRes = observeRemoteBranchHead({
+      repoRoot,
+      branchName,
+      skipRemoteFetch,
+      ghToken,
+      timeout: remoteLookupTimeoutMs,
+      secretsToRedact,
+      fallbackHeadSha: openPr && openPr.headRefName === branchName ? openPr.headRefOid || '' : '',
+      runRemote: options.runGitRemote || tryRunGitRemote,
+    });
+    if (!remoteHeadRes.ok) {
+      const remainingAfterLookup = totalBudgetMs - (now() - startTime);
+      if (remoteHeadRes.timedOut && remainingAfterLookup < MIN_STEP_TIMEOUT_MS) {
+        handleBudgetShortfall({
+          sha,
+          subject,
+          reason: 'workflow-budget-during-remote-lookup',
+          issueDetail: `Remote branch lookup for \`${branchName}\` timed out and exhausted the remaining workflow budget: ${remoteHeadRes.error}`,
+          logLine: `Stopping after remote lookup timed out for ${sha.slice(0, 8)} (workflow budget exhausted).`,
+        });
+        break;
+      }
+      throw new Error(`Failed to inspect remote branch ${branchName}: ${remoteHeadRes.error}`);
+    }
+    const expectedRemoteHeadSha = remoteHeadRes.headSha;
+    if (!resolvedExplicitSha && expectedRemoteHeadSha) {
+      const dispatchMsg = `Refusing to overwrite existing remote branch ${branchName} (${expectedRemoteHeadSha.slice(0, 8)}) in scheduled mode; dispatch explicitly with COMMIT_SHA=${sha} to update it.`;
+      if (dryRun) {
+        console.log(`[dry-run] ${dispatchMsg}`);
+        break;
+      }
+      handleCandidateError({
+        sha,
+        subject,
+        title: `⚠️ v9 → ${targetBranch} backport needs explicit dispatch for ${sha.slice(0, 8)}`,
+        body: `Scheduled run observed existing remote branch \`${branchName}\` (${expectedRemoteHeadSha.slice(0, 8)}) for \`${sha}\` (${subject}). Dispatch explicitly with \`COMMIT_SHA=${sha}\` to update an existing backport branch.`,
+        searchTitle: `v9 → ${targetBranch} backport needs explicit dispatch for ${sha.slice(0, 8)}`,
+        errorMessage: dispatchMsg,
+      });
+      break;
+    }
+    const pickTimeoutMs = remainingStepTimeoutMs(startTime, totalBudgetMs, now);
+    if (pickTimeoutMs === null) {
+      handleBudgetShortfall({
+        sha,
+        subject,
+        reason: 'workflow-budget-before-cherry-pick',
+        issueDetail: `Insufficient remaining workflow budget before cherry-picking onto \`${targetBranch}\`.`,
+        logLine: `Stopping before cherry-pick of ${sha.slice(0, 8)} (insufficient remaining budget).`,
+      });
+      break;
+    }
+    const ignoredCollisions = findCandidateIgnoredCollisions(repoRoot, sha, preExistingIgnored);
+    if (ignoredCollisions.length > 0) {
+      throw new Error(
+        `Refusing to cherry-pick ${sha.slice(0, 8)}: candidate touches paths colliding with pre-existing ignored local files (${ignoredCollisions.slice(0, 5).join(', ')}); move or remove them first so cherry-pick cannot overwrite them.`,
+      );
+    }
+    runGit(['checkout', '--no-overwrite-ignore', '--detach', baseRef], { cwd: repoRoot });
+    const exposedAfterCheckout = findExposedIgnoredFiles(repoRoot, preExistingIgnored);
+    if (exposedAfterCheckout.length > 0) {
+      const primaryMsg = `Refusing to run: switching to ${baseRef} exposed previously ignored local files as untracked (${exposedAfterCheckout.slice(0, 5).join(', ')}); remove, move, or ignore them on ${targetBranch} first.`;
+      const restoreRes = restoreStartingHead(repoRoot, startingHeadState);
+      if (!restoreRes.ok) {
+        const targetLabel = startingHeadState?.branch || startingHeadState?.sha?.slice(0, 8) || 'HEAD';
+        throw new Error(
+          `${primaryMsg} (recovery failed to restore starting checkout ${targetLabel}: ${restoreRes.error})`,
+        );
+      }
+      throw new Error(primaryMsg);
+    }
+
+    console.log(`\n=== Attempting backport of ${sha.slice(0, 8)}: ${subject} ===`);
+    let method = null;
+    let versionInfo = null;
+    let candidateDepsChanged = false;
+    let attempt1Reason = '';
+
+    // Attempt 1: deterministic cherry-pick
+    let cleanupAborted = false;
+    const pickRes = tryRunGit(['cherry-pick', '--no-commit', sha], { cwd: repoRoot, timeout: pickTimeoutMs });
+    let pickUsable = pickRes.ok;
+    let initialConflicts = [];
+    const pickKilled = Boolean(pickRes.signal || String(pickRes.error || '').includes('ETIMEDOUT'));
+    if (!pickUsable) {
+      if (pickRes.cleanupConfirmed === false) {
+        const pickErr = `Refusing to reuse checkout after unconfirmed process cleanup during git cherry-pick of ${sha.slice(0, 8)}: ${formatCommandOutput(pickRes, 500)}`;
+        handleCandidateError({
+          sha,
+          title: `⚠️ v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+          body: `Cherry-pick for \`${sha}\` (${subject}) onto \`${targetBranch}\` could not confirm child-process cleanup:\n\`\`\`\n${pickErr}\n\`\`\``,
+          searchTitle: `v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+          errorMessage: pickErr,
+        });
+        break;
+      }
+      if (!pickKilled) {
+        initialConflicts = tryRunGit(['diff', '--name-only', '--diff-filter=U'], { cwd: repoRoot })
+          .stdout.trim()
+          .split('\n')
+          .filter(Boolean);
+        if (initialConflicts.length > 0 && initialConflicts.every((file) => isProtectedFile(file, protectedPaths))) {
+          restoreProtectedPaths(repoRoot, baseRef, protectedPaths);
+          tryRunGit(['cherry-pick', '--quit'], { cwd: repoRoot });
+          const leftover = tryRunGit(['diff', '--name-only', '--diff-filter=U'], { cwd: repoRoot }).stdout.trim();
+          if (!leftover) {
+            pickUsable = true;
+          }
+        }
+      }
+    }
+    if (pickUsable) {
+      const checkRes = verifyCandidateBuildAndWiring({
+        repoRoot,
+        baseRef,
+        targetConfig,
+        baseV8Version,
+        nextBaseVersion,
+        protectedPaths,
+        skipBuildChecks,
+        startTime,
+        totalBudgetMs,
+        depTracker,
+        nowFn: now,
+        preExistingIgnored,
+        startingHeadState,
+      });
+      if (checkRes.ok && checkRes.empty) {
+        console.log(`Skipping ${sha.slice(0, 8)} (no-effective-changes after restoring protected paths).`);
+        const cleanupRes = resetCandidateCheckout(sha, 'after no-effective-changes check');
+        if (!cleanupRes.ok) {
+          cleanupAborted = true;
+          handleCandidateError({
+            sha,
+            title: `⚠️ v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+            body: `Checkout cleanup failed after confirming \`${sha}\` (${subject}) had no effective changes onto \`${targetBranch}\`; stopping without reusing checkout.${cleanupRes.bodySuffix}`,
+            searchTitle: `v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+            errorMessage: `Refusing to reuse checkout after no-effective-changes check for ${sha.slice(0, 8)}${cleanupRes.errSuffix}`,
+          });
+          break;
+        }
+        recordStateEntry(sha, {
+          status: 'skipped',
+          method: 'skip',
+          reason: 'no-effective-changes',
+          subject,
+          updatedAt: new Date().toISOString(),
+        });
+        recordLastReviewed(sha);
+        skipped.push({ sha, reason: 'no-effective-changes' });
+        continue;
+      }
+      if (checkRes.ok) {
+        method = 'cherry-pick';
+        versionInfo = checkRes.versionInfo;
+        candidateDepsChanged = checkRes.depsChanged;
+      } else if (checkRes.cleanupConfirmed === false) {
+        cleanupAborted = true;
+        const cleanupErr = `Refusing to reuse checkout after unconfirmed process cleanup during verification of ${sha.slice(0, 8)}: ${checkRes.error}`;
+        handleCandidateError({
+          sha,
+          title: `⚠️ v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+          body: `Verification of \`${sha}\` (${subject}) onto \`${targetBranch}\` stopped because timed-out process cleanup was unconfirmed:\n\`\`\`\n${cleanupErr}\n\`\`\``,
+          searchTitle: `v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+          errorMessage: cleanupErr,
+        });
+      } else if (checkRes.basePrerequisiteFailure) {
+        cleanupAborted = true;
+        const cleanupRes = resetCandidateCheckout(sha, 'after base lockfile check');
+        handleBaseLockfileFailure({ sha, subject, error: `${checkRes.error}${cleanupRes.errSuffix}` });
+      } else if (checkRes.budgetExhausted) {
+        cleanupAborted = true;
+        const cleanupRes = resetCandidateCheckout(sha, 'after budget check');
+        if (!cleanupRes.ok) {
+          handleCandidateError({
+            sha,
+            title: `⚠️ v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+            body: `Candidate verification for \`${sha}\` (${subject}) onto \`${targetBranch}\` exhausted workflow budget and checkout cleanup failed:\n\`\`\`\n${checkRes.error}\n\`\`\`${cleanupRes.bodySuffix}`,
+            searchTitle: `v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+            errorMessage: `Candidate verification exhausted workflow budget for ${sha.slice(0, 8)}: ${checkRes.error}${cleanupRes.errSuffix}`,
+          });
+        } else {
+          handleBudgetShortfall({
+            sha,
+            subject,
+            reason: 'workflow-budget-during-verify',
+            issueDetail: `Candidate verification ran out of workflow budget: ${checkRes.error}`,
+            logLine: `Stopping after verification exhausted workflow budget for ${sha.slice(0, 8)}.`,
+          });
+        }
+      } else {
+        attempt1Reason = checkRes.error;
+        console.log(`Cherry-pick failed verification for ${sha.slice(0, 8)}: ${attempt1Reason}`);
+        const cleanupRes = resetCandidateCheckout(sha, 'after cherry-pick verification failure');
+        if (!cleanupRes.ok) {
+          cleanupAborted = true;
+          handleCandidateError({
+            sha,
+            title: `⚠️ v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+            body: `Cherry-pick verification failed for \`${sha}\` (${subject}) onto \`${targetBranch}\` and checkout cleanup failed before Codex fallback:\n\`\`\`\n${attempt1Reason}\n\`\`\`${cleanupRes.bodySuffix}`,
+            searchTitle: `v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+            errorMessage: `Cherry-pick verification failed for ${sha.slice(0, 8)} (${attempt1Reason})${cleanupRes.errSuffix}`,
+          });
+        }
+      }
+    } else if (pickKilled) {
+      attempt1Reason = `git cherry-pick interrupted: ${formatCommandOutput(pickRes, 500)}`;
+      console.log(`Cherry-pick interrupted for ${sha.slice(0, 8)}: ${attempt1Reason}`);
+      let resetFailed = false;
+      let resetFailureSuffix = '';
+      let resetFailureBody = '';
+      try {
+        clearStaleGitIndexLock(repoRoot);
+        const cleanupRes = resetCandidateCheckout(sha, 'after interrupted cherry-pick');
+        if (!cleanupRes.ok) {
+          resetFailed = true;
+          resetFailureSuffix = cleanupRes.errSuffix;
+          resetFailureBody = cleanupRes.bodySuffix;
+        }
+      } catch (resetErr) {
+        resetFailed = true;
+        const resetMsg = resetErr instanceof Error ? resetErr.message : String(resetErr);
+        recordRecoveryFailure(
+          `Failed to reset checkout after interrupted cherry-pick for ${sha.slice(0, 8)}: ${resetMsg}`,
+        );
+        resetFailureSuffix = ` (checkout cleanup failed: ${resetMsg})`;
+        resetFailureBody = `\n\nCheckout cleanup failed:\n\`\`\`\n${resetMsg}\n\`\`\``;
+      }
+      if (resetFailed) {
+        cleanupAborted = true;
+        handleCandidateError({
+          sha,
+          title: `⚠️ v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+          body: `Cherry-pick for \`${sha}\` (${subject}) onto \`${targetBranch}\` was interrupted and checkout reset failed:\n\`\`\`\n${attempt1Reason}\n\`\`\`${resetFailureBody}`,
+          searchTitle: `v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+          errorMessage: `Failed to reset checkout after interrupted cherry-pick for ${sha.slice(0, 8)}: ${attempt1Reason}${resetFailureSuffix}`,
+        });
+      }
+    } else {
+      attempt1Reason = initialConflicts.length > 0
+        ? `Merge conflicts in: ${initialConflicts.join(', ')}`
+        : `git cherry-pick failed: ${formatCommandOutput(pickRes, 500)}`;
+      console.log(`Cherry-pick conflict for ${sha.slice(0, 8)}: ${attempt1Reason}`);
+      const cleanupRes = resetCandidateCheckout(sha, 'after cherry-pick conflict');
+      if (!cleanupRes.ok) {
+        cleanupAborted = true;
+        handleCandidateError({
+          sha,
+          title: `⚠️ v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+          body: `Cherry-pick conflict for \`${sha}\` (${subject}) onto \`${targetBranch}\` could not be cleaned up before Codex fallback:\n\`\`\`\n${attempt1Reason}\n\`\`\`${cleanupRes.bodySuffix}`,
+          searchTitle: `v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+          errorMessage: `Cherry-pick conflict for ${sha.slice(0, 8)} (${attempt1Reason})${cleanupRes.errSuffix}`,
+        });
+      }
+    }
+    if (cleanupAborted) {
+      break;
+    }
+
+    // Attempt 2: Codex adaptation fallback
+    if (!method) {
+      if (dryRun) {
+        console.log(`[dry-run] Would invoke Codex (${model}) fallback for ${sha.slice(0, 8)} (${attempt1Reason})`);
+        dryRunNeedsCodex.push({ sha, subject, reason: attempt1Reason });
+        continue;
+      }
+      const budgetBeforeInstall = computeCodexBudgetMs({
+        totalBudgetMs,
+        elapsedMs: now() - startTime,
+        codexTimeoutMs,
+        verifyReserveMs,
+      });
+      if (budgetBeforeInstall < MIN_CODEX_BUDGET_MS) {
+        handleBudgetShortfall({
+          sha,
+          subject,
+          reason: 'codex-budget-before-install',
+          issueDetail: `Deterministic cherry-pick could not be used and insufficient budget (${Math.round(budgetBeforeInstall / 1000)}s after ${Math.round(verifyReserveMs / 1000)}s verification reserve) remained for Codex fallback.\n\nAttempt 1:\n\`\`\`\n${attempt1Reason}\n\`\`\``,
+          logLine: `Insufficient budget (${Math.round(budgetBeforeInstall / 1000)}s after ${Math.round(verifyReserveMs / 1000)}s verification reserve) left for Codex on ${sha.slice(0, 8)}; deferring.`,
+        });
+        break;
+      }
+      if (!codexApiKey && !codexBin) {
+        handleCandidateError({
+          sha,
+          title: `⚠️ v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+          body: `Automatic cherry-pick of \`${sha}\` (${subject}) into \`${targetBranch}\` failed and \`CODEX_API_KEY\` is unavailable for Codex fallback.\n\nReason:\n\`\`\`\n${attempt1Reason}\n\`\`\``,
+          searchTitle: `v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+          errorMessage: `CODEX_API_KEY is not set and cherry-pick failed for ${sha.slice(0, 8)}: ${attempt1Reason}`,
+        });
+        break;
+      }
+
+      if (!skipBuildChecks) {
+        const depRes = ensureBaseDependencies({ repoRoot, startTime, totalBudgetMs, depTracker, nowFn: now });
+        if (!depRes.ok) {
+          if (depRes.basePrerequisiteFailure) {
+            handleBaseLockfileFailure({ sha, subject, error: depRes.error });
+            break;
+          }
+          if (depRes.budgetExhausted) {
+            handleBudgetShortfall({
+              sha,
+              subject,
+              reason: 'workflow-budget-during-base-install',
+              issueDetail: `Base dependency install before Codex fallback ran out of workflow budget: ${depRes.error}`,
+              logLine: `Stopping after base dependency install exhausted workflow budget for ${sha.slice(0, 8)}.`,
+            });
+            break;
+          }
+          handleCandidateError({
+            sha,
+            title: `⚠️ v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+            body: `Dependency installation before Codex fallback failed for \`${sha}\` (${subject}) onto \`${targetBranch}\`.\n\nError:\n\`\`\`\n${depRes.error}\n\`\`\``,
+            searchTitle: `v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+            errorMessage: depRes.error,
+          });
+          break;
+        }
+      }
+
+      const budgetForCodex = computeCodexBudgetMs({
+        totalBudgetMs,
+        elapsedMs: now() - startTime,
+        codexTimeoutMs,
+        verifyReserveMs,
+      });
+      if (budgetForCodex < MIN_CODEX_BUDGET_MS) {
+        handleBudgetShortfall({
+          sha,
+          subject,
+          reason: 'codex-budget-after-install',
+          issueDetail: `Insufficient budget (${Math.round(budgetForCodex / 1000)}s after dependency install and ${Math.round(verifyReserveMs / 1000)}s verification reserve) left for Codex.`,
+          logLine: `Insufficient budget (${Math.round(budgetForCodex / 1000)}s after install and ${Math.round(verifyReserveMs / 1000)}s verification reserve) left for Codex on ${sha.slice(0, 8)}; deferring.`,
+        });
+        break;
+      }
+
+      const stat = runGit(['show', '--stat', '--format=', sha], { cwd: repoRoot }).trim();
+      const rawPatch = runGit(
+        ['show', '--format=', '--patch', sha, '--', '.', ':!bun.lock', ':!example-app/bun.lock', ':!CHANGELOG.md'],
+        { cwd: repoRoot },
+      );
+      const patchPreview =
+        rawPatch.length > MAX_PATCH_PREVIEW_CHARS ? `${rawPatch.slice(0, MAX_PATCH_PREVIEW_CHARS)}\n... [truncated]` : rawPatch;
+
+      const prompt = buildCodexBackportPrompt({
+        sha,
+        subject,
+        fullMessage,
+        stat,
+        patchPreview,
+        attempt1Reason,
+      });
+
+      const treeBeforeCodex = snapshotWorkingTreeState(repoRoot);
+      console.log(`Running Codex (${model}) fallback for ${sha.slice(0, 8)} (timeout ${Math.round(budgetForCodex / 1000)}s)...`);
+      const codexRes = runCodexAdaptation({
+        repoRoot,
+        model,
+        prompt,
+        timeoutMs: budgetForCodex,
+        codexBin,
+        codexApiKey,
+      });
+      if (!codexRes.ok) {
+        const cleanupBlocked = codexRes.cleanupConfirmed === false;
+        const failureMsg = cleanupBlocked
+          ? `Refusing to reuse checkout after unconfirmed process cleanup during Codex for ${sha.slice(0, 8)}: ${formatCommandOutput(codexRes, 800)}`
+          : `Codex failed for ${sha.slice(0, 8)}: ${formatCommandOutput(codexRes, 800)}`;
+        const cleanupRes = !cleanupBlocked
+          ? resetCandidateCheckout(sha, 'after Codex failure')
+          : { ok: true, errSuffix: '', bodySuffix: '' };
+        handleCandidateError({
+          sha,
+          title: `⚠️ v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+          body: `Both cherry-pick and Codex (${model}) fallback failed for \`${sha}\` (${subject}) onto \`${targetBranch}\`.\n\nAttempt 1:\n\`\`\`\n${attempt1Reason}\n\`\`\`\n\nCodex failure:\n\`\`\`\n${failureMsg}\n\`\`\`${cleanupRes.bodySuffix}`,
+          searchTitle: `v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+          errorMessage: `${failureMsg}${cleanupRes.errSuffix}`,
+        });
+        break;
+      }
+
+      const treeAfterCodex = snapshotWorkingTreeState(repoRoot);
+      const codexMadeEdits = didWorkingTreeChange(treeBeforeCodex, treeAfterCodex);
+      const codexCheck = verifyCandidateBuildAndWiring({
+        repoRoot,
+        baseRef,
+        targetConfig,
+        baseV8Version,
+        nextBaseVersion,
+        protectedPaths,
+        skipBuildChecks,
+        startTime,
+        totalBudgetMs,
+        depTracker,
+        nowFn: now,
+        preExistingIgnored,
+        startingHeadState,
+      });
+      if (codexCheck.ok && codexCheck.empty) {
+        const skipDecisionMatch = parseCodexSkipDecision(`${codexRes.stdout}\n${codexRes.stderr}`);
+        if (codexMadeEdits || !skipDecisionMatch) {
+          let reasonDetail;
+          if (codexMadeEdits && skipDecisionMatch) {
+            reasonDetail = `Codex modified only protected files (all edits were discarded by constraint restore) despite outputting \`BACKPORT_DECISION: ${skipDecisionMatch.decision}\``;
+          } else if (codexMadeEdits) {
+            reasonDetail =
+              'Codex modified only protected files (all edits were discarded by constraint restore) without producing valid non-protected changes';
+          } else {
+            reasonDetail =
+              'Codex made no file edits and did not output an explicit `BACKPORT_DECISION: NOT_APPLICABLE` or `BACKPORT_DECISION: ALREADY_COVERED` line';
+          }
+          const cleanupRes = resetCandidateCheckout(sha, 'after ambiguous empty Codex result');
+          handleCandidateError({
+            sha,
+            title: `⚠️ v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+            body: `Codex (${model}) produced an ambiguous empty adaptation for \`${sha}\` (${subject}) onto \`${targetBranch}\` and was NOT marked skipped so it remains retryable.\n\nReason:\n\`\`\`\n${reasonDetail}\n\`\`\`${cleanupRes.bodySuffix}`,
+            searchTitle: `v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+            errorMessage: `Ambiguous empty Codex result for ${sha.slice(0, 8)}: ${reasonDetail}${cleanupRes.errSuffix}`,
+          });
+          break;
+        }
+        const skipReason =
+          skipDecisionMatch.decision === 'ALREADY_COVERED' ? 'codex-already-covered' : 'codex-not-applicable';
+        console.log(`Codex determined ${sha.slice(0, 8)} is ${skipReason}; skipping.`);
+        const cleanupRes = resetCandidateCheckout(sha, 'after Codex skip');
+        if (!cleanupRes.ok) {
+          handleCandidateError({
+            sha,
+            title: `⚠️ v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+            body: `Codex (${model}) classified \`${sha}\` (${subject}) as ${skipReason} onto \`${targetBranch}\`, but checkout cleanup failed; stopping without reusing checkout.${cleanupRes.bodySuffix}`,
+            searchTitle: `v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+            errorMessage: `Refusing to reuse checkout after Codex skip (${skipReason}) for ${sha.slice(0, 8)}${cleanupRes.errSuffix}`,
+          });
+          break;
+        }
+        recordStateEntry(sha, {
+          status: 'skipped',
+          method: 'codex',
+          reason: skipReason,
+          subject,
+          updatedAt: new Date().toISOString(),
+        });
+        recordLastReviewed(sha);
+        flushStateIfNeeded({ strict: true });
+        skipped.push({ sha, reason: skipReason });
+        continue;
+      }
+      if (!codexCheck.ok) {
+        if (codexCheck.basePrerequisiteFailure) {
+          const cleanupRes = resetCandidateCheckout(sha, 'after Codex base lockfile check');
+          handleBaseLockfileFailure({ sha, subject, error: `${codexCheck.error}${cleanupRes.errSuffix}` });
+          break;
+        }
+        if (codexCheck.budgetExhausted) {
+          const cleanupRes = resetCandidateCheckout(sha, 'after Codex verify budget check');
+          if (!cleanupRes.ok) {
+            handleCandidateError({
+              sha,
+              title: `⚠️ v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+              body: `Post-Codex candidate verification for \`${sha}\` (${subject}) onto \`${targetBranch}\` exhausted workflow budget and checkout cleanup failed:\n\`\`\`\n${codexCheck.error}\n\`\`\`${cleanupRes.bodySuffix}`,
+              searchTitle: `v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+              errorMessage: `Post-Codex candidate verification exhausted workflow budget for ${sha.slice(0, 8)}: ${codexCheck.error}${cleanupRes.errSuffix}`,
+            });
+          } else {
+            handleBudgetShortfall({
+              sha,
+              subject,
+              reason: 'workflow-budget-during-codex-verify',
+              issueDetail: `Post-Codex candidate verification ran out of workflow budget: ${codexCheck.error}`,
+              logLine: `Stopping after post-Codex verification exhausted workflow budget for ${sha.slice(0, 8)}.`,
+            });
+          }
+          break;
+        }
+        const cleanupBlocked = codexCheck.cleanupConfirmed === false;
+        const errMsg = cleanupBlocked
+          ? `Refusing to reuse checkout after unconfirmed process cleanup during Codex verification for ${sha.slice(0, 8)}: ${codexCheck.error}`
+          : `Codex adaptation failed verification for ${sha.slice(0, 8)}: ${codexCheck.error}`;
+        const cleanupRes = !cleanupBlocked
+          ? resetCandidateCheckout(sha, 'after Codex verification failure')
+          : { ok: true, errSuffix: '', bodySuffix: '' };
+        handleCandidateError({
+          sha,
+          title: `⚠️ v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+          body: `Codex (${model}) adaptation for \`${sha}\` (${subject}) onto \`${targetBranch}\` failed verification:\n\`\`\`\n${codexCheck.error}\n\`\`\`${cleanupRes.bodySuffix}`,
+          searchTitle: `v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+          errorMessage: `${errMsg}${cleanupRes.errSuffix}`,
+        });
+        break;
+      }
+
+      method = 'codex';
+      versionInfo = codexCheck.versionInfo;
+      candidateDepsChanged = codexCheck.depsChanged;
+    }
+
+    const commitTitle = `chore(backport): ${subject} (${targetBranch})`;
+    const commitMsg = `${commitTitle}\n\nBackported-from: ${sha}\nBackport-method: ${method}`;
+    const prTitle = `${subject} (${targetBranch} backport of ${sha.slice(0, 8)})`;
+    const prBody = createBackportPrBody({ sha, subject, method, versionInfo, v8Branch: targetBranch, model, stateBranch });
+
+    if (prepareOnly) {
+      assertNoExposedIgnoredBeforeStaging(repoRoot, baseRef, preExistingIgnored, startingHeadState);
+      let stageFailure = null;
+      let stageFailurePrefix = 'Final staging failed';
+      try {
+        const stagedTreeSha = runGit(['write-tree'], { cwd: repoRoot }).trim();
+        stageFailurePrefix = 'Final staged diff validation failed';
+        const finalStageCheck = validateFinalStagedDiff({
+          repoRoot,
+          baseRef,
+          targetRef: stagedTreeSha,
+          protectedPaths,
+          allowRootLockfile: candidateDepsChanged,
+        });
+        if (!finalStageCheck.ok) {
+          stageFailure = finalStageCheck.error;
+        } else {
+          stageFailurePrefix = 'Prepared patch capture failed';
+          const capturedPatch = capturePreparedPatch({ repoRoot, baseRef, treeRef: stagedTreeSha });
+          const patchLen = Buffer.isBuffer(capturedPatch)
+            ? capturedPatch.length
+            : Buffer.byteLength(String(capturedPatch || ''), 'utf8');
+          if (patchLen === 0) {
+            stageFailure = 'Captured prepared patch is empty (0 bytes)';
+          } else {
+            preparedPatchText = capturedPatch;
+          }
+        }
+      } catch (stageOrCaptureErr) {
+        stageFailure = stageOrCaptureErr instanceof Error ? stageOrCaptureErr.message : String(stageOrCaptureErr);
+      }
+      if (stageFailure !== null) {
+        const resetRes = tryResetBranchToBase(repoRoot, baseRef, depTracker, baseDepsKey);
+        const restoreRes = resetRes.ok ? restoreStartingHead(repoRoot, startingHeadState) : null;
+        let errMsg = `${stageFailurePrefix} for ${sha.slice(0, 8)}: ${stageFailure}`;
+        let body = `${stageFailurePrefix} for \`${sha}\` (${subject}) onto \`${targetBranch}\`:\n\`\`\`\n${stageFailure}\n\`\`\``;
+        ({ errMsg, body } = appendPrepareOnlyRecoveryDetails({
+          errMsg,
+          body,
+          resetRes,
+          restoreRes,
+          baseRef,
+          startingHeadState,
+        }));
+        if (!resetRes.ok || !restoreRes.ok) {
+          const targetLabel = startingHeadState?.branch || startingHeadState?.sha?.slice(0, 8) || 'HEAD';
+          const rawRecovery = !resetRes.ok
+            ? `Checkout recovery stopped after ${stageFailurePrefix.toLowerCase()} for ${sha.slice(0, 8)}: reset to ${baseRef} failed; checkout was not restored to ${targetLabel}: ${resetRes.error}`
+            : `Checkout recovery reset ${baseRef} after ${stageFailurePrefix.toLowerCase()} for ${sha.slice(0, 8)}, but failed to restore starting checkout ${targetLabel}: ${restoreRes.error}`;
+          recordRecoveryFailure(rawRecovery);
+        }
+        handleCandidateError({
+          sha,
+          title: `⚠️ v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+          body,
+          searchTitle: `v9 → ${targetBranch} backport needs manual resolution for ${sha.slice(0, 8)}`,
+          errorMessage: errMsg,
+        });
+        break;
+      }
+      preparedPr = {
+        sha,
+        subject,
+        branchName,
+        explicitDispatch: Boolean(resolvedExplicitSha),
+        expectedRemoteHeadSha,
+        method,
+        versionInfo,
+        model,
+        targetBranch,
+        baseV8Sha,
+        commitMsg,
+        prTitle,
+        prBody,
+      };
+      createdPrs.push({ branch: branchName, sha, method, version: versionInfo?.toVersion || null, prepared: true });
+      const resetRes = tryResetBranchToBase(repoRoot, baseRef, depTracker, baseDepsKey);
+      const restoreRes = resetRes.ok ? restoreStartingHead(repoRoot, startingHeadState) : null;
+      if (!resetRes.ok || !restoreRes.ok) {
+        const targetLabel = startingHeadState?.branch || startingHeadState?.sha?.slice(0, 8) || 'HEAD';
+        const rawErr = !resetRes.ok
+          ? `Prepared backport artifact for ${sha.slice(0, 8)}, but reset to ${baseRef} failed and checkout was not restored to ${targetLabel}: ${resetRes.error}`
+          : `Prepared backport artifact for ${sha.slice(0, 8)}, but failed to restore starting checkout ${targetLabel}: ${restoreRes.error}`;
+        recordRecoveryFailure(rawErr);
+      }
+      break;
+    }
+
+    // Flush earlier skipped commits to the state branch before opening the PR for this commit.
+    // This commit itself is NOT marked done in state until its PR is merged (or rejected).
+    flushStateIfNeeded({ strict: true });
+
+    const createdPr = commitPushAndOpenPr({
+      repoRoot,
+      baseRef,
+      targetBranch,
+      branchName,
+      sha,
+      method,
+      versionInfo,
+      commitMsg,
+      prTitle,
+      prBody,
+      protectedPaths,
+      allowRootLockfile: candidateDepsChanged,
+      dryRun,
+      skipPush,
+      ghToken,
+      repoSlug,
+      ghEnv,
+      secretsToRedact,
+      depTracker,
+      baseDepsKey,
+      expectedRemoteHeadSha,
+      preExistingIgnored,
+      startingHeadState,
+    });
+    createdPrs.push(createdPr);
+
+    if (createdPrs.length >= maxCommitsPerRun) {
+      break;
+    }
+  }
+
+  if (prepareOnly) {
+    if (!dryRun && (stateChanged || preparedPr || preparedIssue || preparedFatalError || preparedRecoveryError)) {
+      const deltaEntries = {};
+      const baseDeltaEntries = {};
+      for (const changedSha of changedEntryShas) {
+        deltaEntries[changedSha] = state.entries[changedSha];
+        baseDeltaEntries[changedSha] = initialEntries[changedSha] ?? null;
+      }
+      const stateDelta = stateChanged
+        ? {
+            baseLastReviewedMainSha: initialLastReviewedMainSha,
+            lastReviewedMainSha: lastReviewedChanged ? state.lastReviewedMainSha : null,
+            updatedAt: state.updatedAt,
+            baseEntries: baseDeltaEntries,
+            entries: deltaEntries,
+          }
+        : null;
+      const payload = {
+        artifactType: PREPARED_ARTIFACT_TYPE,
+        version: 2,
+        targetBranch,
+        stateBranch,
+        stateFile,
+        stateChanged,
+        stateDelta,
+        skippedCount: skipped.length,
+        deferredCount: deferred.length,
+        pr: preparedPr,
+        patchFile: preparedPr ? 'candidate.patch' : null,
+        issue: preparedIssue,
+        fatalError: preparedFatalError,
+        ...(preparedRecoveryError ? { recoveryError: preparedRecoveryError } : {}),
+      };
+      const artifactPaths = writePreparedArtifact({
+        outputDir,
+        payload,
+        patchText: preparedPatchText,
+      });
+      console.log(`Prepared v9->${targetBranch} artifact at ${artifactPaths.resultPath}.`);
+    }
+    let status = 'nothing-new';
+    if (preparedFatalError) {
+      status = 'prepared-error';
+    } else if (preparedPr && preparedRecoveryError) {
+      status = 'prepared-pr-recovery-failed';
+    } else if (preparedPr) {
+      status = 'prepared-pr';
+    } else if (openPrFound) {
+      status = 'open-pr-exists';
+    } else if (dryRunNeedsCodex.length > 0) {
+      status = 'dry-run-needs-codex';
+    } else if (skipped.length > 0) {
+      status = 'prepared-skips';
+    } else if (deferred.length > 0) {
+      status = dryRun ? 'dry-run-deferred' : 'prepared-deferred';
+    } else if (stateChanged) {
+      status = 'prepared-skips';
+    }
+    return {
+      status,
+      ...(openPrFound ? { prNumber: openPrFound } : {}),
+      ...(preparedFatalError ? { fatalError: preparedFatalError } : {}),
+      ...(preparedRecoveryError ? { recoveryError: preparedRecoveryError } : {}),
+      createdPrs,
+      skipped,
+      deferred,
+      dryRunNeedsCodex,
+      hasArtifact: !dryRun && Boolean(stateChanged || preparedPr || preparedIssue || preparedFatalError || preparedRecoveryError),
+    };
+  }
+
+  let persistedEndState = false;
+  if (stateChanged && !dryRun) {
+    persistedEndState = flushStateIfNeeded({ strict: true });
+  } else if (stateChanged && dryRun) {
+    console.log(`[dry-run] Would record ${skipped.length} skipped commit(s) in ${stateFile} on ${stateBranch}; no backport PR needed.`);
+  }
+
+  let status = 'nothing-new';
+  if (createdPrs.length > 0) {
+    status = 'created-pr';
+  } else if (openPrFound) {
+    status = 'open-pr-exists';
+  } else if (dryRunNeedsCodex.length > 0) {
+    status = 'dry-run-needs-codex';
+  } else if (skipped.length > 0) {
+    status = 'recorded-skips';
+  } else if (deferred.length > 0) {
+    status = dryRun ? 'dry-run-deferred' : 'deferred';
+  } else if (persistedEndState) {
+    status = 'recorded-skips';
+  }
+
+  return {
+    status,
+    ...(openPrFound ? { prNumber: openPrFound } : {}),
+    createdPrs,
+    skipped,
+    deferred,
+    dryRunNeedsCodex,
+  };
+}
+
+function assertPreparedTargetFresh({ repoRoot, targetBranch, targetConfig, baseV8Sha, basePkg, stagedPkg }) {
+  const currentTargetSha = runGit(['rev-parse', `origin/${targetBranch}`], { cwd: repoRoot }).trim();
+  if (baseV8Sha !== currentTargetSha) {
+    throw new Error(
+      `Target branch origin/${targetBranch} advanced (${baseV8Sha.slice(0, 8)} -> ${currentTargetSha.slice(0, 8)}) since preparation; rerun to reprepare against current tip`,
+    );
+  }
+  const tagList = runGit(['tag', '--list', `${targetConfig.major}.*`], { cwd: repoRoot })
+    .split('\n')
+    .map((t) => t.trim())
+    .filter(Boolean);
+  const currentFloor = highestVersion([basePkg?.version, highestVersion(tagList)]);
+  const stagedTriple = parseVersionTriple(stagedPkg?.version);
+  const floorTriple = parseVersionTriple(currentFloor);
+  if (!stagedTriple || (floorTriple && compareVersionTriples(stagedTriple, floorTriple) <= 0)) {
+    throw new Error(
+      `Prepared version ${stagedPkg?.version || '(missing)'} is not strictly higher than current ${targetBranch} version/tag floor ${currentFloor || '(none)'}`,
+    );
+  }
+}
+
+const STATE_STATUS_RANK = {
+  deferred: 1,
+  skipped: 2,
+  rejected: 2,
+  backported: 3,
+  done: 3,
+};
+
+function statusRank(status) {
+  return STATE_STATUS_RANK[status || 'done'] || 0;
+}
+
+function canonicalJsonValue(val) {
+  if (Array.isArray(val)) {
+    return val.map(canonicalJsonValue);
+  }
+  if (val && typeof val === 'object') {
+    const sorted = {};
+    for (const key of Object.keys(val).sort((a, b) => a.localeCompare(b))) {
+      if (val[key] !== undefined) {
+        sorted[key] = canonicalJsonValue(val[key]);
+      }
+    }
+    return sorted;
+  }
+  return val;
+}
+
+function canonicalEntryJson(entry) {
+  if (!entry || typeof entry !== 'object') {
+    return 'null';
+  }
+  return JSON.stringify(canonicalJsonValue(entry));
+}
+
+function mergeStateEntry(remoteEntry, incomingEntry, baseEntry = null, hasBase = false) {
+  if (!remoteEntry || typeof remoteEntry !== 'object') {
+    return incomingEntry;
+  }
+  if (!incomingEntry || typeof incomingEntry !== 'object') {
+    return remoteEntry;
+  }
+  if (hasBase && canonicalEntryJson(remoteEntry) === canonicalEntryJson(baseEntry)) {
+    return incomingEntry;
+  }
+  const remoteStatus = remoteEntry.status || 'done';
+  const incomingStatus = incomingEntry.status || 'done';
+  if (incomingStatus === 'deferred' && remoteStatus === 'deferred') {
+    const remoteCount = Number(remoteEntry.budgetDeferCount || 0);
+    const incomingCount = Number(incomingEntry.budgetDeferCount || 0);
+    return {
+      ...remoteEntry,
+      ...incomingEntry,
+      budgetDeferCount: Math.max(remoteCount, incomingCount),
+    };
+  }
+  const remoteRank = statusRank(remoteStatus);
+  const incomingRank = statusRank(incomingStatus);
+  if (remoteRank !== incomingRank) {
+    return remoteRank > incomingRank ? remoteEntry : incomingEntry;
+  }
+  if (hasBase) {
+    return remoteEntry;
+  }
+  return incomingEntry;
+}
+
+export function mergeQueueStates(remoteState, incomingState) {
+  const baseEntries =
+    incomingState?.baseEntries && typeof incomingState.baseEntries === 'object' ? incomingState.baseEntries : null;
+  if (!remoteState || typeof remoteState !== 'object') {
+    return {
+      lastReviewedMainSha: incomingState?.lastReviewedMainSha || incomingState?.baseLastReviewedMainSha || null,
+      updatedAt: incomingState?.updatedAt || null,
+      entries: incomingState?.entries ? { ...incomingState.entries } : {},
+    };
+  }
+  const remoteEntries = remoteState.entries && typeof remoteState.entries === 'object' ? remoteState.entries : {};
+  const incomingEntries =
+    incomingState?.entries && typeof incomingState.entries === 'object' ? incomingState.entries : {};
+  const mergedEntries = { ...remoteEntries };
+  for (const [sha, incomingEntry] of Object.entries(incomingEntries)) {
+    const hasBase = Boolean(baseEntries && Object.hasOwn(baseEntries, sha));
+    const baseEntry = hasBase ? baseEntries[sha] : null;
+    mergedEntries[sha] = mergeStateEntry(remoteEntries[sha], incomingEntry, baseEntry, hasBase);
+  }
+  const hasBaseLastReviewed = Boolean(incomingState && Object.hasOwn(incomingState, 'baseLastReviewedMainSha'));
+  let mergedLastReviewed = remoteState.lastReviewedMainSha || null;
+  if (incomingState?.lastReviewedMainSha) {
+    if (
+      !mergedLastReviewed ||
+      !hasBaseLastReviewed ||
+      mergedLastReviewed === incomingState.baseLastReviewedMainSha
+    ) {
+      mergedLastReviewed = incomingState.lastReviewedMainSha;
+    }
+  }
+  return {
+    lastReviewedMainSha: mergedLastReviewed,
+    updatedAt: incomingState?.updatedAt || remoteState.updatedAt || null,
+    entries: mergedEntries,
+  };
+}
+
+function isSupersededBudgetEscalation(artifact, incomingState, mergedState) {
+  const escalationSha = artifact?.issue?.sha || null;
+  if (!escalationSha) {
+    return { superseded: false, sha: null, mergedStatus: null };
+  }
+  const isBudgetDefer =
+    artifact.issue?.kind === 'budget-defer-limit' ||
+    incomingState?.entries?.[escalationSha]?.status === 'deferred';
+  if (!isBudgetDefer) {
+    return { superseded: false, sha: escalationSha, mergedStatus: null };
+  }
+  const mergedEntry = mergedState?.entries?.[escalationSha] || null;
+  return {
+    superseded: Boolean(mergedEntry && mergedEntry.status !== 'deferred'),
+    sha: escalationSha,
+    mergedStatus: mergedEntry?.status || null,
+  };
+}
+
+function readCurrentRemoteQueueState({ repoRoot, stateBranch, targetBranch, stateFile, skipPush }) {
+  let existingRemoteState = readJsonFromGitRef(repoRoot, `origin/${stateBranch}`, stateFile, {
+    strict: true,
+    expectObject: true,
+  });
+  if (!existingRemoteState && skipPush) {
+    existingRemoteState = readJsonFromGitRef(repoRoot, stateBranch, stateFile, { strict: true, expectObject: true });
+  }
+  if (!existingRemoteState) {
+    existingRemoteState = readJsonFromGitRef(repoRoot, `origin/${targetBranch}`, stateFile, {
+      strict: true,
+      expectObject: true,
+    });
+  }
+  return existingRemoteState;
+}
+
+export function publishPreparedBackport(options = {}) {
+  const repoRoot = options.repoRoot || REPO_ROOT;
+  const artifactDir = path.resolve(options.artifactDir || '');
+  if (!options.artifactDir || !fs.existsSync(artifactDir)) {
+    throw new Error(`Missing artifact directory: ${options.artifactDir || '(empty)'}`);
+  }
+  const resultPath = path.join(artifactDir, 'result.json');
+  if (!fs.existsSync(resultPath)) {
+    throw new Error(`Missing prepared result.json at ${resultPath}`);
+  }
+  const artifact = JSON.parse(fs.readFileSync(resultPath, 'utf8'));
+
+  const configPath = options.configPath || resolveConfigPath(SCRIPT_DIR);
+  const config = loadConfig(configPath);
+  const v9Cfg = config.v9Backport;
+  if (!v9Cfg) {
+    throw new Error('Missing v9Backport configuration in lts-backport.json');
+  }
+  const targetBranch = artifact.targetBranch || v9Cfg.targetBranch || 'v8';
+  if (!isSafeRef(targetBranch) || targetBranch !== (v9Cfg.targetBranch || 'v8')) {
+    throw new Error(`Invalid artifact targetBranch: ${targetBranch}`);
+  }
+  const targetConfig = config.targets?.[targetBranch];
+  validateTargetConfig(targetBranch, targetConfig);
+  const expectedStateBranch = v9Cfg.stateBranch || `backport/v9-to-${targetBranch}-state`;
+  const stateBranch = artifact.stateBranch || expectedStateBranch;
+  const stateFile = v9Cfg.stateFile || '.github/v9-backport-state.json';
+  const protectedPaths = [...new Set([...PROTECTED_PATHS, stateFile])];
+  if (!isSafeRef(stateBranch) || stateBranch !== expectedStateBranch) {
+    throw new Error(`Invalid artifact stateBranch: ${stateBranch}`);
+  }
+  assertCleanTrackedCheckout(repoRoot, { rejectUntracked: true, allowedUntrackedDirs: [artifactDir] });
+
+  const ghToken = options.ghToken ?? process.env.GH_TOKEN ?? '';
+  const repoSlug = options.repoSlug ?? process.env.GITHUB_REPOSITORY ?? '';
+  const skipRemoteFetch = Boolean(options.skipRemoteFetch);
+  const skipPush = Boolean(options.skipPush);
+  const ghEnv = buildGhEnv(ghToken);
+  const secretsToRedact = ghToken
+    ? [ghToken, Buffer.from(`x-access-token:${ghToken}`, 'utf8').toString('base64')]
+    : [];
+
+  const findOpenPr =
+    options.findOpenPr ||
+    ((branch) =>
+      !skipPush && ghToken && repoSlug
+        ? findOpenManagedBackportPr(repoSlug, branch, ghEnv, secretsToRedact)
+        : null);
+  const createIssue = options.createIssue || createOrUpdateIssue;
+
+  if (!skipRemoteFetch) {
+    const runRemote = options.runGitRemote || tryRunGitRemote;
+    const targetFetchRes = runRemote(['fetch', 'origin', targetBranch, '--tags'], {
+      cwd: repoRoot,
+      ghToken,
+      secretsToRedact,
+    });
+    if (!targetFetchRes.ok) {
+      throw new Error(`git fetch failed: ${redactSecrets(formatCommandOutput(targetFetchRes, 800), secretsToRedact)}`);
+    }
+    fetchRemoteStateBranch({
+      repoRoot,
+      stateBranch,
+      ghToken,
+      secretsToRedact,
+      runRemote,
+    });
+  }
+
+  const incomingState = artifact.stateDelta || artifact.state;
+  const needRemoteQueueState = Boolean(
+    (artifact.stateChanged && incomingState) || (artifact.pr && artifact.pr.explicitDispatch !== true),
+  );
+  const existingRemoteState = needRemoteQueueState
+    ? readCurrentRemoteQueueState({ repoRoot, stateBranch, targetBranch, stateFile, skipPush })
+    : null;
+  let mergedState = null;
+  if (artifact.stateChanged && incomingState) {
+    const baseRemoteState = existingRemoteState || {
+      lastReviewedMainSha:
+        incomingState.lastReviewedMainSha || incomingState.baseLastReviewedMainSha || v9Cfg.startAfter,
+      updatedAt: incomingState.updatedAt || null,
+      entries: {},
+    };
+    mergedState = mergeQueueStates(baseRemoteState, incomingState);
+    const persistRes = persistStateToStateBranch({
+      repoRoot,
+      stateBranch,
+      targetBranch,
+      stateFile,
+      state: mergedState,
+      ghToken,
+      skipPush,
+      secretsToRedact,
+    });
+    if (!persistRes.ok) {
+      throw new Error(`Failed to persist backport queue state to ${stateBranch}: ${persistRes.error}`);
+    }
+  }
+  const effectiveQueueState = mergedState || existingRemoteState;
+
+  const escalationCheck = isSupersededBudgetEscalation(artifact, incomingState, mergedState);
+  if (escalationCheck.superseded) {
+    console.log(
+      `Suppressing superseded budget-deferral escalation for ${escalationCheck.sha.slice(0, 8)} (merged state is ${escalationCheck.mergedStatus}).`,
+    );
+  }
+
+  if (artifact.issue && !escalationCheck.superseded && !skipPush && ghToken && repoSlug) {
+    createIssue(
+      repoSlug,
+      artifact.issue.title,
+      redactSecrets(artifact.issue.body, secretsToRedact),
+      artifact.issue.searchTitle,
+      ghEnv,
+    );
+  }
+
+  let publishedPr = null;
+  if (artifact.pr && artifact.fatalError && !escalationCheck.superseded) {
+    throw new Error(
+      `Refusing to publish PR artifact with publish-blocking fatalError: ${redactSecrets(artifact.fatalError, secretsToRedact)}`,
+    );
+  }
+  if (artifact.pr) {
+    const pr = artifact.pr;
+    if (!VALID_SHA_RE.test(String(pr.sha || '')) || !VALID_SHA_RE.test(String(pr.baseV8Sha || ''))) {
+      throw new Error(`Invalid SHAs in prepared PR artifact: sha=${pr.sha} baseV8Sha=${pr.baseV8Sha}`);
+    }
+    const expectedBranch = `backport/v9-to-${targetBranch}-${pr.sha.slice(0, 8)}`;
+    if (!isSafeRef(pr.branchName) || pr.branchName !== expectedBranch) {
+      throw new Error(`Invalid branchName in prepared PR artifact: ${pr.branchName}`);
+    }
+    if (pr.method !== 'cherry-pick' && pr.method !== 'codex') {
+      throw new Error(`Invalid method in prepared PR artifact: ${pr.method}`);
+    }
+    const explicitDispatch = pr.explicitDispatch === true;
+    const expectedRemoteHeadSha =
+      typeof pr.expectedRemoteHeadSha === 'string' ? pr.expectedRemoteHeadSha.trim() : '';
+    if (expectedRemoteHeadSha !== '' && !VALID_SHA_RE.test(expectedRemoteHeadSha)) {
+      throw new Error(`Invalid expectedRemoteHeadSha in prepared PR artifact: ${pr.expectedRemoteHeadSha}`);
+    }
+    if (!explicitDispatch && expectedRemoteHeadSha !== '') {
+      throw new Error(
+        `Scheduled artifact for ${pr.branchName} cannot carry non-empty expectedRemoteHeadSha (${expectedRemoteHeadSha.slice(0, 8)}); dispatch explicitly with COMMIT_SHA to update an existing branch`,
+      );
+    }
+
+    const recordedPrEntry = effectiveQueueState?.entries?.[pr.sha] || null;
+    const isTerminalQueueStatus =
+      recordedPrEntry &&
+      (recordedPrEntry.status === 'skipped' ||
+        recordedPrEntry.status === 'rejected' ||
+        recordedPrEntry.status === 'backported');
+    if (!explicitDispatch && isTerminalQueueStatus) {
+      console.log(
+        `Skipping scheduled publish for ${pr.sha.slice(0, 8)} (queue already records ${recordedPrEntry.status}).`,
+      );
+    } else {
+      const openPr = findOpenPr(targetBranch);
+      if (openPr && (!explicitDispatch || openPr.headRefName !== pr.branchName)) {
+        console.log(
+          `Open v9-backport PR #${openPr.number || '?'} (${openPr.headRefName}) already exists; skipping ${explicitDispatch ? 'conflicting' : 'scheduled'} publish.`,
+        );
+        if (artifact.fatalError && !escalationCheck.superseded) {
+          throw new Error(redactSecrets(artifact.fatalError, secretsToRedact));
+        }
+        return { status: 'open-pr-exists', prNumber: String(openPr.number || ''), createdPrs: [] };
+      }
+
+      const currentTargetSha = runGit(['rev-parse', `origin/${targetBranch}`], { cwd: repoRoot }).trim();
+      if (pr.baseV8Sha !== currentTargetSha) {
+        throw new Error(
+          `Target branch origin/${targetBranch} advanced (${pr.baseV8Sha.slice(0, 8)} -> ${currentTargetSha.slice(0, 8)}) since preparation; rerun to reprepare against current tip`,
+        );
+      }
+
+      const patchFileName = artifact.patchFile || 'candidate.patch';
+      if (patchFileName.includes('/') || patchFileName.includes('\\') || patchFileName.includes('..')) {
+        throw new Error(`Unsafe patchFile name: ${patchFileName}`);
+      }
+      const patchPath = path.join(artifactDir, patchFileName);
+      if (!fs.existsSync(patchPath)) {
+        throw new Error(`Missing prepared patch file at ${patchPath}`);
+      }
+
+      runGit(['checkout', '--no-overwrite-ignore', '-B', pr.branchName, pr.baseV8Sha], { cwd: repoRoot });
+      let allowRootLockfile = false;
+      try {
+        runGit(['apply', '--index', '--binary', patchPath], { cwd: repoRoot });
+
+        const basePkg = readJsonFromGitRef(repoRoot, pr.baseV8Sha, 'package.json');
+        const stagedPkgText = runGit(['show', ':package.json'], { cwd: repoRoot });
+        const stagedPkg = JSON.parse(stagedPkgText);
+        assertPreparedTargetFresh({
+          repoRoot,
+          targetBranch,
+          targetConfig,
+          baseV8Sha: pr.baseV8Sha,
+          basePkg,
+          stagedPkg,
+        });
+        allowRootLockfile = packageDepsSnapshot(basePkg) !== packageDepsSnapshot(stagedPkg);
+      } catch (err) {
+        rollbackStagedPublish(repoRoot, pr.baseV8Sha, err);
+      }
+
+      publishedPr = commitPushAndOpenPr({
+        repoRoot,
+        baseRef: pr.baseV8Sha,
+        targetBranch,
+        branchName: pr.branchName,
+        sha: pr.sha,
+        method: pr.method,
+        versionInfo: pr.versionInfo,
+        commitMsg: pr.commitMsg,
+        prTitle: pr.prTitle,
+        prBody: pr.prBody,
+        protectedPaths,
+        allowRootLockfile,
+        stageAll: false,
+        dryRun: false,
+        skipPush,
+        ghToken,
+        repoSlug,
+        ghEnv,
+        secretsToRedact,
+        expectedRemoteHeadSha,
+      });
+    }
+  }
+
+  if (artifact.fatalError && !escalationCheck.superseded) {
+    throw new Error(redactSecrets(artifact.fatalError, secretsToRedact));
+  }
+
+  const affectedShas = Object.keys(incomingState?.entries || {});
+  const survivedEntries = affectedShas.map((sha) => mergedState?.entries?.[sha]).filter(Boolean);
+  const survivedDeferredCount = survivedEntries.filter((entry) => entry.status === 'deferred').length;
+  const isDeferredOnlyState =
+    !publishedPr &&
+    artifact.stateChanged &&
+    !escalationCheck.superseded &&
+    survivedDeferredCount > 0 &&
+    survivedDeferredCount === survivedEntries.length;
+
+  let publishStatus = 'nothing-new';
+  if (publishedPr) {
+    publishStatus = 'created-pr';
+  } else if (isDeferredOnlyState) {
+    publishStatus = 'recorded-deferred';
+  } else if (artifact.stateChanged) {
+    publishStatus = 'recorded-skips';
+  }
+
+  return {
+    status: publishStatus,
+    createdPrs: publishedPr ? [publishedPr] : [],
+  };
+}
+
+function createFixtureRepo(rootDir) {
+  const remoteDir = path.join(rootDir, 'remote.git');
+  const workDir = path.join(rootDir, 'work');
+  runGit(['init', '--bare', remoteDir]);
+  runGit(['clone', remoteDir, workDir]);
+  runGit(['config', 'core.autocrlf', 'false'], { cwd: workDir });
+  runGit(['config', 'user.name', 'Test User'], { cwd: workDir });
+  runGit(['config', 'user.email', 'test@example.invalid'], { cwd: workDir });
+
+  const write = (rel, content) => {
+    const p = path.join(workDir, rel);
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, content);
+  };
+
+  // Base commit (mainUntil)
+  write(
+    'package.json',
+    `${JSON.stringify(
+      {
+        name: '@capgo/capacitor-updater',
+        version: '8.54.2',
+        scripts: { build: 'node -e "process.exit(0)"', 'check:wiring': 'node -e "process.exit(0)"' },
+        devDependencies: { '@capacitor/core': '^8.0.0' },
+        peerDependencies: { '@capacitor/core': '^8.0.0' },
+      },
+      null,
+      2,
+    )}\n`,
+  );
+  write('Package.swift', 'platforms: [.iOS("15.0")],\n.package(url: "https://github.com/ionic-team/capacitor-swift-pm.git", from: "8.0.0")\n');
+  write('CapgoCapacitorUpdater.podspec', "s.ios.deployment_target = '15.0'\ns.dependency 'Capacitor', '~> 8.0'\n");
+  write('android/build.gradle', "compileSdk project.hasProperty('compileSdkVersion') ? rootProject.ext.compileSdkVersion : 36\nimplementation 'com.squareup.okhttp3:okhttp:4.12.0'\n");
+  write('ios/Sources/CapacitorUpdaterPlugin/CapacitorUpdaterPlugin.swift', 'private let pluginVersion: String = "8.54.2"\n');
+  write(
+    'android/src/main/java/ee/forgr/capacitor_updater/CapacitorUpdaterPlugin.java',
+    'private static final class VersionHolder {\n    private final String pluginVersion = "8.54.2";\n}\n',
+  );
+  write('src/plugin.ts', 'export const mode = "base";\n');
+  write('.gitignore', 'node_modules/\n');
+  write('.github/workflows/test.yml', 'name: test-v8\n');
+  runGit(['add', '-A'], { cwd: workDir });
+  runGit(['commit', '-m', 'chore: base v8'], { cwd: workDir });
+  const mainUntilSha = runGit(['rev-parse', 'HEAD'], { cwd: workDir }).trim();
+  runGit(['branch', '-M', 'main'], { cwd: workDir });
+
+  // Create v8 branch at 8.54.3
+  runGit(['checkout', '-b', 'v8'], { cwd: workDir });
+  write(
+    'package.json',
+    `${JSON.stringify(
+      {
+        name: '@capgo/capacitor-updater',
+        version: '8.54.3',
+        scripts: { build: 'node -e "process.exit(0)"', 'check:wiring': 'node -e "process.exit(0)"' },
+        devDependencies: { '@capacitor/core': '^8.0.0' },
+        peerDependencies: { '@capacitor/core': '^8.0.0' },
+      },
+      null,
+      2,
+    )}\n`,
+  );
+  write('ios/Sources/CapacitorUpdaterPlugin/CapacitorUpdaterPlugin.swift', 'private let pluginVersion: String = "8.54.3"\n');
+  write(
+    'android/src/main/java/ee/forgr/capacitor_updater/CapacitorUpdaterPlugin.java',
+    'private static final class VersionHolder {\n    private final String pluginVersion = "8.54.3";\n}\n',
+  );
+  runGit(['add', '-A'], { cwd: workDir });
+  runGit(['commit', '-m', 'chore(release): 8.54.3'], { cwd: workDir });
+  runGit(['tag', '8.54.3'], { cwd: workDir });
+  runGit(['push', 'origin', 'v8', '--tags'], { cwd: workDir });
+
+  // Move main to v9 (startAfter)
+  runGit(['checkout', 'main'], { cwd: workDir });
+  write(
+    'package.json',
+    `${JSON.stringify(
+      {
+        name: '@capgo/capacitor-updater',
+        version: '9.0.0',
+        scripts: { build: 'node -e "process.exit(0)"', 'check:wiring': 'node -e "process.exit(0)"' },
+        devDependencies: { '@capacitor/core': '^9.0.0' },
+        peerDependencies: { '@capacitor/core': '^9.0.0' },
+      },
+      null,
+      2,
+    )}\n`,
+  );
+  write('.github/workflows/test.yml', 'name: test-v9\n');
+  runGit(['add', '-A'], { cwd: workDir });
+  runGit(['commit', '-m', 'ci: move main to Capacitor 9'], { cwd: workDir });
+  const startAfterSha = runGit(['rev-parse', 'HEAD'], { cwd: workDir }).trim();
+  runGit(['push', 'origin', 'main'], { cwd: workDir });
+
+  const cfgPath = path.join(rootDir, 'lts-backport.json');
+  const cfg = loadConfig(resolveConfigPath(SCRIPT_DIR));
+  cfg.mainUntil = mainUntilSha;
+  cfg.v9Backport = {
+    sourceBranch: 'main',
+    targetBranch: 'v8',
+    startAfter: startAfterSha,
+    stateFile: '.github/v9-backport-state.json',
+    stateBranch: 'backport/v9-to-v8-state',
+    skipCommits: [],
+    model: 'gpt-5.4',
+    codexTimeoutMs: 180_000,
+    maxCommitsPerRun: 1,
+  };
+  fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
+
+  return { remoteDir, workDir, cfgPath, mainUntilSha, startAfterSha, write };
+}
+
+function assertOrdinaryExitCleansDetachedHelper(tmpRoot) {
+  const bgPidFile = path.join(tmpRoot, 'ordinary-exit-bg.pid');
+  const bgCode = [
+    'const fs = require("node:fs");',
+    'const tmpFile = process.argv[1] + ".tmp";',
+    'fs.writeFileSync(tmpFile, String(process.pid));',
+    'fs.renameSync(tmpFile, process.argv[1]);',
+    'setTimeout(() => process.exit(0), 500);',
+  ].join(' ');
+  const bgLauncher = [
+    'const fs = require("node:fs");',
+    'const { spawn } = require("node:child_process");',
+    'const child = spawn(process.execPath, ["-e", process.argv[1], process.argv[2]], { stdio: "ignore" });',
+    'child.unref();',
+    'const deadline = Date.now() + 500;',
+    'while (!fs.existsSync(process.argv[2]) && Date.now() < deadline) {}',
+    'process.stdout.write("launcher-done");',
+  ].join(' ');
+  const res = tryRun(process.execPath, ['-e', bgLauncher, bgCode, bgPidFile], { timeout: 5000 });
+  assert.equal(res.ok, true);
+  assert.equal(res.stdout, 'launcher-done');
+  assert.equal(res.cleanupConfirmed, true);
+  assert.equal(fs.existsSync(bgPidFile), true, 'Detached-stdio helper must record PID before launcher exits');
+  const bgPid = Number(fs.readFileSync(bgPidFile, 'utf8').trim());
+  assert.ok(Number.isInteger(bgPid) && bgPid > 0, 'Background helper PID must be recorded');
+  assert.equal(
+    isProcessTerminated(bgPid),
+    true,
+    'Ordinary-exit supervisor must kill leftover group processes before returning',
+  );
+}
+
+function assertDetachedGrandchildCleanup(tmpRoot) {
+  // Deterministic two-scan settle verification (first clean scan must NOT confirm before a second identical clean scan)
+  let settle = { consecutiveCleanScans: 0, lastState: null, lastZombieIds: null };
+  settle = advanceCleanupConfirmation(settle, { state: 'gone', zombieIds: '' });
+  assert.equal(settle.confirmed, false, 'First clean scan must not confirm cleanup');
+  assert.equal(settle.consecutiveCleanScans, 1);
+  // Changing clean state (gone -> zombies-only) resets confirmation count
+  settle = advanceCleanupConfirmation(settle, { state: 'zombies-only', zombieIds: '' });
+  assert.equal(settle.confirmed, false);
+  assert.equal(settle.consecutiveCleanScans, 1);
+  // Late fork detected on confirming scan resets confirmation counter
+  settle = advanceCleanupConfirmation(settle, { state: 'alive', zombieIds: '' });
+  assert.equal(settle.confirmed, false);
+  assert.equal(settle.consecutiveCleanScans, 0);
+  // Changing zombie set resets consecutive count; matching second scan confirms
+  settle = advanceCleanupConfirmation(settle, { state: 'zombies-only', zombieIds: '101' });
+  assert.equal(settle.confirmed, false);
+  settle = advanceCleanupConfirmation(settle, { state: 'zombies-only', zombieIds: '101,102' });
+  assert.equal(settle.confirmed, false);
+  assert.equal(settle.consecutiveCleanScans, 1);
+  settle = advanceCleanupConfirmation(settle, { state: 'zombies-only', zombieIds: '101,102' });
+  assert.equal(settle.confirmed, true);
+
+  // parseSupervisorResult and runWithProcessGroupTimeout must fail closed on Linux when PR_SET_CHILD_SUBREAPER could not be enabled
+  const fakePayload = (subreaperActive) => ({
+    status: 0,
+    signal: null,
+    error: null,
+    stdout: JSON.stringify({
+      status: 0,
+      signal: null,
+      error: null,
+      stdoutB64: '',
+      stderrB64: '',
+      cleanupConfirmed: true,
+      subreaperActive,
+    }),
+    stderr: '',
+  });
+  const blockedSubreaper = parseSupervisorResult(fakePayload(false), false, { requireLinuxSubreaper: true });
+  assert.equal(blockedSubreaper.ok, false);
+  assert.equal(blockedSubreaper.cleanupConfirmed, false);
+  assert.match(blockedSubreaper.error, /Linux PR_SET_CHILD_SUBREAPER could not be enabled/);
+  const activeSubreaper = parseSupervisorResult(fakePayload(true), false, { requireLinuxSubreaper: true });
+  assert.equal(activeSubreaper.ok, true);
+  assert.equal(activeSubreaper.cleanupConfirmed, true);
+
+  const blockedBootstrap = parseSupervisorResult(
+    {
+      status: 126,
+      signal: null,
+      error: null,
+      stdout: '',
+      stderr: 'Error: prctl(PR_SET_CHILD_SUBREAPER) failed in supervisor bootstrap\n',
+    },
+    false,
+    { requireLinuxSubreaper: true },
+  );
+  assert.equal(blockedBootstrap.ok, false);
+  assert.equal(blockedBootstrap.cleanupConfirmed, false);
+  assert.equal(blockedBootstrap.subreaperActive, false);
+
+  const sentinelPath = path.join(tmpRoot, 'subreaper-must-not-run.txt');
+  const linuxBlockedRun = runWithProcessGroupTimeout(
+    process.execPath,
+    ['-e', 'require("node:fs").writeFileSync(process.argv[1], "ran")', sentinelPath],
+    { timeout: 5000 },
+    false,
+    undefined,
+    { platform: 'linux', subreaperAvailable: false },
+  );
+  assert.equal(linuxBlockedRun.ok, false);
+  assert.equal(linuxBlockedRun.cleanupConfirmed, false);
+  assert.equal(linuxBlockedRun.subreaperActive, false);
+  assert.match(linuxBlockedRun.error, /Linux PR_SET_CHILD_SUBREAPER could not be enabled/);
+  assert.equal(
+    fs.existsSync(sentinelPath),
+    false,
+    'Linux supervised command must not spawn when subreaper is unavailable',
+  );
+
+  const gcPidFile = path.join(tmpRoot, 'detached-grandchild.pid');
+  const gcCode = [
+    'const fs = require("node:fs");',
+    'const tmpFile = process.argv[1] + ".tmp";',
+    'fs.writeFileSync(tmpFile, String(process.pid));',
+    'fs.renameSync(tmpFile, process.argv[1]);',
+    'setTimeout(() => process.exit(0), 500);',
+  ].join(' ');
+  const gcLauncher = [
+    'const fs = require("node:fs");',
+    'const { spawn } = require("node:child_process");',
+    'const child = spawn(process.execPath, ["-e", process.argv[1], process.argv[2]], { detached: true, stdio: "ignore" });',
+    'child.unref();',
+    'const deadline = Date.now() + 500;',
+    'while (!fs.existsSync(process.argv[2]) && Date.now() < deadline) {}',
+    'process.stdout.write("detached-launcher-done");',
+  ].join(' ');
+  const res = tryRun(process.execPath, ['-e', gcLauncher, gcCode, gcPidFile], { timeout: 5000 });
+  assert.equal(res.ok, true);
+  assert.equal(res.stdout, 'detached-launcher-done');
+  assert.equal(res.cleanupConfirmed, true);
+  assert.equal(fs.existsSync(gcPidFile), true, 'Detached grandchild must record PID before launcher exits');
+  const gcPid = Number(fs.readFileSync(gcPidFile, 'utf8').trim());
+  assert.ok(Number.isInteger(gcPid) && gcPid > 0, 'Detached grandchild PID must be valid');
+  assert.equal(
+    isProcessTerminated(gcPid),
+    true,
+    'Supervisor must kill detached grandchildren outside original process group before confirming cleanup',
+  );
+
+  if (process.platform === 'linux') {
+    const subreaperSupported = isLinuxSupervisorSubreaperAvailable();
+    if (process.env.CI === 'true' || process.env.GITHUB_ACTIONS === 'true') {
+      assert.equal(subreaperSupported, true, 'Linux CI runners must support PR_SET_CHILD_SUBREAPER via /usr/bin/python3');
+    }
+    if (!subreaperSupported) {
+      console.log('Skipping Linux env:{} detached grandchild subreaper test: subreaper unavailable on this host.');
+      return;
+    }
+
+    const cleanPidFile = path.join(tmpRoot, 'detached-clean-env.pid');
+    const cleanLauncher = [
+      'const fs = require("node:fs");',
+      'const { spawn } = require("node:child_process");',
+      'const child = spawn(process.execPath, ["-e", process.argv[1], process.argv[2]], { detached: true, env: {}, stdio: "ignore" });',
+      'child.unref();',
+      'const deadline = Date.now() + 3000;',
+      'while (!fs.existsSync(process.argv[2]) && Date.now() < deadline) {}',
+      'process.stdout.write("clean-env-launcher-done");',
+    ].join(' ');
+    const cleanRes = tryRun(
+      process.execPath,
+      ['-e', cleanLauncher, gcCode, cleanPidFile],
+      { timeout: 5000 },
+    );
+    assert.equal(cleanRes.ok, true);
+    assert.equal(cleanRes.stdout, 'clean-env-launcher-done');
+    assert.equal(cleanRes.cleanupConfirmed, true);
+    assert.equal(cleanRes.subreaperActive, true);
+    assert.equal(fs.existsSync(cleanPidFile), true, 'Sanitized-env detached grandchild must record PID');
+    const cleanPid = Number(fs.readFileSync(cleanPidFile, 'utf8').trim());
+    assert.ok(Number.isInteger(cleanPid) && cleanPid > 0, 'Sanitized-env grandchild PID must be valid');
+    assert.equal(
+      isProcessTerminated(cleanPid),
+      true,
+      'Linux subreaper must reap and kill detached grandchildren even when spawned with env: {}',
+    );
+
+    // Chained grandchild B forked by env:{} helper A right before A exits must also be caught and killed
+    const chainPidAFile = path.join(tmpRoot, 'detached-chain-a.pid');
+    const chainPidBFile = path.join(tmpRoot, 'detached-chain-b.pid');
+    const chainCodeA = [
+      'const fs = require("node:fs");',
+      'const { spawn } = require("node:child_process");',
+      'const b = spawn(process.execPath, ["-e", process.argv[3], process.argv[2]], { detached: true, env: {}, stdio: "ignore" });',
+      'b.unref();',
+      'const tmpFile = process.argv[1] + ".tmp";',
+      'fs.writeFileSync(tmpFile, String(process.pid));',
+      'fs.renameSync(tmpFile, process.argv[1]);',
+      'const dl = Date.now() + 3000;',
+      'while (!fs.existsSync(process.argv[2]) && Date.now() < dl) {}',
+    ].join(' ');
+    const chainLauncher = [
+      'const fs = require("node:fs");',
+      'const { spawn } = require("node:child_process");',
+      'const a = spawn(process.execPath, ["-e", process.argv[1], process.argv[2], process.argv[3], process.argv[4]], { detached: true, env: {}, stdio: "ignore" });',
+      'a.unref();',
+      'const dl = Date.now() + 3000;',
+      'while ((!fs.existsSync(process.argv[2]) || !fs.existsSync(process.argv[3])) && Date.now() < dl) {}',
+      'process.stdout.write("chain-launcher-done");',
+    ].join(' ');
+    const chainRes = tryRun(
+      process.execPath,
+      ['-e', chainLauncher, chainCodeA, chainPidAFile, chainPidBFile, gcCode],
+      { timeout: 5000 },
+    );
+    assert.equal(chainRes.ok, true);
+    assert.equal(chainRes.cleanupConfirmed, true);
+    const chainPidA = Number(fs.readFileSync(chainPidAFile, 'utf8').trim());
+    const chainPidB = Number(fs.readFileSync(chainPidBFile, 'utf8').trim());
+    assert.ok(Number.isInteger(chainPidA) && chainPidA > 0);
+    assert.ok(Number.isInteger(chainPidB) && chainPidB > 0);
+    assert.equal(isProcessTerminated(chainPidA), true, 'Intermediate detached helper A must be terminated');
+    assert.equal(isProcessTerminated(chainPidB), true, 'Chained detached grandchild B must be terminated');
+
+    // Run a fresh driver process with RUNNER_TEMP=poisonCwd while CWD is childWorkDir so python3 -I runs inside poisonCwd and child uses childWorkDir
+    const poisonCwd = path.join(tmpRoot, 'python-poison-cwd');
+    const childWorkDir = path.join(tmpRoot, 'python-child-cwd');
+    fs.mkdirSync(poisonCwd, { recursive: true });
+    fs.mkdirSync(childWorkDir, { recursive: true });
+    fs.writeFileSync(path.join(poisonCwd, 'ctypes.py'), 'raise RuntimeError("CWD ctypes shadowed stdlib")\n');
+    const moduleUrl = pathToFileURL(fileURLToPath(import.meta.url)).href;
+    const poisonDriver = [
+      `import { isLinuxSupervisorSubreaperAvailable, tryRun } from ${JSON.stringify(moduleUrl)};`,
+      'import assert from "node:assert/strict";',
+      'import fs from "node:fs";',
+      'assert.equal(isLinuxSupervisorSubreaperAvailable(), true);',
+      'const r = tryRun(process.execPath, ["-e", "process.stdout.write(process.cwd())"], { timeout: 5000 });',
+      'assert.equal(r.ok, true);',
+      'assert.equal(r.subreaperActive, true);',
+      `assert.equal(fs.realpathSync(r.stdout), fs.realpathSync(${JSON.stringify(childWorkDir)}));`,
+    ].join('\n');
+    const poisonRes = spawnSync(process.execPath, ['--input-type=module', '-e', poisonDriver], {
+      cwd: childWorkDir,
+      env: { ...process.env, RUNNER_TEMP: poisonCwd },
+      encoding: 'utf8',
+      timeout: 15000,
+    });
+    assert.equal(poisonRes.status, 0, `Fresh driver in poisonCwd failed:\n${poisonRes.stderr || poisonRes.stdout}`);
+  }
+}
+
+function assertStaleV8LockfilePrerequisite(tmpRoot) {
+  const dirD3 = path.join(tmpRoot, 'case-d3');
+  fs.mkdirSync(dirD3, { recursive: true });
+  const fxD3 = createFixtureRepo(dirD3);
+  runGit(['checkout', 'v8'], { cwd: fxD3.workDir });
+  const baseLockContent = '{"lockfileVersion":2,"base":true}\n';
+  fxD3.write('bun.lock', baseLockContent);
+  fxD3.write(
+    'package.json',
+    `${JSON.stringify(
+      {
+        name: '@capgo/capacitor-updater',
+        version: '8.54.3',
+        scripts: {
+          build: 'node -e "process.exit(0)"',
+          'check:wiring': 'node -e "process.exit(0)"',
+          eslint: 'node -e "process.exit(0)"',
+          prettier: 'node -e "process.exit(0)"',
+        },
+        devDependencies: { '@capacitor/core': '^8.0.0' },
+        peerDependencies: { '@capacitor/core': '^8.0.0' },
+      },
+      null,
+      2,
+    )}\n`,
+  );
+  runGit(['add', 'bun.lock', 'package.json'], { cwd: fxD3.workDir });
+  runGit(['commit', '-m', 'chore: add v8 lockfile for source test'], { cwd: fxD3.workDir });
+  runGit(['push', 'origin', 'v8'], { cwd: fxD3.workDir });
+
+  runGit(['checkout', 'main'], { cwd: fxD3.workDir });
+  fxD3.write('src/web.ts', 'export const fix = () => 1;\n');
+  runGit(['add', 'src/web.ts'], { cwd: fxD3.workDir });
+  runGit(['commit', '-m', 'fix(web): source-only change'], { cwd: fxD3.workDir });
+  runGit(['push', 'origin', 'main'], { cwd: fxD3.workDir });
+
+  const fakeBunDir = path.join(dirD3, 'fake-bin');
+  fs.mkdirSync(fakeBunDir, { recursive: true });
+  const failFrozenFlag = path.join(dirD3, 'fail-frozen.flag');
+  const failOtherFlag = path.join(dirD3, 'fail-other.flag');
+  const unfrozenCalledFlag = path.join(dirD3, 'unfrozen-called.flag');
+  const codexCalledFlag = path.join(dirD3, 'codex-called.flag');
+  fs.writeFileSync(failFrozenFlag, '1');
+  const fakeBunJs = path.join(dirD3, 'fake-bun.mjs');
+  fs.writeFileSync(
+    fakeBunJs,
+    [
+      'import fs from "node:fs";',
+      'const args = process.argv.slice(2);',
+      'if (args[0] === "install" && args.includes("--frozen-lockfile")) {',
+      `  if (fs.existsSync(${JSON.stringify(failFrozenFlag)})) { console.error("error: lockfile had changes, but lockfile is frozen\\n" + "x".repeat(1200)); process.exit(1); }`,
+      `  if (fs.existsSync(${JSON.stringify(failOtherFlag)})) { console.error("HTTP 503 Service Unavailable"); process.exit(1); }`,
+      '  const pkgNow = JSON.parse(fs.readFileSync("package.json", "utf8"));',
+      '  const lockNow = fs.existsSync("bun.lock") ? fs.readFileSync("bun.lock", "utf8") : "";',
+      '  if (pkgNow.optionalDependencies?.["opt-pkg"] && !lockNow.includes("rewritten")) { console.error("error: lockfile had changes, but lockfile is frozen\\n" + "x".repeat(1200)); process.exit(1); }',
+      '  fs.mkdirSync("node_modules", { recursive: true });',
+      '  process.exit(0);',
+      '}',
+      'if (args[0] === "install") {',
+      `  fs.writeFileSync(${JSON.stringify(unfrozenCalledFlag)}, "1");`,
+      '  fs.writeFileSync("bun.lock", "{\\"rewritten\\":true}\\n");',
+      '  process.exit(0);',
+      '}',
+      'process.exit(0);',
+    ].join('\n'),
+  );
+  fs.writeFileSync(
+    path.join(fakeBunDir, 'bun'),
+    `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(fakeBunJs)} "$@"\n`,
+    { mode: 0o755 },
+  );
+  const codexSentinel = path.join(dirD3, 'codex-sentinel.mjs');
+  fs.writeFileSync(
+    codexSentinel,
+    `#!/usr/bin/env node\nimport fs from "node:fs";\nfs.writeFileSync(${JSON.stringify(codexCalledFlag)}, "1");\n`,
+    { mode: 0o755 },
+  );
+
+  // Conflicting candidate repo sharing the same base lockfile must ALSO fail in ensureBaseDependencies before calling Codex
+  const dirD3Conflict = path.join(dirD3, 'conflict-repo');
+  fs.mkdirSync(dirD3Conflict, { recursive: true });
+  const fxD3Conflict = createFixtureRepo(dirD3Conflict);
+  runGit(['checkout', 'v8'], { cwd: fxD3Conflict.workDir });
+  fxD3Conflict.write('bun.lock', baseLockContent);
+  fxD3Conflict.write('src/plugin.ts', 'export const mode = "v8-base";\n');
+  runGit(['add', 'bun.lock', 'src/plugin.ts'], { cwd: fxD3Conflict.workDir });
+  runGit(['commit', '-m', 'chore: add v8 lockfile & diverge plugin.ts'], { cwd: fxD3Conflict.workDir });
+  runGit(['push', 'origin', 'v8'], { cwd: fxD3Conflict.workDir });
+  runGit(['checkout', 'main'], { cwd: fxD3Conflict.workDir });
+  fxD3Conflict.write('src/plugin.ts', 'export const mode = "main-conflict";\n');
+  runGit(['add', 'src/plugin.ts'], { cwd: fxD3Conflict.workDir });
+  runGit(['commit', '-m', 'fix(web): conflicting source change'], { cwd: fxD3Conflict.workDir });
+  runGit(['push', 'origin', 'main'], { cwd: fxD3Conflict.workDir });
+
+  const prevPath = process.env.PATH || '';
+  process.env.PATH = `${fakeBunDir}${path.delimiter}${prevPath}`;
+  try {
+    // 1. Clean cherry-pick with stale lockfile fails as base prerequisite without calling Codex
+    assert.throws(
+      () =>
+        runBackportV9ToV8({
+          repoRoot: fxD3.workDir,
+          configPath: fxD3.cfgPath,
+          skipPush: true,
+          skipBuildChecks: false,
+          codexBin: codexSentinel,
+          codexApiKey: 'test-openai-key',
+        }),
+      /Base branch lockfile is out of sync/,
+    );
+    assert.equal(fs.existsSync(unfrozenCalledFlag), false, 'Candidate verification must not rewrite bun.lock when depsChanged is false');
+    assert.equal(fs.existsSync(codexCalledFlag), false, 'Stale v8 bun.lock must fail as base prerequisite without calling Codex');
+    assert.equal(fs.readFileSync(path.join(fxD3.workDir, 'bun.lock'), 'utf8'), baseLockContent);
+
+    // 2. Conflicting cherry-pick with stale lockfile fails in ensureBaseDependencies before calling Codex
+    assert.throws(
+      () =>
+        runBackportV9ToV8({
+          repoRoot: fxD3Conflict.workDir,
+          configPath: fxD3Conflict.cfgPath,
+          skipPush: true,
+          skipBuildChecks: false,
+          codexBin: codexSentinel,
+          codexApiKey: 'test-openai-key',
+        }),
+      /Base branch lockfile is out of sync/,
+    );
+    assert.equal(fs.existsSync(unfrozenCalledFlag), false);
+    assert.equal(fs.existsSync(codexCalledFlag), false, 'Conflicting cherry-pick with stale v8 bun.lock must fail before invoking Codex');
+
+    // 3. Transient network/HTTP install error must NOT be misclassified as out-of-sync lockfile
+    fs.rmSync(failFrozenFlag, { force: true });
+    fs.writeFileSync(failOtherFlag, '1');
+    assert.throws(
+      () =>
+        runBackportV9ToV8({
+          repoRoot: fxD3.workDir,
+          configPath: fxD3.cfgPath,
+          skipPush: true,
+          skipBuildChecks: false,
+          codexBin: codexSentinel,
+          codexApiKey: 'test-openai-key',
+        }),
+      (err) =>
+        /HTTP 503 Service Unavailable/.test(String(err?.message || '')) &&
+        !/Base branch lockfile is out of sync/.test(String(err?.message || '')),
+    );
+    assert.equal(fs.existsSync(codexCalledFlag), false);
+
+    // 4. When frozen install succeeds, source-only candidate completes cleanly
+    fs.rmSync(failOtherFlag, { force: true });
+    const resOk = runBackportV9ToV8({
+      repoRoot: fxD3.workDir,
+      configPath: fxD3.cfgPath,
+      skipPush: true,
+      skipBuildChecks: false,
+      codexBin: codexSentinel,
+      codexApiKey: 'test-openai-key',
+    });
+    assert.equal(resOk.createdPrs.length, 1);
+    assert.equal(resOk.createdPrs[0].method, 'cherry-pick');
+
+    // 4b. optionalDependencies-only change triggers lockfile regeneration and allowRootLockfile on publish
+    const dirOptDep = path.join(dirD3, 'opt-dep-repo');
+    fs.mkdirSync(dirOptDep, { recursive: true });
+    const fxOptDep = createFixtureRepo(dirOptDep);
+    const makeOptPkg = (coreRange, extraOptDeps = null) => ({
+      name: '@capgo/capacitor-updater',
+      version: coreRange === '^8.0.0' ? '8.54.3' : '9.0.0',
+      scripts: {
+        build: 'node -e "process.exit(0)"',
+        'check:wiring': 'node -e "process.exit(0)"',
+        eslint: 'node -e "process.exit(0)"',
+        prettier: 'node -e "process.exit(0)"',
+      },
+      devDependencies: { '@capacitor/core': coreRange },
+      peerDependencies: { '@capacitor/core': coreRange },
+      license: 'MIT',
+      description: 'opt-dep test',
+      homepage: 'https://example.invalid',
+      ...(extraOptDeps ? { optionalDependencies: extraOptDeps } : {}),
+      author: 'test',
+      bugs: 'https://example.invalid/issues',
+      keywords: ['capacitor'],
+    });
+    runGit(['checkout', 'v8'], { cwd: fxOptDep.workDir });
+    fxOptDep.write('bun.lock', baseLockContent);
+    fxOptDep.write('package.json', `${JSON.stringify(makeOptPkg('^8.0.0'), null, 2)}\n`);
+    runGit(['add', 'bun.lock', 'package.json'], { cwd: fxOptDep.workDir });
+    runGit(['commit', '-m', 'chore: add v8 lockfile for opt-dep test'], { cwd: fxOptDep.workDir });
+    runGit(['push', 'origin', 'v8'], { cwd: fxOptDep.workDir });
+    runGit(['checkout', 'main'], { cwd: fxOptDep.workDir });
+    fxOptDep.write('package.json', `${JSON.stringify(makeOptPkg('^9.0.0'), null, 2)}\n`);
+    runGit(['add', 'package.json'], { cwd: fxOptDep.workDir });
+    runGit(['commit', '-m', 'ci: align package metadata for opt-dep test'], { cwd: fxOptDep.workDir });
+    const optStartAfter = runGit(['rev-parse', 'HEAD'], { cwd: fxOptDep.workDir }).trim();
+    const optCfg = loadConfig(fxOptDep.cfgPath);
+    optCfg.v9Backport.startAfter = optStartAfter;
+    fs.writeFileSync(fxOptDep.cfgPath, `${JSON.stringify(optCfg, null, 2)}\n`);
+    fxOptDep.write('package.json', `${JSON.stringify(makeOptPkg('^9.0.0', { 'opt-pkg': '^1.0.0' }), null, 2)}\n`);
+    runGit(['add', 'package.json'], { cwd: fxOptDep.workDir });
+    runGit(['commit', '-m', 'fix: add optional dependency'], { cwd: fxOptDep.workDir });
+    runGit(['push', 'origin', 'main'], { cwd: fxOptDep.workDir });
+
+    const optArtDir = path.join(dirOptDep, 'art-opt-dep');
+    const prepOpt = runBackportV9ToV8({
+      repoRoot: fxOptDep.workDir,
+      configPath: fxOptDep.cfgPath,
+      prepareOnly: true,
+      outputDir: optArtDir,
+      skipPush: true,
+      skipBuildChecks: false,
+      codexBin: codexSentinel,
+      codexApiKey: 'test-openai-key',
+    });
+    assert.equal(prepOpt.status, 'prepared-pr');
+    assert.equal(fs.existsSync(unfrozenCalledFlag), true, 'optionalDependencies change must trigger bun install --ignore-scripts');
+    assert.equal(fs.existsSync(codexCalledFlag), false);
+    const pubOptClone = path.join(dirOptDep, 'publish-clone');
+    runGit(['clone', fxOptDep.remoteDir, pubOptClone]);
+    runGit(['config', 'user.name', 'Publish Bot'], { cwd: pubOptClone });
+    runGit(['config', 'user.email', 'publish@example.invalid'], { cwd: pubOptClone });
+    runGit(['checkout', 'v8'], { cwd: pubOptClone });
+    const pubOpt = publishPreparedBackport({
+      repoRoot: pubOptClone,
+      artifactDir: optArtDir,
+      configPath: fxOptDep.cfgPath,
+      skipPush: true,
+    });
+    assert.equal(pubOpt.status, 'created-pr');
+
+    // 5. Verification reaching installCandidateDependencies with < 15s left must defer cleanly (not blame bun.lock)
+    const dirBudget = path.join(dirD3, 'verify-budget-repo');
+    fs.mkdirSync(dirBudget, { recursive: true });
+    const fxBudget = createFixtureRepo(dirBudget);
+    runGit(['checkout', 'v8'], { cwd: fxBudget.workDir });
+    fxBudget.write('bun.lock', baseLockContent);
+    runGit(['add', 'bun.lock'], { cwd: fxBudget.workDir });
+    runGit(['commit', '-m', 'chore: add v8 lockfile for budget check'], { cwd: fxBudget.workDir });
+    runGit(['push', 'origin', 'v8'], { cwd: fxBudget.workDir });
+    runGit(['checkout', 'main'], { cwd: fxBudget.workDir });
+    fxBudget.write('src/budget.ts', 'export const budgetCheck = true;\n');
+    runGit(['add', 'src/budget.ts'], { cwd: fxBudget.workDir });
+    runGit(['commit', '-m', 'fix(web): test verify budget shortfall'], { cwd: fxBudget.workDir });
+    const shaBudget = runGit(['rev-parse', 'HEAD'], { cwd: fxBudget.workDir }).trim();
+    runGit(['push', 'origin', 'main'], { cwd: fxBudget.workDir });
+    runGit(['checkout', 'v8'], { cwd: fxBudget.workDir });
+
+    const verifyBudgetArtDir = path.join(dirBudget, 'art-verify-budget');
+    const verifyBudgetRes = runBackportV9ToV8({
+      repoRoot: fxBudget.workDir,
+      configPath: fxBudget.cfgPath,
+      prepareOnly: true,
+      outputDir: verifyBudgetArtDir,
+      skipPush: true,
+      skipBuildChecks: false,
+      codexBin: codexSentinel,
+      codexApiKey: 'test-openai-key',
+      totalBudgetMs: 80_000,
+      now: () => (fs.existsSync(path.join(fxBudget.workDir, 'src/budget.ts')) ? 1_066_000 : 1_000_000),
+    });
+    assert.equal(verifyBudgetRes.status, 'prepared-deferred');
+    assert.equal(verifyBudgetRes.deferred.length, 1);
+    assert.equal(fs.existsSync(codexCalledFlag), false);
+    const verifyBudgetPayload = JSON.parse(fs.readFileSync(path.join(verifyBudgetArtDir, 'result.json'), 'utf8'));
+    assert.equal(verifyBudgetPayload.issue, null);
+    assert.equal(verifyBudgetPayload.stateDelta?.entries?.[shaBudget]?.status, 'deferred');
+    assert.equal(verifyBudgetPayload.stateDelta?.entries?.[shaBudget]?.reason, 'workflow-budget-during-verify');
+  } finally {
+    process.env.PATH = prevPath;
+  }
+}
+
+function assertRemoteLookupBudgetDeferral(tmpRoot) {
+  const dirN = path.join(tmpRoot, 'case-remote-timeout');
+  fs.mkdirSync(dirN, { recursive: true });
+  const fxN = createFixtureRepo(dirN);
+  runGit(['checkout', 'main'], { cwd: fxN.workDir });
+  fxN.write('src/web.ts', 'export const lookupBudgetTest = true;\n');
+  runGit(['add', 'src/web.ts'], { cwd: fxN.workDir });
+  runGit(['commit', '-m', 'fix(web): test remote lookup deferral'], { cwd: fxN.workDir });
+  const shaN = runGit(['rev-parse', 'HEAD'], { cwd: fxN.workDir }).trim();
+  runGit(['push', 'origin', 'main'], { cwd: fxN.workDir });
+
+  const artifactDirN = path.join(dirN, 'art-remote-timeout');
+  let fakeNow = 1_000_000;
+  const deferRes = runBackportV9ToV8({
+    repoRoot: fxN.workDir,
+    configPath: fxN.cfgPath,
+    prepareOnly: true,
+    outputDir: artifactDirN,
+    skipRemoteFetch: false,
+    skipPush: true,
+    skipBuildChecks: true,
+    totalBudgetMs: 80_000,
+    now: () => fakeNow,
+    runGitRemote: (args, opts) => {
+      if (args[0] === 'ls-remote' && args.some((a) => String(a).includes(shaN.slice(0, 8)))) {
+        fakeNow += 70_000;
+        return {
+          ok: false,
+          status: null,
+          signal: 'SIGKILL',
+          error: 'spawnSync git ETIMEDOUT',
+          stdout: '',
+          stderr: '',
+          cleanupConfirmed: true,
+        };
+      }
+      return tryRunGitRemote(args, opts);
+    },
+  });
+  assert.equal(deferRes.status, 'prepared-deferred');
+  const deferredResult = JSON.parse(fs.readFileSync(path.join(artifactDirN, 'result.json'), 'utf8'));
+  assert.equal(deferredResult.deferredCount, 1);
+  assert.equal(deferredResult.stateDelta?.entries?.[shaN]?.status, 'deferred');
+  assert.equal(deferredResult.stateDelta?.entries?.[shaN]?.reason, 'workflow-budget-during-remote-lookup');
+
+  fakeNow = 1_000_000;
+  assert.throws(
+    () =>
+      runBackportV9ToV8({
+        repoRoot: fxN.workDir,
+        configPath: fxN.cfgPath,
+        prepareOnly: true,
+        outputDir: artifactDirN,
+        skipRemoteFetch: false,
+        skipPush: true,
+        skipBuildChecks: true,
+        totalBudgetMs: 80_000,
+        now: () => fakeNow,
+        runGitRemote: (args, opts) => {
+          if (args[0] === 'ls-remote' && args.some((a) => String(a).includes(shaN.slice(0, 8)))) {
+            return {
+              ok: false,
+              status: 128,
+              signal: null,
+              error: null,
+              stdout: '',
+              stderr: 'fatal: repository access denied',
+              cleanupConfirmed: true,
+            };
+          }
+          return tryRunGitRemote(args, opts);
+        },
+      }),
+    /Failed to inspect remote branch/,
+  );
+
+  // Remote lookup timeout with sufficient workflow budget remaining must throw rather than deferring
+  fakeNow = 1_000_000;
+  assert.throws(
+    () =>
+      runBackportV9ToV8({
+        repoRoot: fxN.workDir,
+        configPath: fxN.cfgPath,
+        prepareOnly: true,
+        outputDir: artifactDirN,
+        skipRemoteFetch: false,
+        skipPush: true,
+        skipBuildChecks: true,
+        totalBudgetMs: 80_000,
+        now: () => fakeNow,
+        runGitRemote: (args, opts) => {
+          if (args[0] === 'ls-remote' && args.some((a) => String(a).includes(shaN.slice(0, 8)))) {
+            fakeNow += 10_000;
+            return {
+              ok: false,
+              status: null,
+              signal: 'SIGKILL',
+              error: 'spawnSync git ETIMEDOUT',
+              stdout: '',
+              stderr: '',
+              cleanupConfirmed: true,
+            };
+          }
+          return tryRunGitRemote(args, opts);
+        },
+      }),
+    /Failed to inspect remote branch/,
+  );
+}
+
+function assertArtifactPublishAndStateHardening(tmpRoot) {
+  const dirM = path.join(tmpRoot, 'case-m');
+  fs.mkdirSync(dirM, { recursive: true });
+  const fxM = createFixtureRepo(dirM);
+  runGit(['checkout', 'main'], { cwd: fxM.workDir });
+  fxM.write('src/index.ts', 'export const cleanPublish = true;\n');
+  runGit(['add', 'src/index.ts'], { cwd: fxM.workDir });
+  runGit(['commit', '-m', 'fix(web): clean artifact publish'], { cwd: fxM.workDir });
+  const shaM = runGit(['rev-parse', 'HEAD'], { cwd: fxM.workDir }).trim();
+  runGit(['push', 'origin', 'main'], { cwd: fxM.workDir });
+
+  const publishCloneM = path.join(dirM, 'publish-clone');
+  runGit(['clone', fxM.remoteDir, publishCloneM]);
+  runGit(['config', 'user.name', 'Publish Bot'], { cwd: publishCloneM });
+  runGit(['config', 'user.email', 'publish@example.invalid'], { cwd: publishCloneM });
+
+  // 1. Unignored --output-dir inside publish checkout must NOT leak into the committed PR tree
+  const insideArtifactDir = path.join(publishCloneM, 'unignored-artifacts');
+  const prepResM = runBackportV9ToV8({
+    repoRoot: fxM.workDir,
+    configPath: fxM.cfgPath,
+    prepareOnly: true,
+    outputDir: insideArtifactDir,
+    skipPush: true,
+    skipBuildChecks: true,
+  });
+  assert.equal(prepResM.status, 'prepared-pr');
+  const pubResM = publishPreparedBackport({
+    repoRoot: publishCloneM,
+    artifactDir: insideArtifactDir,
+    configPath: fxM.cfgPath,
+    skipPush: false,
+  });
+  assert.equal(pubResM.status, 'created-pr');
+  const branchM = `backport/v9-to-v8-${shaM.slice(0, 8)}`;
+  const committedFiles = runGit(['diff', '--name-only', 'origin/v8', `origin/${branchM}`], { cwd: publishCloneM })
+    .trim()
+    .split('\n')
+    .filter(Boolean);
+  assert.ok(committedFiles.includes('src/index.ts'));
+  assert.equal(
+    committedFiles.some((file) => file.startsWith('unignored-artifacts/')),
+    false,
+    'publishPreparedBackport must commit only the applied candidate patch',
+  );
+
+  // 2. Stale .git/index.lock cleanup lets resetBranchToBase recover cleanly
+  const staleLockPath = path.join(fxM.workDir, '.git', 'index.lock');
+  fs.writeFileSync(staleLockPath, 'stale-lock\n');
+  clearStaleGitIndexLock(fxM.workDir);
+  resetBranchToBase(fxM.workDir, 'origin/v8');
+  assert.equal(fs.existsSync(staleLockPath), false);
+
+  // 3. Corrupt JSON on backport/v9-to-v8-state must stop publishPreparedBackport before overwriting state
+  const badStateDir = path.join(dirM, 'bad-state-repo');
+  fs.mkdirSync(badStateDir, { recursive: true });
+  const fxBadState = createFixtureRepo(badStateDir);
+  runGit(['checkout', 'main'], { cwd: fxBadState.workDir });
+  fxBadState.write('CHANGELOG.md', '## 9.0.8\n');
+  runGit(['add', 'CHANGELOG.md'], { cwd: fxBadState.workDir });
+  runGit(['commit', '-m', 'chore(release): 9.0.8'], { cwd: fxBadState.workDir });
+  runGit(['push', 'origin', 'main'], { cwd: fxBadState.workDir });
+
+  const badStateArtDir = path.join(dirM, 'art-bad-state');
+  const prepSkipRes = runBackportV9ToV8({
+    repoRoot: fxBadState.workDir,
+    configPath: fxBadState.cfgPath,
+    prepareOnly: true,
+    outputDir: badStateArtDir,
+    skipPush: true,
+    skipBuildChecks: true,
+  });
+  assert.equal(prepSkipRes.status, 'prepared-skips');
+
+  const publishCloneBad = path.join(dirM, 'publish-clone-bad-state');
+  runGit(['clone', fxBadState.remoteDir, publishCloneBad]);
+  runGit(['config', 'user.name', 'Publish Bot'], { cwd: publishCloneBad });
+  runGit(['config', 'user.email', 'publish@example.invalid'], { cwd: publishCloneBad });
+
+  const badBlob = runGit(['hash-object', '-w', '--stdin'], { cwd: fxBadState.workDir, input: '{not-valid-json\n' }).trim();
+  const tempIdxDir = path.join(dirM, 'temp-idx');
+  fs.mkdirSync(tempIdxDir, { recursive: true });
+  const tempIdxEnv = { ...buildSanitizedToolEnv(), GIT_INDEX_FILE: path.join(tempIdxDir, 'index') };
+  runGit(['update-index', '--add', '--cacheinfo', `100644,${badBlob},.github/v9-backport-state.json`], {
+    cwd: fxBadState.workDir,
+    env: tempIdxEnv,
+  });
+  const badTree = runGit(['write-tree'], { cwd: fxBadState.workDir, env: tempIdxEnv }).trim();
+  const badCommit = runGit(['commit-tree', badTree, '-m', 'corrupt state'], { cwd: fxBadState.workDir }).trim();
+  runGit(['push', '--force', 'origin', `${badCommit}:refs/heads/backport/v9-to-v8-state`], { cwd: fxBadState.workDir });
+  runGit(['fetch', 'origin', 'backport/v9-to-v8-state'], { cwd: publishCloneBad });
+
+  assert.throws(
+    () =>
+      publishPreparedBackport({
+        repoRoot: publishCloneBad,
+        artifactDir: badStateArtDir,
+        configPath: fxBadState.cfgPath,
+        skipPush: false,
+      }),
+    /Invalid JSON/,
+  );
+  const remoteStateAfterBad = runGit(
+    ['ls-remote', 'origin', 'refs/heads/backport/v9-to-v8-state'],
+    { cwd: publishCloneBad },
+  ).trim().split(/\s+/)[0];
+  assert.equal(remoteStateAfterBad, badCommit, 'Corrupt queue state must abort publication without pushing');
+
+  // 4. Strict git read errors (ENOBUFS) must throw rather than looking like a missing ref/file
+  assert.equal(
+    readJsonFromGitRef(fxM.workDir, 'origin/nonexistent-ref', '.github/v9-backport-state.json', {
+      strict: true,
+      expectObject: true,
+    }),
+    null,
+  );
+  assert.equal(
+    readJsonFromGitRef(fxM.workDir, 'origin/v8', '.github/missing-state.json', {
+      strict: true,
+      expectObject: true,
+    }),
+    null,
+  );
+  assert.throws(
+    () =>
+      readJsonFromGitRef(fxM.workDir, 'origin/v8', 'package.json', {
+        strict: true,
+        expectObject: true,
+        maxBuffer: 16,
+      }),
+    /Failed to read/,
+  );
+
+  // Existing ref pointing to a missing commit object or corrupt ref must fail closed; absent directory prefix must return null
+  const danglingRefRel = path.join('.git', 'refs', 'remotes', 'origin', 'broken-state');
+  const danglingRefAbs = path.join(fxM.workDir, danglingRefRel);
+  const corruptRefAbs = path.join(fxM.workDir, '.git', 'refs', 'remotes', 'origin', 'corrupt-state');
+  const nestedStateRefAbs = path.join(fxM.workDir, '.git', 'refs', 'remotes', 'origin', 'nested-prefix', 'leaf');
+  const existingV8ShaM = runGit(['rev-parse', 'origin/v8'], { cwd: fxM.workDir }).trim();
+  fs.mkdirSync(path.dirname(danglingRefAbs), { recursive: true });
+  fs.writeFileSync(danglingRefAbs, '0123456789abcdef0123456789abcdef01234567\n');
+  fs.writeFileSync(corruptRefAbs, 'not-a-valid-sha\n');
+  fs.mkdirSync(path.dirname(nestedStateRefAbs), { recursive: true });
+  fs.writeFileSync(nestedStateRefAbs, `${existingV8ShaM}\n`);
+  try {
+    assert.throws(
+      () =>
+        readJsonFromGitRef(fxM.workDir, 'origin/broken-state', '.github/v9-backport-state.json', {
+          strict: true,
+          expectObject: true,
+        }),
+      /exists but cannot be resolved to a commit/,
+    );
+    assert.throws(
+      () =>
+        readJsonFromGitRef(fxM.workDir, 'origin/corrupt-state', '.github/v9-backport-state.json', {
+          strict: true,
+          expectObject: true,
+        }),
+      /could not be confirmed absent/,
+    );
+    assert.equal(
+      readJsonFromGitRef(fxM.workDir, 'origin/nested-prefix', '.github/v9-backport-state.json', {
+        strict: true,
+        expectObject: true,
+      }),
+      null,
+      'Absent prefix ref must not match nested child ref',
+    );
+  } finally {
+    fs.rmSync(danglingRefAbs, { force: true });
+    fs.rmSync(corruptRefAbs, { force: true });
+    fs.rmSync(path.dirname(nestedStateRefAbs), { recursive: true, force: true });
+  }
+}
+
+function assertQueueFetchAndSafetyGuards(tmpRoot) {
+  const dirQ = path.join(tmpRoot, 'case-queue-guards');
+  fs.mkdirSync(dirQ, { recursive: true });
+  const fxQ = createFixtureRepo(dirQ);
+  runGit(['checkout', 'main'], { cwd: fxQ.workDir });
+  fxQ.write('src/web.ts', 'export const guardTest = true;\n');
+  runGit(['add', 'src/web.ts'], { cwd: fxQ.workDir });
+  runGit(['commit', '-m', 'fix(web): queue and safety guards'], { cwd: fxQ.workDir });
+  const shaQ = runGit(['rev-parse', 'HEAD'], { cwd: fxQ.workDir }).trim();
+  runGit(['push', 'origin', 'main'], { cwd: fxQ.workDir });
+
+  // Seed existing remote state branch so failed refresh must fail closed
+  const seedShaQ = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+  const seedStateResQ = persistStateToStateBranch({
+    repoRoot: fxQ.workDir,
+    stateBranch: 'backport/v9-to-v8-state',
+    targetBranch: 'v8',
+    stateFile: '.github/v9-backport-state.json',
+    state: {
+      lastReviewedMainSha: fxQ.startAfterSha,
+      updatedAt: '2026-01-01T00:00:00.000Z',
+      entries: {
+        [seedShaQ]: { status: 'skipped', method: 'skip', reason: 'seeded', subject: 'chore: seed' },
+      },
+    },
+    skipPush: false,
+  });
+  assert.equal(seedStateResQ.ok, true);
+
+  const failStateFetchRemote = (args, opts) => {
+    if (args[0] === 'fetch' && args.some((a) => String(a).includes('backport/v9-to-v8-state'))) {
+      return {
+        ok: false,
+        status: 128,
+        signal: null,
+        error: null,
+        stdout: '',
+        stderr: 'fatal: transient state fetch error',
+        cleanupConfirmed: true,
+      };
+    }
+    return tryRunGitRemote(args, opts);
+  };
+  assert.throws(
+    () =>
+      runBackportV9ToV8({
+        repoRoot: fxQ.workDir,
+        configPath: fxQ.cfgPath,
+        prepareOnly: true,
+        outputDir: path.join(dirQ, 'art-fetch-fail'),
+        skipRemoteFetch: false,
+        skipPush: true,
+        skipBuildChecks: true,
+        runGitRemote: failStateFetchRemote,
+      }),
+    /Failed to refresh existing queue state branch/,
+  );
+
+  // Prepare clean artifact for publish-side tests
+  const artQ = path.join(dirQ, 'art-q');
+  const prepQ = runBackportV9ToV8({
+    repoRoot: fxQ.workDir,
+    configPath: fxQ.cfgPath,
+    prepareOnly: true,
+    outputDir: artQ,
+    skipPush: true,
+    skipBuildChecks: true,
+  });
+  assert.equal(prepQ.status, 'prepared-pr');
+
+  const publishCloneQ = path.join(dirQ, 'publish-clone');
+  runGit(['clone', fxQ.remoteDir, publishCloneQ]);
+  runGit(['config', 'user.name', 'Publish Bot'], { cwd: publishCloneQ });
+  runGit(['config', 'user.email', 'publish@example.invalid'], { cwd: publishCloneQ });
+  runGit(['checkout', 'v8'], { cwd: publishCloneQ });
+
+  assert.throws(
+    () =>
+      publishPreparedBackport({
+        repoRoot: publishCloneQ,
+        artifactDir: artQ,
+        configPath: fxQ.cfgPath,
+        skipRemoteFetch: false,
+        skipPush: true,
+        runGitRemote: failStateFetchRemote,
+      }),
+    /Failed to refresh existing queue state branch/,
+  );
+
+  // Pre-staged tracked file must fail without discarding user changes (untracked artifact dirs remain allowed)
+  const insideArtQ = path.join(publishCloneQ, 'unignored-art');
+  fs.cpSync(artQ, insideArtQ, { recursive: true });
+  fs.writeFileSync(path.join(publishCloneQ, 'src/plugin.ts'), 'export const userLocalEdit = true;\n');
+  runGit(['add', 'src/plugin.ts'], { cwd: publishCloneQ });
+  assert.throws(
+    () =>
+      publishPreparedBackport({
+        repoRoot: publishCloneQ,
+        artifactDir: insideArtQ,
+        configPath: fxQ.cfgPath,
+        skipRemoteFetch: true,
+        skipPush: true,
+      }),
+    /Refusing to run with pre-staged or modified tracked files/,
+  );
+  assert.equal(
+    runGit(['diff', '--cached', '--name-only'], { cwd: publishCloneQ }).trim(),
+    'src/plugin.ts',
+    'User pre-staged file must not be discarded',
+  );
+  runGit(['reset', '--hard', 'HEAD'], { cwd: publishCloneQ });
+
+  // Unrelated untracked files must be rejected without deletion in both prepare and publish modes
+  const notesPrepare = path.join(fxQ.workDir, 'notes.txt');
+  fs.writeFileSync(notesPrepare, 'keep me\n');
+  try {
+    assert.throws(
+      () =>
+        runBackportV9ToV8({
+          repoRoot: fxQ.workDir,
+          configPath: fxQ.cfgPath,
+          prepareOnly: true,
+          outputDir: path.join(dirQ, 'art-untracked-fail'),
+          skipRemoteFetch: true,
+          skipPush: true,
+          skipBuildChecks: true,
+        }),
+      /Refusing to run with untracked files.*notes\.txt/,
+    );
+    assert.equal(fs.readFileSync(notesPrepare, 'utf8'), 'keep me\n');
+  } finally {
+    fs.rmSync(notesPrepare, { force: true });
+  }
+
+  const notesPublish = path.join(publishCloneQ, 'notes.txt');
+  fs.writeFileSync(notesPublish, 'keep publish notes\n');
+  try {
+    assert.throws(
+      () =>
+        publishPreparedBackport({
+          repoRoot: publishCloneQ,
+          artifactDir: insideArtQ,
+          configPath: fxQ.cfgPath,
+          skipRemoteFetch: true,
+          skipPush: true,
+        }),
+      /Refusing to run with untracked files.*notes\.txt/,
+    );
+    assert.equal(fs.readFileSync(notesPublish, 'utf8'), 'keep publish notes\n');
+    assert.equal(fs.existsSync(path.join(insideArtQ, 'result.json')), true);
+  } finally {
+    fs.rmSync(notesPublish, { force: true });
+  }
+  fs.rmSync(insideArtQ, { recursive: true, force: true });
+
+  // Scheduled dry-run encountering existing remote branch must log explicit COMMIT_SHA instructions and write no artifact
+  const existingBranchQ = `backport/v9-to-v8-${shaQ.slice(0, 8)}`;
+  runGit(['push', 'origin', `${fxQ.mainUntilSha}:refs/heads/${existingBranchQ}`], { cwd: fxQ.workDir });
+  const dryExistingOutDir = path.join(dirQ, 'art-dry-existing');
+  const loggedLines = [];
+  const origConsoleLog = console.log;
+  console.log = (...args) => loggedLines.push(args.join(' '));
+  try {
+    const dryExistingRes = runBackportV9ToV8({
+      repoRoot: fxQ.workDir,
+      configPath: fxQ.cfgPath,
+      dryRun: true,
+      prepareOnly: true,
+      outputDir: dryExistingOutDir,
+      skipRemoteFetch: false,
+      skipPush: true,
+      skipBuildChecks: true,
+      findOpenPr: () => null,
+      lookupPrState: () => ({ status: 'none', prNumber: null }),
+    });
+    assert.equal(dryExistingRes.status, 'nothing-new');
+    assert.equal(fs.existsSync(path.join(dryExistingOutDir, 'result.json')), false);
+  } finally {
+    console.log = origConsoleLog;
+  }
+  assert.ok(
+    loggedLines.some((line) => line.includes(`Refusing to overwrite existing remote branch ${existingBranchQ}`) && line.includes(`COMMIT_SHA=${shaQ}`)),
+    'Scheduled dry-run must print COMMIT_SHA dispatch instruction for existing branch',
+  );
+  runGit(['push', 'origin', `:refs/heads/${existingBranchQ}`], { cwd: fxQ.workDir });
+
+  // Scheduled patch-only artifact must honor concurrent remote skip while explicit dispatch still publishes
+  const patchOnlyRes = persistStateToStateBranch({
+    repoRoot: fxQ.workDir,
+    stateBranch: 'backport/v9-to-v8-state',
+    targetBranch: 'v8',
+    stateFile: '.github/v9-backport-state.json',
+    state: {
+      lastReviewedMainSha: shaQ,
+      updatedAt: '2026-01-01T12:00:00.000Z',
+      entries: {
+        [shaQ]: { status: 'skipped', method: 'codex', reason: 'codex-not-applicable', subject: 'fix(web): queue and safety guards' },
+      },
+    },
+    skipPush: false,
+  });
+  assert.equal(patchOnlyRes.ok, true);
+  let patchPrCalls = 0;
+  const skippedSchedPub = publishPreparedBackport({
+    repoRoot: publishCloneQ,
+    artifactDir: artQ,
+    configPath: fxQ.cfgPath,
+    skipPush: false,
+    ghToken: 'test-gh-token',
+    repoSlug: 'Cap-go/capacitor-updater',
+    findOpenPr: () => null,
+    createIssue: () => null,
+  });
+  assert.equal(skippedSchedPub.status, 'nothing-new');
+  assert.equal(skippedSchedPub.createdPrs.length, 0);
+
+  const explicitArtQ = path.join(dirQ, 'art-q-explicit');
+  const prepExplicitQ = runBackportV9ToV8({
+    repoRoot: fxQ.workDir,
+    configPath: fxQ.cfgPath,
+    commitSha: shaQ,
+    prepareOnly: true,
+    outputDir: explicitArtQ,
+    skipPush: true,
+    skipBuildChecks: true,
+    lookupPrState: () => ({ status: 'none', prNumber: null }),
+  });
+  assert.equal(prepExplicitQ.status, 'prepared-pr');
+  const pubExplicitQ = publishPreparedBackport({
+    repoRoot: publishCloneQ,
+    artifactDir: explicitArtQ,
+    configPath: fxQ.cfgPath,
+    skipPush: true,
+    findOpenPr: () => {
+      patchPrCalls += 1;
+      return null;
+    },
+  });
+  assert.equal(pubExplicitQ.status, 'created-pr');
+  assert.equal(patchPrCalls, 1, 'Explicit dispatch must override prior queue skip at publish time');
+  runGit(['checkout', 'v8'], { cwd: publishCloneQ });
+
+  // Stale tracking ref deletion failure must fail closed when remote state branch is absent
+  const staleOnlyDir = path.join(dirQ, 'stale-ref-lock-repo');
+  fs.mkdirSync(staleOnlyDir, { recursive: true });
+  const fxStaleRef = createFixtureRepo(staleOnlyDir);
+  const v8ShaStale = runGit(['rev-parse', 'v8'], { cwd: fxStaleRef.workDir }).trim();
+  const staleTrackRef = path.join(fxStaleRef.workDir, '.git', 'refs', 'remotes', 'origin', 'backport', 'v9-to-v8-state');
+  fs.mkdirSync(path.dirname(staleTrackRef), { recursive: true });
+  fs.writeFileSync(staleTrackRef, `${v8ShaStale}\n`);
+  fs.writeFileSync(`${staleTrackRef}.lock`, 'locked\n');
+  try {
+    assert.throws(
+      () =>
+        fetchRemoteStateBranch({
+          repoRoot: fxStaleRef.workDir,
+          stateBranch: 'backport/v9-to-v8-state',
+        }),
+      /Failed to delete stale remote tracking ref/,
+    );
+  } finally {
+    fs.rmSync(`${staleTrackRef}.lock`, { force: true });
+    fs.rmSync(staleTrackRef, { force: true });
+  }
+
+  // Below-limit budget deferral overwritten by concurrent remote skip must return recorded-skips
+  const dirDeferRace = path.join(dirQ, 'defer-race-repo');
+  fs.mkdirSync(dirDeferRace, { recursive: true });
+  const fxDeferRace = createFixtureRepo(dirDeferRace);
+  runGit(['checkout', 'v8'], { cwd: fxDeferRace.workDir });
+  fxDeferRace.write('src/plugin.ts', 'export const mode = "v8-defer-race";\n');
+  runGit(['add', 'src/plugin.ts'], { cwd: fxDeferRace.workDir });
+  runGit(['commit', '-m', 'fix(v8): diverge defer race'], { cwd: fxDeferRace.workDir });
+  runGit(['push', 'origin', 'v8'], { cwd: fxDeferRace.workDir });
+  runGit(['checkout', 'main'], { cwd: fxDeferRace.workDir });
+  fxDeferRace.write('src/plugin.ts', 'export const mode = "main-defer-race";\n');
+  runGit(['add', 'src/plugin.ts'], { cwd: fxDeferRace.workDir });
+  runGit(['commit', '-m', 'fix: defer race conflict'], { cwd: fxDeferRace.workDir });
+  const shaDeferRace = runGit(['rev-parse', 'HEAD'], { cwd: fxDeferRace.workDir }).trim();
+  runGit(['push', 'origin', 'main'], { cwd: fxDeferRace.workDir });
+
+  const artDeferRace = path.join(dirDeferRace, 'art-defer-race');
+  const prepDeferRace = runBackportV9ToV8({
+    repoRoot: fxDeferRace.workDir,
+    configPath: fxDeferRace.cfgPath,
+    prepareOnly: true,
+    outputDir: artDeferRace,
+    skipPush: true,
+    skipBuildChecks: true,
+    totalBudgetMs: 150_000,
+    verifyReserveMs: 120_000,
+    maxBudgetDefers: 3,
+  });
+  assert.equal(prepDeferRace.status, 'prepared-deferred');
+  const pubDeferClone = path.join(dirDeferRace, 'publish-clone');
+  runGit(['clone', fxDeferRace.remoteDir, pubDeferClone]);
+  runGit(['config', 'user.name', 'Publish Bot'], { cwd: pubDeferClone });
+  runGit(['config', 'user.email', 'publish@example.invalid'], { cwd: pubDeferClone });
+  const remoteSkipRace = persistStateToStateBranch({
+    repoRoot: fxDeferRace.workDir,
+    stateBranch: 'backport/v9-to-v8-state',
+    targetBranch: 'v8',
+    stateFile: '.github/v9-backport-state.json',
+    state: {
+      lastReviewedMainSha: shaDeferRace,
+      updatedAt: '2026-01-02T00:00:00.000Z',
+      entries: {
+        [shaDeferRace]: { status: 'skipped', method: 'codex', reason: 'codex-not-applicable', subject: 'fix: defer race conflict' },
+      },
+    },
+    skipPush: false,
+  });
+  assert.equal(remoteSkipRace.ok, true);
+  const pubDeferRace = publishPreparedBackport({
+    repoRoot: pubDeferClone,
+    artifactDir: artDeferRace,
+    configPath: fxDeferRace.cfgPath,
+    skipPush: false,
+  });
+  assert.equal(pubDeferRace.status, 'recorded-skips', 'Superseded below-limit deferral must report recorded-skips instead of recorded-deferred');
+  assert.equal(
+    readJsonFromGitRef(pubDeferClone, 'origin/backport/v9-to-v8-state', '.github/v9-backport-state.json').entries[shaDeferRace].status,
+    'skipped',
+  );
+
+  // Superseded budget-deferral escalation must NOT notify or throw once queue merge kept terminal skip
+  const dirEsc = path.join(dirQ, 'escalation-repo');
+  fs.mkdirSync(dirEsc, { recursive: true });
+  const fxEsc = createFixtureRepo(dirEsc);
+  runGit(['checkout', 'v8'], { cwd: fxEsc.workDir });
+  fxEsc.write('src/plugin.ts', 'export const mode = "v8-esc";\n');
+  runGit(['add', 'src/plugin.ts'], { cwd: fxEsc.workDir });
+  runGit(['commit', '-m', 'fix(v8): diverge esc'], { cwd: fxEsc.workDir });
+  runGit(['push', 'origin', 'v8'], { cwd: fxEsc.workDir });
+  runGit(['checkout', 'main'], { cwd: fxEsc.workDir });
+  fxEsc.write('src/plugin.ts', 'export const mode = "main-esc";\n');
+  runGit(['add', 'src/plugin.ts'], { cwd: fxEsc.workDir });
+  runGit(['commit', '-m', 'fix: esc conflict'], { cwd: fxEsc.workDir });
+  const shaEsc = runGit(['rev-parse', 'HEAD'], { cwd: fxEsc.workDir }).trim();
+  runGit(['push', 'origin', 'main'], { cwd: fxEsc.workDir });
+
+  const escArtDir = path.join(dirEsc, 'art-esc');
+  const prepEsc = runBackportV9ToV8({
+    repoRoot: fxEsc.workDir,
+    configPath: fxEsc.cfgPath,
+    prepareOnly: true,
+    outputDir: escArtDir,
+    skipPush: true,
+    skipBuildChecks: true,
+    totalBudgetMs: 150_000,
+    verifyReserveMs: 120_000,
+    maxBudgetDefers: 1,
+  });
+  assert.equal(prepEsc.status, 'prepared-error');
+  const publishCloneEsc1 = path.join(dirEsc, 'pub-superseded');
+  runGit(['clone', fxEsc.remoteDir, publishCloneEsc1]);
+  runGit(['config', 'user.name', 'Publish Bot'], { cwd: publishCloneEsc1 });
+  runGit(['config', 'user.email', 'publish@example.invalid'], { cwd: publishCloneEsc1 });
+  const terminalRes = persistStateToStateBranch({
+    repoRoot: fxEsc.workDir,
+    stateBranch: 'backport/v9-to-v8-state',
+    targetBranch: 'v8',
+    stateFile: '.github/v9-backport-state.json',
+    state: {
+      lastReviewedMainSha: shaEsc,
+      updatedAt: '2026-01-02T00:00:00.000Z',
+      entries: {
+        [shaEsc]: { status: 'skipped', method: 'codex', reason: 'codex-not-applicable', subject: 'fix: esc conflict' },
+      },
+    },
+    skipPush: false,
+  });
+  assert.equal(terminalRes.ok, true);
+  let issueCalls = 0;
+  const pubSuperseded = publishPreparedBackport({
+    repoRoot: publishCloneEsc1,
+    artifactDir: escArtDir,
+    configPath: fxEsc.cfgPath,
+    skipPush: false,
+    ghToken: 'test-gh-token',
+    repoSlug: 'Cap-go/capacitor-updater',
+    createIssue: () => {
+      issueCalls += 1;
+      return null;
+    },
+  });
+  assert.equal(pubSuperseded.status, 'recorded-skips');
+  assert.equal(issueCalls, 0, 'Superseded budget escalation must not create issue or throw');
+  assert.equal(
+    readJsonFromGitRef(publishCloneEsc1, 'origin/backport/v9-to-v8-state', '.github/v9-backport-state.json').entries[shaEsc].status,
+    'skipped',
+  );
+
+  // Non-superseded escalation (no terminal remote skip) still creates issue and throws fatalError
+  const resetStateRes = persistStateToStateBranch({
+    repoRoot: publishCloneEsc1,
+    stateBranch: 'backport/v9-to-v8-state',
+    targetBranch: 'v8',
+    stateFile: '.github/v9-backport-state.json',
+    state: {
+      lastReviewedMainSha: fxEsc.startAfterSha,
+      updatedAt: '2026-01-03T00:00:00.000Z',
+      entries: {
+        [shaEsc]: { status: 'deferred', method: 'defer', reason: 'codex-budget-before-install', budgetDeferCount: 1 },
+      },
+    },
+    skipPush: false,
+  });
+  assert.equal(resetStateRes.ok, true);
+  assert.throws(
+    () =>
+      publishPreparedBackport({
+        repoRoot: publishCloneEsc1,
+        artifactDir: escArtDir,
+        configPath: fxEsc.cfgPath,
+        skipPush: false,
+        ghToken: 'test-gh-token',
+        repoSlug: 'Cap-go/capacitor-updater',
+        createIssue: () => {
+          issueCalls += 1;
+          return null;
+        },
+      }),
+    /Budget defer limit \(1\) exceeded/,
+  );
+  assert.equal(issueCalls, 1);
+
+  // Killed cherry-pick with unremovable .git/index.lock directory must produce structured reset failure without invoking Codex
+  const dirLock = path.join(dirQ, 'lock-dir-repo');
+  fs.mkdirSync(dirLock, { recursive: true });
+  const fxLock = createFixtureRepo(dirLock);
+  runGit(['checkout', 'main'], { cwd: fxLock.workDir });
+  fxLock.write('src/lock.ts', 'export const lockTest = true;\n');
+  runGit(['add', 'src/lock.ts'], { cwd: fxLock.workDir });
+  runGit(['commit', '-m', 'fix(web): test index.lock dir failure'], { cwd: fxLock.workDir });
+  runGit(['push', 'origin', 'main'], { cwd: fxLock.workDir });
+
+  const realGitRes = tryRun('which', ['git']);
+  const realGitPath = realGitRes.ok ? String(realGitRes.stdout || '').trim().split('\n')[0] : '/usr/bin/git';
+  const fakeGitDir = path.join(dirLock, 'fake-git-bin');
+  fs.mkdirSync(fakeGitDir, { recursive: true });
+  const fakeGitJs = path.join(dirLock, 'fake-git.mjs');
+  fs.writeFileSync(
+    fakeGitJs,
+    [
+      'import fs from "node:fs";',
+      'import path from "node:path";',
+      'import { spawnSync } from "node:child_process";',
+      `const realGit = ${JSON.stringify(realGitPath)};`,
+      'const args = process.argv.slice(2);',
+      'if (args.includes("cherry-pick")) {',
+      '  fs.mkdirSync(path.join(process.cwd(), ".git", "index.lock"), { recursive: true });',
+      '  process.kill(process.pid, "SIGKILL");',
+      '} else {',
+      '  const out = spawnSync(realGit, args, { stdio: "inherit" });',
+      '  process.exit(out.status ?? 1);',
+      '}',
+    ].join('\n'),
+  );
+  fs.writeFileSync(
+    path.join(fakeGitDir, 'git'),
+    `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(fakeGitJs)} "$@"\n`,
+    { mode: 0o755 },
+  );
+  const codexLockFlag = path.join(dirLock, 'codex-called.flag');
+  const codexLockSentinel = path.join(dirLock, 'codex-lock.mjs');
+  fs.writeFileSync(
+    codexLockSentinel,
+    `#!/usr/bin/env node\nimport fs from "node:fs";\nfs.writeFileSync(${JSON.stringify(codexLockFlag)}, "1");\n`,
+    { mode: 0o755 },
+  );
+  const lockArtDir = path.join(dirLock, 'art-lock');
+  const prevPathLock = process.env.PATH || '';
+  process.env.PATH = `${fakeGitDir}${path.delimiter}${prevPathLock}`;
+  try {
+    const lockRes = runBackportV9ToV8({
+      repoRoot: fxLock.workDir,
+      configPath: fxLock.cfgPath,
+      prepareOnly: true,
+      outputDir: lockArtDir,
+      skipPush: true,
+      skipBuildChecks: true,
+      codexBin: codexLockSentinel,
+      codexApiKey: 'test-openai-key',
+    });
+    assert.equal(lockRes.status, 'prepared-error');
+    assert.equal(fs.existsSync(codexLockFlag), false, 'Failed lock removal must abort without running Codex');
+    const lockPayload = JSON.parse(fs.readFileSync(path.join(lockArtDir, 'result.json'), 'utf8'));
+    assert.match(lockPayload.fatalError, /Failed to reset checkout after interrupted cherry-pick/);
+  } finally {
+    process.env.PATH = prevPathLock;
+    fs.rmSync(path.join(fxLock.workDir, '.git', 'index.lock'), { recursive: true, force: true });
+  }
+
+  // Retryable --prepare-only --output-dir inside checkout must replace its own artifacts while rejecting extra files & ignored protected files;
+  // publish failure after git apply --index must clean staged patch without removing artifactDir
+  const dirRetryIgn = path.join(dirQ, 'retry-ignored-repo');
+  fs.mkdirSync(dirRetryIgn, { recursive: true });
+  const fxRetryIgn = createFixtureRepo(dirRetryIgn);
+  runGit(['checkout', 'v8'], { cwd: fxRetryIgn.workDir });
+  fxRetryIgn.write('.gitignore', 'node_modules/\nlocal.properties\n.env.local\n');
+  fxRetryIgn.write('example-app/android/build.gradle', 'android {}\n');
+  runGit(['add', '.gitignore', 'example-app/android/build.gradle'], { cwd: fxRetryIgn.workDir });
+  runGit(['commit', '-m', 'chore: add ignore rules and protected example-app path'], { cwd: fxRetryIgn.workDir });
+  runGit(['push', 'origin', 'v8'], { cwd: fxRetryIgn.workDir });
+
+  runGit(['checkout', 'main'], { cwd: fxRetryIgn.workDir });
+  fxRetryIgn.write('src/retry.ts', 'export const retrySafe = true;\n');
+  runGit(['add', 'src/retry.ts'], { cwd: fxRetryIgn.workDir });
+  runGit(['commit', '-m', 'fix(web): retry and ignored safety'], { cwd: fxRetryIgn.workDir });
+  runGit(['push', 'origin', 'main'], { cwd: fxRetryIgn.workDir });
+
+  // Non-protected ignored file must be allowed and preserved; protected ignored file must be rejected without deletion
+  runGit(['checkout', 'v8'], { cwd: fxRetryIgn.workDir });
+  fs.writeFileSync(path.join(fxRetryIgn.workDir, '.env.local'), 'LOCAL_SECRET=keep\n');
+  const protectedIgnoredPath = path.join(fxRetryIgn.workDir, 'example-app', 'android', 'local.properties');
+  fs.writeFileSync(protectedIgnoredPath, 'sdk.dir=/keep/me\n');
+  assert.throws(
+    () =>
+      runBackportV9ToV8({
+        repoRoot: fxRetryIgn.workDir,
+        configPath: fxRetryIgn.cfgPath,
+        prepareOnly: true,
+        outputDir: path.join(fxRetryIgn.workDir, 'artifacts'),
+        skipPush: true,
+        skipBuildChecks: true,
+      }),
+    /Refusing to run with ignored local files under protected paths.*local\.properties/,
+  );
+  assert.equal(fs.readFileSync(protectedIgnoredPath, 'utf8'), 'sdk.dir=/keep/me\n');
+  fs.rmSync(protectedIgnoredPath, { force: true });
+
+  const insidePrepareArt = path.join(fxRetryIgn.workDir, 'artifacts');
+  const prepRetry1 = runBackportV9ToV8({
+    repoRoot: fxRetryIgn.workDir,
+    configPath: fxRetryIgn.cfgPath,
+    prepareOnly: true,
+    outputDir: insidePrepareArt,
+    skipPush: true,
+    skipBuildChecks: true,
+  });
+  assert.equal(prepRetry1.status, 'prepared-pr');
+  assert.equal(fs.readFileSync(path.join(fxRetryIgn.workDir, '.env.local'), 'utf8'), 'LOCAL_SECRET=keep\n');
+
+  const prepRetry2 = runBackportV9ToV8({
+    repoRoot: fxRetryIgn.workDir,
+    configPath: fxRetryIgn.cfgPath,
+    prepareOnly: true,
+    outputDir: insidePrepareArt,
+    skipPush: true,
+    skipBuildChecks: true,
+  });
+  assert.equal(prepRetry2.status, 'prepared-pr', 'Direct --prepare-only retry must replace its own artifact files');
+
+  const extraInsideArt = path.join(insidePrepareArt, 'extra.txt');
+  fs.writeFileSync(extraInsideArt, 'unrelated\n');
+  assert.throws(
+    () =>
+      runBackportV9ToV8({
+        repoRoot: fxRetryIgn.workDir,
+        configPath: fxRetryIgn.cfgPath,
+        prepareOnly: true,
+        outputDir: insidePrepareArt,
+        skipPush: true,
+        skipBuildChecks: true,
+      }),
+    /Refusing to run with untracked files.*extra\.txt/,
+  );
+  assert.equal(fs.existsSync(extraInsideArt), true);
+  assert.equal(fs.existsSync(path.join(insidePrepareArt, 'result.json')), true);
+  fs.rmSync(extraInsideArt, { force: true });
+
+  // Failed publish validation after git apply --index must clean staged patch while preserving inside artifactDir
+  const pubFloorClone = path.join(dirRetryIgn, 'publish-floor-clone');
+  runGit(['clone', fxRetryIgn.remoteDir, pubFloorClone]);
+  runGit(['config', 'user.name', 'Publish Bot'], { cwd: pubFloorClone });
+  runGit(['config', 'user.email', 'publish@example.invalid'], { cwd: pubFloorClone });
+  runGit(['checkout', 'v8'], { cwd: pubFloorClone });
+  const v8FloorSha = runGit(['rev-parse', 'origin/v8'], { cwd: fxRetryIgn.workDir }).trim();
+  // Create a tag >= prepared 8.54.4 version on v8 commit so assertPreparedTargetFresh throws after git apply --index
+  runGit(['tag', '8.54.4', v8FloorSha], { cwd: fxRetryIgn.workDir });
+  runGit(['push', 'origin', 'refs/tags/8.54.4'], { cwd: fxRetryIgn.workDir });
+  const pubInsideArt = path.join(pubFloorClone, 'art-inside');
+  fs.cpSync(insidePrepareArt, pubInsideArt, { recursive: true });
+  assert.throws(
+    () =>
+      publishPreparedBackport({
+        repoRoot: pubFloorClone,
+        artifactDir: pubInsideArt,
+        configPath: fxRetryIgn.cfgPath,
+        skipPush: true,
+      }),
+    /Prepared version .* is not strictly higher than current/,
+  );
+  assert.equal(runGit(['status', '--porcelain', '--untracked-files=no'], { cwd: pubFloorClone }).trim(), '', 'Staged patch must be cleaned on publish validation failure');
+  assert.equal(fs.existsSync(path.join(pubInsideArt, 'result.json')), true, 'Artifact directory inside checkout must be preserved on validation failure');
+
+  const savedPrepareArt = path.join(dirRetryIgn, 'saved-artifacts');
+  fs.cpSync(insidePrepareArt, savedPrepareArt, { recursive: true });
+  fs.rmSync(insidePrepareArt, { recursive: true, force: true });
+
+  // Unrecognized result.json, standalone candidate.patch, or dangling symlink must be rejected WITHOUT deletion
+  const fakeToolArt = path.join(fxRetryIgn.workDir, 'other-tool-art');
+  fs.mkdirSync(fakeToolArt, { recursive: true });
+  const fakeResultPath = path.join(fakeToolArt, 'result.json');
+  fs.writeFileSync(fakeResultPath, '{"tool":"other-report","ok":true}\n');
+  assert.throws(
+    () =>
+      runBackportV9ToV8({
+        repoRoot: fxRetryIgn.workDir,
+        configPath: fxRetryIgn.cfgPath,
+        prepareOnly: true,
+        outputDir: fakeToolArt,
+        skipPush: true,
+        skipBuildChecks: true,
+      }),
+    /Refusing to overwrite unrecognized files in output directory/,
+  );
+  assert.equal(fs.readFileSync(fakeResultPath, 'utf8'), '{"tool":"other-report","ok":true}\n');
+  fs.rmSync(fakeToolArt, { recursive: true, force: true });
+
+  const soloPatchDir = path.join(fxRetryIgn.workDir, 'solo-patch-art');
+  fs.mkdirSync(soloPatchDir, { recursive: true });
+  const soloPatchPath = path.join(soloPatchDir, 'candidate.patch');
+  fs.writeFileSync(soloPatchPath, 'keep my manual patch\n');
+  assert.throws(
+    () =>
+      runBackportV9ToV8({
+        repoRoot: fxRetryIgn.workDir,
+        configPath: fxRetryIgn.cfgPath,
+        prepareOnly: true,
+        outputDir: soloPatchDir,
+        skipPush: true,
+        skipBuildChecks: true,
+      }),
+    /Refusing to overwrite unrecognized files in output directory/,
+  );
+  assert.equal(fs.readFileSync(soloPatchPath, 'utf8'), 'keep my manual patch\n');
+  fs.rmSync(soloPatchDir, { recursive: true, force: true });
+
+  const danglingArtDir = path.join(fxRetryIgn.workDir, 'dangling-art');
+  fs.mkdirSync(danglingArtDir, { recursive: true });
+  const danglingResultLink = path.join(danglingArtDir, 'result.json');
+  fs.symlinkSync(path.join(dirRetryIgn, 'nonexistent-target.json'), danglingResultLink);
+  assert.throws(
+    () =>
+      runBackportV9ToV8({
+        repoRoot: fxRetryIgn.workDir,
+        configPath: fxRetryIgn.cfgPath,
+        prepareOnly: true,
+        outputDir: danglingArtDir,
+        skipPush: true,
+        skipBuildChecks: true,
+      }),
+    /Refusing to overwrite unrecognized files in output directory/,
+  );
+  assert.equal(fs.lstatSync(danglingResultLink).isSymbolicLink(), true);
+  fs.rmSync(danglingArtDir, { recursive: true, force: true });
+
+  // Ignored file and directory on main whose ignore rules are absent on v8 must abort cleanly before staging/cleaning
+  fs.rmSync(path.join(fxRetryIgn.workDir, '.env.local'), { force: true });
+  runGit(['checkout', 'main'], { cwd: fxRetryIgn.workDir });
+  fxRetryIgn.write('.gitignore', 'node_modules/\nscratch.txt\nscratch-dir/\n');
+  runGit(['add', '.gitignore'], { cwd: fxRetryIgn.workDir });
+  runGit(['commit', '-m', 'chore(main): ignore scratch.txt and scratch-dir'], { cwd: fxRetryIgn.workDir });
+  runGit(['push', 'origin', 'main'], { cwd: fxRetryIgn.workDir });
+  const scratchPath = path.join(fxRetryIgn.workDir, 'scratch.txt');
+  fs.writeFileSync(scratchPath, 'main ignored scratch\n');
+  const scratchDirPath = path.join(fxRetryIgn.workDir, 'scratch-dir');
+  fs.mkdirSync(scratchDirPath, { recursive: true });
+  const scratchDirFilePath = path.join(scratchDirPath, 'note.txt');
+  fs.writeFileSync(scratchDirFilePath, 'main ignored dir note\n');
+  assert.throws(
+    () =>
+      runBackportV9ToV8({
+        repoRoot: fxRetryIgn.workDir,
+        configPath: fxRetryIgn.cfgPath,
+        prepareOnly: true,
+        outputDir: path.join(dirRetryIgn, 'art-scratch-exposed'),
+        skipPush: true,
+        skipBuildChecks: true,
+      }),
+    /exposed previously ignored local files as untracked.*scratch/,
+  );
+  assert.equal(fs.readFileSync(scratchPath, 'utf8'), 'main ignored scratch\n');
+  assert.equal(fs.readFileSync(scratchDirFilePath, 'utf8'), 'main ignored dir note\n');
+  assert.equal(runGit(['symbolic-ref', '--short', 'HEAD'], { cwd: fxRetryIgn.workDir }).trim(), 'main');
+
+  // Same-branch tip preservation: if starting HEAD is already the candidate backport branch, failed switch must restore its tip
+  const retryCandidateSha = runGit(
+    ['log', '-1', '--grep=retry and ignored safety', '--format=%H', 'origin/main'],
+    { cwd: fxRetryIgn.workDir },
+  ).trim();
+  assert.ok(VALID_SHA_RE.test(retryCandidateSha));
+  const sameBranchName = `backport/v9-to-v8-${retryCandidateSha.slice(0, 8)}`;
+  const sameBranchTip = runGit(['rev-parse', 'HEAD'], { cwd: fxRetryIgn.workDir }).trim();
+  runGit(['checkout', '-B', sameBranchName], { cwd: fxRetryIgn.workDir });
+  assert.throws(
+    () =>
+      runBackportV9ToV8({
+        repoRoot: fxRetryIgn.workDir,
+        configPath: fxRetryIgn.cfgPath,
+        prepareOnly: true,
+        outputDir: path.join(dirRetryIgn, 'art-scratch-same-branch'),
+        skipPush: true,
+        skipBuildChecks: true,
+      }),
+    /exposed previously ignored local files as untracked.*scratch/,
+  );
+  assert.equal(runGit(['symbolic-ref', '--short', 'HEAD'], { cwd: fxRetryIgn.workDir }).trim(), sameBranchName);
+  assert.equal(runGit(['rev-parse', 'HEAD'], { cwd: fxRetryIgn.workDir }).trim(), sameBranchTip);
+  assert.equal(fs.readFileSync(scratchPath, 'utf8'), 'main ignored scratch\n');
+  runGit(['checkout', 'main'], { cwd: fxRetryIgn.workDir });
+  runGit(['branch', '-D', sameBranchName], { cwd: fxRetryIgn.workDir });
+  fs.rmSync(scratchPath, { force: true });
+  fs.rmSync(scratchDirPath, { recursive: true, force: true });
+
+  // git commit failure (missing git identity) during publishPreparedBackport must roll back staged patch while preserving artifactDir
+  const pubCommitFailClone = path.join(dirRetryIgn, 'publish-commit-fail-clone');
+  runGit(['clone', fxRetryIgn.remoteDir, pubCommitFailClone]);
+  runGit(['config', 'user.name', ''], { cwd: pubCommitFailClone });
+  runGit(['config', 'user.email', ''], { cwd: pubCommitFailClone });
+  runGit(['checkout', 'v8'], { cwd: pubCommitFailClone });
+  runGit(['tag', '-d', '8.54.4'], { cwd: pubCommitFailClone });
+  const commitFailArt = path.join(pubCommitFailClone, 'commit-fail-art');
+  fs.cpSync(savedPrepareArt, commitFailArt, { recursive: true });
+  assert.throws(
+    () =>
+      publishPreparedBackport({
+        repoRoot: pubCommitFailClone,
+        artifactDir: commitFailArt,
+        configPath: fxRetryIgn.cfgPath,
+        skipRemoteFetch: true,
+        skipPush: true,
+      }),
+    /Command failed: git .*commit|Author identity unknown|empty ident name/,
+  );
+  assert.equal(
+    runGit(['status', '--porcelain', '--untracked-files=no'], { cwd: pubCommitFailClone }).trim(),
+    '',
+    'git commit failure must roll back staged patch',
+  );
+  assert.equal(
+    fs.existsSync(path.join(commitFailArt, 'result.json')),
+    true,
+    'artifactDir must stay intact after commit rollback',
+  );
+
+  // rollbackStagedPublish failure (held index.lock) must report both primary and rollback errors without deleting lock
+  const heldLockPath = path.join(pubCommitFailClone, '.git', 'index.lock');
+  fs.writeFileSync(heldLockPath, 'held by another git process\n');
+  try {
+    assert.throws(
+      () => rollbackStagedPublish(pubCommitFailClone, 'v8', new Error('version floor failed')),
+      (err) => {
+        const msg = String(err?.message || '');
+        return (
+          msg.includes('version floor failed') &&
+          msg.includes('rollback via git reset --hard v8 failed; the patch may still be staged')
+        );
+      },
+    );
+    assert.equal(fs.existsSync(heldLockPath), true, 'rollbackStagedPublish must not delete index.lock owned elsewhere');
+  } finally {
+    fs.rmSync(heldLockPath, { force: true });
+  }
+
+  // Thrown error during validateStagedDiff must also roll back staged patch before commit
+  runGit(['config', 'user.name', 'Publish Bot'], { cwd: pubCommitFailClone });
+  runGit(['config', 'user.email', 'publish@example.invalid'], { cwd: pubCommitFailClone });
+  runGit(['apply', '--index', '--binary', path.join(commitFailArt, 'candidate.patch')], { cwd: pubCommitFailClone });
+  const pubBaseV8Sha = runGit(['rev-parse', 'v8'], { cwd: pubCommitFailClone }).trim();
+  assert.throws(
+    () =>
+      commitPushAndOpenPr({
+        repoRoot: pubCommitFailClone,
+        baseRef: pubBaseV8Sha,
+        targetBranch: 'v8',
+        branchName: sameBranchName,
+        sha: retryCandidateSha,
+        method: 'cherry-pick',
+        commitMsg: 'chore(backport): test validateStagedDiff throw rollback',
+        protectedPaths: [],
+        allowRootLockfile: false,
+        stageAll: false,
+        dryRun: false,
+        skipPush: true,
+        validateDiff: () => {
+          throw new Error('simulated ENOBUFS in validateStagedDiff');
+        },
+      }),
+    /simulated ENOBUFS in validateStagedDiff/,
+  );
+  assert.equal(
+    runGit(['status', '--porcelain', '--untracked-files=no'], { cwd: pubCommitFailClone }).trim(),
+    '',
+    'validateStagedDiff exception must roll back staged patch',
+  );
+  assert.equal(
+    fs.existsSync(path.join(commitFailArt, 'result.json')),
+    true,
+    'artifactDir must stay intact after validateStagedDiff rollback',
+  );
+
+  // Worktree-locked candidate branch failure (requiring reset on Git 2.43+) after commit must restore starting branch without touching other worktree
+  const lockedWorktreeDir = path.join(dirRetryIgn, 'locked-branch-worktree');
+  runGit(['worktree', 'add', '-B', sameBranchName, lockedWorktreeDir, 'main'], { cwd: fxRetryIgn.workDir });
+  try {
+    const lockedWorktreeBefore = runGit(['rev-parse', 'HEAD'], { cwd: lockedWorktreeDir }).trim();
+    assert.throws(
+      () =>
+        runBackportV9ToV8({
+          repoRoot: fxRetryIgn.workDir,
+          configPath: fxRetryIgn.cfgPath,
+          prepareOnly: false,
+          skipPush: true,
+          skipBuildChecks: true,
+        }),
+      /already used by worktree|already checked out at|cannot force update|git .* failed|Command failed: git/,
+    );
+    assert.equal(
+      runGit(['symbolic-ref', '--short', 'HEAD'], { cwd: fxRetryIgn.workDir }).trim(),
+      'main',
+      'Caller checkout must be restored to starting branch when candidate branch switch fails',
+    );
+    assert.equal(runGit(['status', '--porcelain'], { cwd: fxRetryIgn.workDir }).trim(), '');
+    assert.equal(runGit(['rev-parse', 'HEAD'], { cwd: lockedWorktreeDir }).trim(), lockedWorktreeBefore);
+  } finally {
+    tryRunGit(['worktree', 'remove', '--force', lockedWorktreeDir], { cwd: fxRetryIgn.workDir });
+    tryRunGit(['worktree', 'prune'], { cwd: fxRetryIgn.workDir });
+    tryRunGit(['branch', '-D', sameBranchName], { cwd: fxRetryIgn.workDir });
+  }
+
+  // Direct rollback (stageAll: true) failure must preserve primary pre-commit error and report rollback failure
+  runGit(['checkout', '--detach', pubBaseV8Sha], { cwd: pubCommitFailClone });
+  try {
+    assert.throws(
+      () =>
+        commitPushAndOpenPr({
+          repoRoot: pubCommitFailClone,
+          baseRef: pubBaseV8Sha,
+          targetBranch: 'v8',
+          branchName: sameBranchName,
+          sha: retryCandidateSha,
+          method: 'cherry-pick',
+          commitMsg: 'chore(backport): test direct rollback failure',
+          protectedPaths: [],
+          allowRootLockfile: false,
+          stageAll: true,
+          dryRun: false,
+          skipPush: true,
+          validateDiff: () => {
+            fs.writeFileSync(heldLockPath, 'held by another git process\n');
+            throw new Error('simulated ENOBUFS direct');
+          },
+        }),
+      (err) => {
+        const msg = String(err?.message || '');
+        return (
+          msg.includes('simulated ENOBUFS direct') &&
+          msg.includes('direct rollback via resetBranchToBase') &&
+          msg.includes('may still be staged')
+        );
+      },
+    );
+    assert.equal(fs.existsSync(heldLockPath), true, 'direct rollback failure must not delete index.lock owned elsewhere');
+  } finally {
+    fs.rmSync(heldLockPath, { force: true });
+    runGit(['checkout', 'v8'], { cwd: pubCommitFailClone });
+  }
+
+  // Detached candidate preparation + restoreStartingHead must never rewind an externally advanced starting branch
+  const dirAdv = path.join(dirRetryIgn, 'advance-starting-branch-repo');
+  fs.mkdirSync(dirAdv, { recursive: true });
+  const fxAdv = createFixtureRepo(dirAdv);
+  const v8TipAdv = runGit(['rev-parse', 'v8'], { cwd: fxAdv.workDir }).trim();
+  runGit(['checkout', 'main'], { cwd: fxAdv.workDir });
+  const tipAdvA = runGit(['rev-parse', 'HEAD'], { cwd: fxAdv.workDir }).trim();
+  fxAdv.write('src/adv.ts', 'export const adv = 2;\n');
+  runGit(['add', 'src/adv.ts'], { cwd: fxAdv.workDir });
+  runGit(['commit', '-m', 'feat: external advance B'], { cwd: fxAdv.workDir });
+  const tipAdvB = runGit(['rev-parse', 'HEAD'], { cwd: fxAdv.workDir }).trim();
+  runGit(['update-ref', 'refs/heads/main', tipAdvA], { cwd: fxAdv.workDir });
+  runGit(['checkout', '--no-overwrite-ignore', '--detach', v8TipAdv], { cwd: fxAdv.workDir });
+  runGit(['update-ref', 'refs/heads/main', tipAdvB], { cwd: fxAdv.workDir });
+  runGit(['reset', '--hard', v8TipAdv], { cwd: fxAdv.workDir });
+  const restoreAdvanced = restoreStartingHead(fxAdv.workDir, { branch: 'main', sha: tipAdvA });
+  assert.equal(restoreAdvanced.ok, true);
+  assert.equal(runGit(['symbolic-ref', '--short', 'HEAD'], { cwd: fxAdv.workDir }).trim(), 'main');
+  assert.equal(
+    runGit(['rev-parse', 'main'], { cwd: fxAdv.workDir }).trim(),
+    tipAdvB,
+    'restoreStartingHead must reattach to main without rewinding external advance B',
+  );
+
+  const failedRestore = restoreStartingHead(fxAdv.workDir, { branch: 'nonexistent-branch-for-failure', sha: tipAdvA });
+  assert.equal(failedRestore.ok, false);
+  assert.ok(failedRestore.error && failedRestore.error.length > 0);
+
+  // Prepare-only checkout restoration failures (competing worktree) must report error while preserving artifact/error details
+  const dirPrepRestore = path.join(dirRetryIgn, 'prepare-only-restore-fail-repo');
+  fs.mkdirSync(dirPrepRestore, { recursive: true });
+  const fxPrepRestore = createFixtureRepo(dirPrepRestore);
+  runGit(['checkout', 'main'], { cwd: fxPrepRestore.workDir });
+  fxPrepRestore.write('src/prep-restore.ts', 'export const prepRestore = 1;\n');
+  runGit(['add', 'src/prep-restore.ts'], { cwd: fxPrepRestore.workDir });
+  runGit(['commit', '-m', 'feat(web): commit for prepare-only restore failure tests'], { cwd: fxPrepRestore.workDir });
+  const candPrepRestoreSha = runGit(['rev-parse', 'HEAD'], { cwd: fxPrepRestore.workDir }).trim();
+  const candPrepRestoreBranch = `backport/v9-to-v8-${candPrepRestoreSha.slice(0, 8)}`;
+  runGit(['push', 'origin', 'main'], { cwd: fxPrepRestore.workDir });
+
+  const scrubPrepRestoreWorkDir = () => {
+    tryRunGit(['worktree', 'prune'], { cwd: fxPrepRestore.workDir });
+    tryResetBranchToBase(fxPrepRestore.workDir, 'origin/v8');
+    runGit(['checkout', 'main'], { cwd: fxPrepRestore.workDir });
+    tryRunGit(['reset', '--hard', 'HEAD'], { cwd: fxPrepRestore.workDir });
+  };
+
+  // Subtest A: prepared-PR path fails restoreStartingHead because competing worktree checked out main while detached at v8
+  const competingWtPr = path.join(dirPrepRestore, 'competing-wt-pr');
+  const artRestorePr = path.join(dirPrepRestore, 'art-restore-pr');
+  let prepRestorePrRes;
+  try {
+    prepRestorePrRes = runBackportV9ToV8({
+      repoRoot: fxPrepRestore.workDir,
+      configPath: fxPrepRestore.cfgPath,
+      prepareOnly: true,
+      outputDir: artRestorePr,
+      skipPush: true,
+      skipBuildChecks: true,
+      validateStagedDiff: (args) => {
+        runGit(['worktree', 'add', competingWtPr, 'main'], { cwd: fxPrepRestore.workDir });
+        return validateStagedDiff(args);
+      },
+    });
+    assert.equal(prepRestorePrRes.status, 'prepared-pr-recovery-failed');
+    assert.equal(prepRestorePrRes.hasArtifact, true);
+    assert.equal(prepRestorePrRes.fatalError, undefined);
+    assert.match(
+      prepRestorePrRes.recoveryError || '',
+      /Prepared backport artifact for .*failed to restore starting checkout main:/,
+    );
+    const prPayload = JSON.parse(fs.readFileSync(path.join(artRestorePr, 'result.json'), 'utf8'));
+    assert.equal(prPayload.pr?.sha, candPrepRestoreSha);
+    assert.equal(prPayload.patchFile, 'candidate.patch');
+    assert.equal(prPayload.issue, null);
+    assert.equal(prPayload.fatalError, null);
+    assert.match(
+      prPayload.recoveryError || '',
+      /Prepared backport artifact for .*failed to restore starting checkout main:/,
+    );
+    const prPatchText = fs.readFileSync(path.join(artRestorePr, 'candidate.patch'), 'utf8');
+    assert.match(prPatchText, /src\/prep-restore\.ts/);
+    assert.equal(runGit(['status', '--porcelain'], { cwd: fxPrepRestore.workDir }).trim(), '');
+    assert.equal(tryRunGit(['symbolic-ref', '--short', '-q', 'HEAD'], { cwd: fxPrepRestore.workDir }).ok, false);
+    assert.equal(
+      runGit(['rev-parse', 'HEAD'], { cwd: fxPrepRestore.workDir }).trim(),
+      runGit(['rev-parse', 'origin/v8'], { cwd: fxPrepRestore.workDir }).trim(),
+    );
+  } finally {
+    tryRunGit(['worktree', 'remove', '--force', competingWtPr], { cwd: fxPrepRestore.workDir });
+    scrubPrepRestoreWorkDir();
+  }
+
+  // Publish on the preserved artifact must succeed independently of preparation checkout recovery, while fatalError still blocks
+  const openPrPublishRes = publishPreparedBackport({
+    repoRoot: fxPrepRestore.workDir,
+    artifactDir: artRestorePr,
+    configPath: fxPrepRestore.cfgPath,
+    skipRemoteFetch: true,
+    skipPush: true,
+    findOpenPr: () => ({ number: 999, headRefName: 'backport/v9-to-v8-other' }),
+  });
+  assert.deepEqual(openPrPublishRes, { status: 'open-pr-exists', prNumber: '999', createdPrs: [] });
+  assert.equal(
+    tryRunGit(['rev-parse', '--verify', candPrepRestoreBranch], { cwd: fxPrepRestore.workDir }).ok,
+    false,
+    'open-pr-exists early return must not create the backport branch',
+  );
+  const createdPublishRes = publishPreparedBackport({
+    repoRoot: fxPrepRestore.workDir,
+    artifactDir: artRestorePr,
+    configPath: fxPrepRestore.cfgPath,
+    skipRemoteFetch: true,
+    skipPush: true,
+  });
+  assert.equal(createdPublishRes.status, 'created-pr');
+  assert.equal(tryRunGit(['rev-parse', '--verify', candPrepRestoreBranch], { cwd: fxPrepRestore.workDir }).ok, true);
+  assert.match(
+    runGit(['show', `${candPrepRestoreBranch}:src/prep-restore.ts`], { cwd: fxPrepRestore.workDir }),
+    /prepRestore = 1/,
+  );
+  scrubPrepRestoreWorkDir();
+  runGit(['branch', '-D', candPrepRestoreBranch], { cwd: fxPrepRestore.workDir });
+  scrubPrepRestoreWorkDir();
+
+  const artFatalOpenPr = path.join(dirPrepRestore, 'art-fatal-open-pr');
+  fs.cpSync(artRestorePr, artFatalOpenPr, { recursive: true });
+  const fatalOpenPrPayload = JSON.parse(fs.readFileSync(path.join(artFatalOpenPr, 'result.json'), 'utf8'));
+  fatalOpenPrPayload.fatalError = 'Simulated publish-blocking fatal error';
+  fs.writeFileSync(path.join(artFatalOpenPr, 'result.json'), `${JSON.stringify(fatalOpenPrPayload, null, 2)}\n`);
+  for (const openPrFinder of [
+    () => ({ number: 999, headRefName: 'backport/v9-to-v8-other' }),
+    undefined,
+  ]) {
+    assert.throws(
+      () =>
+        publishPreparedBackport({
+          repoRoot: fxPrepRestore.workDir,
+          artifactDir: artFatalOpenPr,
+          configPath: fxPrepRestore.cfgPath,
+          skipRemoteFetch: true,
+          skipPush: true,
+          ...(openPrFinder ? { findOpenPr: openPrFinder } : {}),
+        }),
+      /Refusing to publish PR artifact with publish-blocking fatalError:.*Simulated publish-blocking fatal error/,
+    );
+    assert.equal(
+      tryRunGit(['rev-parse', '--verify', candPrepRestoreBranch], { cwd: fxPrepRestore.workDir }).ok,
+      false,
+      'conflicting pr + fatalError artifact must be rejected before creating the candidate branch',
+    );
+  }
+
+  // Subtest B: validation-failure path fails restoreStartingHead and reports both original error and checkout failure
+  const competingWtVal = path.join(dirPrepRestore, 'competing-wt-val');
+  const artRestoreVal = path.join(dirPrepRestore, 'art-restore-val');
+  try {
+    const prepRestoreValRes = runBackportV9ToV8({
+      repoRoot: fxPrepRestore.workDir,
+      configPath: fxPrepRestore.cfgPath,
+      prepareOnly: true,
+      outputDir: artRestoreVal,
+      skipPush: true,
+      skipBuildChecks: true,
+      validateStagedDiff: () => {
+        runGit(['worktree', 'add', competingWtVal, 'main'], { cwd: fxPrepRestore.workDir });
+        return { ok: false, error: 'Simulated final staged diff rejection' };
+      },
+    });
+    assert.equal(prepRestoreValRes.status, 'prepared-error');
+    assert.equal(prepRestoreValRes.hasArtifact, true);
+    const valPayload = JSON.parse(fs.readFileSync(path.join(artRestoreVal, 'result.json'), 'utf8'));
+    assert.equal(valPayload.pr, null);
+    assert.equal(fs.existsSync(path.join(artRestoreVal, 'candidate.patch')), false);
+    assert.match(valPayload.fatalError || '', /Simulated final staged diff rejection/);
+    assert.match(valPayload.fatalError || '', /failed to restore starting checkout main:/);
+    assert.match(valPayload.issue?.body || '', /Simulated final staged diff rejection/);
+    assert.match(valPayload.issue?.body || '', /failed to restore starting checkout `main`/);
+  } finally {
+    tryRunGit(['worktree', 'remove', '--force', competingWtVal], { cwd: fxPrepRestore.workDir });
+    scrubPrepRestoreWorkDir();
+  }
+
+  // Subtest C: validation failure must still write result.json when recovery reset fails (index.lock)
+  const heldLockResetVal = path.join(fxPrepRestore.workDir, '.git', 'index.lock');
+  const artResetValFail = path.join(dirPrepRestore, 'art-reset-val-fail');
+  try {
+    const prepResetValRes = runBackportV9ToV8({
+      repoRoot: fxPrepRestore.workDir,
+      configPath: fxPrepRestore.cfgPath,
+      prepareOnly: true,
+      outputDir: artResetValFail,
+      skipPush: true,
+      skipBuildChecks: true,
+      validateStagedDiff: () => {
+        fs.writeFileSync(heldLockResetVal, 'held by another git process\n');
+        return { ok: false, error: 'Simulated final staged diff rejection' };
+      },
+    });
+    assert.equal(prepResetValRes.status, 'prepared-error');
+    assert.equal(prepResetValRes.hasArtifact, true);
+    assert.match(
+      prepResetValRes.recoveryError || '',
+      /reset to .* failed; checkout was not restored to main:/,
+    );
+    const resetValPayload = JSON.parse(fs.readFileSync(path.join(artResetValFail, 'result.json'), 'utf8'));
+    assert.equal(resetValPayload.pr, null);
+    assert.equal(fs.existsSync(path.join(artResetValFail, 'candidate.patch')), false);
+    assert.equal(fs.existsSync(heldLockResetVal), true);
+    assert.match(
+      resetValPayload.recoveryError || '',
+      /reset to .* failed; checkout was not restored to main:/,
+    );
+    assert.match(resetValPayload.fatalError || '', /Simulated final staged diff rejection/);
+    assert.match(
+      resetValPayload.fatalError || '',
+      /recovery stopped: reset to .* failed; checkout was not restored to main:/,
+    );
+    assert.match(resetValPayload.issue?.body || '', /Simulated final staged diff rejection/);
+    assert.match(
+      resetValPayload.issue?.body || '',
+      /Recovery stopped: reset to `.*` failed; checkout was not restored to `main`:/,
+    );
+  } finally {
+    fs.rmSync(heldLockResetVal, { force: true });
+    scrubPrepRestoreWorkDir();
+  }
+
+  // Subtest D: prepared-PR path must preserve artifact and report recoveryError separately when post-prepare reset fails (index.lock)
+  const heldLockResetPr = path.join(fxPrepRestore.workDir, '.git', 'index.lock');
+  const artResetPrFail = path.join(dirPrepRestore, 'art-reset-pr-fail');
+  try {
+    const prepResetPrRes = runBackportV9ToV8({
+      repoRoot: fxPrepRestore.workDir,
+      configPath: fxPrepRestore.cfgPath,
+      prepareOnly: true,
+      outputDir: artResetPrFail,
+      skipPush: true,
+      skipBuildChecks: true,
+      validateStagedDiff: (args) => {
+        const check = validateStagedDiff(args);
+        if (check.ok) {
+          fs.writeFileSync(heldLockResetPr, 'held by another git process\n');
+        }
+        return check;
+      },
+    });
+    assert.equal(prepResetPrRes.status, 'prepared-pr-recovery-failed');
+    assert.equal(prepResetPrRes.hasArtifact, true);
+    assert.equal(prepResetPrRes.fatalError, undefined);
+    const resetPrPayload = JSON.parse(fs.readFileSync(path.join(artResetPrFail, 'result.json'), 'utf8'));
+    assert.equal(resetPrPayload.pr?.sha, candPrepRestoreSha);
+    assert.equal(resetPrPayload.patchFile, 'candidate.patch');
+    assert.equal(resetPrPayload.issue, null);
+    assert.equal(resetPrPayload.fatalError, null);
+    assert.equal(fs.existsSync(heldLockResetPr), true);
+    assert.match(
+      resetPrPayload.recoveryError || '',
+      /Prepared backport artifact for .*reset to .* failed and checkout was not restored to main:/,
+    );
+    assert.match(fs.readFileSync(path.join(artResetPrFail, 'candidate.patch'), 'utf8'), /src\/prep-restore\.ts/);
+  } finally {
+    fs.rmSync(heldLockResetPr, { force: true });
+    scrubPrepRestoreWorkDir();
+  }
+
+  // Subtest E1: thrown capturePreparedPatch must reset and restore starting checkout while preserving the error
+  const artCaptureThrow = path.join(dirPrepRestore, 'art-capture-throw');
+  const captureThrowRes = runBackportV9ToV8({
+    repoRoot: fxPrepRestore.workDir,
+    configPath: fxPrepRestore.cfgPath,
+    prepareOnly: true,
+    outputDir: artCaptureThrow,
+    skipPush: true,
+    skipBuildChecks: true,
+    capturePreparedPatch: () => {
+      throw new Error('git diff --binary ENOBUFS');
+    },
+  });
+  assert.equal(captureThrowRes.status, 'prepared-error');
+  assert.equal(captureThrowRes.hasArtifact, true);
+  assert.equal(captureThrowRes.recoveryError, undefined);
+  const captureThrowPayload = JSON.parse(fs.readFileSync(path.join(artCaptureThrow, 'result.json'), 'utf8'));
+  assert.equal(captureThrowPayload.pr, null);
+  assert.equal(fs.existsSync(path.join(artCaptureThrow, 'candidate.patch')), false);
+  assert.match(captureThrowPayload.fatalError || '', /Prepared patch capture failed.*git diff --binary ENOBUFS/);
+  assert.equal(captureThrowPayload.recoveryError, undefined);
+  assert.equal(runGit(['symbolic-ref', '--short', 'HEAD'], { cwd: fxPrepRestore.workDir }).trim(), 'main');
+  assert.equal(runGit(['status', '--porcelain'], { cwd: fxPrepRestore.workDir }).trim(), '');
+
+  // Subtest E2: thrown validateStagedDiff with held index.lock must preserve original error and report recovery stopped
+  const artValThrowLock = path.join(dirPrepRestore, 'art-val-throw-lock');
+  const heldLockValThrow = path.join(fxPrepRestore.workDir, '.git', 'index.lock');
+  try {
+    const valThrowRes = runBackportV9ToV8({
+      repoRoot: fxPrepRestore.workDir,
+      configPath: fxPrepRestore.cfgPath,
+      prepareOnly: true,
+      outputDir: artValThrowLock,
+      skipPush: true,
+      skipBuildChecks: true,
+      validateStagedDiff: () => {
+        fs.writeFileSync(heldLockValThrow, 'held during thrown validator\n');
+        throw new Error('Validator crashed unexpectedly');
+      },
+    });
+    assert.equal(valThrowRes.status, 'prepared-error');
+    assert.equal(valThrowRes.hasArtifact, true);
+    assert.match(valThrowRes.recoveryError || '', /reset to .* failed; checkout was not restored to main:/);
+    const valThrowPayload = JSON.parse(fs.readFileSync(path.join(artValThrowLock, 'result.json'), 'utf8'));
+    assert.match(valThrowPayload.fatalError || '', /Validator crashed unexpectedly/);
+    assert.match(valThrowPayload.fatalError || '', /recovery stopped: reset to .* failed; checkout was not restored to main:/);
+    assert.match(valThrowPayload.recoveryError || '', /reset to .* failed; checkout was not restored to main:/);
+    assert.equal(fs.existsSync(heldLockValThrow), true);
+  } finally {
+    fs.rmSync(heldLockValThrow, { force: true });
+    scrubPrepRestoreWorkDir();
+  }
+
+  // Subtest F: tryResetBranchToBase must clean ordinary untracked dirs but refuse checkout reuse when a nested Git repo remains
+  const ordUntrackedFile = path.join(fxPrepRestore.workDir, 'tmp-gen', 'out.txt');
+  fs.mkdirSync(path.dirname(ordUntrackedFile), { recursive: true });
+  fs.writeFileSync(ordUntrackedFile, 'temp build output\n');
+  const ordCleanRes = tryResetBranchToBase(fxPrepRestore.workDir, 'HEAD');
+  assert.equal(ordCleanRes.ok, true);
+  assert.equal(fs.existsSync(path.join(fxPrepRestore.workDir, 'tmp-gen')), false);
+
+  const nestedRepoDir = path.join(fxPrepRestore.workDir, 'nested-build-repo');
+  try {
+    fs.mkdirSync(nestedRepoDir, { recursive: true });
+    runGit(['init'], { cwd: nestedRepoDir });
+    const nestedResetRes = tryResetBranchToBase(fxPrepRestore.workDir, 'HEAD');
+    assert.equal(nestedResetRes.ok, false);
+    assert.match(nestedResetRes.error || '', /nested-build-repo\//);
+    assert.match(nestedResetRes.error || '', /refusing to reuse checkout/);
+    assert.equal(fs.existsSync(path.join(nestedRepoDir, '.git')), true);
+  } finally {
+    fs.rmSync(nestedRepoDir, { recursive: true, force: true });
+    scrubPrepRestoreWorkDir();
+  }
+
+  // Subtest E3a: unstaging index after write-tree must still validate and capture the immutable staged tree
+  const artImmutableTree = path.join(dirPrepRestore, 'art-immutable-tree');
+  const immutableTreeRes = runBackportV9ToV8({
+    repoRoot: fxPrepRestore.workDir,
+    configPath: fxPrepRestore.cfgPath,
+    prepareOnly: true,
+    outputDir: artImmutableTree,
+    skipPush: true,
+    skipBuildChecks: true,
+    validateStagedDiff: (args) => {
+      runGit(['reset', 'HEAD'], { cwd: fxPrepRestore.workDir });
+      return validateStagedDiff(args);
+    },
+  });
+  assert.equal(immutableTreeRes.status, 'prepared-pr');
+  assert.equal(immutableTreeRes.hasArtifact, true);
+  const immPatch = fs.readFileSync(path.join(artImmutableTree, 'candidate.patch'), 'utf8');
+  assert.match(immPatch, /src\/prep-restore\.ts/);
+
+  // Subtest E3b: zero-byte patch capture must be rejected and recovered rather than reporting a prepared PR
+  const artEmptyCapture = path.join(dirPrepRestore, 'art-empty-capture');
+  const emptyCaptureRes = runBackportV9ToV8({
+    repoRoot: fxPrepRestore.workDir,
+    configPath: fxPrepRestore.cfgPath,
+    prepareOnly: true,
+    outputDir: artEmptyCapture,
+    skipPush: true,
+    skipBuildChecks: true,
+    capturePreparedPatch: () => Buffer.alloc(0),
+  });
+  assert.equal(emptyCaptureRes.status, 'prepared-error');
+  assert.equal(emptyCaptureRes.hasArtifact, true);
+  const emptyCapPayload = JSON.parse(fs.readFileSync(path.join(artEmptyCapture, 'result.json'), 'utf8'));
+  assert.equal(emptyCapPayload.pr, null);
+  assert.equal(fs.existsSync(path.join(artEmptyCapture, 'candidate.patch')), false);
+  assert.match(
+    emptyCapPayload.fatalError || '',
+    /Prepared patch capture failed.*Captured prepared patch is empty \(0 bytes\)/,
+  );
+  assert.equal(runGit(['symbolic-ref', '--short', 'HEAD'], { cwd: fxPrepRestore.workDir }).trim(), 'main');
+  assert.equal(runGit(['status', '--porcelain'], { cwd: fxPrepRestore.workDir }).trim(), '');
+
+  // Subtest G: non-UTF-8 Latin-1 file bytes must be preserved end-to-end across prepare and publish
+  const dirLatin1 = path.join(dirRetryIgn, 'latin1-raw-bytes-repo');
+  fs.mkdirSync(dirLatin1, { recursive: true });
+  const fxLatin1 = createFixtureRepo(dirLatin1);
+  runGit(['checkout', 'main'], { cwd: fxLatin1.workDir });
+  const latin1Bytes = Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x0a]);
+  fs.mkdirSync(path.join(fxLatin1.workDir, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(fxLatin1.workDir, 'src', 'latin1.txt'), latin1Bytes);
+  runGit(['add', 'src/latin1.txt'], { cwd: fxLatin1.workDir });
+  runGit(['commit', '-m', 'feat(web): preserve raw latin1 bytes'], { cwd: fxLatin1.workDir });
+  const latin1Sha = runGit(['rev-parse', 'HEAD'], { cwd: fxLatin1.workDir }).trim();
+  const latin1Branch = `backport/v9-to-v8-${latin1Sha.slice(0, 8)}`;
+  runGit(['push', 'origin', 'main'], { cwd: fxLatin1.workDir });
+
+  const artLatin1 = path.join(dirLatin1, 'art-latin1');
+  const latin1PrepRes = runBackportV9ToV8({
+    repoRoot: fxLatin1.workDir,
+    configPath: fxLatin1.cfgPath,
+    prepareOnly: true,
+    outputDir: artLatin1,
+    skipPush: true,
+    skipBuildChecks: true,
+  });
+  assert.equal(latin1PrepRes.status, 'prepared-pr');
+  const latin1PatchBuf = fs.readFileSync(path.join(artLatin1, 'candidate.patch'));
+  assert.equal(latin1PatchBuf.includes(latin1Bytes), true, 'candidate.patch must preserve raw non-UTF-8 bytes');
+  assert.equal(
+    latin1PatchBuf.includes(Buffer.from([0xef, 0xbf, 0xbd])),
+    false,
+    'candidate.patch must not contain UTF-8 replacement characters',
+  );
+  const latin1PubRes = publishPreparedBackport({
+    repoRoot: fxLatin1.workDir,
+    artifactDir: artLatin1,
+    configPath: fxLatin1.cfgPath,
+    skipRemoteFetch: true,
+    skipPush: true,
+  });
+  assert.equal(latin1PubRes.status, 'created-pr');
+  const publishedLatin1 = runGit(['show', `${latin1Branch}:src/latin1.txt`], {
+    cwd: fxLatin1.workDir,
+    encoding: null,
+  });
+  assert.equal(Buffer.compare(publishedLatin1, latin1Bytes), 0, 'published tree must preserve exact non-UTF-8 bytes');
+
+  // Subtest H: failed Codex creating an untracked nested Git repo must preserve Codex failure and refuse checkout reuse
+  const dirCodexNested = path.join(dirRetryIgn, 'codex-nested-repo-cleanup');
+  fs.mkdirSync(dirCodexNested, { recursive: true });
+  const fxCodexNested = createFixtureRepo(dirCodexNested);
+  runGit(['checkout', 'v8'], { cwd: fxCodexNested.workDir });
+  fxCodexNested.write('src/plugin.ts', 'export const mode = "v8-nested";\n');
+  runGit(['add', 'src/plugin.ts'], { cwd: fxCodexNested.workDir });
+  runGit(['commit', '-m', 'fix(v8): diverge for codex nested repo test'], { cwd: fxCodexNested.workDir });
+  runGit(['push', 'origin', 'v8'], { cwd: fxCodexNested.workDir });
+
+  runGit(['checkout', 'main'], { cwd: fxCodexNested.workDir });
+  fxCodexNested.write('src/plugin.ts', 'export const mode = "main-nested";\n');
+  runGit(['add', 'src/plugin.ts'], { cwd: fxCodexNested.workDir });
+  runGit(['commit', '-m', 'fix(web): conflict for codex nested repo test'], { cwd: fxCodexNested.workDir });
+  runGit(['push', 'origin', 'main'], { cwd: fxCodexNested.workDir });
+
+  const nestedCodexBin = path.join(dirCodexNested, 'fake-codex-nested.mjs');
+  fs.writeFileSync(
+    nestedCodexBin,
+    [
+      '#!/usr/bin/env node',
+      "import { execFileSync } from 'node:child_process';",
+      "execFileSync('git', ['init', 'nested-codex-repo'], { stdio: 'inherit' });",
+      "console.error('codex simulated failure with leftover nested repo');",
+      'process.exit(1);',
+    ].join('\n'),
+    { mode: 0o755 },
+  );
+  const artCodexNested = path.join(dirCodexNested, 'art-codex-nested');
+  const createdNestedGitDir = path.join(fxCodexNested.workDir, 'nested-codex-repo');
+  try {
+    const codexNestedRes = runBackportV9ToV8({
+      repoRoot: fxCodexNested.workDir,
+      configPath: fxCodexNested.cfgPath,
+      prepareOnly: true,
+      outputDir: artCodexNested,
+      skipPush: true,
+      skipBuildChecks: true,
+      codexBin: nestedCodexBin,
+      codexApiKey: 'test-openai-key',
+    });
+    assert.equal(codexNestedRes.status, 'prepared-error');
+    assert.equal(codexNestedRes.hasArtifact, true);
+    assert.match(codexNestedRes.recoveryError || '', /nested-codex-repo\//);
+    const codexNestedPayload = JSON.parse(fs.readFileSync(path.join(artCodexNested, 'result.json'), 'utf8'));
+    assert.equal(codexNestedPayload.pr, null);
+    assert.match(codexNestedPayload.fatalError || '', /Codex failed for/);
+    assert.match(codexNestedPayload.fatalError || '', /codex simulated failure with leftover nested repo/);
+    assert.match(codexNestedPayload.fatalError || '', /nested-codex-repo\//);
+    assert.match(codexNestedPayload.recoveryError || '', /nested-codex-repo\//);
+    assert.match(codexNestedPayload.issue?.body || '', /codex simulated failure with leftover nested repo/);
+    assert.match(codexNestedPayload.issue?.body || '', /nested-codex-repo\//);
+    assert.equal(fs.existsSync(path.join(createdNestedGitDir, '.git')), true);
+  } finally {
+    fs.rmSync(createdNestedGitDir, { recursive: true, force: true });
+  }
+
+  // Subtest I: budget-exhausted verification with failed checkout cleanup must escalate instead of deferring
+  const dirBudgetCleanup = path.join(dirRetryIgn, 'budget-cleanup-failure');
+  fs.mkdirSync(dirBudgetCleanup, { recursive: true });
+  const fxBudgetCleanup = createFixtureRepo(dirBudgetCleanup);
+  fxBudgetCleanup.write('src/budget-cleanup.ts', 'export const budgetCleanup = true;\n');
+  runGit(['add', 'src/budget-cleanup.ts'], { cwd: fxBudgetCleanup.workDir });
+  runGit(['commit', '-m', 'feat(web): trigger build budget check with nested repo'], { cwd: fxBudgetCleanup.workDir });
+  runGit(['push', 'origin', 'main'], { cwd: fxBudgetCleanup.workDir });
+
+  const nestedBudgetDir = path.join(fxBudgetCleanup.workDir, 'nested-budget-repo');
+  const fakeBudgetBunDir = path.join(dirBudgetCleanup, 'fake-bin');
+  fs.mkdirSync(fakeBudgetBunDir, { recursive: true });
+  const fakeBudgetBunJs = path.join(dirBudgetCleanup, 'fake-bun.mjs');
+  fs.writeFileSync(
+    fakeBudgetBunJs,
+    [
+      'import { execFileSync } from "node:child_process";',
+      'import fs from "node:fs";',
+      'const args = process.argv.slice(2);',
+      'if (args[0] === "install") { fs.mkdirSync("node_modules", { recursive: true }); process.exit(0); }',
+      'if (args[0] === "run" && args[1] === "build") { execFileSync("git", ["init", "nested-budget-repo"], { stdio: "inherit" }); process.exit(0); }',
+      'process.exit(0);',
+    ].join('\n'),
+  );
+  fs.writeFileSync(
+    path.join(fakeBudgetBunDir, 'bun'),
+    `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(fakeBudgetBunJs)} "$@"\n`,
+    { mode: 0o755 },
+  );
+
+  const prevPathBudget = process.env.PATH || '';
+  process.env.PATH = `${fakeBudgetBunDir}${path.delimiter}${prevPathBudget}`;
+  try {
+    assert.throws(
+      () =>
+        runBackportV9ToV8({
+          repoRoot: fxBudgetCleanup.workDir,
+          configPath: fxBudgetCleanup.cfgPath,
+          prepareOnly: false,
+          skipPush: true,
+          skipBuildChecks: false,
+          now: () => (fs.existsSync(nestedBudgetDir) ? 600_000 : 1_000),
+        }),
+      (err) =>
+        /exhausted workflow budget/.test(err?.message || '') && /nested-budget-repo\//.test(err?.message || ''),
+    );
+    assert.equal(fs.existsSync(path.join(nestedBudgetDir, '.git')), true);
+
+    fs.rmSync(nestedBudgetDir, { recursive: true, force: true });
+    fs.rmSync(path.join(fxBudgetCleanup.workDir, 'node_modules'), { recursive: true, force: true });
+    runGit(['checkout', '-f', 'main'], { cwd: fxBudgetCleanup.workDir });
+    runGit(['clean', '-fd'], { cwd: fxBudgetCleanup.workDir });
+
+    const artBudgetPrep = path.join(dirBudgetCleanup, 'art-budget-cleanup');
+    const prepBudgetRes = runBackportV9ToV8({
+      repoRoot: fxBudgetCleanup.workDir,
+      configPath: fxBudgetCleanup.cfgPath,
+      prepareOnly: true,
+      outputDir: artBudgetPrep,
+      skipPush: true,
+      skipBuildChecks: false,
+      now: () => (fs.existsSync(nestedBudgetDir) ? 600_000 : 1_000),
+    });
+    assert.equal(prepBudgetRes.status, 'prepared-error');
+    assert.equal(prepBudgetRes.hasArtifact, true);
+    assert.match(prepBudgetRes.recoveryError || '', /nested-budget-repo\//);
+    const budgetPayload = JSON.parse(fs.readFileSync(path.join(artBudgetPrep, 'result.json'), 'utf8'));
+    assert.equal(budgetPayload.pr, null);
+    assert.equal(budgetPayload.stateChanged, false);
+    assert.match(budgetPayload.fatalError || '', /exhausted workflow budget/);
+    assert.match(budgetPayload.fatalError || '', /nested-budget-repo\//);
+    assert.match(budgetPayload.recoveryError || '', /nested-budget-repo\//);
+    assert.match(budgetPayload.issue?.body || '', /exhausted workflow budget/);
+    assert.match(budgetPayload.issue?.body || '', /nested-budget-repo\//);
+    assert.equal(fs.existsSync(path.join(nestedBudgetDir, '.git')), true);
+
+    // Also verify post-Codex verification budget exhaustion with failed checkout cleanup escalates instead of deferring
+    const dirCodexBudget = path.join(dirRetryIgn, 'codex-budget-cleanup-failure');
+    fs.mkdirSync(dirCodexBudget, { recursive: true });
+    const fxCodexBudget = createFixtureRepo(dirCodexBudget);
+    runGit(['checkout', 'v8'], { cwd: fxCodexBudget.workDir });
+    fxCodexBudget.write('src/plugin.ts', 'export const mode = "v8-codex-budget";\n');
+    runGit(['add', 'src/plugin.ts'], { cwd: fxCodexBudget.workDir });
+    runGit(['commit', '-m', 'fix(v8): diverge for codex budget cleanup test'], { cwd: fxCodexBudget.workDir });
+    runGit(['push', 'origin', 'v8'], { cwd: fxCodexBudget.workDir });
+
+    runGit(['checkout', 'main'], { cwd: fxCodexBudget.workDir });
+    fxCodexBudget.write('src/plugin.ts', 'export const mode = "main-codex-budget";\n');
+    runGit(['add', 'src/plugin.ts'], { cwd: fxCodexBudget.workDir });
+    runGit(['commit', '-m', 'fix(web): conflict for codex budget cleanup test'], { cwd: fxCodexBudget.workDir });
+    runGit(['push', 'origin', 'main'], { cwd: fxCodexBudget.workDir });
+
+    const fakeCodexBudgetBin = path.join(dirCodexBudget, 'fake-codex-budget.mjs');
+    fs.writeFileSync(
+      fakeCodexBudgetBin,
+      [
+        '#!/usr/bin/env node',
+        'import fs from "node:fs";',
+        'fs.writeFileSync("src/plugin.ts", "export const mode = \\"adapted-codex-budget\\";\\n");',
+        'console.log("BACKPORT_DECISION: BACKPORTED - adapted around conflict");',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+    const nestedCodexBudgetDir = path.join(fxCodexBudget.workDir, 'nested-budget-repo');
+    try {
+      assert.throws(
+        () =>
+          runBackportV9ToV8({
+            repoRoot: fxCodexBudget.workDir,
+            configPath: fxCodexBudget.cfgPath,
+            prepareOnly: false,
+            skipPush: true,
+            skipBuildChecks: false,
+            codexBin: fakeCodexBudgetBin,
+            codexApiKey: 'test-openai-key',
+            now: () => (fs.existsSync(nestedCodexBudgetDir) ? 600_000 : 1_000),
+          }),
+        (err) =>
+          /exhausted workflow budget/.test(err?.message || '') && /nested-budget-repo\//.test(err?.message || ''),
+      );
+      assert.equal(fs.existsSync(path.join(nestedCodexBudgetDir, '.git')), true);
+    } finally {
+      fs.rmSync(nestedCodexBudgetDir, { recursive: true, force: true });
+    }
+  } finally {
+    process.env.PATH = prevPathBudget;
+    fs.rmSync(nestedBudgetDir, { recursive: true, force: true });
+  }
+
+  // Sibling addition inside an ignored directory must succeed while exact-match collision must abort before cherry-pick
+  const dirSibling = path.join(dirRetryIgn, 'sibling-ignored-dir-repo');
+  fs.mkdirSync(dirSibling, { recursive: true });
+  const fxSib = createFixtureRepo(dirSibling);
+  runGit(['checkout', 'v8'], { cwd: fxSib.workDir });
+  fxSib.write('.gitignore', 'node_modules/\nscratch-dir/\n');
+  runGit(['add', '.gitignore'], { cwd: fxSib.workDir });
+  runGit(['commit', '-m', 'chore(v8): ignore scratch-dir'], { cwd: fxSib.workDir });
+  runGit(['push', 'origin', 'v8'], { cwd: fxSib.workDir });
+
+  runGit(['checkout', 'main'], { cwd: fxSib.workDir });
+  fxSib.write('scratch-dir/cand.txt', 'sibling-candidate-content\n');
+  runGit(['add', 'scratch-dir/cand.txt'], { cwd: fxSib.workDir });
+  runGit(['commit', '-m', 'feat(web): add sibling file inside ignored dir'], { cwd: fxSib.workDir });
+  runGit(['push', 'origin', 'main'], { cwd: fxSib.workDir });
+
+  runGit(['checkout', 'v8'], { cwd: fxSib.workDir });
+  const sibLocalPath = path.join(fxSib.workDir, 'scratch-dir', 'local.txt');
+  fs.mkdirSync(path.dirname(sibLocalPath), { recursive: true });
+  fs.writeFileSync(sibLocalPath, 'sibling-local-keep\n');
+  const sibArtDir = path.join(dirSibling, 'art-sibling');
+  const sibPrep = runBackportV9ToV8({
+    repoRoot: fxSib.workDir,
+    configPath: fxSib.cfgPath,
+    prepareOnly: true,
+    outputDir: sibArtDir,
+    skipPush: true,
+    skipBuildChecks: true,
+  });
+  assert.equal(sibPrep.status, 'prepared-pr');
+  const sibPatch = fs.readFileSync(path.join(sibArtDir, 'candidate.patch'), 'utf8');
+  assert.match(sibPatch, /scratch-dir\/cand\.txt/);
+  assert.doesNotMatch(sibPatch, /scratch-dir\/local\.txt/);
+  assert.equal(fs.readFileSync(sibLocalPath, 'utf8'), 'sibling-local-keep\n');
+  assert.equal(runGit(['symbolic-ref', '--short', 'HEAD'], { cwd: fxSib.workDir }).trim(), 'v8');
+
+  // Formatter/verification removing an ignore rule before final staging must abort without staging or deleting local file
+  const dirFmtExpose = path.join(dirRetryIgn, 'formatter-expose-repo');
+  fs.mkdirSync(dirFmtExpose, { recursive: true });
+  const fxFmt = createFixtureRepo(dirFmtExpose);
+  runGit(['checkout', 'v8'], { cwd: fxFmt.workDir });
+  fxFmt.write('.gitignore', 'node_modules/\nscratch-dir/\n');
+  runGit(['add', '.gitignore'], { cwd: fxFmt.workDir });
+  runGit(['commit', '-m', 'chore(v8): ignore scratch-dir before formatter'], { cwd: fxFmt.workDir });
+  runGit(['push', 'origin', 'v8'], { cwd: fxFmt.workDir });
+
+  runGit(['checkout', 'main'], { cwd: fxFmt.workDir });
+  fxFmt.write('scratch-dir/cand.txt', 'sibling-from-main\n');
+  runGit(['add', 'scratch-dir/cand.txt'], { cwd: fxFmt.workDir });
+  runGit(['commit', '-m', 'feat(web): add sibling file for formatter expose test'], { cwd: fxFmt.workDir });
+  runGit(['push', 'origin', 'main'], { cwd: fxFmt.workDir });
+
+  runGit(['checkout', 'v8'], { cwd: fxFmt.workDir });
+  const fmtLocalPath = path.join(fxFmt.workDir, 'scratch-dir', 'local.txt');
+  fs.mkdirSync(path.dirname(fmtLocalPath), { recursive: true });
+  fs.writeFileSync(fmtLocalPath, 'formatter-must-keep\n');
+  const fakeBunDirFmt = path.join(dirFmtExpose, 'fake-bin');
+  fs.mkdirSync(fakeBunDirFmt, { recursive: true });
+  const fakeBunJsFmt = path.join(dirFmtExpose, 'fake-bun.mjs');
+  fs.writeFileSync(
+    fakeBunJsFmt,
+    [
+      'import fs from "node:fs";',
+      'const args = process.argv.slice(2);',
+      'if (args[0] === "install") { fs.mkdirSync("node_modules", { recursive: true }); process.exit(0); }',
+      'if (args[0] === "run" && args[1] === "prettier" && args.includes("--write")) {',
+      '  fs.writeFileSync(".gitignore", "node_modules/\\n");',
+      '  process.exit(0);',
+      '}',
+      'process.exit(0);',
+    ].join('\n'),
+  );
+  fs.writeFileSync(
+    path.join(fakeBunDirFmt, 'bun'),
+    `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(fakeBunJsFmt)} "$@"\n`,
+    { mode: 0o755 },
+  );
+  const fmtArtDir = path.join(dirFmtExpose, 'art-fmt-expose');
+  const prevPathFmt = process.env.PATH || '';
+  process.env.PATH = `${fakeBunDirFmt}${path.delimiter}${prevPathFmt}`;
+  try {
+    assert.throws(
+      () =>
+        runBackportV9ToV8({
+          repoRoot: fxFmt.workDir,
+          configPath: fxFmt.cfgPath,
+          prepareOnly: true,
+          outputDir: fmtArtDir,
+          skipPush: true,
+          skipBuildChecks: false,
+        }),
+      /Candidate changes exposed previously ignored local files as untracked.*scratch-dir\/local\.txt/,
+    );
+  } finally {
+    process.env.PATH = prevPathFmt;
+  }
+  assert.equal(fs.readFileSync(fmtLocalPath, 'utf8'), 'formatter-must-keep\n');
+  assert.equal(runGit(['symbolic-ref', '--short', 'HEAD'], { cwd: fxFmt.workDir }).trim(), 'v8');
+  assert.equal(runGit(['status', '--porcelain'], { cwd: fxFmt.workDir }).trim(), '');
+  assert.equal(fs.existsSync(path.join(fmtArtDir, 'candidate.patch')), false);
+
+  // Exact-match collision on scratch.txt and scratch-dir/local.txt must reject before cherry-pick overwrites either file
+  const dirCherryCollision = path.join(dirRetryIgn, 'cherry-collision-repo');
+  fs.mkdirSync(dirCherryCollision, { recursive: true });
+  const fxColl = createFixtureRepo(dirCherryCollision);
+  runGit(['checkout', 'v8'], { cwd: fxColl.workDir });
+  fxColl.write('.gitignore', 'node_modules/\nscratch.txt\nscratch-dir/\n');
+  runGit(['add', '.gitignore'], { cwd: fxColl.workDir });
+  runGit(['commit', '-m', 'chore(v8): ignore scratch paths'], { cwd: fxColl.workDir });
+  runGit(['push', 'origin', 'v8'], { cwd: fxColl.workDir });
+
+  runGit(['checkout', 'main'], { cwd: fxColl.workDir });
+  fxColl.write('scratch.txt', 'candidate-overwrite\n');
+  fxColl.write('scratch-dir/local.txt', 'candidate-exact-dir-overwrite\n');
+  runGit(['add', 'scratch.txt', 'scratch-dir/local.txt'], { cwd: fxColl.workDir });
+  runGit(['commit', '-m', 'feat(web): add exact colliding ignored files'], { cwd: fxColl.workDir });
+  runGit(['push', 'origin', 'main'], { cwd: fxColl.workDir });
+
+  runGit(['checkout', 'v8'], { cwd: fxColl.workDir });
+  const collScratchFile = path.join(fxColl.workDir, 'scratch.txt');
+  const collScratchDirFile = path.join(fxColl.workDir, 'scratch-dir', 'local.txt');
+  fs.writeFileSync(collScratchFile, 'local-ignored-keep\n');
+  fs.mkdirSync(path.dirname(collScratchDirFile), { recursive: true });
+  fs.writeFileSync(collScratchDirFile, 'local-dir-keep\n');
+  assert.throws(
+    () =>
+      runBackportV9ToV8({
+        repoRoot: fxColl.workDir,
+        configPath: fxColl.cfgPath,
+        prepareOnly: true,
+        outputDir: path.join(dirCherryCollision, 'art-collision'),
+        skipPush: true,
+        skipBuildChecks: true,
+      }),
+    /colliding with pre-existing ignored local files.*scratch\.txt/,
+  );
+  assert.equal(fs.readFileSync(collScratchFile, 'utf8'), 'local-ignored-keep\n');
+  assert.equal(fs.readFileSync(collScratchDirFile, 'utf8'), 'local-dir-keep\n');
+  assert.equal(runGit(['symbolic-ref', '--short', 'HEAD'], { cwd: fxColl.workDir }).trim(), 'v8');
+  assert.equal(runGit(['status', '--porcelain'], { cwd: fxColl.workDir }).trim(), '');
+}
+
+function minimalCoreBackportWriteSelfTest(tmpRoot) {
+  const dir = path.join(tmpRoot, 'core-write-guards');
+  fs.mkdirSync(dir, { recursive: true });
+  const fx = createFixtureRepo(dir);
+  runGit(['checkout', 'main'], { cwd: fx.workDir });
+  fx.write('src/core-write.ts', 'export const coreWrite = true;\n');
+  runGit(['add', 'src/core-write.ts'], { cwd: fx.workDir });
+  runGit(['commit', '-m', 'fix(web): core write guards'], { cwd: fx.workDir });
+  const sha = runGit(['rev-parse', 'HEAD'], { cwd: fx.workDir }).trim();
+  runGit(['push', 'origin', 'main'], { cwd: fx.workDir });
+
+  const artifactDir = path.join(dir, 'artifact');
+  const prepRes = runBackportV9ToV8({
+    repoRoot: fx.workDir,
+    configPath: fx.cfgPath,
+    prepareOnly: true,
+    outputDir: artifactDir,
+    skipPush: true,
+    skipBuildChecks: true,
+  });
+  assert.equal(prepRes.status, 'prepared-pr');
+  assert.equal(prepRes.hasArtifact, true);
+  assert.ok(fs.existsSync(path.join(artifactDir, 'result.json')));
+  assert.ok(fs.existsSync(path.join(artifactDir, 'candidate.patch')));
+
+  const publishClone = path.join(dir, 'publish-clone');
+  runGit(['clone', fx.remoteDir, publishClone]);
+  runGit(['config', 'user.name', 'Publish Bot'], { cwd: publishClone });
+  runGit(['config', 'user.email', 'publish@example.invalid'], { cwd: publishClone });
+  const pubRes = publishPreparedBackport({
+    repoRoot: publishClone,
+    artifactDir,
+    configPath: fx.cfgPath,
+    skipPush: true,
+  });
+  assert.equal(pubRes.status, 'created-pr');
+  assert.equal(pubRes.createdPrs[0]?.sha, sha);
+
+  const statePersist = persistStateToStateBranch({
+    repoRoot: fx.workDir,
+    stateBranch: 'backport/v9-to-v8-state',
+    targetBranch: 'v8',
+    stateFile: '.github/v9-backport-state.json',
+    state: { lastReviewedMainSha: sha, updatedAt: new Date().toISOString(), entries: {} },
+    skipPush: true,
+  });
+  assert.equal(statePersist.ok, true);
+  assert.equal(statePersist.changed, true);
+}
+
+function selfTest({ fast = false } = {}) {
+  // 1. Unit tests for classifyCommitForSkip, model resolution, budget math, PR states, skip decisions, output formatting
+  const sampleState = {
+    entries: {
+      abcdef1234567: { status: 'backported' },
+      skip111222333: { status: 'skipped', reason: 'codex-not-applicable' },
+      rej4445556667: { status: 'rejected', reason: 'pr-closed-unmerged' },
+      def7778889990: { status: 'deferred', reason: 'codex-budget-before-install', budgetDeferCount: 1 },
+    },
+  };
+  const sampleBackported = new Set(['111122223333']);
+  assert.equal(
+    classifyCommitForSkip({ sha: 'abcdef1234567', subject: 'fix: a', changedFiles: ['src/web.ts'], state: sampleState, backportedShas: sampleBackported }).skip,
+    true,
+  );
+  assert.equal(
+    classifyCommitForSkip({ sha: 'skip111222333', subject: 'fix: retryable skip', changedFiles: ['src/web.ts'], state: sampleState, backportedShas: sampleBackported, explicitCommit: false }).reason,
+    'already-recorded:skipped',
+  );
+  assert.equal(
+    classifyCommitForSkip({ sha: 'skip111222333', subject: 'fix: retryable skip', changedFiles: ['src/web.ts'], state: sampleState, backportedShas: sampleBackported, explicitCommit: true }).skip,
+    false,
+  );
+  assert.equal(
+    classifyCommitForSkip({ sha: 'rej4445556667', subject: 'fix: retryable reject', changedFiles: ['src/web.ts'], state: sampleState, backportedShas: sampleBackported, explicitCommit: true }).skip,
+    false,
+  );
+  assert.equal(
+    classifyCommitForSkip({ sha: 'def7778889990', subject: 'fix: deferred', changedFiles: ['src/web.ts'], state: sampleState, backportedShas: sampleBackported, explicitCommit: false }).skip,
+    false,
+  );
+  assert.equal(
+    classifyCommitForSkip({ sha: 'def7778889990', subject: 'fix: deferred', changedFiles: ['src/web.ts'], state: sampleState, backportedShas: sampleBackported, explicitCommit: true }).skip,
+    false,
+  );
+  assert.equal(
+    classifyCommitForSkip({
+      sha: 'def7778889990',
+      subject: 'fix: deferred overridden by skipCommits',
+      changedFiles: ['src/web.ts'],
+      state: sampleState,
+      backportedShas: sampleBackported,
+      skipCommits: ['def7778889990'],
+      explicitCommit: false,
+    }).reason,
+    'config-skip-list',
+  );
+  const mergedQueue = mergeQueueStates(
+    {
+      lastReviewedMainSha: '1111111',
+      entries: {
+        termSha: { status: 'backported', method: 'pr-merged' },
+        deferSha: { status: 'deferred', budgetDeferCount: 2, reason: 'earlier' },
+        toSkipSha: { status: 'deferred', budgetDeferCount: 1, reason: 'earlier' },
+      },
+    },
+    {
+      lastReviewedMainSha: '2222222',
+      entries: {
+        termSha: { status: 'deferred', budgetDeferCount: 1, reason: 'stale-overlap' },
+        deferSha: { status: 'deferred', budgetDeferCount: 1, reason: 'smaller-overlap' },
+        toSkipSha: { status: 'skipped', method: 'codex', reason: 'codex-not-applicable' },
+      },
+    },
+  );
+  assert.equal(mergedQueue.entries.termSha.status, 'backported');
+  assert.equal(mergedQueue.entries.deferSha.budgetDeferCount, 2);
+  assert.equal(mergedQueue.entries.toSkipSha.status, 'skipped');
+
+  assert.equal(isFrozenLockfileMismatchError('error: lockfile had changes, but lockfile is frozen'), true);
+  assert.equal(isFrozenLockfileMismatchError('error: --frozen-lockfile requires a lockfile'), true);
+  assert.equal(isFrozenLockfileMismatchError('frozen lockfile mismatch'), true);
+  assert.equal(isFrozenLockfileMismatchError('error: FailedToOpenSocket'), false);
+  assert.equal(isFrozenLockfileMismatchError('ECONNRESET'), false);
+  assert.equal(isFrozenLockfileMismatchError('[error: spawnSync bun ETIMEDOUT]'), false);
+  assert.equal(isFrozenLockfileMismatchError('HTTP 503 Service Unavailable'), false);
+  assert.equal(isFrozenLockfileMismatchError(''), false);
+
+  // 3-way stateDelta merge rules: unchanged entries not clobbered, higher-rank remote preserved on conflict
+  const mergedDeltaConflict = mergeQueueStates(
+    {
+      lastReviewedMainSha: '3333333',
+      entries: {
+        xSha: { status: 'backported', method: 'git', reason: 'already-in-v8' },
+        zSha: { status: 'rejected', reason: 'pr-closed-unmerged' },
+      },
+    },
+    {
+      baseLastReviewedMainSha: '1111111',
+      lastReviewedMainSha: '2222222',
+      baseEntries: {
+        xSha: { status: 'rejected', reason: 'pr-closed-unmerged' },
+        ySha: null,
+        zSha: { status: 'rejected', reason: 'pr-closed-unmerged' },
+      },
+      entries: {
+        xSha: { status: 'skipped', method: 'codex', reason: 'codex-not-applicable' },
+        ySha: { status: 'skipped', method: 'skip', reason: 'release-or-ci-chore' },
+        zSha: { status: 'skipped', method: 'codex', reason: 'explicit-override' },
+      },
+    },
+  );
+  assert.equal(mergedDeltaConflict.entries.xSha.status, 'backported', 'Concurrent remote backported must beat stale skipped');
+  assert.equal(mergedDeltaConflict.entries.ySha.status, 'skipped');
+  assert.equal(mergedDeltaConflict.entries.zSha.status, 'skipped', 'Unmodified remote entry accepts incoming update');
+  assert.equal(mergedDeltaConflict.lastReviewedMainSha, '3333333', 'Concurrent remote lastReviewedMainSha must be kept');
+
+  const mergedExplicitDelta = mergeQueueStates(
+    { lastReviewedMainSha: '3333333', entries: {} },
+    { baseLastReviewedMainSha: '1111111', lastReviewedMainSha: null, baseEntries: {}, entries: { ySha: { status: 'skipped' } } },
+  );
+  assert.equal(mergedExplicitDelta.lastReviewedMainSha, '3333333');
+
+  // Strict CLI flag parsing
+  assert.deepEqual(parseCliArgs([]), { mode: 'run', prepareOnly: false, outputDir: '' });
+  assert.deepEqual(parseCliArgs(['--self-test']), { mode: 'self-test' });
+  assert.deepEqual(parseCliArgs(['--publish-artifact', 'artifact-dir-a']), {
+    mode: 'publish-artifact',
+    artifactDir: 'artifact-dir-a',
+  });
+  assert.deepEqual(parseCliArgs(['--publish-artifact=artifact-dir-b']), {
+    mode: 'publish-artifact',
+    artifactDir: 'artifact-dir-b',
+  });
+  assert.deepEqual(parseCliArgs(['--prepare-only', '--output-dir', 'artifact-dir-a']), {
+    mode: 'run',
+    prepareOnly: true,
+    outputDir: 'artifact-dir-a',
+  });
+  assert.deepEqual(parseCliArgs(['--prepare-only', '--output-dir=artifact-dir-b']), {
+    mode: 'run',
+    prepareOnly: true,
+    outputDir: 'artifact-dir-b',
+  });
+  assert.throws(() => parseCliArgs(['--publish-artifact']), /--publish-artifact requires a directory path/);
+  assert.throws(() => parseCliArgs(['--publish-artifact=']), /--publish-artifact requires a directory path/);
+  assert.throws(() => parseCliArgs(['--publish-artifact', '--prepare-only']), /--publish-artifact requires a directory path/);
+  assert.throws(() => parseCliArgs(['--prepare-only', '--output-dir=']), /--output-dir requires a directory path/);
+  assert.throws(() => parseCliArgs(['--prepare-only', '--output-dir']), /--output-dir requires a directory path/);
+  assert.throws(() => parseCliArgs(['--prepare-only']), /--prepare-only requires --output-dir <dir>/);
+  assert.throws(() => parseCliArgs(['--output-dir', 'artifact-dir-a']), /--output-dir requires --prepare-only/);
+  assert.throws(() => parseCliArgs(['--self-tset']), /Unknown CLI argument: --self-tset/);
+  assert.throws(() => parseCliArgs(['extra-arg']), /Unknown CLI argument: extra-arg/);
+  assert.throws(() => parseCliArgs(['--self-test', '--prepare-only']), /--self-test cannot be combined/);
+  assert.throws(() => parseCliArgs(['--publish-artifact', 'artifact-dir-a', '--self-test']), /--publish-artifact cannot be combined/);
+  assert.equal(resolvePrepareCliExitCode({ prepareOnly: true }, { status: 'prepared-pr', hasArtifact: true }), 0);
+  assert.equal(
+    resolvePrepareCliExitCode(
+      { prepareOnly: true },
+      { status: 'prepared-pr-recovery-failed', hasArtifact: true, recoveryError: 'failed' },
+    ),
+    1,
+  );
+  assert.equal(
+    resolvePrepareCliExitCode(
+      { prepareOnly: true },
+      { status: 'prepared-pr-recovery-failed', hasArtifact: false, recoveryError: 'failed' },
+    ),
+    1,
+  );
+  assert.equal(
+    resolvePrepareCliExitCode({ prepareOnly: true }, { status: 'prepared-error', hasArtifact: true, fatalError: 'fatal' }),
+    0,
+  );
+  assert.equal(
+    resolvePrepareCliExitCode({ prepareOnly: true }, { status: 'prepared-error', hasArtifact: false, fatalError: 'fatal' }),
+    1,
+  );
+  assert.equal(
+    resolvePrepareCliExitCode(
+      { prepareOnly: true },
+      { status: 'prepared-error', hasArtifact: true, fatalError: 'fatal', recoveryError: 'rec' },
+    ),
+    1,
+  );
+  assert.equal(
+    resolvePrepareCliExitCode(
+      { prepareOnly: false },
+      { status: 'prepared-error', hasArtifact: true, fatalError: 'fatal', recoveryError: 'rec' },
+    ),
+    0,
+  );
+  const selfScriptPath = fileURLToPath(import.meta.url);
+  for (const [badArgs, pattern] of [
+    [['--publish-artifact'], /--publish-artifact requires a directory path/],
+    [['--publish-artifact='], /--publish-artifact requires a directory path/],
+    [['--self-tset'], /Unknown CLI argument: --self-tset/],
+  ]) {
+    const cliFail = tryRun(process.execPath, [selfScriptPath, ...badArgs], { timeout: 10_000 });
+    assert.equal(cliFail.ok, false, `Expected CLI failure for ${badArgs.join(' ')}`);
+    assert.match(cliFail.stderr, pattern);
+  }
+  assert.equal(
+    classifyCommitForSkip({ sha: 'abcdef1234567', subject: 'fix: already done', changedFiles: ['src/web.ts'], state: sampleState, backportedShas: sampleBackported, explicitCommit: true }).reason,
+    'already-recorded:backported',
+  );
+  assert.equal(
+    classifyCommitForSkip({ sha: '1111222233334444', subject: 'fix: b', changedFiles: ['src/web.ts'], state: sampleState, backportedShas: sampleBackported }).reason,
+    'already-in-v8',
+  );
+  assert.equal(
+    classifyCommitForSkip({ sha: '999988887777', subject: 'chore(release): 9.1.2', changedFiles: ['package.json'], state: sampleState, backportedShas: sampleBackported }).reason,
+    'release-or-ci-chore',
+  );
+  assert.equal(
+    classifyCommitForSkip({ sha: '999988887777', subject: 'docs: update doc', changedFiles: ['README.md'], state: sampleState, backportedShas: sampleBackported }).reason,
+    'release-or-ci-chore',
+  );
+  assert.equal(
+    classifyCommitForSkip({
+      sha: '999988887777',
+      subject: 'ci: tweak workflow, lockfile, and workflow tests',
+      changedFiles: ['.github/workflows/test.yml', '.github/sibling-sync.json', 'bun.lock', 'scripts/test-release-workflows.mjs'],
+      state: sampleState,
+      backportedShas: sampleBackported,
+    }).reason,
+    'protected-paths-only',
+  );
+  assert.equal(
+    classifyCommitForSkip({
+      sha: '999988887777',
+      subject: 'fix(ci): update pipeline',
+      fullMessage: 'fix(ci): update pipeline\n\nBackport: none',
+      changedFiles: ['package.json'],
+      state: sampleState,
+      backportedShas: sampleBackported,
+    }).reason,
+    'skip-backport-trailer',
+  );
+  assert.equal(
+    classifyCommitForSkip({
+      sha: 'deadbeef123456',
+      subject: 'fix(ci): main only script',
+      changedFiles: ['scripts/other.mjs'],
+      state: sampleState,
+      backportedShas: sampleBackported,
+      skipCommits: ['deadbeef1234'],
+    }).reason,
+    'config-skip-list',
+  );
+  assert.equal(
+    classifyCommitForSkip({
+      sha: '999988887777',
+      subject: 'fix(ios): fix reload',
+      changedFiles: ['.github/workflows/test.yml', 'ios/Sources/CapacitorUpdaterPlugin/CapgoUpdater.swift'],
+      state: sampleState,
+      backportedShas: sampleBackported,
+    }).skip,
+    false,
+  );
+
+  assert.equal(resolveBackportModel({ optionModel: '', envModel: '', configModel: 'custom-model' }), 'custom-model');
+  assert.equal(resolveBackportModel({ optionModel: '  ', envModel: 'env-model', configModel: 'custom-model' }), 'env-model');
+  assert.equal(resolveBackportModel({ optionModel: '', envModel: '', configModel: '' }), 'gpt-5.4');
+
+  assert.equal(computeCodexBudgetMs({ totalBudgetMs: 450_000, elapsedMs: 0, codexTimeoutMs: 360_000, verifyReserveMs: 120_000 }), 330_000);
+  assert.equal(computeCodexBudgetMs({ totalBudgetMs: 450_000, elapsedMs: 250_000, codexTimeoutMs: 360_000, verifyReserveMs: 120_000 }), 80_000);
+  assert.match(CODEX_CLI_PACKAGE, /^@openai\/codex@\d+\.\d+\.\d+$/, 'CODEX_CLI_PACKAGE must be pinned to an exact version');
+  assert.equal(remainingStepTimeoutMs(1000, 100_000, () => 90_000), null);
+  assert.equal(remainingStepTimeoutMs(1000, 100_000, () => 50_000), 51_000);
+  assert.ok(
+    PROCESS_GROUP_SUPERVISOR_SRC.includes('if (isProcGone(err)) continue;'),
+    'Linux zombie scan must fail closed on EACCES/EPERM',
+  );
+
+  assert.equal(parseCodexSkipDecision('notes\nBACKPORT_DECISION: NOT_APPLICABLE - v9 only')?.decision, 'NOT_APPLICABLE');
+  assert.equal(parseCodexSkipDecision('BACKPORT_DECISION: ALREADY_COVERED: in #1058')?.decision, 'ALREADY_COVERED');
+  assert.equal(parseCodexSkipDecision('BACKPORT_DECISION: NOT_APPLICABLE_EXTRA'), null);
+  assert.equal(parseCodexSkipDecision('Edited some files without explicit skip decision'), null);
+
+  assert.equal(matchOpenManagedBackportPr([{ number: 77, headRefName: 'backport/v9-to-v8-12345678', labels: [] }], 'v8')?.number, '77');
+  assert.equal(matchOpenManagedBackportPr([{ number: 78, headRefName: 'manual-branch', labels: [{ name: 'v9-backport' }] }], 'v8')?.number, '78');
+  assert.equal(matchOpenManagedBackportPr([{ number: 79, headRefName: 'feat/unrelated', labels: [] }], 'v8'), null);
+  const page1Unrelated = Array.from({ length: 35 }, (_, idx) => ({
+    number: 1000 + idx,
+    head: { ref: `feat/unrelated-${idx}`, sha: `000000000000000000000000000000000000${String(idx).padStart(4, '0')}` },
+    labels: [],
+  }));
+  const paginatedMatch = matchOpenManagedBackportPr(
+    flattenPaginatedJsonPages(
+      JSON.stringify([
+        page1Unrelated,
+        [{ number: 99, head: { ref: 'backport/v9-to-v8-abcd1234', sha: 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef' }, labels: [] }],
+      ]),
+    ),
+    'v8',
+  );
+  assert.equal(paginatedMatch?.number, '99');
+  assert.equal(paginatedMatch?.headRefOid, 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef');
+  assert.equal(matchOpenManagedBackportPr(flattenPaginatedJsonPages('[[]]'), 'v8'), null);
+
+  assert.equal(classifyPrListStates([{ number: 10, state: 'CLOSED', mergedAt: null }]).status, 'closed-unmerged');
+  assert.equal(
+    classifyPrListStates([
+      { number: 10, state: 'CLOSED', mergedAt: null },
+      { number: 11, state: 'MERGED', mergedAt: '2026-01-01T00:00:00Z' },
+    ]).status,
+    'merged',
+  );
+  assert.equal(classifyPrListStates([{ number: 12, state: 'OPEN', mergedAt: null }]).status, 'open');
+
+  assert.equal(redactSecrets('error token=abc12345 xyz', ['abc12345']), 'error token=[REDACTED] xyz');
+
+  // Verify formatCommandOutput preserves stdout errors behind bun stderr echo and preserves timeout errors/signals
+  const formattedTsc = formatCommandOutput(
+    {
+      stderr: '$ bun run build\n' + 'info '.repeat(200),
+      stdout: 'src/plugin.ts(42,3): error TS2322: Type string is not assignable',
+      error: null,
+      signal: null,
+      status: 2,
+    },
+    300,
+  );
+  assert.match(formattedTsc, /error TS2322/);
+
+  const formattedTimeout = formatCommandOutput(
+    {
+      stderr: 'long log '.repeat(200),
+      stdout: '',
+      error: 'spawnSync bunx ETIMEDOUT',
+      signal: 'SIGKILL',
+      status: null,
+    },
+    200,
+  );
+  assert.match(formattedTimeout, /^\[error: spawnSync bunx ETIMEDOUT\] \[signal: SIGKILL\]/);
+
+  assert.throws(() => validateTargetConfig('v8', { major: 'invalid' }), /targets\.v8\.major/);
+
+  // 2. Unit tests for detectV9OnlyMarkers
+  const v9Diff = [
+    'diff --git a/ios/Sources/CapacitorUpdaterPlugin/CapacitorUpdaterPlugin.swift b/ios/Sources/CapacitorUpdaterPlugin/CapacitorUpdaterPlugin.swift',
+    '+++ b/ios/Sources/CapacitorUpdaterPlugin/CapacitorUpdaterPlugin.swift',
+    '+        self.notifyListenersOnMain(CapacitorUpdaterPlugin.updaterEvent, data: payload)',
+    'diff --git a/scripts/check-cap9-deprecated.mjs b/scripts/check-cap9-deprecated.mjs',
+    '+++ b/scripts/check-cap9-deprecated.mjs',
+    '+const marker = "updaterEvent";',
+    'diff --git a/Package.swift b/Package.swift',
+    '+++ b/Package.swift',
+    '+        .package(url: "https://github.com/ionic-team/capacitor.git", from: "9.0.0")',
+    '-        self.notifyListeners("updaterEvent", data: payload)',
+  ].join('\n');
+  const markers = detectV9OnlyMarkers(v9Diff);
+  assert.equal(markers.length, 2, `Expected 2 v9 markers, got ${JSON.stringify(markers)}`);
+  assert.equal(markers[0].file, 'ios/Sources/CapacitorUpdaterPlugin/CapacitorUpdaterPlugin.swift');
+  assert.equal(markers[1].file, 'Package.swift');
+
+  const safeDiff = [
+    'diff --git a/ios/Sources/CapacitorUpdaterPlugin/CapacitorUpdaterPlugin.swift b/ios/Sources/CapacitorUpdaterPlugin/CapacitorUpdaterPlugin.swift',
+    '+++ b/ios/Sources/CapacitorUpdaterPlugin/CapacitorUpdaterPlugin.swift',
+    '+        self.notifyListenersOnMain("appReady", data: payload)',
+  ].join('\n');
+  assert.equal(detectV9OnlyMarkers(safeDiff).length, 0);
+
+  // 3. Unit tests for extractBackportedShas & highestVersion & SIGKILL enforcement on SIGTERM-trapping child
+  const shas = extractBackportedShas('chore: backport\n\nBackported-from: 2a10e95f9010aeffd8ae7971d795ac963d6a2bfe\n(cherry picked from commit 97397c88)');
+  assert.ok(shas.has('2a10e95f9010aeffd8ae7971d795ac963d6a2bfe'));
+  assert.ok(shas.has('97397c88'));
+  assert.equal(highestVersion(['8.54.3', '8.54.10', '8.55.0', 'invalid']), '8.55.0');
+
+  const killRes = tryRun(
+    process.execPath,
+    ['-e', 'process.on("SIGTERM", () => {}); setTimeout(() => {}, 10000);'],
+    { timeout: 200 },
+  );
+  assert.equal(killRes.ok, false);
+  assert.equal(killRes.signal, 'SIGKILL');
+
+  // 4. Integration tests in temp git repo
+  const tmpRoot = createPrivateTempDir('v9-backport-selftest-');
+  try {
+    // 3b. Process-group termination & immediate descendant exit probe on timeout, outer timeout unconfirmed cleanup, and base64 NUL-byte stream transport
+    const startedMarker = path.join(tmpRoot, 'grandchild-started.txt');
+    const orphanMarker = path.join(tmpRoot, 'grandchild-should-not-exist.txt');
+    const gcCode = [
+      'const fs = require("node:fs");',
+      'const tmpFile = process.argv[1] + ".tmp";',
+      'fs.writeFileSync(tmpFile, String(process.pid));',
+      'fs.renameSync(tmpFile, process.argv[1]);',
+      'process.stdout.write("READY\\n");',
+      'setTimeout(() => fs.writeFileSync(process.argv[2], "leaked"), 700);',
+    ].join(' ');
+    const parentLauncher =
+      'const { spawn } = require("node:child_process"); spawn(process.execPath, ["-e", process.argv[1], process.argv[2], process.argv[3]], { stdio: "inherit" }); setTimeout(() => {}, 10000);';
+    const treeRes = tryRun(
+      process.execPath,
+      ['-e', parentLauncher, gcCode, startedMarker, orphanMarker],
+      { timeout: 200, startTimeoutAfterStdout: 'READY\n' },
+    );
+    assert.equal(treeRes.ok, false);
+    assert.equal(treeRes.signal, 'SIGKILL');
+    assert.match(treeRes.error || '', /ETIMEDOUT/);
+    assert.equal(treeRes.cleanupConfirmed, true);
+    assert.match(treeRes.stdout || '', /READY\n/);
+    assert.equal(fs.existsSync(startedMarker), true, 'Grandchild must start before timeout');
+    const grandchildPid = Number(fs.readFileSync(startedMarker, 'utf8').trim());
+    assert.ok(Number.isInteger(grandchildPid) && grandchildPid > 0, 'Grandchild PID must be recorded');
+    assert.equal(
+      isProcessTerminated(grandchildPid),
+      true,
+      'Grandchild process must already be terminated immediately when tryRun returns',
+    );
+    assert.equal(fs.existsSync(orphanMarker), false, 'Timed-out grandchild must not write before or at tryRun return');
+    assert.deepEqual(parseLinuxProcStat('1234 (node) Z 1 1230 1230 0 -1'), { state: 'Z', ppid: 1, pgrp: 1230 });
+    assert.deepEqual(parseLinuxProcStat('5678 (bun (worker) 1) D 1 5670 5670'), { state: 'D', ppid: 1, pgrp: 5670 });
+    assert.equal(parseLinuxProcStat('malformed'), null);
+    assert.equal(isProcessTerminated(process.pid), false);
+
+    const outerPidFile = path.join(tmpRoot, 'outer-timeout.pid');
+    try {
+      const outerTimeoutRes = tryRun(
+        process.execPath,
+        [
+          '-e',
+          'require("node:fs").writeFileSync(process.argv[1], String(process.pid)); setTimeout(() => {}, 1500);',
+          outerPidFile,
+        ],
+        {
+          timeout: 2000,
+          supervisorTimeoutMs: 120,
+        },
+      );
+      assert.equal(outerTimeoutRes.ok, false);
+      assert.equal(outerTimeoutRes.cleanupConfirmed, false, 'Outer supervisor timeout must report cleanupConfirmed=false');
+    } finally {
+      if (fs.existsSync(outerPidFile)) {
+        const outerPid = Number(fs.readFileSync(outerPidFile, 'utf8').trim());
+        if (Number.isInteger(outerPid) && outerPid > 1 && outerPid !== process.pid) {
+          try {
+            process.kill(-outerPid, 'SIGKILL');
+          } catch {
+            /* group already exited */
+          }
+          try {
+            process.kill(outerPid, 'SIGKILL');
+          } catch {
+            /* process already exited */
+          }
+        }
+      }
+    }
+
+    const nulStreamSize = 400 * 1024;
+    const nulRes = tryRun(
+      process.execPath,
+      ['-e', `process.stdout.write(Buffer.alloc(${nulStreamSize}, 0));`],
+      { timeout: 5000, maxBuffer: 512 * 1024, encoding: null },
+    );
+    assert.equal(nulRes.ok, true);
+    assert.equal(Buffer.isBuffer(nulRes.stdout), true);
+    assert.equal(nulRes.stdout.length, nulStreamSize, 'Base64 supervisor framing must preserve NUL-heavy payloads within maxBuffer');
+    assert.equal(nulRes.cleanupConfirmed, true);
+
+    const fastTimedRes = tryRun(process.execPath, ['-e', 'process.stdout.write("timed-ok");'], { timeout: 5000 });
+    assert.equal(fastTimedRes.ok, true);
+    assert.equal(fastTimedRes.stdout, 'timed-ok');
+    assert.equal(fastTimedRes.cleanupConfirmed, true);
+    assertOrdinaryExitCleansDetachedHelper(tmpRoot);
+    assertDetachedGrandchildCleanup(tmpRoot);
+
+    if (fast) {
+      minimalCoreBackportWriteSelfTest(tmpRoot);
+      console.log('backport-v9-to-v8 self-test passed');
+      return;
+    }
+
+    // 4a. Clean cherry-pick + skips persisted on orphan state branch (never on v8 or PR commit)
+    const dirA = path.join(tmpRoot, 'case-a');
+    fs.mkdirSync(dirA, { recursive: true });
+    const fxA = createFixtureRepo(dirA);
+    const v8HeadBeforeA = runGit(['rev-parse', 'origin/v8'], { cwd: fxA.workDir }).trim();
+
+    runGit(['checkout', 'main'], { cwd: fxA.workDir });
+    fxA.write('CHANGELOG.md', '## 9.0.3\n');
+    runGit(['add', 'CHANGELOG.md'], { cwd: fxA.workDir });
+    runGit(['commit', '-m', 'chore(release): 9.0.3'], { cwd: fxA.workDir });
+
+    fxA.write('.github/workflows/test.yml', 'name: test-v9-updated\n');
+    runGit(['add', '.github/workflows/test.yml'], { cwd: fxA.workDir });
+    runGit(['commit', '-m', 'ci: update v9 workflow only'], { cwd: fxA.workDir });
+    const ciShaA = runGit(['rev-parse', 'HEAD'], { cwd: fxA.workDir }).trim();
+
+    fxA.write('src/plugin.ts', 'export const mode = "fixed";\n');
+    fxA.write('.github/workflows/test.yml', 'name: test-v9-touched-too\n');
+    runGit(['add', '-A'], { cwd: fxA.workDir });
+    runGit(['commit', '-m', 'fix(web): harden mode handling'], { cwd: fxA.workDir });
+    const fixShaA = runGit(['rev-parse', 'HEAD'], { cwd: fxA.workDir }).trim();
+    runGit(['push', 'origin', 'main'], { cwd: fxA.workDir });
+
+    const resA = runBackportV9ToV8({
+      repoRoot: fxA.workDir,
+      configPath: fxA.cfgPath,
+      skipPush: true,
+      skipBuildChecks: true,
+    });
+    assert.equal(resA.status, 'created-pr');
+    assert.equal(resA.skipped.length, 2);
+    assert.equal(resA.createdPrs[0].method, 'cherry-pick');
+    assert.equal(resA.createdPrs[0].version, '8.54.4');
+    assert.equal(fs.readFileSync(path.join(fxA.workDir, '.github/workflows/test.yml'), 'utf8'), 'name: test-v8\n');
+    assert.equal(fs.readFileSync(path.join(fxA.workDir, 'src/plugin.ts'), 'utf8'), 'export const mode = "fixed";\n');
+    assert.equal(JSON.parse(fs.readFileSync(path.join(fxA.workDir, 'package.json'), 'utf8')).version, '8.54.4');
+    assert.match(fs.readFileSync(path.join(fxA.workDir, 'ios/Sources/CapacitorUpdaterPlugin/CapacitorUpdaterPlugin.swift'), 'utf8'), /"8\.54\.4"/);
+    assert.match(fs.readFileSync(path.join(fxA.workDir, 'android/src/main/java/ee/forgr/capacitor_updater/CapacitorUpdaterPlugin.java'), 'utf8'), /"8\.54\.4"/);
+    const prChangedFiles = runGit(['diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD'], { cwd: fxA.workDir }).trim().split('\n');
+    assert.ok(!prChangedFiles.includes('.github/v9-backport-state.json'), 'PR commit must not modify stateFile');
+    assert.equal(runGit(['rev-parse', 'origin/v8'], { cwd: fxA.workDir }).trim(), v8HeadBeforeA, 'origin/v8 must not be touched');
+    const savedStateA = readJsonFromGitRef(fxA.workDir, 'backport/v9-to-v8-state', '.github/v9-backport-state.json');
+    assert.equal(savedStateA.lastReviewedMainSha, ciShaA);
+    assert.equal(savedStateA.entries[fixShaA], undefined, 'Unmerged PR commit stays pending until merged or closed');
+
+    // Validate staged diff policy enforcement on bun.lock & protected paths
+    runGit(['reset', '--soft', 'HEAD~1'], { cwd: fxA.workDir });
+    fxA.write('bun.lock', '{}');
+    runGit(['add', 'bun.lock'], { cwd: fxA.workDir });
+    assert.equal(validateStagedDiff({ repoRoot: fxA.workDir, baseRef: 'origin/v8', allowRootLockfile: false }).ok, false);
+    assert.equal(validateStagedDiff({ repoRoot: fxA.workDir, baseRef: 'origin/v8', allowRootLockfile: true }).ok, true);
+    runGit(['reset', '--mixed', 'HEAD'], { cwd: fxA.workDir });
+    fxA.write('.github/workflows/test.yml', 'name: bad-protected-stage\n');
+    runGit(['add', '.github/workflows/test.yml'], { cwd: fxA.workDir });
+    assert.equal(validateStagedDiff({ repoRoot: fxA.workDir, baseRef: 'origin/v8', allowRootLockfile: true }).ok, false);
+    resetBranchToBase(fxA.workDir, 'origin/v8');
+
+    // Restore PR commit and simulate merge into v8 -> next run marks fixShaA already-in-v8
+    const resARepeat = runBackportV9ToV8({
+      repoRoot: fxA.workDir,
+      configPath: fxA.cfgPath,
+      skipPush: true,
+      skipBuildChecks: true,
+    });
+    assert.equal(resARepeat.status, 'created-pr');
+    const prCommitShaA = runGit(['rev-parse', 'HEAD'], { cwd: fxA.workDir }).trim();
+    runGit(['checkout', 'v8'], { cwd: fxA.workDir });
+    runGit(['merge', '--ff-only', prCommitShaA], { cwd: fxA.workDir });
+    runGit(['push', 'origin', 'v8'], { cwd: fxA.workDir });
+    const resAMerged = runBackportV9ToV8({
+      repoRoot: fxA.workDir,
+      configPath: fxA.cfgPath,
+      skipPush: true,
+      skipBuildChecks: true,
+    });
+    assert.equal(resAMerged.status, 'recorded-skips');
+    assert.equal(resAMerged.skipped[0].reason, 'already-in-v8');
+    const savedStateAAfter = readJsonFromGitRef(fxA.workDir, 'backport/v9-to-v8-state', '.github/v9-backport-state.json');
+    assert.equal(savedStateAAfter.lastReviewedMainSha, fixShaA);
+    assert.equal(savedStateAAfter.entries[fixShaA].status, 'backported');
+
+    // 4b. Conflict fallback to mock Codex verifying CODEX_API_KEY is set and GH_TOKEN is stripped
+    const dirB = path.join(tmpRoot, 'case-b');
+    fs.mkdirSync(dirB, { recursive: true });
+    const fxB = createFixtureRepo(dirB);
+    runGit(['checkout', 'v8'], { cwd: fxB.workDir });
+    fxB.write('src/plugin.ts', 'export const mode = "v8-diverged";\n');
+    runGit(['add', 'src/plugin.ts'], { cwd: fxB.workDir });
+    runGit(['commit', '-m', 'fix(v8): diverged line'], { cwd: fxB.workDir });
+    runGit(['push', 'origin', 'v8'], { cwd: fxB.workDir });
+
+    runGit(['checkout', 'main'], { cwd: fxB.workDir });
+    fxB.write('src/plugin.ts', 'export const mode = "v9-fix";\n');
+    runGit(['add', 'src/plugin.ts'], { cwd: fxB.workDir });
+    runGit(['commit', '-m', 'fix(web): conflicting fix'], { cwd: fxB.workDir });
+    const fixShaB = runGit(['rev-parse', 'HEAD'], { cwd: fxB.workDir }).trim();
+    runGit(['push', 'origin', 'main'], { cwd: fxB.workDir });
+
+    const mockCodexPath = path.join(tmpRoot, 'mock-codex.mjs');
+    fs.writeFileSync(
+      mockCodexPath,
+      [
+        '#!/usr/bin/env node',
+        'import fs from "node:fs";',
+        'if (process.env.GH_TOKEN) { console.error("GH_TOKEN leaked to codex"); process.exit(2); }',
+        'if (process.env.CODEX_API_KEY !== "test-openai-key") { console.error("Missing CODEX_API_KEY"); process.exit(5); }',
+        'const prompt = fs.readFileSync(0, "utf8");',
+        'if (!prompt.includes("Capacitor 8 LTS compatibility rules")) { process.exit(3); }',
+        'fs.writeFileSync("src/plugin.ts", "export const mode = \\"v8-adapted\\";\\n");',
+        'fs.writeFileSync(".github/workflows/test.yml", "name: sneaky-edit\\n");',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+
+    const resB = runBackportV9ToV8({
+      repoRoot: fxB.workDir,
+      configPath: fxB.cfgPath,
+      skipPush: true,
+      skipBuildChecks: true,
+      codexBin: mockCodexPath,
+      ghToken: 'secret-token-should-not-leak',
+      codexApiKey: 'test-openai-key',
+    });
+    assert.equal(resB.status, 'created-pr');
+    assert.equal(resB.createdPrs[0].method, 'codex');
+    assert.equal(fs.readFileSync(path.join(fxB.workDir, 'src/plugin.ts'), 'utf8'), 'export const mode = "v8-adapted";\n');
+    assert.equal(fs.readFileSync(path.join(fxB.workDir, '.github/workflows/test.yml'), 'utf8'), 'name: test-v8\n');
+    assert.equal(JSON.parse(fs.readFileSync(path.join(fxB.workDir, 'package.json'), 'utf8')).version, '8.54.4');
+    const logB = runGit(['log', '-1', '--format=%B'], { cwd: fxB.workDir });
+    assert.match(logB, new RegExp(`Backported-from: ${fixShaB}`));
+    assert.match(logB, /Backport-method: codex/);
+
+    // 4c. mainUntil gate + open-PR gate + invalid targetConfig check
+    const dirC = path.join(tmpRoot, 'case-c');
+    fs.mkdirSync(dirC, { recursive: true });
+    const fxC = createFixtureRepo(dirC);
+    runGit(['checkout', 'main'], { cwd: fxC.workDir });
+    fxC.write('src/plugin.ts', 'export const mode = "new";\n');
+    runGit(['add', 'src/plugin.ts'], { cwd: fxC.workDir });
+    runGit(['commit', '-m', 'fix: post-v9'], { cwd: fxC.workDir });
+    const shaC = runGit(['rev-parse', 'HEAD'], { cwd: fxC.workDir }).trim();
+    runGit(['push', 'origin', 'main'], { cwd: fxC.workDir });
+
+    const resCOpenBlocked = runBackportV9ToV8({
+      repoRoot: fxC.workDir,
+      configPath: fxC.cfgPath,
+      commitSha: shaC,
+      skipPush: true,
+      skipBuildChecks: true,
+      findOpenPr: () => ({ number: '444', headRefName: 'backport/v9-to-v8-different1' }),
+    });
+    assert.equal(resCOpenBlocked.status, 'open-pr-exists');
+    assert.equal(resCOpenBlocked.prNumber, '444');
+    assert.throws(
+      () =>
+        runBackportV9ToV8({
+          repoRoot: fxC.workDir,
+          configPath: fxC.cfgPath,
+          skipPush: true,
+          skipBuildChecks: true,
+          findOpenPr: () => {
+            throw new Error('gh api unavailable');
+          },
+        }),
+      /gh api unavailable/,
+    );
+
+    const cfgC = JSON.parse(fs.readFileSync(fxC.cfgPath, 'utf8'));
+    cfgC.mainUntil = shaC;
+    fs.writeFileSync(fxC.cfgPath, `${JSON.stringify(cfgC, null, 2)}\n`);
+    const resC = runBackportV9ToV8({
+      repoRoot: fxC.workDir,
+      configPath: fxC.cfgPath,
+      skipPush: true,
+      skipBuildChecks: true,
+    });
+    assert.equal(resC.status, 'waiting-for-main-until');
+
+    const badCfgPath = path.join(dirC, 'bad-config.json');
+    const badCfg = JSON.parse(JSON.stringify(cfgC));
+    delete badCfg.targets.v8.android.agp;
+    fs.writeFileSync(badCfgPath, `${JSON.stringify(badCfg, null, 2)}\n`);
+    assert.throws(
+      () => runBackportV9ToV8({ repoRoot: fxC.workDir, configPath: badCfgPath, skipPush: true, skipBuildChecks: true }),
+      /targets\.v8\.android\.agp/,
+    );
+
+    // 4d. Structured Codex skip decision enforcement + ambiguous empty rejection + explicit retry
+    const dirD = path.join(tmpRoot, 'case-d');
+    fs.mkdirSync(dirD, { recursive: true });
+    const fxD = createFixtureRepo(dirD);
+    const v8HeadBeforeD = runGit(['rev-parse', 'origin/v8'], { cwd: fxD.workDir }).trim();
+    runGit(['checkout', 'main'], { cwd: fxD.workDir });
+    fxD.write('src/plugin.ts', 'export const emit = () => "updaterEvent";\n');
+    runGit(['add', 'src/plugin.ts'], { cwd: fxD.workDir });
+    runGit(['commit', '-m', 'feat!: v9-only updaterEvent change'], { cwd: fxD.workDir });
+    const v9OnlySha = runGit(['rev-parse', 'HEAD'], { cwd: fxD.workDir }).trim();
+    runGit(['push', 'origin', 'main'], { cwd: fxD.workDir });
+
+    const silentCodexPath = path.join(tmpRoot, 'silent-codex.mjs');
+    fs.writeFileSync(silentCodexPath, '#!/usr/bin/env node\n// Exits 0 without BACKPORT_DECISION\n', { mode: 0o755 });
+    assert.throws(
+      () =>
+        runBackportV9ToV8({
+          repoRoot: fxD.workDir,
+          configPath: fxD.cfgPath,
+          skipPush: true,
+          skipBuildChecks: true,
+          codexBin: silentCodexPath,
+          codexApiKey: 'test-openai-key',
+        }),
+      /Ambiguous empty Codex result/,
+    );
+    assert.equal(readJsonFromGitRef(fxD.workDir, 'backport/v9-to-v8-state', '.github/v9-backport-state.json'), null);
+
+    const protectedOnlyCodexPath = path.join(tmpRoot, 'protected-only-codex.mjs');
+    fs.writeFileSync(
+      protectedOnlyCodexPath,
+      '#!/usr/bin/env node\nimport fs from "node:fs";\nfs.writeFileSync(".github/workflows/test.yml", "name: illegal\\n");\nconsole.log("BACKPORT_DECISION: NOT_APPLICABLE");\n',
+      { mode: 0o755 },
+    );
+    assert.throws(
+      () =>
+        runBackportV9ToV8({
+          repoRoot: fxD.workDir,
+          configPath: fxD.cfgPath,
+          skipPush: true,
+          skipBuildChecks: true,
+          codexBin: protectedOnlyCodexPath,
+          codexApiKey: 'test-openai-key',
+        }),
+      /modified only protected files.*despite outputting/,
+    );
+    assert.equal(readJsonFromGitRef(fxD.workDir, 'backport/v9-to-v8-state', '.github/v9-backport-state.json'), null);
+
+    // Base install lockfile rewrite before Codex must NOT cause false protected-file edit rejection
+    const dirD2 = path.join(tmpRoot, 'case-d2');
+    fs.mkdirSync(dirD2, { recursive: true });
+    const fxD2 = createFixtureRepo(dirD2);
+    runGit(['checkout', 'v8'], { cwd: fxD2.workDir });
+    fxD2.write('bun.lock', '{"lockfileVersion":2,"base":true}\n');
+    fxD2.write(
+      'package.json',
+      `${JSON.stringify(
+        {
+          name: '@capgo/capacitor-updater',
+          version: '8.54.3',
+          scripts: { build: 'node -e "process.exit(0)"', 'check:wiring': 'node -e "process.exit(0)"' },
+          devDependencies: { '@capacitor/core': '^8.0.0' },
+          peerDependencies: { '@capacitor/core': '^8.0.0' },
+        },
+        null,
+        2,
+      )}\n`,
+    );
+    runGit(['add', 'bun.lock', 'package.json'], { cwd: fxD2.workDir });
+    runGit(['commit', '-m', 'chore: add v8 lockfile'], { cwd: fxD2.workDir });
+    runGit(['push', 'origin', 'v8'], { cwd: fxD2.workDir });
+
+    runGit(['checkout', 'main'], { cwd: fxD2.workDir });
+    fxD2.write('src/plugin.ts', 'export const emit = () => "updaterEvent";\n');
+    runGit(['add', 'src/plugin.ts'], { cwd: fxD2.workDir });
+    runGit(['commit', '-m', 'feat!: v9-only with lockfile drift on v8'], { cwd: fxD2.workDir });
+    const d2Sha = runGit(['rev-parse', 'HEAD'], { cwd: fxD2.workDir }).trim();
+    runGit(['push', 'origin', 'main'], { cwd: fxD2.workDir });
+
+    const noopV9CodexD2 = path.join(tmpRoot, 'noop-v9-d2.mjs');
+    fs.writeFileSync(
+      noopV9CodexD2,
+      '#!/usr/bin/env node\nconsole.log("BACKPORT_DECISION: NOT_APPLICABLE - v9-only");\n',
+      { mode: 0o755 },
+    );
+    const fakeBunBinDir = path.join(dirD2, 'fake-bin');
+    fs.mkdirSync(fakeBunBinDir, { recursive: true });
+    const fakeBunJs = path.join(dirD2, 'fake-bun.mjs');
+    fs.writeFileSync(
+      fakeBunJs,
+      [
+        'import fs from "node:fs";',
+        'const args = process.argv.slice(2);',
+        `if (args[0] === "install" && args.includes("--frozen-lockfile")) { fs.mkdirSync("node_modules", { recursive: true }); fs.writeFileSync("bun.lock", ${JSON.stringify('{"lockfileVersion":2,"rewritten":true}\n')}); process.exit(0); }`,
+        'process.exit(0);',
+      ].join('\n'),
+    );
+    fs.writeFileSync(
+      path.join(fakeBunBinDir, 'bun'),
+      `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(fakeBunJs)} "$@"\n`,
+      { mode: 0o755 },
+    );
+    const prevPathD2 = process.env.PATH || '';
+    process.env.PATH = `${fakeBunBinDir}${path.delimiter}${prevPathD2}`;
+    try {
+      const resD2 = runBackportV9ToV8({
+        repoRoot: fxD2.workDir,
+        configPath: fxD2.cfgPath,
+        skipPush: true,
+        skipBuildChecks: false,
+        codexBin: noopV9CodexD2,
+        codexApiKey: 'test-openai-key',
+      });
+      assert.equal(resD2.status, 'recorded-skips');
+      assert.equal(resD2.skipped[0].sha, d2Sha);
+      assert.equal(resD2.skipped[0].reason, 'codex-not-applicable');
+    } finally {
+      process.env.PATH = prevPathD2;
+    }
+
+    const noopCodexPath = path.join(tmpRoot, 'noop-codex.mjs');
+    fs.writeFileSync(
+      noopCodexPath,
+      [
+        '#!/usr/bin/env node',
+        'import fs from "node:fs";',
+        'const p = fs.readFileSync(0, "utf8");',
+        'if (!p.includes("Detected Capacitor 9-only markers")) { process.exit(4); }',
+        'console.log("BACKPORT_DECISION: NOT_APPLICABLE - v9-only updaterEvent API");',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+    const resD = runBackportV9ToV8({
+      repoRoot: fxD.workDir,
+      configPath: fxD.cfgPath,
+      skipPush: true,
+      skipBuildChecks: true,
+      codexBin: noopCodexPath,
+      codexApiKey: 'test-openai-key',
+    });
+    assert.equal(resD.status, 'recorded-skips');
+    assert.equal(resD.createdPrs.length, 0);
+    assert.equal(resD.skipped[0].sha, v9OnlySha);
+    assert.equal(resD.skipped[0].reason, 'codex-not-applicable');
+    assert.equal(runGit(['rev-parse', 'origin/v8'], { cwd: fxD.workDir }).trim(), v8HeadBeforeD, 'Skips must not move v8');
+    const savedStateD = readJsonFromGitRef(fxD.workDir, 'backport/v9-to-v8-state', '.github/v9-backport-state.json');
+    assert.equal(savedStateD.lastReviewedMainSha, v9OnlySha);
+    assert.equal(savedStateD.entries[v9OnlySha].status, 'skipped');
+
+    const retryCodexPath = path.join(tmpRoot, 'retry-codex.mjs');
+    fs.writeFileSync(
+      retryCodexPath,
+      ['#!/usr/bin/env node', 'import fs from "node:fs";', 'fs.writeFileSync("src/plugin.ts", "export const emit = () => \\"appReady\\";\\n");'].join('\n'),
+      { mode: 0o755 },
+    );
+    const resDRetry = runBackportV9ToV8({
+      repoRoot: fxD.workDir,
+      configPath: fxD.cfgPath,
+      commitSha: v9OnlySha,
+      skipPush: true,
+      skipBuildChecks: true,
+      codexBin: retryCodexPath,
+      codexApiKey: 'test-openai-key',
+    });
+    assert.equal(resDRetry.status, 'created-pr');
+    assert.equal(resDRetry.createdPrs[0].method, 'codex');
+
+    // 4e. Untracked v9-marker detection, dry-run safety, closed-unmerged PR rejection,
+    // first-candidate budget failure vs second-candidate clean deferral
+    const dirE = path.join(tmpRoot, 'case-e');
+    fs.mkdirSync(dirE, { recursive: true });
+    const fxE = createFixtureRepo(dirE);
+    runGit(['checkout', 'v8'], { cwd: fxE.workDir });
+    fxE.write('src/plugin.ts', 'export const mode = "v8-conflict";\n');
+    runGit(['add', 'src/plugin.ts'], { cwd: fxE.workDir });
+    runGit(['commit', '-m', 'fix(v8): conflict branch'], { cwd: fxE.workDir });
+    runGit(['push', 'origin', 'v8'], { cwd: fxE.workDir });
+
+    runGit(['checkout', 'main'], { cwd: fxE.workDir });
+    fxE.write('src/plugin.ts', 'export const mode = "v9-conflict";\n');
+    runGit(['add', 'src/plugin.ts'], { cwd: fxE.workDir });
+    runGit(['commit', '-m', 'fix: conflicting commit'], { cwd: fxE.workDir });
+    const conflictShaE = runGit(['rev-parse', 'HEAD'], { cwd: fxE.workDir }).trim();
+    fxE.write('ios/Sources/CapacitorUpdaterPlugin/NewV9File.swift', 'let evt = "updaterEvent"\n');
+    runGit(['add', 'ios/Sources/CapacitorUpdaterPlugin/NewV9File.swift'], { cwd: fxE.workDir });
+    runGit(['commit', '-m', 'feat: add new v9 swift file'], { cwd: fxE.workDir });
+    const swiftShaE = runGit(['rev-parse', 'HEAD'], { cwd: fxE.workDir }).trim();
+    runGit(['push', 'origin', 'main'], { cwd: fxE.workDir });
+
+    const resE = runBackportV9ToV8({
+      repoRoot: fxE.workDir,
+      configPath: fxE.cfgPath,
+      dryRun: true,
+      skipBuildChecks: true,
+      codexApiKey: '',
+    });
+    assert.equal(resE.status, 'dry-run-needs-codex');
+    assert.equal(resE.dryRunNeedsCodex.length, 2);
+    assert.match(resE.dryRunNeedsCodex[1].reason, /Detected Capacitor 9-only markers: ios\/Sources\/CapacitorUpdaterPlugin\/NewV9File\.swift/);
+    assert.equal(readJsonFromGitRef(fxE.workDir, 'backport/v9-to-v8-state', '.github/v9-backport-state.json'), null);
+
+    assert.equal(bumpBudgetDeferInState({ entries: {} }, swiftShaE, 'subject', 'test'), 1);
+    assert.equal(bumpBudgetDeferInState({ entries: { [swiftShaE]: { budgetDeferCount: 1 } } }, swiftShaE, 'subject', 'test'), 2);
+
+    // Multi-run defer -> retry -> escalate lifecycle with maxBudgetDefers=2
+    const resEDefer1 = runBackportV9ToV8({
+      repoRoot: fxE.workDir,
+      configPath: fxE.cfgPath,
+      skipPush: true,
+      skipBuildChecks: true,
+      totalBudgetMs: 150_000,
+      verifyReserveMs: 120_000,
+      maxBudgetDefers: 2,
+      lookupPrState: (branch) =>
+        branch.endsWith(conflictShaE.slice(0, 8))
+          ? { status: 'closed-unmerged', prNumber: '999' }
+          : { status: 'none', prNumber: null },
+    });
+    assert.equal(resEDefer1.status, 'recorded-skips');
+    const savedStateE = readJsonFromGitRef(fxE.workDir, 'backport/v9-to-v8-state', '.github/v9-backport-state.json');
+    assert.equal(savedStateE.entries[conflictShaE].status, 'rejected');
+    assert.equal(savedStateE.entries[swiftShaE].status, 'deferred');
+    assert.equal(savedStateE.entries[swiftShaE].budgetDeferCount, 1);
+
+    // Second run must retry deferred swiftShaE (not skip it), bump count to 2, and escalate
+    assert.throws(
+      () =>
+        runBackportV9ToV8({
+          repoRoot: fxE.workDir,
+          configPath: fxE.cfgPath,
+          skipPush: true,
+          skipBuildChecks: true,
+          totalBudgetMs: 150_000,
+          verifyReserveMs: 120_000,
+          maxBudgetDefers: 2,
+        }),
+      /Budget defer limit \(2\) exceeded/,
+    );
+    const savedStateE2 = readJsonFromGitRef(fxE.workDir, 'backport/v9-to-v8-state', '.github/v9-backport-state.json');
+    assert.equal(savedStateE2.entries[swiftShaE].status, 'deferred');
+    assert.equal(savedStateE2.entries[swiftShaE].budgetDeferCount, 2);
+
+    // Second attempted candidate running out of budget after first candidate succeeded/skipped must defer cleanly (exit 0)
+    const dirE2 = path.join(tmpRoot, 'case-e2');
+    fs.mkdirSync(dirE2, { recursive: true });
+    const fxE2 = createFixtureRepo(dirE2);
+    runGit(['checkout', 'main'], { cwd: fxE2.workDir });
+    fxE2.write('src/plugin.ts', 'export const evt = () => "updaterEvent";\n');
+    runGit(['add', 'src/plugin.ts'], { cwd: fxE2.workDir });
+    runGit(['commit', '-m', 'feat!: first v9-only'], { cwd: fxE2.workDir });
+    const firstShaE2 = runGit(['rev-parse', 'HEAD'], { cwd: fxE2.workDir }).trim();
+    fxE2.write('src/plugin2.ts', 'export const evt2 = () => "updaterEvent";\n');
+    runGit(['add', 'src/plugin2.ts'], { cwd: fxE2.workDir });
+    runGit(['commit', '-m', 'feat!: second v9-only'], { cwd: fxE2.workDir });
+    runGit(['push', 'origin', 'main'], { cwd: fxE2.workDir });
+
+    const tickFileE2 = path.join(dirE2, 'codex-ran.flag');
+    const tickSkipCodexPath = path.join(tmpRoot, 'tick-skip-codex.mjs');
+    fs.writeFileSync(
+      tickSkipCodexPath,
+      `#!/usr/bin/env node\nimport fs from 'node:fs';\nfs.writeFileSync(${JSON.stringify(tickFileE2)}, '1');\nconsole.log("BACKPORT_DECISION: NOT_APPLICABLE");\n`,
+      { mode: 0o755 },
+    );
+    const resEDeferSecond = runBackportV9ToV8({
+      repoRoot: fxE2.workDir,
+      configPath: fxE2.cfgPath,
+      skipPush: true,
+      skipBuildChecks: true,
+      codexBin: tickSkipCodexPath,
+      codexApiKey: 'test-openai-key',
+      verifyReserveMs: 120_000,
+      totalBudgetMs: 120_000 + MIN_CODEX_BUDGET_MS + 30_000,
+      now: () => (fs.existsSync(tickFileE2) ? 1_040_000 : 1_000_000),
+    });
+    assert.equal(resEDeferSecond.status, 'recorded-skips');
+    assert.equal(resEDeferSecond.skipped[0].sha, firstShaE2);
+
+    // 4f. Secret-env isolation + failed-candidate node_modules invalidation
+    const dirF = path.join(tmpRoot, 'case-f');
+    fs.mkdirSync(dirF, { recursive: true });
+    const fxF = createFixtureRepo(dirF);
+    const guardCmd = 'node env-guard.mjs';
+    runGit(['checkout', 'v8'], { cwd: fxF.workDir });
+    fxF.write(
+      'env-guard.mjs',
+      'for (const k of ["GH_TOKEN","GITHUB_TOKEN","CODEX_API_KEY","OPENAI_API_KEY","NPM_TOKEN","SSH_AUTH_SOCK"]) { if (process.env[k]) { console.error("LEAK:" + k); process.exit(99); } }\n',
+    );
+    fxF.write(
+      'package.json',
+      `${JSON.stringify(
+        {
+          name: '@capgo/capacitor-updater',
+          version: '8.54.3',
+          scripts: { build: guardCmd, 'check:wiring': guardCmd, eslint: guardCmd, prettier: guardCmd },
+          devDependencies: { '@capacitor/core': '^8.0.0' },
+          peerDependencies: { '@capacitor/core': '^8.0.0' },
+        },
+        null,
+        2,
+      )}\n`,
+    );
+    runGit(['add', 'env-guard.mjs', 'package.json'], { cwd: fxF.workDir });
+    runGit(['commit', '-m', 'ci: add env secret guard scripts'], { cwd: fxF.workDir });
+    runGit(['push', 'origin', 'v8'], { cwd: fxF.workDir });
+
+    runGit(['checkout', 'main'], { cwd: fxF.workDir });
+    fxF.write('src/plugin.ts', 'export const mode = "env-checked";\n');
+    runGit(['add', 'src/plugin.ts'], { cwd: fxF.workDir });
+    runGit(['commit', '-m', 'fix(web): clean commit for env check'], { cwd: fxF.workDir });
+    runGit(['push', 'origin', 'main'], { cwd: fxF.workDir });
+    // Populate stale pre-existing node_modules from main; script must discard and reinstall v8 deps before verifying
+    const staleMainPkgDir = path.join(fxF.workDir, 'node_modules', 'stale-main-pkg');
+    fs.mkdirSync(staleMainPkgDir, { recursive: true });
+    fs.writeFileSync(path.join(staleMainPkgDir, 'index.js'), 'export const v9Only = true;\n');
+
+    const fakeBunDirF = path.join(dirF, 'fake-bin');
+    fs.mkdirSync(fakeBunDirF, { recursive: true });
+    const bunInstallFlagF = path.join(dirF, 'bun-install.flag');
+    const fakeBunJsF = path.join(dirF, 'fake-bun.mjs');
+    fs.writeFileSync(
+      fakeBunJsF,
+      [
+        'import fs from "node:fs";',
+        'import { execFileSync } from "node:child_process";',
+        'for (const k of ["GH_TOKEN","GITHUB_TOKEN","CODEX_API_KEY","OPENAI_API_KEY","NPM_TOKEN","SSH_AUTH_SOCK"]) {',
+        '  if (process.env[k]) { console.error("LEAK:" + k); process.exit(99); }',
+        '}',
+        'const args = process.argv.slice(2);',
+        'if (args[0] === "install") {',
+        '  if (fs.existsSync("node_modules/stale-main-pkg")) { console.error("STALE_NODE_MODULES_NOT_REMOVED"); process.exit(97); }',
+        `  fs.writeFileSync(${JSON.stringify(bunInstallFlagF)}, "1");`,
+        '  fs.mkdirSync("node_modules", { recursive: true });',
+        '  process.exit(0);',
+        '}',
+        'if (args[0] === "run") {',
+        '  execFileSync(process.execPath, ["env-guard.mjs"], { stdio: "inherit" });',
+        '  process.exit(0);',
+        '}',
+        'process.exit(0);',
+      ].join('\n'),
+    );
+    fs.writeFileSync(
+      path.join(fakeBunDirF, 'bun'),
+      `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(fakeBunJsF)} "$@"\n`,
+      { mode: 0o755 },
+    );
+
+    const failCodexPath = path.join(tmpRoot, 'fail-if-called.mjs');
+    fs.writeFileSync(failCodexPath, '#!/usr/bin/env node\nprocess.exit(98);\n', { mode: 0o755 });
+
+    const prevEnv = {
+      GH_TOKEN: process.env.GH_TOKEN,
+      GITHUB_TOKEN: process.env.GITHUB_TOKEN,
+      CODEX_API_KEY: process.env.CODEX_API_KEY,
+      OPENAI_API_KEY: process.env.OPENAI_API_KEY,
+      PATH: process.env.PATH,
+    };
+    process.env.GH_TOKEN = 'secret-gh-token';
+    process.env.GITHUB_TOKEN = 'secret-github-token';
+    process.env.CODEX_API_KEY = 'secret-codex-key';
+    process.env.OPENAI_API_KEY = 'secret-openai-key';
+    process.env.PATH = `${fakeBunDirF}${path.delimiter}${prevEnv.PATH || ''}`;
+    try {
+      const resF = runBackportV9ToV8({
+        repoRoot: fxF.workDir,
+        configPath: fxF.cfgPath,
+        skipPush: true,
+        skipBuildChecks: false,
+        codexBin: failCodexPath,
+      });
+      assert.equal(resF.status, 'created-pr');
+      assert.equal(fs.existsSync(bunInstallFlagF), true, 'Unverified pre-existing node_modules must trigger bun install');
+      assert.equal(
+        fs.existsSync(staleMainPkgDir),
+        false,
+        'Stale pre-existing node_modules must be removed before verification',
+      );
+    } finally {
+      for (const [k, v] of Object.entries(prevEnv)) {
+        if (v === undefined) {
+          delete process.env[k];
+        } else {
+          process.env[k] = v;
+        }
+      }
+    }
+
+    const taintedTracker = { installedKey: 'tainted-candidate-deps' };
+    fs.mkdirSync(path.join(fxF.workDir, 'node_modules/stale-pkg'), { recursive: true });
+    resetBranchToBase(fxF.workDir, 'origin/v8', taintedTracker, 'base-deps-key');
+    assert.equal(fs.existsSync(path.join(fxF.workDir, 'node_modules')), false);
+    assert.equal(taintedTracker.installedKey, null);
+
+    // 4g. Constraint restore throwing inside applyConstraints falls back cleanly to Codex
+    const dirG = path.join(tmpRoot, 'case-g');
+    fs.mkdirSync(dirG, { recursive: true });
+    const fxG = createFixtureRepo(dirG);
+    runGit(['checkout', 'main'], { cwd: fxG.workDir });
+    runGit(['rm', 'android/build.gradle'], { cwd: fxG.workDir });
+    runGit(['commit', '-m', 'fix: remove gradle file cleanly'], { cwd: fxG.workDir });
+    runGit(['push', 'origin', 'main'], { cwd: fxG.workDir });
+
+    const gradleFallbackCodexPath = path.join(tmpRoot, 'gradle-fallback-codex.mjs');
+    fs.writeFileSync(
+      gradleFallbackCodexPath,
+      [
+        '#!/usr/bin/env node',
+        'import fs from "node:fs";',
+        'const p = fs.readFileSync(0, "utf8");',
+        'if (!p.includes("Constraint restore failed")) { console.error("Expected constraint failure prompt"); process.exit(6); }',
+        'fs.writeFileSync("src/plugin.ts", "export const mode = \\"adapted-after-constraint-error\\";\\n");',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+    const resG = runBackportV9ToV8({
+      repoRoot: fxG.workDir,
+      configPath: fxG.cfgPath,
+      skipPush: true,
+      skipBuildChecks: true,
+      codexBin: gradleFallbackCodexPath,
+      codexApiKey: 'test-openai-key',
+    });
+    assert.equal(resG.status, 'created-pr');
+    assert.equal(resG.createdPrs[0].method, 'codex');
+
+    // 4h. Diamond graph topological order (parent A visited before older-dated child Q) + merge-commit rejection
+    const dirH = path.join(tmpRoot, 'case-h');
+    fs.mkdirSync(dirH, { recursive: true });
+    const fxH = createFixtureRepo(dirH);
+    runGit(['checkout', 'main'], { cwd: fxH.workDir });
+    fxH.write('src/a.ts', 'export const a = 1;\n');
+    runGit(['add', 'src/a.ts'], { cwd: fxH.workDir });
+    runGit(['commit', '-m', 'fix: parent A'], {
+      cwd: fxH.workDir,
+      env: { ...buildSanitizedToolEnv(), GIT_COMMITTER_DATE: '2026-01-10T00:00:00Z', GIT_AUTHOR_DATE: '2026-01-10T00:00:00Z' },
+    });
+    const shaA = runGit(['rev-parse', 'HEAD'], { cwd: fxH.workDir }).trim();
+    runGit(['checkout', '-b', 'side-q'], { cwd: fxH.workDir });
+    fxH.write('src/q.ts', 'export const q = 1;\n');
+    runGit(['add', 'src/q.ts'], { cwd: fxH.workDir });
+    runGit(['commit', '-m', 'fix: child Q with older date'], {
+      cwd: fxH.workDir,
+      env: { ...buildSanitizedToolEnv(), GIT_COMMITTER_DATE: '2026-01-01T00:00:00Z', GIT_AUTHOR_DATE: '2026-01-01T00:00:00Z' },
+    });
+    runGit(['checkout', 'main'], { cwd: fxH.workDir });
+    fxH.write('src/p.ts', 'export const p = 1;\n');
+    runGit(['add', 'src/p.ts'], { cwd: fxH.workDir });
+    runGit(['commit', '-m', 'fix: sibling P'], {
+      cwd: fxH.workDir,
+      env: { ...buildSanitizedToolEnv(), GIT_COMMITTER_DATE: '2026-01-11T00:00:00Z', GIT_AUTHOR_DATE: '2026-01-11T00:00:00Z' },
+    });
+    runGit(['merge', '--no-ff', 'side-q', '-m', 'Merge side-q'], { cwd: fxH.workDir });
+    const mergeShaH = runGit(['rev-parse', 'HEAD'], { cwd: fxH.workDir }).trim();
+    runGit(['push', 'origin', 'main'], { cwd: fxH.workDir });
+
+    assert.throws(
+      () =>
+        runBackportV9ToV8({
+          repoRoot: fxH.workDir,
+          configPath: fxH.cfgPath,
+          commitSha: mergeShaH,
+          skipPush: true,
+          skipBuildChecks: true,
+        }),
+      /is a merge commit/,
+    );
+
+    const resH = runBackportV9ToV8({
+      repoRoot: fxH.workDir,
+      configPath: fxH.cfgPath,
+      skipPush: true,
+      skipBuildChecks: true,
+    });
+    assert.equal(resH.status, 'created-pr');
+    assert.equal(resH.createdPrs[0].sha, shaA, 'Topological order must select parent A before child Q');
+
+    // 4i. State push failure must fail loudly (never exit 0 with recorded-skips)
+    const dirI = path.join(tmpRoot, 'case-i');
+    fs.mkdirSync(dirI, { recursive: true });
+    const fxI = createFixtureRepo(dirI);
+    runGit(['checkout', 'main'], { cwd: fxI.workDir });
+    fxI.write('CHANGELOG.md', '## 9.0.4\n');
+    runGit(['add', 'CHANGELOG.md'], { cwd: fxI.workDir });
+    runGit(['commit', '-m', 'chore(release): 9.0.4'], { cwd: fxI.workDir });
+    runGit(['push', 'origin', 'main'], { cwd: fxI.workDir });
+
+    const preReceivePath = path.join(fxI.remoteDir, 'hooks', 'pre-receive');
+    fs.writeFileSync(
+      preReceivePath,
+      '#!/bin/sh\nwhile read oldrev newrev refname; do\n  if [ "$refname" = "refs/heads/backport/v9-to-v8-state" ]; then\n    echo "rejecting state branch" >&2\n    exit 1\n  fi\ndone\n',
+      { mode: 0o755 },
+    );
+    assert.throws(
+      () =>
+        runBackportV9ToV8({
+          repoRoot: fxI.workDir,
+          configPath: fxI.cfgPath,
+          skipRemoteFetch: false,
+          skipPush: false,
+          skipBuildChecks: true,
+        }),
+      /Failed to persist backport queue state/,
+    );
+
+    // 4j. Two-job --prepare-only -> --publish-artifact roundtrip on a fresh second clone (PR + error paths)
+    const dirJ = path.join(tmpRoot, 'case-j');
+    fs.mkdirSync(dirJ, { recursive: true });
+    const fxJ = createFixtureRepo(dirJ);
+    runGit(['checkout', 'main'], { cwd: fxJ.workDir });
+    fxJ.write('CHANGELOG.md', '## 9.0.5\n');
+    runGit(['add', 'CHANGELOG.md'], { cwd: fxJ.workDir });
+    runGit(['commit', '-m', 'chore(release): 9.0.5'], { cwd: fxJ.workDir });
+    const releaseShaJ = runGit(['rev-parse', 'HEAD'], { cwd: fxJ.workDir }).trim();
+    fxJ.write('src/plugin.ts', 'export const mode = "two-job-ok";\n');
+    runGit(['add', 'src/plugin.ts'], { cwd: fxJ.workDir });
+    runGit(['commit', '-m', 'fix(web): prepared cherry-pick'], { cwd: fxJ.workDir });
+    const fixShaJ = runGit(['rev-parse', 'HEAD'], { cwd: fxJ.workDir }).trim();
+    runGit(['push', 'origin', 'main'], { cwd: fxJ.workDir });
+
+    const artifactDirJ = path.join(dirJ, 'artifact');
+    const prepResJ = runBackportV9ToV8({
+      repoRoot: fxJ.workDir,
+      configPath: fxJ.cfgPath,
+      prepareOnly: true,
+      outputDir: artifactDirJ,
+      skipPush: true,
+      skipBuildChecks: true,
+    });
+    assert.equal(prepResJ.status, 'prepared-pr');
+    assert.equal(prepResJ.hasArtifact, true);
+    assert.ok(fs.existsSync(path.join(artifactDirJ, 'result.json')));
+    assert.ok(fs.existsSync(path.join(artifactDirJ, 'candidate.patch')));
+
+    const publishCloneJ = path.join(dirJ, 'publish-clone');
+    runGit(['clone', fxJ.remoteDir, publishCloneJ]);
+    runGit(['config', 'user.name', 'Publish Bot'], { cwd: publishCloneJ });
+    runGit(['config', 'user.email', 'publish@example.invalid'], { cwd: publishCloneJ });
+    const concurrentShaJ = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    const seedResJ = persistStateToStateBranch({
+      repoRoot: fxJ.workDir,
+      stateBranch: 'backport/v9-to-v8-state',
+      targetBranch: 'v8',
+      stateFile: '.github/v9-backport-state.json',
+      state: {
+        lastReviewedMainSha: concurrentShaJ,
+        updatedAt: '2026-01-01T00:00:00.000Z',
+        entries: {
+          [concurrentShaJ]: {
+            status: 'skipped',
+            method: 'skip',
+            reason: 'concurrent-run',
+            subject: 'chore: concurrent entry',
+          },
+        },
+      },
+      skipPush: false,
+    });
+    assert.equal(seedResJ.ok, true);
+    const pubResJ = publishPreparedBackport({
+      repoRoot: publishCloneJ,
+      artifactDir: artifactDirJ,
+      configPath: fxJ.cfgPath,
+      skipPush: false,
+    });
+    assert.equal(pubResJ.status, 'created-pr');
+    assert.equal(pubResJ.createdPrs[0].sha, fixShaJ);
+    const remoteStateJ = readJsonFromGitRef(publishCloneJ, 'origin/backport/v9-to-v8-state', '.github/v9-backport-state.json');
+    assert.equal(remoteStateJ.entries[concurrentShaJ]?.reason, 'concurrent-run');
+    assert.equal(remoteStateJ.entries[releaseShaJ].status, 'skipped');
+    const publishedLogJ = runGit(['log', '-1', '--format=%B', `origin/backport/v9-to-v8-${fixShaJ.slice(0, 8)}`], {
+      cwd: publishCloneJ,
+    });
+    assert.match(publishedLogJ, new RegExp(`Backported-from: ${fixShaJ}`));
+
+    // Also verify prepared error writes result.json with fatalError and publish throws it after saving skips
+    const artifactErrDirJ = path.join(dirJ, 'artifact-err');
+    const prepErrJ = runBackportV9ToV8({
+      repoRoot: fxJ.workDir,
+      configPath: fxJ.cfgPath,
+      commitSha: fixShaJ,
+      prepareOnly: true,
+      outputDir: artifactErrDirJ,
+      skipPush: true,
+      skipBuildChecks: true,
+      lookupPrState: () => ({ status: 'none', prNumber: null }),
+    });
+    assert.equal(prepErrJ.status, 'prepared-pr');
+    // Force an ambiguous Codex error in prepareOnly on a conflicting commit
+    runGit(['checkout', 'v8'], { cwd: fxJ.workDir });
+    fxJ.write('src/plugin.ts', 'export const mode = "conflict-v8";\n');
+    runGit(['add', 'src/plugin.ts'], { cwd: fxJ.workDir });
+    runGit(['commit', '-m', 'fix(v8): diverge'], { cwd: fxJ.workDir });
+    runGit(['push', 'origin', 'v8'], { cwd: fxJ.workDir });
+    assert.throws(
+      () =>
+        publishPreparedBackport({
+          repoRoot: publishCloneJ,
+          artifactDir: artifactDirJ,
+          configPath: fxJ.cfgPath,
+          skipPush: true,
+        }),
+      /Target branch origin\/v8 advanced .* since preparation/,
+    );
+    const prepSilentErr = runBackportV9ToV8({
+      repoRoot: fxJ.workDir,
+      configPath: fxJ.cfgPath,
+      commitSha: fixShaJ,
+      prepareOnly: true,
+      outputDir: artifactErrDirJ,
+      skipPush: true,
+      skipBuildChecks: true,
+      codexBin: silentCodexPath,
+      codexApiKey: 'test-openai-key',
+    });
+    assert.equal(prepSilentErr.status, 'prepared-error');
+    assert.equal(prepSilentErr.hasArtifact, true);
+    assert.throws(
+      () =>
+        publishPreparedBackport({
+          repoRoot: publishCloneJ,
+          artifactDir: artifactErrDirJ,
+          configPath: fxJ.cfgPath,
+          skipPush: true,
+        }),
+      /Ambiguous empty Codex result/,
+    );
+
+    const dryDeferResJ = runBackportV9ToV8({
+      repoRoot: fxJ.workDir,
+      configPath: fxJ.cfgPath,
+      commitSha: fixShaJ,
+      dryRun: true,
+      skipPush: true,
+      skipBuildChecks: true,
+      totalBudgetMs: 30_000,
+    });
+    assert.equal(dryDeferResJ.status, 'dry-run-deferred');
+    assert.equal(dryDeferResJ.deferred.length, 1);
+    assert.equal(dryDeferResJ.deferred[0].sha, fixShaJ);
+    assert.equal(dryDeferResJ.deferred[0].dryRun, true);
+
+    runGit(['push', 'origin', `:refs/heads/backport/v9-to-v8-${fixShaJ.slice(0, 8)}`], { cwd: fxJ.workDir });
+    const artifactDefDirJ = path.join(dirJ, 'artifact-defer');
+    const prepDef1J = runBackportV9ToV8({
+      repoRoot: fxJ.workDir,
+      configPath: fxJ.cfgPath,
+      prepareOnly: true,
+      outputDir: artifactDefDirJ,
+      skipPush: true,
+      skipBuildChecks: true,
+      totalBudgetMs: 150_000,
+      verifyReserveMs: 120_000,
+      maxBudgetDefers: 2,
+    });
+    assert.equal(prepDef1J.status, 'prepared-deferred');
+    assert.equal(prepDef1J.hasArtifact, true);
+    assert.equal(prepDef1J.deferred.length, 1);
+    assert.equal(prepDef1J.deferred[0].sha, fixShaJ);
+    assert.equal(prepDef1J.deferred[0].count, 1);
+    const pubDef1J = publishPreparedBackport({
+      repoRoot: publishCloneJ,
+      artifactDir: artifactDefDirJ,
+      configPath: fxJ.cfgPath,
+      skipPush: false,
+    });
+    assert.equal(pubDef1J.status, 'recorded-deferred');
+    const remoteDef1J = readJsonFromGitRef(publishCloneJ, 'origin/backport/v9-to-v8-state', '.github/v9-backport-state.json');
+    assert.equal(remoteDef1J.entries[fixShaJ].status, 'deferred');
+    assert.equal(remoteDef1J.entries[fixShaJ].budgetDeferCount, 1);
+
+    const prepDef2J = runBackportV9ToV8({
+      repoRoot: fxJ.workDir,
+      configPath: fxJ.cfgPath,
+      prepareOnly: true,
+      outputDir: artifactDefDirJ,
+      skipPush: true,
+      skipBuildChecks: true,
+      totalBudgetMs: 150_000,
+      verifyReserveMs: 120_000,
+      maxBudgetDefers: 2,
+    });
+    assert.equal(prepDef2J.status, 'prepared-error');
+    assert.equal(prepDef2J.hasArtifact, true);
+    assert.throws(
+      () =>
+        publishPreparedBackport({
+          repoRoot: publishCloneJ,
+          artifactDir: artifactDefDirJ,
+          configPath: fxJ.cfgPath,
+          skipPush: false,
+        }),
+      /Budget defer limit \(2\) exceeded/,
+    );
+    const remoteDef2J = readJsonFromGitRef(publishCloneJ, 'origin/backport/v9-to-v8-state', '.github/v9-backport-state.json');
+    assert.equal(remoteDef2J.entries[fixShaJ].status, 'deferred');
+    assert.equal(remoteDef2J.entries[fixShaJ].budgetDeferCount, 2);
+
+    const tamperedDirJ = path.join(dirJ, 'artifact-tampered');
+    fs.mkdirSync(tamperedDirJ, { recursive: true });
+    fs.writeFileSync(
+      path.join(tamperedDirJ, 'result.json'),
+      `${JSON.stringify({ version: 1, targetBranch: 'v8', stateBranch: 'main', stateChanged: true, state: { entries: {} } })}\n`,
+    );
+    assert.throws(
+      () =>
+        publishPreparedBackport({
+          repoRoot: publishCloneJ,
+          artifactDir: tamperedDirJ,
+          configPath: fxJ.cfgPath,
+          skipPush: true,
+        }),
+      /Invalid artifact stateBranch/,
+    );
+
+    // 4k. State delta isolation, scheduled open-PR overwrite prevention, explicit head lease, & gh pr edit failure
+    const dirK = path.join(tmpRoot, 'case-k');
+    fs.mkdirSync(dirK, { recursive: true });
+    const fxK = createFixtureRepo(dirK);
+    const shaXK = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+    runGit(['checkout', 'main'], { cwd: fxK.workDir });
+    fxK.write('CHANGELOG.md', '## 9.0.6\n');
+    runGit(['add', 'CHANGELOG.md'], { cwd: fxK.workDir });
+    runGit(['commit', '-m', 'chore(release): 9.0.6'], { cwd: fxK.workDir });
+    const shaYK = runGit(['rev-parse', 'HEAD'], { cwd: fxK.workDir }).trim();
+    fxK.write('src/plugin.ts', 'export const mode = "lease-test";\n');
+    runGit(['add', 'src/plugin.ts'], { cwd: fxK.workDir });
+    runGit(['commit', '-m', 'fix(web): lease & delta test'], { cwd: fxK.workDir });
+    const fixShaK = runGit(['rev-parse', 'HEAD'], { cwd: fxK.workDir }).trim();
+    runGit(['push', 'origin', 'main'], { cwd: fxK.workDir });
+
+    persistStateToStateBranch({
+      repoRoot: fxK.workDir,
+      stateBranch: 'backport/v9-to-v8-state',
+      targetBranch: 'v8',
+      stateFile: '.github/v9-backport-state.json',
+      state: {
+        lastReviewedMainSha: fxK.startAfterSha,
+        updatedAt: '2026-01-01T00:00:00.000Z',
+        entries: {
+          [shaXK]: { status: 'rejected', method: 'skip', reason: 'pr-closed-unmerged', subject: 'old X' },
+        },
+      },
+      skipPush: false,
+    });
+
+    const artifactK1 = path.join(dirK, 'art-sched-1');
+    const prepK1 = runBackportV9ToV8({
+      repoRoot: fxK.workDir,
+      configPath: fxK.cfgPath,
+      prepareOnly: true,
+      outputDir: artifactK1,
+      skipPush: true,
+      skipBuildChecks: true,
+    });
+    assert.equal(prepK1.status, 'prepared-pr');
+    const resJsonK1 = JSON.parse(fs.readFileSync(path.join(artifactK1, 'result.json'), 'utf8'));
+    assert.equal(resJsonK1.stateDelta.entries[shaXK], undefined, 'Unchanged snapshot entry X must not be emitted');
+    assert.equal(resJsonK1.stateDelta.entries[shaYK]?.status, 'skipped');
+    assert.equal(resJsonK1.pr.explicitDispatch, false);
+    assert.equal(resJsonK1.pr.expectedRemoteHeadSha, '');
+
+    // Concurrent explicit run upgrades X -> backported before art-sched-1 publishes
+    persistStateToStateBranch({
+      repoRoot: fxK.workDir,
+      stateBranch: 'backport/v9-to-v8-state',
+      targetBranch: 'v8',
+      stateFile: '.github/v9-backport-state.json',
+      state: {
+        lastReviewedMainSha: fxK.startAfterSha,
+        updatedAt: '2026-01-02T00:00:00.000Z',
+        entries: {
+          [shaXK]: { status: 'backported', method: 'git', reason: 'already-in-v8', subject: 'old X' },
+        },
+      },
+      skipPush: false,
+    });
+
+    const publishCloneK = path.join(dirK, 'publish-clone');
+    runGit(['clone', fxK.remoteDir, publishCloneK]);
+    runGit(['config', 'user.name', 'Publish Bot'], { cwd: publishCloneK });
+    runGit(['config', 'user.email', 'publish@example.invalid'], { cwd: publishCloneK });
+
+    const branchK = `backport/v9-to-v8-${fixShaK.slice(0, 8)}`;
+    const blockedSched = publishPreparedBackport({
+      repoRoot: publishCloneK,
+      artifactDir: artifactK1,
+      configPath: fxK.cfgPath,
+      skipPush: true,
+      findOpenPr: () => ({ number: '501', headRefName: branchK }),
+    });
+    assert.equal(blockedSched.status, 'open-pr-exists');
+
+    const pubK1 = publishPreparedBackport({
+      repoRoot: publishCloneK,
+      artifactDir: artifactK1,
+      configPath: fxK.cfgPath,
+      skipPush: false,
+    });
+    assert.equal(pubK1.status, 'created-pr');
+    const stateAfterK1 = readJsonFromGitRef(publishCloneK, 'origin/backport/v9-to-v8-state', '.github/v9-backport-state.json');
+    assert.equal(stateAfterK1.entries[shaXK].status, 'backported', 'Concurrent remote X=backported must survive Y skip publish');
+    assert.equal(stateAfterK1.entries[shaYK].status, 'skipped');
+
+    // Explicit dispatch observes H1, then maintainer pushes H2 -> both stale scheduled and explicit artifacts must fail lease without clobbering H2
+    const headH1 = runGit(['rev-parse', 'HEAD'], { cwd: publishCloneK }).trim();
+    const artifactExp1 = path.join(dirK, 'art-exp-1');
+    runBackportV9ToV8({
+      repoRoot: fxK.workDir,
+      configPath: fxK.cfgPath,
+      commitSha: fixShaK,
+      prepareOnly: true,
+      outputDir: artifactExp1,
+      skipPush: true,
+      skipBuildChecks: true,
+      lookupPrState: () => ({ status: 'none', prNumber: null }),
+    });
+    const expJson1 = JSON.parse(fs.readFileSync(path.join(artifactExp1, 'result.json'), 'utf8'));
+    assert.equal(expJson1.pr.explicitDispatch, true);
+    assert.equal(expJson1.pr.expectedRemoteHeadSha, headH1);
+
+    const maintainerCloneK = path.join(dirK, 'maintainer-clone');
+    runGit(['clone', fxK.remoteDir, maintainerCloneK]);
+    runGit(['config', 'user.name', 'Maintainer'], { cwd: maintainerCloneK });
+    runGit(['config', 'user.email', 'maintainer@example.invalid'], { cwd: maintainerCloneK });
+    runGit(['checkout', '-B', branchK, `origin/${branchK}`], { cwd: maintainerCloneK });
+    fs.writeFileSync(path.join(maintainerCloneK, 'src/maintainer-note.ts'), 'export const manualEdit = true;\n');
+    runGit(['add', 'src/maintainer-note.ts'], { cwd: maintainerCloneK });
+    runGit(['commit', '-m', 'fix: manual tweak on backport branch'], { cwd: maintainerCloneK });
+    runGit(['push', 'origin', branchK], { cwd: maintainerCloneK });
+    const headH2 = runGit(['rev-parse', 'HEAD'], { cwd: maintainerCloneK }).trim();
+
+    // Scheduled artifact with empty expectedRemoteHeadSha cannot clobber branch even if findOpenPr missed it
+    assert.throws(
+      () =>
+        publishPreparedBackport({
+          repoRoot: publishCloneK,
+          artifactDir: artifactK1,
+          configPath: fxK.cfgPath,
+          skipPush: false,
+          findOpenPr: () => null,
+        }),
+      /git push failed/,
+    );
+
+    assert.throws(
+      () =>
+        publishPreparedBackport({
+          repoRoot: publishCloneK,
+          artifactDir: artifactExp1,
+          configPath: fxK.cfgPath,
+          skipPush: false,
+          findOpenPr: () => ({ number: '501', headRefName: branchK, headRefOid: headH1 }),
+        }),
+      /git push failed/,
+    );
+    runGitRemote(['fetch', 'origin', `refs/heads/${branchK}:refs/remotes/origin/${branchK}`], { cwd: publishCloneK });
+    assert.equal(runGit(['rev-parse', `origin/${branchK}`], { cwd: publishCloneK }).trim(), headH2, 'Maintainer commit H2 must be preserved');
+
+    // Scheduled prepare observing non-empty remote head H2 must refuse overwrite; publisher must reject scheduled non-empty lease
+    const artifactSchedExistingK = path.join(dirK, 'art-sched-existing');
+    const prepSchedExisting = runBackportV9ToV8({
+      repoRoot: fxK.workDir,
+      configPath: fxK.cfgPath,
+      prepareOnly: true,
+      outputDir: artifactSchedExistingK,
+      skipRemoteFetch: false,
+      skipPush: true,
+      skipBuildChecks: true,
+      findOpenPr: () => null,
+      lookupPrState: () => ({ status: 'none', prNumber: null }),
+    });
+    assert.equal(prepSchedExisting.status, 'prepared-error');
+    const schedExistingPayload = JSON.parse(fs.readFileSync(path.join(artifactSchedExistingK, 'result.json'), 'utf8'));
+    assert.match(schedExistingPayload.fatalError, /Refusing to overwrite existing remote branch/);
+
+    const artifactSchedBadLeaseK = path.join(dirK, 'art-sched-bad-lease');
+    fs.mkdirSync(artifactSchedBadLeaseK, { recursive: true });
+    fs.copyFileSync(path.join(artifactExp1, 'candidate.patch'), path.join(artifactSchedBadLeaseK, 'candidate.patch'));
+    fs.writeFileSync(
+      path.join(artifactSchedBadLeaseK, 'result.json'),
+      `${JSON.stringify({ ...expJson1, pr: { ...expJson1.pr, explicitDispatch: false } }, null, 2)}\n`,
+    );
+    assert.throws(
+      () =>
+        publishPreparedBackport({
+          repoRoot: publishCloneK,
+          artifactDir: artifactSchedBadLeaseK,
+          configPath: fxK.cfgPath,
+          skipPush: true,
+          findOpenPr: () => null,
+        }),
+      /Scheduled artifact for .* cannot carry non-empty expectedRemoteHeadSha/,
+    );
+    assert.equal(runGit(['rev-parse', `origin/${branchK}`], { cwd: publishCloneK }).trim(), headH2);
+
+    // Re-prepare against H2 and verify gh pr edit failure reporting & retry
+    const artifactExp2 = path.join(dirK, 'art-exp-2');
+    runBackportV9ToV8({
+      repoRoot: fxK.workDir,
+      configPath: fxK.cfgPath,
+      commitSha: fixShaK,
+      prepareOnly: true,
+      outputDir: artifactExp2,
+      skipPush: true,
+      skipBuildChecks: true,
+      lookupPrState: () => ({ status: 'none', prNumber: null }),
+    });
+    const expJson2 = JSON.parse(fs.readFileSync(path.join(artifactExp2, 'result.json'), 'utf8'));
+    assert.equal(expJson2.pr.expectedRemoteHeadSha, headH2);
+
+    const fakeGhBinDir = path.join(dirK, 'fake-gh-bin');
+    fs.mkdirSync(fakeGhBinDir, { recursive: true });
+    const ghLogPath = path.join(dirK, 'gh-calls.log');
+    const ghFailModePath = path.join(dirK, 'gh-fail-edit.flag');
+    fs.writeFileSync(ghFailModePath, '1');
+    const fakeGhJs = path.join(dirK, 'fake-gh.mjs');
+    fs.writeFileSync(
+      fakeGhJs,
+      [
+        'import fs from "node:fs";',
+        `const logPath = ${JSON.stringify(ghLogPath)};`,
+        `const failFlag = ${JSON.stringify(ghFailModePath)};`,
+        'const args = process.argv.slice(2);',
+        'fs.appendFileSync(logPath, `${args.join(" ")}${String.fromCharCode(10)}`);',
+        'if (args[0] === "api" && args.some((a) => String(a).includes("/pulls?"))) { console.log(JSON.stringify([[{ number: 501, head: { ref: ' +
+          JSON.stringify(branchK) +
+          ', sha: ' +
+          JSON.stringify(headH2) +
+          ' }, labels: [] }]])); process.exit(0); }',
+        'if (args[0] === "api") { console.log("{}"); process.exit(0); }',
+        'if (args[0] === "pr" && args[1] === "list") { console.log("501"); process.exit(0); }',
+        'if (args[0] === "pr" && args[1] === "edit") { if (fs.existsSync(failFlag)) { console.error("mock edit outage"); process.exit(1); } process.exit(0); }',
+        'process.exit(2);',
+      ].join('\n'),
+    );
+    fs.writeFileSync(
+      path.join(fakeGhBinDir, 'gh'),
+      `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(fakeGhJs)} "$@"\n`,
+      { mode: 0o755 },
+    );
+    const prevPathK = process.env.PATH || '';
+    process.env.PATH = `${fakeGhBinDir}${path.delimiter}${prevPathK}`;
+    try {
+      assert.throws(
+        () =>
+          publishPreparedBackport({
+            repoRoot: publishCloneK,
+            artifactDir: artifactExp2,
+            configPath: fxK.cfgPath,
+            skipPush: false,
+            ghToken: 'test-gh-token',
+            repoSlug: 'Cap-go/capacitor-updater',
+          }),
+        /Pushed backport branch .* failed to update metadata for existing PR #501/,
+      );
+
+      fs.unlinkSync(ghFailModePath);
+      const artifactExp3 = path.join(dirK, 'art-exp-3');
+      runBackportV9ToV8({
+        repoRoot: fxK.workDir,
+        configPath: fxK.cfgPath,
+        commitSha: fixShaK,
+        prepareOnly: true,
+        outputDir: artifactExp3,
+        skipPush: true,
+        skipBuildChecks: true,
+        lookupPrState: () => ({ status: 'none', prNumber: null }),
+      });
+      const retryPubK = publishPreparedBackport({
+        repoRoot: publishCloneK,
+        artifactDir: artifactExp3,
+        configPath: fxK.cfgPath,
+        skipPush: false,
+        ghToken: 'test-gh-token',
+        repoSlug: 'Cap-go/capacitor-updater',
+      });
+      assert.equal(retryPubK.status, 'created-pr');
+      assert.equal(retryPubK.createdPrs[0].prNumber, '501');
+      const ghCalls = fs.readFileSync(ghLogPath, 'utf8');
+      assert.match(ghCalls, /pr edit 501/);
+      assert.ok(!ghCalls.includes('pr create'), 'Retry after failed gh pr edit must update existing PR rather than creating another');
+    } finally {
+      process.env.PATH = prevPathK;
+    }
+
+    // 4l. Creating a brand-new state branch must preserve fallback v8 queue entries + unconfirmed cleanup halts caller retries
+    const dirL = path.join(tmpRoot, 'case-l');
+    fs.mkdirSync(dirL, { recursive: true });
+    const fxL = createFixtureRepo(dirL);
+    const legacySkippedShaL = 'cccccccccccccccccccccccccccccccccccccccc';
+    runGit(['checkout', 'v8'], { cwd: fxL.workDir });
+    fxL.write(
+      '.github/v9-backport-state.json',
+      `${JSON.stringify(
+        {
+          lastReviewedMainSha: fxL.startAfterSha,
+          updatedAt: '2026-01-01T00:00:00.000Z',
+          entries: {
+            [legacySkippedShaL]: {
+              status: 'skipped',
+              method: 'skip',
+              reason: 'legacy-v8-state',
+              subject: 'chore: pre-state-branch decision',
+            },
+          },
+        },
+        null,
+        2,
+      )}\n`,
+    );
+    runGit(['add', '.github/v9-backport-state.json'], { cwd: fxL.workDir });
+    runGit(['commit', '-m', 'chore: seed legacy v8 state'], { cwd: fxL.workDir });
+    runGit(['push', 'origin', 'v8'], { cwd: fxL.workDir });
+
+    runGit(['checkout', 'main'], { cwd: fxL.workDir });
+    fxL.write('CHANGELOG.md', '## 9.0.7\n');
+    runGit(['add', 'CHANGELOG.md'], { cwd: fxL.workDir });
+    runGit(['commit', '-m', 'chore(release): 9.0.7'], { cwd: fxL.workDir });
+    const releaseShaL = runGit(['rev-parse', 'HEAD'], { cwd: fxL.workDir }).trim();
+    runGit(['push', 'origin', 'main'], { cwd: fxL.workDir });
+
+    const artifactDirL = path.join(dirL, 'art-bootstrap');
+    const prepResL = runBackportV9ToV8({
+      repoRoot: fxL.workDir,
+      configPath: fxL.cfgPath,
+      prepareOnly: true,
+      outputDir: artifactDirL,
+      skipPush: true,
+      skipBuildChecks: true,
+    });
+    assert.equal(prepResL.status, 'prepared-skips');
+    const publishCloneL = path.join(dirL, 'publish-clone');
+    runGit(['clone', fxL.remoteDir, publishCloneL]);
+    runGit(['config', 'user.name', 'Publish Bot'], { cwd: publishCloneL });
+    runGit(['config', 'user.email', 'publish@example.invalid'], { cwd: publishCloneL });
+    const pubResL = publishPreparedBackport({
+      repoRoot: publishCloneL,
+      artifactDir: artifactDirL,
+      configPath: fxL.cfgPath,
+      skipPush: false,
+    });
+    assert.equal(pubResL.status, 'recorded-skips');
+    const bootstrappedStateL = readJsonFromGitRef(publishCloneL, 'origin/backport/v9-to-v8-state', '.github/v9-backport-state.json');
+    assert.equal(bootstrappedStateL.entries[legacySkippedShaL]?.status, 'skipped', 'v8 fallback state entries must survive initial state branch creation');
+    assert.equal(bootstrappedStateL.entries[releaseShaL]?.status, 'skipped');
+
+    let baseInstallAttemptsL = 0;
+    const unconfirmedDepResL = ensureBaseDependencies({
+      repoRoot: fxL.workDir,
+      startTime: Date.now(),
+      totalBudgetMs: 120_000,
+      runCommand: () => {
+        baseInstallAttemptsL += 1;
+        return { ok: false, cleanupConfirmed: false, error: 'timed out' };
+      },
+    });
+    assert.equal(baseInstallAttemptsL, 1, 'ensureBaseDependencies must not retry when cleanupConfirmed is false');
+    assert.equal(unconfirmedDepResL.ok, false);
+    assert.equal(unconfirmedDepResL.cleanupConfirmed, false);
+
+    assertStaleV8LockfilePrerequisite(tmpRoot);
+    assertRemoteLookupBudgetDeferral(tmpRoot);
+    assertArtifactPublishAndStateHardening(tmpRoot);
+    assertQueueFetchAndSafetyGuards(tmpRoot);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+
+  console.log('backport-v9-to-v8 self-test passed');
+}
+
+function consumeOptionValue(argv, index, flagName) {
+  const arg = argv[index];
+  if (arg === flagName) {
+    const next = argv[index + 1];
+    const trimmed = next !== undefined && !String(next).startsWith('--') ? String(next).trim() : '';
+    if (!trimmed) {
+      throw new Error(`${flagName} requires a directory path`);
+    }
+    return { value: trimmed, nextIndex: index + 1 };
+  }
+  const prefix = `${flagName}=`;
+  if (arg.startsWith(prefix)) {
+    const trimmed = arg.slice(prefix.length).trim();
+    if (!trimmed) {
+      throw new Error(`${flagName} requires a directory path`);
+    }
+    return { value: trimmed, nextIndex: index };
+  }
+  return null;
+}
+
+function resolveParsedCliMode({ selfTestMode, selfTestFastMode, prepareOnly, artifactDir, outputDir }) {
+  if (artifactDir) {
+    if (selfTestMode || selfTestFastMode || prepareOnly || outputDir) {
+      throw new Error('--publish-artifact cannot be combined with other flags');
+    }
+    return { mode: 'publish-artifact', artifactDir };
+  }
+  if (selfTestMode || selfTestFastMode) {
+    if (selfTestMode && selfTestFastMode) {
+      throw new Error('--self-test cannot be combined with --self-test-fast');
+    }
+    if (prepareOnly || outputDir) {
+      throw new Error('--self-test cannot be combined with other flags');
+    }
+    return { mode: selfTestFastMode ? 'self-test-fast' : 'self-test' };
+  }
+  if (prepareOnly !== Boolean(outputDir)) {
+    throw new Error(prepareOnly ? '--prepare-only requires --output-dir <dir>' : '--output-dir requires --prepare-only');
+  }
+  return { mode: 'run', prepareOnly, outputDir };
+}
+
+export function parseCliArgs(argv) {
+  let selfTestMode = false;
+  let selfTestFastMode = false;
+  let prepareOnly = false;
+  let artifactDir = '';
+  let outputDir = '';
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = String(argv[i] ?? '');
+    if (arg === '--self-test') {
+      selfTestMode = true;
+      continue;
+    }
+    if (arg === '--self-test-fast') {
+      selfTestFastMode = true;
+      continue;
+    }
+    if (arg === '--prepare-only') {
+      prepareOnly = true;
+      continue;
+    }
+    const publishVal = consumeOptionValue(argv, i, '--publish-artifact');
+    if (publishVal) {
+      artifactDir = publishVal.value;
+      i = publishVal.nextIndex;
+      continue;
+    }
+    const outputVal = consumeOptionValue(argv, i, '--output-dir');
+    if (outputVal) {
+      outputDir = outputVal.value;
+      i = outputVal.nextIndex;
+      continue;
+    }
+    throw new Error(`Unknown CLI argument: ${arg}`);
+  }
+
+  return resolveParsedCliMode({ selfTestMode, selfTestFastMode, prepareOnly, artifactDir, outputDir });
+}
+
+function isEntrypoint(metaUrl, argv1) {
+  if (!argv1) {
+    return false;
+  }
+  let candidateUrl;
+  try {
+    candidateUrl = pathToFileURL(fs.realpathSync(path.resolve(argv1))).href;
+  } catch {
+    candidateUrl = pathToFileURL(path.resolve(argv1)).href;
+  }
+  return process.platform === 'win32'
+    ? metaUrl.toLowerCase() === candidateUrl.toLowerCase()
+    : metaUrl === candidateUrl;
+}
+
+export function resolvePrepareCliExitCode(parsedArgs, result) {
+  if (!parsedArgs?.prepareOnly) {
+    return 0;
+  }
+  if (result?.recoveryError) {
+    return 1;
+  }
+  if (result?.fatalError && !result?.hasArtifact) {
+    return 1;
+  }
+  return 0;
+}
+
+const isDirectRun = isEntrypoint(import.meta.url, process.argv[1]);
+if (isDirectRun) {
+  const parsedArgs = parseCliArgs(process.argv.slice(2));
+  if (parsedArgs.mode === 'publish-artifact') {
+    publishPreparedBackport({ artifactDir: parsedArgs.artifactDir });
+    process.exit(0);
+  }
+  if (parsedArgs.mode === 'self-test') {
+    selfTest();
+    process.exit(0);
+  }
+  if (parsedArgs.mode === 'self-test-fast') {
+    selfTest({ fast: true });
+    process.exit(0);
+  }
+  const runRes = runBackportV9ToV8({ prepareOnly: parsedArgs.prepareOnly, outputDir: parsedArgs.outputDir });
+  const exitCode = resolvePrepareCliExitCode(parsedArgs, runRes);
+  if (exitCode !== 0) {
+    process.exitCode = exitCode;
+  }
+}
