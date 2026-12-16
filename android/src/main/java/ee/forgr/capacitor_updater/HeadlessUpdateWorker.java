@@ -374,19 +374,10 @@ public class HeadlessUpdateWorker extends Worker {
             if (startedId == null) {
                 return "skipped";
             }
-            final long deadlineNanos = System.nanoTime() + TimeUnit.MINUTES.toNanos(FINISH_TIMEOUT_MINUTES);
             try {
-                // Keep the worker (and so the process) alive until the bundle is stored. If the user opens
-                // the app meanwhile, its plugin instance takes over the download (it restarts downloads it
-                // does not observe), so stop waiting.
-                while (!finished.await(1, TimeUnit.SECONDS)) {
-                    if (CapacitorUpdaterPlugin.isInstanceLoaded()) {
-                        return "handed_over";
-                    }
-                    if (System.nanoTime() - deadlineNanos > 0) {
-                        return "timeout";
-                    }
-                }
+                // A foreground updater defers to this finalization. Keep its observer alive until
+                // completion, even if the UI opens. applyIfNoUi still guards activation.
+                if (!finished.await(FINISH_TIMEOUT_MINUTES, TimeUnit.MINUTES)) return "timeout";
             } catch (final InterruptedException e) {
                 Thread.currentThread().interrupt();
                 return "interrupted";

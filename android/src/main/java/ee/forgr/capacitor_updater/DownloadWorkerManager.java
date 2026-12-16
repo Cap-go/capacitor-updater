@@ -216,12 +216,11 @@ public class DownloadWorkerManager {
 
     // Take the work snapshot before checking ownership. A later manual enqueue has a different UUID.
     // Null means recovery must defer, including when WorkManager cannot confirm cancellation.
-    static Set<String> cancelOrphanedDownloads(Context context, String version, java.util.function.BooleanSupplier observed) {
+    static Set<String> cancelOrphanedDownloads(Context context, String version, java.util.function.Predicate<String> observed) {
         try {
             WorkManager manager = WorkManager.getInstance(context);
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WORK_QUERY_TIMEOUT_SECONDS);
             List<WorkInfo> snapshot = manager.getWorkInfosByTag(version).get(WORK_QUERY_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-            if (observed.getAsBoolean()) return null;
             Set<String> cancelled = new HashSet<>();
             for (WorkInfo work : snapshot) {
                 if (work.getState().isFinished()) continue;
@@ -233,7 +232,7 @@ public class DownloadWorkerManager {
                         id = tag;
                     }
                 }
-                if (id == null) return null;
+                if (id == null || observed.test(id)) return null;
                 long remaining = deadline - System.nanoTime();
                 if (remaining <= 0) return null;
                 manager.cancelWorkById(work.getId()).getResult().get(remaining, TimeUnit.NANOSECONDS);

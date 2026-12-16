@@ -3822,8 +3822,11 @@ public class CapgoUpdater {
                     logger.info("Version already downloading: " + version);
                     return BackgroundDownloadResult.NOT_STARTED;
                 }
-                Set<String> cancelled = DownloadWorkerManager.cancelOrphanedDownloads(this.context(), version, () ->
-                    this.isVersionDownloadObservedInThisProcess(version)
+                Set<String> cancelled = DownloadWorkerManager.cancelOrphanedDownloads(
+                    this.context(),
+                    version,
+                    (bundleId) ->
+                        this.isVersionDownloadObservedInThisProcess(version) || this.hasPendingDownloadFinalizationForBundleId(bundleId)
                 );
                 if (cancelled == null) return BackgroundDownloadResult.NOT_STARTED;
                 for (String orphanId : cancelled) {

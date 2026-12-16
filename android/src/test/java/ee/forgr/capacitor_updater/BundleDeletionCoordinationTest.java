@@ -579,6 +579,43 @@ public class BundleDeletionCoordinationTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
+    public void foregroundRecoveryPreservesHeadlessOwnerUntilCompletion() throws Exception {
+        final Path root = temporary.newFolder().toPath();
+        final Map<String, String> store = new ConcurrentHashMap<>();
+        final CapgoUpdater owner = updater(root, store);
+        final CapgoUpdater foreground = updater(root, store);
+        try (ObserverHarness harness = new ObserverHarness(owner, false)) {
+            doReturn(harness.context).when(owner).context();
+            doReturn(harness.context).when(foreground).context();
+            assertTrue(owner.saveBundleInfo(ID, new BundleInfo(ID, VERSION, BundleStatus.DOWNLOADING, new Date(), "")));
+            harness.start(owner, new JSONArray(), null);
+            assertTrue(foreground.hasPendingDownloadFinalizationForBundleId(ID));
+            final WorkInfo work = mock(WorkInfo.class);
+            when(work.getId()).thenReturn(java.util.UUID.randomUUID());
+            when(work.getState()).thenReturn(WorkInfo.State.RUNNING);
+            when(work.getTags()).thenReturn(java.util.Set.of("capacitor_updater_download", VERSION, ID));
+            final com.google.common.util.concurrent.ListenableFuture<List<WorkInfo>> query = mock(
+                com.google.common.util.concurrent.ListenableFuture.class
+            );
+            when(harness.manager.getWorkInfosByTag(VERSION)).thenReturn(query);
+            when(query.get(anyLong(), any(TimeUnit.class))).thenReturn(List.of(work));
+            harness.downloads
+                .when(() -> DownloadWorkerManager.getVersionDownloadState(harness.context, VERSION))
+                .thenReturn(DownloadWorkerManager.ActiveDownloadState.ACTIVE);
+            harness.downloads
+                .when(() -> DownloadWorkerManager.cancelOrphanedDownloads(eq(harness.context), eq(VERSION), any()))
+                .thenCallRealMethod();
+            assertNull(foreground.downloadBackground("https://example.com/update", VERSION, "", "", new JSONArray(), true));
+            verify(harness.manager).getWorkInfosByTag(VERSION);
+            verify(harness.manager, never()).cancelWorkById(any());
+            assertNotNull(DataManager.getInstance().getManifest(ID));
+            harness.complete(WorkInfo.State.CANCELLED, harness.enqueuedDest);
+            assertFalse(foreground.hasPendingDownloadFinalizationForBundleId(ID));
+        }
+    }
+
+    @Test
     public void failedSnapshotDoesNotOrphanAnotherAttemptOfSameVersion() throws Exception {
         final CapgoUpdater updater = updater(temporary.newFolder().toPath(), new ConcurrentHashMap<>());
         try (ObserverHarness harness = new ObserverHarness(updater, false)) {

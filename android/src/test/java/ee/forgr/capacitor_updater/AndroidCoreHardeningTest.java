@@ -1892,12 +1892,12 @@ public class AndroidCoreHardeningTest {
             when(cancellation.getResult()).thenReturn(mock(ListenableFuture.class));
             when(manager.cancelWorkById(uuid)).thenReturn(cancellation);
             data.setManifest(orphan, new JSONArray());
-            assertNull(DownloadWorkerManager.cancelOrphanedDownloads(context, version, () -> true));
+            assertNull(DownloadWorkerManager.cancelOrphanedDownloads(context, version, (id) -> true));
             verify(manager, times(0)).cancelWorkById(any());
             assertNotNull(data.getManifest(orphan));
             assertEquals(
                 Set.of(orphan),
-                DownloadWorkerManager.cancelOrphanedDownloads(context, version, () -> {
+                DownloadWorkerManager.cancelOrphanedDownloads(context, version, (id) -> {
                     data.setManifest(peer, new JSONArray());
                     return false;
                 })
