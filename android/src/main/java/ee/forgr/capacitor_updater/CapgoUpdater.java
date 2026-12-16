@@ -1043,22 +1043,48 @@ public class CapgoUpdater {
         this.sweepAbandonedZips();
     }
 
-    // Cold workers have no configured stats client. Claim their reports independently of
-    // bundle rows, which a later retry can already have removed. Dispatch outside deleteLock.
+    private static String recoveredFailureId(JSONObject event) {
+        if (event == null || !"download_fail".equals(event.optString("action"))) return null;
+        JSONObject metadata = event.optJSONObject("metadata");
+        return metadata == null ? null : metadata.optString("attempt_id", null);
+    }
+
+    // The preference remains the source of truth until the exact event is in the
+    // persisted queue. A crash between those writes leaves a deduplicable pair.
     private void reportRecoveredFailures() {
-        if (prefs == null || previewSession) return;
-        for (String key : prefs.getAll().keySet()) {
-            if (!key.startsWith(RECOVERED_FAILURE_PREFIX)) continue;
-            final String version;
-            deleteLock.lock();
-            try {
-                version = prefs.getString(key, null);
-                if (version == null) continue;
-                prefs.edit().remove(key).commit();
-            } finally {
-                deleteLock.unlock();
+        if (prefs == null || !canQueueStats()) return;
+        synchronized (pendingStatsPersistLock) {
+            Set<String> queued = new HashSet<>();
+            synchronized (statsQueue) {
+                for (QueuedStatsEvent item : statsQueue) queued.add(recoveredFailureId(item.event));
+                for (QueuedStatsEvent item : statsInFlight) queued.add(recoveredFailureId(item.event));
             }
-            sendStats("download_fail", version);
+            Map<String, String> reports = new HashMap<>();
+            for (String key : prefs.getAll().keySet()) {
+                if (!key.startsWith(RECOVERED_FAILURE_PREFIX)) continue;
+                String id = key.substring(RECOVERED_FAILURE_PREFIX.length());
+                String version = prefs.getString(key, null);
+                if (version == null) continue;
+                if (!queued.contains(id)) {
+                    if (statsQueue.size() >= MAX_PENDING_STATS) continue;
+                    if (!enqueueStats("download_fail", version, "", java.util.Collections.singletonMap("attempt_id", id), null)) continue;
+                }
+                reports.put(id, version);
+            }
+            if (reports.isEmpty()) return;
+            JSONArray saved = persistStatsQueue(false);
+            if (saved == null) return;
+            SharedPreferences.Editor acknowledged = prefs.edit();
+            for (int i = 0; i < saved.length(); i++) {
+                JSONObject event = saved.optJSONObject(i);
+                String id = recoveredFailureId(event);
+                String version = reports.get(id);
+                if (version != null && version.equals(event.optString("version_name"))) {
+                    String key = RECOVERED_FAILURE_PREFIX + id;
+                    if (version.equals(prefs.getString(key, null))) acknowledged.remove(key);
+                }
+            }
+            acknowledged.commit();
         }
     }
 
@@ -2517,7 +2543,7 @@ public class CapgoUpdater {
             observedDownloadVersions.remove(id, observedVersion);
             // Cancel the in-flight WorkManager attempt and mark it recoverable/interrupted so no download
             // can finish without a finalization owner after shutdown() detaches this observer.
-            DataManager.getInstance().retireObservedManifest(id, observedVersion, null);
+            // WorkManager may reject cancellation. Its success listener owns payload retirement.
             try {
                 DownloadWorkerManager.cancelBundleDownload(context, id, observedVersion);
             } catch (Exception ignored) {
@@ -3081,14 +3107,23 @@ public class CapgoUpdater {
         }
     }
 
-    void failRecoveredManifest(String id, String dest, String version, boolean refund, boolean incompleteDrain) {
+    boolean failRecoveredManifest(String id, String dest, String version, boolean refund, boolean incompleteDrain) {
         retireChargedRetryAttempt(version, id, refund);
         deleteLock.lock();
         try {
-            if (!matchesRecoveryRow(id, dest, version) || hasPendingDownloadFinalizationForBundleId(id)) return;
-            if (isBundleBeingDeleted(id)) return;
+            if (!matchesRecoveryRow(id, dest, version) || hasPendingDownloadFinalizationForBundleId(id)) return true;
+            if (isBundleBeingDeleted(id)) return true;
             BundleInfo failed = new BundleInfo(id, version, BundleStatus.ERROR, new Date(), "");
-            saveBundleInfo(id, failed, null, true);
+            // Retry only the terminal transaction. A failed commit can already have
+            // changed the in-memory preferences, so retain ownership under deleteLock.
+            boolean committed = false;
+            for (int attempt = 0; attempt < 3 && !committed; attempt++) {
+                committed = saveBundleInfo(id, failed, null, true);
+            }
+            if (!committed) {
+                logger.error("Could not persist recovered manifest failure; retaining recovery inputs");
+                return false;
+            }
             if (!incompleteDrain) prefs
                 .edit()
                 .remove(id + MANIFEST_DEST_SUFFIX)
@@ -3097,6 +3132,7 @@ public class CapgoUpdater {
             deleteLock.unlock();
         }
         cleanupRecoveredManifest(id);
+        return true;
     }
 
     private boolean hasRecoveredEntryPoint(String id) {
@@ -6544,19 +6580,19 @@ public class CapgoUpdater {
         persistStatsQueue(false);
     }
 
-    private void persistStatsQueue(final boolean force) {
+    private JSONArray persistStatsQueue(final boolean force) {
         File file = pendingStatsFile();
         if (file == null) {
-            return;
+            return null;
         }
         synchronized (pendingStatsPersistLock) {
             synchronized (statsOwnerLock) {
                 if (statsOwner != null && statsOwner != this) {
-                    return;
+                    return null;
                 }
             }
             if (statsStopped.get() && !force) {
-                return;
+                return null;
             }
             JSONArray arr = new JSONArray();
             synchronized (statsQueue) {
@@ -6577,14 +6613,16 @@ public class CapgoUpdater {
                             logger.error("Failed to delete empty stats backup");
                         }
                     }
-                    return;
+                    return null;
                 }
                 writeFileAtomically(file, arr.toString().getBytes(StandardCharsets.UTF_8));
+                return arr;
             } catch (Exception e) {
                 if (logger != null) {
                     logger.error("Failed to persist stats queue");
                     logger.debug("Error: " + e.getMessage());
                 }
+                return null;
             }
         }
     }

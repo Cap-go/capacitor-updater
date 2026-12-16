@@ -82,13 +82,15 @@ public class DataManager {
         if (context == null) return;
         File directory = snapshotDirectory(context);
         File[] files = directory == null ? null : directory.listFiles();
-        if (files == null) return;
+        if (files == null || files.length == 0) return;
+        var active = DownloadWorkerManager.getAllUnfinishedDownloadTags(context);
+        if (active == null) return;
         for (File file : files) {
             String name = file.getName();
             String suffix = name.endsWith(GROUP_SUFFIX) ? GROUP_SUFFIX : name.endsWith(TEMP_SUFFIX) ? TEMP_SUFFIX : SNAPSHOT_SUFFIX;
             if (!name.endsWith(suffix)) continue;
             String id = name.substring(0, name.length() - suffix.length());
-            if (!isDownloadId(id) || getManifest(id) != null || DownloadWorkerManager.isBundleWorkUnfinished(context, id)) continue;
+            if (!isDownloadId(id) || active.contains(id)) continue;
             synchronized (this) {
                 if (getManifest(id) == null && !queued.containsKey(id)) removeSnapshot(file);
             }

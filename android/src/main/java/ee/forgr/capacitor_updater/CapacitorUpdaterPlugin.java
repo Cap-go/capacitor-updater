@@ -11836,15 +11836,15 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     private void handleOnDestroyInternal() {
         final PluginCall savedCall;
-        synchronized (this.appUpdateFlowLock) {
+        synchronized (INSTANCE_LOADED_LOCK) {
             this.destroyed = true;
+            if (loadedPlugin.get() == this) registerLoadedPlugin(null);
+        }
+        synchronized (this.appUpdateFlowLock) {
             savedCall = this.pendingAppUpdateCall;
             this.pendingAppUpdateCall = null;
         }
         unregisterFlexibleInstallListener(this.appUpdateManager);
-        synchronized (INSTANCE_LOADED_LOCK) {
-            if (loadedPlugin.get() == this) registerLoadedPlugin(null);
-        }
 
         try {
             final Activity currentActivity = getActivity();

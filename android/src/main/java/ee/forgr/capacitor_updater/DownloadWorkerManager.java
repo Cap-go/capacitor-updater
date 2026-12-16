@@ -13,11 +13,11 @@ import androidx.work.OutOfQuotaPolicy;
 import androidx.work.WorkInfo;
 import androidx.work.WorkManager;
 import androidx.work.WorkRequest;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -25,7 +25,26 @@ import java.util.concurrent.TimeoutException;
 
 public class DownloadWorkerManager {
 
-    private static final Set<String> pendingEnqueues = ConcurrentHashMap.newKeySet();
+    // Keep at most one fallback payload per work name until KEEP has a confirmed owner.
+    private static final HashMap<String, PendingEnqueue> pendingEnqueues = new HashMap<>();
+
+    private static final class PendingEnqueue {
+
+        Runnable retry;
+    }
+
+    private static void settleEnqueue(String name, boolean accepted) {
+        Runnable retry;
+        synchronized (pendingEnqueues) {
+            PendingEnqueue pending = pendingEnqueues.remove(name);
+            if (accepted || pending == null || pending.retry == null) return;
+            retry = pending.retry;
+            pendingEnqueues.put(name, new PendingEnqueue());
+        }
+        // Never block WorkManager's completion thread on another WorkManager query.
+        cancelExecutor.execute(retry);
+    }
+
     private static volatile Logger logger;
     private static final Object LOGGER_LOCK = new Object();
 
@@ -403,10 +422,46 @@ public class DownloadWorkerManager {
 
         // KEEP is shared by ZIP and manifest downloads. Reserve the name through
         // commit so neither can insert a different UUID during the other's lookup.
-        if (!pendingEnqueues.add(uniqueWorkName)) {
+        Runnable submit = () ->
+            submitReserved(context, manager, uniqueWorkName, id, version, manifest, staged, inputs, workRequestBuilder, enqueueFailed);
+        boolean duplicate;
+        synchronized (pendingEnqueues) {
+            PendingEnqueue current = pendingEnqueues.get(uniqueWorkName);
+            duplicate = current != null;
+            if (!duplicate) {
+                pendingEnqueues.put(uniqueWorkName, new PendingEnqueue());
+            } else if (current.retry == null) {
+                current.retry = () -> {
+                    try {
+                        submit.run();
+                    } catch (RuntimeException error) {
+                        enqueueFailed.run();
+                    }
+                };
+            }
+        }
+        if (duplicate) {
+            // The deferred submission owns frozen bytes, not the mutable staging slot.
             if (isManifest) data.discardStagedManifest(id, staged);
             return;
         }
+        submit.run();
+    }
+
+    private static void submitReserved(
+        Context context,
+        WorkManager manager,
+        String uniqueWorkName,
+        String id,
+        String version,
+        byte[] manifest,
+        org.json.JSONArray staged,
+        Data.Builder inputs,
+        OneTimeWorkRequest.Builder workRequestBuilder,
+        Runnable enqueueFailed
+    ) {
+        boolean isManifest = manifest != null;
+        DataManager data = DataManager.getInstance();
         UUID requestId = UUID.randomUUID();
         boolean submitted = false;
         try {
@@ -415,6 +470,8 @@ public class DownloadWorkerManager {
                 for (WorkInfo work : queryName(manager, uniqueWorkName, deadline)) {
                     if (!work.getState().isFinished()) {
                         data.discardStagedManifest(id, staged);
+                        submitted = true;
+                        settleEnqueue(uniqueWorkName, true);
                         return;
                     }
                 }
@@ -437,13 +494,13 @@ public class DownloadWorkerManager {
                     result.get();
                 } catch (java.util.concurrent.ExecutionException | java.util.concurrent.CancellationException failure) {
                     if (isManifest) data.rollbackEnqueue(id, requestId);
-                    pendingEnqueues.remove(uniqueWorkName);
+                    settleEnqueue(uniqueWorkName, false);
                     enqueueFailed.run();
                     return;
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
                 }
-                pendingEnqueues.remove(uniqueWorkName);
+                settleEnqueue(uniqueWorkName, true);
             }, Runnable::run);
             submitted = true;
         } catch (InterruptedException interrupted) {
@@ -456,7 +513,7 @@ public class DownloadWorkerManager {
         } finally {
             if (!submitted) {
                 if (isManifest) data.rollbackEnqueue(id, requestId);
-                pendingEnqueues.remove(uniqueWorkName);
+                settleEnqueue(uniqueWorkName, false);
             }
         }
     }
@@ -586,8 +643,12 @@ public class DownloadWorkerManager {
                         // A caller timeout does not terminate the WorkManager operation.
                         finishCancellationAsync(
                             cancellation,
-                            () -> sweepCancelledSnapshots(manager, context, id, 0),
-                            () -> releaseCancellation(id)
+                            () -> {
+                                sweepCancelledSnapshots(manager, context, id, 0);
+                                retire.accept(id);
+                            },
+                            () -> releaseCancellation(id),
+                            cancelExecutor
                         );
                         release = false;
                         throw e;
@@ -652,6 +713,13 @@ public class DownloadWorkerManager {
      * {@code null} if WorkManager state could not be queried within the bounded timeout.
      */
     public static Set<String> getUnfinishedDownloadTags(Context context) {
+        Set<String> tags = getAllUnfinishedDownloadTags(context);
+        if (tags != null) tags.remove("capacitor_updater_download");
+        return tags;
+    }
+
+    // Snapshot IDs are caller supplied and can coincide with the global tag.
+    static Set<String> getAllUnfinishedDownloadTags(Context context) {
         if (context == null) {
             return new HashSet<>();
         }
@@ -663,11 +731,7 @@ public class DownloadWorkerManager {
             Set<String> activeTags = new HashSet<>();
             for (WorkInfo workInfo : workInfos) {
                 if (workInfo != null && !workInfo.getState().isFinished()) {
-                    for (String tag : workInfo.getTags()) {
-                        if (!"capacitor_updater_download".equals(tag)) {
-                            activeTags.add(tag);
-                        }
-                    }
+                    activeTags.addAll(workInfo.getTags());
                 }
             }
             return activeTags;
@@ -765,10 +829,15 @@ public class DownloadWorkerManager {
     }
 
     private static void finishCancellationAsync(Cancellation cancellation, Runnable sweep) {
-        finishCancellationAsync(cancellation, sweep, () -> {});
+        finishCancellationAsync(cancellation, sweep, () -> {}, Runnable::run);
     }
 
-    private static void finishCancellationAsync(Cancellation cancellation, Runnable sweep, Runnable release) {
+    private static void finishCancellationAsync(
+        Cancellation cancellation,
+        Runnable sweep,
+        Runnable release,
+        java.util.concurrent.Executor executor
+    ) {
         var result = cancellation.operation().getResult();
         result.addListener(() -> {
             try {
@@ -782,7 +851,7 @@ public class DownloadWorkerManager {
             } finally {
                 release.run();
             }
-        }, Runnable::run);
+        }, executor);
     }
 
     public static void cancelAllDownloads(Context context) {

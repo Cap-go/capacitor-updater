@@ -1944,6 +1944,60 @@ public class AndroidCoreHardeningTest {
     }
 
     @Test
+    public void rejectedEnqueueSubmitsFrozenDuplicate() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        String id = "fallbk.42";
+        DataManager.getInstance().setManifest(id, new JSONArray("[{\"file_name\":\"index.html\"}]"));
+        WorkManager manager = mock(WorkManager.class);
+        androidx.work.WorkContinuation continuation = mock(androidx.work.WorkContinuation.class);
+        org.mockito.ArgumentCaptor<androidx.work.OneTimeWorkRequest> request = org.mockito.ArgumentCaptor.forClass(
+            androidx.work.OneTimeWorkRequest.class
+        );
+        try (org.mockito.MockedStatic<WorkManager> work = org.mockito.Mockito.mockStatic(WorkManager.class)) {
+            work.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
+            when(manager.beginUniqueWork(anyString(), any(), request.capture())).thenReturn(continuation);
+            ListenableFuture<List<WorkInfo>> query = mock(ListenableFuture.class);
+            when(manager.getWorkInfosForUniqueWork("bundle_fallbk.42_1.2.3")).thenReturn(query);
+            when(query.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of());
+            androidx.work.Operation operation = mock(androidx.work.Operation.class);
+            ListenableFuture<androidx.work.Operation.State.SUCCESS> committed = mock(ListenableFuture.class);
+            when(operation.getResult()).thenReturn(committed);
+            when(continuation.enqueue()).thenReturn(operation);
+            Runnable enqueue = () -> enqueuePublicManifest(context, id);
+            DataManager data = DataManager.getInstance();
+            when(committed.get()).thenThrow(new java.util.concurrent.ExecutionException(new IOException("rejected")));
+            enqueue.run();
+            JSONArray next = new JSONArray().put("second");
+            data.setManifest(id, next);
+            enqueue.run();
+            String frozen = next.toString();
+            next.put("mutated");
+            verify(continuation).enqueue();
+            var callback = org.mockito.ArgumentCaptor.forClass(Runnable.class);
+            verify(committed).addListener(callback.capture(), any());
+            ListenableFuture<androidx.work.Operation.State.SUCCESS> accepted = mock(ListenableFuture.class);
+            var done = new java.util.concurrent.CountDownLatch(1);
+            org.mockito.Mockito.doAnswer((inv) -> {
+                inv.<Runnable>getArgument(0).run();
+                done.countDown();
+                return null;
+            })
+                .when(accepted)
+                .addListener(any(), any());
+            when(operation.getResult()).thenReturn(accepted);
+            callback.getValue().run();
+            assertTrue(done.await(3, TimeUnit.SECONDS));
+            verify(continuation, times(2)).enqueue();
+            var second = request.getValue();
+            String digest = second.getWorkSpec().input.getString(DataManager.MANIFEST_DIGEST);
+            assertEquals(frozen, data.queuedManifest(id, digest, second.getId()).toString());
+            assertEquals(frozen, data.loadManifest(context, id, digest).toString());
+        } finally {
+            DataManager.getInstance().clearManifest(context, id);
+        }
+    }
+
+    @Test
     public void legacyEnqueueDownloadQueuesNonPreviewManifest() throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         String id = "release.42";
@@ -2143,12 +2197,16 @@ public class AndroidCoreHardeningTest {
         manager.clearAllManifests();
         try (org.mockito.MockedStatic<DownloadWorkerManager> work = org.mockito.Mockito.mockStatic(DownloadWorkerManager.class)) {
             assertTrue(temp.createNewFile());
-            work.when(() -> DownloadWorkerManager.isBundleWorkUnfinished(context, id)).thenReturn(true);
+            work.when(() -> DownloadWorkerManager.getAllUnfinishedDownloadTags(context)).thenReturn(null, Set.of(id), Set.of());
             manager.cleanupFinishedManifests(context);
             assertNotNull(manager.loadManifest(context, id, digest));
             assertTrue(temp.exists());
-            work.when(() -> DownloadWorkerManager.isBundleWorkUnfinished(context, id)).thenReturn(false);
             manager.cleanupFinishedManifests(context);
+            assertNotNull(manager.loadManifest(context, id, digest));
+            assertTrue(temp.exists());
+            manager.cleanupFinishedManifests(context);
+            work.verify(() -> DownloadWorkerManager.getAllUnfinishedDownloadTags(context), times(3));
+            work.verifyNoMoreInteractions();
             assertNull(manager.loadManifest(context, id, digest));
             assertFalse(temp.exists());
         } finally {
@@ -2783,6 +2841,79 @@ public class AndroidCoreHardeningTest {
 
     @Test
     @SuppressWarnings("unchecked")
+    public void lateOrphanCancellationRetiresOnlyOnSuccess() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        String version = "2.0.0";
+        String orphan = "orphan0001";
+        try (org.mockito.MockedStatic<WorkManager> managers = org.mockito.Mockito.mockStatic(WorkManager.class)) {
+            WorkManager manager = mock(WorkManager.class);
+            managers.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
+            WorkInfo work = mock(WorkInfo.class);
+            UUID uuid = UUID.randomUUID();
+            when(work.getId()).thenReturn(uuid);
+            when(work.getState()).thenReturn(WorkInfo.State.RUNNING);
+            when(work.getTags()).thenReturn(Set.of("capacitor_updater_download", version, orphan, DownloadService.class.getName()));
+            ListenableFuture<List<WorkInfo>> query = mock(ListenableFuture.class);
+            when(manager.getWorkInfosByTag(version)).thenReturn(query);
+            ListenableFuture<List<WorkInfo>> unique = mock(ListenableFuture.class);
+            when(manager.getWorkInfosForUniqueWork("bundle_" + orphan + "_" + version)).thenReturn(unique);
+            when(unique.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of(work));
+            when(query.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of(work));
+            androidx.work.Operation cancellation = mock(androidx.work.Operation.class);
+            when(manager.cancelWorkById(uuid)).thenReturn(cancellation);
+            for (boolean success : new boolean[] { false, true }) {
+                ListenableFuture<androidx.work.Operation.State.SUCCESS> done = mock(ListenableFuture.class);
+                when(cancellation.getResult()).thenReturn(done);
+                when(done.get(any(Long.class), any(TimeUnit.class))).thenThrow(new TimeoutException());
+                if (!success) when(done.get()).thenThrow(new java.util.concurrent.ExecutionException(new IOException("failed")));
+                List<String> retired = new java.util.ArrayList<>();
+                assertFalse(DownloadWorkerManager.cancelOrphanedDownloads(context, version, (ignored) -> false, retired::add));
+                assertTrue(retired.isEmpty());
+                var callback = org.mockito.ArgumentCaptor.forClass(Runnable.class);
+                verify(done).addListener(callback.capture(), any());
+                callback.getValue().run();
+                assertEquals(success ? List.of(orphan) : List.of(), retired);
+            }
+        }
+    }
+
+    @Test
+    public void failedRecoveryCommitRetainsInputsAndRetriesOnlySettlement() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        CapgoUpdater owner = new CapgoUpdater(new Logger("test"));
+        owner.appContext = context;
+        owner.documentsDir = context.getFilesDir();
+        owner.CAP_SERVER_PATH = com.getcapacitor.plugin.WebView.CAP_SERVER_PATH;
+        SharedPreferences prefs = context.getSharedPreferences("commitFailure", Context.MODE_PRIVATE);
+        owner.prefs = prefs;
+        String id = "recover002";
+        String dest = "capgo_manifest_recover002";
+        String version = "2.0.0";
+        assertTrue(owner.saveBundleInfo(id, new BundleInfo(id, version, BundleStatus.DOWNLOADING, new Date(), "")));
+        owner.saveManifestStagingDest(id, dest);
+        DataManager data = DataManager.getInstance();
+        data.setManifest(id, new JSONArray());
+        String digest = data.persistManifest(context, id);
+        data.clearAllManifests();
+        try {
+            SharedPreferences.Editor failed = mock(SharedPreferences.Editor.class, org.mockito.Mockito.RETURNS_SELF);
+            owner.prefs = mock(SharedPreferences.class, org.mockito.AdditionalAnswers.delegatesTo(prefs));
+            org.mockito.Mockito.doReturn(failed).when(owner.prefs).edit();
+            assertFalse(owner.failRecoveredManifest(id, dest, version, false, false));
+            verify(failed, times(3)).commit();
+            assertEquals(dest, prefs.getString(id + CapgoUpdater.MANIFEST_DEST_SUFFIX, null));
+            assertNotNull(data.loadManifest(context, id, digest));
+            org.mockito.Mockito.doReturn(failed, prefs.edit(), prefs.edit()).when(owner.prefs).edit();
+            assertTrue(owner.failRecoveredManifest(id, dest, version, false, false));
+            assertEquals(BundleStatus.ERROR, owner.getBundleInfo(id).getStatus());
+            assertFalse(prefs.contains(id + CapgoUpdater.MANIFEST_DEST_SUFFIX));
+        } finally {
+            data.clearManifest(context, id);
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
     public void recoveryCancelsOnlySnapshotWorkAndDefersForLiveOwners() throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         String version = "2.0.0";
@@ -3043,7 +3174,10 @@ public class AndroidCoreHardeningTest {
         try {
             androidx.work.ListenableWorker.Result failure = runRecoveredWorker(context, params);
             assertTrue(failure instanceof androidx.work.ListenableWorker.Result.Failure);
-            assertEquals("Bridge configuration unavailable", failure.getOutputData().getString(DownloadService.ERROR));
+            assertEquals(
+                preview ? "Preview session ended" : "Bridge configuration unavailable",
+                failure.getOutputData().getString(DownloadService.ERROR)
+            );
         } finally {
             CapacitorUpdaterPlugin.registerLoadedPlugin(null);
         }
@@ -3051,10 +3185,17 @@ public class AndroidCoreHardeningTest {
         assertTrue(owner.isInterruptedDownloadBundle(id));
         assertNull(data.loadManifest(context, id, digest));
         assertFalse(owner.prefs.contains(id + CapgoUpdater.MANIFEST_DEST_SUFFIX));
-        CapgoUpdater relaunched = spy(owner);
-        relaunched.reconcileInterruptedDownloadsOnLaunch();
-        relaunched.reconcileInterruptedDownloadsOnLaunch();
-        verify(relaunched, times(preview ? 0 : 1)).sendStats("download_fail", version);
+        owner.statsUrl = "https://example.com/stats";
+        CapgoUpdater.configureStatsFlushForTests(null, false);
+        try {
+            owner.reconcileInterruptedDownloadsOnLaunch();
+            owner.reconcileInterruptedDownloadsOnLaunch();
+            assertEquals(preview ? List.of() : List.of("download_fail"), owner.pendingStatsActionsForTests());
+            assertFalse(owner.prefs.contains("capgo_recovered_failure_" + id));
+        } finally {
+            owner.shutdown(false);
+            CapgoUpdater.resetStatsFlushForTests();
+        }
         for (BundleStatus status : List.of(BundleStatus.DELETING, BundleStatus.DELETED, BundleStatus.PENDING)) {
             assertTrue(owner.saveBundleInfo(id, new BundleInfo(id, version, status, new java.util.Date(), "")));
             owner.saveManifestStagingDest(id, dest);
@@ -3080,10 +3221,37 @@ public class AndroidCoreHardeningTest {
             assertTrue(worker.saveBundleInfo(id, null));
         }
         worker.previewSession = false;
-        CapgoUpdater launcher = spy(worker);
-        launcher.reconcileInterruptedDownloadsOnLaunch();
-        launcher.reconcileInterruptedDownloadsOnLaunch();
-        verify(launcher, times(1)).sendStats("download_fail", "3.0.0");
+        String key = "capgo_recovered_failure_regular001";
+        CapgoUpdater.configureStatsFlushForTests(null, false);
+        CapgoUpdater restarted = new CapgoUpdater(new Logger("test"));
+        try {
+            worker.reconcileInterruptedDownloadsOnLaunch();
+            assertTrue(worker.prefs.contains(key));
+            worker.statsUrl = "https://example.com/stats";
+            File invalid = new File(worker.documentsDir, "missing/subdir");
+            worker.noBackupDir = invalid;
+            worker.reconcileInterruptedDownloadsOnLaunch();
+            assertTrue(worker.prefs.contains(key));
+            worker.noBackupDir = context.getNoBackupFilesDir();
+            worker.reconcileInterruptedDownloadsOnLaunch();
+            assertFalse(worker.prefs.contains(key));
+            // Simulate process death after the queue write but before preference acknowledgement.
+            worker.prefs.edit().putString(key, "3.0.0").commit();
+            restarted.appContext = context;
+            restarted.documentsDir = worker.documentsDir;
+            restarted.noBackupDir = worker.noBackupDir;
+            restarted.prefs = worker.prefs;
+            restarted.statsUrl = worker.statsUrl;
+            restarted.restorePendingStats();
+            assertEquals(List.of("download_fail"), restarted.pendingStatsActionsForTests());
+            restarted.reconcileInterruptedDownloadsOnLaunch();
+            assertEquals(List.of("download_fail"), restarted.pendingStatsActionsForTests());
+            assertFalse(worker.prefs.contains(key));
+        } finally {
+            restarted.shutdown(false);
+            worker.shutdown(false);
+            CapgoUpdater.resetStatsFlushForTests();
+        }
     }
 
     @Test
@@ -3109,7 +3277,14 @@ public class AndroidCoreHardeningTest {
             for (int attempt : new int[] { 0, 1 }) {
                 assertEquals(CapgoUpdater.RETRY_CHARGED, registry.chargeIncompleteDownloadRetry("2.0.0", true));
                 registry.bindChargedRetryAttempt("2.0.0", "upgrade001");
-                assertRejectedManifestRecovery("", "", "1.0.0", "Native installation changed", true, attempt);
+                assertRejectedManifestRecovery(
+                    "",
+                    "",
+                    "1.0.0",
+                    preview ? "Preview session ended" : "Native installation changed",
+                    true,
+                    attempt
+                );
                 assertFalse(registry.hasPendingRetryCharge("2.0.0"));
                 assertEquals(attempt, registry.incompleteDownloadRetryCount("2.0.0"));
                 assertEquals(attempt == 0, registry.hasIncompleteDownloadRetryReservation("2.0.0"));
@@ -3844,19 +4019,26 @@ public class AndroidCoreHardeningTest {
         );
         observe.setAccessible(true);
 
-        try (
-            org.mockito.MockedStatic<WorkManager> wmStatic = org.mockito.Mockito.mockStatic(WorkManager.class);
-            org.mockito.MockedStatic<DownloadWorkerManager> dwmStatic = org.mockito.Mockito.mockStatic(DownloadWorkerManager.class)
-        ) {
+        try (org.mockito.MockedStatic<WorkManager> wmStatic = org.mockito.Mockito.mockStatic(WorkManager.class)) {
             wmStatic.when(() -> WorkManager.getInstance(any(Context.class))).thenReturn(mockWm);
+            androidx.work.Operation cancellation = mock(androidx.work.Operation.class);
+            ListenableFuture<androidx.work.Operation.State.SUCCESS> done = mock(ListenableFuture.class);
+            when(cancellation.getResult()).thenReturn(done);
+            when(mockWm.cancelUniqueWork("bundle_" + id + "_3.0.0")).thenReturn(cancellation);
             observe.invoke(updater, appContext, id, "3.0.0", true, null);
             org.robolectric.shadows.ShadowLooper.runUiThreadTasksIncludingDelayedTasks();
 
             assertTrue(updater.hasPendingDownloadFinalizationForBundleId(id));
             updater.shutdown(true);
 
-            dwmStatic.verify(() -> DownloadWorkerManager.cancelBundleDownload(appContext, id, "3.0.0"), times(1));
-            assertNull("shutdown() must clear manifest for abandoned download", DataManager.getInstance().getManifest(id));
+            verify(mockWm).cancelUniqueWork("bundle_" + id + "_3.0.0");
+            var callback = org.mockito.ArgumentCaptor.forClass(Runnable.class);
+            verify(done).addListener(callback.capture(), any());
+            assertNotNull(DataManager.getInstance().getManifest(id));
+            assertTrue(DataManager.hasSnapshot(appContext, id));
+            callback.getValue().run();
+            assertNull(DataManager.getInstance().getManifest(id));
+            assertFalse(DataManager.hasSnapshot(appContext, id));
             assertFalse(updater.hasPendingDownloadFinalizationForBundleId(id));
             assertEquals(BundleStatus.ERROR, updater.getBundleInfo(id).getStatus());
             assertTrue(updater.isInterruptedDownloadBundle(id));

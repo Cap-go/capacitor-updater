@@ -1238,6 +1238,9 @@ public class DownloadService extends Worker {
                     if (!context.getFilesDir().getCanonicalFile().equals(new File(documentsDir).getCanonicalFile())) {
                         throw new IOException("Unexpected recovery directory");
                     }
+                    // A cold worker cannot re-establish the original preview session.
+                    // Never publish its files as a regular, version-reusable bundle.
+                    if (owner.previewSession) throw new PreRequestRefusalException("Preview session ended");
                     // A committed publication needs no bridge, transfer or activation. Only an exact
                     // receipt may return early. Reauthorize all unfinished work before loading its manifest.
                     receipt = getId() + ":" + dest + ":" + digest;
@@ -1274,8 +1277,8 @@ public class DownloadService extends Worker {
                     if (logger != null) {
                         logger.error("Manifest is null");
                     }
-                    if (owner != null && !isStopped()) owner.failRecoveredManifest(id, dest, version, false, false);
-                    deleteManifestStagingAfterUnregister = true;
+                    deleteManifestStagingAfterUnregister =
+                        owner == null || isStopped() || owner.failRecoveredManifest(id, dest, version, false, false);
                     return createFailureResult("Manifest is null", version, dest, true);
                 }
             } else {
@@ -1285,12 +1288,12 @@ public class DownloadService extends Worker {
             }
         } catch (DownloadRetryException e) {
             if (!shouldRetryWorkAttempt(getRunAttemptCount())) {
-                if (owner != null && !isStopped()) owner.failRecoveredManifest(id, dest, version, false, false);
+                boolean settled = owner == null || isStopped() || owner.failRecoveredManifest(id, dest, version, false, false);
                 if (logger != null) {
                     logger.error("Download exceeded max WorkManager retries (" + MAX_ZIP_WORK_RETRIES + "): " + e.getMessage());
                 }
                 if (isManifest) {
-                    deleteManifestStagingAfterUnregister = true;
+                    deleteManifestStagingAfterUnregister = settled;
                 } else if (documentsDir != null && id != null && !isStopped()) {
                     deleteZipTempFiles(new File(documentsDir, "temp_" + id + ".tmp"), new File(documentsDir, "update_" + id + ".dat"));
                 }
@@ -1320,7 +1323,9 @@ public class DownloadService extends Worker {
             // Only the first run of this work request is a confirmed pre-request refusal: a WorkManager retry run
             // follows a run that already passed this check and sent the ZIP request, so its charge is kept.
             final boolean preRequestRefusal = e instanceof PreRequestRefusalException && getRunAttemptCount() == 0;
-            if (owner != null && !isStopped()) owner.failRecoveredManifest(id, dest, version, preRequestRefusal, incompleteDrain);
+            if (owner != null && !isStopped() && !owner.failRecoveredManifest(id, dest, version, preRequestRefusal, incompleteDrain)) {
+                deleteManifestStagingAfterUnregister = false;
+            }
             return createFailureResult(e.getMessage(), version, dest, isManifest, preRequestRefusal, incompleteDrain);
         } finally {
             if (registeredManifestRun) {
