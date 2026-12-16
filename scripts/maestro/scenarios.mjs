@@ -39,13 +39,14 @@ const sharedMutableConfig = {
   CAPGO_PERSIST_MODIFY_URL: 'true',
 };
 
-// Flows that assert a direct install on first launch must not race the 10s default splash
-// deadline on a cold CI simulator. When that deadline expires the plugin correctly queues the
-// bundle as "next" instead, which these flows do not expect. edge-direct keeps the default
-// because its flows exercise the queued path; with 60s, on-launch's queued-then-relaunch branch
-// (.maestro/ios/live-update-on-launch.yaml) is a fallback rather than the path under test.
+// Flows that assert a direct install on first launch must not race the 10s default splash deadline:
+// on a cold CI simulator that deadline can expire before the first download finishes, and the plugin
+// then correctly queues the bundle as "next" instead. These scenarios turn the deadline off
+// (autoSplashscreenTimeout 0, documented as "disable the timeout") so the path under test is
+// deterministic rather than timing-dependent. edge-direct keeps the default deadline because its flows
+// exercise the queued path; on-launch's queued-then-relaunch branch is only a fallback here.
 const directInstallConfig = {
-  CAPGO_AUTO_SPLASHSCREEN_TIMEOUT: '60000',
+  CAPGO_AUTO_SPLASHSCREEN_TIMEOUT: '0',
 };
 
 // Auto-update scenario whose first release installs directly at launch, followed by later releases.
