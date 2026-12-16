@@ -640,8 +640,11 @@ jobs:
 
           for scenario in "${scenarios[@]}"; do
             bun scripts/maestro/prepare-ios-scenario.mjs "$scenario"
+            # shellcheck source=scripts/maestro/ios-example-container.sh
+            source scripts/maestro/ios-example-container.sh
+            set_ios_example_container example-app
             xcodebuild \
-              -project example-app/ios/App/App.xcodeproj \
+              "${IOS_EXAMPLE_CONTAINER[@]}" \
               -scheme App \
               -configuration Debug \
               -destination "generic/platform=iOS Simulator" \
@@ -1059,8 +1062,11 @@ jobs:
 
           for scenario in "${scenarios[@]}"; do
             bun scripts/maestro/prepare-ios-scenario.mjs "$scenario"
+            # shellcheck source=scripts/maestro/ios-example-container.sh
+            source scripts/maestro/ios-example-container.sh
+            set_ios_example_container example-app
             xcodebuild \
-              -project example-app/ios/App/App.xcodeproj \
+              "${IOS_EXAMPLE_CONTAINER[@]}" \
               -scheme App \
               -configuration Debug \
               -destination "generic/platform=iOS Simulator" \
