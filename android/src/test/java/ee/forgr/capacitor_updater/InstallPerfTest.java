@@ -129,24 +129,36 @@ public class InstallPerfTest {
         };
         updater.documentsDir = root;
         for (int count : new int[] { 31, 32 }) {
-            assertZipFailure(updater, events, count, "assets\\index.js", "windows_path_fail");
-            assertZipFailure(updater, events, count, "../index.js", "canonical_path_fail");
-            assertZipFailure(updater, events, count, "x".repeat(256) + "/index.js", "directory_path_fail");
+            List<String> directoryFailure = Arrays.asList("directory_path_fail", "unzip_fail");
+            assertZipFailure(updater, events, count, Arrays.asList("windows_path_fail", "unzip_fail"), "assets\\index.js");
+            assertZipFailure(updater, events, count, Arrays.asList("canonical_path_fail", "unzip_fail"), "../index.js");
+            assertZipFailure(updater, events, count, directoryFailure, "x".repeat(256) + "/index.js");
+            for (String child : Arrays.asList("assets/index.js", "assets/nested/index.js")) {
+                assertZipFailure(updater, events, count, directoryFailure, "assets", child);
+                // In reverse order the directory exists and opening it as a file fails.
+                assertZipFailure(updater, events, count, Arrays.asList("unzip_fail"), child, "assets");
+            }
         }
     }
 
-    private void assertZipFailure(CapgoUpdater updater, List<String> events, int count, String path, String diagnostic) throws Exception {
+    private void assertZipFailure(
+        CapgoUpdater updater,
+        List<String> events,
+        int count,
+        List<String> expected,
+        String... paths
+    ) throws Exception {
         events.clear();
         File zip = new File(perfTestRoot, "invalid.zip");
         try (ZipOutputStream out = new ZipOutputStream(new FileOutputStream(zip))) {
             for (int i = 0; i < count; i++) {
-                out.putNextEntry(new ZipEntry(i == 0 ? path : "file" + i));
+                out.putNextEntry(new ZipEntry(i < paths.length ? paths[i] : "file" + i));
                 out.write(i);
                 out.closeEntry();
             }
         }
         org.junit.Assert.assertThrows(IOException.class, () -> updater.unzip("test", zip, "output", 4096, 100, count));
-        assertEquals("entry count " + count, Arrays.asList(diagnostic, "unzip_fail"), events);
+        assertEquals("entry count " + count, expected, events);
         org.junit.Assert.assertFalse(new File(perfTestRoot, "output").exists());
     }
 

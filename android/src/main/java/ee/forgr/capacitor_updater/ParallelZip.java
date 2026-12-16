@@ -76,6 +76,13 @@ final class ParallelZip {
                 entries.add(entry);
                 files.add(target);
             }
+            // A file that is also an ancestor needs ordered extraction: the first
+            // entry determines whether directory creation or file opening fails.
+            for (File parent : parents) {
+                for (File dir = parent; dir != null && !dir.equals(root); dir = dir.getParentFile()) {
+                    if (targets.contains(dir)) return false;
+                }
+            }
             if (!root.mkdirs()) {
                 updater.sendStats("directory_path_fail");
                 throw new IOException("Cannot create extraction directory");
