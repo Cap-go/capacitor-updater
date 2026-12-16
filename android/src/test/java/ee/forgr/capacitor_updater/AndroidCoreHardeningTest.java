@@ -2841,6 +2841,21 @@ public class AndroidCoreHardeningTest {
         Files.write(stale.toPath(), new byte[] { 1 });
         byte[] content = "recovered-after-restart".getBytes(StandardCharsets.UTF_8);
         String hash = CryptoCipher.calcChecksum(new ByteArrayInputStream(content));
+        OkHttpClient originalClient = DownloadService.sharedClient;
+        AtomicReference<List<Integer>> getTimeouts = new AtomicReference<>();
+        OkHttpClient coldClient = originalClient
+            .newBuilder()
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .writeTimeout(20, TimeUnit.SECONDS)
+            .addNetworkInterceptor((chain) -> {
+                if ("GET".equals(chain.request().method())) {
+                    getTimeouts.set(List.of(chain.connectTimeoutMillis(), chain.readTimeoutMillis(), chain.writeTimeoutMillis()));
+                }
+                return chain.proceed(chain.request());
+            })
+            .build();
+        DownloadService.sharedClient = coldClient;
         AtomicReference<String> requestedRange = new AtomicReference<>();
         DataManager manager = DataManager.getInstance();
         try (
@@ -2865,6 +2880,7 @@ public class AndroidCoreHardeningTest {
             when(cap.getPluginConfiguration("CapacitorUpdater")).thenReturn(config);
             when(config.getBoolean("httpsOnly", true)).thenReturn(false);
             when(config.getBoolean("http3", true)).thenReturn(false);
+            when(config.getInt("responseTimeout", 20)).thenReturn(60);
             when(config.getBoolean("builtinMinimum", true)).thenReturn(true);
             when(
                 config.getString(org.mockito.ArgumentMatchers.eq("version"), org.mockito.ArgumentMatchers.nullable(String.class))
@@ -2955,6 +2971,9 @@ public class AndroidCoreHardeningTest {
             );
             androidx.work.ListenableWorker.Result result = new DownloadService(context, params).doWork();
             assertEquals("bytes=5-", requestedRange.get());
+            assertEquals(List.of(60_000, 60_000, 60_000), getTimeouts.get());
+            assertSame(coldClient, DownloadService.sharedClient);
+            assertEquals(20_000, DownloadService.sharedClient.readTimeoutMillis());
             if (!launchable) {
                 assertTrue(result instanceof androidx.work.ListenableWorker.Result.Failure);
                 assertEquals(BundleStatus.ERROR, registry.getBundleInfo(id).getStatus());
@@ -3029,6 +3048,7 @@ public class AndroidCoreHardeningTest {
             assertTrue(entryPoint.mkdir());
             assertTrue(new DownloadService(context, params).doWork() instanceof androidx.work.ListenableWorker.Result.Failure);
         } finally {
+            DownloadService.sharedClient = originalClient;
             Http3.resetForTest();
             manager.clearManifest(context, id);
         }

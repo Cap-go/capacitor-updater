@@ -303,11 +303,14 @@ public class DownloadService extends Worker {
         final boolean httpsOnly;
         final boolean allowDowngrade;
         final boolean http3;
+        final int timeoutSeconds;
 
         ManifestTransport(Data inputs, PluginConfig config) {
             httpsOnly = inputs.getBoolean(QUEUED_HTTPS_ONLY, true) || config.getBoolean("httpsOnly", true);
             allowDowngrade = inputs.getBoolean(QUEUED_ALLOW_DOWNGRADE, false) && config.getBoolean("allowHttpsToHttpRedirect", false);
             http3 = inputs.getBoolean(HTTP3, true) && config.getBoolean("http3", true);
+            int seconds = config.getInt("responseTimeout", 20);
+            timeoutSeconds = seconds > 0 ? Math.min(seconds, 600) : 20;
         }
     }
 
@@ -343,6 +346,14 @@ public class DownloadService extends Worker {
                 assertHttpsAllowed(originalRequest);
                 String userAgent = buildUserAgent(currentAppId, currentPluginVersion, currentVersionOs);
                 Request requestWithUserAgent = originalRequest.newBuilder().header("User-Agent", userAgent).build();
+                // Apply the cold worker's configuration before HTTP/3 or OkHttp opens a connection.
+                ManifestTransport policy = originalRequest.tag(ManifestTransport.class);
+                if (policy != null) {
+                    chain = chain
+                        .withConnectTimeout(policy.timeoutSeconds, TimeUnit.SECONDS)
+                        .withReadTimeout(policy.timeoutSeconds, TimeUnit.SECONDS)
+                        .withWriteTimeout(policy.timeoutSeconds, TimeUnit.SECONDS);
+                }
                 return chain.proceed(requestWithUserAgent);
             })
             // Last application interceptor: tagged https downloads go over HttpEngine (HTTP/3) when available.
