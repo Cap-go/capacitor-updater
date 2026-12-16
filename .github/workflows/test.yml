@@ -640,8 +640,14 @@ jobs:
 
           for scenario in "${scenarios[@]}"; do
             bun scripts/maestro/prepare-ios-scenario.mjs "$scenario"
+            # LTS branches whose example app uses CocoaPods (v5) must build the workspace that pod install generates.
+            if [[ -d example-app/ios/App/App.xcworkspace ]]; then
+              ios_container=(-workspace example-app/ios/App/App.xcworkspace)
+            else
+              ios_container=(-project example-app/ios/App/App.xcodeproj)
+            fi
             xcodebuild \
-              -project example-app/ios/App/App.xcodeproj \
+              "${ios_container[@]}" \
               -scheme App \
               -configuration Debug \
               -destination "generic/platform=iOS Simulator" \
@@ -1059,8 +1065,14 @@ jobs:
 
           for scenario in "${scenarios[@]}"; do
             bun scripts/maestro/prepare-ios-scenario.mjs "$scenario"
+            # LTS branches whose example app uses CocoaPods (v5) must build the workspace that pod install generates.
+            if [[ -d example-app/ios/App/App.xcworkspace ]]; then
+              ios_container=(-workspace example-app/ios/App/App.xcworkspace)
+            else
+              ios_container=(-project example-app/ios/App/App.xcodeproj)
+            fi
             xcodebuild \
-              -project example-app/ios/App/App.xcodeproj \
+              "${ios_container[@]}" \
               -scheme App \
               -configuration Debug \
               -destination "generic/platform=iOS Simulator" \
