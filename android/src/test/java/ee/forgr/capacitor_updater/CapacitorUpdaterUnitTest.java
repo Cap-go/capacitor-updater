@@ -4773,6 +4773,7 @@ public class CapacitorUpdaterUnitTest {
         }
     }
 
+    // Fails if emitReady uses acknowledgedBundleSnapshot while waitPhase is a newer replacement phase.
     @Test
     public void testSupersededSendReadyToJsWaitingOnReplacementPhaseReportsReplacementBundle() throws Exception {
         try (MockedStatic<Looper> looperMock = mockStatic(Looper.class)) {
