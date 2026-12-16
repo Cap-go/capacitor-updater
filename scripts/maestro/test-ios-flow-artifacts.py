@@ -128,6 +128,36 @@ sleep() { :; }
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.results / 'fake-capgo-server-ios.log').read_text(), 'server event\n')
 
+    def test_edge_recovery_reuses_prewarm_then_resets_used_driver(self):
+        result = self.run_shell(
+            FLOW_FIXTURE + runner_function('reset_ios_maestro_driver')
+            + runner_function('await_ios_bootstrap_driver') + runner_function('run_flow')
+            + runner_function('run_edge_case_once') + r'''
+ROOT_DIR=/fake
+HOST_SERVER_URL=http://localhost
+ASSERT_SOURCE_BUILTIN=builtin
+ASSERT_SOURCE_DOWNLOADED=downloaded
+CAPGO_MAESTRO_SUMMARY_WAIT_MS=100
+IOS_DRIVER_USED_BY_FLOW=0
+edge_case_app_scenario() { echo edge-direct; }
+load_scenario_config() { printf 'builtin\t1\t2\n'; }
+control_server() { :; }
+apply_edge_case_fault() { :; }
+launch_example_app() { :; }
+wait_for_edge_case_fault_hit() { :; }
+assert_edge_case_failure_contained() { :; }
+assert_edge_case_recovered() { :; }
+edge_summary_pattern() { echo summary; }
+regex_escape_for_maestro() { echo pattern; }
+terminate_maestro_xcodebuild() { echo reset; }
+run_with_timeout() { echo recovery; }
+run_edge_case_once edge-direct-network-drop
+run_edge_case_once edge-direct-network-drop
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        events = [line for line in result.stdout.splitlines() if line in ('reset', 'recovery')]
+        self.assertEqual(events, ['recovery', 'reset', 'recovery'])
+
     def test_bootstrap_prewarms_only_the_selected_simulator(self):
         simulator = 'AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE'
         tools = self.root / '.maestro' / 'bin'
