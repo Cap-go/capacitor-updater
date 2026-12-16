@@ -52,8 +52,10 @@ final class ZipBundleExtractionTests: XCTestCase {
             }
             writer.addFile("assets", Data("replacement".utf8))
             let bundle = explicit ? "explicit" : "implicit"
-            try makeUpdater().saveDownloaded(sourceZip: writeZip(writer, name: bundle + ".zip"), id: bundle, base: base, notify: false)
-            XCTAssertEqual(try Data(contentsOf: base.appendingPathComponent(bundle + "/assets")), Data("replacement".utf8))
+            let archive = try writeZip(writer, name: bundle + ".zip")
+            try makeUpdater().saveDownloaded(sourceZip: archive, id: bundle, base: base, notify: false)
+            let replacement = base.appendingPathComponent(bundle).appendingPathComponent("assets")
+            XCTAssertEqual(try Data(contentsOf: replacement), Data("replacement".utf8))
         }
     }
 
