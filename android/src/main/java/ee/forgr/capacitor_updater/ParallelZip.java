@@ -46,17 +46,13 @@ final class ParallelZip {
                     throw new IOException("Zip archive exceeds maximum uncompressed size (" + limit + " bytes)");
                 }
                 total += entry.getSize();
-                File parent = entry.isDirectory() ? target : target.getParentFile();
-                parents.add(parent);
-                if (entry.isDirectory()) {
-                    if (entry.getSize() != 0) return false; // The streaming reader consumes and limits directory payloads.
-                    continue;
-                }
+                // Even an apparently empty directory has a local record and CRC to validate.
+                if (entry.isDirectory()) return false;
+                parents.add(target.getParentFile());
                 if (!targets.add(target)) return false; // Preserve ordered overwrite in the streaming extractor.
                 entries.add(entry);
                 files.add(target);
             }
-            if (files.isEmpty()) return false;
             if (!root.mkdirs()) throw new IOException("Cannot create extraction directory");
             for (File parent : parents) {
                 if (!parent.isDirectory() && !parent.mkdirs()) throw new IOException("Cannot create ZIP directory");

@@ -37,6 +37,36 @@ public class InstallPerfTest {
     private static final int OLD_HASH_BUFFER = 1024;
 
     @Test
+    public void largeArchiveRejectsCorruptEmptyDirectoryDescriptor() throws Exception {
+        File root = Files.createTempDirectory("capgo-directory-crc").toFile();
+        perfTestRoot = root;
+        File zip = new File(root, "bad-directory.zip");
+        int descriptorEnd;
+        try (java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream(); ZipOutputStream out = new ZipOutputStream(bytes)) {
+            out.putNextEntry(new ZipEntry("assets/"));
+            out.closeEntry();
+            descriptorEnd = bytes.size();
+            for (int i = 0; i < 32; i++) {
+                out.putNextEntry(new ZipEntry("assets/" + i));
+                out.write(i);
+                out.closeEntry();
+            }
+            out.finish();
+            byte[] archive = bytes.toByteArray();
+            // The local data descriptor ends in CRC32, compressed size and uncompressed size.
+            archive[descriptorEnd - 12] ^= 1;
+            Files.write(zip.toPath(), archive);
+        }
+        CapgoUpdater updater = new CapgoUpdater(mock(Logger.class)) {
+            @Override
+            public void sendStats(String action) {}
+        };
+        updater.documentsDir = root;
+        org.junit.Assert.assertThrows(IOException.class, () -> updater.unzip("test", zip, "bad", 4096, 40, 33));
+        org.junit.Assert.assertFalse(new File(root, "bad").exists());
+    }
+
+    @Test
     public void largeArchiveCountsDirectoryPayloadAgainstLimit() throws Exception {
         File root = Files.createTempDirectory("capgo-payload").toFile();
         perfTestRoot = root;
