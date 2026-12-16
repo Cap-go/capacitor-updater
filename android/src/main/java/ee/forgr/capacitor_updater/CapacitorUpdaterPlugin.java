@@ -2048,7 +2048,12 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 // that ended without that acknowledgement (timeout, retired phase) names the bundle
                 // selected when it ended.
                 final BundleInfo readyBundle;
-                if (current == null && readyState.acknowledgedBundleSnapshot != null) {
+                if (
+                    current == null &&
+                    readyState.acknowledgedBundleSnapshot != null &&
+                    readyState.acknowledgedPhaseSnapshot >= 0 &&
+                    (readyState.waitPhase < 0 || readyState.waitPhase == readyState.acknowledgedPhaseSnapshot)
+                ) {
                     readyBundle = readyState.acknowledgedBundleSnapshot;
                 } else if (readyState.pageReplaced || current == null) {
                     if (

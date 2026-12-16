@@ -4774,6 +4774,66 @@ public class CapacitorUpdaterUnitTest {
     }
 
     @Test
+    public void testSupersededSendReadyToJsWaitingOnReplacementPhaseReportsReplacementBundle() throws Exception {
+        try (MockedStatic<Looper> looperMock = mockStatic(Looper.class)) {
+            looperMock.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+            looperMock.when(Looper::myLooper).thenReturn(null);
+
+            final TestableCapacitorUpdaterPlugin plugin = new TestableCapacitorUpdaterPlugin();
+            final CapgoUpdater updater = spy(persistentQueuedInstallUpdater());
+            assertTrue(updater.set("bundleA001"));
+            final BundleInfo bundleA = updater.getCurrentBundle();
+            final BundleInfo bundleX = new BundleInfo("bundleX999", "9.0.0", BundleStatus.SUCCESS, new Date(), "x");
+
+            plugin.implementation = updater;
+            plugin.setLoggerForTesting(mock(Logger.class));
+            setPrivateField(plugin, "appReadyTimeout", 5000);
+            setPrivateField(plugin, "autoSplashscreen", false);
+
+            final PluginCall readyA = mock(PluginCall.class);
+            when(readyA.getData()).thenReturn(new JSObject());
+            plugin.notifyAppReady(readyA);
+
+            invokePrivateVoidMethod(plugin, "armPendingNotifyAppReadyWait");
+
+            final AtomicReference<Exception> failure = new AtomicReference<>();
+            final Thread completion = new Thread(() -> {
+                try {
+                    invokeSendReadyToJs(plugin, null, "Direct update superseded by a newer reload");
+                } catch (Exception e) {
+                    failure.set(e);
+                }
+            });
+            completion.setDaemon(true);
+            completion.start();
+
+            final Phaser phaser = (Phaser) getPrivateField(plugin, "semaphoreReady");
+            final long waitDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (phaser.getRegisteredParties() == 0 && System.nanoTime() < waitDeadline) {
+                Thread.sleep(10);
+            }
+            assertTrue("the superseded completion registered for the replacement phase", phaser.getRegisteredParties() > 0);
+
+            when(updater.getBundleInfo("bundleX999")).thenReturn(bundleX);
+            doReturn(bundleX).when(updater).getCurrentBundle();
+            final PluginCall readyX = mock(PluginCall.class);
+            when(readyX.getData()).thenReturn(new JSObject());
+            plugin.notifyAppReady(readyX);
+
+            completion.join(5_000);
+            assertNull(failure.get());
+            assertFalse(completion.isAlive());
+
+            final JSObject payload = plugin.getNotifiedEventPayload("appReady");
+            assertNotNull(payload);
+            final JSObject bundleJson = payload.getJSObject("bundle");
+            assertNotNull(bundleJson);
+            assertEquals(bundleX.getId(), bundleJson.getString("id"));
+            assertNotEquals(bundleA.getId(), bundleJson.getString("id"));
+        }
+    }
+
+    @Test
     public void testPreviewExitDoesNotFinalizeWhenNavigationIsVisibleWithoutTheCarryingPage() throws Exception {
         try (MockedStatic<Looper> looperMock = mockStatic(Looper.class)) {
             looperMock.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
