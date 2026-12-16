@@ -241,6 +241,39 @@ public class DownloadWorkerManager {
         return null;
     }
 
+    static boolean hasUnfinishedRequest(Context context, String id, String version) {
+        try {
+            return WorkManager.getInstance(context)
+                .getWorkInfosForUniqueWork(uniqueDownloadName(id, version))
+                .get(WORK_QUERY_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                .stream()
+                .anyMatch((work) -> !work.getState().isFinished() && work.getTags().contains("capacitor_updater_download"));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (Exception e) {
+            final Logger log = logger;
+            if (log != null) log.warn("Cannot confirm queued manifest request: " + e.getMessage());
+        }
+        // Unknown is not proof of abandonment. Recheck on the next launch.
+        return true;
+    }
+
+    private static final Set<String> cancelling = new HashSet<>();
+
+    // All reads and writes are under the same lock as cold finalization registration.
+    static boolean isCancelling(String id) {
+        return cancelling.contains(id);
+    }
+
+    private static void releaseCancellation(String id) {
+        CapgoUpdater.deleteLock.lock();
+        try {
+            cancelling.remove(id);
+        } finally {
+            CapgoUpdater.deleteLock.unlock();
+        }
+    }
+
     // Take the work snapshot before checking ownership. A later manual enqueue has a different UUID.
     // Retire each confirmed cancellation immediately, even if a later entry forces recovery to defer.
     static boolean cancelOrphanedDownloads(
@@ -257,10 +290,29 @@ public class DownloadWorkerManager {
                 String id = activeBundleId(manager, work, version, deadline);
                 if (id == null) continue;
                 long remaining = deadline - System.nanoTime();
-                if (remaining <= 0 || observed.test(id)) return false;
-                manager.cancelWorkById(work.getId()).getResult().get(remaining, TimeUnit.NANOSECONDS);
-                DataManager.getInstance().clearManifest(context, id);
-                retire.accept(id);
+                if (remaining <= 0) return false;
+                CapgoUpdater.deleteLock.lock();
+                try {
+                    if (observed.test(id) || !cancelling.add(id)) return false;
+                } finally {
+                    CapgoUpdater.deleteLock.unlock();
+                }
+                boolean release = true;
+                try {
+                    var result = manager.cancelWorkById(work.getId()).getResult();
+                    try {
+                        result.get(remaining, TimeUnit.NANOSECONDS);
+                    } catch (TimeoutException | InterruptedException e) {
+                        // A caller timeout does not terminate the WorkManager operation.
+                        result.addListener(() -> releaseCancellation(id), Runnable::run);
+                        release = false;
+                        throw e;
+                    }
+                    DataManager.getInstance().clearManifest(context, id);
+                    retire.accept(id);
+                } finally {
+                    if (release) releaseCancellation(id);
+                }
             }
             return true;
         } catch (InterruptedException e) {

@@ -60,6 +60,12 @@ public class DataManager {
         }
     }
 
+    static boolean hasSnapshot(Context context, String id) {
+        if (context == null || !isDownloadId(id)) return false;
+        File directory = snapshotDirectory(context);
+        return directory != null && snapshot(directory, id).isFile();
+    }
+
     synchronized String persistManifest(Context context, String id) {
         JSONArray manifest = getManifest(id);
         if (manifest == null) throw new IllegalStateException("Manifest is null");

@@ -6056,12 +6056,12 @@ public class CapacitorUpdaterUnitTest {
         // A different bundle now downloads the same version as the old tombstone.
         final BundleInfo newer = new BundleInfo("bundleA001", "bundleB002", BundleStatus.DOWNLOADING, new Date(), "new-checksum");
         assertTrue(restarted.saveBundleInfo(newer.getId(), newer));
-        final java.util.concurrent.atomic.AtomicBoolean newerDownloadActive = new java.util.concurrent.atomic.AtomicBoolean(true);
+        final java.util.Set<String> activeDownloads = new java.util.HashSet<>(java.util.Arrays.asList("bundleB002", newer.getId()));
         try (MockedStatic<DownloadWorkerManager> downloads = mockStatic(DownloadWorkerManager.class)) {
             downloads
-                .when(() -> DownloadWorkerManager.cancelBundleDownloadAndAwait(context, "bundleB002", "bundleB002"))
+                .when(() -> DownloadWorkerManager.cancelBundleDownloadAndAwait(eq(context), anyString(), eq("bundleB002")))
                 .thenAnswer((inv) -> {
-                    newerDownloadActive.set(false);
+                    activeDownloads.remove((String) inv.getArgument(1));
                     return true;
                 });
             restarted.drainPendingDeletes();
@@ -6070,7 +6070,8 @@ public class CapacitorUpdaterUnitTest {
                 times(cancel ? 1 : 0)
             );
         }
-        assertEquals(!cancel, newerDownloadActive.get());
+        assertEquals(!cancel, activeDownloads.contains("bundleB002"));
+        assertTrue(activeDownloads.contains(newer.getId()));
         assertFalse(new File(restarted.documentsDir, "versions/bundleB002").exists());
         assertFalse(restarted.prefs.contains("bundleB002_info"));
         assertTrue(new File(restarted.documentsDir, "versions/bundleA001/index.html").exists());

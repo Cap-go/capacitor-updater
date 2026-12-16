@@ -953,6 +953,14 @@ public class CapgoUpdater {
         return id != null && !id.isEmpty() && this.bundleExists(id);
     }
 
+    private boolean hasDurableManifest(String id) {
+        return (
+            prefs != null &&
+            isManifestStagingFolderName(prefs.getString(id + MANIFEST_DEST_SUFFIX, null)) &&
+            DataManager.hasSnapshot(context(), id)
+        );
+    }
+
     /**
      * Interrupted {@link BundleStatus#DOWNLOADING} records (e.g. process kill) emit {@code download_fail}
      * once on the next launch, then move to ERROR so a later update check can retry.
@@ -978,6 +986,8 @@ public class CapgoUpdater {
             if (info.getStatus() != BundleStatus.DOWNLOADING) {
                 continue;
             }
+            // Query WorkManager outside deleteLock. An offline request may have no live observer yet.
+            if (hasDurableManifest(info.getId()) && DownloadWorkerManager.hasUnfinishedRequest(context(), info.getId(), version)) continue;
             final String reportedKey = INCOMPLETE_FAIL_REPORTED_PREFIX + info.getId();
             boolean reportFailure = false;
             // A headless download registers its finalization under deleteLock, possibly after a lock-free check.
@@ -987,6 +997,7 @@ public class CapgoUpdater {
             try {
                 final BundleInfo currentInfo = this.getBundleInfo(info.getId());
                 if (
+                    DownloadWorkerManager.isCancelling(info.getId()) ||
                     this.hasPendingDownloadFinalizationForBundleId(info.getId()) ||
                     this.isVersionDownloadObservedInThisProcess(version) ||
                     currentInfo == null ||
@@ -3007,11 +3018,15 @@ public class CapgoUpdater {
         if (id == null || version == null || !isManifestStagingFolderName(dest)) return false;
         BundleInfo row = getBundleInfo(id);
         return (
+            !DownloadWorkerManager.isCancelling(id) &&
             dest.equals(prefs.getString(id + MANIFEST_DEST_SUFFIX, null)) &&
             id.equals(row.getId()) &&
             version.equals(row.getVersionName()) &&
             row.getStatus() == BundleStatus.DOWNLOADING &&
             !id.equals(getCurrentBundleId()) &&
+            !id.equals(prefs.getString(NEXT_VERSION, null)) &&
+            !id.equals(prefs.getString(FALLBACK_VERSION, null)) &&
+            !id.equals(prefs.getString(PREVIEW_FALLBACK_VERSION, null)) &&
             !hasPendingDownloadFinalizationForBundleId(id)
         );
     }
@@ -3058,6 +3073,14 @@ public class CapgoUpdater {
             // Reconstruct from verified cache entries and private partials, never publish leftover staging files.
             File staging = new File(documentsDir, dest);
             if (staging.exists()) deleteManifestStagingTree(staging);
+            // Death between rename and the PENDING commit leaves an unpublished directory.
+            // Rebuild it from verified inputs, never trust or merge its contents.
+            File root = new File(documentsDir, bundleDirectory);
+            File unpublished = new File(root, id);
+            if (!id.matches("[A-Za-z0-9]{10}") || isSymbolicLinkEntry(root) || isSymbolicLinkEntry(unpublished)) {
+                throw new IOException("Invalid recovery bundle path");
+            }
+            if (unpublished.exists()) deleteManifestStagingTree(unpublished);
             transfer.run();
             if (stopped.getAsBoolean() || owner.cancelled || !finishDownload(id, dest, version, sessionKey, "", false, true, null, owner)) {
                 throw new IOException("Cannot publish recovered manifest");
@@ -3897,7 +3920,9 @@ public class CapgoUpdater {
                     this.context(),
                     version,
                     (bundleId) ->
-                        this.isVersionDownloadObservedInThisProcess(version) || this.hasPendingDownloadFinalizationForBundleId(bundleId),
+                        this.isVersionDownloadObservedInThisProcess(version) ||
+                        this.hasPendingDownloadFinalizationForBundleId(bundleId) ||
+                        this.hasDurableManifest(bundleId),
                     (orphanId) -> {
                         BundleInfo orphan = this.getBundleInfo(orphanId);
                         if (orphan != null && orphan.getStatus() == BundleStatus.DOWNLOADING && version.equals(orphan.getVersionName())) {

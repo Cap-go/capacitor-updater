@@ -1922,7 +1922,32 @@ public class AndroidCoreHardeningTest {
             when(query.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of(work));
             androidx.work.Operation cancellation = mock(androidx.work.Operation.class);
             when(cancellation.getResult()).thenReturn(mock(ListenableFuture.class));
-            when(manager.cancelWorkById(uuid)).thenReturn(cancellation);
+            when(manager.cancelWorkById(uuid)).thenAnswer((inv) -> {
+                assertFalse(CapgoUpdater.deleteLock.isHeldByCurrentThread());
+                CapgoUpdater registry = new CapgoUpdater(new Logger("test"));
+                registry.appContext = context;
+                registry.documentsDir = context.getFilesDir();
+                registry.CAP_SERVER_PATH = com.getcapacitor.plugin.WebView.CAP_SERVER_PATH;
+                registry.prefs = context.getSharedPreferences(com.getcapacitor.plugin.WebView.WEBVIEW_PREFS_NAME, Context.MODE_PRIVATE);
+                String dest = "capgo_manifest_" + orphan;
+                assertTrue(
+                    registry.saveBundleInfo(orphan, new BundleInfo(orphan, version, BundleStatus.DOWNLOADING, new java.util.Date(), ""))
+                );
+                registry.saveManifestStagingDest(orphan, dest);
+                assertThrows(IOException.class, () ->
+                    registry.recoverManifestDownload(
+                        orphan,
+                        dest,
+                        version,
+                        "",
+                        () -> {
+                            throw new AssertionError("Recovery started during cancellation");
+                        },
+                        () -> false
+                    )
+                );
+                return cancellation;
+            });
             data.setManifest(orphan, new JSONArray());
             List<String> retired = new java.util.ArrayList<>();
             assertFalse(DownloadWorkerManager.cancelOrphanedDownloads(context, version, (id) -> true, retired::add));
@@ -1951,6 +1976,12 @@ public class AndroidCoreHardeningTest {
             data.setManifest(peer, new JSONArray());
             assertFalse(DownloadWorkerManager.cancelOrphanedDownloads(context, version, peer::equals, retired::add));
             assertEquals(List.of(orphan), retired);
+            CapgoUpdater.deleteLock.lock();
+            try {
+                assertFalse(DownloadWorkerManager.isCancelling(orphan));
+            } finally {
+                CapgoUpdater.deleteLock.unlock();
+            }
             verify(manager).cancelWorkById(uuid);
             verify(manager, times(0)).cancelAllWorkByTag(anyString());
             assertNull(data.getManifest(orphan));
@@ -2195,6 +2226,38 @@ public class AndroidCoreHardeningTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
+    public void finishedWorkDoesNotProtectAbandonedSnapshot() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        String id = "expired001";
+        CapgoUpdater registry = new CapgoUpdater(new Logger("test"));
+        registry.appContext = context;
+        registry.documentsDir = context.getFilesDir();
+        registry.CAP_SERVER_PATH = com.getcapacitor.plugin.WebView.CAP_SERVER_PATH;
+        registry.prefs = context.getSharedPreferences(com.getcapacitor.plugin.WebView.WEBVIEW_PREFS_NAME, Context.MODE_PRIVATE);
+        assertTrue(registry.saveBundleInfo(id, new BundleInfo(id, "5.0.0", BundleStatus.DOWNLOADING, new java.util.Date(), "")));
+        registry.saveManifestStagingDest(id, "capgo_manifest_" + id);
+        DataManager data = DataManager.getInstance();
+        data.setManifest(id, new JSONArray());
+        data.persistManifest(context, id);
+        data.clearManifest(id);
+        try (org.mockito.MockedStatic<WorkManager> managers = org.mockito.Mockito.mockStatic(WorkManager.class)) {
+            WorkManager workManager = mock(WorkManager.class);
+            managers.when(() -> WorkManager.getInstance(context)).thenReturn(workManager);
+            WorkInfo finished = mock(WorkInfo.class);
+            when(finished.getState()).thenReturn(WorkInfo.State.FAILED);
+            ListenableFuture<List<WorkInfo>> query = mock(ListenableFuture.class);
+            when(workManager.getWorkInfosForUniqueWork("bundle_" + id + "_5.0.0")).thenReturn(query);
+            when(query.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of(finished));
+            registry.reconcileInterruptedDownloadsOnLaunch();
+            assertEquals(BundleStatus.ERROR, registry.getBundleInfo(id).getStatus());
+            assertFalse(DataManager.hasSnapshot(context, id));
+        } finally {
+            data.clearManifest(context, id);
+        }
+    }
+
+    @Test
     public void restartedWorkerRestoresManifestAndResumesPrivateTransfer() throws Exception {
         Http3.resetForTest();
         DownloadService.setHttpsOnly(true);
@@ -2250,6 +2313,25 @@ public class AndroidCoreHardeningTest {
             manager.clearAllManifests(); // Process memory is gone, WorkManager inputs and app storage survive.
             assertThrows(IOException.class, () -> manager.loadManifest(context, id, "bad-digest"));
             assertNull(manager.loadManifest(context, "other-id", digest));
+            registry.appContext = context;
+            try (org.mockito.MockedStatic<WorkManager> managers = org.mockito.Mockito.mockStatic(WorkManager.class)) {
+                WorkManager workManager = mock(WorkManager.class);
+                managers.when(() -> WorkManager.getInstance(context)).thenReturn(workManager);
+                WorkInfo queued = mock(WorkInfo.class);
+                when(queued.getState()).thenReturn(WorkInfo.State.ENQUEUED);
+                when(queued.getTags()).thenReturn(Set.of("capacitor_updater_download", id, "5.0.0"));
+                ListenableFuture<List<WorkInfo>> query = mock(ListenableFuture.class);
+                when(workManager.getWorkInfosForUniqueWork("bundle_" + id + "_5.0.0")).thenReturn(query);
+                when(query.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of(queued));
+                registry.reconcileInterruptedDownloadsOnLaunch();
+                assertEquals(BundleStatus.DOWNLOADING, registry.getBundleInfo(id).getStatus());
+                assertNotNull(manager.loadManifest(context, id, digest));
+                verify(workManager).getWorkInfosForUniqueWork("bundle_" + id + "_5.0.0");
+            }
+            // Process death after moving files but before committing PENDING.
+            File leftover = new File(docs, "versions/" + id + "/old.js");
+            Files.createDirectories(leftover.getParentFile().toPath());
+            Files.write(leftover.toPath(), new byte[] { 1 });
             File cache = new File(context.getCacheDir(), "capgo_downloads");
             Files.createDirectories(cache.toPath());
             File transfer = DownloadService.newPlainTransfer(DownloadService.manifestPartialFile(cache, id, hash, "index.html"));
@@ -2285,6 +2367,7 @@ public class AndroidCoreHardeningTest {
             registry.reconcileInterruptedDownloadsOnLaunch();
             assertEquals(BundleStatus.PENDING, registry.getBundleInfo(id).getStatus());
             assertTrue(registry.bundleExists(id));
+            assertFalse(leftover.exists());
             assertNull(registry.getNextBundle());
             assertFalse(registry.prefs.contains(id + CapgoUpdater.MANIFEST_DEST_SUFFIX));
             assertFalse(registry.hasPendingDownloadFinalizationForBundleId(id));
