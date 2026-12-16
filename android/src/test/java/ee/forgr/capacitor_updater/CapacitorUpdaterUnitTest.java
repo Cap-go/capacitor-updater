@@ -4809,28 +4809,12 @@ public class CapacitorUpdaterUnitTest {
             finish.setAccessible(true);
             final java.util.concurrent.atomic.AtomicBoolean finalized = new java.util.concurrent.atomic.AtomicBoolean();
             final Runnable markFinalized = () -> finalized.set(true);
-            assertFalse(
-                (Boolean) finish.invoke(
-                    plugin,
-                    "versions/fallback-id",
-                    selections.get(),
-                    sessionGeneration.get(),
-                    markFinalized
-                )
-            );
+            assertFalse((Boolean) finish.invoke(plugin, "versions/fallback-id", selections.get(), sessionGeneration.get(), markFinalized));
             assertFalse(finalized.get());
             assertTrue(plugin.hasActivePreviewSession());
 
             setPrivateField(plugin, "pendingNavigationLivePage", readyPage.newInstance("versions/fallback-id", 2, true));
-            assertTrue(
-                (Boolean) finish.invoke(
-                    plugin,
-                    "versions/fallback-id",
-                    selections.get(),
-                    sessionGeneration.get(),
-                    markFinalized
-                )
-            );
+            assertTrue((Boolean) finish.invoke(plugin, "versions/fallback-id", selections.get(), sessionGeneration.get(), markFinalized));
             assertTrue(finalized.get());
         }
     }
@@ -7257,6 +7241,11 @@ public class CapacitorUpdaterUnitTest {
             final Thread newer = reloadThread.apply(newerResult);
             try {
                 older.start();
+                final long barrierQueuedDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (pluginQueue.isEmpty() && System.nanoTime() < barrierQueuedDeadline) {
+                    Thread.onSpinWait();
+                }
+                assertFalse("the older reload queued its plugin thread barrier", pluginQueue.isEmpty());
                 pluginThread.start();
                 // This thread stands in for the main thread.
                 loopers.when(Looper::myLooper).thenReturn(main);
@@ -7280,6 +7269,12 @@ public class CapacitorUpdaterUnitTest {
                 newer.start();
                 assertTrue(gate.pageStarted());
                 gate.cleanupDone((event) -> {});
+                if (pluginQueue.size() > 0) {
+                    final long newerBarrierDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                    while (pluginThread.isAlive() && mainQueue.isEmpty() && System.nanoTime() < newerBarrierDeadline) {
+                        Thread.onSpinWait();
+                    }
+                }
                 final Runnable newerDispatch = mainQueue.poll(10, TimeUnit.SECONDS);
                 assertNotNull("the newer barrier posted its dispatch", newerDispatch);
                 // The newer dispatch takes the free place first and loads (or fails before loadUrl).
@@ -7637,10 +7632,7 @@ public class CapacitorUpdaterUnitTest {
             });
             worker.setDaemon(true);
             @SuppressWarnings("unchecked")
-            final PageTransitionEventGate<Object> gate = (PageTransitionEventGate<Object>) getPrivateField(
-                plugin,
-                "pageTransitionEvents"
-            );
+            final PageTransitionEventGate<Object> gate = (PageTransitionEventGate<Object>) getPrivateField(plugin, "pageTransitionEvents");
             final Thread pluginThread = new Thread(() -> {
                 try {
                     pluginQueue.take().run();
@@ -7650,11 +7642,14 @@ public class CapacitorUpdaterUnitTest {
             });
             pluginThread.setDaemon(true);
             worker.start();
+            final long barrierQueuedDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (pluginQueue.isEmpty() && System.nanoTime() < barrierQueuedDeadline) {
+                Thread.onSpinWait();
+            }
+            assertFalse("the reload queued its plugin thread barrier", pluginQueue.isEmpty());
+            pluginThread.start();
             try {
-                final Runnable barrier = pluginQueue.poll(5, TimeUnit.SECONDS);
-                assertNotNull("the reload queued its plugin thread barrier", barrier);
                 assertNull("the reload must not navigate before the barrier is active", mainQueue.poll(100, TimeUnit.MILLISECONDS));
-                pluginThread.start();
                 final Runnable dispatch = mainQueue.poll(5, TimeUnit.SECONDS);
                 assertNotNull("the barrier posted the dispatch", dispatch);
                 // This thread stands in for the main thread.
