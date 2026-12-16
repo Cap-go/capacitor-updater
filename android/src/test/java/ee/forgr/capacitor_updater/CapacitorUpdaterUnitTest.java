@@ -7662,14 +7662,14 @@ public class CapacitorUpdaterUnitTest {
             mainDispatchThread.start();
             try {
                 mainDispatchThread.join(5_000);
+                assertTrue("the events are held until its page starts", gate.isHolding());
+                assertTrue("its navigation is tracked until its page starts", gate.isLoadOnItsWay());
                 assertTrue(gate.pageStarted());
                 worker.join(5_000);
                 pluginBarrierThread.get().join(5_000);
                 assertFalse(worker.isAlive());
                 assertEquals(Boolean.TRUE, reloaded.get());
                 verify(webView).loadUrl(anyString());
-                assertTrue("the events are held until its page starts", gate.isHolding());
-                assertTrue("its navigation is tracked until its page starts", gate.isLoadOnItsWay());
             } finally {
                 gate.pageStarted();
                 worker.interrupt();
