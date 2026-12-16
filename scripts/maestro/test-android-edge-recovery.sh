@@ -32,10 +32,11 @@ dump_ui_hierarchy() {
 }
 
 wait_for_ui_state_with_timeout() {
-  if [[ "$1" == *"builtin bundle keeps running"* ]]; then
+  local description="$1"
+  if [[ "$description" == *"builtin bundle keeps running"* ]]; then
     return 0
   fi
-  [[ "$1" == *"resume from queued"* && "$*" == *"Current bundle source: downloaded"* &&
+  [[ "$description" == *"resume from queued"* && "$*" == *"Current bundle source: downloaded"* &&
      "$*" == *"Current bundle version: v1"* && "$resumes" -ge 2 && "$activate" == 1 ]]
 }
 
