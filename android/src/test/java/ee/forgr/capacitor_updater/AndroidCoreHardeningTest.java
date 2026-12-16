@@ -2014,6 +2014,42 @@ public class AndroidCoreHardeningTest {
 
     @Test
     @SuppressWarnings("unchecked")
+    public void reversedUnderscoreTagsCannotCancelAnotherVersion() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        String id = "release";
+        String version = "release_release";
+        WorkManager manager = mock(WorkManager.class);
+        WorkInfo work = mock(WorkInfo.class);
+        UUID uuid = UUID.randomUUID();
+        when(work.getId()).thenReturn(uuid);
+        when(work.getState()).thenReturn(WorkInfo.State.ENQUEUED);
+        when(work.getTags()).thenReturn(Set.of("capacitor_updater_download", DownloadService.class.getName(), version, id));
+        ListenableFuture<List<WorkInfo>> query = mock(ListenableFuture.class);
+        when(query.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of(work));
+        ListenableFuture<List<WorkInfo>> empty = mock(ListenableFuture.class);
+        when(empty.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of());
+        when(manager.getWorkInfosByTag(anyString())).thenReturn(query);
+        when(manager.getWorkInfosForUniqueWork(anyString())).thenReturn(empty);
+        String name = DownloadWorkerManager.uniqueDownloadName(id, version);
+        when(manager.getWorkInfosForUniqueWork(name)).thenReturn(query);
+        try (org.mockito.MockedStatic<WorkManager> managers = org.mockito.Mockito.mockStatic(WorkManager.class)) {
+            managers.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
+            assertEquals(DownloadWorkerManager.ActiveDownloadState.INACTIVE, DownloadWorkerManager.getVersionDownloadState(context, id));
+            assertTrue(DownloadWorkerManager.cancelVersionDownloadAndAwait(context, id));
+            verify(manager, times(0)).cancelWorkById(any());
+            assertEquals(DownloadWorkerManager.ActiveDownloadState.ACTIVE, DownloadWorkerManager.getVersionDownloadState(context, version));
+
+            // Legacy names encode both orderings identically. Defer rather than cancelling either.
+            when(manager.getWorkInfosForUniqueWork(name)).thenReturn(empty);
+            when(manager.getWorkInfosForUniqueWork("bundle_release_release_release")).thenReturn(query);
+            assertEquals(DownloadWorkerManager.ActiveDownloadState.UNKNOWN, DownloadWorkerManager.getVersionDownloadState(context, id));
+            assertFalse(DownloadWorkerManager.cancelVersionDownloadAndAwait(context, id));
+            verify(manager, times(0)).cancelWorkById(any());
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
     public void recoveryCancelsOnlySnapshotWorkAndDefersForLiveOwners() throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         String version = "2.0.0";

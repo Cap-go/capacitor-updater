@@ -107,8 +107,15 @@ public class DownloadWorkerManager {
         return getVersionDownloadState(context, version) != ActiveDownloadState.INACTIVE;
     }
 
-    private static String uniqueDownloadName(String id, String version) {
+    private static String legacyDownloadName(String id, String version) {
         return "bundle_" + id + "_" + version;
+    }
+
+    static String uniqueDownloadName(String id, String version) {
+        // Preserve queued work names unless swapping the two tags gives the same name.
+        String legacy = legacyDownloadName(id, version);
+        if (id.equals(version) || !legacy.equals(legacyDownloadName(version, id))) return legacy;
+        return "bundle2_" + id.length() + "_" + id + "_" + version;
     }
 
     /** Preserve the original JVM signature for callers without a preview session. */
@@ -289,16 +296,25 @@ public class DownloadWorkerManager {
         candidates.remove("capacitor_updater_download");
         candidates.remove(DownloadService.class.getName());
         for (String id : candidates.isEmpty() ? work.getTags() : candidates) {
-            long remaining = deadline - System.nanoTime();
-            if (remaining <= 0) throw new TimeoutException("Timed out identifying download");
-            List<WorkInfo> matches = manager
-                .getWorkInfosForUniqueWork(uniqueDownloadName(id, version))
-                .get(remaining, TimeUnit.NANOSECONDS);
-            for (WorkInfo candidate : matches) {
-                if (work.getId().equals(candidate.getId()) && !candidate.getState().isFinished()) return id;
+            String name = uniqueDownloadName(id, version);
+            if (matchesActiveWork(manager, work, name, deadline)) return id;
+            String legacy = legacyDownloadName(id, version);
+            if (!name.equals(legacy) && matchesActiveWork(manager, work, legacy, deadline)) {
+                // Older requests have no way to distinguish the two tag roles.
+                throw new IllegalStateException("Ambiguous legacy download identity");
             }
         }
         return null;
+    }
+
+    private static boolean matchesActiveWork(WorkManager manager, WorkInfo work, String name, long deadline) throws Exception {
+        long remaining = deadline - System.nanoTime();
+        if (remaining <= 0) throw new TimeoutException("Timed out identifying download");
+        List<WorkInfo> matches = manager.getWorkInfosForUniqueWork(name).get(remaining, TimeUnit.NANOSECONDS);
+        for (WorkInfo candidate : matches) {
+            if (work.getId().equals(candidate.getId()) && !candidate.getState().isFinished()) return true;
+        }
+        return false;
     }
 
     static boolean hasUnfinishedRequest(Context context, String id, String version) {
