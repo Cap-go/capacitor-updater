@@ -1097,9 +1097,16 @@ public class DownloadService extends Worker {
     }
 
     // A persisted manifest may outlive the native build that admitted it.
-    private void restoreManifestPolicy(String version) throws android.content.pm.PackageManager.NameNotFoundException {
+    private void restoreManifestPolicy(
+        String version,
+        String queuedPublicKey
+    ) throws android.content.pm.PackageManager.NameNotFoundException {
         Context context = getApplicationContext();
         PluginConfig config = CapConfig.loadDefault(context).getPluginConfiguration("CapacitorUpdater");
+        String currentKey = CapacitorUpdaterPlugin.normalizeConfiguredPublicKey(config.getString("publicKey", ""));
+        if (!currentKey.equals(CapacitorUpdaterPlugin.normalizeConfiguredPublicKey(queuedPublicKey))) {
+            throw new PreRequestRefusalException("Manifest public key changed");
+        }
         setAllowHttpsToHttpRedirect(config.getBoolean("allowHttpsToHttpRedirect", false));
         setHttpsOnly(config.getBoolean("httpsOnly", true));
         if (!config.getBoolean("builtinMinimum", true)) return;
@@ -1154,7 +1161,7 @@ public class DownloadService extends Worker {
                 String digest = getInputData().getString(DataManager.MANIFEST_DIGEST);
                 JSONArray manifest = DataManager.getInstance().getManifest(id);
                 if (manifest == null && digest != null) {
-                    restoreManifestPolicy(version);
+                    restoreManifestPolicy(version, publicKey);
                     manifest = DataManager.getInstance().loadManifest(getApplicationContext(), id, digest);
                 }
                 // Keep the manifest in DataManager until CapgoUpdater observes terminal completion or cancels it,

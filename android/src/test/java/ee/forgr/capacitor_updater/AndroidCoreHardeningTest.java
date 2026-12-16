@@ -1914,6 +1914,17 @@ public class AndroidCoreHardeningTest {
 
     @Test
     public void restartedManifestChecksCurrentNativeFloorBeforeRequest() throws Exception {
+        assertRejectedManifestRecovery("", "", "3.0.0", "Bundle version 2.0.0 is below native version 3.0.0 (builtinMinimum)");
+    }
+
+    @Test
+    public void restartedManifestRejectsChangedPublicKeyBeforeRequest() throws Exception {
+        assertRejectedManifestRecovery("", "new-key", "1.0.0", "Manifest public key changed");
+        assertRejectedManifestRecovery("old-key", "new-key", "1.0.0", "Manifest public key changed");
+        assertRejectedManifestRecovery("old-key", "", "1.0.0", "Manifest public key changed");
+    }
+
+    private void assertRejectedManifestRecovery(String queuedKey, String currentKey, String floor, String expectedError) throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         String id = "upgrade001";
         DataManager data = DataManager.getInstance();
@@ -1926,11 +1937,12 @@ public class AndroidCoreHardeningTest {
             configs.when(() -> com.getcapacitor.CapConfig.loadDefault(context)).thenReturn(cap);
             PluginConfig config = mock(PluginConfig.class);
             when(cap.getPluginConfiguration("CapacitorUpdater")).thenReturn(config);
+            when(config.getString("publicKey", "")).thenReturn(currentKey);
             when(config.getBoolean("httpsOnly", true)).thenReturn(true);
             when(config.getBoolean("builtinMinimum", true)).thenReturn(true);
             when(
                 config.getString(org.mockito.ArgumentMatchers.eq("version"), org.mockito.ArgumentMatchers.nullable(String.class))
-            ).thenReturn("3.0.0");
+            ).thenReturn(floor);
             data.setManifest(
                 id,
                 new JSONArray().put(
@@ -1949,6 +1961,7 @@ public class AndroidCoreHardeningTest {
                     .putString(DownloadService.ID, id)
                     .putString(DownloadService.DOCDIR, temporary.newFolder().getAbsolutePath())
                     .putString(DownloadService.FILEDEST, "capgo_manifest_upgrade001")
+                    .putString(DownloadService.PUBLIC_KEY, queuedKey)
                     .putString(DownloadService.VERSION_BUILD, "1.0.0")
                     .putString(DownloadService.VERSION, "2.0.0")
                     .putString(DataManager.MANIFEST_DIGEST, digest)
@@ -1957,10 +1970,7 @@ public class AndroidCoreHardeningTest {
             );
             androidx.work.ListenableWorker.Result result = new DownloadService(context, params).doWork();
             assertTrue(result instanceof androidx.work.ListenableWorker.Result.Failure);
-            assertEquals(
-                "Bundle version 2.0.0 is below native version 3.0.0 (builtinMinimum)",
-                result.getOutputData().getString(DownloadService.ERROR)
-            );
+            assertEquals(expectedError, result.getOutputData().getString(DownloadService.ERROR));
             assertEquals(0, requests.get());
         } finally {
             data.clearManifest(context, id);
