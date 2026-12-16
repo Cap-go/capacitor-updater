@@ -1764,30 +1764,32 @@ public class AndroidCoreHardeningTest {
         try (org.mockito.MockedStatic<WorkManager> work = org.mockito.Mockito.mockStatic(WorkManager.class)) {
             work.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
             when(manager.beginUniqueWork(anyString(), any(), request.capture())).thenReturn(continuation);
-            DownloadWorkerManager.enqueueDownload(
-                context,
-                "https://example.com/update",
-                id,
-                temporary.getRoot().getPath(),
-                "dest",
-                "1.2.3",
-                "",
-                "",
-                "",
-                true,
-                false,
-                "app",
-                "8",
-                true,
-                "store",
-                "",
-                "device",
-                "build",
-                "code",
-                "os",
-                "custom",
-                "channel"
-            );
+            Runnable enqueue = () ->
+                DownloadWorkerManager.enqueueDownload(
+                    context,
+                    "https://example.com/update",
+                    id,
+                    temporary.getRoot().getPath(),
+                    "dest",
+                    "1.2.3",
+                    "",
+                    "",
+                    "",
+                    true,
+                    false,
+                    "app",
+                    "8",
+                    true,
+                    "store",
+                    "",
+                    "device",
+                    "build",
+                    "code",
+                    "os",
+                    "custom",
+                    "channel"
+                );
+            enqueue.run();
             verify(continuation).enqueue();
             Data input = request.getValue().getWorkSpec().input;
             assertTrue(input.getBoolean(DownloadService.IS_MANIFEST, false));
@@ -1795,10 +1797,27 @@ public class AndroidCoreHardeningTest {
             assertEquals(id, input.getString(DownloadService.ID));
             assertEquals("channel", input.getString(DownloadService.DEFAULT_CHANNEL));
             DataManager data = DataManager.getInstance();
-            JSONArray original = data.getAndClearManifest(id);
+            JSONArray original = data.getManifest(id);
             String digest = input.getString(DataManager.MANIFEST_DIGEST);
             assertNotNull(digest);
             assertEquals(original.toString(), data.loadManifest(context, id, digest).toString());
+
+            // KEEP retains the first request while offline, even if a retry refreshed the URLs.
+            data.setManifest(id, new JSONArray("[{\"file_name\":\"second.html\"}]"));
+            enqueue.run();
+            assertEquals(2, request.getAllValues().size());
+            org.junit.Assert.assertNotEquals(digest, request.getValue().getWorkSpec().input.getString(DataManager.MANIFEST_DIGEST));
+            assertEquals(original.toString(), data.queuedManifest(id, digest).toString());
+            data.clearAllManifests();
+            assertEquals(original.toString(), data.loadManifest(context, id, digest).toString());
+
+            // Simulate an existing flat snapshot from before the storage upgrade.
+            data.clearManifest(context, id);
+            File legacy = new File(context.getNoBackupFilesDir(), "capgo_manifests/" + id + ".json");
+            java.nio.file.Files.write(legacy.toPath(), original.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            assertEquals(original.toString(), data.loadManifest(context, id, digest).toString());
+            java.nio.file.Files.write(legacy.toPath(), new byte[] { 0 });
+            assertThrows(IOException.class, () -> data.loadManifest(context, id, digest));
         } finally {
             DataManager.getInstance().clearManifest(context, id);
         }

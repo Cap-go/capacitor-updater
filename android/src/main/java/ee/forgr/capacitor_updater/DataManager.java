@@ -16,11 +16,16 @@ public class DataManager {
     private static DataManager instance;
     private final Map<String, JSONArray> manifestsById = new HashMap<>();
 
+    // KEEP may discard a later request after its payload was saved. Bind both live
+    // and recovered workers to the digest in the retained WorkRequest.
+    private final Map<String, Map<String, byte[]>> queued = new HashMap<>();
+
     private DataManager() {}
 
     // Keep signed URLs out of backups and out of WorkManager's size-limited input data.
     static final String MANIFEST_DIGEST = "manifest_digest";
 
+    private static final String GROUP_SUFFIX = ".d";
     private static final String SNAPSHOT_SUFFIX = ".json";
     private static final String TEMP_SUFFIX = SNAPSHOT_SUFFIX + ".tmp";
 
@@ -29,9 +34,9 @@ public class DataManager {
         return root == null ? null : new File(root, "capgo_manifests");
     }
 
-    private static File snapshot(File directory, String id) {
+    private static File snapshotGroup(File directory, String id) {
         if (!isDownloadId(id)) throw new IllegalArgumentException("Invalid manifest download ID");
-        return new File(directory, id + SNAPSHOT_SUFFIX);
+        return new File(directory, id + GROUP_SUFFIX);
     }
 
     private static boolean isDownloadId(String id) {
@@ -52,6 +57,12 @@ public class DataManager {
 
     private static void removeSnapshot(File file) {
         try {
+            if (file.getName().endsWith(GROUP_SUFFIX) && !Files.isSymbolicLink(file.toPath())) {
+                File[] children = file.listFiles();
+                if (children != null) {
+                    for (File child : children) Files.deleteIfExists(child.toPath());
+                }
+            }
             Files.deleteIfExists(file.toPath());
         } catch (IOException ignored) {
             // A later launch retries cleanup. Do not mask a terminal worker result.
@@ -66,7 +77,7 @@ public class DataManager {
         if (files == null) return;
         for (File file : files) {
             String name = file.getName();
-            String suffix = name.endsWith(TEMP_SUFFIX) ? TEMP_SUFFIX : SNAPSHOT_SUFFIX;
+            String suffix = name.endsWith(GROUP_SUFFIX) ? GROUP_SUFFIX : name.endsWith(TEMP_SUFFIX) ? TEMP_SUFFIX : SNAPSHOT_SUFFIX;
             if (!name.endsWith(suffix)) continue;
             String id = name.substring(0, name.length() - suffix.length());
             if (!isDownloadId(id) || getManifest(id) != null || DownloadWorkerManager.isBundleWorkUnfinished(context, id)) continue;
@@ -79,7 +90,13 @@ public class DataManager {
     static boolean hasSnapshot(Context context, String id) {
         if (context == null || !isDownloadId(id)) return false;
         File directory = snapshotDirectory(context);
-        return directory != null && snapshot(directory, id).isFile();
+        if (directory == null) return false;
+        if (new File(directory, id + SNAPSHOT_SUFFIX).isFile()) return true;
+        String[] names = snapshotGroup(directory, id).list();
+        if (names != null) {
+            for (String name : names) if (CryptoCipher.isSha256Hex(name)) return true;
+        }
+        return false;
     }
 
     synchronized String persistManifest(Context context, String id) {
@@ -88,34 +105,50 @@ public class DataManager {
         File directory = snapshotDirectory(context);
         if (directory == null) throw new IllegalStateException("Manifest storage unavailable");
         try {
-            Files.createDirectories(directory.toPath());
+            File group = snapshotGroup(directory, id);
+            Files.createDirectories(group.toPath());
             byte[] bytes = manifest.toString().getBytes(StandardCharsets.UTF_8);
             String digest = CryptoCipher.calcChecksumOrThrow(new ByteArrayInputStream(bytes));
-            File file = snapshot(directory, id);
-            File temp = new File(directory, file.getName() + ".tmp");
+            File file = new File(group, digest);
+            File temp = new File(group, digest + ".tmp");
             try {
                 Files.write(temp.toPath(), bytes);
                 Files.move(temp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
             } finally {
                 Files.deleteIfExists(temp.toPath());
             }
+            queued.computeIfAbsent(id, (key) -> new HashMap<>()).put(digest, bytes);
             return digest;
         } catch (IOException e) {
             throw new IllegalStateException("Cannot save download manifest", e);
         }
     }
 
+    synchronized JSONArray queuedManifest(String id, String digest) throws IOException {
+        if (digest == null) return getManifest(id);
+        Map<String, byte[]> payloads = queued.get(id);
+        byte[] bytes = payloads == null ? null : payloads.get(digest);
+        return bytes == null ? null : parseManifest(bytes);
+    }
+
     synchronized JSONArray loadManifest(Context context, String id, String expectedDigest) throws IOException {
-        JSONArray current = getManifest(id);
+        JSONArray current = queuedManifest(id, expectedDigest);
         if (current != null || expectedDigest == null || id == null) return current;
         File directory = snapshotDirectory(context);
         if (directory == null) return null;
-        File file = snapshot(directory, id);
+        if (!CryptoCipher.isSha256Hex(expectedDigest)) throw new IOException("Invalid manifest digest");
+        File file = new File(snapshotGroup(directory, id), expectedDigest);
+        // Flat snapshots belong to requests queued before digest-specific storage.
+        if (!file.isFile()) file = new File(directory, id + SNAPSHOT_SUFFIX);
         if (!file.isFile()) return null;
         byte[] bytes = Files.readAllBytes(file.toPath());
         if (!expectedDigest.equals(CryptoCipher.calcChecksumOrThrow(new ByteArrayInputStream(bytes)))) {
             throw new IOException("Saved manifest checksum mismatch");
         }
+        return parseManifest(bytes);
+    }
+
+    private static JSONArray parseManifest(byte[] bytes) throws IOException {
         try {
             return new JSONArray(new String(bytes, StandardCharsets.UTF_8));
         } catch (org.json.JSONException e) {
@@ -128,7 +161,8 @@ public class DataManager {
         if (!isDownloadId(id) || context == null) return;
         File directory = snapshotDirectory(context);
         if (directory == null) return;
-        File file = snapshot(directory, id);
+        removeSnapshot(snapshotGroup(directory, id));
+        File file = new File(directory, id + SNAPSHOT_SUFFIX);
         removeSnapshot(file);
         removeSnapshot(new File(directory, file.getName() + ".tmp"));
     }
@@ -167,16 +201,19 @@ public class DataManager {
         if (downloadId == null) {
             return null;
         }
+        queued.remove(downloadId);
         return this.manifestsById.remove(downloadId);
     }
 
     public synchronized void clearManifest(String downloadId) {
         if (downloadId != null) {
+            queued.remove(downloadId);
             this.manifestsById.remove(downloadId);
         }
     }
 
     public synchronized void clearAllManifests() {
+        queued.clear();
         this.manifestsById.clear();
     }
 }
