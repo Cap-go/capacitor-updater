@@ -4779,40 +4779,60 @@ public class CapacitorUpdaterUnitTest {
             looperMock.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
             looperMock.when(Looper::myLooper).thenReturn(null);
 
-            final TestableCapacitorUpdaterPlugin plugin = new TestableCapacitorUpdaterPlugin();
+            final Logger logger = mock(Logger.class);
+            final AtomicReference<Thread> readinessWorker = new AtomicReference<>();
+            final TestableCapacitorUpdaterPlugin plugin = new TestableCapacitorUpdaterPlugin() {
+                @Override
+                public Thread startNewThread(final Runnable function) {
+                    final Thread worker = new Thread(function);
+                    readinessWorker.set(worker);
+                    worker.setDaemon(true);
+                    worker.start();
+                    return worker;
+                }
+            };
             final CapgoUpdater updater = spy(persistentQueuedInstallUpdater());
             assertTrue(updater.set("bundleA001"));
             final BundleInfo bundleA = updater.getCurrentBundle();
             final BundleInfo bundleX = new BundleInfo("bundleX999", "9.0.0", BundleStatus.SUCCESS, new Date(), "x");
 
             plugin.implementation = updater;
-            plugin.setLoggerForTesting(mock(Logger.class));
+            plugin.setLoggerForTesting(logger);
             setPrivateField(plugin, "appReadyTimeout", 5000);
             setPrivateField(plugin, "autoSplashscreen", false);
+
+            invokePrivateVoidMethod(plugin, "armPendingNotifyAppReadyWait");
+            final Phaser phaser = (Phaser) getPrivateField(plugin, "semaphoreReady");
+            assertTrue("bundle A arms a readiness phase", phaser.getRegisteredParties() > 0);
 
             final PluginCall readyA = mock(PluginCall.class);
             when(readyA.getData()).thenReturn(new JSObject());
             plugin.notifyAppReady(readyA);
+            verify(readyA).resolve(any(JSObject.class));
+            assertEquals(bundleA.getId(), ((BundleInfo) getPrivateField(plugin, "acknowledgedReadyBundle")).getId());
 
             invokePrivateVoidMethod(plugin, "armPendingNotifyAppReadyWait");
+            assertTrue("the replacement reload arms its own phase", phaser.getRegisteredParties() > 0);
 
             final AtomicReference<Exception> failure = new AtomicReference<>();
-            final Thread completion = new Thread(() -> {
+            final Thread completionCaller = new Thread(() -> {
                 try {
                     invokeSendReadyToJs(plugin, null, "Direct update superseded by a newer reload");
                 } catch (Exception e) {
                     failure.set(e);
                 }
             });
-            completion.setDaemon(true);
-            completion.start();
+            completionCaller.setDaemon(true);
+            completionCaller.start();
 
-            final Phaser phaser = (Phaser) getPrivateField(plugin, "semaphoreReady");
-            final long waitDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-            while (phaser.getRegisteredParties() == 0 && System.nanoTime() < waitDeadline) {
-                Thread.sleep(10);
+            final long workerDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (readinessWorker.get() == null && System.nanoTime() < workerDeadline) {
+                Thread.sleep(5);
             }
-            assertTrue("the superseded completion registered for the replacement phase", phaser.getRegisteredParties() > 0);
+            final Thread worker = readinessWorker.get();
+            assertNotNull("sendReadyToJs started a readiness worker", worker);
+            assertTrue("the readiness worker waits on the replacement phase", awaitParkedIn(worker, "semaphoreWait", 5_000));
+            assertFalse(plugin.hasNotifiedEvent("appReady"));
 
             when(updater.getBundleInfo("bundleX999")).thenReturn(bundleX);
             doReturn(bundleX).when(updater).getCurrentBundle();
@@ -4820,9 +4840,11 @@ public class CapacitorUpdaterUnitTest {
             when(readyX.getData()).thenReturn(new JSObject());
             plugin.notifyAppReady(readyX);
 
-            completion.join(5_000);
+            worker.join(5_000);
+            completionCaller.join(5_000);
             assertNull(failure.get());
-            assertFalse(completion.isAlive());
+            assertFalse(worker.isAlive());
+            verify(logger, never()).error(org.mockito.ArgumentMatchers.startsWith("Semaphore timeout"));
 
             final JSObject payload = plugin.getNotifiedEventPayload("appReady");
             assertNotNull(payload);
