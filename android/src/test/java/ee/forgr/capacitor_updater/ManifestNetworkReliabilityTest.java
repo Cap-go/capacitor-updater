@@ -20,6 +20,8 @@ import org.junit.Test;
 
 public class ManifestNetworkReliabilityTest {
 
+    private static final int INTERRUPTED_TRANSFER = -4;
+
     @Test
     public void summaryKeepsHttpStatusWithoutTransportMessages() {
         java.util.Map<String, String> metadata = new java.util.HashMap<>();
@@ -46,6 +48,11 @@ public class ManifestNetworkReliabilityTest {
     @Test
     public void transientFailureRetriesOnlyTheFileAndVerifiesBytes() throws Exception {
         runManifest(503, 2, true);
+    }
+
+    @Test
+    public void restartedWorkerResumesPrivateTransferOutsideBundle() throws Exception {
+        runManifest(INTERRUPTED_TRANSFER, 1, true);
     }
 
     @Test
@@ -148,6 +155,7 @@ public class ManifestNetworkReliabilityTest {
         File root = Files.createTempDirectory("capgo-manifest-retry").toFile();
         byte[] body = "<html>recovered</html>".getBytes(java.nio.charset.StandardCharsets.UTF_8);
         AtomicInteger requests = new AtomicInteger();
+        AtomicInteger firstOffset = new AtomicInteger();
         ServerSocket server = new ServerSocket(0, 8, java.net.InetAddress.getLoopbackAddress());
         Thread responder = new Thread(() -> {
             while (!server.isClosed()) {
@@ -159,6 +167,7 @@ public class ManifestNetworkReliabilityTest {
                         if (line.startsWith("Range: bytes=")) offset = Integer.parseInt(line.substring(13, line.length() - 1));
                     }
                     boolean first = requests.incrementAndGet() == 1;
+                    if (first) firstOffset.set(offset);
                     boolean truncated = first && firstStatus == -1;
                     int rangeStart = "zero".equals(rangeMode) ? 0 : "wrong".equals(rangeMode) ? offset + 3 : offset;
                     int status;
@@ -240,6 +249,17 @@ public class ManifestNetworkReliabilityTest {
                 corrupt[0] ^= 1;
                 Files.write(partial.toPath(), corrupt);
             }
+            if (firstStatus == INTERRUPTED_TRANSFER) {
+                File cache = partial.getParentFile();
+                Files.createDirectories(cache.toPath());
+                File interrupted = DownloadService.newPlainTransfer(partial);
+                assertEquals(cache, interrupted.getParentFile());
+                Files.write(interrupted.toPath(), java.util.Arrays.copyOf(body, 10));
+                DownloadService.recoverPlainTransfers(cache, "another-id");
+                assertTrue(interrupted.exists());
+                DownloadService.recoverPlainTransfers(cache, "retry-id");
+                assertFalse(interrupted.exists());
+            }
             if (firstStatus == -3) Files.write(partial.toPath(), body);
             if (holdPartialOpen) heldPartial = new java.io.FileOutputStream(partial, true);
             try {
@@ -265,6 +285,7 @@ public class ManifestNetworkReliabilityTest {
                 if (success) throw error;
                 assertFalse(target.exists());
             }
+            if (firstStatus == INTERRUPTED_TRANSFER) assertEquals(10, firstOffset.get());
             assertEquals(expectedRequests, requests.get());
         } finally {
             new File(root, "read-only").setWritable(true);

@@ -1334,6 +1334,7 @@ public class DownloadService extends Worker {
                 throw new IOException("Failed to create cache directory: " + cacheFolder.getAbsolutePath());
             }
 
+            recoverPlainTransfers(cacheFolder, id);
             final File canonicalDest = destFolder.getCanonicalFile();
             final File canonicalBuiltin = builtinFolder.getCanonicalFile();
             int totalFiles = manifest.length();
@@ -2560,7 +2561,7 @@ public class DownloadService extends Worker {
                         InputStream body = responseBody.byteStream();
                         if (!isBrotli && !decryptionSession.isEncrypted() && !shouldAppendHttpBody(writeCode, existing)) {
                             // A previous attempt can still hold an open descriptor to partial.
-                            fresh = File.createTempFile("capgo-plain-", ".tmp", finalTargetFile.getParentFile());
+                            fresh = newPlainTransfer(partial);
                             plainDigest = MessageDigest.getInstance("SHA-256");
                             body = new java.security.DigestInputStream(body, plainDigest);
                         }
@@ -2686,6 +2687,27 @@ public class DownloadService extends Worker {
 
     static String safePartialToken(String fileName) {
         return CryptoCipher.shortPathKey(fileName);
+    }
+
+    static File newPlainTransfer(File partial) throws IOException {
+        return File.createTempFile(partial.getName() + ".fresh-", ".tmp", partial.getParentFile());
+    }
+
+    // A killed worker cannot run its catch/finally. Recover its private transfers once before dispatching
+    // this download's tasks. Resumed bytes always go through the isolated copy and checksum path.
+    static void recoverPlainTransfers(File cacheFolder, String downloadId) throws IOException {
+        String prefix = "partial_" + CryptoCipher.shortPathKey(downloadId) + "_";
+        File[] transfers = cacheFolder.listFiles(
+            (dir, name) -> name.startsWith(prefix) && name.contains(".tmp.fresh-") && name.endsWith(".tmp")
+        );
+        if (transfers == null) return;
+        for (File transfer : transfers) {
+            String name = transfer.getName();
+            File partial = new File(cacheFolder, name.substring(0, name.indexOf(".fresh-")));
+            if (!transfer.renameTo(partial) && transfer.exists()) {
+                throw new IOException("Cannot recover interrupted manifest transfer");
+            }
+        }
     }
 
     // Only the private, freshly written file can be promoted. Resumed files need an isolated verified copy.
