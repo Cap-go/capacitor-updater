@@ -5,6 +5,7 @@
 # 10 minute job cap.
 #
 #   ios-ci-bootstrap.sh start            Start the background bootstrap (it also picks the simulator).
+#                                        Set CAPGO_MAESTRO_IOS_PREWARM_DRIVER=0 for boot only.
 #   ios-ci-bootstrap.sh maestro-ready    Tell the bootstrap that Maestro is installed.
 #   ios-ci-bootstrap.sh wait [seconds]   Wait until the bootstrap finishes (default 300s).
 #   ios-ci-bootstrap.sh wait-boot [secs] Wait only until the simulator has booted. The app install and
@@ -102,6 +103,15 @@ run_bootstrap() {
     waited=$((waited + 1))
   done
   stage_done
+
+  # Edge jobs first exercise a real app fault via simctl. Starting Maestro before that
+  # blocks the fault setup for minutes and adds a second CLI invocation to a single flow.
+  if [[ "${CAPGO_MAESTRO_IOS_PREWARM_DRIVER:-1}" == "0" ]]; then
+    echo "[bootstrap] deferring Maestro startup to the recovery flow"
+    echo ok > "$STATUS_FILE.tmp"
+    mv "$STATUS_FILE.tmp" "$STATUS_FILE"
+    return 0
+  fi
 
   stage_started "maestro driver"
   # shellcheck source=scripts/maestro/ios-maestro-env.sh
@@ -221,7 +231,7 @@ wait_for_simulator_boot() {
 
   cat "$LOG_FILE" || true
   export_simulator_id
-  echo "iOS simulator booted after waiting $((SECONDS - started))s; the Maestro driver keeps starting in the background."
+  echo "iOS simulator booted after waiting $((SECONDS - started))s; remaining setup continues in the background."
   if [[ -n "${GITHUB_ENV:-}" ]]; then
     echo "CAPGO_MAESTRO_IOS_BOOTSTRAPPED=1" >> "$GITHUB_ENV"
     echo "CAPGO_MAESTRO_IOS_DRIVER_PENDING=1" >> "$GITHUB_ENV"
