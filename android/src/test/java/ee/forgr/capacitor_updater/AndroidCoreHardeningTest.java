@@ -1975,7 +1975,7 @@ public class AndroidCoreHardeningTest {
 
     @Test
     public void nativeReplacementInvalidatesQueuedManifestEvenWithPermissiveDefaults() throws Exception {
-        assertRejectedManifestRecovery("", "", "1.0.0", "Native installation changed", true);
+        assertRejectedManifestRecovery("", "", "1.0.0", "Native installation changed", true, 0);
     }
 
     @Test
@@ -2007,8 +2007,28 @@ public class AndroidCoreHardeningTest {
         }
     }
 
+    @Test
+    public void recoveredPolicyRefusalOnlyRefundsTheFirstAttempt() throws Exception {
+        for (boolean preview : new boolean[] { false, true }) {
+            CapgoUpdater registry = new CapgoUpdater(new Logger("test"));
+            registry.prefs = RuntimeEnvironment.getApplication().getSharedPreferences(
+                com.getcapacitor.plugin.WebView.WEBVIEW_PREFS_NAME,
+                Context.MODE_PRIVATE
+            );
+            registry.previewSession = preview;
+            for (int attempt : new int[] { 0, 1 }) {
+                assertEquals(CapgoUpdater.RETRY_CHARGED, registry.chargeIncompleteDownloadRetry("2.0.0", true));
+                registry.bindChargedRetryAttempt("2.0.0", "upgrade001");
+                assertRejectedManifestRecovery("", "", "1.0.0", "Native installation changed", true, attempt);
+                assertFalse(registry.hasPendingRetryCharge("2.0.0"));
+                assertEquals(attempt, registry.incompleteDownloadRetryCount("2.0.0"));
+                assertEquals(attempt == 0, registry.hasIncompleteDownloadRetryReservation("2.0.0"));
+            }
+        }
+    }
+
     private void assertRejectedManifestRecovery(String queuedKey, String currentKey, String floor, String expectedError) throws Exception {
-        assertRejectedManifestRecovery(queuedKey, currentKey, floor, expectedError, false);
+        assertRejectedManifestRecovery(queuedKey, currentKey, floor, expectedError, false, 0);
     }
 
     private void assertRejectedManifestRecovery(
@@ -2016,7 +2036,8 @@ public class AndroidCoreHardeningTest {
         String currentKey,
         String floor,
         String expectedError,
-        boolean replaced
+        boolean replaced,
+        int attempt
     ) throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         String id = "upgrade001";
@@ -2050,6 +2071,7 @@ public class AndroidCoreHardeningTest {
             data.clearAllManifests();
             WorkerParameters params = mock(WorkerParameters.class);
             when(params.getId()).thenReturn(UUID.randomUUID());
+            when(params.getRunAttemptCount()).thenReturn(attempt);
             when(params.getInputData()).thenReturn(
                 new Data.Builder()
                     .putString(DownloadService.ID, id)

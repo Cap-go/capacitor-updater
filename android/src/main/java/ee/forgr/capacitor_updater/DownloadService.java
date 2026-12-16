@@ -1183,6 +1183,7 @@ public class DownloadService extends Worker {
         if (getInputData().getString(DataManager.MANIFEST_DIGEST) == null && getInputData().hasKeyWithValueOfType(HTTP3, Boolean.class)) {
             Http3.restoreSavedOption(getInputData().getBoolean(HTTP3, true));
         }
+        CapgoUpdater owner = null;
         boolean registeredManifestRun = false;
         boolean deleteManifestStagingAfterUnregister = false;
         if (isManifest && dest != null && !dest.isEmpty()) {
@@ -1203,6 +1204,15 @@ public class DownloadService extends Worker {
                 String digest = getInputData().getString(DataManager.MANIFEST_DIGEST);
                 JSONArray manifest = DataManager.getInstance().getManifest(id);
                 if (manifest == null && digest != null) {
+                    // The original observer cannot settle a charge after process death. Recover the
+                    // matching scope by attempt ID before any policy check can refuse this run.
+                    Context context = getApplicationContext();
+                    owner = new CapgoUpdater(logger);
+                    owner.appContext = context;
+                    owner.documentsDir = context.getFilesDir();
+                    owner.CAP_SERVER_PATH = com.getcapacitor.plugin.WebView.CAP_SERVER_PATH;
+                    owner.prefs = context.getSharedPreferences(com.getcapacitor.plugin.WebView.WEBVIEW_PREFS_NAME, Context.MODE_PRIVATE);
+                    owner.previewSession = id != null && id.equals(owner.pendingRetryChargeAttempt("preview:" + version));
                     restoreManifestPolicy(version, publicKey);
                     manifest = DataManager.getInstance().loadManifest(getApplicationContext(), id, digest);
                 }
@@ -1210,21 +1220,13 @@ public class DownloadService extends Worker {
                 // Keep the manifest in DataManager until CapgoUpdater observes terminal completion or cancels it,
                 // so a stop/retry after the final stop check never loses the manifest before WorkManager accepts it.
                 if (manifest != null) {
-                    if (recoveredTransport == null) {
+                    if (owner == null) {
                         handleManifestDownload(id, documentsDir, dest, version, sessionKey, publicKey, manifest);
                     } else {
                         Context context = getApplicationContext();
                         if (!context.getFilesDir().getCanonicalFile().equals(new File(documentsDir).getCanonicalFile())) {
                             throw new IOException("Unexpected recovery directory");
                         }
-                        CapgoUpdater owner = new CapgoUpdater(logger);
-                        owner.appContext = context;
-                        owner.documentsDir = context.getFilesDir();
-                        owner.CAP_SERVER_PATH = com.getcapacitor.plugin.WebView.CAP_SERVER_PATH;
-                        owner.prefs = context.getSharedPreferences(
-                            com.getcapacitor.plugin.WebView.WEBVIEW_PREFS_NAME,
-                            Context.MODE_PRIVATE
-                        );
                         owner.setPublicKey(publicKey);
                         final JSONArray recovered = manifest;
                         owner.recoverManifestDownload(
@@ -1244,6 +1246,7 @@ public class DownloadService extends Worker {
                     if (logger != null) {
                         logger.error("Manifest is null");
                     }
+                    if (owner != null) owner.retireChargedRetryAttempt(version, id, false);
                     deleteManifestStagingAfterUnregister = true;
                     return createFailureResult("Manifest is null", version, dest, true);
                 }
@@ -1254,6 +1257,7 @@ public class DownloadService extends Worker {
             }
         } catch (DownloadRetryException e) {
             if (!shouldRetryWorkAttempt(getRunAttemptCount())) {
+                if (owner != null) owner.retireChargedRetryAttempt(version, id, false);
                 if (logger != null) {
                     logger.error("Download exceeded max WorkManager retries (" + MAX_ZIP_WORK_RETRIES + "): " + e.getMessage());
                 }
@@ -1288,6 +1292,7 @@ public class DownloadService extends Worker {
             // Only the first run of this work request is a confirmed pre-request refusal: a WorkManager retry run
             // follows a run that already passed this check and sent the ZIP request, so its charge is kept.
             final boolean preRequestRefusal = e instanceof PreRequestRefusalException && getRunAttemptCount() == 0;
+            if (owner != null && !isStopped()) owner.retireChargedRetryAttempt(version, id, preRequestRefusal);
             return createFailureResult(e.getMessage(), version, dest, isManifest, preRequestRefusal, incompleteDrain);
         } finally {
             if (registeredManifestRun) {
