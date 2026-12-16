@@ -564,6 +564,7 @@ public class CapgoUpdater {
     /** Retries for interrupted downloads only. Checksum/signature blocks use {@link #markIntegrityBlockedVersion}. */
     public static final int MAX_INCOMPLETE_DOWNLOAD_RETRIES = 3;
     private static final String INCOMPLETE_RETRY_COUNT_PREFIX = "capgo_incomplete_retry_count_";
+    private static final String RECOVERED_FAILURE_PREFIX = "capgo_recovered_failure_";
     private static final String INCOMPLETE_FAIL_REPORTED_PREFIX = "capgo_incomplete_fail_reported_";
     private static final String INTEGRITY_BLOCKED_VERSION_PREFIX = "capgo_integrity_blocked_version_";
     private static final String INTERRUPTED_DOWNLOAD_BUNDLE_PREFIX = "capgo_interrupted_download_bundle_";
@@ -1037,7 +1038,27 @@ public class CapgoUpdater {
                 this.sendStats("download_fail", version);
             }
         }
+        this.reportRecoveredFailures();
         this.sweepAbandonedZips();
+    }
+
+    // Cold workers have no configured stats client. Claim their reports independently of
+    // bundle rows, which a later retry can already have removed. Dispatch outside deleteLock.
+    private void reportRecoveredFailures() {
+        if (prefs == null || previewSession) return;
+        for (String key : prefs.getAll().keySet()) {
+            if (!key.startsWith(RECOVERED_FAILURE_PREFIX)) continue;
+            final String version;
+            deleteLock.lock();
+            try {
+                version = prefs.getString(key, null);
+                if (version == null) continue;
+                prefs.edit().remove(key).commit();
+            } finally {
+                deleteLock.unlock();
+            }
+            sendStats("download_fail", version);
+        }
     }
 
     private void removeCappedInterruptedBundleFiles(final String id, final String version) {
@@ -3042,7 +3063,9 @@ public class CapgoUpdater {
         deleteLock.lock();
         try {
             if (!matchesRecoveryRow(id, dest, version) || hasPendingDownloadFinalizationForBundleId(id)) return;
-            markDownloadErrorUnlessDeleted(id, version);
+            if (isBundleBeingDeleted(id)) return;
+            BundleInfo failed = new BundleInfo(id, version, BundleStatus.ERROR, new Date(), "");
+            saveBundleInfo(id, failed, null, true);
             if (!incompleteDrain) prefs
                 .edit()
                 .remove(id + MANIFEST_DEST_SUFFIX)
@@ -3294,7 +3317,7 @@ public class CapgoUpdater {
                     finalization.abortPublishing();
                     throw new IOException("Recovered manifest has no regular root index.html");
                 }
-                final boolean saved = receipt == null ? this.saveBundleInfo(id, next) : this.saveBundleInfo(id, next, receipt);
+                final boolean saved = receipt == null ? this.saveBundleInfo(id, next) : this.saveBundleInfo(id, next, receipt, false);
                 if (!saved) {
                     if (finalization != null) {
                         finalization.abortPublishing();
@@ -6961,10 +6984,10 @@ public class CapgoUpdater {
     }
 
     public boolean saveBundleInfo(final String id, final BundleInfo info) {
-        return saveBundleInfo(id, info, null);
+        return saveBundleInfo(id, info, null, false);
     }
 
-    private boolean saveBundleInfo(final String id, final BundleInfo info, final String receipt) {
+    private boolean saveBundleInfo(final String id, final BundleInfo info, final String receipt, final boolean recoveredFailure) {
         if (id == null || (info != null && (info.isBuiltin() || info.isUnknown()))) {
             logger.debug("Not saving info for bundle: [" + id + "] " + info);
             return false;
@@ -6974,6 +6997,13 @@ public class CapgoUpdater {
             final SharedPreferences.Editor prefsEditor = this.editPrefs();
             if (prefsEditor == null) {
                 return false;
+            }
+            // Save the failure handoff atomically with ERROR, before the next launch can skip the row.
+            if (recoveredFailure) {
+                prefsEditor.putBoolean(INTERRUPTED_DOWNLOAD_BUNDLE_PREFIX + id, true);
+                if (!previewSession && !prefs.getBoolean(INCOMPLETE_FAIL_REPORTED_PREFIX + id, false)) {
+                    prefsEditor.putString(RECOVERED_FAILURE_PREFIX + id, info.getVersionName());
+                }
             }
             // The receipt and PENDING row must survive the same crash boundary.
             if (receipt != null) {

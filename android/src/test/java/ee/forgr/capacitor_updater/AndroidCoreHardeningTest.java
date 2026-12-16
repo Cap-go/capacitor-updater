@@ -2145,17 +2145,51 @@ public class AndroidCoreHardeningTest {
                 .putBoolean(DownloadService.IS_MANIFEST, true)
                 .build()
         );
-        assertTrue(new DownloadService(context, params).doWork() instanceof androidx.work.ListenableWorker.Result.Failure);
+        CapacitorUpdaterPlugin.instanceLoaded = true;
+        try {
+            androidx.work.ListenableWorker.Result failure = new DownloadService(context, params).doWork();
+            assertTrue(failure instanceof androidx.work.ListenableWorker.Result.Failure);
+            assertEquals("Bridge configuration unavailable", failure.getOutputData().getString(DownloadService.ERROR));
+        } finally {
+            CapacitorUpdaterPlugin.registerLoadedPlugin(null);
+        }
         assertEquals(BundleStatus.ERROR, owner.getBundleInfo(id).getStatus());
         assertTrue(owner.isInterruptedDownloadBundle(id));
         assertNull(data.loadManifest(context, id, digest));
         assertFalse(owner.prefs.contains(id + CapgoUpdater.MANIFEST_DEST_SUFFIX));
+        CapgoUpdater relaunched = spy(owner);
+        relaunched.reconcileInterruptedDownloadsOnLaunch();
+        relaunched.reconcileInterruptedDownloadsOnLaunch();
+        verify(relaunched, times(1)).sendStats("download_fail", version);
         for (BundleStatus status : List.of(BundleStatus.DELETING, BundleStatus.DELETED, BundleStatus.PENDING)) {
             assertTrue(owner.saveBundleInfo(id, new BundleInfo(id, version, status, new java.util.Date(), "")));
             owner.saveManifestStagingDest(id, dest);
             owner.failRecoveredManifest(id, dest, version, false, false);
             assertEquals(status, owner.getBundleInfo(id).getStatus());
         }
+    }
+
+    @Test
+    public void recoveredFailureReportSurvivesRowRemovalAndSkipsPreview() {
+        Context context = RuntimeEnvironment.getApplication();
+        CapgoUpdater worker = new CapgoUpdater(new Logger("test"));
+        worker.appContext = context;
+        worker.documentsDir = context.getFilesDir();
+        worker.CAP_SERVER_PATH = com.getcapacitor.plugin.WebView.CAP_SERVER_PATH;
+        worker.prefs = context.getSharedPreferences(com.getcapacitor.plugin.WebView.WEBVIEW_PREFS_NAME, Context.MODE_PRIVATE);
+        for (String id : List.of("regular001", "preview001")) {
+            worker.previewSession = id.startsWith("preview");
+            String dest = "capgo_manifest_" + id;
+            assertTrue(worker.saveBundleInfo(id, new BundleInfo(id, "3.0.0", BundleStatus.DOWNLOADING, new java.util.Date(), "")));
+            worker.saveManifestStagingDest(id, dest);
+            worker.failRecoveredManifest(id, dest, "3.0.0", false, false);
+            assertTrue(worker.saveBundleInfo(id, null));
+        }
+        worker.previewSession = false;
+        CapgoUpdater launcher = spy(worker);
+        launcher.reconcileInterruptedDownloadsOnLaunch();
+        launcher.reconcileInterruptedDownloadsOnLaunch();
+        verify(launcher, times(1)).sendStats("download_fail", "3.0.0");
     }
 
     @Test
