@@ -295,6 +295,33 @@ public class DownloadService extends Worker {
     private static volatile String currentPluginVersion = "unknown";
     private static volatile String currentVersionOs = "unknown";
 
+    // OkHttp retains typed tags on redirects. A resumed transfer must never publish its
+    // queued options to other workers, or inherit another worker's later initialization.
+    static final class ManifestTransport {
+
+        final boolean httpsOnly;
+        final boolean allowDowngrade;
+        final boolean http3;
+
+        ManifestTransport(Data inputs, PluginConfig config) {
+            httpsOnly = inputs.getBoolean(QUEUED_HTTPS_ONLY, true) || config.getBoolean("httpsOnly", true);
+            allowDowngrade = inputs.getBoolean(QUEUED_ALLOW_DOWNGRADE, false) && config.getBoolean("allowHttpsToHttpRedirect", false);
+            http3 = inputs.getBoolean(HTTP3, true) && config.getBoolean("http3", true);
+        }
+    }
+
+    private ManifestTransport recoveredTransport;
+
+    static boolean requiresHttps(Request request) {
+        ManifestTransport policy = request.tag(ManifestTransport.class);
+        return policy == null ? httpsOnly : policy.httpsOnly;
+    }
+
+    static boolean allowsDowngrade(Request request) {
+        ManifestTransport policy = request.tag(ManifestTransport.class);
+        return policy == null ? allowHttpsToHttpRedirect : policy.allowDowngrade;
+    }
+
     // Initialize shared client with User-Agent interceptor
     static {
         Dispatcher dispatcher = new Dispatcher();
@@ -324,12 +351,12 @@ public class DownloadService extends Worker {
                 assertHttpsAllowed(chain.request());
                 Response response = chain.proceed(chain.request());
                 if (isHttpsToHttpRedirect(response)) {
-                    if (httpsOnly) {
+                    if (requiresHttps(chain.request())) {
                         String location = response.header("Location");
                         response.close();
                         throw new IOException(CapgoUpdater.httpsOnlyMessage(location));
                     }
-                    if (!allowHttpsToHttpRedirect) {
+                    if (!allowsDowngrade(chain.request())) {
                         response.close();
                         throw new BlockedRedirectException();
                     }
@@ -353,7 +380,7 @@ public class DownloadService extends Worker {
 
     /** httpsOnly gate shared by both interceptors; throws for any non-https request when enabled. */
     static void assertHttpsAllowed(Request request) throws IOException {
-        if (httpsOnly && !request.isHttps()) {
+        if (requiresHttps(request) && !request.isHttps()) {
             String message = CapgoUpdater.httpsOnlyMessage(request.url().toString());
             if (logger != null) {
                 logger.error(message);
@@ -1129,15 +1156,7 @@ public class DownloadService extends Worker {
                     );
                 }
             }
-            // Only a cold process needs transport initialization. A live bridge owns the shared client.
-            if (plugin == null) {
-                // Packaged defaults must not relax restrictions imposed by the bridge at enqueue.
-                setAllowHttpsToHttpRedirect(
-                    getInputData().getBoolean(QUEUED_ALLOW_DOWNGRADE, false) && config.getBoolean("allowHttpsToHttpRedirect", false)
-                );
-                setHttpsOnly(getInputData().getBoolean(QUEUED_HTTPS_ONLY, true) || config.getBoolean("httpsOnly", true));
-                Http3.setEnabled(getInputData().getBoolean(HTTP3, true) && config.getBoolean("http3", true));
-            }
+            recoveredTransport = new ManifestTransport(getInputData(), config);
         }
     }
 
@@ -1161,7 +1180,7 @@ public class DownloadService extends Worker {
         // Every bundle download runs here, possibly in a fresh process where no config was loaded yet:
         // fall back to the http3 option saved with the job (absent on older jobs, keep the default), then
         // build the shared HttpEngine once. A config already loaded in this process always wins.
-        if (getInputData().hasKeyWithValueOfType(HTTP3, Boolean.class)) {
+        if (getInputData().getString(DataManager.MANIFEST_DIGEST) == null && getInputData().hasKeyWithValueOfType(HTTP3, Boolean.class)) {
             Http3.restoreSavedOption(getInputData().getBoolean(HTTP3, true));
         }
         boolean registeredManifestRun = false;
@@ -1187,7 +1206,7 @@ public class DownloadService extends Worker {
                     restoreManifestPolicy(version, publicKey);
                     manifest = DataManager.getInstance().loadManifest(getApplicationContext(), id, digest);
                 }
-                Http3.init(getApplicationContext(), logger);
+                if (recoveredTransport == null || recoveredTransport.http3) Http3.init(getApplicationContext(), logger);
                 // Keep the manifest in DataManager until CapgoUpdater observes terminal completion or cancels it,
                 // so a stop/retry after the final stop check never loses the manifest before WorkManager accepts it.
                 if (manifest != null) {
@@ -1296,6 +1315,7 @@ public class DownloadService extends Worker {
 
             Request request = new Request.Builder()
                 .url(statsUrl)
+                .tag(ManifestTransport.class, recoveredTransport)
                 .post(RequestBody.create(json.toString(), MediaType.get("application/json")))
                 .build();
 
@@ -2564,7 +2584,9 @@ public class DownloadService extends Worker {
                 keepPartial = false;
                 throw new IOException("File exceeds maximum uncompressed size (" + transferMaxBytes + " bytes)");
             }
-            Request.Builder builder = Http3.markDownload(new Request.Builder().url(downloadUrl));
+            Request.Builder builder = Http3.markDownload(
+                new Request.Builder().url(downloadUrl).tag(ManifestTransport.class, recoveredTransport)
+            );
             if (isBrotli || decryptionSession.isEncrypted()) {
                 Http3.markIdentityEncoding(builder);
             }

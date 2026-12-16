@@ -2043,6 +2043,46 @@ public class AndroidCoreHardeningTest {
     }
 
     @Test
+    public void overlappingManifestRequestsRetainIndependentRedirectPolicies() throws Exception {
+        PluginConfig config = mock(PluginConfig.class);
+        when(config.getBoolean("httpsOnly", true)).thenReturn(false);
+        when(config.getBoolean("allowHttpsToHttpRedirect", false)).thenReturn(true);
+        when(config.getBoolean("http3", true)).thenReturn(true);
+        DownloadService.ManifestTransport strict = new DownloadService.ManifestTransport(
+            new Data.Builder().putBoolean(DownloadService.HTTP3, false).build(),
+            config
+        );
+        okhttp3.Request first = Http3.markDownload(new okhttp3.Request.Builder().url("https://example.com/a"))
+            .tag(DownloadService.ManifestTransport.class, strict)
+            .build();
+        DownloadService.ManifestTransport permissive = new DownloadService.ManifestTransport(
+            new Data.Builder()
+                .putBoolean(DownloadService.QUEUED_HTTPS_ONLY, false)
+                .putBoolean(DownloadService.QUEUED_ALLOW_DOWNGRADE, true)
+                .build(),
+            config
+        );
+        okhttp3.Request second = first.newBuilder().tag(DownloadService.ManifestTransport.class, permissive).build();
+        DownloadService.setHttpsOnly(false);
+        DownloadService.setAllowHttpsToHttpRedirect(true);
+        try {
+            assertThrows(IOException.class, () ->
+                DownloadService.assertHttpsAllowed(first.newBuilder().url("http://example.com/b").build())
+            );
+            assertFalse(DownloadService.allowsDowngrade(first));
+            assertFalse(Http3.shouldUseEngine(first));
+            DownloadService.setHttpsOnly(true);
+            DownloadService.setAllowHttpsToHttpRedirect(false);
+            DownloadService.assertHttpsAllowed(second.newBuilder().url("http://example.com/b").build());
+            assertTrue(DownloadService.allowsDowngrade(second));
+            assertTrue(Http3.shouldUseEngine(second));
+        } finally {
+            DownloadService.setHttpsOnly(true);
+            DownloadService.setAllowHttpsToHttpRedirect(false);
+        }
+    }
+
+    @Test
     public void restartedWorkerRestoresManifestAndResumesPrivateTransfer() throws Exception {
         Http3.resetForTest();
         DownloadService.setHttpsOnly(true);
@@ -2118,7 +2158,8 @@ public class AndroidCoreHardeningTest {
                 androidx.work.ListenableWorker.Result.Success.class,
                 result.getClass()
             );
-            assertFalse(Http3.isEnabled());
+            assertTrue(Http3.isEnabled());
+            assertTrue(DownloadService.httpsOnly);
             assertEquals("bytes=5-", requestedRange.get());
             assertArrayEquals(content, Files.readAllBytes(new File(docs, dest + "/index.html").toPath()));
             manager.clearManifest(context, id);
