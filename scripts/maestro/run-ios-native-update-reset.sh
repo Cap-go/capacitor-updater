@@ -4,6 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 MAESTRO_WORKSPACE_CONFIG="$ROOT_DIR/.maestro/config.yaml"
 EXAMPLE_DIR="$ROOT_DIR/example-app"
+source "$ROOT_DIR/scripts/maestro/ios-example-container.sh"
 ARTIFACT_DIR="$ROOT_DIR/.maestro-artifacts/ios-native-reset"
 RESULTS_DIR="$ROOT_DIR/maestro-results-ios/native-reset"
 ASSERT_FLOW="$ROOT_DIR/.maestro/assert-state.yaml"
@@ -217,16 +218,9 @@ build_ios_app() {
       bunx cap sync ios
   )
 
-  # A CocoaPods example app (v5) builds through the workspace that pod install generates.
-
-  local -a ios_container
-  if [[ -d "$EXAMPLE_DIR/ios/App/App.xcworkspace" ]]; then
-    ios_container=(-workspace "$EXAMPLE_DIR/ios/App/App.xcworkspace")
-  else
-    ios_container=(-project "$EXAMPLE_DIR/ios/App/App.xcodeproj")
-  fi
+  set_ios_example_container "$EXAMPLE_DIR"
   xcodebuild \
-    "${ios_container[@]}" \
+    "${IOS_EXAMPLE_CONTAINER[@]}" \
     -scheme App \
     -configuration Debug \
     -destination "id=$SIMULATOR_ID" \

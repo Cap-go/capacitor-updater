@@ -7,6 +7,7 @@ MAESTRO_WORKSPACE_CONFIG="$ROOT_DIR/.maestro/config.yaml"
 source "$ROOT_DIR/scripts/maestro/start-fake-server.sh"
 # shellcheck source=scripts/maestro/maestro-cli-pass.sh
 source "$ROOT_DIR/scripts/maestro/maestro-cli-pass.sh"
+source "$ROOT_DIR/scripts/maestro/ios-example-container.sh"
 EXAMPLE_DIR="$ROOT_DIR/example-app"
 RESULTS_DIR="${CAPGO_MAESTRO_RESULTS_DIR:-$ROOT_DIR/maestro-results-ios}"
 SKIP_BUILD="${CAPGO_MAESTRO_SKIP_BUILD:-0}"
@@ -337,14 +338,9 @@ if [[ "$SKIP_BUILD" != "1" ]]; then
   if [[ "$CLEAR_SWIFTPM_CAPACITOR_ARTIFACT_CACHE" == "1" ]]; then
     rm -rf "$HOME/Library/Caches/org.swift.swiftpm/artifacts"/https___github_com_ionic_team_capacitor_swift_pm_releases_download_8_0_0_*
   fi
-  # A CocoaPods example app (v5) builds through the workspace that pod install generates.
-  if [[ -d "$EXAMPLE_DIR/ios/App/App.xcworkspace" ]]; then
-    ios_container=(-workspace "$EXAMPLE_DIR/ios/App/App.xcworkspace")
-  else
-    ios_container=(-project "$EXAMPLE_DIR/ios/App/App.xcodeproj")
-  fi
+  set_ios_example_container "$EXAMPLE_DIR"
   xcodebuild \
-    "${ios_container[@]}" \
+    "${IOS_EXAMPLE_CONTAINER[@]}" \
     -scheme App \
     -configuration Debug \
     -destination "id=$SIMULATOR_ID" \

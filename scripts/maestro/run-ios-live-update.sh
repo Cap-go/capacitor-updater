@@ -34,6 +34,7 @@ EDGE_CASE_RETRIES="${CAPGO_MAESTRO_EDGE_CASE_RETRIES:-2}"
 source "$ROOT_DIR/scripts/maestro/edge-cases.sh"
 # shellcheck source=scripts/maestro/maestro-cli-pass.sh
 source "$ROOT_DIR/scripts/maestro/maestro-cli-pass.sh"
+source "$ROOT_DIR/scripts/maestro/ios-example-container.sh"
 SCENARIO_SEQUENCE+=("${EDGE_CASE_IDS[@]}")
 APP_MARKETING_VERSION=""
 readonly ASSERT_AUTO_UPDATE_ENABLED='Auto update enabled: true'
@@ -419,17 +420,10 @@ read_app_marketing_version() {
     fi
   fi
 
-  # A CocoaPods example app (v5) builds through the workspace that pod install generates.
-
-  local -a ios_container
-  if [[ -d "$EXAMPLE_DIR/ios/App/App.xcworkspace" ]]; then
-    ios_container=(-workspace "$EXAMPLE_DIR/ios/App/App.xcworkspace")
-  else
-    ios_container=(-project "$EXAMPLE_DIR/ios/App/App.xcodeproj")
-  fi
+  set_ios_example_container "$EXAMPLE_DIR"
   APP_MARKETING_VERSION="$(
     xcodebuild \
-      "${ios_container[@]}" \
+      "${IOS_EXAMPLE_CONTAINER[@]}" \
       -scheme App \
       -configuration Debug \
       -showBuildSettings 2>/dev/null |
@@ -675,16 +669,9 @@ build_and_install_scenario() {
     bun "$ROOT_DIR/scripts/maestro/prepare-ios-scenario.mjs" "$scenario_id"
     clear_swiftpm_capacitor_artifact_cache
 
-    # A CocoaPods example app (v5) builds through the workspace that pod install generates.
-
-    local -a ios_container
-    if [[ -d "$EXAMPLE_DIR/ios/App/App.xcworkspace" ]]; then
-      ios_container=(-workspace "$EXAMPLE_DIR/ios/App/App.xcworkspace")
-    else
-      ios_container=(-project "$EXAMPLE_DIR/ios/App/App.xcodeproj")
-    fi
+    set_ios_example_container "$EXAMPLE_DIR"
     xcodebuild \
-      "${ios_container[@]}" \
+      "${IOS_EXAMPLE_CONTAINER[@]}" \
       -scheme App \
       -configuration Debug \
       -destination "id=$SIMULATOR_ID" \
