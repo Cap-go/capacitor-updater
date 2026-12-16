@@ -963,14 +963,18 @@ import UIKit
         }
 
         removeFileIfPresent(at: tempPath)
+        try Self.moveDownload(to: tempPath, cacheFolder: cacheFolder) {
+            try fileManager.moveItem(at: downloadedFileURL, to: tempPath)
+        }
+    }
+
+    static func moveDownload(to tempPath: URL, cacheFolder: URL, move: () throws -> Void) throws {
         do {
-            try fileManager.moveItem(at: downloadedFileURL, to: tempPath)
-        } catch {
-            guard tempPath.deletingLastPathComponent().path == cacheFolder.path,
-                  !fileManager.fileExists(atPath: cacheFolder.path) else { throw error }
-            // Cache cleanup can race an in-flight manifest. Recreate only on a missing path.
-            try fileManager.createDirectory(at: cacheFolder, withIntermediateDirectories: true)
-            try fileManager.moveItem(at: downloadedFileURL, to: tempPath)
+            try move()
+        } catch CocoaError.fileNoSuchFile where tempPath.deletingLastPathComponent().path == cacheFolder.path {
+            // A sibling may already have restored the directory after the failed move.
+            try FileManager.default.createDirectory(at: cacheFolder, withIntermediateDirectories: true)
+            try move()
         }
     }
 
