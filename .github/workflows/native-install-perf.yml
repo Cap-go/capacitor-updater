@@ -17,7 +17,8 @@ permissions:
   contents: read
 
 env:
-  BASE_SHA: ${{ github.event.pull_request.base.sha }}
+  # The event base can lag the actual merge. Its first parent is in the depth-two checkout.
+  BASE_SHA: ${{ github.sha }}^1
   HEAD_SHA: ${{ github.sha }}
 
 jobs:
