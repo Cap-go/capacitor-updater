@@ -7196,10 +7196,14 @@ public class CapacitorUpdaterUnitTest {
             final long earlier = gate.hold(10_000);
             assertTrue(gate.markDispatched(earlier));
             gate.navigationStarted(earlier);
-            final java.util.concurrent.BlockingQueue<Runnable> pluginQueue = new java.util.concurrent.LinkedBlockingQueue<>();
             final java.util.concurrent.BlockingQueue<Runnable> mainQueue = new java.util.concurrent.LinkedBlockingQueue<>();
+            final java.util.List<Thread> barrierThreads = java.util.Collections.synchronizedList(new ArrayList<>());
             doAnswer((inv) -> {
-                pluginQueue.add(inv.getArgument(0));
+                final Runnable barrier = inv.getArgument(0);
+                final Thread barrierThread = new Thread(barrier);
+                barrierThreads.add(barrierThread);
+                barrierThread.setDaemon(true);
+                barrierThread.start();
                 return null;
             })
                 .when(bridge)
@@ -7228,17 +7232,6 @@ public class CapacitorUpdaterUnitTest {
                 thread.setDaemon(true);
                 return thread;
             };
-            // One plugin thread runs each queued barrier in order.
-            final Thread pluginThread = new Thread(() -> {
-                try {
-                    for (int i = 0; i < 2; i++) {
-                        pluginQueue.take().run();
-                    }
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                }
-            });
-            pluginThread.setDaemon(true);
             plugin.reloadDispatchTimeoutMs = 10_000;
             if (!newerNavigates) {
                 // The first hosting call is the newer dispatch's (the older one waits behind the earlier load).
@@ -7248,12 +7241,11 @@ public class CapacitorUpdaterUnitTest {
             final Thread newer = reloadThread.apply(newerResult);
             try {
                 older.start();
-                final long barrierQueuedDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-                while (pluginQueue.isEmpty() && System.nanoTime() < barrierQueuedDeadline) {
+                final long olderBarrierDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (barrierThreads.isEmpty() && System.nanoTime() < olderBarrierDeadline) {
                     Thread.onSpinWait();
                 }
-                assertFalse("the older reload queued its plugin thread barrier", pluginQueue.isEmpty());
-                pluginThread.start();
+                assertFalse("the older reload started its plugin thread barrier", barrierThreads.isEmpty());
                 // This thread stands in for the main thread.
                 loopers.when(Looper::myLooper).thenReturn(main);
                 final Runnable olderDispatch = mainQueue.poll(5, TimeUnit.SECONDS);
@@ -7274,14 +7266,12 @@ public class CapacitorUpdaterUnitTest {
                 // its dispatch once the older barrier released.
                 plugin.reloadDispatchTimeoutMs = 1_000;
                 newer.start();
+                final long newerBarrierDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (barrierThreads.size() < 2 && System.nanoTime() < newerBarrierDeadline) {
+                    Thread.onSpinWait();
+                }
                 assertTrue(gate.pageStarted());
                 gate.cleanupDone((event) -> {});
-                if (pluginQueue.size() > 0) {
-                    final long newerBarrierDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-                    while (pluginThread.isAlive() && mainQueue.isEmpty() && System.nanoTime() < newerBarrierDeadline) {
-                        Thread.onSpinWait();
-                    }
-                }
                 final Runnable newerDispatch = mainQueue.poll(10, TimeUnit.SECONDS);
                 assertNotNull("the newer barrier posted its dispatch", newerDispatch);
                 // The newer dispatch takes the free place first and loads (or fails before loadUrl).
@@ -7334,8 +7324,10 @@ public class CapacitorUpdaterUnitTest {
                 newer.interrupt();
                 older.join(2000);
                 newer.join(2000);
-                pluginThread.interrupt();
-                pluginThread.join(2000);
+                for (final Thread barrierThread : barrierThreads) {
+                    barrierThread.interrupt();
+                    barrierThread.join(2000);
+                }
             }
         }
     }
@@ -7651,14 +7643,20 @@ public class CapacitorUpdaterUnitTest {
             final Runnable barrier = pluginQueue.poll(5, TimeUnit.SECONDS);
             assertNotNull(barrier);
             assertNull("the reload must not navigate before the barrier is active", mainQueue.poll(100, TimeUnit.MILLISECONDS));
+            Thread.sleep(plugin.reloadDispatchTimeoutMs + 200L);
+            verify(logger, timeout(plugin.reloadDispatchTimeoutMs + 500L)).warn(
+                "Plugin thread busy, waiting for the barrier before dispatching the reload"
+            );
             pluginBarrierThread.set(new Thread(barrier));
             pluginBarrierThread.get().setDaemon(true);
             pluginBarrierThread.get().start();
             final Runnable dispatch = mainQueue.poll(5, TimeUnit.SECONDS);
             assertNotNull("the barrier posted the dispatch", dispatch);
             final Thread mainDispatchThread = new Thread(() -> {
-                loopers.when(Looper::myLooper).thenReturn(main);
-                dispatch.run();
+                try (MockedStatic<Looper> dispatchLoopers = mockStatic(Looper.class)) {
+                    dispatchLoopers.when(Looper::myLooper).thenReturn(main);
+                    dispatch.run();
+                }
             });
             mainDispatchThread.setDaemon(true);
             mainDispatchThread.start();
@@ -7670,7 +7668,6 @@ public class CapacitorUpdaterUnitTest {
                 assertFalse(worker.isAlive());
                 assertEquals(Boolean.TRUE, reloaded.get());
                 verify(webView).loadUrl(anyString());
-                verify(logger, atLeastOnce()).warn("Plugin thread busy, waiting for the barrier before dispatching the reload");
                 assertTrue("the events are held until its page starts", gate.isHolding());
                 assertTrue("its navigation is tracked until its page starts", gate.isLoadOnItsWay());
             } finally {
