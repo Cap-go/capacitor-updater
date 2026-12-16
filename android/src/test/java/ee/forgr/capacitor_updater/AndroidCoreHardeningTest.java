@@ -1870,6 +1870,35 @@ public class AndroidCoreHardeningTest {
     }
 
     @Test
+    public void deletingOneBundlePreservesUnrelatedDurableManifest() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        DataManager data = DataManager.getInstance();
+        String selected = "delete0001";
+        String version = "foreign001";
+        String unrelated = "foreign002";
+        try (org.mockito.MockedStatic<WorkManager> managers = org.mockito.Mockito.mockStatic(WorkManager.class)) {
+            WorkManager manager = mock(WorkManager.class);
+            managers.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
+            androidx.work.Operation cancellation = mock(androidx.work.Operation.class);
+            when(cancellation.getResult()).thenReturn(mock(ListenableFuture.class));
+            when(manager.cancelUniqueWork("bundle_" + selected + "_" + version)).thenReturn(cancellation);
+            data.setManifest(selected, new JSONArray());
+            String selectedDigest = data.persistManifest(context, selected);
+            data.setManifest(unrelated, new JSONArray());
+            String peerDigest = data.persistManifest(context, unrelated);
+            data.clearAllManifests();
+            assertTrue(DownloadWorkerManager.cancelBundleDownloadAndAwait(context, selected, version));
+            verify(manager).cancelUniqueWork("bundle_" + selected + "_" + version);
+            verify(manager, times(0)).cancelAllWorkByTag(anyString());
+            assertNull(data.loadManifest(context, selected, selectedDigest));
+            assertNotNull(data.loadManifest(context, unrelated, peerDigest));
+        } finally {
+            data.clearManifest(context, selected);
+            data.clearManifest(context, unrelated);
+        }
+    }
+
+    @Test
     @SuppressWarnings("unchecked")
     public void recoveryCancelsOnlySnapshotWorkAndDefersForLiveOwners() throws Exception {
         Context context = RuntimeEnvironment.getApplication();
@@ -1906,8 +1935,10 @@ public class AndroidCoreHardeningTest {
             ListenableFuture<List<WorkInfo>> reversed = mock(ListenableFuture.class);
             when(manager.getWorkInfosForUniqueWork("bundle_" + orphan + "_" + peer)).thenReturn(reversed);
             when(reversed.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of());
-            assertFalse(DownloadWorkerManager.cancelOrphanedDownloads(context, peer, (id) -> false, retired::add));
+            when(manager.getWorkInfosForUniqueWork("bundle_" + peer + "_" + peer)).thenReturn(reversed);
+            assertTrue(DownloadWorkerManager.cancelOrphanedDownloads(context, peer, (id) -> false, retired::add));
             verify(manager).getWorkInfosForUniqueWork("bundle_" + orphan + "_" + peer);
+            assertEquals(DownloadWorkerManager.ActiveDownloadState.INACTIVE, DownloadWorkerManager.getVersionDownloadState(context, peer));
             verify(manager, times(0)).cancelWorkById(any());
             assertNotNull(data.getManifest(orphan));
             when(work.getTags()).thenReturn(Set.of("capacitor_updater_download", version, orphan));
@@ -1915,6 +1946,8 @@ public class AndroidCoreHardeningTest {
             when(live.getState()).thenReturn(WorkInfo.State.RUNNING);
             when(live.getTags()).thenReturn(Set.of("capacitor_updater_download", version, peer));
             when(query.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of(work, live));
+            when(live.getId()).thenReturn(UUID.randomUUID());
+            when(manager.getWorkInfosForUniqueWork("bundle_" + peer + "_" + version)).thenReturn(query);
             data.setManifest(peer, new JSONArray());
             assertFalse(DownloadWorkerManager.cancelOrphanedDownloads(context, version, peer::equals, retired::add));
             assertEquals(List.of(orphan), retired);
@@ -2088,9 +2121,18 @@ public class AndroidCoreHardeningTest {
         DownloadService.setHttpsOnly(true);
         DownloadService.setLogger(new Logger("test"));
         Context context = RuntimeEnvironment.getApplication();
-        File docs = temporary.newFolder("restart");
+        File docs = context.getFilesDir();
         String id = "restart001";
         String dest = "capgo_manifest_restart001";
+        CapgoUpdater registry = new CapgoUpdater(new Logger("test"));
+        registry.documentsDir = docs;
+        registry.CAP_SERVER_PATH = com.getcapacitor.plugin.WebView.CAP_SERVER_PATH;
+        registry.prefs = context.getSharedPreferences(com.getcapacitor.plugin.WebView.WEBVIEW_PREFS_NAME, Context.MODE_PRIVATE);
+        assertTrue(registry.saveBundleInfo(id, new BundleInfo(id, "5.0.0", BundleStatus.DOWNLOADING, new java.util.Date(), "")));
+        registry.saveManifestStagingDest(id, dest);
+        File stale = new File(docs, dest + "/stale.js");
+        Files.createDirectories(stale.getParentFile().toPath());
+        Files.write(stale.toPath(), new byte[] { 1 });
         byte[] content = "recovered-after-restart".getBytes(StandardCharsets.UTF_8);
         String hash = CryptoCipher.calcChecksum(new ByteArrayInputStream(content));
         AtomicReference<String> requestedRange = new AtomicReference<>();
@@ -2161,8 +2203,14 @@ public class AndroidCoreHardeningTest {
             assertTrue(Http3.isEnabled());
             assertTrue(DownloadService.httpsOnly);
             assertEquals("bytes=5-", requestedRange.get());
-            assertArrayEquals(content, Files.readAllBytes(new File(docs, dest + "/index.html").toPath()));
-            manager.clearManifest(context, id);
+            registry.reconcileInterruptedDownloadsOnLaunch();
+            assertEquals(BundleStatus.PENDING, registry.getBundleInfo(id).getStatus());
+            assertTrue(registry.bundleExists(id));
+            assertNull(registry.getNextBundle());
+            assertFalse(registry.prefs.contains(id + CapgoUpdater.MANIFEST_DEST_SUFFIX));
+            assertFalse(registry.hasPendingDownloadFinalizationForBundleId(id));
+            assertFalse(new File(docs, "versions/" + id + "/stale.js").exists());
+            assertArrayEquals(content, Files.readAllBytes(new File(docs, "versions/" + id + "/index.html").toPath()));
             assertNull(manager.loadManifest(context, id, digest));
         } finally {
             Http3.resetForTest();

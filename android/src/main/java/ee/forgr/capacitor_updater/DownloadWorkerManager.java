@@ -18,7 +18,6 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
@@ -74,12 +73,12 @@ public class DownloadWorkerManager {
     public static ActiveDownloadState getVersionDownloadState(Context context, String version) {
         initializeIfNeeded(context.getApplicationContext());
         try {
-            boolean active = WorkManager.getInstance(context)
-                .getWorkInfosByTag(version)
-                .get(WORK_QUERY_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-                .stream()
-                .anyMatch((workInfo) -> !workInfo.getState().isFinished());
-            return active ? ActiveDownloadState.ACTIVE : ActiveDownloadState.INACTIVE;
+            WorkManager manager = WorkManager.getInstance(context);
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WORK_QUERY_TIMEOUT_SECONDS);
+            for (WorkInfo work : manager.getWorkInfosByTag(version).get(WORK_QUERY_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                if (activeBundleId(manager, work, version, deadline) != null) return ActiveDownloadState.ACTIVE;
+            }
+            return ActiveDownloadState.INACTIVE;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             final Logger log = logger;
@@ -225,6 +224,23 @@ public class DownloadWorkerManager {
             .enqueue();
     }
 
+    // A version can be another job's ID. Only the unique name establishes which tag is which.
+    private static String activeBundleId(WorkManager manager, WorkInfo work, String version, long deadline) throws Exception {
+        if (work.getState().isFinished() || !work.getTags().contains("capacitor_updater_download")) return null;
+        for (String id : work.getTags()) {
+            if (!id.matches("[A-Za-z0-9]{10}")) continue;
+            long remaining = deadline - System.nanoTime();
+            if (remaining <= 0) throw new TimeoutException("Timed out identifying download");
+            List<WorkInfo> matches = manager
+                .getWorkInfosForUniqueWork(uniqueDownloadName(id, version))
+                .get(remaining, TimeUnit.NANOSECONDS);
+            for (WorkInfo candidate : matches) {
+                if (work.getId().equals(candidate.getId()) && !candidate.getState().isFinished()) return id;
+            }
+        }
+        return null;
+    }
+
     // Take the work snapshot before checking ownership. A later manual enqueue has a different UUID.
     // Retire each confirmed cancellation immediately, even if a later entry forces recovery to defer.
     static boolean cancelOrphanedDownloads(
@@ -238,26 +254,9 @@ public class DownloadWorkerManager {
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WORK_QUERY_TIMEOUT_SECONDS);
             List<WorkInfo> snapshot = manager.getWorkInfosByTag(version).get(WORK_QUERY_TIMEOUT_SECONDS, TimeUnit.SECONDS);
             for (WorkInfo work : snapshot) {
-                if (work.getState().isFinished()) continue;
-                if (!work.getTags().contains("capacitor_updater_download")) return false;
-                String id = null;
-                for (String tag : work.getTags()) {
-                    if (!version.equals(tag) && tag.matches("[A-Za-z0-9]{10}")) {
-                        if (id != null) return false;
-                        id = tag;
-                    }
-                }
-                if (id == null || observed.test(id)) return false;
+                String id = activeBundleId(manager, work, version, deadline);
+                if (id == null) continue;
                 long remaining = deadline - System.nanoTime();
-                if (remaining <= 0) return false;
-                // Both the ID and version are untyped tags. Verify their order against the unique work name.
-                List<WorkInfo> matches = manager
-                    .getWorkInfosForUniqueWork(uniqueDownloadName(id, version))
-                    .get(remaining, TimeUnit.NANOSECONDS);
-                if (
-                    matches.stream().noneMatch((candidate) -> work.getId().equals(candidate.getId()) && !candidate.getState().isFinished())
-                ) return false;
-                remaining = deadline - System.nanoTime();
                 if (remaining <= 0 || observed.test(id)) return false;
                 manager.cancelWorkById(work.getId()).getResult().get(remaining, TimeUnit.NANOSECONDS);
                 DataManager.getInstance().clearManifest(context, id);
@@ -274,105 +273,30 @@ public class DownloadWorkerManager {
     }
 
     public static void cancelVersionDownload(Context context, String version) {
-        initializeIfNeeded(context.getApplicationContext());
-        cancelExecutor.execute(() -> cancelVersionDownloadInternal(context, version, false));
+        cancelExecutor.execute(() -> cancelVersionDownloadAndAwait(context, version));
     }
 
     public static boolean cancelVersionDownloadAndAwait(Context context, String version) {
         initializeIfNeeded(context.getApplicationContext());
-        Future<?> future = cancelExecutor.submit(() -> cancelVersionDownloadInternal(context, version, true));
+        return cancelOrphanedDownloads(context, version, (id) -> false, (id) -> {});
+    }
+
+    static boolean cancelBundleDownloadAndAwait(Context context, String id, String version) {
         try {
-            future.get(10, TimeUnit.SECONDS);
+            initializeIfNeeded(context.getApplicationContext());
+            WorkManager.getInstance(context)
+                .cancelUniqueWork(uniqueDownloadName(id, version))
+                .getResult()
+                .get(WORK_QUERY_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            DataManager.getInstance().clearManifest(context, id);
             return true;
-        } catch (TimeoutException e) {
-            future.cancel(true);
-            final Logger log = logger;
-            if (log != null) {
-                log.error("Timed out awaiting version download cancel");
-            }
-            return false;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            future.cancel(true);
-            final Logger log = logger;
-            if (log != null) {
-                log.error("Interrupted awaiting version download cancel: " + e.getMessage());
-            }
-            return false;
         } catch (Exception e) {
             final Logger log = logger;
-            if (log != null) {
-                log.error("Error awaiting version download cancel: " + e.getMessage());
-            }
-            return false;
+            if (log != null) log.error("Cannot cancel bundle download: " + e.getMessage());
         }
-    }
-
-    private static Set<String> collectManifestIdsForVersion(WorkManager workManager, String version) {
-        Set<String> downloadIds = new HashSet<>();
-        try {
-            List<WorkInfo> workInfos = workManager.getWorkInfosByTag(version).get(WORK_QUERY_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-            for (WorkInfo workInfo : workInfos) {
-                for (String tag : workInfo.getTags()) {
-                    if (!"capacitor_updater_download".equals(tag) && !version.equals(tag)) {
-                        downloadIds.add(tag);
-                    }
-                }
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new IllegalStateException("Interrupted while collecting manifest ids before version cancel", e);
-        } catch (Exception e) {
-            final Logger log = logger;
-            if (log != null) {
-                log.error("Error collecting manifest ids before version cancel: " + e.getMessage());
-            }
-        }
-        return downloadIds;
-    }
-
-    private static void clearManifestIds(Context context, Set<String> downloadIds) {
-        for (String downloadId : downloadIds) {
-            DataManager.getInstance().clearManifest(context, downloadId);
-        }
-    }
-
-    private static void cancelVersionDownloadInternal(Context context, String version, boolean awaitFinished) {
-        if (Thread.currentThread().isInterrupted()) {
-            return;
-        }
-        WorkManager workManager = WorkManager.getInstance(context);
-        Set<String> downloadIds = collectManifestIdsForVersion(workManager, version);
-        workManager.cancelAllWorkByTag(version);
-        clearManifestIds(context, downloadIds);
-        if (awaitFinished) {
-            awaitVersionWorkFinished(workManager, version);
-        }
-    }
-
-    private static void awaitVersionWorkFinished(WorkManager workManager, String version) {
-        for (int i = 0; i < 100; i++) {
-            if (Thread.currentThread().isInterrupted()) {
-                throw new IllegalStateException("Interrupted while waiting for version download cancel");
-            }
-            try {
-                boolean anyActive = workManager
-                    .getWorkInfosByTag(version)
-                    .get(WORK_QUERY_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-                    .stream()
-                    .anyMatch((workInfo) -> !workInfo.getState().isFinished());
-                if (!anyActive) {
-                    return;
-                }
-                Thread.sleep(100);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new IllegalStateException("Interrupted while waiting for download cancel", e);
-            } catch (Exception e) {
-                throw new IllegalStateException("Error waiting for download cancel: " + e.getMessage(), e);
-            }
-        }
-        throw new IllegalStateException("Timed out waiting for version download cancel: " + version);
+        return false;
     }
 
     /**

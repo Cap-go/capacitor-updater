@@ -459,7 +459,7 @@ public class BundleDeletionCoordinationTest {
             doReturn(null).when(updater).getPreviewFallbackBundle();
             doReturn(null).when(updater).getNextBundle();
             doReturn(ID, dest).when(updater).randomString();
-            harness.downloads.when(() -> DownloadWorkerManager.cancelVersionDownloadAndAwait(harness.context, VERSION)).thenReturn(true);
+            harness.downloads.when(() -> DownloadWorkerManager.cancelBundleDownloadAndAwait(harness.context, ID, VERSION)).thenReturn(true);
             final Runnable completion = () -> {
                 harness.complete(WorkInfo.State.SUCCEEDED, dest, false, invalidSessionKey ? "invalid" : "", checksum);
                 harness.tasks.remove(0).run();
@@ -599,6 +599,7 @@ public class BundleDeletionCoordinationTest {
                 com.google.common.util.concurrent.ListenableFuture.class
             );
             when(harness.manager.getWorkInfosByTag(VERSION)).thenReturn(query);
+            when(harness.manager.getWorkInfosForUniqueWork("bundle_" + ID + "_" + VERSION)).thenReturn(query);
             when(query.get(anyLong(), any(TimeUnit.class))).thenReturn(List.of(work));
             harness.downloads
                 .when(() -> DownloadWorkerManager.getVersionDownloadState(harness.context, VERSION))
@@ -644,7 +645,7 @@ public class BundleDeletionCoordinationTest {
                 () -> DownloadWorkerManager.cancelOrphanedDownloads(eq(harness.context), eq(VERSION), any(), any()),
                 never()
             );
-            harness.downloads.verify(() -> DownloadWorkerManager.cancelVersionDownloadAndAwait(harness.context, VERSION), never());
+            harness.downloads.verify(() -> DownloadWorkerManager.cancelBundleDownloadAndAwait(harness.context, ID, VERSION), never());
             harness.complete(WorkInfo.State.CANCELLED, "download.zip");
             assertFalse(updater.isVersionDownloadObservedInThisProcess(VERSION));
         }
@@ -715,7 +716,7 @@ public class BundleDeletionCoordinationTest {
         try (ObserverHarness harness = new ObserverHarness(updater, false)) {
             doReturn(harness.context).when(updater).context();
             harness.downloads
-                .when(() -> DownloadWorkerManager.cancelVersionDownloadAndAwait(harness.context, VERSION))
+                .when(() -> DownloadWorkerManager.cancelBundleDownloadAndAwait(harness.context, ID, VERSION))
                 .thenAnswer((inv) -> {
                     events.add("cancel-existing");
                     return true;
@@ -730,12 +731,12 @@ public class BundleDeletionCoordinationTest {
                 }
                 events.add("enqueued");
             };
-            doAnswer((inv) -> {
-                events.add("cancel-new");
-                return null;
-            })
-                .when(harness.manager)
-                .cancelAllWorkByTag(ID);
+            harness.downloads
+                .when(() -> DownloadWorkerManager.cancelBundleDownload(harness.context, ID, VERSION))
+                .thenAnswer((inv) -> {
+                    events.add("cancel-new");
+                    return null;
+                });
             harness.start(updater);
             assertEquals(deleted ? List.of("cancel-existing", "enqueued", "cancel-new") : List.of("enqueued"), events);
             harness.complete(WorkInfo.State.CANCELLED, harness.enqueuedDest, false, "", "");

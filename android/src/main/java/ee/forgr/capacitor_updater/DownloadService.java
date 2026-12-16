@@ -1210,7 +1210,32 @@ public class DownloadService extends Worker {
                 // Keep the manifest in DataManager until CapgoUpdater observes terminal completion or cancels it,
                 // so a stop/retry after the final stop check never loses the manifest before WorkManager accepts it.
                 if (manifest != null) {
-                    handleManifestDownload(id, documentsDir, dest, version, sessionKey, publicKey, manifest);
+                    if (recoveredTransport == null) {
+                        handleManifestDownload(id, documentsDir, dest, version, sessionKey, publicKey, manifest);
+                    } else {
+                        Context context = getApplicationContext();
+                        if (!context.getFilesDir().getCanonicalFile().equals(new File(documentsDir).getCanonicalFile())) {
+                            throw new IOException("Unexpected recovery directory");
+                        }
+                        CapgoUpdater owner = new CapgoUpdater(logger);
+                        owner.appContext = context;
+                        owner.documentsDir = context.getFilesDir();
+                        owner.CAP_SERVER_PATH = com.getcapacitor.plugin.WebView.CAP_SERVER_PATH;
+                        owner.prefs = context.getSharedPreferences(
+                            com.getcapacitor.plugin.WebView.WEBVIEW_PREFS_NAME,
+                            Context.MODE_PRIVATE
+                        );
+                        owner.setPublicKey(publicKey);
+                        final JSONArray recovered = manifest;
+                        owner.recoverManifestDownload(
+                            id,
+                            dest,
+                            version,
+                            sessionKey,
+                            () -> handleManifestDownload(id, documentsDir, dest, version, sessionKey, publicKey, recovered),
+                            this::isStopped
+                        );
+                    }
                     return createSuccessResult(dest, version, sessionKey, checksum, true);
                 } else if (isStopped()) {
                     deleteManifestStagingAfterUnregister = true;

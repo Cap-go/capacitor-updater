@@ -5446,7 +5446,7 @@ public class CapacitorUpdaterUnitTest {
             final Thread deleting = new Thread(() -> {
                 try (MockedStatic<DownloadWorkerManager> downloads = mockStatic(DownloadWorkerManager.class)) {
                     downloads
-                        .when(() -> DownloadWorkerManager.cancelVersionDownloadAndAwait(context, "bundleB002"))
+                        .when(() -> DownloadWorkerManager.cancelBundleDownloadAndAwait(context, "bundleB002", "bundleB002"))
                         .thenAnswer((inv) -> {
                             cancelling.countDown();
                             assertTrue(releaseDelete.await(5, TimeUnit.SECONDS));
@@ -5943,7 +5943,7 @@ public class CapacitorUpdaterUnitTest {
             final File bundle = new File(updater.documentsDir, "versions/bundleB002");
             try (MockedStatic<DownloadWorkerManager> downloads = mockStatic(DownloadWorkerManager.class)) {
                 downloads
-                    .when(() -> DownloadWorkerManager.cancelVersionDownloadAndAwait(context, "bundleB002"))
+                    .when(() -> DownloadWorkerManager.cancelBundleDownloadAndAwait(context, "bundleB002", "bundleB002"))
                     .thenAnswer((inv) -> {
                         assertTrue("Explicit deletion must await cancellation before removing files", bundle.exists());
                         assertEquals(
@@ -5954,7 +5954,7 @@ public class CapacitorUpdaterUnitTest {
                         return true;
                     });
                 assertTrue(updater.delete("bundleB002"));
-                downloads.verify(() -> DownloadWorkerManager.cancelVersionDownloadAndAwait(context, "bundleB002"));
+                downloads.verify(() -> DownloadWorkerManager.cancelBundleDownloadAndAwait(context, "bundleB002", "bundleB002"));
             }
             assertFalse(bundle.exists());
             assertFalse(updater.prefs.contains("bundleB002_info"));
@@ -5971,9 +5971,11 @@ public class CapacitorUpdaterUnitTest {
             doReturn(null).when(updater).getPreviewFallbackBundle();
             doReturn(null).when(updater).getNextBundle();
             try (MockedStatic<DownloadWorkerManager> downloads = mockStatic(DownloadWorkerManager.class)) {
-                downloads.when(() -> DownloadWorkerManager.cancelVersionDownloadAndAwait(context, "bundleB002")).thenReturn(false);
+                downloads
+                    .when(() -> DownloadWorkerManager.cancelBundleDownloadAndAwait(context, "bundleB002", "bundleB002"))
+                    .thenReturn(false);
                 assertFalse("Unsettled cancellation must prevent disk removal", updater.delete("bundleB002"));
-                downloads.verify(() -> DownloadWorkerManager.cancelVersionDownloadAndAwait(context, "bundleB002"));
+                downloads.verify(() -> DownloadWorkerManager.cancelBundleDownloadAndAwait(context, "bundleB002", "bundleB002"));
             }
             assertTrue(new File(updater.documentsDir, "versions/bundleB002/index.html").exists());
             assertEquals(BundleStatus.DELETING, updater.getBundleInfo("bundleB002").getStatus());
@@ -5982,9 +5984,11 @@ public class CapacitorUpdaterUnitTest {
             doReturn(null).when(restarted).getPreviewFallbackBundle();
             doReturn(null).when(restarted).getNextBundle();
             try (MockedStatic<DownloadWorkerManager> downloads = mockStatic(DownloadWorkerManager.class)) {
-                downloads.when(() -> DownloadWorkerManager.cancelVersionDownloadAndAwait(context, "bundleB002")).thenReturn(true);
+                downloads
+                    .when(() -> DownloadWorkerManager.cancelBundleDownloadAndAwait(context, "bundleB002", "bundleB002"))
+                    .thenReturn(true);
                 restarted.drainPendingDeletes();
-                downloads.verify(() -> DownloadWorkerManager.cancelVersionDownloadAndAwait(context, "bundleB002"));
+                downloads.verify(() -> DownloadWorkerManager.cancelBundleDownloadAndAwait(context, "bundleB002", "bundleB002"));
             }
             assertFalse(new File(restarted.documentsDir, "versions/bundleB002").exists());
             assertFalse(restarted.prefs.contains("bundleB002_info"));
@@ -6055,13 +6059,16 @@ public class CapacitorUpdaterUnitTest {
         final java.util.concurrent.atomic.AtomicBoolean newerDownloadActive = new java.util.concurrent.atomic.AtomicBoolean(true);
         try (MockedStatic<DownloadWorkerManager> downloads = mockStatic(DownloadWorkerManager.class)) {
             downloads
-                .when(() -> DownloadWorkerManager.cancelVersionDownloadAndAwait(context, "bundleB002"))
+                .when(() -> DownloadWorkerManager.cancelBundleDownloadAndAwait(context, "bundleB002", "bundleB002"))
                 .thenAnswer((inv) -> {
                     newerDownloadActive.set(false);
                     return true;
                 });
             restarted.drainPendingDeletes();
-            downloads.verify(() -> DownloadWorkerManager.cancelVersionDownloadAndAwait(context, "bundleB002"), times(cancel ? 1 : 0));
+            downloads.verify(
+                () -> DownloadWorkerManager.cancelBundleDownloadAndAwait(context, "bundleB002", "bundleB002"),
+                times(cancel ? 1 : 0)
+            );
         }
         assertEquals(!cancel, newerDownloadActive.get());
         assertFalse(new File(restarted.documentsDir, "versions/bundleB002").exists());
@@ -6155,7 +6162,7 @@ public class CapacitorUpdaterUnitTest {
             doReturn(null).when(updater).getNextBundle();
             try (MockedStatic<DownloadWorkerManager> downloads = mockStatic(DownloadWorkerManager.class)) {
                 downloads
-                    .when(() -> DownloadWorkerManager.cancelVersionDownloadAndAwait(context, "bundleB002"))
+                    .when(() -> DownloadWorkerManager.cancelBundleDownloadAndAwait(context, "bundleB002", "bundleB002"))
                     .thenAnswer((inv) -> {
                         if ("cancel-throw".equals(mode)) throw new IllegalStateException("Test cancellation failure");
                         if ("cancel".equals(mode)) {
@@ -6177,7 +6184,9 @@ public class CapacitorUpdaterUnitTest {
                     updater.getBundleInfo("bundleB002").getStatus()
                 );
                 assertTrue(new File(updater.documentsDir, "versions/bundleB002/index.html").exists());
-                downloads.when(() -> DownloadWorkerManager.cancelVersionDownloadAndAwait(context, "bundleB002")).thenReturn(true);
+                downloads
+                    .when(() -> DownloadWorkerManager.cancelBundleDownloadAndAwait(context, "bundleB002", "bundleB002"))
+                    .thenReturn(true);
                 doCallRealMethod().when(updater).deleteDirectory(any(File.class));
                 assertTrue(updater.delete("bundleB002", true));
                 assertFalse(new File(updater.documentsDir, "versions/bundleB002").exists());
@@ -9604,7 +9613,7 @@ public class CapacitorUpdaterUnitTest {
                 ) {
                     workerLoopers.when(Looper::getMainLooper).thenReturn(main);
                     downloads
-                        .when(() -> DownloadWorkerManager.cancelVersionDownloadAndAwait(context, deleted.getVersionName()))
+                        .when(() -> DownloadWorkerManager.cancelBundleDownloadAndAwait(context, deleted.getId(), deleted.getVersionName()))
                         .thenAnswer((inv) -> {
                             cancellations.incrementAndGet();
                             return true;

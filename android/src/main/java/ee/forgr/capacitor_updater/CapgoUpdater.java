@@ -2973,7 +2973,7 @@ public class CapgoUpdater {
                 this.defaultChannel
             );
             if (finalization.cancelled) {
-                WorkManager.getInstance(context).cancelAllWorkByTag(id);
+                DownloadWorkerManager.cancelBundleDownload(context, id, version);
             }
         } catch (final RuntimeException e) {
             DataManager.getInstance().clearManifest(context, id);
@@ -2999,6 +2999,55 @@ public class CapgoUpdater {
             if (!downloadFutures.containsKey(id)) this.markDownloadErrorUnlessDeleted(id, version);
             completeBackgroundDownload(version, downloadContext, () -> {});
             throw e;
+        }
+    }
+
+    // A cold WorkManager retry has no surviving observer. Claim only its original row and
+    // publish verified files as PENDING. A later eligible check owns any activation decision.
+    void recoverManifestDownload(
+        String id,
+        String dest,
+        String version,
+        String sessionKey,
+        Runnable transfer,
+        java.util.function.BooleanSupplier stopped
+    ) throws IOException {
+        final DownloadFinalization owner;
+        deleteLock.lock();
+        try {
+            BundleInfo row = getBundleInfo(id);
+            if (
+                !isManifestStagingFolderName(dest) ||
+                !dest.equals(prefs.getString(id + MANIFEST_DEST_SUFFIX, null)) ||
+                !id.equals(row.getId()) ||
+                !version.equals(row.getVersionName()) ||
+                row.getStatus() != BundleStatus.DOWNLOADING ||
+                id.equals(getCurrentBundleId()) ||
+                hasPendingDownloadFinalizationForBundleId(id) ||
+                stopped.getAsBoolean()
+            ) throw new IOException("Manifest attempt is no longer eligible");
+            owner = registerDownloadFinalization(id, false);
+            if (owner.cancelled) throw new IOException("Manifest attempt cancelled");
+            owner.running = Thread.currentThread();
+        } finally {
+            deleteLock.unlock();
+        }
+        try {
+            // Reconstruct from verified cache entries and private partials, never publish leftover staging files.
+            File staging = new File(documentsDir, dest);
+            if (staging.exists()) deleteManifestStagingTree(staging);
+            transfer.run();
+            if (stopped.getAsBoolean() || owner.cancelled || !finishDownload(id, dest, version, sessionKey, "", false, true, null, owner)) {
+                throw new IOException("Cannot publish recovered manifest");
+            }
+            prefs
+                .edit()
+                .remove(id + MANIFEST_DEST_SUFFIX)
+                .commit();
+            retireChargedRetryAttempt(version, id, false);
+            DataManager.getInstance().clearManifest(context(), id);
+        } finally {
+            retireDownloadFinalization(owner);
         }
     }
 
@@ -4346,9 +4395,9 @@ public class CapgoUpdater {
 
         boolean completed = false;
         try {
-            // Cancel download for this version if active
+            // Cancel only the selected bundle attempt
             if (shouldCancelDownload && this.context() != null) {
-                if (!DownloadWorkerManager.cancelVersionDownloadAndAwait(this.context(), deleted.getVersionName())) {
+                if (!DownloadWorkerManager.cancelBundleDownloadAndAwait(this.context(), id, deleted.getVersionName())) {
                     logger.error("Failed to cancel active download before delete");
                     return false;
                 }
@@ -5000,7 +5049,13 @@ public class CapgoUpdater {
             final String asyncPreviousFallbackVersion = previousFallbackVersion;
             io.execute(() -> {
                 if (this.context() != null) {
-                    if (!DownloadWorkerManager.cancelVersionDownloadAndAwait(this.context(), asyncPreviousFallbackVersion)) {
+                    if (
+                        !DownloadWorkerManager.cancelBundleDownloadAndAwait(
+                            this.context(),
+                            asyncPreviousFallbackId,
+                            asyncPreviousFallbackVersion
+                        )
+                    ) {
                         logger.error("Failed to cancel previous version download before delete");
                         return;
                     }
