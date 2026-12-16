@@ -3571,6 +3571,9 @@ public class AndroidCoreHardeningTest {
             String digest;
             if (failedCancellation) {
                 digest = manager.persistManifest(context, id, retainedId, manager.captureManifest(id), "5.0.0");
+                UUID sibling = UUID.randomUUID();
+                assertEquals(digest, manager.persistManifest(context, id, sibling, manager.captureManifest(id), "6.0.0", null));
+                manager.markSubmitted(id, sibling);
                 manager.markSubmitted(id, retainedId);
                 try (var managers = org.mockito.Mockito.mockStatic(WorkManager.class)) {
                     WorkManager wm = mock(WorkManager.class);
@@ -3597,6 +3600,7 @@ public class AndroidCoreHardeningTest {
                     callback.getValue().run();
                     assertEquals(BundleStatus.DOWNLOADING, registry.getBundleInfo(id).getStatus());
                     assertEquals(dest, registry.prefs.getString(id + CapgoUpdater.MANIFEST_DEST_SUFFIX, null));
+                    manager.rollbackEnqueue(id, sibling);
                     assertNotNull(manager.loadManifest(context, id, digest));
                     assertNull(manager.queuedManifest(id, digest, retainedId));
                 }
@@ -4423,6 +4427,15 @@ public class AndroidCoreHardeningTest {
 
     @Test
     public void shutdownAfterSucceededClaimsTerminalHandledDoesNotCancelFinalizationOrLeaveDownloading() throws Exception {
+        assertShutdownDuringPublication(false);
+    }
+
+    @Test
+    public void shutdownBeforeSuccessNotificationKeepsManifestPublisher() throws Exception {
+        assertShutdownDuringPublication(true);
+    }
+
+    private void assertShutdownDuringPublication(boolean delaySuccess) throws Exception {
         Context appContext = RuntimeEnvironment.getApplication();
         File docs = temporary.newFolder("docs-shutdown-race");
         CapgoUpdater updater = new CapgoUpdater(new Logger("test"));
@@ -4435,9 +4448,11 @@ public class AndroidCoreHardeningTest {
         String id = "shrace0001";
         updater.saveBundleInfo(id, new BundleInfo(id, "6.0.0", BundleStatus.DOWNLOADING, new Date(), ""));
         File staging = new File(docs, "capgo_manifest_shrace01");
-        assertTrue(staging.mkdirs());
-        Files.writeString(new File(staging, "index.html").toPath(), "finished-content");
-
+        updater.saveManifestStagingDest(id, staging.getName());
+        if (!delaySuccess) {
+            assertTrue(staging.mkdirs());
+            Files.writeString(new File(staging, "index.html").toPath(), "finished-content");
+        }
         List<Runnable> queuedIoTasks = new ArrayList<>();
         Field ioField = CapgoUpdater.class.getDeclaredField("io");
         ioField.setAccessible(true);
@@ -4507,6 +4522,31 @@ public class AndroidCoreHardeningTest {
 
             // SUCCEEDED observer wins terminalHandled and enqueues dispatchDownloadFinalization on io
             WorkInfo succeeded = mock(WorkInfo.class);
+            if (delaySuccess) {
+                byte[] content = "finished-content".getBytes(StandardCharsets.UTF_8);
+                DownloadService.setHttpsOnly(false);
+                DownloadService.setLogger(new Logger("test"));
+                try (
+                    TestHttpServer server = new TestHttpServer((line, headers, out) -> {
+                        out.write(
+                            ("HTTP/1.1 200 OK\r\nContent-Length: " + content.length + "\r\nConnection: close\r\n\r\n").getBytes(
+                                StandardCharsets.US_ASCII
+                            )
+                        );
+                        out.write(content);
+                    })
+                ) {
+                    DownloadService worker = queuedTransferWorker(appContext, docs, id, "6.0.0", staging.getName(), server.url(), content);
+                    UUID workerId = worker.getId();
+                    when(succeeded.getId()).thenReturn(workerId);
+                    assertTrue(worker.doWork() instanceof androidx.work.ListenableWorker.Result.Success);
+                    updater.shutdown(false);
+                    org.robolectric.shadows.ShadowLooper.runUiThreadTasksIncludingDelayedTasks();
+                    assertTrue(liveData.hasObservers());
+                } finally {
+                    DownloadService.setHttpsOnly(true);
+                }
+            }
             when(succeeded.getState()).thenReturn(WorkInfo.State.SUCCEEDED);
             when(succeeded.getProgress()).thenReturn(Data.EMPTY);
             when(succeeded.getOutputData()).thenReturn(
@@ -4519,10 +4559,12 @@ public class AndroidCoreHardeningTest {
                     .build()
             );
             liveData.setValue(Collections.singletonList(succeeded));
+            org.robolectric.shadows.ShadowLooper.runUiThreadTasksIncludingDelayedTasks();
+            assertFalse(liveData.hasObservers());
             assertEquals(1, queuedIoTasks.size());
 
             // Now teardown runs concurrently before io executes the queued finalization
-            snapshot.get(0).run();
+            if (!delaySuccess) snapshot.get(0).run();
 
             // Execute queued finalization: must still publish PENDING rather than being cancelled while leaving DOWNLOADING
             queuedIoTasks.remove(0).run();
@@ -4530,6 +4572,7 @@ public class AndroidCoreHardeningTest {
             assertTrue(new File(new File(new File(docs, "versions"), id), "index.html").isFile());
         } finally {
             updater.shutdown(false);
+            DataManager.getInstance().clearManifest(appContext, id);
         }
     }
 

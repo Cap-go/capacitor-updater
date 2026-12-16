@@ -1268,7 +1268,7 @@ public class DownloadService extends Worker {
                         }
                         // Shutdown during transfer handed publication to the recovery path.
                         if (
-                            digest != null && !isStopped() && !DataManager.getInstance().hasManifestObserver(id, getId())
+                            digest != null && !isStopped() && !DataManager.getInstance().reserveManifestPublication(id, getId())
                         ) return Result.retry();
                     } else {
                         owner.setPublicKey(publicKey);

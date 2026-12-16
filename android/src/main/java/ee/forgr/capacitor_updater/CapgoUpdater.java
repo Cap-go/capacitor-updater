@@ -2524,50 +2524,49 @@ public class CapgoUpdater {
         };
         finalization.detachObserver = removeObserver;
         teardownRef[0] = () -> {
-            final boolean abandonedInFlight = terminalHandled.compareAndSet(false, true);
-            removeObserver.run();
-            if (!abandonedInFlight) {
-                // Terminal observer already claimed ownership of finalization; let it record its result
-                // instead of cancelling finalization and leaving the bundle row stuck in DOWNLOADING.
-                return;
-            }
+            if (terminalHandled.get()) return;
+            final String dest = prefs == null ? null : prefs.getString(id + MANIFEST_DEST_SUFFIX, null);
+            final DataManager data = DataManager.getInstance();
+            final java.util.UUID request;
             deleteLock.lock();
             try {
-                finalization.cancelled = true;
-                if (finalization.running == null) {
-                    retireDownloadFinalization(finalization);
+                synchronized (data) {
+                    // Once the worker has handed off success, leave the observer in
+                    // place to consume the pending WorkManager notification exactly once.
+                    if (data.awaitsManifestPublication(id, observedVersion)) return;
+                    if (!terminalHandled.compareAndSet(false, true)) return;
+                    request = isManifestStagingFolderName(dest) ? data.detachManifestObserver(id, observedVersion) : null;
                 }
+                finalization.cancelled = true;
+                if (finalization.running == null) retireDownloadFinalization(finalization);
             } finally {
                 deleteLock.unlock();
             }
+            removeObserver.run();
             observedDownloadVersions.remove(id, observedVersion);
-            final String dest = prefs == null ? null : prefs.getString(id + MANIFEST_DEST_SUFFIX, null);
-            if (isManifestStagingFolderName(dest)) {
-                java.util.UUID request = DataManager.getInstance().detachManifestObserver(id, observedVersion);
-                if (request != null) {
-                    try {
-                        DownloadWorkerManager.cancelDetachedManifest(context, id, request, () -> {
-                            deleteLock.lock();
-                            try {
-                                if (!matchesRecoveryRow(id, dest, observedVersion) || hasPendingDownloadFinalizationForBundleId(id)) return;
-                                markDownloadErrorUnlessDeleted(id, observedVersion);
-                                prefs
-                                    .edit()
-                                    .remove(id + MANIFEST_DEST_SUFFIX)
-                                    .commit();
-                            } finally {
-                                deleteLock.unlock();
-                            }
-                            deleteManifestStagingFolder(dest);
-                            retireChargedRetryAttempt(observedVersion, id, false);
-                        });
-                    } catch (RuntimeException failure) {
-                        logger.warn("Could not cancel detached manifest. Leaving it available for recovery.");
-                    } finally {
-                        cancelled.run();
-                    }
-                    return;
+            if (request != null) {
+                try {
+                    DownloadWorkerManager.cancelDetachedManifest(context, id, request, () -> {
+                        deleteLock.lock();
+                        try {
+                            if (!matchesRecoveryRow(id, dest, observedVersion) || hasPendingDownloadFinalizationForBundleId(id)) return;
+                            markDownloadErrorUnlessDeleted(id, observedVersion);
+                            prefs
+                                .edit()
+                                .remove(id + MANIFEST_DEST_SUFFIX)
+                                .commit();
+                        } finally {
+                            deleteLock.unlock();
+                        }
+                        deleteManifestStagingFolder(dest);
+                        retireChargedRetryAttempt(observedVersion, id, false);
+                    });
+                } catch (RuntimeException failure) {
+                    logger.warn("Could not cancel detached manifest. Leaving it available for recovery.");
+                } finally {
+                    cancelled.run();
                 }
+                return;
             }
             // Cancel the in-flight WorkManager attempt and mark it recoverable/interrupted so no download
             // can finish without a finalization owner after shutdown() detaches this observer.

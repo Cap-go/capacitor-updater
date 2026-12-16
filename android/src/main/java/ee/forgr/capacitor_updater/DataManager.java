@@ -24,7 +24,7 @@ public class DataManager {
     // WorkRequest can use the live observer, even when a retry has identical bytes.
     private record QueuedManifest(String digest, byte[] bytes, File createdFile) {}
 
-    private record QueuedRequest(String version, QueuedManifest payload, boolean submitted) {}
+    private record QueuedRequest(String version, QueuedManifest payload, boolean submitted, boolean completed) {}
 
     private final Map<String, Map<UUID, QueuedRequest>> queued = new HashMap<>();
 
@@ -155,7 +155,7 @@ public class DataManager {
                         break;
                     }
                 }
-                requests.put(requestId, new QueuedRequest(version, payload, false));
+                requests.put(requestId, new QueuedRequest(version, payload, false, false));
                 if (staged != null && staged == getManifest(id)) manifestsById.put(id, new Stage(staged, requestId));
             }
             return digest;
@@ -178,6 +178,27 @@ public class DataManager {
         return payload == null || !payload.digest().equals(digest) ? null : parseManifest(payload.bytes());
     }
 
+    // A worker returning success still needs its observer until WorkManager delivers
+    // the terminal state. Shutdown takes this same monitor before detaching.
+    synchronized boolean reserveManifestPublication(String id, UUID requestId) {
+        var requests = queued.get(id);
+        var request = requests == null ? null : requests.get(requestId);
+        if (request == null) return false;
+        requests.put(requestId, new QueuedRequest(request.version(), request.payload(), request.submitted(), true));
+        return true;
+    }
+
+    synchronized boolean awaitsManifestPublication(String id, String version) {
+        var requests = queued.get(id);
+        return (
+            requests != null &&
+            requests
+                .values()
+                .stream()
+                .anyMatch((request) -> request.completed() && version.equals(request.version()))
+        );
+    }
+
     // Drop only the live observer binding. Keep the durable payload for recovery.
     synchronized UUID detachManifestObserver(String id, String version) {
         Map<UUID, QueuedRequest> requests = queued.get(id);
@@ -187,8 +208,18 @@ public class DataManager {
             var entry = entries.next();
             if (!entry.getValue().submitted() || !version.equals(entry.getValue().version())) continue;
             UUID uuid = entry.getKey();
+            QueuedManifest shared = entry.getValue().payload();
             entries.remove();
-            if (requests.isEmpty()) queued.remove(id);
+            if (requests.isEmpty()) {
+                queued.remove(id);
+            } else if (shared.createdFile() != null) {
+                // A detached worker is now a disk-only owner, just like work from a
+                // previous process. Siblings may no longer unlink its file on rollback.
+                QueuedManifest durable = new QueuedManifest(shared.digest(), shared.bytes(), null);
+                requests.replaceAll((key, other) ->
+                    other.payload() == shared ? new QueuedRequest(other.version(), durable, other.submitted(), other.completed()) : other
+                );
+            }
             Stage stage = manifestsById.get(id);
             if (stage != null && uuid.equals(stage.owner())) manifestsById.remove(id);
             return uuid;
@@ -223,7 +254,9 @@ public class DataManager {
     synchronized void markSubmitted(String id, UUID requestId) {
         Map<UUID, QueuedRequest> requests = queued.get(id);
         if (requests != null) {
-            requests.computeIfPresent(requestId, (key, request) -> new QueuedRequest(request.version(), request.payload(), true));
+            requests.computeIfPresent(requestId, (key, request) ->
+                new QueuedRequest(request.version(), request.payload(), true, request.completed())
+            );
         }
     }
 
