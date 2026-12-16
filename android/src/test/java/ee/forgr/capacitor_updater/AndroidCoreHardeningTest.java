@@ -2008,6 +2008,63 @@ public class AndroidCoreHardeningTest {
     }
 
     @Test
+    public void failedRecoverySettlesItsOwnRowAfterLaunchSkipsActiveTransfer() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        CapgoUpdater owner = new CapgoUpdater(new Logger("test"));
+        owner.appContext = context;
+        owner.documentsDir = context.getFilesDir();
+        owner.CAP_SERVER_PATH = com.getcapacitor.plugin.WebView.CAP_SERVER_PATH;
+        owner.prefs = context.getSharedPreferences(com.getcapacitor.plugin.WebView.WEBVIEW_PREFS_NAME, Context.MODE_PRIVATE);
+        String id = "recover001";
+        String dest = "capgo_manifest_recover001";
+        String version = "1.0.0";
+        assertTrue(owner.saveBundleInfo(id, new BundleInfo(id, version, BundleStatus.DOWNLOADING, new java.util.Date(), "")));
+        owner.saveManifestStagingDest(id, dest);
+        assertThrows(IllegalStateException.class, () ->
+            owner.recoverManifestDownload(
+                id,
+                dest,
+                version,
+                "",
+                () -> {
+                    owner.reconcileInterruptedDownloadsOnLaunch();
+                    assertEquals(BundleStatus.DOWNLOADING, owner.getBundleInfo(id).getStatus());
+                    throw new IllegalStateException("interrupted transfer");
+                },
+                () -> false
+            )
+        );
+        DataManager data = DataManager.getInstance();
+        data.setManifest(id, new JSONArray());
+        String digest = data.persistManifest(context, id);
+        data.clearAllManifests();
+        WorkerParameters params = mock(WorkerParameters.class);
+        when(params.getId()).thenReturn(UUID.randomUUID());
+        when(params.getInputData()).thenReturn(
+            new Data.Builder()
+                .putString(DownloadService.ID, id)
+                .putString(DownloadService.DOCDIR, context.getFilesDir().getAbsolutePath())
+                .putString(DownloadService.FILEDEST, dest)
+                .putString(DownloadService.VERSION, version)
+                .putLong(DownloadService.NATIVE_UPDATE_TIME, HeadlessUpdateWorker.getPackageInfo(context).lastUpdateTime)
+                .putString(DataManager.MANIFEST_DIGEST, digest)
+                .putBoolean(DownloadService.IS_MANIFEST, true)
+                .build()
+        );
+        assertTrue(new DownloadService(context, params).doWork() instanceof androidx.work.ListenableWorker.Result.Failure);
+        assertEquals(BundleStatus.ERROR, owner.getBundleInfo(id).getStatus());
+        assertTrue(owner.isInterruptedDownloadBundle(id));
+        assertNull(data.loadManifest(context, id, digest));
+        assertFalse(owner.prefs.contains(id + CapgoUpdater.MANIFEST_DEST_SUFFIX));
+        for (BundleStatus status : List.of(BundleStatus.DELETING, BundleStatus.DELETED, BundleStatus.PENDING)) {
+            assertTrue(owner.saveBundleInfo(id, new BundleInfo(id, version, status, new java.util.Date(), "")));
+            owner.saveManifestStagingDest(id, dest);
+            owner.failRecoveredManifest(id, dest, version, false, false);
+            assertEquals(status, owner.getBundleInfo(id).getStatus());
+        }
+    }
+
+    @Test
     public void recoveredPolicyRefusalOnlyRefundsTheFirstAttempt() throws Exception {
         for (boolean preview : new boolean[] { false, true }) {
             CapgoUpdater registry = new CapgoUpdater(new Logger("test"));

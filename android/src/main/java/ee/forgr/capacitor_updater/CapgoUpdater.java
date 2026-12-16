@@ -3002,6 +3002,36 @@ public class CapgoUpdater {
         }
     }
 
+    // Called with deleteLock held. A late worker must not settle a new, deleted or published attempt.
+    private boolean matchesRecoverableManifest(String id, String dest, String version) {
+        if (id == null || version == null || !isManifestStagingFolderName(dest)) return false;
+        BundleInfo row = getBundleInfo(id);
+        return (
+            dest.equals(prefs.getString(id + MANIFEST_DEST_SUFFIX, null)) &&
+            id.equals(row.getId()) &&
+            version.equals(row.getVersionName()) &&
+            row.getStatus() == BundleStatus.DOWNLOADING &&
+            !id.equals(getCurrentBundleId()) &&
+            !hasPendingDownloadFinalizationForBundleId(id)
+        );
+    }
+
+    void failRecoveredManifest(String id, String dest, String version, boolean refund, boolean incompleteDrain) {
+        retireChargedRetryAttempt(version, id, refund);
+        deleteLock.lock();
+        try {
+            if (!matchesRecoverableManifest(id, dest, version)) return;
+            markDownloadErrorUnlessDeleted(id, version);
+            if (!incompleteDrain) prefs
+                .edit()
+                .remove(id + MANIFEST_DEST_SUFFIX)
+                .commit();
+            DataManager.getInstance().clearManifest(context(), id);
+        } finally {
+            deleteLock.unlock();
+        }
+    }
+
     // A cold WorkManager retry has no surviving observer. Claim only its original row and
     // publish verified files as PENDING. A later eligible check owns any activation decision.
     void recoverManifestDownload(
@@ -3015,17 +3045,9 @@ public class CapgoUpdater {
         final DownloadFinalization owner;
         deleteLock.lock();
         try {
-            BundleInfo row = getBundleInfo(id);
-            if (
-                !isManifestStagingFolderName(dest) ||
-                !dest.equals(prefs.getString(id + MANIFEST_DEST_SUFFIX, null)) ||
-                !id.equals(row.getId()) ||
-                !version.equals(row.getVersionName()) ||
-                row.getStatus() != BundleStatus.DOWNLOADING ||
-                id.equals(getCurrentBundleId()) ||
-                hasPendingDownloadFinalizationForBundleId(id) ||
-                stopped.getAsBoolean()
-            ) throw new IOException("Manifest attempt is no longer eligible");
+            if (stopped.getAsBoolean() || !matchesRecoverableManifest(id, dest, version)) {
+                throw new IOException("Manifest attempt is no longer eligible");
+            }
             owner = registerDownloadFinalization(id, false);
             if (owner.cancelled) throw new IOException("Manifest attempt cancelled");
             owner.running = Thread.currentThread();

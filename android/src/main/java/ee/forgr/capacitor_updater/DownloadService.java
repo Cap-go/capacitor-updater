@@ -1246,7 +1246,7 @@ public class DownloadService extends Worker {
                     if (logger != null) {
                         logger.error("Manifest is null");
                     }
-                    if (owner != null) owner.retireChargedRetryAttempt(version, id, false);
+                    if (owner != null && !isStopped()) owner.failRecoveredManifest(id, dest, version, false, false);
                     deleteManifestStagingAfterUnregister = true;
                     return createFailureResult("Manifest is null", version, dest, true);
                 }
@@ -1257,7 +1257,7 @@ public class DownloadService extends Worker {
             }
         } catch (DownloadRetryException e) {
             if (!shouldRetryWorkAttempt(getRunAttemptCount())) {
-                if (owner != null) owner.retireChargedRetryAttempt(version, id, false);
+                if (owner != null && !isStopped()) owner.failRecoveredManifest(id, dest, version, false, false);
                 if (logger != null) {
                     logger.error("Download exceeded max WorkManager retries (" + MAX_ZIP_WORK_RETRIES + "): " + e.getMessage());
                 }
@@ -1292,7 +1292,7 @@ public class DownloadService extends Worker {
             // Only the first run of this work request is a confirmed pre-request refusal: a WorkManager retry run
             // follows a run that already passed this check and sent the ZIP request, so its charge is kept.
             final boolean preRequestRefusal = e instanceof PreRequestRefusalException && getRunAttemptCount() == 0;
-            if (owner != null && !isStopped()) owner.retireChargedRetryAttempt(version, id, preRequestRefusal);
+            if (owner != null && !isStopped()) owner.failRecoveredManifest(id, dest, version, preRequestRefusal, incompleteDrain);
             return createFailureResult(e.getMessage(), version, dest, isManifest, preRequestRefusal, incompleteDrain);
         } finally {
             if (registeredManifestRun) {
