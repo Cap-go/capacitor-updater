@@ -34,6 +34,8 @@ EDGE_CASE_RETRIES="${CAPGO_MAESTRO_EDGE_CASE_RETRIES:-2}"
 source "$ROOT_DIR/scripts/maestro/edge-cases.sh"
 # shellcheck source=scripts/maestro/maestro-cli-pass.sh
 source "$ROOT_DIR/scripts/maestro/maestro-cli-pass.sh"
+# shellcheck source=scripts/maestro/ios-example-container.sh
+source "$ROOT_DIR/scripts/maestro/ios-example-container.sh"
 SCENARIO_SEQUENCE+=("${EDGE_CASE_IDS[@]}")
 APP_MARKETING_VERSION=""
 readonly ASSERT_AUTO_UPDATE_ENABLED='Auto update enabled: true'
@@ -419,9 +421,10 @@ read_app_marketing_version() {
     fi
   fi
 
+  set_ios_example_container "$EXAMPLE_DIR"
   APP_MARKETING_VERSION="$(
     xcodebuild \
-      -project "$EXAMPLE_DIR/ios/App/App.xcodeproj" \
+      "${IOS_EXAMPLE_CONTAINER[@]}" \
       -scheme App \
       -configuration Debug \
       -showBuildSettings 2>/dev/null |
@@ -667,8 +670,9 @@ build_and_install_scenario() {
     bun "$ROOT_DIR/scripts/maestro/prepare-ios-scenario.mjs" "$scenario_id"
     clear_swiftpm_capacitor_artifact_cache
 
+    set_ios_example_container "$EXAMPLE_DIR"
     xcodebuild \
-      -project "$EXAMPLE_DIR/ios/App/App.xcodeproj" \
+      "${IOS_EXAMPLE_CONTAINER[@]}" \
       -scheme App \
       -configuration Debug \
       -destination "id=$SIMULATOR_ID" \
