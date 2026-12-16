@@ -158,7 +158,7 @@ run_edge_case_once edge-direct-network-drop
         events = [line for line in result.stdout.splitlines() if line in ('reset', 'recovery')]
         self.assertEqual(events, ['recovery', 'reset', 'recovery'])
 
-    def test_edge_bootstrap_defers_driver_until_recovery(self):
+    def test_single_flow_bootstrap_defers_driver_until_test(self):
         self.run_bootstrap(prewarm=False)
 
     def test_bootstrap_prewarms_only_the_selected_simulator(self):

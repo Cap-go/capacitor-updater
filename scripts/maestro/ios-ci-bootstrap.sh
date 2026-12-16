@@ -104,10 +104,10 @@ run_bootstrap() {
   done
   stage_done
 
-  # Edge jobs first exercise a real app fault via simctl. Starting Maestro before that
-  # blocks the fault setup for minutes and adds a second CLI invocation to a single flow.
+  # Live-update and edge jobs each run a single flow. A separate driver prewarm can
+  # block that flow for minutes and leave a stale XCTest session if startup fails.
   if [[ "${CAPGO_MAESTRO_IOS_PREWARM_DRIVER:-1}" == "0" ]]; then
-    echo "[bootstrap] deferring Maestro startup to the recovery flow"
+    echo "[bootstrap] deferring Maestro startup to the test flow"
     echo ok > "$STATUS_FILE.tmp"
     mv "$STATUS_FILE.tmp" "$STATUS_FILE"
     return 0
