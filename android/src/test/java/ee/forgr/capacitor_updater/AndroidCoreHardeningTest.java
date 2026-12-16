@@ -2856,12 +2856,14 @@ public class AndroidCoreHardeningTest {
             })
             .build();
         DownloadService.sharedClient = coldClient;
+        AtomicReference<String> receivedUserAgent = new AtomicReference<>();
         AtomicReference<String> requestedRange = new AtomicReference<>();
         DataManager manager = DataManager.getInstance();
         try (
             org.mockito.MockedStatic<com.getcapacitor.CapConfig> configs = org.mockito.Mockito.mockStatic(com.getcapacitor.CapConfig.class);
             TestHttpServer server = new TestHttpServer((line, headers, out) -> {
                 requestedRange.set(headers.get("range"));
+                receivedUserAgent.set(headers.get("user-agent"));
                 String hdr =
                     "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 5-" +
                     (content.length - 1) +
@@ -2955,6 +2957,9 @@ public class AndroidCoreHardeningTest {
             when(params.getProgressUpdater()).thenReturn(mock(androidx.work.ProgressUpdater.class));
             when(params.getInputData()).thenReturn(
                 new Data.Builder()
+                    .putString(DownloadService.APP_ID, "app.queued")
+                    .putString(DownloadService.pluginVersion, "8.1.2")
+                    .putString(DownloadService.VERSION_OS, "15")
                     .putBoolean(DownloadService.QUEUED_HTTPS_ONLY, false)
                     .putBoolean(DownloadService.HTTP3, true)
                     .putString(DownloadService.ID, id)
@@ -2971,6 +2976,7 @@ public class AndroidCoreHardeningTest {
             );
             androidx.work.ListenableWorker.Result result = new DownloadService(context, params).doWork();
             assertEquals("bytes=5-", requestedRange.get());
+            assertEquals("CapacitorUpdater/8.1.2 (app.queued) android/15", receivedUserAgent.get());
             assertEquals(List.of(60_000, 60_000, 60_000), getTimeouts.get());
             assertSame(coldClient, DownloadService.sharedClient);
             assertEquals(20_000, DownloadService.sharedClient.readTimeoutMillis());

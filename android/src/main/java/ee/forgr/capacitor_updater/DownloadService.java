@@ -304,11 +304,13 @@ public class DownloadService extends Worker {
         final boolean allowDowngrade;
         final boolean http3;
         final int timeoutSeconds;
+        final String userAgent;
 
         ManifestTransport(Data inputs, PluginConfig config) {
             httpsOnly = inputs.getBoolean(QUEUED_HTTPS_ONLY, true) || config.getBoolean("httpsOnly", true);
             allowDowngrade = inputs.getBoolean(QUEUED_ALLOW_DOWNGRADE, false) && config.getBoolean("allowHttpsToHttpRedirect", false);
             http3 = inputs.getBoolean(HTTP3, true) && config.getBoolean("http3", true);
+            userAgent = buildUserAgent(inputs.getString(APP_ID), inputs.getString(pluginVersion), inputs.getString(VERSION_OS));
             int seconds = config.getInt("responseTimeout", 20);
             timeoutSeconds = seconds > 0 ? Math.min(seconds, 600) : 20;
         }
@@ -344,10 +346,10 @@ public class DownloadService extends Worker {
                 Request originalRequest = chain.request();
                 // Reject plain http before OkHttp opens a connection (the network interceptor below covers redirect hops).
                 assertHttpsAllowed(originalRequest);
-                String userAgent = buildUserAgent(currentAppId, currentPluginVersion, currentVersionOs);
+                ManifestTransport policy = originalRequest.tag(ManifestTransport.class);
+                String userAgent = policy == null ? buildUserAgent(currentAppId, currentPluginVersion, currentVersionOs) : policy.userAgent;
                 Request requestWithUserAgent = originalRequest.newBuilder().header("User-Agent", userAgent).build();
                 // Apply the cold worker's configuration before HTTP/3 or OkHttp opens a connection.
-                ManifestTransport policy = originalRequest.tag(ManifestTransport.class);
                 if (policy != null) {
                     chain = chain
                         .withConnectTimeout(policy.timeoutSeconds, TimeUnit.SECONDS)
