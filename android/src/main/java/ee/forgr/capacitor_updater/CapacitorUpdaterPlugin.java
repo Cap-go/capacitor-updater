@@ -1910,13 +1910,17 @@ public class CapacitorUpdaterPlugin extends Plugin {
         synchronized (this.previewSelectionLock) {
             if (
                 this.previewSelections.get() != previewSelectionsAtStart ||
-                this.previewSessionGeneration.get() != previewSessionGenerationAtStart ||
-                (this.lastFinalizedPreviewSelectionToken == previewSelectionsAtStart &&
-                    this.lastFinalizedPreviewSessionGeneration == previewSessionGenerationAtStart)
+                this.previewSessionGeneration.get() != previewSessionGenerationAtStart
             ) {
-                // A preview or new session was activated after this exit began, or another overlapping exit
-                // already finalized this preview session: this exit finalizes nothing.
+                // A preview or new session was activated after this exit began: this exit finalizes nothing.
                 return false;
+            }
+            if (
+                this.lastFinalizedPreviewSelectionToken == previewSelectionsAtStart &&
+                this.lastFinalizedPreviewSessionGeneration == previewSessionGenerationAtStart
+            ) {
+                // The session ended when this exit's finalize callback already ran (for example on stage commit).
+                return true;
             }
             this.adoptNewerLoadOfTheSameBundle(stagedPath, previewSelectionsAtStart);
             if (this.lastReloadWasSuperseded()) {

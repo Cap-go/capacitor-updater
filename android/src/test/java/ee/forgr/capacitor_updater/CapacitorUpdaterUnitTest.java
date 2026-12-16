@@ -1524,6 +1524,15 @@ public class CapacitorUpdaterUnitTest {
         ((java.util.concurrent.atomic.AtomicLong) getPrivateField(plugin, "newestNavigatedReload")).set(reloadNumber);
     }
 
+    private static void setLastReloadSupersededOnThisThread(
+        final CapacitorUpdaterPlugin plugin,
+        final boolean superseded
+    ) throws Exception {
+        @SuppressWarnings("unchecked")
+        final ThreadLocal<Boolean> reloadSuperseded = (ThreadLocal<Boolean>) getPrivateField(plugin, "lastReloadSuperseded");
+        reloadSuperseded.set(superseded);
+    }
+
     /** Takes the next reload number, as a new reload does. */
     private static long nextReloadNumber(final CapacitorUpdaterPlugin plugin) throws Exception {
         return ((java.util.concurrent.atomic.AtomicLong) getPrivateField(plugin, "reloadSequence")).incrementAndGet();
@@ -4787,9 +4796,7 @@ public class CapacitorUpdaterUnitTest {
 
             setPrivateField(plugin, "liveReadyPage", readyPage.newInstance("versions/preview-id", 1, true));
             setNewestNavigatedReload(plugin, 2L);
-            @SuppressWarnings("unchecked")
-            final ThreadLocal<Boolean> reloadSuperseded = (ThreadLocal<Boolean>) getPrivateField(plugin, "lastReloadSuperseded");
-            reloadSuperseded.set(true);
+            setLastReloadSupersededOnThisThread(plugin, true);
 
             final java.util.concurrent.atomic.AtomicLong selections = (java.util.concurrent.atomic.AtomicLong) getPrivateField(
                 plugin,
@@ -7633,31 +7640,33 @@ public class CapacitorUpdaterUnitTest {
             worker.setDaemon(true);
             @SuppressWarnings("unchecked")
             final PageTransitionEventGate<Object> gate = (PageTransitionEventGate<Object>) getPrivateField(plugin, "pageTransitionEvents");
-            final Thread pluginThread = new Thread(() -> {
-                try {
-                    pluginQueue.take().run();
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                }
-            });
-            pluginThread.setDaemon(true);
+            final java.util.concurrent.atomic.AtomicReference<Thread> pluginBarrierThread =
+                new java.util.concurrent.atomic.AtomicReference<>();
             worker.start();
             final long barrierQueuedDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
             while (pluginQueue.isEmpty() && System.nanoTime() < barrierQueuedDeadline) {
                 Thread.onSpinWait();
             }
             assertFalse("the reload queued its plugin thread barrier", pluginQueue.isEmpty());
-            pluginThread.start();
-            try {
-                assertNull("the reload must not navigate before the barrier is active", mainQueue.poll(100, TimeUnit.MILLISECONDS));
-                final Runnable dispatch = mainQueue.poll(5, TimeUnit.SECONDS);
-                assertNotNull("the barrier posted the dispatch", dispatch);
-                // This thread stands in for the main thread.
+            final Runnable barrier = pluginQueue.poll(5, TimeUnit.SECONDS);
+            assertNotNull(barrier);
+            assertNull("the reload must not navigate before the barrier is active", mainQueue.poll(100, TimeUnit.MILLISECONDS));
+            pluginBarrierThread.set(new Thread(barrier));
+            pluginBarrierThread.get().setDaemon(true);
+            pluginBarrierThread.get().start();
+            final Runnable dispatch = mainQueue.poll(5, TimeUnit.SECONDS);
+            assertNotNull("the barrier posted the dispatch", dispatch);
+            final Thread mainDispatchThread = new Thread(() -> {
                 loopers.when(Looper::myLooper).thenReturn(main);
                 dispatch.run();
+            });
+            mainDispatchThread.setDaemon(true);
+            mainDispatchThread.start();
+            try {
+                mainDispatchThread.join(5_000);
                 assertTrue(gate.pageStarted());
                 worker.join(5_000);
-                pluginThread.join(5_000);
+                pluginBarrierThread.get().join(5_000);
                 assertFalse(worker.isAlive());
                 assertEquals(Boolean.TRUE, reloaded.get());
                 verify(webView).loadUrl(anyString());
@@ -7668,8 +7677,13 @@ public class CapacitorUpdaterUnitTest {
                 gate.pageStarted();
                 worker.interrupt();
                 worker.join(2000);
-                pluginThread.interrupt();
-                pluginThread.join(2000);
+                mainDispatchThread.interrupt();
+                mainDispatchThread.join(2000);
+                final Thread pluginBarrier = pluginBarrierThread.get();
+                if (pluginBarrier != null) {
+                    pluginBarrier.interrupt();
+                    pluginBarrier.join(2000);
+                }
             }
         }
     }
