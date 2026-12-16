@@ -1926,6 +1926,7 @@ public class AndroidCoreHardeningTest {
             configs.when(() -> com.getcapacitor.CapConfig.loadDefault(context)).thenReturn(cap);
             PluginConfig config = mock(PluginConfig.class);
             when(cap.getPluginConfiguration("CapacitorUpdater")).thenReturn(config);
+            when(config.getBoolean("httpsOnly", true)).thenReturn(true);
             when(config.getBoolean("builtinMinimum", true)).thenReturn(true);
             when(
                 config.getString(org.mockito.ArgumentMatchers.eq("version"), org.mockito.ArgumentMatchers.nullable(String.class))
@@ -1968,7 +1969,7 @@ public class AndroidCoreHardeningTest {
 
     @Test
     public void restartedWorkerRestoresManifestAndResumesPrivateTransfer() throws Exception {
-        DownloadService.setHttpsOnly(false);
+        DownloadService.setHttpsOnly(true);
         DownloadService.setLogger(new Logger("test"));
         Context context = RuntimeEnvironment.getApplication();
         File docs = temporary.newFolder("restart");
@@ -1979,6 +1980,7 @@ public class AndroidCoreHardeningTest {
         AtomicReference<String> requestedRange = new AtomicReference<>();
         DataManager manager = DataManager.getInstance();
         try (
+            org.mockito.MockedStatic<com.getcapacitor.CapConfig> configs = org.mockito.Mockito.mockStatic(com.getcapacitor.CapConfig.class);
             TestHttpServer server = new TestHttpServer((line, headers, out) -> {
                 requestedRange.set(headers.get("range"));
                 String hdr =
@@ -1993,6 +1995,15 @@ public class AndroidCoreHardeningTest {
                 out.write(content, 5, content.length - 5);
             })
         ) {
+            com.getcapacitor.CapConfig cap = mock(com.getcapacitor.CapConfig.class);
+            configs.when(() -> com.getcapacitor.CapConfig.loadDefault(context)).thenReturn(cap);
+            PluginConfig config = mock(PluginConfig.class);
+            when(cap.getPluginConfiguration("CapacitorUpdater")).thenReturn(config);
+            when(config.getBoolean("httpsOnly", true)).thenReturn(false);
+            when(config.getBoolean("builtinMinimum", true)).thenReturn(true);
+            when(
+                config.getString(org.mockito.ArgumentMatchers.eq("version"), org.mockito.ArgumentMatchers.nullable(String.class))
+            ).thenReturn("4.0.0");
             JSONArray manifest = new JSONArray(
                 "[{\"file_name\":\"index.html\",\"file_hash\":\"" + hash + "\",\"download_url\":\"" + server.url() + "\"}]"
             );

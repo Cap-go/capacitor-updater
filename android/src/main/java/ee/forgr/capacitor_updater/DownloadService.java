@@ -1097,9 +1097,11 @@ public class DownloadService extends Worker {
     }
 
     // A persisted manifest may outlive the native build that admitted it.
-    private void checkCurrentManifestFloor(String version) throws android.content.pm.PackageManager.NameNotFoundException {
+    private void restoreManifestPolicy(String version) throws android.content.pm.PackageManager.NameNotFoundException {
         Context context = getApplicationContext();
         PluginConfig config = CapConfig.loadDefault(context).getPluginConfiguration("CapacitorUpdater");
+        setAllowHttpsToHttpRedirect(config.getBoolean("allowHttpsToHttpRedirect", false));
+        setHttpsOnly(config.getBoolean("httpsOnly", true));
         if (!config.getBoolean("builtinMinimum", true)) return;
         String floor = config.getString("version", HeadlessUpdateWorker.getPackageInfo(context).versionName);
         int comparison = CapgoUpdater.compareCoreVersionStrings(version, floor);
@@ -1150,10 +1152,13 @@ public class DownloadService extends Worker {
 
             if (isManifest) {
                 String digest = getInputData().getString(DataManager.MANIFEST_DIGEST);
-                if (digest != null) checkCurrentManifestFloor(version);
+                JSONArray manifest = DataManager.getInstance().getManifest(id);
+                if (manifest == null && digest != null) {
+                    restoreManifestPolicy(version);
+                    manifest = DataManager.getInstance().loadManifest(getApplicationContext(), id, digest);
+                }
                 // Keep the manifest in DataManager until CapgoUpdater observes terminal completion or cancels it,
                 // so a stop/retry after the final stop check never loses the manifest before WorkManager accepts it.
-                JSONArray manifest = DataManager.getInstance().loadManifest(getApplicationContext(), id, digest);
                 if (manifest != null) {
                     handleManifestDownload(id, documentsDir, dest, version, sessionKey, publicKey, manifest);
                     return createSuccessResult(dest, version, sessionKey, checksum, true);
