@@ -793,9 +793,11 @@ final class NetworkTransportTests: XCTestCase {
         // A refused connection can time out in CFNetwork before it delivers the socket error.
         // Drop an accepted request before sending any headers to exercise a real non-timeout failure.
         server.respond { _ in .init(status: 200, body: Data(), dropConnection: true) }
-        let result = makeUpdater().performRequest(request("dropped"), label: "test")
+        let droppedRequest = request("dropped")
+        let expectedPath = try XCTUnwrap(droppedRequest.url).path
+        let result = makeUpdater().performRequest(droppedRequest, label: "test")
 
-        XCTAssertEqual(server.requests.first?.path, "/dropped")
+        XCTAssertEqual(server.requests.first?.path, expectedPath)
         XCTAssertFalse(result.timedOut)
         XCTAssertNil(result.response)
         let description = try XCTUnwrap(result.error?.localizedDescription)
