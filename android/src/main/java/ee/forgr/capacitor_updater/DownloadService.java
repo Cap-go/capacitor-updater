@@ -2570,9 +2570,6 @@ public class DownloadService extends Worker {
                     } catch (Exception e) {
                         String msg = e.getMessage();
                         keepPartial = msg == null || !msg.contains("exceeds maximum uncompressed size");
-                        if (fresh != null && keepPartial) {
-                            keepPartial = fresh.renameTo(partial);
-                        }
                         throw e;
                     }
                 }
@@ -2675,7 +2672,7 @@ public class DownloadService extends Worker {
         } catch (Exception e) {
             throw new IOException("Error in downloadAndVerify: " + e.getMessage(), e);
         } finally {
-            if (fresh != null && fresh.exists() && !fresh.delete()) fresh.deleteOnExit();
+            finishPlainTransfer(fresh, partial, keepPartial);
             if (workFile != null && workFile.exists() && !workFile.delete()) {
                 if (logger != null) logger.debug("Failed to delete decrypt work file");
             }
@@ -2687,6 +2684,17 @@ public class DownloadService extends Worker {
 
     static String safePartialToken(String fileName) {
         return CryptoCipher.shortPathKey(fileName);
+    }
+
+    // Cancellation can also arrive after the body closes, while waiting for a decode permit.
+    private void finishPlainTransfer(File fresh, File partial, boolean keepPartial) {
+        if (fresh == null || !fresh.exists()) return;
+        if (keepPartial) {
+            // A failed rename leaves the private cache file available for startup recovery.
+            if (!fresh.renameTo(partial) && logger != null) logger.debug("Deferring manifest partial recovery");
+        } else if (!fresh.delete()) {
+            fresh.deleteOnExit();
+        }
     }
 
     static File newPlainTransfer(File partial) throws IOException {
