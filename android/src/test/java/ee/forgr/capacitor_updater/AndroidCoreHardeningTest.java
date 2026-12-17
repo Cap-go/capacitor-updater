@@ -3335,6 +3335,50 @@ public class AndroidCoreHardeningTest {
     }
 
     @Test
+    public void autoResetAndBuiltinSelectionSurviveFailedGenerationCommit() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        CapgoUpdater owner = new CapgoUpdater(new Logger("test"));
+        owner.appContext = context;
+        owner.documentsDir = temporary.newFolder();
+        owner.CAP_SERVER_PATH = "serverBasePath";
+        SharedPreferences stored = context.getSharedPreferences("failed-generation", Context.MODE_PRIVATE);
+        stored.edit().clear().putString(owner.CAP_SERVER_PATH, new File(owner.documentsDir, "versions/missing001").getPath()).commit();
+        owner.prefs = mock(SharedPreferences.class, org.mockito.AdditionalAnswers.delegatesTo(stored));
+        AtomicInteger failures = new AtomicInteger();
+        org.mockito.Mockito.doAnswer((invocation) -> {
+            SharedPreferences.Editor editor = mock(
+                SharedPreferences.Editor.class,
+                org.mockito.AdditionalAnswers.delegatesTo(stored.edit())
+            );
+            org.mockito.Mockito.doAnswer((write) -> {
+                org.mockito.Mockito.doAnswer((commit) -> {
+                    failures.incrementAndGet();
+                    return false;
+                })
+                    .when(editor)
+                    .commit();
+                return editor;
+            })
+                .when(editor)
+                .putLong(CapgoUpdater.RESET_GENERATION, 1L);
+            return editor;
+        })
+            .when(owner.prefs)
+            .edit();
+        try (var downloads = org.mockito.Mockito.mockStatic(DownloadWorkerManager.class)) {
+            owner.autoReset("8", false);
+            assertEquals(1, failures.get());
+            assertTrue(owner.getCurrentBundle().isBuiltin());
+            assertTrue(owner.set(BundleInfo.ID_BUILTIN));
+            assertEquals(2, failures.get());
+            downloads.verify(() -> DownloadWorkerManager.cancelAllDownloads(context), times(2));
+        } finally {
+            owner.shutdown(false);
+            stored.edit().clear().commit();
+        }
+    }
+
+    @Test
     public void resetReportsUnconfirmedRevocationAndStillRequestsCancellation() throws Exception {
         CapgoUpdater owner = new CapgoUpdater(new Logger("test"));
         owner.appContext = RuntimeEnvironment.getApplication();
@@ -4327,6 +4371,19 @@ public class AndroidCoreHardeningTest {
         String url,
         byte[] content
     ) throws Exception {
+        return queuedTransferWorker(context, docs, id, version, dest, url, content, false);
+    }
+
+    private DownloadService queuedTransferWorker(
+        Context context,
+        File docs,
+        String id,
+        String version,
+        String dest,
+        String url,
+        byte[] content,
+        boolean liveOnly
+    ) throws Exception {
         UUID request = UUID.randomUUID();
         String hash = CryptoCipher.calcChecksum(new ByteArrayInputStream(content));
         JSONArray manifest = new JSONArray().put(
@@ -4334,13 +4391,20 @@ public class AndroidCoreHardeningTest {
         );
         DataManager data = DataManager.getInstance();
         data.setManifest(id, manifest);
-        String digest = data.persistManifest(context, id, request, data.captureManifest(id), version);
+        Data.Builder inputs = new Data.Builder();
+        Context storage = context;
+        if (liveOnly) {
+            storage = mock(Context.class);
+            when(storage.getNoBackupFilesDir()).thenReturn(temporary.newFile());
+        }
+        String digest = data.prepareManifest(storage, id, request, data.captureManifest(id), version, manifest, inputs);
+        assertEquals(liveOnly, inputs.build().getBoolean(DataManager.LIVE_ONLY, false));
         data.markSubmitted(id, request);
         WorkerParameters params = mock(WorkerParameters.class);
         when(params.getId()).thenReturn(request);
         when(params.getProgressUpdater()).thenReturn(mock(androidx.work.ProgressUpdater.class));
         when(params.getInputData()).thenReturn(
-            new Data.Builder()
+            inputs
                 .putString(DownloadService.ID, id)
                 .putString(DownloadService.DOCDIR, docs.getAbsolutePath())
                 .putString(DownloadService.FILEDEST, dest)
@@ -5048,15 +5112,20 @@ public class AndroidCoreHardeningTest {
 
     @Test
     public void shutdownAfterSucceededClaimsTerminalHandledDoesNotCancelFinalizationOrLeaveDownloading() throws Exception {
-        assertShutdownDuringPublication(false);
+        assertShutdownDuringPublication(false, false);
     }
 
     @Test
     public void shutdownBeforeSuccessNotificationKeepsManifestPublisher() throws Exception {
-        assertShutdownDuringPublication(true);
+        assertShutdownDuringPublication(true, false);
     }
 
-    private void assertShutdownDuringPublication(boolean delaySuccess) throws Exception {
+    @Test
+    public void liveOnlyWorkerPublishesAfterShutdownCancellationRejected() throws Exception {
+        assertShutdownDuringPublication(true, true);
+    }
+
+    private void assertShutdownDuringPublication(boolean delaySuccess, boolean liveOnly) throws Exception {
         Context appContext = RuntimeEnvironment.getApplication();
         File docs = temporary.newFolder("docs-shutdown-race");
         CapgoUpdater updater = new CapgoUpdater(new Logger("test"));
@@ -5068,7 +5137,7 @@ public class AndroidCoreHardeningTest {
 
         String id = "shrace0001";
         updater.saveBundleInfo(id, new BundleInfo(id, "6.0.0", BundleStatus.DOWNLOADING, new Date(), ""));
-        File staging = new File(docs, "capgo_manifest_shrace01");
+        File staging = new File(docs, "capgo_manifest_" + id);
         updater.saveManifestStagingDest(id, staging.getName());
         if (!delaySuccess) {
             assertTrue(staging.mkdirs());
@@ -5164,11 +5233,25 @@ public class AndroidCoreHardeningTest {
                         out.write(content);
                     })
                 ) {
-                    DownloadService worker = queuedTransferWorker(appContext, docs, id, "6.0.0", staging.getName(), server.url(), content);
+                    DownloadService worker = queuedTransferWorker(
+                        appContext,
+                        docs,
+                        id,
+                        "6.0.0",
+                        staging.getName(),
+                        server.url(),
+                        content,
+                        liveOnly
+                    );
                     UUID workerId = worker.getId();
                     when(succeeded.getId()).thenReturn(workerId);
+                    if (liveOnly) {
+                        when(mockWm.cancelWorkById(workerId)).thenThrow(new IllegalStateException("rejected"));
+                        updater.shutdown(false);
+                        verify(mockWm).cancelWorkById(workerId);
+                    }
                     assertTrue(worker.doWork() instanceof androidx.work.ListenableWorker.Result.Success);
-                    updater.shutdown(false);
+                    if (!liveOnly) updater.shutdown(false);
                     org.robolectric.shadows.ShadowLooper.runUiThreadTasksIncludingDelayedTasks();
                     assertTrue(liveData.hasObservers());
                 } finally {

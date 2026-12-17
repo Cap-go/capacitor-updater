@@ -5404,9 +5404,9 @@ public class CapgoUpdater {
         logger.debug("reset: " + internal);
         final String currentBundleName = this.getCurrentBundle().getVersionName();
         this.prepareResetStateForTransition();
-        if (!this.finalizeResetTransition(currentBundleName, internal) && !internal) {
-            throw new IllegalStateException("Reset could not confirm manifest cancellation");
-        }
+        // Native callers must finish applying the builtin path even if revocation
+        // could not be persisted. The JS reset path checks the result directly.
+        this.finalizeResetTransition(currentBundleName, internal);
     }
 
     private JSONObject createInfoObject() throws JSONException {

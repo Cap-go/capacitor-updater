@@ -132,7 +132,7 @@ public class DownloadWorkerManager {
             WorkManager manager = WorkManager.getInstance(context);
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WORK_QUERY_TIMEOUT_SECONDS);
             for (WorkInfo work : manager.getWorkInfosByTag(version).get(WORK_QUERY_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
-                if (activeBundleId(manager, work, version, deadline) != null) return ActiveDownloadState.ACTIVE;
+                if (activeDownload(manager, work, version, deadline) != null) return ActiveDownloadState.ACTIVE;
             }
             return ActiveDownloadState.INACTIVE;
         } catch (InterruptedException e) {
@@ -595,7 +595,9 @@ public class DownloadWorkerManager {
     }
 
     // A version can be another job's ID. Only the unique name establishes which tag is which.
-    private static String activeBundleId(WorkManager manager, WorkInfo work, String version, long deadline) throws Exception {
+    private record ActiveDownload(String id, String name) {}
+
+    private static ActiveDownload activeDownload(WorkManager manager, WorkInfo work, String version, long deadline) throws Exception {
         if (work.getState().isFinished() || !work.getTags().contains("capacitor_updater_download")) return null;
         // Public callers supply their own IDs. Normally only the ID remains after
         // removing known tags. WorkManager coalesces equal tags, so if the ID
@@ -606,10 +608,10 @@ public class DownloadWorkerManager {
         candidates.remove(DownloadService.class.getName());
         for (String id : candidates.isEmpty() ? work.getTags() : candidates) {
             String name = uniqueDownloadName(id, version);
-            if (matchesActiveWork(manager, work, name, deadline)) return id;
+            if (matchesActiveWork(manager, work, name, deadline)) return new ActiveDownload(id, name);
             String legacy = legacyDownloadName(id, version);
             if (!name.equals(legacy) && matchesActiveWork(manager, work, legacy, deadline) && ownsLegacyWork(work, id, version)) {
-                return id;
+                return new ActiveDownload(id, legacy);
             }
         }
         return null;
@@ -735,8 +737,9 @@ public class DownloadWorkerManager {
             }
             List<WorkInfo> snapshot = query.get(WORK_QUERY_TIMEOUT_SECONDS, TimeUnit.SECONDS);
             for (WorkInfo work : snapshot) {
-                String id = activeBundleId(manager, work, version, deadline);
-                if (id == null) continue;
+                ActiveDownload active = activeDownload(manager, work, version, deadline);
+                if (active == null) continue;
+                String id = active.id();
                 long remaining = deadline - System.nanoTime();
                 if (remaining <= 0) return false;
                 CapgoUpdater.deleteLock.lock();
@@ -753,7 +756,7 @@ public class DownloadWorkerManager {
                         cancellation.operation().getResult().get(remaining, TimeUnit.NANOSECONDS);
                     } catch (TimeoutException | InterruptedException e) {
                         // The operation still owns this request even though the caller stopped waiting.
-                        var deferred = takeCancellation(cutoff, uniqueDownloadName(id, version));
+                        var deferred = takeCancellation(cutoff, active.name());
                         finishCancellationAsync(
                             cancellation,
                             () -> {
@@ -770,7 +773,7 @@ public class DownloadWorkerManager {
                         throw e;
                     }
                     // A later query or cancellation failure cannot undo this UUID's cancellation.
-                    settleVersionSnapshot(takeCancellation(cutoff, uniqueDownloadName(id, version)), true);
+                    settleVersionSnapshot(takeCancellation(cutoff, active.name()), true);
                     cleanup.run();
                     sweepCancelledSnapshots(manager, context, id, deadline);
                     retire.accept(id);
@@ -808,7 +811,7 @@ public class DownloadWorkerManager {
         if (cutoff == null) return java.util.Collections.emptySet();
         synchronized (pendingEnqueues) {
             var captured = new HashSet<PendingEnqueue>();
-            // KEEP can retain an older UUID. activeBundleId already verified
+            // KEEP can retain an older UUID. activeDownload already verified
             // the work name, and the cutoff excludes any new reservation.
             var pending = pendingEnqueues.get(name);
             if (pending != null && cutoff.contains(pending)) {
