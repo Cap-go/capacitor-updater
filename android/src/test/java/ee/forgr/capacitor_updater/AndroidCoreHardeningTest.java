@@ -5516,7 +5516,7 @@ public class AndroidCoreHardeningTest {
     private void assertPublicationAfterTransition(boolean delaySuccess, boolean liveOnly, boolean rollback) throws Exception {
         Context appContext = RuntimeEnvironment.getApplication();
         File docs = temporary.newFolder("docs-shutdown-race");
-        CapgoUpdater updater = new CapgoUpdater(new Logger("test"));
+        CapgoUpdater updater = spy(new CapgoUpdater(new Logger("test")));
         updater.appContext = appContext;
         updater.documentsDir = docs;
         updater.prefs = appContext.getSharedPreferences("shutdown-race-prefs", Context.MODE_PRIVATE);
@@ -5682,6 +5682,11 @@ public class AndroidCoreHardeningTest {
             assertEquals(rollback ? BundleStatus.ERROR : BundleStatus.PENDING, updater.getBundleInfo(id).getStatus());
             assertEquals(!rollback, new File(new File(new File(docs, "versions"), id), "index.html").isFile());
             assertFalse(staging.exists());
+            verify(updater, times(rollback ? 1 : 0)).notifyListeners(
+                org.mockito.ArgumentMatchers.eq("downloadFailed"),
+                org.mockito.ArgumentMatchers.argThat((event) -> "6.0.0".equals(event.get("version")))
+            );
+            verify(updater, times(rollback ? 1 : 0)).sendStats("download_fail", "6.0.0");
         } finally {
             updater.shutdown(false);
             DataManager.getInstance().clearManifest(appContext, id);

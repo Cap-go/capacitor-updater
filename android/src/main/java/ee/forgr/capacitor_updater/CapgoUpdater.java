@@ -145,6 +145,7 @@ public class CapgoUpdater {
         Runnable detachObserver;
         java.util.function.BiConsumer<Data, WorkInfo> failDownload;
         long manifestGeneration;
+        boolean supersededByReset;
         String recoveryReceipt;
         java.util.function.BooleanSupplier recoveryStopped;
         final AtomicReference<DownloadTerminalDecision> terminalDecision;
@@ -2886,8 +2887,9 @@ public class CapgoUpdater {
                                     }
                                     BundleInfo resultBundle;
                                     if (!success) {
-                                        // finishDownload already emitted downloadFailed and download_fail stats.
-                                        failureReported.set(true);
+                                        // Reset refuses publication under deleteLock. Report it here after releasing
+                                        // the lock and recording ERROR. Other installation errors report in finishDownload.
+                                        failureReported.set(!finalization.supersededByReset);
                                         cleanupIncompleteDownload(id, dest, isManifest);
                                         logger.error("Finish download failed");
                                         logger.debug("Version: " + version);
@@ -2901,6 +2903,14 @@ public class CapgoUpdater {
                                         markDownloadErrorUnlessDeleted(id, version, !finalization.isFinalized());
                                         // Cleanup download tracking
                                         DownloadWorkerManager.cancelBundleDownload(context, id, version);
+                                        if (finalization.supersededByReset) {
+                                            Map<String, Object> event = new HashMap<>();
+                                            event.put("version", version);
+                                            event.put("error", "Manifest superseded by reset");
+                                            sendStats("download_fail", version);
+                                            notifyListeners("downloadFailed", event);
+                                            failureReported.set(true);
+                                        }
                                         sendStats("finish_download_fail", version);
                                     } else {
                                         // Successful download - cleanup tracking
@@ -3470,11 +3480,14 @@ public class CapgoUpdater {
             next = new BundleInfo(id, version, BundleStatus.PENDING, new Date(System.currentTimeMillis()), checksum);
             deleteLock.lock();
             try {
+                if (finalization != null && isManifest && prefs != null) {
+                    finalization.supersededByReset = finalization.manifestGeneration != prefs.getLong(RESET_GENERATION, 0);
+                }
                 if (
                     finalization != null &&
                     (finalization.cancelled ||
                         (finalization.recoveryStopped != null && finalization.recoveryStopped.getAsBoolean()) ||
-                        (isManifest && prefs != null && finalization.manifestGeneration != prefs.getLong(RESET_GENERATION, 0)) ||
+                        finalization.supersededByReset ||
                         !finalization.tryBeginPublishing())
                 ) {
                     if (movedToBundleDir && !activeBundleDeletes.contains(bundleDir)) {
