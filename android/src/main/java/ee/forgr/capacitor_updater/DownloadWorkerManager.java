@@ -49,7 +49,7 @@ public class DownloadWorkerManager {
         Runnable retry;
         PendingEnqueue successor;
         boolean deferred;
-        boolean submitted;
+        UUID submittedId;
         boolean inVersionSnapshot;
         boolean acceptedDuringCancellation;
 
@@ -58,7 +58,7 @@ public class DownloadWorkerManager {
             successor = null;
             // A first call still preparing its payload has not returned to its
             // caller yet. Only parked calls and submitted work precede cancellation.
-            return deferred || submitted;
+            return deferred || submittedId != null;
         }
     }
 
@@ -553,7 +553,7 @@ public class DownloadWorkerManager {
                 // dispatched to the executor must still own this exact reservation.
                 synchronized (pendingEnqueues) {
                     if (pendingEnqueues.get(uniqueWorkName) != reservation) return;
-                    reservation.submitted = true;
+                    reservation.submittedId = request.getId();
                 }
                 submission = continuation.enqueue();
                 if (isManifest) data.markSubmitted(id, requestId);
@@ -708,9 +708,14 @@ public class DownloadWorkerManager {
             synchronized (DataManager.getInstance()) {
                 synchronized (pendingEnqueues) {
                     if (cutoff != null) {
+                        // A timed-out cancellation still owns its reservation until the
+                        // completion listener runs. A second pass must not settle it.
+                        for (PendingEnqueue pending : pendingEnqueues.values()) {
+                            if (pending.inVersionSnapshot && pending.version.equals(version)) return false;
+                        }
                         for (PendingEnqueue pending : pendingEnqueues.values()) {
                             if (!pending.version.equals(version)) continue;
-                            if (pending.deferred || pending.submitted) {
+                            if (pending.deferred || pending.submittedId != null) {
                                 pending.inVersionSnapshot = true;
                                 cutoff.add(pending);
                             }
@@ -739,19 +744,27 @@ public class DownloadWorkerManager {
                     try {
                         cancellation.operation().getResult().get(remaining, TimeUnit.NANOSECONDS);
                     } catch (TimeoutException | InterruptedException e) {
-                        // A caller timeout does not terminate the WorkManager operation.
+                        // The operation still owns this request even though the caller stopped waiting.
+                        var deferred = takeCancellation(cutoff, work.getId());
+                        var succeeded = new java.util.concurrent.atomic.AtomicBoolean();
                         finishCancellationAsync(
                             cancellation,
                             () -> {
+                                succeeded.set(true);
                                 sweepCancelledSnapshots(manager, context, id, 0);
                                 retire.accept(id);
                             },
-                            () -> releaseCancellation(id),
+                            () -> {
+                                releaseCancellation(id);
+                                settleVersionSnapshot(deferred, succeeded.get());
+                            },
                             cancelExecutor
                         );
                         release = false;
                         throw e;
                     }
+                    // A later query or cancellation failure cannot undo this UUID's cancellation.
+                    settleVersionSnapshot(takeCancellation(cutoff, work.getId()), true);
                     cleanup.run();
                     sweepCancelledSnapshots(manager, context, id, deadline);
                     retire.accept(id);
@@ -778,31 +791,53 @@ public class DownloadWorkerManager {
         synchronized (retryGate(version)) {
             Set<PendingEnqueue> cutoff = new HashSet<>();
             boolean cancelled = cancelOrphanedDownloads(context, version, (id) -> false, (id) -> {}, cutoff);
-            synchronized (pendingEnqueues) {
-                for (var pending : cutoff) pending.inVersionSnapshot = false;
-                if (!cancelled) {
-                    pendingEnqueues.values().removeIf((pending) -> cutoff.contains(pending) && pending.acceptedDuringCancellation);
-                    return false;
+            settleVersionSnapshot(cutoff, cancelled);
+            return cancelled;
+        }
+    }
+
+    // Transfer only the cancelled request and its pre-cutoff successor to the
+    // individual operation. Later arrivals must survive the cancellation.
+    private static Set<PendingEnqueue> takeCancellation(Set<PendingEnqueue> cutoff, UUID id) {
+        if (cutoff == null) return java.util.Collections.emptySet();
+        synchronized (pendingEnqueues) {
+            var captured = new HashSet<PendingEnqueue>();
+            for (var pending : cutoff) {
+                if (!id.equals(pending.submittedId)) continue;
+                captured.add(pending);
+                if (cutoff.contains(pending.successor)) captured.add(pending.successor);
+                break;
+            }
+            cutoff.removeAll(captured);
+            return captured;
+        }
+    }
+
+    private static void settleVersionSnapshot(Set<PendingEnqueue> cutoff, boolean cancelled) {
+        if (cutoff.isEmpty()) return;
+        synchronized (pendingEnqueues) {
+            for (var pending : cutoff) pending.inVersionSnapshot = false;
+            if (!cancelled) {
+                pendingEnqueues.values().removeIf((pending) -> cutoff.contains(pending) && pending.acceptedDuringCancellation);
+                return;
+            }
+            var entries = pendingEnqueues.entrySet().iterator();
+            while (entries.hasNext()) {
+                var entry = entries.next();
+                var pending = entry.getValue();
+                if (cutoff.contains(pending.successor)) {
+                    pending.retry = null;
+                    pending.successor = null;
                 }
-                var entries = pendingEnqueues.entrySet().iterator();
-                while (entries.hasNext()) {
-                    var entry = entries.next();
-                    var pending = entry.getValue();
-                    if (cutoff.contains(pending.successor)) {
-                        pending.retry = null;
-                        pending.successor = null;
-                    }
-                    if (!cutoff.contains(pending)) continue;
-                    if (pending.successor == null) {
-                        entries.remove();
-                    } else {
-                        // A later call parked behind a cancelled retry owns the next attempt.
-                        entry.setValue(pending.successor);
-                        cancelExecutor.execute(pending.retry);
-                    }
+                if (!cutoff.contains(pending)) continue;
+                if (pending.successor == null) {
+                    entries.remove();
+                } else {
+                    // A later call parked behind a cancelled retry owns the next attempt.
+                    entry.setValue(pending.successor);
+                    cancelExecutor.execute(pending.retry);
                 }
             }
-            return true;
         }
     }
 

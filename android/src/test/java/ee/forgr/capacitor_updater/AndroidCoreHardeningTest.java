@@ -1963,6 +1963,16 @@ public class AndroidCoreHardeningTest {
         assertParkedSubmission("late-success");
     }
 
+    @Test
+    public void lateSuccessorSurvivesCancellationTimeout() throws Exception {
+        assertParkedSubmission("late-timeout");
+    }
+
+    @Test
+    public void lateSuccessorSurvivesLaterCancellationFailure() throws Exception {
+        assertParkedSubmission("late-partial");
+    }
+
     private void assertParkedSubmission(String cancel) throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         String id = "fallbk.42";
@@ -1986,7 +1996,9 @@ public class AndroidCoreHardeningTest {
             DataManager data = DataManager.getInstance();
             when(committed.get()).thenThrow(new java.util.concurrent.ExecutionException(new IOException("rejected")));
             enqueue.run();
-            boolean lateSuccess = "late-success".equals(cancel);
+            boolean timedOut = "late-timeout".equals(cancel);
+            boolean partial = "late-partial".equals(cancel);
+            boolean lateSuccess = timedOut || partial || "late-success".equals(cancel);
             if (lateSuccess) org.mockito.Mockito.doReturn(null).when(committed).get();
             verify(continuation).enqueue();
             var callback = org.mockito.ArgumentCaptor.forClass(Runnable.class);
@@ -2015,12 +2027,30 @@ public class AndroidCoreHardeningTest {
                     when(query.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of(first), List.of());
                     when(manager.cancelWorkById(original)).thenReturn(operation);
                 }
+                WorkInfo later = mock(WorkInfo.class);
+                if (partial) when(later.getState()).thenThrow(new IllegalStateException("second lookup failed"));
+                ListenableFuture<androidx.work.Operation.State.SUCCESS> delayed = mock(ListenableFuture.class);
+                if (timedOut) {
+                    androidx.work.Operation cancellation = mock(androidx.work.Operation.class);
+                    when(cancellation.getResult()).thenReturn(delayed);
+                    when(delayed.get(any(Long.class), any(TimeUnit.class))).thenThrow(new TimeoutException());
+                    when(manager.cancelWorkById(original)).thenReturn(cancellation);
+                }
                 when(snapshot.get(any(Long.class), any(TimeUnit.class))).thenAnswer((inv) -> {
                     enqueue.run();
                     if (lateSuccess) callback.getValue().run();
+                    if (partial) return List.of(first, later);
                     return lateSuccess ? List.of(first) : List.of();
                 });
-                assertTrue(DownloadWorkerManager.cancelVersionDownloadAndAwait(context, "1.2.3"));
+                assertEquals(!timedOut && !partial, DownloadWorkerManager.cancelVersionDownloadAndAwait(context, "1.2.3"));
+                if (timedOut) {
+                    var completion = org.mockito.ArgumentCaptor.forClass(Runnable.class);
+                    verify(delayed).addListener(completion.capture(), any());
+                    assertFalse(DownloadWorkerManager.cancelVersionDownloadAndAwait(context, "1.2.3"));
+                    verify(manager).getWorkInfosByTag("1.2.3");
+                    verify(continuation).enqueue();
+                    completion.getValue().run();
+                }
                 if (lateSuccess) verify(manager).cancelWorkById(original);
                 cancel = null;
             } else enqueue.run();
@@ -4507,6 +4537,11 @@ public class AndroidCoreHardeningTest {
             ListenableFuture<androidx.work.Operation.State.SUCCESS> done = mock(ListenableFuture.class);
             when(cancellation.getResult()).thenReturn(done);
             when(mockWm.cancelWorkById(submittedId)).thenReturn(cancellation);
+            Field field = CapgoUpdater.class.getDeclaredField("downloadFutures");
+            field.setAccessible(true);
+            Map<String, CompletableFuture<BundleInfo>> waiters = (Map<String, CompletableFuture<BundleInfo>>) field.get(updater);
+            CompletableFuture<BundleInfo> originalWaiter = new CompletableFuture<>();
+            if (replaced) waiters.put(id, originalWaiter);
             observe.invoke(updater, appContext, id, "3.0.0", true, null);
             org.robolectric.shadows.ShadowLooper.runUiThreadTasksIncludingDelayedTasks();
 
@@ -4523,7 +4558,12 @@ public class AndroidCoreHardeningTest {
                 try {
                     data.setManifest(id, new JSONArray().put("replacement"));
                     submitStagedManifest(appContext, id, "3.0.0", replacement);
+                    CompletableFuture<BundleInfo> replacementWaiter = new CompletableFuture<>();
+                    waiters.put(id, replacementWaiter);
                     updater.shutdown(true);
+                    assertFalse(replacementWaiter.isDone());
+                    assertSame(replacementWaiter, waiters.get(id));
+                    assertTrue(originalWaiter.isCancelled());
                     org.robolectric.shadows.ShadowLooper.runUiThreadTasksIncludingDelayedTasks();
                     assertFalse(liveData.hasObservers());
                     assertFalse(updater.hasPendingDownloadFinalizationForBundleId(id));

@@ -155,8 +155,10 @@ public class DataManager {
                 try {
                     Files.write(temp.toPath(), bytes);
                     Files.move(temp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-                } finally {
+                } catch (IOException failure) {
+                    // A successful atomic move already removed the temporary path.
                     Files.deleteIfExists(temp.toPath());
+                    throw failure;
                 }
             } catch (IOException storage) {
                 if (inputs == null) throw storage;

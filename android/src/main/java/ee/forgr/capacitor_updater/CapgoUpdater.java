@@ -2444,16 +2444,16 @@ public class CapgoUpdater {
         final String id,
         final String version,
         final BackgroundDownloadContext downloadContext,
-        final boolean awaitedByCaller,
+        final CompletableFuture<BundleInfo> future,
         final boolean launchReleased
     ) {
-        final CompletableFuture<BundleInfo> future = this.downloadFutures.remove(id);
         if (future != null) {
+            this.downloadFutures.remove(id, future);
             future.cancel(true);
         }
         this.completeBackgroundDownload(version, downloadContext, () -> {
             if (!launchReleased) {
-                this.notifyLaunchDownloadReady(awaitedByCaller, false, false, false, false, null, downloadContext);
+                this.notifyLaunchDownloadReady(future != null, false, false, false, false, null, downloadContext);
             }
         });
     }
@@ -2502,7 +2502,8 @@ public class CapgoUpdater {
         BackgroundDownloadContext downloadContext
     ) {
         // A manual waiter can exit before WorkManager settles; its origin must survive the future entry.
-        final boolean awaitedByCaller = downloadFutures.containsKey(id);
+        final CompletableFuture<BundleInfo> observerWaiter = downloadFutures.get(id);
+        final boolean awaitedByCaller = observerWaiter != null;
         final AtomicBoolean terminalHandled = new AtomicBoolean(false);
         final AtomicBoolean launchReleasedWhileRetrying = new AtomicBoolean(false);
         final WorkManager manager = WorkManager.getInstance(context.getApplicationContext());
@@ -2515,7 +2516,7 @@ public class CapgoUpdater {
         final AtomicBoolean completionReported = new AtomicBoolean(false);
         final Runnable cancelled = () -> {
             if (completionReported.compareAndSet(false, true)) {
-                this.settleCancelledDownload(id, observedVersion, downloadContext, awaitedByCaller, launchReleasedWhileRetrying.get());
+                this.settleCancelledDownload(id, observedVersion, downloadContext, observerWaiter, launchReleasedWhileRetrying.get());
             }
         };
         // observeForever, not observe(activity): a stopped Activity pauses LiveData, so a download
