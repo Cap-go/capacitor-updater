@@ -1180,9 +1180,10 @@ Use cases:
 - Testing rollback functionality
 - Providing users a "reset to factory" option
 
-On Android, `reset()` rejects with error code `RESET_CANCELLATION_UNCONFIRMED` if the reset took effect
-but the updater could not confirm cancellation of pending downloads. Those downloads may resume.
-Check the current bundle before retrying.
+On Android, if the reset takes effect but the updater cannot confirm cancellation of pending downloads,
+the native plugin logs a warning and rejects the call with `RESET_CANCELLATION_UNCONFIRMED`.
+The calling JavaScript context may already be gone by then, so do not rely on catching this rejection.
+Pending downloads may resume. After reload, use `current()` to check the active bundle before retrying.
 
 | Param         | Type                                                  |
 | ------------- | ----------------------------------------------------- |
