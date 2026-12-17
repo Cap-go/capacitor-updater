@@ -245,6 +245,7 @@ private final class LoopbackConnection {
     private var readSource: DispatchSourceRead?
     private var buffer = Data()
     private var answered = false
+    private var readSuspended = false
     private var closed = false
 
     init(socketFD: Int32, server: LoopbackHTTPServer) {
@@ -262,10 +263,17 @@ private final class LoopbackConnection {
     }
 
     private func readAvailable() {
+        guard !closed, !readSuspended else { return }
         var chunk = [UInt8](repeating: 0, count: 65536)
         let count = read(socketFD, &chunk, chunk.count)
+        if count == 0 && answered {
+            // A client that sent FIN may still be reading our delayed response.
+            // Suspend the source so persistent EOF cannot spin the connection queue.
+            readSuspended = true
+            readSource?.suspend()
+            return
+        }
         if count <= 0 {
-            // The peer closed the connection (or it failed); nothing more can be sent.
             finish()
             return
         }
@@ -401,6 +409,9 @@ private final class LoopbackConnection {
             server.closeConnection(socketFD)
         }
         source.cancel()
+        if readSuspended {
+            source.resume() // Balance suspend so the cancellation handler can close the socket.
+        }
     }
 }
 
@@ -604,6 +615,46 @@ final class NetworkTransportTests: XCTestCase {
 
         XCTAssertNil(releasedUpdater)
         XCTAssertFalse(FileManager.default.fileExists(atPath: statsDir.path), "deinit must not persist stats again after shutdown")
+    }
+
+    func testLoopbackResponseSurvivesClientWriteShutdown() throws {
+        let body = Data("abcdefgh".utf8)
+        server.respond { _ in
+            .init(status: 200, body: body, chunkSize: 2, chunkDelay: 0.05)
+        }
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return XCTFail("Cannot create loopback client") }
+        defer { close(fd) }
+        var timeout = timeval(tv_sec: 5, tv_usec: 0)
+        guard setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size)) == 0 else {
+            return XCTFail("Cannot bound client reads")
+        }
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        address.sin_port = UInt16(try XCTUnwrap(server.baseURL.port)).bigEndian
+        let result = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard result == 0 else { return XCTFail("Cannot connect to loopback server") }
+        let request = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        let sent = request.withCString { Darwin.write(fd, $0, request.utf8.count) }
+        guard sent == request.utf8.count, Darwin.shutdown(fd, SHUT_WR) == 0 else {
+            return XCTFail("Cannot send request and close write side")
+        }
+        var response = Data()
+        var buffer = [UInt8](repeating: 0, count: 512)
+        while true {
+            let count = Darwin.read(fd, &buffer, buffer.count)
+            guard count >= 0 else { return XCTFail("Response read failed or timed out") }
+            if count == 0 { break }
+            response.append(contentsOf: buffer.prefix(count))
+        }
+        let separator = try XCTUnwrap(response.range(of: Data("\r\n\r\n".utf8)))
+        XCTAssertEqual(Data(response[separator.upperBound...]), body)
     }
 
     func testManifestRecoversFromTransientStatusWithoutRestartingBundle() throws {
