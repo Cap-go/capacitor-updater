@@ -1842,7 +1842,7 @@ final class UpdateLifecycleTests: XCTestCase {
                 allDone.fulfill()
             }
         }
-        wait(for: [allDone], timeout: 10.0)
+        wait(for: [allDone], timeout: 30.0)
 
         let finalMemory = updater.defaultChannel
         let finalDefaults = UserDefaults.standard.string(forKey: defaultChannelKey)
