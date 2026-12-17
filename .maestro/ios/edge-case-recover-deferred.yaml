@@ -13,8 +13,12 @@ appId: app.capgo.updater
       SCENARIO_ID: '${SCENARIO_ID}'
 # Cold launch: the launch check downloads the release and queues it as next.
 - runFlow: ../helpers/cold-launch-app.yaml
-# The summary wait retries until the queued release appears. Screenshot comparisons can
-# exhaust the flow budget on busy simulators even when the expected state is ready.
+# Give the cold launch a chance to reach the server before XCTest queries the app.
+- runScript:
+    file: edge-case-wait-download.js
+    env:
+      HOST_SERVER_URL: '${HOST_SERVER_URL}'
+      SCENARIO_ID: '${SCENARIO_ID}'
 - runFlow:
     file: edge-case-wait-summary.yaml
     env:
