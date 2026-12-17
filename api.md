@@ -727,6 +727,9 @@ Use cases:
 - Testing rollback functionality
 - Providing users a "reset to factory" option
 
+On Android, `RESET_CANCELLATION_UNCONFIRMED` means the reset was applied, but pending downloads may still resume.
+Check the current bundle before retrying.
+
 **Parameters**
 
 | Name | Type | Description |
@@ -738,8 +741,6 @@ Use cases:
 `Promise<void>` — A promise that may never resolve because the app will be reloaded.
 
 **Throws:** {Error} If the reset operation fails.
-On Android, `RESET_CANCELLATION_UNCONFIRMED` means the reset was applied, but pending downloads may still resume.
-Check the current bundle before retrying.
 
 
 --------------------

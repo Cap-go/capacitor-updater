@@ -1180,6 +1180,9 @@ Use cases:
 - Testing rollback functionality
 - Providing users a "reset to factory" option
 
+On Android, `RESET_CANCELLATION_UNCONFIRMED` means the reset was applied, but pending downloads may still resume.
+Check the current bundle before retrying.
+
 | Param         | Type                                                  |
 | ------------- | ----------------------------------------------------- |
 | **`options`** | <code><a href="#resetoptions">ResetOptions</a></code> |
