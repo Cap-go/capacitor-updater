@@ -175,6 +175,12 @@ if [ "$*" = "simctl list devices available" ]; then
   echo "    iPhone 16e ({simulator}) (Shutdown)"
 fi
 """)
+        sysctl = tools / 'sysctl'
+        sysctl.write_text('''#!/bin/sh
+cat "$HOME/capgo-maestro-ios-bootstrap/stage" > "$HOME/diagnostic-stage"
+echo "0 0 0"
+''')
+        sysctl.chmod(0o755)
         maestro = tools / 'maestro'
         maestro.write_text("""#!/bin/sh
 set -eu
@@ -209,7 +215,9 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
             self.assertFalse((self.root / 'driver').exists())
             self.assertIn('deferring Maestro startup', result.stdout)
         calls = (self.root / 'calls').read_text()
-        self.assertIn(f'simctl bootstatus {simulator} -b', calls)
+        self.assertEqual((self.root / 'diagnostic-stage').read_text().strip(), 'maestro install')
+        self.assertEqual(calls.count(f'simctl bootstatus {simulator} -b'), 1)
+        self.assertNotIn('simctl boot ', calls)
         self.assertNotIn('list devicetypes', calls)
         self.assertNotIn('devicectl', calls)
         self.assertNotIn('bootout', calls)

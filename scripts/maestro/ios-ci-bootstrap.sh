@@ -80,15 +80,15 @@ run_bootstrap() {
   stage_done
 
   stage_started "simulator boot"
-  xcrun simctl boot "$simulator_id" >/dev/null 2>&1 || true
+  # bootstatus -b starts a stopped device and waits for readiness under one deadline.
   run_with_timeout "$BOOT_TIMEOUT_SECONDS" xcrun simctl bootstatus "$simulator_id" -b >/dev/null
-  # Diagnostic: what keeps the runner busy right after the boot (load averages of 300-500 were logged).
-  echo "[bootstrap] load after boot: $(sysctl -n vm.loadavg)"
-  ps -Ao pcpu=,comm= | sort -rn | head -8 | sed 's/^/[bootstrap] top: /' || true
   stage_done
 
   # The foreground setup-maestro step restores Maestro from the cache while the simulator boots.
   stage_started "maestro install"
+  # Publish readiness before collecting diagnostics. A process listing on a saturated
+  # runner can block the app install even after bootstatus succeeds.
+  echo "[bootstrap] load after boot: $(sysctl -n vm.loadavg 2>/dev/null || echo unavailable)"
   # Reduce Motion is set here, off the boot stage that wait-boot blocks on: right after bootstatus the
   # simulator's first-boot services saturate the runner and `simctl spawn defaults write` timed out anyway.
   # The foreground install overlaps it, and it is still done before the driver and any flow start.
