@@ -38,4 +38,21 @@ assert.doesNotMatch(summary.replace('Harness: ready', 'Harness: booting'), match
 for (const field of Object.values(fields)) {
   assert.doesNotMatch(summary.replace(field, 'incorrect state'), matcher, `Must check ${field}`);
 }
-console.log('Deferred flow checks passed (all helper parameters supplied, ready state and every field required).');
+
+const [, recovery] = Bun.YAML.parse(await readFile(new URL('edge-case-recover-deferred.yaml', flowDir), 'utf8'));
+const [, wait] = Bun.YAML.parse(await readFile(new URL('edge-case-wait-summary.yaml', flowDir), 'utf8'));
+assert.equal(wait[0].extendedWaitUntil?.visible, '${SUMMARY_PATTERN}');
+assert.deepEqual(
+  recovery.filter((step) => step.runFlow?.file === 'edge-case-wait-summary.yaml').map((step) => step.runFlow.env.SUMMARY_PATTERN),
+  ['${BUILTIN_PATTERN}', '${DOWNLOADED_PATTERN}', '${APPLIED_PATTERN}'],
+  'Recovery must prove the original, queued and active bundle states in order',
+);
+const launches = [
+  recovery.findIndex((step) => step.runFlow === '../helpers/cold-launch-app.yaml'),
+  recovery.findIndex((step) => step.launchApp?.arguments?.isE2E),
+];
+for (const launch of launches) {
+  assert.ok(launch >= 0, 'Both recovery launches must run');
+  assert.equal(recovery[launch + 1]?.runFlow?.file, 'edge-case-wait-summary.yaml', 'Wait directly for app state after launch');
+}
+console.log('Deferred flow checks passed, including original, queued and active recovery states.');
