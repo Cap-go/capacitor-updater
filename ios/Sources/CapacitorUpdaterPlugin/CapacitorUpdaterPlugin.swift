@@ -1381,13 +1381,20 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return eventName != updaterEvent && eventName != deprecatedMajorAvailableEvent
     }
 
+    /// Capacitor retains payloads per event name. For noisy forwarded events, retain only on `updaterEvent`.
+    /// Lifecycle events (`appReady`, `set`, …) still retain on the named channel for late subscribers.
+    static func shouldRetainNamedEventWhenForwarding(_ eventName: String, retainUntilConsumed: Bool) -> Bool {
+        if !retainUntilConsumed || !shouldForwardToUpdaterEvent(eventName) {
+            return retainUntilConsumed
+        }
+        return eventName != "noNeedUpdate"
+    }
+
     /// CAPPlugin's listener storage is not thread-safe (ionic-team/capacitor#8157), so every
     /// event this plugin emits goes through the main thread. Calls already on main stay synchronous.
     private func notifyListenersOnMain(_ eventName: String, data: [String: Any]?, retainUntilConsumed: Bool = false) {
         let forwardToUpdaterEvent = CapacitorUpdaterPlugin.shouldForwardToUpdaterEvent(eventName)
-        // Capacitor stores retained payloads per event name; when we also forward to updaterEvent,
-        // retain only on updaterEvent so updaterEvent-only subscribers do not accumulate a second queue.
-        let retainNamedEvent = retainUntilConsumed && !forwardToUpdaterEvent
+        let retainNamedEvent = CapacitorUpdaterPlugin.shouldRetainNamedEventWhenForwarding(eventName, retainUntilConsumed: retainUntilConsumed)
         let notify = {
             self.notifyListeners(eventName, data: data, retainUntilConsumed: retainNamedEvent)
             if forwardToUpdaterEvent {
