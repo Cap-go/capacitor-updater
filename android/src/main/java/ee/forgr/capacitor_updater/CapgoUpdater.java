@@ -1283,8 +1283,15 @@ public class CapgoUpdater {
     private void settleCancelledManifest(String id, String dest, String version) {
         deleteLock.lock();
         try {
-            if (!matchesRecoveryRow(id, dest, version) || hasPendingDownloadFinalizationForBundleId(id)) return;
-            markDownloadErrorUnlessDeleted(id, version);
+            // Terminal rows still own their staging files and retry marker. A replacement
+            // may have claimed the same bundle ID while this callback waited for I/O.
+            if (!dest.equals(prefs.getString(id + MANIFEST_DEST_SUFFIX, null)) || hasPendingDownloadFinalizationForBundleId(id)) return;
+            BundleInfo row = getBundleInfo(id);
+            if (!version.equals(row.getVersionName()) || row.isDeleting()) return;
+            if (row.getStatus() == BundleStatus.DOWNLOADING) {
+                if (!matchesRecoveryRow(id, dest, version)) return;
+                markDownloadErrorUnlessDeleted(id, version);
+            }
             prefs
                 .edit()
                 .remove(id + MANIFEST_DEST_SUFFIX)
@@ -1292,8 +1299,8 @@ public class CapgoUpdater {
         } finally {
             deleteLock.unlock();
         }
-        io.execute(() -> deleteManifestStagingFolder(dest));
         retireChargedRetryAttempt(version, id, false);
+        deleteManifestStagingFolder(dest);
     }
 
     void cleanupManifestStagingAfterDownloadCancelled(final String bundleId) {
@@ -3009,15 +3016,28 @@ public class CapgoUpdater {
                         if (!terminalHandled.compareAndSet(false, true)) break;
                         removeObserver.run();
                         observedDownloadVersions.remove(id, observedVersion);
-                        DataManager.getInstance().retireObservedManifest(id, observedVersion, workInfo.getId());
-                        retireDownloadFinalization(finalization);
                         String liveDest = liveCancellationDest.get();
                         if (liveDest != null) {
-                            settleCancelledManifest(id, liveDest, observedVersion);
-                        } else {
-                            io.execute(() -> this.cleanupManifestStagingAfterDownloadCancelled(id));
-                            this.retireChargedRetryAttempt(observedVersion, id, false);
+                            // LiveData delivers on the main thread. Keep the finalization
+                            // registered until the I/O executor can retire the attempt.
+                            io.execute(() -> {
+                                try {
+                                    try {
+                                        DataManager.getInstance().retireObservedManifest(id, observedVersion, workInfo.getId());
+                                    } finally {
+                                        retireDownloadFinalization(finalization);
+                                    }
+                                    settleCancelledManifest(id, liveDest, observedVersion);
+                                } finally {
+                                    cancelled.run();
+                                }
+                            });
+                            break;
                         }
+                        DataManager.getInstance().retireObservedManifest(id, observedVersion, workInfo.getId());
+                        retireDownloadFinalization(finalization);
+                        io.execute(() -> this.cleanupManifestStagingAfterDownloadCancelled(id));
+                        this.retireChargedRetryAttempt(observedVersion, id, false);
                         cancelled.run();
                         break;
                 }

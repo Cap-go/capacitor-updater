@@ -4750,6 +4750,11 @@ public class AndroidCoreHardeningTest {
     }
 
     @Test
+    public void liveOnlyCancellationLeavesReplacementStagingAndChargeAlone() throws Exception {
+        assertObserverShutdown(true, true);
+    }
+
+    @Test
     public void liveOnlyCancellationPreservesPublishedOrDeletedRows() throws Exception {
         assertObserverShutdown(false, true, BundleStatus.PENDING);
         assertObserverShutdown(false, true, BundleStatus.DELETED);
@@ -4835,14 +4840,49 @@ public class AndroidCoreHardeningTest {
                     if (status != BundleStatus.DOWNLOADING) assertTrue(
                         updater.saveBundleInfo(id, new BundleInfo(id, "3.0.0", status, new Date(), ""))
                     );
+                    File staging = new File(docs, "capgo_manifest_" + id);
+                    assertTrue(staging.mkdirs());
+                    assertEquals(CapgoUpdater.RETRY_CHARGED, updater.chargeIncompleteDownloadRetry("3.0.0", true));
+                    updater.bindChargedRetryAttempt("3.0.0", id);
+                    assertEquals(id, updater.pendingRetryChargeAttempt("3.0.0"));
                     WorkInfo cancelled = mock(WorkInfo.class);
                     when(cancelled.getId()).thenReturn(submittedId);
                     when(cancelled.getState()).thenReturn(WorkInfo.State.CANCELLED);
                     when(cancelled.getProgress()).thenReturn(Data.EMPTY);
-                    liveData.setValue(List.of(cancelled));
-                    org.robolectric.shadows.ShadowLooper.runUiThreadTasksIncludingDelayedTasks();
-                    assertFalse(liveData.hasObservers());
+                    Field ioField = CapgoUpdater.class.getDeclaredField("io");
+                    ioField.setAccessible(true);
+                    var io = (java.util.concurrent.ExecutorService) ioField.get(updater);
+                    var release = new java.util.concurrent.CountDownLatch(1);
+                    var blocked = io.submit(() -> release.await(5, TimeUnit.SECONDS));
+                    File replacement = new File(docs, "capgo_manifest_replace001");
+                    try {
+                        liveData.setValue(List.of(cancelled));
+                        org.robolectric.shadows.ShadowLooper.runUiThreadTasksIncludingDelayedTasks();
+                        assertFalse(liveData.hasObservers());
+                        assertEquals(status, updater.getBundleInfo(id).getStatus());
+                        assertTrue(updater.hasPendingRetryCharge("3.0.0"));
+                        if (replaced) {
+                            assertTrue(replacement.mkdirs());
+                            updater.saveManifestStagingDest(id, replacement.getName());
+                        }
+                    } finally {
+                        release.countDown();
+                    }
+                    assertTrue(blocked.get(3, TimeUnit.SECONDS));
+                    io.submit(() -> {}).get(3, TimeUnit.SECONDS);
                     assertFalse(data.hasManifestRequest(id, submittedId));
+                    assertFalse(updater.hasPendingDownloadFinalizationForBundleId(id));
+                    if (replaced) {
+                        assertTrue(replacement.isDirectory());
+                        assertEquals(replacement.getName(), updater.prefs.getString(id + CapgoUpdater.MANIFEST_DEST_SUFFIX, null));
+                        assertEquals(id, updater.pendingRetryChargeAttempt("3.0.0"));
+                        assertEquals(BundleStatus.DOWNLOADING, updater.getBundleInfo(id).getStatus());
+                        return;
+                    }
+                    assertFalse(updater.hasPendingRetryCharge("3.0.0"));
+                    assertEquals(1, updater.incompleteDownloadRetryCount("3.0.0"));
+                    assertFalse(staging.exists());
+                    assertNull(updater.prefs.getString(id + CapgoUpdater.MANIFEST_DEST_SUFFIX, null));
                     assertEquals(status == BundleStatus.DOWNLOADING ? BundleStatus.ERROR : status, updater.getBundleInfo(id).getStatus());
                 } finally {
                     data.clearManifest(appContext, id);
