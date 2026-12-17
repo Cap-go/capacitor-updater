@@ -201,7 +201,7 @@ public class DataManager {
             if (found || request.completed()) return true;
             found = true;
         }
-        return pinned != null && !found;
+        return false;
     }
 
     // Drop only the live observer binding. Keep the durable payload for recovery.

@@ -1959,6 +1959,7 @@ public class AndroidCoreHardeningTest {
         assertParkedSubmission("1.2.3");
         assertParkedSubmission("1.2.30");
         assertParkedSubmission("timeout");
+        assertParkedSubmission("late");
     }
 
     private void assertParkedSubmission(String cancel) throws Exception {
@@ -1986,7 +1987,16 @@ public class AndroidCoreHardeningTest {
             enqueue.run();
             JSONArray next = new JSONArray().put("second");
             data.setManifest(id, next);
-            enqueue.run();
+            if ("late".equals(cancel)) {
+                ListenableFuture<List<WorkInfo>> snapshot = mock(ListenableFuture.class);
+                when(manager.getWorkInfosByTag("1.2.3")).thenReturn(snapshot);
+                when(snapshot.get(any(Long.class), any(TimeUnit.class))).thenAnswer((inv) -> {
+                    enqueue.run();
+                    return List.of();
+                });
+                assertTrue(DownloadWorkerManager.cancelVersionDownloadAndAwait(context, "1.2.3"));
+                cancel = null;
+            } else enqueue.run();
             String frozen = next.toString();
             next.put("mutated");
             verify(continuation).enqueue();
@@ -3188,10 +3198,77 @@ public class AndroidCoreHardeningTest {
             assertTrue(data.reserveManifestPublication(id, second));
             assertFalse(data.retainManifestObserver(id, version, first));
             assertEquals(first, data.detachManifestObserver(id, version, first));
+            assertFalse(data.retainManifestObserver(id, version, first));
+            assertNull(data.detachManifestObserver(id, version, first));
             assertTrue(data.retainManifestObserver(id, version, second));
             assertFalse(data.reserveManifestPublication(id, first));
         } finally {
             data.clearManifest(context, id);
+        }
+    }
+
+    @Test
+    public void stoppedOwnerHandsOnlyOmittedEventsToNextOwner() throws Exception {
+        CapgoUpdater owner = new CapgoUpdater(new Logger("test")),
+            worker = new CapgoUpdater(new Logger("test")),
+            next = new CapgoUpdater(new Logger("test"));
+        File dir = temporary.newFolder("handoff-full");
+        owner.noBackupDir = worker.noBackupDir = next.noBackupDir = dir;
+        CapgoUpdater.configureStatsFlushForTests(null, false);
+        try {
+            owner.claimStatsOwnership();
+            for (int i = 0; i < 199; i++) owner.enqueuePendingStatsEventForTests("old" + i);
+            owner.shutdown(true);
+            worker.enqueuePendingStatsEventForTests("saved");
+            worker.enqueuePendingStatsEventForTests("omitted");
+            CapgoUpdater.statsAdoptionBeforeOwnerCheckForTests = owner::releaseStatsOwnership;
+            worker.shutdownHeadless(false);
+            next.restorePendingStats();
+            assertTrue(next.pendingStatsActionsForTests().contains("saved"));
+            next.claimStatsOwnership();
+            assertEquals(1, Collections.frequency(next.pendingStatsActionsForTests(), "saved"));
+            assertEquals(1, Collections.frequency(next.pendingStatsActionsForTests(), "omitted"));
+        } finally {
+            CapgoUpdater.statsAdoptionBeforeOwnerCheckForTests = null;
+            owner.releaseStatsOwnership();
+            next.releaseStatsOwnership();
+            next.shutdown(false);
+            CapgoUpdater.resetStatsFlushForTests();
+        }
+    }
+
+    @Test
+    public void resetRejectsLateClaimButAllowsNewGeneration() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        CapgoUpdater owner = new CapgoUpdater(new Logger("test"));
+        owner.appContext = context;
+        owner.documentsDir = context.getFilesDir();
+        owner.CAP_SERVER_PATH = com.getcapacitor.plugin.WebView.CAP_SERVER_PATH;
+        owner.prefs = context.getSharedPreferences("resetLate", Context.MODE_PRIVATE);
+        owner.builtinMinimum = false;
+        String id = "latejob001",
+            dest = "capgo_manifest_" + id;
+        assertTrue(owner.saveBundleInfo(id, new BundleInfo(id, "5.0.0", BundleStatus.DOWNLOADING, new Date(), "")));
+        owner.saveManifestStagingDest(id, dest);
+        try (var downloads = org.mockito.Mockito.mockStatic(DownloadWorkerManager.class)) {
+            owner.finalizeResetTransition("builtin", true);
+            assertThrows(IOException.class, () ->
+                owner.recoverManifestDownload(id, dest, "5.0.0", "", "receipt", () -> org.junit.Assert.fail("old request ran"), () -> false)
+            );
+            owner.recoveryGeneration = owner.prefs.getLong(CapgoUpdater.RESET_GENERATION, 0);
+            assertThrows(IllegalStateException.class, () ->
+                owner.recoverManifestDownload(
+                    id,
+                    dest,
+                    "5.0.0",
+                    "",
+                    "receipt",
+                    () -> {
+                        throw new IllegalStateException("new transfer");
+                    },
+                    () -> false
+                )
+            );
         }
     }
 

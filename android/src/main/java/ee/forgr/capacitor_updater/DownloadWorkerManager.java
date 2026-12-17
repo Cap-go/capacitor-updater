@@ -386,6 +386,12 @@ public class DownloadWorkerManager {
             } catch (android.content.pm.PackageManager.NameNotFoundException e) {
                 throw new IllegalStateException("Cannot identify the installed app", e);
             }
+            inputs.putLong(
+                CapgoUpdater.RESET_GENERATION,
+                context
+                    .getSharedPreferences(com.getcapacitor.plugin.WebView.WEBVIEW_PREFS_NAME, Context.MODE_PRIVATE)
+                    .getLong(CapgoUpdater.RESET_GENERATION, 0)
+            );
             inputs.putBoolean(DownloadService.QUEUED_PREVIEW, previewDownload);
             inputs.putBoolean(DownloadService.QUEUED_HTTPS_ONLY, DownloadService.httpsOnly);
             inputs.putBoolean(DownloadService.QUEUED_ALLOW_DOWNGRADE, DownloadService.isAllowHttpsToHttpRedirect());
@@ -675,10 +681,35 @@ public class DownloadWorkerManager {
         java.util.function.Predicate<String> observed,
         java.util.function.Consumer<String> retire
     ) {
+        return cancelOrphanedDownloads(context, version, observed, retire, null);
+    }
+
+    private static boolean cancelOrphanedDownloads(
+        Context context,
+        String version,
+        java.util.function.Predicate<String> observed,
+        java.util.function.Consumer<String> retire,
+        Set<PendingEnqueue> cutoff
+    ) {
         try {
             WorkManager manager = WorkManager.getInstance(context);
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WORK_QUERY_TIMEOUT_SECONDS);
-            List<WorkInfo> snapshot = manager.getWorkInfosByTag(version).get(WORK_QUERY_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            java.util.concurrent.Future<List<WorkInfo>> query;
+            // Capture the exact parked calls at the same boundary as the WorkManager
+            // query. Neither submission nor parking can interleave with this snapshot.
+            synchronized (DataManager.getInstance()) {
+                synchronized (pendingEnqueues) {
+                    if (cutoff != null) {
+                        for (PendingEnqueue pending : pendingEnqueues.values()) {
+                            if (!pending.version.equals(version)) continue;
+                            if (pending.deferred || pending.submitted) cutoff.add(pending);
+                            if (pending.successor != null) cutoff.add(pending.successor);
+                        }
+                    }
+                    query = manager.getWorkInfosByTag(version);
+                }
+            }
+            List<WorkInfo> snapshot = query.get(WORK_QUERY_TIMEOUT_SECONDS, TimeUnit.SECONDS);
             for (WorkInfo work : snapshot) {
                 String id = activeBundleId(manager, work, version, deadline);
                 if (id == null) continue;
@@ -734,9 +765,26 @@ public class DownloadWorkerManager {
     public static boolean cancelVersionDownloadAndAwait(Context context, String version) {
         initializeIfNeeded(context.getApplicationContext());
         synchronized (retryGate(version)) {
-            if (!cancelOrphanedDownloads(context, version, (id) -> false, (id) -> {})) return false;
+            Set<PendingEnqueue> cutoff = new HashSet<>();
+            if (!cancelOrphanedDownloads(context, version, (id) -> false, (id) -> {}, cutoff)) return false;
             synchronized (pendingEnqueues) {
-                pendingEnqueues.values().removeIf((pending) -> pending.version.equals(version) && pending.cancelPendingRetry());
+                var entries = pendingEnqueues.entrySet().iterator();
+                while (entries.hasNext()) {
+                    var entry = entries.next();
+                    var pending = entry.getValue();
+                    if (cutoff.contains(pending.successor)) {
+                        pending.retry = null;
+                        pending.successor = null;
+                    }
+                    if (!cutoff.contains(pending)) continue;
+                    if (pending.successor == null) {
+                        entries.remove();
+                    } else {
+                        // A later call parked behind a cancelled retry owns the next attempt.
+                        entry.setValue(pending.successor);
+                        cancelExecutor.execute(pending.retry);
+                    }
+                }
             }
             return true;
         }

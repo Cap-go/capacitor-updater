@@ -1227,6 +1227,7 @@ public class DownloadService extends Worker {
                     Context context = getApplicationContext();
                     owner = new CapgoUpdater(logger);
                     owner.recoveryRequestId = getId();
+                    owner.recoveryGeneration = getInputData().getLong(CapgoUpdater.RESET_GENERATION, 0);
                     owner.appContext = context;
                     owner.documentsDir = context.getFilesDir();
                     owner.CAP_SERVER_PATH = com.getcapacitor.plugin.WebView.CAP_SERVER_PATH;

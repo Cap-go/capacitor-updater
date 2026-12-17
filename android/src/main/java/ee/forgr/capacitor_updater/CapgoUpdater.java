@@ -3140,6 +3140,8 @@ public class CapgoUpdater {
         );
     }
 
+    static final String RESET_GENERATION = "capgo_manifest_reset_generation";
+    long recoveryGeneration;
     java.util.UUID recoveryRequestId;
 
     private void cleanupRecoveredManifest(String id) {
@@ -3231,7 +3233,12 @@ public class CapgoUpdater {
         final DownloadFinalization owner;
         deleteLock.lock();
         try {
-            if (stopped.getAsBoolean() || !matchesRecoveryRow(id, dest, version) || hasPendingDownloadFinalizationForBundleId(id)) {
+            if (
+                recoveryGeneration != prefs.getLong(RESET_GENERATION, 0) ||
+                stopped.getAsBoolean() ||
+                !matchesRecoveryRow(id, dest, version) ||
+                hasPendingDownloadFinalizationForBundleId(id)
+            ) {
                 throw new IOException("Manifest attempt is no longer eligible");
             }
             owner = registerDownloadFinalization(id, false);
@@ -5067,6 +5074,12 @@ public class CapgoUpdater {
             }
             deleteLock.lock();
             try {
+                // Invalidate queued requests that have not registered a finalization yet.
+                if (prefs != null) {
+                    SharedPreferences.Editor reset = prefs.edit();
+                    reset.putLong(RESET_GENERATION, prefs.getLong(RESET_GENERATION, 0) + 1);
+                    reset.apply();
+                }
                 for (var entry : downloadFinalizations.entrySet()) {
                     if (!root.equals(entry.getKey().getParentFile())) continue;
                     for (DownloadFinalization owner : entry.getValue()) {
@@ -6593,7 +6606,15 @@ public class CapgoUpdater {
             }
         }
         if (persistStopped) {
-            if (persistStatsQueue(true) != null) return true;
+            JSONArray saved = persistStatsQueue(true);
+            if (saved != null) {
+                // A stale owner merges into the latest bounded queue. Only acknowledge
+                // the exact events that made it into the written array.
+                Set<JSONObject> retained = new HashSet<>();
+                for (int i = 0; i < saved.length(); i++) retained.add(saved.optJSONObject(i));
+                events.removeIf(retained::contains);
+                if (events.isEmpty()) return true;
+            }
             rollbackAdoptedEvents(adopted, displaced);
             return false;
         }
