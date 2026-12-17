@@ -5078,7 +5078,7 @@ public class CapgoUpdater {
                 if (prefs != null) {
                     SharedPreferences.Editor reset = prefs.edit();
                     reset.putLong(RESET_GENERATION, prefs.getLong(RESET_GENERATION, 0) + 1);
-                    reset.apply();
+                    if (!reset.commit()) logger.warn("Failed to persist the manifest reset generation");
                 }
                 for (var entry : downloadFinalizations.entrySet()) {
                     if (!root.equals(entry.getKey().getParentFile())) continue;
@@ -6608,11 +6608,10 @@ public class CapgoUpdater {
         if (persistStopped) {
             JSONArray saved = persistStatsQueue(true);
             if (saved != null) {
-                // A stale owner merges into the latest bounded queue. Only acknowledge
-                // the exact events that made it into the written array.
-                Set<JSONObject> retained = new HashSet<>();
-                for (int i = 0; i < saved.length(); i++) retained.add(saved.optJSONObject(i));
-                events.removeIf(retained::contains);
+                // Match mergePendingStats, which also retains identical events already on disk.
+                Set<String> retained = new HashSet<>();
+                for (int i = 0; i < saved.length(); i++) retained.add(saved.optJSONObject(i).toString());
+                events.removeIf((event) -> retained.contains(event.toString()));
                 if (events.isEmpty()) return true;
             }
             rollbackAdoptedEvents(adopted, displaced);

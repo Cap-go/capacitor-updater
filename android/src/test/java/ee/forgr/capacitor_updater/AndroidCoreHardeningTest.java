@@ -3219,6 +3219,7 @@ public class AndroidCoreHardeningTest {
             owner.claimStatsOwnership();
             for (int i = 0; i < 199; i++) owner.enqueuePendingStatsEventForTests("old" + i);
             owner.shutdown(true);
+            worker.enqueuePendingStatsEventForTests("old198");
             worker.enqueuePendingStatsEventForTests("saved");
             worker.enqueuePendingStatsEventForTests("omitted");
             CapgoUpdater.statsAdoptionBeforeOwnerCheckForTests = owner::releaseStatsOwnership;
@@ -3226,6 +3227,7 @@ public class AndroidCoreHardeningTest {
             next.restorePendingStats();
             assertTrue(next.pendingStatsActionsForTests().contains("saved"));
             next.claimStatsOwnership();
+            assertEquals(1, Collections.frequency(next.pendingStatsActionsForTests(), "old198"));
             assertEquals(1, Collections.frequency(next.pendingStatsActionsForTests(), "saved"));
             assertEquals(1, Collections.frequency(next.pendingStatsActionsForTests(), "omitted"));
         } finally {
@@ -4015,9 +4017,12 @@ public class AndroidCoreHardeningTest {
                 File partial = DownloadService.manifestPartialFile(cache, retainedId.toString(), hash, fileName);
                 assertTrue(active.add(partial));
                 try {
-                    assertTrue(runRecoveredWorker(context, params) instanceof androidx.work.ListenableWorker.Result.Retry);
-                    assertEquals(BundleStatus.DOWNLOADING, registry.getBundleInfo(id).getStatus());
-                    assertNotNull(manager.loadManifest(context, id, digest));
+                    for (int attempt : new int[] { 0, DownloadService.MAX_ZIP_WORK_RETRIES, DownloadService.MAX_ZIP_WORK_RETRIES + 1 }) {
+                        when(params.getRunAttemptCount()).thenReturn(attempt);
+                        assertTrue(runRecoveredWorker(context, params) instanceof androidx.work.ListenableWorker.Result.Retry);
+                        assertEquals(BundleStatus.DOWNLOADING, registry.getBundleInfo(id).getStatus());
+                        assertNotNull(manager.loadManifest(context, id, digest));
+                    }
                 } finally {
                     active.remove(partial);
                 }

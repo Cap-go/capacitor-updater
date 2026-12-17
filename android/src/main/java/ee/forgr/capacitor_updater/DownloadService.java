@@ -73,7 +73,7 @@ public class DownloadService extends Worker {
         }
     }
 
-    static final class DownloadRetryException extends RuntimeException {
+    static class DownloadRetryException extends RuntimeException {
 
         DownloadRetryException(String message) {
             super(message);
@@ -454,6 +454,18 @@ public class DownloadService extends Worker {
 
     static int manifestDecodePermits(int availableProcessors) {
         return Math.min(4, Math.max(2, availableProcessors));
+    }
+
+    // Waiting for a previous worker to release a partial is not a failed transfer.
+    private static final class ManifestTransferBusyException extends DownloadRetryException {
+
+        ManifestTransferBusyException() {
+            super("manifest_transfer_busy");
+        }
+    }
+
+    private boolean shouldRetryDownload(DownloadRetryException failure) {
+        return failure instanceof ManifestTransferBusyException || shouldRetryWorkAttempt(getRunAttemptCount());
     }
 
     static boolean shouldRetryWorkAttempt(int runAttemptCount) {
@@ -1262,7 +1274,7 @@ public class DownloadService extends Worker {
                             if (
                                 digest != null &&
                                 !isStopped() &&
-                                (!(failure instanceof DownloadRetryException) || !shouldRetryWorkAttempt(getRunAttemptCount())) &&
+                                (!(failure instanceof DownloadRetryException retry) || !shouldRetryDownload(retry)) &&
                                 !DataManager.getInstance().reserveManifestPublication(id, getId()) &&
                                 !(failure instanceof IncompleteShutdownException)
                             ) return Result.retry();
@@ -1303,7 +1315,7 @@ public class DownloadService extends Worker {
                 return createSuccessResult(dest, version, sessionKey, checksum, false);
             }
         } catch (DownloadRetryException e) {
-            if (!shouldRetryWorkAttempt(getRunAttemptCount())) {
+            if (!shouldRetryDownload(e)) {
                 boolean settled = owner == null || isStopped() || owner.failRecoveredManifest(id, dest, version, false, false);
                 if (logger != null) {
                     logger.error("Download exceeded max WorkManager retries (" + MAX_ZIP_WORK_RETRIES + "): " + e.getMessage());
@@ -1664,7 +1676,7 @@ public class DownloadService extends Worker {
                             int percent = calcTotalPercent(completed, totalFiles);
                             setProgress(percent);
                         } catch (Exception e) {
-                            if (e instanceof DownloadRetryException && "manifest_transfer_busy".equals(e.getMessage())) {
+                            if (e instanceof ManifestTransferBusyException) {
                                 busyPartial.set(true);
                                 return;
                             }
@@ -1729,7 +1741,7 @@ public class DownloadService extends Worker {
                 throw new IOException("One or more files failed to download");
             }
 
-            if (busyPartial.get()) throw new DownloadRetryException("manifest_transfer_busy");
+            if (busyPartial.get()) throw new ManifestTransferBusyException();
             // Send stats for manifest download complete
             sendStatsAsync("download_manifest_complete", version, java.util.Collections.singletonMap("attempt_id", id));
         } catch (IncompleteShutdownException | DownloadRetryException e) {
@@ -2664,7 +2676,7 @@ public class DownloadService extends Worker {
         // True while the bytes on disk come from more than one response; a bad result then earns a clean GET.
         boolean resumed = false;
         final long transferMaxBytes = maxManifestTransferBytes(isBrotli, decryptionSession.isEncrypted(), maxUncompressedBytes);
-        if (!ACTIVE_MANIFEST_PARTIALS.add(partial)) throw new DownloadRetryException("manifest_transfer_busy");
+        if (!ACTIVE_MANIFEST_PARTIALS.add(partial)) throw new ManifestTransferBusyException();
         try {
             long existing = partial.isFile() ? partial.length() : 0;
             if (transferMaxBytes > 0 && existing > transferMaxBytes) {
