@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import {
   DEFAULT_FEATURE_FLAGS,
   configureDependencies,
+  detachPathBeforeWrite,
   readFeatureFlags,
 } from './configure-dependencies.mjs';
 
@@ -158,7 +159,21 @@ function testConfigureRoundTrip() {
   }
 }
 
+function testDetachPathBeforeWrite() {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'capgo-updater-detach-'));
+  const source = path.join(tmpDir, 'source.txt');
+  const linked = path.join(tmpDir, 'linked.txt');
+  fs.writeFileSync(source, 'before', 'utf8');
+  fs.linkSync(source, linked);
+  detachPathBeforeWrite(linked);
+  fs.writeFileSync(linked, 'after', 'utf8');
+  assert.equal(fs.readFileSync(source, 'utf8'), 'before');
+  assert.equal(fs.readFileSync(linked, 'utf8'), 'after');
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+}
+
 testReadFeatureFlags();
 testCheckedInDefaults();
 testConfigureRoundTrip();
+testDetachPathBeforeWrite();
 console.log('configure-dependencies tests OK.');

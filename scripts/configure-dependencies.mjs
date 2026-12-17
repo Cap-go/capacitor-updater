@@ -19,6 +19,21 @@ import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 
+/** Break Bun hardlinks to the source tree before rewriting generated native config files. */
+export function detachPathBeforeWrite(filePath) {
+  if (!fs.existsSync(filePath)) {
+    return;
+  }
+  const tempDir = fs.mkdtempSync(path.join(path.dirname(filePath), '.capgo-detach-'));
+  try {
+    const detached = path.join(tempDir, path.basename(filePath));
+    fs.copyFileSync(filePath, detached);
+    fs.renameSync(detached, filePath);
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+}
+
 const IOS_SOURCE_DIR = 'ios/Sources/CapacitorUpdaterPlugin';
 const PACKAGE_FEATURES_PATTERN =
   /^([ \t]*)\/\/ capgo-updater-features:begin\r?\n[\s\S]*?^[ \t]*\/\/ capgo-updater-features:end/m;
@@ -232,6 +247,7 @@ function writeIfChanged(filePath, next) {
   if (current === next) {
     return false;
   }
+  detachPathBeforeWrite(filePath);
   fs.writeFileSync(filePath, next, 'utf8');
   return true;
 }
