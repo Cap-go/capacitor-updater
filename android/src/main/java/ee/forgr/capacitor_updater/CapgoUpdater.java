@@ -5130,43 +5130,48 @@ public class CapgoUpdater {
         this.setFallbackBundle(null);
     }
 
+    static final String RESET_MARKER_WARNING =
+        "Reset applied, but the reset marker could not be saved. Older manifest downloads may resume after restart.";
+
     boolean finalizeResetTransition(final String previousBundleName, final boolean internal) {
-        boolean revoked = true;
+        boolean markerSaved = false;
         // Revoke active cold publishers under the same lock as the PENDING commit.
         // WorkManager cancellation alone may arrive after the final stop check.
-        if (documentsDir != null) {
-            File root = new File(documentsDir, bundleDirectory);
+        File root = documentsDir == null ? null : new File(documentsDir, bundleDirectory);
+        if (root != null) {
             try {
                 root = root.getCanonicalFile();
             } catch (IOException error) {
                 logger.warn("Cannot resolve reset directory: " + error.getMessage());
             }
-            deleteLock.lock();
-            try {
-                // Invalidate queued requests that have not registered a finalization yet.
-                if (prefs != null) {
-                    SharedPreferences.Editor reset = prefs.edit();
-                    reset.putLong(RESET_GENERATION, prefs.getLong(RESET_GENERATION, 0) + 1);
-                    revoked = reset.commit();
-                }
+        }
+        deleteLock.lock();
+        try {
+            // Invalidate queued requests that have not registered a finalization yet.
+            if (prefs != null) {
+                SharedPreferences.Editor reset = prefs.edit();
+                reset.putLong(RESET_GENERATION, prefs.getLong(RESET_GENERATION, 0) + 1);
+                markerSaved = reset.commit();
+            }
+            if (root != null) {
                 for (var entry : downloadFinalizations.entrySet()) {
                     if (!root.equals(entry.getKey().getParentFile())) continue;
                     for (DownloadFinalization owner : entry.getValue()) {
                         if (owner.recoveryStopped != null && !owner.published) owner.cancelled = true;
                     }
                 }
-            } finally {
-                deleteLock.unlock();
             }
+        } finally {
+            deleteLock.unlock();
         }
         if (this.context() != null) {
             DownloadWorkerManager.cancelAllDownloads(this.context());
         }
-        if (!revoked) logger.warn("Reset could not confirm manifest cancellation");
+        if (!markerSaved && logger != null) logger.warn(RESET_MARKER_WARNING);
         if (!internal) {
             this.finalizeBuiltinUpdate(previousBundleName);
         }
-        return revoked;
+        return markerSaved;
     }
 
     void finalizeBuiltinUpdate(final String previousBundleName) {

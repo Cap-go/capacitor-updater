@@ -3544,6 +3544,26 @@ public class AndroidCoreHardeningTest {
     }
 
     @Test
+    public void resetMarkerRequiresPreferencesButNotTheBundleDirectory() throws Exception {
+        Logger log = mock(Logger.class);
+        CapgoUpdater owner = new CapgoUpdater(log);
+        SharedPreferences stored = RuntimeEnvironment.getApplication().getSharedPreferences("reset-no-directory", Context.MODE_PRIVATE);
+        stored.edit().clear().commit();
+        try {
+            owner.documentsDir = temporary.newFolder();
+            assertFalse(owner.finalizeResetTransition("builtin", true));
+            verify(log).warn(CapgoUpdater.RESET_MARKER_WARNING);
+            owner.documentsDir = null;
+            owner.prefs = stored;
+            assertTrue(owner.finalizeResetTransition("builtin", true));
+            assertEquals(1L, stored.getLong(CapgoUpdater.RESET_GENERATION, 0));
+        } finally {
+            owner.shutdown(false);
+            stored.edit().clear().commit();
+        }
+    }
+
+    @Test
     public void resetReportsUnconfirmedRevocationAndStillRequestsCancellation() throws Exception {
         CapgoUpdater owner = new CapgoUpdater(new Logger("test"));
         owner.appContext = RuntimeEnvironment.getApplication();

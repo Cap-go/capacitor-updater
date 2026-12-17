@@ -7645,10 +7645,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
                   );
             if (stagedPendingSequence != null && this.reloadForUntrackedStage(stagedPendingSequence)) {
                 this.clearPendingUntrackedRollback(stagedPendingSequence);
-                boolean revoked = this.implementation.finalizeResetTransition(previousBundleName, internal);
+                boolean markerSaved = this.implementation.finalizeResetTransition(previousBundleName, internal);
                 this.notifyBundleSetAfterReload(pending);
                 this.implementation.setNextBundle(null);
-                return revoked ? ResetOutcome.APPLIED : ResetOutcome.CANCELLATION_UNCONFIRMED;
+                return markerSaved ? ResetOutcome.APPLIED : ResetOutcome.CANCELLATION_UNCONFIRMED;
             }
             if (stagedPendingSequence == null) {
                 this.implementation.restoreResetState(previousState);
@@ -7704,9 +7704,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 if (stagedFallbackSequence != null) {
                     if (this.reloadForUntrackedStage(stagedFallbackSequence)) {
                         this.clearPendingUntrackedRollback(stagedFallbackSequence);
-                        boolean revoked = this.implementation.finalizeResetTransition(previousBundleName, internal);
+                        boolean markerSaved = this.implementation.finalizeResetTransition(previousBundleName, internal);
                         this.notifyBundleSetAfterReload(fallback);
-                        return revoked ? ResetOutcome.APPLIED : ResetOutcome.CANCELLATION_UNCONFIRMED;
+                        return markerSaved ? ResetOutcome.APPLIED : ResetOutcome.CANCELLATION_UNCONFIRMED;
                     }
                     if (!internal && this.reloadSupersededByPageReplacement.get()) {
                         this.finishSupersededUntrackedStage(stagedFallbackSequence);
@@ -7762,8 +7762,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
               );
         if (stagedNativeSequence != null && this.reloadForUntrackedStage(stagedNativeSequence)) {
             this.clearPendingUntrackedRollback(stagedNativeSequence);
-            boolean revoked = this.implementation.finalizeResetTransition(previousBundleName, internal);
-            return revoked ? ResetOutcome.APPLIED : ResetOutcome.CANCELLATION_UNCONFIRMED;
+            boolean markerSaved = this.implementation.finalizeResetTransition(previousBundleName, internal);
+            return markerSaved ? ResetOutcome.APPLIED : ResetOutcome.CANCELLATION_UNCONFIRMED;
         }
         if (!internal && stagedNativeSequence != null && this.reloadSupersededByPageReplacement.get()) {
             this.finishSupersededUntrackedStage(stagedNativeSequence);
@@ -7796,10 +7796,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 final Boolean usePendingBundle = call.getBoolean("usePendingBundle", false);
                 final ResetOutcome outcome = this._reset(toLastSuccessful, usePendingBundle);
                 if (outcome == ResetOutcome.CANCELLATION_UNCONFIRMED) {
-                    call.reject(
-                        "Reset applied, but cancellation of pending downloads could not be confirmed",
-                        "RESET_CANCELLATION_UNCONFIRMED"
-                    );
+                    call.reject(CapgoUpdater.RESET_MARKER_WARNING, "RESET_CANCELLATION_UNCONFIRMED");
                     return;
                 }
                 if (outcome == ResetOutcome.APPLIED) {
