@@ -215,6 +215,22 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
         self.assertNotIn('bootout', calls)
         self.assertFalse(list(self.root.glob('capgo-ios-maestro-bin.*')))
 
+    def test_selection_failure_leaves_no_runner_directories(self):
+        xcrun = self.root / 'xcrun'
+        xcrun.write_text('#!/bin/sh\necho "selection failed" >&2\nexit 17\n')
+        xcrun.chmod(0o755)
+        scripts = pathlib.Path(__file__).resolve().parents[1]
+        for runner in (scripts / 'test-maestro-ios.sh', scripts / 'maestro/run-ios-live-update.sh'):
+            with self.subTest(runner=runner.name):
+                result = subprocess.run(
+                    ['bash', str(runner)], capture_output=True, text=True, timeout=10,
+                    env={'PATH': f'{self.root}:{os.environ["PATH"]}', 'HOME': str(self.root),
+                         'TMPDIR': str(self.root), 'CAPGO_MAESTRO_DEVICE_BASE_URL': 'http://127.0.0.1:3192'},
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('selection failed', result.stderr)
+                self.assertFalse(list(self.root.glob('capgo-*')))
+
     def test_creation_queries_device_types_only_once(self):
         xcrun = self.root / 'xcrun'
         xcrun.write_text("""#!/bin/sh

@@ -34,8 +34,6 @@ APP_ID="app.capgo.updater"
 SERVER_PID=""
 export MAESTRO_DRIVER_STARTUP_TIMEOUT="${MAESTRO_DRIVER_STARTUP_TIMEOUT:-600000}"
 export MAESTRO_CLI_NO_ANALYTICS="${MAESTRO_CLI_NO_ANALYTICS:-1}"
-# shellcheck source=scripts/maestro/ios-maestro-env.sh
-source "$ROOT_DIR/scripts/maestro/ios-maestro-env.sh"
 MAESTRO_TEST_RETRIES="${CAPGO_MAESTRO_TEST_RETRIES:-3}"
 FLOW_RETRY_PATTERN="iOS driver not ready in time|Failed to connect to /127\\.0\\.0\\.1:[0-9]+|Connection refused|Broken pipe|Request for viewHierarchy failed, because of unknown reason|XCTestDriver request failed\\. Status code: 500, path: viewHierarchy|Application .* is not running|Detected app crash|App crashed or stopped|smoke-sequence:success.*is visible|failed to terminate dev\\.mobile\\.maestro-driver-iosUITests\\.xctrunner|found nothing to terminate|Assertion is false: \"@capgo/capacitor-updater\" is visible|Assertion is false: \".*Harness: ready.*\" is visible|Assertion is false: \".*persisted:success.*\" is visible"
 export CAPGO_MAESTRO_DEVICE_BASE_URL="$DEVICE_SERVER_URL"
@@ -53,6 +51,8 @@ default_app_path() {
   ls -td "$HOME"/Library/Developer/Xcode/DerivedData/*/Build/Products/Debug-iphonesimulator/App.app 2>/dev/null | head -n 1 || true
 }
 
+SIMULATOR_ID="${CAPGO_MAESTRO_IOS_SIMULATOR_ID:-$(default_simulator_id)}"
+
 if [[ -n "${CAPGO_MAESTRO_IOS_DERIVED_DATA_PATH:-}" ]]; then
   DERIVED_DATA_PATH="$CAPGO_MAESTRO_IOS_DERIVED_DATA_PATH"
 elif [[ "$SKIP_BUILD" != "1" ]]; then
@@ -61,7 +61,6 @@ else
   DERIVED_DATA_PATH=""
 fi
 
-SIMULATOR_ID="${CAPGO_MAESTRO_IOS_SIMULATOR_ID:-$(default_simulator_id)}"
 APP_PATH="${CAPGO_MAESTRO_IOS_APP_PATH:-$(default_app_path)}"
 
 maestro_runtime_js() {
@@ -72,8 +71,11 @@ maestro_runtime_js() {
   node "$@"
 }
 
+IOS_MAESTRO_BIN_DIR=""
 cleanup() {
-  rm -rf "$IOS_MAESTRO_BIN_DIR"
+  if [[ -n "$IOS_MAESTRO_BIN_DIR" ]]; then
+    rm -rf "$IOS_MAESTRO_BIN_DIR"
+  fi
   if [[ -f "$ARTIFACT_DIR/fake-capgo-server-ios-smoke.log" ]]; then
     mkdir -p "$RESULTS_DIR"
     cp "$ARTIFACT_DIR/fake-capgo-server-ios-smoke.log" "$RESULTS_DIR/fake-capgo-server-ios-smoke.log" 2>/dev/null || true
@@ -92,6 +94,9 @@ cleanup() {
 }
 
 trap cleanup EXIT
+
+# shellcheck source=scripts/maestro/ios-maestro-env.sh
+source "$ROOT_DIR/scripts/maestro/ios-maestro-env.sh"
 
 run_with_timeout() {
   local timeout_seconds="$1"

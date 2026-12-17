@@ -99,13 +99,14 @@ fi
 
 export CAPGO_MAESTRO_DEVICE_BASE_URL="$DEVICE_SERVER_URL"
 
+SIMULATOR_ID="${CAPGO_MAESTRO_IOS_SIMULATOR_ID:-$(default_simulator_id)}"
+
 if [[ -n "${CAPGO_MAESTRO_IOS_DERIVED_DATA_PATH:-}" ]]; then
   DERIVED_DATA_PATH="$CAPGO_MAESTRO_IOS_DERIVED_DATA_PATH"
 else
   DERIVED_DATA_PATH="$(mktemp -d "${TMPDIR:-/tmp}/capgo-maestro-ios-derived-data.XXXXXX")"
 fi
 
-SIMULATOR_ID="${CAPGO_MAESTRO_IOS_SIMULATOR_ID:-$(default_simulator_id)}"
 APP_PATH="${CAPGO_MAESTRO_IOS_APP_PATH:-$DERIVED_DATA_PATH/Build/Products/Debug-iphonesimulator/App.app}"
 
 maestro_runtime_js() {
@@ -116,11 +117,11 @@ maestro_runtime_js() {
   node "$@"
 }
 
-# shellcheck source=scripts/maestro/ios-maestro-env.sh
-source "$ROOT_DIR/scripts/maestro/ios-maestro-env.sh"
-
+IOS_MAESTRO_BIN_DIR=""
 cleanup() {
-  rm -rf "$IOS_MAESTRO_BIN_DIR"
+  if [[ -n "$IOS_MAESTRO_BIN_DIR" ]]; then
+    rm -rf "$IOS_MAESTRO_BIN_DIR"
+  fi
 
   if [[ -n "$SERVER_PID" ]] && kill -0 "$SERVER_PID" >/dev/null 2>&1; then
     kill "$SERVER_PID" >/dev/null 2>&1 || true
@@ -135,6 +136,9 @@ cleanup() {
 }
 
 trap cleanup EXIT
+
+# shellcheck source=scripts/maestro/ios-maestro-env.sh
+source "$ROOT_DIR/scripts/maestro/ios-maestro-env.sh"
 
 run_with_timeout() {
   local timeout_seconds="$1"
