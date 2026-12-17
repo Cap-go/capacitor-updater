@@ -727,10 +727,14 @@ Use cases:
 - Testing rollback functionality
 - Providing users a "reset to factory" option
 
-On Android, if the reset takes effect but the updater cannot confirm cancellation of pending downloads,
-the native plugin logs a warning and rejects the call with `RESET_CANCELLATION_UNCONFIRMED`.
-The calling JavaScript context may already be gone by then, so do not rely on catching this rejection.
-Pending downloads may resume. After reload, use `current()` to check the active bundle before retrying.
+Android requests cancellation of pending downloads without waiting for it to finish. A successful
+reset does not confirm that all downloads stopped.
+
+If the reset takes effect but Android cannot save the marker that prevents older manifest downloads
+from resuming after a restart, the native plugin logs a warning and rejects the call with
+`RESET_CANCELLATION_UNCONFIRMED`. This code reports the failed marker write, not the outcome of cancellation.
+The reload may already have destroyed the calling JavaScript context, so do not rely on catching the
+rejection. After reload, use `current()` to check the active bundle before retrying.
 
 **Parameters**
 

@@ -3562,6 +3562,35 @@ public class AndroidCoreHardeningTest {
     }
 
     @Test
+    public void resetConfirmsGenerationWhileWorkManagerCancellationIsPending() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        CapgoUpdater owner = new CapgoUpdater(new Logger("test"));
+        owner.appContext = context;
+        owner.documentsDir = temporary.newFolder();
+        owner.prefs = context.getSharedPreferences("reset-pending-cancellation", Context.MODE_PRIVATE);
+        owner.prefs.edit().clear().commit();
+        WorkManager manager = mock(WorkManager.class);
+        androidx.work.Operation operation = mock(androidx.work.Operation.class);
+        ListenableFuture<androidx.work.Operation.State.SUCCESS> result = mock(ListenableFuture.class);
+        when(manager.cancelAllWorkByTag("capacitor_updater_download")).thenReturn(operation);
+        when(operation.getResult()).thenReturn(result);
+        try (var work = org.mockito.Mockito.mockStatic(WorkManager.class)) {
+            work.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
+            assertTrue(owner.finalizeResetTransition("builtin", true));
+            assertEquals(1L, owner.prefs.getLong(CapgoUpdater.RESET_GENERATION, 0));
+            var callback = org.mockito.ArgumentCaptor.forClass(Runnable.class);
+            verify(result).addListener(callback.capture(), any());
+            verify(result, times(0)).get();
+            when(result.get()).thenThrow(new java.util.concurrent.ExecutionException(new IOException("cancellation failed")));
+            callback.getValue().run();
+            assertEquals(1L, owner.prefs.getLong(CapgoUpdater.RESET_GENERATION, 0));
+        } finally {
+            owner.shutdown(false);
+            owner.prefs.edit().clear().commit();
+        }
+    }
+
+    @Test
     public void resetRejectsLateClaimButAllowsNewGeneration() throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         CapgoUpdater owner = new CapgoUpdater(new Logger("test"));
