@@ -5504,7 +5504,16 @@ public class AndroidCoreHardeningTest {
         assertShutdownDuringPublication(true, true);
     }
 
+    @Test
+    public void rolledBackResetSettlesStagedManifestWithoutPublishing() throws Exception {
+        assertPublicationAfterTransition(false, false, true);
+    }
+
     private void assertShutdownDuringPublication(boolean delaySuccess, boolean liveOnly) throws Exception {
+        assertPublicationAfterTransition(delaySuccess, liveOnly, false);
+    }
+
+    private void assertPublicationAfterTransition(boolean delaySuccess, boolean liveOnly, boolean rollback) throws Exception {
         Context appContext = RuntimeEnvironment.getApplication();
         File docs = temporary.newFolder("docs-shutdown-race");
         CapgoUpdater updater = new CapgoUpdater(new Logger("test"));
@@ -5653,15 +5662,26 @@ public class AndroidCoreHardeningTest {
             assertFalse(liveData.hasObservers());
             assertEquals(1, queuedIoTasks.size());
 
-            // Now teardown runs concurrently before io executes the queued finalization
-            if (!delaySuccess) snapshot.get(0).run();
+            if (rollback) {
+                updater.CAP_SERVER_PATH = com.getcapacitor.plugin.WebView.CAP_SERVER_PATH;
+                String previous = new File(docs, "versions/previous01").getPath();
+                updater.prefs.edit().putString(updater.CAP_SERVER_PATH, previous).commit();
+                CapgoUpdater.ResetState state = updater.captureResetState();
+                updater.prepareResetStateForTransition();
+                updater.restoreResetState(state);
+                assertEquals(previous, updater.prefs.getString(updater.CAP_SERVER_PATH, null));
+                assertEquals(1L, updater.prefs.getLong(CapgoUpdater.RESET_GENERATION, 0));
+            } else if (!delaySuccess) {
+                snapshot.get(0).run();
+            }
 
-            // Execute queued finalization: must still publish PENDING rather than being cancelled while leaving DOWNLOADING
+            // Exercise the actual observer settlement after the transition.
             queuedIoTasks.remove(0).run();
             assertSame(replacement, waiters.get(id));
             assertFalse(replacement.isDone());
-            assertEquals(BundleStatus.PENDING, updater.getBundleInfo(id).getStatus());
-            assertTrue(new File(new File(new File(docs, "versions"), id), "index.html").isFile());
+            assertEquals(rollback ? BundleStatus.ERROR : BundleStatus.PENDING, updater.getBundleInfo(id).getStatus());
+            assertEquals(!rollback, new File(new File(new File(docs, "versions"), id), "index.html").isFile());
+            assertFalse(staging.exists());
         } finally {
             updater.shutdown(false);
             DataManager.getInstance().clearManifest(appContext, id);

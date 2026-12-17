@@ -5151,7 +5151,9 @@ public class CapgoUpdater {
     static final String RESET_MARKER_WARNING =
         "Reset applied, but the reset marker could not be saved. Older manifest downloads may resume after restart.";
 
-    // Called under deleteLock, which also guards publication of PENDING.
+    // Advance twice under deleteLock, which also guards publication of PENDING. Staging protects
+    // against process death, then finalization covers work queued during reload. Rollback restores
+    // bundle selection only. Reusing a generation could authorize an older request on a later reset.
     private boolean commitResetMarker(SharedPreferences.Editor reset) {
         reset.putLong(RESET_GENERATION, prefs.getLong(RESET_GENERATION, 0) + 1);
         return reset.commit();
