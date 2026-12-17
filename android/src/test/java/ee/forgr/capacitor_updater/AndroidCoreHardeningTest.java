@@ -2314,6 +2314,83 @@ public class AndroidCoreHardeningTest {
     }
 
     @Test
+    public void unavailableManifestLookupLetsKeepArbitrateAndRetiresOnlyDiscardedRequest() throws Exception {
+        assertManifestLookupFallback(false);
+    }
+
+    @Test
+    public void failedKeepConfirmationPreservesPotentiallyAcceptedManifest() throws Exception {
+        assertManifestLookupFallback(true);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void assertManifestLookupFallback(boolean confirmationFails) throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        String id = "lookupfail";
+        DataManager data = DataManager.getInstance();
+        WorkManager manager = mock(WorkManager.class);
+        var continuation = mock(androidx.work.WorkContinuation.class);
+        var operation = mock(androidx.work.Operation.class);
+        ListenableFuture<androidx.work.Operation.State.SUCCESS> result = mock(ListenableFuture.class);
+        ListenableFuture<List<WorkInfo>> query = mock(ListenableFuture.class);
+        ListenableFuture<WorkInfo> byId = mock(ListenableFuture.class);
+        var requests = org.mockito.ArgumentCaptor.forClass(androidx.work.OneTimeWorkRequest.class);
+        String name = "bundle_" + id + "_1.2.3";
+        try (var work = org.mockito.Mockito.mockStatic(WorkManager.class)) {
+            work.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
+            when(manager.getWorkInfosForUniqueWork(name)).thenReturn(query);
+            when(query.get(any(Long.class), any(TimeUnit.class)))
+                .thenThrow(new TimeoutException())
+                .thenThrow(new java.util.concurrent.ExecutionException(new IOException("unavailable")));
+            when(
+                manager.beginUniqueWork(
+                    org.mockito.ArgumentMatchers.eq(name),
+                    org.mockito.ArgumentMatchers.eq(androidx.work.ExistingWorkPolicy.KEEP),
+                    requests.capture()
+                )
+            ).thenReturn(continuation);
+            when(continuation.enqueue()).thenReturn(operation);
+            when(operation.getResult()).thenReturn(result);
+            when(manager.getWorkInfoById(any(UUID.class))).thenReturn(byId);
+            if (confirmationFails) {
+                when(byId.get())
+                    .thenThrow(new java.util.concurrent.ExecutionException(new IOException("unknown outcome")))
+                    .thenReturn(null);
+            } else {
+                when(byId.get()).thenReturn(mock(WorkInfo.class)).thenReturn(null);
+            }
+            for (ListenableFuture<?> future : List.of(result, byId)) {
+                org.mockito.Mockito.doAnswer((inv) -> {
+                    inv.<Runnable>getArgument(0).run();
+                    return null;
+                })
+                    .when(future)
+                    .addListener(any(), any());
+            }
+            JSONArray first = new JSONArray().put("original");
+            data.setManifest(id, first);
+            enqueuePublicManifest(context, id);
+            var accepted = requests.getValue();
+            String digest = accepted.getWorkSpec().input.getString(DataManager.MANIFEST_DIGEST);
+            assertNotNull(digest);
+            assertEquals(first.toString(), data.queuedManifest(id, digest, accepted.getId()).toString());
+            data.setManifest(id, new JSONArray().put("duplicate"));
+            enqueuePublicManifest(context, id);
+            verify(continuation, times(2)).enqueue();
+            var discarded = requests.getValue();
+            verify(manager).getWorkInfoById(accepted.getId());
+            verify(manager).getWorkInfoById(discarded.getId());
+            assertFalse(data.hasManifestRequest(id, discarded.getId()));
+            assertTrue(data.hasManifestRequest(id, accepted.getId()));
+            assertEquals(1, new File(context.getNoBackupFilesDir(), "capgo_manifests/" + id + ".d").list().length);
+            data.clearAllManifests();
+            assertEquals(first.toString(), data.loadManifest(context, id, digest).toString());
+        } finally {
+            data.clearManifest(context, id);
+        }
+    }
+
+    @Test
     public void legacyEnqueueDownloadQueuesNonPreviewManifest() throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         String id = "release.42";

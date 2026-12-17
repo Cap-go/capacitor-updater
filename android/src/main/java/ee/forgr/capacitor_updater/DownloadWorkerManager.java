@@ -545,9 +545,21 @@ public class DownloadWorkerManager {
         UUID requestId = UUID.randomUUID();
         boolean submitted = false;
         try {
+            boolean lookupFailed = false;
             if (isManifest) {
                 long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WORK_QUERY_TIMEOUT_SECONDS);
-                for (WorkInfo work : queryName(manager, uniqueWorkName, deadline)) {
+                List<WorkInfo> existing;
+                try {
+                    existing = queryName(manager, uniqueWorkName, deadline);
+                } catch (InterruptedException interrupted) {
+                    throw interrupted;
+                } catch (Exception unavailable) {
+                    // The same-name lookup only avoids redundant snapshots. KEEP remains authoritative.
+                    if (logger != null) logger.warn("Manifest lookup unavailable, submitting with KEEP: " + unavailable);
+                    existing = java.util.Collections.emptyList();
+                    lookupFailed = true;
+                }
+                for (WorkInfo work : existing) {
                     if (!work.getState().isFinished()) {
                         data.discardStagedManifest(id, staged);
                         submitted = true;
@@ -583,6 +595,7 @@ public class DownloadWorkerManager {
                 submission = continuation.enqueue();
                 if (isManifest) data.markSubmitted(id, requestId);
             }
+            final boolean verifyKeptRequest = lookupFailed;
             var result = submission.getResult();
             result.addListener(() -> {
                 try {
@@ -597,6 +610,7 @@ public class DownloadWorkerManager {
                     Thread.currentThread().interrupt();
                 }
                 settleEnqueue(uniqueWorkName, reservation, true);
+                if (verifyKeptRequest) retireDiscardedRequest(manager, id, version, requestId);
             }, Runnable::run);
             submitted = true;
         } catch (InterruptedException interrupted) {
@@ -611,6 +625,26 @@ public class DownloadWorkerManager {
                 if (isManifest) data.rollbackEnqueue(id, requestId);
                 settleEnqueue(uniqueWorkName, reservation, false);
             }
+        }
+    }
+
+    // KEEP also reports success when another request won. Only a confirmed missing UUID
+    // permits cleanup. Never wait on WorkManager's own completion thread for another query.
+    private static void retireDiscardedRequest(WorkManager manager, String id, String version, UUID requestId) {
+        try {
+            var lookup = manager.getWorkInfoById(requestId);
+            lookup.addListener(() -> {
+                try {
+                    if (lookup.get() == null) DataManager.getInstance().retireObservedManifest(id, version, requestId);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                } catch (java.util.concurrent.ExecutionException | java.util.concurrent.CancellationException unavailable) {
+                    if (logger != null) logger.warn("Cannot confirm KEEP outcome: " + unavailable);
+                }
+            }, Runnable::run);
+        } catch (RuntimeException unavailable) {
+            // Submission already succeeded. A failed cleanup query must not roll it back.
+            if (logger != null) logger.warn("Cannot check KEEP outcome: " + unavailable);
         }
     }
 
