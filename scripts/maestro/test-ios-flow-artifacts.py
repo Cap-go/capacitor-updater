@@ -6,18 +6,21 @@ import tempfile
 import unittest
 
 RUNNER = pathlib.Path(__file__).with_name('run-ios-live-update.sh').read_text()
+ENV_SCRIPT = pathlib.Path(__file__).with_name('ios-maestro-env.sh').read_text()
 
 
 def runner_function(name):
+    script = ENV_SCRIPT if name in ('ios_maestro_path', 'write_ios_maestro_xcrun') else RUNNER
     # Execute the checked-in function with fake device commands, without starting a simulator.
-    start = RUNNER.index(f'{name}() {{\n')
-    end = RUNNER.index('\n}\n', start) + 3
-    return RUNNER[start:end]
+    start = script.index(f'{name}() {{\n')
+    end = script.index('\n}\n', start) + 3
+    return script[start:end]
 
 
 FLOW_FIXTURE = r'''
 MAESTRO_TEST_RETRIES=2
 MAESTRO_TIMEOUT_SECONDS=10
+IOS_MAESTRO_ENV=(env)
 MAESTRO_WORKSPACE_CONFIG=fake-config
 SIMULATOR_ID=fake-device
 APP_ID=fake-app
@@ -75,7 +78,7 @@ class IOSFlowArtifactTests(unittest.TestCase):
 
     def run_flow(self, ending='pass', count=1):
         return self.run_shell(
-            FLOW_FIXTURE + runner_function('run_flow')
+            FLOW_FIXTURE + runner_function('await_ios_bootstrap_driver') + runner_function('run_flow')
             + '\nrun_flow legacy-true-first-release fake-flow\n' * count,
             ending,
         )
@@ -124,6 +127,209 @@ sleep() { :; }
 ''' + runner_function('start_fake_server') + '\nstart_fake_server\n')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.results / 'fake-capgo-server-ios.log').read_text(), 'server event\n')
+
+    def test_edge_recovery_reuses_prewarm_then_resets_used_driver(self):
+        result = self.run_shell(
+            FLOW_FIXTURE + runner_function('reset_ios_maestro_driver')
+            + runner_function('await_ios_bootstrap_driver') + runner_function('run_flow')
+            + runner_function('run_edge_case_once') + r'''
+ROOT_DIR=/fake
+HOST_SERVER_URL=http://localhost
+ASSERT_SOURCE_BUILTIN=builtin
+ASSERT_SOURCE_DOWNLOADED=downloaded
+CAPGO_MAESTRO_SUMMARY_WAIT_MS=100
+IOS_DRIVER_USED_BY_FLOW=0
+edge_case_app_scenario() { echo edge-direct; }
+load_scenario_config() { printf 'builtin\t1\t2\n'; }
+control_server() { :; }
+apply_edge_case_fault() { :; }
+launch_example_app() { :; }
+wait_for_edge_case_fault_hit() { :; }
+assert_edge_case_failure_contained() { :; }
+assert_edge_case_recovered() { :; }
+edge_summary_pattern() { echo summary; }
+regex_escape_for_maestro() { echo pattern; }
+terminate_maestro_xcodebuild() { echo reset; }
+run_with_timeout() { echo recovery; }
+run_edge_case_once edge-direct-network-drop
+run_edge_case_once edge-direct-network-drop
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        events = [line for line in result.stdout.splitlines() if line in ('reset', 'recovery')]
+        self.assertEqual(events, ['recovery', 'reset', 'recovery'])
+
+    def test_single_flow_bootstrap_defers_driver_until_test(self):
+        self.run_bootstrap(prewarm=False)
+
+    def test_bootstrap_prewarms_only_the_selected_simulator(self):
+        self.run_bootstrap(prewarm=True)
+
+    def run_bootstrap(self, prewarm):
+        simulator = 'AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE'
+        tools = self.root / '.maestro' / 'bin'
+        tools.mkdir(parents=True)
+        xcrun = tools / 'xcrun'
+        xcrun.write_text(f"""#!/bin/sh
+echo "$*" >> "$HOME/calls"
+if [ "$*" = "simctl list devices available" ]; then
+  echo "    iPhone 16e ({simulator}) (Shutdown)"
+fi
+""")
+        maestro = tools / 'maestro'
+        maestro.write_text("""#!/bin/sh
+set -eu
+test -z "${ANDROID_HOME:-}"
+case ":$PATH:" in *":$HOME/sdk/emulator:"*) exit 1 ;; esac
+echo "$*" > "$HOME/driver"
+xcrun devicectl --json-output "$HOME/devices.json" list devices
+""")
+        for tool in (xcrun, maestro):
+            tool.chmod(0o755)
+        state = self.root / 'capgo-maestro-ios-bootstrap'
+        state.mkdir()
+        (state / 'sentinel').write_text('keep')
+        (state / 'status').write_text('stale')
+        script = pathlib.Path(__file__).with_name('ios-ci-bootstrap.sh')
+        env = {'PATH': f'{tools}:{self.root}/sdk/emulator:{os.environ["PATH"]}',
+               'HOME': str(self.root), 'TMPDIR': str(self.root), 'ANDROID_HOME': str(self.root / 'sdk'),
+               'CAPGO_MAESTRO_IOS_BOOTSTRAP_DIR': str(self.root),
+               'CAPGO_MAESTRO_IOS_BOOTSTRAP_INSTALL_SECONDS': '5'}
+        if not prewarm:
+            env['CAPGO_MAESTRO_IOS_PREWARM_DRIVER'] = '0'
+        for command in ('start', 'maestro-ready', 'wait'):
+            result = subprocess.run(['bash', str(script), command], env=env,
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((state / 'sentinel').read_text(), 'keep')
+        self.assertEqual((state / 'status').read_text().strip(), 'ok')
+        if prewarm:
+            self.assertIn(f'--device {simulator}', (self.root / 'driver').read_text())
+            self.assertEqual((self.root / 'devices.json').read_text().strip(), '{"result":{"devices":[]}}')
+        else:
+            self.assertFalse((self.root / 'driver').exists())
+            self.assertIn('deferring Maestro startup', result.stdout)
+        calls = (self.root / 'calls').read_text()
+        self.assertIn(f'simctl bootstatus {simulator} -b', calls)
+        self.assertNotIn('list devicetypes', calls)
+        self.assertNotIn('devicectl', calls)
+        self.assertNotIn('bootout', calls)
+        self.assertFalse(list(self.root.glob('capgo-ios-maestro-bin.*')))
+
+    def test_selection_failure_leaves_no_runner_directories(self):
+        xcrun = self.root / 'xcrun'
+        xcrun.write_text('#!/bin/sh\necho "selection failed" >&2\nexit 17\n')
+        xcrun.chmod(0o755)
+        scripts = pathlib.Path(__file__).resolve().parents[1]
+        for runner in (scripts / 'test-maestro-ios.sh', scripts / 'maestro/run-ios-live-update.sh'):
+            with self.subTest(runner=runner.name):
+                result = subprocess.run(
+                    ['bash', str(runner)], capture_output=True, text=True, timeout=10,
+                    env={'PATH': f'{self.root}:{os.environ["PATH"]}', 'HOME': str(self.root),
+                         'TMPDIR': str(self.root), 'CAPGO_MAESTRO_DEVICE_BASE_URL': 'http://127.0.0.1:3192'},
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('selection failed', result.stderr)
+                self.assertFalse(list(self.root.glob('capgo-*')))
+
+    def test_creation_queries_device_types_only_once(self):
+        xcrun = self.root / 'xcrun'
+        xcrun.write_text("""#!/bin/sh
+echo "$*" >> "$HOME/calls"
+case "$*" in
+  "simctl list runtimes available") echo "iOS 26 - com.apple.CoreSimulator.SimRuntime.iOS-26" ;;
+  "simctl list devicetypes") echo "iPhone 15 (com.apple.CoreSimulator.SimDeviceType.iPhone-15)" ;;
+  "simctl create "*) echo created-device ;;
+esac
+""")
+        xcrun.chmod(0o755)
+        result = subprocess.run(['bash', str(pathlib.Path(__file__).with_name('select-ios-simulator.sh'))],
+                                env={'HOME': str(self.root), 'TMPDIR': str(self.root),
+                                     'PATH': f'{self.root}:{os.environ["PATH"]}'},
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), 'created-device')
+        self.assertEqual((self.root / 'calls').read_text().count('simctl list devicetypes'), 1)
+
+    def test_ios_maestro_path_keeps_empty_fields(self):
+        result = self.run_shell(runner_function('ios_maestro_path') + r'''
+IOS_MAESTRO_ANDROID_SDK_ROOT_VARS=(ANDROID_HOME ANDROID_SDK_ROOT ANDROID_SDK ANDROID)
+unset ANDROID_SDK_ROOT ANDROID_SDK_HOME ANDROID_SDK ANDROID
+echo "[$(ANDROID_HOME=/sdk PATH=:/usr/bin:/sdk/platform-tools::/bin ios_maestro_path)]"
+echo "[$(ANDROID_HOME=/sdk PATH=/usr/bin:/bin: ios_maestro_path)]"
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, '[:/usr/bin::/bin]\n[/usr/bin:/bin:]\n')
+
+    def test_ios_maestro_path_hides_android_sdk(self):
+        result = self.run_shell(runner_function('ios_maestro_path') + r'''
+IOS_MAESTRO_ANDROID_SDK_ROOT_VARS=(ANDROID_HOME ANDROID_SDK_ROOT ANDROID_SDK ANDROID)
+unset ANDROID_SDK_ROOT ANDROID_SDK_HOME ANDROID_SDK ANDROID
+filtered="$(ANDROID_HOME=/sdk PATH=/sdk/platform-tools:/usr/bin:/sdk:/sdk-extra/bin:/sdk/emulator:/opt/tools/platform-tools:/bin ios_maestro_path)"
+echo "$filtered"
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, '/usr/bin:/sdk-extra/bin:/bin\n')
+
+    def test_ios_maestro_path_hides_every_android_sdk_root_variable(self):
+        result = self.run_shell(runner_function('ios_maestro_path') + r'''
+IOS_MAESTRO_ANDROID_SDK_ROOT_VARS=(ANDROID_HOME ANDROID_SDK_ROOT ANDROID_SDK ANDROID)
+unset ANDROID_HOME ANDROID_SDK_ROOT ANDROID_SDK_HOME
+filtered="$(ANDROID_SDK_ROOT=/a ANDROID_SDK=/b ANDROID=/c PATH=/a/tools:/usr/bin:/b:/c/emulator:/bin ios_maestro_path)"
+echo "$filtered"
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, '/usr/bin:/bin\n')
+
+    def test_ios_maestro_path_keeps_maestro_under_android_sdk_home(self):
+        """ANDROID_SDK_HOME names the parent of .android, often $HOME, where Maestro installs."""
+        script = ENV_SCRIPT
+        arrays = ''.join(line + '\n' for line in script.splitlines() if line.startswith('IOS_MAESTRO_ANDROID_SDK_'))
+        self.assertEqual(arrays.count('\n'), 2)
+        result = self.run_shell(runner_function('ios_maestro_path') + arrays + r'''
+unset ANDROID_SDK_ROOT ANDROID_SDK ANDROID
+filtered="$(ANDROID_SDK_HOME=/home/me ANDROID_HOME=/home/me/Library/Android/sdk PATH=/home/me/.maestro/bin:/home/me/Library/Android/sdk/platform-tools:/usr/bin ios_maestro_path)"
+echo "$filtered"
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, '/home/me/.maestro/bin:/usr/bin\n')
+
+    def test_android_sdk_variables_are_unset_only_after_maestro_path_is_built(self):
+        # ios_maestro_path reads the SDK roots to drop their directories; unsetting them first keeps those
+        # directories (for example <sdk>/emulator) in Maestro's PATH.
+        lines = ENV_SCRIPT.splitlines()
+        path_line = lines.index('IOS_MAESTRO_ENV+=("PATH=$IOS_MAESTRO_BIN_DIR:$(ios_maestro_path)")')
+        unset_lines = [i for i, line in enumerate(lines) if line.startswith('unset ANDROID_HOME')]
+        self.assertEqual(len(unset_lines), 1, unset_lines)
+        self.assertGreater(unset_lines[0], path_line)
+
+    def test_ios_maestro_env_unsets_android_sdk_home(self):
+        script = ENV_SCRIPT
+        self.assertIn('IOS_MAESTRO_ANDROID_SDK_VARS=(ANDROID_HOME ANDROID_SDK_ROOT ANDROID_SDK_HOME ANDROID_SDK ANDROID)', script)
+        self.assertIn('IOS_MAESTRO_ENV+=(-u "$ios_maestro_sdk_var")', script)
+
+    def test_maestro_xcrun_reports_no_physical_devices(self):
+        result = self.run_shell(runner_function('write_ios_maestro_xcrun') + f'''
+write_ios_maestro_xcrun "{self.root}"
+"{self.root}/xcrun" devicectl --json-output "{self.root}/devices.json" list devices
+cat "{self.root}/devices.json"
+grep -q 'exec /usr/bin/xcrun "$@"' "{self.root}/xcrun"
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, '{"result":{"devices":[]}}\n')
+
+    def test_maestro_xcrun_forwards_other_commands(self):
+        fake_bin = self.root / 'fake-usr-bin'
+        result = self.run_shell(runner_function('write_ios_maestro_xcrun') + f'''
+write_ios_maestro_xcrun "{self.root}"
+sed 's#/usr/bin/xcrun#{fake_bin}/xcrun#' "{self.root}/xcrun" > "{self.root}/xcrun-test"
+mkdir -p "{fake_bin}"
+printf '#!/bin/sh\necho "real xcrun $*"\n' > "{fake_bin}/xcrun"
+chmod +x "{fake_bin}/xcrun" "{self.root}/xcrun-test"
+"{self.root}/xcrun-test" simctl list -j
+"{self.root}/xcrun-test" devicectl device uninstall app --device x y
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, 'real xcrun simctl list -j\nreal xcrun devicectl device uninstall app --device x y\n')
 
 
 if __name__ == '__main__':

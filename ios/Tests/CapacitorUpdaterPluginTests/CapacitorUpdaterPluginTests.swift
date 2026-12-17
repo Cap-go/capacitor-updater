@@ -5642,7 +5642,8 @@ class CapacitorUpdaterTests: XCTestCase {
         updater.latestResponse = latest
         updater.manifestDownloadBundles = [manifestABundle, manifestBBundle]
 
-        let testPlugin = ConcurrentDownloadCapacitorUpdaterPlugin()
+        let testPlugin = InlineBackgroundCheckPlugin()
+        testPlugin.logger = testLogger
         testPlugin.implementation = updater
         testPlugin.setAutoUpdateModeForTesting(CapacitorUpdaterPlugin.autoUpdateModeBackground)
         testPlugin.setUpdateUrlForTesting("https://example.com/channel")
@@ -5658,24 +5659,17 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertEqual(updater.manifestDownloadCalls, 1)
         updater.existingBundleValue = manifestABundle
 
-        let mismatchHandled = expectation(description: "backgroundDownload downloaded manifest B instead of reusing manifest A")
-        testPlugin.onSendReadyToJs = { _ in
-            mismatchHandled.fulfill()
-        }
+        let queued = "update downloaded, will install next background"
         testPlugin.backgroundDownload()
-        wait(for: [mismatchHandled], timeout: 5.0)
+        XCTAssertEqual(testPlugin.readyMessages, [queued])
 
         XCTAssertEqual(updater.manifestDownloadCalls, 2)
         XCTAssertEqual(updater.lastSetNextBundleId, "manifest-b-id")
 
         // A subsequent backgroundDownload requesting the same manifest B should reuse it.
         updater.existingBundleValue = manifestBBundle
-        let matchReused = expectation(description: "backgroundDownload reused matching manifest B")
-        testPlugin.onSendReadyToJs = { _ in
-            matchReused.fulfill()
-        }
         testPlugin.backgroundDownload()
-        wait(for: [matchReused], timeout: 5.0)
+        XCTAssertEqual(testPlugin.readyMessages, [queued, queued])
 
         XCTAssertEqual(updater.manifestDownloadCalls, 2)
         XCTAssertEqual(updater.lastSetNextBundleId, "manifest-b-id")
@@ -5720,40 +5714,37 @@ class CapacitorUpdaterTests: XCTestCase {
         updater.downloadedBundleValue = jsBundle
         // The retained ERROR copy is listed after the new JS copy, so a first-match lookup would miss it.
         updater.additionalVersionBundles = [retainedError]
-        updater.onDownloadStart = {
-            updater.existingBundleValue = jsBundle
+        updater.onDownloadStart = { [weak updater] in
+            updater?.existingBundleValue = jsBundle
             downloadEntered.signal()
-            _ = allowFinish.wait(timeout: .now() + 5.0)
+            XCTAssertEqual(allowFinish.wait(timeout: .now() + 5.0), .success, "JS must remain in flight until rejection")
         }
 
-        let testPlugin = ConcurrentDownloadCapacitorUpdaterPlugin()
+        // Run the check on the test thread while the JS transfer is paused on its worker.
+        // A second queued worker could start after the transfer's five-second gate expired.
+        let testPlugin = InlineBackgroundCheckPlugin()
+        testPlugin.logger = testLogger
         testPlugin.implementation = updater
         testPlugin.setAutoUpdateModeForTesting(CapacitorUpdaterPlugin.autoUpdateModeBackground)
         testPlugin.setUpdateUrlForTesting("https://example.com/channel")
 
-        let bgRejected = expectation(description: "backgroundDownload rejected retained ERROR bundle listed second")
-        testPlugin.onSendReadyToJs = { msg in
-            if msg == "Latest version is in error state. Aborting update." {
-                bgRejected.fulfill()
-            }
-        }
-
         let jsDone = expectation(description: "JS download succeeded")
         DispatchQueue.global(qos: .userInitiated).async {
             defer { jsDone.fulfill() }
-            _ = try? testPlugin.downloadBundleForTesting(
+            let downloaded = try? testPlugin.downloadBundleForTesting(
                 urlString: "https://example.com/update-9.3.0.zip",
                 version: "9.3.0",
                 sessionKey: "",
                 checksum: "abc123",
                 manifestEntries: nil
             )
+            XCTAssertEqual(downloaded?.getId(), "js-9.3.0")
         }
         XCTAssertEqual(downloadEntered.wait(timeout: .now() + 5.0), .success)
         XCTAssertEqual(updater.getBundleInfoByVersionName(version: "9.3.0")?.getId(), "js-9.3.0")
 
         testPlugin.backgroundDownload()
-        wait(for: [bgRejected], timeout: 5.0)
+        XCTAssertEqual(testPlugin.readyMessages, ["Latest version is in error state. Aborting update."])
         XCTAssertEqual(updater.setNextBundleCalls, 0)
         XCTAssertEqual(updater.downloadCalls, 1)
 
@@ -6375,6 +6366,18 @@ private final class CoalescingDownloadCapgoUpdater: FreshDownloadCapgoUpdater {
         let result = super.setNextBundle(next: next)
         onSetNextBundle?()
         return result
+    }
+}
+
+private final class InlineBackgroundCheckPlugin: TestableCapacitorUpdaterPlugin {
+    private(set) var readyMessages: [String] = []
+
+    override func beginDownloadBackgroundTask() {
+        // The test runs the check inline without registering a UIKit background task.
+    }
+
+    override func sendReadyToJs(current: BundleInfo, msg: String) {
+        readyMessages.append(msg)
     }
 }
 

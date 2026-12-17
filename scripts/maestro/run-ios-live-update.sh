@@ -4,6 +4,11 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 MAESTRO_WORKSPACE_CONFIG="$ROOT_DIR/.maestro/config.yaml"
+# Only CI bootstrap guarantees a fresh driver. A local simulator may retain an earlier session.
+IOS_DRIVER_USED_BY_FLOW=1
+if [[ "${CAPGO_MAESTRO_IOS_BOOTSTRAPPED:-0}" == "1" ]]; then
+  IOS_DRIVER_USED_BY_FLOW=0
+fi
 # shellcheck source=scripts/maestro/start-fake-server.sh
 source "$ROOT_DIR/scripts/maestro/start-fake-server.sh"
 EXAMPLE_DIR="$ROOT_DIR/example-app"
@@ -94,13 +99,14 @@ fi
 
 export CAPGO_MAESTRO_DEVICE_BASE_URL="$DEVICE_SERVER_URL"
 
+SIMULATOR_ID="${CAPGO_MAESTRO_IOS_SIMULATOR_ID:-$(default_simulator_id)}"
+
 if [[ -n "${CAPGO_MAESTRO_IOS_DERIVED_DATA_PATH:-}" ]]; then
   DERIVED_DATA_PATH="$CAPGO_MAESTRO_IOS_DERIVED_DATA_PATH"
 else
   DERIVED_DATA_PATH="$(mktemp -d "${TMPDIR:-/tmp}/capgo-maestro-ios-derived-data.XXXXXX")"
 fi
 
-SIMULATOR_ID="${CAPGO_MAESTRO_IOS_SIMULATOR_ID:-$(default_simulator_id)}"
 APP_PATH="${CAPGO_MAESTRO_IOS_APP_PATH:-$DERIVED_DATA_PATH/Build/Products/Debug-iphonesimulator/App.app}"
 
 maestro_runtime_js() {
@@ -111,7 +117,12 @@ maestro_runtime_js() {
   node "$@"
 }
 
+IOS_MAESTRO_BIN_DIR=""
 cleanup() {
+  if [[ -n "$IOS_MAESTRO_BIN_DIR" ]]; then
+    rm -rf "$IOS_MAESTRO_BIN_DIR"
+  fi
+
   if [[ -n "$SERVER_PID" ]] && kill -0 "$SERVER_PID" >/dev/null 2>&1; then
     kill "$SERVER_PID" >/dev/null 2>&1 || true
     wait "$SERVER_PID" 2>/dev/null || true
@@ -125,6 +136,9 @@ cleanup() {
 }
 
 trap cleanup EXIT
+
+# shellcheck source=scripts/maestro/ios-maestro-env.sh
+source "$ROOT_DIR/scripts/maestro/ios-maestro-env.sh"
 
 run_with_timeout() {
   local timeout_seconds="$1"
@@ -365,6 +379,7 @@ reinstall_example_app() {
 }
 
 reset_ios_maestro_driver() {
+  IOS_DRIVER_USED_BY_FLOW=0
   run_cleanup_command 10 xcrun simctl terminate "$SIMULATOR_ID" dev.mobile.maestro-driver-iosUITests.xctrunner
   run_cleanup_command 10 xcrun simctl terminate "$SIMULATOR_ID" dev.mobile.maestro-driver-iosUITests
   run_cleanup_command 5 pkill -f 'maestro-driver-iosUITests'
@@ -441,6 +456,16 @@ read_app_marketing_version() {
   return 0
 }
 
+# In CI the bootstrap may still be starting the Maestro driver when this script begins: the app install
+# and fault setup do not need it, so wait for it only right before the first app launch or Maestro
+# command.
+await_ios_bootstrap_driver() {
+  if [[ "${CAPGO_MAESTRO_IOS_DRIVER_PENDING:-0}" == "1" ]]; then
+    "$ROOT_DIR/scripts/maestro/ios-ci-bootstrap.sh" wait "${CAPGO_MAESTRO_IOS_DRIVER_WAIT_SECONDS:-300}" || return 1
+    CAPGO_MAESTRO_IOS_DRIVER_PENDING=0
+  fi
+}
+
 run_flow() {
   local label="$1"
   local flow_path="$2"
@@ -460,6 +485,7 @@ run_flow() {
   done
 
   mkdir -p "$flow_results_root"
+  await_ios_bootstrap_driver || return 1
   while [[ $attempt -le $MAESTRO_TEST_RETRIES ]]; do
     # Keep earlier failures even when a retry or an outer edge-case attempt is cancelled.
     flow_results_dir="$(mktemp -d "$flow_results_root/attempt-${attempt}.XXXXXX")"
@@ -467,10 +493,11 @@ run_flow() {
 
     echo "Running iOS Maestro flow: ${label} (attempt ${attempt}/${MAESTRO_TEST_RETRIES})"
 
+    IOS_DRIVER_USED_BY_FLOW=1
     set +e
     if ((${#maestro_args[@]} > 0)); then
       run_with_timeout "$MAESTRO_TIMEOUT_SECONDS" \
-        maestro test \
+        "${IOS_MAESTRO_ENV[@]}" maestro test \
           --config "$MAESTRO_WORKSPACE_CONFIG" \
           -p ios \
           --device "$SIMULATOR_ID" \
@@ -484,7 +511,7 @@ run_flow() {
           --test-output-dir "$flow_results_dir/artifacts" 2>&1 | tee "$output_file"
     else
       run_with_timeout "$MAESTRO_TIMEOUT_SECONDS" \
-        maestro test \
+        "${IOS_MAESTRO_ENV[@]}" maestro test \
           --config "$MAESTRO_WORKSPACE_CONFIG" \
           -p ios \
           --device "$SIMULATOR_ID" \
@@ -684,6 +711,10 @@ build_and_install_scenario() {
 }
 
 launch_example_app() {
+  # The app's first launch must not race the driver prewarm: while the XCUITest runner was still
+  # starting, the app's update check and stats reached the fake server about a minute late, the
+  # plugin reported timeout_error, and edge-kill-download never saw the bundle download start.
+  await_ios_bootstrap_driver || return 1
   xcrun simctl launch "$SIMULATOR_ID" "$APP_ID" >/dev/null
 }
 
@@ -798,8 +829,9 @@ run_edge_case_once() {
     "$ASSERT_SOURCE_DOWNLOADED" \
     "Current bundle version: $first_release")"
 
-  # kill-download just relaunched the app; resetting the XCTest driver here can crash it mid-recovery.
-  if [[ "$edge_case_id" != "edge-kill-download" ]]; then
+  # Keep the prewarmed driver for its first flow. Resetting after kill-download's relaunch
+  # can crash the app mid-recovery, even if a previous flow used the driver.
+  if [[ "$edge_case_id" != "edge-kill-download" && "$IOS_DRIVER_USED_BY_FLOW" == "1" ]]; then
     reset_ios_maestro_driver
   fi
 
@@ -1097,7 +1129,10 @@ mkdir -p "$RESULTS_DIR"
 
 echo "Using iOS device server URL: $DEVICE_SERVER_URL"
 
-if [[ "${CAPGO_MAESTRO_IOS_SKIP_BOOT:-0}" == "1" ]]; then
+if [[ "${CAPGO_MAESTRO_IOS_BOOTSTRAPPED:-0}" == "1" ]]; then
+  # scripts/maestro/ios-ci-bootstrap.sh already booted the simulator and disabled animations.
+  :
+elif [[ "${CAPGO_MAESTRO_IOS_SKIP_BOOT:-0}" == "1" ]]; then
   xcrun simctl boot "$SIMULATOR_ID" >/dev/null 2>&1 || true
   "$ROOT_DIR/scripts/maestro/disable-device-animations.sh" ios "$SIMULATOR_ID"
 else
