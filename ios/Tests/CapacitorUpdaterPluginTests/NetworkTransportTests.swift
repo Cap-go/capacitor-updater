@@ -830,10 +830,14 @@ final class NetworkTransportTests: XCTestCase {
             try Data(UUID().uuidString.utf8).write(to: expected)
             defer { try? FileManager.default.removeItem(at: expected) }
             let hash = CryptoCipher.calcChecksum(filePath: expected)
+            let responseLock = NSLock()
             var responseCount = 0
             server.respond { _ in
+                responseLock.lock()
                 responseCount += 1
-                return .init(status: status, body: Data("incorrect".utf8), dropConnection: dropFirstConnection && responseCount == 1)
+                let dropConnection = dropFirstConnection && responseCount == 1
+                responseLock.unlock()
+                return .init(status: status, body: Data("incorrect".utf8), dropConnection: dropConnection)
             }
             let downloadURL = server.baseURL.appendingPathComponent(UUID().uuidString)
             let downloadedFile = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
