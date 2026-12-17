@@ -1914,6 +1914,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
         final java.util.concurrent.atomic.AtomicBoolean exitFinalized
     ) {
         synchronized (this.previewSelectionLock) {
+            if (exitFinalized != null && exitFinalized.get()) {
+                return true;
+            }
             if (
                 this.previewSelections.get() != previewSelectionsAtStart ||
                 this.previewSessionGeneration.get() != previewSessionGenerationAtStart
@@ -1926,7 +1929,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 this.lastFinalizedPreviewSessionGeneration == previewSessionGenerationAtStart
             ) {
                 // Only this exit's own finalize counts: another exit in the same session shares the token pair.
-                return exitFinalized != null && exitFinalized.get();
+                return false;
             }
             this.adoptNewerLoadOfTheSameBundle(stagedPath, previewSelectionsAtStart);
             if (this.lastReloadWasSuperseded()) {
@@ -6939,7 +6942,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
             // clear it. With notifyAppReady recording its report under the same lock, a report either
             // comes first (no guard kept) or clears this guard afterwards (the session has ended).
             synchronized (this.readyGuardLock) {
-                if (this.readyReportedPage == null || this.readyReportedPage != this.liveReadyPage) {
+                final ReadyPageState navigationPage = this.currentNavigationReadyPageLocked();
+                if (this.readyReportedPage == null || this.readyReportedPage != navigationPage) {
                     this.implementation.previewSession = true;
                     keptPreviewGuard = true;
                 }

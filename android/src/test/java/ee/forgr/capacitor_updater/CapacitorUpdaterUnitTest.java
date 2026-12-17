@@ -7402,17 +7402,24 @@ public class CapacitorUpdaterUnitTest {
             assertTrue(gate.markDispatched(earlier));
             gate.navigationStarted(earlier);
             final java.util.concurrent.BlockingQueue<Runnable> mainQueue = new java.util.concurrent.LinkedBlockingQueue<>();
-            final java.util.List<Thread> barrierThreads = java.util.Collections.synchronizedList(new ArrayList<>());
+            final java.util.concurrent.BlockingQueue<Runnable> pluginQueue = new java.util.concurrent.LinkedBlockingQueue<>();
             doAnswer((inv) -> {
-                final Runnable barrier = inv.getArgument(0);
-                final Thread barrierThread = new Thread(barrier);
-                barrierThreads.add(barrierThread);
-                barrierThread.setDaemon(true);
-                barrierThread.start();
+                pluginQueue.add(inv.getArgument(0));
                 return null;
             })
                 .when(bridge)
                 .execute(any(Runnable.class));
+            final Thread pluginThread = new Thread(() -> {
+                try {
+                    while (!Thread.currentThread().isInterrupted()) {
+                        pluginQueue.take().run();
+                    }
+                } catch (final InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }, "capacitor-plugin-fifo-test");
+            pluginThread.setDaemon(true);
+            pluginThread.start();
             when(webView.post(any())).thenAnswer((inv) -> {
                 mainQueue.add(inv.getArgument(0));
                 return true;
@@ -7447,10 +7454,10 @@ public class CapacitorUpdaterUnitTest {
             try {
                 older.start();
                 final long olderBarrierDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-                while (barrierThreads.isEmpty() && System.nanoTime() < olderBarrierDeadline) {
+                while (mainQueue.isEmpty() && System.nanoTime() < olderBarrierDeadline) {
                     Thread.onSpinWait();
                 }
-                assertFalse("the older reload started its plugin thread barrier", barrierThreads.isEmpty());
+                assertFalse("the older reload started its plugin thread barrier", mainQueue.isEmpty());
                 // This thread stands in for the main thread.
                 loopers.when(Looper::myLooper).thenReturn(main);
                 final Runnable olderDispatch = mainQueue.poll(5, TimeUnit.SECONDS);
@@ -7472,9 +7479,10 @@ public class CapacitorUpdaterUnitTest {
                 plugin.reloadDispatchTimeoutMs = 1_000;
                 newer.start();
                 final long newerBarrierDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-                while (barrierThreads.size() < 2 && System.nanoTime() < newerBarrierDeadline) {
+                while (pluginQueue.isEmpty() && newer.isAlive() && System.nanoTime() < newerBarrierDeadline) {
                     Thread.onSpinWait();
                 }
+                assertFalse("the newer reload queued behind the older barrier", pluginQueue.isEmpty());
                 assertTrue(gate.pageStarted());
                 gate.cleanupDone((event) -> {});
                 final Runnable newerDispatch = mainQueue.poll(10, TimeUnit.SECONDS);
@@ -7529,10 +7537,8 @@ public class CapacitorUpdaterUnitTest {
                 newer.interrupt();
                 older.join(2000);
                 newer.join(2000);
-                for (final Thread barrierThread : barrierThreads) {
-                    barrierThread.interrupt();
-                    barrierThread.join(2000);
-                }
+                pluginThread.interrupt();
+                pluginThread.join(2000);
             }
         }
     }
