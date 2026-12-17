@@ -840,9 +840,9 @@ run_edge_case_once() {
     recovery_wait_seconds="${CAPGO_MAESTRO_EDGE_OFFLINE_RECOVERY_WAIT_SECONDS:-20}"
     EDGE_CASE_RECOVERY_CYCLES="${CAPGO_MAESTRO_EDGE_OFFLINE_RECOVERY_CYCLES:-2}"
   elif [[ "$edge_case_id" == "edge-corrupt-bundle" ]]; then
-    # Worst case is (cycles + 1) * wait = 240s, well inside the 9 minute step timeout
-    # so the success marker is always written before the step deadline.
-    recovery_wait_seconds="${CAPGO_MAESTRO_EDGE_CORRUPT_RECOVERY_WAIT_SECONDS:-60}"
+    # The queued recovery helper budgets cycles + 2 windows. Keep its default polling
+    # budget below the previous four 60s windows, including the late retry.
+    recovery_wait_seconds="${CAPGO_MAESTRO_EDGE_CORRUPT_RECOVERY_WAIT_SECONDS:-45}"
     EDGE_CASE_RECOVERY_CYCLES="${CAPGO_MAESTRO_EDGE_CORRUPT_RECOVERY_CYCLES:-3}"
   fi
 
@@ -857,7 +857,7 @@ run_edge_case_once() {
     recovery_fragments+=("Notify app ready: ok ($first_release)")
   fi
 
-  if [[ "$edge_case_id" == "edge-network-drop" || "$edge_case_id" == "edge-offline-check" ]]; then
+  if [[ "$edge_case_id" == "edge-network-drop" || "$edge_case_id" == "edge-offline-check" || "$edge_case_id" == "edge-corrupt-bundle" ]]; then
     if [[ "$edge_case_id" == "edge-network-drop" ]]; then
       EDGE_CASE_RECOVERY_CYCLES="${CAPGO_MAESTRO_EDGE_NETWORK_DROP_RECOVERY_CYCLES:-2}"
     fi

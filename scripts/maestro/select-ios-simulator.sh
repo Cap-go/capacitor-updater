@@ -17,7 +17,6 @@ preferred_names=(
 )
 
 available_devices="$(xcrun simctl list devices available)"
-available_device_types="$(xcrun simctl list devicetypes)"
 device_line_regex='^[[:space:]]*(.*)[[:space:]]\(([0-9A-F-]{36})\)[[:space:]]\([^)]*\)[[:space:]]*$'
 
 find_existing_device() {
@@ -25,12 +24,16 @@ find_existing_device() {
   local line=""
   local name=""
   local simulator_id=""
+  local runtime=""
 
   while IFS= read -r line; do
-    if [[ "$line" =~ $device_line_regex ]]; then
+    if [[ "$line" =~ ^--[[:space:]](.*)[[:space:]]--$ ]]; then
+      runtime="${BASH_REMATCH[1]}"
+    elif [[ "$line" =~ $device_line_regex ]]; then
       name="${BASH_REMATCH[1]}"
       simulator_id="${BASH_REMATCH[2]}"
       if [[ "$name" == "$preferred_name" ]]; then
+        echo "Reusing existing simulator \"$name\" ($runtime)" >&2
         printf '%s\n' "$simulator_id"
         return 0
       fi
@@ -67,6 +70,8 @@ device_type_identifier_for_name() {
   local name=""
   local identifier=""
 
+  local available_device_types="$2"
+
   while IFS= read -r line; do
     line="${line#"${line%%[![:space:]]*}"}"
     identifier="${line##* (}"
@@ -85,16 +90,19 @@ create_lightweight_device() {
   local device_type=""
   local simulator_id=""
   local create_error_log=""
+  local available_device_types=""
 
   runtime_id="$(latest_ios_runtime)"
   if [[ -z "$runtime_id" ]]; then
     return 1
   fi
 
+  # Fetch once before per-candidate command substitutions spawn subshells.
+  available_device_types="$(xcrun simctl list devicetypes)" || return 1
   create_error_log="$(mktemp "${TMPDIR:-/tmp}/capgo-simctl-create.XXXXXX")"
 
   for device_name in "${preferred_names[@]:1}"; do
-    device_type="$(device_type_identifier_for_name "$device_name")"
+    device_type="$(device_type_identifier_for_name "$device_name" "$available_device_types")"
     if [[ -n "$device_type" ]] &&
       simulator_id="$(xcrun simctl create "Capgo Maestro iPhone" "$device_type" "$runtime_id" 2>"$create_error_log")" &&
       [[ -n "$simulator_id" ]]; then
