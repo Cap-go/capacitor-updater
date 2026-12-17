@@ -124,26 +124,45 @@ public class DataManager {
     }
 
     synchronized String persistManifest(Context context, String id, UUID requestId, byte[] bytes, String version) {
-        return persistManifest(context, id, requestId, bytes, version, getManifest(id));
+        return prepareManifest(context, id, requestId, bytes, version, getManifest(id), null);
     }
 
-    synchronized String persistManifest(Context context, String id, UUID requestId, byte[] bytes, String version, JSONArray staged) {
-        File directory = snapshotDirectory(context);
-        if (directory == null) throw new IllegalStateException("Manifest storage unavailable");
+    static final String LIVE_ONLY = "manifest_live_only";
+
+    synchronized String prepareManifest(
+        Context context,
+        String id,
+        UUID requestId,
+        byte[] bytes,
+        String version,
+        JSONArray staged,
+        androidx.work.Data.Builder inputs
+    ) {
+        if (!isDownloadId(id)) throw new IllegalArgumentException("Invalid manifest download ID");
         try {
-            File group = snapshotGroup(directory, id);
-            Files.createDirectories(group.toPath());
             String digest = CryptoCipher.calcChecksumOrThrow(new ByteArrayInputStream(bytes));
-            File file = new File(group, digest);
-            // A file already on disk may belong to a worker from another process.
-            // Only roll back a file created here, after the last live reference fails.
-            File createdFile = file.exists() ? null : file;
-            File temp = new File(group, digest + ".tmp");
+            File createdFile = null;
             try {
-                Files.write(temp.toPath(), bytes);
-                Files.move(temp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-            } finally {
-                Files.deleteIfExists(temp.toPath());
+                File directory = snapshotDirectory(context);
+                if (directory == null) throw new IOException("Manifest storage unavailable");
+                File group = snapshotGroup(directory, id);
+                Files.createDirectories(group.toPath());
+                File file = new File(group, digest);
+                // A file already on disk may belong to a worker from another process.
+                // Only roll back a file created here, after the last live reference fails.
+                createdFile = file.exists() ? null : file;
+                File temp = new File(group, digest + ".tmp");
+                try {
+                    Files.write(temp.toPath(), bytes);
+                    Files.move(temp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                } finally {
+                    Files.deleteIfExists(temp.toPath());
+                }
+            } catch (IOException storage) {
+                if (inputs == null) throw storage;
+                // Keep the UUID-bound live payload, but never restore a stale disk copy.
+                createdFile = null;
+                inputs.putBoolean(LIVE_ONLY, true);
             }
             if (requestId != null) {
                 Map<UUID, QueuedRequest> requests = queued.computeIfAbsent(id, (key) -> new HashMap<>());
@@ -202,6 +221,11 @@ public class DataManager {
             found = true;
         }
         return false;
+    }
+
+    synchronized boolean hasManifestRequest(String id, UUID requestId) {
+        var requests = queued.get(id);
+        return requests != null && requests.containsKey(requestId);
     }
 
     // Drop only the live observer binding. Keep the durable payload for recovery.

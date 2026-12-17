@@ -2543,6 +2543,7 @@ public class CapgoUpdater {
             final String dest = prefs == null ? null : prefs.getString(id + MANIFEST_DEST_SUFFIX, null);
             final DataManager data = DataManager.getInstance();
             final java.util.UUID request;
+            final boolean staleManifest;
             deleteLock.lock();
             try {
                 synchronized (data) {
@@ -2551,7 +2552,9 @@ public class CapgoUpdater {
                     java.util.UUID pinned = observed.pinnedId();
                     if (data.retainManifestObserver(id, observedVersion, pinned)) return;
                     if (!terminalHandled.compareAndSet(false, true)) return;
-                    request = isManifestStagingFolderName(dest) ? data.detachManifestObserver(id, observedVersion, pinned) : null;
+                    boolean manifest = isManifestStagingFolderName(dest);
+                    staleManifest = manifest && pinned != null && !data.hasManifestRequest(id, pinned);
+                    request = manifest ? data.detachManifestObserver(id, observedVersion, pinned) : null;
                 }
                 finalization.cancelled = true;
                 if (finalization.running == null) retireDownloadFinalization(finalization);
@@ -2560,6 +2563,11 @@ public class CapgoUpdater {
             }
             removeObserver.run();
             observedDownloadVersions.remove(id, observedVersion);
+            if (staleManifest) {
+                // The old UUID has already retired. The work name may now belong to a replacement.
+                cancelled.run();
+                return;
+            }
             if (request != null) {
                 try {
                     DownloadWorkerManager.cancelDetachedManifest(context, id, request, () -> {
@@ -6392,6 +6400,14 @@ public class CapgoUpdater {
         }
         ensureStatsTimerStarted();
         return true;
+    }
+
+    void restoreAndClaimStatsOwnership() {
+        // A stopped owner may still be persisting a headless handoff.
+        synchronized (pendingStatsPersistLock) {
+            restorePendingStats();
+            claimStatsOwnership();
+        }
     }
 
     public void restorePendingStats() {

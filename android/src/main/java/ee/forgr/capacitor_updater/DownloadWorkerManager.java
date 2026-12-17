@@ -50,6 +50,8 @@ public class DownloadWorkerManager {
         PendingEnqueue successor;
         boolean deferred;
         boolean submitted;
+        boolean inVersionSnapshot;
+        boolean acceptedDuringCancellation;
 
         boolean cancelPendingRetry() {
             retry = null;
@@ -63,6 +65,12 @@ public class DownloadWorkerManager {
     private static void settleEnqueue(String name, PendingEnqueue pending, boolean accepted) {
         Runnable retry;
         synchronized (pendingEnqueues) {
+            if (accepted && pending.inVersionSnapshot) {
+                // A successor may have parked after the snapshot. Let cancellation
+                // decide whether it still has a live predecessor.
+                pending.acceptedDuringCancellation = true;
+                return;
+            }
             if (!pendingEnqueues.remove(name, pending) || accepted || pending.retry == null) return;
             retry = pending.retry;
             pendingEnqueues.put(name, pending.successor);
@@ -532,7 +540,7 @@ public class DownloadWorkerManager {
                         return;
                     }
                 }
-                String digest = data.persistManifest(context, id, requestId, manifest, version, staged);
+                String digest = data.prepareManifest(context, id, requestId, manifest, version, staged, inputs);
                 workRequestBuilder.setId(requestId).setInputData(inputs.putString(DataManager.MANIFEST_DIGEST, digest).build());
             }
             OneTimeWorkRequest request = workRequestBuilder.build();
@@ -702,7 +710,10 @@ public class DownloadWorkerManager {
                     if (cutoff != null) {
                         for (PendingEnqueue pending : pendingEnqueues.values()) {
                             if (!pending.version.equals(version)) continue;
-                            if (pending.deferred || pending.submitted) cutoff.add(pending);
+                            if (pending.deferred || pending.submitted) {
+                                pending.inVersionSnapshot = true;
+                                cutoff.add(pending);
+                            }
                             if (pending.successor != null) cutoff.add(pending.successor);
                         }
                     }
@@ -766,8 +777,13 @@ public class DownloadWorkerManager {
         initializeIfNeeded(context.getApplicationContext());
         synchronized (retryGate(version)) {
             Set<PendingEnqueue> cutoff = new HashSet<>();
-            if (!cancelOrphanedDownloads(context, version, (id) -> false, (id) -> {}, cutoff)) return false;
+            boolean cancelled = cancelOrphanedDownloads(context, version, (id) -> false, (id) -> {}, cutoff);
             synchronized (pendingEnqueues) {
+                for (var pending : cutoff) pending.inVersionSnapshot = false;
+                if (!cancelled) {
+                    pendingEnqueues.values().removeIf((pending) -> cutoff.contains(pending) && pending.acceptedDuringCancellation);
+                    return false;
+                }
                 var entries = pendingEnqueues.entrySet().iterator();
                 while (entries.hasNext()) {
                     var entry = entries.next();

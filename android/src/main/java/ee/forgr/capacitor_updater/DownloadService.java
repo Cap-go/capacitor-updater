@@ -1254,6 +1254,9 @@ public class DownloadService extends Worker {
                     // A cold worker cannot re-establish the original preview session.
                     // Never publish its files as a regular, version-reusable bundle.
                     if (owner.previewSession) throw new PreRequestRefusalException("Preview session ended");
+                    if (getInputData().getBoolean(DataManager.LIVE_ONLY, false)) throw new PreRequestRefusalException(
+                        "Live manifest unavailable"
+                    );
                     // A committed publication needs no bridge, transfer or activation. Only an exact
                     // receipt may return early. Reauthorize all unfinished work before loading its manifest.
                     receipt = getId() + ":" + dest + ":" + digest;
