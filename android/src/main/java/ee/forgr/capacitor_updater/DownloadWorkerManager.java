@@ -487,21 +487,26 @@ public class DownloadWorkerManager {
             duplicate = current != null;
             if (!duplicate) {
                 pendingEnqueues.put(uniqueWorkName, reservation);
-            } else if (current.retry == null) {
-                reservation.deferred = true;
-                current.successor = reservation;
-                current.retry = () -> {
-                    try {
-                        synchronized (retryGate(version)) {
-                            synchronized (pendingEnqueues) {
-                                if (pendingEnqueues.get(uniqueWorkName) != reservation) return;
+            } else {
+                // A pre-cutoff fallback may be cancelled with its parent. Allow
+                // one later submission to park behind it until the outcome is known.
+                PendingEnqueue slot = current.successor != null && current.successor.inVersionSnapshot ? current.successor : current;
+                if (slot.retry == null) {
+                    reservation.deferred = true;
+                    slot.successor = reservation;
+                    slot.retry = () -> {
+                        try {
+                            synchronized (retryGate(version)) {
+                                synchronized (pendingEnqueues) {
+                                    if (pendingEnqueues.get(uniqueWorkName) != reservation) return;
+                                }
+                                submit.run();
                             }
-                            submit.run();
+                        } catch (RuntimeException error) {
+                            enqueueFailed.run();
                         }
-                    } catch (RuntimeException error) {
-                        enqueueFailed.run();
-                    }
-                };
+                    };
+                }
             }
         }
         if (duplicate) {
@@ -719,7 +724,10 @@ public class DownloadWorkerManager {
                                 pending.inVersionSnapshot = true;
                                 cutoff.add(pending);
                             }
-                            if (pending.successor != null) cutoff.add(pending.successor);
+                            if (pending.successor != null) {
+                                pending.successor.inVersionSnapshot = true;
+                                cutoff.add(pending.successor);
+                            }
                         }
                     }
                     query = manager.getWorkInfosByTag(version);
@@ -745,7 +753,7 @@ public class DownloadWorkerManager {
                         cancellation.operation().getResult().get(remaining, TimeUnit.NANOSECONDS);
                     } catch (TimeoutException | InterruptedException e) {
                         // The operation still owns this request even though the caller stopped waiting.
-                        var deferred = takeCancellation(cutoff, work.getId());
+                        var deferred = takeCancellation(cutoff, uniqueDownloadName(id, version));
                         finishCancellationAsync(
                             cancellation,
                             () -> {
@@ -762,7 +770,7 @@ public class DownloadWorkerManager {
                         throw e;
                     }
                     // A later query or cancellation failure cannot undo this UUID's cancellation.
-                    settleVersionSnapshot(takeCancellation(cutoff, work.getId()), true);
+                    settleVersionSnapshot(takeCancellation(cutoff, uniqueDownloadName(id, version)), true);
                     cleanup.run();
                     sweepCancelledSnapshots(manager, context, id, deadline);
                     retire.accept(id);
@@ -796,15 +804,16 @@ public class DownloadWorkerManager {
 
     // Transfer only the cancelled request and its pre-cutoff successor to the
     // individual operation. Later arrivals must survive the cancellation.
-    private static Set<PendingEnqueue> takeCancellation(Set<PendingEnqueue> cutoff, UUID id) {
+    private static Set<PendingEnqueue> takeCancellation(Set<PendingEnqueue> cutoff, String name) {
         if (cutoff == null) return java.util.Collections.emptySet();
         synchronized (pendingEnqueues) {
             var captured = new HashSet<PendingEnqueue>();
-            for (var pending : cutoff) {
-                if (!id.equals(pending.submittedId)) continue;
+            // KEEP can retain an older UUID. activeBundleId already verified
+            // the work name, and the cutoff excludes any new reservation.
+            var pending = pendingEnqueues.get(name);
+            if (pending != null && cutoff.contains(pending)) {
                 captured.add(pending);
                 if (cutoff.contains(pending.successor)) captured.add(pending.successor);
-                break;
             }
             cutoff.removeAll(captured);
             return captured;
@@ -816,6 +825,10 @@ public class DownloadWorkerManager {
         synchronized (pendingEnqueues) {
             for (var pending : cutoff) pending.inVersionSnapshot = false;
             if (!cancelled) {
+                // Resume normal coalescing behind the original fallback.
+                for (var pending : pendingEnqueues.values()) {
+                    if (cutoff.contains(pending.successor)) pending.successor.cancelPendingRetry();
+                }
                 pendingEnqueues.values().removeIf((pending) -> cutoff.contains(pending) && pending.acceptedDuringCancellation);
                 return;
             }
@@ -824,8 +837,8 @@ public class DownloadWorkerManager {
                 var entry = entries.next();
                 var pending = entry.getValue();
                 if (cutoff.contains(pending.successor)) {
-                    pending.retry = null;
-                    pending.successor = null;
+                    pending.retry = pending.successor.retry;
+                    pending.successor = pending.successor.successor;
                 }
                 if (!cutoff.contains(pending)) continue;
                 if (pending.successor == null) {

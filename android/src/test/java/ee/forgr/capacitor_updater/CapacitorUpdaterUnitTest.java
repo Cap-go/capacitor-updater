@@ -928,7 +928,7 @@ public class CapacitorUpdaterUnitTest {
         }
 
         @Override
-        void finalizeResetTransition(final String previousBundleName, final boolean internal) {
+        boolean finalizeResetTransition(final String previousBundleName, final boolean internal) {
             this.finalizeResetTransitionCalled = true;
             this.finalizeResetTransitionCalls++;
             this.finalizeResetTransitionPreviousBundleName = previousBundleName;
@@ -936,6 +936,7 @@ public class CapacitorUpdaterUnitTest {
             if (this.duringPreviewExitFinish != null) {
                 this.duringPreviewExitFinish.run();
             }
+            return true;
         }
     }
 

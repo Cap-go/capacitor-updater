@@ -2545,6 +2545,7 @@ public class CapgoUpdater {
             final DataManager data = DataManager.getInstance();
             final java.util.UUID request;
             final boolean staleManifest;
+            java.util.UUID liveOnly = null;
             deleteLock.lock();
             try {
                 synchronized (data) {
@@ -2552,8 +2553,9 @@ public class CapgoUpdater {
                     // place to consume the pending WorkManager notification exactly once.
                     java.util.UUID pinned = observed.pinnedId();
                     if (data.retainManifestObserver(id, observedVersion, pinned)) return;
-                    if (!terminalHandled.compareAndSet(false, true)) return;
                     boolean manifest = isManifestStagingFolderName(dest);
+                    if (manifest) liveOnly = data.liveOnlyRequest(id, observedVersion, pinned);
+                    if (liveOnly != null || !terminalHandled.compareAndSet(false, true)) return;
                     staleManifest = manifest && pinned != null && !data.hasManifestRequest(id, pinned);
                     request = manifest ? data.detachManifestObserver(id, observedVersion, pinned) : null;
                 }
@@ -2561,6 +2563,14 @@ public class CapgoUpdater {
                 if (finalization.running == null) retireDownloadFinalization(finalization);
             } finally {
                 deleteLock.unlock();
+                if (liveOnly != null) {
+                    // Keep both the bytes and observer until a terminal LiveData notification.
+                    try {
+                        manager.cancelWorkById(liveOnly);
+                    } catch (RuntimeException failure) {
+                        logger.warn("Could not cancel live manifest. Keeping its observer.");
+                    }
+                }
             }
             removeObserver.run();
             observedDownloadVersions.remove(id, observedVersion);
@@ -5067,7 +5077,8 @@ public class CapgoUpdater {
         this.setFallbackBundle(null);
     }
 
-    void finalizeResetTransition(final String previousBundleName, final boolean internal) {
+    boolean finalizeResetTransition(final String previousBundleName, final boolean internal) {
+        boolean revoked = true;
         // Revoke active cold publishers under the same lock as the PENDING commit.
         // WorkManager cancellation alone may arrive after the final stop check.
         if (documentsDir != null) {
@@ -5083,7 +5094,7 @@ public class CapgoUpdater {
                 if (prefs != null) {
                     SharedPreferences.Editor reset = prefs.edit();
                     reset.putLong(RESET_GENERATION, prefs.getLong(RESET_GENERATION, 0) + 1);
-                    if (!reset.commit()) logger.warn("Failed to persist the manifest reset generation");
+                    revoked = reset.commit();
                 }
                 for (var entry : downloadFinalizations.entrySet()) {
                     if (!root.equals(entry.getKey().getParentFile())) continue;
@@ -5098,9 +5109,11 @@ public class CapgoUpdater {
         if (this.context() != null) {
             DownloadWorkerManager.cancelAllDownloads(this.context());
         }
+        if (!revoked) logger.warn("Reset could not confirm manifest cancellation");
         if (!internal) {
             this.finalizeBuiltinUpdate(previousBundleName);
         }
+        return revoked;
     }
 
     void finalizeBuiltinUpdate(final String previousBundleName) {
@@ -5391,7 +5404,9 @@ public class CapgoUpdater {
         logger.debug("reset: " + internal);
         final String currentBundleName = this.getCurrentBundle().getVersionName();
         this.prepareResetStateForTransition();
-        this.finalizeResetTransition(currentBundleName, internal);
+        if (!this.finalizeResetTransition(currentBundleName, internal) && !internal) {
+            throw new IllegalStateException("Reset could not confirm manifest cancellation");
+        }
     }
 
     private JSONObject createInfoObject() throws JSONException {

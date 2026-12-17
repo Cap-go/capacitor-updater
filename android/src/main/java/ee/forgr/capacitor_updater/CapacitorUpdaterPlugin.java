@@ -7639,10 +7639,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
                   );
             if (stagedPendingSequence != null && this.reloadForUntrackedStage(stagedPendingSequence)) {
                 this.clearPendingUntrackedRollback(stagedPendingSequence);
-                this.implementation.finalizeResetTransition(previousBundleName, internal);
+                boolean revoked = this.implementation.finalizeResetTransition(previousBundleName, internal);
                 this.notifyBundleSetAfterReload(pending);
                 this.implementation.setNextBundle(null);
-                return true;
+                return revoked;
             }
             if (stagedPendingSequence == null) {
                 this.implementation.restoreResetState(previousState);
@@ -7698,9 +7698,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 if (stagedFallbackSequence != null) {
                     if (this.reloadForUntrackedStage(stagedFallbackSequence)) {
                         this.clearPendingUntrackedRollback(stagedFallbackSequence);
-                        this.implementation.finalizeResetTransition(previousBundleName, internal);
+                        boolean revoked = this.implementation.finalizeResetTransition(previousBundleName, internal);
                         this.notifyBundleSetAfterReload(fallback);
-                        return true;
+                        return revoked;
                     }
                     if (!internal && this.reloadSupersededByPageReplacement.get()) {
                         this.finishSupersededUntrackedStage(stagedFallbackSequence);
@@ -7756,8 +7756,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
               );
         if (stagedNativeSequence != null && this.reloadForUntrackedStage(stagedNativeSequence)) {
             this.clearPendingUntrackedRollback(stagedNativeSequence);
-            this.implementation.finalizeResetTransition(previousBundleName, internal);
-            return true;
+            boolean revoked = this.implementation.finalizeResetTransition(previousBundleName, internal);
+            return revoked;
         }
         if (!internal && stagedNativeSequence != null && this.reloadSupersededByPageReplacement.get()) {
             this.finishSupersededUntrackedStage(stagedNativeSequence);

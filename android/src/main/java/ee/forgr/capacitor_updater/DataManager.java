@@ -24,7 +24,7 @@ public class DataManager {
     // WorkRequest can use the live observer, even when a retry has identical bytes.
     private record QueuedManifest(String digest, byte[] bytes, File createdFile) {}
 
-    private record QueuedRequest(String version, QueuedManifest payload, boolean submitted, boolean completed) {}
+    private record QueuedRequest(String version, QueuedManifest payload, boolean submitted, boolean completed, boolean liveOnly) {}
 
     private final Map<String, Map<UUID, QueuedRequest>> queued = new HashMap<>();
 
@@ -141,6 +141,7 @@ public class DataManager {
         if (!isDownloadId(id)) throw new IllegalArgumentException("Invalid manifest download ID");
         try {
             String digest = CryptoCipher.calcChecksumOrThrow(new ByteArrayInputStream(bytes));
+            boolean liveOnly = false;
             File createdFile = null;
             try {
                 File directory = snapshotDirectory(context);
@@ -164,6 +165,7 @@ public class DataManager {
                 if (inputs == null) throw storage;
                 // Keep the UUID-bound live payload, but never restore a stale disk copy.
                 createdFile = null;
+                liveOnly = true;
                 inputs.putBoolean(LIVE_ONLY, true);
             }
             if (requestId != null) {
@@ -176,7 +178,7 @@ public class DataManager {
                         break;
                     }
                 }
-                requests.put(requestId, new QueuedRequest(version, payload, false, false));
+                requests.put(requestId, new QueuedRequest(version, payload, false, false, liveOnly));
                 if (staged != null && staged == getManifest(id)) manifestsById.put(id, new Stage(staged, requestId));
             }
             return digest;
@@ -205,7 +207,7 @@ public class DataManager {
         var requests = queued.get(id);
         var request = requests == null ? null : requests.get(requestId);
         if (request == null) return false;
-        requests.put(requestId, new QueuedRequest(request.version(), request.payload(), request.submitted(), true));
+        requests.put(requestId, new QueuedRequest(request.version(), request.payload(), request.submitted(), true, request.liveOnly()));
         return true;
     }
 
@@ -230,9 +232,25 @@ public class DataManager {
         return requests != null && requests.containsKey(requestId);
     }
 
+    // A failed snapshot write leaves the observer as the only publication owner.
+    synchronized UUID liveOnlyRequest(String id, String version, UUID pinned) {
+        var requests = queued.get(id);
+        if (requests == null || retainManifestObserver(id, version, pinned)) return null;
+        for (var entry : requests.entrySet()) {
+            var request = entry.getValue();
+            if (
+                request.liveOnly() &&
+                request.submitted() &&
+                version.equals(request.version()) &&
+                (pinned == null || pinned.equals(entry.getKey()))
+            ) return entry.getKey();
+        }
+        return null;
+    }
+
     // Drop only the live observer binding. Keep the durable payload for recovery.
     synchronized UUID detachManifestObserver(String id, String version, UUID pinned) {
-        if (retainManifestObserver(id, version, pinned)) return null;
+        if (retainManifestObserver(id, version, pinned) || liveOnlyRequest(id, version, pinned) != null) return null;
         Map<UUID, QueuedRequest> requests = queued.get(id);
         if (requests == null) return null;
         var entries = requests.entrySet().iterator();
@@ -250,7 +268,9 @@ public class DataManager {
                 // previous process. Siblings may no longer unlink its file on rollback.
                 QueuedManifest durable = new QueuedManifest(shared.digest(), shared.bytes(), null);
                 requests.replaceAll((key, other) ->
-                    other.payload() == shared ? new QueuedRequest(other.version(), durable, other.submitted(), other.completed()) : other
+                    other.payload() == shared
+                        ? new QueuedRequest(other.version(), durable, other.submitted(), other.completed(), other.liveOnly())
+                        : other
                 );
             }
             Stage stage = manifestsById.get(id);
@@ -283,7 +303,7 @@ public class DataManager {
         Map<UUID, QueuedRequest> requests = queued.get(id);
         if (requests != null) {
             requests.computeIfPresent(requestId, (key, request) ->
-                new QueuedRequest(request.version(), request.payload(), true, request.completed())
+                new QueuedRequest(request.version(), request.payload(), true, request.completed(), request.liveOnly())
             );
         }
     }

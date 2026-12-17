@@ -1757,6 +1757,10 @@ public class AndroidCoreHardeningTest {
     }
 
     private void enqueuePublicManifest(Context context, String id, String version) {
+        enqueuePublicDownload(context, id, version, true);
+    }
+
+    private void enqueuePublicDownload(Context context, String id, String version, boolean manifest) {
         DownloadWorkerManager.enqueueDownload(
             context,
             "https://example.com/update",
@@ -1767,7 +1771,7 @@ public class AndroidCoreHardeningTest {
             "",
             "",
             "",
-            true,
+            manifest,
             false,
             "app",
             "8",
@@ -1978,9 +1982,24 @@ public class AndroidCoreHardeningTest {
         assertParkedSubmission("late-cleanup");
     }
 
+    @Test
+    public void lateSuccessorSurvivesOccupiedFallback() throws Exception {
+        assertParkedSubmission("late-occupied");
+    }
+
+    @Test
+    public void lateSuccessorSurvivesKeptZipCancellationTimeout() throws Exception {
+        assertParkedSubmission("late-zip");
+    }
+
+    @Test
+    public void failedVersionLookupPreservesOriginalFallback() throws Exception {
+        assertParkedSubmission("occupied-failed");
+    }
+
     private void assertParkedSubmission(String cancel) throws Exception {
         Context context = RuntimeEnvironment.getApplication();
-        String id = "fallbk.42";
+        String id = "fallbk." + UUID.randomUUID().toString().substring(0, 8);
         DataManager.getInstance().setManifest(id, new JSONArray("[{\"file_name\":\"index.html\"}]"));
         WorkManager manager = mock(WorkManager.class);
         androidx.work.WorkContinuation continuation = mock(androidx.work.WorkContinuation.class);
@@ -1991,7 +2010,7 @@ public class AndroidCoreHardeningTest {
             work.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
             when(manager.beginUniqueWork(anyString(), any(), request.capture())).thenReturn(continuation);
             ListenableFuture<List<WorkInfo>> query = mock(ListenableFuture.class);
-            when(manager.getWorkInfosForUniqueWork("bundle_fallbk.42_1.2.3")).thenReturn(query);
+            when(manager.getWorkInfosForUniqueWork("bundle_" + id + "_1.2.3")).thenReturn(query);
             when(query.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of());
             androidx.work.Operation operation = mock(androidx.work.Operation.class);
             ListenableFuture<androidx.work.Operation.State.SUCCESS> committed = mock(ListenableFuture.class);
@@ -2000,11 +2019,19 @@ public class AndroidCoreHardeningTest {
             Runnable enqueue = () -> enqueuePublicManifest(context, id);
             DataManager data = DataManager.getInstance();
             when(committed.get()).thenThrow(new java.util.concurrent.ExecutionException(new IOException("rejected")));
-            enqueue.run();
+            boolean keptZip = "late-zip".equals(cancel);
+            boolean failedLookup = "occupied-failed".equals(cancel);
+            boolean occupied = "late-occupied".equals(cancel) || failedLookup;
+            if (keptZip) enqueuePublicDownload(context, id, "1.2.3", false);
+            else enqueue.run();
+            if (occupied) {
+                data.setManifest(id, new JSONArray().put("before cutoff"));
+                enqueue.run();
+            }
             boolean failCleanup = "late-cleanup".equals(cancel);
-            boolean timedOut = failCleanup || "late-timeout".equals(cancel);
+            boolean timedOut = keptZip || failCleanup || "late-timeout".equals(cancel);
             boolean partial = "late-partial".equals(cancel);
-            boolean lateSuccess = timedOut || partial || "late-success".equals(cancel);
+            boolean lateSuccess = (occupied && !failedLookup) || timedOut || partial || "late-success".equals(cancel);
             if (lateSuccess) org.mockito.Mockito.doReturn(null).when(committed).get();
             verify(continuation).enqueue();
             var callback = org.mockito.ArgumentCaptor.forClass(Runnable.class);
@@ -2021,11 +2048,11 @@ public class AndroidCoreHardeningTest {
             when(operation.getResult()).thenReturn(accepted);
             JSONArray next = new JSONArray().put("second");
             data.setManifest(id, next);
-            if ("late".equals(cancel) || lateSuccess) {
+            if ("late".equals(cancel) || lateSuccess || failedLookup) {
                 ListenableFuture<List<WorkInfo>> snapshot = mock(ListenableFuture.class);
                 when(manager.getWorkInfosByTag("1.2.3")).thenReturn(snapshot);
                 WorkInfo first = mock(WorkInfo.class);
-                UUID original = request.getValue().getId();
+                UUID original = keptZip ? UUID.randomUUID() : request.getValue().getId();
                 when(first.getId()).thenReturn(original);
                 when(first.getState()).thenReturn(WorkInfo.State.ENQUEUED);
                 when(first.getTags()).thenReturn(Set.of(id, "1.2.3", "capacitor_updater_download"));
@@ -2044,6 +2071,7 @@ public class AndroidCoreHardeningTest {
                 }
                 when(snapshot.get(any(Long.class), any(TimeUnit.class))).thenAnswer((inv) -> {
                     enqueue.run();
+                    if (failedLookup) throw new TimeoutException();
                     if (lateSuccess) callback.getValue().run();
                     if (partial) return List.of(first, later);
                     return lateSuccess ? List.of(first) : List.of();
@@ -2057,7 +2085,10 @@ public class AndroidCoreHardeningTest {
                         managers.when(DataManager::getInstance).thenReturn(managerWithFailure);
                         assertFalse(DownloadWorkerManager.cancelVersionDownloadAndAwait(context, "1.2.3"));
                     }
-                } else assertEquals(!timedOut && !partial, DownloadWorkerManager.cancelVersionDownloadAndAwait(context, "1.2.3"));
+                } else assertEquals(
+                    !failedLookup && !timedOut && !partial,
+                    DownloadWorkerManager.cancelVersionDownloadAndAwait(context, "1.2.3")
+                );
                 if (timedOut) {
                     var completion = org.mockito.ArgumentCaptor.forClass(Runnable.class);
                     verify(delayed).addListener(completion.capture(), any());
@@ -2070,7 +2101,7 @@ public class AndroidCoreHardeningTest {
                 if (lateSuccess) verify(manager).cancelWorkById(original);
                 cancel = null;
             } else enqueue.run();
-            String frozen = next.toString();
+            String frozen = failedLookup ? new JSONArray().put("before cutoff").toString() : next.toString();
             next.put("mutated");
 
             if (cancel != null) {
@@ -2081,7 +2112,7 @@ public class AndroidCoreHardeningTest {
                 executor.submit(() -> release.await(5, TimeUnit.SECONDS));
                 try {
                     callback.getValue().run();
-                    when(manager.cancelUniqueWork("bundle_fallbk.42_1.2.3")).thenReturn(operation);
+                    when(manager.cancelUniqueWork("bundle_" + id + "_1.2.3")).thenReturn(operation);
                     when(manager.cancelAllWorkByTag("capacitor_updater_download")).thenReturn(operation);
                     if ("all".equals(cancel)) DownloadWorkerManager.cancelAllDownloads(context);
                     else if ("bundle".equals(cancel)) DownloadWorkerManager.cancelBundleDownload(context, id, "1.2.3");
@@ -2100,7 +2131,7 @@ public class AndroidCoreHardeningTest {
                 }
                 executor.submit(() -> {}).get(3, TimeUnit.SECONDS);
                 if (!"1.2.30".equals(cancel) && !"timeout".equals(cancel)) {
-                    verify(manager, times(1)).getWorkInfosForUniqueWork("bundle_fallbk.42_1.2.3");
+                    verify(manager, times(1)).getWorkInfosForUniqueWork("bundle_" + id + "_1.2.3");
                     verify(continuation).enqueue();
                     assertFalse(DataManager.hasSnapshot(context, id));
                     return;
@@ -3304,6 +3335,24 @@ public class AndroidCoreHardeningTest {
     }
 
     @Test
+    public void resetReportsUnconfirmedRevocationAndStillRequestsCancellation() throws Exception {
+        CapgoUpdater owner = new CapgoUpdater(new Logger("test"));
+        owner.appContext = RuntimeEnvironment.getApplication();
+        owner.documentsDir = temporary.newFolder();
+        owner.prefs = mock(SharedPreferences.class);
+        SharedPreferences.Editor editor = mock(SharedPreferences.Editor.class);
+        when(owner.prefs.edit()).thenReturn(editor);
+        when(editor.commit()).thenReturn(false);
+        try (var downloads = org.mockito.Mockito.mockStatic(DownloadWorkerManager.class)) {
+            assertFalse(owner.finalizeResetTransition("builtin", true));
+            verify(editor).commit();
+            downloads.verify(() -> DownloadWorkerManager.cancelAllDownloads(owner.appContext));
+        } finally {
+            owner.shutdown(false);
+        }
+    }
+
+    @Test
     public void resetRejectsLateClaimButAllowsNewGeneration() throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         CapgoUpdater owner = new CapgoUpdater(new Logger("test"));
@@ -3390,8 +3439,22 @@ public class AndroidCoreHardeningTest {
             worker.enqueuePendingStatsEventForTests("headless");
             var claim = pool.submit(next::restoreAndClaimStatsOwnership);
             assertTrue(restored.await(3, TimeUnit.SECONDS));
-            var handoff = pool.submit(() -> worker.shutdownHeadless(false));
-            assertThrows(TimeoutException.class, () -> handoff.get(150, TimeUnit.MILLISECONDS));
+            var started = new CompletableFuture<Thread>();
+            var handoff = pool.submit(() -> {
+                started.complete(Thread.currentThread());
+                worker.shutdownHeadless(false);
+            });
+            Thread sender = started.get(3, TimeUnit.SECONDS);
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+            while (true) {
+                if (sender.getState() == Thread.State.BLOCKED) {
+                    StackTraceElement[] stack = sender.getStackTrace();
+                    if (stack.length > 0 && "handOverPendingStats".equals(stack[0].getMethodName())) break;
+                }
+                assertFalse("Handoff finished without waiting for the persistence lock", handoff.isDone());
+                assertTrue("Handoff never reached the persistence lock", System.nanoTime() < deadline);
+                Thread.sleep(5);
+            }
             proceed.countDown();
             claim.get(3, TimeUnit.SECONDS);
             handoff.get(3, TimeUnit.SECONDS);
@@ -4507,15 +4570,20 @@ public class AndroidCoreHardeningTest {
 
     @Test
     public void shutdownCancelsInFlightObservedDownloadAndMarksRecoverableError() throws Exception {
-        assertObserverShutdown(false);
+        assertObserverShutdown(false, false);
     }
 
     @Test
     public void shutdownRetiresStalePinWithoutCancellingReplacement() throws Exception {
-        assertObserverShutdown(true);
+        assertObserverShutdown(true, false);
     }
 
-    private void assertObserverShutdown(boolean replaced) throws Exception {
+    @Test
+    public void shutdownKeepsLiveOnlyOwnerWhenCancellationRejected() throws Exception {
+        assertObserverShutdown(false, true);
+    }
+
+    private void assertObserverShutdown(boolean replaced, boolean liveOnly) throws Exception {
         Context appContext = RuntimeEnvironment.getApplication();
         File docs = temporary.newFolder("docs-shutdown-cancel");
         CapgoUpdater updater = new CapgoUpdater(new Logger("test"));
@@ -4531,7 +4599,22 @@ public class AndroidCoreHardeningTest {
         updater.CAP_SERVER_PATH = com.getcapacitor.plugin.WebView.CAP_SERVER_PATH;
         updater.saveManifestStagingDest(id, "capgo_manifest_" + id);
         UUID submittedId = UUID.randomUUID();
-        submitStagedManifest(appContext, id, "3.0.0", submittedId);
+        String digest = null;
+        if (liveOnly) {
+            Context unavailable = mock(Context.class);
+            when(unavailable.getNoBackupFilesDir()).thenReturn(temporary.newFile());
+            DataManager data = DataManager.getInstance();
+            digest = data.prepareManifest(
+                unavailable,
+                id,
+                submittedId,
+                data.captureManifest(id),
+                "3.0.0",
+                data.getManifest(id),
+                new Data.Builder()
+            );
+            data.markSubmitted(id, submittedId);
+        } else submitStagedManifest(appContext, id, "3.0.0", submittedId);
 
         MutableLiveData<List<WorkInfo>> liveData = new MutableLiveData<>();
         WorkManager mockWm = mock(WorkManager.class);
@@ -4562,6 +4645,29 @@ public class AndroidCoreHardeningTest {
             org.robolectric.shadows.ShadowLooper.runUiThreadTasksIncludingDelayedTasks();
 
             assertTrue(updater.hasPendingDownloadFinalizationForBundleId(id));
+            if (liveOnly) {
+                DataManager data = DataManager.getInstance();
+                try {
+                    org.mockito.Mockito.doThrow(new IllegalStateException("rejected")).when(mockWm).cancelWorkById(submittedId);
+                    updater.shutdown(true);
+                    verify(mockWm).cancelWorkById(submittedId);
+                    org.robolectric.shadows.ShadowLooper.runUiThreadTasksIncludingDelayedTasks();
+                    assertTrue(liveData.hasObservers());
+                    assertTrue(updater.hasPendingDownloadFinalizationForBundleId(id));
+                    assertNotNull(data.queuedManifest(id, digest, submittedId));
+                    WorkInfo cancelled = mock(WorkInfo.class);
+                    when(cancelled.getId()).thenReturn(submittedId);
+                    when(cancelled.getState()).thenReturn(WorkInfo.State.CANCELLED);
+                    when(cancelled.getProgress()).thenReturn(Data.EMPTY);
+                    liveData.setValue(List.of(cancelled));
+                    org.robolectric.shadows.ShadowLooper.runUiThreadTasksIncludingDelayedTasks();
+                    assertFalse(liveData.hasObservers());
+                    assertFalse(data.hasManifestRequest(id, submittedId));
+                } finally {
+                    data.clearManifest(appContext, id);
+                }
+                return;
+            }
             if (replaced) {
                 WorkInfo original = mock(WorkInfo.class);
                 when(original.getId()).thenReturn(submittedId);

@@ -134,7 +134,9 @@ public class UpdateLifecycleTest {
         void prepareResetStateForTransition() {}
 
         @Override
-        void finalizeResetTransition(final String previousBundleName, final boolean internal) {}
+        boolean finalizeResetTransition(final String previousBundleName, final boolean internal) {
+            return true;
+        }
 
         @Override
         public Boolean delete(final String id, final Boolean removeInfo, final boolean cancelActiveDownload) {
