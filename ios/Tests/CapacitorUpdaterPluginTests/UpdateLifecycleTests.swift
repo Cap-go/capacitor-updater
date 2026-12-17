@@ -1816,10 +1816,9 @@ final class UpdateLifecycleTests: XCTestCase {
         plugin.defaultChannelStateFileOverrideForTesting = stateFile
 
         let allDone = expectation(description: "all concurrent JS and shake-menu channel updates finish")
-        let concurrentChannelUpdates = 12
-        allDone.expectedFulfillmentCount = concurrentChannelUpdates * 2
+        allDone.expectedFulfillmentCount = 40
         let queue = DispatchQueue.global(qos: .userInitiated)
-        for index in 0..<concurrentChannelUpdates {
+        for index in 0..<20 {
             let jsChannel = "gamma-\(index)"
             let jsCall = try XCTUnwrap(CAPPluginCall(
                 callbackId: "js-channel-\(index)",
