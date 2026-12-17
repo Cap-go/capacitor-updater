@@ -56,6 +56,22 @@ try {
   // The server emits its first output only after listen() completes.
   await once(server.stdout, 'data', { signal: AbortSignal.timeout(5000) });
   await request('/health');
+  // Start the recovery wait before the device requests the clean ZIP. A faulted
+  // transfer cannot release it, and the wait must not block other server requests.
+  await request('/api/control/fault?scenario=edge-deferred&target=bundle&mode=corrupt', { method: 'POST' });
+  await (await request('/bundles/edge-deferred-v1.zip')).arrayBuffer();
+  const statePath = '/api/control/state?scenario=edge-deferred&waitForCleanBundle=1';
+  const recoveryState = request(statePath).then((r) => r.json());
+  const signal = AbortSignal.timeout(2000);
+  while (!logs.includes(statePath)) {
+    await once(server.stdout, 'data', { signal });
+  }
+  const ordinaryState = await (await request('/api/control/state?scenario=edge-deferred')).json();
+  assert.equal(ordinaryState.debug.bundleDownloads.served, 0);
+  await request('/api/control/fault?scenario=edge-deferred&target=bundle&mode=none', { method: 'POST' });
+  await (await request('/bundles/edge-deferred-v1.zip')).arrayBuffer();
+  assert.equal((await recoveryState).debug.bundleDownloads.served, 1);
+  await request('/api/control/reset?scenario=edge-deferred', { method: 'POST' });
   const update = await (
     await request('/api/updates/edge-deferred', { method: 'POST', body: JSON.stringify({ version_name: '1.0' }) })
   ).json();

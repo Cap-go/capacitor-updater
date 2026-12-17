@@ -330,7 +330,7 @@ function handleControlFault(requestUrl) {
   return jsonResponse(getScenarioStatePayload(scenario));
 }
 
-function handleControlState(requestUrl) {
+async function handleControlState(requestUrl) {
   const scenario = getScenarioFromRequest(requestUrl);
 
   if (scenario instanceof Response) {
@@ -338,6 +338,14 @@ function handleControlState(requestUrl) {
   }
 
   const debugState = scenarioDebugState.get(scenario.id) ?? createScenarioDebugState();
+
+  // During a cold launch XCTest can treat an early hierarchy read as a crash.
+  // Let the app reach the clean transfer first, without delaying normal state reads.
+  if (requestUrl.searchParams.get('waitForCleanBundle') === '1') {
+    for (let poll = 0; poll < 50 && debugState.bundleDownloads.served === 0; poll += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  }
 
   return jsonResponse({
     ...getScenarioStatePayload(scenario),

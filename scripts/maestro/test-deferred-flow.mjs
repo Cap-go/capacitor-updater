@@ -47,12 +47,13 @@ assert.deepEqual(
   ['${BUILTIN_PATTERN}', '${DOWNLOADED_PATTERN}', '${APPLIED_PATTERN}'],
   'Recovery must prove the original, queued and active bundle states in order',
 );
-const launches = [
-  recovery.findIndex((step) => step.runFlow === '../helpers/cold-launch-app.yaml'),
-  recovery.findIndex((step) => step.launchApp?.arguments?.isE2E),
-];
-for (const launch of launches) {
-  assert.ok(launch >= 0, 'Both recovery launches must run');
-  assert.equal(recovery[launch + 1]?.runFlow?.file, 'edge-case-wait-summary.yaml', 'Wait directly for app state after launch');
-}
+const coldLaunch = recovery.findIndex((step) => step.runFlow === '../helpers/cold-launch-app.yaml');
+const relaunch = recovery.findIndex((step) => step.launchApp?.arguments?.isE2E);
+assert.ok(coldLaunch >= 0 && relaunch > coldLaunch, 'Both recovery launches must run in order');
+assert.deepEqual(recovery[coldLaunch + 1]?.runScript, {
+  file: 'edge-case-wait-download.js',
+  env: { HOST_SERVER_URL: '${HOST_SERVER_URL}', SCENARIO_ID: '${SCENARIO_ID}' },
+});
+assert.equal(recovery[coldLaunch + 2]?.runFlow?.env?.SUMMARY_PATTERN, '${DOWNLOADED_PATTERN}');
+assert.equal(recovery[relaunch + 1]?.runFlow?.env?.SUMMARY_PATTERN, '${APPLIED_PATTERN}');
 console.log('Deferred flow checks passed, including original, queued and active recovery states.');
