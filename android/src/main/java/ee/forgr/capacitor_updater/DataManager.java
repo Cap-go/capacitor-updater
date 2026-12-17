@@ -188,19 +188,25 @@ public class DataManager {
         return true;
     }
 
-    synchronized boolean awaitsManifestPublication(String id, String version) {
+    // If WorkManager has not yet delivered a UUID, only a single matching
+    // submission is unambiguous. Leave competing candidates to the observer.
+    synchronized boolean retainManifestObserver(String id, String version, UUID pinned) {
         var requests = queued.get(id);
-        return (
-            requests != null &&
-            requests
-                .values()
-                .stream()
-                .anyMatch((request) -> request.completed() && version.equals(request.version()))
-        );
+        if (requests == null) return false;
+        boolean found = false;
+        for (var entry : requests.entrySet()) {
+            var request = entry.getValue();
+            if (!request.submitted() || !version.equals(request.version())) continue;
+            if (pinned != null && !pinned.equals(entry.getKey())) continue;
+            if (found || request.completed()) return true;
+            found = true;
+        }
+        return pinned != null && !found;
     }
 
     // Drop only the live observer binding. Keep the durable payload for recovery.
-    synchronized UUID detachManifestObserver(String id, String version) {
+    synchronized UUID detachManifestObserver(String id, String version, UUID pinned) {
+        if (retainManifestObserver(id, version, pinned)) return null;
         Map<UUID, QueuedRequest> requests = queued.get(id);
         if (requests == null) return null;
         var entries = requests.entrySet().iterator();
@@ -208,6 +214,7 @@ public class DataManager {
             var entry = entries.next();
             if (!entry.getValue().submitted() || !version.equals(entry.getValue().version())) continue;
             UUID uuid = entry.getKey();
+            if (pinned != null && !pinned.equals(uuid)) continue;
             QueuedManifest shared = entry.getValue().payload();
             entries.remove();
             if (requests.isEmpty()) {
@@ -225,11 +232,6 @@ public class DataManager {
             return uuid;
         }
         return null;
-    }
-
-    synchronized boolean hasManifestObserver(String id, UUID requestId) {
-        var requests = queued.get(id);
-        return requests != null && requests.containsKey(requestId);
     }
 
     synchronized void rollbackEnqueue(String id, UUID requestId) {

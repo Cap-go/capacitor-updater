@@ -1261,7 +1261,8 @@ public class DownloadService extends Worker {
                             if (
                                 digest != null &&
                                 !isStopped() &&
-                                !DataManager.getInstance().hasManifestObserver(id, getId()) &&
+                                (!(failure instanceof DownloadRetryException) || !shouldRetryWorkAttempt(getRunAttemptCount())) &&
+                                !DataManager.getInstance().reserveManifestPublication(id, getId()) &&
                                 !(failure instanceof IncompleteShutdownException)
                             ) return Result.retry();
                             throw failure;
@@ -1490,6 +1491,7 @@ public class DownloadService extends Worker {
             final File canonicalBuiltin = builtinFolder.getCanonicalFile();
             int totalFiles = manifest.length();
             final AtomicBoolean hasError = new AtomicBoolean(false);
+            final AtomicBoolean busyPartial = new AtomicBoolean(false);
             final List<ManifestDownloadTask> tasks = new ArrayList<>();
             final Set<String> seenTargets = new HashSet<>();
 
@@ -1661,6 +1663,10 @@ public class DownloadService extends Worker {
                             int percent = calcTotalPercent(completed, totalFiles);
                             setProgress(percent);
                         } catch (Exception e) {
+                            if (e instanceof DownloadRetryException && "manifest_transfer_busy".equals(e.getMessage())) {
+                                busyPartial.set(true);
+                                return;
+                            }
                             if (logger != null) logger.error("Error processing file: " + task.fileName + " " + e.getMessage());
                             recordManifestFileFailure(summary, failedFiles, task.fileName, "process_file", e);
                             hasError.set(true);
@@ -1722,9 +1728,10 @@ public class DownloadService extends Worker {
                 throw new IOException("One or more files failed to download");
             }
 
+            if (busyPartial.get()) throw new DownloadRetryException("manifest_transfer_busy");
             // Send stats for manifest download complete
             sendStatsAsync("download_manifest_complete", version, java.util.Collections.singletonMap("attempt_id", id));
-        } catch (IncompleteShutdownException e) {
+        } catch (IncompleteShutdownException | DownloadRetryException e) {
             if (logger != null) logger.error("Error in handleManifestDownload " + e.getMessage());
             throw e;
         } catch (Exception e) {

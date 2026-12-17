@@ -1958,6 +1958,7 @@ public class AndroidCoreHardeningTest {
     public void versionCancellationOnlyInvalidatesMatchingParkedSubmission() throws Exception {
         assertParkedSubmission("1.2.3");
         assertParkedSubmission("1.2.30");
+        assertParkedSubmission("timeout");
     }
 
     private void assertParkedSubmission(String cancel) throws Exception {
@@ -2013,7 +2014,12 @@ public class AndroidCoreHardeningTest {
                     when(manager.cancelAllWorkByTag("capacitor_updater_download")).thenReturn(operation);
                     if ("all".equals(cancel)) DownloadWorkerManager.cancelAllDownloads(context);
                     else if ("bundle".equals(cancel)) DownloadWorkerManager.cancelBundleDownload(context, id, "1.2.3");
-                    else {
+                    else if ("timeout".equals(cancel)) {
+                        ListenableFuture<List<WorkInfo>> timeout = mock(ListenableFuture.class);
+                        when(manager.getWorkInfosByTag("1.2.3")).thenReturn(timeout);
+                        when(timeout.get(any(Long.class), any(TimeUnit.class))).thenThrow(new TimeoutException());
+                        assertFalse(DownloadWorkerManager.cancelVersionDownloadAndAwait(context, "1.2.3"));
+                    } else {
                         when(manager.getWorkInfosByTag(cancel)).thenReturn(query);
                         assertTrue(DownloadWorkerManager.cancelVersionDownloadAndAwait(context, cancel));
                     }
@@ -2022,7 +2028,8 @@ public class AndroidCoreHardeningTest {
                     release.countDown();
                 }
                 executor.submit(() -> {}).get(3, TimeUnit.SECONDS);
-                if (!"1.2.30".equals(cancel)) {
+                if (!"1.2.30".equals(cancel) && !"timeout".equals(cancel)) {
+                    verify(manager, times(1)).getWorkInfosForUniqueWork("bundle_fallbk.42_1.2.3");
                     verify(continuation).enqueue();
                     assertFalse(DataManager.hasSnapshot(context, id));
                     return;
@@ -3097,6 +3104,121 @@ public class AndroidCoreHardeningTest {
     }
 
     @Test
+    public void resetWhilePublishingInvalidatesRecoveredManifest() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        CapgoUpdater owner = new CapgoUpdater(new Logger("test")) {
+            @Override
+            void notifyDownload(String id, int percent) {
+                if (percent == 71) finalizeResetTransition("builtin", true);
+            }
+        };
+        owner.appContext = context;
+        owner.documentsDir = context.getFilesDir();
+        owner.CAP_SERVER_PATH = com.getcapacitor.plugin.WebView.CAP_SERVER_PATH;
+        owner.prefs = context.getSharedPreferences("resetRecovery", Context.MODE_PRIVATE);
+        owner.builtinMinimum = false;
+        String id = "resetjob01",
+            dest = "capgo_manifest_" + id;
+        assertTrue(owner.saveBundleInfo(id, new BundleInfo(id, "5.0.0", BundleStatus.DOWNLOADING, new Date(), "")));
+        owner.saveManifestStagingDest(id, dest);
+        try (var downloads = org.mockito.Mockito.mockStatic(DownloadWorkerManager.class)) {
+            assertThrows(IOException.class, () ->
+                owner.recoverManifestDownload(
+                    id,
+                    dest,
+                    "5.0.0",
+                    "",
+                    "receipt",
+                    () -> {
+                        File folder = new File(owner.documentsDir, dest);
+                        assertTrue(folder.mkdirs());
+                        try {
+                            Files.writeString(new File(folder, "index.html").toPath(), "reset");
+                        } catch (IOException e) {
+                            throw new AssertionError(e);
+                        }
+                    },
+                    () -> false
+                )
+            );
+            downloads.verify(() -> DownloadWorkerManager.cancelAllDownloads(context));
+            assertFalse(owner.getBundleInfo(id).getStatus() == BundleStatus.PENDING);
+            assertFalse(owner.bundleExists(id));
+        }
+    }
+
+    @Test
+    public void terminalFailureKeepsObserverUntilWorkManagerNotification() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        DataManager data = DataManager.getInstance();
+        String id = "failed0001";
+        DownloadService.setHttpsOnly(true);
+        try {
+            DownloadService worker = queuedTransferWorker(
+                context,
+                temporary.newFolder(),
+                id,
+                "1.0",
+                "capgo_manifest_failed01",
+                "http://localhost/blocked",
+                new byte[] { 42 }
+            );
+            assertFalse(data.retainManifestObserver(id, "1.0", worker.getId()));
+            assertTrue(worker.doWork() instanceof androidx.work.ListenableWorker.Result.Failure);
+            assertTrue(data.retainManifestObserver(id, "1.0", worker.getId()));
+        } finally {
+            data.clearManifest(context, id);
+        }
+    }
+
+    @Test
+    public void shutdownUsesPinnedRequestAndLeavesReplacementAlone() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        DataManager data = DataManager.getInstance();
+        String id = "pinowner01",
+            version = "1.0";
+        UUID first = UUID.randomUUID(),
+            second = UUID.randomUUID();
+        try {
+            data.setManifest(id, new JSONArray().put("first"));
+            submitStagedManifest(context, id, version, first);
+            data.setManifest(id, new JSONArray().put("second"));
+            submitStagedManifest(context, id, version, second);
+            assertNull(data.detachManifestObserver(id, version, null));
+            assertTrue(data.reserveManifestPublication(id, second));
+            assertFalse(data.retainManifestObserver(id, version, first));
+            assertEquals(first, data.detachManifestObserver(id, version, first));
+            assertTrue(data.retainManifestObserver(id, version, second));
+            assertFalse(data.reserveManifestPublication(id, first));
+        } finally {
+            data.clearManifest(context, id);
+        }
+    }
+
+    @Test
+    public void stoppedOwnerPersistsHeadlessEventsBeforeRelease() throws Exception {
+        CapgoUpdater owner = new CapgoUpdater(new Logger("test")),
+            worker = new CapgoUpdater(new Logger("test")),
+            next = new CapgoUpdater(new Logger("test"));
+        File dir = temporary.newFolder("handoff");
+        owner.noBackupDir = worker.noBackupDir = next.noBackupDir = dir;
+        CapgoUpdater.configureStatsFlushForTests(null, false);
+        try {
+            owner.claimStatsOwnership();
+            owner.enqueuePendingStatsEventForTests("foreground");
+            owner.shutdown(true);
+            worker.enqueuePendingStatsEventForTests("headless");
+            worker.shutdownHeadless(false);
+            next.restorePendingStats();
+            assertEquals(List.of("foreground", "headless"), next.pendingStatsActionsForTests());
+        } finally {
+            owner.releaseStatsOwnership();
+            next.shutdown(false);
+            CapgoUpdater.resetStatsFlushForTests();
+        }
+    }
+
+    @Test
     public void recoveryAndActivationCannotClaimTheSameDirectory() throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         CapgoUpdater owner = new CapgoUpdater(new Logger("test"));
@@ -3342,6 +3464,8 @@ public class AndroidCoreHardeningTest {
                 });
                 org.mockito.Mockito.doReturn(rejected, real.edit()).when(worker.prefs).edit();
                 worker.reconcileInterruptedDownloadsOnLaunch();
+                verify(rejected).remove(key);
+                verify(rejected).commit();
                 worker.prefs = real;
                 assertTrue(real.contains(key));
                 worker.flushStatsQueueForTests();
@@ -3807,6 +3931,20 @@ public class AndroidCoreHardeningTest {
                     .putBoolean(DownloadService.IS_MANIFEST, true)
                     .build()
             );
+            if (failedCancellation) {
+                Field field = DownloadService.class.getDeclaredField("ACTIVE_MANIFEST_PARTIALS");
+                field.setAccessible(true);
+                Set<File> active = (Set<File>) field.get(null);
+                File partial = DownloadService.manifestPartialFile(cache, retainedId.toString(), hash, fileName);
+                assertTrue(active.add(partial));
+                try {
+                    assertTrue(runRecoveredWorker(context, params) instanceof androidx.work.ListenableWorker.Result.Retry);
+                    assertEquals(BundleStatus.DOWNLOADING, registry.getBundleInfo(id).getStatus());
+                    assertNotNull(manager.loadManifest(context, id, digest));
+                } finally {
+                    active.remove(partial);
+                }
+            }
             androidx.work.ListenableWorker.Result result = runRecoveredWorker(context, params);
             assertEquals("bytes=5-", requestedRange.get());
             assertEquals("CapacitorUpdater/8.1.2 (app.queued) android/15", receivedUserAgent.get());

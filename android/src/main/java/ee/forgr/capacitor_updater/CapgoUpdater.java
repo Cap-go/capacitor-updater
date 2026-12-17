@@ -145,6 +145,7 @@ public class CapgoUpdater {
         Runnable detachObserver;
         java.util.function.BiConsumer<Data, WorkInfo> failDownload;
         String recoveryReceipt;
+        java.util.function.BooleanSupplier recoveryStopped;
         final AtomicReference<DownloadTerminalDecision> terminalDecision;
         final CountDownLatch finished = new CountDownLatch(1);
         volatile boolean cancelled;
@@ -2547,9 +2548,10 @@ public class CapgoUpdater {
                 synchronized (data) {
                     // Once the worker has handed off success, leave the observer in
                     // place to consume the pending WorkManager notification exactly once.
-                    if (data.awaitsManifestPublication(id, observedVersion)) return;
+                    java.util.UUID pinned = observed.pinnedId();
+                    if (data.retainManifestObserver(id, observedVersion, pinned)) return;
                     if (!terminalHandled.compareAndSet(false, true)) return;
-                    request = isManifestStagingFolderName(dest) ? data.detachManifestObserver(id, observedVersion) : null;
+                    request = isManifestStagingFolderName(dest) ? data.detachManifestObserver(id, observedVersion, pinned) : null;
                 }
                 finalization.cancelled = true;
                 if (finalization.running == null) retireDownloadFinalization(finalization);
@@ -3235,6 +3237,7 @@ public class CapgoUpdater {
             owner = registerDownloadFinalization(id, false);
             if (owner.cancelled) throw new IOException("Manifest attempt cancelled");
             owner.recoveryReceipt = receipt;
+            owner.recoveryStopped = stopped;
             owner.running = Thread.currentThread();
         } finally {
             deleteLock.unlock();
@@ -3390,7 +3393,12 @@ public class CapgoUpdater {
             next = new BundleInfo(id, version, BundleStatus.PENDING, new Date(System.currentTimeMillis()), checksum);
             deleteLock.lock();
             try {
-                if (finalization != null && (finalization.cancelled || !finalization.tryBeginPublishing())) {
+                if (
+                    finalization != null &&
+                    (finalization.cancelled ||
+                        (finalization.recoveryStopped != null && finalization.recoveryStopped.getAsBoolean()) ||
+                        !finalization.tryBeginPublishing())
+                ) {
                     if (movedToBundleDir && !activeBundleDeletes.contains(bundleDir)) {
                         safeDelete(bundleDir);
                     }
@@ -5048,6 +5056,27 @@ public class CapgoUpdater {
     }
 
     void finalizeResetTransition(final String previousBundleName, final boolean internal) {
+        // Revoke active cold publishers under the same lock as the PENDING commit.
+        // WorkManager cancellation alone may arrive after the final stop check.
+        if (documentsDir != null) {
+            File root = new File(documentsDir, bundleDirectory);
+            try {
+                root = root.getCanonicalFile();
+            } catch (IOException error) {
+                logger.warn("Cannot resolve reset directory: " + error.getMessage());
+            }
+            deleteLock.lock();
+            try {
+                for (var entry : downloadFinalizations.entrySet()) {
+                    if (!root.equals(entry.getKey().getParentFile())) continue;
+                    for (DownloadFinalization owner : entry.getValue()) {
+                        if (owner.recoveryStopped != null && !owner.published) owner.cancelled = true;
+                    }
+                }
+            } finally {
+                deleteLock.unlock();
+            }
+        }
         if (this.context() != null) {
             DownloadWorkerManager.cancelAllDownloads(this.context());
         }
@@ -6460,6 +6489,13 @@ public class CapgoUpdater {
         if (owner != null && owner.adoptPendingStats(events)) {
             return;
         }
+        // A stopped owner cannot adopt events. Serialize the append with its
+        // final write so a restart does not depend on the in-memory orphan queue.
+        if (owner != null && owner.statsStopped.get() && sharesPendingStatsFileWith(owner)) {
+            synchronized (pendingStatsPersistLock) {
+                if (owner.adoptPendingStats(events, true)) return;
+            }
+        }
         List<JSONObject> retryEvents = null;
         CapgoUpdater retryOwner = null;
         synchronized (statsOwnerLock) {
@@ -6521,13 +6557,17 @@ public class CapgoUpdater {
 
     /** Returns false (keeping nothing) when this instance has stopped and can no longer send the events. */
     private boolean adoptPendingStats(final List<JSONObject> events) {
+        return adoptPendingStats(events, false);
+    }
+
+    private boolean adoptPendingStats(final List<JSONObject> events, boolean persistStopped) {
         if (events.isEmpty()) {
             return true;
         }
         final List<QueuedStatsEvent> displaced = new ArrayList<>();
         final List<QueuedStatsEvent> adopted = new ArrayList<>();
         synchronized (statsQueue) {
-            if (statsStopped.get()) {
+            if (statsStopped.get() && !persistStopped) {
                 return false;
             }
             for (final JSONObject event : events) {
@@ -6551,6 +6591,11 @@ public class CapgoUpdater {
                 rollbackAdoptedEvents(adopted, displaced);
                 return false;
             }
+        }
+        if (persistStopped) {
+            if (persistStatsQueue(true) != null) return true;
+            rollbackAdoptedEvents(adopted, displaced);
+            return false;
         }
         persistStatsQueue();
         ensureStatsTimerStarted();

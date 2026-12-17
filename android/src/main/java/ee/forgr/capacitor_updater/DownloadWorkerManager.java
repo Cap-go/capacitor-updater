@@ -28,6 +28,16 @@ public class DownloadWorkerManager {
     // Keep at most one fallback payload per work name until KEEP has a confirmed owner.
     private static final HashMap<String, PendingEnqueue> pendingEnqueues = new HashMap<>();
 
+    // Only deferred submissions share this gate with version cancellation. A
+    // failed lookup leaves the reservation intact. Never wait under the data lock.
+    private static final Object[] retryGates = java.util.stream.IntStream.range(0, 64)
+        .mapToObj((i) -> new Object())
+        .toArray();
+
+    private static Object retryGate(String version) {
+        return retryGates[Math.floorMod(version.hashCode(), retryGates.length)];
+    }
+
     private static final class PendingEnqueue {
 
         final String version;
@@ -158,7 +168,11 @@ public class DownloadWorkerManager {
     static final class ObservedWork {
 
         final String name;
-        private UUID owner;
+        private volatile UUID owner;
+
+        UUID pinnedId() {
+            return owner;
+        }
 
         static String name(String id, String version) {
             if (!id.contains("_") && !version.contains("_")) return "bundle_" + id + "_" + version;
@@ -464,7 +478,12 @@ public class DownloadWorkerManager {
                 current.successor = reservation;
                 current.retry = () -> {
                     try {
-                        submit.run();
+                        synchronized (retryGate(version)) {
+                            synchronized (pendingEnqueues) {
+                                if (pendingEnqueues.get(uniqueWorkName) != reservation) return;
+                            }
+                            submit.run();
+                        }
                     } catch (RuntimeException error) {
                         enqueueFailed.run();
                     }
@@ -714,14 +733,13 @@ public class DownloadWorkerManager {
 
     public static boolean cancelVersionDownloadAndAwait(Context context, String version) {
         initializeIfNeeded(context.getApplicationContext());
-        // A deferred retry may have no WorkInfo yet. Serialize invalidation with
-        // submission, then query WorkManager outside the lock for work already sent.
-        synchronized (DataManager.getInstance()) {
+        synchronized (retryGate(version)) {
+            if (!cancelOrphanedDownloads(context, version, (id) -> false, (id) -> {})) return false;
             synchronized (pendingEnqueues) {
                 pendingEnqueues.values().removeIf((pending) -> pending.version.equals(version) && pending.cancelPendingRetry());
             }
+            return true;
         }
-        return cancelOrphanedDownloads(context, version, (id) -> false, (id) -> {});
     }
 
     static boolean cancelBundleDownloadAndAwait(Context context, String id, String version) {
