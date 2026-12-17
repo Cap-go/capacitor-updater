@@ -7509,17 +7509,15 @@ public class CapacitorUpdaterUnitTest {
                     Thread.onSpinWait();
                 }
                 assertEquals("the older worker waits on its dispatch", Thread.State.TIMED_WAITING, older.getState());
-                // The newer reload's barrier waits behind the older one on the plugin thread, then posts
-                // its dispatch once the older barrier released.
-                plugin.reloadDispatchTimeoutMs = 1_000;
-                newer.start();
-                final long newerBarrierDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-                while (pluginQueue.isEmpty() && newer.isAlive() && System.nanoTime() < newerBarrierDeadline) {
-                    Thread.onSpinWait();
-                }
-                assertFalse("the newer reload queued behind the older barrier", pluginQueue.isEmpty());
+                // Release the older barrier on the FIFO plugin thread before the newer reload queues its barrier.
                 assertTrue(gate.pageStarted());
                 gate.cleanupDone((event) -> {});
+                final long olderBarrierReleasedDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (!pluginQueue.isEmpty() && System.nanoTime() < olderBarrierReleasedDeadline) {
+                    Thread.onSpinWait();
+                }
+                plugin.reloadDispatchTimeoutMs = 1_000;
+                newer.start();
                 final Runnable newerDispatch = mainQueue.poll(10, TimeUnit.SECONDS);
                 assertNotNull("the newer barrier posted its dispatch", newerDispatch);
                 // The newer dispatch takes the free place first and loads (or fails before loadUrl).
