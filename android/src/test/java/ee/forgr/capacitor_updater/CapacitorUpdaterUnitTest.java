@@ -4857,6 +4857,70 @@ public class CapacitorUpdaterUnitTest {
     }
 
     @Test
+    public void testSupersededSendReadyToJsAfterReplacementReadyTimeoutReportsCurrentBundle() throws Exception {
+        try (MockedStatic<Looper> looperMock = mockStatic(Looper.class)) {
+            looperMock.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+            looperMock.when(Looper::myLooper).thenReturn(null);
+
+            final TestableCapacitorUpdaterPlugin plugin = new TestableCapacitorUpdaterPlugin() {
+                @Override
+                public Thread startNewThread(final Runnable function) {
+                    final Thread worker = new Thread(function);
+                    worker.setDaemon(true);
+                    worker.start();
+                    return worker;
+                }
+            };
+            final CapgoUpdater updater = spy(persistentQueuedInstallUpdater());
+            assertTrue(updater.set("bundleA001"));
+            final BundleInfo bundleA = updater.getCurrentBundle();
+            final BundleInfo bundleB = new BundleInfo("bundleB002", "2.0.0", BundleStatus.SUCCESS, new Date(), "b");
+
+            plugin.implementation = updater;
+            final Logger logger = mock(Logger.class);
+            plugin.setLoggerForTesting(logger);
+            setPrivateField(plugin, "appReadyTimeout", 50);
+            setPrivateField(plugin, "autoSplashscreen", false);
+
+            invokePrivateVoidMethod(plugin, "armPendingNotifyAppReadyWait");
+            final PluginCall readyA = mock(PluginCall.class);
+            when(readyA.getData()).thenReturn(new JSObject());
+            plugin.notifyAppReady(readyA);
+            verify(readyA).resolve(any(JSObject.class));
+
+            when(updater.getBundleInfo("bundleB002")).thenReturn(bundleB);
+            doReturn(bundleB).when(updater).getCurrentBundle();
+            invokePrivateVoidMethod(plugin, "armPendingNotifyAppReadyWait");
+
+            final AtomicReference<Exception> readyWaitFailure = new AtomicReference<>();
+            final Thread readyWaiter = new Thread(() -> {
+                try {
+                    invokeSendReadyToJs(plugin, bundleB, "replacement readiness wait");
+                } catch (Exception e) {
+                    readyWaitFailure.set(e);
+                }
+            });
+            readyWaiter.setDaemon(true);
+            readyWaiter.start();
+            readyWaiter.join(5_000);
+            assertNull(readyWaitFailure.get());
+            assertFalse(readyWaiter.isAlive());
+            assertEquals(1, plugin.countNotifiedEvent("appReady"));
+            verify(logger).error(org.mockito.ArgumentMatchers.startsWith("Semaphore timeout"));
+
+            invokeSendReadyToJs(plugin, null, "Direct update superseded by a newer reload");
+
+            assertEquals(2, plugin.countNotifiedEvent("appReady"));
+            final JSObject payload = plugin.getNotifiedEventPayload("appReady");
+            assertNotNull(payload);
+            final JSObject bundleJson = payload.getJSObject("bundle");
+            assertNotNull(bundleJson);
+            assertEquals(bundleB.getId(), bundleJson.getString("id"));
+            assertNotEquals(bundleA.getId(), bundleJson.getString("id"));
+        }
+    }
+
+    @Test
     public void testPreviewExitDoesNotFinalizeWhenNavigationIsVisibleWithoutTheCarryingPage() throws Exception {
         try (MockedStatic<Looper> looperMock = mockStatic(Looper.class)) {
             looperMock.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
@@ -7835,6 +7899,10 @@ public class CapacitorUpdaterUnitTest {
                 assertTrue("the barrier is inside its post", barrierInPost.await(5, TimeUnit.SECONDS));
                 assertNull("the reload must not navigate before the barrier finishes posting", mainQueue.poll(100, TimeUnit.MILLISECONDS));
                 assertFalse("the reload must not post from outside the barrier", fallbackBeforeBarrier.get());
+                verify(logger, timeout(plugin.reloadDispatchTimeoutMs + 500L)).warn(
+                    "Plugin thread busy, waiting for the barrier before dispatching the reload"
+                );
+                assertNull("the busy budget must expire before any dispatch is posted", mainQueue.poll(100, TimeUnit.MILLISECONDS));
                 unstallBarrier.countDown();
                 final Runnable dispatch = mainQueue.poll(5, TimeUnit.SECONDS);
                 assertNotNull("the barrier posted the dispatch after its post finished", dispatch);

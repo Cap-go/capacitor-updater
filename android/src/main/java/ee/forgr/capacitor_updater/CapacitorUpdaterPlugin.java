@@ -275,6 +275,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
         boolean pageReplaced;
         int acknowledgedPhaseSnapshot = -1;
         BundleInfo acknowledgedBundleSnapshot;
+        /** Newest armed phase that timed out without notifyAppReady, retained for superseded completions. */
+        int lastTimedOutReadyPhase = -1;
 
         BackgroundReadyState(final int waitPhase) {
             this.waitPhase = waitPhase;
@@ -1767,6 +1769,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
         logger.info("Cleaning up stale app ready wait for phase " + phase);
         semaphoreReady.arriveAndDeregister();
         this.retirePendingNotifyAppReadyPhase(phase);
+        if (this.backgroundReadyState.lastTimedOutReadyPhase < phase) {
+            this.backgroundReadyState.lastTimedOutReadyPhase = phase;
+        }
     }
 
     private void retirePendingNotifyAppReadyPhase(final int phase) {
@@ -2052,7 +2057,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     current == null &&
                     readyState.acknowledgedBundleSnapshot != null &&
                     readyState.acknowledgedPhaseSnapshot >= 0 &&
-                    (readyState.waitPhase < 0 || readyState.waitPhase == readyState.acknowledgedPhaseSnapshot)
+                    (readyState.waitPhase < 0 || readyState.waitPhase == readyState.acknowledgedPhaseSnapshot) &&
+                    (readyState.lastTimedOutReadyPhase < 0 ||
+                        readyState.acknowledgedPhaseSnapshot >= readyState.lastTimedOutReadyPhase ||
+                        readyState.waitPhase == readyState.acknowledgedPhaseSnapshot)
                 ) {
                     readyBundle = readyState.acknowledgedBundleSnapshot;
                 } else if (readyState.pageReplaced || current == null) {
