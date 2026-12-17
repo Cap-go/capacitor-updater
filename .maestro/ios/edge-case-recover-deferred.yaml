@@ -13,9 +13,8 @@ appId: app.capgo.updater
       SCENARIO_ID: '${SCENARIO_ID}'
 # Cold launch: the launch check downloads the release and queues it as next.
 - runFlow: ../helpers/cold-launch-app.yaml
-# Wait for the launch transition before XCTest queries the app hierarchy.
-- waitForAnimationToEnd:
-    timeout: 5000
+# The summary wait retries until the queued release appears. Screenshot comparisons can
+# exhaust the flow budget on busy simulators even when the expected state is ready.
 - runFlow:
     file: edge-case-wait-summary.yaml
     env:
@@ -25,8 +24,6 @@ appId: app.capgo.updater
 - launchApp:
     arguments:
       isE2E: true
-- waitForAnimationToEnd:
-    timeout: 5000
 - runFlow:
     file: edge-case-wait-summary.yaml
     env:
