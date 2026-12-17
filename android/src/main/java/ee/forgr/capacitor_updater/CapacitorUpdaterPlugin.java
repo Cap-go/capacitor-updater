@@ -4973,6 +4973,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
         final AtomicBoolean barrierReached = new AtomicBoolean(false);
         final LongConsumer dispatchFromHoldBarrier = (hold) -> {
             pageTransitionHold.compareAndSet(PageTransitionEventGate.NO_HOLD, hold);
+            if (!this.pageTransitionEvents.refreshPendingDeadlineBeforeBarrierDispatch(hold, this::deliverHeldPluginEvent)) {
+                logger.error("Page transition hold expired before the reload could dispatch from the plugin barrier");
+                rejectDispatch.run();
+                return;
+            }
             postDispatch.run();
             // Set once the post was submitted: a stall before it lets the fallback post too, and the
             // second posted runnable finds the dispatch already done.

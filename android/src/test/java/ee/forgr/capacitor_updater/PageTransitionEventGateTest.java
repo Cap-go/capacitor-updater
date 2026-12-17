@@ -426,6 +426,28 @@ public class PageTransitionEventGateTest {
     }
 
     @Test
+    public void barrierDispatchRefreshesPendingDeadlineWithinCap() {
+        final AtomicLong now = new AtomicLong(0L);
+        final PageTransitionEventGate<String> clocked = new PageTransitionEventGate<>(now::get);
+        final long queued = clocked.hold(1_000);
+        now.set(TimeUnit.MILLISECONDS.toNanos(2_500));
+        assertTrue(clocked.refreshPendingDeadlineBeforeBarrierDispatch(queued, deliver));
+        now.set(TimeUnit.SECONDS.toNanos(3) - 1);
+        assertEquals(PageTransitionEventGate.Admission.HELD, clocked.admitDispatch(queued, deliver));
+    }
+
+    @Test
+    public void barrierDispatchFailsWhenPendingCapPassed() {
+        final AtomicLong now = new AtomicLong(0L);
+        final PageTransitionEventGate<String> clocked = new PageTransitionEventGate<>(now::get);
+        final long queued = clocked.hold(1_000);
+        now.set(TimeUnit.SECONDS.toNanos(3));
+        assertFalse(clocked.refreshPendingDeadlineBeforeBarrierDispatch(queued, deliver));
+        assertFalse(clocked.isHolding());
+        assertEquals(PageTransitionEventGate.Admission.UNHELD, clocked.admitDispatch(queued, deliver));
+    }
+
+    @Test
     public void interruptDoesNotEndADispatchedLoad() throws Exception {
         // Frozen until the page start, so only the interrupt or the page start can end the wait.
         clock.freeze();

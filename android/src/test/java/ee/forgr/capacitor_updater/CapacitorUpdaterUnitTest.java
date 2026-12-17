@@ -7865,7 +7865,9 @@ public class CapacitorUpdaterUnitTest {
             })
                 .when(bridge)
                 .execute(any(Runnable.class));
+            final java.util.concurrent.atomic.AtomicReference<Thread> dispatchPoster = new java.util.concurrent.atomic.AtomicReference<>();
             when(webView.post(any())).thenAnswer((inv) -> {
+                dispatchPoster.compareAndSet(null, Thread.currentThread());
                 mainQueue.add(inv.getArgument(0));
                 return true;
             });
@@ -7873,6 +7875,7 @@ public class CapacitorUpdaterUnitTest {
             final Thread worker = new Thread(() -> {
                 try (MockedStatic<Looper> workerLoopers = mockStatic(Looper.class)) {
                     workerLoopers.when(Looper::getMainLooper).thenReturn(main);
+                    workerLoopers.when(Looper::myLooper).thenReturn(null);
                     reloaded.set(plugin.reloadWithoutWaitingForAppReady());
                 }
             });
@@ -7899,6 +7902,7 @@ public class CapacitorUpdaterUnitTest {
             pluginBarrierThread.get().start();
             final Runnable dispatch = mainQueue.poll(5, TimeUnit.SECONDS);
             assertNotNull("the barrier posted the dispatch", dispatch);
+            assertSame("the dispatch was posted from the plugin thread barrier", pluginBarrierThread.get(), dispatchPoster.get());
             final Thread mainDispatchThread = new Thread(() -> {
                 try (MockedStatic<Looper> dispatchLoopers = mockStatic(Looper.class)) {
                     dispatchLoopers.when(Looper::myLooper).thenReturn(main);
