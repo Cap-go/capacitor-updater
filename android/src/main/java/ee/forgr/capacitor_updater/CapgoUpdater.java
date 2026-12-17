@@ -1280,6 +1280,22 @@ public class CapgoUpdater {
         this.clearManifestStagingDest(bundleId);
     }
 
+    private void settleCancelledManifest(String id, String dest, String version) {
+        deleteLock.lock();
+        try {
+            if (!matchesRecoveryRow(id, dest, version) || hasPendingDownloadFinalizationForBundleId(id)) return;
+            markDownloadErrorUnlessDeleted(id, version);
+            prefs
+                .edit()
+                .remove(id + MANIFEST_DEST_SUFFIX)
+                .commit();
+        } finally {
+            deleteLock.unlock();
+        }
+        io.execute(() -> deleteManifestStagingFolder(dest));
+        retireChargedRetryAttempt(version, id, false);
+    }
+
     void cleanupManifestStagingAfterDownloadCancelled(final String bundleId) {
         final String cancelledDest = this.prefs != null ? this.prefs.getString(bundleId + MANIFEST_DEST_SUFFIX, null) : null;
         this.deleteManifestStagingFolder(cancelledDest);
@@ -2539,6 +2555,7 @@ public class CapgoUpdater {
             });
         };
         finalization.detachObserver = removeObserver;
+        final AtomicReference<String> liveCancellationDest = new AtomicReference<>();
         teardownRef[0] = () -> {
             if (terminalHandled.get()) return;
             final String dest = prefs == null ? null : prefs.getString(id + MANIFEST_DEST_SUFFIX, null);
@@ -2555,7 +2572,11 @@ public class CapgoUpdater {
                     if (data.retainManifestObserver(id, observedVersion, pinned)) return;
                     boolean manifest = isManifestStagingFolderName(dest);
                     if (manifest) liveOnly = data.liveOnlyRequest(id, observedVersion, pinned);
-                    if (liveOnly != null || !terminalHandled.compareAndSet(false, true)) return;
+                    if (liveOnly != null) {
+                        liveCancellationDest.set(dest);
+                        return;
+                    }
+                    if (!terminalHandled.compareAndSet(false, true)) return;
                     staleManifest = manifest && pinned != null && !data.hasManifestRequest(id, pinned);
                     request = manifest ? data.detachManifestObserver(id, observedVersion, pinned) : null;
                 }
@@ -2581,21 +2602,9 @@ public class CapgoUpdater {
             }
             if (request != null) {
                 try {
-                    DownloadWorkerManager.cancelDetachedManifest(context, id, request, () -> {
-                        deleteLock.lock();
-                        try {
-                            if (!matchesRecoveryRow(id, dest, observedVersion) || hasPendingDownloadFinalizationForBundleId(id)) return;
-                            markDownloadErrorUnlessDeleted(id, observedVersion);
-                            prefs
-                                .edit()
-                                .remove(id + MANIFEST_DEST_SUFFIX)
-                                .commit();
-                        } finally {
-                            deleteLock.unlock();
-                        }
-                        deleteManifestStagingFolder(dest);
-                        retireChargedRetryAttempt(observedVersion, id, false);
-                    });
+                    DownloadWorkerManager.cancelDetachedManifest(context, id, request, () ->
+                        settleCancelledManifest(id, dest, observedVersion)
+                    );
                 } catch (RuntimeException failure) {
                     logger.warn("Could not cancel detached manifest. Leaving it available for recovery.");
                 } finally {
@@ -3002,8 +3011,13 @@ public class CapgoUpdater {
                         observedDownloadVersions.remove(id, observedVersion);
                         DataManager.getInstance().retireObservedManifest(id, observedVersion, workInfo.getId());
                         retireDownloadFinalization(finalization);
-                        io.execute(() -> this.cleanupManifestStagingAfterDownloadCancelled(id));
-                        this.retireChargedRetryAttempt(observedVersion, id, false);
+                        String liveDest = liveCancellationDest.get();
+                        if (liveDest != null) {
+                            settleCancelledManifest(id, liveDest, observedVersion);
+                        } else {
+                            io.execute(() -> this.cleanupManifestStagingAfterDownloadCancelled(id));
+                            this.retireChargedRetryAttempt(observedVersion, id, false);
+                        }
                         cancelled.run();
                         break;
                 }
