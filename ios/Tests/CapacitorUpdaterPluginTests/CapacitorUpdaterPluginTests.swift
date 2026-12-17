@@ -51,6 +51,7 @@ private final class RealSendReadyCapacitorUpdaterPlugin: CapacitorUpdaterPlugin 
     private let eventLock = NSLock()
     private var _notifiedEventNames: [String] = []
     private var _notifiedEventPayloads: [String: [String: Any]] = [:]
+    var onAppReady: (() -> Void)?
     private var _appReadyNotifiedAt: Date?
     private var _appReadyNotifiedOnMainThread: Bool?
     private var _appReadyRetainUntilConsumed: Bool?
@@ -97,6 +98,9 @@ private final class RealSendReadyCapacitorUpdaterPlugin: CapacitorUpdaterPlugin 
             _notifiedEventPayloads[eventName] = data
         }
         eventLock.unlock()
+        if eventName == "appReady" {
+            onAppReady?()
+        }
     }
 
     override func endBackGroundTask() {
@@ -4426,21 +4430,14 @@ class CapacitorUpdaterTests: XCTestCase {
         )
 
         let expectation = expectation(description: "appReady after armed wait timeout")
+        testPlugin.onAppReady = { expectation.fulfill() }
         let start = Date()
         testPlugin.sendReadyToJs(current: bundle, msg: "update installed")
-
-        DispatchQueue.global().async {
-            for _ in 0..<120 {
-                if testPlugin.notifiedEventNames.contains("appReady") {
-                    expectation.fulfill()
-                    return
-                }
-                Thread.sleep(forTimeInterval: 0.025)
-            }
-        }
-
         wait(for: [expectation], timeout: 3.0)
-        XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(start), 0.15)
+        guard let notifiedAt = testPlugin.appReadyNotifiedAt else {
+            return XCTFail("Missing appReady notification")
+        }
+        XCTAssertGreaterThanOrEqual(notifiedAt.timeIntervalSince(start), 0.15)
         XCTAssertFalse(testPlugin.isPendingNotifyAppReadyForTesting)
     }
 
@@ -5231,7 +5228,6 @@ class CapacitorUpdaterTests: XCTestCase {
         // 1. Whitespace-differing version strings serialize instead of sharing a mismatched version.
         do {
             let downloadEntered = OnceSignal()
-            var joinedVersions: [String] = []
             let allowFinish = OnceSignal()
 
             let updater = CoalescingDownloadCapgoUpdater()
@@ -5249,13 +5245,15 @@ class CapacitorUpdaterTests: XCTestCase {
             let testPlugin = ConcurrentDownloadCapacitorUpdaterPlugin()
             testPlugin.logger = testLogger
             testPlugin.implementation = updater
+            let joined = XCTestExpectation(description: "trimmed version joined the padded transfer")
             testPlugin.onCoalesceWaiterJoinedForTesting = { version in
-                joinedVersions.append(version)
-                XCTAssertEqual(updater.downloadCalls, 1)
+                XCTAssertEqual(version, "8.0.0")
+                XCTAssertEqual(updater.zipTransferEvents, ["start 0"])
+                joined.fulfill()
                 allowFinish.signal()
             }
 
-            let firstDone = expectation(description: "padded version finished")
+            let firstDone = XCTestExpectation(description: "padded version finished")
             DispatchQueue.global(qos: .userInitiated).async {
                 defer { firstDone.fulfill() }
                 let first = try? testPlugin.downloadBundleForTesting(
@@ -5274,18 +5272,24 @@ class CapacitorUpdaterTests: XCTestCase {
                 return
             }
 
-            // Join on the test thread so the owner need not wait for another worker to start.
-            let second = try? testPlugin.downloadBundleForTesting(
-                urlString: "https://example.com/update-8.0.0.zip",
-                version: "8.0.0",
-                sessionKey: "",
-                checksum: "abc123",
-                manifestEntries: nil
-            )
-            allowFinish.signal()
-            wait(for: [firstDone], timeout: 5.0)
-            XCTAssertEqual(joinedVersions, ["8.0.0"])
-            XCTAssertEqual(second?.getVersionName(), "8.0.0")
+            // A dedicated thread can join even when the global pool is occupied by the owner.
+            let secondDone = XCTestExpectation(description: "trimmed version finished")
+            Thread.detachNewThread {
+                defer { secondDone.fulfill() }
+                let second = try? testPlugin.downloadBundleForTesting(
+                    urlString: "https://example.com/update-8.0.0.zip",
+                    version: "8.0.0",
+                    sessionKey: "",
+                    checksum: "abc123",
+                    manifestEntries: nil
+                )
+                XCTAssertEqual(second?.getVersionName(), "8.0.0")
+            }
+            defer { allowFinish.signal() }
+            guard XCTWaiter.wait(for: [joined, firstDone, secondDone], timeout: 5.0) == .completed else {
+                return XCTFail("Expected both exact-version downloads to complete after joining")
+            }
+            XCTAssertEqual(updater.zipTransferEvents, ["start 0", "finish 0", "start 1", "finish 1"])
             XCTAssertEqual(updater.downloadCalls, 2)
         }
 
@@ -6225,6 +6229,14 @@ private final class CoalescingDownloadCapgoUpdater: FreshDownloadCapgoUpdater {
     var onManifestDownload: (([ManifestEntry]) -> Void)?
     var onVersionLookup: (() -> Void)?
     var zipDownloadBundles: [BundleInfo?] = []
+    private var transferEvents: [String] = []
+
+    var zipTransferEvents: [String] {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return transferEvents
+    }
+
     private var manifestCallCount = 0
 
     var manifestDownloadCalls: Int {
@@ -6308,11 +6320,17 @@ private final class CoalescingDownloadCapgoUpdater: FreshDownloadCapgoUpdater {
         stateLock.lock()
         let index = downloadCalls
         downloadCalls += 1
+        transferEvents.append("start \(index)")
         let bundle: BundleInfo? = index < zipDownloadBundles.count
             ? zipDownloadBundles[index]
             : downloadedBundleValue
         stateLock.unlock()
 
+        defer {
+            stateLock.lock()
+            transferEvents.append("finish \(index)")
+            stateLock.unlock()
+        }
         onDownloadStart?()
         if let bundle {
             return bundle

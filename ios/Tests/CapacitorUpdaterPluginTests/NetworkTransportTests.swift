@@ -43,7 +43,8 @@ private final class LoopbackHTTPServer {
     private let lock = NSLock()
     private var handler: (RecordedRequest) -> Response = { _ in Response(status: 200, body: Data()) }
     private var recorded: [RecordedRequest] = []
-    private var activeConnections = 0
+    private var connections: [Int32: LoopbackConnection] = [:]
+    private let connectionGroup = DispatchGroup()
     private var stopped = false
     private let listenerClosed = DispatchSemaphore(value: 0)
 
@@ -111,6 +112,17 @@ private final class LoopbackHTTPServer {
         // new connections once stop() returns.
         acceptSource.cancel()
         XCTAssertEqual(listenerClosed.wait(timeout: .now() + 5), .success, "Loopback listener did not close")
+
+        drain(timeout: 0.25)
+        // Keep the descriptor registry locked across shutdown so a concurrent cancel
+        // handler cannot close and recycle a descriptor before we interrupt its I/O.
+        lock.lock()
+        for (fd, connection) in connections {
+            _ = Darwin.shutdown(fd, SHUT_RDWR)
+            connection.cancel()
+        }
+        lock.unlock()
+        XCTAssertEqual(connectionGroup.wait(timeout: .now() + 2), .success, "Loopback clients did not close")
     }
 
     /// Waits until accepted connections finish or `timeout` elapses (stray URLSession tasks after invalidate).
@@ -118,7 +130,7 @@ private final class LoopbackHTTPServer {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             lock.lock()
-            let active = activeConnections
+            let active = connections.count
             lock.unlock()
             if active == 0 {
                 return
@@ -166,16 +178,25 @@ private final class LoopbackHTTPServer {
                 _ = fcntl(connectionFD, F_SETFL, flags & ~O_NONBLOCK)
             }
             lock.lock()
-            activeConnections += 1
+            guard !stopped else {
+                lock.unlock()
+                close(connectionFD)
+                return
+            }
+            let connection = LoopbackConnection(socketFD: connectionFD, server: self)
+            connections[connectionFD] = connection
+            connectionGroup.enter()
+            connection.start()
             lock.unlock()
-            LoopbackConnection(socketFD: connectionFD, server: self).start()
         }
     }
 
-    fileprivate func connectionClosed() {
+    fileprivate func closeConnection(_ fd: Int32) {
         lock.lock()
-        activeConnections = max(0, activeConnections - 1)
+        connections.removeValue(forKey: fd)
+        close(fd)
         lock.unlock()
+        connectionGroup.leave()
     }
 
     fileprivate func handle(_ request: RecordedRequest) -> Response {
@@ -358,6 +379,10 @@ private final class LoopbackConnection {
         }
     }
 
+    func cancel() {
+        queue.async { self.finish() }
+    }
+
     private func finish() {
         guard !closed else {
             return
@@ -368,14 +393,12 @@ private final class LoopbackConnection {
         let socketFD = self.socketFD
         let server = self.server
         guard let source = readSource else {
-            close(socketFD)
-            server.connectionClosed()
+            server.closeConnection(socketFD)
             return
         }
         readSource = nil
         source.setCancelHandler {
-            close(socketFD)
-            server.connectionClosed()
+            server.closeConnection(socketFD)
         }
         source.cancel()
     }
@@ -528,7 +551,6 @@ final class NetworkTransportTests: XCTestCase {
             try? FileManager.default.removeItem(at: dir)
         }
         pendingStatsDirs = []
-        server?.drain(timeout: 0.25)
         server?.stop()
         server = nil
         try super.tearDownWithError()
