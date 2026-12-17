@@ -5058,9 +5058,10 @@ public class CapacitorUpdaterUnitTest {
             );
             finish.setAccessible(true);
             final java.util.concurrent.atomic.AtomicBoolean exitFinalized = new java.util.concurrent.atomic.AtomicBoolean(true);
+            final Runnable noop = () -> {};
             selections.incrementAndGet();
             assertTrue(
-                (Boolean) finish.invoke(plugin, "versions/fallback", selectionsAtStart, sessionGeneration.get(), () -> {}, exitFinalized)
+                (Boolean) finish.invoke(plugin, "versions/fallback", selectionsAtStart, sessionGeneration.get(), noop, exitFinalized)
             );
         }
     }
