@@ -5555,36 +5555,33 @@ class CapacitorUpdaterTests: XCTestCase {
         updater.downloadedBundleValue = jsBundle
         updater.onDownloadStart = {
             downloadEntered.signal()
-            _ = allowFinish.wait(timeout: .now() + 5.0)
+            XCTAssertEqual(allowFinish.wait(timeout: .now() + 5.0), .success, "JS must remain in flight until rejection")
         }
 
-        let testPlugin = ConcurrentDownloadCapacitorUpdaterPlugin()
+        // Check the retained error inline while the JS download is paused on its worker.
+        let testPlugin = InlineBackgroundCheckPlugin()
+        testPlugin.logger = testLogger
         testPlugin.implementation = updater
         testPlugin.setAutoUpdateModeForTesting(CapacitorUpdaterPlugin.autoUpdateModeBackground)
         testPlugin.setUpdateUrlForTesting("https://example.com/channel")
 
-        let bgRejected = expectation(description: "backgroundDownload rejected retained ERROR bundle")
-        testPlugin.onSendReadyToJs = { msg in
-            if msg == "Latest version is in error state. Aborting update." {
-                bgRejected.fulfill()
-            }
-        }
-
         let jsDone = expectation(description: "JS download succeeded")
         DispatchQueue.global(qos: .userInitiated).async {
             defer { jsDone.fulfill() }
-            _ = try? testPlugin.downloadBundleForTesting(
+            let downloaded = try? testPlugin.downloadBundleForTesting(
                 urlString: "https://example.com/update-9.1.0.zip",
                 version: "9.1.0",
                 sessionKey: "",
                 checksum: "abc123",
                 manifestEntries: nil
             )
+            XCTAssertEqual(downloaded?.getId(), "js-9.1.0")
         }
         XCTAssertEqual(downloadEntered.wait(timeout: .now() + 5.0), .success)
 
         testPlugin.backgroundDownload()
-        wait(for: [bgRejected], timeout: 5.0)
+        XCTAssertEqual(testPlugin.readyMessages, ["Latest version is in error state. Aborting update."])
+        XCTAssertEqual(updater.downloadCalls, 1)
         XCTAssertEqual(updater.setNextBundleCalls, 0)
 
         allowFinish.signal()
