@@ -1,6 +1,6 @@
 {
-  "lastReviewedMainSha": "6f5ef6e4e43098cd64561e753e0d5d9ee12df22c",
-  "updatedAt": "2026-12-15T23:45:37.615Z",
+  "lastReviewedMainSha": "db8e540077f1794022307c6539dafe517e125654",
+  "updatedAt": "2026-12-17T03:02:52.219Z",
   "entries": {
     "180775cdcb73f375e4507e4f1f826c20d2b830fd": {
       "status": "skipped",
@@ -57,6 +57,20 @@
       "reason": "release-or-ci-chore",
       "subject": "chore(release): 9.0.5",
       "updatedAt": "2026-12-15T23:45:37.615Z"
+    },
+    "2a10e95f9010aeffd8ae7971d795ac963d6a2bfe": {
+      "status": "backported",
+      "method": "git",
+      "reason": "already-in-v8",
+      "subject": "fix(android): hold plugin traffic across direct-update page transitions (WebView 83 crash) (#1049)",
+      "updatedAt": "2026-12-17T03:02:52.214Z"
+    },
+    "db8e540077f1794022307c6539dafe517e125654": {
+      "status": "skipped",
+      "method": "skip",
+      "reason": "release-or-ci-chore",
+      "subject": "chore(release): 9.0.6",
+      "updatedAt": "2026-12-17T03:02:52.219Z"
     }
   }
 }
