@@ -5983,7 +5983,6 @@ class CapacitorUpdaterTests: XCTestCase {
         let testLogger = Logger(withTag: "TestLogger", options: Logger.Options(level: .silent))
         CryptoCipher.setLogger(testLogger)
         let downloadEntered = OnceSignal()
-        let waiterJoined = OnceSignal()
         let allowFinish = OnceSignal()
 
         let current = BundleInfo(id: "current-id", version: "1.0.0", status: .SUCCESS, downloaded: Date(), checksum: "cur")
@@ -6001,43 +6000,43 @@ class CapacitorUpdaterTests: XCTestCase {
         updater.downloadedBundleValue = jsBundle
         updater.onDownloadStart = {
             downloadEntered.signal()
-            _ = allowFinish.wait(timeout: .now() + 5.0)
+            XCTAssertEqual(allowFinish.wait(timeout: .now() + 5.0), .success, "The JS transfer must stay paused until the waiter joins")
         }
 
-        let testPlugin = ConcurrentDownloadCapacitorUpdaterPlugin()
+        let testPlugin = InlineBackgroundCheckPlugin()
+        testPlugin.logger = testLogger
         testPlugin.implementation = updater
         testPlugin.setAutoUpdateModeForTesting(CapacitorUpdaterPlugin.autoUpdateModeBackground)
         testPlugin.setUpdateUrlForTesting("https://example.com/channel")
-        testPlugin.onCoalesceWaiterJoinedForTesting = { _ in waiterJoined.signal() }
-
-        let bgRejected = expectation(description: "backgroundDownload rejected the version marked ERROR during the wait")
-        testPlugin.onSendReadyToJs = { msg in
-            if msg == "Latest version is in error state. Aborting update." {
-                bgRejected.fulfill()
-            }
+        // The waiter has acquired the shared flight and released the download lock.
+        // Mark the other copy before the owner can finish, without scheduling a third worker.
+        var joinedVersions: [String] = []
+        testPlugin.onCoalesceWaiterJoinedForTesting = { version in
+            joinedVersions.append(version)
+            updater.additionalVersionBundles = [markedError]
+            updater.existingBundleValue = jsBundle
+            allowFinish.signal()
         }
 
         let jsDone = expectation(description: "JS download finished")
         DispatchQueue.global(qos: .userInitiated).async {
             defer { jsDone.fulfill() }
-            _ = try? testPlugin.downloadBundleForTesting(
+            let downloaded = try? testPlugin.downloadBundleForTesting(
                 urlString: "https://example.com/update-9.7.0.zip",
                 version: "9.7.0",
                 sessionKey: "",
                 checksum: "abc123",
                 manifestEntries: nil
             )
+            XCTAssertEqual(downloaded?.getId(), jsBundle.getId())
         }
         XCTAssertEqual(downloadEntered.wait(timeout: .now() + 5.0), .success)
 
         testPlugin.backgroundDownload()
-        XCTAssertEqual(waiterJoined.wait(timeout: .now() + 5.0), .success)
-        // Another copy of the version is marked ERROR (e.g. via setBundleError) while the check waits.
-        updater.additionalVersionBundles = [markedError]
-        updater.existingBundleValue = jsBundle
-        allowFinish.signal()
-
-        wait(for: [bgRejected, jsDone], timeout: 5.0)
+        allowFinish.signal() // Release the owner even if the check unexpectedly skipped the shared flight.
+        wait(for: [jsDone], timeout: 5.0)
+        XCTAssertEqual(joinedVersions, ["9.7.0"])
+        XCTAssertEqual(testPlugin.readyMessages, ["Latest version is in error state. Aborting update."])
         XCTAssertEqual(updater.setNextBundleCalls, 0)
         XCTAssertEqual(updater.downloadCalls, 1)
     }
