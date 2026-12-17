@@ -501,30 +501,33 @@ final class NetworkTransportTests: XCTestCase {
 
     private final class NoGetAfterSuccessGuard {
         private let lock = NSLock()
-        private(set) var attempts = 0
-        private(set) var postSuccessAttempts = 0
-        private var servedSuccess = false
+        private var count = 0
+        private let successAttempt: Int
+
+        init(successAttempt: Int) {
+            self.successAttempt = successAttempt
+        }
 
         enum Phase {
+            case transientFailure
+            case success
             case rejectPostSuccess
-            case attempt(number: Int)
         }
 
         func next() -> Phase {
             lock.lock()
             defer { lock.unlock() }
-            if servedSuccess {
-                postSuccessAttempts += 1
+            count += 1
+            if count > successAttempt {
                 return .rejectPostSuccess
             }
-            attempts += 1
-            return .attempt(number: attempts)
+            return count == successAttempt ? .success : .transientFailure
         }
 
-        func markSuccess() {
+        var attempts: Int {
             lock.lock()
-            servedSuccess = true
-            lock.unlock()
+            defer { lock.unlock() }
+            return count
         }
 
         deinit {
@@ -609,17 +612,15 @@ final class NetworkTransportTests: XCTestCase {
         try body.write(to: file)
         defer { try? FileManager.default.removeItem(at: file) }
         let hash = CryptoCipher.calcChecksum(filePath: file)
-        let attemptGuard = NoGetAfterSuccessGuard()
+        let attemptGuard = NoGetAfterSuccessGuard(successAttempt: 2)
         server.respond { _ in
             switch attemptGuard.next() {
             case .rejectPostSuccess:
                 return .init(status: 500, body: Data())
-            case .attempt(let number):
-                let status = number == 1 ? 503 : 200
-                if status == 200 {
-                    attemptGuard.markSuccess()
-                }
-                return .init(status: status, body: status == 200 ? body : Data())
+            case .transientFailure:
+                return .init(status: 503, body: Data())
+            case .success:
+                return .init(status: 200, body: body)
             }
         }
         let updater = makeUpdater()
@@ -631,11 +632,7 @@ final class NetworkTransportTests: XCTestCase {
         )], version: UUID().uuidString, sessionKey: "")
         defer { _ = updater.delete(id: installed.getId()) }
         server.drain(timeout: 0.25)
-        // URLSession may issue an extra GET after 503 before surfacing the failure to our retry loop,
-        // so expect at least one 503 and a final 200, and at most three hits on the test server.
-        XCTAssertGreaterThanOrEqual(attemptGuard.attempts, 2)
-        XCTAssertLessThanOrEqual(attemptGuard.attempts, 3)
-        XCTAssertEqual(attemptGuard.postSuccessAttempts, 0, "unexpected GET after successful download")
+        XCTAssertEqual(attemptGuard.attempts, 2, "Expected exactly 1 transient failure, one success and no additional GETs")
         let target = try updater.getBundleDirectory(id: installed.getId()).appendingPathComponent("index.html")
         XCTAssertEqual(try Data(contentsOf: target), body)
     }
@@ -646,18 +643,16 @@ final class NetworkTransportTests: XCTestCase {
         try body.write(to: file)
         defer { try? FileManager.default.removeItem(at: file) }
         let hash = CryptoCipher.calcChecksum(filePath: file)
-        let attemptGuard = NoGetAfterSuccessGuard()
+        let attemptGuard = NoGetAfterSuccessGuard(successAttempt: 3)
         // Two drops: URLSession may replay a GET once by itself, so success needs the plugin retry.
         server.respond { _ in
             switch attemptGuard.next() {
             case .rejectPostSuccess:
                 return .init(status: 500, body: Data())
-            case .attempt(let number):
-                let drop = number <= 2
-                if !drop {
-                    attemptGuard.markSuccess()
-                }
-                return .init(status: 200, body: body, dropConnection: drop)
+            case .transientFailure:
+                return .init(status: 200, body: body, dropConnection: true)
+            case .success:
+                return .init(status: 200, body: body)
             }
         }
         let updater = makeUpdater()
@@ -668,10 +663,8 @@ final class NetworkTransportTests: XCTestCase {
             download_url: server.baseURL.appendingPathComponent(UUID().uuidString).absoluteString
         )], version: UUID().uuidString, sessionKey: "")
         defer { _ = updater.delete(id: installed.getId()) }
-        // Two drops plus URLSession's own replays can hit the server more than three times before success.
-        XCTAssertGreaterThanOrEqual(attemptGuard.attempts, 3)
-        XCTAssertLessThanOrEqual(attemptGuard.attempts, 5)
-        XCTAssertEqual(attemptGuard.postSuccessAttempts, 0, "unexpected GET after successful download")
+        server.drain(timeout: 0.25)
+        XCTAssertEqual(attemptGuard.attempts, 3, "Expected exactly 2 transient failures, one success and no additional GETs")
         let target = try updater.getBundleDirectory(id: installed.getId()).appendingPathComponent("index.html")
         XCTAssertEqual(try Data(contentsOf: target), body)
     }

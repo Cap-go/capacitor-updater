@@ -4624,10 +4624,18 @@ class CapacitorUpdaterTests: XCTestCase {
             }
         ))
 
-        concurrentPlugin.download(call)
-        XCTAssertEqual(downloadEntered.wait(timeout: .now() + 5.0), .success)
-
+        // Hold the background caller just before its version snapshot. This keeps slow
+        // update checks outside the five-second window for the two transfers to join.
+        let backgroundReady = expectation(description: "background version validated")
+        let firstValidation = OnceSignal()
+        updater.onVersionValidated = {
+            guard firstValidation.signal() else { return }
+            backgroundReady.fulfill()
+            XCTAssertEqual(downloadEntered.wait(timeout: .now() + 5.0), .success)
+        }
         concurrentPlugin.backgroundDownload()
+        wait(for: [backgroundReady], timeout: 5.0)
+        concurrentPlugin.download(call)
         XCTAssertEqual(waiterJoined.wait(timeout: .now() + 5.0), .success)
         allowDownloadFinish.signal()
 
@@ -6227,6 +6235,7 @@ private final class CoalescingDownloadCapgoUpdater: FreshDownloadCapgoUpdater {
     /// When set, manifest downloads return the bundle keyed by the first entry's file hash instead of call order.
     var manifestBundlesByFirstHash: [String: BundleInfo] = [:]
     var onManifestDownload: (([ManifestEntry]) -> Void)?
+    var onVersionValidated: (() -> Void)?
     var onVersionLookup: (() -> Void)?
     var zipDownloadBundles: [BundleInfo?] = []
     private var transferEvents: [String] = []
@@ -6336,6 +6345,11 @@ private final class CoalescingDownloadCapgoUpdater: FreshDownloadCapgoUpdater {
             return bundle
         }
         throw NSError(domain: "CapacitorUpdaterPluginTests", code: 1)
+    }
+
+    override func requireVersionNotBelowBuiltin(_ version: String) throws {
+        try super.requireVersionNotBelowBuiltin(version)
+        onVersionValidated?()
     }
 
     override func getBundleInfosByVersionName(version: String) -> [BundleInfo] {
