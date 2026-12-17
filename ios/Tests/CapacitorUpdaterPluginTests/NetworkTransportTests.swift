@@ -23,6 +23,9 @@ private final class LoopbackHTTPServer {
         /// When set, waits nonblockingly until this returns true before sending each body chunk after the first.
         var waitBeforeContinuingBody: (() -> Bool)?
         var waitBeforeContinuingBodyTimeout: TimeInterval = 2
+        var waitForReadEOF = false
+        var onChunkWritten: ((_ end: Int, _ sawEOF: Bool) -> Void)?
+        var onDrop: (() -> Void)?
     }
 
     struct RecordedRequest {
@@ -309,6 +312,7 @@ private final class LoopbackConnection {
 
     private func send(_ response: LoopbackHTTPServer.Response) {
         if response.dropConnection {
+            response.onDrop?()
             finish()
             return
         }
@@ -346,14 +350,22 @@ private final class LoopbackConnection {
     /// Writes slices of `body` separated by the response's chunk delay, then closes the connection.
     private func sendChunks(of body: Data, offset: Int, chunkSize: Int, response: LoopbackHTTPServer.Response) {
         let end = min(offset + chunkSize, body.count)
-        guard write(body.subdata(in: offset..<end)), end < body.count else {
+        guard write(body.subdata(in: offset..<end)) else {
+            finish()
+            return
+        }
+        response.onChunkWritten?(end, readSuspended)
+        guard end < body.count else {
             finish()
             return
         }
         queue.asyncAfter(deadline: .now() + response.chunkDelay) { [self] in
-            if let wait = response.waitBeforeContinuingBody {
+            let wait = response.waitBeforeContinuingBody
+            if response.waitForReadEOF || wait != nil {
                 let deadline = Date().addingTimeInterval(response.waitBeforeContinuingBodyTimeout)
-                waitThenContinue(condition: wait, deadline: deadline) { [self] in
+                waitThenContinue(condition: { [self] in
+                    (!response.waitForReadEOF || readSuspended) && (wait?() ?? true)
+                }, deadline: deadline) { [self] in
                     sendChunks(of: body, offset: end, chunkSize: chunkSize, response: response)
                 }
             } else {
@@ -474,9 +486,34 @@ final class NetworkTransportTests: XCTestCase {
         private(set) var failedTransportAttempts = 0
         private(set) var injectedConnectionLosses = 0
         private(set) var summaries: [[String: String]] = []
+        private let traceLock = NSLock()
+        private var trace: [String] = []
+        private var activeBundleID: String?
+
+        var manifestTrace: [String] {
+            traceLock.lock()
+            defer { traceLock.unlock() }
+            return trace
+        }
+
+        func recordManifestGET() {
+            traceLock.lock()
+            defer { traceLock.unlock() }
+            trace.append("GET " + (activeBundleID ?? "missing"))
+        }
 
         override func sendStats(action: String, versionName _: String?, oldVersionName _: String?, metadata: [String: String]) {
             if action == "download_manifest_file_fail" { summaries.append(metadata) }
+            traceLock.lock()
+            defer { traceLock.unlock() }
+            let id = metadata["attempt_id"] ?? "missing"
+            if action == "download_manifest_start" {
+                activeBundleID = id
+                trace.append("start " + id)
+            } else if action == "download_manifest_complete" {
+                trace.append("complete " + id)
+                activeBundleID = nil
+            }
         }
 
         var initialConnectionLosses = 0
@@ -619,8 +656,13 @@ final class NetworkTransportTests: XCTestCase {
 
     func testLoopbackResponseSurvivesClientWriteShutdown() throws {
         let body = Data("abcdefgh".utf8)
+        let chunks = expectation(description: "four successful writes with the tail after EOF")
+        chunks.expectedFulfillmentCount = 4
         server.respond { _ in
-            .init(status: 200, body: body, chunkSize: 2, chunkDelay: 0.05)
+            .init(status: 200, body: body, chunkSize: 2, waitForReadEOF: true, onChunkWritten: { end, sawEOF in
+                if end == body.count { XCTAssertTrue(sawEOF, "Last chunk preceded client EOF") }
+                chunks.fulfill()
+            })
         }
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return XCTFail("Cannot create loopback client") }
@@ -653,6 +695,7 @@ final class NetworkTransportTests: XCTestCase {
             if count == 0 { break }
             response.append(contentsOf: buffer.prefix(count))
         }
+        wait(for: [chunks], timeout: 1)
         let separator = try XCTUnwrap(response.range(of: Data("\r\n\r\n".utf8)))
         XCTAssertEqual(Data(response[separator.upperBound...]), body)
     }
@@ -663,8 +706,13 @@ final class NetworkTransportTests: XCTestCase {
         try body.write(to: file)
         defer { try? FileManager.default.removeItem(at: file) }
         let hash = CryptoCipher.calcChecksum(filePath: file)
+        let updater = CountingDownloadUpdater()
+        _ = makeUpdater(updater)
+        defer { releaseUpdater(updater) }
         let attemptGuard = NoGetAfterSuccessGuard(successAttempt: 2)
-        server.respond { _ in
+        server.respond { request in
+            XCTAssertEqual(request.method, "GET")
+            updater.recordManifestGET()
             switch attemptGuard.next() {
             case .rejectPostSuccess:
                 return .init(status: 500, body: Data())
@@ -674,8 +722,6 @@ final class NetworkTransportTests: XCTestCase {
                 return .init(status: 200, body: body)
             }
         }
-        let updater = makeUpdater()
-        defer { releaseUpdater(updater) }
         CryptoCipher.setLogger(Logger(withTag: "manifest-retry-test", options: Logger.Options(level: .silent)))
         let installed = try updater.downloadManifest(manifest: [ManifestEntry(
             file_name: "index.html", file_hash: hash,
@@ -683,6 +729,8 @@ final class NetworkTransportTests: XCTestCase {
         )], version: UUID().uuidString, sessionKey: "")
         defer { _ = updater.delete(id: installed.getId()) }
         server.drain(timeout: 0.25)
+        let id = installed.getId()
+        XCTAssertEqual(updater.manifestTrace, ["start " + id, "GET " + id, "GET " + id, "complete " + id])
         XCTAssertEqual(attemptGuard.attempts, 2, "Expected exactly 1 transient failure, one success and no additional GETs")
         let target = try updater.getBundleDirectory(id: installed.getId()).appendingPathComponent("index.html")
         XCTAssertEqual(try Data(contentsOf: target), body)
@@ -897,15 +945,23 @@ final class NetworkTransportTests: XCTestCase {
             defer { try? FileManager.default.removeItem(at: expected) }
             let hash = CryptoCipher.calcChecksum(filePath: expected)
             let responseLock = NSLock()
+            let downloadURL = server.baseURL.appendingPathComponent(UUID().uuidString)
             var responseCount = 0
-            server.respond { _ in
+            var droppedRequests: [Int] = []
+            server.respond { request in
+                guard request.method == "GET", request.path == downloadURL.path else {
+                    return .init(status: 400, body: Data())
+                }
                 responseLock.lock()
                 responseCount += 1
-                let dropConnection = dropFirstConnection && responseCount == 1
+                let number = responseCount
                 responseLock.unlock()
-                return .init(status: status, body: Data("incorrect".utf8), dropConnection: dropConnection)
+                return .init(status: status, body: Data("incorrect".utf8), dropConnection: dropFirstConnection && number == 1, onDrop: {
+                    responseLock.lock()
+                    droppedRequests.append(number)
+                    responseLock.unlock()
+                })
             }
-            let downloadURL = server.baseURL.appendingPathComponent(UUID().uuidString)
             let downloadedFile = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             defer { try? FileManager.default.removeItem(at: downloadedFile) }
             if initialConnectionLosses > 0 {
@@ -935,6 +991,14 @@ final class NetworkTransportTests: XCTestCase {
             XCTAssertEqual(summary["files_total"], "1")
             XCTAssertEqual(summary["http_status"], status == 200 ? nil : String(status))
             XCTAssertFalse((summary["attempt_id"] ?? "").isEmpty)
+            if dropFirstConnection {
+                responseLock.lock()
+                let drops = droppedRequests
+                let requests = responseCount
+                responseLock.unlock()
+                XCTAssertEqual(drops, [1], "Only the first GET should be dropped for HTTP \(status)")
+                XCTAssertGreaterThanOrEqual(requests, 2, "Expected a later GET for the terminal response")
+            }
             // Internal URLSession replays do not consume plugin attempts; surfaced transport
             // errors do. A permanent response must never earn another attempt of its own.
             XCTAssertEqual(updater.injectedConnectionLosses, initialConnectionLosses)
