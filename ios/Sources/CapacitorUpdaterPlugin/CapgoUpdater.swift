@@ -68,6 +68,7 @@ import UIKit
     public var builtinMinimum: Bool = false
     private let versionFloorRejectionLock = NSLock()
     private var lastVersionFloorRejection: String?
+    private var pendingVersionBelowNativeStat: String?
     /// Error raised when `httpsOnly` is set and a URL is not https.
     public static func httpsOnlyError(_ url: URL) -> NSError {
         return NSError(
@@ -851,10 +852,14 @@ import UIKit
         if order == .orderedAscending {
             let message = "Bundle version \(version) is below native version \(self.versionBuild) (builtinMinimum)"
             logger?.error(message)
-            // Latch only a stat that will be queued, so a rejection dropped by preview or a missing stats URL
-            // is still reported once stats become available.
-            if self.canQueueStats() && self.recordVersionFloorRejection(message) {
-                self.sendStats(action: "version_below_native", versionName: version)
+            let shouldReport = self.recordVersionFloorRejection(message)
+            if shouldReport {
+                if self.canQueueStats() {
+                    self.pendingVersionBelowNativeStat = nil
+                    self.sendStats(action: "version_below_native", versionName: version)
+                } else {
+                    self.pendingVersionBelowNativeStat = version
+                }
             }
             throw NSError(
                 domain: "CapgoUpdater",
@@ -863,6 +868,15 @@ import UIKit
             )
         }
         _ = self.recordVersionFloorRejection(nil)
+    }
+
+    /// Sends a latched `version_below_native` stat once stats can be queued (for example after plugin load).
+    func flushPendingVersionBelowNativeStat() {
+        guard let version = pendingVersionBelowNativeStat, self.canQueueStats() else {
+            return
+        }
+        pendingVersionBelowNativeStat = nil
+        self.sendStats(action: "version_below_native", versionName: version)
     }
 
     /// Whether `sendStats` would queue an event right now (not stopped, not previewing, stats URL set).

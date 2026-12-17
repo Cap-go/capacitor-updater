@@ -1384,9 +1384,13 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     /// CAPPlugin's listener storage is not thread-safe (ionic-team/capacitor#8157), so every
     /// event this plugin emits goes through the main thread. Calls already on main stay synchronous.
     private func notifyListenersOnMain(_ eventName: String, data: [String: Any]?, retainUntilConsumed: Bool = false) {
+        let forwardToUpdaterEvent = CapacitorUpdaterPlugin.shouldForwardToUpdaterEvent(eventName)
+        // Capacitor stores retained payloads per event name; when we also forward to updaterEvent,
+        // retain only on updaterEvent so updaterEvent-only subscribers do not accumulate a second queue.
+        let retainNamedEvent = retainUntilConsumed && !forwardToUpdaterEvent
         let notify = {
-            self.notifyListeners(eventName, data: data, retainUntilConsumed: retainUntilConsumed)
-            if CapacitorUpdaterPlugin.shouldForwardToUpdaterEvent(eventName) {
+            self.notifyListeners(eventName, data: data, retainUntilConsumed: retainNamedEvent)
+            if forwardToUpdaterEvent {
                 self.notifyListeners(
                     CapacitorUpdaterPlugin.updaterEvent,
                     data: CapacitorUpdaterPlugin.updaterEventPayload(eventName: eventName, data: data),
@@ -1582,6 +1586,13 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
 
         if let manifestEntries = manifestEntries {
+            if manifestEntries.isEmpty {
+                throw NSError(
+                    domain: "ManifestEntryError",
+                    code: 4,
+                    userInfo: [NSLocalizedDescriptionKey: "Manifest is empty"]
+                )
+            }
             for entry in manifestEntries {
                 if let downloadUrl = entry.download_url, let entryUrl = URL(string: downloadUrl) {
                     try self.implementation.assertAllowedScheme(entryUrl)
@@ -1934,6 +1945,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         if manifestEntries == nil && parsedUrl == nil {
             throw makeUpdaterError("Invalid download URL")
         }
+        if let manifestEntries = manifestEntries, manifestEntries.isEmpty {
+            throw makeUpdaterError("Manifest is empty")
+        }
 
         if !self.implementation.publicKey.isEmpty && !CryptoCipher.isValidSessionKey(sessionKey) {
             self.logger.error("Public key present but no valid session key provided")
@@ -2194,6 +2208,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 do {
                     try self.implementation.requireVersionNotBelowBuiltin(next.getVersionName())
                 } catch {
+                    _ = self.implementation.clearNextBundleIfMatches(bundleId: next.getId())
                     self.nextBundleLock.unlock()
                     call.reject(error.localizedDescription, "VERSION_BELOW_NATIVE", error)
                     return
@@ -2927,6 +2942,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         guard !self.implementation.statsUrl.isEmpty, !launchStartReported else {
             return
         }
+
+        self.implementation.flushPendingVersionBelowNativeStat()
 
         launchStartReported = true
         let current = self.implementation.getCurrentBundle()
@@ -5038,7 +5055,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                 latestVersionName: latestVersionName,
                                 current: self.implementation.getCurrentBundle(),
                                 error: false,
-                                plannedDirectUpdate: plannedDirectUpdate
+                                plannedDirectUpdate: plannedDirectUpdate,
+                                notifyNoNeedUpdate: false
                             )
                         case .alreadyActive:
                             self.endBackGroundTaskWithNotif(
@@ -5479,6 +5497,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         if !channelRestored,
            defaults.object(forKey: "CapacitorUpdater.previewPreviousDefaultChannelWasSet") == nil {
             defaults.set(false, forKey: "CapacitorUpdater.previewPreviousDefaultChannelWasSet")
+        }
+
+        if let previousAppId = defaults.string(forKey: "CapacitorUpdater.previewPreviousAppId"),
+           !previousAppId.isEmpty {
+            self.implementation.appId = previousAppId
+            logger.info("Restored appId after legacy preview cleanup: \(previousAppId)")
         }
 
         let legacyKeys = [

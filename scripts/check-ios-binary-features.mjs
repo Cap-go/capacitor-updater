@@ -89,10 +89,8 @@ function main() {
   const stringsDump = execFileSync(STRINGS_BIN, ['-', ...objects], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
   const combined = `${symbolDump}\n${stringsDump}`;
 
-  const found = FORBIDDEN_SYMBOLS.filter((needle) => combined.includes(needle));
-  const missing = FORBIDDEN_SYMBOLS.filter((needle) => !combined.includes(needle));
-
   if (expectedMode === 'absent') {
+    const found = FORBIDDEN_SYMBOLS.filter((needle) => combined.includes(needle));
     if (found.length > 0) {
       console.error(
         `[check-ios-binary-features] FAIL: expected optional symbols to be absent from default iOS build, found: ${found.join(', ')}`,
@@ -105,6 +103,7 @@ function main() {
     return;
   }
 
+  const missing = FORBIDDEN_SYMBOLS.filter((needle) => !symbolDump.includes(needle));
   if (missing.length > 0) {
     console.error(
       `[check-ios-binary-features] FAIL: expected optional symbols to be present when enabled, missing: ${missing.join(', ')}`,
