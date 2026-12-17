@@ -982,6 +982,8 @@ export interface CapacitorUpdaterPlugin {
    * If `usePendingBundle` is `true`, applies the pending bundle set via {@link next} and clears it.
    * @returns {Promise<void>} A promise that may never resolve because the app will be reloaded.
    * @throws {Error} If the reset operation fails.
+   * On Android, `RESET_CANCELLATION_UNCONFIRMED` means the reset was applied, but pending downloads may still resume.
+   * Check the current bundle before retrying.
    */
   reset(options?: ResetOptions): Promise<void>;
 

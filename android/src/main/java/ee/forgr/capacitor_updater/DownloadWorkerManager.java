@@ -52,7 +52,7 @@ public class DownloadWorkerManager {
         boolean deferred;
         UUID submittedId;
         boolean inVersionSnapshot;
-        boolean preparingAtCutoff;
+        boolean stillPreparing;
         Boolean acceptedDuringCancellation;
         UUID coalescedWith;
         UUID cancellationTarget;
@@ -741,7 +741,7 @@ public class DownloadWorkerManager {
                             if (!pending.version.equals(version)) continue;
                             // An initial lookup is not itself cancelled. It may still
                             // coalesce with the exact UUID covered by this pass.
-                            pending.preparingAtCutoff = !pending.deferred && pending.submittedId == null;
+                            pending.stillPreparing = !pending.deferred && pending.submittedId == null;
                             pending.inVersionSnapshot = true;
                             cutoff.add(pending);
                             if (pending.successor != null) {
@@ -768,8 +768,23 @@ public class DownloadWorkerManager {
                 }
                 boolean release = true;
                 try {
-                    Runnable cleanup = DataManager.getInstance().cancellationCleanup(id, version, work.getId());
-                    var cancellation = new Cancellation(manager.cancelWorkById(work.getId()), cleanup);
+                    DataManager data = DataManager.getInstance();
+                    Cancellation cancellation;
+                    // Serialize submission with the cancellation request, never the wait.
+                    // KEEP may have retained this UUID during the version lookup. Its
+                    // success cannot stand in for a successor parked after the cutoff.
+                    synchronized (data) {
+                        if (cutoff != null) {
+                            synchronized (pendingEnqueues) {
+                                PendingEnqueue pending = pendingEnqueues.get(active.name());
+                                if (pending != null && cutoff.contains(pending) && pending.submittedId != null) {
+                                    pending.stillPreparing = false;
+                                }
+                            }
+                        }
+                        Runnable cleanup = data.cancellationCleanup(id, version, work.getId());
+                        cancellation = new Cancellation(manager.cancelWorkById(work.getId()), cleanup);
+                    }
                     try {
                         cancellation.operation().getResult().get(remaining, TimeUnit.NANOSECONDS);
                     } catch (TimeoutException | InterruptedException e) {
@@ -792,7 +807,7 @@ public class DownloadWorkerManager {
                     }
                     // A later query or cancellation failure cannot undo this UUID's cancellation.
                     settleVersionSnapshot(takeCancellation(cutoff, active.name(), work.getId()), true);
-                    cleanup.run();
+                    cancellation.cleanup().run();
                     sweepCancelledSnapshots(manager, context, id, deadline);
                     retire.accept(id);
                 } finally {
@@ -860,7 +875,7 @@ public class DownloadWorkerManager {
                 if (!cancelled) pending.cancellationTarget = null;
                 boolean covered =
                     cancelled &&
-                    (!pending.preparingAtCutoff ||
+                    (!pending.stillPreparing ||
                         (pending.coalescedWith != null && pending.coalescedWith.equals(pending.cancellationTarget)));
                 if (!covered && accepted == null) {
                     // The original submission is still pending, or its executor

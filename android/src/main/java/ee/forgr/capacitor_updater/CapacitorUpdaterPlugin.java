@@ -7581,15 +7581,21 @@ public class CapacitorUpdaterPlugin extends Plugin {
         call.resolve(ret);
     }
 
-    private boolean _reset(final Boolean toLastSuccessful, final Boolean usePendingBundle) {
-        return this.performReset(toLastSuccessful, usePendingBundle, false);
+    enum ResetOutcome {
+        APPLIED,
+        CANCELLATION_UNCONFIRMED,
+        FAILED
+    }
+
+    private ResetOutcome _reset(final Boolean toLastSuccessful, final Boolean usePendingBundle) {
+        return this.performResetBody(toLastSuccessful, usePendingBundle, false);
     }
 
     private boolean performReset(final Boolean toLastSuccessful, final Boolean usePendingBundle, final boolean internal) {
-        return this.performResetBody(toLastSuccessful, usePendingBundle, internal);
+        return this.performResetBody(toLastSuccessful, usePendingBundle, internal) != ResetOutcome.FAILED;
     }
 
-    private boolean performResetBody(final Boolean toLastSuccessful, final Boolean usePendingBundle, final boolean internal) {
+    private ResetOutcome performResetBody(final Boolean toLastSuccessful, final Boolean usePendingBundle, final boolean internal) {
         this.reloadSupersededByPageReplacement.set(false);
         final BundleInfo fallback = this.implementation.getFallbackBundle();
         final BundleInfo pending = this.implementation.getNextBundle();
@@ -7599,18 +7605,18 @@ public class CapacitorUpdaterPlugin extends Plugin {
         if (Boolean.TRUE.equals(usePendingBundle)) {
             if (pending == null || pending.isErrorStatus()) {
                 logger.error("No pending bundle available to reset to");
-                return false;
+                return ResetOutcome.FAILED;
             }
             if (!this.implementation.canSet(pending)) {
                 logger.error("Pending bundle is not installable");
-                return false;
+                return ResetOutcome.FAILED;
             }
             if (!pending.isBuiltin()) {
                 try {
                     this.implementation.requireVersionNotBelowBuiltin(pending.getVersionName());
                 } catch (IOException e) {
                     logger.error(e.getMessage());
-                    return false;
+                    return ResetOutcome.FAILED;
                 }
             }
             final Long stagedPendingSequence = internal
@@ -7642,7 +7648,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 boolean revoked = this.implementation.finalizeResetTransition(previousBundleName, internal);
                 this.notifyBundleSetAfterReload(pending);
                 this.implementation.setNextBundle(null);
-                return revoked;
+                return revoked ? ResetOutcome.APPLIED : ResetOutcome.CANCELLATION_UNCONFIRMED;
             }
             if (stagedPendingSequence == null) {
                 this.implementation.restoreResetState(previousState);
@@ -7665,7 +7671,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             } else {
                 this.delegateUntrackedStageToWatchdog(stagedPendingSequence);
             }
-            return false;
+            return ResetOutcome.FAILED;
         }
 
         if (Boolean.TRUE.equals(toLastSuccessful) && !fallback.isBuiltin()) {
@@ -7700,11 +7706,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
                         this.clearPendingUntrackedRollback(stagedFallbackSequence);
                         boolean revoked = this.implementation.finalizeResetTransition(previousBundleName, internal);
                         this.notifyBundleSetAfterReload(fallback);
-                        return revoked;
+                        return revoked ? ResetOutcome.APPLIED : ResetOutcome.CANCELLATION_UNCONFIRMED;
                     }
                     if (!internal && this.reloadSupersededByPageReplacement.get()) {
                         this.finishSupersededUntrackedStage(stagedFallbackSequence);
-                        return false;
+                        return ResetOutcome.FAILED;
                     }
                     if (
                         !internal &&
@@ -7719,18 +7725,18 @@ public class CapacitorUpdaterPlugin extends Plugin {
                         this.restoreUntrackedStagingFailure(stagedFallbackSequence, () ->
                             this.implementation.restoreResetState(previousState)
                         );
-                        return false;
+                        return ResetOutcome.FAILED;
                     }
                     this.delegateUntrackedStageToWatchdog(stagedFallbackSequence);
                     if (
                         this.reloadSupersededByPageReplacement.get() ||
                         (!internal && CapacitorUpdaterPlugin.reloadFailedDueToAppReadyTimeout.get())
                     ) {
-                        return false;
+                        return ResetOutcome.FAILED;
                     }
                 } else if (!internal) {
                     this.implementation.restoreResetState(previousState);
-                    return false;
+                    return ResetOutcome.FAILED;
                 }
                 logger.warn("Fallback reload failed during internal reset, resetting to native instead");
             } else {
@@ -7757,7 +7763,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         if (stagedNativeSequence != null && this.reloadForUntrackedStage(stagedNativeSequence)) {
             this.clearPendingUntrackedRollback(stagedNativeSequence);
             boolean revoked = this.implementation.finalizeResetTransition(previousBundleName, internal);
-            return revoked;
+            return revoked ? ResetOutcome.APPLIED : ResetOutcome.CANCELLATION_UNCONFIRMED;
         }
         if (!internal && stagedNativeSequence != null && this.reloadSupersededByPageReplacement.get()) {
             this.finishSupersededUntrackedStage(stagedNativeSequence);
@@ -7779,7 +7785,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         } else if (stagedNativeSequence != null) {
             this.delegateUntrackedStageToWatchdog(stagedNativeSequence);
         }
-        return false;
+        return ResetOutcome.FAILED;
     }
 
     @PluginMethod
@@ -7788,7 +7794,15 @@ public class CapacitorUpdaterPlugin extends Plugin {
             try {
                 final Boolean toLastSuccessful = call.getBoolean("toLastSuccessful", false);
                 final Boolean usePendingBundle = call.getBoolean("usePendingBundle", false);
-                if (this._reset(toLastSuccessful, usePendingBundle)) {
+                final ResetOutcome outcome = this._reset(toLastSuccessful, usePendingBundle);
+                if (outcome == ResetOutcome.CANCELLATION_UNCONFIRMED) {
+                    call.reject(
+                        "Reset applied, but cancellation of pending downloads could not be confirmed",
+                        "RESET_CANCELLATION_UNCONFIRMED"
+                    );
+                    return;
+                }
+                if (outcome == ResetOutcome.APPLIED) {
                     call.resolve();
                     return;
                 }

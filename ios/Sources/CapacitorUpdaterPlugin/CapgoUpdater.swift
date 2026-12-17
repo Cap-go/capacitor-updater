@@ -1686,7 +1686,7 @@ import UIKit
     }
 
     private static func extractRegularFile(_ archive: ZipArchiveReader, entry: ZipEntry, target: URL, bufferSize: Int) throws {
-        let descriptor = Darwin.open(target.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        let descriptor = Darwin.open(target.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o644)
         guard descriptor >= 0 else { throw CustomError.cannotUnzip }
         let output = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         try archive.extract(entry, bufferSize: bufferSize) { try output.write(contentsOf: $0) }

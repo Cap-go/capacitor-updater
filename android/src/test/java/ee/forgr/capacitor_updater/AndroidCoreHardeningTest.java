@@ -4,6 +4,7 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
@@ -239,14 +240,18 @@ public class AndroidCoreHardeningTest {
             "dispatchDownloadFinalization",
             finalization.getClass(),
             Runnable.class,
+            Runnable.class,
             Runnable.class
         );
         dispatch.setAccessible(true);
 
         CountDownLatch settled = new CountDownLatch(1);
+        Thread caller = Thread.currentThread();
+        var retiredOn = new java.util.concurrent.atomic.AtomicReference<Thread>();
         dispatch.invoke(
             updater,
             finalization,
+            (Runnable) () -> retiredOn.set(Thread.currentThread()),
             (Runnable) () -> {
                 throw new AssertionError("unexpected fatal error");
             },
@@ -254,6 +259,8 @@ public class AndroidCoreHardeningTest {
         );
 
         assertTrue("Cancelled/fallback settlement must run when completion throws Throwable", settled.await(5, TimeUnit.SECONDS));
+        assertNotNull(retiredOn.get());
+        assertNotSame("Snapshot retirement must run off the caller thread", caller, retiredOn.get());
         assertFalse("Finalization must be retired after Throwable", updater.hasPendingDownloadFinalizationForBundleId("fin1234567"));
         updater.shutdown(false);
     }
@@ -543,6 +550,27 @@ public class AndroidCoreHardeningTest {
             )
         );
         assertTrue(ex.getCause().getMessage().contains("Manifest is empty"));
+    }
+
+    @Test
+    public void workerStartupSweepsExpiredManifestPartialsButKeepsRecentTransfers() throws Exception {
+        Context context = mock(Context.class);
+        File cache = temporary.newFolder("cache");
+        when(context.getCacheDir()).thenReturn(cache);
+        File downloads = new File(cache, "capgo_downloads");
+        assertTrue(downloads.mkdir());
+        File partial = DownloadService.manifestPartialFile(downloads, "expired", "hash", "index.html");
+        File fresh = new File(downloads, partial.getName() + ".fresh-1.tmp");
+        File recent = DownloadService.manifestPartialFile(downloads, "recent", "hash", "index.html");
+        assertTrue(recent.createNewFile());
+        for (File expired : List.of(partial, fresh)) {
+            assertTrue(expired.createNewFile());
+            assertTrue(expired.setLastModified(System.currentTimeMillis() - TimeUnit.HOURS.toMillis(2)));
+        }
+        new DownloadService(context, mock(WorkerParameters.class));
+        assertFalse(partial.exists());
+        assertFalse(fresh.exists());
+        assertTrue(recent.isFile());
     }
 
     @Test
@@ -2009,11 +2037,16 @@ public class AndroidCoreHardeningTest {
 
     @Test
     public void manifestLookupSpanningCancellationPreservesLateSubmission() throws Exception {
-        assertLookupDuringCancellation(true);
-        assertLookupDuringCancellation(false);
+        assertLookupDuringCancellation(true, false);
+        assertLookupDuringCancellation(false, false);
     }
 
-    private void assertLookupDuringCancellation(boolean coalesce) throws Exception {
+    @Test
+    public void zipSubmittedDuringVersionLookupCanKeepCancelledRequest() throws Exception {
+        assertLookupDuringCancellation(true, true);
+    }
+
+    private void assertLookupDuringCancellation(boolean coalesce, boolean zip) throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         String id = coalesce ? "lookup0001" : "lookup0002";
         DataManager data = DataManager.getInstance();
@@ -2040,9 +2073,13 @@ public class AndroidCoreHardeningTest {
         when(continuation.enqueue()).thenReturn(submission);
         ListenableFuture<androidx.work.Operation.State.SUCCESS> accepted = mock(ListenableFuture.class);
         when(submission.getResult()).thenReturn(accepted);
-        var done = new java.util.concurrent.CountDownLatch(1);
+        var done = new java.util.concurrent.CountDownLatch(zip ? 2 : 1);
+        var submittedZip = new CountDownLatch(1);
+        var parked = new CountDownLatch(1);
+        var cancelResult = new CompletableFuture<Boolean>();
         org.mockito.Mockito.doAnswer((inv) -> {
             inv.<Runnable>getArgument(0).run();
+            submittedZip.countDown();
             done.countDown();
             return null;
         })
@@ -2055,9 +2092,13 @@ public class AndroidCoreHardeningTest {
                 data.setManifest(id, late);
                 enqueuePublicManifest(context, id);
                 late.put("mutation");
+                if (zip) {
+                    parked.countDown();
+                    assertTrue(submittedZip.await(3, TimeUnit.SECONDS));
+                }
                 return List.of(existing);
             });
-            AtomicInteger queries = new AtomicInteger();
+            AtomicInteger queries = new AtomicInteger(zip ? 1 : 0);
             when(lookup.get(any(Long.class), any(TimeUnit.class))).thenAnswer((inv) -> {
                 int index = queries.getAndIncrement();
                 if (index == 1) return List.of(existing);
@@ -2068,14 +2109,36 @@ public class AndroidCoreHardeningTest {
                 verify(delayed).addListener(callback.capture(), any());
                 return coalesce ? List.of(existing) : List.of();
             });
-            data.setManifest(id, new JSONArray().put("first"));
-            enqueuePublicManifest(context, id);
+            if (zip) {
+                // Pause after reservation but before the ZIP is submitted. KEEP succeeds
+                // while the version query is waiting and leaves the older UUID in place.
+                when(manager.beginUniqueWork(anyString(), any(), request.capture())).thenAnswer((inv) -> {
+                    if (parked.getCount() != 0) {
+                        CompletableFuture.runAsync(() -> {
+                            try (var worker = org.mockito.Mockito.mockStatic(WorkManager.class)) {
+                                worker.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
+                                cancelResult.complete(DownloadWorkerManager.cancelVersionDownloadAndAwait(context, "1.2.3"));
+                            } catch (Throwable error) {
+                                cancelResult.completeExceptionally(error);
+                            }
+                        });
+                        assertTrue(parked.await(3, TimeUnit.SECONDS));
+                    }
+                    return continuation;
+                });
+                enqueuePublicDownload(context, id, "1.2.3", false);
+                assertFalse(cancelResult.get(4, TimeUnit.SECONDS));
+                verify(delayed).addListener(callback.capture(), any());
+            } else {
+                data.setManifest(id, new JSONArray().put("first"));
+                enqueuePublicManifest(context, id);
+            }
             callback.getValue().run();
             assertTrue(done.await(3, TimeUnit.SECONDS));
             Field executorField = DownloadWorkerManager.class.getDeclaredField("cancelExecutor");
             executorField.setAccessible(true);
             ((java.util.concurrent.ExecutorService) executorField.get(null)).submit(() -> {}).get(3, TimeUnit.SECONDS);
-            verify(continuation).enqueue();
+            verify(continuation, times(zip ? 2 : 1)).enqueue();
             var submitted = request.getValue();
             String digest = submitted.getWorkSpec().input.getString(DataManager.MANIFEST_DIGEST);
             assertEquals(
@@ -4760,6 +4823,35 @@ public class AndroidCoreHardeningTest {
         assertObserverShutdown(false, true, BundleStatus.DELETED);
     }
 
+    @Test
+    public void liveOnlyCancellationRetiresRemovedRow() throws Exception {
+        assertObserverShutdown(false, true, null);
+    }
+
+    @Test
+    public void liveOnlyCancellationSettlesDuringVersionClaim() throws Exception {
+        Field field = DownloadWorkerManager.class.getDeclaredField("cancelling");
+        field.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        Set<String> claims = (Set<String>) field.get(null);
+        CapgoUpdater.deleteLock.lock();
+        try {
+            assertTrue(claims.add("headls0001"));
+        } finally {
+            CapgoUpdater.deleteLock.unlock();
+        }
+        try {
+            assertObserverShutdown(false, true);
+        } finally {
+            CapgoUpdater.deleteLock.lock();
+            try {
+                claims.remove("headls0001");
+            } finally {
+                CapgoUpdater.deleteLock.unlock();
+            }
+        }
+    }
+
     private void assertObserverShutdown(boolean replaced, boolean liveOnly) throws Exception {
         assertObserverShutdown(replaced, liveOnly, BundleStatus.DOWNLOADING);
     }
@@ -4837,7 +4929,7 @@ public class AndroidCoreHardeningTest {
                     assertTrue(updater.hasPendingDownloadFinalizationForBundleId(id));
                     assertNotNull(data.queuedManifest(id, digest, submittedId));
                     assertEquals(BundleStatus.DOWNLOADING, updater.getBundleInfo(id).getStatus());
-                    if (status != BundleStatus.DOWNLOADING) assertTrue(
+                    if (status != null && status != BundleStatus.DOWNLOADING) assertTrue(
                         updater.saveBundleInfo(id, new BundleInfo(id, "3.0.0", status, new Date(), ""))
                     );
                     File staging = new File(docs, "capgo_manifest_" + id);
@@ -4859,7 +4951,8 @@ public class AndroidCoreHardeningTest {
                         liveData.setValue(List.of(cancelled));
                         org.robolectric.shadows.ShadowLooper.runUiThreadTasksIncludingDelayedTasks();
                         assertFalse(liveData.hasObservers());
-                        assertEquals(status, updater.getBundleInfo(id).getStatus());
+                        if (status == null) assertTrue(updater.saveBundleInfo(id, null));
+                        else assertEquals(status, updater.getBundleInfo(id).getStatus());
                         assertTrue(updater.hasPendingRetryCharge("3.0.0"));
                         if (replaced) {
                             assertTrue(replacement.mkdirs());
@@ -4883,7 +4976,11 @@ public class AndroidCoreHardeningTest {
                     assertEquals(1, updater.incompleteDownloadRetryCount("3.0.0"));
                     assertFalse(staging.exists());
                     assertNull(updater.prefs.getString(id + CapgoUpdater.MANIFEST_DEST_SUFFIX, null));
-                    assertEquals(status == BundleStatus.DOWNLOADING ? BundleStatus.ERROR : status, updater.getBundleInfo(id).getStatus());
+                    if (status == null) assertFalse(updater.hasStoredBundleInfoForRetry(id));
+                    else assertEquals(
+                        status == BundleStatus.DOWNLOADING ? BundleStatus.ERROR : status,
+                        updater.getBundleInfo(id).getStatus()
+                    );
                 } finally {
                     data.clearManifest(appContext, id);
                 }

@@ -59,6 +59,28 @@ final class ZipBundleExtractionTests: XCTestCase {
         }
     }
 
+    func testParallelZipMatchesSequentialPermissionsAndCanonicalDuplicateOrder() throws {
+        let base = root.appendingPathComponent("bundles")
+        let updater = makeUpdater()
+        var writer = TestZipWriter()
+        writer.addFile("index.html", Data("ok".utf8))
+        try updater.saveDownloaded(sourceZip: writeZip(writer), id: "small", base: base, notify: false)
+        for index in 0..<32 {
+            writer.addFile("assets/\(index).js", Data([42]))
+        }
+        try updater.saveDownloaded(sourceZip: writeZip(writer, name: "large.zip"), id: "large", base: base, notify: false)
+        func mode(_ id: String) throws -> Int {
+            let path = base.appendingPathComponent("\(id)/index.html").path
+            return try XCTUnwrap(FileManager.default.attributesOfItem(atPath: path)[.posixPermissions] as? Int)
+        }
+        XCTAssertEqual(try mode("small"), try mode("large"))
+
+        writer.addFile("caf\u{e9}.js", Data("first".utf8))
+        writer.addFile("cafe\u{301}.js", Data("last".utf8))
+        try updater.saveDownloaded(sourceZip: writeZip(writer, name: "unicode.zip"), id: "unicode", base: base, notify: false)
+        XCTAssertEqual(try Data(contentsOf: base.appendingPathComponent("unicode/caf\u{e9}.js")), Data("last".utf8))
+    }
+
     func testLargeArchiveKeepsLastDuplicateInOrder() throws {
         let base = root.appendingPathComponent("bundles")
         var writer = TestZipWriter()

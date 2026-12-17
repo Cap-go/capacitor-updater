@@ -709,6 +709,7 @@ public class CapacitorUpdaterUnitTest {
         private boolean resetCalled = false;
         private boolean prepareResetStateForTransitionCalled = false;
         private int prepareResetStateForTransitionCalls = 0;
+        private boolean cancellationConfirmed = true;
         private boolean finalizeResetTransitionCalled = false;
         private int finalizeResetTransitionCalls = 0;
         private String finalizeResetTransitionPreviousBundleName;
@@ -936,7 +937,7 @@ public class CapacitorUpdaterUnitTest {
             if (this.duringPreviewExitFinish != null) {
                 this.duringPreviewExitFinish.run();
             }
-            return true;
+            return cancellationConfirmed;
         }
     }
 
@@ -1543,7 +1544,7 @@ public class CapacitorUpdaterUnitTest {
     ) throws Exception {
         final Method method = CapacitorUpdaterPlugin.class.getDeclaredMethod("_reset", Boolean.class, Boolean.class);
         method.setAccessible(true);
-        return (boolean) method.invoke(plugin, toLastSuccessful, usePendingBundle);
+        return method.invoke(plugin, toLastSuccessful, usePendingBundle) == CapacitorUpdaterPlugin.ResetOutcome.APPLIED;
     }
 
     private static boolean invokePrivateInternalResetMethod(
@@ -3434,6 +3435,26 @@ public class CapacitorUpdaterUnitTest {
             final ArgumentCaptor<String> cleanedSessions = ArgumentCaptor.forClass(String.class);
             verify(editor).putString(eq(previewsKey), cleanedSessions.capture());
             assertFalse(new JSONObject(cleanedSessions.getValue()).has("missing-preview"));
+        }
+    }
+
+    @Test
+    public void resetDistinguishesAppliedReloadFromUnconfirmedCancellation() throws Exception {
+        try (
+            MockedStatic<Looper> looperMock = mockStatic(Looper.class);
+            MockedConstruction<Handler> ignored = mockConstruction(Handler.class)
+        ) {
+            looperMock.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+            final ReloadBypassCapacitorUpdaterPlugin plugin = new ReloadBypassCapacitorUpdaterPlugin();
+            final ResetTrackingCapgoUpdater updater = new ResetTrackingCapgoUpdater();
+            updater.cancellationConfirmed = false;
+            plugin.implementation = updater;
+            plugin.setLoggerForTesting(mock(Logger.class));
+            Method method = CapacitorUpdaterPlugin.class.getDeclaredMethod("_reset", Boolean.class, Boolean.class);
+            method.setAccessible(true);
+            assertEquals(CapacitorUpdaterPlugin.ResetOutcome.CANCELLATION_UNCONFIRMED, method.invoke(plugin, false, false));
+            assertTrue(updater.finalizeResetTransitionCalled);
+            assertEquals(0, updater.restoreResetStateCalls);
         }
     }
 

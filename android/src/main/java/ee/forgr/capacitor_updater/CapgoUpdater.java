@@ -1286,11 +1286,16 @@ public class CapgoUpdater {
             // Terminal rows still own their staging files and retry marker. A replacement
             // may have claimed the same bundle ID while this callback waited for I/O.
             if (!dest.equals(prefs.getString(id + MANIFEST_DEST_SUFFIX, null)) || hasPendingDownloadFinalizationForBundleId(id)) return;
-            BundleInfo row = getBundleInfo(id);
-            if (!version.equals(row.getVersionName()) || row.isDeleting()) return;
-            if (row.getStatus() == BundleStatus.DOWNLOADING) {
-                if (!matchesRecoveryRow(id, dest, version)) return;
-                markDownloadErrorUnlessDeleted(id, version);
+            // delete(id) may have removed the row while this cleanup waited. The
+            // matching destination still owns its files, but must not recreate the row.
+            if (hasStoredBundleInfo(id)) {
+                BundleInfo row = getBundleInfo(id);
+                if (!version.equals(row.getVersionName()) || row.isDeleting()) return;
+                if (row.getStatus() == BundleStatus.DOWNLOADING) {
+                    // CANCELLED is terminal even before the cancelling caller releases its claim.
+                    if (!matchesDownloadingRow(id, dest, version)) return;
+                    markDownloadErrorUnlessDeleted(id, version);
+                }
             }
             prefs
                 .edit()
@@ -2424,6 +2429,7 @@ public class CapgoUpdater {
 
     private void dispatchDownloadFinalization(
         final DownloadFinalization finalization,
+        final Runnable retireManifest,
         final Runnable completion,
         final Runnable cancelled
     ) {
@@ -2440,6 +2446,8 @@ public class CapgoUpdater {
             }
             boolean threw = false;
             try {
+                // Retire the exact request even when shutdown won before I/O started.
+                retireManifest.run();
                 if (admitted) {
                     completion.run();
                 }
@@ -2652,7 +2660,7 @@ public class CapgoUpdater {
             if (!terminalHandled.compareAndSet(false, true)) return;
             removeObserver.run();
             observedDownloadVersions.remove(id, observedVersion);
-            if (!enqueueRejected) DataManager.getInstance().retireObservedManifest(id, observedVersion, failedWork.getId());
+
             String error = failedData.getString(DownloadService.ERROR);
             logger.error("Download failed");
             logger.debug("Error: " + error + ", State: " + WorkInfo.State.FAILED);
@@ -2671,6 +2679,9 @@ public class CapgoUpdater {
 
             dispatchDownloadFinalization(
                 finalization,
+                () -> {
+                    if (!enqueueRejected) DataManager.getInstance().retireObservedManifest(id, observedVersion, failedWork.getId());
+                },
                 () -> {
                     final AtomicBoolean failureReported = new AtomicBoolean(false);
                     try {
@@ -2828,7 +2839,7 @@ public class CapgoUpdater {
                         if (!terminalHandled.compareAndSet(false, true)) break;
                         removeObserver.run();
                         observedDownloadVersions.remove(id, observedVersion);
-                        DataManager.getInstance().retireObservedManifest(id, observedVersion, workInfo.getId());
+
                         logger.info("Download succeeded: " + workInfo.getState());
                         Data outputData = workInfo.getOutputData();
                         String dest = outputData.getString(DownloadService.FILEDEST);
@@ -2839,6 +2850,9 @@ public class CapgoUpdater {
 
                         dispatchDownloadFinalization(
                             finalization,
+                            () -> {
+                                DataManager.getInstance().retireObservedManifest(id, observedVersion, workInfo.getId());
+                            },
                             () -> {
                                 final AtomicBoolean failureReported = new AtomicBoolean(false);
                                 try {
@@ -3034,9 +3048,11 @@ public class CapgoUpdater {
                             });
                             break;
                         }
-                        DataManager.getInstance().retireObservedManifest(id, observedVersion, workInfo.getId());
                         retireDownloadFinalization(finalization);
-                        io.execute(() -> this.cleanupManifestStagingAfterDownloadCancelled(id));
+                        io.execute(() -> {
+                            DataManager.getInstance().retireObservedManifest(id, observedVersion, workInfo.getId());
+                            this.cleanupManifestStagingAfterDownloadCancelled(id);
+                        });
                         this.retireChargedRetryAttempt(observedVersion, id, false);
                         cancelled.run();
                         break;
@@ -3174,10 +3190,13 @@ public class CapgoUpdater {
 
     // Called with deleteLock held. A late worker must not settle a new, deleted or published attempt.
     private boolean matchesRecoveryRow(String id, String dest, String version) {
+        return !DownloadWorkerManager.isCancelling(id) && matchesDownloadingRow(id, dest, version);
+    }
+
+    private boolean matchesDownloadingRow(String id, String dest, String version) {
         if (id == null || version == null || !isManifestStagingFolderName(dest)) return false;
         BundleInfo row = getBundleInfo(id);
         return (
-            !DownloadWorkerManager.isCancelling(id) &&
             dest.equals(prefs.getString(id + MANIFEST_DEST_SUFFIX, null)) &&
             id.equals(row.getId()) &&
             version.equals(row.getVersionName()) &&
