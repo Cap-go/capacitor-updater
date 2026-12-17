@@ -1272,6 +1272,15 @@ public class DownloadService extends Worker {
                 if (manifest != null) {
                     if (owner == null) {
                         try {
+                            // The observer retains the payload until cancellation settles, even after reset.
+                            if (
+                                getInputData().getLong(CapgoUpdater.RESET_GENERATION, 0) !=
+                                getApplicationContext()
+                                    .getSharedPreferences(com.getcapacitor.plugin.WebView.WEBVIEW_PREFS_NAME, Context.MODE_PRIVATE)
+                                    .getLong(CapgoUpdater.RESET_GENERATION, 0)
+                            ) {
+                                throw new PreRequestRefusalException("Manifest superseded by reset");
+                            }
                             handleManifestDownload(id, documentsDir, dest, version, sessionKey, publicKey, manifest);
                         } catch (Exception failure) {
                             if (

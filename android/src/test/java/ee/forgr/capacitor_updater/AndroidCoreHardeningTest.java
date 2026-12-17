@@ -3511,12 +3511,12 @@ public class AndroidCoreHardeningTest {
         owner.prefs = mock(SharedPreferences.class, org.mockito.AdditionalAnswers.delegatesTo(stored));
         AtomicInteger failures = new AtomicInteger();
         org.mockito.Mockito.doAnswer((invocation) -> {
-            SharedPreferences.Editor editor = mock(
-                SharedPreferences.Editor.class,
-                org.mockito.AdditionalAnswers.delegatesTo(stored.edit())
-            );
+            SharedPreferences.Editor backing = stored.edit();
+            SharedPreferences.Editor editor = mock(SharedPreferences.Editor.class, org.mockito.AdditionalAnswers.delegatesTo(backing));
             org.mockito.Mockito.doAnswer((write) -> {
+                backing.putLong(CapgoUpdater.RESET_GENERATION, write.<Long>getArgument(1));
                 org.mockito.Mockito.doAnswer((commit) -> {
+                    backing.apply(); // A failed commit still updates the in-process values.
                     failures.incrementAndGet();
                     return false;
                 })
@@ -3525,17 +3525,17 @@ public class AndroidCoreHardeningTest {
                 return editor;
             })
                 .when(editor)
-                .putLong(CapgoUpdater.RESET_GENERATION, 1L);
+                .putLong(org.mockito.ArgumentMatchers.eq(CapgoUpdater.RESET_GENERATION), org.mockito.ArgumentMatchers.anyLong());
             return editor;
         })
             .when(owner.prefs)
             .edit();
         try (var downloads = org.mockito.Mockito.mockStatic(DownloadWorkerManager.class)) {
             owner.autoReset("8", false);
-            assertEquals(1, failures.get());
+            assertEquals(2, failures.get());
             assertTrue(owner.getCurrentBundle().isBuiltin());
             assertTrue(owner.set(BundleInfo.ID_BUILTIN));
-            assertEquals(2, failures.get());
+            assertEquals(4, failures.get());
             downloads.verify(() -> DownloadWorkerManager.cancelAllDownloads(context), times(2));
         } finally {
             owner.shutdown(false);
@@ -3605,6 +3605,82 @@ public class AndroidCoreHardeningTest {
             callback.getValue().run();
             assertEquals(1L, owner.prefs.getLong(CapgoUpdater.RESET_GENERATION, 0));
         } finally {
+            owner.shutdown(false);
+            owner.prefs.edit().clear().commit();
+        }
+    }
+
+    @Test
+    public void stagedResetFencesLiveAndRecoveredManifestsBeforeReloadFinishes() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        CapgoUpdater owner = new CapgoUpdater(new Logger("test"));
+        owner.documentsDir = context.getFilesDir();
+        owner.CAP_SERVER_PATH = com.getcapacitor.plugin.WebView.CAP_SERVER_PATH;
+        owner.prefs = context.getSharedPreferences(com.getcapacitor.plugin.WebView.WEBVIEW_PREFS_NAME, Context.MODE_PRIVATE);
+        owner.prefs.edit().clear().commit();
+        owner.builtinMinimum = false;
+        String id = "resetjob01",
+            dest = "capgo_manifest_" + id;
+        try {
+            assertTrue(owner.saveBundleInfo(id, new BundleInfo(id, "5.0.0", BundleStatus.DOWNLOADING, new Date(), "")));
+            owner.saveManifestStagingDest(id, dest);
+            DownloadService worker = queuedTransferWorker(
+                context,
+                owner.documentsDir,
+                id,
+                "5.0.0",
+                dest,
+                "https://example.invalid/index.html",
+                new byte[] { 42 },
+                false
+            );
+            Method register = CapgoUpdater.class.getDeclaredMethod("registerDownloadFinalization", String.class, boolean.class);
+            register.setAccessible(true);
+            Object observer = register.invoke(owner, id, false);
+            Method retire = CapgoUpdater.class.getDeclaredMethod("retireDownloadFinalization", observer.getClass());
+            retire.setAccessible(true);
+            try {
+                owner.prepareResetStateForTransition();
+                assertEquals("public", owner.prefs.getString(owner.CAP_SERVER_PATH, null));
+                assertEquals(1L, owner.prefs.getLong(CapgoUpdater.RESET_GENERATION, 0));
+                assertThrows(IOException.class, () ->
+                    owner.recoverManifestDownload(
+                        id,
+                        dest,
+                        "5.0.0",
+                        "",
+                        "receipt",
+                        () -> org.junit.Assert.fail("old request ran"),
+                        () -> false
+                    )
+                );
+                var result = (androidx.work.ListenableWorker.Result.Failure) worker.doWork();
+                assertEquals("Manifest superseded by reset", result.getOutputData().getString(DownloadService.ERROR));
+
+                // A live worker that passed the start check just before reset may already have staged files.
+                File staging = new File(owner.documentsDir, dest);
+                assertTrue(staging.mkdirs());
+                assertTrue(new File(staging, "index.html").createNewFile());
+                Method finish = CapgoUpdater.class.getDeclaredMethod(
+                    "finishDownload",
+                    String.class,
+                    String.class,
+                    String.class,
+                    String.class,
+                    String.class,
+                    Boolean.class,
+                    Boolean.class,
+                    CapgoUpdater.BackgroundDownloadContext.class,
+                    observer.getClass()
+                );
+                finish.setAccessible(true);
+                assertFalse((Boolean) finish.invoke(owner, id, dest, "5.0.0", "", "", false, true, null, observer));
+                assertEquals(BundleStatus.DOWNLOADING, owner.getBundleInfo(id).getStatus());
+            } finally {
+                retire.invoke(null, observer);
+            }
+        } finally {
+            DataManager.getInstance().clearManifest(context, id);
             owner.shutdown(false);
             owner.prefs.edit().clear().commit();
         }

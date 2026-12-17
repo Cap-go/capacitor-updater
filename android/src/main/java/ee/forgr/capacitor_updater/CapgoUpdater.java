@@ -144,6 +144,7 @@ public class CapgoUpdater {
         final boolean headless;
         Runnable detachObserver;
         java.util.function.BiConsumer<Data, WorkInfo> failDownload;
+        long manifestGeneration;
         String recoveryReceipt;
         java.util.function.BooleanSupplier recoveryStopped;
         final AtomicReference<DownloadTerminalDecision> terminalDecision;
@@ -2349,6 +2350,7 @@ public class CapgoUpdater {
         try {
             final DownloadFinalization finalization = new DownloadFinalization(bundle, headless, downloadTerminalDecisions.get(id));
             final BundleInfo info = this.getBundleInfo(id);
+            if (prefs != null) finalization.manifestGeneration = prefs.getLong(RESET_GENERATION, 0);
             finalization.cancelled =
                 activeBundleDeletes.contains(bundle) || !this.hasStoredBundleInfo(id) || info.isDeleting() || info.isDeleted();
             if (!finalization.cancelled) {
@@ -3472,6 +3474,7 @@ public class CapgoUpdater {
                     finalization != null &&
                     (finalization.cancelled ||
                         (finalization.recoveryStopped != null && finalization.recoveryStopped.getAsBoolean()) ||
+                        (isManifest && prefs != null && finalization.manifestGeneration != prefs.getLong(RESET_GENERATION, 0)) ||
                         !finalization.tryBeginPublishing())
                 ) {
                     if (movedToBundleDir && !activeBundleDeletes.contains(bundleDir)) {
@@ -3853,11 +3856,25 @@ public class CapgoUpdater {
     }
 
     private void setCurrentBundle(final File bundle) {
+        setCurrentBundle(bundle, false);
+    }
+
+    private void setCurrentBundle(final File bundle, boolean resetting) {
         this.resetBackgroundRunnerWorkForBundleSwitch(bundle);
         final SharedPreferences.Editor prefsEditor = this.editPrefs();
         if (prefsEditor != null) {
             prefsEditor.putString(this.CAP_SERVER_PATH, bundle.getPath());
-            prefsEditor.commit();
+            if (resetting && prefs != null) {
+                // A restart during reload must never see the new path with the old generation.
+                deleteLock.lock();
+                try {
+                    commitResetMarker(prefsEditor);
+                } finally {
+                    deleteLock.unlock();
+                }
+            } else {
+                prefsEditor.commit();
+            }
         }
         logger.info("Current bundle set to: " + bundle);
     }
@@ -5121,7 +5138,8 @@ public class CapgoUpdater {
     }
 
     void prepareResetStateForTransition() {
-        this.prepareBuiltinTransition();
+        this.setCurrentBundle(new File("public"), true);
+        this.setFallbackBundle(null);
         this.setNextBundle(null);
     }
 
@@ -5132,6 +5150,12 @@ public class CapgoUpdater {
 
     static final String RESET_MARKER_WARNING =
         "Reset applied, but the reset marker could not be saved. Older manifest downloads may resume after restart.";
+
+    // Called under deleteLock, which also guards publication of PENDING.
+    private boolean commitResetMarker(SharedPreferences.Editor reset) {
+        reset.putLong(RESET_GENERATION, prefs.getLong(RESET_GENERATION, 0) + 1);
+        return reset.commit();
+    }
 
     boolean finalizeResetTransition(final String previousBundleName, final boolean internal) {
         boolean markerSaved = false;
@@ -5147,12 +5171,8 @@ public class CapgoUpdater {
         }
         deleteLock.lock();
         try {
-            // Invalidate queued requests that have not registered a finalization yet.
-            if (prefs != null) {
-                SharedPreferences.Editor reset = prefs.edit();
-                reset.putLong(RESET_GENERATION, prefs.getLong(RESET_GENERATION, 0) + 1);
-                markerSaved = reset.commit();
-            }
+            // Also revoke requests queued during reload and confirm persistence for the caller.
+            if (prefs != null) markerSaved = commitResetMarker(prefs.edit());
             if (root != null) {
                 for (var entry : downloadFinalizations.entrySet()) {
                     if (!root.equals(entry.getKey().getParentFile())) continue;
