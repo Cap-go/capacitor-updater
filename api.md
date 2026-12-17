@@ -727,7 +727,8 @@ Use cases:
 - Testing rollback functionality
 - Providing users a "reset to factory" option
 
-On Android, `RESET_CANCELLATION_UNCONFIRMED` means the reset was applied, but pending downloads may still resume.
+On Android, `reset()` rejects with error code `RESET_CANCELLATION_UNCONFIRMED` if the reset took effect
+but the updater could not confirm cancellation of pending downloads. Those downloads may resume.
 Check the current bundle before retrying.
 
 **Parameters**
