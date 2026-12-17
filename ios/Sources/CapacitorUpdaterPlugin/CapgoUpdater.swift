@@ -852,14 +852,14 @@ import UIKit
         if order == .orderedAscending {
             let message = "Bundle version \(version) is below native version \(self.versionBuild) (builtinMinimum)"
             logger?.error(message)
-            let shouldReport = self.recordVersionFloorRejection(message)
-            if shouldReport {
-                if self.canQueueStats() {
+            if self.canQueueStats() {
+                self.flushPendingVersionBelowNativeStat()
+                if self.recordVersionFloorRejection(message) {
                     self.pendingVersionBelowNativeStat = nil
                     self.sendStats(action: "version_below_native", versionName: version)
-                } else {
-                    self.pendingVersionBelowNativeStat = version
                 }
+            } else {
+                self.pendingVersionBelowNativeStat = version
             }
             throw NSError(
                 domain: "CapgoUpdater",
