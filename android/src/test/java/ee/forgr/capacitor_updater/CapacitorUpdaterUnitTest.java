@@ -7462,6 +7462,8 @@ public class CapacitorUpdaterUnitTest {
                 final Thread thread = new Thread(() -> {
                     try (MockedStatic<Looper> workerLoopers = mockStatic(Looper.class)) {
                         workerLoopers.when(Looper::getMainLooper).thenReturn(main);
+                        // Reload workers are background threads; the outer mock stands in as main only on this thread.
+                        workerLoopers.when(Looper::myLooper).thenReturn(null);
                         final boolean reloaded = plugin.reloadWithoutWaitingForAppReady();
                         superseded.put(result, plugin.lastReloadWasSuperseded());
                         result.set(reloaded);
