@@ -7444,8 +7444,17 @@ public class CapacitorUpdaterUnitTest {
             })
                 .when(bridge)
                 .execute(any(Runnable.class));
-            final java.util.concurrent.atomic.AtomicReference<Thread> activePluginBarrier =
-                new java.util.concurrent.atomic.AtomicReference<>();
+            final Thread pluginThread = new Thread(() -> {
+                try {
+                    while (true) {
+                        pluginQueue.take().run();
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }, "CapacitorPlugins");
+            pluginThread.setDaemon(true);
+            pluginThread.start();
             when(webView.post(any())).thenAnswer((inv) -> {
                 mainQueue.add(inv.getArgument(0));
                 return true;
@@ -7473,6 +7482,9 @@ public class CapacitorUpdaterUnitTest {
                 return thread;
             };
             plugin.reloadDispatchTimeoutMs = 10_000;
+            // Older barrier parks on its PENDING load until it times out or dispatches; keep this short
+            // so the plugin thread can reach the newer barrier without running the older retry first.
+            plugin.pageTransitionHoldMs = 200;
             if (!newerNavigates) {
                 // The first hosting call is the newer dispatch's (the older one waits behind the earlier load).
                 doThrow(new IllegalStateException("hosting failed")).doNothing().when(server).hostFiles(anyString());
@@ -7481,12 +7493,6 @@ public class CapacitorUpdaterUnitTest {
             final Thread newer = reloadThread.apply(newerResult);
             try {
                 older.start();
-                final Runnable olderBarrier = pluginQueue.poll(5, TimeUnit.SECONDS);
-                assertNotNull("the older reload queued its plugin barrier", olderBarrier);
-                final Thread olderPluginBarrier = new Thread(olderBarrier, "capacitor-plugin-fifo-test");
-                olderPluginBarrier.setDaemon(true);
-                activePluginBarrier.set(olderPluginBarrier);
-                olderPluginBarrier.start();
                 final long olderBarrierDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
                 while (mainQueue.isEmpty() && System.nanoTime() < olderBarrierDeadline) {
                     Thread.onSpinWait();
@@ -7508,19 +7514,13 @@ public class CapacitorUpdaterUnitTest {
                     Thread.onSpinWait();
                 }
                 assertEquals("the older worker waits on its dispatch", Thread.State.TIMED_WAITING, older.getState());
+                // The newer reload's barrier waits behind the older one on the plugin thread, then posts
+                // its dispatch once the older barrier released.
+                plugin.reloadDispatchTimeoutMs = 1_000;
+                plugin.pageTransitionHoldMs = 10_000;
+                newer.start();
                 assertTrue(gate.pageStarted());
                 gate.cleanupDone((event) -> {});
-                olderPluginBarrier.join(5_000);
-                assertFalse("the older plugin barrier finished", olderPluginBarrier.isAlive());
-                activePluginBarrier.set(null);
-                plugin.reloadDispatchTimeoutMs = 1_000;
-                newer.start();
-                final Runnable newerBarrier = pluginQueue.poll(5, TimeUnit.SECONDS);
-                assertNotNull("the newer reload queued behind the older barrier", newerBarrier);
-                final Thread newerPluginBarrier = new Thread(newerBarrier, "capacitor-plugin-fifo-test");
-                newerPluginBarrier.setDaemon(true);
-                activePluginBarrier.set(newerPluginBarrier);
-                newerPluginBarrier.start();
                 final Runnable newerDispatch = mainQueue.poll(10, TimeUnit.SECONDS);
                 assertNotNull("the newer barrier posted its dispatch", newerDispatch);
                 // The newer dispatch takes the free place first and loads (or fails before loadUrl).
@@ -7573,11 +7573,8 @@ public class CapacitorUpdaterUnitTest {
                 newer.interrupt();
                 older.join(2000);
                 newer.join(2000);
-                final Thread pluginBarrier = activePluginBarrier.get();
-                if (pluginBarrier != null) {
-                    pluginBarrier.interrupt();
-                    pluginBarrier.join(2000);
-                }
+                pluginThread.interrupt();
+                pluginThread.join(2000);
             }
         }
     }
