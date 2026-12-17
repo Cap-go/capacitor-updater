@@ -978,8 +978,9 @@ export interface CapacitorUpdaterPlugin {
    *
    * Android requests cancellation of pending downloads without waiting for it to finish. A successful
    * reset does not confirm that all downloads stopped. Once Android starts switching bundles, older
-   * manifest downloads can no longer publish their results. If the switch fails and Android restores
-   * the previous bundle, restart any downloads you still need.
+   * manifest downloads can no longer publish their results. If Android restores the previous bundle
+   * after a failed switch, it also blocks unfinished manifest downloads started during the switch.
+   * Restart any downloads you still need after the rollback.
    *
    * On Android, a manifest download that finishes before cancellation but cannot publish its files
    * can still trigger `downloadFailed` after a successful reset. A download stopped by cancellation

@@ -3739,6 +3739,15 @@ public class AndroidCoreHardeningTest {
 
     @Test
     public void resetRejectsLateClaimButAllowsNewGeneration() throws Exception {
+        assertResetCutoff(false);
+    }
+
+    @Test
+    public void rollbackRejectsWorkQueuedDuringSwitchButAllowsFreshWork() throws Exception {
+        assertResetCutoff(true);
+    }
+
+    private void assertResetCutoff(boolean rollback) throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         CapgoUpdater owner = new CapgoUpdater(new Logger("test"));
         owner.appContext = context;
@@ -3751,7 +3760,20 @@ public class AndroidCoreHardeningTest {
         assertTrue(owner.saveBundleInfo(id, new BundleInfo(id, "5.0.0", BundleStatus.DOWNLOADING, new Date(), "")));
         owner.saveManifestStagingDest(id, dest);
         try (var downloads = org.mockito.Mockito.mockStatic(DownloadWorkerManager.class)) {
-            owner.finalizeResetTransition("builtin", true);
+            if (rollback) {
+                CapgoUpdater.ResetState previous = owner.captureResetState();
+                owner.prepareResetStateForTransition();
+                owner.recoveryGeneration = owner.prefs.getLong(CapgoUpdater.RESET_GENERATION, 0);
+                owner.recoveryProcess = "previous";
+                owner.restoreResetState(previous);
+                assertFalse(owner.prefs.contains(CapgoUpdater.RESET_STAGING_PROCESS));
+                // Replaying the same rollback must not invalidate a fresh submission.
+                long restored = owner.prefs.getLong(CapgoUpdater.RESET_GENERATION, 0);
+                owner.restoreResetState(previous);
+                assertEquals(restored, owner.prefs.getLong(CapgoUpdater.RESET_GENERATION, 0));
+            } else {
+                owner.finalizeResetTransition("builtin", true);
+            }
             assertThrows(IOException.class, () ->
                 owner.recoverManifestDownload(id, dest, "5.0.0", "", "receipt", () -> org.junit.Assert.fail("old request ran"), () -> false)
             );
@@ -5757,7 +5779,7 @@ public class AndroidCoreHardeningTest {
                 if (transition == PublicationTransition.ROLLBACK) {
                     updater.restoreResetState(state);
                     assertEquals(previous, updater.prefs.getString(updater.CAP_SERVER_PATH, null));
-                    assertEquals(1L, updater.prefs.getLong(CapgoUpdater.RESET_GENERATION, 0));
+                    assertEquals(2L, updater.prefs.getLong(CapgoUpdater.RESET_GENERATION, 0));
                 } else {
                     assertTrue(updater.finalizeResetTransition("6.0.0", true));
                     dwmStatic.verify(() -> DownloadWorkerManager.cancelAllDownloads(appContext));

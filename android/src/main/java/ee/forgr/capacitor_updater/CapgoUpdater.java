@@ -5050,22 +5050,30 @@ public class CapgoUpdater {
         final String fallbackBundleId =
             state.fallbackBundleId == null || state.fallbackBundleId.isEmpty() ? BundleInfo.ID_BUILTIN : state.fallbackBundleId;
 
-        synchronized (nextBundleLock) {
-            final SharedPreferences.Editor prefsEditor = this.editPrefs();
-            if (prefsEditor == null) {
-                return;
+        deleteLock.lock();
+        try {
+            synchronized (nextBundleLock) {
+                final SharedPreferences.Editor prefsEditor = this.editPrefs();
+                if (prefsEditor == null) {
+                    return;
+                }
+                prefsEditor.putString(this.CAP_SERVER_PATH, currentBundlePath);
+                prefsEditor.putString(FALLBACK_VERSION, fallbackBundleId);
+                if (state.nextBundleId == null || state.nextBundleId.isEmpty()) {
+                    prefsEditor.remove(NEXT_VERSION);
+                } else {
+                    prefsEditor.putString(NEXT_VERSION, state.nextBundleId);
+                }
+                if (prefs != null && PROCESS_ID.equals(prefs.getString(RESET_STAGING_PROCESS, null))) {
+                    // Retire work admitted during this switch in the same write as the restored path.
+                    prefsEditor.remove(RESET_STAGING_PROCESS);
+                    if (!commitResetMarker(prefsEditor)) logger.warn("Could not persist reset rollback and manifest cutoff");
+                } else {
+                    prefsEditor.commit();
+                }
             }
-            prefsEditor.putString(this.CAP_SERVER_PATH, currentBundlePath);
-            if (prefs != null && PROCESS_ID.equals(prefs.getString(RESET_STAGING_PROCESS, null))) {
-                prefsEditor.remove(RESET_STAGING_PROCESS);
-            }
-            prefsEditor.putString(FALLBACK_VERSION, fallbackBundleId);
-            if (state.nextBundleId == null || state.nextBundleId.isEmpty()) {
-                prefsEditor.remove(NEXT_VERSION);
-            } else {
-                prefsEditor.putString(NEXT_VERSION, state.nextBundleId);
-            }
-            prefsEditor.commit();
+        } finally {
+            deleteLock.unlock();
         }
     }
 
@@ -5200,8 +5208,8 @@ public class CapgoUpdater {
         "Reset applied, but the reset marker could not be saved. Older manifest downloads may resume after restart.";
 
     // Advance twice under deleteLock, which also guards publication of PENDING. Staging protects
-    // against process death, then finalization covers work queued during reload. Rollback restores
-    // bundle selection only. Reusing a generation could authorize an older request on a later reset.
+    // against process death, then finalization or rollback covers work queued during reload.
+    // Reusing a generation could authorize an older request on a later reset.
     private boolean commitResetMarker(SharedPreferences.Editor reset) {
         reset.putLong(RESET_GENERATION, prefs.getLong(RESET_GENERATION, 0) + 1);
         return reset.commit();
