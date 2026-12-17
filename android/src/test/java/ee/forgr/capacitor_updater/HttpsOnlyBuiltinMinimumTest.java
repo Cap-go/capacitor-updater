@@ -2,14 +2,20 @@ package ee.forgr.capacitor_updater;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import android.content.Context;
+import java.io.File;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
 import okhttp3.Interceptor;
 import okhttp3.Protocol;
@@ -19,15 +25,21 @@ import okhttp3.ResponseBody;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.junit.After;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
+import org.robolectric.RuntimeEnvironment;
 import org.robolectric.annotation.Config;
 
 /** httpsOnly and builtinMinimum download gates. */
 @RunWith(RobolectricTestRunner.class)
 @Config(manifest = Config.NONE)
 public class HttpsOnlyBuiltinMinimumTest {
+
+    @Rule
+    public final TemporaryFolder temporaryFolder = new TemporaryFolder();
 
     @After
     public void tearDown() {
@@ -131,6 +143,50 @@ public class HttpsOnlyBuiltinMinimumTest {
         updater.builtinMinimum = false;
         updater.requireVersionNotBelowBuiltin("0.0.1");
         assertTrue(updater.stats.isEmpty());
+    }
+
+    /** Creates isolated persistent updater state with the native version already upgraded to 2.0.0. */
+    private StatsCapturingUpdater activationUpdater() throws IOException {
+        StatsCapturingUpdater updater = new StatsCapturingUpdater();
+        updater.documentsDir = this.temporaryFolder.newFolder();
+        updater.CAP_SERVER_PATH = "server-path";
+        updater.prefs = RuntimeEnvironment.getApplication().getSharedPreferences("activation-floor", Context.MODE_PRIVATE);
+        updater.prefs.edit().clear().commit();
+        updater.editor = updater.prefs.edit();
+        updater.versionBuild = "2.0.0";
+        return updater;
+    }
+
+    /** Installs a real on-disk bundle and its metadata as if it survived a native upgrade. */
+    private BundleInfo retainedBundle(final CapgoUpdater updater, final String id, final String version) throws IOException {
+        File directory = CapgoUpdater.resolveBundleDirectory(updater.documentsDir, id);
+        assertTrue(directory.mkdirs());
+        Files.write(new File(directory, "index.html").toPath(), "<html></html>".getBytes(StandardCharsets.UTF_8));
+        BundleInfo bundle = new BundleInfo(id, version, BundleStatus.SUCCESS, new Date(), "checksum");
+        assertTrue(updater.saveBundleInfo(id, bundle));
+        return bundle;
+    }
+
+    /**
+     * A preview exit compares a newer load against the path its staging stored, captured with the
+     * staging: the returned path is the stored one, and a failed staging returns null and stores nothing.
+     */
+    @Test
+    public void previewFallbackStagingReturnsThePathItStored() throws IOException {
+        StatsCapturingUpdater updater = activationUpdater();
+        BundleInfo retained = retainedBundle(updater, "retained01", "2.0.0");
+
+        final String retainedPath = updater.stagePreviewFallbackReloadPath(retained);
+        assertEquals(updater.getCurrentBundlePath(), retainedPath);
+        assertEquals(retained.getId(), updater.getCurrentBundle().getId());
+
+        final String builtinPath = updater.stagePreviewFallbackReloadPath(updater.getBundleInfo(BundleInfo.ID_BUILTIN));
+        assertEquals("public", builtinPath);
+        assertEquals(builtinPath, updater.getCurrentBundlePath());
+
+        BundleInfo missing = new BundleInfo("missing001", "2.0.0", BundleStatus.SUCCESS, new java.util.Date(), "");
+        assertNull(updater.stagePreviewFallbackReloadPath(missing));
+        assertEquals("a failed staging leaves the current bundle as it was", builtinPath, updater.getCurrentBundlePath());
     }
 
     // --- httpsOnly ---
