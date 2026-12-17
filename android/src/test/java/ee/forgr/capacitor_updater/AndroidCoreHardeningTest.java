@@ -5506,14 +5506,30 @@ public class AndroidCoreHardeningTest {
 
     @Test
     public void rolledBackResetSettlesStagedManifestWithoutPublishing() throws Exception {
-        assertPublicationAfterTransition(false, false, true);
+        assertPublicationAfterTransition(false, false, PublicationTransition.ROLLBACK);
+    }
+
+    @Test
+    public void successfulResetReportsManifestThatFinishedBeforeCancellation() throws Exception {
+        assertPublicationAfterTransition(false, false, PublicationTransition.RESET);
+    }
+
+    private enum PublicationTransition {
+        SHUTDOWN,
+        ROLLBACK,
+        RESET
     }
 
     private void assertShutdownDuringPublication(boolean delaySuccess, boolean liveOnly) throws Exception {
-        assertPublicationAfterTransition(delaySuccess, liveOnly, false);
+        assertPublicationAfterTransition(delaySuccess, liveOnly, PublicationTransition.SHUTDOWN);
     }
 
-    private void assertPublicationAfterTransition(boolean delaySuccess, boolean liveOnly, boolean rollback) throws Exception {
+    private void assertPublicationAfterTransition(
+        boolean delaySuccess,
+        boolean liveOnly,
+        PublicationTransition transition
+    ) throws Exception {
+        boolean resetStarted = transition != PublicationTransition.SHUTDOWN;
         Context appContext = RuntimeEnvironment.getApplication();
         File docs = temporary.newFolder("docs-shutdown-race");
         CapgoUpdater updater = spy(new CapgoUpdater(new Logger("test")));
@@ -5662,15 +5678,22 @@ public class AndroidCoreHardeningTest {
             assertFalse(liveData.hasObservers());
             assertEquals(1, queuedIoTasks.size());
 
-            if (rollback) {
+            if (resetStarted) {
                 updater.CAP_SERVER_PATH = com.getcapacitor.plugin.WebView.CAP_SERVER_PATH;
                 String previous = new File(docs, "versions/previous01").getPath();
                 updater.prefs.edit().putString(updater.CAP_SERVER_PATH, previous).commit();
                 CapgoUpdater.ResetState state = updater.captureResetState();
                 updater.prepareResetStateForTransition();
-                updater.restoreResetState(state);
-                assertEquals(previous, updater.prefs.getString(updater.CAP_SERVER_PATH, null));
-                assertEquals(1L, updater.prefs.getLong(CapgoUpdater.RESET_GENERATION, 0));
+                if (transition == PublicationTransition.ROLLBACK) {
+                    updater.restoreResetState(state);
+                    assertEquals(previous, updater.prefs.getString(updater.CAP_SERVER_PATH, null));
+                    assertEquals(1L, updater.prefs.getLong(CapgoUpdater.RESET_GENERATION, 0));
+                } else {
+                    assertTrue(updater.finalizeResetTransition("6.0.0", true));
+                    dwmStatic.verify(() -> DownloadWorkerManager.cancelAllDownloads(appContext));
+                    assertEquals("public", updater.prefs.getString(updater.CAP_SERVER_PATH, null));
+                    assertEquals(2L, updater.prefs.getLong(CapgoUpdater.RESET_GENERATION, 0));
+                }
             } else if (!delaySuccess) {
                 snapshot.get(0).run();
             }
@@ -5679,14 +5702,14 @@ public class AndroidCoreHardeningTest {
             queuedIoTasks.remove(0).run();
             assertSame(replacement, waiters.get(id));
             assertFalse(replacement.isDone());
-            assertEquals(rollback ? BundleStatus.ERROR : BundleStatus.PENDING, updater.getBundleInfo(id).getStatus());
-            assertEquals(!rollback, new File(new File(new File(docs, "versions"), id), "index.html").isFile());
+            assertEquals(resetStarted ? BundleStatus.ERROR : BundleStatus.PENDING, updater.getBundleInfo(id).getStatus());
+            assertEquals(!resetStarted, new File(new File(new File(docs, "versions"), id), "index.html").isFile());
             assertFalse(staging.exists());
-            verify(updater, times(rollback ? 1 : 0)).notifyListeners(
+            verify(updater, times(resetStarted ? 1 : 0)).notifyListeners(
                 org.mockito.ArgumentMatchers.eq("downloadFailed"),
                 org.mockito.ArgumentMatchers.argThat((event) -> "6.0.0".equals(event.get("version")))
             );
-            verify(updater, times(rollback ? 1 : 0)).sendStats("download_fail", "6.0.0");
+            verify(updater, times(resetStarted ? 1 : 0)).sendStats("download_fail", "6.0.0");
         } finally {
             updater.shutdown(false);
             DataManager.getInstance().clearManifest(appContext, id);

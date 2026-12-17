@@ -730,7 +730,11 @@ Use cases:
 Android requests cancellation of pending downloads without waiting for it to finish. A successful
 reset does not confirm that all downloads stopped. Once Android starts switching bundles, older
 manifest downloads can no longer publish their results. If the switch fails and Android restores
-the previous bundle, start those downloads again.
+the previous bundle, restart any downloads you still need.
+
+On Android, a manifest download that finishes before cancellation but cannot publish its files
+can still trigger `downloadFailed` after a successful reset. A download stopped by cancellation
+may emit no event. Check that you still want the reported version before retrying it.
 
 If the reset takes effect but Android cannot save the marker that prevents older manifest downloads
 from resuming after a restart, the native plugin logs a warning and rejects the call with
