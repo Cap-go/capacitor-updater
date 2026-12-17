@@ -1973,6 +1973,11 @@ public class AndroidCoreHardeningTest {
         assertParkedSubmission("late-partial");
     }
 
+    @Test
+    public void lateSuccessorSurvivesCleanupFailureAfterTimeout() throws Exception {
+        assertParkedSubmission("late-cleanup");
+    }
+
     private void assertParkedSubmission(String cancel) throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         String id = "fallbk.42";
@@ -1996,7 +2001,8 @@ public class AndroidCoreHardeningTest {
             DataManager data = DataManager.getInstance();
             when(committed.get()).thenThrow(new java.util.concurrent.ExecutionException(new IOException("rejected")));
             enqueue.run();
-            boolean timedOut = "late-timeout".equals(cancel);
+            boolean failCleanup = "late-cleanup".equals(cancel);
+            boolean timedOut = failCleanup || "late-timeout".equals(cancel);
             boolean partial = "late-partial".equals(cancel);
             boolean lateSuccess = timedOut || partial || "late-success".equals(cancel);
             if (lateSuccess) org.mockito.Mockito.doReturn(null).when(committed).get();
@@ -2042,7 +2048,16 @@ public class AndroidCoreHardeningTest {
                     if (partial) return List.of(first, later);
                     return lateSuccess ? List.of(first) : List.of();
                 });
-                assertEquals(!timedOut && !partial, DownloadWorkerManager.cancelVersionDownloadAndAwait(context, "1.2.3"));
+                Runnable cleanup = mock(Runnable.class);
+                if (failCleanup) {
+                    DataManager managerWithFailure = mock(DataManager.class, org.mockito.AdditionalAnswers.delegatesTo(data));
+                    doThrow(new IllegalStateException("cleanup failed")).when(cleanup).run();
+                    org.mockito.Mockito.doReturn(cleanup).when(managerWithFailure).cancellationCleanup(id, "1.2.3", original);
+                    try (var managers = org.mockito.Mockito.mockStatic(DataManager.class, org.mockito.Mockito.CALLS_REAL_METHODS)) {
+                        managers.when(DataManager::getInstance).thenReturn(managerWithFailure);
+                        assertFalse(DownloadWorkerManager.cancelVersionDownloadAndAwait(context, "1.2.3"));
+                    }
+                } else assertEquals(!timedOut && !partial, DownloadWorkerManager.cancelVersionDownloadAndAwait(context, "1.2.3"));
                 if (timedOut) {
                     var completion = org.mockito.ArgumentCaptor.forClass(Runnable.class);
                     verify(delayed).addListener(completion.capture(), any());
@@ -2050,6 +2065,7 @@ public class AndroidCoreHardeningTest {
                     verify(manager).getWorkInfosByTag("1.2.3");
                     verify(continuation).enqueue();
                     completion.getValue().run();
+                    if (failCleanup) verify(cleanup).run();
                 }
                 if (lateSuccess) verify(manager).cancelWorkById(original);
                 cancel = null;
@@ -5015,6 +5031,13 @@ public class AndroidCoreHardeningTest {
             observe.invoke(updater, appContext, id, "6.0.0", false, null);
             org.robolectric.shadows.ShadowLooper.runUiThreadTasksIncludingDelayedTasks();
 
+            Field futuresField = CapgoUpdater.class.getDeclaredField("downloadFutures");
+            futuresField.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            Map<String, CompletableFuture<BundleInfo>> waiters = (Map<String, CompletableFuture<BundleInfo>>) futuresField.get(updater);
+            CompletableFuture<BundleInfo> replacement = new CompletableFuture<>();
+            waiters.put(id, replacement);
+
             // Capture teardown snapshot as if shutdown() copied activeObserverTeardowns right before SUCCEEDED ran
             List<Runnable> snapshot = new ArrayList<>(teardowns);
             assertEquals(1, snapshot.size());
@@ -5067,6 +5090,8 @@ public class AndroidCoreHardeningTest {
 
             // Execute queued finalization: must still publish PENDING rather than being cancelled while leaving DOWNLOADING
             queuedIoTasks.remove(0).run();
+            assertSame(replacement, waiters.get(id));
+            assertFalse(replacement.isDone());
             assertEquals(BundleStatus.PENDING, updater.getBundleInfo(id).getStatus());
             assertTrue(new File(new File(new File(docs, "versions"), id), "index.html").isFile());
         } finally {

@@ -746,17 +746,15 @@ public class DownloadWorkerManager {
                     } catch (TimeoutException | InterruptedException e) {
                         // The operation still owns this request even though the caller stopped waiting.
                         var deferred = takeCancellation(cutoff, work.getId());
-                        var succeeded = new java.util.concurrent.atomic.AtomicBoolean();
                         finishCancellationAsync(
                             cancellation,
                             () -> {
-                                succeeded.set(true);
                                 sweepCancelledSnapshots(manager, context, id, 0);
                                 retire.accept(id);
                             },
-                            () -> {
+                            (succeeded) -> {
                                 releaseCancellation(id);
-                                settleVersionSnapshot(deferred, succeeded.get());
+                                settleVersionSnapshot(deferred, succeeded);
                             },
                             cancelExecutor
                         );
@@ -986,7 +984,7 @@ public class DownloadWorkerManager {
     static void cancelDetachedManifest(Context context, String id, UUID requestId, Runnable onCancelled) {
         WorkManager manager = WorkManager.getInstance(context.getApplicationContext());
         var cancellation = new Cancellation(manager.cancelWorkById(requestId), onCancelled);
-        finishCancellationAsync(cancellation, () -> sweepCancelledSnapshots(manager, context, id, 0), () -> {}, cancelExecutor);
+        finishCancellationAsync(cancellation, () -> sweepCancelledSnapshots(manager, context, id, 0), (ignored) -> {}, cancelExecutor);
     }
 
     public static void cancelBundleDownload(Context context, String id, String version) {
@@ -1002,27 +1000,35 @@ public class DownloadWorkerManager {
     }
 
     private static void finishCancellationAsync(Cancellation cancellation, Runnable sweep) {
-        finishCancellationAsync(cancellation, sweep, () -> {}, Runnable::run);
+        finishCancellationAsync(cancellation, sweep, (ignored) -> {}, Runnable::run);
     }
 
     private static void finishCancellationAsync(
         Cancellation cancellation,
         Runnable sweep,
-        Runnable release,
+        java.util.function.Consumer<Boolean> release,
         java.util.concurrent.Executor executor
     ) {
         var result = cancellation.operation().getResult();
         result.addListener(() -> {
+            boolean succeeded = false;
             try {
                 result.get();
-                cancellation.cleanup().run();
+                // Local cleanup cannot undo WorkManager's confirmed cancellation.
+                succeeded = true;
+                try {
+                    cancellation.cleanup().run();
+                } catch (RuntimeException error) {
+                    final Logger log = logger;
+                    if (log != null) log.warn("Cancelled download cleanup failed: " + error.getMessage());
+                }
                 sweep.run();
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
             } catch (java.util.concurrent.ExecutionException | java.util.concurrent.CancellationException ignored) {
                 // Work may still be active. Leave its snapshot for the launch sweep.
             } finally {
-                release.run();
+                release.accept(succeeded);
             }
         }, executor);
     }

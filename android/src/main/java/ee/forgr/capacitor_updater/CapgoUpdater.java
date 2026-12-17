@@ -2690,9 +2690,8 @@ public class CapgoUpdater {
                         failureReported.set(true);
 
                         // Complete the future with error status
-                        CompletableFuture<BundleInfo> failedFuture = downloadFutures.remove(id);
-                        if (failedFuture != null) {
-                            failedFuture.complete(failedBundle);
+                        if (observerWaiter != null && downloadFutures.remove(id, observerWaiter)) {
+                            observerWaiter.complete(failedBundle);
                         }
                         if (completionReported.compareAndSet(false, true)) {
                             completeBackgroundDownload(observedVersion, downloadContext, () -> {
@@ -2722,12 +2721,11 @@ public class CapgoUpdater {
                                 // Best-effort retry retirement before settling waiters.
                             }
                         } finally {
-                            CompletableFuture<BundleInfo> failedFuture = downloadFutures.remove(id);
-                            if (failedFuture != null) {
+                            if (observerWaiter != null && downloadFutures.remove(id, observerWaiter)) {
                                 if (!failureReported.get()) {
                                     unreportedDownloadFailures.add(id);
                                 }
-                                failedFuture.complete(
+                                observerWaiter.complete(
                                     new BundleInfo(id, failedVersion, BundleStatus.ERROR, new Date(System.currentTimeMillis()), "")
                                 );
                             }
@@ -2873,9 +2871,8 @@ public class CapgoUpdater {
 
                                     // Complete the future if it exists. download() waits on it.
                                     // downloadBackground does not, so the launch check must emit appReady here.
-                                    CompletableFuture<BundleInfo> future = downloadFutures.remove(id);
-                                    if (future != null) {
-                                        future.complete(resultBundle);
+                                    if (observerWaiter != null && downloadFutures.remove(id, observerWaiter)) {
+                                        observerWaiter.complete(resultBundle);
                                     }
                                     final boolean installStarted = success && directInstall && !finalization.installDispatchFailed;
                                     final BundleInfo readyBundle =
@@ -2929,18 +2926,17 @@ public class CapgoUpdater {
                                             // Best-effort retry retirement before settling waiters.
                                         }
                                     } finally {
-                                        CompletableFuture<BundleInfo> future = downloadFutures.remove(id);
-                                        if (future != null) {
+                                        if (observerWaiter != null && downloadFutures.remove(id, observerWaiter)) {
                                             final BundleInfo committed = finalization.isFinalized()
                                                 ? CapgoUpdater.this.readCommittedBundleInfo(id)
                                                 : null;
                                             if (committed != null) {
-                                                future.complete(committed);
+                                                observerWaiter.complete(committed);
                                             } else {
                                                 if (!failureReported.get()) {
                                                     unreportedDownloadFailures.add(id);
                                                 }
-                                                future.complete(
+                                                observerWaiter.complete(
                                                     new BundleInfo(
                                                         id,
                                                         version != null ? version : observedVersion,
