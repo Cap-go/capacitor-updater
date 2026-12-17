@@ -5032,6 +5032,40 @@ public class CapacitorUpdaterUnitTest {
     }
 
     @Test
+    public void testFinishPreviewExitReturnsSuccessWhenAlreadyFinalizedDespiteSelectionChange() throws Exception {
+        try (MockedStatic<Looper> looperMock = mockStatic(Looper.class)) {
+            looperMock.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+
+            final ReloadBypassCapacitorUpdaterPlugin plugin = new ReloadBypassCapacitorUpdaterPlugin();
+            plugin.setLoggerForTesting(mock(Logger.class));
+
+            final java.util.concurrent.atomic.AtomicLong selections = (java.util.concurrent.atomic.AtomicLong) getPrivateField(
+                plugin,
+                "previewSelections"
+            );
+            final long selectionsAtStart = selections.get();
+            final java.util.concurrent.atomic.AtomicLong sessionGeneration = (java.util.concurrent.atomic.AtomicLong) getPrivateField(
+                plugin,
+                "previewSessionGeneration"
+            );
+            final java.lang.reflect.Method finish = CapacitorUpdaterPlugin.class.getDeclaredMethod(
+                "finishPreviewExit",
+                String.class,
+                long.class,
+                long.class,
+                Runnable.class,
+                java.util.concurrent.atomic.AtomicBoolean.class
+            );
+            finish.setAccessible(true);
+            final java.util.concurrent.atomic.AtomicBoolean exitFinalized = new java.util.concurrent.atomic.AtomicBoolean(true);
+            selections.incrementAndGet();
+            assertTrue(
+                (Boolean) finish.invoke(plugin, "versions/fallback", selectionsAtStart, sessionGeneration.get(), () -> {}, exitFinalized)
+            );
+        }
+    }
+
+    @Test
     public void testSendReadyToJsWithPendingTimesOutAndStillEmits() throws Exception {
         try (MockedStatic<Looper> looperMock = mockStatic(Looper.class)) {
             final Looper mainLooper = mock(Looper.class);
