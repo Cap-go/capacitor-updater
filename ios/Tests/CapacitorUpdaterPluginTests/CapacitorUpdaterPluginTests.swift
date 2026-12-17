@@ -5231,7 +5231,7 @@ class CapacitorUpdaterTests: XCTestCase {
         // 1. Whitespace-differing version strings serialize instead of sharing a mismatched version.
         do {
             let downloadEntered = OnceSignal()
-            let waiterJoined = OnceSignal()
+            var joinedVersions: [String] = []
             let allowFinish = OnceSignal()
 
             let updater = CoalescingDownloadCapgoUpdater()
@@ -5242,49 +5242,50 @@ class CapacitorUpdaterTests: XCTestCase {
             ]
             updater.onDownloadStart = {
                 if downloadEntered.signal() {
-                    _ = allowFinish.wait(timeout: .now() + 5.0)
+                    XCTAssertEqual(allowFinish.wait(timeout: .now() + 5.0), .success)
                 }
             }
 
             let testPlugin = ConcurrentDownloadCapacitorUpdaterPlugin()
+            testPlugin.logger = testLogger
             testPlugin.implementation = updater
-            testPlugin.onCoalesceWaiterJoinedForTesting = { _ in waiterJoined.signal() }
+            testPlugin.onCoalesceWaiterJoinedForTesting = { version in
+                joinedVersions.append(version)
+                XCTAssertEqual(updater.downloadCalls, 1)
+                allowFinish.signal()
+            }
 
             let firstDone = expectation(description: "padded version finished")
-            let secondDone = expectation(description: "trimmed version finished")
-            var firstVersion: String?
-            var secondVersion: String?
-
             DispatchQueue.global(qos: .userInitiated).async {
                 defer { firstDone.fulfill() }
-                firstVersion = try? testPlugin.downloadBundleForTesting(
+                let first = try? testPlugin.downloadBundleForTesting(
                     urlString: "https://example.com/update-8.0.0.zip",
                     version: " 8.0.0 ",
                     sessionKey: "",
                     checksum: "abc123",
                     manifestEntries: nil
-                ).getVersionName()
+                )
+                XCTAssertEqual(first?.getVersionName(), " 8.0.0 ")
             }
-            XCTAssertEqual(downloadEntered.wait(timeout: .now() + 5.0), .success)
-
-            DispatchQueue.global(qos: .userInitiated).async {
-                defer { secondDone.fulfill() }
-                secondVersion = try? testPlugin.downloadBundleForTesting(
-                    urlString: "https://example.com/update-8.0.0.zip",
-                    version: "8.0.0",
-                    sessionKey: "",
-                    checksum: "abc123",
-                    manifestEntries: nil
-                ).getVersionName()
+            guard downloadEntered.wait(timeout: .now() + 5.0) == .success else {
+                allowFinish.signal()
+                XCTFail("The padded version did not start downloading")
+                wait(for: [firstDone], timeout: 5.0)
+                return
             }
-            XCTAssertEqual(waiterJoined.wait(timeout: .now() + 5.0), .success)
-            XCTAssertEqual(updater.downloadCalls, 1)
 
+            // Join on the test thread so the owner need not wait for another worker to start.
+            let second = try? testPlugin.downloadBundleForTesting(
+                urlString: "https://example.com/update-8.0.0.zip",
+                version: "8.0.0",
+                sessionKey: "",
+                checksum: "abc123",
+                manifestEntries: nil
+            )
             allowFinish.signal()
-            wait(for: [firstDone, secondDone], timeout: 5.0)
-
-            XCTAssertEqual(firstVersion, " 8.0.0 ")
-            XCTAssertEqual(secondVersion, "8.0.0")
+            wait(for: [firstDone], timeout: 5.0)
+            XCTAssertEqual(joinedVersions, ["8.0.0"])
+            XCTAssertEqual(second?.getVersionName(), "8.0.0")
             XCTAssertEqual(updater.downloadCalls, 2)
         }
 
