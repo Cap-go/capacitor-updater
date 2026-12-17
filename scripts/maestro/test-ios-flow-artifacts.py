@@ -185,17 +185,23 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
 """)
         for tool in (xcrun, maestro):
             tool.chmod(0o755)
-        (self.root / 'maestro-ready').touch()
-        result = subprocess.run(
-            ['bash', str(pathlib.Path(__file__).with_name('ios-ci-bootstrap.sh')), 'run'],
-            env={'PATH': f'{tools}:{self.root}/sdk/emulator:{os.environ["PATH"]}',
-                 'HOME': str(self.root), 'TMPDIR': str(self.root), 'ANDROID_HOME': str(self.root / 'sdk'),
-                 'CAPGO_MAESTRO_IOS_BOOTSTRAP_DIR': str(self.root),
-                 **({} if prewarm else {'CAPGO_MAESTRO_IOS_PREWARM_DRIVER': '0'})},
-            capture_output=True, text=True, timeout=10,
-        )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual((self.root / 'status').read_text().strip(), 'ok')
+        state = self.root / 'capgo-maestro-ios-bootstrap'
+        state.mkdir()
+        (state / 'sentinel').write_text('keep')
+        (state / 'status').write_text('stale')
+        script = pathlib.Path(__file__).with_name('ios-ci-bootstrap.sh')
+        env = {'PATH': f'{tools}:{self.root}/sdk/emulator:{os.environ["PATH"]}',
+               'HOME': str(self.root), 'TMPDIR': str(self.root), 'ANDROID_HOME': str(self.root / 'sdk'),
+               'CAPGO_MAESTRO_IOS_BOOTSTRAP_DIR': str(self.root),
+               'CAPGO_MAESTRO_IOS_BOOTSTRAP_INSTALL_SECONDS': '5'}
+        if not prewarm:
+            env['CAPGO_MAESTRO_IOS_PREWARM_DRIVER'] = '0'
+        for command in ('start', 'maestro-ready', 'wait'):
+            result = subprocess.run(['bash', str(script), command], env=env,
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((state / 'sentinel').read_text(), 'keep')
+        self.assertEqual((state / 'status').read_text().strip(), 'ok')
         if prewarm:
             self.assertIn(f'--device {simulator}', (self.root / 'driver').read_text())
             self.assertEqual((self.root / 'devices.json').read_text().strip(), '{"result":{"devices":[]}}')
@@ -204,9 +210,29 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
             self.assertIn('deferring Maestro startup', result.stdout)
         calls = (self.root / 'calls').read_text()
         self.assertIn(f'simctl bootstatus {simulator} -b', calls)
+        self.assertNotIn('list devicetypes', calls)
         self.assertNotIn('devicectl', calls)
         self.assertNotIn('bootout', calls)
         self.assertFalse(list(self.root.glob('capgo-ios-maestro-bin.*')))
+
+    def test_creation_queries_device_types_only_once(self):
+        xcrun = self.root / 'xcrun'
+        xcrun.write_text("""#!/bin/sh
+echo "$*" >> "$HOME/calls"
+case "$*" in
+  "simctl list runtimes available") echo "iOS 26 - com.apple.CoreSimulator.SimRuntime.iOS-26" ;;
+  "simctl list devicetypes") echo "iPhone 15 (com.apple.CoreSimulator.SimDeviceType.iPhone-15)" ;;
+  "simctl create "*) echo created-device ;;
+esac
+""")
+        xcrun.chmod(0o755)
+        result = subprocess.run(['bash', str(pathlib.Path(__file__).with_name('select-ios-simulator.sh'))],
+                                env={'HOME': str(self.root), 'TMPDIR': str(self.root),
+                                     'PATH': f'{self.root}:{os.environ["PATH"]}'},
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), 'created-device')
+        self.assertEqual((self.root / 'calls').read_text().count('simctl list devicetypes'), 1)
 
     def test_ios_maestro_path_keeps_empty_fields(self):
         result = self.run_shell(runner_function('ios_maestro_path') + r'''
@@ -288,10 +314,6 @@ chmod +x "{fake_bin}/xcrun" "{self.root}/xcrun-test"
 ''')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, 'real xcrun simctl list -j\nreal xcrun devicectl device uninstall app --device x y\n')
-
-
-if __name__ == '__main__':
-    unittest.main()
 
 
 if __name__ == '__main__':

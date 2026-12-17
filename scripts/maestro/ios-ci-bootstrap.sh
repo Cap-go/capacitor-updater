@@ -15,7 +15,7 @@
 set -Eeuo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-STATE_DIR="${CAPGO_MAESTRO_IOS_BOOTSTRAP_DIR:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}/capgo-maestro-ios-bootstrap}"
+STATE_DIR="${CAPGO_MAESTRO_IOS_BOOTSTRAP_DIR:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}}/capgo-maestro-ios-bootstrap"
 STATUS_FILE="$STATE_DIR/status"
 STAGE_FILE="$STATE_DIR/stage"
 PID_FILE="$STATE_DIR/pid"
@@ -126,6 +126,8 @@ run_bootstrap() {
     --debug-output "$STATE_DIR/prewarm-debug" \
     --flatten-debug-output \
     "$PREWARM_FLOW"
+  rm -rf "$IOS_MAESTRO_BIN_DIR"
+  trap - EXIT
   stage_done
   # Where the driver start spent its time (device discovery, XCTest runner start, first command).
   grep -hE 'Selected device|Install XCUITest runner|Running flow' "$STATE_DIR/prewarm-debug/maestro.log" 2>/dev/null |
@@ -136,8 +138,10 @@ run_bootstrap() {
 }
 
 start_bootstrap() {
-  rm -rf "$STATE_DIR"
   mkdir -p "$STATE_DIR"
+  # Never recursively delete a caller-supplied directory. Only reset our coordination files.
+  rm -f "$STATUS_FILE" "$STATUS_FILE.tmp" "$STAGE_FILE" "$PID_FILE" "$LOG_FILE" \
+    "$MAESTRO_READY_FILE" "$SIMULATOR_ID_FILE" "$SIMULATOR_ID_FILE.tmp"
   if [[ -n "${GITHUB_PATH:-}" ]]; then
     echo "$MAESTRO_BIN_DIR" >> "$GITHUB_PATH"
   fi
