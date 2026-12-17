@@ -337,6 +337,7 @@ public class ManifestStagingCleanupTest {
                         any(String.class),
                         any(String.class),
                         anyBoolean(),
+                        org.mockito.ArgumentMatchers.anyLong(),
                         any()
                     )
                 )

@@ -1239,6 +1239,7 @@ public class DownloadService extends Worker {
                     Context context = getApplicationContext();
                     owner = new CapgoUpdater(logger);
                     owner.recoveryRequestId = getId();
+                    owner.recoveryProcess = getInputData().getString(CapgoUpdater.RESET_STAGING_PROCESS);
                     owner.recoveryGeneration = getInputData().getLong(CapgoUpdater.RESET_GENERATION, 0);
                     owner.appContext = context;
                     owner.documentsDir = context.getFilesDir();

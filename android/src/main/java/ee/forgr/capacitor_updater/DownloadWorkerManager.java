@@ -330,6 +330,11 @@ public class DownloadWorkerManager {
             customId,
             defaultChannel,
             previewDownload,
+            isManifest
+                ? context
+                      .getSharedPreferences(com.getcapacitor.plugin.WebView.WEBVIEW_PREFS_NAME, Context.MODE_PRIVATE)
+                      .getLong(CapgoUpdater.RESET_GENERATION, 0)
+                : 0,
             () -> {}
         );
     }
@@ -358,6 +363,7 @@ public class DownloadWorkerManager {
         String customId,
         String defaultChannel,
         boolean previewDownload,
+        long manifestGeneration,
         Runnable enqueueFailed
     ) {
         // Freeze the caller's payload before any queue lookup can block.
@@ -397,12 +403,9 @@ public class DownloadWorkerManager {
             } catch (android.content.pm.PackageManager.NameNotFoundException e) {
                 throw new IllegalStateException("Cannot identify the installed app", e);
             }
-            inputs.putLong(
-                CapgoUpdater.RESET_GENERATION,
-                context
-                    .getSharedPreferences(com.getcapacitor.plugin.WebView.WEBVIEW_PREFS_NAME, Context.MODE_PRIVATE)
-                    .getLong(CapgoUpdater.RESET_GENERATION, 0)
-            );
+            // Admission is at observer registration, before queue lookups or deferred submission.
+            inputs.putLong(CapgoUpdater.RESET_GENERATION, manifestGeneration);
+            inputs.putString(CapgoUpdater.RESET_STAGING_PROCESS, CapgoUpdater.PROCESS_ID);
             inputs.putBoolean(DownloadService.QUEUED_PREVIEW, previewDownload);
             inputs.putBoolean(DownloadService.QUEUED_HTTPS_ONLY, DownloadService.httpsOnly);
             inputs.putBoolean(DownloadService.QUEUED_ALLOW_DOWNGRADE, DownloadService.isAllowHttpsToHttpRedirect());

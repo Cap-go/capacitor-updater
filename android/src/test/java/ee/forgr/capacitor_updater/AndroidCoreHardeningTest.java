@@ -2349,6 +2349,7 @@ public class AndroidCoreHardeningTest {
             verify(continuation).enqueue();
             Data input = request.getValue().getWorkSpec().input;
             assertTrue(input.getBoolean(DownloadService.IS_MANIFEST, false));
+            assertEquals(CapgoUpdater.PROCESS_ID, input.getString(CapgoUpdater.RESET_STAGING_PROCESS));
             assertFalse(input.getBoolean(DownloadService.QUEUED_PREVIEW, true));
             assertEquals(id, input.getString(DownloadService.ID));
             assertEquals("channel", input.getString(DownloadService.DEFAULT_CHANNEL));
@@ -3681,6 +3682,56 @@ public class AndroidCoreHardeningTest {
             }
         } finally {
             DataManager.getInstance().clearManifest(context, id);
+            owner.shutdown(false);
+            owner.prefs.edit().clear().commit();
+        }
+    }
+
+    @Test
+    public void interruptedResetRejectsOnlyTheStagingProcessInTheSameGeneration() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        CapgoUpdater owner = new CapgoUpdater(new Logger("test"));
+        owner.documentsDir = temporary.newFolder();
+        owner.CAP_SERVER_PATH = com.getcapacitor.plugin.WebView.CAP_SERVER_PATH;
+        owner.prefs = context.getSharedPreferences("interruptedReset", Context.MODE_PRIVATE);
+        owner.builtinMinimum = false;
+        String id = "restart001",
+            dest = "capgo_manifest_" + id;
+        try {
+            owner.prepareResetStateForTransition();
+            assertEquals(CapgoUpdater.PROCESS_ID, owner.prefs.getString(CapgoUpdater.RESET_STAGING_PROCESS, null));
+            owner.recoveryGeneration = owner.prefs.getLong(CapgoUpdater.RESET_GENERATION, 0);
+            assertTrue(owner.saveBundleInfo(id, new BundleInfo(id, "5.0.0", BundleStatus.DOWNLOADING, new Date(), "")));
+            owner.saveManifestStagingDest(id, dest);
+            // Simulate the stored identity belonging to the process that died before finalization.
+            owner.prefs.edit().putString(CapgoUpdater.RESET_STAGING_PROCESS, "previous").commit();
+            owner.recoveryProcess = "previous";
+            assertThrows(IOException.class, () ->
+                owner.recoverManifestDownload(
+                    id,
+                    dest,
+                    "5.0.0",
+                    "",
+                    "receipt",
+                    () -> org.junit.Assert.fail("interrupted transfer ran"),
+                    () -> false
+                )
+            );
+            owner.recoveryProcess = CapgoUpdater.PROCESS_ID;
+            assertThrows(IllegalStateException.class, () ->
+                owner.recoverManifestDownload(
+                    id,
+                    dest,
+                    "5.0.0",
+                    "",
+                    "receipt",
+                    () -> {
+                        throw new IllegalStateException("new transfer");
+                    },
+                    () -> false
+                )
+            );
+        } finally {
             owner.shutdown(false);
             owner.prefs.edit().clear().commit();
         }
@@ -5256,6 +5307,7 @@ public class AndroidCoreHardeningTest {
                         any(),
                         any(),
                         anyBoolean(),
+                        org.mockito.ArgumentMatchers.anyLong(),
                         any()
                     )
                 )
@@ -5351,6 +5403,7 @@ public class AndroidCoreHardeningTest {
                         any(),
                         any(),
                         anyBoolean(),
+                        org.mockito.ArgumentMatchers.anyLong(),
                         any()
                     )
                 )
@@ -5435,6 +5488,7 @@ public class AndroidCoreHardeningTest {
                         any(),
                         any(),
                         anyBoolean(),
+                        org.mockito.ArgumentMatchers.anyLong(),
                         any()
                     )
                 )
@@ -5514,7 +5568,13 @@ public class AndroidCoreHardeningTest {
         assertPublicationAfterTransition(false, false, PublicationTransition.RESET);
     }
 
+    @Test
+    public void timeoutBeforeResetFailureReportLeavesReportingToWaiter() throws Exception {
+        assertPublicationAfterTransition(false, false, PublicationTransition.TIMEOUT);
+    }
+
     private enum PublicationTransition {
+        TIMEOUT,
         SHUTDOWN,
         ROLLBACK,
         RESET
@@ -5607,6 +5667,16 @@ public class AndroidCoreHardeningTest {
             org.mockito.MockedStatic<DownloadWorkerManager> dwmStatic = org.mockito.Mockito.mockStatic(DownloadWorkerManager.class)
         ) {
             wmStatic.when(() -> WorkManager.getInstance(any(Context.class))).thenReturn(mockWm);
+            AtomicReference<CapgoUpdater.DownloadTerminalDecision> decision = new AtomicReference<>(
+                CapgoUpdater.DownloadTerminalDecision.IN_PROGRESS
+            );
+            if (resetStarted) {
+                Field decisions = CapgoUpdater.class.getDeclaredField("downloadTerminalDecisions");
+                decisions.setAccessible(true);
+                @SuppressWarnings("unchecked")
+                var gates = (Map<String, AtomicReference<CapgoUpdater.DownloadTerminalDecision>>) decisions.get(updater);
+                gates.put(id, decision);
+            }
             observe.invoke(updater, appContext, id, "6.0.0", false, null);
             org.robolectric.shadows.ShadowLooper.runUiThreadTasksIncludingDelayedTasks();
 
@@ -5698,6 +5768,22 @@ public class AndroidCoreHardeningTest {
                 snapshot.get(0).run();
             }
 
+            boolean timeout = transition == PublicationTransition.TIMEOUT;
+            if (timeout) {
+                // The waiter wins after the initial timeout check, just before reporting.
+                org.mockito.Mockito.doAnswer((call) -> {
+                    Object result = call.callRealMethod();
+                    assertTrue(
+                        decision.compareAndSet(
+                            CapgoUpdater.DownloadTerminalDecision.IN_PROGRESS,
+                            CapgoUpdater.DownloadTerminalDecision.TIMED_OUT
+                        )
+                    );
+                    return result;
+                })
+                    .when(updater)
+                    .markDownloadErrorUnlessDeleted(id, "6.0.0", true);
+            }
             // Exercise the actual observer settlement after the transition.
             queuedIoTasks.remove(0).run();
             assertSame(replacement, waiters.get(id));
@@ -5705,11 +5791,23 @@ public class AndroidCoreHardeningTest {
             assertEquals(resetStarted ? BundleStatus.ERROR : BundleStatus.PENDING, updater.getBundleInfo(id).getStatus());
             assertEquals(!resetStarted, new File(new File(new File(docs, "versions"), id), "index.html").isFile());
             assertFalse(staging.exists());
-            verify(updater, times(resetStarted ? 1 : 0)).notifyListeners(
+            if (resetStarted) {
+                assertEquals(
+                    timeout ? CapgoUpdater.DownloadTerminalDecision.TIMED_OUT : CapgoUpdater.DownloadTerminalDecision.REPORTING_FAILURE,
+                    decision.get()
+                );
+                assertFalse(
+                    decision.compareAndSet(
+                        CapgoUpdater.DownloadTerminalDecision.IN_PROGRESS,
+                        CapgoUpdater.DownloadTerminalDecision.TIMED_OUT
+                    )
+                );
+            }
+            verify(updater, times(resetStarted && !timeout ? 1 : 0)).notifyListeners(
                 org.mockito.ArgumentMatchers.eq("downloadFailed"),
                 org.mockito.ArgumentMatchers.argThat((event) -> "6.0.0".equals(event.get("version")))
             );
-            verify(updater, times(resetStarted ? 1 : 0)).sendStats("download_fail", "6.0.0");
+            verify(updater, times(resetStarted && !timeout ? 1 : 0)).sendStats("download_fail", "6.0.0");
         } finally {
             updater.shutdown(false);
             DataManager.getInstance().clearManifest(appContext, id);
@@ -6949,6 +7047,7 @@ public class AndroidCoreHardeningTest {
                         any(),
                         any(),
                         anyBoolean(),
+                        org.mockito.ArgumentMatchers.anyLong(),
                         any()
                     )
                 )
@@ -6999,6 +7098,13 @@ public class AndroidCoreHardeningTest {
             // Case 2: Normal FAILED observer emits downloadFailed -> caller gets ReportedDownloadFailureException
             String idReported = "rep0000002";
             updater.saveBundleInfo(idReported, new BundleInfo(idReported, "9.1.0", BundleStatus.DOWNLOADING, new Date(), ""));
+            updater.CAP_SERVER_PATH = com.getcapacitor.plugin.WebView.CAP_SERVER_PATH;
+            org.mockito.Mockito.doAnswer((call) -> {
+                updater.prepareResetStateForTransition();
+                return call.callRealMethod();
+            })
+                .when(updater)
+                .saveManifestStagingDest(idReported, "dest2");
             MutableLiveData<List<WorkInfo>> live2 = new MutableLiveData<>();
             when(mockWm.getWorkInfosForUniqueWorkLiveData("bundle_" + idReported + "_9.1.0")).thenReturn(live2);
             dwmStatic
@@ -7027,10 +7133,13 @@ public class AndroidCoreHardeningTest {
                         any(),
                         any(),
                         anyBoolean(),
+                        org.mockito.ArgumentMatchers.anyLong(),
                         any()
                     )
                 )
                 .thenAnswer((inv) -> {
+                    assertEquals(1L, updater.prefs.getLong(CapgoUpdater.RESET_GENERATION, 0));
+                    assertEquals(0L, (long) inv.<Long>getArgument(23));
                     org.robolectric.shadows.ShadowLooper.runUiThreadTasksIncludingDelayedTasks();
                     WorkInfo failed = mock(WorkInfo.class);
                     when(failed.getState()).thenReturn(WorkInfo.State.FAILED);

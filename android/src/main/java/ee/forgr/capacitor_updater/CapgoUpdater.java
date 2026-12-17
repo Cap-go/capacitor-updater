@@ -135,6 +135,7 @@ public class CapgoUpdater {
         IN_PROGRESS,
         PUBLISHING,
         FINALIZED,
+        REPORTING_FAILURE,
         TIMED_OUT
     }
 
@@ -168,6 +169,14 @@ public class CapgoUpdater {
 
         boolean isFinalized() {
             return published || (terminalDecision != null && terminalDecision.get() == DownloadTerminalDecision.FINALIZED);
+        }
+
+        // The manual waiter claims TIMED_OUT on this same gate. Neither side waits for callbacks.
+        boolean claimFailureReport() {
+            return (
+                terminalDecision == null ||
+                terminalDecision.compareAndSet(DownloadTerminalDecision.IN_PROGRESS, DownloadTerminalDecision.REPORTING_FAILURE)
+            );
         }
 
         boolean tryBeginPublishing() {
@@ -2725,9 +2734,11 @@ public class CapgoUpdater {
                             sendStats("insufficient_disk_space", failedVersion);
                         }
                         ret.put("error", error != null ? error : "download_fail");
-                        sendStats("download_fail", failedVersion);
-                        notifyListeners("downloadFailed", ret);
-                        failureReported.set(true);
+                        if (finalization.claimFailureReport()) {
+                            sendStats("download_fail", failedVersion);
+                            notifyListeners("downloadFailed", ret);
+                            failureReported.set(true);
+                        }
 
                         // Complete the future with error status
                         if (observerWaiter != null && downloadFutures.remove(id, observerWaiter)) {
@@ -2903,7 +2914,7 @@ public class CapgoUpdater {
                                         markDownloadErrorUnlessDeleted(id, version, !finalization.isFinalized());
                                         // Cleanup download tracking
                                         DownloadWorkerManager.cancelBundleDownload(context, id, version);
-                                        if (finalization.supersededByReset) {
+                                        if (finalization.supersededByReset && finalization.claimFailureReport()) {
                                             Map<String, Object> event = new HashMap<>();
                                             event.put("version", version);
                                             event.put("error", "Manifest superseded by reset");
@@ -3156,6 +3167,7 @@ public class CapgoUpdater {
                 this.customId,
                 this.defaultChannel,
                 previewDownload,
+                owner.manifestGeneration,
                 () -> {
                     DataManager.getInstance().discardStagedManifest(id, manifest);
                     owner.failDownload.accept(
@@ -3221,8 +3233,18 @@ public class CapgoUpdater {
     }
 
     static final String RESET_GENERATION = "capgo_manifest_reset_generation";
+    static final String RESET_STAGING_PROCESS = "capgo_reset_staging_process";
+    static final String PROCESS_ID = java.util.UUID.randomUUID().toString();
+    String recoveryProcess;
     long recoveryGeneration;
     java.util.UUID recoveryRequestId;
+
+    // A process exit can strand the staging generation before the second marker write.
+    // Reject that process's work only. New requests after restart use a fresh process ID.
+    private boolean interruptedResetOwnsRequest() {
+        String staging = prefs.getString(RESET_STAGING_PROCESS, null);
+        return staging != null && !PROCESS_ID.equals(staging) && staging.equals(recoveryProcess);
+    }
 
     private void cleanupRecoveredManifest(String id) {
         // A cold worker has no local UUID map. Its own WorkInfo is still RUNNING.
@@ -3315,6 +3337,7 @@ public class CapgoUpdater {
         try {
             if (
                 recoveryGeneration != prefs.getLong(RESET_GENERATION, 0) ||
+                interruptedResetOwnsRequest() ||
                 stopped.getAsBoolean() ||
                 !matchesRecoveryRow(id, dest, version) ||
                 hasPendingDownloadFinalizationForBundleId(id)
@@ -3881,6 +3904,7 @@ public class CapgoUpdater {
                 // A restart during reload must never see the new path with the old generation.
                 deleteLock.lock();
                 try {
+                    prefsEditor.putString(RESET_STAGING_PROCESS, PROCESS_ID);
                     commitResetMarker(prefsEditor);
                 } finally {
                     deleteLock.unlock();
@@ -4384,6 +4408,10 @@ public class CapgoUpdater {
                 this.markDownloadErrorUnlessDeleted(id, version, deadlineNanos, false);
                 throw new IOException("Timed out waiting for download after " + DOWNLOAD_FUTURE_TIMEOUT_MINUTES + " minutes", e);
             }
+            if (terminalDecision.get() == DownloadTerminalDecision.REPORTING_FAILURE) {
+                downloadFutures.remove(id, downloadFuture);
+                throw new ReportedDownloadFailureException("Download failed");
+            }
             return this.resolveFinalizedBundleWithinDeadline(id, downloadFuture, deadlineNanos, terminalDecision, e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -4396,6 +4424,10 @@ public class CapgoUpdater {
                 logger.error(manifest != null ? "Interrupted waiting for manifest download" : "Interrupted waiting for download");
                 this.markDownloadErrorUnlessDeleted(id, version, null, true);
                 throw new IOException("Interrupted waiting for download: " + e.getMessage(), e);
+            }
+            if (terminalDecision.get() == DownloadTerminalDecision.REPORTING_FAILURE) {
+                downloadFutures.remove(id, downloadFuture);
+                throw new ReportedDownloadFailureException("Download failed");
             }
             return this.resolveFinalizedBundleOnInterrupt(id, downloadFuture, terminalDecision, e);
         } catch (Exception e) {
@@ -5024,6 +5056,9 @@ public class CapgoUpdater {
                 return;
             }
             prefsEditor.putString(this.CAP_SERVER_PATH, currentBundlePath);
+            if (prefs != null && PROCESS_ID.equals(prefs.getString(RESET_STAGING_PROCESS, null))) {
+                prefsEditor.remove(RESET_STAGING_PROCESS);
+            }
             prefsEditor.putString(FALLBACK_VERSION, fallbackBundleId);
             if (state.nextBundleId == null || state.nextBundleId.isEmpty()) {
                 prefsEditor.remove(NEXT_VERSION);
@@ -5187,7 +5222,11 @@ public class CapgoUpdater {
         deleteLock.lock();
         try {
             // Also revoke requests queued during reload and confirm persistence for the caller.
-            if (prefs != null) markerSaved = commitResetMarker(prefs.edit());
+            if (prefs != null) {
+                SharedPreferences.Editor reset = prefs.edit();
+                reset.remove(RESET_STAGING_PROCESS);
+                markerSaved = commitResetMarker(reset);
+            }
             if (root != null) {
                 for (var entry : downloadFinalizations.entrySet()) {
                     if (!root.equals(entry.getKey().getParentFile())) continue;
