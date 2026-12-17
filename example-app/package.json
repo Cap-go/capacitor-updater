@@ -10,7 +10,8 @@
   "scripts": {
     "start": "vite",
     "build": "vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "postinstall": "node scripts/detach-plugin-manifest.mjs"
   },
   "dependencies": {
     "@capacitor/app": "^8.0.0",
