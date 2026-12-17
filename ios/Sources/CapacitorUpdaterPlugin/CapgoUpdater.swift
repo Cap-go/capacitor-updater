@@ -3688,6 +3688,14 @@ import UIKit
         nextBundleLock.unlock()
     }
 
+    /// Startup floor fallback: an internal reset to builtin that keeps a distinct queued update pending,
+    /// because activating that update runs its own floor check.
+    func resetRejectedStartupBundle() {
+        self.clearNextBundleIfCurrent()
+        self.setCurrentBundle(bundle: "")
+        self.setFallbackBundle(fallback: Optional<BundleInfo>.none)
+    }
+
     func prepareResetStateForTransition() {
         self.setCurrentBundle(bundle: "")
         self.setFallbackBundle(fallback: Optional<BundleInfo>.none)
@@ -3980,7 +3988,7 @@ import UIKit
         self.hasStoredBundleInfo(id: id) && self.bundleExists(id: id)
     }
 
-    private func bundleExists(id: String) -> Bool {
+    func bundleExists(id: String) -> Bool {
         let destPersist: URL
         do {
             destPersist = try self.getBundleDirectory(id: id)
