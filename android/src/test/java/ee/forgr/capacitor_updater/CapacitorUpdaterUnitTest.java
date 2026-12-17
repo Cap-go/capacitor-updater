@@ -4769,7 +4769,42 @@ public class CapacitorUpdaterUnitTest {
             assertNotNull(payload);
             final JSObject bundleJson = payload.getJSObject("bundle");
             assertNotNull(bundleJson);
-            assertEquals(acknowledged.getId(), bundleJson.getString("id"));
+            assertEquals(newerSelection.getId(), bundleJson.getString("id"));
+            assertNotEquals(acknowledged.getId(), bundleJson.getString("id"));
+        }
+    }
+
+    @Test
+    public void testSupersededSendReadyToJsWithoutReplacementWaitReportsCurrentBundle() throws Exception {
+        try (MockedStatic<Looper> looperMock = mockStatic(Looper.class)) {
+            looperMock.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+            looperMock.when(Looper::myLooper).thenReturn(null);
+
+            final ImmediateThreadCapacitorUpdaterPlugin plugin = new ImmediateThreadCapacitorUpdaterPlugin();
+            final CapgoUpdater updater = spy(persistentQueuedInstallUpdater());
+            assertTrue(updater.set("bundleA001"));
+            final BundleInfo bundleA = updater.getCurrentBundle();
+            final BundleInfo bundleC = new BundleInfo("bundleC003", "3.0.0", BundleStatus.PENDING, new Date(), "c");
+
+            plugin.implementation = updater;
+            plugin.setLoggerForTesting(mock(Logger.class));
+            setPrivateField(plugin, "autoSplashscreen", false);
+
+            invokePrivateVoidMethod(plugin, "armPendingNotifyAppReadyWait");
+            final PluginCall readyA = mock(PluginCall.class);
+            when(readyA.getData()).thenReturn(new JSObject());
+            plugin.notifyAppReady(readyA);
+
+            when(updater.getBundleInfo("bundleC003")).thenReturn(bundleC);
+            doReturn(bundleC).when(updater).getCurrentBundle();
+            invokeSendReadyToJs(plugin, null, "Direct update superseded before replacement armed ready");
+
+            final JSObject payload = plugin.getNotifiedEventPayload("appReady");
+            assertNotNull(payload);
+            final JSObject bundleJson = payload.getJSObject("bundle");
+            assertNotNull(bundleJson);
+            assertEquals(bundleC.getId(), bundleJson.getString("id"));
+            assertNotEquals(bundleA.getId(), bundleJson.getString("id"));
         }
     }
 
@@ -4936,18 +4971,63 @@ public class CapacitorUpdaterUnitTest {
                 String.class,
                 long.class,
                 long.class,
-                Runnable.class
+                Runnable.class,
+                java.util.concurrent.atomic.AtomicBoolean.class
             );
             finish.setAccessible(true);
             final java.util.concurrent.atomic.AtomicBoolean finalized = new java.util.concurrent.atomic.AtomicBoolean();
             final Runnable markFinalized = () -> finalized.set(true);
-            assertFalse((Boolean) finish.invoke(plugin, "versions/fallback-id", selections.get(), sessionGeneration.get(), markFinalized));
+            assertFalse(
+                (Boolean) finish.invoke(plugin, "versions/fallback-id", selections.get(), sessionGeneration.get(), markFinalized, finalized)
+            );
             assertFalse(finalized.get());
             assertTrue(plugin.hasActivePreviewSession());
 
             setPrivateField(plugin, "pendingNavigationLivePage", readyPage.newInstance("versions/fallback-id", 2, true));
-            assertTrue((Boolean) finish.invoke(plugin, "versions/fallback-id", selections.get(), sessionGeneration.get(), markFinalized));
+            assertTrue(
+                (Boolean) finish.invoke(plugin, "versions/fallback-id", selections.get(), sessionGeneration.get(), markFinalized, finalized)
+            );
             assertTrue(finalized.get());
+        }
+    }
+
+    @Test
+    public void testFinishPreviewExitTokenFastPathRequiresThisExitFinalized() throws Exception {
+        try (MockedStatic<Looper> looperMock = mockStatic(Looper.class)) {
+            looperMock.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+
+            final ReloadBypassCapacitorUpdaterPlugin plugin = new ReloadBypassCapacitorUpdaterPlugin();
+            plugin.setLoggerForTesting(mock(Logger.class));
+
+            final java.util.concurrent.atomic.AtomicLong selections = (java.util.concurrent.atomic.AtomicLong) getPrivateField(
+                plugin,
+                "previewSelections"
+            );
+            final java.util.concurrent.atomic.AtomicLong sessionGeneration = (java.util.concurrent.atomic.AtomicLong) getPrivateField(
+                plugin,
+                "previewSessionGeneration"
+            );
+            setPrivateField(plugin, "lastFinalizedPreviewSelectionToken", selections.get());
+            setPrivateField(plugin, "lastFinalizedPreviewSessionGeneration", sessionGeneration.get());
+
+            final java.lang.reflect.Method finish = CapacitorUpdaterPlugin.class.getDeclaredMethod(
+                "finishPreviewExit",
+                String.class,
+                long.class,
+                long.class,
+                Runnable.class,
+                java.util.concurrent.atomic.AtomicBoolean.class
+            );
+            finish.setAccessible(true);
+            final java.util.concurrent.atomic.AtomicBoolean firstExitFinalized = new java.util.concurrent.atomic.AtomicBoolean(true);
+            final java.util.concurrent.atomic.AtomicBoolean secondExitFinalized = new java.util.concurrent.atomic.AtomicBoolean(false);
+            final Runnable noop = () -> {};
+            assertTrue(
+                (Boolean) finish.invoke(plugin, "versions/fallback-a", selections.get(), sessionGeneration.get(), noop, firstExitFinalized)
+            );
+            assertFalse(
+                (Boolean) finish.invoke(plugin, "versions/fallback-b", selections.get(), sessionGeneration.get(), noop, secondExitFinalized)
+            );
         }
     }
 

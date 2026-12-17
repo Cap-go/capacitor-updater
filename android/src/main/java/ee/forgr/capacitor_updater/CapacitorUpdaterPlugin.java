@@ -1910,7 +1910,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
         final String stagedPath,
         final long previewSelectionsAtStart,
         final long previewSessionGenerationAtStart,
-        final Runnable finish
+        final Runnable finish,
+        final java.util.concurrent.atomic.AtomicBoolean exitFinalized
     ) {
         synchronized (this.previewSelectionLock) {
             if (
@@ -1924,8 +1925,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 this.lastFinalizedPreviewSelectionToken == previewSelectionsAtStart &&
                 this.lastFinalizedPreviewSessionGeneration == previewSessionGenerationAtStart
             ) {
-                // The session ended when this exit's finalize callback already ran (for example on stage commit).
-                return true;
+                // Only this exit's own finalize counts: another exit in the same session shares the token pair.
+                return exitFinalized != null && exitFinalized.get();
             }
             this.adoptNewerLoadOfTheSameBundle(stagedPath, previewSelectionsAtStart);
             if (this.lastReloadWasSuperseded()) {
@@ -2057,10 +2058,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     current == null &&
                     readyState.acknowledgedBundleSnapshot != null &&
                     readyState.acknowledgedPhaseSnapshot >= 0 &&
-                    (readyState.waitPhase < 0 || readyState.waitPhase == readyState.acknowledgedPhaseSnapshot) &&
-                    (readyState.lastTimedOutReadyPhase < 0 ||
-                        readyState.acknowledgedPhaseSnapshot >= readyState.lastTimedOutReadyPhase ||
-                        readyState.waitPhase == readyState.acknowledgedPhaseSnapshot)
+                    readyState.waitPhase == readyState.acknowledgedPhaseSnapshot &&
+                    (readyState.lastTimedOutReadyPhase < 0 || readyState.acknowledgedPhaseSnapshot >= readyState.lastTimedOutReadyPhase)
                 ) {
                     readyBundle = readyState.acknowledgedBundleSnapshot;
                 } else if (readyState.pageReplaced || current == null) {
@@ -6661,7 +6660,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
                         stagedPath,
                         previewSelectionsAtStart,
                         previewSessionGenerationAtStart,
-                        runFinalizeOnce
+                        runFinalizeOnce,
+                        exitFinalized
                     );
                     if (adopted) {
                         this.clearPendingUntrackedRollback(stagedSequence);
@@ -6845,7 +6845,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     stagedPath,
                     previewSelectionsAtStart,
                     previewSessionGenerationAtStart,
-                    runFinalizeOnce
+                    runFinalizeOnce,
+                    exitFinalized
                 );
                 if (adopted) {
                     this.clearPendingUntrackedRollback(stagedSequence);
