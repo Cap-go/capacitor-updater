@@ -520,6 +520,19 @@ extension CapacitorUpdaterPlugin {
 
         self.showPreviewTransitionLoader(reason: "set-preview")
         DispatchQueue.global(qos: .userInitiated).async {
+            let candidate = self.implementation.getBundleInfo(id: id)
+            if candidate.isErrorStatus() {
+                self.hidePreviewTransitionLoader(reason: "set-preview-invalid")
+                call.reject("Preview \(id) cannot be applied")
+                return
+            }
+            do {
+                try self.implementation.requireVersionNotBelowBuiltin(candidate.getVersionName())
+            } catch {
+                self.hidePreviewTransitionLoader(reason: "set-preview-below-native")
+                call.reject(error.localizedDescription, "VERSION_BELOW_NATIVE", error)
+                return
+            }
             guard self.preparePreviewFallbackIfNeeded() else {
                 self.hidePreviewTransitionLoader(reason: "set-preview-fallback-failed")
                 call.reject("Could not save current bundle as preview fallback")

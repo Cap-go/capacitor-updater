@@ -349,8 +349,7 @@ final class UpdateLifecycleTests: XCTestCase {
         XCTAssertEqual(updater.setBundleCalls, ["bundle-2"])
         XCTAssertEqual(updater.currentBundleValue.getId(), "bundle-2")
         XCTAssertNil(updater.nextBundleValue)
-        let reported = plugin.payloads["noNeedUpdate"]?["bundle"] as? [String: Any]
-        XCTAssertEqual(reported?["id"] as? String, "bundle-2")
+        XCTAssertNil(plugin.payloads["noNeedUpdate"])
         XCTAssertEqual(plugin.readyMessages.last, "update downloaded and installed in background")
     }
 
@@ -365,8 +364,7 @@ final class UpdateLifecycleTests: XCTestCase {
         XCTAssertEqual(updater.setBundleCalls, ["bundle-2"])
         XCTAssertEqual(updater.currentBundleValue.getId(), "current-id")
         XCTAssertEqual(updater.nextBundleValue?.getId(), "bundle-2")
-        let reported = plugin.payloads["noNeedUpdate"]?["bundle"] as? [String: Any]
-        XCTAssertEqual(reported?["id"] as? String, "current-id")
+        XCTAssertNil(plugin.payloads["noNeedUpdate"])
         XCTAssertEqual(plugin.readyMessages.last, "update downloaded, will install next background")
     }
 

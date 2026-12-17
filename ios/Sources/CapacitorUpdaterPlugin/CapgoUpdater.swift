@@ -855,11 +855,11 @@ import UIKit
             if self.canQueueStats() {
                 self.flushPendingVersionBelowNativeStat()
                 if self.recordVersionFloorRejection(message) {
-                    self.pendingVersionBelowNativeStat = nil
+                    self.clearPendingVersionBelowNativeStat()
                     self.sendStats(action: "version_below_native", versionName: version)
                 }
-            } else {
-                self.pendingVersionBelowNativeStat = version
+            } else if self.shouldLatchPendingVersionBelowNativeStat() {
+                self.setPendingVersionBelowNativeStat(version)
             }
             throw NSError(
                 domain: "CapgoUpdater",
@@ -870,13 +870,46 @@ import UIKit
         _ = self.recordVersionFloorRejection(nil)
     }
 
+    private func shouldLatchPendingVersionBelowNativeStat() -> Bool {
+        #if CAPGO_UPDATER_PREVIEW
+        return !previewSession
+        #else
+        return true
+        #endif
+    }
+
+    private func setPendingVersionBelowNativeStat(_ version: String) {
+        versionFloorRejectionLock.lock()
+        pendingVersionBelowNativeStat = version
+        versionFloorRejectionLock.unlock()
+    }
+
+    private func clearPendingVersionBelowNativeStat() {
+        versionFloorRejectionLock.lock()
+        pendingVersionBelowNativeStat = nil
+        versionFloorRejectionLock.unlock()
+    }
+
+    private func takePendingVersionBelowNativeStat() -> String? {
+        versionFloorRejectionLock.lock()
+        defer { versionFloorRejectionLock.unlock() }
+        let version = pendingVersionBelowNativeStat
+        pendingVersionBelowNativeStat = nil
+        return version
+    }
+
     /// Sends a latched `version_below_native` stat once stats can be queued (for example after plugin load).
     func flushPendingVersionBelowNativeStat() {
-        guard let version = pendingVersionBelowNativeStat, self.canQueueStats() else {
+        guard self.canQueueStats(), self.shouldLatchPendingVersionBelowNativeStat() else {
             return
         }
-        pendingVersionBelowNativeStat = nil
-        self.sendStats(action: "version_below_native", versionName: version)
+        guard let version = takePendingVersionBelowNativeStat() else {
+            return
+        }
+        let message = "Bundle version \(version) is below native version \(self.versionBuild) (builtinMinimum)"
+        if self.recordVersionFloorRejection(message) {
+            self.sendStats(action: "version_below_native", versionName: version)
+        }
     }
 
     /// Whether `sendStats` would queue an event right now (not stopped, not previewing, stats URL set).

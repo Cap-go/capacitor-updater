@@ -1390,18 +1390,26 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return eventName != "noNeedUpdate"
     }
 
+    static func shouldRetainUpdaterEventWhenForwarding(_ eventName: String, retainUntilConsumed: Bool) -> Bool {
+        if !retainUntilConsumed || !shouldForwardToUpdaterEvent(eventName) {
+            return retainUntilConsumed
+        }
+        return eventName != "noNeedUpdate"
+    }
+
     /// CAPPlugin's listener storage is not thread-safe (ionic-team/capacitor#8157), so every
     /// event this plugin emits goes through the main thread. Calls already on main stay synchronous.
     private func notifyListenersOnMain(_ eventName: String, data: [String: Any]?, retainUntilConsumed: Bool = false) {
         let forwardToUpdaterEvent = CapacitorUpdaterPlugin.shouldForwardToUpdaterEvent(eventName)
         let retainNamedEvent = CapacitorUpdaterPlugin.shouldRetainNamedEventWhenForwarding(eventName, retainUntilConsumed: retainUntilConsumed)
+        let retainUpdaterEvent = CapacitorUpdaterPlugin.shouldRetainUpdaterEventWhenForwarding(eventName, retainUntilConsumed: retainUntilConsumed)
         let notify = {
             self.notifyListeners(eventName, data: data, retainUntilConsumed: retainNamedEvent)
             if forwardToUpdaterEvent {
                 self.notifyListeners(
                     CapacitorUpdaterPlugin.updaterEvent,
                     data: CapacitorUpdaterPlugin.updaterEventPayload(eventName: eventName, data: data),
-                    retainUntilConsumed: retainUntilConsumed
+                    retainUntilConsumed: retainUpdaterEvent
                 )
             }
         }
@@ -1675,6 +1683,17 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     return $0.targetPath < $1.targetPath
                 }
                 return $0.fileHash < $1.fileHash
+            }
+            let indexPath = try CapgoUpdater.resolveManifestTargetPath(
+                baseDirectory: syntheticRoot,
+                fileName: "index.html"
+            ).standardizedFileURL.path
+            guard seenTargets.contains(indexPath) else {
+                throw NSError(
+                    domain: "ManifestEntryError",
+                    code: 5,
+                    userInfo: [NSLocalizedDescriptionKey: "Manifest must include index.html"]
+                )
             }
             return .manifest(entries: entries, sessionKey: normalizedSessionKey)
         }
@@ -5496,8 +5515,13 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
         let prevNextKey = "CapacitorUpdater.previewPreviousNextBundle"
         let previousNextId = defaults.string(forKey: prevNextKey) ?? ""
-        if previousNextId.isEmpty || !self.implementation.setNextBundle(next: previousNextId) {
+        if previousNextId.isEmpty {
             _ = self.implementation.setNextBundle(next: Optional<String>.none)
+        } else {
+            let previousNext = self.implementation.getBundleInfo(id: previousNextId)
+            if previousNext.isErrorStatus() || !self.implementation.setNextBundle(next: previousNextId) {
+                _ = self.implementation.setNextBundle(next: Optional<String>.none)
+            }
         }
 
         let channelRestored = self.restoreLegacyChannelSnapshotIfNeeded(fallbackToDefaults: true)
