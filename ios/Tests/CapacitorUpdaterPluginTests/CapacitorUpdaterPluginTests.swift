@@ -5941,7 +5941,8 @@ class CapacitorUpdaterTests: XCTestCase {
             "copies-hash-b": manifestBBundle
         ]
 
-        let testPlugin = ConcurrentDownloadCapacitorUpdaterPlugin()
+        let testPlugin = InlineBackgroundCheckPlugin()
+        testPlugin.logger = testLogger
         testPlugin.implementation = updater
         testPlugin.setAutoUpdateModeForTesting(CapacitorUpdaterPlugin.autoUpdateModeBackground)
         testPlugin.setUpdateUrlForTesting("https://example.com/channel")
@@ -5960,24 +5961,17 @@ class CapacitorUpdaterTests: XCTestCase {
         updater.existingBundleValue = manifestABundle
         updater.additionalVersionBundles = [manifestBBundle]
 
-        let slotAttemptLock = NSLock()
+        // Run the whole check before inspecting which copy was queued.
         var backgroundSlotAttempts = 0
         testPlugin.onDownloadSlotAcquireAttemptForTesting = { _ in
-            slotAttemptLock.lock()
             backgroundSlotAttempts += 1
-            slotAttemptLock.unlock()
         }
-        let bgFinished = expectation(description: "background reused manifest B")
-        updater.onSetNextBundle = { bgFinished.fulfill() }
         testPlugin.backgroundDownload()
-        wait(for: [bgFinished], timeout: 5.0)
 
         XCTAssertEqual(updater.manifestDownloadCalls, 2)
+        XCTAssertEqual(updater.setNextBundleCalls, 1)
         XCTAssertEqual(updater.lastSetNextBundleId, "copies-manifest-b")
-        // The snapshot itself picked the matching copy, so the check never needed a download slot.
-        slotAttemptLock.lock()
-        XCTAssertEqual(backgroundSlotAttempts, 0)
-        slotAttemptLock.unlock()
+        XCTAssertEqual(backgroundSlotAttempts, 0, "Reusing the matching copy must not acquire a download slot")
     }
 
     func testBackgroundDownloadRejectsVersionMarkedErrorWhileWaitingOnSharedDownload() throws {
