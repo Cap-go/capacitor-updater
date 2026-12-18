@@ -1443,7 +1443,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         guard let raw = retainedEventArguments?.object(forKey: Self.updaterEvent) else {
             return
         }
-        if let array = raw as? NSMutableArray {
+        if let array = raw as? NSArray {
             let payloads = array as [Any]
             let filtered = CapacitorUpdaterPlugin.retainedUpdaterEventPayloadsRemovingNoNeedUpdate(payloads)
             if filtered.count == payloads.count {
@@ -4180,10 +4180,16 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     func retainedUpdaterEventPayloadTypesForTesting() -> [String] {
-        guard let raw = retainedEventArguments?.object(forKey: Self.updaterEvent) as? [Any] else {
+        guard let raw = retainedEventArguments?.object(forKey: Self.updaterEvent) else {
             return []
         }
-        return raw.compactMap { payload in
+        let payloads: [Any]
+        if let array = raw as? NSArray {
+            payloads = array as [Any]
+        } else {
+            payloads = [raw]
+        }
+        return payloads.compactMap { payload in
             (payload as? [String: Any])?["type"] as? String
         }
     }
