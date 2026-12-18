@@ -2873,7 +2873,47 @@ public class AndroidCoreHardeningTest {
         assertParkedManifestAfterKeep(KeepOutcome.THREW);
     }
 
+    private void enqueueObservedZip(Context context, String id, java.util.function.Consumer<DownloadWorkerManager.ObservedWork> observe) {
+        DownloadWorkerManager.enqueueDownload(
+            context,
+            "https://example.com/update",
+            id,
+            temporary.getRoot().getPath(),
+            "dest",
+            "1.2.3",
+            "",
+            "",
+            "",
+            false,
+            false,
+            "app",
+            "8",
+            true,
+            "store",
+            "",
+            "device",
+            "build",
+            "code",
+            "os",
+            "custom",
+            "channel",
+            false,
+            0,
+            observe,
+            () -> {},
+            (failure) -> {
+                throw new AssertionError(failure);
+            }
+        );
+    }
+
+    @Test
+    public void lateManifestRechecksKeepAfterCancellationLookupFails() throws Exception {
+        assertParkedManifestAfterKeep(KeepOutcome.CROSSED_CANCELLATION);
+    }
+
     private enum KeepOutcome {
+        CROSSED_CANCELLATION,
         DROPPED,
         STALLED,
         SUCCEEDED,
@@ -2894,9 +2934,11 @@ public class AndroidCoreHardeningTest {
         var next = stubKeptOwner(manager, continuation);
         ListenableFuture<WorkInfo> hanging = mock(ListenableFuture.class);
         if (outcome != KeepOutcome.DROPPED) when(manager.getWorkInfoById(any(UUID.class))).thenReturn(hanging);
+        boolean crossing = outcome == KeepOutcome.CROSSED_CANCELLATION;
+        WorkInfo finished = mock(WorkInfo.class);
         if (!stalled && outcome != KeepOutcome.DROPPED) {
-            WorkInfo finished = mock(WorkInfo.class);
-            if (outcome == KeepOutcome.THREW) when(finished.getState()).thenThrow(new IllegalStateException("unreadable state"));
+            if (crossing) when(finished.getState()).thenReturn(WorkInfo.State.RUNNING);
+            else if (outcome == KeepOutcome.THREW) when(finished.getState()).thenThrow(new IllegalStateException("unreadable state"));
             else when(finished.getState()).thenReturn(WorkInfo.State.valueOf(outcome.name()));
             when(hanging.get()).thenReturn(finished);
             org.mockito.Mockito.doAnswer((inv) -> {
@@ -2915,14 +2957,27 @@ public class AndroidCoreHardeningTest {
         when(query.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of());
         try (var work = org.mockito.Mockito.mockStatic(WorkManager.class)) {
             work.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
-            enqueuePublicDownload(context, id, "1.2.3", false);
+            var observed = new AtomicReference<DownloadWorkerManager.ObservedWork>();
+            enqueueObservedZip(context, id, observed::set);
+            UUID original = request.getValue().getId();
+            when(finished.getId()).thenReturn(original);
             JSONArray manifest = new JSONArray().put("successor");
             data.setManifest(id, manifest);
-            enqueuePublicManifest(context, id);
+            if (!crossing) enqueuePublicManifest(context, id);
             verify(continuation).enqueue();
             var listener = org.mockito.ArgumentCaptor.forClass(Runnable.class);
             verify(result).addListener(listener.capture(), any());
-            if (stalled) {
+            if (crossing) {
+                ListenableFuture<List<WorkInfo>> snapshot = mock(ListenableFuture.class);
+                when(manager.getWorkInfosByTag("1.2.3")).thenReturn(snapshot);
+                when(snapshot.get(any(Long.class), any(TimeUnit.class))).thenAnswer((inv) -> {
+                    listener.getValue().run();
+                    when(finished.getState()).thenReturn(WorkInfo.State.SUCCEEDED);
+                    enqueuePublicManifest(context, id);
+                    throw new TimeoutException("unconfirmed cancellation");
+                });
+                assertFalse(DownloadWorkerManager.cancelVersionDownloadAndAwait(context, "1.2.3"));
+            } else if (stalled) {
                 Field field = DownloadWorkerManager.class.getDeclaredField("cancelExecutor");
                 field.setAccessible(true);
                 CountDownLatch blocked = new CountDownLatch(1);
@@ -2948,6 +3003,13 @@ public class AndroidCoreHardeningTest {
             drainCancellationExecutor();
             verify(continuation, times(2)).enqueue();
             var admitted = request.getValue();
+            if (outcome == KeepOutcome.THREW) assertEquals(original, observed.get().pinnedId());
+            else if (crossing || outcome == KeepOutcome.SUCCEEDED || outcome == KeepOutcome.FAILED) {
+                WorkInfo successor = mock(WorkInfo.class);
+                when(successor.getId()).thenReturn(admitted.getId());
+                when(successor.getState()).thenReturn(WorkInfo.State.ENQUEUED);
+                assertSame(finished, observed.get().select(List.of(successor, finished)));
+            } else assertNull(observed.get().pinnedId());
             String digest = admitted.getWorkSpec().input.getString(DataManager.MANIFEST_DIGEST);
             assertEquals(manifest.toString(), data.queuedManifest(id, digest, admitted.getId()).toString());
         } finally {

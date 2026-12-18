@@ -765,16 +765,19 @@ public class DownloadWorkerManager {
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
                 }
-                reservation.selection.complete(new ObservedWork(uniqueWorkName, null));
                 // KEEP success alone cannot tell parked callers which work was admitted.
                 boolean waiting;
                 synchronized (pendingEnqueues) {
                     waiting = !reservation.parked.isEmpty() || reservation.inVersionSnapshot;
                     if (!waiting) settleEnqueue(uniqueWorkName, reservation, true);
                 }
+                if (!waiting) reservation.selection.complete(new ObservedWork(uniqueWorkName, null));
                 if (verifyKeptRequest || waiting) {
-                    confirmKeep(manager, id, request.getId(), true, (active) -> {
-                        if (waiting) settleEnqueue(uniqueWorkName, reservation, active);
+                    confirmKeep(manager, id, request.getId(), true, (owner, active) -> {
+                        if (!waiting) return;
+                        // Pin only a confirmed UUID before a successor can become observable.
+                        reservation.selection.complete(new ObservedWork(uniqueWorkName, owner));
+                        settleEnqueue(uniqueWorkName, reservation, active);
                     });
                 }
             }, Runnable::run);
@@ -801,7 +804,7 @@ public class DownloadWorkerManager {
         String id,
         UUID requestId,
         boolean retry,
-        java.util.function.Consumer<Boolean> settle
+        java.util.function.BiConsumer<UUID, Boolean> settle
     ) {
         // Re-query the exact UUID once off the completion thread. An unknown
         // result is never evidence that KEEP discarded this payload.
@@ -814,7 +817,7 @@ public class DownloadWorkerManager {
                 );
             } else {
                 if (logger != null) logger.warn("Cannot confirm KEEP outcome: " + failure);
-                settle.accept(false);
+                settle.accept(null, false);
             }
         };
         var completed = new java.util.concurrent.atomic.AtomicBoolean();
@@ -834,11 +837,13 @@ public class DownloadWorkerManager {
             );
             lookup.addListener(() -> {
                 if (!completed.compareAndSet(false, true)) return;
+                UUID owner = null;
                 boolean active = false;
                 try {
                     deadline.cancel(false);
                     WorkInfo admitted = lookup.get();
                     // A terminal UUID proves admission, but cannot serve a parked caller.
+                    if (admitted != null) owner = requestId;
                     active = admitted != null && !admitted.getState().isFinished();
                     if (admitted == null) DataManager.getInstance().discardKeepCandidate(id, requestId);
                     else DataManager.getInstance().confirmAdmission(id, requestId);
@@ -852,7 +857,7 @@ public class DownloadWorkerManager {
                     active = false;
                     if (logger != null) logger.warn("Unexpected KEEP confirmation failure: " + failure);
                 }
-                settle.accept(active);
+                settle.accept(owner, active);
             }, Runnable::run);
         } catch (RuntimeException failure) {
             if (completed.compareAndSet(false, true)) unavailable.accept(failure);
@@ -1189,8 +1194,14 @@ public class DownloadWorkerManager {
                     continue;
                 }
                 if (covered) pending.notifyUnsubmittedCancellation();
-                if (pending.parked.isEmpty() || (!covered && Boolean.TRUE.equals(accepted))) {
-                    pending.followAccepted();
+                if (!covered && Boolean.TRUE.equals(accepted)) {
+                    // Only callers present at the cutoff can rely on this earlier observation.
+                    // Late callers re-enter KEEP because the owner may have finished meanwhile.
+                    while (!pending.parked.isEmpty() && cutoff.contains(pending.parked.getFirst())) {
+                        pending.parked.removeFirst().follow(pending);
+                    }
+                }
+                if (pending.parked.isEmpty()) {
                     entries.remove();
                 } else {
                     PendingEnqueue next = pending.promote();
