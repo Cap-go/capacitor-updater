@@ -7013,7 +7013,7 @@ public class CapgoUpdater {
                 writeFileAtomically(file, arr.toString().getBytes(StandardCharsets.UTF_8));
                 return arr;
             } catch (Exception e) {
-                if (force && handoff == null) shutdownStatsWriteFailed = true;
+                if (force && handoff == null && !combined.isEmpty()) shutdownStatsWriteFailed = true;
                 if (logger != null) {
                     logger.error("Failed to persist stats queue");
                     logger.debug("Error: " + e.getMessage());

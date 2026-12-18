@@ -2162,6 +2162,9 @@ public class AndroidCoreHardeningTest {
         var cancel = mock(androidx.work.Operation.class);
         when(manager.cancelAllWorkByTag(anyString())).thenReturn(cancel);
         when(cancel.getResult()).thenReturn(mock(ListenableFuture.class));
+        Logger previous = DownloadWorkerManager.getLogger();
+        Logger log = mock(Logger.class);
+        DownloadWorkerManager.setLogger(log);
         try (var work = org.mockito.Mockito.mockStatic(WorkManager.class)) {
             work.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
             when(snapshot.get(any(Long.class), any(TimeUnit.class))).thenAnswer((inv) -> {
@@ -2180,12 +2183,23 @@ public class AndroidCoreHardeningTest {
             assertTrue(DownloadWorkerManager.cancelVersionDownloadAndAwait(context, version));
             assertThrows(java.util.concurrent.CancellationException.class, () -> waiter.get(3, TimeUnit.SECONDS));
             org.robolectric.shadows.ShadowLooper.runUiThreadTasksIncludingDelayedTasks();
+            if (parked) {
+                drainCancellationExecutor();
+                verify(log, times(0)).warn(org.mockito.ArgumentMatchers.startsWith("Deferred download admission failed"));
+            }
             assertFalse(live.hasObservers());
             assertEquals(BundleStatus.ERROR, updater.getBundleInfo(id).getStatus());
             verify(manager, times(0)).beginUniqueWork(anyString(), any(), any(androidx.work.OneTimeWorkRequest.class));
         } finally {
+            DownloadWorkerManager.setLogger(previous);
             updater.shutdown(false);
         }
+    }
+
+    private void drainCancellationExecutor() throws Exception {
+        Field field = DownloadWorkerManager.class.getDeclaredField("cancelExecutor");
+        field.setAccessible(true);
+        ((java.util.concurrent.ExecutorService) field.get(null)).submit(() -> {}).get(3, TimeUnit.SECONDS);
     }
 
     @Test
@@ -2812,6 +2826,8 @@ public class AndroidCoreHardeningTest {
             if (confirmationFails) {
                 when(byId.get())
                     .thenThrow(new java.util.concurrent.ExecutionException(new IOException("unknown outcome")))
+                    .thenThrow(new java.util.concurrent.ExecutionException(new IOException("still unavailable")))
+                    .thenThrow(new java.util.concurrent.ExecutionException(new IOException("transient failure")))
                     .thenReturn(null);
             } else {
                 when(byId.get()).thenReturn(mock(WorkInfo.class)).thenReturn(null);
@@ -2828,6 +2844,7 @@ public class AndroidCoreHardeningTest {
             data.setManifest(id, first);
             enqueuePublicManifest(context, id);
             var accepted = requests.getValue();
+            if (confirmationFails) drainCancellationExecutor();
             String digest = accepted.getWorkSpec().input.getString(DataManager.MANIFEST_DIGEST);
             assertNotNull(digest);
             assertEquals(first.toString(), data.queuedManifest(id, digest, accepted.getId()).toString());
@@ -2835,8 +2852,9 @@ public class AndroidCoreHardeningTest {
             enqueuePublicManifest(context, id);
             verify(continuation, times(2)).enqueue();
             var discarded = requests.getValue();
-            verify(manager).getWorkInfoById(accepted.getId());
-            verify(manager).getWorkInfoById(discarded.getId());
+            if (confirmationFails) drainCancellationExecutor();
+            verify(manager, times(confirmationFails ? 2 : 1)).getWorkInfoById(accepted.getId());
+            verify(manager, times(confirmationFails ? 2 : 1)).getWorkInfoById(discarded.getId());
             assertFalse(data.hasManifestRequest(id, discarded.getId()));
             assertTrue(data.hasManifestRequest(id, accepted.getId()));
             assertEquals(1, new File(context.getNoBackupFilesDir(), "capgo_manifests/" + id + ".d").list().length);
@@ -4040,6 +4058,25 @@ public class AndroidCoreHardeningTest {
             next.releaseStatsOwnership();
             next.shutdown(false);
             CapgoUpdater.resetStatsFlushForTests();
+        }
+    }
+
+    @Test
+    public void shutdownDoesNotRetryFailedEmptyStatsWrite() throws Exception {
+        CapgoUpdater owner = new CapgoUpdater(new Logger("test"));
+        owner.noBackupDir = temporary.newFolder();
+        File pending = new File(owner.noBackupDir, "capgo_pending_stats.json");
+        File blocked = new File(owner.noBackupDir, "capgo_pending_stats.json.tmp");
+        try {
+            owner.restoreAndClaimStatsOwnership();
+            assertTrue(owner.pendingStatsActionsForTests().isEmpty());
+            // The failed first write removes this directory. A retry would then succeed.
+            assertTrue(blocked.mkdir());
+            owner.shutdown(true);
+            assertFalse("The empty write must still be attempted", blocked.exists());
+            assertFalse("There are no unsaved events to retry", pending.exists());
+        } finally {
+            owner.releaseStatsOwnership();
         }
     }
 

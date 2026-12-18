@@ -366,6 +366,7 @@ public class DownloadWorkerManager {
             defaultChannel,
             previewDownload,
             (failure) -> {
+                if (failure instanceof java.util.concurrent.CancellationException) return;
                 Logger log = logger;
                 if (log != null) log.warn("Deferred download admission failed: " + failure);
                 else android.util.Log.w("CapgoUpdater", "Deferred download admission failed", failure);
@@ -717,7 +718,7 @@ public class DownloadWorkerManager {
                 }
                 reservation.selection.complete(new ObservedWork(uniqueWorkName, null));
                 settleEnqueue(uniqueWorkName, reservation, true);
-                if (verifyKeptRequest) retireDiscardedRequest(manager, id, version, requestId);
+                if (verifyKeptRequest) retireDiscardedRequest(manager, id, version, requestId, true);
             }, Runnable::run);
             submitted = true;
         } catch (InterruptedException interrupted) {
@@ -737,7 +738,13 @@ public class DownloadWorkerManager {
 
     // KEEP also reports success when another request won. Only a confirmed missing UUID
     // permits cleanup. Never wait on WorkManager's own completion thread for another query.
-    private static void retireDiscardedRequest(WorkManager manager, String id, String version, UUID requestId) {
+    private static void retireDiscardedRequest(WorkManager manager, String id, String version, UUID requestId, boolean retry) {
+        // Re-query the exact UUID once off the completion thread. An unknown
+        // result is never evidence that KEEP discarded this payload.
+        java.util.function.Consumer<Exception> unavailable = (failure) -> {
+            if (retry) cancelExecutor.execute(() -> retireDiscardedRequest(manager, id, version, requestId, false));
+            else if (logger != null) logger.warn("Cannot confirm KEEP outcome: " + failure);
+        };
         try {
             var lookup = manager.getWorkInfoById(requestId);
             lookup.addListener(() -> {
@@ -745,13 +752,12 @@ public class DownloadWorkerManager {
                     if (lookup.get() == null) DataManager.getInstance().retireObservedManifest(id, version, requestId);
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
-                } catch (java.util.concurrent.ExecutionException | java.util.concurrent.CancellationException unavailable) {
-                    if (logger != null) logger.warn("Cannot confirm KEEP outcome: " + unavailable);
+                } catch (java.util.concurrent.ExecutionException | java.util.concurrent.CancellationException failure) {
+                    unavailable.accept(failure);
                 }
             }, Runnable::run);
-        } catch (RuntimeException unavailable) {
-            // Submission already succeeded. A failed cleanup query must not roll it back.
-            if (logger != null) logger.warn("Cannot check KEEP outcome: " + unavailable);
+        } catch (RuntimeException failure) {
+            unavailable.accept(failure);
         }
     }
 
