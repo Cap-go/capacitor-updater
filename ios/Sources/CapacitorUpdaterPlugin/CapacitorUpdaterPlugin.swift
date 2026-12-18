@@ -137,14 +137,14 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private let lastVersionCodeDefaultsKey = "CapacitorUpdater.lastVersionCode"
     private let osVersionChangedAction = "os_version_changed"
     private let nativeAppVersionChangedAction = "native_app_version_changed"
-    #if CAPGO_UPDATER_PREVIEW
-    let previewSessionDefaultsKey = "CapacitorUpdater.previewSession"
-    let previewPreviousShakeMenuDefaultsKey = "CapacitorUpdater.previewPreviousShakeMenu"
-    let previewPreviousShakeChannelSelectorDefaultsKey = "CapacitorUpdater.previewPreviousShakeChannelSelector"
     let previewPreviousNextBundleDefaultsKey = "CapacitorUpdater.previewPreviousNextBundle"
     let previewPreviousAppIdDefaultsKey = "CapacitorUpdater.previewPreviousAppId"
     let previewPreviousDefaultChannelDefaultsKey = "CapacitorUpdater.previewPreviousDefaultChannel"
     let previewPreviousDefaultChannelWasSetDefaultsKey = "CapacitorUpdater.previewPreviousDefaultChannelWasSet"
+    #if CAPGO_UPDATER_PREVIEW
+    let previewSessionDefaultsKey = "CapacitorUpdater.previewSession"
+    let previewPreviousShakeMenuDefaultsKey = "CapacitorUpdater.previewPreviousShakeMenu"
+    let previewPreviousShakeChannelSelectorDefaultsKey = "CapacitorUpdater.previewPreviousShakeChannelSelector"
     let previewAppIdDefaultsKey = "CapacitorUpdater.previewAppId"
     let previewPayloadUrlDefaultsKey = "CapacitorUpdater.previewPayloadUrl"
     let previewNameDefaultsKey = "CapacitorUpdater.previewName"
@@ -6176,14 +6176,32 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
     #endif
 
-    func restorePreviewPreviousNextBundle(defaults: UserDefaults = .standard) {
+    func restorePreviewPreviousNextBundle(
+        defaults: UserDefaults = .standard,
+        deferVersionBelowNativeStat: Bool = false
+    ) {
         guard let previousNextBundleId = defaults.string(forKey: self.previewPreviousNextBundleDefaultsKey),
               !previousNextBundleId.isEmpty else {
             _ = self.implementation.setNextBundle(next: Optional<String>.none)
             return
         }
         let queued = self.implementation.getBundleInfo(id: previousNextBundleId)
-        guard !queued.isErrorStatus(), !queued.isDeleted(), !queued.isDeleting(), self.fallbackMeetsVersionFloor(queued) else {
+        guard !queued.isErrorStatus(), !queued.isDeleted(), !queued.isDeleting() else {
+            _ = self.implementation.setNextBundle(next: Optional<String>.none)
+            return
+        }
+        if !queued.isBuiltin() {
+            do {
+                try self.implementation.requireVersionNotBelowBuiltin(
+                    queued.getVersionName(),
+                    deferVersionBelowNativeStat: deferVersionBelowNativeStat
+                )
+            } catch {
+                logger.warn("Pre-preview next bundle is below the native floor: \(previousNextBundleId)")
+                _ = self.implementation.setNextBundle(next: Optional<String>.none)
+                return
+            }
+        } else if !self.fallbackMeetsVersionFloor(queued, deferVersionBelowNativeStat: deferVersionBelowNativeStat) {
             _ = self.implementation.setNextBundle(next: Optional<String>.none)
             return
         }
