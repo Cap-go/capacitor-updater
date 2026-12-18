@@ -948,6 +948,34 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertNil(metadata["tag_name"])
     }
 
+    func testManifestEntriesParsesNSDictionaryBridgeItems() throws {
+        let plugin = TestableCapacitorUpdaterPlugin()
+        let nsManifest: [Any] = [
+            NSDictionary(dictionary: [
+                "file_name": "index.html",
+                "file_hash": "abc123",
+                "download_url": "https://example.com/index.html"
+            ])
+        ]
+        let call = try XCTUnwrap(CAPPluginCall(
+            callbackId: "manifest-nsdictionary",
+            options: ["manifest": nsManifest],
+            success: { _, _ in },
+            error: { _ in
+                XCTFail("manifest bridge test should not error")
+            }
+        ))
+
+        XCTAssertNil(call.getArray("manifest"))
+        let manifestArray = try XCTUnwrap(plugin.manifestOptions(call))
+        XCTAssertEqual(manifestArray.count, 1)
+        let entries = try XCTUnwrap(plugin.manifestEntries(from: manifestArray))
+        XCTAssertEqual(entries.count, 1)
+        XCTAssertEqual(entries[0].file_name, "index.html")
+        XCTAssertEqual(entries[0].file_hash, "abc123")
+        XCTAssertEqual(entries[0].download_url, "https://example.com/index.html")
+    }
+
     func testReportWebViewLoadStatsForwardsTimingMetadata() throws {
         let implementation = HealthStatsCapgoUpdater()
         let reporter = WebViewStatsReporter(implementation: implementation)
