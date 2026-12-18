@@ -4925,12 +4925,21 @@ public class AndroidCoreHardeningTest {
 
     @Test
     public void failedInitialResetWriteRefusesStagingAndRestoresPath() throws Exception {
+        assertInitialResetRunnerWork(false);
+    }
+
+    @Test
+    public void successfulInitialResetWriteReplacesRunnerAfterCommit() throws Exception {
+        assertInitialResetRunnerWork(true);
+    }
+
+    private void assertInitialResetRunnerWork(boolean saved) throws Exception {
         CapgoUpdater owner = new CapgoUpdater(new Logger("test"));
         owner.prefs = mock(SharedPreferences.class);
         SharedPreferences.Editor editor = mock(SharedPreferences.Editor.class);
         when(owner.prefs.edit()).thenReturn(editor);
         when(owner.prefs.getString(anyString(), org.mockito.ArgumentMatchers.eq("public"))).thenReturn("previous");
-        when(editor.commit()).thenReturn(false, true);
+        when(editor.commit()).thenReturn(saved, true);
         owner.appContext = RuntimeEnvironment.getApplication();
         WorkManager manager = mock(WorkManager.class);
         try (
@@ -4939,13 +4948,28 @@ public class AndroidCoreHardeningTest {
         ) {
             assets
                 .when(() -> InternalUtils.readAssetAsString(owner.appContext, InternalUtils.CAPACITOR_CONFIG_ASSET))
-                .thenReturn("{\"plugins\":{\"BackgroundRunner\":{\"label\":\"existing-runner\"}}}");
+                .thenReturn(
+                    "{\"plugins\":{\"BackgroundRunner\":{\"label\":\"existing-runner\",\"autoStart\":true,\"interval\":15,\"src\":\"runner.js\"}}}"
+                );
             work.when(() -> WorkManager.getInstance(owner.appContext)).thenReturn(manager);
-            assertFalse(owner.prepareResetStateForTransition());
-            verify(manager, times(0)).cancelUniqueWork("existing-runner");
-            verify(manager, times(0)).cancelAllWorkByTag("existing-runner");
-            verify(editor).putString(anyString(), org.mockito.ArgumentMatchers.eq("previous"));
-            verify(editor, times(2)).commit();
+            assertEquals(saved, owner.prepareResetStateForTransition());
+            if (saved) {
+                var order = org.mockito.Mockito.inOrder(editor, manager);
+                order.verify(editor).commit();
+                order.verify(manager).cancelUniqueWork("existing-runner");
+                order.verify(manager).cancelAllWorkByTag("existing-runner");
+                order
+                    .verify(manager)
+                    .enqueueUniqueWork(
+                        org.mockito.ArgumentMatchers.eq("existing-runner"),
+                        org.mockito.ArgumentMatchers.eq(androidx.work.ExistingWorkPolicy.REPLACE),
+                        any(androidx.work.OneTimeWorkRequest.class)
+                    );
+            } else {
+                org.mockito.Mockito.verifyNoInteractions(manager);
+                verify(editor).putString(anyString(), org.mockito.ArgumentMatchers.eq("previous"));
+                verify(editor, times(2)).commit();
+            }
         } finally {
             owner.shutdown(false);
         }
