@@ -1136,6 +1136,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         self.leavePreviewSessionForLaunchURLIfNeeded()
         #else
+        let startupPreviewFloorDeferral = false
         if nativeBuildVersionChanged {
             self.invalidateLegacyPreviewCatalogForNativeBuildChange()
         }

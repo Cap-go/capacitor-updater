@@ -103,13 +103,13 @@ public class HttpsOnlyBuiltinMinimumTest {
         assertEquals(BigInteger.ONE, leadingWhitespace[0]);
         assertEquals(BigInteger.valueOf(9), leadingWhitespace[1]);
         assertEquals(BigInteger.valueOf(9), leadingWhitespace[2]);
-        assertEquals(Integer.MIN_VALUE, CapgoUpdater.compareCoreVersionStrings(" 1.9.9", "2.0.0"));
+        assertEquals(-1, CapgoUpdater.compareCoreVersionStrings(" 1.9.9", "2.0.0"));
 
         BigInteger[] prereleaseSuffix = CapgoUpdater.parseCoreVersionComponents("1.2-beta.4");
         assertEquals(BigInteger.ONE, prereleaseSuffix[0]);
         assertEquals(BigInteger.valueOf(2), prereleaseSuffix[1]);
         assertEquals(BigInteger.ZERO, prereleaseSuffix[2]);
-        assertEquals(Integer.MIN_VALUE, CapgoUpdater.compareCoreVersionStrings("1.2-beta.4", "2.0.0"));
+        assertEquals(-1, CapgoUpdater.compareCoreVersionStrings("1.2-beta.4", "2.0.0"));
         assertEquals(0, CapgoUpdater.compareCoreVersionStrings("2.0.0-beta.1", "2.0.0"));
     }
 

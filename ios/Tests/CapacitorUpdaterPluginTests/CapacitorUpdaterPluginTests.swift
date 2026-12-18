@@ -6646,8 +6646,8 @@ private final class CoalescingDownloadCapgoUpdater: FreshDownloadCapgoUpdater {
         throw NSError(domain: "CapacitorUpdaterPluginTests", code: 1)
     }
 
-    override func requireVersionNotBelowBuiltin(_ version: String) throws {
-        try super.requireVersionNotBelowBuiltin(version)
+    override func requireVersionNotBelowBuiltin(_ version: String, deferVersionBelowNativeStat: Bool = false) throws {
+        try super.requireVersionNotBelowBuiltin(version, deferVersionBelowNativeStat: deferVersionBelowNativeStat)
         onVersionValidated?()
     }
 
