@@ -848,9 +848,12 @@ For encrypted bundles, provide the `sessionKey` and `checksum` parameters.
 For multi-file delta updates, provide the `manifest` array.
 
 On Android, a rejection with code `DOWNLOAD_UNCONFIRMED` means the plugin
-could not confirm the transfer status while waiting. The download may
-still finish. Check `list()` for the version before retrying. A completed
-manual download still requires `next()` or `set()` to activate it.
+could not confirm the transfer status while waiting. This includes a timeout
+or interruption while waiting for a non-preview manifest download. Android
+requests cancellation in that case, but if the app exits before cancellation
+is saved, the download may still finish after restart. Check `list()` for
+the version before retrying. A completed manual download still requires
+`next()` or `set()` to activate it.
 
 **Android Background Runner note:** `@capacitor/background-runner` loads its
 configured runner script from native APK assets. Live updates cannot replace

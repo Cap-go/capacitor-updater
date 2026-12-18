@@ -4570,7 +4570,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                         call.resolve(InternalUtils.mapToJSObject(downloaded.toJSONMap()));
                     }
                 } catch (final CapgoUpdater.UnconfirmedDownloadException pending) {
-                    // The exact observer still owns publication and failure telemetry.
+                    // A live observer or cold worker may still finish the transfer.
                     call.reject(pending.getMessage(), "DOWNLOAD_UNCONFIRMED", pending);
                 } catch (final Exception e) {
                     logger.error("Failed to download from: " + url + " " + e.getMessage());

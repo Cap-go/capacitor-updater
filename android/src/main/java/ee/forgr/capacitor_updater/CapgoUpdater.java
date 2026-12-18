@@ -326,7 +326,11 @@ public class CapgoUpdater {
     static final class UnconfirmedDownloadException extends IOException {
 
         UnconfirmedDownloadException() {
-            super("Download status could not be confirmed. The transfer may still finish.");
+            this(null);
+        }
+
+        UnconfirmedDownloadException(Exception cause) {
+            super("Download status could not be confirmed. The transfer may still finish.", cause);
         }
     }
 
@@ -4661,7 +4665,9 @@ public class CapgoUpdater {
         final JSONArray manifest,
         final boolean previewDownload
     ) throws IOException {
-        // Shared atomic gate coordinates waiter timeout with finishDownload publication.
+        // This gate prevents late publication in this process. Cancellation and the ERROR write
+        // are asynchronous, so a cold worker may still recover a non-preview manifest after
+        // timeout or interruption. Do not report a definitive failure to the bridge in that window.
         final CompletableFuture<BundleInfo> downloadFuture = this.newDownloadFuture();
         final AtomicReference<DownloadTerminalDecision> terminalDecision = new AtomicReference<>(DownloadTerminalDecision.IN_PROGRESS);
         downloadFutures.put(id, downloadFuture);
@@ -4691,6 +4697,7 @@ public class CapgoUpdater {
                 }
                 logger.error(manifest != null ? "Timed out waiting for manifest download" : "Timed out waiting for download");
                 this.markDownloadErrorUnlessDeleted(id, version, deadlineNanos, false);
+                if (manifest != null && !previewDownload) throw new UnconfirmedDownloadException(e);
                 throw new IOException("Timed out waiting for download after " + DOWNLOAD_FUTURE_TIMEOUT_MINUTES + " minutes", e);
             }
             if (terminalDecision.get() == DownloadTerminalDecision.MISSING_WORK) {
@@ -4712,6 +4719,7 @@ public class CapgoUpdater {
                 }
                 logger.error(manifest != null ? "Interrupted waiting for manifest download" : "Interrupted waiting for download");
                 this.markDownloadErrorUnlessDeleted(id, version, null, true);
+                if (manifest != null && !previewDownload) throw new UnconfirmedDownloadException(e);
                 throw new IOException("Interrupted waiting for download: " + e.getMessage(), e);
             }
             if (terminalDecision.get() == DownloadTerminalDecision.MISSING_WORK) {
