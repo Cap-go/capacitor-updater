@@ -115,13 +115,7 @@ final class ParallelZip {
                                     int index = next.getAndIncrement();
                                     if (index >= files.size()) return;
                                     ZipEntry entry = entries.get(index);
-                                    if (entry.getMethod() == ZipEntry.DEFLATED) {
-                                        unpackDeflated(archive, offsets[index], entry, files.get(index), buffer, abort);
-                                    } else {
-                                        try (InputStream stream = zip.getInputStream(entry)) {
-                                            unpack(stream, entry, files.get(index), buffer, abort);
-                                        }
-                                    }
+                                    unpackLocalRecord(archive, offsets[index], entry, files.get(index), buffer, abort);
                                     if (!abort.getAsBoolean()) progress.accept(files.size());
                                 }
                             } catch (IOException error) {
@@ -196,9 +190,9 @@ final class ParallelZip {
         }
     }
 
-    // ZipFile can ignore trailing compressed bytes. Read one local record on the
-    // worker's own cursor so ZipInputStream also checks actual DEFLATE consumption.
-    private static void unpackDeflated(
+    // Read from the physical record validated above. ZipFile can redirect STORED
+    // reads through stale directory offsets and ignore trailing DEFLATE bytes.
+    private static void unpackLocalRecord(
         FileInputStream archive,
         long offset,
         ZipEntry entry,

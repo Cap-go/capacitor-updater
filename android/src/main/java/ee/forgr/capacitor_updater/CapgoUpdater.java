@@ -1317,7 +1317,8 @@ public class CapgoUpdater {
             // matching destination still owns its files, but must not recreate the row.
             if (hasStoredBundleInfo(id)) {
                 BundleInfo row = getBundleInfo(id);
-                if (!version.equals(row.getVersionName()) || row.isDeleting()) return;
+                if (!version.equals(row.getVersionName())) return;
+                // DELETING owns the row transition, but this attempt still owns its staging and charge.
                 if (row.getStatus() == BundleStatus.DOWNLOADING) {
                     // CANCELLED is terminal even before the cancelling caller releases its claim.
                     if (!matchesDownloadingRow(id, dest, version)) return;

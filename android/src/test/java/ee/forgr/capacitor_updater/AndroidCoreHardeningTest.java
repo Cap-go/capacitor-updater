@@ -3147,6 +3147,7 @@ public class AndroidCoreHardeningTest {
     private enum MissingRead {
         DELETED,
         ABSENT_RESET,
+        DELETING_REFUSED,
         REFUSED,
         ZIP_RESET,
         ZIP_CANCELLED,
@@ -3174,6 +3175,11 @@ public class AndroidCoreHardeningTest {
     @Test
     public void liveOnlyShutdownRetiresRunningManifest() throws Exception {
         assertMissingObserver(true, false, true, true, MissingRead.RUNNING);
+    }
+
+    @Test
+    public void shutdownRefusalRetiresStagingAndRefundsWhileDeleting() throws Exception {
+        assertMissingObserver(true, false, true, true, MissingRead.DELETING_REFUSED);
     }
 
     @Test
@@ -3357,7 +3363,8 @@ public class AndroidCoreHardeningTest {
             when(success.getState()).thenReturn(WorkInfo.State.SUCCEEDED);
             when(success.getProgress()).thenReturn(Data.EMPTY);
             File partial = null;
-            boolean refusal = read == MissingRead.REFUSED;
+            boolean deleting = read == MissingRead.DELETING_REFUSED;
+            boolean refusal = deleting || read == MissingRead.REFUSED;
             boolean failed = refusal || read == MissingRead.FAILED;
             if (zip || read == MissingRead.ABSENT_RESET || (liveOnly && failed)) {
                 assertEquals(CapgoUpdater.RETRY_CHARGED, updater.chargeIncompleteDownloadRetry("1.2.3", true));
@@ -3478,6 +3485,7 @@ public class AndroidCoreHardeningTest {
                 org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idleFor(1000, TimeUnit.MILLISECONDS);
             }
             verify(manager, times(read == MissingRead.RETRY ? 2 : 1)).getWorkInfoByIdLiveData(original);
+            File deletingFolder = null;
             boolean keep = read != MissingRead.FINISHED && !absent;
             if (keep) {
                 assertEquals(!fallback, exact.hasObservers());
@@ -3495,6 +3503,12 @@ public class AndroidCoreHardeningTest {
                 if (zip || read == MissingRead.CANCELLED || read == MissingRead.RESET) when(success.getState()).thenReturn(
                     WorkInfo.State.CANCELLED
                 );
+
+                if (deleting) {
+                    deletingFolder = new File(updater.documentsDir, updater.prefs.getString(id + CapgoUpdater.MANIFEST_DEST_SUFFIX, null));
+                    assertTrue(deletingFolder.isDirectory());
+                    assertTrue(updater.saveBundleInfo(id, updater.getBundleInfo(id).setStatus(BundleStatus.DELETING)));
+                }
                 if (fallback) live.setValue(List.of(success));
                 else exact.setValue(success);
             }
@@ -3513,7 +3527,8 @@ public class AndroidCoreHardeningTest {
                         assertEquals(refusal ? 0 : 1, updater.incompleteDownloadRetryCount("1.2.3"));
                         assertEquals(refusal, updater.hasIncompleteDownloadRetryReservation("1.2.3"));
                     }
-                    assertEquals(BundleStatus.ERROR, updater.getBundleInfo(id).getStatus());
+                    assertEquals(deleting ? BundleStatus.DELETING : BundleStatus.ERROR, updater.getBundleInfo(id).getStatus());
+                    if (deleting) assertFalse(deletingFolder.exists());
                     assertFalse(new File(updater.documentsDir, "versions/" + id + "/index.html").exists());
                     assertFalse(updater.prefs.contains(id + CapgoUpdater.MANIFEST_DEST_SUFFIX));
                     verify(updater, times(0)).notifyListeners(org.mockito.ArgumentMatchers.eq("downloadFailed"), any());

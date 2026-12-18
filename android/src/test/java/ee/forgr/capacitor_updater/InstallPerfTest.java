@@ -47,6 +47,43 @@ public class InstallPerfTest {
     }
 
     @Test
+    public void storedEntriesUsePhysicalRecordsWhenDirectoryOffsetsAreSwapped() throws Exception {
+        perfTestRoot = Files.createTempDirectory("capgo-stored-offset").toFile();
+        File zip = new File(perfTestRoot, "stored.zip");
+        // These two distinct strings have the same size and CRC32.
+        try (var out = new ZipOutputStream(new FileOutputStream(zip))) {
+            for (int i = 0; i < 32; i++) {
+                byte[] content = (i == 0 ? "plumless" : "buckeroo").getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+                CRC32 crc = new CRC32();
+                crc.update(content);
+                var entry = new ZipEntry("f" + i);
+                entry.setMethod(ZipEntry.STORED);
+                entry.setSize(content.length);
+                entry.setCrc(crc.getValue());
+                out.putNextEntry(entry);
+                out.write(content);
+                out.closeEntry();
+            }
+        }
+        byte[] bytes = Files.readAllBytes(zip.toPath());
+        var records = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        int first = records.getInt(bytes.length - 6);
+        int second = first + 46 + records.getShort(first + 28) + records.getShort(first + 30) + records.getShort(first + 32);
+        assertEquals(0x02014b50, records.getInt(second));
+        assertEquals(records.getInt(first + 16), records.getInt(second + 16));
+        int original = records.getInt(first + 42);
+        records.putInt(first + 42, records.getInt(second + 42));
+        records.putInt(second + 42, original);
+        Files.write(zip.toPath(), bytes);
+        var updater = new CapgoUpdater(mock(Logger.class));
+        updater.documentsDir = perfTestRoot;
+        File target = new File(perfTestRoot, "output").getCanonicalFile();
+        assertTrue(ParallelZip.extract(updater, zip, target, 4096, 256, 32, () -> false, (ignored) -> {}));
+        assertEquals("plumless", Files.readString(new File(target, "f0").toPath()));
+        assertEquals("buckeroo", Files.readString(new File(target, "f1").toPath()));
+    }
+
+    @Test
     public void storedLocalNameMismatchUsesOrderedReader() throws Exception {
         perfTestRoot = Files.createTempDirectory("capgo-local-name").toFile();
         File zip = new File(perfTestRoot, "stored.zip");
