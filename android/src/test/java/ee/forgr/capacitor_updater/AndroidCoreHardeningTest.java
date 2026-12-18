@@ -2202,6 +2202,7 @@ public class AndroidCoreHardeningTest {
             org.robolectric.shadows.ShadowLooper.runUiThreadTasksIncludingDelayedTasks();
             if (parked) {
                 drainCancellationExecutor();
+                verify(log, times(failureResult == null ? 1 : 0)).debug("Download cancelled before observer selection");
                 verify(log, times(0)).warn(org.mockito.ArgumentMatchers.startsWith("Download admission failed"));
             }
             assertFalse(live.hasObservers());

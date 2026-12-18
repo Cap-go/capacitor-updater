@@ -415,8 +415,12 @@ public class DownloadWorkerManager {
             defaultChannel,
             previewDownload,
             (failure) -> {
-                if (failure instanceof CancelledBeforeObservation) return;
                 Logger log = logger;
+                if (failure instanceof CancelledBeforeObservation) {
+                    if (log != null) log.debug(failure.getMessage());
+                    else android.util.Log.d("CapgoUpdater", failure.getMessage());
+                    return;
+                }
                 if (log != null) log.warn("Download admission failed: " + failure);
                 else android.util.Log.w("CapgoUpdater", "Download admission failed", failure);
             }
