@@ -43,6 +43,8 @@ const VERIFY_RESERVE_MS = 120_000;
 const MIN_CODEX_BUDGET_MS = 90_000;
 const MIN_CHERRY_PICK_BUDGET_MS = 60_000;
 const PR_HISTORY_TIMEOUT_MS = 30_000;
+// Allow one advisory read plus the next candidate's resolution and ordinary PR reads.
+const ADVISORY_HISTORY_BUDGET_MS = MIN_CHERRY_PICK_BUDGET_MS + 3 * PR_HISTORY_TIMEOUT_MS;
 const DEFAULT_MAX_BUDGET_DEFERS = 3;
 const DEFAULT_CMD_TIMEOUT_MS = 120_000;
 const MIN_STEP_TIMEOUT_MS = 15_000;
@@ -1273,9 +1275,21 @@ function isResolutionBranch(branch) {
   return /-[a-f0-9]{8}-conflict$/.test(branch);
 }
 
-function verifyChecklist(repoRoot, head, target, title, body) {
+// Check before selecting a draft so a maintainer edit cannot repeatedly stall the
+// queue. Publish independently fetches and verifies again before opening a PR.
+function checkOrphanDraft({ repoRoot, branchName, skipRemoteFetch, ghToken, secretsToRedact, repoSlug, targetBranch, sha, baseV8Sha }) {
+  const options = { cwd: repoRoot, ghToken, secretsToRedact, timeout: PR_HISTORY_TIMEOUT_MS };
+  const remote = observeRemoteBranchHead({ ...options, repoRoot, branchName, skipRemoteFetch });
+  if (!remote.ok) throw new Error(remote.error);
+  if (!remote.headSha) return;
+  if (!skipRemoteFetch) runGitRemote(['fetch', 'origin', 'refs/heads/' + branchName], options);
+  const { title, checklist } = resolutionChecklist(repoSlug, targetBranch, sha);
+  verifyChecklist(repoRoot, remote.headSha, baseV8Sha, title, checklist, skipRemoteFetch ? 'refs/remotes/origin/' + branchName : 'FETCH_HEAD');
+}
+
+function verifyChecklist(repoRoot, head, target, title, body, fetchedRef = 'FETCH_HEAD') {
   const git = (...args) => runGit(args, { cwd: repoRoot }).trim();
-  if (git('rev-parse', 'FETCH_HEAD') !== head) throw new Error('Resolution branch changed during fetch');
+  if (git('rev-parse', fetchedRef) !== head) throw new Error('Resolution branch changed during fetch');
   const parent = git('show', '-s', '--format=%P', head);
   if (!VALID_SHA_RE.test(parent) || git('show', '-s', '--format=%s', head) !== title ||
       !/^[AM]\tBACKPORT_CONFLICT\.md$/.test(git('diff', '--no-renames', '--name-status', parent, head)) ||
@@ -3297,7 +3311,7 @@ export function runBackportV9ToV8(options = {}) {
       } else if (['rejected', 'skipped'].includes(prior.status) &&
           !['release-or-ci-chore', 'empty-commit', 'protected-paths-only'].includes(prior.reason) &&
           (options.conflictDrafts ?? v9Cfg.conflictDrafts)) {
-        if (totalBudgetMs - (now() - startTime) < MIN_CHERRY_PICK_BUDGET_MS + PR_HISTORY_TIMEOUT_MS) continue;
+        if (totalBudgetMs - (now() - startTime) < ADVISORY_HISTORY_BUDGET_MS) continue;
         // Only advisory for terminal entries. Each scheduled scan revisits the full range.
         try {
           if (lookupPrState(`backport/v9-to-${targetBranch}-${sha.slice(0, 8)}-conflict`).status === 'merged') {
@@ -3717,10 +3731,21 @@ export function runBackportV9ToV8(options = {}) {
       if (!prepareOnly || expectedRemoteHeadSha) {
         throw new Error(`Cannot replace an existing branch or create a draft outside prepare mode: ${attempt1Reason}`);
       }
-      preparedPr = { sha, baseV8Sha, branchName: branchName + '-conflict', method: 'conflict', conflicts: initialConflicts,
-        explicitDispatch: Boolean(resolvedExplicitSha) };
       const restored = restoreStartingHead(repoRoot, startingHeadState);
       if (!restored.ok) recordRecoveryFailure(restored.error);
+      const draftBranch = branchName + '-conflict';
+      if (restored.ok && !resolvedExplicitSha) {
+        try {
+          checkOrphanDraft({ repoRoot, branchName: draftBranch, skipRemoteFetch, ghToken, secretsToRedact,
+            repoSlug, targetBranch, sha, baseV8Sha });
+        } catch (error) {
+          console.warn(`Inspect ${draftBranch} before retrying: ${redactSecrets(error.message, secretsToRedact)}`);
+          deferred.push({ sha, reason: 'unverified-resolution-branch' });
+          continue;
+        }
+      }
+      preparedPr = { sha, baseV8Sha, branchName: draftBranch, method: 'conflict', conflicts: initialConflicts,
+        explicitDispatch: Boolean(resolvedExplicitSha) };
       break;
     }
 
@@ -4622,6 +4647,18 @@ function stageChecklist(repoRoot, checklist, git = runGit) {
   }
 }
 
+function resolutionChecklist(repoSlug, targetBranch, sha) {
+  const title = `${conflictPrefix}${sha.slice(0, 8)} onto ${targetBranch}`;
+  const checklist = [
+    '## What', `Resolve the [source commit](https://github.com/${repoSlug}/commit/${sha}) on ${targetBranch}.`,
+    '## Why', 'Automatic application or verification failed. Inspect the prepare job log.',
+    '## How', `Update this branch from ${targetBranch}. Run \`git rm BACKPORT_CONFLICT.md\` and commit the removal, then \`git cherry-pick --no-commit ${sha}\`. Resolve conflicts, preserve LTS pins and APIs, assign a fresh v8 package version and matching native versions before verification and merge. Rebase onto the latest target and recheck the version against tags and all open backports immediately before merge. Then add the full source SHA as a standalone \`Backported-from\` trailer to the final merge commit after applying the fix.`,
+    '## Testing', 'Run bun run fmt and bun run verify before requesting review.',
+    '## Not Tested', 'This automated draft contains only this checklist. No source changes have been applied.',
+  ].join('\n\n');
+  return { title, checklist };
+}
+
 function publishResolutionDraft(context, ref) {
   const { artifact, targetBranch, v9Cfg, repoRoot, repoSlug, ghToken, ghEnv, secretsToRedact, skipPush, protectedPaths } = context;
   const { expectedBranch, expectedRemoteHeadSha } = ref;
@@ -4634,14 +4671,7 @@ function publishResolutionDraft(context, ref) {
   const paths = (Array.isArray(pr.conflicts) ? pr.conflicts : [])
     .filter((file) => typeof file === 'string' && /^[a-zA-Z0-9_./-]{1,250}$/.test(file))
     .slice(0, 40);
-  const title = `${conflictPrefix}${pr.sha.slice(0, 8)} onto ${targetBranch}`;
-  const checklist = [
-    '## What', `Resolve the [source commit](https://github.com/${repoSlug}/commit/${pr.sha}) on ${targetBranch}.`,
-    '## Why', 'Automatic application or verification failed. Inspect the prepare job log.',
-    '## How', `Update this branch from ${targetBranch}. Run \`git rm BACKPORT_CONFLICT.md\` and commit the removal, then \`git cherry-pick --no-commit ${pr.sha}\`. Resolve conflicts, preserve LTS pins and APIs, assign a fresh v8 package version and matching native versions before verification and merge. Rebase onto the latest target and recheck the version against tags and all open backports immediately before merge. Then add the full source SHA as a standalone \`Backported-from\` trailer to the final merge commit after applying the fix.`,
-    '## Testing', 'Run bun run fmt and bun run verify before requesting review.',
-    '## Not Tested', 'This automated draft contains only this checklist. No source changes have been applied.',
-  ].join('\n\n');
+  const { title, checklist } = resolutionChecklist(repoSlug, targetBranch, pr.sha);
   // Only PR prose depends on the current conflicts. The committed marker stays reproducible across target advances.
   const body = paths.length ? checklist + '\n\nConflicting files: ' + paths.join(', ') : checklist;
   const remote = observeRemoteBranchHead({ repoRoot, branchName: expectedBranch, ghToken, secretsToRedact });
@@ -8119,7 +8149,7 @@ function selfTest({ fast = false } = {}) {
     assert.ok(rejectedState.ok, rejectedState.error);
     const advisoryCalls = [];
     const tightBudget = runBackportV9ToV8({ ...draftOptions, repoRoot: draftClone, outputDir: path.join(dirB, 'tight-history'),
-      now: () => 1, totalBudgetMs: MIN_CHERRY_PICK_BUDGET_MS + PR_HISTORY_TIMEOUT_MS - 1,
+      now: () => 1, totalBudgetMs: 100_000,
       lookupPrState: (branch) => {
         advisoryCalls.push(branch);
         return { status: 'none' };
@@ -8182,6 +8212,10 @@ function selfTest({ fast = false } = {}) {
     runGit(['push', 'origin', draft.pr.branchName], { cwd: draftClone });
     runGit(['checkout', 'main'], { cwd: draftClone });
     assert.throws(() => publishPreparedBackport(retryPublish), /modified resolution branch/);
+    const orphanScan = runBackportV9ToV8({ ...draftOptions, repoRoot: draftClone,
+      stateBranch: 'backport/empty-fixture-state', outputDir: path.join(dirB, 'modified-orphan') });
+    assert.deepEqual(orphanScan.deferred, [{ sha: fixShaB, reason: 'unverified-resolution-branch' }]);
+    assert.equal(orphanScan.createdPrs[0].sha, next.createdPrs[0].sha);
 
     runGit(['checkout', 'v8'], { cwd: draftClone });
     runGit(['cherry-pick', '-Xtheirs', '--no-commit', fixShaB], { cwd: draftClone });
