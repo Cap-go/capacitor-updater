@@ -115,6 +115,7 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         XCTAssertThrowsError(try startupRecovery.requireVersionNotBelowBuiltin("1.9.9"))
         XCTAssertEqual(startupRecovery.sentStatsActions, [])
         startupRecovery.statsUrl = "https://example.com/stats"
+        startupRecovery.versionBelowNativeStatDeferralEnabled = false
         startupRecovery.flushPendingVersionBelowNativeStat()
         XCTAssertEqual(startupRecovery.sentStatsActions, ["version_below_native"])
     }

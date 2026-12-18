@@ -571,6 +571,17 @@ extension CapacitorUpdaterPlugin {
         }
 
         self.showPreviewTransitionLoader(reason: "set-preview-menu")
+        let candidate = self.implementation.getBundleInfo(id: id)
+        if candidate.isErrorStatus() {
+            self.hidePreviewTransitionLoader(reason: "set-preview-menu-invalid")
+            return false
+        }
+        do {
+            try self.implementation.requireVersionNotBelowBuiltin(candidate.getVersionName())
+        } catch {
+            self.hidePreviewTransitionLoader(reason: "set-preview-menu-below-native")
+            return false
+        }
         guard self.preparePreviewFallbackIfNeeded() else {
             self.hidePreviewTransitionLoader(reason: "set-preview-menu-fallback-failed")
             return false

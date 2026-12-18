@@ -2338,7 +2338,9 @@ class CapacitorUpdaterTests: XCTestCase {
         }
 
         let plugin = TestableCapacitorUpdaterPlugin()
+        plugin.logger = Logger(withTag: "TestLogger", options: Logger.Options(level: .silent))
         let updater = ResetTrackingCapgoUpdater()
+        updater.setLogger(Logger(withTag: "TestLogger", options: Logger.Options(level: .silent)))
         updater.currentBundleValue = BundleInfo(
             id: "builtin",
             version: "builtin",

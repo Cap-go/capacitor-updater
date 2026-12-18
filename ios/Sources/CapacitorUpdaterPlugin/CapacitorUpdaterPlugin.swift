@@ -1386,10 +1386,13 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     /// Capacitor retains payloads per event name. For noisy forwarded events, retain only on `updaterEvent`.
     /// Lifecycle events (`appReady`, `set`, …) still retain on the named channel for late subscribers.
     static func shouldRetainNamedEventWhenForwarding(_ eventName: String, retainUntilConsumed: Bool) -> Bool {
+        if eventName == "noNeedUpdate" {
+            return retainUntilConsumed
+        }
         if !retainUntilConsumed || !shouldForwardToUpdaterEvent(eventName) {
             return retainUntilConsumed
         }
-        return eventName != "noNeedUpdate"
+        return true
     }
 
     static func shouldRetainUpdaterEventWhenForwarding(_ eventName: String, retainUntilConsumed: Bool) -> Bool {
@@ -2236,7 +2239,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 do {
                     try self.implementation.requireVersionNotBelowBuiltin(next.getVersionName())
                 } catch {
-                    _ = self.implementation.clearNextBundleIfMatches(bundleId: next.getId())
+                    if self.implementation.clearNextBundleIfMatches(bundleId: next.getId()) {
+                        self.queuedBundleGeneration &+= 1
+                    }
                     self.nextBundleLock.unlock()
                     call.reject(error.localizedDescription, "VERSION_BELOW_NATIVE", error)
                     return
@@ -5525,7 +5530,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             _ = self.implementation.setNextBundle(next: Optional<String>.none)
         } else {
             let previousNext = self.implementation.getBundleInfo(id: previousNextId)
-            if previousNext.isErrorStatus() || !self.implementation.setNextBundle(next: previousNextId) {
+            if previousNext.isErrorStatus()
+                || !self.fallbackMeetsVersionFloor(previousNext)
+                || !self.implementation.setNextBundle(next: previousNextId) {
                 _ = self.implementation.setNextBundle(next: Optional<String>.none)
             }
         }
