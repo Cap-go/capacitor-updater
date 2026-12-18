@@ -3134,11 +3134,15 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     private func reportAppLaunchStart() {
-        guard !self.implementation.statsUrl.isEmpty, !launchStartReported else {
+        guard !launchStartReported else {
             return
         }
 
         self.implementation.flushPendingVersionBelowNativeStat()
+
+        guard !self.implementation.statsUrl.isEmpty else {
+            return
+        }
 
         launchStartReported = true
         let current = self.implementation.getCurrentBundle()
@@ -4484,10 +4488,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         let message = responseMessage ?? (backendError.isEmpty ? "server did not provide a message" : backendError)
         let latestVersionName = res.version.isEmpty ? current.getVersionName() : res.version
         let retainBlockedUpdateCheckResult = responseKind == "blocked" && periodCheckDelay == 0
-        var clearBeforeBlockedResult: [String] = []
-        if retainBlockedUpdateCheckResult {
-            clearBeforeBlockedResult = ["noNeedUpdate", "updateCheckResult"]
-        }
+        let clearBeforeResult = ["noNeedUpdate", "updateCheckResult"]
         self.notifyListenersOnMain("updateCheckResult", data: [
             "kind": responseKind,
             "error": backendError,
@@ -4496,7 +4497,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             "version": latestVersionName,
             "bundle": current.toJSON()
         ], retainUntilConsumed: retainBlockedUpdateCheckResult,
-        clearRetainedEvents: clearBeforeBlockedResult,
+        clearRetainedEvents: clearBeforeResult,
         admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration)
 
         if responseKind == "up_to_date" {
@@ -5311,7 +5312,17 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                 plannedDirectUpdate: plannedDirectUpdate,
                                 admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                             )
-                        } else if directUpdateResult == .alreadyActive || directUpdateResult == .superseded {
+                        } else if directUpdateResult == .superseded {
+                            self.endBackGroundTaskWithNotif(
+                                msg: "Direct update superseded by a concurrent activation",
+                                latestVersionName: latestVersionName,
+                                current: self.implementation.getCurrentBundle(),
+                                error: false,
+                                plannedDirectUpdate: plannedDirectUpdate,
+                                notifyNoNeedUpdate: false,
+                                admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
+                            )
+                        } else if directUpdateResult == .alreadyActive {
                             self.endBackGroundTaskWithNotif(
                                 msg: "No need to update",
                                 latestVersionName: latestVersionName,

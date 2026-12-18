@@ -1358,7 +1358,7 @@ public class CapgoUpdater {
         final StringBuilder compact = new StringBuilder(value.length());
         for (int index = 0; index < value.length(); index++) {
             final char character = value.charAt(index);
-            if (!Character.isWhitespace(character)) {
+            if (!Character.isWhitespace(character) && !Character.isSpaceChar(character)) {
                 compact.append(character);
             }
         }

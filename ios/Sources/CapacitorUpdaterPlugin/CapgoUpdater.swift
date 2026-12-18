@@ -854,11 +854,8 @@ import UIKit
             logger?.error(message)
             if self.canQueueStats() {
                 self.flushPendingVersionBelowNativeStat()
-                if self.shouldReportVersionBelowNativeStat(message: message) {
-                    if self.sendStats(action: "version_below_native", versionName: version) {
-                        self.markVersionFloorRejectionReported(message: message)
-                        self.removePendingVersionBelowNativeStat(version)
-                    }
+                if self.sendVersionBelowNativeStatIfNeeded(version: version, message: message) {
+                    self.removePendingVersionBelowNativeStat(version)
                 }
             } else if deferVersionBelowNativeStat {
                 self.appendPendingVersionBelowNativeStat(version)
@@ -915,14 +912,33 @@ import UIKit
         }
         for version in versions {
             let message = "Bundle version \(version) is below native version \(self.versionBuild) (builtinMinimum)"
-            if self.shouldReportVersionBelowNativeStat(message: message) {
-                if self.sendStats(action: "version_below_native", versionName: version) {
-                    self.markVersionFloorRejectionReported(message: message)
-                } else {
-                    self.appendPendingVersionBelowNativeStat(version)
-                }
+            if !self.sendVersionBelowNativeStatIfNeeded(version: version, message: message) {
+                self.appendPendingVersionBelowNativeStat(version)
             }
         }
+    }
+
+    @discardableResult
+    private func sendVersionBelowNativeStatIfNeeded(version: String, message: String) -> Bool {
+        var previousMarker: String?
+        var shouldSend = false
+        versionFloorRejectionLock.lock()
+        if lastVersionFloorRejection != message {
+            shouldSend = true
+            previousMarker = lastVersionFloorRejection
+            lastVersionFloorRejection = message
+        }
+        versionFloorRejectionLock.unlock()
+        guard shouldSend else {
+            return true
+        }
+        if self.sendStats(action: "version_below_native", versionName: version) {
+            return true
+        }
+        versionFloorRejectionLock.lock()
+        lastVersionFloorRejection = previousMarker
+        versionFloorRejectionLock.unlock()
+        return false
     }
 
     /// Whether `sendStats` would queue an event right now (not stopped, not previewing, stats URL set).
@@ -932,18 +948,6 @@ import UIKit
         #else
         return !statsStopped && !statsUrl.isEmpty
         #endif
-    }
-
-    private func shouldReportVersionBelowNativeStat(message: String) -> Bool {
-        versionFloorRejectionLock.lock()
-        defer { versionFloorRejectionLock.unlock() }
-        return lastVersionFloorRejection != message
-    }
-
-    private func markVersionFloorRejectionReported(message: String) {
-        versionFloorRejectionLock.lock()
-        lastVersionFloorRejection = message
-        versionFloorRejectionLock.unlock()
     }
 
     private func clearVersionFloorRejectionMarker() {

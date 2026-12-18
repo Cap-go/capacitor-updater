@@ -3348,7 +3348,7 @@ class CapacitorUpdaterTests: XCTestCase {
             retainUntilConsumed: true,
             clearRetainedEvents: ["noNeedUpdate"]
         )
-        XCTAssertEqual(testPlugin.retainedUpdaterEventPayloadTypesForTesting(), ["appReady"])
+        XCTAssertEqual(testPlugin.retainedUpdaterEventPayloadTypesForTesting(), ["appReady", "updateAvailable"])
     }
 
     func testBackgroundDownloadTakeoverAfterTimeoutClearsRetainedNoNeedUpdate() {
