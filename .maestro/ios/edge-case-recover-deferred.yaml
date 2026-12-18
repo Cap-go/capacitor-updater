@@ -15,8 +15,9 @@ appId: app.capgo.updater
 - runFlow: ../helpers/cold-launch-app.yaml
 # Give the cold launch a chance to reach the server before XCTest queries the app.
 - runScript:
-    file: edge-case-wait-download.js
+    file: edge-case-wait-recovery.js
     env:
+      RECOVERY_WAIT: waitForCleanBundle
       HOST_SERVER_URL: '${HOST_SERVER_URL}'
       SCENARIO_ID: '${SCENARIO_ID}'
 - runFlow:
@@ -28,6 +29,13 @@ appId: app.capgo.updater
 - launchApp:
     arguments:
       isE2E: true
+# Let the relaunched app check in before XCTest reads its hierarchy.
+- runScript:
+    file: edge-case-wait-recovery.js
+    env:
+      RECOVERY_WAIT: waitForAppliedBundle
+      HOST_SERVER_URL: '${HOST_SERVER_URL}'
+      SCENARIO_ID: '${SCENARIO_ID}'
 - runFlow:
     file: edge-case-wait-summary.yaml
     env:

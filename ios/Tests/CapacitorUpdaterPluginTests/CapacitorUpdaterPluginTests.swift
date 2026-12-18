@@ -51,6 +51,7 @@ private final class RealSendReadyCapacitorUpdaterPlugin: CapacitorUpdaterPlugin 
     private let eventLock = NSLock()
     private var _notifiedEventNames: [String] = []
     private var _notifiedEventPayloads: [String: [String: Any]] = [:]
+    var onAppReady: (() -> Void)?
     private var _appReadyNotifiedAt: Date?
     private var _appReadyNotifiedOnMainThread: Bool?
     private var _appReadyRetainUntilConsumed: Bool?
@@ -97,6 +98,9 @@ private final class RealSendReadyCapacitorUpdaterPlugin: CapacitorUpdaterPlugin 
             _notifiedEventPayloads[eventName] = data
         }
         eventLock.unlock()
+        if eventName == "appReady" {
+            onAppReady?()
+        }
     }
 
     override func endBackGroundTask() {
@@ -4550,21 +4554,14 @@ class CapacitorUpdaterTests: XCTestCase {
         )
 
         let expectation = expectation(description: "appReady after armed wait timeout")
+        testPlugin.onAppReady = { expectation.fulfill() }
         let start = Date()
         testPlugin.sendReadyToJs(current: bundle, msg: "update installed")
-
-        DispatchQueue.global().async {
-            for _ in 0..<120 {
-                if testPlugin.notifiedEventNames.contains("appReady") {
-                    expectation.fulfill()
-                    return
-                }
-                Thread.sleep(forTimeInterval: 0.025)
-            }
-        }
-
         wait(for: [expectation], timeout: 3.0)
-        XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(start), 0.15)
+        guard let notifiedAt = testPlugin.appReadyNotifiedAt else {
+            return XCTFail("Missing appReady notification")
+        }
+        XCTAssertGreaterThanOrEqual(notifiedAt.timeIntervalSince(start), 0.15)
         XCTAssertFalse(testPlugin.isPendingNotifyAppReadyForTesting)
     }
 
@@ -4673,6 +4670,24 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertNotEqual(observedQoS, QOS_CLASS_BACKGROUND)
     }
 
+    private func startBackgroundCheck(
+        _ updater: CoalescingDownloadCapgoUpdater,
+        plugin: ConcurrentDownloadCapacitorUpdaterPlugin,
+        waitingFor downloadEntered: OnceSignal
+    ) {
+        // Hold the background caller just before its version snapshot. This keeps slow
+        // update checks outside the five-second window for the two transfers to join.
+        let backgroundReady = expectation(description: "background version validated")
+        let firstValidation = OnceSignal()
+        updater.onVersionValidated = {
+            guard firstValidation.signal() else { return }
+            backgroundReady.fulfill()
+            XCTAssertEqual(downloadEntered.wait(timeout: .now() + 5.0), .success)
+        }
+        plugin.backgroundDownload()
+        wait(for: [backgroundReady], timeout: 5.0)
+    }
+
     func testConcurrentJsDownloadAndBackgroundDownloadCoalesceWithoutDeletingActiveBundle() throws {
         let testLogger = Logger(withTag: "TestLogger", options: Logger.Options(level: .silent))
         CryptoCipher.setLogger(testLogger)
@@ -4751,10 +4766,8 @@ class CapacitorUpdaterTests: XCTestCase {
             }
         ))
 
+        startBackgroundCheck(updater, plugin: concurrentPlugin, waitingFor: downloadEntered)
         concurrentPlugin.download(call)
-        XCTAssertEqual(downloadEntered.wait(timeout: .now() + 5.0), .success)
-
-        concurrentPlugin.backgroundDownload()
         XCTAssertEqual(waiterJoined.wait(timeout: .now() + 5.0), .success)
         allowDownloadFinish.signal()
 
@@ -4995,7 +5008,7 @@ class CapacitorUpdaterTests: XCTestCase {
                 checksum: ""
             )
             manifestEntered.signal()
-            _ = allowManifestFinish.wait(timeout: .now() + 5.0)
+            XCTAssertEqual(allowManifestFinish.wait(timeout: .now() + 5.0), .success)
             updater.existingBundleValue = manifestBundle
         }
         let backgroundFinished = expectation(description: "background zip download finished")
@@ -5023,6 +5036,7 @@ class CapacitorUpdaterTests: XCTestCase {
             )
         ]
 
+        startBackgroundCheck(updater, plugin: testPlugin, waitingFor: manifestEntered)
         DispatchQueue.global(qos: .userInitiated).async {
             defer { manifestDone.fulfill() }
             do {
@@ -5041,7 +5055,6 @@ class CapacitorUpdaterTests: XCTestCase {
 
         XCTAssertEqual(manifestEntered.wait(timeout: .now() + 5.0), .success)
 
-        testPlugin.backgroundDownload()
         XCTAssertEqual(waiterJoined.wait(timeout: .now() + 5.0), .success)
         XCTAssertEqual(updater.downloadCalls, 0)
 
@@ -5355,7 +5368,6 @@ class CapacitorUpdaterTests: XCTestCase {
         // 1. Whitespace-differing version strings serialize instead of sharing a mismatched version.
         do {
             let downloadEntered = OnceSignal()
-            let waiterJoined = OnceSignal()
             let allowFinish = OnceSignal()
 
             let updater = CoalescingDownloadCapgoUpdater()
@@ -5366,49 +5378,58 @@ class CapacitorUpdaterTests: XCTestCase {
             ]
             updater.onDownloadStart = {
                 if downloadEntered.signal() {
-                    _ = allowFinish.wait(timeout: .now() + 5.0)
+                    XCTAssertEqual(allowFinish.wait(timeout: .now() + 5.0), .success)
                 }
             }
 
             let testPlugin = ConcurrentDownloadCapacitorUpdaterPlugin()
+            testPlugin.logger = testLogger
             testPlugin.implementation = updater
-            testPlugin.onCoalesceWaiterJoinedForTesting = { _ in waiterJoined.signal() }
+            let joined = XCTestExpectation(description: "trimmed version joined the padded transfer")
+            testPlugin.onCoalesceWaiterJoinedForTesting = { version in
+                XCTAssertEqual(version, "8.0.0")
+                XCTAssertEqual(updater.zipTransferEvents, ["start 0"])
+                joined.fulfill()
+                allowFinish.signal()
+            }
 
-            let firstDone = expectation(description: "padded version finished")
-            let secondDone = expectation(description: "trimmed version finished")
-            var firstVersion: String?
-            var secondVersion: String?
-
+            let firstDone = XCTestExpectation(description: "padded version finished")
             DispatchQueue.global(qos: .userInitiated).async {
                 defer { firstDone.fulfill() }
-                firstVersion = try? testPlugin.downloadBundleForTesting(
+                let first = try? testPlugin.downloadBundleForTesting(
                     urlString: "https://example.com/update-8.0.0.zip",
                     version: " 8.0.0 ",
                     sessionKey: "",
                     checksum: "abc123",
                     manifestEntries: nil
-                ).getVersionName()
+                )
+                XCTAssertEqual(first?.getVersionName(), " 8.0.0 ")
             }
-            XCTAssertEqual(downloadEntered.wait(timeout: .now() + 5.0), .success)
+            guard downloadEntered.wait(timeout: .now() + 5.0) == .success else {
+                allowFinish.signal()
+                XCTFail("The padded version did not start downloading")
+                wait(for: [firstDone], timeout: 5.0)
+                return
+            }
 
-            DispatchQueue.global(qos: .userInitiated).async {
+            // A dedicated thread can join even when the global pool is occupied by the owner.
+            let secondDone = XCTestExpectation(description: "trimmed version finished")
+            Thread.detachNewThread {
                 defer { secondDone.fulfill() }
-                secondVersion = try? testPlugin.downloadBundleForTesting(
+                let second = try? testPlugin.downloadBundleForTesting(
                     urlString: "https://example.com/update-8.0.0.zip",
                     version: "8.0.0",
                     sessionKey: "",
                     checksum: "abc123",
                     manifestEntries: nil
-                ).getVersionName()
+                )
+                XCTAssertEqual(second?.getVersionName(), "8.0.0")
             }
-            XCTAssertEqual(waiterJoined.wait(timeout: .now() + 5.0), .success)
-            XCTAssertEqual(updater.downloadCalls, 1)
-
-            allowFinish.signal()
-            wait(for: [firstDone, secondDone], timeout: 5.0)
-
-            XCTAssertEqual(firstVersion, " 8.0.0 ")
-            XCTAssertEqual(secondVersion, "8.0.0")
+            defer { allowFinish.signal() }
+            guard XCTWaiter.wait(for: [joined, firstDone, secondDone], timeout: 5.0) == .completed else {
+                return XCTFail("Expected both exact-version downloads to complete after joining")
+            }
+            XCTAssertEqual(updater.zipTransferEvents, ["start 0", "finish 0", "start 1", "finish 1"])
             XCTAssertEqual(updater.downloadCalls, 2)
         }
 
@@ -5679,36 +5700,33 @@ class CapacitorUpdaterTests: XCTestCase {
         updater.downloadedBundleValue = jsBundle
         updater.onDownloadStart = {
             downloadEntered.signal()
-            _ = allowFinish.wait(timeout: .now() + 5.0)
+            XCTAssertEqual(allowFinish.wait(timeout: .now() + 5.0), .success, "JS must remain in flight until rejection")
         }
 
-        let testPlugin = ConcurrentDownloadCapacitorUpdaterPlugin()
+        // Check the retained error inline while the JS download is paused on its worker.
+        let testPlugin = InlineBackgroundCheckPlugin()
+        testPlugin.logger = testLogger
         testPlugin.implementation = updater
         testPlugin.setAutoUpdateModeForTesting(CapacitorUpdaterPlugin.autoUpdateModeBackground)
         testPlugin.setUpdateUrlForTesting("https://example.com/channel")
 
-        let bgRejected = expectation(description: "backgroundDownload rejected retained ERROR bundle")
-        testPlugin.onSendReadyToJs = { msg in
-            if msg == "Latest version is in error state. Aborting update." {
-                bgRejected.fulfill()
-            }
-        }
-
         let jsDone = expectation(description: "JS download succeeded")
         DispatchQueue.global(qos: .userInitiated).async {
             defer { jsDone.fulfill() }
-            _ = try? testPlugin.downloadBundleForTesting(
+            let downloaded = try? testPlugin.downloadBundleForTesting(
                 urlString: "https://example.com/update-9.1.0.zip",
                 version: "9.1.0",
                 sessionKey: "",
                 checksum: "abc123",
                 manifestEntries: nil
             )
+            XCTAssertEqual(downloaded?.getId(), "js-9.1.0")
         }
         XCTAssertEqual(downloadEntered.wait(timeout: .now() + 5.0), .success)
 
         testPlugin.backgroundDownload()
-        wait(for: [bgRejected], timeout: 5.0)
+        XCTAssertEqual(testPlugin.readyMessages, ["Latest version is in error state. Aborting update."])
+        XCTAssertEqual(updater.downloadCalls, 1)
         XCTAssertEqual(updater.setNextBundleCalls, 0)
 
         allowFinish.signal()
@@ -6067,7 +6085,8 @@ class CapacitorUpdaterTests: XCTestCase {
             "copies-hash-b": manifestBBundle
         ]
 
-        let testPlugin = ConcurrentDownloadCapacitorUpdaterPlugin()
+        let testPlugin = InlineBackgroundCheckPlugin()
+        testPlugin.logger = testLogger
         testPlugin.implementation = updater
         testPlugin.setAutoUpdateModeForTesting(CapacitorUpdaterPlugin.autoUpdateModeBackground)
         testPlugin.setUpdateUrlForTesting("https://example.com/channel")
@@ -6086,31 +6105,23 @@ class CapacitorUpdaterTests: XCTestCase {
         updater.existingBundleValue = manifestABundle
         updater.additionalVersionBundles = [manifestBBundle]
 
-        let slotAttemptLock = NSLock()
+        // Run the whole check before inspecting which copy was queued.
         var backgroundSlotAttempts = 0
         testPlugin.onDownloadSlotAcquireAttemptForTesting = { _ in
-            slotAttemptLock.lock()
             backgroundSlotAttempts += 1
-            slotAttemptLock.unlock()
         }
-        let bgFinished = expectation(description: "background reused manifest B")
-        updater.onSetNextBundle = { bgFinished.fulfill() }
         testPlugin.backgroundDownload()
-        wait(for: [bgFinished], timeout: 5.0)
 
         XCTAssertEqual(updater.manifestDownloadCalls, 2)
+        XCTAssertEqual(updater.setNextBundleCalls, 1)
         XCTAssertEqual(updater.lastSetNextBundleId, "copies-manifest-b")
-        // The snapshot itself picked the matching copy, so the check never needed a download slot.
-        slotAttemptLock.lock()
-        XCTAssertEqual(backgroundSlotAttempts, 0)
-        slotAttemptLock.unlock()
+        XCTAssertEqual(backgroundSlotAttempts, 0, "Reusing the matching copy must not acquire a download slot")
     }
 
     func testBackgroundDownloadRejectsVersionMarkedErrorWhileWaitingOnSharedDownload() throws {
         let testLogger = Logger(withTag: "TestLogger", options: Logger.Options(level: .silent))
         CryptoCipher.setLogger(testLogger)
         let downloadEntered = OnceSignal()
-        let waiterJoined = OnceSignal()
         let allowFinish = OnceSignal()
 
         let current = BundleInfo(id: "current-id", version: "1.0.0", status: .SUCCESS, downloaded: Date(), checksum: "cur")
@@ -6128,43 +6139,43 @@ class CapacitorUpdaterTests: XCTestCase {
         updater.downloadedBundleValue = jsBundle
         updater.onDownloadStart = {
             downloadEntered.signal()
-            _ = allowFinish.wait(timeout: .now() + 5.0)
+            XCTAssertEqual(allowFinish.wait(timeout: .now() + 5.0), .success, "The JS transfer must stay paused until the waiter joins")
         }
 
-        let testPlugin = ConcurrentDownloadCapacitorUpdaterPlugin()
+        let testPlugin = InlineBackgroundCheckPlugin()
+        testPlugin.logger = testLogger
         testPlugin.implementation = updater
         testPlugin.setAutoUpdateModeForTesting(CapacitorUpdaterPlugin.autoUpdateModeBackground)
         testPlugin.setUpdateUrlForTesting("https://example.com/channel")
-        testPlugin.onCoalesceWaiterJoinedForTesting = { _ in waiterJoined.signal() }
-
-        let bgRejected = expectation(description: "backgroundDownload rejected the version marked ERROR during the wait")
-        testPlugin.onSendReadyToJs = { msg in
-            if msg == "Latest version is in error state. Aborting update." {
-                bgRejected.fulfill()
-            }
+        // The waiter has acquired the shared flight and released the download lock.
+        // Mark the other copy before the owner can finish, without scheduling a third worker.
+        var joinedVersions: [String] = []
+        testPlugin.onCoalesceWaiterJoinedForTesting = { version in
+            joinedVersions.append(version)
+            updater.additionalVersionBundles = [markedError]
+            updater.existingBundleValue = jsBundle
+            allowFinish.signal()
         }
 
         let jsDone = expectation(description: "JS download finished")
         DispatchQueue.global(qos: .userInitiated).async {
             defer { jsDone.fulfill() }
-            _ = try? testPlugin.downloadBundleForTesting(
+            let downloaded = try? testPlugin.downloadBundleForTesting(
                 urlString: "https://example.com/update-9.7.0.zip",
                 version: "9.7.0",
                 sessionKey: "",
                 checksum: "abc123",
                 manifestEntries: nil
             )
+            XCTAssertEqual(downloaded?.getId(), jsBundle.getId())
         }
         XCTAssertEqual(downloadEntered.wait(timeout: .now() + 5.0), .success)
 
         testPlugin.backgroundDownload()
-        XCTAssertEqual(waiterJoined.wait(timeout: .now() + 5.0), .success)
-        // Another copy of the version is marked ERROR (e.g. via setBundleError) while the check waits.
-        updater.additionalVersionBundles = [markedError]
-        updater.existingBundleValue = jsBundle
-        allowFinish.signal()
-
-        wait(for: [bgRejected, jsDone], timeout: 5.0)
+        allowFinish.signal() // Release the owner even if the check unexpectedly skipped the shared flight.
+        wait(for: [jsDone], timeout: 5.0)
+        XCTAssertEqual(joinedVersions, ["9.7.0"])
+        XCTAssertEqual(testPlugin.readyMessages, ["Latest version is in error state. Aborting update."])
         XCTAssertEqual(updater.setNextBundleCalls, 0)
         XCTAssertEqual(updater.downloadCalls, 1)
     }
@@ -6356,8 +6367,17 @@ private final class CoalescingDownloadCapgoUpdater: FreshDownloadCapgoUpdater {
     /// When set, manifest downloads return the bundle keyed by the first entry's file hash instead of call order.
     var manifestBundlesByFirstHash: [String: BundleInfo] = [:]
     var onManifestDownload: (([ManifestEntry]) -> Void)?
+    var onVersionValidated: (() -> Void)?
     var onVersionLookup: (() -> Void)?
     var zipDownloadBundles: [BundleInfo?] = []
+    private var transferEvents: [String] = []
+
+    var zipTransferEvents: [String] {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return transferEvents
+    }
+
     private var manifestCallCount = 0
 
     var manifestDownloadCalls: Int {
@@ -6441,16 +6461,27 @@ private final class CoalescingDownloadCapgoUpdater: FreshDownloadCapgoUpdater {
         stateLock.lock()
         let index = downloadCalls
         downloadCalls += 1
+        transferEvents.append("start \(index)")
         let bundle: BundleInfo? = index < zipDownloadBundles.count
             ? zipDownloadBundles[index]
             : downloadedBundleValue
         stateLock.unlock()
 
+        defer {
+            stateLock.lock()
+            transferEvents.append("finish \(index)")
+            stateLock.unlock()
+        }
         onDownloadStart?()
         if let bundle {
             return bundle
         }
         throw NSError(domain: "CapacitorUpdaterPluginTests", code: 1)
+    }
+
+    override func requireVersionNotBelowBuiltin(_ version: String) throws {
+        try super.requireVersionNotBelowBuiltin(version)
+        onVersionValidated?()
     }
 
     override func getBundleInfosByVersionName(version: String) -> [BundleInfo] {
