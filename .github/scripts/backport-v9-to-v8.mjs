@@ -1325,19 +1325,45 @@ function readResolutionVersion(repoSlug, sha, env, run = tryRun) {
   }
 }
 
+function resolutionVersionAtHead(repoRoot, repoSlug, sha, env, run = tryRun) {
+  // Both jobs use a full checkout. Read immutable Git objects, never the working tree.
+  const entry = tryRunGit(['ls-tree', sha, '--', 'package.json'], { cwd: repoRoot });
+  if (entry.ok && !entry.stdout.trim()) return null;
+  if (entry.ok && /^100(644|755) blob /.test(entry.stdout)) {
+    const blob = tryRunGit(['cat-file', 'blob', sha + ':package.json'], { cwd: repoRoot });
+    if (blob.ok) {
+      try {
+        return JSON.parse(blob.stdout)?.version;
+      } catch {
+        return null;
+      }
+    }
+  }
+  // The PR may have advanced since checkout.
+  return readResolutionVersion(repoSlug, sha, env, run);
+}
+
 function collectResolutions(prs, targetBranch, readVersion) {
   const versions = new Map();
   for (const { head } of prs) {
     if (!head?.ref?.startsWith(`backport/v9-to-${targetBranch}-`) || !isResolutionBranch(head.ref)) continue;
     if (!/^[a-f0-9]{40}$/.test(head.sha)) throw new Error('Invalid resolution head');
-    const version = readVersion(head.sha);
-    // An unfinished resolution still owns the source even before it has a valid release version.
-    versions.set(head.ref, parseVersionTriple(version)?.[0] === 8 ? version : null);
+    // Ownership is known immediately. Only versioned patches need to inspect peer packages.
+    versions.set(head.ref, () => readVersion(head.sha));
   }
   return versions;
 }
 
-function findOpenManagedBackportPr(repoSlug, targetBranch, ghEnv, secretsToRedact, resolutions) {
+function reservedVersions(resolutions) {
+  const versions = [];
+  for (const reservation of resolutions.values()) {
+    const version = typeof reservation === 'function' ? reservation() : reservation;
+    if (parseVersionTriple(version)?.[0] === 8) versions.push(version);
+  }
+  return versions;
+}
+
+function findOpenManagedBackportPr(repoSlug, targetBranch, ghEnv, secretsToRedact, resolutions, repoRoot) {
   const res = tryRun(
     'gh',
     [
@@ -1360,7 +1386,7 @@ function findOpenManagedBackportPr(repoSlug, targetBranch, ghEnv, secretsToRedac
     throw new Error(`Invalid JSON from gh api pulls lookup: ${err instanceof Error ? err.message : String(err)}`);
   }
   const upstream = prs.filter((pr) => pr.head?.repo?.full_name?.toLowerCase() === repoSlug.toLowerCase());
-  const versions = collectResolutions(upstream, targetBranch, (sha) => readResolutionVersion(repoSlug, sha, ghEnv));
+  const versions = collectResolutions(upstream, targetBranch, (sha) => resolutionVersionAtHead(repoRoot, repoSlug, sha, ghEnv));
   for (const [branch, version] of versions) resolutions.set(branch, version);
   return matchOpenManagedBackportPr(upstream, targetBranch);
 }
@@ -2966,7 +2992,7 @@ export function runBackportV9ToV8(options = {}) {
     options.findOpenPr ||
     ((branch) =>
       !dryRun && !skipPush && ghToken && repoSlug
-        ? findOpenManagedBackportPr(repoSlug, branch, ghEnv, secretsToRedact, resolutions)
+        ? findOpenManagedBackportPr(repoSlug, branch, ghEnv, secretsToRedact, resolutions, repoRoot)
         : null);
 
   const lookupPrState =
@@ -3119,7 +3145,8 @@ export function runBackportV9ToV8(options = {}) {
 
   const baseV8Pkg = readJsonFromGitRef(repoRoot, `origin/${targetBranch}`, 'package.json');
   const baseV8Version = baseV8Pkg?.version || '8.0.0';
-  const nextBaseVersion = highestVersion([readNextV8BaseVersion(repoRoot, targetBranch), ...resolutions.values()]);
+  const baseVersionFloor = readNextV8BaseVersion(repoRoot, targetBranch);
+  let nextBaseVersion;
   const baseDepsKey = computeRefDepsFingerprint(repoRoot, `origin/${targetBranch}`);
   const depTracker = { installedKey: null };
 
@@ -3500,6 +3527,15 @@ export function runBackportV9ToV8(options = {}) {
             pickUsable = true;
           }
         }
+      }
+    }
+    if (pickUsable || !(options.conflictDrafts ?? v9Cfg.conflictDrafts)) {
+      try {
+        nextBaseVersion ??= highestVersion([baseVersionFloor, ...reservedVersions(resolutions)]);
+      } catch (error) {
+        const cleanup = resetCandidateCheckout(sha, 'after resolution version lookup');
+        const restored = restoreStartingHead(repoRoot, startingHeadState);
+        throw new Error(error.message + cleanup.errSuffix + (restored.ok ? '' : ' ' + restored.error), { cause: error });
       }
     }
     if (pickUsable) {
@@ -4148,7 +4184,7 @@ function assertPreparedTargetFresh({ repoRoot, targetBranch, targetConfig, baseV
     .split('\n')
     .map((t) => t.trim())
     .filter(Boolean);
-  const currentFloor = highestVersion([basePkg?.version, ...tagList, ...resolutions.values()]);
+  const currentFloor = highestVersion([basePkg?.version, ...tagList, ...reservedVersions(resolutions)]);
   const stagedTriple = parseVersionTriple(stagedPkg?.version);
   const floorTriple = parseVersionTriple(currentFloor);
   if (!stagedTriple || (floorTriple && compareVersionTriples(stagedTriple, floorTriple) <= 0)) {
@@ -4350,6 +4386,8 @@ function readPublication(options) {
 }
 
 function publicationContext(options) {
+  const publication = readPublication(options);
+  const { repoRoot } = publication;
   const ghToken = options.ghToken ?? process.env.GH_TOKEN ?? '';
   const repoSlug = options.repoSlug ?? process.env.GITHUB_REPOSITORY ?? '';
   const skipPush = Boolean(options.skipPush);
@@ -4363,10 +4401,10 @@ function publicationContext(options) {
     options.findOpenPr ||
     ((branch) =>
       !skipPush && ghToken && repoSlug
-        ? findOpenManagedBackportPr(repoSlug, branch, ghEnv, secretsToRedact, resolutions)
+        ? findOpenManagedBackportPr(repoSlug, branch, ghEnv, secretsToRedact, resolutions, repoRoot)
         : null);
   const createIssue = options.createIssue || createOrUpdateIssue;
-  return { ...readPublication(options), options, ghToken, repoSlug, skipPush, ghEnv, secretsToRedact,
+  return { ...publication, options, ghToken, repoSlug, skipPush, ghEnv, secretsToRedact,
     resolutions, findOpenPr, createIssue };
 }
 
@@ -7887,7 +7925,8 @@ function selfTest({ fast = false } = {}) {
     const draftDir = path.join(dirB, 'draft');
     const draftOptions = { repoRoot: fxB.workDir, configPath: fxB.cfgPath, prepareOnly: true,
       outputDir: draftDir, skipPush: true, skipBuildChecks: true, conflictDrafts: true, codexApiKey: '' };
-    assert.equal(runBackportV9ToV8(draftOptions).status, 'prepared-pr');
+    const unavailablePeer = [['backport/v9-to-v8-aaaaaaaa-conflict', () => { throw new Error('peer unavailable'); }]];
+    assert.equal(runBackportV9ToV8({ ...draftOptions, openResolutions: unavailablePeer }).status, 'prepared-pr');
     const draft = JSON.parse(fs.readFileSync(path.join(draftDir, 'result.json'), 'utf8'));
     assert.equal(draft.pr.method, 'conflict');
     assert.equal(draft.patchFile, null);
@@ -7913,7 +7952,7 @@ function selfTest({ fast = false } = {}) {
     const originalExcludes = fs.readFileSync(excludes, 'utf8');
     runGit(['update-ref', '-d', 'refs/remotes/origin/main'], { cwd: draftClone });
     fs.appendFileSync(excludes, '\nBACKPORT_CONFLICT.md\n');
-    publishPreparedBackport({ repoRoot: draftClone, configPath: fxB.cfgPath, artifactDir: draftDir, skipPush: true });
+    publishPreparedBackport({ repoRoot: draftClone, configPath: fxB.cfgPath, artifactDir: draftDir, skipPush: true, openResolutions: unavailablePeer });
     fs.writeFileSync(excludes, originalExcludes);
     assert.equal(runGit(['diff', '--name-only', 'origin/v8', 'HEAD'], { cwd: draftClone }).trim(), 'BACKPORT_CONFLICT.md');
     assert.equal(extractBackportedShas(fs.readFileSync(path.join(draftClone, 'BACKPORT_CONFLICT.md'), 'utf8')).size, 0);
@@ -7926,10 +7965,16 @@ function selfTest({ fast = false } = {}) {
       : { ok: false };
     const incomplete = collectResolutions([{ head: { ref: draft.pr.branchName, sha: fixShaB } }], 'v8',
       (sha) => readResolutionVersion('owner/repo', sha, {}, missingPackage));
-    assert.equal(incomplete.get(draft.pr.branchName), null);
+    assert.ok(incomplete.has(draft.pr.branchName));
+    assert.deepEqual(reservedVersions(incomplete), []);
+    const targetHead = runGit(['rev-parse', 'origin/v8'], { cwd: draftClone }).trim();
+    const localVersion = resolutionVersionAtHead(draftClone, 'owner/repo', targetHead, {}, () => assert.fail('unexpected API request'));
+    assert.equal(localVersion, '8.54.3');
+    assert.equal(resolutionVersionAtHead(draftClone, 'owner/repo', 'f'.repeat(40), {},
+      () => ({ ok: true, stdout: '{"version":"8.54.9"}' })), '8.54.9');
     assert.throws(() => readResolutionVersion('owner/repo', fixShaB, {}, () => ({ ok: false })), /Failed to inspect/);
     const reservations = collectResolutions([{ head: { ref: draft.pr.branchName, sha: fixShaB } }], 'v8', () => '8.54.12');
-    assert.equal(reservations.get(draft.pr.branchName), '8.54.12');
+    assert.deepEqual(reservedVersions(reservations), ['8.54.12']);
     const pending = { state: 'OPEN', title: conflictPrefix + 'test', draft: true, headRefName: draft.pr.branchName };
     assert.equal(matchOpenManagedBackportPr([pending], 'v8'), null);
     assert.equal(matchOpenManagedBackportPr([{ ...pending, draft: false, title: 'renamed' }], 'v8'), null);
@@ -7943,6 +7988,7 @@ function selfTest({ fast = false } = {}) {
     assert.notEqual(next.createdPrs[0].sha, fixShaB);
     assert.equal(next.createdPrs[0].version, '8.54.13');
     const nextPublish = { repoRoot: draftClone, configPath: fxB.cfgPath, artifactDir: path.join(dirB, 'next'), skipPush: true };
+    assert.throws(() => publishPreparedBackport({ ...nextPublish, openResolutions: unavailablePeer }), /peer unavailable/);
     const sameSource = 'backport/v9-to-v8-' + next.createdPrs[0].sha.slice(0, 8) + '-conflict';
     assert.equal(publishPreparedBackport({ ...nextPublish, openResolutions: [[sameSource, '8.54.14']] }).status, 'pr-exists');
     assert.throws(() => publishPreparedBackport({ ...nextPublish, openResolutions: [[draft.pr.branchName, '8.54.13']] }), /not strictly higher/);
