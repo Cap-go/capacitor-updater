@@ -2918,6 +2918,87 @@ public class AndroidCoreHardeningTest {
     }
 
     @Test
+    public void rejectedBundleCancellationPreservesRetainedObserver() throws Exception {
+        assertRejectedCancel(false);
+    }
+
+    @Test
+    public void rejectedCancelAllPreservesRetainedObserver() throws Exception {
+        assertRejectedCancel(true);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void assertRejectedCancel(boolean all) throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        var manager = mock(WorkManager.class);
+        var continuation = mock(androidx.work.WorkContinuation.class);
+        when(manager.beginUniqueWork(anyString(), any(), any(androidx.work.OneTimeWorkRequest.class))).thenReturn(continuation);
+        var operation = stubKeptOwner(manager, continuation);
+        when(manager.cancelUniqueWork(anyString())).thenReturn(operation);
+        when(manager.cancelAllWorkByTag(anyString())).thenReturn(operation);
+        ListenableFuture<List<WorkInfo>> query = mock(ListenableFuture.class);
+        when(manager.getWorkInfosForUniqueWork(anyString())).thenReturn(query);
+        var reading = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        WorkInfo row = mock(WorkInfo.class);
+        when(row.getId()).thenReturn(UUID.randomUUID());
+        when(row.getState()).thenReturn(WorkInfo.State.RUNNING);
+        when(query.get(any(Long.class), any(TimeUnit.class))).thenAnswer((inv) -> {
+            reading.countDown();
+            if (!release.await(5, TimeUnit.SECONDS)) throw new AssertionError();
+            return List.of(row);
+        });
+        var selected = new CompletableFuture<DownloadWorkerManager.ObservedWork>();
+        try (var work = org.mockito.Mockito.mockStatic(WorkManager.class)) {
+            work.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
+            String id = "rejectedcancel" + all;
+            enqueueObservedZip(context, id, selected::complete, selected::completeExceptionally);
+            assertTrue(reading.await(3, TimeUnit.SECONDS));
+            when(operation.getResult().get()).thenThrow(new java.util.concurrent.ExecutionException(new IOException("rejected")));
+            if (all) DownloadWorkerManager.cancelAllDownloads(context);
+            else DownloadWorkerManager.cancelBundleDownload(context, id, "1.2.3");
+            release.countDown();
+            assertSame(row, selected.get(3, TimeUnit.SECONDS).select(List.of(row)));
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
+    public void delayedActiveObserverSettlesWithoutTakingReplacement() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        String id = "prunedactive";
+        var updater = spy(new CapgoUpdater(new Logger("test")));
+        updater.appContext = context;
+        updater.documentsDir = temporary.newFolder();
+        updater.prefs = context.getSharedPreferences(id, Context.MODE_PRIVATE);
+        updater.editor = updater.prefs.edit();
+        var manager = mock(WorkManager.class);
+        var continuation = mock(androidx.work.WorkContinuation.class);
+        when(manager.beginUniqueWork(anyString(), any(), any(androidx.work.OneTimeWorkRequest.class))).thenReturn(continuation);
+        stubKeptOwner(manager, continuation);
+        stubAdmittedCandidate(manager);
+        var live = new MutableLiveData<List<WorkInfo>>();
+        when(manager.getWorkInfosForUniqueWorkLiveData(anyString())).thenReturn(live);
+        var waiter = new CompletableFuture<BundleInfo>();
+        try (var work = org.mockito.Mockito.mockStatic(WorkManager.class)) {
+            work.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
+            assertTrue(updater.saveBundleInfo(id, new BundleInfo(id, "1.2.3", BundleStatus.DOWNLOADING, new Date(), "")));
+            startManualManifest(updater, id, "1.2.3", waiter);
+            WorkInfo replacement = mock(WorkInfo.class);
+            when(replacement.getId()).thenReturn(UUID.randomUUID());
+            live.setValue(List.of(replacement));
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle();
+            assertTrue(waiter.isCancelled());
+            assertFalse(updater.hasPendingDownloadFinalizationForBundleId(id));
+            assertEquals(BundleStatus.DOWNLOADING, updater.getBundleInfo(id).getStatus());
+        } finally {
+            updater.shutdown(false);
+            DataManager.getInstance().clearManifest(context, id);
+        }
+    }
+
+    @Test
     public void unparkedObserverPinsRetainedResultBeforeLaterEnqueue() throws Exception {
         assertRetainedReadAcrossCancellation(false, false);
     }
@@ -3036,11 +3117,17 @@ public class AndroidCoreHardeningTest {
     }
 
     @Test
-    public void stalledKeepWithoutQueueOwnerFailsOriginalBeforeSuccessor() throws Exception {
+    public void stalledKeepWithoutQueueOwnerPinsOnlyOriginal() throws Exception {
         assertParkedManifestAfterKeep(KeepOutcome.STALLED_MISSING);
     }
 
+    @Test
+    public void stalledKeepWithBothQueueReadsUnavailablePinsOnlyOriginal() throws Exception {
+        assertParkedManifestAfterKeep(KeepOutcome.STALLED_UNAVAILABLE);
+    }
+
     private enum KeepOutcome {
+        STALLED_UNAVAILABLE,
         STALLED_MISSING,
         UNAVAILABLE,
         RUNNING,
@@ -3055,13 +3142,14 @@ public class AndroidCoreHardeningTest {
 
     @SuppressWarnings("unchecked")
     private void assertParkedManifestAfterKeep(KeepOutcome outcome) throws Exception {
-        boolean stalled = outcome == KeepOutcome.STALLED || outcome == KeepOutcome.STALLED_MISSING;
+        boolean stalled =
+            outcome == KeepOutcome.STALLED_UNAVAILABLE || outcome == KeepOutcome.STALLED || outcome == KeepOutcome.STALLED_MISSING;
         boolean running = outcome == KeepOutcome.RUNNING;
         boolean dropped =
             outcome == KeepOutcome.UNAVAILABLE || running || outcome == KeepOutcome.DROPPED || outcome == KeepOutcome.MISSING_OWNER;
         Context context = RuntimeEnvironment.getApplication();
         DataManager data = DataManager.getInstance();
-        String id = "parkedafterkeep" + outcome;
+        String id = "parkedafterkeep" + outcome.name().replace("_", "");
         WorkManager manager = mock(WorkManager.class);
         var continuation = mock(androidx.work.WorkContinuation.class);
         var request = org.mockito.ArgumentCaptor.forClass(androidx.work.OneTimeWorkRequest.class);
@@ -3109,7 +3197,7 @@ public class AndroidCoreHardeningTest {
                         throw new TimeoutException();
                     })
                     .thenReturn(List.of(retained));
-            } else if (outcome == KeepOutcome.UNAVAILABLE) {
+            } else if (outcome == KeepOutcome.UNAVAILABLE || outcome == KeepOutcome.STALLED_UNAVAILABLE) {
                 when(query.get(any(Long.class), any(TimeUnit.class)))
                     .thenThrow(new TimeoutException())
                     .thenThrow(new TimeoutException())
@@ -3209,7 +3297,12 @@ public class AndroidCoreHardeningTest {
                 assertTrue(failed.get() instanceof TimeoutException);
                 // Two retained-owner reads and the successor's own preflight.
                 verify(query, times(3)).get(any(Long.class), any(TimeUnit.class));
-            } else if (outcome == KeepOutcome.MISSING_OWNER || outcome == KeepOutcome.STALLED_MISSING) {
+            } else if (outcome == KeepOutcome.STALLED_MISSING || outcome == KeepOutcome.STALLED_UNAVAILABLE) {
+                assertNull(failed.get());
+                assertEquals(original, observed.get().pinnedId());
+                assertNull(observed.get().select(List.of(successor)));
+                assertSame(finished, observed.get().select(List.of(successor, finished)));
+            } else if (outcome == KeepOutcome.MISSING_OWNER) {
                 assertNull(observed.get());
                 assertTrue(failed.get() instanceof IllegalStateException);
             } else if (dropped) {
@@ -3879,8 +3972,8 @@ public class AndroidCoreHardeningTest {
         }
         var order = org.mockito.Mockito.inOrder(manager);
         order.verify(manager).cancelUniqueWork(name);
-        order.verify(manager).getWorkInfosForUniqueWork("bundle_release_x_1.0");
-        verify(query).get(any(Long.class), any(TimeUnit.class));
+        order.verify(manager, times(2)).getWorkInfosForUniqueWork("bundle_release_x_1.0");
+        verify(query, times(2)).get(any(Long.class), any(TimeUnit.class));
         verify(manager).cancelUniqueWork(name);
         verify(manager, times(0)).cancelWorkById(any());
     }
@@ -3912,7 +4005,9 @@ public class AndroidCoreHardeningTest {
         when(old.getState()).thenReturn(WorkInfo.State.ENQUEUED);
         ListenableFuture<List<WorkInfo>> query = mock(ListenableFuture.class);
         when(manager.getWorkInfosForUniqueWork(DownloadWorkerManager.legacyDownloadName(id, "1.0"))).thenReturn(query);
-        when(query.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of(old), List.of());
+        when(query.get(any(Long.class), any(TimeUnit.class)))
+            .thenThrow(new InterruptedException())
+            .thenReturn(List.of(old), List.of());
         var canonical = mock(androidx.work.Operation.class);
         when(manager.cancelUniqueWork(name)).thenReturn(canonical);
         ListenableFuture<androidx.work.Operation.State.SUCCESS> canonicalResult = mock(ListenableFuture.class);
@@ -3966,7 +4061,7 @@ public class AndroidCoreHardeningTest {
             if (!success) when(result.get()).thenThrow(new java.util.concurrent.ExecutionException(new IOException("cancel failed")));
             callback.getValue().run();
             drainCancellationExecutor();
-            verify(query, times(overlap ? 3 : 2)).get(any(Long.class), any(TimeUnit.class));
+            verify(query, times(3)).get(any(Long.class), any(TimeUnit.class));
             verify(continuation, times(success ? 1 : 0)).enqueue();
             verify(manager).cancelUniqueWork(name);
             verify(manager).cancelWorkById(uuid);
@@ -5908,6 +6003,42 @@ public class AndroidCoreHardeningTest {
             assertEquals(0, requests.get());
         } finally {
             data.clearManifest(context, id);
+        }
+    }
+
+    @Test
+    public void recoveredSenderChecksPersistedDestinationForEveryEvent() throws Exception {
+        String original = "https://original.example/stats";
+        PluginConfig config = mock(PluginConfig.class);
+        when(config.getString("statsUrl", CapacitorUpdaterPlugin.statsUrlDefault)).thenReturn(original);
+        when(config.getBoolean("persistModifyUrl", false)).thenReturn(true);
+        Context context = mock(Context.class);
+        SharedPreferences prefs = mock(SharedPreferences.class);
+        when(context.getSharedPreferences(com.getcapacitor.plugin.WebView.WEBVIEW_PREFS_NAME, Context.MODE_PRIVATE)).thenReturn(prefs);
+        when(prefs.getString(CapacitorUpdaterPlugin.STATS_URL_PREF_KEY, original)).thenReturn(original);
+        var worker = mock(DownloadService.class, org.mockito.Mockito.CALLS_REAL_METHODS);
+        org.mockito.Mockito.doReturn(context).when(worker).getApplicationContext();
+        org.mockito.Mockito.doReturn(new Data.Builder().putString(DownloadService.STATS_URL, original).build()).when(worker).getInputData();
+        Field field = DownloadService.class.getDeclaredField("recoveredTransport");
+        field.setAccessible(true);
+        field.set(worker, new DownloadService.ManifestTransport(Data.EMPTY, config));
+        var send = DownloadService.class.getDeclaredMethod("sendStatsAsync", String.class, String.class);
+        send.setAccessible(true);
+        var previous = DownloadService.sharedClient;
+        var client = mock(OkHttpClient.class);
+        var call = mock(okhttp3.Call.class);
+        when(client.newCall(any())).thenReturn(call);
+        try {
+            DownloadService.sharedClient = client;
+            send.invoke(worker, "download_manifest_start", "1.0");
+            verify(call).enqueue(any());
+            when(prefs.getString(CapacitorUpdaterPlugin.STATS_URL_PREF_KEY, original)).thenReturn("https://replacement.example/stats");
+            send.invoke(worker, "download_manifest_complete", "1.0");
+            var sent = org.mockito.ArgumentCaptor.forClass(okhttp3.Request.class);
+            verify(client).newCall(sent.capture());
+            assertEquals(original, sent.getValue().url().toString());
+        } finally {
+            DownloadService.sharedClient = previous;
         }
     }
 

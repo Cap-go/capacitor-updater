@@ -2883,7 +2883,16 @@ public class CapgoUpdater {
                 if (workInfos == null) return;
 
                 WorkInfo workInfo = observed.select(workInfos);
-                if (workInfo == null) return;
+                if (workInfo == null) {
+                    // KEEP can prune a previously confirmed active row before the
+                    // first delivery. Release only this waiter, never the new row.
+                    if (observed.confirmedActive && !workInfos.isEmpty() && terminalHandled.compareAndSet(false, true)) {
+                        removeObserver.run();
+                        retireDownloadFinalization(finalization);
+                        cancelled.run();
+                    }
+                    return;
+                }
                 Data progress = workInfo.getProgress();
 
                 switch (workInfo.getState()) {

@@ -139,7 +139,7 @@ public class DownloadWorkerManager {
                 return;
             }
             if (!pendingEnqueues.remove(name, pending) || pending.parked.isEmpty()) return;
-            if (accepted) {
+            if (accepted && !pending.lookupCrossedCancellation) {
                 pending.followAccepted();
                 return;
             }
@@ -262,6 +262,7 @@ public class DownloadWorkerManager {
         final String name;
         private volatile UUID owner;
         private WorkInfo retainedTerminal;
+        boolean confirmedActive;
 
         UUID pinnedId() {
             return owner;
@@ -281,7 +282,7 @@ public class DownloadWorkerManager {
             String current = name(id, version);
             if (id.contains("_") || version.contains("_")) {
                 try {
-                    var legacy = legacyRequestsForAdmission(manager, id, version);
+                    var legacy = legacyRequestsWithRetry(manager, id, version, false);
                     if (!legacy.isEmpty()) {
                         owner = legacy.get(0).getId();
                         current = legacyDownloadName(id, version);
@@ -619,6 +620,7 @@ public class DownloadWorkerManager {
             else if (observe != null) {
                 ObservedWork copy = new ObservedWork(selected.name, selected.pinnedId());
                 copy.retainedTerminal = selected.retainedTerminal;
+                copy.confirmedActive = selected.confirmedActive;
                 observe.accept(copy);
             }
         });
@@ -704,7 +706,7 @@ public class DownloadWorkerManager {
             // Check the legacy owner only after any cancellation gate. Otherwise
             // a fresh request can join work that is about to disappear.
             if (!uniqueWorkName.equals(legacyDownloadName(id, version))) {
-                List<WorkInfo> legacy = legacyRequestsForAdmission(manager, id, version);
+                List<WorkInfo> legacy = legacyRequestsWithRetry(manager, id, version, false);
                 if (!legacy.isEmpty()) {
                     if (isManifest) data.bindLegacyReader(id, version, staged, manifest, legacy.get(0).getId(), null);
                     submitted = true;
@@ -798,12 +800,13 @@ public class DownloadWorkerManager {
                         // With no confirmed UUID, resolve the queue while this reservation
                         // still excludes successors. Never fall back to a later queue by name.
                         if (outcome == KeepOutcome.DROPPED || (outcome == KeepOutcome.UNKNOWN && owner == null)) {
-                            ownerReads.execute(() -> observeRetainedWork(manager, uniqueWorkName, reservation));
+                            ownerReads.execute(() -> observeRetainedWork(manager, uniqueWorkName, reservation, outcome));
                             return;
                         }
                         // Pin only a confirmed UUID before a successor can become observable.
                         ObservedWork selected = new ObservedWork(uniqueWorkName, owner);
                         selected.retainedTerminal = terminal;
+                        selected.confirmedActive = outcome == KeepOutcome.ACTIVE;
                         reservation.selection.complete(selected);
                         settleEnqueue(uniqueWorkName, reservation, outcome == KeepOutcome.ACTIVE);
                     });
@@ -833,7 +836,7 @@ public class DownloadWorkerManager {
     }
 
     // Read the retained row before the next submission can replace it in the unique queue.
-    private static void observeRetainedWork(WorkManager manager, String name, PendingEnqueue reservation) {
+    private static void observeRetainedWork(WorkManager manager, String name, PendingEnqueue reservation, KeepOutcome outcome) {
         try {
             long start = System.nanoTime();
             long budget = TimeUnit.SECONDS.toNanos(WORK_QUERY_TIMEOUT_SECONDS);
@@ -869,7 +872,11 @@ public class DownloadWorkerManager {
                 cancelled = pendingEnqueues.get(name) != reservation;
             }
             if (cancelled) reservation.selection.complete(null);
-            else reservation.selection.completeExceptionally(failure);
+            else if (outcome == KeepOutcome.UNKNOWN) {
+                // Submission succeeded. Let LiveData reconcile this UUID only, without
+                // refunding a transfer or touching staging on an inconclusive read.
+                reservation.selection.complete(new ObservedWork(name, reservation.submittedId));
+            } else reservation.selection.completeExceptionally(failure);
         }
         settleEnqueue(name, reservation, false);
     }
@@ -996,11 +1003,25 @@ public class DownloadWorkerManager {
 
     // KEEP cannot arbitrate across names. Reserve half the existing budget for
     // a fresh read if the first query fails. Never retry ambiguous ownership.
-    private static List<WorkInfo> legacyRequestsForAdmission(WorkManager manager, String id, String version) throws Exception {
+    private static List<WorkInfo> legacyRequestsWithRetry(
+        WorkManager manager,
+        String id,
+        String version,
+        boolean backgroundCancel
+    ) throws Exception {
         long start = System.nanoTime();
         long budget = TimeUnit.SECONDS.toNanos(WORK_QUERY_TIMEOUT_SECONDS);
         try {
             return legacyRequests(manager, id, version, start + budget / 2);
+        } catch (InterruptedException interrupted) {
+            // Only the detached cancellation task may finish the handoff after
+            // interruption. Synchronous admission still stops immediately.
+            if (!backgroundCancel) throw interrupted;
+            try {
+                return legacyRequests(manager, id, version, start + budget);
+            } finally {
+                Thread.currentThread().interrupt();
+            }
         } catch (TimeoutException | java.util.concurrent.ExecutionException | java.util.concurrent.CancellationException unavailable) {
             return legacyRequests(manager, id, version, start + budget);
         }
@@ -1427,20 +1448,41 @@ public class DownloadWorkerManager {
 
     private record Cancellation(androidx.work.Operation operation, Runnable cleanup) {}
 
+    // Called under the submission lock. Unsubmitted retries can be withdrawn
+    // immediately. Submitted reservations still exclude replacements until the
+    // cancel commits or their own owner lookup settles, even on rejection.
+    private static Runnable prepareCancellation(String name) {
+        synchronized (pendingEnqueues) {
+            var submitted = new java.util.HashMap<String, PendingEnqueue>();
+            pendingEnqueues.entrySet().removeIf((entry) -> {
+                if (name != null && !entry.getKey().equals(name)) return false;
+                PendingEnqueue pending = entry.getValue();
+                if (!pending.cancelPendingRetry()) return false;
+                if (pending.submittedId != null) {
+                    submitted.put(entry.getKey(), pending);
+                    return false;
+                }
+                pending.notifyUnsubmittedCancellation();
+                return true;
+            });
+            return () -> submitted.forEach((key, pending) -> settleEnqueue(key, pending, false));
+        }
+    }
+
     private static Cancellation submitCancellation(WorkManager manager, String id, String version) {
         DataManager data = DataManager.getInstance();
         // Share the enqueue submission lock, never the asynchronous wait.
         synchronized (data) {
             Runnable cleanup = data.cancellationCleanup(id, version, null);
             String name = uniqueDownloadName(id, version);
-            synchronized (pendingEnqueues) {
-                PendingEnqueue pending = pendingEnqueues.get(name);
-                if (pending != null && pending.cancelPendingRetry()) {
-                    pendingEnqueues.remove(name);
-                    pending.notifyUnsubmittedCancellation();
+            Runnable confirmed = prepareCancellation(name);
+            return new Cancellation(manager.cancelUniqueWork(name), () -> {
+                try {
+                    cleanup.run();
+                } finally {
+                    confirmed.run();
                 }
-            }
-            return new Cancellation(manager.cancelUniqueWork(name), cleanup);
+            });
         }
     }
 
@@ -1492,8 +1534,7 @@ public class DownloadWorkerManager {
 
     private static void cancelLegacyWork(WorkManager manager, Context context, String id, String version, String name) {
         try {
-            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WORK_QUERY_TIMEOUT_SECONDS);
-            for (WorkInfo work : legacyRequests(manager, id, version, deadline)) {
+            for (WorkInfo work : legacyRequestsWithRetry(manager, id, version, true)) {
                 var cancellation = submitLegacyCancellation(manager, id, version, work.getId());
                 holdLegacyCancellation(name);
                 try {
@@ -1559,15 +1600,15 @@ public class DownloadWorkerManager {
         DataManager data = DataManager.getInstance();
         Cancellation cancellation;
         synchronized (data) {
-            synchronized (pendingEnqueues) {
-                pendingEnqueues.values().removeIf((pending) -> {
-                    if (!pending.cancelPendingRetry()) return false;
-                    pending.notifyUnsubmittedCancellation();
-                    return true;
-                });
-            }
+            Runnable confirmed = prepareCancellation(null);
             Runnable cleanup = data.allSubmittedCleanup();
-            cancellation = new Cancellation(workManager.cancelAllWorkByTag("capacitor_updater_download"), cleanup);
+            cancellation = new Cancellation(workManager.cancelAllWorkByTag("capacitor_updater_download"), () -> {
+                try {
+                    cleanup.run();
+                } finally {
+                    confirmed.run();
+                }
+            });
         }
         // Reconcile cold snapshots off the WorkManager completion thread.
         finishCancellationAsync(cancellation, () -> cancelExecutor.execute(() -> data.cleanupFinishedManifests(context)));
