@@ -352,6 +352,32 @@ extension CapacitorUpdaterPlugin {
         return true
     }
 
+    private struct PreviewSelectionRollbackState {
+        let previewSessionWasActive: Bool
+        let resetState: CapgoUpdater.ResetState
+    }
+
+    private func capturePreviewSelectionRollbackState() -> PreviewSelectionRollbackState {
+        PreviewSelectionRollbackState(
+            previewSessionWasActive: self.previewSessionEnabled,
+            resetState: self.implementation.captureResetState()
+        )
+    }
+
+    private func revertFailedPreviewSelection(_ rollback: PreviewSelectionRollbackState) {
+        self.implementation.restoreResetState(rollback.resetState)
+        if rollback.previewSessionWasActive {
+            self.previewSessionEnabled = true
+            self.implementation.previewSession = true
+        } else {
+            self.previewSessionEnabled = false
+            self.previewSessionAlertPending = false
+            self.implementation.previewSession = false
+            self.cancelPreviewEntry()
+        }
+        self.restoreLiveBundleStateAfterFailedReload()
+    }
+
     func cancelPreviewEntry() {
         defer { self.finishPreviewChannelTransition() }
         // Switching between saved previews reuses the active session's live fallback.
@@ -487,6 +513,7 @@ extension CapacitorUpdaterPlugin {
                 call.reject("Could not save current bundle as preview fallback")
                 return
             }
+            let rollback = self.capturePreviewSelectionRollbackState()
 
             guard self.implementation.set(id: id) else {
                 self.cancelPreviewEntry()
@@ -500,7 +527,7 @@ extension CapacitorUpdaterPlugin {
             self.activatePreviewSessionState()
             _ = self.recordPreviewBundle(bundle)
             guard self.reloadWithoutWaitingForAppReady() else {
-                self.endPreviewSession()
+                self.revertFailedPreviewSelection(rollback)
                 self.hidePreviewTransitionLoader(reason: "set-preview-reload-failed")
                 call.reject("Reload failed after setting preview \(id)")
                 return
@@ -537,6 +564,7 @@ extension CapacitorUpdaterPlugin {
             self.hidePreviewTransitionLoader(reason: "set-preview-menu-fallback-failed")
             return false
         }
+        let rollback = self.capturePreviewSelectionRollbackState()
 
         guard self.implementation.set(id: id) else {
             self.cancelPreviewEntry()
@@ -549,7 +577,7 @@ extension CapacitorUpdaterPlugin {
         self.activatePreviewSessionState()
         _ = self.recordPreviewBundle(bundle)
         guard self.reloadWithoutWaitingForAppReady() else {
-            self.endPreviewSession()
+            self.revertFailedPreviewSelection(rollback)
             self.hidePreviewTransitionLoader(reason: "set-preview-menu-reload-failed")
             return false
         }
@@ -975,6 +1003,8 @@ extension CapacitorUpdaterPlugin {
                 )
             } catch {
                 logger.warn("Cannot migrate default channel preview snapshot: \(error.localizedDescription)")
+                self.applyRestoredDefaultChannelFromPreview(channel: previousDefaultChannel)
+                self.pendingDurableDefaultChannelRestore = true
                 return false
             }
         case .unreadable:

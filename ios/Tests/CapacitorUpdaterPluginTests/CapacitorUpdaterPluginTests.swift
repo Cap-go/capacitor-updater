@@ -48,7 +48,11 @@ private class TestableCapacitorUpdaterPlugin: CapacitorUpdaterPlugin {
         }
     }
 
-    override func endBackGroundTask() {
+    override func endBackGroundTask(forCheckGeneration generation: UInt64? = nil) {
+        // Intentionally blank: tests avoid touching UIApplication background-task APIs.
+    }
+
+    override func beginDownloadBackgroundTask(forCheckGeneration generation: UInt64) {
         // Intentionally blank: tests avoid touching UIApplication background-task APIs.
     }
 
@@ -121,7 +125,11 @@ private final class RealSendReadyCapacitorUpdaterPlugin: CapacitorUpdaterPlugin 
         }
     }
 
-    override func endBackGroundTask() {
+    override func endBackGroundTask(forCheckGeneration generation: UInt64? = nil) {
+        // Intentionally blank: tests avoid touching UIApplication background-task APIs.
+    }
+
+    override func beginDownloadBackgroundTask(forCheckGeneration generation: UInt64) {
         // Intentionally blank: tests avoid touching UIApplication background-task APIs.
     }
 }
@@ -340,7 +348,7 @@ private final class SplashTimeoutCapacitorUpdaterPlugin: TestableCapacitorUpdate
     var reloadCalls = 0
     var resetCalls = 0
 
-    override func beginDownloadBackgroundTask() {}
+    override func beginDownloadBackgroundTask(forCheckGeneration generation: UInt64) {}
     override func checkAppReady() {}
 
     var onReload: (() -> Void)?
@@ -6848,7 +6856,7 @@ private final class CoalescingDownloadCapgoUpdater: FreshDownloadCapgoUpdater {
 private final class InlineBackgroundCheckPlugin: TestableCapacitorUpdaterPlugin {
     private(set) var readyMessages: [String] = []
 
-    override func beginDownloadBackgroundTask() {
+    override func beginDownloadBackgroundTask(forCheckGeneration generation: UInt64) {
         // The test runs the check inline without registering a UIKit background task.
     }
 
@@ -6869,8 +6877,8 @@ private final class ConcurrentDownloadCapacitorUpdaterPlugin: CapacitorUpdaterPl
         return updateAvailableBundles
     }
 
-    override func beginDownloadBackgroundTask() {}
-    override func endBackGroundTask() {}
+    override func beginDownloadBackgroundTask(forCheckGeneration generation: UInt64) {}
+    override func endBackGroundTask(forCheckGeneration generation: UInt64? = nil) {}
     override func notifyListeners(_ eventName: String, data: [String: Any]?, retainUntilConsumed retain: Bool) {
         guard eventName == "updateAvailable", let bundle = data?["bundle"] as? [String: Any] else {
             return

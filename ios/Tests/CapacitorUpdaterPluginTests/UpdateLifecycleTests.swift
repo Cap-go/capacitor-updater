@@ -82,6 +82,11 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
     #if CAPGO_UPDATER_PREVIEW
     var previewFallbackId: String?
 
+    override func set(id: String) -> Bool {
+        currentBundleValue = getBundleInfo(id: id)
+        return true
+    }
+
     override func setPreviewFallbackBundle(fallback: String?) -> Bool {
         previewFallbackId = fallback
         return true
@@ -201,9 +206,9 @@ private final class LifecyclePlugin: CapacitorUpdaterPlugin {
         }
     }
 
-    override func endBackGroundTask() {}
+    override func endBackGroundTask(forCheckGeneration generation: UInt64? = nil) {}
 
-    override func beginDownloadBackgroundTask() {}
+    override func beginDownloadBackgroundTask(forCheckGeneration generation: UInt64) {}
 
     override func runBackgroundDownloadWork(_ work: @escaping () -> Void) {
         work()
@@ -481,6 +486,52 @@ final class UpdateLifecycleTests: XCTestCase {
         plugin.clearPreviewSessionForNativeBuildChange(resetOnUpdate: false)
         XCTAssertEqual(updater.nextBundleValue?.getId(), live.getId())
         XCTAssertNotNil(UserDefaults.standard.dictionary(forKey: key)?["saved"])
+    }
+
+    func testPreviewChannelRestoreAppliesChannelWhenSnapshotMigrationFails() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        plugin.snapshotURL = root
+        plugin.stateURL = root.appendingPathComponent("state")
+        defaults.set(true, forKey: plugin.previewPreviousDefaultChannelWasSetDefaultsKey)
+        defaults.set("live-channel", forKey: plugin.previewPreviousDefaultChannelDefaultsKey)
+        updater.defaultChannel = "preview-channel"
+        XCTAssertFalse(plugin.restorePreviewPreviousDefaultChannel())
+        XCTAssertEqual(updater.defaultChannel, "live-channel")
+        XCTAssertEqual(defaults.string(forKey: plugin.previewPreviousDefaultChannelDefaultsKey), "live-channel")
+        XCTAssertNotNil(defaults.object(forKey: plugin.previewPreviousDefaultChannelWasSetDefaultsKey))
+    }
+
+    func testSwitchingPreviewReloadFailureKeepsSessionAndBundle() throws {
+        let key = plugin.previewSessionsDefaultsKey
+        let savedCatalog = UserDefaults.standard.object(forKey: key)
+        defer { UserDefaults.standard.set(savedCatalog, forKey: key) }
+
+        let active = BundleInfo(id: "preview-current", version: "2.0.0", status: .SUCCESS, downloaded: Date(), checksum: "a")
+        let target = BundleInfo(id: "preview-next", version: "2.1.0", status: .SUCCESS, downloaded: Date(), checksum: "b")
+        updater.storedBundles = [
+            active.getId(): active,
+            target.getId(): target
+        ]
+        updater.currentBundleValue = active
+        _ = updater.setPreviewFallbackBundle(fallback: active.getId())
+        plugin.allowPreview = true
+        plugin.previewSessionEnabled = true
+        updater.previewSession = true
+        plugin.reloadResult = false
+        UserDefaults.standard.set([
+            "preview-next": ["name": "Next preview"]
+        ], forKey: key)
+
+        XCTAssertFalse(plugin.setPreviewFromShakeMenu(id: "preview-next"))
+        XCTAssertTrue(plugin.previewSessionEnabled)
+        XCTAssertTrue(updater.previewSession)
+        XCTAssertEqual(updater.currentBundleValue.getId(), "preview-current")
+        XCTAssertEqual(updater.previewFallbackId, "preview-current")
     }
     #endif
 

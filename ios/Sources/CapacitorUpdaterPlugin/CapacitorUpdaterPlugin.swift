@@ -4802,6 +4802,21 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         Self.normalizedUpdateResponseKind(kind: kind)
     }
 
+    private func retainedNamedUpdateCheckResultKind() -> String? {
+        guard let payload = retainedEventArguments?.object(forKey: "updateCheckResult") as? [String: Any] else {
+            return nil
+        }
+        return payload["kind"] as? String
+    }
+
+    private func clearRetainedEventsForAutomaticNoNeedUpdate() -> [String] {
+        var events = ["noNeedUpdate"]
+        if retainedNamedUpdateCheckResultKind() != "blocked" {
+            events.append("updateCheckResult")
+        }
+        return events
+    }
+
     /// Emits `updateCheckResult` for an error / kind response and logs it.
     @discardableResult
     private func notifyUpdateCheckResult(
@@ -4910,7 +4925,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 "noNeedUpdate",
                 data: ["bundle": current.toJSON()],
                 retainUntilConsumed: true,
-                clearRetainedEvents: ["noNeedUpdate", "updateCheckResult"],
+                clearRetainedEvents: self.clearRetainedEventsForAutomaticNoNeedUpdate(),
                 admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
             )
         }
