@@ -936,7 +936,9 @@ import UIKit
             return true
         }
         versionFloorRejectionLock.lock()
-        lastVersionFloorRejection = previousMarker
+        if lastVersionFloorRejection == message {
+            lastVersionFloorRejection = previousMarker
+        }
         versionFloorRejectionLock.unlock()
         return false
     }

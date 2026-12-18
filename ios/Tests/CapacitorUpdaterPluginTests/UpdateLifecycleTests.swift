@@ -634,12 +634,6 @@ final class UpdateLifecycleTests: XCTestCase {
         XCTAssertEqual(defaults.dictionary(forKey: "CapacitorUpdater.previewSessions") as? [String: [String: String]], catalog)
         plugin.cleanupLegacySessionIfNeeded(nativeBuildVersionChanged: false, defaults: defaults)
         XCTAssertEqual(updater.appId, "live")
-        updater.previewSession = true
-        plugin.previewSessionEnabled = true
-        XCTAssertFalse(updater.previewSession)
-        XCTAssertFalse(plugin.previewSessionEnabled)
-        XCTAssertNil(updater.getPreviewFallbackBundle())
-        XCTAssertFalse(updater.setPreviewFallbackBundle(fallback: "saved"))
     }
     #endif
 

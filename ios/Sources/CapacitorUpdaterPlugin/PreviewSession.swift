@@ -352,6 +352,21 @@ extension CapacitorUpdaterPlugin {
         return true
     }
 
+    func cancelPreviewEntry() {
+        defer { self.finishPreviewChannelTransition() }
+        // Switching between saved previews reuses the active session's live fallback.
+        guard !previewSessionEnabled else { return }
+        if let file = self.defaultChannelPreviewSnapshotFile() {
+            do {
+                try self.invalidateDefaultChannelPreviewSnapshot(file: file)
+            } catch {
+                logger.warn("Could not retire cancelled preview snapshot: \(error.localizedDescription)")
+            }
+        }
+        _ = self.implementation.setPreviewFallbackBundle(fallback: nil)
+        self.clearPreviewSessionPreferences()
+    }
+
     private func activatePreviewSessionState() {
         self.clearIncomingPreviewTransition()
         self.hidePreviewTransitionLoader(reason: "preview-session-started")
@@ -474,6 +489,7 @@ extension CapacitorUpdaterPlugin {
             }
 
             guard self.implementation.set(id: id) else {
+                self.cancelPreviewEntry()
                 self.hidePreviewTransitionLoader(reason: "set-preview-failed")
                 call.reject("Preview \(id) cannot be applied")
                 return
@@ -484,6 +500,7 @@ extension CapacitorUpdaterPlugin {
             self.activatePreviewSessionState()
             _ = self.recordPreviewBundle(bundle)
             guard self.reloadWithoutWaitingForAppReady() else {
+                self.endPreviewSession()
                 self.hidePreviewTransitionLoader(reason: "set-preview-reload-failed")
                 call.reject("Reload failed after setting preview \(id)")
                 return
@@ -522,6 +539,7 @@ extension CapacitorUpdaterPlugin {
         }
 
         guard self.implementation.set(id: id) else {
+            self.cancelPreviewEntry()
             self.hidePreviewTransitionLoader(reason: "set-preview-menu-failed")
             return false
         }
@@ -531,6 +549,7 @@ extension CapacitorUpdaterPlugin {
         self.activatePreviewSessionState()
         _ = self.recordPreviewBundle(bundle)
         guard self.reloadWithoutWaitingForAppReady() else {
+            self.endPreviewSession()
             self.hidePreviewTransitionLoader(reason: "set-preview-menu-reload-failed")
             return false
         }
@@ -837,7 +856,8 @@ extension CapacitorUpdaterPlugin {
         let previousShakeChannelSelectorEnabled = UserDefaults.standard.object(forKey: self.previewPreviousShakeChannelSelectorDefaultsKey) as? Bool
             ?? self.getBooleanConfig("allowShakeChannelSelector", defaultValue: false)
         self.restorePreviewPreviousNextBundle(deferVersionBelowNativeStat: true)
-        self.restorePreviewPreviousAppId()
+        defaultChannelStateLock.lock()
+        self.restorePreviewPreviousAppId(defaults: .standard)
         if !self.restorePreviewPreviousDefaultChannel() {
             logger.warn("Default channel preview restore will retry on next launch")
         }
@@ -847,9 +867,9 @@ extension CapacitorUpdaterPlugin {
         if keepPreviewGuard {
             self.implementation.previewSession = true
         } else {
-            self.implementation.previewSession = false
             self.clearIncomingPreviewTransition()
         }
+        defaultChannelStateLock.unlock()
         self.implementation.flushPendingVersionBelowNativeStat()
         self.shakeMenuEnabled = previousShakeMenuEnabled
         self.shakeChannelSelectorEnabled = previousShakeChannelSelectorEnabled
@@ -922,12 +942,7 @@ extension CapacitorUpdaterPlugin {
     }
 
     private func restorePreviewPreviousAppId() {
-        guard let previousAppId = UserDefaults.standard.string(forKey: self.previewPreviousAppIdDefaultsKey),
-              !previousAppId.isEmpty else {
-            return
-        }
-        self.implementation.appId = previousAppId
-        logger.info("Restored appId after preview: \(previousAppId)")
+        self.restorePreviewPreviousAppId(defaults: .standard)
     }
 
     func restorePreviewPreviousDefaultChannel() -> Bool {
