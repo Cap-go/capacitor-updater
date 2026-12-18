@@ -102,7 +102,7 @@ function main() {
   }
 
   // Only defined text symbols count. Bridge registration strings alone do not prove inclusion.
-  const defined = symbolDump.split('\n').filter((line) => /^[0-9a-f]+\s+[Tt]\s+/i.test(line));
+  const defined = symbolDump.split('\n').filter((line) => /^[0-9a-f]+\s+t\s+/i.test(line));
   const missing = FORBIDDEN_SYMBOLS.filter((needle) => !defined.some((line) => line.includes(needle)));
   if (missing.length > 0) {
     console.error(
