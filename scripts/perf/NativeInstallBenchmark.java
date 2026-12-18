@@ -79,13 +79,9 @@ public class NativeInstallBenchmark {
             for (int i = 0; i < 512; i++) {
                 manifest.put(new org.json.JSONObject().put("file_name", "dir" + i + "/" + name).put("file_hash", hash));
             }
-            try (ZipOutputStream output = new ZipOutputStream(new FileOutputStream(zip))) {
-                for (int i = 0; i < 512; i++) {
-                    output.putNextEntry(new ZipEntry("assets/" + i + ".js"));
-                    output.write(data);
-                    output.closeEntry();
-                }
-            }
+            File zipWithDirectory = new File(root, "with-directory.zip");
+            writeFixture(zip, data, false);
+            writeFixture(zipWithDirectory, data, true);
             for (int run = 0; run < 6; run++) {
                 File links = new File(root, "links");
                 assertTrue(links.mkdir());
@@ -96,21 +92,57 @@ public class NativeInstallBenchmark {
                 start = System.nanoTime();
                 for (int i = 0; i < 512; i++) DownloadService.linkOrCopyImmutableFile(source, new File(links, i + ".js"));
                 long linkTime = System.nanoTime() - start;
-                start = System.nanoTime();
-                File out = updater.unzip("test", zip, "extracted");
-                long zipTime = System.nanoTime() - start;
                 for (int i = 0; i < 512; i++) {
                     assertArrayEquals(data, Files.readAllBytes(new File(links, i + ".js").toPath()));
-                    assertArrayEquals(data, Files.readAllBytes(new File(out, "assets/" + i + ".js").toPath()));
                 }
-                Log.i("CapgoBench", "run=" + run + " lookup_ns=" + lookup + " link_ns=" + linkTime + " unzip_ns=" + zipTime);
                 remove(links);
-                remove(out);
+                // Alternate order so neither fixture always pays the first extraction cost.
+                boolean directoryFirst = run % 2 == 1;
+                long first = measureUnzip(updater, directoryFirst ? zipWithDirectory : zip, data);
+                long second = measureUnzip(updater, directoryFirst ? zip : zipWithDirectory, data);
+                Log.i(
+                    "CapgoBench",
+                    "run=" +
+                        run +
+                        " lookup_ns=" +
+                        lookup +
+                        " link_ns=" +
+                        linkTime +
+                        " unzip_ns=" +
+                        (directoryFirst ? second : first) +
+                        " unzip_with_directory_ns=" +
+                        (directoryFirst ? first : second)
+                );
             }
         } finally {
             if (cached != null) Files.deleteIfExists(cached.toPath());
             remove(root);
         }
+    }
+
+    private static void writeFixture(File zip, byte[] data, boolean includeDirectory) throws Exception {
+        try (ZipOutputStream output = new ZipOutputStream(new FileOutputStream(zip))) {
+            if (includeDirectory) {
+                output.putNextEntry(new ZipEntry("assets/"));
+                output.closeEntry();
+            }
+            for (int i = 0; i < 512; i++) {
+                output.putNextEntry(new ZipEntry("assets/" + i + ".js"));
+                output.write(data);
+                output.closeEntry();
+            }
+        }
+    }
+
+    private long measureUnzip(CapgoUpdater updater, File zip, byte[] data) throws Exception {
+        long start = System.nanoTime();
+        File out = updater.unzip("test", zip, "extracted");
+        long elapsed = System.nanoTime() - start;
+        for (int i = 0; i < 512; i++) {
+            assertArrayEquals(data, Files.readAllBytes(new File(out, "assets/" + i + ".js").toPath()));
+        }
+        remove(out);
+        return elapsed;
     }
 
     private void remove(File file) {
