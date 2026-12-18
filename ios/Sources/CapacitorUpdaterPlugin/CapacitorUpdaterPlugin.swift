@@ -516,7 +516,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         if previewSessionEnabled,
            let previewAppId = UserDefaults.standard.string(forKey: previewAppIdDefaultsKey),
            !previewAppId.isEmpty {
-            implementation.appId = previewAppId
+            replaceAppIdentity(previewAppId)
             logger.info("Using preview appId \(previewAppId)")
         }
         #else
@@ -1014,6 +1014,14 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         channelGeneration &+= 1
     }
     #endif
+
+    func replaceAppIdentity(_ appId: String) {
+        defaultChannelStateLock.lock()
+        defer { defaultChannelStateLock.unlock() }
+        guard implementation.appId != appId else { return }
+        channelGeneration &+= 1
+        implementation.appId = appId
+    }
 
     func channelChangeWriter(defaults: UserDefaults = .standard) -> (String?, String) -> Bool {
         channelAssignment(defaults: defaults).persist
@@ -5671,7 +5679,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
               !previousAppId.isEmpty else {
             return
         }
-        self.implementation.appId = previousAppId
+        self.replaceAppIdentity(previousAppId)
         logger.info("Restored appId after preview: \(previousAppId)")
     }
 
@@ -5798,7 +5806,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             call.reject("setAppId called without appId")
             return
         }
-        implementation.appId = appId
+        replaceAppIdentity(appId)
         call.resolve()
         #else
         logger.error("setAppId called without allowModifyAppId")

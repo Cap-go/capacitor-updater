@@ -412,6 +412,17 @@ final class UpdateLifecycleTests: XCTestCase {
         XCTAssertNil(assignment.requestAppId())
     }
 
+    func testChannelAssignmentDoesNotSurviveAppIdRoundTrip() {
+        plugin.replaceAppIdentity("first")
+        let assignment = plugin.channelAssignment()
+        plugin.replaceAppIdentity("first")
+        XCTAssertEqual(assignment.requestAppId(), "first")
+        plugin.replaceAppIdentity("second")
+        plugin.replaceAppIdentity("first")
+        XCTAssertNil(assignment.requestAppId())
+        XCTAssertFalse(assignment.persist("late", "configured"))
+    }
+
     func testOutgoingPreviewCannotAssignChannelsDuringLiveReload() {
         updater.appId = "live"
         updater.previewSession = true

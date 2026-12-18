@@ -236,7 +236,7 @@ extension CapacitorUpdaterPlugin {
 
     private func updateCurrentPreviewSessionMetadata(from preview: [String: Any]) {
         if let appId = self.metadataString(preview, "appId") {
-            self.implementation.appId = appId
+            self.replaceAppIdentity(appId)
             UserDefaults.standard.set(appId, forKey: self.previewAppIdDefaultsKey)
         } else {
             self.restorePreviewPreviousAppId()
@@ -400,7 +400,7 @@ extension CapacitorUpdaterPlugin {
         }
 
         if let previewAppId = previewAppId, !previewAppId.isEmpty {
-            self.implementation.appId = previewAppId
+            self.replaceAppIdentity(previewAppId)
             UserDefaults.standard.set(previewAppId, forKey: self.previewAppIdDefaultsKey)
             logger.info("Preview session using appId: \(previewAppId)")
         }
