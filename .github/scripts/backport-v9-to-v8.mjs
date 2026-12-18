@@ -3610,7 +3610,8 @@ export function runBackportV9ToV8(options = {}) {
       if (!prepareOnly || expectedRemoteHeadSha) {
         throw new Error(`Cannot replace an existing branch or create a draft outside prepare mode: ${attempt1Reason}`);
       }
-      preparedPr = { sha, baseV8Sha, branchName, method: 'conflict', conflicts: initialConflicts };
+      preparedPr = { sha, baseV8Sha, branchName, method: 'conflict', conflicts: initialConflicts,
+        explicitDispatch: Boolean(resolvedExplicitSha) };
       const restored = restoreStartingHead(repoRoot, startingHeadState);
       if (!restored.ok) recordRecoveryFailure(restored.error);
       break;
@@ -4426,11 +4427,14 @@ export function publishPreparedBackport(options = {}) {
       }
 
       if (pr.method === 'conflict') {
-        if (explicitDispatch || expectedRemoteHeadSha || artifact.patchFile || !/^[a-f0-9]{40}$/.test(pr.sha)) {
+        if (expectedRemoteHeadSha || artifact.patchFile || !/^[a-f0-9]{40}$/.test(pr.sha)) {
           throw new Error('Resolution drafts must be new branches with no supplied patch');
         }
         runGit(['merge-base', '--is-ancestor', pr.sha, `origin/${v9Cfg.sourceBranch || 'main'}`], { cwd: repoRoot });
-        if (!skipPush && lookupBackportPrState(repoSlug, targetBranch, expectedBranch, ghEnv, secretsToRedact).status !== 'none') {
+        const priorStatus = options.lookupPrState
+          ? options.lookupPrState(expectedBranch).status
+          : skipPush ? 'none' : lookupBackportPrState(repoSlug, targetBranch, expectedBranch, ghEnv, secretsToRedact).status;
+        if (priorStatus !== 'none' && !(explicitDispatch && priorStatus === 'closed-unmerged')) {
           return { status: 'pr-exists', createdPrs: [] };
         }
         const paths = (Array.isArray(pr.conflicts) ? pr.conflicts : [])
@@ -7755,6 +7759,30 @@ function selfTest({ fast = false } = {}) {
     const logB = runGit(['log', '-1', '--format=%B'], { cwd: fxB.workDir });
     assert.match(logB, new RegExp(`Backported-from: ${fixShaB}`));
     assert.match(logB, /Backport-method: codex/);
+
+    // An explicit retry may replace a closed rejection only after the remote branch is gone.
+    const rejectedState = persistStateToStateBranch({
+      repoRoot: draftClone, targetBranch: 'v8', stateBranch: 'backport/v9-to-v8-state',
+      stateFile: '.github/v9-backport-state.json', skipPush: false,
+      state: { lastReviewedMainSha: fixShaB, entries: { [fixShaB]: { status: 'rejected', reason: 'pr-closed-unmerged' } } },
+    });
+    assert.ok(rejectedState.ok, rejectedState.error);
+    const retryDir = path.join(dirB, 'retry');
+    const retryOptions = { ...draftOptions, repoRoot: draftClone, commitSha: fixShaB, outputDir: retryDir };
+    runGit(['checkout', 'main'], { cwd: draftClone });
+    assert.equal(runBackportV9ToV8(retryOptions).status, 'prepared-pr');
+    const retry = JSON.parse(fs.readFileSync(path.join(retryDir, 'result.json'), 'utf8'));
+    assert.equal(retry.pr.explicitDispatch, true);
+    const retryPublish = { repoRoot: draftClone, configPath: fxB.cfgPath, artifactDir: retryDir, skipPush: true };
+    for (const status of ['open', 'merged']) {
+      assert.equal(publishPreparedBackport({ ...retryPublish, lookupPrState: () => ({ status }) }).status, 'pr-exists');
+    }
+    const retried = publishPreparedBackport({ ...retryPublish, lookupPrState: () => ({ status: 'closed-unmerged' }) });
+    assert.equal(retried.status, 'created-pr');
+    assert.equal(runGit(['diff', '--name-only', 'origin/v8', 'HEAD'], { cwd: draftClone }).trim(), 'BACKPORT_CONFLICT.md');
+    runGit(['push', 'origin', draft.pr.branchName], { cwd: draftClone });
+    runGit(['checkout', 'main'], { cwd: draftClone });
+    assert.throws(() => runBackportV9ToV8({ ...retryOptions, outputDir: path.join(dirB, 'existing') }), /Cannot replace an existing branch/);
 
     // 4c. mainUntil gate + open-PR gate + invalid targetConfig check
     const dirC = path.join(tmpRoot, 'case-c');
