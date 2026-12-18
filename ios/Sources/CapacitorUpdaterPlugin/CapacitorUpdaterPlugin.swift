@@ -297,7 +297,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private let cleanupStateLock = NSLock()
     let defaultChannelStateLock = NSRecursiveLock()
     private var channelGeneration = 0
+    #if CAPGO_UPDATER_PREVIEW
     private var preparingPreviewChannel = false
+    #endif
     private let cleanupGroup = DispatchGroup()
     private var cleanupComplete = false
     private var cleanupTimedOut = false
@@ -857,6 +859,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
     #endif
 
+    #if CAPGO_UPDATER_PREVIEW
     enum DefaultChannelPreviewSnapshot: Equatable {
         case missing
         case invalidated
@@ -964,6 +967,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return false
         }
     }
+    #endif
 
     func defaultChannelStateFile() -> URL? {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
@@ -1105,15 +1109,22 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         defer { defaultChannelStateLock.unlock() }
         let appId = implementation.appId
         let generation = channelGeneration
+        #if CAPGO_UPDATER_PREVIEW
         let preview = previewSessionEnabled
         let accepted = !preparingPreviewChannel && (preview || !implementation.previewSession)
+        #else
+        let preview = false
+        let accepted = true
+        #endif
         let requestAppId = { [weak self] () -> String? in
             guard let self else { return nil }
             self.defaultChannelStateLock.lock()
             defer { self.defaultChannelStateLock.unlock() }
-            guard accepted, !self.preparingPreviewChannel, generation == self.channelGeneration,
-                  appId == self.implementation.appId,
+            guard accepted, generation == self.channelGeneration, appId == self.implementation.appId else { return nil }
+            #if CAPGO_UPDATER_PREVIEW
+            guard !self.preparingPreviewChannel,
                   preview == (self.previewSessionEnabled || self.implementation.previewSession) else { return nil }
+            #endif
             return appId
         }
         let persist = { [weak self] (channel: String?, configured: String) -> Bool in
@@ -1130,6 +1141,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return (requestAppId, persist)
     }
 
+    #if CAPGO_UPDATER_PREVIEW
     private func hasRecoverableChannelWithoutLock(_ snapshot: URL, defaults: UserDefaults) -> Bool {
         switch self.defaultChannelPreviewSnapshotWithoutLock(file: snapshot) {
         case .missing:
@@ -1140,10 +1152,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return true
         }
     }
+    #endif
 
     private func persistExplicitChannelChange(_ channel: String?, preview: Bool, defaults: UserDefaults) -> Bool {
         guard let stateFile = self.defaultChannelStateFile() else { return false }
         do {
+            #if CAPGO_UPDATER_PREVIEW
             if preview {
                 try self.persistDefaultChannelStateWithoutLock(channel: channel, file: stateFile)
                 return true
@@ -1167,6 +1181,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             defaults.removeObject(forKey: previewPreviousDefaultChannelDefaultsKey)
             defaults.removeObject(forKey: previewPreviousDefaultChannelWasSetDefaultsKey)
             return true
+            #else
+            _ = preview
+            try self.persistDefaultChannelStateWithoutLock(channel: channel, file: stateFile)
+            return true
+            #endif
         } catch {
             logger.warn("Cannot save channel choice: \(error.localizedDescription)")
             return false
