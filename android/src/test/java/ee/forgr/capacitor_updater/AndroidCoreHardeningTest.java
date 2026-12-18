@@ -2966,23 +2966,28 @@ public class AndroidCoreHardeningTest {
 
     @Test
     public void delayedActiveObserverSettlesWithoutTakingReplacement() throws Exception {
-        assertMissingObserver(false, false);
+        assertMissingObserver(false, false, false);
     }
 
     @Test
     public void provisionalObserverReleasesWaiterWhenKeepRetainedAnotherUuid() throws Exception {
-        assertMissingObserver(true, false);
+        assertMissingObserver(true, false, false);
     }
 
     @Test
     public void prunedObserverLeavesReplacementRegistrationAndSnapshotIntact() throws Exception {
-        assertMissingObserver(false, true);
+        assertMissingObserver(false, true, false);
+    }
+
+    @Test
+    public void provisionalObserverReleasesWaiterWhenQueueStaysEmpty() throws Exception {
+        assertMissingObserver(true, false, true);
     }
 
     @SuppressWarnings("unchecked")
-    private void assertMissingObserver(boolean provisional, boolean successor) throws Exception {
+    private void assertMissingObserver(boolean provisional, boolean successor, boolean empty) throws Exception {
         Context context = RuntimeEnvironment.getApplication();
-        String id = "prunedactive" + provisional + successor;
+        String id = "prunedactive" + provisional + successor + empty;
         var updater = spy(new CapgoUpdater(new Logger("test")));
         updater.appContext = context;
         updater.documentsDir = temporary.newFolder();
@@ -2993,6 +2998,7 @@ public class AndroidCoreHardeningTest {
         var requests = org.mockito.ArgumentCaptor.forClass(androidx.work.OneTimeWorkRequest.class);
         when(manager.beginUniqueWork(anyString(), any(), requests.capture())).thenReturn(continuation);
         stubKeptOwner(manager, continuation);
+        ListenableFuture<List<WorkInfo>> queue = mock(ListenableFuture.class);
         if (provisional) {
             ListenableFuture<WorkInfo> unavailable = mock(ListenableFuture.class);
             when(manager.getWorkInfoById(any(UUID.class))).thenReturn(unavailable);
@@ -3003,11 +3009,11 @@ public class AndroidCoreHardeningTest {
             })
                 .when(unavailable)
                 .addListener(any(), any());
-            ListenableFuture<List<WorkInfo>> queue = mock(ListenableFuture.class);
+
             when(manager.getWorkInfosForUniqueWork(anyString())).thenReturn(queue);
-            when(queue.get(any(Long.class), any(TimeUnit.class)))
-                .thenReturn(List.of())
-                .thenThrow(new TimeoutException());
+            // The first read is the manifest preflight, before KEEP.
+            var preflight = when(queue.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of());
+            if (!empty) preflight.thenThrow(new TimeoutException(), new TimeoutException());
         } else stubAdmittedCandidate(manager);
         var live = new MutableLiveData<List<WorkInfo>>();
         when(manager.getWorkInfosForUniqueWorkLiveData(anyString())).thenReturn(live);
@@ -3025,13 +3031,39 @@ public class AndroidCoreHardeningTest {
             when(replacement.getId()).thenReturn(successor ? requests.getValue().getId() : UUID.randomUUID());
             when(replacement.getState()).thenReturn(WorkInfo.State.ENQUEUED);
             when(replacement.getProgress()).thenReturn(Data.EMPTY);
-            live.setValue(List.of(replacement));
+            live.setValue(empty ? List.of() : List.of(replacement));
+            if (empty) {
+                var main = org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper());
+                long limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+                while (!live.hasObservers() && System.nanoTime() < limit) {
+                    main.idle();
+                    Thread.sleep(5);
+                }
+                assertTrue(live.hasObservers());
+                // A matching row cancels the pending release, even if the
+                // observer's initial view of the queue was empty.
+                WorkInfo active = mock(WorkInfo.class);
+                when(active.getId()).thenReturn(original);
+                when(active.getState()).thenReturn(WorkInfo.State.RUNNING);
+                when(active.getProgress()).thenReturn(Data.EMPTY);
+                live.setValue(List.of(active));
+                main.idleFor(1100, TimeUnit.MILLISECONDS);
+                assertTrue(live.hasObservers());
+                assertFalse(waiter.isDone());
+                assertTrue(DataManager.hasSnapshot(context, id));
+                live.setValue(List.of());
+                main.idleFor(600, TimeUnit.MILLISECONDS);
+                assertFalse(waiter.isDone());
+                live.setValue(List.of());
+                main.idleFor(500, TimeUnit.MILLISECONDS);
+            }
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
             while (!waiter.isDone() && System.nanoTime() < deadline) {
                 org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle();
                 Thread.sleep(5);
             }
             assertTrue(waiter.isCancelled());
+            if (provisional) verify(queue, times(empty ? 2 : 3)).get(any(Long.class), any(TimeUnit.class));
             assertEquals(successor, updater.hasPendingDownloadFinalizationForBundleId(id));
             assertEquals(successor, updater.isVersionDownloadObservedInThisProcess("1.2.3"));
             assertFalse(DataManager.getInstance().hasManifestRequest(id, original));

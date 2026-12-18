@@ -2879,32 +2879,41 @@ public class CapgoUpdater {
             if (observerRemoved.get()) {
                 return;
             }
+            // WorkManager may prune a terminal row before LiveData reports it.
+            // Without the terminal output we cannot publish success. Release the
+            // waiter and leave DOWNLOADING for orphan recovery rather than
+            // rewriting a bundle row that may already belong to a successor.
+            Runnable releaseMissing = () -> {
+                if (observerRemoved.get() || !terminalHandled.compareAndSet(false, true)) return;
+                removeObserver.run();
+                observedDownloadVersions.remove(registration);
+                io.execute(() -> {
+                    try {
+                        DataManager data = DataManager.getInstance();
+                        if (observed.provisional) data.discardKeepCandidate(id, observed.pinnedId());
+                        else data.retireObservedManifest(id, observedVersion, observed.pinnedId());
+                    } finally {
+                        retireDownloadFinalization(finalization);
+                        cancelled.run();
+                    }
+                });
+            };
+            // Allow a transient empty emission to be superseded. Repeated empty
+            // lists must not restart the deadline and strand the registration.
+            final AtomicBoolean emptyPending = new AtomicBoolean();
             observerRef[0] = (workInfos) -> {
                 if (workInfos == null) return;
 
                 WorkInfo workInfo = observed.select(workInfos);
-                if (workInfo == null) {
-                    // A nonempty queue without our UUID means KEEP pruned the
-                    // active row or never admitted the provisional candidate.
-                    // Leave the other observer's registration and legacy reader intact.
-                    if (
-                        (observed.confirmedActive || observed.provisional) &&
-                        !workInfos.isEmpty() &&
-                        terminalHandled.compareAndSet(false, true)
-                    ) {
-                        removeObserver.run();
-                        observedDownloadVersions.remove(registration);
-                        io.execute(() -> {
-                            try {
-                                DataManager data = DataManager.getInstance();
-                                if (observed.provisional) data.discardKeepCandidate(id, observed.pinnedId());
-                                else data.retireObservedManifest(id, observedVersion, observed.pinnedId());
-                            } finally {
-                                retireDownloadFinalization(finalization);
-                                cancelled.run();
-                            }
-                        });
+                if (workInfo == null && workInfos.isEmpty()) {
+                    if ((observed.provisional || observed.confirmedActive) && emptyPending.compareAndSet(false, true)) {
+                        mainHandler().postDelayed(releaseMissing, 1000);
                     }
+                    return;
+                }
+                if (emptyPending.getAndSet(false)) mainHandler().removeCallbacks(releaseMissing);
+                if (workInfo == null) {
+                    if (observed.confirmedActive || observed.provisional) releaseMissing.run();
                     return;
                 }
                 Data progress = workInfo.getProgress();
