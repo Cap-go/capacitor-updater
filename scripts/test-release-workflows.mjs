@@ -249,7 +249,7 @@ try {
   assert.equal(backportConfig.v9Backport.targetBranch, 'v8');
   assert.equal(backportConfig.v9Backport.stateBranch, 'backport/v9-to-v8-state');
   assert.ok(Array.isArray(backportConfig.v9Backport.skipCommits));
-  assert.ok(backportConfig.v9Backport.codexTimeoutMs <= 600000, 'codexTimeoutMs must stay within 10m');
+  assert.equal(backportConfig.v9Backport.conflictDrafts, true, 'CI must route failed candidates to resolution drafts');
 
   assert.equal(backportWorkflow.concurrency, undefined, 'Concurrency must live per job rather than canceling across unrelated main pushes');
   assert.deepEqual(backportWorkflow.on.workflow_run?.workflows, ['Bump version']);
@@ -269,8 +269,8 @@ try {
   const prepareCheckoutStep = prepareJob.steps.find((step) => step.uses?.startsWith('actions/checkout@'));
   assert.equal(prepareCheckoutStep?.with?.['persist-credentials'], false, 'prepare checkout must set persist-credentials: false');
   const prepareText = JSON.stringify(prepareJob);
-  assert.ok(prepareText.includes('apparmor_restrict_unprivileged_userns'), 'prepare job must relax AppArmor userns on Linux');
-  assert.ok(prepareText.includes('unprivileged_userns_clone'), 'prepare job must enable unprivileged userns clone on Linux');
+  assert.doesNotMatch(prepareText, /apparmor_restrict_unprivileged_userns|unprivileged_userns_clone/);
+  assert.doesNotMatch(prepareText, /OPENAI_API_TOKEN|CODEX_API_KEY|BACKPORT_MODEL/);
   assert.ok(!prepareText.includes('PERSONAL_ACCESS_TOKEN'), 'prepare job must never receive PERSONAL_ACCESS_TOKEN');
   assert.ok(!prepareText.includes('insteadOf'), 'prepare job must not persist credentials via git config insteadOf');
   assert.ok(!prepareText.includes('git config --global'), 'prepare job must not persist global git credentials');
@@ -342,7 +342,7 @@ try {
     assert.ok(job['timeout-minutes'] > 0 && job['timeout-minutes'] <= 10, `${jobName} must cap timeout-minutes <= 10`);
   }
   assert.ok(!v9Script.includes('--full-auto'), 'backport-v9-to-v8.mjs must not pass unsupported --full-auto to Codex');
-  assert.ok(v9Script.includes('CODEX_API_KEY'), 'backport-v9-to-v8.mjs must authenticate Codex via CODEX_API_KEY');
+  assert.ok(v9Script.includes('--draft'), 'unresolved backports need draft PRs');
   assert.ok(v9Script.includes('core.hooksPath=/dev/null'), 'backport-v9-to-v8.mjs must disable repo git hooks');
   assert.ok(v9Script.includes('formatCommandOutput'), 'backport-v9-to-v8.mjs must capture combined command tails and timeouts');
   assert.ok(v9Script.includes('--topo-order'), 'backport-v9-to-v8.mjs must walk commits in topological order');

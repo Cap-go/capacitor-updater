@@ -13,9 +13,8 @@
  * 5. For each candidate: try clean `git cherry-pick --no-commit`, restore protected paths,
  *    apply v8 constraints + bump patch version (falling back on constraint errors), validate final
  *    staged diff for protected files & v9 markers, and run `bun` verification in a secret-free env.
- * 6. If cherry-pick conflicts, introduces v9-only markers, or fails verification, install base v8
- *    dependencies cleanly (`--ignore-scripts` and strict dep-fingerprint invalidation) before
- *    entering the networkless Codex sandbox (`CODEX_API_KEY`, no `GH_TOKEN`).
+ * 6. CI queues failed candidates as isolated resolution drafts. Only the local legacy
+ *    fallback can invoke Codex when conflict drafts are disabled.
  * 7. Supports two-job privilege separation: `--prepare-only --output-dir <dir>` exports an
  *    unprivileged patch + state artifact (`candidate.patch` + `result.json`), and
  *    `--publish-artifact <dir>` validates, commits, pushes, and opens PRs/issues in a separate
@@ -1268,6 +1267,11 @@ export function normalizeApiPullRequest(pr) {
   };
 }
 
+const conflictPrefix = '[Backport conflict] ';
+function isConflictDraft(pr) {
+  return (pr?.draft ?? pr?.isDraft) === true && String(pr.title || '').startsWith(conflictPrefix);
+}
+
 export function matchOpenManagedBackportPr(prs, targetBranch) {
   if (!Array.isArray(prs)) {
     return null;
@@ -1277,6 +1281,7 @@ export function matchOpenManagedBackportPr(prs, targetBranch) {
     const pr = normalizeApiPullRequest(rawPr);
     const headRefName = String(pr?.headRefName || '');
     const labels = Array.isArray(pr?.labels) ? pr.labels.map((l) => (typeof l === 'string' ? l : l?.name)) : [];
+    if (headRefName.startsWith(branchPrefix) && isConflictDraft(rawPr)) continue;
     if (headRefName.startsWith(branchPrefix) || labels.includes('v9-backport')) {
       return {
         number: String(pr.number || ''),
@@ -1323,7 +1328,7 @@ export function classifyPrListStates(prs) {
   }
   const open = prs.find((p) => String(p?.state || '').toUpperCase() === 'OPEN');
   if (open) {
-    return { status: 'open', prNumber: String(open.number || '') || null };
+    return { status: 'open', conflictDraft: isConflictDraft(open), prNumber: String(open.number || '') || null };
   }
   const closed = prs.find((p) => String(p?.state || '').toUpperCase() === 'CLOSED');
   if (closed) {
@@ -1349,7 +1354,7 @@ function lookupBackportPrState(repoSlug, targetBranch, branchName, ghEnv, secret
       '--limit',
       '100',
       '--json',
-      'number,state,mergedAt',
+      'number,state,mergedAt,isDraft,title',
     ],
     { env: ghEnv, timeout: 30_000 },
   );
@@ -2727,6 +2732,7 @@ export function commitPushAndOpenPr({
         [
           'pr',
           'create',
+          ...(method === 'conflict' ? ['--draft'] : []),
           '--repo',
           repoSlug,
           '--base',
@@ -2749,7 +2755,7 @@ export function commitPushAndOpenPr({
       if (!createRes.ok) {
         const retryCreateRes = tryRun(
           'gh',
-          ['pr', 'create', '--repo', repoSlug, '--base', targetBranch, '--head', branchName, '--title', prTitle, '--body', prBody],
+          ['pr', 'create', ...(method === 'conflict' ? ['--draft'] : []), '--repo', repoSlug, '--base', targetBranch, '--head', branchName, '--title', prTitle, '--body', prBody],
           { cwd: repoRoot, env: ghEnv, timeout: 30_000 },
         );
         if (!retryCreateRes.ok) {
@@ -3286,6 +3292,8 @@ export function runBackportV9ToV8(options = {}) {
         skipped.push({ sha, reason: 'pr-merged' });
         continue;
       }
+      // A pending resolution stays unrecorded until it merges or is closed.
+      if (prState.status === 'open' && prState.conflictDraft) continue;
       if (prState.status === 'open') {
         console.log(`Open v9-backport PR #${prState.prNumber || '?'} already exists for ${branchName}; stopping.`);
         openPrFound = prState.prNumber || 'open';
@@ -3594,7 +3602,21 @@ export function runBackportV9ToV8(options = {}) {
       break;
     }
 
-    // Attempt 2: Codex adaptation fallback
+    if (!method && (options.conflictDrafts ?? v9Cfg.conflictDrafts)) {
+      if (dryRun) {
+        console.log(`[dry-run] Would open a resolution draft for ${sha}: ${attempt1Reason}`);
+        continue;
+      }
+      if (!prepareOnly || expectedRemoteHeadSha) {
+        throw new Error(`Cannot replace an existing branch or create a draft outside prepare mode: ${attempt1Reason}`);
+      }
+      preparedPr = { sha, baseV8Sha, branchName, method: 'conflict', conflicts: initialConflicts };
+      const restored = restoreStartingHead(repoRoot, startingHeadState);
+      if (!restored.ok) recordRecoveryFailure(restored.error);
+      break;
+    }
+
+    // Optional legacy fallback for local configurations.
     if (!method) {
       if (dryRun) {
         console.log(`[dry-run] Would invoke Codex (${model}) fallback for ${sha.slice(0, 8)} (${attempt1Reason})`);
@@ -3990,7 +4012,7 @@ export function runBackportV9ToV8(options = {}) {
         skippedCount: skipped.length,
         deferredCount: deferred.length,
         pr: preparedPr,
-        patchFile: preparedPr ? 'candidate.patch' : null,
+        patchFile: preparedPatchText ? 'candidate.patch' : null,
         issue: preparedIssue,
         fatalError: preparedFatalError,
         ...(preparedRecoveryError ? { recoveryError: preparedRecoveryError } : {}),
@@ -4359,7 +4381,7 @@ export function publishPreparedBackport(options = {}) {
     if (!isSafeRef(pr.branchName) || pr.branchName !== expectedBranch) {
       throw new Error(`Invalid branchName in prepared PR artifact: ${pr.branchName}`);
     }
-    if (pr.method !== 'cherry-pick' && pr.method !== 'codex') {
+    if (!['cherry-pick', 'codex', 'conflict'].includes(pr.method)) {
       throw new Error(`Invalid method in prepared PR artifact: ${pr.method}`);
     }
     const explicitDispatch = pr.explicitDispatch === true;
@@ -4403,58 +4425,87 @@ export function publishPreparedBackport(options = {}) {
         );
       }
 
-      const patchFileName = artifact.patchFile || 'candidate.patch';
-      if (patchFileName.includes('/') || patchFileName.includes('\\') || patchFileName.includes('..')) {
-        throw new Error(`Unsafe patchFile name: ${patchFileName}`);
-      }
-      const patchPath = path.join(artifactDir, patchFileName);
-      if (!fs.existsSync(patchPath)) {
-        throw new Error(`Missing prepared patch file at ${patchPath}`);
-      }
-
-      runGit(['checkout', '--no-overwrite-ignore', '-B', pr.branchName, pr.baseV8Sha], { cwd: repoRoot });
-      let allowRootLockfile = false;
-      try {
-        runGit(['apply', '--index', '--binary', patchPath], { cwd: repoRoot });
-
-        const basePkg = readJsonFromGitRef(repoRoot, pr.baseV8Sha, 'package.json');
-        const stagedPkgText = runGit(['show', ':package.json'], { cwd: repoRoot });
-        const stagedPkg = JSON.parse(stagedPkgText);
-        assertPreparedTargetFresh({
-          repoRoot,
-          targetBranch,
-          targetConfig,
-          baseV8Sha: pr.baseV8Sha,
-          basePkg,
-          stagedPkg,
+      if (pr.method === 'conflict') {
+        if (explicitDispatch || expectedRemoteHeadSha || artifact.patchFile || !/^[a-f0-9]{40}$/.test(pr.sha)) {
+          throw new Error('Resolution drafts must be new branches with no supplied patch');
+        }
+        runGit(['merge-base', '--is-ancestor', pr.sha, `origin/${v9Cfg.sourceBranch || 'main'}`], { cwd: repoRoot });
+        if (!skipPush && lookupBackportPrState(repoSlug, targetBranch, expectedBranch, ghEnv, secretsToRedact).status !== 'none') {
+          return { status: 'pr-exists', createdPrs: [] };
+        }
+        const paths = (Array.isArray(pr.conflicts) ? pr.conflicts : [])
+          .filter((file) => typeof file === 'string' && /^[a-zA-Z0-9_./-]{1,250}$/.test(file))
+          .slice(0, 40);
+        const title = `${conflictPrefix}${pr.sha.slice(0, 8)} onto ${targetBranch}`;
+        const body = [
+          '## What', `Resolve the [source commit](https://github.com/${repoSlug}/commit/${pr.sha}) on ${targetBranch}.`,
+          '## Why', paths.length ? `Conflicting files: ${paths.join(', ')}` : 'Automatic application or verification failed. Inspect the prepare job log.',
+          '## How', `Update this branch from ${targetBranch}. Run \`git rm BACKPORT_CONFLICT.md\` and commit the removal, then \`git cherry-pick --no-commit ${pr.sha}\`. Resolve conflicts, preserve LTS pins and APIs, and include \`Backported-from: ${pr.sha}\` in the final commit.`,
+          '## Testing', 'Run bun run fmt and bun run verify before requesting review.',
+          '## Not Tested', 'This automated draft contains only this checklist. No source changes have been applied.',
+        ].join('\n\n');
+        runGit(['checkout', '--no-overwrite-ignore', '-B', expectedBranch, currentTargetSha], { cwd: repoRoot });
+        fs.writeFileSync(path.join(repoRoot, 'BACKPORT_CONFLICT.md'), body + '\n', { flag: 'wx' });
+        runGit(['add', '--', 'BACKPORT_CONFLICT.md'], { cwd: repoRoot });
+        publishedPr = commitPushAndOpenPr({
+          repoRoot, baseRef: currentTargetSha, targetBranch, branchName: expectedBranch, sha: pr.sha,
+          method: 'conflict', commitMsg: title, prTitle: title, prBody: body, protectedPaths,
+          stageAll: false, skipPush, ghToken, repoSlug, ghEnv, secretsToRedact, expectedRemoteHeadSha: '',
         });
-        allowRootLockfile = packageDepsSnapshot(basePkg) !== packageDepsSnapshot(stagedPkg);
-      } catch (err) {
-        rollbackStagedPublish(repoRoot, pr.baseV8Sha, err);
-      }
+      } else {
+        const patchFileName = artifact.patchFile || 'candidate.patch';
+        if (patchFileName.includes('/') || patchFileName.includes('\\') || patchFileName.includes('..')) {
+          throw new Error(`Unsafe patchFile name: ${patchFileName}`);
+        }
+        const patchPath = path.join(artifactDir, patchFileName);
+        if (!fs.existsSync(patchPath)) {
+          throw new Error(`Missing prepared patch file at ${patchPath}`);
+        }
 
-      publishedPr = commitPushAndOpenPr({
-        repoRoot,
-        baseRef: pr.baseV8Sha,
-        targetBranch,
-        branchName: pr.branchName,
-        sha: pr.sha,
-        method: pr.method,
-        versionInfo: pr.versionInfo,
-        commitMsg: pr.commitMsg,
-        prTitle: pr.prTitle,
-        prBody: pr.prBody,
-        protectedPaths,
-        allowRootLockfile,
-        stageAll: false,
-        dryRun: false,
-        skipPush,
-        ghToken,
-        repoSlug,
-        ghEnv,
-        secretsToRedact,
-        expectedRemoteHeadSha,
-      });
+        runGit(['checkout', '--no-overwrite-ignore', '-B', pr.branchName, pr.baseV8Sha], { cwd: repoRoot });
+        let allowRootLockfile = false;
+        try {
+          runGit(['apply', '--index', '--binary', patchPath], { cwd: repoRoot });
+
+          const basePkg = readJsonFromGitRef(repoRoot, pr.baseV8Sha, 'package.json');
+          const stagedPkgText = runGit(['show', ':package.json'], { cwd: repoRoot });
+          const stagedPkg = JSON.parse(stagedPkgText);
+          assertPreparedTargetFresh({
+            repoRoot,
+            targetBranch,
+            targetConfig,
+            baseV8Sha: pr.baseV8Sha,
+            basePkg,
+            stagedPkg,
+          });
+          allowRootLockfile = packageDepsSnapshot(basePkg) !== packageDepsSnapshot(stagedPkg);
+        } catch (err) {
+          rollbackStagedPublish(repoRoot, pr.baseV8Sha, err);
+        }
+
+        publishedPr = commitPushAndOpenPr({
+          repoRoot,
+          baseRef: pr.baseV8Sha,
+          targetBranch,
+          branchName: pr.branchName,
+          sha: pr.sha,
+          method: pr.method,
+          versionInfo: pr.versionInfo,
+          commitMsg: pr.commitMsg,
+          prTitle: pr.prTitle,
+          prBody: pr.prBody,
+          protectedPaths,
+          allowRootLockfile,
+          stageAll: false,
+          dryRun: false,
+          skipPush,
+          ghToken,
+          repoSlug,
+          ghEnv,
+          secretsToRedact,
+          expectedRemoteHeadSha,
+        });
+      }
     }
   }
 
@@ -7645,6 +7696,31 @@ function selfTest({ fast = false } = {}) {
     runGit(['commit', '-m', 'fix(web): conflicting fix'], { cwd: fxB.workDir });
     const fixShaB = runGit(['rev-parse', 'HEAD'], { cwd: fxB.workDir }).trim();
     runGit(['push', 'origin', 'main'], { cwd: fxB.workDir });
+
+    const draftDir = path.join(dirB, 'draft');
+    const draftOptions = { repoRoot: fxB.workDir, configPath: fxB.cfgPath, prepareOnly: true,
+      outputDir: draftDir, skipPush: true, skipBuildChecks: true, conflictDrafts: true, codexApiKey: '' };
+    assert.equal(runBackportV9ToV8(draftOptions).status, 'prepared-pr');
+    const draft = JSON.parse(fs.readFileSync(path.join(draftDir, 'result.json'), 'utf8'));
+    assert.equal(draft.pr.method, 'conflict');
+    assert.equal(draft.patchFile, null);
+    const draftClone = path.join(dirB, 'draft-clone');
+    runGit(['clone', fxB.remoteDir, draftClone]);
+    runGit(['config', 'user.name', 'Test'], { cwd: draftClone });
+    runGit(['config', 'user.email', 'test@example.invalid'], { cwd: draftClone });
+    publishPreparedBackport({ repoRoot: draftClone, configPath: fxB.cfgPath, artifactDir: draftDir, skipPush: true });
+    assert.equal(runGit(['diff', '--name-only', 'origin/v8', 'HEAD'], { cwd: draftClone }).trim(), 'BACKPORT_CONFLICT.md');
+    const pending = { state: 'OPEN', title: conflictPrefix + 'test', draft: true, headRefName: draft.pr.branchName };
+    assert.equal(matchOpenManagedBackportPr([pending], 'v8'), null);
+    assert.ok(matchOpenManagedBackportPr([{ ...pending, draft: false }], 'v8'));
+    fxB.write('src/independent.ts', 'export const independent = true;\n');
+    runGit(['add', 'src/independent.ts'], { cwd: fxB.workDir });
+    runGit(['commit', '-m', 'fix: independent'], { cwd: fxB.workDir });
+    runGit(['push', 'origin', 'main'], { cwd: fxB.workDir });
+    const next = runBackportV9ToV8({ ...draftOptions, outputDir: path.join(dirB, 'next'),
+      lookupPrState: (branch) => classifyPrListStates(branch === pending.headRefName ? [pending] : []) });
+    assert.equal(next.createdPrs[0].method, 'cherry-pick');
+    assert.notEqual(next.createdPrs[0].sha, fixShaB);
 
     const mockCodexPath = path.join(tmpRoot, 'mock-codex.mjs');
     fs.writeFileSync(
