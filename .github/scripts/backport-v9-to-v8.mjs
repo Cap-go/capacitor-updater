@@ -1305,7 +1305,19 @@ export function matchOpenManagedBackportPr(prs, targetBranch) {
   return null;
 }
 
-function findOpenManagedBackportPr(repoSlug, targetBranch, ghEnv, secretsToRedact = []) {
+function collectResolutions(prs, targetBranch, readVersion) {
+  const versions = new Map();
+  for (const { head } of prs) {
+    if (!head?.ref?.startsWith(`backport/v9-to-${targetBranch}-`) || !isResolutionBranch(head.ref)) continue;
+    if (!/^[a-f0-9]{40}$/.test(head.sha)) throw new Error('Invalid resolution head');
+    const version = readVersion(head.sha);
+    // An unfinished resolution still owns the source even before it has a valid release version.
+    versions.set(head.ref, parseVersionTriple(version)?.[0] === 8 ? version : null);
+  }
+  return versions;
+}
+
+function findOpenManagedBackportPr(repoSlug, targetBranch, ghEnv, secretsToRedact, resolutions) {
   const res = tryRun(
     'gh',
     [
@@ -1327,13 +1339,26 @@ function findOpenManagedBackportPr(repoSlug, targetBranch, ghEnv, secretsToRedac
   } catch (err) {
     throw new Error(`Invalid JSON from gh api pulls lookup: ${err instanceof Error ? err.message : String(err)}`);
   }
-  return matchOpenManagedBackportPr(prs, targetBranch);
+  const upstream = prs.filter((pr) => pr.head?.repo?.full_name?.toLowerCase() === repoSlug.toLowerCase());
+  const versions = collectResolutions(upstream, targetBranch, (sha) => {
+    const pkg = tryRun('gh', ['api', `repos/${repoSlug}/contents/package.json?ref=${sha}`, '-H', 'Accept: application/vnd.github.raw+json'],
+      { env: ghEnv, timeout: 30_000 });
+    if (!pkg.ok) throw new Error('Failed to inspect resolution package at ' + sha);
+    try {
+      return JSON.parse(pkg.stdout).version;
+    } catch {
+      return null;
+    }
+  });
+  for (const [branch, version] of versions) resolutions.set(branch, version);
+  return matchOpenManagedBackportPr(upstream, targetBranch);
 }
 
 export function classifyPrListStates(prs) {
   if (!Array.isArray(prs) || prs.length === 0) {
     return { status: 'none', prNumber: null };
   }
+  prs = prs.filter((pr) => pr?.isCrossRepository === false || !Object.hasOwn(pr || {}, 'isCrossRepository'));
   const merged = prs.find((p) => String(p?.state || '').toUpperCase() === 'MERGED' || Boolean(p?.mergedAt));
   if (merged) {
     return { status: 'merged', prNumber: String(merged.number || '') || null };
@@ -1366,7 +1391,7 @@ function lookupBackportPrState(repoSlug, targetBranch, branchName, ghEnv, secret
       '--limit',
       '100',
       '--json',
-      'number,state,mergedAt',
+      'number,state,mergedAt,isCrossRepository',
     ],
     { env: ghEnv, timeout: 30_000 },
   );
@@ -1925,7 +1950,7 @@ function ensureLabels(repo, env) {
   }
 }
 
-function createOrUpdateIssue(repo, title, body, searchTitle, env) {
+function createOrUpdateIssue(repo, title, body, searchTitle, env, commentOnExisting = true) {
   const hasIssuesRes = tryRun('gh', ['api', `repos/${repo}`, '--jq', '.has_issues'], { env, timeout: 30_000 });
   if (!hasIssuesRes.ok || hasIssuesRes.stdout.trim() !== 'true') {
     return null;
@@ -1938,7 +1963,9 @@ function createOrUpdateIssue(repo, title, body, searchTitle, env) {
   );
   if (existing.ok && existing.stdout.trim()) {
     const num = existing.stdout.trim();
-    tryRun('gh', ['issue', 'comment', num, '--repo', repo, '--body', body], { env, timeout: 30_000 });
+    if (commentOnExisting) {
+      tryRun('gh', ['issue', 'comment', num, '--repo', repo, '--body', body], { env, timeout: 30_000 });
+    }
     return num;
   }
   const created = tryRun(
@@ -2728,7 +2755,7 @@ function openBackportPr({ repoRoot, branchName, targetBranch, sha, method, versi
     }
     return response.stdout.trim();
   };
-  const lookup = ['list', ...branchArgs, '--state', 'open', '--json', 'number', '-q', '.[0].number'];
+  const lookup = ['list', ...branchArgs, '--state', 'open', '--json', 'number,isCrossRepository', '-q', '[.[] | select(.isCrossRepository == false)][0].number // empty'];
   let prNumber = runPr(lookup, `Pushed backport branch ${branchName}, but failed to query existing open PRs`);
   if (prNumber) {
     runPr(['edit', prNumber, '--repo', repoSlug, ...metadata],
@@ -2905,11 +2932,12 @@ export function runBackportV9ToV8(options = {}) {
     secretsToRedact.push(codexApiKey);
   }
 
+  const resolutions = new Map(options.openResolutions);
   const findOpenPr =
     options.findOpenPr ||
     ((branch) =>
       !dryRun && !skipPush && ghToken && repoSlug
-        ? findOpenManagedBackportPr(repoSlug, branch, ghEnv, secretsToRedact)
+        ? findOpenManagedBackportPr(repoSlug, branch, ghEnv, secretsToRedact, resolutions)
         : null);
 
   const lookupPrState =
@@ -3062,7 +3090,7 @@ export function runBackportV9ToV8(options = {}) {
 
   const baseV8Pkg = readJsonFromGitRef(repoRoot, `origin/${targetBranch}`, 'package.json');
   const baseV8Version = baseV8Pkg?.version || '8.0.0';
-  const nextBaseVersion = readNextV8BaseVersion(repoRoot, targetBranch);
+  const nextBaseVersion = highestVersion([readNextV8BaseVersion(repoRoot, targetBranch), ...resolutions.values()]);
   const baseDepsKey = computeRefDepsFingerprint(repoRoot, `origin/${targetBranch}`);
   const depTracker = { installedKey: null };
 
@@ -3258,6 +3286,11 @@ export function runBackportV9ToV8(options = {}) {
       if (options.conflictDrafts ?? v9Cfg.conflictDrafts) {
         resolution = lookupPrState(branchName + '-conflict');
         if (resolution.status === 'merged') {
+          const title = 'Verify undelivered v8 resolution ' + sha;
+          preparedIssue ??= {
+            sha, title, searchTitle: title, kind: 'missing-trailer',
+            body: `The merged resolution for ${sha} lacks a Backported-from trailer. Verify the target tree, remove any outstanding checklist and apply the source fix if missing. Add the source trailer only after confirming delivery. The queue has not acknowledged this commit.`,
+          };
           console.warn('Merged resolution missing Backported-from trailer for ' + sha + '; leaving unacknowledged.');
           continue;
         }
@@ -4072,7 +4105,7 @@ export function runBackportV9ToV8(options = {}) {
   };
 }
 
-function assertPreparedTargetFresh({ repoRoot, targetBranch, targetConfig, baseV8Sha, basePkg, stagedPkg }) {
+function assertPreparedTargetFresh({ repoRoot, targetBranch, targetConfig, baseV8Sha, basePkg, stagedPkg, resolutions }) {
   const currentTargetSha = runGit(['rev-parse', `origin/${targetBranch}`], { cwd: repoRoot }).trim();
   if (baseV8Sha !== currentTargetSha) {
     throw new Error(
@@ -4083,7 +4116,7 @@ function assertPreparedTargetFresh({ repoRoot, targetBranch, targetConfig, baseV
     .split('\n')
     .map((t) => t.trim())
     .filter(Boolean);
-  const currentFloor = highestVersion([basePkg?.version, highestVersion(tagList)]);
+  const currentFloor = highestVersion([basePkg?.version, ...tagList, ...resolutions.values()]);
   const stagedTriple = parseVersionTriple(stagedPkg?.version);
   const floorTriple = parseVersionTriple(currentFloor);
   if (!stagedTriple || (floorTriple && compareVersionTriples(stagedTriple, floorTriple) <= 0)) {
@@ -4275,11 +4308,12 @@ export function publishPreparedBackport(options = {}) {
     ? [ghToken, Buffer.from(`x-access-token:${ghToken}`, 'utf8').toString('base64')]
     : [];
 
+  const resolutions = new Map(options.openResolutions);
   const findOpenPr =
     options.findOpenPr ||
     ((branch) =>
       !skipPush && ghToken && repoSlug
-        ? findOpenManagedBackportPr(repoSlug, branch, ghEnv, secretsToRedact)
+        ? findOpenManagedBackportPr(repoSlug, branch, ghEnv, secretsToRedact, resolutions)
         : null);
   const createIssue = options.createIssue || createOrUpdateIssue;
 
@@ -4348,6 +4382,7 @@ export function publishPreparedBackport(options = {}) {
       redactSecrets(artifact.issue.body, secretsToRedact),
       artifact.issue.searchTitle,
       ghEnv,
+      artifact.issue.kind !== 'missing-trailer',
     );
   }
 
@@ -4393,6 +4428,9 @@ export function publishPreparedBackport(options = {}) {
       );
     } else {
       const openPr = findOpenPr(targetBranch);
+      if (resolutions.has(`backport/v9-to-${targetBranch}-${pr.sha.slice(0, 8)}-conflict`)) {
+        return { status: 'pr-exists', createdPrs: [] };
+      }
       if (openPr && (!explicitDispatch || openPr.headRefName !== pr.branchName)) {
         console.log(
           `Open v9-backport PR #${openPr.number || '?'} (${openPr.headRefName}) already exists; skipping ${explicitDispatch ? 'conflicting' : 'scheduled'} publish.`,
@@ -4428,25 +4466,27 @@ export function publishPreparedBackport(options = {}) {
           .filter((file) => typeof file === 'string' && /^[a-zA-Z0-9_./-]{1,250}$/.test(file))
           .slice(0, 40);
         const title = `${conflictPrefix}${pr.sha.slice(0, 8)} onto ${targetBranch}`;
-        const body = [
+        const checklist = [
           '## What', `Resolve the [source commit](https://github.com/${repoSlug}/commit/${pr.sha}) on ${targetBranch}.`,
-          '## Why', paths.length ? `Conflicting files: ${paths.join(', ')}` : 'Automatic application or verification failed. Inspect the prepare job log.',
-          '## How', `Update this branch from ${targetBranch}. Run \`git rm BACKPORT_CONFLICT.md\` and commit the removal, then \`git cherry-pick --no-commit ${pr.sha}\`. Resolve conflicts, preserve LTS pins and APIs, assign a fresh v8 package version and matching native versions before verification and merge, and add the full source SHA as a standalone \`Backported-from\` trailer to the final merge commit after applying the fix.`,
+          '## Why', 'Automatic application or verification failed. Inspect the prepare job log.',
+          '## How', `Update this branch from ${targetBranch}. Run \`git rm BACKPORT_CONFLICT.md\` and commit the removal, then \`git cherry-pick --no-commit ${pr.sha}\`. Resolve conflicts, preserve LTS pins and APIs, assign a fresh v8 package version and matching native versions before verification and merge. Rebase onto the latest target and recheck the version against tags and all open backports immediately before merge. Then add the full source SHA as a standalone \`Backported-from\` trailer to the final merge commit after applying the fix.`,
           '## Testing', 'Run bun run fmt and bun run verify before requesting review.',
           '## Not Tested', 'This automated draft contains only this checklist. No source changes have been applied.',
         ].join('\n\n');
+        // Only PR prose depends on the current conflicts. The committed marker stays reproducible across target advances.
+        const body = paths.length ? checklist + '\n\nConflicting files: ' + paths.join(', ') : checklist;
         const remote = observeRemoteBranchHead({ repoRoot, branchName: expectedBranch, ghToken, secretsToRedact });
         if (!remote.ok) throw new Error(remote.error);
         if (remote.headSha) {
           // A previous push may have succeeded before PR creation failed. Never push over it.
           runGitRemote(['fetch', 'origin', 'refs/heads/' + expectedBranch], { cwd: repoRoot, ghToken, secretsToRedact });
-          verifyChecklist(repoRoot, remote.headSha, currentTargetSha, title, body);
+          verifyChecklist(repoRoot, remote.headSha, currentTargetSha, title, checklist);
           publishedPr = skipPush ? { branch: expectedBranch, sha: pr.sha, method: 'conflict', dryRun: true } :
             openBackportPr({ repoRoot, branchName: expectedBranch, targetBranch, sha: pr.sha, method: 'conflict',
               ghToken, repoSlug, ghEnv, secretsToRedact, prTitle: title, prBody: body });
         } else {
           runGit(['checkout', '--no-overwrite-ignore', '-B', expectedBranch, currentTargetSha], { cwd: repoRoot });
-          fs.writeFileSync(path.join(repoRoot, 'BACKPORT_CONFLICT.md'), body + '\n', { flag: 'wx' });
+          fs.writeFileSync(path.join(repoRoot, 'BACKPORT_CONFLICT.md'), checklist + '\n', { flag: 'wx' });
           runGit(['add', '--', 'BACKPORT_CONFLICT.md'], { cwd: repoRoot });
           publishedPr = commitPushAndOpenPr({
             repoRoot, baseRef: currentTargetSha, targetBranch, branchName: expectedBranch, sha: pr.sha,
@@ -4479,6 +4519,7 @@ export function publishPreparedBackport(options = {}) {
             baseV8Sha: pr.baseV8Sha,
             basePkg,
             stagedPkg,
+            resolutions,
           });
           allowRootLockfile = packageDepsSnapshot(basePkg) !== packageDepsSnapshot(stagedPkg);
         } catch (err) {
@@ -7712,6 +7753,13 @@ function selfTest({ fast = false } = {}) {
     runGit(['config', 'user.email', 'test@example.invalid'], { cwd: draftClone });
     publishPreparedBackport({ repoRoot: draftClone, configPath: fxB.cfgPath, artifactDir: draftDir, skipPush: true });
     assert.equal(runGit(['diff', '--name-only', 'origin/v8', 'HEAD'], { cwd: draftClone }).trim(), 'BACKPORT_CONFLICT.md');
+    assert.equal(extractBackportedShas(fs.readFileSync(path.join(draftClone, 'BACKPORT_CONFLICT.md'), 'utf8')).size, 0);
+    assert.equal(extractBackportedShas('Example: Backported-from: ' + fixShaB).size, 0);
+    assert.match(fs.readFileSync(path.join(draftClone, 'BACKPORT_CONFLICT.md'), 'utf8'), /fresh v8 package version and matching native versions/);
+
+    assert.equal(classifyPrListStates([{ state: 'CLOSED', isCrossRepository: true }]).status, 'none');
+    const reservations = collectResolutions([{ head: { ref: draft.pr.branchName, sha: fixShaB } }], 'v8', () => '8.54.12');
+    assert.equal(reservations.get(draft.pr.branchName), '8.54.12');
     const pending = { state: 'OPEN', title: conflictPrefix + 'test', draft: true, headRefName: draft.pr.branchName };
     assert.equal(matchOpenManagedBackportPr([pending], 'v8'), null);
     assert.equal(matchOpenManagedBackportPr([{ ...pending, draft: false, title: 'renamed' }], 'v8'), null);
@@ -7719,21 +7767,23 @@ function selfTest({ fast = false } = {}) {
     runGit(['add', 'src/independent.ts'], { cwd: fxB.workDir });
     runGit(['commit', '-m', 'fix: independent'], { cwd: fxB.workDir });
     runGit(['push', 'origin', 'main'], { cwd: fxB.workDir });
-    const next = runBackportV9ToV8({ ...draftOptions, outputDir: path.join(dirB, 'next'),
+    const next = runBackportV9ToV8({ ...draftOptions, openResolutions: reservations, outputDir: path.join(dirB, 'next'),
       lookupPrState: (branch) => classifyPrListStates(branch === pending.headRefName ? [pending] : []) });
     assert.equal(next.createdPrs[0].method, 'cherry-pick');
     assert.notEqual(next.createdPrs[0].sha, fixShaB);
+    assert.equal(next.createdPrs[0].version, '8.54.13');
+    const nextPublish = { repoRoot: draftClone, configPath: fxB.cfgPath, artifactDir: path.join(dirB, 'next'), skipPush: true };
+    const sameSource = 'backport/v9-to-v8-' + next.createdPrs[0].sha.slice(0, 8) + '-conflict';
+    assert.equal(publishPreparedBackport({ ...nextPublish, openResolutions: [[sameSource, '8.54.14']] }).status, 'pr-exists');
+    assert.throws(() => publishPreparedBackport({ ...nextPublish, openResolutions: [[draft.pr.branchName, '8.54.13']] }), /not strictly higher/);
 
     const missingTrailerDir = path.join(dirB, 'missing-trailer');
     runBackportV9ToV8({ ...draftOptions, outputDir: missingTrailerDir,
       lookupPrState: (branch) => classifyPrListStates(branch === pending.headRefName ? [{ state: 'MERGED' }] : []) });
     const missingTrailer = JSON.parse(fs.readFileSync(path.join(missingTrailerDir, 'result.json'), 'utf8'));
     assert.equal(missingTrailer.stateDelta?.entries?.[fixShaB], undefined);
+    assert.equal(missingTrailer.issue.kind, 'missing-trailer');
     assert.equal(missingTrailer.pr.sha, next.createdPrs[0].sha);
-    assert.equal(extractBackportedShas(fs.readFileSync(path.join(draftClone, 'BACKPORT_CONFLICT.md'), 'utf8')).size, 0);
-    assert.equal(extractBackportedShas('Example: Backported-from: ' + fixShaB).size, 0);
-    assert.match(fs.readFileSync(path.join(draftClone, 'BACKPORT_CONFLICT.md'), 'utf8'), /fresh v8 package version and matching native versions/);
-
     const mockCodexPath = path.join(tmpRoot, 'mock-codex.mjs');
     fs.writeFileSync(
       mockCodexPath,
@@ -7790,6 +7840,13 @@ function selfTest({ fast = false } = {}) {
     assert.equal(runGit(['diff', '--name-only', 'origin/v8', 'HEAD'], { cwd: draftClone }).trim(), 'BACKPORT_CONFLICT.md');
     runGit(['push', 'origin', draft.pr.branchName], { cwd: draftClone });
     runGit(['checkout', 'main'], { cwd: draftClone });
+    runGit(['checkout', 'v8'], { cwd: draftClone });
+    runGit(['commit', '--allow-empty', '-m', 'advance target while draft publication is interrupted'], { cwd: draftClone });
+    runGit(['push', 'origin', 'v8'], { cwd: draftClone });
+    retry.pr.baseV8Sha = runGit(['rev-parse', 'HEAD'], { cwd: draftClone }).trim();
+    runGit(['checkout', 'main'], { cwd: draftClone });
+    retry.pr.conflicts = ['different-after-advance.ts'];
+    fs.writeFileSync(path.join(retryDir, 'result.json'), JSON.stringify(retry));
     assert.equal(publishPreparedBackport(retryPublish).status, 'created-pr');
     runGit(['checkout', draft.pr.branchName], { cwd: draftClone });
     runGit(['commit', '--allow-empty', '-m', 'maintainer edit'], { cwd: draftClone });
@@ -8791,7 +8848,7 @@ function selfTest({ fast = false } = {}) {
           JSON.stringify(branchK) +
           ', sha: ' +
           JSON.stringify(headH2) +
-          ' }, labels: [] }]])); process.exit(0); }',
+          ', repo: {full_name: "Cap-go/capacitor-updater"} }, labels: [] }]])); process.exit(0); }',
         'if (args[0] === "api") { console.log("{}"); process.exit(0); }',
         'if (args[0] === "pr" && args[1] === "list") { console.log("501"); process.exit(0); }',
         'if (args[0] === "pr" && args[1] === "edit") { if (fs.existsSync(failFlag)) { console.error("mock edit outage"); process.exit(1); } process.exit(0); }',
