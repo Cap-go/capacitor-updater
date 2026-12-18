@@ -625,6 +625,7 @@ extension UIWindow {
 
     private func selectChannel(name: String, plugin: CapacitorUpdaterPlugin, bridge: CAPBridgeProtocol) {
         let updater = plugin.implementation
+        let persist = plugin.channelChangeWriter()
 
         // Show progress indicator
         let progressAlert = UIAlertController(title: "Switching to \(name)", message: "Setting channel...", preferredStyle: .alert)
@@ -648,7 +649,8 @@ extension UIWindow {
                             defaultChannelKey: "CapacitorUpdater.defaultChannel",
                             defaultChannelFromSetChannelKey: CapacitorUpdaterPlugin.defaultChannelFromSetChannelStorageKey,
                             allowSetDefaultChannel: plugin.allowSetDefaultChannel,
-                            configDefaultChannel: plugin.getConfig().getString("defaultChannel", "") ?? ""
+                            configDefaultChannel: plugin.getConfig().getString("defaultChannel", "") ?? "",
+                            persist: persist
                         )
 
                         if !setResult.error.isEmpty {
@@ -659,15 +661,6 @@ extension UIWindow {
                             }
                             return
                         }
-                        guard plugin.persistDefaultChannelStateFromDefaults() else {
-                            DispatchQueue.main.async {
-                                progressAlert.dismiss(animated: true) {
-                                    self.showError(message: "Channel set to \(name), but local persistence failed.", plugin: plugin)
-                                }
-                            }
-                            return
-                        }
-
                         // Update progress message
                         DispatchQueue.main.async {
                             progressAlert.message = "Checking for updates..."

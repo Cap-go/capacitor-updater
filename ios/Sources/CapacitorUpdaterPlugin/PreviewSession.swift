@@ -776,6 +776,7 @@ extension CapacitorUpdaterPlugin {
             ?? self.getBooleanConfig("allowShakeChannelSelector", defaultValue: false)
         self.restorePreviewPreviousNextBundle()
         self.restorePreviewPreviousAppId()
+        defaultChannelStateLock.lock()
         if !self.restorePreviewPreviousDefaultChannel() {
             logger.warn("Default channel preview restore will retry on next launch")
         }
@@ -787,6 +788,7 @@ extension CapacitorUpdaterPlugin {
         } else {
             self.clearIncomingPreviewTransition()
         }
+        defaultChannelStateLock.unlock()
         self.shakeMenuEnabled = previousShakeMenuEnabled
         self.shakeChannelSelectorEnabled = previousShakeChannelSelectorEnabled
         self.syncShakeMenuGestureRecognizer()
@@ -1107,8 +1109,8 @@ extension CapacitorUpdaterPlugin {
         }
     }
 
-    func clearPreviewSessionForNativeBuildChange() {
-        guard self.previewSessionEnabled || self.implementation.getPreviewFallbackBundle() != nil || !self.previewSessions().isEmpty else {
+    func clearPreviewSessionForNativeBuildChange(resetOnUpdate: Bool) {
+        guard self.previewSessionEnabled || self.implementation.getPreviewFallbackBundle() != nil else {
             return
         }
         logger.info("Native build changed; clearing preview session state")
@@ -1125,9 +1127,13 @@ extension CapacitorUpdaterPlugin {
             logger.warn("Default channel preview restore will retry on next launch")
         }
         _ = self.implementation.setPreviewFallbackBundle(fallback: nil)
-        _ = self.implementation.setNextBundle(next: Optional<String>.none)
+        if resetOnUpdate {
+            _ = self.implementation.setNextBundle(next: Optional<String>.none)
+            UserDefaults.standard.removeObject(forKey: self.previewSessionsDefaultsKey)
+        } else {
+            self.restorePreviewPreviousNextBundle()
+        }
         self.clearPreviewSessionPreferences()
-        UserDefaults.standard.removeObject(forKey: self.previewSessionsDefaultsKey)
         UserDefaults.standard.synchronize()
     }
 

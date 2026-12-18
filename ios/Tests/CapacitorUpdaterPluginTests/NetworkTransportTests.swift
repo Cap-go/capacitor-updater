@@ -827,7 +827,7 @@ final class NetworkTransportTests: XCTestCase {
         defer { releaseUpdater(updater) }
         CryptoCipher.setLogger(Logger(withTag: "manifest-resume-test", options: Logger.Options(level: .silent)))
         let installed = try updater.downloadManifest(manifest: [ManifestEntry(
-            file_name: "app.js", file_hash: hash,
+            file_name: "index.html", file_hash: hash,
             download_url: server.baseURL.appendingPathComponent(UUID().uuidString).absoluteString
         )], version: UUID().uuidString, sessionKey: "")
         defer { _ = updater.delete(id: installed.getId()) }
@@ -841,7 +841,7 @@ final class NetworkTransportTests: XCTestCase {
         // The retry continued the interrupted transfer rather than fetching from byte 0.
         let start = Int(range?.dropFirst("bytes=".count).split(separator: "-").first ?? "") ?? 0
         XCTAssertGreaterThan(start, 0, "retry did not resume: \(range ?? "no Range header")")
-        let target = try updater.getBundleDirectory(id: installed.getId()).appendingPathComponent("app.js")
+        let target = try updater.getBundleDirectory(id: installed.getId()).appendingPathComponent("index.html")
         XCTAssertEqual(try Data(contentsOf: target), body)
     }
 
