@@ -2,13 +2,9 @@
 set -euo pipefail
 
 repo="repos/${GITHUB_REPOSITORY:?}"
-package_version() {
-  gh api "$repo/contents/package.json?ref=$1" -H 'Accept: application/vnd.github.raw+json' | jq -er '.version'
-}
-
 stable='^8\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
 candidate=$(jq -er '.version' package.json)
-base=$(package_version v8)
+base=$(gh api "$repo/contents/package.json?ref=v8" -H 'Accept: application/vnd.github.raw+json' | jq -er '.version')
 tags=$(gh api "$repo/git/matching-refs/tags/8." --jq '.[].ref | sub("^refs/tags/"; "")')
 floor=$(printf '%s\n' "$base" "$tags" | grep -E "$stable" | sort -V | tail -1)
 if [[ ! "$candidate" =~ $stable || "$(printf '%s\n' "$candidate" "$floor" | sort -V | head -1)" == "$candidate" ]]; then
