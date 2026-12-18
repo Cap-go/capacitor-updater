@@ -1416,6 +1416,18 @@ public class DownloadService extends Worker {
                 return;
             }
 
+            if (recoveredTransport != null) {
+                CapacitorUpdaterPlugin plugin = CapacitorUpdaterPlugin.currentPlugin();
+                var ready = plugin == null ? null : plugin.statsDestinationReady;
+                if (ready != null && !ready.isDone()) {
+                    // Recheck both persisted and live destinations after initialization, outside the registration lock.
+                    ready.thenAccept((initialized) -> {
+                        if (initialized && CapacitorUpdaterPlugin.currentPlugin() == plugin) sendStatsAsync(action, version, metadata);
+                    });
+                    return;
+                }
+                if (ready != null && !ready.getNow(false)) return;
+            }
             if (
                 recoveredTransport != null &&
                 !permitsRecoveredStats(

@@ -5553,6 +5553,47 @@ public class AndroidCoreHardeningTest {
     }
 
     @Test
+    public void deferredErrorDuringRecoveryBlocksPublication() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        var owner = new CapgoUpdater(new Logger("test"));
+        owner.appContext = context;
+        owner.documentsDir = temporary.newFolder("waitRecovery");
+        owner.CAP_SERVER_PATH = com.getcapacitor.plugin.WebView.CAP_SERVER_PATH;
+        owner.prefs = context.getSharedPreferences("waitRecovery", Context.MODE_PRIVATE);
+        owner.builtinMinimum = false;
+        String id = "waitrace01",
+            dest = "capgo_manifest_" + id;
+        assertTrue(owner.saveBundleInfo(id, new BundleInfo(id, "5.0.0", BundleStatus.DOWNLOADING, new Date(), "")));
+        stageTestManifest(owner, id, dest);
+        try (var downloads = org.mockito.Mockito.mockStatic(DownloadWorkerManager.class)) {
+            assertThrows(IOException.class, () ->
+                owner.recoverManifestDownload(
+                    id,
+                    dest,
+                    "5.0.0",
+                    "",
+                    "receipt",
+                    () -> {
+                        File folder = new File(owner.documentsDir, dest);
+                        assertTrue(folder.mkdirs());
+                        try {
+                            Files.writeString(new File(folder, "index.html").toPath(), "ready");
+                        } catch (IOException e) {
+                            throw new AssertionError(e);
+                        }
+                        assertTrue(owner.saveBundleInfo(id, new BundleInfo(id, "5.0.0", BundleStatus.ERROR, new Date(), "")));
+                    },
+                    () -> false
+                )
+            );
+            assertEquals(BundleStatus.ERROR, owner.getBundleInfo(id).getStatus());
+            assertFalse(owner.bundleExists(id));
+        } finally {
+            owner.shutdown(false);
+        }
+    }
+
+    @Test
     public void resetWhilePublishingInvalidatesRecoveredManifest() throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         CapgoUpdater owner = new CapgoUpdater(new Logger("test")) {
@@ -6822,6 +6863,28 @@ public class AndroidCoreHardeningTest {
         when(client.newCall(any())).thenReturn(call);
         try {
             DownloadService.sharedClient = client;
+            var plugin = mock(CapacitorUpdaterPlugin.class);
+            when(plugin.getConfig()).thenReturn(config);
+            plugin.statsDestinationReady = new CompletableFuture<>();
+            CapacitorUpdaterPlugin.registerLoadedPlugin(plugin);
+            try {
+                send.invoke(worker, "download_manifest_start", "1.0");
+                verify(client, times(0)).newCall(any());
+                plugin.implementation = mock(CapgoUpdater.class);
+                plugin.implementation.statsUrl = original;
+                plugin.statsDestinationReady.complete(true);
+                verify(call).enqueue(any());
+                plugin.statsDestinationReady = new CompletableFuture<>();
+                send.invoke(worker, "download_manifest_complete", "1.0");
+                plugin.implementation.statsUrl = "https://replacement.example/stats";
+                plugin.statsDestinationReady.complete(true);
+                verify(client).newCall(any());
+                org.mockito.Mockito.clearInvocations(client, call);
+            } finally {
+                CapacitorUpdaterPlugin.registerLoadedPlugin(null);
+                DownloadService.setHttpsOnly(true);
+                Http3.resetForTest();
+            }
             send.invoke(worker, "download_manifest_start", "1.0");
             verify(call).enqueue(any());
             when(prefs.getString(CapacitorUpdaterPlugin.STATS_URL_PREF_KEY, original)).thenReturn("https://replacement.example/stats");
@@ -8165,6 +8228,11 @@ public class AndroidCoreHardeningTest {
                             throw new TimeoutException();
                         }
                     };
+                    if (!spyUpdater.previewSession) {
+                        dwmStatic
+                            .when(() -> DownloadWorkerManager.cancelBundleDownload(any(), org.mockito.ArgumentMatchers.eq(id), any()))
+                            .thenThrow(new IllegalStateException("cancellation rejected"));
+                    }
                     doReturn(wait).when(spyUpdater).newDownloadFuture();
                     try {
                         InvocationTargetException failure = assertThrows(InvocationTargetException.class, () ->
@@ -8181,6 +8249,7 @@ public class AndroidCoreHardeningTest {
                         );
                         assertTrue(failure.getCause() instanceof IOException);
                         assertEquals(!spyUpdater.previewSession, failure.getCause() instanceof CapgoUpdater.UnconfirmedDownloadException);
+                        assertEquals(spyUpdater.previewSession ? 0 : 1, failure.getCause().getCause().getSuppressed().length);
                         assertTrue(
                             interrupted
                                 ? failure.getCause().getCause() instanceof InterruptedException

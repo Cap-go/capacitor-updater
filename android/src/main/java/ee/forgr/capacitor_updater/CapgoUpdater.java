@@ -3776,7 +3776,9 @@ public class CapgoUpdater {
                 if (
                     finalization != null &&
                     (finalization.cancelled ||
-                        (finalization.recoveryStopped != null && finalization.recoveryStopped.getAsBoolean()) ||
+                        // A deferred timeout can retire the row while a cold transfer is running.
+                        (finalization.recoveryStopped != null &&
+                            (finalization.recoveryStopped.getAsBoolean() || !matchesDownloadingRow(id, dest, version))) ||
                         finalization.supersededByReset ||
                         !finalization.tryBeginPublishing())
                 ) {
@@ -4691,10 +4693,7 @@ public class CapgoUpdater {
         } catch (TimeoutException e) {
             if (terminalDecision.compareAndSet(DownloadTerminalDecision.IN_PROGRESS, DownloadTerminalDecision.TIMED_OUT)) {
                 downloadFutures.remove(id, downloadFuture);
-                final Context ctx = this.context();
-                if (ctx != null) {
-                    DownloadWorkerManager.cancelBundleDownload(ctx, id, version);
-                }
+                cancelManualWait(id, version, manifest != null && !previewDownload, e);
                 logger.error(manifest != null ? "Timed out waiting for manifest download" : "Timed out waiting for download");
                 if (manifest != null && !previewDownload) {
                     deferManifestWaitFailure(id, version, dest);
@@ -4716,10 +4715,7 @@ public class CapgoUpdater {
             Thread.currentThread().interrupt();
             if (terminalDecision.compareAndSet(DownloadTerminalDecision.IN_PROGRESS, DownloadTerminalDecision.TIMED_OUT)) {
                 downloadFutures.remove(id, downloadFuture);
-                final Context ctx = this.context();
-                if (ctx != null) {
-                    DownloadWorkerManager.cancelBundleDownload(ctx, id, version);
-                }
+                cancelManualWait(id, version, manifest != null && !previewDownload, e);
                 logger.error(manifest != null ? "Interrupted waiting for manifest download" : "Interrupted waiting for download");
                 if (manifest != null && !previewDownload) {
                     deferManifestWaitFailure(id, version, dest);
@@ -4753,6 +4749,18 @@ public class CapgoUpdater {
         } finally {
             downloadTerminalDecisions.remove(id, terminalDecision);
             unreportedDownloadFailures.remove(id);
+        }
+    }
+
+    private void cancelManualWait(String id, String version, boolean recoverable, Exception waitFailure) {
+        final Context ctx = this.context();
+        if (ctx == null) return;
+        try {
+            DownloadWorkerManager.cancelBundleDownload(ctx, id, version);
+        } catch (RuntimeException failure) {
+            if (!recoverable) throw failure;
+            waitFailure.addSuppressed(failure);
+            logger.warn("Could not submit manifest cancellation after manual wait");
         }
     }
 

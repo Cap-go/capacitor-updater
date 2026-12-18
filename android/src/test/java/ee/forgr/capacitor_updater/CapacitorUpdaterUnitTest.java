@@ -2833,6 +2833,49 @@ public class CapacitorUpdaterUnitTest {
     }
 
     @Test
+    public void failedResetPreparationNeverRestoresOverANewerQueue() throws Exception {
+        try (
+            MockedStatic<Looper> looperMock = mockStatic(Looper.class);
+            MockedConstruction<Handler> ignored = mockConstruction(Handler.class)
+        ) {
+            looperMock.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+            for (String path : java.util.List.of("reload", "pending", "fallback", "native")) {
+                var plugin = new ReloadFailureCapacitorUpdaterPlugin();
+                var replacement = new BundleInfo("replacement", "3.0.0", BundleStatus.PENDING, new Date(), "");
+                ResetTrackingCapgoUpdater updater = new ResetTrackingCapgoUpdater() {
+                    @Override
+                    boolean prepareResetStateForTransition() {
+                        super.prepareResetStateForTransition();
+                        ((ResetTrackingCapgoUpdater) this).nextBundle = replacement;
+                        return false;
+                    }
+                };
+                updater.nextBundle = new BundleInfo(
+                    BundleInfo.ID_BUILTIN,
+                    "builtin",
+                    BundleStatus.SUCCESS,
+                    BundleInfo.DOWNLOADED_BUILTIN,
+                    "builtin"
+                );
+                updater.fallbackBundle = new BundleInfo("fallback-id", "2.0.0", BundleStatus.SUCCESS, new Date(), "fallback");
+                plugin.implementation = updater;
+                plugin.setLoggerForTesting(mock(Logger.class));
+                if (path.equals("reload")) {
+                    PluginCall call = mock(PluginCall.class);
+                    plugin.reload(call);
+                    verify(call).reject("Reload failed after applying pending bundle: builtin");
+                } else {
+                    assertFalse(invokePrivateResetMethod(plugin, path.equals("fallback"), path.equals("pending")));
+                }
+                assertEquals(path, 1, updater.prepareResetStateForTransitionCalls);
+                assertEquals(path, 0, updater.restoreResetStateCalls);
+                assertSame(path, replacement, updater.nextBundle);
+                assertFalse(updater.finalizeResetTransitionCalled);
+            }
+        }
+    }
+
+    @Test
     public void testResetToPendingRestoresStateWhenSwitchFails() throws Exception {
         try (
             MockedStatic<Looper> looperMock = mockStatic(Looper.class);

@@ -217,6 +217,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private SharedPreferences prefs;
     private final Object previewSessionsLock = new Object();
     protected CapgoUpdater implementation;
+    volatile java.util.concurrent.CompletableFuture<Boolean> statsDestinationReady;
     private Boolean persistCustomId = true;
     private Boolean persistModifyUrl = false;
     private Boolean persistDefaultChannelOnReinstall = true;
@@ -1255,8 +1256,19 @@ public class CapacitorUpdaterPlugin extends Plugin {
     public void load() {
         super.load();
         this.destroyed = false;
-        registerLoadedPlugin(this);
+        var ready = new java.util.concurrent.CompletableFuture<Boolean>();
+        statsDestinationReady = ready;
+        boolean initialized = false;
+        try {
+            registerLoadedPlugin(this);
+            initialized = initializeUpdaterAndDestinations();
+        } finally {
+            ready.complete(initialized);
+        }
+        if (initialized) startConfiguredUpdater();
+    }
 
+    private boolean initializeUpdaterAndDestinations() {
         // Initialize logger with osLogging config
         // Default to true for both platforms to enable system logging by default
         boolean osLogging = this.getConfig().getBoolean("osLogging", true);
@@ -1342,10 +1354,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
             this.delayUpdateUtils = new DelayUpdateUtils(this.prefs, this.editor, this.currentVersionNative, logger);
         } catch (final PackageManager.NameNotFoundException e) {
             logger.error("Error instantiating implementation " + e.getMessage());
-            return;
+            return false;
         } catch (final Exception e) {
             logger.error("Error getting current native app version " + e.getMessage());
-            return;
+            return false;
         }
 
         boolean disableJSLogging = this.getConfig().getBoolean("disableJSLogging", false);
@@ -1403,6 +1415,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
             }
         }
 
+        return true;
+    }
+
+    private void startConfiguredUpdater() {
         final boolean resetWhenUpdate = this.getConfig().getBoolean("resetWhenUpdate", true);
         final boolean nativeBuildVersionChanged = this.hasNativeBuildVersionChanged();
         final boolean defaultChannelPersistenceDisabled = !Boolean.TRUE.equals(this.persistDefaultChannelOnReinstall);
@@ -5594,7 +5610,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
                         return;
                     }
                     if (stagedSequence == null) {
-                        this.implementation.restoreResetState(previousState);
+                        // Failed builtin preparation already rolled back under the updater lock.
+                        if (!next.isBuiltin()) this.implementation.restoreResetState(previousState);
                     } else if (this.reloadSupersededByPageReplacement.get()) {
                         this.finishSupersededUntrackedStage(stagedSequence);
                     } else if (
@@ -7621,30 +7638,21 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     return ResetOutcome.FAILED;
                 }
             }
+            final AtomicBoolean prepared = new AtomicBoolean();
+            final java.util.function.BooleanSupplier stage = () -> {
+                if (!this.implementation.prepareResetStateForTransition()) return false;
+                prepared.set(true);
+                logger.info("Resetting to pending bundle: " + pending.getVersionName());
+                if (pending.isBuiltin()) return true;
+                if (!this.implementation.set(pending)) return false;
+                this.implementation.preserveFallbackForWatchdog(previousState);
+                return true;
+            };
             final Long stagedPendingSequence = internal
-                ? this.stageBundleForReloadCapturingSequence(() -> {
-                      if (!this.implementation.prepareResetStateForTransition()) return false;
-                      logger.info("Resetting to pending bundle: " + pending.getVersionName());
-                      final boolean applied = pending.isBuiltin() || this.implementation.set(pending);
-                      if (applied && !pending.isBuiltin()) {
-                          this.implementation.preserveFallbackForWatchdog(previousState);
-                      }
-                      return applied;
-                  }, null)
-                : this.stageBundleForReloadCapturingSequence(
-                      () -> {
-                          if (!this.implementation.prepareResetStateForTransition()) return false;
-                          logger.info("Resetting to pending bundle: " + pending.getVersionName());
-                          final boolean applied = pending.isBuiltin() || this.implementation.set(pending);
-                          if (applied && !pending.isBuiltin()) {
-                              this.implementation.preserveFallbackForWatchdog(previousState);
-                          }
-                          return applied;
-                      },
-                      previousState,
-                      true,
-                      pending.isBuiltin()
-                  );
+                ? this.stageBundleForReloadCapturingSequence(stage, null)
+                : this.stageBundleForReloadCapturingSequence(stage, previousState, true, pending.isBuiltin());
+            // Preparation restores its own changes on failure. A newer next() may already own the queue.
+            if (!prepared.get()) return ResetOutcome.FAILED;
             if (stagedPendingSequence != null && this.reloadForUntrackedStage(stagedPendingSequence)) {
                 this.clearPendingUntrackedRollback(stagedPendingSequence);
                 boolean markerSaved = this.implementation.finalizeResetTransition(previousBundleName, internal);
@@ -7679,30 +7687,20 @@ public class CapacitorUpdaterPlugin extends Plugin {
         if (Boolean.TRUE.equals(toLastSuccessful) && !fallback.isBuiltin()) {
             // A last successful bundle below the native version floor cannot be activated: use builtin instead.
             if (this.implementation.canSet(fallback) && this.fallbackMeetsVersionFloor(fallback)) {
+                final AtomicBoolean prepared = new AtomicBoolean();
+                final java.util.function.BooleanSupplier stage = () -> {
+                    if (!this.implementation.prepareResetStateForTransition()) return false;
+                    prepared.set(true);
+                    logger.info("Resetting to: " + fallback);
+                    if (!this.implementation.set(fallback)) return false;
+                    this.implementation.preserveFallbackForWatchdog(previousState);
+                    return true;
+                };
                 final Long stagedFallbackSequence = internal
-                    ? this.stageBundleForReloadCapturingSequence(() -> {
-                          if (!this.implementation.prepareResetStateForTransition()) return false;
-                          logger.info("Resetting to: " + fallback);
-                          if (this.implementation.set(fallback)) {
-                              this.implementation.preserveFallbackForWatchdog(previousState);
-                              return true;
-                          }
-                          return false;
-                      }, null)
-                    : this.stageBundleForReloadCapturingSequence(
-                          () -> {
-                              if (!this.implementation.prepareResetStateForTransition()) return false;
-                              logger.info("Resetting to: " + fallback);
-                              if (this.implementation.set(fallback)) {
-                                  this.implementation.preserveFallbackForWatchdog(previousState);
-                                  return true;
-                              }
-                              return false;
-                          },
-                          previousState,
-                          true,
-                          false
-                      );
+                    ? this.stageBundleForReloadCapturingSequence(stage, null)
+                    : this.stageBundleForReloadCapturingSequence(stage, previousState, true, false);
+                // Preparation restores its own changes on failure. A newer next() may already own the queue.
+                if (!prepared.get()) return ResetOutcome.FAILED;
                 if (stagedFallbackSequence != null) {
                     if (this.reloadForUntrackedStage(stagedFallbackSequence)) {
                         this.clearPendingUntrackedRollback(stagedFallbackSequence);
@@ -7746,28 +7744,21 @@ public class CapacitorUpdaterPlugin extends Plugin {
             }
         }
 
+        final java.util.function.BooleanSupplier stageNative = () -> {
+            if (!this.implementation.prepareResetStateForTransition()) return false;
+            logger.info("Resetting to native.");
+            return true;
+        };
         final Long stagedNativeSequence = internal
-            ? this.stageBundleForReloadCapturingSequence(() -> {
-                  if (!this.implementation.prepareResetStateForTransition()) return false;
-                  logger.info("Resetting to native.");
-                  return true;
-              }, null)
-            : this.stageBundleForReloadCapturingSequence(
-                  () -> {
-                      if (!this.implementation.prepareResetStateForTransition()) return false;
-                      logger.info("Resetting to native.");
-                      return true;
-                  },
-                  previousState,
-                  true,
-                  true
-              );
-        if (stagedNativeSequence != null && this.reloadForUntrackedStage(stagedNativeSequence)) {
+            ? this.stageBundleForReloadCapturingSequence(stageNative, null)
+            : this.stageBundleForReloadCapturingSequence(stageNative, previousState, true, true);
+        if (stagedNativeSequence == null) return ResetOutcome.FAILED;
+        if (this.reloadForUntrackedStage(stagedNativeSequence)) {
             this.clearPendingUntrackedRollback(stagedNativeSequence);
             boolean markerSaved = this.implementation.finalizeResetTransition(previousBundleName, internal);
             return markerSaved ? ResetOutcome.APPLIED : ResetOutcome.CANCELLATION_UNCONFIRMED;
         }
-        if (!internal && stagedNativeSequence != null && this.reloadSupersededByPageReplacement.get()) {
+        if (!internal && this.reloadSupersededByPageReplacement.get()) {
             this.finishSupersededUntrackedStage(stagedNativeSequence);
         } else if (
             !internal &&
@@ -7779,12 +7770,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 this.isPreviewSessionStateActive()
             )
         ) {
-            if (stagedNativeSequence != null) {
-                this.restoreUntrackedStagingFailure(stagedNativeSequence, () -> this.implementation.restoreResetState(previousState));
-            } else {
-                this.implementation.restoreResetState(previousState);
-            }
-        } else if (stagedNativeSequence != null) {
+            this.restoreUntrackedStagingFailure(stagedNativeSequence, () -> this.implementation.restoreResetState(previousState));
+        } else {
             this.delegateUntrackedStageToWatchdog(stagedNativeSequence);
         }
         return ResetOutcome.FAILED;

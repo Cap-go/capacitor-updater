@@ -733,12 +733,16 @@ export interface CapacitorUpdaterPlugin {
    * For multi-file delta updates, provide the `manifest` array.
    *
    * On Android, a rejection with code `DOWNLOAD_UNCONFIRMED` means the plugin
-   * could not confirm the transfer status while waiting. This includes a timeout
-   * or interruption while waiting for a non-preview manifest download. Android
-   * requests cancellation in that case, but if the app exits before cancellation
-   * is saved, the download may still finish after restart. If Android later
-   * confirms failure, a `downloadFailed` event for the same version may follow
-   * the rejection. Check `list()` for the version before retrying.
+   * could not confirm the transfer status while waiting. The download may still
+   * finish in the same process if Android loses track of the queued request
+   * by name but continues observing the request by ID. For a timeout or
+   * interruption of a non-preview manifest download, Android tries to cancel
+   * the transfer. It may still finish after restart if the app exits before
+   * cancellation takes effect. A `downloadFailed` event for the same version
+   * may follow the rejection if Android confirms failure.
+   *
+   * Check `list({ raw: true })` before retrying. The default list can omit
+   * an in-progress manifest. A `downloading` row is still unresolved.
    * A completed manual download still requires
    * `next()` or `set()` to activate it.
    *
@@ -964,6 +968,9 @@ export interface CapacitorUpdaterPlugin {
    * - Check available disk space by counting bundles
    * - Delete old bundles with {@link delete}
    * - Monitor bundle download status
+   *
+   * After `DOWNLOAD_UNCONFIRMED`, use `list({ raw: true })` to include downloads
+   * that have no bundle directory yet. Wait for a terminal status before retrying.
    *
    * @param options The {@link ListOptions} for customizing the bundle list output.
    * @returns {Promise<BundleListResult>} A promise containing the array of {@link BundleInfo} objects.
