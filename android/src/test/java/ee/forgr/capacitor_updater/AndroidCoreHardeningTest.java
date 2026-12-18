@@ -2873,7 +2873,12 @@ public class AndroidCoreHardeningTest {
         assertParkedManifestAfterKeep(KeepOutcome.THREW);
     }
 
-    private void enqueueObservedZip(Context context, String id, java.util.function.Consumer<DownloadWorkerManager.ObservedWork> observe) {
+    private void enqueueObservedZip(
+        Context context,
+        String id,
+        java.util.function.Consumer<DownloadWorkerManager.ObservedWork> observe,
+        java.util.function.Consumer<Throwable> failed
+    ) {
         DownloadWorkerManager.enqueueDownload(
             context,
             "https://example.com/update",
@@ -2901,10 +2906,13 @@ public class AndroidCoreHardeningTest {
             0,
             observe,
             () -> {},
-            (failure) -> {
-                throw new AssertionError(failure);
-            }
+            failed
         );
+    }
+
+    @Test
+    public void droppedZipWithMissingOwnerFailsWithoutTakingSuccessorResult() throws Exception {
+        assertParkedManifestAfterKeep(KeepOutcome.MISSING_OWNER);
     }
 
     @Test
@@ -2913,6 +2921,7 @@ public class AndroidCoreHardeningTest {
     }
 
     private enum KeepOutcome {
+        MISSING_OWNER,
         CROSSED_CANCELLATION,
         DROPPED,
         STALLED,
@@ -2924,6 +2933,7 @@ public class AndroidCoreHardeningTest {
     @SuppressWarnings("unchecked")
     private void assertParkedManifestAfterKeep(KeepOutcome outcome) throws Exception {
         boolean stalled = outcome == KeepOutcome.STALLED;
+        boolean dropped = outcome == KeepOutcome.DROPPED || outcome == KeepOutcome.MISSING_OWNER;
         Context context = RuntimeEnvironment.getApplication();
         DataManager data = DataManager.getInstance();
         String id = "parkedafterkeep" + outcome;
@@ -2933,10 +2943,10 @@ public class AndroidCoreHardeningTest {
         when(manager.beginUniqueWork(anyString(), any(), request.capture())).thenReturn(continuation);
         var next = stubKeptOwner(manager, continuation);
         ListenableFuture<WorkInfo> hanging = mock(ListenableFuture.class);
-        if (outcome != KeepOutcome.DROPPED) when(manager.getWorkInfoById(any(UUID.class))).thenReturn(hanging);
+        if (!dropped) when(manager.getWorkInfoById(any(UUID.class))).thenReturn(hanging);
         boolean crossing = outcome == KeepOutcome.CROSSED_CANCELLATION;
         WorkInfo finished = mock(WorkInfo.class);
-        if (!stalled && outcome != KeepOutcome.DROPPED) {
+        if (!stalled && !dropped) {
             if (crossing) when(finished.getState()).thenReturn(WorkInfo.State.RUNNING);
             else if (outcome == KeepOutcome.THREW) when(finished.getState()).thenThrow(new IllegalStateException("unreadable state"));
             else when(finished.getState()).thenReturn(WorkInfo.State.valueOf(outcome.name()));
@@ -2957,8 +2967,15 @@ public class AndroidCoreHardeningTest {
         when(query.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of());
         try (var work = org.mockito.Mockito.mockStatic(WorkManager.class)) {
             work.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
+            WorkInfo retained = mock(WorkInfo.class);
+            when(retained.getId()).thenReturn(UUID.randomUUID());
+            when(retained.getState()).thenReturn(WorkInfo.State.SUCCEEDED);
+            if (outcome == KeepOutcome.DROPPED) {
+                when(query.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of(retained));
+            }
             var observed = new AtomicReference<DownloadWorkerManager.ObservedWork>();
-            enqueueObservedZip(context, id, observed::set);
+            var failed = new AtomicReference<Throwable>();
+            enqueueObservedZip(context, id, observed::set, failed::set);
             UUID original = request.getValue().getId();
             when(finished.getId()).thenReturn(original);
             JSONArray manifest = new JSONArray().put("successor");
@@ -3000,18 +3017,23 @@ public class AndroidCoreHardeningTest {
                 for (Runnable callback : late.getAllValues()) callback.run();
                 verify(hanging, times(0)).get();
             } else listener.getValue().run();
+            if (dropped) verify(continuation, org.mockito.Mockito.timeout(3000).times(2)).enqueue();
             drainCancellationExecutor();
             verify(continuation, times(2)).enqueue();
             var admitted = request.getValue();
             WorkInfo successor = mock(WorkInfo.class);
             when(successor.getId()).thenReturn(admitted.getId());
             when(successor.getState()).thenReturn(WorkInfo.State.ENQUEUED);
-            if (stalled || outcome == KeepOutcome.DROPPED) assertNull(observed.get().pinnedId());
-            else assertEquals(original, observed.get().pinnedId());
-            if (outcome == KeepOutcome.DROPPED) {
-                assertSame(successor, observed.get().select(List.of(successor)));
-                assertEquals(admitted.getId(), observed.get().pinnedId());
+            if (outcome == KeepOutcome.MISSING_OWNER) {
+                assertNull(observed.get());
+                assertTrue(failed.get() instanceof IllegalStateException);
+            } else if (dropped) {
+                assertEquals(retained.getId(), observed.get().pinnedId());
+                assertSame(retained, observed.get().select(List.of(successor)));
+                assertSame(retained, observed.get().select(List.of(successor, retained)));
             } else {
+                if (stalled) assertNull(observed.get().pinnedId());
+                else assertEquals(original, observed.get().pinnedId());
                 if (stalled) when(finished.getState()).thenReturn(WorkInfo.State.SUCCEEDED);
                 assertSame(finished, observed.get().select(List.of(successor, finished)));
                 assertEquals(original, observed.get().pinnedId());

@@ -258,6 +258,7 @@ public class DownloadWorkerManager {
         final String name;
         private final UUID candidate;
         private volatile UUID owner;
+        private WorkInfo retainedTerminal;
 
         UUID pinnedId() {
             return owner;
@@ -299,6 +300,8 @@ public class DownloadWorkerManager {
         }
 
         WorkInfo select(List<WorkInfo> work) {
+            // A subsequent KEEP can prune a finished row before LiveData attaches.
+            if (retainedTerminal != null) return retainedTerminal;
             if (owner == null && candidate != null) {
                 // KEEP may have dropped our request. Only a matching row proves admission
                 // in this queue, even if a newer request is already active.
@@ -622,7 +625,11 @@ public class DownloadWorkerManager {
         reservation.selection.whenComplete((selected, failure) -> {
             if (failure != null) cancelExecutor.execute(() -> enqueueFailed.accept(failure));
             else if (selected == null) cancelExecutor.execute(cancelBeforeSubmission);
-            else observe.accept(new ObservedWork(selected.name, selected.pinnedId(), selected.candidate));
+            else {
+                ObservedWork copy = new ObservedWork(selected.name, selected.pinnedId(), selected.candidate);
+                copy.retainedTerminal = selected.retainedTerminal;
+                observe.accept(copy);
+            }
         });
         Runnable submit = () ->
             submitReserved(context, manager, reservation, uniqueWorkName, id, version, manifest, staged, inputs, workRequestBuilder);
@@ -790,11 +797,15 @@ public class DownloadWorkerManager {
                 }
                 if (!waiting) reservation.selection.complete(new ObservedWork(uniqueWorkName, null, request.getId()));
                 if (verifyKeptRequest || waiting) {
-                    confirmKeep(manager, id, request.getId(), true, (owner, active) -> {
+                    confirmKeep(manager, id, request.getId(), true, (owner, outcome) -> {
                         if (!waiting) return;
+                        if (outcome == KeepOutcome.DROPPED) {
+                            cancelExecutor.execute(() -> observeRetainedWork(manager, uniqueWorkName, reservation));
+                            return;
+                        }
                         // Pin only a confirmed UUID before a successor can become observable.
                         reservation.selection.complete(new ObservedWork(uniqueWorkName, owner, request.getId()));
-                        settleEnqueue(uniqueWorkName, reservation, active);
+                        settleEnqueue(uniqueWorkName, reservation, outcome == KeepOutcome.ACTIVE);
                     });
                 }
             }, Runnable::run);
@@ -814,6 +825,32 @@ public class DownloadWorkerManager {
         }
     }
 
+    private enum KeepOutcome {
+        ACTIVE,
+        FINISHED,
+        DROPPED,
+        UNKNOWN
+    }
+
+    // Read the retained row before the next submission can replace it in the unique queue.
+    private static void observeRetainedWork(WorkManager manager, String name, PendingEnqueue reservation) {
+        try {
+            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(KEEP_CONFIRMATION_TIMEOUT_MS);
+            List<WorkInfo> rows = queryName(manager, name, deadline);
+            if (rows.size() != 1) throw new IllegalStateException("Cannot identify retained download");
+            WorkInfo retained = rows.get(0);
+            ObservedWork selected = new ObservedWork(name, retained.getId());
+            if (retained.getState().isFinished()) selected.retainedTerminal = retained;
+            reservation.selection.complete(selected);
+        } catch (Exception failure) {
+            if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
+            reservation.selection.completeExceptionally(failure);
+        } finally {
+            // KEEP must still decide whether the retained worker can serve the next caller.
+            settleEnqueue(name, reservation, false);
+        }
+    }
+
     // KEEP also reports success when another request won. Only a confirmed missing UUID
     // permits cleanup. Never wait on WorkManager's own completion thread for another query.
     private static void confirmKeep(
@@ -821,7 +858,7 @@ public class DownloadWorkerManager {
         String id,
         UUID requestId,
         boolean retry,
-        java.util.function.BiConsumer<UUID, Boolean> settle
+        java.util.function.BiConsumer<UUID, KeepOutcome> settle
     ) {
         // Re-query the exact UUID once off the completion thread. An unknown
         // result is never evidence that KEEP discarded this payload.
@@ -834,7 +871,7 @@ public class DownloadWorkerManager {
                 );
             } else {
                 if (logger != null) logger.warn("Cannot confirm KEEP outcome: " + failure);
-                settle.accept(null, false);
+                settle.accept(null, KeepOutcome.UNKNOWN);
             }
         };
         var completed = new java.util.concurrent.atomic.AtomicBoolean();
@@ -855,15 +892,19 @@ public class DownloadWorkerManager {
             lookup.addListener(() -> {
                 if (!completed.compareAndSet(false, true)) return;
                 UUID owner = null;
-                boolean active = false;
+                KeepOutcome outcome = KeepOutcome.UNKNOWN;
                 try {
                     deadline.cancel(false);
                     WorkInfo admitted = lookup.get();
                     // A terminal UUID proves admission, but cannot serve a parked caller.
-                    if (admitted != null) owner = requestId;
-                    active = admitted != null && !admitted.getState().isFinished();
-                    if (admitted == null) DataManager.getInstance().discardKeepCandidate(id, requestId);
-                    else DataManager.getInstance().confirmAdmission(id, requestId);
+                    if (admitted == null) {
+                        DataManager.getInstance().discardKeepCandidate(id, requestId);
+                        outcome = KeepOutcome.DROPPED;
+                    } else {
+                        owner = requestId;
+                        DataManager.getInstance().confirmAdmission(id, requestId);
+                        outcome = admitted.getState().isFinished() ? KeepOutcome.FINISHED : KeepOutcome.ACTIVE;
+                    }
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
                 } catch (java.util.concurrent.ExecutionException | java.util.concurrent.CancellationException failure) {
@@ -871,10 +912,9 @@ public class DownloadWorkerManager {
                     return;
                 } catch (RuntimeException failure) {
                     // The listener already owns completion. Do not strand parked callers.
-                    active = false;
                     if (logger != null) logger.warn("Unexpected KEEP confirmation failure: " + failure);
                 }
-                settle.accept(owner, active);
+                settle.accept(owner, outcome);
             }, Runnable::run);
         } catch (RuntimeException failure) {
             if (completed.compareAndSet(false, true)) unavailable.accept(failure);
