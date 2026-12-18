@@ -2764,8 +2764,10 @@ public class AndroidCoreHardeningTest {
             enqueuePublicManifest(context, id, version);
             verify(continuation).enqueue();
             assertEquals(old.getId(), new DownloadWorkerManager.ObservedWork(manager, id, version).pinnedId());
-            DataManager.getInstance().setManifest(id, new JSONArray().put("duplicate"));
+            JSONArray duplicate = new JSONArray().put("duplicate");
+            DataManager.getInstance().setManifest(id, duplicate);
             enqueuePublicManifest(context, id, version);
+            duplicate.put(0, "mutated");
             assertEquals("duplicate", DataManager.getInstance().queuedManifest(id, null, old.getId()).getString(0));
             DataManager.getInstance().retireObservedManifest(id, version, old.getId());
             assertThrows(IllegalStateException.class, () -> new DownloadWorkerManager.ObservedWork(manager, id, version));
@@ -2845,16 +2847,27 @@ public class AndroidCoreHardeningTest {
     }
 
     @Test
-    @SuppressWarnings("unchecked")
     public void parkedManifestGetsOwnSubmissionAfterKeepDropsZip() throws Exception {
+        assertParkedManifestAfterKeep(false);
+    }
+
+    @Test
+    public void stalledKeepConfirmationReleasesParkedManifest() throws Exception {
+        assertParkedManifestAfterKeep(true);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void assertParkedManifestAfterKeep(boolean stalled) throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         DataManager data = DataManager.getInstance();
-        String id = "parkedafterkeep";
+        String id = stalled ? "stalledkeep" : "parkedafterkeep";
         WorkManager manager = mock(WorkManager.class);
         var continuation = mock(androidx.work.WorkContinuation.class);
         var request = org.mockito.ArgumentCaptor.forClass(androidx.work.OneTimeWorkRequest.class);
         when(manager.beginUniqueWork(anyString(), any(), request.capture())).thenReturn(continuation);
         var next = stubKeptOwner(manager, continuation);
+        ListenableFuture<WorkInfo> hanging = mock(ListenableFuture.class);
+        if (stalled) when(manager.getWorkInfoById(any(UUID.class))).thenReturn(hanging);
         var pending = mock(androidx.work.Operation.class);
         ListenableFuture<androidx.work.Operation.State.SUCCESS> result = mock(ListenableFuture.class);
         when(pending.getResult()).thenReturn(result);
@@ -2872,6 +2885,13 @@ public class AndroidCoreHardeningTest {
             var listener = org.mockito.ArgumentCaptor.forClass(Runnable.class);
             verify(result).addListener(listener.capture(), any());
             listener.getValue().run();
+            if (stalled) {
+                verify(continuation, org.mockito.Mockito.timeout(5000).times(2)).enqueue();
+                var late = org.mockito.ArgumentCaptor.forClass(Runnable.class);
+                verify(hanging, times(2)).addListener(late.capture(), any());
+                for (Runnable callback : late.getAllValues()) callback.run();
+                verify(hanging, times(0)).get();
+            }
             drainCancellationExecutor();
             verify(continuation, times(2)).enqueue();
             var admitted = request.getValue();
@@ -2901,8 +2921,10 @@ public class AndroidCoreHardeningTest {
             data.setManifest(id, manifest);
             enqueuePublicManifest(context, id);
             UUID old = UUID.randomUUID();
+            String frozen = manifest.toString();
+            manifest.put("mutated");
             assertNull(data.queuedManifest(id, null, UUID.randomUUID(), "other"));
-            assertSame(manifest, data.queuedManifest(id, null, old, "1.2.3"));
+            assertEquals(frozen, data.queuedManifest(id, null, old, "1.2.3").toString());
             assertNull(data.queuedManifest(id, null, UUID.randomUUID(), "1.2.3"));
             data.retireObservedManifest(id, "1.2.3", old);
             assertNull(data.getManifest(id));
@@ -2922,9 +2944,9 @@ public class AndroidCoreHardeningTest {
         data.setManifest(id, manifest);
         try {
             String digest = data.persistManifest(context, id, replacement, data.captureManifest(id), "1.0");
-            data.bindLegacyReader(id, "1.0", manifest, old, replacement);
+            data.bindLegacyReader(id, "1.0", manifest, data.captureManifest(id), old, replacement);
             data.markSubmitted(id, replacement);
-            assertSame(manifest, data.queuedManifest(id, null, old));
+            assertEquals(manifest.toString(), data.queuedManifest(id, null, old).toString());
             data.retireObservedManifest(id, "1.0", replacement);
             assertNull(data.getManifest(id));
             assertNull(data.loadManifest(context, id, digest));
@@ -2947,14 +2969,14 @@ public class AndroidCoreHardeningTest {
         try {
             data.setManifest(id, first);
             data.persistManifest(context, id, candidate, data.captureManifest(id), "1");
-            data.bindLegacyReader(id, "1", first, owner, candidate);
+            data.bindLegacyReader(id, "1", first, data.captureManifest(id), owner, candidate);
             data.markSubmitted(id, candidate);
             data.setManifest(id, parked);
             assertSame(parked, data.getManifest(id));
-            assertSame(first, data.queuedManifest(id, null, owner, "1"));
+            assertEquals(first.toString(), data.queuedManifest(id, null, owner, "1").toString());
             data.discardStagedManifest(id, parked);
             data.discardKeepCandidate(id, candidate);
-            assertSame(first, data.queuedManifest(id, null, owner, "1"));
+            assertEquals(first.toString(), data.queuedManifest(id, null, owner, "1").toString());
             assertNull(data.queuedManifest(id, null, UUID.randomUUID(), "1"));
             data.setManifest(id, parked);
             data.retireObservedManifest(id, "1", owner);
@@ -2996,13 +3018,13 @@ public class AndroidCoreHardeningTest {
             work.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
             when(manager.beginUniqueWork(anyString(), any(), any(androidx.work.OneTimeWorkRequest.class))).thenAnswer((inv) -> {
                 assertNull(data.queuedManifest(id, null, UUID.randomUUID()));
-                if (early) assertSame(manifest, data.queuedManifest(id, null, old));
+                if (early) assertEquals(manifest.toString(), data.queuedManifest(id, null, old).toString());
                 return continuation;
             });
             enqueuePublicManifest(context, id);
             verify(continuation).enqueue();
             assertNull(data.queuedManifest(id, null, UUID.randomUUID()));
-            assertSame(manifest, data.queuedManifest(id, null, old));
+            assertEquals(manifest.toString(), data.queuedManifest(id, null, old).toString());
             data.retireObservedManifest(id, "1.2.3", old);
             assertNull(data.getManifest(id));
         } finally {
@@ -3339,6 +3361,32 @@ public class AndroidCoreHardeningTest {
     }
 
     @Test
+    public void cancellationRetiresClaimButNotSubsequentBinding() throws Exception {
+        DataManager data = DataManager.getInstance();
+        String id = "claimduringcancel";
+        UUID worker = UUID.randomUUID();
+        JSONArray first = new JSONArray().put("first");
+        try {
+            data.setManifest(id, first);
+            data.bindLegacyReader(id, "1", first, data.captureManifest(id), null, UUID.randomUUID());
+            Runnable cancel = data.cancellationCleanup(id, "1", null);
+            assertEquals("first", data.queuedManifest(id, null, worker, "1").getString(0));
+            cancel.run();
+            assertNull(data.getManifest(id));
+            assertNull(data.queuedManifest(id, null, worker, "1"));
+
+            data.setManifest(id, first);
+            data.bindLegacyReader(id, "1", first, data.captureManifest(id), null, UUID.randomUUID());
+            Runnable earlier = data.cancellationCleanup(id, "1", null);
+            data.bindLegacyReader(id, "1", first, data.captureManifest(id), worker, UUID.randomUUID());
+            earlier.run();
+            assertEquals("first", data.queuedManifest(id, null, worker, "1").getString(0));
+        } finally {
+            data.clearManifest(id);
+        }
+    }
+
+    @Test
     public void idleSweepReleasesFinishedReaderButPreservesClaimDuringLookup() throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         DataManager data = DataManager.getInstance();
@@ -3346,16 +3394,16 @@ public class AndroidCoreHardeningTest {
         UUID owner = UUID.randomUUID();
         JSONArray fallback = new JSONArray().put("fallback");
         data.setManifest(id, fallback);
-        data.bindLegacyReader(id, "1", fallback, null, UUID.randomUUID());
+        data.bindLegacyReader(id, "1", fallback, data.captureManifest(id), null, UUID.randomUUID());
         try (var work = org.mockito.Mockito.mockStatic(DownloadWorkerManager.class)) {
             work.when(() -> DownloadWorkerManager.getAllUnfinishedDownloadTags(context))
                 .thenAnswer((inv) -> {
-                    assertSame(fallback, data.queuedManifest(id, null, owner, "1"));
+                    assertEquals(fallback.toString(), data.queuedManifest(id, null, owner, "1").toString());
                     return Set.of();
                 })
                 .thenReturn(Set.of(id), Set.of());
             data.cleanupFinishedManifests(context);
-            assertSame(fallback, data.queuedManifest(id, null, owner, "1"));
+            assertEquals(fallback.toString(), data.queuedManifest(id, null, owner, "1").toString());
             data.cleanupFinishedManifests(context);
             assertSame(fallback, data.getManifest(id));
             data.cleanupFinishedManifests(context);
@@ -3373,7 +3421,7 @@ public class AndroidCoreHardeningTest {
         String id = "unclaimedfallback";
         JSONArray fallback = new JSONArray().put("fallback");
         data.setManifest(id, fallback);
-        data.bindLegacyReader(id, "1", fallback, null, UUID.randomUUID());
+        data.bindLegacyReader(id, "1", fallback, data.captureManifest(id), null, UUID.randomUUID());
         try (var work = org.mockito.Mockito.mockStatic(DownloadWorkerManager.class)) {
             work.when(() -> DownloadWorkerManager.getAllUnfinishedDownloadTags(context)).thenReturn(null, Set.of(id), Set.of());
             data.cleanupFinishedManifests(context);
@@ -3538,7 +3586,7 @@ public class AndroidCoreHardeningTest {
         DataManager data = DataManager.getInstance();
         JSONArray stage = new JSONArray().put("old");
         data.setManifest(id, stage);
-        data.bindLegacyReader(id, "1.0", stage, uuid, null);
+        data.bindLegacyReader(id, "1.0", stage, data.captureManifest(id), uuid, null);
         var legacy = mock(androidx.work.Operation.class);
         when(manager.cancelWorkById(uuid)).thenReturn(legacy);
         ListenableFuture<androidx.work.Operation.State.SUCCESS> result = mock(ListenableFuture.class);
@@ -3578,7 +3626,7 @@ public class AndroidCoreHardeningTest {
             var callback = org.mockito.ArgumentCaptor.forClass(Runnable.class);
             verify(canonicalResult).addListener(callback.capture(), any());
             callback.getValue().run();
-            assertSame(stage, data.queuedManifest(id, null, uuid));
+            assertEquals(stage.toString(), data.queuedManifest(id, null, uuid).toString());
             verify(result).addListener(callback.capture(), any());
             verify(continuation, times(0)).enqueue();
             if (!success) when(result.get()).thenThrow(new java.util.concurrent.ExecutionException(new IOException("cancel failed")));

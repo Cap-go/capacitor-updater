@@ -175,6 +175,7 @@ public class DownloadWorkerManager {
     private static volatile boolean isInitialized = false;
     private static final long WORK_QUERY_TIMEOUT_SECONDS = 10;
     private static final ScheduledExecutorService cancelExecutor = Executors.newSingleThreadScheduledExecutor();
+    private static final long KEEP_CONFIRMATION_TIMEOUT_MS = 1000;
     private static final long KEEP_CONFIRMATION_RETRY_MS = 100;
 
     private static final class CancelledBeforeSubmission extends java.util.concurrent.CancellationException {
@@ -685,7 +686,7 @@ public class DownloadWorkerManager {
             if (!uniqueWorkName.equals(legacyDownloadName(id, version))) {
                 List<WorkInfo> legacy = legacyRequestsForAdmission(manager, id, version);
                 if (!legacy.isEmpty()) {
-                    if (isManifest) data.bindLegacyReader(id, version, staged, legacy.get(0).getId(), null);
+                    if (isManifest) data.bindLegacyReader(id, version, staged, manifest, legacy.get(0).getId(), null);
                     submitted = true;
                     coalesce(uniqueWorkName, reservation, legacyDownloadName(id, version), legacy.get(0).getId());
                     return;
@@ -728,7 +729,7 @@ public class DownloadWorkerManager {
                 synchronized (data) {
                     digest = data.prepareManifest(context, id, requestId, manifest, version, staged, inputs);
                     if (checkKeepOutcome && uniqueWorkName.equals(legacyDownloadName(id, version))) {
-                        data.bindLegacyReader(id, version, staged, legacyReader, requestId);
+                        data.bindLegacyReader(id, version, staged, manifest, legacyReader, requestId);
                     }
                 }
                 workRequestBuilder.setId(requestId).setInputData(inputs.putString(DataManager.MANIFEST_DIGEST, digest).build());
@@ -814,9 +815,24 @@ public class DownloadWorkerManager {
                 settle.accept(false);
             }
         };
+        var completed = new java.util.concurrent.atomic.AtomicBoolean();
         try {
             var lookup = manager.getWorkInfoById(requestId);
+            var deadline = cancelExecutor.schedule(
+                () -> {
+                    if (!completed.compareAndSet(false, true)) return;
+                    try {
+                        lookup.cancel(false);
+                    } finally {
+                        unavailable.accept(new TimeoutException("Timed out confirming KEEP"));
+                    }
+                },
+                KEEP_CONFIRMATION_TIMEOUT_MS,
+                TimeUnit.MILLISECONDS
+            );
             lookup.addListener(() -> {
+                if (!completed.compareAndSet(false, true)) return;
+                deadline.cancel(false);
                 try {
                     WorkInfo admitted = lookup.get();
                     if (admitted == null) DataManager.getInstance().discardKeepCandidate(id, requestId);
@@ -830,7 +846,7 @@ public class DownloadWorkerManager {
                 }
             }, Runnable::run);
         } catch (RuntimeException failure) {
-            unavailable.accept(failure);
+            if (completed.compareAndSet(false, true)) unavailable.accept(failure);
         }
     }
 

@@ -16,9 +16,12 @@ public class DataManager {
 
     private static DataManager instance;
 
-    private record Stage(JSONArray value, UUID owner, String legacyVersion, UUID replacement) {
+    // A claim preserves binding identity. A new submission always creates a new binding.
+    private record LegacyBinding(byte[] bytes) {}
+
+    private record Stage(JSONArray value, UUID owner, String legacyVersion, UUID replacement, LegacyBinding binding) {
         Stage(JSONArray value, UUID owner) {
-            this(value, owner, null, null);
+            this(value, owner, null, null, null);
         }
     }
 
@@ -218,7 +221,7 @@ public class DataManager {
 
     // Pre-digest workers need the staged array even while KEEP is deciding.
     // Modern workers use their own UUID-bound bytes independently of this stage.
-    synchronized void bindLegacyReader(String id, String version, JSONArray staged, UUID owner, UUID replacement) {
+    synchronized void bindLegacyReader(String id, String version, JSONArray staged, byte[] frozen, UUID owner, UUID replacement) {
         if (staged == null || (owner != null && hasManifestRequest(id, owner))) return;
         var readers = legacyReaders.computeIfAbsent(id, (key) -> new HashMap<>());
         Stage previous = readers.get(version);
@@ -227,8 +230,9 @@ public class DataManager {
         if (previous != null && (owner == null || owner.equals(previous.owner()))) {
             owner = previous.owner();
             staged = previous.value();
+            frozen = previous.binding().bytes();
         }
-        Stage reader = new Stage(staged, owner, version, replacement);
+        Stage reader = new Stage(staged, owner, version, replacement, new LegacyBinding(frozen));
         readers.put(version, reader);
         if (replaceStage) manifestsById.put(id, reader);
     }
@@ -269,11 +273,11 @@ public class DataManager {
             if (stage == null || (stage.owner() != null && !stage.owner().equals(requestId))) return null;
             if (stage.owner() == null) {
                 if (stage.legacyVersion() != null && !stage.legacyVersion().equals(version)) return null;
-                Stage claimed = new Stage(stage.value(), requestId, stage.legacyVersion(), stage.replacement());
+                Stage claimed = new Stage(stage.value(), requestId, stage.legacyVersion(), stage.replacement(), stage.binding());
                 if (reader != null) readers.put(version, claimed);
                 if (manifestsById.get(id) == stage) manifestsById.put(id, claimed);
             }
-            return stage.value();
+            return stage.binding() == null ? stage.value() : parseManifest(stage.binding().bytes());
         }
         // A surviving digest-backed worker uses its own disk snapshot.
         if (reader != null && requestId.equals(reader.owner())) removeLegacyReader(id, reader);
@@ -428,7 +432,13 @@ public class DataManager {
         return () -> {
             synchronized (this) {
                 for (UUID uuid : cancelled) rollbackEnqueue(id, uuid);
-                for (Stage reader : captured) removeLegacyReader(id, reader);
+                var currentReaders = legacyReaders.get(id);
+                if (currentReaders != null) {
+                    for (Stage reader : captured) {
+                        Stage current = currentReaders.get(reader.legacyVersion());
+                        if (current != null && current.binding() == reader.binding()) removeLegacyReader(id, current);
+                    }
+                }
                 if (
                     staged != null &&
                     staged.legacyVersion() == null &&
