@@ -2984,10 +2984,34 @@ public class AndroidCoreHardeningTest {
         assertMissingObserver(true, false, true);
     }
 
-    @SuppressWarnings("unchecked")
+    @Test
+    public void confirmedActiveObserverReleasesWaiterWhenQueueStaysEmpty() throws Exception {
+        assertMissingObserver(false, false, true);
+    }
+
+    @Test
+    public void prunedLiveOnlyWorkSettlesShutdownDestination() throws Exception {
+        assertMissingObserver(false, false, true, true);
+    }
+
     private void assertMissingObserver(boolean provisional, boolean successor, boolean empty) throws Exception {
-        Context context = RuntimeEnvironment.getApplication();
-        String id = "prunedactive" + provisional + successor + empty;
+        assertMissingObserver(provisional, successor, empty, false);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void assertMissingObserver(boolean provisional, boolean successor, boolean empty, boolean liveOnly) throws Exception {
+        Context app = RuntimeEnvironment.getApplication();
+        Context context = liveOnly
+            ? new android.content.ContextWrapper(app) {
+                  private final File blocked = temporary.newFile();
+
+                  @Override
+                  public File getNoBackupFilesDir() {
+                      return blocked;
+                  }
+              }
+            : app;
+        String id = "prunedactive" + provisional + successor + empty + liveOnly;
         var updater = spy(new CapgoUpdater(new Logger("test")));
         updater.appContext = context;
         updater.documentsDir = temporary.newFolder();
@@ -3019,11 +3043,12 @@ public class AndroidCoreHardeningTest {
         when(manager.getWorkInfosForUniqueWorkLiveData(anyString())).thenReturn(live);
         var waiter = new CompletableFuture<BundleInfo>();
         try (var work = org.mockito.Mockito.mockStatic(WorkManager.class)) {
-            work.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
+            work.when(() -> WorkManager.getInstance(app)).thenReturn(manager);
+            if (liveOnly) work.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
             assertTrue(updater.saveBundleInfo(id, new BundleInfo(id, "1.2.3", BundleStatus.DOWNLOADING, new Date(), "")));
             startManualManifest(updater, id, "1.2.3", waiter);
             UUID original = requests.getValue().getId();
-            assertTrue(DataManager.hasSnapshot(context, id));
+            assertEquals(!liveOnly, DataManager.hasSnapshot(context, id));
             assertTrue(updater.isVersionDownloadObservedInThisProcess("1.2.3"));
             var nextWaiter = new CompletableFuture<BundleInfo>();
             if (successor) startManualManifest(updater, id, "1.2.3", nextWaiter);
@@ -3050,7 +3075,13 @@ public class AndroidCoreHardeningTest {
                 main.idleFor(1100, TimeUnit.MILLISECONDS);
                 assertTrue(live.hasObservers());
                 assertFalse(waiter.isDone());
-                assertTrue(DataManager.hasSnapshot(context, id));
+                assertEquals(!liveOnly, DataManager.hasSnapshot(context, id));
+                if (liveOnly) {
+                    assertTrue(requests.getValue().getWorkSpec().input.getBoolean(DataManager.LIVE_ONLY, false));
+                    updater.shutdown(true);
+                    verify(manager).cancelWorkById(original);
+                    assertNotNull(updater.prefs.getString(id + CapgoUpdater.MANIFEST_DEST_SUFFIX, null));
+                }
                 live.setValue(List.of());
                 main.idleFor(600, TimeUnit.MILLISECONDS);
                 assertFalse(waiter.isDone());
@@ -3072,7 +3103,8 @@ public class AndroidCoreHardeningTest {
                 assertFalse(nextWaiter.isDone());
                 assertTrue(DataManager.getInstance().hasManifestRequest(id, replacement.getId()));
             }
-            assertEquals(BundleStatus.DOWNLOADING, updater.getBundleInfo(id).getStatus());
+            if (liveOnly) assertNull(updater.prefs.getString(id + CapgoUpdater.MANIFEST_DEST_SUFFIX, null));
+            assertEquals(liveOnly ? BundleStatus.ERROR : BundleStatus.DOWNLOADING, updater.getBundleInfo(id).getStatus());
         } finally {
             updater.shutdown(false);
             DataManager.getInstance().clearManifest(context, id);
