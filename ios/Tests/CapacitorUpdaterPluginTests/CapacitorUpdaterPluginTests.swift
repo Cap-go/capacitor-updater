@@ -222,14 +222,18 @@ private class FreshDownloadCapgoUpdater: CapgoUpdater {
         return setNextBundleSucceeds
     }
 
-    override func sendStats(action: String, versionName: String? = nil, oldVersionName: String? = "") {
+    @discardableResult
+    override func sendStats(action: String, versionName: String? = nil, oldVersionName: String? = "") -> Bool {
         sentStatsActions.append(action)
+        return true
     }
 
-    override func sendStats(action: String, versionName: String?, oldVersionName: String?, metadata: [String: String]) {
+    @discardableResult
+    override func sendStats(action: String, versionName: String?, oldVersionName: String?, metadata: [String: String]) -> Bool {
         sentStatsActions.append(action)
         lastStatsVersionName = versionName
         lastStatsMetadata = metadata
+        return true
     }
 }
 
@@ -357,27 +361,33 @@ private class HealthStatsCapgoUpdater: CapgoUpdater {
         currentBundleValue
     }
 
-    override func sendStats(action: String, versionName: String? = nil, oldVersionName: String? = "") {
+    @discardableResult
+    override func sendStats(action: String, versionName: String? = nil, oldVersionName: String? = "") -> Bool {
         sentStatsActions.append(action)
         sentStatsMetadata.append(nil)
         lastStatsVersionName = versionName
         lastStatsOldVersionName = oldVersionName
         lastStatsMetadata = nil
+        return true
     }
 
-    override func sendStats(action: String, versionName: String?, oldVersionName: String?, metadata: [String: String]) {
+    @discardableResult
+    override func sendStats(action: String, versionName: String?, oldVersionName: String?, metadata: [String: String]) -> Bool {
         sentStatsActions.append(action)
         sentStatsMetadata.append(metadata)
         lastStatsVersionName = versionName
         lastStatsOldVersionName = oldVersionName
         lastStatsMetadata = metadata
+        return true
     }
 
-    override func sendStats(action: String, versionName: String?, oldVersionName: String?, metadata: [String: String], onSent: @escaping () -> Void) {
-        sendStats(action: action, versionName: versionName, oldVersionName: oldVersionName, metadata: metadata)
+    @discardableResult
+    override func sendStats(action: String, versionName: String?, oldVersionName: String?, metadata: [String: String], onSent: @escaping () -> Void) -> Bool {
+        let queued = sendStats(action: action, versionName: versionName, oldVersionName: oldVersionName, metadata: metadata)
         if acknowledgeStats {
             onSent()
         }
+        return queued
     }
 }
 
@@ -669,10 +679,12 @@ private final class PendingReloadFinalizeCapgoUpdater: CapgoUpdater {
         return true
     }
 
-    override func sendStats(action: String, versionName: String? = nil, oldVersionName: String? = "") {
+    @discardableResult
+    override func sendStats(action: String, versionName: String? = nil, oldVersionName: String? = "") -> Bool {
         lastStatsAction = action
         lastStatsVersionName = versionName
         lastStatsOldVersionName = oldVersionName
+        return true
     }
 }
 

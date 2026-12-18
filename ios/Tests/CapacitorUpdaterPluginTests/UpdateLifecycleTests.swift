@@ -130,16 +130,22 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
 
     override func persistPendingStats() {}
 
-    override func sendStats(action: String, versionName: String? = nil, oldVersionName: String? = "") {
+    @discardableResult
+    override func sendStats(action: String, versionName: String? = nil, oldVersionName: String? = "") -> Bool {
         record(action)
+        return true
     }
 
-    override func sendStats(action: String, versionName: String?, oldVersionName: String?, metadata: [String: String]) {
+    @discardableResult
+    override func sendStats(action: String, versionName: String?, oldVersionName: String?, metadata: [String: String]) -> Bool {
         record(action)
+        return true
     }
 
-    override func sendStats(action: String, versionName: String?, oldVersionName: String?, metadata: [String: String], onSent: @escaping () -> Void) {
+    @discardableResult
+    override func sendStats(action: String, versionName: String?, oldVersionName: String?, metadata: [String: String], onSent: @escaping () -> Void) -> Bool {
         record(action)
+        return true
     }
 }
 

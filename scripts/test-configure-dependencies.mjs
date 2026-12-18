@@ -13,15 +13,20 @@ import {
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
+function copyFixtureFileAsLf(sourcePath, destinationPath) {
+  const normalized = fs.readFileSync(sourcePath, 'utf8').replace(/\r\n/g, '\n');
+  fs.writeFileSync(destinationPath, normalized, 'utf8');
+}
+
 function makeTempFixture() {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'capgo-updater-configure-'));
   fs.mkdirSync(path.join(tmpDir, 'android'), { recursive: true });
-  fs.copyFileSync(path.join(repoRoot, 'Package.swift'), path.join(tmpDir, 'Package.swift'));
-  fs.copyFileSync(
+  copyFixtureFileAsLf(path.join(repoRoot, 'Package.swift'), path.join(tmpDir, 'Package.swift'));
+  copyFixtureFileAsLf(
     path.join(repoRoot, 'CapgoCapacitorUpdater.podspec'),
     path.join(tmpDir, 'CapgoCapacitorUpdater.podspec'),
   );
-  fs.copyFileSync(
+  copyFixtureFileAsLf(
     path.join(repoRoot, 'android', 'gradle.properties'),
     path.join(tmpDir, 'android', 'gradle.properties'),
   );

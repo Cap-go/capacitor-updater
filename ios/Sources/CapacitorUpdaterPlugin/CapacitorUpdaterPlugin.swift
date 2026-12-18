@@ -1409,17 +1409,14 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return eventName != "noNeedUpdate"
     }
 
-    private func clearRetainedListenerEvent(_ eventName: String) {
-        retainedEventArguments?.removeObject(forKey: eventName)
-    }
-
-    private func invalidateRetainedNoNeedUpdateIfNeeded() {
-        self.clearRetainedListenerEvent("noNeedUpdate")
-    }
-
     /// CAPPlugin's listener storage is not thread-safe (ionic-team/capacitor#8157), so every
     /// event this plugin emits goes through the main thread. Calls already on main stay synchronous.
-    private func notifyListenersOnMain(_ eventName: String, data: [String: Any]?, retainUntilConsumed: Bool = false) {
+    private func notifyListenersOnMain(
+        _ eventName: String,
+        data: [String: Any]?,
+        retainUntilConsumed: Bool = false,
+        clearRetainedEvents: [String] = []
+    ) {
         let forwardToUpdaterEvent = CapacitorUpdaterPlugin.shouldForwardToUpdaterEvent(eventName)
         let periodicNoNeedUpdateRetentionBound = eventName == "noNeedUpdate" && periodCheckDelay > 0
         let retainNamedEvent = CapacitorUpdaterPlugin.shouldRetainNamedEventWhenForwarding(
@@ -1429,6 +1426,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         )
         let retainUpdaterEvent = CapacitorUpdaterPlugin.shouldRetainUpdaterEventWhenForwarding(eventName, retainUntilConsumed: retainUntilConsumed)
         let notify = {
+            for retainedEventName in clearRetainedEvents {
+                self.retainedEventArguments?.removeObject(forKey: retainedEventName)
+            }
             self.notifyListeners(eventName, data: data, retainUntilConsumed: retainNamedEvent)
             if forwardToUpdaterEvent {
                 self.notifyListeners(
@@ -4383,12 +4383,20 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             if sendStats {
                 self.implementation.sendStats(action: failureAction, versionName: current.getVersionName())
             }
-            self.notifyListenersOnMain(failureEvent, data: ["version": latestVersionName])
+            self.notifyListenersOnMain(
+                failureEvent,
+                data: ["version": latestVersionName],
+                clearRetainedEvents: ["noNeedUpdate"]
+            )
         }
         if notifyNoNeedUpdate && !error {
             // Retained like updateAvailable/appReady: the check can finish before the JS listener attaches.
-            self.invalidateRetainedNoNeedUpdateIfNeeded()
-            self.notifyListenersOnMain("noNeedUpdate", data: ["bundle": current.toJSON()], retainUntilConsumed: true)
+            self.notifyListenersOnMain(
+                "noNeedUpdate",
+                data: ["bundle": current.toJSON()],
+                retainUntilConsumed: true,
+                clearRetainedEvents: ["noNeedUpdate"]
+            )
         }
         self.sendReadyToJs(current: current, msg: msg)
         logger.info("endBackGroundTaskWithNotif \(msg) current: \(current.getVersionName()) latestVersionName: \(latestVersionName)")
@@ -4597,8 +4605,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     let builtinUpdateAvailable = !current.isBuiltin()
                     if builtinUpdateAvailable {
                         let builtinBundle = self.implementation.getBundleInfo(id: BundleInfo.ID_BUILTIN)
-                        self.invalidateRetainedNoNeedUpdateIfNeeded()
-                        self.notifyListenersOnMain("updateAvailable", data: ["bundle": builtinBundle.toJSON()], retainUntilConsumed: true)
+                        self.notifyListenersOnMain(
+                            "updateAvailable",
+                            data: ["bundle": builtinBundle.toJSON()],
+                            retainUntilConsumed: true,
+                            clearRetainedEvents: ["noNeedUpdate"]
+                        )
                     }
                     self.endBackGroundTaskWithNotif(
                         msg: "Latest version is builtin, autoUpdate onlyDownload",
@@ -5085,8 +5097,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         } else {
                             switch self.queueBundleForNextBackgroundInstall(resolvedNext) {
                             case .queued:
-                                self.invalidateRetainedNoNeedUpdateIfNeeded()
-                                self.notifyListenersOnMain("updateAvailable", data: ["bundle": resolvedNext.toJSON()])
+                                self.notifyListenersOnMain(
+                                    "updateAvailable",
+                                    data: ["bundle": resolvedNext.toJSON()],
+                                    clearRetainedEvents: ["noNeedUpdate"]
+                                )
                                 self.endBackGroundTaskWithNotif(
                                     msg: "Direct update reload failed, update will install next background",
                                     latestVersionName: latestVersionName,
@@ -5124,8 +5139,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         }
                         switch self.queueBundleForNextBackgroundInstall(resolvedNext) {
                         case .queued:
-                            self.invalidateRetainedNoNeedUpdateIfNeeded()
-                            self.notifyListenersOnMain("updateAvailable", data: ["bundle": resolvedNext.toJSON()])
+                            self.notifyListenersOnMain(
+                                "updateAvailable",
+                                data: ["bundle": resolvedNext.toJSON()],
+                                clearRetainedEvents: ["noNeedUpdate"]
+                            )
                             let installed = self.installNextIfInBackground()
                             self.endBackGroundTaskWithNotif(
                                 msg: installed ? "update downloaded and installed in background" : "update downloaded, will install next background",
@@ -5160,8 +5178,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         }
                     } else {
                         self.logger.info("autoUpdate is set to onlyDownload, downloaded update will not be set as next bundle")
-                        self.invalidateRetainedNoNeedUpdateIfNeeded()
-                        self.notifyListenersOnMain("updateAvailable", data: ["bundle": resolvedNext.toJSON()], retainUntilConsumed: true)
+                        self.notifyListenersOnMain(
+                            "updateAvailable",
+                            data: ["bundle": resolvedNext.toJSON()],
+                            retainUntilConsumed: true,
+                            clearRetainedEvents: ["noNeedUpdate"]
+                        )
                         self.endBackGroundTaskWithNotif(
                             msg: "update downloaded, autoUpdate onlyDownload",
                             latestVersionName: latestVersionName,
@@ -5700,6 +5722,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 return true
             } catch {
                 logger.warn("Cannot restore legacy defaultChannel state: \(error.localizedDescription)")
+                self.reconcileDefaultChannelDefaults(with: channel)
                 return false
             }
         }

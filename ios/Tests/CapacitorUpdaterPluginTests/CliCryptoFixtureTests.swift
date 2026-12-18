@@ -115,7 +115,10 @@ final class CliCryptoFixtureTests: XCTestCase {
     private final class FixtureDownloadCapgoUpdater: CapgoUpdater {
         var payload = Data()
 
-        override func sendStats(action _: String, versionName _: String? = nil, oldVersionName _: String? = "") {}
+        @discardableResult
+        override func sendStats(action _: String, versionName _: String? = nil, oldVersionName _: String? = "") -> Bool {
+            true
+        }
 
         override func performDownloadRequest(
             _ request: URLRequest,

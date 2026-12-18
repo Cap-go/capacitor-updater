@@ -101,6 +101,17 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         updater.builtinMinimum = true
         updater.versionBuild = "2.0.0"
         #if CAPGO_UPDATER_PREVIEW
+        let previewDeferred = makeUpdater(statsUrl: "https://example.com/stats")
+        previewDeferred.builtinMinimum = true
+        previewDeferred.versionBuild = "2.0.0"
+        previewDeferred.versionBelowNativeStatDeferralEnabled = true
+        previewDeferred.previewSession = true
+        XCTAssertThrowsError(try previewDeferred.requireVersionNotBelowBuiltin("1.9.9"))
+        XCTAssertEqual(previewDeferred.sentStatsActions, [])
+        previewDeferred.previewSession = false
+        previewDeferred.flushPendingVersionBelowNativeStat()
+        XCTAssertEqual(previewDeferred.sentStatsActions, ["version_below_native"])
+
         updater.previewSession = true
         XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9.9"))
         XCTAssertEqual(updater.sentStatsActions, [])

@@ -856,9 +856,12 @@ import UIKit
             logger?.error(message)
             if self.canQueueStats() {
                 self.flushPendingVersionBelowNativeStat()
-                if self.sendStats(action: "version_below_native", versionName: version) {
-                    _ = self.recordVersionFloorRejection(message)
-                    self.removePendingVersionBelowNativeStat(version)
+                if self.recordVersionFloorRejection(message) {
+                    if self.sendStats(action: "version_below_native", versionName: version) {
+                        self.removePendingVersionBelowNativeStat(version)
+                    } else {
+                        _ = self.recordVersionFloorRejection(nil)
+                    }
                 }
             } else if self.shouldLatchPendingVersionBelowNativeStat() {
                 self.appendPendingVersionBelowNativeStat(version)
@@ -873,14 +876,7 @@ import UIKit
     }
 
     private func shouldLatchPendingVersionBelowNativeStat() -> Bool {
-        guard versionBelowNativeStatDeferralEnabled else {
-            return false
-        }
-        #if CAPGO_UPDATER_PREVIEW
-        return !previewSession
-        #else
-        return true
-        #endif
+        versionBelowNativeStatDeferralEnabled
     }
 
     private func appendPendingVersionBelowNativeStat(_ version: String) {
@@ -922,8 +918,11 @@ import UIKit
         }
         for version in versions {
             let message = "Bundle version \(version) is below native version \(self.versionBuild) (builtinMinimum)"
-            if self.sendStats(action: "version_below_native", versionName: version) {
-                _ = self.recordVersionFloorRejection(message)
+            if self.recordVersionFloorRejection(message) {
+                if !self.sendStats(action: "version_below_native", versionName: version) {
+                    _ = self.recordVersionFloorRejection(nil)
+                    self.appendPendingVersionBelowNativeStat(version)
+                }
             }
         }
     }
