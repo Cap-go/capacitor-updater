@@ -3161,7 +3161,10 @@ class CapacitorUpdaterTests: XCTestCase {
         implementation.versionBuild = "2.0.0"
         let queued = BundleInfo(id: "queued-id", version: "2.1.0", status: .SUCCESS, downloaded: Date(), checksum: "a")
         let low = BundleInfo(id: "low-id", version: "1.9.9", status: .SUCCESS, downloaded: Date(), checksum: "b")
-        implementation.listedBundles = [queued, low]
+        implementation.storedBundleInfoOverrides = [
+            queued.getId(): queued,
+            low.getId(): low
+        ]
         XCTAssertTrue(implementation.setNextBundle(next: queued.getId()))
         testPlugin.implementation = implementation
 
@@ -3170,7 +3173,7 @@ class CapacitorUpdaterTests: XCTestCase {
             callbackId: "next-floor",
             options: ["id": low.getId()],
             success: { _, _ in XCTFail("expected reject") },
-            error: { rejectedCode = $0 }
+            error: { rejectedCode = $0?.code }
         ) else {
             XCTFail("could not build next() call")
             return
