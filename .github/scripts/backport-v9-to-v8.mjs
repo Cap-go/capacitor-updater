@@ -4285,7 +4285,7 @@ export function publishPreparedBackport(options = {}) {
   return result;
 }
 
-function publishBackportArtifact(options, failedNotices) {
+function readPublication(options) {
   const repoRoot = options.repoRoot || REPO_ROOT;
   const artifactDir = path.resolve(options.artifactDir || '');
   if (!options.artifactDir || !fs.existsSync(artifactDir)) {
@@ -4317,10 +4317,12 @@ function publishBackportArtifact(options, failedNotices) {
     throw new Error(`Invalid artifact stateBranch: ${stateBranch}`);
   }
   assertCleanTrackedCheckout(repoRoot, { rejectUntracked: true, allowedUntrackedDirs: [artifactDir] });
+  return { repoRoot, artifactDir, artifact, v9Cfg, targetBranch, targetConfig, stateBranch, stateFile, protectedPaths };
+}
 
+function publicationContext(options) {
   const ghToken = options.ghToken ?? process.env.GH_TOKEN ?? '';
   const repoSlug = options.repoSlug ?? process.env.GITHUB_REPOSITORY ?? '';
-  const skipRemoteFetch = Boolean(options.skipRemoteFetch);
   const skipPush = Boolean(options.skipPush);
   const ghEnv = buildGhEnv(ghToken);
   const secretsToRedact = ghToken
@@ -4335,8 +4337,12 @@ function publishBackportArtifact(options, failedNotices) {
         ? findOpenManagedBackportPr(repoSlug, branch, ghEnv, secretsToRedact, resolutions)
         : null);
   const createIssue = options.createIssue || createOrUpdateIssue;
+  return { ...readPublication(options), options, ghToken, repoSlug, skipPush, ghEnv, secretsToRedact,
+    resolutions, findOpenPr, createIssue };
+}
 
-  if (!skipRemoteFetch) {
+function fetchPublicationRefs({ options, repoRoot, targetBranch, stateBranch, ghToken, secretsToRedact }) {
+  if (!options.skipRemoteFetch) {
     const runRemote = options.runGitRemote || tryRunGitRemote;
     const targetFetchRes = runRemote(['fetch', 'origin', targetBranch, '--tags'], {
       cwd: repoRoot,
@@ -4354,7 +4360,10 @@ function publishBackportArtifact(options, failedNotices) {
       runRemote,
     });
   }
+}
 
+function updatePublicationQueue(context) {
+  const { artifact, repoRoot, stateBranch, targetBranch, stateFile, skipPush } = context;
   const incomingState = artifact.stateDelta || artifact.state;
   const needRemoteQueueState = Boolean(
     (artifact.stateChanged && incomingState) || (artifact.pr && artifact.pr.explicitDispatch !== true),
@@ -4364,45 +4373,55 @@ function publishBackportArtifact(options, failedNotices) {
     : null;
   let mergedState = null;
   if (artifact.stateChanged && incomingState) {
-    const baseRemoteState = existingRemoteState || {
-      lastReviewedMainSha:
-        incomingState.lastReviewedMainSha || incomingState.baseLastReviewedMainSha || v9Cfg.startAfter,
-      updatedAt: incomingState.updatedAt || null,
-      entries: {},
-    };
-    mergedState = mergeQueueStates(baseRemoteState, incomingState);
-    const persistRes = persistStateToStateBranch({
-      repoRoot,
-      stateBranch,
-      targetBranch,
-      stateFile,
-      state: mergedState,
-      ghToken,
-      skipPush,
-      secretsToRedact,
-    });
-    if (!persistRes.ok) {
-      throw new Error(`Failed to persist backport queue state to ${stateBranch}: ${persistRes.error}`);
-    }
+    mergedState = persistPublicationDelta(context, incomingState, existingRemoteState);
   }
-  const effectiveQueueState = mergedState || existingRemoteState;
-
   const escalationCheck = isSupersededBudgetEscalation(artifact, incomingState, mergedState);
+  return { incomingState, mergedState, effectiveQueueState: mergedState || existingRemoteState, escalationCheck };
+}
+
+function persistPublicationDelta(context, incomingState, existingRemoteState) {
+  const { repoRoot, stateBranch, targetBranch, stateFile, skipPush, v9Cfg, ghToken, secretsToRedact } = context;
+  const baseRemoteState = existingRemoteState || {
+    lastReviewedMainSha:
+      incomingState.lastReviewedMainSha || incomingState.baseLastReviewedMainSha || v9Cfg.startAfter,
+    updatedAt: incomingState.updatedAt || null,
+    entries: {},
+  };
+  const mergedState = mergeQueueStates(baseRemoteState, incomingState);
+  const persistRes = persistStateToStateBranch({
+    repoRoot,
+    stateBranch,
+    targetBranch,
+    stateFile,
+    state: mergedState,
+    ghToken,
+    skipPush,
+    secretsToRedact,
+  });
+  if (!persistRes.ok) {
+    throw new Error(`Failed to persist backport queue state to ${stateBranch}: ${persistRes.error}`);
+  }
+  return mergedState;
+}
+
+function publishNotices(context, escalationCheck, failedNotices) {
+  const { artifact, skipPush, ghToken, repoSlug, createIssue, ghEnv, secretsToRedact } = context;
   if (escalationCheck.superseded) {
     console.log(
       `Suppressing superseded budget-deferral escalation for ${escalationCheck.sha.slice(0, 8)} (merged state is ${escalationCheck.mergedStatus}).`,
     );
   }
 
-  if (!skipPush && ghToken && repoSlug) {
-    for (const sha of new Set(artifact.missingTrailers ?? [])) {
+  if (skipPush || !ghToken || !repoSlug) return;
+  if (artifact.missingTrailers) {
+    for (const sha of new Set(artifact.missingTrailers)) {
       if (!VALID_SHA_RE.test(sha)) throw new Error('Invalid missing-trailer SHA');
       const title = 'Verify undelivered v8 resolution ' + sha;
       const body = `The merged resolution for ${sha} lacks a Backported-from trailer. Verify the target tree, remove any outstanding checklist and apply the source fix if missing. Add the source trailer only after confirming delivery. The queue has not acknowledged this commit.`;
       if (!createIssue(repoSlug, title, body, title, ghEnv, false)) failedNotices.push(sha);
     }
   }
-  if (artifact.issue && !escalationCheck.superseded && !skipPush && ghToken && repoSlug) {
+  if (artifact.issue && !escalationCheck.superseded) {
     createIssue(
       repoSlug,
       artifact.issue.title,
@@ -4412,186 +4431,182 @@ function publishBackportArtifact(options, failedNotices) {
       artifact.issue.kind !== 'missing-trailer',
     );
   }
+}
 
-  let publishedPr = null;
-  if (artifact.pr && artifact.fatalError && !escalationCheck.superseded) {
+function validatePublicationRef(pr, targetBranch) {
+  if (!VALID_SHA_RE.test(String(pr.sha || '')) || !VALID_SHA_RE.test(String(pr.baseV8Sha || ''))) {
+    throw new Error(`Invalid SHAs in prepared PR artifact: sha=${pr.sha} baseV8Sha=${pr.baseV8Sha}`);
+  }
+  const expectedBranch = `backport/v9-to-${targetBranch}-${pr.sha.slice(0, 8)}` + (pr.method === 'conflict' ? '-conflict' : '');
+  if (!isSafeRef(pr.branchName) || pr.branchName !== expectedBranch) {
+    throw new Error(`Invalid branchName in prepared PR artifact: ${pr.branchName}`);
+  }
+  if (!['cherry-pick', 'codex', 'conflict'].includes(pr.method)) {
+    throw new Error(`Invalid method in prepared PR artifact: ${pr.method}`);
+  }
+  const explicitDispatch = pr.explicitDispatch === true;
+  const expectedRemoteHeadSha =
+    typeof pr.expectedRemoteHeadSha === 'string' ? pr.expectedRemoteHeadSha.trim() : '';
+  if (expectedRemoteHeadSha !== '' && !VALID_SHA_RE.test(expectedRemoteHeadSha)) {
+    throw new Error(`Invalid expectedRemoteHeadSha in prepared PR artifact: ${pr.expectedRemoteHeadSha}`);
+  }
+  if (!explicitDispatch && expectedRemoteHeadSha !== '') {
     throw new Error(
-      `Refusing to publish PR artifact with publish-blocking fatalError: ${redactSecrets(artifact.fatalError, secretsToRedact)}`,
+      `Scheduled artifact for ${pr.branchName} cannot carry non-empty expectedRemoteHeadSha (${expectedRemoteHeadSha.slice(0, 8)}); dispatch explicitly with COMMIT_SHA to update an existing branch`,
     );
   }
-  if (artifact.pr) {
-    const pr = artifact.pr;
-    if (!VALID_SHA_RE.test(String(pr.sha || '')) || !VALID_SHA_RE.test(String(pr.baseV8Sha || ''))) {
-      throw new Error(`Invalid SHAs in prepared PR artifact: sha=${pr.sha} baseV8Sha=${pr.baseV8Sha}`);
+  return { expectedBranch, explicitDispatch, expectedRemoteHeadSha };
+}
+
+function hasResolutionHistory(context, ref) {
+  const { options, v9Cfg, artifact: { pr }, skipPush, repoSlug, targetBranch, ghEnv, secretsToRedact } = context;
+  const { expectedBranch, explicitDispatch } = ref;
+  const resolutionBranch = pr.method === 'conflict' ? expectedBranch : expectedBranch + '-conflict';
+  if (pr.method === 'conflict' || (!explicitDispatch && (options.conflictDrafts ?? v9Cfg.conflictDrafts))) {
+    let priorStatus = 'none';
+    if (options.lookupPrState) {
+      priorStatus = options.lookupPrState(resolutionBranch).status;
+    } else if (!skipPush) {
+      priorStatus = lookupBackportPrState(repoSlug, targetBranch, resolutionBranch, ghEnv, secretsToRedact).status;
     }
-    const expectedBranch = `backport/v9-to-${targetBranch}-${pr.sha.slice(0, 8)}` + (pr.method === 'conflict' ? '-conflict' : '');
-    if (!isSafeRef(pr.branchName) || pr.branchName !== expectedBranch) {
-      throw new Error(`Invalid branchName in prepared PR artifact: ${pr.branchName}`);
-    }
-    if (!['cherry-pick', 'codex', 'conflict'].includes(pr.method)) {
-      throw new Error(`Invalid method in prepared PR artifact: ${pr.method}`);
-    }
-    const explicitDispatch = pr.explicitDispatch === true;
-    const expectedRemoteHeadSha =
-      typeof pr.expectedRemoteHeadSha === 'string' ? pr.expectedRemoteHeadSha.trim() : '';
-    if (expectedRemoteHeadSha !== '' && !VALID_SHA_RE.test(expectedRemoteHeadSha)) {
-      throw new Error(`Invalid expectedRemoteHeadSha in prepared PR artifact: ${pr.expectedRemoteHeadSha}`);
-    }
-    if (!explicitDispatch && expectedRemoteHeadSha !== '') {
-      throw new Error(
-        `Scheduled artifact for ${pr.branchName} cannot carry non-empty expectedRemoteHeadSha (${expectedRemoteHeadSha.slice(0, 8)}); dispatch explicitly with COMMIT_SHA to update an existing branch`,
-      );
-    }
-
-    const recordedPrEntry = effectiveQueueState?.entries?.[pr.sha] || null;
-    const isTerminalQueueStatus =
-      recordedPrEntry &&
-      (recordedPrEntry.status === 'skipped' ||
-        recordedPrEntry.status === 'rejected' ||
-        recordedPrEntry.status === 'backported');
-    if (!explicitDispatch && isTerminalQueueStatus) {
-      console.log(
-        `Skipping scheduled publish for ${pr.sha.slice(0, 8)} (queue already records ${recordedPrEntry.status}).`,
-      );
-    } else {
-      const openPr = findOpenPr(targetBranch);
-      if (resolutions.has(`backport/v9-to-${targetBranch}-${pr.sha.slice(0, 8)}-conflict`)) {
-        return { status: 'pr-exists', createdPrs: [] };
-      }
-      if (openPr && (!explicitDispatch || openPr.headRefName !== pr.branchName)) {
-        console.log(
-          `Open v9-backport PR #${openPr.number || '?'} (${openPr.headRefName}) already exists; skipping ${explicitDispatch ? 'conflicting' : 'scheduled'} publish.`,
-        );
-        if (artifact.fatalError && !escalationCheck.superseded) {
-          throw new Error(redactSecrets(artifact.fatalError, secretsToRedact));
-        }
-        return { status: 'open-pr-exists', prNumber: String(openPr.number || ''), createdPrs: [] };
-      }
-
-      const currentTargetSha = runGit(['rev-parse', `origin/${targetBranch}`], { cwd: repoRoot }).trim();
-      if (pr.baseV8Sha !== currentTargetSha) {
-        throw new Error(
-          `Target branch origin/${targetBranch} advanced (${pr.baseV8Sha.slice(0, 8)} -> ${currentTargetSha.slice(0, 8)}) since preparation; rerun to reprepare against current tip`,
-        );
-      }
-
-      const resolutionBranch = pr.method === 'conflict' ? expectedBranch : expectedBranch + '-conflict';
-      if (pr.method === 'conflict' || (!explicitDispatch && (options.conflictDrafts ?? v9Cfg.conflictDrafts))) {
-        let priorStatus = 'none';
-        if (options.lookupPrState) {
-          priorStatus = options.lookupPrState(resolutionBranch).status;
-        } else if (!skipPush) {
-          priorStatus = lookupBackportPrState(repoSlug, targetBranch, resolutionBranch, ghEnv, secretsToRedact).status;
-        }
-        if (priorStatus !== 'none' && !(explicitDispatch && priorStatus === 'closed-unmerged')) {
-          return { status: 'pr-exists', createdPrs: [] };
-        }
-      }
-
-      if (pr.method === 'conflict') {
-        if (expectedRemoteHeadSha || artifact.patchFile || !/^[a-f0-9]{40}$/.test(pr.sha)) {
-          throw new Error('Resolution drafts must be new branches with no supplied patch');
-        }
-        runGit(['merge-base', '--is-ancestor', pr.sha, `origin/${v9Cfg.sourceBranch || 'main'}`], { cwd: repoRoot });
-        const paths = (Array.isArray(pr.conflicts) ? pr.conflicts : [])
-          .filter((file) => typeof file === 'string' && /^[a-zA-Z0-9_./-]{1,250}$/.test(file))
-          .slice(0, 40);
-        const title = `${conflictPrefix}${pr.sha.slice(0, 8)} onto ${targetBranch}`;
-        const checklist = [
-          '## What', `Resolve the [source commit](https://github.com/${repoSlug}/commit/${pr.sha}) on ${targetBranch}.`,
-          '## Why', 'Automatic application or verification failed. Inspect the prepare job log.',
-          '## How', `Update this branch from ${targetBranch}. Run \`git rm BACKPORT_CONFLICT.md\` and commit the removal, then \`git cherry-pick --no-commit ${pr.sha}\`. Resolve conflicts, preserve LTS pins and APIs, assign a fresh v8 package version and matching native versions before verification and merge. Rebase onto the latest target and recheck the version against tags and all open backports immediately before merge. Then add the full source SHA as a standalone \`Backported-from\` trailer to the final merge commit after applying the fix.`,
-          '## Testing', 'Run bun run fmt and bun run verify before requesting review.',
-          '## Not Tested', 'This automated draft contains only this checklist. No source changes have been applied.',
-        ].join('\n\n');
-        // Only PR prose depends on the current conflicts. The committed marker stays reproducible across target advances.
-        const body = paths.length ? checklist + '\n\nConflicting files: ' + paths.join(', ') : checklist;
-        const remote = observeRemoteBranchHead({ repoRoot, branchName: expectedBranch, ghToken, secretsToRedact });
-        if (!remote.ok) throw new Error(remote.error);
-        if (remote.headSha) {
-          // A previous push may have succeeded before PR creation failed. Never push over it.
-          runGitRemote(['fetch', 'origin', 'refs/heads/' + expectedBranch], { cwd: repoRoot, ghToken, secretsToRedact });
-          verifyChecklist(repoRoot, remote.headSha, currentTargetSha, title, checklist);
-          publishedPr = skipPush ? { branch: expectedBranch, sha: pr.sha, method: 'conflict', dryRun: true } :
-            openBackportPr({ repoRoot, branchName: expectedBranch, targetBranch, sha: pr.sha, method: 'conflict',
-              ghToken, repoSlug, ghEnv, secretsToRedact, prTitle: title, prBody: body });
-        } else {
-          runGit(['checkout', '--no-overwrite-ignore', '-B', expectedBranch, currentTargetSha], { cwd: repoRoot });
-          // A mistakenly merged checklist must not prevent a new source's handoff.
-          // Replace only a tracked marker on this draft branch, never an untracked file.
-          if (runGit(['ls-files', '--', 'BACKPORT_CONFLICT.md'], { cwd: repoRoot }).trim()) {
-            runGit(['rm', '--', 'BACKPORT_CONFLICT.md'], { cwd: repoRoot });
-          }
-          fs.writeFileSync(path.join(repoRoot, 'BACKPORT_CONFLICT.md'), checklist + '\n', { flag: 'wx' });
-          runGit(['add', '--', 'BACKPORT_CONFLICT.md'], { cwd: repoRoot });
-          publishedPr = commitPushAndOpenPr({
-            repoRoot, baseRef: currentTargetSha, targetBranch, branchName: expectedBranch, sha: pr.sha,
-            method: 'conflict', commitMsg: title, prTitle: title, prBody: body, protectedPaths,
-            stageAll: false, skipPush, ghToken, repoSlug, ghEnv, secretsToRedact, expectedRemoteHeadSha: '',
-          });
-        }
-      } else {
-        const patchFileName = artifact.patchFile || 'candidate.patch';
-        if (patchFileName.includes('/') || patchFileName.includes('\\') || patchFileName.includes('..')) {
-          throw new Error(`Unsafe patchFile name: ${patchFileName}`);
-        }
-        const patchPath = path.join(artifactDir, patchFileName);
-        if (!fs.existsSync(patchPath)) {
-          throw new Error(`Missing prepared patch file at ${patchPath}`);
-        }
-
-        runGit(['checkout', '--no-overwrite-ignore', '-B', pr.branchName, pr.baseV8Sha], { cwd: repoRoot });
-        let allowRootLockfile = false;
-        try {
-          runGit(['apply', '--index', '--binary', patchPath], { cwd: repoRoot });
-
-          const basePkg = readJsonFromGitRef(repoRoot, pr.baseV8Sha, 'package.json');
-          const stagedPkgText = runGit(['show', ':package.json'], { cwd: repoRoot });
-          const stagedPkg = JSON.parse(stagedPkgText);
-          assertPreparedTargetFresh({
-            repoRoot,
-            targetBranch,
-            targetConfig,
-            baseV8Sha: pr.baseV8Sha,
-            basePkg,
-            stagedPkg,
-            resolutions,
-          });
-          allowRootLockfile = packageDepsSnapshot(basePkg) !== packageDepsSnapshot(stagedPkg);
-        } catch (err) {
-          rollbackStagedPublish(repoRoot, pr.baseV8Sha, err);
-        }
-
-        publishedPr = commitPushAndOpenPr({
-          repoRoot,
-          baseRef: pr.baseV8Sha,
-          targetBranch,
-          branchName: pr.branchName,
-          sha: pr.sha,
-          method: pr.method,
-          versionInfo: pr.versionInfo,
-          commitMsg: pr.commitMsg,
-          prTitle: pr.prTitle,
-          prBody: pr.prBody,
-          protectedPaths,
-          allowRootLockfile,
-          stageAll: false,
-          dryRun: false,
-          skipPush,
-          ghToken,
-          repoSlug,
-          ghEnv,
-          secretsToRedact,
-          expectedRemoteHeadSha,
-        });
-      }
+    if (priorStatus !== 'none' && !(explicitDispatch && priorStatus === 'closed-unmerged')) {
+      return true;
     }
   }
+  return false;
+}
 
-  if (artifact.fatalError && !escalationCheck.superseded) {
-    throw new Error(redactSecrets(artifact.fatalError, secretsToRedact));
+function publicationBlocker(context, ref) {
+  const { artifact: { pr }, targetBranch, findOpenPr, resolutions, repoRoot } = context;
+  const { explicitDispatch } = ref;
+  const openPr = findOpenPr(targetBranch);
+  if (resolutions.has(`backport/v9-to-${targetBranch}-${pr.sha.slice(0, 8)}-conflict`)) {
+    return { status: 'pr-exists', createdPrs: [] };
+  }
+  if (openPr && (!explicitDispatch || openPr.headRefName !== pr.branchName)) {
+    console.log(
+      `Open v9-backport PR #${openPr.number || '?'} (${openPr.headRefName}) already exists; skipping ${explicitDispatch ? 'conflicting' : 'scheduled'} publish.`,
+    );
+    return { status: 'open-pr-exists', prNumber: String(openPr.number || ''), createdPrs: [] };
+  }
+  const currentTargetSha = runGit(['rev-parse', `origin/${targetBranch}`], { cwd: repoRoot }).trim();
+  if (pr.baseV8Sha !== currentTargetSha) {
+    throw new Error(
+      `Target branch origin/${targetBranch} advanced (${pr.baseV8Sha.slice(0, 8)} -> ${currentTargetSha.slice(0, 8)}) since preparation; rerun to reprepare against current tip`,
+    );
+  }
+  return hasResolutionHistory(context, ref) ? { status: 'pr-exists', createdPrs: [] } : null;
+}
+
+function publishResolutionDraft(context, ref) {
+  const { artifact, targetBranch, v9Cfg, repoRoot, repoSlug, ghToken, ghEnv, secretsToRedact, skipPush, protectedPaths } = context;
+  const { expectedBranch, expectedRemoteHeadSha } = ref;
+  const pr = artifact.pr;
+  const currentTargetSha = pr.baseV8Sha;
+  if (expectedRemoteHeadSha || artifact.patchFile || !/^[a-f0-9]{40}$/.test(pr.sha)) {
+    throw new Error('Resolution drafts must be new branches with no supplied patch');
+  }
+  runGit(['merge-base', '--is-ancestor', pr.sha, `origin/${v9Cfg.sourceBranch || 'main'}`], { cwd: repoRoot });
+  const paths = (Array.isArray(pr.conflicts) ? pr.conflicts : [])
+    .filter((file) => typeof file === 'string' && /^[a-zA-Z0-9_./-]{1,250}$/.test(file))
+    .slice(0, 40);
+  const title = `${conflictPrefix}${pr.sha.slice(0, 8)} onto ${targetBranch}`;
+  const checklist = [
+    '## What', `Resolve the [source commit](https://github.com/${repoSlug}/commit/${pr.sha}) on ${targetBranch}.`,
+    '## Why', 'Automatic application or verification failed. Inspect the prepare job log.',
+    '## How', `Update this branch from ${targetBranch}. Run \`git rm BACKPORT_CONFLICT.md\` and commit the removal, then \`git cherry-pick --no-commit ${pr.sha}\`. Resolve conflicts, preserve LTS pins and APIs, assign a fresh v8 package version and matching native versions before verification and merge. Rebase onto the latest target and recheck the version against tags and all open backports immediately before merge. Then add the full source SHA as a standalone \`Backported-from\` trailer to the final merge commit after applying the fix.`,
+    '## Testing', 'Run bun run fmt and bun run verify before requesting review.',
+    '## Not Tested', 'This automated draft contains only this checklist. No source changes have been applied.',
+  ].join('\n\n');
+  // Only PR prose depends on the current conflicts. The committed marker stays reproducible across target advances.
+  const body = paths.length ? checklist + '\n\nConflicting files: ' + paths.join(', ') : checklist;
+  const remote = observeRemoteBranchHead({ repoRoot, branchName: expectedBranch, ghToken, secretsToRedact });
+  if (!remote.ok) throw new Error(remote.error);
+  if (remote.headSha) {
+    // A previous push may have succeeded before PR creation failed. Never push over it.
+    runGitRemote(['fetch', 'origin', 'refs/heads/' + expectedBranch], { cwd: repoRoot, ghToken, secretsToRedact });
+    verifyChecklist(repoRoot, remote.headSha, currentTargetSha, title, checklist);
+    return skipPush ? { branch: expectedBranch, sha: pr.sha, method: 'conflict', dryRun: true } :
+      openBackportPr({ repoRoot, branchName: expectedBranch, targetBranch, sha: pr.sha, method: 'conflict',
+        ghToken, repoSlug, ghEnv, secretsToRedact, prTitle: title, prBody: body });
+  } else {
+    runGit(['checkout', '--no-overwrite-ignore', '-B', expectedBranch, currentTargetSha], { cwd: repoRoot });
+    // A mistakenly merged checklist must not prevent a new source's handoff.
+    // Replace only a tracked marker on this draft branch, never an untracked file.
+    if (runGit(['ls-files', '--', 'BACKPORT_CONFLICT.md'], { cwd: repoRoot }).trim()) {
+      runGit(['rm', '--', 'BACKPORT_CONFLICT.md'], { cwd: repoRoot });
+    }
+    fs.writeFileSync(path.join(repoRoot, 'BACKPORT_CONFLICT.md'), checklist + '\n', { flag: 'wx' });
+    runGit(['add', '--', 'BACKPORT_CONFLICT.md'], { cwd: repoRoot });
+    return commitPushAndOpenPr({
+      repoRoot, baseRef: currentTargetSha, targetBranch, branchName: expectedBranch, sha: pr.sha,
+      method: 'conflict', commitMsg: title, prTitle: title, prBody: body, protectedPaths,
+      stageAll: false, skipPush, ghToken, repoSlug, ghEnv, secretsToRedact, expectedRemoteHeadSha: '',
+    });
+  }
+}
+
+function publishValidatedPatch(context, expectedRemoteHeadSha) {
+  const { artifact, artifactDir, repoRoot, targetBranch, targetConfig, resolutions, protectedPaths,
+    skipPush, ghToken, repoSlug, ghEnv, secretsToRedact } = context;
+  const pr = artifact.pr;
+  const patchFileName = artifact.patchFile || 'candidate.patch';
+  if (patchFileName.includes('/') || patchFileName.includes('\\') || patchFileName.includes('..')) {
+    throw new Error(`Unsafe patchFile name: ${patchFileName}`);
+  }
+  const patchPath = path.join(artifactDir, patchFileName);
+  if (!fs.existsSync(patchPath)) {
+    throw new Error(`Missing prepared patch file at ${patchPath}`);
   }
 
+  runGit(['checkout', '--no-overwrite-ignore', '-B', pr.branchName, pr.baseV8Sha], { cwd: repoRoot });
+  let allowRootLockfile = false;
+  try {
+    runGit(['apply', '--index', '--binary', patchPath], { cwd: repoRoot });
+
+    const basePkg = readJsonFromGitRef(repoRoot, pr.baseV8Sha, 'package.json');
+    const stagedPkgText = runGit(['show', ':package.json'], { cwd: repoRoot });
+    const stagedPkg = JSON.parse(stagedPkgText);
+    assertPreparedTargetFresh({
+      repoRoot,
+      targetBranch,
+      targetConfig,
+      baseV8Sha: pr.baseV8Sha,
+      basePkg,
+      stagedPkg,
+      resolutions,
+    });
+    allowRootLockfile = packageDepsSnapshot(basePkg) !== packageDepsSnapshot(stagedPkg);
+  } catch (err) {
+    rollbackStagedPublish(repoRoot, pr.baseV8Sha, err);
+  }
+
+  return commitPushAndOpenPr({
+    repoRoot,
+    baseRef: pr.baseV8Sha,
+    targetBranch,
+    branchName: pr.branchName,
+    sha: pr.sha,
+    method: pr.method,
+    versionInfo: pr.versionInfo,
+    commitMsg: pr.commitMsg,
+    prTitle: pr.prTitle,
+    prBody: pr.prBody,
+    protectedPaths,
+    allowRootLockfile,
+    stageAll: false,
+    dryRun: false,
+    skipPush,
+    ghToken,
+    repoSlug,
+    ghEnv,
+    secretsToRedact,
+    expectedRemoteHeadSha,
+  });
+}
+
+function publicationResult(artifact, queue, publishedPr) {
+  const { incomingState, mergedState, escalationCheck } = queue;
   const affectedShas = Object.keys(incomingState?.entries || {});
   const survivedEntries = affectedShas.map((sha) => mergedState?.entries?.[sha]).filter(Boolean);
   const survivedDeferredCount = survivedEntries.filter((entry) => entry.status === 'deferred').length;
@@ -4615,6 +4630,32 @@ function publishBackportArtifact(options, failedNotices) {
     status: publishStatus,
     createdPrs: publishedPr ? [publishedPr] : [],
   };
+}
+
+function publishBackportArtifact(options, failedNotices) {
+  const context = publicationContext(options);
+  const { artifact, targetBranch, secretsToRedact } = context;
+  fetchPublicationRefs(context);
+  const queue = updatePublicationQueue(context);
+  publishNotices(context, queue.escalationCheck, failedNotices);
+  const { pr } = artifact;
+  if (artifact.fatalError && !queue.escalationCheck.superseded) {
+    const prefix = pr ? 'Refusing to publish PR artifact with publish-blocking fatalError: ' : '';
+    throw new Error(prefix + redactSecrets(artifact.fatalError, secretsToRedact));
+  }
+  if (!pr) return publicationResult(artifact, queue, null);
+  const ref = validatePublicationRef(pr, targetBranch);
+  const status = queue.effectiveQueueState?.entries?.[pr.sha]?.status;
+  if (!ref.explicitDispatch && ['skipped', 'rejected', 'backported'].includes(status)) {
+    console.log(`Skipping scheduled publish for ${pr.sha.slice(0, 8)} (queue already records ${status}).`);
+    return publicationResult(artifact, queue, null);
+  }
+  const blocker = publicationBlocker(context, ref);
+  if (blocker) return blocker;
+  const publishedPr = pr.method === 'conflict'
+    ? publishResolutionDraft(context, ref)
+    : publishValidatedPatch(context, ref.expectedRemoteHeadSha);
+  return publicationResult(artifact, queue, publishedPr);
 }
 
 function createFixtureRepo(rootDir) {
