@@ -144,6 +144,7 @@ public class CapgoUpdater {
         final File bundle;
         final boolean headless;
         Runnable detachObserver;
+        java.util.function.BiConsumer<String, Boolean> cancelBeforeSubmission;
         java.util.function.BiConsumer<Data, WorkInfo> failDownload;
         long manifestGeneration;
         boolean supersededByReset;
@@ -2584,6 +2585,30 @@ public class CapgoUpdater {
             });
         };
         finalization.detachObserver = removeObserver;
+        finalization.cancelBeforeSubmission = (dest, isManifest) -> {
+            if (!terminalHandled.compareAndSet(false, true)) return;
+            removeObserver.run();
+            observedDownloadVersions.remove(id, observedVersion);
+            retireDownloadFinalization(finalization);
+            try {
+                if (isManifest) {
+                    settleCancelledManifest(id, dest, observedVersion);
+                } else {
+                    deleteLock.lock();
+                    try {
+                        String key = id + ZIP_DEST_SUFFIX;
+                        if (!dest.equals(prefs.getString(key, null)) || hasPendingDownloadFinalizationForBundleId(id)) return;
+                        markDownloadErrorUnlessDeleted(id, observedVersion);
+                        prefs.edit().remove(key).apply();
+                    } finally {
+                        deleteLock.unlock();
+                    }
+                    retireChargedRetryAttempt(observedVersion, id, false);
+                }
+            } finally {
+                cancelled.run();
+            }
+        };
         final AtomicReference<String> liveCancellationDest = new AtomicReference<>();
         teardownRef[0] = () -> {
             if (terminalHandled.get()) return;
@@ -3170,6 +3195,7 @@ public class CapgoUpdater {
                 this.defaultChannel,
                 previewDownload,
                 owner.manifestGeneration,
+                () -> owner.cancelBeforeSubmission.accept(dest, manifest != null),
                 () -> {
                     DataManager.getInstance().discardStagedManifest(id, manifest);
                     owner.failDownload.accept(
@@ -6668,6 +6694,9 @@ public class CapgoUpdater {
         if (events.isEmpty()) {
             return;
         }
+        // In-flight events precede the queued events. Apply the same FIFO cap
+        // before adoption so an intentional eviction cannot become an orphan.
+        if (events.size() > MAX_PENDING_STATS) events.subList(0, events.size() - MAX_PENDING_STATS).clear();
         // adoptPendingStats persists; never call it while holding statsOwnerLock (lock order).
         if (owner != null && owner.adoptPendingStats(events)) {
             return;
@@ -7739,11 +7768,16 @@ public class CapgoUpdater {
             statsScheduler.shutdown();
         }
 
-        // Write once, then ignore later callbacks so they cannot delete a newer instance's file.
+        // Retry an actual write failure before the owner can be released.
+        // Empty queues and writes skipped for another owner do not retry.
         if (persistStats) {
             synchronized (pendingStatsPersistLock) {
                 shutdownStatsWriteFailed = false;
                 persistStatsQueue(true);
+                if (shutdownStatsWriteFailed) {
+                    shutdownStatsWriteFailed = false;
+                    persistStatsQueue(true);
+                }
             }
         }
 

@@ -56,6 +56,7 @@ public class DownloadWorkerManager {
         }
 
         Runnable dispatch;
+        Runnable cancelBeforeSubmission;
         boolean dispatchHeld;
         PendingEnqueue successor;
         boolean deferred;
@@ -65,6 +66,13 @@ public class DownloadWorkerManager {
         Boolean acceptedDuringCancellation;
         UUID coalescedWith;
         UUID cancellationTarget;
+
+        void notifyUnsubmittedCancellation() {
+            if (deferred && submittedId == null && coalescedWith == null) {
+                // Never invoke observer code on the thread holding the reservation lock.
+                cancelExecutor.execute(cancelBeforeSubmission);
+            }
+        }
 
         boolean cancelPendingRetry() {
             successor = null;
@@ -339,6 +347,7 @@ public class DownloadWorkerManager {
                       .getSharedPreferences(com.getcapacitor.plugin.WebView.WEBVIEW_PREFS_NAME, Context.MODE_PRIVATE)
                       .getLong(CapgoUpdater.RESET_GENERATION, 0)
                 : 0,
+            () -> {},
             () -> {}
         );
     }
@@ -368,6 +377,7 @@ public class DownloadWorkerManager {
         String defaultChannel,
         boolean previewDownload,
         long manifestGeneration,
+        Runnable cancelBeforeSubmission,
         Runnable enqueueFailed
     ) {
         // Freeze the caller's payload before any queue lookup can block.
@@ -382,22 +392,6 @@ public class DownloadWorkerManager {
 
         WorkManager manager = WorkManager.getInstance(context);
         String uniqueWorkName = uniqueDownloadName(id, version);
-        // KEEP only deduplicates identical names. Check pre-upgrade work before
-        // replacing any manifest snapshot or scheduling under the new name.
-        if (!uniqueWorkName.equals(legacyDownloadName(id, version))) {
-            try {
-                if (!legacyRequestsForAdmission(manager, id, version).isEmpty()) {
-                    if (isManifest) data.discardStagedManifest(id, staged);
-                    return;
-                }
-            } catch (InterruptedException interrupted) {
-                Thread.currentThread().interrupt();
-                throw new IllegalStateException("Interrupted checking legacy download", interrupted);
-            } catch (Exception error) {
-                throw new IllegalStateException("Cannot confirm legacy download ownership", error);
-            }
-        }
-
         // Create input data
         Data.Builder inputs = new Data.Builder();
         if (isManifest) {
@@ -476,6 +470,7 @@ public class DownloadWorkerManager {
         // KEEP is shared by ZIP and manifest downloads. Reserve the name through
         // commit so neither can insert a different UUID during the other's lookup.
         PendingEnqueue reservation = new PendingEnqueue(version);
+        reservation.cancelBeforeSubmission = cancelBeforeSubmission;
         Runnable submit = () ->
             submitReserved(
                 context,
@@ -534,6 +529,18 @@ public class DownloadWorkerManager {
         submit.run();
     }
 
+    private static void coalesce(String name, PendingEnqueue reservation, UUID owner) {
+        synchronized (pendingEnqueues) {
+            // A lookup can return an old result even after cancellation completed.
+            reservation.coalescedWith = owner;
+            settleEnqueue(
+                name,
+                reservation,
+                reservation.inVersionSnapshot || reservation.cancellationTarget == null || !reservation.cancellationTarget.equals(owner)
+            );
+        }
+    }
+
     private static void submitReserved(
         Context context,
         WorkManager manager,
@@ -552,6 +559,17 @@ public class DownloadWorkerManager {
         UUID requestId = UUID.randomUUID();
         boolean submitted = false;
         try {
+            // Check the legacy owner only after any cancellation gate. Otherwise
+            // a fresh request can join work that is about to disappear.
+            if (!uniqueWorkName.equals(legacyDownloadName(id, version))) {
+                List<WorkInfo> legacy = legacyRequestsForAdmission(manager, id, version);
+                if (!legacy.isEmpty()) {
+                    if (isManifest) data.discardStagedManifest(id, staged);
+                    submitted = true;
+                    coalesce(uniqueWorkName, reservation, legacy.get(0).getId());
+                    return;
+                }
+            }
             boolean lookupFailed = false;
             if (isManifest) {
                 long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WORK_QUERY_TIMEOUT_SECONDS);
@@ -570,17 +588,7 @@ public class DownloadWorkerManager {
                     if (!work.getState().isFinished()) {
                         data.discardStagedManifest(id, staged);
                         submitted = true;
-                        synchronized (pendingEnqueues) {
-                            // A lookup can return an old result even after cancellation completed.
-                            reservation.coalescedWith = work.getId();
-                            settleEnqueue(
-                                uniqueWorkName,
-                                reservation,
-                                reservation.inVersionSnapshot ||
-                                    reservation.cancellationTarget == null ||
-                                    !reservation.cancellationTarget.equals(reservation.coalescedWith)
-                            );
-                        }
+                        coalesce(uniqueWorkName, reservation, work.getId());
                         return;
                     }
                 }
@@ -847,7 +855,8 @@ public class DownloadWorkerManager {
                     } catch (TimeoutException | InterruptedException e) {
                         // The operation still owns this request even though the caller stopped waiting.
                         var deferred = takeCancellation(cutoff, active.name(), work.getId());
-                        String name = active.name();
+                        // A verified legacy owner also blocks fresh reservations under the current name.
+                        String name = uniqueDownloadName(id, version);
                         UUID target = work.getId();
                         synchronized (pendingEnqueues) {
                             outstandingCancellations.put(name, target);
@@ -978,6 +987,7 @@ public class DownloadWorkerManager {
                     }
                     continue;
                 }
+                if (covered && pending.successor == null) pending.notifyUnsubmittedCancellation();
                 if (pending.successor == null || (!covered && Boolean.TRUE.equals(accepted))) {
                     entries.remove();
                 } else {
@@ -1124,7 +1134,10 @@ public class DownloadWorkerManager {
             String name = uniqueDownloadName(id, version);
             synchronized (pendingEnqueues) {
                 PendingEnqueue pending = pendingEnqueues.get(name);
-                if (pending != null && pending.cancelPendingRetry()) pendingEnqueues.remove(name);
+                if (pending != null && pending.cancelPendingRetry()) {
+                    pendingEnqueues.remove(name);
+                    pending.notifyUnsubmittedCancellation();
+                }
             }
             return new Cancellation(manager.cancelUniqueWork(name), cleanup);
         }
@@ -1189,7 +1202,11 @@ public class DownloadWorkerManager {
         Cancellation cancellation;
         synchronized (data) {
             synchronized (pendingEnqueues) {
-                pendingEnqueues.values().removeIf(PendingEnqueue::cancelPendingRetry);
+                pendingEnqueues.values().removeIf((pending) -> {
+                    if (!pending.cancelPendingRetry()) return false;
+                    pending.notifyUnsubmittedCancellation();
+                    return true;
+                });
             }
             Runnable cleanup = data.allSubmittedCleanup();
             cancellation = new Cancellation(workManager.cancelAllWorkByTag("capacitor_updater_download"), cleanup);
