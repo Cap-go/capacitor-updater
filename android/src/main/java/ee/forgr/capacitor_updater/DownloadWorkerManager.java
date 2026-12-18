@@ -688,8 +688,8 @@ public class DownloadWorkerManager {
                         !reservation.cancellationTarget.equals(owner))
             );
         }
-        // Followers above attach to the pending selection. Deliver it outside the lock
-        // because observers can synchronously re-enter cancellation.
+        // A promoted successor may start first. The selection already pins the retained
+        // UUID, so delivery can safely wait until observers can re-enter cancellation outside the lock.
         reservation.selection.complete(selected);
     }
 

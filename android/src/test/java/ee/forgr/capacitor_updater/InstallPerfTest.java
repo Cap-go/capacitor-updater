@@ -163,6 +163,44 @@ public class InstallPerfTest {
     }
 
     @Test
+    public void orderedZipCancellationStopsBeforeOpeningEntry() throws Exception {
+        assertOrderedZipCancellation("empty/", 0, (target) -> true);
+    }
+
+    @Test
+    public void orderedZipCancellationStopsWhileReadingDirectoryPayload() throws Exception {
+        assertOrderedZipCancellation("assets/", 8192, File::isDirectory);
+    }
+
+    @Test
+    public void orderedZipCancellationStopsAfterPartialFileWrite() throws Exception {
+        assertOrderedZipCancellation("index.html", 8192, (target) -> target.length() > 0);
+    }
+
+    private void assertOrderedZipCancellation(String entry, int bytes, java.util.function.Predicate<File> stop) throws Exception {
+        perfTestRoot = Files.createTempDirectory("capgo-ordered-cancel").toFile();
+        File zip = new File(perfTestRoot, "ordered.zip");
+        try (ZipOutputStream out = new ZipOutputStream(new FileOutputStream(zip))) {
+            out.putNextEntry(new ZipEntry(entry));
+            out.write(new byte[bytes]);
+            out.closeEntry();
+        }
+        CapgoUpdater updater = new CapgoUpdater(mock(Logger.class)) {
+            @Override
+            public void sendStats(String action) {
+                org.junit.Assert.fail(action);
+            }
+        };
+        updater.documentsDir = perfTestRoot;
+        File output = new File(perfTestRoot, "cancelled");
+        File target = new File(output, entry);
+        org.junit.Assert.assertThrows(java.util.concurrent.CancellationException.class, () ->
+            updater.unzip("test", zip, output.getName(), 1024, () -> stop.test(target))
+        );
+        org.junit.Assert.assertFalse(output.exists());
+    }
+
+    @Test
     public void cancelledParallelZipStopsWithoutInterruptOrFailureStats() throws Exception {
         perfTestRoot = Files.createTempDirectory("capgo-cancelled").toFile();
         File zip = new File(perfTestRoot, "parallel.zip");
