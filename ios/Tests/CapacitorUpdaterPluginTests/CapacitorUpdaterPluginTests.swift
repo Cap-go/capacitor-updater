@@ -1563,7 +1563,6 @@ class CapacitorUpdaterTests: XCTestCase {
         )
     }
 
-    #if CAPGO_UPDATER_PREVIEW
     func testDefaultChannelCleanupClearsRestoredPreviewSnapshot() throws {
         let testPlugin = TestableCapacitorUpdaterPlugin()
         let defaultChannelKey = "CapacitorUpdater.defaultChannel"
@@ -1618,7 +1617,6 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: stateFile.path))
         XCTAssertEqual(UserDefaults.standard.string(forKey: defaultChannelKey), "stale")
     }
-    #endif
 
     func testDefaultChannelStatePersistsNewChannel() throws {
         let testPlugin = TestableCapacitorUpdaterPlugin()
@@ -1635,7 +1633,6 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertEqual(state.channel, "beta")
     }
 
-    #if CAPGO_UPDATER_PREVIEW
     func testDefaultChannelPreviewSnapshotStatesRoundTrip() throws {
         let testPlugin = TestableCapacitorUpdaterPlugin()
         let directory = FileManager.default.temporaryDirectory
@@ -1656,7 +1653,6 @@ class CapacitorUpdaterTests: XCTestCase {
         try testPlugin.invalidateDefaultChannelPreviewSnapshot(file: snapshotFile)
         XCTAssertEqual(testPlugin.defaultChannelPreviewSnapshot(file: snapshotFile), .invalidated)
     }
-    #endif
 
     func testUnreadableDefaultChannelStateFallsBackToUserDefaults() throws {
         let testPlugin = TestableCapacitorUpdaterPlugin()

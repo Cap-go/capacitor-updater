@@ -102,6 +102,13 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
         )
     }
 
+    override func downloadManifest(
+        manifest _: [ManifestEntry], version _: String, sessionKey _: String, link _: String? = nil, comment _: String? = nil
+    ) throws -> BundleInfo {
+        guard let downloadedBundleValue else { throw NSError(domain: "UpdateLifecycleTests", code: 2) }
+        return downloadedBundleValue
+    }
+
     override func downloadVerifiedWithTransferHook(
         url _: URL,
         version _: String,
@@ -272,6 +279,38 @@ final class UpdateLifecycleTests: XCTestCase {
         XCTAssertEqual(updater.appId, "live")
     }
 
+    func testManifestDownloadOnlyReportsSuccessWithRootIndex() throws {
+        for file in ["style.css", "index.html"] {
+            let id = UUID().uuidString
+            let directory = try updater.getBundleDirectory(id: id)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            try Data("fixture".utf8).write(to: directory.appendingPathComponent(file))
+            updater.downloadedBundleValue = BundleInfo(id: id, version: "2.0.0", status: .PENDING, downloaded: Date(), checksum: "")
+            let finished = expectation(description: file)
+            let call = try XCTUnwrap(CAPPluginCall(
+                callbackId: id,
+                options: [
+                    "url": "http://[",
+                    "version": "2.0.0",
+                    "manifest": [["file_name": file, "file_hash": "hash", "download_url": updateUrl.absoluteString]]
+                ],
+                success: { _, _ in
+                    XCTAssertEqual(file, "index.html")
+                    finished.fulfill()
+                },
+                error: { error in
+                    XCTAssertEqual(file, "style.css")
+                    XCTAssertTrue(error?.message.contains("missing a root index.html") == true)
+                    finished.fulfill()
+                }
+            ))
+            plugin.download(call)
+            wait(for: [finished], timeout: 5)
+            XCTAssertEqual(plugin.events.contains("updateAvailable"), file == "index.html")
+        }
+    }
+
     func testEmptyManifestCannotCreateAnEmptyBundle() {
         for url in [nil, updateUrl.absoluteString] {
             XCTAssertThrowsError(try plugin.downloadBundle(
@@ -305,6 +344,35 @@ final class UpdateLifecycleTests: XCTestCase {
     }
 
     #if !CAPGO_UPDATER_PREVIEW
+    func testExplicitChannelChangeSupersedesPendingSnapshot() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let snapshot = root.appendingPathComponent("snapshot")
+        let state = root.appendingPathComponent("state")
+        plugin.snapshotURL = snapshot
+        plugin.stateURL = state
+        for choice in ["beta", nil] {
+            if choice == nil {
+                try plugin.persistDefaultChannelPreviewSnapshot(channel: "old", file: snapshot)
+            } else {
+                try Data().write(to: snapshot)
+            }
+            defaults.set(true, forKey: plugin.previewPreviousDefaultChannelWasSetDefaultsKey)
+            defaults.set("old", forKey: plugin.previewPreviousDefaultChannelDefaultsKey)
+            defaults.set(choice, forKey: plugin.defaultChannelDefaultsKey)
+            XCTAssertTrue(plugin.persistExplicitChannelChange(defaults: defaults))
+            XCTAssertEqual(plugin.defaultChannelPreviewSnapshot(file: snapshot), .invalidated)
+            XCTAssertNil(defaults.object(forKey: plugin.previewPreviousDefaultChannelWasSetDefaultsKey))
+            let pending = plugin.restoreLegacyChannelSnapshotIfNeeded(defaults: defaults)
+            plugin.loadStartupChannel(configDefaultChannel: "configured", pendingChannel: pending, defaults: defaults)
+            XCTAssertEqual(updater.defaultChannel, choice ?? "configured")
+        }
+    }
+
     func testStrippedNativeChangeInvalidatesPreviewQueue() throws {
         let suite = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -314,11 +382,12 @@ final class UpdateLifecycleTests: XCTestCase {
         updater.downloadedBundleValue = queued
         defaults.set(true, forKey: "CapacitorUpdater.previewSession")
         defaults.set(queued.getId(), forKey: plugin.previewPreviousNextBundleDefaultsKey)
-        defaults.set(["saved": ["version": "1.1.0"]], forKey: "CapacitorUpdater.previewSessions")
+        let catalog = ["saved": ["version": "1.1.0"]]
+        defaults.set(catalog, forKey: "CapacitorUpdater.previewSessions")
         plugin.cleanupLegacySessionIfNeeded(nativeBuildVersionChanged: true, defaults: defaults)
         XCTAssertNil(updater.nextBundleValue)
         XCTAssertNil(defaults.object(forKey: plugin.previewPreviousNextBundleDefaultsKey))
-        XCTAssertNil(defaults.object(forKey: "CapacitorUpdater.previewSessions"))
+        XCTAssertEqual(defaults.dictionary(forKey: "CapacitorUpdater.previewSessions") as? [String: [String: String]], catalog)
     }
 
     func testStrippedChannelWriteFailureKeepsLiveChannelUntilRetry() throws {

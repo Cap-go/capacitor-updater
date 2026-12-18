@@ -977,9 +977,36 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     func persistDefaultChannelStateFromDefaults(stateFile: URL) -> Bool {
         defaultChannelStateLock.lock()
         defer { defaultChannelStateLock.unlock() }
+        return self.persistDefaultChannelStateFromDefaultsWithoutLock(stateFile: stateFile, defaults: .standard)
+    }
+
+    func persistExplicitChannelChange(defaults: UserDefaults = .standard) -> Bool {
+        guard let stateFile = self.defaultChannelStateFile() else { return false }
+        defaultChannelStateLock.lock()
+        defer { defaultChannelStateLock.unlock() }
+        guard self.persistDefaultChannelStateFromDefaultsWithoutLock(stateFile: stateFile, defaults: defaults) else {
+            return false
+        }
+        // A preview's own channel changes must not invalidate the saved live choice.
+        if previewSessionEnabled || implementation.previewSession { return true }
+        guard let snapshot = self.defaultChannelPreviewSnapshotFile() else { return false }
+        if FileManager.default.fileExists(atPath: snapshot.path) {
+            do {
+                try self.persistDefaultChannelPreviewSnapshotWithoutLock(channel: nil, isValid: false, file: snapshot)
+            } catch {
+                logger.warn("Cannot retire pending channel snapshot: \(error.localizedDescription)")
+                return false
+            }
+        }
+        defaults.removeObject(forKey: previewPreviousDefaultChannelDefaultsKey)
+        defaults.removeObject(forKey: previewPreviousDefaultChannelWasSetDefaultsKey)
+        return true
+    }
+
+    private func persistDefaultChannelStateFromDefaultsWithoutLock(stateFile: URL, defaults: UserDefaults) -> Bool {
         do {
             try self.persistDefaultChannelStateWithoutLock(
-                channel: UserDefaults.standard.string(forKey: defaultChannelDefaultsKey),
+                channel: defaults.string(forKey: defaultChannelDefaultsKey),
                 file: stateFile
             )
             return true
@@ -2094,6 +2121,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     checksum: checksum,
                     manifestEntries: self.manifestEntries(from: manifestArray)
                 )
+                if manifestArray != nil && !self.implementation.canSet(bundle: next) {
+                    throw self.makeUpdaterError("Downloaded manifest bundle is missing a root index.html")
+                }
                 var updateAvailablePayload: JSObject = [:]
                 updateAvailablePayload["bundle"] = self.bundlePayload(next)
                 self.notifyListenersOnMain("updateAvailable", data: updateAvailablePayload)
@@ -2736,7 +2766,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     "error": res.error
                 ])
             } else {
-                guard self.persistDefaultChannelStateFromDefaults() else {
+                guard self.persistExplicitChannelChange() else {
                     self.rejectCall(call, message: "Channel override removed but local persistence failed", code: "UNSETCHANNEL_PERSISTENCE_FAILED")
                     return
                 }
@@ -2798,7 +2828,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     "error": errorCode
                 ])
             } else {
-                guard self.persistDefaultChannelStateFromDefaults() else {
+                guard self.persistExplicitChannelChange() else {
                     self.rejectCall(call, message: "Channel changed but local persistence failed", code: "SETCHANNEL_PERSISTENCE_FAILED")
                     return
                 }
@@ -5563,7 +5593,6 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         if nativeBuildVersionChanged && (active || defaults.string(forKey: fallbackKey) != nil ||
             defaults.dictionary(forKey: catalogKey)?.isEmpty == false) {
             _ = self.implementation.setNextBundle(next: Optional<String>.none)
-            defaults.removeObject(forKey: catalogKey)
             if !active {
                 defaults.removeObject(forKey: fallbackKey)
             }
