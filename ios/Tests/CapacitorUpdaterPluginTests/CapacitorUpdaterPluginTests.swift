@@ -3132,6 +3132,54 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertFalse(testPlugin.notifiedEventNames.contains("noNeedUpdate"))
     }
 
+    func testNoNeedUpdateUpdaterEventRetentionWhenPeriodicChecksAreDisabled() {
+        XCTAssertTrue(
+            CapacitorUpdaterPlugin.shouldRetainUpdaterEventWhenForwarding(
+                "noNeedUpdate",
+                retainUntilConsumed: true,
+                periodicNoNeedUpdateRetentionBound: false
+            )
+        )
+        XCTAssertFalse(
+            CapacitorUpdaterPlugin.shouldRetainUpdaterEventWhenForwarding(
+                "noNeedUpdate",
+                retainUntilConsumed: true,
+                periodicNoNeedUpdateRetentionBound: true
+            )
+        )
+        let testPlugin = TestableCapacitorUpdaterPlugin()
+        testPlugin.setPeriodCheckDelayForTesting(0)
+        testPlugin.notifyListenersOnMainForTesting("noNeedUpdate", data: ["bundle": [:]], retainUntilConsumed: true)
+        XCTAssertEqual(testPlugin.notifiedEventRetainValues["updaterEvent"], true)
+    }
+
+    func testNextRejectsBelowNativeFloorWithoutChangingQueue() {
+        let testPlugin = TestableCapacitorUpdaterPlugin()
+        let implementation = FreshDownloadCapgoUpdater()
+        implementation.setLogger(Logger(withTag: "TestLogger", options: Logger.Options(level: .silent)))
+        implementation.builtinMinimum = true
+        implementation.versionBuild = "2.0.0"
+        let queued = BundleInfo(id: "queued-id", version: "2.1.0", status: .SUCCESS, downloaded: Date(), checksum: "a")
+        let low = BundleInfo(id: "low-id", version: "1.9.9", status: .SUCCESS, downloaded: Date(), checksum: "b")
+        implementation.listedBundles = [queued, low]
+        XCTAssertTrue(implementation.setNextBundle(next: queued.getId()))
+        testPlugin.implementation = implementation
+
+        var rejectedCode: String?
+        guard let call = CAPPluginCall(
+            callbackId: "next-floor",
+            options: ["id": low.getId()],
+            success: { _, _ in XCTFail("expected reject") },
+            error: { rejectedCode = $0 }
+        ) else {
+            XCTFail("could not build next() call")
+            return
+        }
+        testPlugin.next(call)
+        XCTAssertEqual(rejectedCode, "VERSION_BELOW_NATIVE")
+        XCTAssertEqual(implementation.lastSetNextBundleId, queued.getId())
+    }
+
     func testNoNeedUpdateNamedRetentionWhenPeriodicChecksAreEnabled() {
         XCTAssertFalse(
             CapacitorUpdaterPlugin.shouldRetainNamedEventWhenForwarding(

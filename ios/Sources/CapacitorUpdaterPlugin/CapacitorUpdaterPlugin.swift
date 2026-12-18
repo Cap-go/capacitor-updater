@@ -304,6 +304,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private var cleanupTimedOut = false
     private var cleanupThread: Thread?
     var defaultChannelCleanupMustRetry = false
+    /// Readable snapshot channel applied to defaults while durable `defaultChannel` state restore is still pending.
+    var pendingDurableDefaultChannelRestore = false
     private var persistCustomId = false
     #if CAPGO_UPDATER_ALLOW_MODIFY_URL
     private var persistModifyUrl = false
@@ -561,6 +563,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         if defaultChannelCleanupMustRetry {
             implementation.defaultChannel = configDefaultChannel
             logger.warn("Using configured defaultChannel until persisted cleanup can retry")
+        } else if self.pendingDurableDefaultChannelRestore {
+            implementation.defaultChannel = storedDefaultChannel ?? configDefaultChannel
+            logger.warn("Using recovered defaultChannel while durable restore is pending")
         } else if let state = state, state.exists, state.isReadable {
             self.reconcileDefaultChannelDefaults(with: state.channel)
             implementation.defaultChannel = state.channel ?? configDefaultChannel
@@ -1138,6 +1143,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         // Check if app was recently installed/updated BEFORE cleanup updates the stored native build version.
         self.wasRecentlyInstalledOrUpdated = self.checkIfRecentlyInstalledOrUpdated()
         #if CAPGO_UPDATER_PREVIEW
+        let startupPreviewFloorDeferral = self.previewSessionEnabled
+        if startupPreviewFloorDeferral {
+            self.implementation.versionBelowNativeStatDeferralEnabled = true
+        }
         if nativeBuildVersionChanged {
             self.clearPreviewSessionForNativeBuildChange()
         }
@@ -1162,6 +1171,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             }
         }
         self.reportAppLaunchStart()
+        #if CAPGO_UPDATER_PREVIEW
+        if startupPreviewFloorDeferral {
+            self.implementation.versionBelowNativeStatDeferralEnabled = false
+        }
+        #endif
         return didResetCurrentBundle
     }
 
@@ -1402,11 +1416,27 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return true
     }
 
-    static func shouldRetainUpdaterEventWhenForwarding(_ eventName: String, retainUntilConsumed: Bool) -> Bool {
+    static func shouldRetainUpdaterEventWhenForwarding(
+        _ eventName: String,
+        retainUntilConsumed: Bool,
+        periodicNoNeedUpdateRetentionBound: Bool = false
+    ) -> Bool {
         if !retainUntilConsumed || !shouldForwardToUpdaterEvent(eventName) {
             return retainUntilConsumed
         }
-        return eventName != "noNeedUpdate"
+        if eventName == "noNeedUpdate" {
+            return !periodicNoNeedUpdateRetentionBound
+        }
+        return true
+    }
+
+    private func clearSupersededNoNeedUpdateUpdaterEventIfPresent() {
+        guard let retained = retainedEventArguments?.object(forKey: Self.updaterEvent) as? [String: Any],
+              let type = retained["type"] as? String,
+              type == "noNeedUpdate" else {
+            return
+        }
+        retainedEventArguments?.removeObject(forKey: Self.updaterEvent)
     }
 
     /// CAPPlugin's listener storage is not thread-safe (ionic-team/capacitor#8157), so every
@@ -1424,10 +1454,18 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             retainUntilConsumed: retainUntilConsumed,
             periodicNoNeedUpdateRetentionBound: periodicNoNeedUpdateRetentionBound
         )
-        let retainUpdaterEvent = CapacitorUpdaterPlugin.shouldRetainUpdaterEventWhenForwarding(eventName, retainUntilConsumed: retainUntilConsumed)
+        let retainUpdaterEvent = CapacitorUpdaterPlugin.shouldRetainUpdaterEventWhenForwarding(
+            eventName,
+            retainUntilConsumed: retainUntilConsumed,
+            periodicNoNeedUpdateRetentionBound: periodicNoNeedUpdateRetentionBound
+        )
         let notify = {
             for retainedEventName in clearRetainedEvents {
                 self.retainedEventArguments?.removeObject(forKey: retainedEventName)
+            }
+            if clearRetainedEvents.contains("noNeedUpdate") || (eventName == "noNeedUpdate" && retainNamedEvent) {
+                self.retainedEventArguments?.removeObject(forKey: "noNeedUpdate")
+                self.clearSupersededNoNeedUpdateUpdaterEventIfPresent()
             }
             self.notifyListeners(eventName, data: data, retainUntilConsumed: retainNamedEvent)
             if forwardToUpdaterEvent {
@@ -2459,6 +2497,15 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
         logger.info("Setting next active id \(id)")
+        let bundle = self.implementation.getBundleInfo(id: id)
+        if !bundle.isBuiltin() {
+            do {
+                try self.implementation.requireVersionNotBelowBuiltin(bundle.getVersionName())
+            } catch {
+                call.reject(error.localizedDescription, "VERSION_BELOW_NATIVE", error)
+                return
+            }
+        }
         self.nextBundleLock.lock()
         let didSetNext = self.implementation.setNextBundle(next: id)
         if didSetNext {
@@ -4598,7 +4645,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         latestVersionName: res.version,
                         current: current,
                         error: false,
-                        plannedDirectUpdate: plannedDirectUpdate
+                        plannedDirectUpdate: plannedDirectUpdate,
+                        notifyNoNeedUpdate: false
                     )
                 } else {
                     self.logger.info("autoUpdate is set to onlyDownload, builtin version will not be set as next bundle")
@@ -5059,7 +5107,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                 latestVersionName: latestVersionName,
                                 current: resolvedNext,
                                 error: false,
-                                plannedDirectUpdate: plannedDirectUpdate
+                                plannedDirectUpdate: plannedDirectUpdate,
+                                notifyNoNeedUpdate: false
                             )
                             return
                         }
@@ -5107,7 +5156,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                     latestVersionName: latestVersionName,
                                     current: self.implementation.getCurrentBundle(),
                                     error: false,
-                                    plannedDirectUpdate: plannedDirectUpdate
+                                    plannedDirectUpdate: plannedDirectUpdate,
+                                    notifyNoNeedUpdate: false
                                 )
                             case .alreadyActive:
                                 self.endBackGroundTaskWithNotif(
@@ -5723,6 +5773,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             } catch {
                 logger.warn("Cannot restore legacy defaultChannel state: \(error.localizedDescription)")
                 self.reconcileDefaultChannelDefaults(with: channel)
+                self.pendingDurableDefaultChannelRestore = true
                 return false
             }
         }

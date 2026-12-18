@@ -369,6 +369,7 @@ extension CapacitorUpdaterPlugin {
         self.isLeavingPreviewForIncomingLink = false
         if !self.previewSessionEnabled {
             self.implementation.previewSession = false
+            self.implementation.flushPendingVersionBelowNativeStat()
         }
     }
 
@@ -893,8 +894,10 @@ extension CapacitorUpdaterPlugin {
         if keepPreviewGuard {
             self.implementation.previewSession = true
         } else {
+            self.implementation.previewSession = false
             self.clearIncomingPreviewTransition()
         }
+        self.implementation.flushPendingVersionBelowNativeStat()
         self.shakeMenuEnabled = previousShakeMenuEnabled
         self.shakeChannelSelectorEnabled = previousShakeChannelSelectorEnabled
         self.syncShakeMenuGestureRecognizer()
@@ -1060,6 +1063,9 @@ extension CapacitorUpdaterPlugin {
             }
         }
         self.applyRestoredDefaultChannelFromPreview(channel)
+        if !didPersist {
+            self.pendingDurableDefaultChannelRestore = true
+        }
         return didPersist
     }
 
