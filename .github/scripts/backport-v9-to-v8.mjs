@@ -1279,7 +1279,7 @@ function verifyChecklist(repoRoot, head, target, title, body) {
   if (!VALID_SHA_RE.test(parent) || git('show', '-s', '--format=%s', head) !== title ||
       !/^[AM]\tBACKPORT_CONFLICT\.md$/.test(git('diff', '--no-renames', '--name-status', parent, head)) ||
       !git('ls-tree', head, 'BACKPORT_CONFLICT.md').startsWith('100644 blob ') ||
-      git('show', head + ':BACKPORT_CONFLICT.md') !== body) {
+      !runGit(['cat-file', 'blob', head + ':BACKPORT_CONFLICT.md'], { cwd: repoRoot, encoding: null }).equals(Buffer.from(body + '\n'))) {
     throw new Error('Refusing to reuse a modified resolution branch');
   }
   git('merge-base', '--is-ancestor', parent, target);
@@ -8147,6 +8147,14 @@ function selfTest({ fast = false } = {}) {
     runGit(['fetch', 'origin', 'rename-checklist'], { cwd: draftClone });
     const renamed = runGit(['rev-parse', 'HEAD'], { cwd: draftClone }).trim();
     assert.throws(() => verifyChecklist(draftClone, renamed, renamed, 'rename attempt', 'same checklist'), /modified resolution branch/);
+
+    fs.writeFileSync(path.join(draftClone, 'BACKPORT_CONFLICT.md'), '    same checklist\n');
+    runGit(['commit', '-am', 'indent checklist'], { cwd: draftClone });
+    runGit(['push', 'origin', 'rename-checklist'], { cwd: draftClone });
+    runGit(['fetch', 'origin', 'rename-checklist'], { cwd: draftClone });
+    const indented = runGit(['rev-parse', 'HEAD'], { cwd: draftClone }).trim();
+    assert.throws(() => verifyChecklist(draftClone, indented, indented, 'indent checklist', 'same checklist'), /modified resolution branch/);
+    verifyChecklist(draftClone, indented, indented, 'indent checklist', '    same checklist');
 
     // 4c. mainUntil gate + open-PR gate + invalid targetConfig check
     const dirC = path.join(tmpRoot, 'case-c');
