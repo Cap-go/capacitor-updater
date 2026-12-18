@@ -26,10 +26,10 @@ let package = Package(
             // capgo-updater-features:begin
             // capgo-updater-features: shakeMenu=true, preview=false, allowModifyUrl=false, allowModifyAppId=false
             exclude: [
-                "PreviewSession.swift",
+                "PreviewSession.swift"
             ],
             swiftSettings: [
-                .define("CAPGO_UPDATER_SHAKE_MENU"),
+                .define("CAPGO_UPDATER_SHAKE_MENU")
             ]
             // capgo-updater-features:end
         ),
@@ -42,7 +42,7 @@ let package = Package(
             // capgo-updater-test-features:begin
             // capgo-updater-test-features: shakeMenu=true, preview=false, allowModifyUrl=false, allowModifyAppId=false
             swiftSettings: [
-                .define("CAPGO_UPDATER_SHAKE_MENU"),
+                .define("CAPGO_UPDATER_SHAKE_MENU")
             ]
             // capgo-updater-test-features:end
         )

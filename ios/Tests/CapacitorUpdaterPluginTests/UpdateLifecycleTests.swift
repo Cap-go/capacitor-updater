@@ -75,6 +75,10 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
         nextBundleValue = savedNextForReset
     }
 
+    override func restoreCurrentBundle(_ bundle: BundleInfo) {
+        currentBundleValue = bundle
+    }
+
     override func getBundleInfo(id: String?) -> BundleInfo {
         currentBundleValue
     }
@@ -144,6 +148,8 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
 }
 
 private final class LifecyclePlugin: CapacitorUpdaterPlugin {
+    override func defaultChannelPreviewSnapshotFile() -> URL? { nil }
+
     private(set) var events: [String] = []
     private(set) var payloads: [String: [String: Any]] = [:]
     private(set) var readyMessages: [String] = []
@@ -239,15 +245,13 @@ final class UpdateLifecycleTests: XCTestCase {
         wait(for: [done], timeout: max(seconds + 5, 10))
     }
 
-    // set() activated the pending next bundle but left it stored, so getNextBundle() kept
-    // returning the bundle that was already running.
     func testPersistedEndpointsAndLiveAppIdSurviveFeatureChanges() throws {
         let suite = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         for name in ["updateUrl", "statsUrl", "channelUrl"] {
             let key = "CapacitorUpdater." + name
-            let value = "https://example.com/" + name
+            let value = updateUrl.appendingPathComponent(name).absoluteString
             defaults.set(value, forKey: key)
             XCTAssertNil(CapacitorUpdaterPlugin.persistedEndpoint(key, enabled: false, defaults: defaults))
             XCTAssertEqual(CapacitorUpdaterPlugin.persistedEndpoint(key, enabled: true, defaults: defaults), value)
@@ -265,6 +269,73 @@ final class UpdateLifecycleTests: XCTestCase {
         XCTAssertEqual(updater.appId, "live")
     }
 
+    func testEmptyManifestCannotCreateAnEmptyBundle() {
+        for url in [nil, updateUrl.absoluteString] {
+            XCTAssertThrowsError(try plugin.downloadBundle(
+                urlString: url, version: "2.0.0", sessionKey: "", checksum: "", manifestEntries: []
+            )) { error in
+                XCTAssertEqual(error.localizedDescription, "Empty download manifest")
+            }
+        }
+    }
+
+    func testRestoringQueuedBundleHonorsNativeMinimum() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let queued = pendingBundle()
+        updater.currentBundleValue = queued
+        updater.downloadedBundleValue = queued
+        defaults.set(queued.getId(), forKey: plugin.previewPreviousNextBundleDefaultsKey)
+        updater.builtinMinimum = true
+        updater.versionBuild = "2.0.0"
+        plugin.restorePreviewPreviousNextBundle(defaults: defaults)
+        XCTAssertEqual(updater.nextBundleValue?.getId(), queued.getId())
+        updater.versionBuild = "3.0.0"
+        plugin.restorePreviewPreviousNextBundle(defaults: defaults)
+        XCTAssertNil(updater.nextBundleValue)
+    }
+
+    #if !CAPGO_UPDATER_PREVIEW
+    func testStrippedUpgradeRestoresLiveIdAndKeepsCatalog() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: "CapacitorUpdater.previewSession")
+        defaults.set("live", forKey: plugin.previewPreviousAppIdDefaultsKey)
+        defaults.set("preview", forKey: "CapacitorUpdater.previewAppId")
+        defaults.set(["saved"], forKey: "CapacitorUpdater.previewSessions")
+        updater.appId = "configured"
+        plugin.cleanupLegacySessionIfNeeded(defaults: defaults)
+        XCTAssertEqual(updater.appId, "live")
+        XCTAssertNil(defaults.object(forKey: "CapacitorUpdater.previewSession"))
+        XCTAssertNil(defaults.object(forKey: plugin.previewPreviousAppIdDefaultsKey))
+        XCTAssertNil(defaults.object(forKey: "CapacitorUpdater.previewAppId"))
+        XCTAssertEqual(defaults.stringArray(forKey: "CapacitorUpdater.previewSessions"), ["saved"])
+        plugin.cleanupLegacySessionIfNeeded(defaults: defaults)
+        XCTAssertEqual(updater.appId, "live")
+        updater.previewSession = true
+        plugin.previewSessionEnabled = true
+        XCTAssertFalse(updater.previewSession)
+        XCTAssertFalse(plugin.previewSessionEnabled)
+        XCTAssertNil(updater.getPreviewFallbackBundle())
+        XCTAssertFalse(updater.setPreviewFallbackBundle(fallback: "saved"))
+    }
+    #endif
+
+    #if !CAPGO_UPDATER_SHAKE_MENU
+    func testStrippedGesturesKeepDisabledPublicInterface() {
+        plugin.shakeMenuEnabled = true
+        plugin.shakeChannelSelectorEnabled = true
+        plugin.shakeMenuGesture = "threeFingerPinch"
+        XCTAssertFalse(plugin.shakeMenuEnabled)
+        XCTAssertFalse(plugin.shakeChannelSelectorEnabled)
+        XCTAssertEqual(plugin.shakeMenuGesture, "shake")
+    }
+    #endif
+
+    // set() activated the pending next bundle but left it stored, so getNextBundle() kept
+    // returning the bundle that was already running.
     func testClearNextBundleIfCurrentDropsTheRunningBundle() {
         updater.currentBundleValue = pendingBundle()
         updater.nextBundleValue = pendingBundle()

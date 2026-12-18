@@ -10,89 +10,6 @@ import Capacitor
 import UIKit
 
 extension CapacitorUpdaterPlugin {
-    enum DefaultChannelPreviewSnapshot: Equatable {
-        case missing
-        case invalidated
-        case snapshot(String?)
-        case unreadable
-    }
-
-    func defaultChannelPreviewSnapshotFile() -> URL? {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
-            .appendingPathComponent(defaultChannelPreviewSnapshotFilename)
-    }
-
-    func defaultChannelPreviewSnapshot(file: URL) -> DefaultChannelPreviewSnapshot {
-        defaultChannelStateLock.lock()
-        defer { defaultChannelStateLock.unlock() }
-        return self.defaultChannelPreviewSnapshotWithoutLock(file: file)
-    }
-
-    private func defaultChannelPreviewSnapshotWithoutLock(file: URL) -> DefaultChannelPreviewSnapshot {
-        guard FileManager.default.fileExists(atPath: file.path) else {
-            return .missing
-        }
-        do {
-            let data = try Data(contentsOf: file)
-            guard let kind = data.first else {
-                return .unreadable
-            }
-            switch kind {
-            case 0 where data.count == 1:
-                return .invalidated
-            case 1 where data.count == 1:
-                return .snapshot(nil)
-            case 2:
-                guard let channel = String(data: Data(data.dropFirst()), encoding: .utf8) else {
-                    return .unreadable
-                }
-                return .snapshot(channel)
-            default:
-                return .unreadable
-            }
-        } catch {
-            logger.warn("Cannot read default channel preview snapshot: \(error.localizedDescription)")
-            return .unreadable
-        }
-    }
-
-    func persistDefaultChannelPreviewSnapshot(channel: String?, file: URL) throws {
-        defaultChannelStateLock.lock()
-        defer { defaultChannelStateLock.unlock() }
-        try self.persistDefaultChannelPreviewSnapshotWithoutLock(
-            channel: channel,
-            isValid: true,
-            file: file
-        )
-    }
-
-    func invalidateDefaultChannelPreviewSnapshot(file: URL) throws {
-        defaultChannelStateLock.lock()
-        defer { defaultChannelStateLock.unlock() }
-        try self.persistDefaultChannelPreviewSnapshotWithoutLock(
-            channel: nil,
-            isValid: false,
-            file: file
-        )
-    }
-
-    func persistDefaultChannelPreviewSnapshotWithoutLock(
-        channel: String?,
-        isValid: Bool,
-        file: URL
-    ) throws {
-        var data = Data()
-        if !isValid {
-            data.append(0)
-        } else if let channel = channel {
-            data.append(2)
-            data.append(contentsOf: channel.utf8)
-        } else {
-            data.append(1)
-        }
-        try self.persistBackupExcludedFile(file: file, data: data, overwrite: true)
-    }
-
     func persistDefaultChannelPreviewSnapshot(channel: String?) -> Bool {
         guard let file = self.defaultChannelPreviewSnapshotFile() else {
             return false
@@ -741,11 +658,7 @@ extension CapacitorUpdaterPlugin {
     }
 
     private func leavePreviewSessionWithoutReload(keepPreviewGuard: Bool = false) -> Bool {
-        // Launch-time routing: the startup version floor runs afterwards and reports a below-native fallback.
-        guard let previewFallbackBundle = self.resolvePreviewFallbackBundle(
-            reason: "preview deeplink launch",
-            enforceVersionFloor: false
-        ) else {
+        guard let previewFallbackBundle = self.resolvePreviewFallbackBundle(reason: "preview deeplink launch") else {
             return false
         }
         guard self.implementation.stagePreviewFallbackReload(bundle: previewFallbackBundle) else {
@@ -824,11 +737,11 @@ extension CapacitorUpdaterPlugin {
         return false
     }
 
-    private func resolvePreviewFallbackBundle(reason: String, enforceVersionFloor: Bool = true) -> BundleInfo? {
+    private func resolvePreviewFallbackBundle(reason: String) -> BundleInfo? {
         let fallback = self.implementation.getPreviewFallbackBundle()
         let usable = fallback.map { !$0.isErrorStatus() && self.implementation.canSet(bundle: $0) } ?? false
         // A native upgrade during preview can leave the fallback below the version floor; never reactivate it.
-        if let fallback, usable, !enforceVersionFloor || self.fallbackMeetsVersionFloor(fallback) {
+        if let fallback, usable, self.fallbackMeetsVersionFloor(fallback) {
             return fallback
         }
 
@@ -1213,18 +1126,6 @@ extension CapacitorUpdaterPlugin {
         self.clearPreviewSessionPreferences()
         UserDefaults.standard.removeObject(forKey: self.previewSessionsDefaultsKey)
         UserDefaults.standard.synchronize()
-    }
-
-    private func restorePreviewPreviousNextBundle() {
-        guard let previousNextBundleId = UserDefaults.standard.string(forKey: self.previewPreviousNextBundleDefaultsKey),
-              !previousNextBundleId.isEmpty else {
-            _ = self.implementation.setNextBundle(next: Optional<String>.none)
-            return
-        }
-        if !self.implementation.setNextBundle(next: previousNextBundleId) {
-            logger.warn("Could not restore pre-preview next bundle: \(previousNextBundleId)")
-            _ = self.implementation.setNextBundle(next: Optional<String>.none)
-        }
     }
 
     func showPreviewSessionNoticeIfNeeded() {

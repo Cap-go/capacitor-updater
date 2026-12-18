@@ -55,6 +55,11 @@ import UIKit
     public var deviceID = ""
     #if CAPGO_UPDATER_PREVIEW
     public var previewSession = false
+    #else
+    public var previewSession: Bool {
+        get { false }
+        set { /* Disabled at build time. */ }
+    }
     #endif
     public var publicKey: String = ""
     /// When true (default) every URL the updater talks to must be https, including redirect hops. Config `httpsOnly`.
@@ -5013,6 +5018,10 @@ import UIKit
         UserDefaults.standard.synchronize()
         return true
     }
+    #else
+    public func getPreviewFallbackBundle() -> BundleInfo? { nil }
+
+    public func setPreviewFallbackBundle(fallback: String?) -> Bool { false }
     #endif
 
     /// Clears the stored next bundle only while it still refers to `bundleId` (atomic with `setNextBundle`).

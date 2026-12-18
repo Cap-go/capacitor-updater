@@ -143,9 +143,6 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     let previewSessionDefaultsKey = "CapacitorUpdater.previewSession"
     let previewPreviousShakeMenuDefaultsKey = "CapacitorUpdater.previewPreviousShakeMenu"
     let previewPreviousShakeChannelSelectorDefaultsKey = "CapacitorUpdater.previewPreviousShakeChannelSelector"
-    let previewPreviousNextBundleDefaultsKey = "CapacitorUpdater.previewPreviousNextBundle"
-    let previewPreviousDefaultChannelDefaultsKey = "CapacitorUpdater.previewPreviousDefaultChannel"
-    let previewPreviousDefaultChannelWasSetDefaultsKey = "CapacitorUpdater.previewPreviousDefaultChannelWasSet"
     let previewAppIdDefaultsKey = "CapacitorUpdater.previewAppId"
     let previewPayloadUrlDefaultsKey = "CapacitorUpdater.previewPayloadUrl"
     let previewNameDefaultsKey = "CapacitorUpdater.previewName"
@@ -156,8 +153,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private let defaultChannelInstallMarkerDefaultsKey = "CapacitorUpdater.defaultChannelInstallMarkerCreated"
     private let defaultChannelInstallMarkerFilename = "CapacitorUpdater.defaultChannelInstallMarker"
     private let defaultChannelStateFilename = "CapacitorUpdater.defaultChannelState"
-    #if CAPGO_UPDATER_PREVIEW
+    let previewPreviousNextBundleDefaultsKey = "CapacitorUpdater.previewPreviousNextBundle"
+    let previewPreviousDefaultChannelDefaultsKey = "CapacitorUpdater.previewPreviousDefaultChannel"
+    let previewPreviousDefaultChannelWasSetDefaultsKey = "CapacitorUpdater.previewPreviousDefaultChannelWasSet"
     let defaultChannelPreviewSnapshotFilename = "CapacitorUpdater.defaultChannelPreviewSnapshot"
+    #if CAPGO_UPDATER_PREVIEW
     let previewDeepLinkScheme = "capgo"
     let previewDeepLinkRootComponent = "preview"
     let previewDeepLinkChannelComponent = "channel"
@@ -321,12 +321,30 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     public var shakeMenuGesture = CapacitorUpdaterPlugin.shakeMenuGestureShake
     var shakeMenuPinchGestureRecognizer: ThreeFingerPinchGestureRecognizer?
     var shakeMenuPinchGestureTriggered = false
+    #else
+    public var shakeMenuEnabled: Bool {
+        get { false }
+        set { /* Disabled at build time. */ }
+    }
+    public var shakeChannelSelectorEnabled: Bool {
+        get { false }
+        set { /* Disabled at build time. */ }
+    }
+    public var shakeMenuGesture: String {
+        get { "shake" }
+        set { /* Disabled at build time. */ }
+    }
     #endif
     #if CAPGO_UPDATER_PREVIEW
     public var previewSessionEnabled = false
     var previewSessionAlertPending = false
     var isLeavingPreviewForIncomingLink = false
     var previewTransitionClearWorkItem: DispatchWorkItem?
+    #else
+    public var previewSessionEnabled: Bool {
+        get { false }
+        set { /* Disabled at build time. */ }
+    }
     #endif
     let semaphoreReady = DispatchSemaphore(value: 0)
     // Best-effort flag: set before we expect notifyAppReady (load/reload).
@@ -776,8 +794,90 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         !persistDefaultChannelOnReinstall && (restoredReinstall || (resetWhenUpdate && nativeBuildVersionChanged))
     }
 
+    enum DefaultChannelPreviewSnapshot: Equatable {
+        case missing
+        case invalidated
+        case snapshot(String?)
+        case unreadable
+    }
+
+    func defaultChannelPreviewSnapshotFile() -> URL? {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appendingPathComponent(defaultChannelPreviewSnapshotFilename)
+    }
+
+    func defaultChannelPreviewSnapshot(file: URL) -> DefaultChannelPreviewSnapshot {
+        defaultChannelStateLock.lock()
+        defer { defaultChannelStateLock.unlock() }
+        return self.defaultChannelPreviewSnapshotWithoutLock(file: file)
+    }
+
+    func defaultChannelPreviewSnapshotWithoutLock(file: URL) -> DefaultChannelPreviewSnapshot {
+        guard FileManager.default.fileExists(atPath: file.path) else {
+            return .missing
+        }
+        do {
+            let data = try Data(contentsOf: file)
+            guard let kind = data.first else {
+                return .unreadable
+            }
+            switch kind {
+            case 0 where data.count == 1:
+                return .invalidated
+            case 1 where data.count == 1:
+                return .snapshot(nil)
+            case 2:
+                guard let channel = String(data: Data(data.dropFirst()), encoding: .utf8) else {
+                    return .unreadable
+                }
+                return .snapshot(channel)
+            default:
+                return .unreadable
+            }
+        } catch {
+            logger.warn("Cannot read default channel preview snapshot: \(error.localizedDescription)")
+            return .unreadable
+        }
+    }
+
+    func persistDefaultChannelPreviewSnapshot(channel: String?, file: URL) throws {
+        defaultChannelStateLock.lock()
+        defer { defaultChannelStateLock.unlock() }
+        try self.persistDefaultChannelPreviewSnapshotWithoutLock(
+            channel: channel,
+            isValid: true,
+            file: file
+        )
+    }
+
+    func invalidateDefaultChannelPreviewSnapshot(file: URL) throws {
+        defaultChannelStateLock.lock()
+        defer { defaultChannelStateLock.unlock() }
+        try self.persistDefaultChannelPreviewSnapshotWithoutLock(
+            channel: nil,
+            isValid: false,
+            file: file
+        )
+    }
+
+    func persistDefaultChannelPreviewSnapshotWithoutLock(
+        channel: String?,
+        isValid: Bool,
+        file: URL
+    ) throws {
+        var data = Data()
+        if !isValid {
+            data.append(0)
+        } else if let channel = channel {
+            data.append(2)
+            data.append(contentsOf: channel.utf8)
+        } else {
+            data.append(1)
+        }
+        try self.persistBackupExcludedFile(file: file, data: data, overwrite: true)
+    }
+
     func clearPersistedDefaultChannel() -> Bool {
-        #if CAPGO_UPDATER_PREVIEW
         guard let stateFile = self.defaultChannelStateFile(),
               let previewSnapshotFile = self.defaultChannelPreviewSnapshotFile() else {
             return false
@@ -786,31 +886,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             stateFile: stateFile,
             previewSnapshotFile: previewSnapshotFile
         )
-        #else
-        guard let stateFile = self.defaultChannelStateFile() else {
-            return false
-        }
-        defaultChannelStateLock.lock()
-        defer { defaultChannelStateLock.unlock() }
-        do {
-            try self.persistDefaultChannelStateWithoutLock(channel: nil, file: stateFile)
-            if let snapshotFile = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
-                .appendingPathComponent("CapacitorUpdater.defaultChannelPreviewSnapshot") {
-                try self.persistBackupExcludedFile(file: snapshotFile, data: Data([0]), overwrite: true)
-            }
-            UserDefaults.standard.removeObject(forKey: defaultChannelDefaultsKey)
-            UserDefaults.standard.removeObject(forKey: defaultChannelFromSetChannelDefaultsKey)
-            UserDefaults.standard.removeObject(forKey: "CapacitorUpdater.previewPreviousDefaultChannel")
-            UserDefaults.standard.removeObject(forKey: "CapacitorUpdater.previewPreviousDefaultChannelWasSet")
-            return true
-        } catch {
-            logger.warn("Cannot persist cleared default channel state: \(error.localizedDescription)")
-            return false
-        }
-        #endif
     }
 
-    #if CAPGO_UPDATER_PREVIEW
     func clearPersistedDefaultChannel(stateFile: URL, previewSnapshotFile: URL) -> Bool {
         defaultChannelStateLock.lock()
         defer { defaultChannelStateLock.unlock() }
@@ -831,7 +908,6 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return false
         }
     }
-    #endif
 
     func defaultChannelStateFile() -> URL? {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
@@ -1910,6 +1986,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
     func downloadBundle(urlString: String?, version: String, sessionKey: String, checksum rawChecksum: String, manifestEntries: [ManifestEntry]?) throws -> BundleInfo {
         let parsedUrl = urlString.flatMap { URL(string: $0) }
+        if manifestEntries?.isEmpty == true {
+            throw makeUpdaterError("Empty download manifest")
+        }
         if manifestEntries == nil && parsedUrl == nil {
             throw makeUpdaterError("Invalid download URL")
         }
@@ -5431,6 +5510,19 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
     #endif
 
+    func restorePreviewPreviousNextBundle(defaults: UserDefaults = .standard) {
+        guard let previousNextBundleId = defaults.string(forKey: self.previewPreviousNextBundleDefaultsKey),
+              !previousNextBundleId.isEmpty,
+              self.fallbackMeetsVersionFloor(self.implementation.getBundleInfo(id: previousNextBundleId)) else {
+            _ = self.implementation.setNextBundle(next: Optional<String>.none)
+            return
+        }
+        if !self.implementation.setNextBundle(next: previousNextBundleId) {
+            logger.warn("Could not restore pre-preview next bundle: \(previousNextBundleId)")
+            _ = self.implementation.setNextBundle(next: Optional<String>.none)
+        }
+    }
+
     func restorePreviewPreviousAppId(defaults: UserDefaults = .standard) {
         guard let previousAppId = defaults.string(forKey: self.previewPreviousAppIdDefaultsKey),
               !previousAppId.isEmpty else {
@@ -5447,8 +5539,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
     /// Restores the saved live bundle and channel state if an installed app upgrades
     /// from a preview-enabled build to a stripped build while a preview session was active.
-    private func cleanupLegacySessionIfNeeded() {
-        let defaults = UserDefaults.standard
+    func cleanupLegacySessionIfNeeded(defaults: UserDefaults = .standard) {
         let sessionActiveKey = "CapacitorUpdater.previewSession"
         guard defaults.bool(forKey: sessionActiveKey) else {
             return
@@ -5459,11 +5550,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         let fallbackKey = "previewFallbackVersion"
         self.restoreLegacyFallbackBundle(fallbackId: defaults.string(forKey: fallbackKey))
 
-        let prevNextKey = "CapacitorUpdater.previewPreviousNextBundle"
-        let previousNextId = defaults.string(forKey: prevNextKey) ?? ""
-        if previousNextId.isEmpty || !self.implementation.setNextBundle(next: previousNextId) {
-            _ = self.implementation.setNextBundle(next: Optional<String>.none)
-        }
+        self.restorePreviewPreviousNextBundle(defaults: defaults)
 
         let channelRestored = self.restoreLegacyChannelSnapshotIfNeeded(fallbackToDefaults: true)
         if !channelRestored,
@@ -5477,7 +5564,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             sessionActiveKey,
             "CapacitorUpdater.previewPreviousShakeMenu",
             "CapacitorUpdater.previewPreviousShakeChannelSelector",
-            prevNextKey,
+            previewPreviousNextBundleDefaultsKey,
             previewPreviousAppIdDefaultsKey,
             "CapacitorUpdater.previewAppId",
             "CapacitorUpdater.previewPayloadUrl",
@@ -5508,52 +5595,26 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
-    private enum LegacyChannelSnapshot {
-        case none
-        case pending(String?)
-        case unreadable
-    }
-
-    private func readLegacyChannelSnapshot(snapshotFile: URL, fallbackToDefaults: Bool) -> LegacyChannelSnapshot {
-        if FileManager.default.fileExists(atPath: snapshotFile.path) {
-            return self.parseLegacyChannelSnapshotFile(snapshotFile)
-        }
-        guard fallbackToDefaults else {
-            return .none
+    private func readLegacyChannelSnapshot(snapshotFile: URL, fallbackToDefaults: Bool) -> DefaultChannelPreviewSnapshot {
+        let saved = self.defaultChannelPreviewSnapshotWithoutLock(file: snapshotFile)
+        guard saved == .missing, fallbackToDefaults else {
+            return saved
         }
         let defaults = UserDefaults.standard
         let hadPrevious = defaults.object(forKey: "CapacitorUpdater.previewPreviousDefaultChannelWasSet") as? Bool ?? false
         let channel = hadPrevious ? defaults.string(forKey: "CapacitorUpdater.previewPreviousDefaultChannel") : nil
-        let snapshotData = channel.map { Data([2]) + Data($0.utf8) } ?? Data([1])
         do {
-            try self.persistBackupExcludedFile(file: snapshotFile, data: snapshotData, overwrite: true)
-            return .pending(channel)
+            try self.persistDefaultChannelPreviewSnapshotWithoutLock(channel: channel, isValid: true, file: snapshotFile)
+            return .snapshot(channel)
         } catch {
             logger.warn("Cannot migrate legacy defaultChannel snapshot: \(error.localizedDescription)")
             return .unreadable
         }
     }
 
-    private func parseLegacyChannelSnapshotFile(_ snapshotFile: URL) -> LegacyChannelSnapshot {
-        guard let data = try? Data(contentsOf: snapshotFile), let kind = data.first else {
-            return .unreadable
-        }
-        if kind == 0 && data.count == 1 {
-            return .none
-        }
-        if kind == 1 && data.count == 1 {
-            return .pending(nil)
-        }
-        if kind == 2, let channel = String(data: Data(data.dropFirst()), encoding: .utf8) {
-            return .pending(channel)
-        }
-        return .unreadable
-    }
-
     @discardableResult
     private func restoreLegacyChannelSnapshotIfNeeded(fallbackToDefaults: Bool = false) -> Bool {
-        guard let snapshotFile = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
-                .appendingPathComponent("CapacitorUpdater.defaultChannelPreviewSnapshot"),
+        guard let snapshotFile = self.defaultChannelPreviewSnapshotFile(),
               let stateFile = self.defaultChannelStateFile() else {
             return false
         }
@@ -5562,16 +5623,16 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         defer { defaultChannelStateLock.unlock() }
 
         switch self.readLegacyChannelSnapshot(snapshotFile: snapshotFile, fallbackToDefaults: fallbackToDefaults) {
-        case .none:
+        case .missing, .invalidated:
             UserDefaults.standard.removeObject(forKey: "CapacitorUpdater.previewPreviousDefaultChannel")
             UserDefaults.standard.removeObject(forKey: "CapacitorUpdater.previewPreviousDefaultChannelWasSet")
             return true
         case .unreadable:
             return false
-        case let .pending(channel):
+        case let .snapshot(channel):
             do {
                 try self.persistDefaultChannelStateWithoutLock(channel: channel, file: stateFile)
-                try self.persistBackupExcludedFile(file: snapshotFile, data: Data([0]), overwrite: true)
+                try self.persistDefaultChannelPreviewSnapshotWithoutLock(channel: nil, isValid: false, file: snapshotFile)
                 self.reconcileDefaultChannelDefaults(with: channel)
                 UserDefaults.standard.removeObject(forKey: "CapacitorUpdater.previewPreviousDefaultChannel")
                 UserDefaults.standard.removeObject(forKey: "CapacitorUpdater.previewPreviousDefaultChannelWasSet")

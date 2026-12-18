@@ -45,8 +45,7 @@ android {
             if (localPropsFile.exists()) {
                 localPropsFile.withInputStream { localProps.load(it) }
             }
-            def propValue = project.findProperty('capgoUpdater.shakeMenu.include')
-                ?: localProps.getProperty('capgoUpdater.shakeMenu.include')
+            def propValue = localProps.getProperty('capgoUpdater.shakeMenu.include', 'true')
             def includeShakeMenu = propValue?.toString()?.toBoolean() ?: false
             if (includeShakeMenu) {
                 java.srcDirs += ['src/shakeMenu/java']

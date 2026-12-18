@@ -26,8 +26,7 @@ const PACKAGE_TEST_FEATURES_PATTERN =
   /^([ \t]*)\/\/ capgo-updater-test-features:begin\r?\n[\s\S]*?^[ \t]*\/\/ capgo-updater-test-features:end/m;
 const PODSPEC_FEATURES_PATTERN =
   /^([ \t]*)# capgo-updater-features:begin\r?\n[\s\S]*?^[ \t]*# capgo-updater-features:end/m;
-const GRADLE_BLOCK_PATTERN =
-  /^# capgo-updater-features:begin\r?\n[\s\S]*?^# capgo-updater-features:end\r?\n?/m;
+const GRADLE_BLOCK_PATTERN = /^# capgo-updater-features:begin\r?\n[\s\S]*?^# capgo-updater-features:end\r?\n?/m;
 
 const BOOLEAN_KEYS = [
   'stripShakeMenu',
@@ -68,7 +67,10 @@ export function readFeatureFlags(configJson) {
 
   const preview = pluginConfig.allowPreview === true;
   const shakeMenu =
-    pluginConfig.stripShakeMenu !== true || pluginConfig.shakeMenu === true || pluginConfig.allowShakeChannelSelector === true || preview;
+    pluginConfig.stripShakeMenu !== true ||
+    pluginConfig.shakeMenu === true ||
+    pluginConfig.allowShakeChannelSelector === true ||
+    preview;
   const allowModifyUrl = pluginConfig.allowModifyUrl === true;
   const allowModifyAppId = pluginConfig.allowModifyAppId === true;
 
@@ -135,9 +137,7 @@ export function renderPackageSwift(content, flags) {
 
   if (excludes.length > 0) {
     mainLines.push(`${mainIndent}exclude: [`);
-    for (const file of excludes) {
-      mainLines.push(`${innerIndent}"${file}",`);
-    }
+    mainLines.push(excludes.map((file) => `${innerIndent}"${file}"`).join(',\n'));
     mainLines.push(`${mainIndent}],`);
   } else {
     mainLines.push(`${mainIndent}exclude: [],`);
@@ -145,9 +145,7 @@ export function renderPackageSwift(content, flags) {
 
   if (defines.length > 0) {
     mainLines.push(`${mainIndent}swiftSettings: [`);
-    for (const flag of defines) {
-      mainLines.push(`${innerIndent}.define("${flag}"),`);
-    }
+    mainLines.push(defines.map((flag) => `${innerIndent}.define("${flag}")`).join(',\n'));
     mainLines.push(`${mainIndent}]`);
   } else {
     mainLines.push(`${mainIndent}swiftSettings: []`);
@@ -162,9 +160,7 @@ export function renderPackageSwift(content, flags) {
   ];
   if (defines.length > 0) {
     testLines.push(`${testIndent}swiftSettings: [`);
-    for (const flag of defines) {
-      testLines.push(`${testInnerIndent}.define("${flag}"),`);
-    }
+    testLines.push(defines.map((flag) => `${testInnerIndent}.define("${flag}")`).join(',\n'));
     testLines.push(`${testIndent}]`);
   } else {
     testLines.push(`${testIndent}swiftSettings: []`);

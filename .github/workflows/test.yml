@@ -123,8 +123,13 @@ jobs:
         id: build_code
         run: bun run verify:android
       - name: Verify Android plugin compiles with shakeMenu stripped
-        working-directory: android
-        run: ./gradlew compileDebugJavaWithJavac -PcapgoUpdater.shakeMenu.include=false
+        run: |
+          export CAPACITOR_PLATFORM_NAME=android
+          trap "CAPACITOR_CONFIG='{}' node scripts/configure-dependencies.mjs" EXIT
+          CAPACITOR_CONFIG='{"plugins":{"CapacitorUpdater":{"stripShakeMenu":true}}}' node scripts/configure-dependencies.mjs
+          (cd android && ./gradlew compileDebugJavaWithJavac -PcapgoUpdater.shakeMenu.include=true)
+          test -n "$(find android/build/intermediates/javac/debug -name ShakeMenuFactory.class -print -quit)"
+          test -z "$(find android/build/intermediates/javac/debug -name ShakeMenu.class -print -quit)"
       - name: Verify packed package in example app (Android)
         shell: bash
         run: CAPGO_VERIFY_PACKED_SKIP_BUILD=1 CAPGO_VERIFY_PACKED_RELEASE_ANDROID=1 bash ./.github/scripts/verify-packed-example.sh android
@@ -262,6 +267,24 @@ jobs:
       - name: Verify packed package in example app (iOS)
         shell: bash
         run: CAPGO_VERIFY_PACKED_SKIP_BUILD=1 bash ./.github/scripts/verify-packed-example.sh ios
+
+  test_ios_stripped_upgrade:
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    runs-on: macOS-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Verify upgrade from a preview build to a stripped build
+        env:
+          CAPGO_IOS_STRIPPED: '1'
+        run: |
+          ./scripts/test-ios.sh \
+            -only-testing:CapacitorUpdaterPluginTests/UpdateLifecycleTests/testStrippedUpgradeRestoresLiveIdAndKeepsCatalog \
+            -only-testing:CapacitorUpdaterPluginTests/UpdateLifecycleTests/testStrippedGesturesKeepDisabledPublicInterface \
+            -only-testing:CapacitorUpdaterPluginTests/UpdateLifecycleTests/testRestoringQueuedBundleHonorsNativeMinimum
 
   test_ios_setup:
     permissions:
