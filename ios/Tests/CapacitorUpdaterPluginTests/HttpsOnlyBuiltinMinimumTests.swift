@@ -107,6 +107,16 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         withoutStatsUrl.statsUrl = "https://example.com/stats"
         XCTAssertThrowsError(try withoutStatsUrl.requireVersionNotBelowBuiltin("1.9.9"))
         XCTAssertEqual(withoutStatsUrl.sentStatsActions, ["version_below_native"])
+
+        let startupRecovery = makeUpdater(statsUrl: "")
+        startupRecovery.builtinMinimum = true
+        startupRecovery.versionBuild = "2.0.0"
+        startupRecovery.versionBelowNativeStatDeferralEnabled = true
+        XCTAssertThrowsError(try startupRecovery.requireVersionNotBelowBuiltin("1.9.9"))
+        XCTAssertEqual(startupRecovery.sentStatsActions, [])
+        startupRecovery.statsUrl = "https://example.com/stats"
+        startupRecovery.flushPendingVersionBelowNativeStat()
+        XCTAssertEqual(startupRecovery.sentStatsActions, ["version_below_native"])
     }
 
     /// Duplicate reporting is suppressed without caching validation or hiding changes to the native floor or opt-out.

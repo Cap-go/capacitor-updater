@@ -490,7 +490,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             logger.info("Using preview appId \(previewAppId)")
         }
         #else
+        self.implementation.versionBelowNativeStatDeferralEnabled = true
         self.cleanupLegacySessionIfNeeded()
+        self.implementation.versionBelowNativeStatDeferralEnabled = false
         #endif
         logger.info("appId \(implementation.appId)")
         implementation.statsUrl = getConfig().getString("statsUrl", CapacitorUpdaterPlugin.statsUrlDefault)!
@@ -5502,6 +5504,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
     /// Restores the saved live bundle and channel state if an installed app upgrades
     /// from a preview-enabled build to a stripped build while a preview session was active.
+    func cleanupLegacySessionIfNeededForTesting() {
+        self.cleanupLegacySessionIfNeeded()
+    }
+
     private func cleanupLegacySessionIfNeeded() {
         let defaults = UserDefaults.standard
         let sessionActiveKey = "CapacitorUpdater.previewSession"
@@ -5547,7 +5553,6 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             "CapacitorUpdater.previewPayloadUrl",
             "CapacitorUpdater.previewName",
             "CapacitorUpdater.previewSource",
-            "CapacitorUpdater.previewSessions",
             "CapacitorUpdater.previewSessionAlertPending"
         ]
         for key in legacyKeys {

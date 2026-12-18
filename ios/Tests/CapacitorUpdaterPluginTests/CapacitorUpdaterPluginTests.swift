@@ -2318,6 +2318,43 @@ class CapacitorUpdaterTests: XCTestCase {
     }
     #endif
 
+    #if !CAPGO_UPDATER_PREVIEW
+    func testStrippedLegacyPreviewCleanupPreservesPreviewCatalog() {
+        let sessionActiveKey = "CapacitorUpdater.previewSession"
+        let previewsKey = "CapacitorUpdater.previewSessions"
+        let catalogEntry = [
+            "saved-preview": [
+                "name": "Saved preview",
+                "createdAt": "2026-01-01T00:00:00.000Z",
+                "updatedAt": "2026-01-01T00:00:00.000Z",
+                "lastUsedAt": "2026-01-02T00:00:00.000Z"
+            ] as [String: Any]
+        ] as [String: Any]
+        UserDefaults.standard.set(true, forKey: sessionActiveKey)
+        UserDefaults.standard.set(catalogEntry, forKey: previewsKey)
+        defer {
+            UserDefaults.standard.removeObject(forKey: sessionActiveKey)
+            UserDefaults.standard.removeObject(forKey: previewsKey)
+        }
+
+        let plugin = TestableCapacitorUpdaterPlugin()
+        let updater = ResetTrackingCapgoUpdater()
+        updater.currentBundleValue = BundleInfo(
+            id: "builtin",
+            version: "builtin",
+            status: .SUCCESS,
+            downloaded: Date(),
+            checksum: "builtin"
+        )
+        plugin.implementation = updater
+        plugin.cleanupLegacySessionIfNeededForTesting()
+
+        XCTAssertFalse(UserDefaults.standard.bool(forKey: sessionActiveKey))
+        let saved = UserDefaults.standard.dictionary(forKey: previewsKey) as? [String: [String: Any]]
+        XCTAssertEqual(saved?["saved-preview"]?["name"] as? String, "Saved preview")
+    }
+    #endif
+
     #if CAPGO_UPDATER_SHAKE_MENU
     func testNormalizeShakeMenuGestureSupportsThreeFingerPinch() {
         XCTAssertEqual(

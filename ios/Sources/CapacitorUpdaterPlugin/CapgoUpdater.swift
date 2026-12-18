@@ -69,6 +69,8 @@ import UIKit
     private let versionFloorRejectionLock = NSLock()
     private var lastVersionFloorRejection: String?
     private var pendingVersionBelowNativeStat: String?
+    /// Latch below-floor stats only during pre-stats startup recovery (for example stripped legacy preview cleanup).
+    var versionBelowNativeStatDeferralEnabled = false
     /// Error raised when `httpsOnly` is set and a URL is not https.
     public static func httpsOnlyError(_ url: URL) -> NSError {
         return NSError(
@@ -871,6 +873,9 @@ import UIKit
     }
 
     private func shouldLatchPendingVersionBelowNativeStat() -> Bool {
+        guard versionBelowNativeStatDeferralEnabled else {
+            return false
+        }
         #if CAPGO_UPDATER_PREVIEW
         return !previewSession
         #else
