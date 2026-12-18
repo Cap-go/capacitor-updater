@@ -2934,7 +2934,13 @@ public class AndroidCoreHardeningTest {
         assertParkedManifestAfterKeep(KeepOutcome.UNAVAILABLE);
     }
 
+    @Test
+    public void stalledKeepWithoutQueueOwnerFailsOriginalBeforeSuccessor() throws Exception {
+        assertParkedManifestAfterKeep(KeepOutcome.STALLED_MISSING);
+    }
+
     private enum KeepOutcome {
+        STALLED_MISSING,
         UNAVAILABLE,
         RUNNING,
         MISSING_OWNER,
@@ -2948,7 +2954,7 @@ public class AndroidCoreHardeningTest {
 
     @SuppressWarnings("unchecked")
     private void assertParkedManifestAfterKeep(KeepOutcome outcome) throws Exception {
-        boolean stalled = outcome == KeepOutcome.STALLED;
+        boolean stalled = outcome == KeepOutcome.STALLED || outcome == KeepOutcome.STALLED_MISSING;
         boolean running = outcome == KeepOutcome.RUNNING;
         boolean dropped =
             outcome == KeepOutcome.UNAVAILABLE || running || outcome == KeepOutcome.DROPPED || outcome == KeepOutcome.MISSING_OWNER;
@@ -2990,7 +2996,10 @@ public class AndroidCoreHardeningTest {
             when(retained.getState()).thenReturn(WorkInfo.State.SUCCEEDED);
             CountDownLatch reading = new CountDownLatch(1);
             CountDownLatch resume = new CountDownLatch(1);
-            if (running) {
+            if (outcome == KeepOutcome.STALLED) {
+                when(finished.getState()).thenReturn(WorkInfo.State.SUCCEEDED);
+                when(query.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of(finished), List.of());
+            } else if (running) {
                 when(retained.getState()).thenReturn(WorkInfo.State.RUNNING);
                 when(query.get(any(Long.class), any(TimeUnit.class)))
                     .thenAnswer((inv) -> {
@@ -3099,7 +3108,7 @@ public class AndroidCoreHardeningTest {
                 assertTrue(failed.get() instanceof TimeoutException);
                 // Two retained-owner reads and the successor's own preflight.
                 verify(query, times(3)).get(any(Long.class), any(TimeUnit.class));
-            } else if (outcome == KeepOutcome.MISSING_OWNER) {
+            } else if (outcome == KeepOutcome.MISSING_OWNER || outcome == KeepOutcome.STALLED_MISSING) {
                 assertNull(observed.get());
                 assertTrue(failed.get() instanceof IllegalStateException);
             } else if (dropped) {
@@ -3107,7 +3116,7 @@ public class AndroidCoreHardeningTest {
                 assertSame(retained, observed.get().select(List.of(successor)));
                 assertSame(retained, observed.get().select(List.of(successor, retained)));
             } else {
-                if (stalled) assertNull(observed.get().pinnedId());
+                if (stalled) assertSame(finished, observed.get().select(List.of(successor)));
                 else assertEquals(original, observed.get().pinnedId());
                 if (stalled) when(finished.getState()).thenReturn(WorkInfo.State.SUCCEEDED);
                 if (outcome == KeepOutcome.SUCCEEDED || outcome == KeepOutcome.FAILED) {
@@ -5202,6 +5211,46 @@ public class AndroidCoreHardeningTest {
                     () -> false
                 )
             );
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void unavailableSnapshotStillEnqueuesEligibleManifest() throws Exception {
+        Context app = RuntimeEnvironment.getApplication();
+        Context storage = new android.content.ContextWrapper(app) {
+            private final File blocked = temporary.newFile();
+
+            @Override
+            public File getNoBackupFilesDir() {
+                return blocked;
+            }
+        };
+        String id = "liveonly02";
+        var data = DataManager.getInstance();
+        var manager = mock(WorkManager.class);
+        var continuation = mock(androidx.work.WorkContinuation.class);
+        var request = org.mockito.ArgumentCaptor.forClass(androidx.work.OneTimeWorkRequest.class);
+        when(manager.beginUniqueWork(anyString(), any(), request.capture())).thenReturn(continuation);
+        ListenableFuture<List<WorkInfo>> query = mock(ListenableFuture.class);
+        when(manager.getWorkInfosForUniqueWork(anyString())).thenReturn(query);
+        when(query.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of());
+        stubKeptOwner(manager, continuation);
+        try (var work = org.mockito.Mockito.mockStatic(WorkManager.class)) {
+            work.when(() -> WorkManager.getInstance(storage)).thenReturn(manager);
+            JSONArray manifest = new JSONArray().put("index.html");
+            data.setManifest(id, manifest);
+            enqueuePublicManifest(storage, id);
+            verify(continuation).enqueue();
+            var submitted = request.getValue();
+            var inputs = submitted.getWorkSpec().input;
+            assertTrue(inputs.getBoolean(DataManager.LIVE_ONLY, false));
+            assertEquals(
+                manifest.toString(),
+                data.queuedManifest(id, inputs.getString(DataManager.MANIFEST_DIGEST), submitted.getId()).toString()
+            );
+        } finally {
+            data.clearManifest(storage, id);
         }
     }
 

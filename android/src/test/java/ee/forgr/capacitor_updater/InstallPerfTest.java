@@ -60,16 +60,8 @@ public class InstallPerfTest {
     public void largeArchiveRejectsCorruptUnsignedDescriptor() throws Exception {
         perfTestRoot = Files.createTempDirectory("capgo-unsigned-crc").toFile();
         File zip = new File(perfTestRoot, "unsigned.zip");
-        java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
-        try (ZipOutputStream out = new ZipOutputStream(bytes)) {
-            for (int i = 0; i < 32; i++) {
-                out.putNextEntry(new ZipEntry("file-" + i));
-                out.write(i);
-                out.closeEntry();
-            }
-        }
+        byte[] signed = signedArchive();
         // Removing the last descriptor signature shifts only the central directory.
-        byte[] signed = bytes.toByteArray();
         var records = java.nio.ByteBuffer.wrap(signed).order(java.nio.ByteOrder.LITTLE_ENDIAN);
         int directory = records.getInt(signed.length - 6);
         int signature = directory - 16;
@@ -78,6 +70,46 @@ public class InstallPerfTest {
         byte[] unsigned = Arrays.copyOf(signed, signed.length - 4);
         System.arraycopy(signed, signature + 4, unsigned, signature, unsigned.length - signature);
         assertLocalCrcChecked(zip, unsigned, signature);
+    }
+
+    private static byte[] signedArchive() throws IOException {
+        java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        try (ZipOutputStream out = new ZipOutputStream(bytes)) {
+            for (int i = 0; i < 32; i++) {
+                out.putNextEntry(new ZipEntry("file-" + i));
+                out.write(i);
+                out.closeEntry();
+            }
+        }
+        return bytes.toByteArray();
+    }
+
+    @Test
+    public void largeArchiveRejectsTrailingDeflateByte() throws Exception {
+        perfTestRoot = Files.createTempDirectory("capgo-tail").toFile();
+        File zip = new File(perfTestRoot, "tail.zip");
+        byte[] original = signedArchive();
+        byte[] padded = Arrays.copyOf(original, original.length + 1);
+        var records = java.nio.ByteBuffer.wrap(padded).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        int directory = records.getInt(original.length - 6);
+        int descriptor = directory - 16;
+        int last = directory;
+        for (int i = 0; i < 31; i++) last += 46 + records.getShort(last + 28);
+        assertEquals(0x02014b50, records.getInt(last));
+        int length = records.getInt(last + 20) + 1;
+        records.putInt(last + 20, length);
+        records.putInt(descriptor + 8, length);
+        records.putInt(original.length - 6, directory + 1);
+        System.arraycopy(padded, descriptor, padded, descriptor + 1, original.length - descriptor);
+        padded[descriptor] = 0;
+        Files.write(zip.toPath(), padded);
+        CapgoUpdater updater = new CapgoUpdater(mock(Logger.class)) {
+            @Override
+            public void sendStats(String action) {}
+        };
+        updater.documentsDir = perfTestRoot;
+        org.junit.Assert.assertThrows(IOException.class, () -> updater.unzip("test", zip, "output", 4096, 256, 32));
+        org.junit.Assert.assertFalse(new File(perfTestRoot, "output").exists());
     }
 
     private void assertLocalCrcChecked(File zip, byte[] archive, int crcOffset) throws Exception {

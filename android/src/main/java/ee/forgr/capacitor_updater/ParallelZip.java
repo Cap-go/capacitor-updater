@@ -1,6 +1,8 @@
 package ee.forgr.capacitor_updater;
 
+import java.io.BufferedInputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -24,6 +26,7 @@ import java.util.zip.CRC32;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipException;
 import java.util.zip.ZipFile;
+import java.util.zip.ZipInputStream;
 
 final class ParallelZip {
 
@@ -87,7 +90,8 @@ final class ParallelZip {
                     if (targets.contains(dir)) return false;
                 }
             }
-            if (!localRecordsMatch(source, entries)) return false;
+            long[] offsets = new long[entries.size()];
+            if (!localRecordsMatch(source, entries, offsets)) return false;
             if (!root.mkdirs()) {
                 updater.sendStats("directory_path_fail");
                 throw new IOException("Cannot create extraction directory");
@@ -106,11 +110,18 @@ final class ParallelZip {
                     workers.add(
                         CompletableFuture.runAsync(() -> {
                             byte[] buffer = new byte[bufferSize];
-                            try {
+                            try (FileInputStream archive = new FileInputStream(source)) {
                                 while (!abort.getAsBoolean()) {
                                     int index = next.getAndIncrement();
                                     if (index >= files.size()) return;
-                                    unpack(zip, entries.get(index), files.get(index), buffer, abort);
+                                    ZipEntry entry = entries.get(index);
+                                    if (entry.getMethod() == ZipEntry.DEFLATED) {
+                                        unpackDeflated(archive, offsets[index], entry, files.get(index), buffer, abort);
+                                    } else {
+                                        try (InputStream stream = zip.getInputStream(entry)) {
+                                            unpack(stream, entry, files.get(index), buffer, abort);
+                                        }
+                                    }
                                     if (!abort.getAsBoolean()) progress.accept(files.size());
                                 }
                             } catch (IOException error) {
@@ -145,11 +156,13 @@ final class ParallelZip {
 
     // ZipFile skips local data descriptors. Only parallelize ordinary ZIP32 records
     // in physical order. Let ZipInputStream validate other layouts before publication.
-    private static boolean localRecordsMatch(File source, ArrayList<ZipEntry> entries) throws IOException {
+    private static boolean localRecordsMatch(File source, ArrayList<ZipEntry> entries, long[] offsets) throws IOException {
         ByteBuffer record = ByteBuffer.allocate(30).order(ByteOrder.LITTLE_ENDIAN);
         try (RandomAccessFile input = new RandomAccessFile(source, "r")) {
             long length = input.length();
-            for (ZipEntry entry : entries) {
+            for (int i = 0; i < entries.size(); i++) {
+                ZipEntry entry = entries.get(i);
+                offsets[i] = input.getFilePointer();
                 input.readFully(record.array());
                 if (record.getInt(0) != 0x04034b50 || record.getShort(8) != entry.getMethod()) return false;
                 int flags = Short.toUnsignedInt(record.getShort(6));
@@ -179,9 +192,34 @@ final class ParallelZip {
         }
     }
 
+    // ZipFile can ignore trailing compressed bytes. Read one local record on the
+    // worker's own cursor so ZipInputStream also checks actual DEFLATE consumption.
+    private static void unpackDeflated(
+        FileInputStream archive,
+        long offset,
+        ZipEntry entry,
+        File target,
+        byte[] buffer,
+        java.util.function.BooleanSupplier abort
+    ) throws IOException {
+        archive.getChannel().position(offset);
+        InputStream record = new BufferedInputStream(archive) {
+            @Override
+            public void close() {} // The worker closes its file after the last record.
+        };
+        try (ZipInputStream stream = new ZipInputStream(record)) {
+            ZipEntry local = stream.getNextEntry();
+            if (local == null || !entry.getName().equals(local.getName())) throw new IOException("ZIP entry name mismatch");
+            unpack(stream, entry, target, buffer, abort);
+            if (!abort.getAsBoolean() && local.getCompressedSize() != entry.getCompressedSize()) throw new IOException(
+                "ZIP compressed size mismatch"
+            );
+        }
+    }
+
     // ZipFile does not guarantee the streaming reader's CRC check. Enforce both size and CRC here.
     private static void unpack(
-        ZipFile zip,
+        InputStream input,
         ZipEntry entry,
         File target,
         byte[] buffer,
@@ -189,10 +227,7 @@ final class ParallelZip {
     ) throws IOException {
         CRC32 crc = new CRC32();
         long remaining = entry.getSize();
-        try (
-            InputStream input = zip.getInputStream(entry);
-            OutputStream output = Files.newOutputStream(target.toPath(), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
-        ) {
+        try (OutputStream output = Files.newOutputStream(target.toPath(), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
             int read;
             while ((read = input.read(buffer)) != -1) {
                 if (abort.getAsBoolean()) return;

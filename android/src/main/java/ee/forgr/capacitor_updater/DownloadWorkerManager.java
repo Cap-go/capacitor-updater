@@ -803,7 +803,9 @@ public class DownloadWorkerManager {
                 if (verifyKeptRequest || waiting) {
                     confirmKeep(manager, id, request.getId(), true, (owner, outcome, terminal) -> {
                         if (!waiting) return;
-                        if (outcome == KeepOutcome.DROPPED) {
+                        // With no confirmed UUID, resolve the queue while this reservation
+                        // still excludes successors. Never fall back to a later queue by name.
+                        if (outcome == KeepOutcome.DROPPED || (outcome == KeepOutcome.UNKNOWN && owner == null)) {
                             ownerReads.execute(() -> observeRetainedWork(manager, uniqueWorkName, reservation));
                             return;
                         }
