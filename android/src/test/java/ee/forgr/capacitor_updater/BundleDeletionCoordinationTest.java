@@ -648,7 +648,7 @@ public class BundleDeletionCoordinationTest {
             doReturn(peer, "manual0002").when(updater).randomString();
             when(harness.manager.getWorkInfosForUniqueWorkLiveData("bundle_" + peer + "_" + VERSION)).thenReturn(mock(LiveData.class));
             when(harness.context.getNoBackupFilesDir()).thenReturn(temporary.newFile());
-            harness.onEnqueue = () -> DataManager.getInstance().persistManifest(harness.context, peer);
+            harness.beforeSelection = () -> DataManager.getInstance().persistManifest(harness.context, peer);
             final IOException failure = assertThrows(IOException.class, () ->
                 updater.downloadManifest("https://example.com/update", VERSION, "", "", new JSONArray())
             );
@@ -681,13 +681,15 @@ public class BundleDeletionCoordinationTest {
             doReturn(harness.context).when(updater).context();
             doReturn(ID, "manual0001").when(updater).randomString();
             when(harness.context.getNoBackupFilesDir()).thenReturn(temporary.newFile());
-            harness.onEnqueue = () -> DataManager.getInstance().persistManifest(harness.context, ID);
+            harness.beforeSelection = () -> DataManager.getInstance().persistManifest(harness.context, ID);
             final IOException failure = assertThrows(IOException.class, () ->
                 updater.downloadManifest("https://example.com/update", VERSION, "", "", new JSONArray())
             );
             assertEquals("Cannot save download manifest", failure.getCause().getMessage());
             assertFalse(store.containsKey(ID + CapgoUpdater.MANIFEST_DEST_SUFFIX));
             assertNull(DataManager.getInstance().getManifest(ID));
+            assertNull(harness.observer.get());
+            assertFalse(updater.hasPendingDownloadFinalizationForBundleId(ID));
             assertEquals(BundleStatus.DOWNLOADING, updater.getBundleInfo(ID).getStatus());
             while (!harness.tasks.isEmpty()) harness.tasks.remove(0).run();
             assertEquals(BundleStatus.ERROR, updater.getBundleInfo(ID).getStatus());
@@ -703,7 +705,7 @@ public class BundleDeletionCoordinationTest {
                 doReturn(harness.context).when(updater).context();
                 // A regular file in place of the storage directory forces persistence to fail before enqueue.
                 when(harness.context.getNoBackupFilesDir()).thenReturn(temporary.newFile());
-                harness.onEnqueue = () -> {
+                harness.beforeSelection = () -> {
                     assertTrue(updater.saveBundleInfo(ID, new BundleInfo(ID, VERSION, status, new Date(), "")));
                     DataManager.getInstance().persistManifest(harness.context, ID);
                 };
@@ -716,9 +718,8 @@ public class BundleDeletionCoordinationTest {
                 assertNull(DataManager.getInstance().getManifest(ID));
                 assertFalse(store.containsKey(ID + CapgoUpdater.MANIFEST_DEST_SUFFIX));
                 assertFalse(updater.hasPendingDownloadFinalizationForBundleId(ID));
-                verify(harness.manager.getWorkInfosForUniqueWorkLiveData("bundle_" + ID + "_" + VERSION)).removeObserver(
-                    harness.observer.get()
-                );
+                assertNull(harness.observer.get());
+                verify(harness.manager.getWorkInfosForUniqueWorkLiveData("bundle_" + ID + "_" + VERSION), never()).observeForever(any());
             }
         }
     }
@@ -1151,10 +1152,12 @@ public class BundleDeletionCoordinationTest {
         final List<Runnable> tasks = new ArrayList<>();
         final AtomicReference<Observer<List<WorkInfo>>> observer = new AtomicReference<>();
         final MockedStatic<WorkManager> managers = mockStatic(WorkManager.class);
+        Runnable beforeSelection;
         Runnable onEnqueue;
         String enqueuedDest;
         final MockedStatic<DownloadWorkerManager> downloads = mockStatic(DownloadWorkerManager.class, (inv) -> {
             if (inv.getMethod().getName().equals("enqueueDownload")) {
+                if (beforeSelection != null) beforeSelection.run();
                 MockDownloadSubmission.observe(inv);
                 enqueuedDest = inv.getArgument(4);
                 if (onEnqueue != null) onEnqueue.run();

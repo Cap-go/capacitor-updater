@@ -365,14 +365,78 @@ public class DownloadWorkerManager {
             customId,
             defaultChannel,
             previewDownload,
+            (failure) -> {
+                Logger log = logger;
+                if (log != null) log.warn("Deferred download admission failed: " + failure);
+                else android.util.Log.w("CapgoUpdater", "Deferred download admission failed", failure);
+            }
+        );
+    }
+
+    /**
+     * Synchronous admission failures still throw. If admission is deferred, the
+     * callback receives the original failure or a CancellationException on the
+     * cancellation executor. Once admitted, observe WorkManager for worker results.
+     */
+    public static void enqueueDownload(
+        Context context,
+        String url,
+        String id,
+        String documentsDir,
+        String dest,
+        String version,
+        String sessionKey,
+        String checksum,
+        String publicKey,
+        boolean isManifest,
+        boolean isEmulator,
+        String appId,
+        String pluginVersion,
+        boolean isProd,
+        String installSource,
+        String statsUrl,
+        String deviceId,
+        String versionBuild,
+        String versionCode,
+        String versionOs,
+        String customId,
+        String defaultChannel,
+        boolean previewDownload,
+        java.util.function.Consumer<Throwable> onAdmissionFailure
+    ) {
+        java.util.Objects.requireNonNull(onAdmissionFailure);
+        enqueueDownload(
+            context,
+            url,
+            id,
+            documentsDir,
+            dest,
+            version,
+            sessionKey,
+            checksum,
+            publicKey,
+            isManifest,
+            isEmulator,
+            appId,
+            pluginVersion,
+            isProd,
+            installSource,
+            statsUrl,
+            deviceId,
+            versionBuild,
+            versionCode,
+            versionOs,
+            customId,
+            defaultChannel,
+            previewDownload,
             isManifest
                 ? context
                       .getSharedPreferences(com.getcapacitor.plugin.WebView.WEBVIEW_PREFS_NAME, Context.MODE_PRIVATE)
                       .getLong(CapgoUpdater.RESET_GENERATION, 0)
                 : 0,
             (work) -> {},
-            () -> {},
-            () -> {}
+            () -> onAdmissionFailure.accept(new java.util.concurrent.CancellationException("Download cancelled before submission")),
+            onAdmissionFailure
         );
     }
 
@@ -403,7 +467,7 @@ public class DownloadWorkerManager {
         long manifestGeneration,
         java.util.function.Consumer<ObservedWork> observe,
         Runnable cancelBeforeSubmission,
-        Runnable enqueueFailed
+        java.util.function.Consumer<Throwable> enqueueFailed
     ) {
         // Freeze the caller's payload before any queue lookup can block.
         DataManager data = DataManager.getInstance();
@@ -496,7 +560,7 @@ public class DownloadWorkerManager {
         // commit so neither can insert a different UUID during the other's lookup.
         PendingEnqueue reservation = new PendingEnqueue(version);
         reservation.selection.whenComplete((selected, failure) -> {
-            if (failure != null) cancelExecutor.execute(enqueueFailed);
+            if (failure != null) cancelExecutor.execute(() -> enqueueFailed.accept(failure));
             else if (selected == null) cancelExecutor.execute(cancelBeforeSubmission);
             else observe.accept(new ObservedWork(selected.name, selected.pinnedId()));
         });
@@ -588,7 +652,7 @@ public class DownloadWorkerManager {
                     return;
                 }
             }
-            boolean lookupFailed = false;
+            boolean checkKeepOutcome = false;
             if (isManifest) {
                 long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WORK_QUERY_TIMEOUT_SECONDS);
                 List<WorkInfo> existing;
@@ -597,18 +661,27 @@ public class DownloadWorkerManager {
                 } catch (InterruptedException interrupted) {
                     throw interrupted;
                 } catch (Exception unavailable) {
-                    // The same-name lookup only avoids redundant snapshots. KEEP remains authoritative.
+                    // KEEP remains authoritative even if we cannot identify a possible duplicate.
                     if (logger != null) logger.warn("Manifest lookup unavailable, submitting with KEEP: " + unavailable);
                     existing = java.util.Collections.emptyList();
-                    lookupFailed = true;
+                    checkKeepOutcome = true;
                 }
                 for (WorkInfo work : existing) {
-                    if (!work.getState().isFinished()) {
+                    if (work.getState().isFinished()) continue;
+                    // A cancelled reservation must not resurrect its captured UUID.
+                    // Otherwise this read is only a hint. The old request may end
+                    // before KEEP runs, in which case this payload must be admitted.
+                    boolean targeted;
+                    synchronized (pendingEnqueues) {
+                        targeted = reservation.cancellationTarget != null && reservation.cancellationTarget.equals(work.getId());
+                    }
+                    if (targeted) {
                         data.discardStagedManifest(id, staged);
                         submitted = true;
                         coalesce(uniqueWorkName, reservation, uniqueWorkName, work.getId());
                         return;
                     }
+                    checkKeepOutcome = true;
                 }
                 String digest = data.prepareManifest(context, id, requestId, manifest, version, staged, inputs);
                 workRequestBuilder.setId(requestId).setInputData(inputs.putString(DataManager.MANIFEST_DIGEST, digest).build());
@@ -628,7 +701,7 @@ public class DownloadWorkerManager {
                 submission = continuation.enqueue();
                 if (isManifest) data.markSubmitted(id, requestId);
             }
-            final boolean verifyKeptRequest = lookupFailed;
+            final boolean verifyKeptRequest = checkKeepOutcome;
             var result = submission.getResult();
             result.addListener(() -> {
                 try {
@@ -683,7 +756,7 @@ public class DownloadWorkerManager {
     }
 
     // A version can be another job's ID. Only the unique name establishes which tag is which.
-    private record ActiveDownload(String id, String name) {}
+    private record ActiveDownload(String id, String reservationName) {}
 
     private static ActiveDownload activeDownload(WorkManager manager, WorkInfo work, String version, long deadline) throws Exception {
         if (work.getState().isFinished() || !work.getTags().contains("capacitor_updater_download")) return null;
@@ -699,7 +772,7 @@ public class DownloadWorkerManager {
             if (matchesActiveWork(manager, work, name, deadline)) return new ActiveDownload(id, name);
             String legacy = legacyDownloadName(id, version);
             if (!name.equals(legacy) && matchesActiveWork(manager, work, legacy, deadline) && ownsLegacyWork(work, id, version)) {
-                return new ActiveDownload(id, legacy);
+                return new ActiveDownload(id, name);
             }
         }
         return null;
@@ -860,7 +933,7 @@ public class DownloadWorkerManager {
                     synchronized (data) {
                         if (cutoff != null) {
                             synchronized (pendingEnqueues) {
-                                PendingEnqueue pending = pendingEnqueues.get(active.name());
+                                PendingEnqueue pending = pendingEnqueues.get(active.reservationName());
                                 if (pending != null && cutoff.contains(pending) && pending.submittedId != null) {
                                     pending.stillPreparing = false;
                                 }
@@ -873,9 +946,9 @@ public class DownloadWorkerManager {
                         cancellation.operation().getResult().get(remaining, TimeUnit.NANOSECONDS);
                     } catch (TimeoutException | InterruptedException e) {
                         // The operation still owns this request even though the caller stopped waiting.
-                        var deferred = takeCancellation(cutoff, active.name(), work.getId());
+                        var deferred = takeCancellation(cutoff, active.reservationName(), work.getId());
                         // A verified legacy owner also blocks fresh reservations under the current name.
-                        String name = uniqueDownloadName(id, version);
+                        String name = active.reservationName();
                         UUID target = work.getId();
                         synchronized (pendingEnqueues) {
                             outstandingCancellations.put(name, target);
@@ -906,7 +979,7 @@ public class DownloadWorkerManager {
                         throw e;
                     }
                     // A later query or cancellation failure cannot undo this UUID's cancellation.
-                    settleVersionSnapshot(takeCancellation(cutoff, active.name(), work.getId()), true);
+                    settleVersionSnapshot(takeCancellation(cutoff, active.reservationName(), work.getId()), true);
                     cancellation.cleanup().run();
                     sweepCancelledSnapshots(manager, context, id, deadline);
                     retire.accept(id);

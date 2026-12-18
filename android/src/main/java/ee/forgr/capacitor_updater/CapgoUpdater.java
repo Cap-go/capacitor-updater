@@ -3225,7 +3225,7 @@ public class CapgoUpdater {
                 owner.manifestGeneration,
                 owner.observe,
                 () -> owner.cancelBeforeSubmission.accept(dest, manifest != null),
-                () -> {
+                (failure) -> {
                     DataManager.getInstance().discardStagedManifest(id, manifest);
                     owner.failDownload.accept(
                         new Data.Builder()
