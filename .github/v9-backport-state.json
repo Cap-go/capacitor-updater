@@ -1,6 +1,6 @@
 {
-  "lastReviewedMainSha": "db8e540077f1794022307c6539dafe517e125654",
-  "updatedAt": "2026-12-17T03:02:52.219Z",
+  "lastReviewedMainSha": "1be74ec79d88dff8b95d71af0c5bf6b3130ff13e",
+  "updatedAt": "2026-12-18T22:37:27.958Z",
   "entries": {
     "180775cdcb73f375e4507e4f1f826c20d2b830fd": {
       "status": "skipped",
@@ -71,6 +71,13 @@
       "reason": "release-or-ci-chore",
       "subject": "chore(release): 9.0.6",
       "updatedAt": "2026-12-17T03:02:52.219Z"
+    },
+    "1be74ec79d88dff8b95d71af0c5bf6b3130ff13e": {
+      "status": "backported",
+      "method": "git",
+      "reason": "already-in-v8",
+      "subject": "feat: exclude optional internal native features by default via cap sync hook (#1053)",
+      "updatedAt": "2026-12-18T22:37:27.958Z"
     }
   }
 }
