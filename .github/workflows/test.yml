@@ -24,6 +24,7 @@ jobs:
   check_wiring:
     permissions:
       contents: read
+      pull-requests: read
     timeout-minutes: 10
     name: check:wiring / ${{ matrix.os }}
     strategy:
@@ -43,6 +44,12 @@ jobs:
             echo "::error::Resolve the backport and remove BACKPORT_CONFLICT.md before merging."
             exit 1
           fi
+      - name: Check v8 backport version against live releases and open backports
+        if: runner.os == 'Linux' && github.event_name == 'pull_request' && github.base_ref == 'v8' && startsWith(github.head_ref, 'backport/v9-to-v8-')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: bash scripts/check-v8-backport-version.sh
       - name: Setup Bun
         if: runner.os != 'Windows'
         uses: ./.github/actions/setup-bun

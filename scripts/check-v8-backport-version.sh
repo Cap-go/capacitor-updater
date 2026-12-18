@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo="repos/${GITHUB_REPOSITORY:?}"
+package_version() {
+  gh api "$repo/contents/package.json?ref=$1" -H 'Accept: application/vnd.github.raw+json' | jq -er '.version'
+}
+
+candidate=$(jq -er '.version' package.json)
+base=$(package_version v8)
+tags=$(gh api "$repo/git/matching-refs/tags/8." --jq '.[].ref | sub("^refs/tags/"; "")')
+floor=$(printf '%s\n' "$base" "$tags" | grep -E '^8\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+if [[ ! "$candidate" =~ ^8\.[0-9]+\.[0-9]+$ || "$(printf '%s\n' "$candidate" "$floor" | sort -V | head -1)" == "$candidate" ]]; then
+  echo "::error::Choose a v8 version above $floor. This backport has $candidate."
+  exit 1
+fi
+
+peers=$(gh api --paginate "$repo/pulls?state=open&base=v8&per_page=100" |
+  jq -r --argjson current "${PR_NUMBER:?}" '.[] | select(.number != $current and .head.repo.id == .base.repo.id and (.head.ref | startswith("backport/v9-to-v8-"))) | [.number, .head.sha] | @tsv')
+while read -r number sha; do
+  [[ -n "$sha" ]] || continue
+  version=$(package_version "$sha")
+  if [[ "$candidate" == "$version" ]]; then
+    echo "::error::Version $candidate is also used by https://github.com/$GITHUB_REPOSITORY/pull/$number. Update the package and native versions."
+    exit 1
+  fi
+done <<< "$peers"
