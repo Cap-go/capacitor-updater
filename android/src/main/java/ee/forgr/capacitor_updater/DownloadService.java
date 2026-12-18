@@ -1294,9 +1294,7 @@ public class DownloadService extends Worker {
                             // The observer retains the payload until cancellation settles, even after reset.
                             if (
                                 getInputData().getLong(CapgoUpdater.RESET_GENERATION, 0) !=
-                                getApplicationContext()
-                                    .getSharedPreferences(com.getcapacitor.plugin.WebView.WEBVIEW_PREFS_NAME, Context.MODE_PRIVATE)
-                                    .getLong(CapgoUpdater.RESET_GENERATION, 0)
+                                CapgoUpdater.manifestGeneration(getApplicationContext())
                             ) {
                                 throw new PreRequestRefusalException("Manifest superseded by reset");
                             }

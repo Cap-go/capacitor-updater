@@ -2883,11 +2883,27 @@ public class CapgoUpdater {
             // Shutdown of a live-only request waits for terminal delivery.
             // If WorkManager prunes the row first, use the same destination
             // and successor guards as an explicit cancellation.
-            java.util.function.BiConsumer<java.util.UUID, Boolean> retireMissingOrCancelled = (requestId, discard) ->
+            java.util.function.BiConsumer<java.util.UUID, Boolean> retireMissingOrCancelled = (requestId, missing) ->
                 io.execute(() -> {
                     try {
                         try {
                             DataManager data = DataManager.getInstance();
+                            // A stale queue emission can settle a caller, but it cannot
+                            // revoke a worker's payload. Only retire a missing or finished UUID.
+                            boolean discard = false;
+                            if (missing) {
+                                try {
+                                    WorkInfo exact = manager.getWorkInfoById(requestId).get(1, TimeUnit.SECONDS);
+                                    if (exact != null && !exact.getState().isFinished()) return;
+                                    discard = exact == null && observed.provisional;
+                                } catch (InterruptedException interrupted) {
+                                    Thread.currentThread().interrupt();
+                                    return;
+                                } catch (ExecutionException | TimeoutException | RuntimeException unavailable) {
+                                    logger.warn("Keeping manifest because work ownership could not be verified");
+                                    return;
+                                }
+                            }
                             if (discard) data.discardKeepCandidate(id, requestId);
                             else data.retireObservedManifest(id, observedVersion, requestId);
                         } finally {
@@ -2920,7 +2936,7 @@ public class CapgoUpdater {
                         cancelled.run();
                     }
                 } finally {
-                    retireMissingOrCancelled.accept(observed.pinnedId(), observed.provisional);
+                    retireMissingOrCancelled.accept(observed.pinnedId(), true);
                 }
             };
             // Allow a transient empty emission to be superseded. Repeated empty
@@ -3354,6 +3370,20 @@ public class CapgoUpdater {
     static final String RESET_GENERATION = "capgo_manifest_reset_generation";
     static final String RESET_STAGING_PROCESS = "capgo_reset_staging_process";
     static final String PROCESS_ID = java.util.UUID.randomUUID().toString();
+
+    // Public submissions and live workers must not see a failed staging
+    // commit between its in-memory update and rollback.
+    static long manifestGeneration(Context context) {
+        deleteLock.lock();
+        try {
+            return context
+                .getSharedPreferences(com.getcapacitor.plugin.WebView.WEBVIEW_PREFS_NAME, Context.MODE_PRIVATE)
+                .getLong(RESET_GENERATION, 0);
+        } finally {
+            deleteLock.unlock();
+        }
+    }
+
     String recoveryProcess;
     long recoveryGeneration;
     java.util.UUID recoveryRequestId;
@@ -4037,14 +4067,17 @@ public class CapgoUpdater {
                 deleteLock.lock();
                 try {
                     String previousPath = prefs.getString(CAP_SERVER_PATH, "public");
+                    long previousGeneration = prefs.getLong(RESET_GENERATION, 0);
+                    String previousStaging = prefs.getString(RESET_STAGING_PROCESS, null);
                     prefsEditor.putString(RESET_STAGING_PROCESS, PROCESS_ID);
                     if (!commitResetMarker(prefsEditor) && mode == BundleSwitch.RESET_BEFORE_RELOAD) {
-                        // commit may change memory even when the disk write fails. Keep the
-                        // generation monotonic, but do not reload or leave the new path staged.
+                        // A failed commit can still change memory. No generation reader
+                        // can observe this aborted stage while we hold deleteLock.
                         SharedPreferences.Editor rollback = prefs.edit();
                         rollback.putString(CAP_SERVER_PATH, previousPath);
-                        rollback.remove(RESET_STAGING_PROCESS);
-                        if (!commitResetMarker(rollback)) logger.warn("Could not persist reset staging rollback");
+                        rollback.putString(RESET_STAGING_PROCESS, previousStaging);
+                        rollback.putLong(RESET_GENERATION, previousGeneration);
+                        if (!rollback.commit()) logger.warn("Could not persist reset staging rollback");
                         return false;
                     }
                 } finally {

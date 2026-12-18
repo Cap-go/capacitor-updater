@@ -485,11 +485,7 @@ public class DownloadWorkerManager {
             customId,
             defaultChannel,
             previewDownload,
-            isManifest
-                ? context
-                      .getSharedPreferences(com.getcapacitor.plugin.WebView.WEBVIEW_PREFS_NAME, Context.MODE_PRIVATE)
-                      .getLong(CapgoUpdater.RESET_GENERATION, 0)
-                : 0,
+            isManifest ? CapgoUpdater.manifestGeneration(context) : 0,
             null,
             () -> onAdmissionFailure.accept(new CancelledBeforeObservation()),
             onAdmissionFailure

@@ -3080,8 +3080,40 @@ public class AndroidCoreHardeningTest {
         assertMissingObserver(provisional, successor, empty, false);
     }
 
-    @SuppressWarnings("unchecked")
     private void assertMissingObserver(boolean provisional, boolean successor, boolean empty, boolean liveOnly) throws Exception {
+        assertMissingObserver(provisional, successor, empty, liveOnly, MissingRead.ABSENT);
+    }
+
+    private enum MissingRead {
+        ABSENT,
+        FINISHED,
+        RUNNING,
+        TIMEOUT
+    }
+
+    @Test
+    public void emptyQueueDoesNotDiscardRunningProvisionalManifest() throws Exception {
+        assertMissingObserver(true, false, true, false, MissingRead.RUNNING);
+    }
+
+    @Test
+    public void differentQueueRowDoesNotDiscardUnverifiedManifest() throws Exception {
+        assertMissingObserver(true, false, false, false, MissingRead.TIMEOUT);
+    }
+
+    @Test
+    public void emptyQueueRetiresConfirmedFinishedManifest() throws Exception {
+        assertMissingObserver(true, false, true, false, MissingRead.FINISHED);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void assertMissingObserver(
+        boolean provisional,
+        boolean successor,
+        boolean empty,
+        boolean liveOnly,
+        MissingRead read
+    ) throws Exception {
         Context app = RuntimeEnvironment.getApplication();
         Context context = liveOnly
             ? new android.content.ContextWrapper(app) {
@@ -3105,8 +3137,8 @@ public class AndroidCoreHardeningTest {
         when(manager.beginUniqueWork(anyString(), any(), requests.capture())).thenReturn(continuation);
         stubKeptOwner(manager, continuation);
         ListenableFuture<List<WorkInfo>> queue = mock(ListenableFuture.class);
+        ListenableFuture<WorkInfo> unavailable = mock(ListenableFuture.class);
         if (provisional) {
-            ListenableFuture<WorkInfo> unavailable = mock(ListenableFuture.class);
             when(manager.getWorkInfoById(any(UUID.class))).thenReturn(unavailable);
             when(unavailable.get()).thenThrow(new java.util.concurrent.ExecutionException(new IOException("unavailable")));
             org.mockito.Mockito.doAnswer((inv) -> {
@@ -3140,6 +3172,17 @@ public class AndroidCoreHardeningTest {
             ((Map<String, AtomicReference<CapgoUpdater.DownloadTerminalDecision>>) decisions.get(updater)).put(id, decision);
             startManualManifest(updater, id, "1.2.3", waiter);
             UUID original = requests.getValue().getId();
+            String digest = requests.getValue().getWorkSpec().input.getString(DataManager.MANIFEST_DIGEST);
+            // Admission reads get() asynchronously. Only the later cleanup
+            // check uses a bounded get on the exact UUID.
+            if (read == MissingRead.TIMEOUT) {
+                when(unavailable.get(any(Long.class), any(TimeUnit.class))).thenThrow(new TimeoutException());
+            } else if (read != MissingRead.ABSENT) {
+                WorkInfo exactRow = mock(WorkInfo.class);
+                when(exactRow.getId()).thenReturn(original);
+                when(exactRow.getState()).thenReturn(read == MissingRead.RUNNING ? WorkInfo.State.RUNNING : WorkInfo.State.SUCCEEDED);
+                when(unavailable.get(any(Long.class), any(TimeUnit.class))).thenReturn(exactRow);
+            }
             assertEquals(!liveOnly, DataManager.hasSnapshot(context, id));
             assertTrue(updater.isVersionDownloadObservedInThisProcess("1.2.3"));
             var nextWaiter = new CompletableFuture<BundleInfo>();
@@ -3227,8 +3270,14 @@ public class AndroidCoreHardeningTest {
             if (provisional) verify(queue, times(empty ? 2 : 3)).get(any(Long.class), any(TimeUnit.class));
             assertEquals(successor, updater.hasPendingDownloadFinalizationForBundleId(id));
             assertEquals(successor, next.isVersionDownloadObservedInThisProcess("1.2.3"));
-            assertFalse(DataManager.getInstance().hasManifestRequest(id, original));
-            assertEquals(successor, DataManager.hasSnapshot(app, id));
+            if (provisional) verify(unavailable).get(1L, TimeUnit.SECONDS);
+            boolean keep = read == MissingRead.RUNNING || read == MissingRead.TIMEOUT;
+            assertEquals(keep, DataManager.getInstance().hasManifestRequest(id, original));
+            assertEquals(successor || keep, DataManager.hasSnapshot(app, id));
+            if (keep) {
+                assertNotNull(DataManager.getInstance().queuedManifest(id, digest, original));
+                assertNotNull(DataManager.getInstance().loadManifest(app, id, digest));
+            }
             if (successor) {
                 assertFalse(nextWaiter.isDone());
                 assertTrue(DataManager.getInstance().hasManifestRequest(id, replacement.getId()));
@@ -5381,6 +5430,61 @@ public class AndroidCoreHardeningTest {
             owner.prefs = stored;
             assertTrue(owner.finalizeResetTransition("builtin", true));
             assertEquals(1L, stored.getLong(CapgoUpdater.RESET_GENERATION, 0));
+        } finally {
+            owner.shutdown(false);
+            stored.edit().clear().commit();
+        }
+    }
+
+    @Test
+    public void failedStagingKeepsPreviouslyAdmittedManifestEligible() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        var owner = new CapgoUpdater(new Logger("test"));
+        owner.appContext = context;
+        owner.documentsDir = temporary.newFolder();
+        owner.CAP_SERVER_PATH = "serverBasePath";
+        owner.builtinMinimum = false;
+        SharedPreferences stored = context.getSharedPreferences("failed-stage", Context.MODE_PRIVATE);
+        stored.edit().clear().putLong(CapgoUpdater.RESET_GENERATION, 7L).putString(owner.CAP_SERVER_PATH, "previous").commit();
+        owner.prefs = stored;
+        String id = "oldwork001",
+            dest = "capgo_manifest_" + id;
+        try {
+            owner.recoveryGeneration = stored.getLong(CapgoUpdater.RESET_GENERATION, 0);
+            assertTrue(owner.saveBundleInfo(id, new BundleInfo(id, "5.0.0", BundleStatus.DOWNLOADING, new Date(), "")));
+            owner.saveManifestStagingDest(id, dest);
+            SharedPreferences.Editor backing = stored.edit();
+            var failing = mock(SharedPreferences.Editor.class, org.mockito.AdditionalAnswers.delegatesTo(backing));
+            org.mockito.Mockito.doAnswer((inv) -> {
+                backing.apply();
+                return false;
+            })
+                .when(failing)
+                .commit();
+            owner.prefs = mock(SharedPreferences.class, org.mockito.AdditionalAnswers.delegatesTo(stored));
+            org.mockito.Mockito.doReturn(failing, stored.edit()).when(owner.prefs).edit();
+            assertFalse(owner.prepareResetStateForTransition());
+            assertEquals("previous", stored.getString(owner.CAP_SERVER_PATH, null));
+            assertFalse(stored.contains(CapgoUpdater.RESET_STAGING_PROCESS));
+            assertEquals(7L, stored.getLong(CapgoUpdater.RESET_GENERATION, 0));
+            owner.prefs = stored;
+            var transfer = new IllegalStateException("transfer reached");
+            assertSame(
+                transfer,
+                assertThrows(IllegalStateException.class, () ->
+                    owner.recoverManifestDownload(
+                        id,
+                        dest,
+                        "5.0.0",
+                        "",
+                        "receipt",
+                        () -> {
+                            throw transfer;
+                        },
+                        () -> false
+                    )
+                )
+            );
         } finally {
             owner.shutdown(false);
             stored.edit().clear().commit();
