@@ -4440,9 +4440,12 @@ export function publishPreparedBackport(options = {}) {
           throw new Error('Resolution drafts must be new branches with no supplied patch');
         }
         runGit(['merge-base', '--is-ancestor', pr.sha, `origin/${v9Cfg.sourceBranch || 'main'}`], { cwd: repoRoot });
-        const priorStatus = options.lookupPrState
-          ? options.lookupPrState(expectedBranch).status
-          : skipPush ? 'none' : lookupBackportPrState(repoSlug, targetBranch, expectedBranch, ghEnv, secretsToRedact).status;
+        let priorStatus = 'none';
+        if (options.lookupPrState) {
+          priorStatus = options.lookupPrState(expectedBranch).status;
+        } else if (!skipPush) {
+          priorStatus = lookupBackportPrState(repoSlug, targetBranch, expectedBranch, ghEnv, secretsToRedact).status;
+        }
         if (priorStatus !== 'none' && !(explicitDispatch && priorStatus === 'closed-unmerged')) {
           return { status: 'pr-exists', createdPrs: [] };
         }
