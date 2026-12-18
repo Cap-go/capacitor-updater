@@ -760,7 +760,7 @@ public class DownloadWorkerManager {
                 }
                 reservation.selection.complete(new ObservedWork(uniqueWorkName, null));
                 settleEnqueue(uniqueWorkName, reservation, true);
-                if (verifyKeptRequest) retireDiscardedRequest(manager, id, version, requestId, true);
+                if (verifyKeptRequest) retireDiscardedRequest(manager, id, requestId, true);
             }, Runnable::run);
             submitted = true;
         } catch (InterruptedException interrupted) {
@@ -780,13 +780,13 @@ public class DownloadWorkerManager {
 
     // KEEP also reports success when another request won. Only a confirmed missing UUID
     // permits cleanup. Never wait on WorkManager's own completion thread for another query.
-    private static void retireDiscardedRequest(WorkManager manager, String id, String version, UUID requestId, boolean retry) {
+    private static void retireDiscardedRequest(WorkManager manager, String id, UUID requestId, boolean retry) {
         // Re-query the exact UUID once off the completion thread. An unknown
         // result is never evidence that KEEP discarded this payload.
         java.util.function.Consumer<Exception> unavailable = (failure) -> {
             if (retry) {
                 cancelExecutor.schedule(
-                    () -> retireDiscardedRequest(manager, id, version, requestId, false),
+                    () -> retireDiscardedRequest(manager, id, requestId, false),
                     KEEP_CONFIRMATION_RETRY_MS,
                     TimeUnit.MILLISECONDS
                 );
@@ -796,7 +796,7 @@ public class DownloadWorkerManager {
             var lookup = manager.getWorkInfoById(requestId);
             lookup.addListener(() -> {
                 try {
-                    if (lookup.get() == null) DataManager.getInstance().retireObservedManifest(id, version, requestId);
+                    if (lookup.get() == null) DataManager.getInstance().discardKeepCandidate(id, requestId);
                     else DataManager.getInstance().confirmAdmission(id, requestId);
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();

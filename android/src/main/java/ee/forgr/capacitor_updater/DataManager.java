@@ -206,9 +206,16 @@ public class DataManager {
 
     synchronized void confirmAdmission(String id, UUID requestId) {
         Stage current = manifestsById.get(id);
-        if (current != null && requestId.equals(current.replacement())) {
+        if (current != null && requestId.equals(current.replacement()) && hasManifestRequest(id, requestId)) {
             manifestsById.put(id, new Stage(current.value(), requestId));
         }
+    }
+
+    // A missing KEEP candidate never ran. Its legacy predecessor still needs the array.
+    synchronized void discardKeepCandidate(String id, UUID requestId) {
+        rollbackEnqueue(id, requestId);
+        Stage current = manifestsById.get(id);
+        if (current != null && requestId.equals(current.owner())) manifestsById.remove(id);
     }
 
     synchronized JSONArray queuedManifest(String id, String digest, UUID requestId) throws IOException {
@@ -360,6 +367,7 @@ public class DataManager {
                     staged != null &&
                     staged.owner() != null &&
                     (staged.owner().equals(exactRequest) ||
+                        (exactRequest != null && exactRequest.equals(staged.replacement())) ||
                         cancelled.contains(staged.owner()) ||
                         (exactRequest == null &&
                             staged.legacyVersion() != null &&

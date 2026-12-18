@@ -2831,6 +2831,30 @@ public class AndroidCoreHardeningTest {
     }
 
     @Test
+    public void terminalReplacementRetiresLegacyStageWithoutKeepConfirmation() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        DataManager data = DataManager.getInstance();
+        String id = "fastreplacement";
+        UUID old = UUID.randomUUID();
+        UUID replacement = UUID.randomUUID();
+        JSONArray manifest = new JSONArray().put("index.html");
+        data.setManifest(id, manifest);
+        try {
+            String digest = data.persistManifest(context, id, replacement, data.captureManifest(id), "1.0");
+            data.bindLegacyReader(id, "1.0", manifest, old, replacement);
+            data.markSubmitted(id, replacement);
+            assertSame(manifest, data.queuedManifest(id, null, old));
+            data.retireObservedManifest(id, "1.0", replacement);
+            assertNull(data.getManifest(id));
+            assertNull(data.loadManifest(context, id, digest));
+            data.confirmAdmission(id, replacement);
+            assertNull(data.getManifest(id));
+        } finally {
+            data.clearManifest(context, id);
+        }
+    }
+
+    @Test
     public void legacyManifestRemainsReadableAfterKeepDiscardsReplacement() throws Exception {
         assertLegacyManifestHandoff("keptold", false);
     }
