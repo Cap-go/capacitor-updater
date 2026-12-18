@@ -298,7 +298,7 @@ extension CapacitorUpdaterPlugin {
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(self.appReadyTimeout), execute: workItem)
     }
 
-    private func preparePreviewFallbackIfNeeded() -> Bool {
+    func preparePreviewFallbackIfNeeded() -> Bool {
         guard beginPreviewChannelTransition() else { return false }
         guard savePreviewFallbackIfNeeded() else {
             finishPreviewChannelTransition()
@@ -318,6 +318,12 @@ extension CapacitorUpdaterPlugin {
             return false
         }
 
+        let previousDefaultChannel = self.persistedDefaultChannel()
+        guard self.persistDefaultChannelPreviewSnapshot(channel: previousDefaultChannel) else {
+            _ = self.implementation.setPreviewFallbackBundle(fallback: nil)
+            logger.error("Could not durably save the default channel preview snapshot")
+            return false
+        }
         if let previousNext = self.implementation.getNextBundle(),
            !previousNext.isDeleted(),
            !previousNext.isErrorStatus() {
@@ -326,11 +332,6 @@ extension CapacitorUpdaterPlugin {
             UserDefaults.standard.removeObject(forKey: self.previewPreviousNextBundleDefaultsKey)
         }
 
-        let previousDefaultChannel = self.persistedDefaultChannel()
-        guard self.persistDefaultChannelPreviewSnapshot(channel: previousDefaultChannel) else {
-            logger.error("Could not durably save the default channel preview snapshot")
-            return false
-        }
         UserDefaults.standard.set(self.implementation.appId, forKey: self.previewPreviousAppIdDefaultsKey)
         if let previousDefaultChannel = previousDefaultChannel {
             UserDefaults.standard.set(previousDefaultChannel, forKey: self.previewPreviousDefaultChannelDefaultsKey)
@@ -343,6 +344,20 @@ extension CapacitorUpdaterPlugin {
         UserDefaults.standard.set(self.shakeChannelSelectorEnabled, forKey: self.previewPreviousShakeChannelSelectorDefaultsKey)
         logger.info("Preview session started with fallback bundle: \(current.toString())")
         return true
+    }
+
+    func cancelPreviewEntry() {
+        defer { finishPreviewChannelTransition() }
+        // Switching between saved previews reuses the active session's live fallback.
+        guard !previewSessionEnabled else { return }
+        if let file = defaultChannelPreviewSnapshotFile() {
+            do {
+                try invalidateDefaultChannelPreviewSnapshot(file: file)
+            } catch {
+                logger.warn("Could not retire cancelled preview snapshot: \(error.localizedDescription)")
+            }
+        }
+        clearPreviewSessionPreferences()
     }
 
     private func activatePreviewSessionState() {
@@ -454,7 +469,7 @@ extension CapacitorUpdaterPlugin {
             }
 
             guard self.implementation.set(id: id) else {
-                self.finishPreviewChannelTransition()
+                self.cancelPreviewEntry()
                 self.hidePreviewTransitionLoader(reason: "set-preview-failed")
                 call.reject("Preview \(id) cannot be applied")
                 return
@@ -492,7 +507,7 @@ extension CapacitorUpdaterPlugin {
         }
 
         guard self.implementation.set(id: id) else {
-            self.finishPreviewChannelTransition()
+            self.cancelPreviewEntry()
             self.hidePreviewTransitionLoader(reason: "set-preview-menu-failed")
             return false
         }

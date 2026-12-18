@@ -79,6 +79,19 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
         currentBundleValue = bundle
     }
 
+    #if CAPGO_UPDATER_PREVIEW
+    var previewFallbackId: String?
+
+    override func setPreviewFallbackBundle(fallback: String?) -> Bool {
+        previewFallbackId = fallback
+        return true
+    }
+
+    override func getPreviewFallbackBundle() -> BundleInfo? {
+        previewFallbackId.map { getBundleInfo(id: $0) }
+    }
+    #endif
+
     var storedBundles: [String: BundleInfo] = [:]
 
     override func getBundleInfo(id: String?) -> BundleInfo {
@@ -384,6 +397,32 @@ final class UpdateLifecycleTests: XCTestCase {
         XCTAssertEqual(defaults.string(forKey: plugin.defaultChannelDefaultsKey), "live")
         XCTAssertEqual(plugin.defaultChannelState(file: state).channel, "live")
         XCTAssertEqual(plugin.defaultChannelPreviewSnapshot(file: snapshot), .snapshot("live"))
+    }
+
+    func testCancelledFirstPreviewDoesNotRecoverAnObsoleteQueue() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        plugin.stateURL = root.appendingPathComponent("state")
+        updater.nextBundleValue = pendingBundle()
+        XCTAssertFalse(plugin.preparePreviewFallbackIfNeeded())
+        XCTAssertNil(updater.previewFallbackId)
+        plugin.snapshotURL = root.appendingPathComponent("snapshot")
+        XCTAssertTrue(plugin.preparePreviewFallbackIfNeeded())
+        XCTAssertNotNil(updater.previewFallbackId)
+        plugin.cancelPreviewEntry()
+        XCTAssertNil(updater.previewFallbackId)
+        XCTAssertNil(UserDefaults.standard.object(forKey: plugin.previewPreviousNextBundleDefaultsKey))
+        let newer = BundleInfo(id: "newer", version: "3.0.0", status: .PENDING, downloaded: Date(), checksum: "")
+        updater.nextBundleValue = newer
+        plugin.clearPreviewSessionForNativeBuildChange(resetOnUpdate: false)
+        XCTAssertEqual(updater.nextBundleValue?.getId(), newer.getId())
+
+        plugin.previewSessionEnabled = true
+        updater.previewFallbackId = "live"
+        XCTAssertTrue(plugin.preparePreviewFallbackIfNeeded())
+        plugin.cancelPreviewEntry()
+        XCTAssertEqual(updater.previewFallbackId, "live")
     }
 
     func testReenabledPreviewCatalogAlonePreservesLiveQueue() {
