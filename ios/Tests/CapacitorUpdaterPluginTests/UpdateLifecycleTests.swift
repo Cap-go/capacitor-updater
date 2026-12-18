@@ -280,6 +280,8 @@ final class UpdateLifecycleTests: XCTestCase {
     }
 
     func testManifestDownloadOnlyReportsSuccessWithRootIndex() throws {
+        let malformedURL = try XCTUnwrap(updateUrl.scheme) + "://["
+        XCTAssertNil(URL(string: malformedURL))
         for file in ["style.css", "index.html"] {
             let id = UUID().uuidString
             let directory = try updater.getBundleDirectory(id: id)
@@ -291,7 +293,7 @@ final class UpdateLifecycleTests: XCTestCase {
             let call = try XCTUnwrap(CAPPluginCall(
                 callbackId: id,
                 options: [
-                    "url": "http://[",
+                    "url": malformedURL,
                     "version": "2.0.0",
                     "manifest": [["file_name": file, "file_hash": "hash", "download_url": updateUrl.absoluteString]]
                 ],
@@ -388,6 +390,11 @@ final class UpdateLifecycleTests: XCTestCase {
         XCTAssertNil(updater.nextBundleValue)
         XCTAssertNil(defaults.object(forKey: plugin.previewPreviousNextBundleDefaultsKey))
         XCTAssertEqual(defaults.dictionary(forKey: "CapacitorUpdater.previewSessions") as? [String: [String: String]], catalog)
+
+        let live = pendingBundle()
+        updater.nextBundleValue = live
+        plugin.cleanupLegacySessionIfNeeded(nativeBuildVersionChanged: true, defaults: defaults)
+        XCTAssertEqual(updater.nextBundleValue?.getId(), live.getId())
     }
 
     func testStrippedChannelWriteFailureKeepsLiveChannelUntilRetry() throws {

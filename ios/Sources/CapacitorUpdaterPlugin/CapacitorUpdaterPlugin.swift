@@ -5588,10 +5588,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     func cleanupLegacySessionIfNeeded(nativeBuildVersionChanged: Bool, defaults: UserDefaults = .standard) {
         let sessionActiveKey = "CapacitorUpdater.previewSession"
         let active = defaults.bool(forKey: sessionActiveKey)
-        let catalogKey = "CapacitorUpdater.previewSessions"
         let fallbackKey = "previewFallbackVersion"
-        if nativeBuildVersionChanged && (active || defaults.string(forKey: fallbackKey) != nil ||
-            defaults.dictionary(forKey: catalogKey)?.isEmpty == false) {
+        // A retained catalog alone does not mean the live queue belongs to a preview.
+        if nativeBuildVersionChanged && (active || defaults.string(forKey: fallbackKey) != nil) {
             _ = self.implementation.setNextBundle(next: Optional<String>.none)
             if !active {
                 defaults.removeObject(forKey: fallbackKey)
