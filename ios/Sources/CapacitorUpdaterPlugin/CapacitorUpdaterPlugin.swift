@@ -289,6 +289,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private var downloadActiveVersionName: String?
     private var downloadStartTime: Date?
     private let downloadTimeout: TimeInterval = 600 // 10 minute timeout
+    private var backgroundCheckGeneration: UInt64 = 0
 
     // Lock to ensure cleanup completes before downloads start
     private let cleanupLock = NSLock()
@@ -499,7 +500,6 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 logger.info("Loaded persisted channelUrl")
             }
         }
-        self.implementation.flushPendingVersionBelowNativeStat()
         if implementation.httpsOnly {
             for (label, value) in [("updateUrl", updateUrl), ("statsUrl", implementation.statsUrl), ("channelUrl", implementation.channelUrl)]
             where !value.isEmpty && !Self.isHttpsUrl(value) {
@@ -1140,6 +1140,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             self.clearPreviewSessionForNativeBuildChange()
         }
         self.leavePreviewSessionForLaunchURLIfNeeded()
+        #else
+        if nativeBuildVersionChanged {
+            self.invalidateLegacyPreviewCatalogForNativeBuildChange()
+        }
         #endif
 
         if !resetWhenUpdate {
@@ -4485,7 +4489,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         failureAction: String = "download_fail",
         failureEvent: String = "downloadFailed",
         sendStats: Bool = true,
-        notifyNoNeedUpdate: Bool = true
+        notifyNoNeedUpdate: Bool = true,
+        admittedBackgroundCheckGeneration: UInt64? = nil
     ) {
         // Clear download in progress flag - this is called at the end of every download attempt
         // whether it succeeds, fails, or is skipped (e.g., already up to date)
@@ -4507,7 +4512,14 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 clearRetainedEvents: ["noNeedUpdate"]
             )
         }
-        if notifyNoNeedUpdate && !error {
+        var shouldNotifyNoNeedUpdate = notifyNoNeedUpdate && !error
+        if shouldNotifyNoNeedUpdate, let admitted = admittedBackgroundCheckGeneration {
+            downloadLock.lock()
+            let stillCurrent = admitted == backgroundCheckGeneration
+            downloadLock.unlock()
+            shouldNotifyNoNeedUpdate = stillCurrent
+        }
+        if shouldNotifyNoNeedUpdate {
             // Retained like updateAvailable/appReady: the check can finish before the JS listener attaches.
             self.notifyListenersOnMain(
                 "noNeedUpdate",
@@ -4629,6 +4641,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             }
             supersededTimedOutCheck = true
         }
+        backgroundCheckGeneration &+= 1
+        let admittedBackgroundCheckGeneration = backgroundCheckGeneration
         downloadInProgress = true
         downloadStartTime = Date()
         downloadLock.unlock()
@@ -4702,14 +4716,28 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 let directUpdateAllowed = plannedDirectUpdate && self.isDirectUpdateAllowedAfterDownload(timeoutGeneration: timeoutGeneration)
                 if directUpdateAllowed {
                     self.logger.info("Direct update to builtin version")
-                    _ = self._reset(toLastSuccessful: false, usePendingBundle: false)
-                    self.endBackGroundTaskWithNotif(
-                        msg: "Updated to builtin version",
-                        latestVersionName: res.version,
-                        current: self.implementation.getCurrentBundle(),
-                        error: false,
-                        plannedDirectUpdate: plannedDirectUpdate
-                    )
+                    let resetSucceeded = self._reset(toLastSuccessful: false, usePendingBundle: false)
+                    if resetSucceeded {
+                        self.endBackGroundTaskWithNotif(
+                            msg: "Updated to builtin version",
+                            latestVersionName: res.version,
+                            current: self.implementation.getCurrentBundle(),
+                            error: false,
+                            plannedDirectUpdate: plannedDirectUpdate,
+                            notifyNoNeedUpdate: self.implementation.getCurrentBundle().isBuiltin(),
+                            admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
+                        )
+                    } else {
+                        self.endBackGroundTaskWithNotif(
+                            msg: "Failed to reset to builtin version",
+                            latestVersionName: res.version,
+                            current: self.implementation.getCurrentBundle(),
+                            error: true,
+                            plannedDirectUpdate: plannedDirectUpdate,
+                            notifyNoNeedUpdate: false,
+                            admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
+                        )
+                    }
                 } else if self.shouldAutoSetNextBundle() {
                     if plannedDirectUpdate && !directUpdateAllowed {
                         self.logger.info("Direct update skipped because splashscreen timeout occurred. Update will apply later.")
@@ -4722,7 +4750,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         current: current,
                         error: false,
                         plannedDirectUpdate: plannedDirectUpdate,
-                        notifyNoNeedUpdate: current.isBuiltin()
+                        notifyNoNeedUpdate: current.isBuiltin(),
+                        admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                     )
                 } else {
                     self.logger.info("autoUpdate is set to onlyDownload, builtin version will not be set as next bundle")
@@ -4742,7 +4771,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         current: current,
                         error: false,
                         plannedDirectUpdate: plannedDirectUpdate,
-                        notifyNoNeedUpdate: !builtinUpdateAvailable
+                        notifyNoNeedUpdate: !builtinUpdateAvailable,
+                        admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                     )
                 }
                 return
@@ -4756,7 +4786,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     msg: "Error no url or wrong format",
                     latestVersionName: latestVersionName,
                     current: current,
-                    plannedDirectUpdate: plannedDirectUpdate
+                    plannedDirectUpdate: plannedDirectUpdate,
+                    admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                 )
                 return
             }
@@ -4770,7 +4801,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                             msg: "Session key required when public key is present",
                             latestVersionName: latestVersionName,
                             current: current,
-                            plannedDirectUpdate: plannedDirectUpdate
+                            plannedDirectUpdate: plannedDirectUpdate,
+                            admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                         )
                         return
                     }
@@ -4782,7 +4814,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                             msg: error.localizedDescription,
                             latestVersionName: latestVersionName,
                             current: current,
-                            plannedDirectUpdate: plannedDirectUpdate
+                            plannedDirectUpdate: plannedDirectUpdate,
+                            admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                         )
                         return
                     }
@@ -4825,7 +4858,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                             error: false,
                             plannedDirectUpdate: plannedDirectUpdate,
                             sendStats: false,
-                            notifyNoNeedUpdate: false
+                            notifyNoNeedUpdate: false,
+                            admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                         )
                         return
                     }
@@ -4915,7 +4949,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                             error: false,
                             plannedDirectUpdate: plannedDirectUpdate,
                             sendStats: false,
-                            notifyNoNeedUpdate: false
+                            notifyNoNeedUpdate: false,
+                            admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                         )
                         return
                     }
@@ -4930,7 +4965,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                 latestVersionName: latestVersionName,
                                 current: current,
                                 plannedDirectUpdate: plannedDirectUpdate,
-                                sendStats: false
+                                sendStats: false,
+                                admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                             )
                             return
                         }
@@ -4942,7 +4978,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                 msg: "Checksum required",
                                 latestVersionName: latestVersionName,
                                 current: current,
-                                plannedDirectUpdate: plannedDirectUpdate
+                                plannedDirectUpdate: plannedDirectUpdate,
+                                admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                             )
                             return
                         }
@@ -5090,7 +5127,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                             latestVersionName: latestVersionName,
                             current: current,
                             plannedDirectUpdate: plannedDirectUpdate,
-                            sendStats: false
+                            sendStats: false,
+                            admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                         )
                         return
                     }
@@ -5100,7 +5138,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                             msg: "Error downloading file",
                             latestVersionName: latestVersionName,
                             current: current,
-                            plannedDirectUpdate: plannedDirectUpdate
+                            plannedDirectUpdate: plannedDirectUpdate,
+                            admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                         )
                         return
                     }
@@ -5111,7 +5150,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                             latestVersionName: latestVersionName,
                             current: current,
                             plannedDirectUpdate: plannedDirectUpdate,
-                            sendStats: false
+                            sendStats: false,
+                            admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                         )
                         return
                     }
@@ -5144,7 +5184,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                 msg: "Error checksum",
                                 latestVersionName: latestVersionName,
                                 current: current,
-                                plannedDirectUpdate: plannedDirectUpdate
+                                plannedDirectUpdate: plannedDirectUpdate,
+                                admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                             )
                             return
                         }
@@ -5168,7 +5209,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                             latestVersionName: latestVersionName,
                             current: activeBundle,
                             error: false,
-                            plannedDirectUpdate: plannedDirectUpdate
+                            plannedDirectUpdate: plannedDirectUpdate,
+                            admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                         )
                         return
                     }
@@ -5184,7 +5226,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                 current: resolvedNext,
                                 error: false,
                                 plannedDirectUpdate: plannedDirectUpdate,
-                                notifyNoNeedUpdate: false
+                                notifyNoNeedUpdate: false,
+                                admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                             )
                             return
                         }
@@ -5195,7 +5238,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                 latestVersionName: latestVersionName,
                                 current: resolvedNext,
                                 error: false,
-                                plannedDirectUpdate: plannedDirectUpdate
+                                plannedDirectUpdate: plannedDirectUpdate,
+                                admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                             )
                         } else if directUpdateResult == .alreadyActive || directUpdateResult == .superseded {
                             self.endBackGroundTaskWithNotif(
@@ -5203,21 +5247,24 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                 latestVersionName: latestVersionName,
                                 current: self.implementation.getCurrentBundle(),
                                 error: false,
-                                plannedDirectUpdate: plannedDirectUpdate
+                                plannedDirectUpdate: plannedDirectUpdate,
+                                admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                             )
                         } else if directUpdateResult == .rejectedError {
                             self.endBackGroundTaskWithNotif(
                                 msg: "Latest version is in error state. Aborting update.",
                                 latestVersionName: latestVersionName,
                                 current: self.implementation.getCurrentBundle(),
-                                plannedDirectUpdate: plannedDirectUpdate
+                                plannedDirectUpdate: plannedDirectUpdate,
+                                admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                             )
                         } else if directUpdateResult == .failedKeepingAppQueue {
                             self.endBackGroundTaskWithNotif(
                                 msg: "Direct update reload failed; keeping the next bundle queued by the app",
                                 latestVersionName: latestVersionName,
                                 current: self.implementation.getCurrentBundle(),
-                                plannedDirectUpdate: plannedDirectUpdate
+                                plannedDirectUpdate: plannedDirectUpdate,
+                                admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                             )
                         } else {
                             switch self.queueBundleForNextBackgroundInstall(resolvedNext) {
@@ -5233,7 +5280,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                     current: self.implementation.getCurrentBundle(),
                                     error: false,
                                     plannedDirectUpdate: plannedDirectUpdate,
-                                    notifyNoNeedUpdate: false
+                                    notifyNoNeedUpdate: false,
+                                    admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                                 )
                             case .alreadyActive:
                                 self.endBackGroundTaskWithNotif(
@@ -5241,21 +5289,24 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                     latestVersionName: latestVersionName,
                                     current: self.implementation.getCurrentBundle(),
                                     error: false,
-                                    plannedDirectUpdate: plannedDirectUpdate
+                                    plannedDirectUpdate: plannedDirectUpdate,
+                                    admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                                 )
                             case .rejectedError:
                                 self.endBackGroundTaskWithNotif(
                                     msg: "Latest version is in error state. Aborting update.",
                                     latestVersionName: latestVersionName,
                                     current: self.implementation.getCurrentBundle(),
-                                    plannedDirectUpdate: plannedDirectUpdate
+                                    plannedDirectUpdate: plannedDirectUpdate,
+                                    admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                                 )
                             case .failed:
                                 self.endBackGroundTaskWithNotif(
                                     msg: "Direct update reload failed, and next bundle could not be queued",
                                     latestVersionName: latestVersionName,
                                     current: current,
-                                    plannedDirectUpdate: plannedDirectUpdate
+                                    plannedDirectUpdate: plannedDirectUpdate,
+                                    admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                                 )
                             }
                         }
@@ -5277,7 +5328,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                 current: self.implementation.getCurrentBundle(),
                                 error: false,
                                 plannedDirectUpdate: plannedDirectUpdate,
-                                notifyNoNeedUpdate: false
+                                notifyNoNeedUpdate: false,
+                                admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                             )
                         case .alreadyActive:
                             self.endBackGroundTaskWithNotif(
@@ -5285,21 +5337,24 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                 latestVersionName: latestVersionName,
                                 current: self.implementation.getCurrentBundle(),
                                 error: false,
-                                plannedDirectUpdate: plannedDirectUpdate
+                                plannedDirectUpdate: plannedDirectUpdate,
+                                admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                             )
                         case .rejectedError:
                             self.endBackGroundTaskWithNotif(
                                 msg: "Latest version is in error state. Aborting update.",
                                 latestVersionName: latestVersionName,
                                 current: self.implementation.getCurrentBundle(),
-                                plannedDirectUpdate: plannedDirectUpdate
+                                plannedDirectUpdate: plannedDirectUpdate,
+                                admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                             )
                         case .failed:
                             self.endBackGroundTaskWithNotif(
                                 msg: "Update downloaded, but next bundle could not be queued",
                                 latestVersionName: latestVersionName,
                                 current: current,
-                                plannedDirectUpdate: plannedDirectUpdate
+                                plannedDirectUpdate: plannedDirectUpdate,
+                                admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                             )
                         }
                     } else {
@@ -5316,7 +5371,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                             current: current,
                             error: false,
                             plannedDirectUpdate: plannedDirectUpdate,
-                            notifyNoNeedUpdate: false
+                            notifyNoNeedUpdate: false,
+                            admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                         )
                     }
                     return
@@ -5327,7 +5383,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         latestVersionName: latestVersionName,
                         current: current,
                         plannedDirectUpdate: plannedDirectUpdate,
-                        sendStats: false
+                        sendStats: false,
+                        admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                     )
                     return
                 } catch is CapgoUpdater.IncompleteRetryRefusedError {
@@ -5338,7 +5395,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         latestVersionName: latestVersionName,
                         current: self.implementation.getCurrentBundle(),
                         plannedDirectUpdate: plannedDirectUpdate,
-                        sendStats: false
+                        sendStats: false,
+                        admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                     )
                     return
                 } catch {
@@ -5348,7 +5406,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         msg: (error as? ObjectSavableError) == .checksum ? "Error checksum" : "Error downloading file",
                         latestVersionName: latestVersionName,
                         current: current,
-                        plannedDirectUpdate: plannedDirectUpdate
+                        plannedDirectUpdate: plannedDirectUpdate,
+                        admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                     )
                     return
                 }
@@ -5359,7 +5418,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     latestVersionName: latestVersionName,
                     current: current,
                     error: false,
-                    plannedDirectUpdate: plannedDirectUpdate
+                    plannedDirectUpdate: plannedDirectUpdate,
+                    admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                 )
                 return
             }
@@ -5705,6 +5765,26 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     /// from a preview-enabled build to a stripped build while a preview session was active.
     func cleanupLegacySessionIfNeededForTesting() {
         self.cleanupLegacySessionIfNeeded()
+    }
+
+    private func invalidateLegacyPreviewCatalogForNativeBuildChange() {
+        let defaults = UserDefaults.standard
+        let prevNextKey = "CapacitorUpdater.previewPreviousNextBundle"
+        let sessionsKey = "CapacitorUpdater.previewSessions"
+        let hasPreviewArtifacts = defaults.bool(forKey: "CapacitorUpdater.previewSession")
+            || defaults.object(forKey: prevNextKey) != nil
+            || defaults.object(forKey: sessionsKey) != nil
+        guard hasPreviewArtifacts else {
+            return
+        }
+
+        logger.info("Native build changed; invalidating legacy preview catalog and pre-preview queue")
+        _ = self.implementation.setPreviewFallbackBundle(fallback: nil)
+        _ = self.implementation.setNextBundle(next: Optional<String>.none)
+        defaults.removeObject(forKey: prevNextKey)
+        defaults.removeObject(forKey: sessionsKey)
+        defaults.removeObject(forKey: "CapacitorUpdater.previewSession")
+        defaults.synchronize()
     }
 
     private func cleanupLegacySessionIfNeeded() {

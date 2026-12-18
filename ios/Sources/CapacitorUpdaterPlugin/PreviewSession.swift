@@ -832,6 +832,11 @@ extension CapacitorUpdaterPlugin {
 
     func resetToPreviewFallbackBundle() -> Bool {
         guard self.canPerformResetTransition() else { return false }
+        self.implementation.versionBelowNativeStatDeferralEnabled = true
+        defer {
+            self.implementation.versionBelowNativeStatDeferralEnabled = false
+            self.implementation.flushPendingVersionBelowNativeStat()
+        }
         guard let fallback = self.resolvePreviewFallbackBundle(reason: "leave preview") else {
             return false
         }
@@ -883,6 +888,10 @@ extension CapacitorUpdaterPlugin {
             ?? self.getBooleanConfig("shakeMenu", defaultValue: false)
         let previousShakeChannelSelectorEnabled = UserDefaults.standard.object(forKey: self.previewPreviousShakeChannelSelectorDefaultsKey) as? Bool
             ?? self.getBooleanConfig("allowShakeChannelSelector", defaultValue: false)
+        self.implementation.versionBelowNativeStatDeferralEnabled = true
+        defer {
+            self.implementation.versionBelowNativeStatDeferralEnabled = false
+        }
         self.restorePreviewPreviousNextBundle()
         self.restorePreviewPreviousAppId()
         if !self.restorePreviewPreviousDefaultChannel() {
