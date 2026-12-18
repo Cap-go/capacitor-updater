@@ -3032,9 +3032,9 @@ public class AndroidCoreHardeningTest {
                 // The successor has registered but has not written its own destination.
                 Method register = CapgoUpdater.class.getDeclaredMethod("registerDownloadFinalization", String.class, boolean.class);
                 register.setAccessible(true);
-                Object owner = register.invoke(updater, id, false);
-                Method retire = CapgoUpdater.class.getDeclaredMethod("retireDownloadFinalization", owner.getClass());
+                Method retire = CapgoUpdater.class.getDeclaredMethod("retireDownloadFinalization", register.getReturnType());
                 retire.setAccessible(true);
+                Object owner = register.invoke(updater, id, false);
                 try {
                     assertTrue(updater.hasPendingDownloadFinalizationForBundleId(id));
                     settle.invoke(updater, id, dest, version);
@@ -3048,8 +3048,10 @@ public class AndroidCoreHardeningTest {
             assertEquals(status, updater.getBundleInfo(id).getStatus());
             assertEquals(dest, updater.prefs.getString(key, null));
             assertTrue(staging.isDirectory());
-            // Positive control: the exact destination is retired once unprotected.
+            // The exact destination is retired once unprotected.
+            assertFalse(updater.hasPendingDownloadFinalizationForBundleId(id));
             settle.invoke(updater, id, dest, version);
+            assertEquals(registered ? BundleStatus.ERROR : BundleStatus.PENDING, updater.getBundleInfo(id).getStatus());
             assertNull(updater.prefs.getString(key, null));
             assertFalse(staging.exists());
         } finally {
