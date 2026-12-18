@@ -125,12 +125,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     static let previewLoaderTimeoutMs = 60000
     #endif
     private let keepUrlPathFlagKey = "__capgo_keep_url_path_after_reload"
+    let previewPreviousAppIdDefaultsKey = "CapacitorUpdater.previewPreviousAppId"
     private let customIdDefaultsKey = "CapacitorUpdater.customId"
-    #if CAPGO_UPDATER_ALLOW_MODIFY_URL
     private let updateUrlDefaultsKey = "CapacitorUpdater.updateUrl"
     private let statsUrlDefaultsKey = "CapacitorUpdater.statsUrl"
     private let channelUrlDefaultsKey = "CapacitorUpdater.channelUrl"
-    #endif
     let defaultChannelDefaultsKey = "CapacitorUpdater.defaultChannel"
     static let defaultChannelFromSetChannelStorageKey = "CapacitorUpdater.defaultChannelFromSetChannel"
     let defaultChannelFromSetChannelDefaultsKey = CapacitorUpdaterPlugin.defaultChannelFromSetChannelStorageKey
@@ -145,7 +144,6 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     let previewPreviousShakeMenuDefaultsKey = "CapacitorUpdater.previewPreviousShakeMenu"
     let previewPreviousShakeChannelSelectorDefaultsKey = "CapacitorUpdater.previewPreviousShakeChannelSelector"
     let previewPreviousNextBundleDefaultsKey = "CapacitorUpdater.previewPreviousNextBundle"
-    let previewPreviousAppIdDefaultsKey = "CapacitorUpdater.previewPreviousAppId"
     let previewPreviousDefaultChannelDefaultsKey = "CapacitorUpdater.previewPreviousDefaultChannel"
     let previewPreviousDefaultChannelWasSetDefaultsKey = "CapacitorUpdater.previewPreviousDefaultChannelWasSet"
     let previewAppIdDefaultsKey = "CapacitorUpdater.previewAppId"
@@ -304,9 +302,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private var cleanupThread: Thread?
     var defaultChannelCleanupMustRetry = false
     var persistCustomId = false
-    #if CAPGO_UPDATER_ALLOW_MODIFY_URL
     private var persistModifyUrl = false
-    #endif
+
+    static func persistedEndpoint(_ key: String, enabled: Bool, defaults: UserDefaults = .standard) -> String? {
+        guard enabled else { return nil }
+        return defaults.object(forKey: key) as? String
+    }
     private var allowManualBundleError = false
     #if CAPGO_UPDATER_PREVIEW
     var allowPreview = false
@@ -381,9 +382,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 logger.info("Loaded persisted customId")
             }
         }
-        #if CAPGO_UPDATER_ALLOW_MODIFY_URL
         persistModifyUrl = getConfig().getBoolean("persistModifyUrl", false)
-        #endif
         allowManualBundleError = getConfig().getBoolean("allowManualBundleError", false)
         #if CAPGO_UPDATER_PREVIEW
         allowPreview = getConfig().getBoolean("allowPreview", false)
@@ -412,12 +411,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         let splashscreenTimeoutValue = getConfig().getInt("autoSplashscreenTimeout", 10000)
         autoSplashscreenTimeout = max(0, splashscreenTimeoutValue)
         updateUrl = getConfig().getString("updateUrl", CapacitorUpdaterPlugin.updateUrlDefault)!
-        #if CAPGO_UPDATER_ALLOW_MODIFY_URL
-        if persistModifyUrl, let storedUpdateUrl = UserDefaults.standard.object(forKey: updateUrlDefaultsKey) as? String {
+        if let storedUpdateUrl = Self.persistedEndpoint(updateUrlDefaultsKey, enabled: persistModifyUrl) {
             updateUrl = storedUpdateUrl
             logger.info("Loaded persisted updateUrl")
         }
-        #endif
         configureAutoUpdateModeFromConfig()
         appReadyTimeout = max(1000, getConfig().getInt("appReadyTimeout", 10000))  // Minimum 1 second
         implementation.timeout = Double(getConfig().getInt("responseTimeout", 20))
@@ -493,18 +490,14 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         logger.info("appId \(implementation.appId)")
         implementation.statsUrl = getConfig().getString("statsUrl", CapacitorUpdaterPlugin.statsUrlDefault)!
         implementation.channelUrl = getConfig().getString("channelUrl", CapacitorUpdaterPlugin.channelUrlDefault)!
-        #if CAPGO_UPDATER_ALLOW_MODIFY_URL
-        if persistModifyUrl {
-            if let storedStatsUrl = UserDefaults.standard.object(forKey: statsUrlDefaultsKey) as? String {
-                implementation.statsUrl = storedStatsUrl
-                logger.info("Loaded persisted statsUrl")
-            }
-            if let storedChannelUrl = UserDefaults.standard.object(forKey: channelUrlDefaultsKey) as? String {
-                implementation.channelUrl = storedChannelUrl
-                logger.info("Loaded persisted channelUrl")
-            }
+        if let storedStatsUrl = Self.persistedEndpoint(statsUrlDefaultsKey, enabled: persistModifyUrl) {
+            implementation.statsUrl = storedStatsUrl
+            logger.info("Loaded persisted statsUrl")
         }
-        #endif
+        if let storedChannelUrl = Self.persistedEndpoint(channelUrlDefaultsKey, enabled: persistModifyUrl) {
+            implementation.channelUrl = storedChannelUrl
+            logger.info("Loaded persisted channelUrl")
+        }
         if implementation.httpsOnly {
             for (label, value) in [("updateUrl", updateUrl), ("statsUrl", implementation.statsUrl), ("channelUrl", implementation.channelUrl)]
             where !value.isEmpty && !Self.isHttpsUrl(value) {
@@ -5438,6 +5431,15 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
     #endif
 
+    func restorePreviewPreviousAppId(defaults: UserDefaults = .standard) {
+        guard let previousAppId = defaults.string(forKey: self.previewPreviousAppIdDefaultsKey),
+              !previousAppId.isEmpty else {
+            return
+        }
+        self.implementation.appId = previousAppId
+        logger.info("Restored appId after preview: \(previousAppId)")
+    }
+
     #if !CAPGO_UPDATER_PREVIEW
     @objc func resetPreview(_ call: CAPPluginCall) {
         call.resolve()
@@ -5453,6 +5455,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
 
         logger.info("Clearing persisted legacy session after upgrade to build without preview support")
+        self.restorePreviewPreviousAppId(defaults: defaults)
         let fallbackKey = "previewFallbackVersion"
         self.restoreLegacyFallbackBundle(fallbackId: defaults.string(forKey: fallbackKey))
 
@@ -5468,18 +5471,18 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             defaults.set(false, forKey: "CapacitorUpdater.previewPreviousDefaultChannelWasSet")
         }
 
+        // The saved preview catalog belongs to future sessions, not the active session.
         let legacyKeys = [
             fallbackKey,
             sessionActiveKey,
             "CapacitorUpdater.previewPreviousShakeMenu",
             "CapacitorUpdater.previewPreviousShakeChannelSelector",
             prevNextKey,
-            "CapacitorUpdater.previewPreviousAppId",
+            previewPreviousAppIdDefaultsKey,
             "CapacitorUpdater.previewAppId",
             "CapacitorUpdater.previewPayloadUrl",
             "CapacitorUpdater.previewName",
             "CapacitorUpdater.previewSource",
-            "CapacitorUpdater.previewSessions",
             "CapacitorUpdater.previewSessionAlertPending"
         ]
         for key in legacyKeys {
@@ -5797,5 +5800,23 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         // iOS doesn't support flexible in-app updates
         logger.warn("completeFlexibleUpdate is not supported on iOS.")
         call.reject("Flexible updates are not supported on iOS.", "NOT_SUPPORTED")
+    }
+}
+
+extension CapacitorUpdaterPlugin: UIGestureRecognizerDelegate {
+    public func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        #if CAPGO_UPDATER_SHAKE_MENU
+        if gestureRecognizer === self.shakeMenuPinchGestureRecognizer {
+            self.shakeMenuPinchGestureTriggered = false
+        }
+        #endif
+        return true
+    }
+
+    public func gestureRecognizer(
+        _: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith _: UIGestureRecognizer
+    ) -> Bool {
+        true
     }
 }

@@ -241,6 +241,30 @@ final class UpdateLifecycleTests: XCTestCase {
 
     // set() activated the pending next bundle but left it stored, so getNextBundle() kept
     // returning the bundle that was already running.
+    func testPersistedEndpointsAndLiveAppIdSurviveFeatureChanges() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        for name in ["updateUrl", "statsUrl", "channelUrl"] {
+            let key = "CapacitorUpdater." + name
+            let value = "https://example.com/" + name
+            defaults.set(value, forKey: key)
+            XCTAssertNil(CapacitorUpdaterPlugin.persistedEndpoint(key, enabled: false, defaults: defaults))
+            XCTAssertEqual(CapacitorUpdaterPlugin.persistedEndpoint(key, enabled: true, defaults: defaults), value)
+        }
+        defaults.set("", forKey: "CapacitorUpdater.statsUrl")
+        XCTAssertEqual(CapacitorUpdaterPlugin.persistedEndpoint("CapacitorUpdater.statsUrl", enabled: true, defaults: defaults), "")
+        updater.appId = "configured"
+        plugin.restorePreviewPreviousAppId(defaults: defaults)
+        XCTAssertEqual(updater.appId, "configured")
+        defaults.set("", forKey: plugin.previewPreviousAppIdDefaultsKey)
+        plugin.restorePreviewPreviousAppId(defaults: defaults)
+        XCTAssertEqual(updater.appId, "configured")
+        defaults.set("live", forKey: plugin.previewPreviousAppIdDefaultsKey)
+        plugin.restorePreviewPreviousAppId(defaults: defaults)
+        XCTAssertEqual(updater.appId, "live")
+    }
+
     func testClearNextBundleIfCurrentDropsTheRunningBundle() {
         updater.currentBundleValue = pendingBundle()
         updater.nextBundleValue = pendingBundle()

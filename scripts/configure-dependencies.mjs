@@ -5,7 +5,7 @@
  * Reads `plugins.CapacitorUpdater` from `CAPACITOR_CONFIG` and excludes optional
  * internal/dev-only native features from compilation unless explicitly enabled
  * in `capacitor.config`:
- * - `shakeMenu` / `allowShakeChannelSelector` (also enabled when `allowPreview` is true)
+ * - Gesture support stays available for runtime setters unless stripShakeMenu explicitly opts out.
  *   -> iOS `ShakeMenu.swift` + `CAPGO_UPDATER_SHAKE_MENU`, Android `ShakeMenu`/`ShakeDetector`/`ThreeFingerPinchDetector`
  * - `allowPreview` -> iOS `PreviewSession.swift` + `CAPGO_UPDATER_PREVIEW`
  * - `allowModifyUrl` -> iOS `CAPGO_UPDATER_ALLOW_MODIFY_URL`
@@ -30,6 +30,7 @@ const GRADLE_BLOCK_PATTERN =
   /^# capgo-updater-features:begin\r?\n[\s\S]*?^# capgo-updater-features:end\r?\n?/m;
 
 const BOOLEAN_KEYS = [
+  'stripShakeMenu',
   'shakeMenu',
   'allowShakeChannelSelector',
   'allowPreview',
@@ -38,7 +39,7 @@ const BOOLEAN_KEYS = [
 ];
 
 export const DEFAULT_FEATURE_FLAGS = Object.freeze({
-  shakeMenu: false,
+  shakeMenu: true,
   preview: false,
   allowModifyUrl: false,
   allowModifyAppId: false,
@@ -67,7 +68,7 @@ export function readFeatureFlags(configJson) {
 
   const preview = pluginConfig.allowPreview === true;
   const shakeMenu =
-    pluginConfig.shakeMenu === true || pluginConfig.allowShakeChannelSelector === true || preview;
+    pluginConfig.stripShakeMenu !== true || pluginConfig.shakeMenu === true || pluginConfig.allowShakeChannelSelector === true || preview;
   const allowModifyUrl = pluginConfig.allowModifyUrl === true;
   const allowModifyAppId = pluginConfig.allowModifyAppId === true;
 

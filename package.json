@@ -65,6 +65,7 @@
     "native:contract:android": "cd android && ./gradlew testDebugUnitTest --tests ee.forgr.capacitor_updater.NativeContractTest && cd ..",
     "test": "bun run test:ios && bun run test:android",
     "test:ios": "./scripts/test-ios.sh",
+    "test:ios:stripped": "CAPGO_IOS_STRIPPED=1 ./scripts/test-ios.sh",
     "test:android": "cd android && ./gradlew test && cd ..",
     "test:maestro": "./scripts/maestro/run-android-live-update.sh",
     "test:maestro:android": "./scripts/test-maestro-android.sh",

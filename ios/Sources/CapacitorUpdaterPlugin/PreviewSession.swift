@@ -938,15 +938,6 @@ extension CapacitorUpdaterPlugin {
         UserDefaults.standard.synchronize()
     }
 
-    private func restorePreviewPreviousAppId() {
-        guard let previousAppId = UserDefaults.standard.string(forKey: self.previewPreviousAppIdDefaultsKey),
-              !previousAppId.isEmpty else {
-            return
-        }
-        self.implementation.appId = previousAppId
-        logger.info("Restored appId after preview: \(previousAppId)")
-    }
-
     func restorePreviewPreviousDefaultChannel() -> Bool {
         guard !defaultChannelCleanupMustRetry else {
             logger.warn("Skipping default channel preview restore until cleanup retries")

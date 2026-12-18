@@ -27,7 +27,14 @@ function makeTempFixture() {
   return tmpDir;
 }
 
+const stripped = { ...DEFAULT_FEATURE_FLAGS, shakeMenu: false };
 function testReadFeatureFlags() {
+  const flags = (options) => readFeatureFlags(JSON.stringify({ plugins: { CapacitorUpdater: options } }));
+  assert.equal(flags({ shakeMenu: false, allowShakeChannelSelector: false }).shakeMenu, true);
+  assert.deepEqual(flags({ stripShakeMenu: true }), stripped);
+  for (const key of ['shakeMenu', 'allowShakeChannelSelector', 'allowPreview']) {
+    assert.equal(flags({ stripShakeMenu: true, [key]: true }).shakeMenu, true);
+  }
   assert.deepEqual(readFeatureFlags(undefined), DEFAULT_FEATURE_FLAGS);
   assert.deepEqual(readFeatureFlags(''), DEFAULT_FEATURE_FLAGS);
   assert.deepEqual(readFeatureFlags('{}'), DEFAULT_FEATURE_FLAGS);
@@ -54,7 +61,7 @@ function testReadFeatureFlags() {
         plugins: { CapacitorUpdater: { allowModifyUrl: true, allowModifyAppId: true } },
       }),
     ),
-    { shakeMenu: false, preview: false, allowModifyUrl: true, allowModifyAppId: true },
+    { shakeMenu: true, preview: false, allowModifyUrl: true, allowModifyAppId: true },
   );
 
   assert.throws(() => readFeatureFlags('{not-json'), /CAPACITOR_CONFIG is not valid JSON/);
@@ -74,7 +81,7 @@ const allFeatures = { shakeMenu: true, preview: true, allowModifyUrl: true, allo
 function testHardlinkIsolation() {
   const tmpDir = makeTempFixture();
   try {
-    configureDependencies(tmpDir, DEFAULT_FEATURE_FLAGS);
+    configureDependencies(tmpDir, stripped);
     const files = ['Package.swift', 'CapgoCapacitorUpdater.podspec', 'android/gradle.properties'];
     const snapshots = files.map((name) => {
       const file = path.join(tmpDir, name);
@@ -106,20 +113,20 @@ function testCheckedInDefaults() {
   }
   const pkg = fs.readFileSync(path.join(repoRoot, 'Package.swift'), 'utf8');
   assert.match(pkg, /"PreviewSession\.swift"/);
-  assert.match(pkg, /"ShakeMenu\.swift"/);
-  assert.doesNotMatch(pkg, /CAPGO_UPDATER_SHAKE_MENU/);
+  assert.doesNotMatch(pkg, /"ShakeMenu\.swift"/);
+  assert.match(pkg, /CAPGO_UPDATER_SHAKE_MENU/);
   assert.doesNotMatch(pkg, /CAPGO_UPDATER_PREVIEW/);
   assert.doesNotMatch(pkg, /CAPGO_UPDATER_ALLOW_MODIFY_URL/);
   assert.doesNotMatch(pkg, /CAPGO_UPDATER_ALLOW_MODIFY_APP_ID/);
 
   const podspec = fs.readFileSync(path.join(repoRoot, 'CapgoCapacitorUpdater.podspec'), 'utf8');
   assert.match(podspec, /PreviewSession\.swift/);
-  assert.match(podspec, /ShakeMenu\.swift/);
-  assert.doesNotMatch(podspec, /CAPGO_UPDATER_SHAKE_MENU/);
+  assert.doesNotMatch(podspec, /ShakeMenu\.swift/);
+  assert.match(podspec, /CAPGO_UPDATER_SHAKE_MENU/);
   assert.doesNotMatch(podspec, /CAPGO_UPDATER_PREVIEW/);
 
   const gradleProps = fs.readFileSync(path.join(repoRoot, 'android', 'gradle.properties'), 'utf8');
-  assert.match(gradleProps, /capgoUpdater\.shakeMenu\.include=false/);
+  assert.match(gradleProps, /capgoUpdater\.shakeMenu\.include=true/);
 }
 
 function testConfigureRoundTrip() {
@@ -139,6 +146,7 @@ function testConfigureRoundTrip() {
       [],
     );
 
+    configureDependencies(tmpDir, stripped);
     // Enable shakeMenu only on iOS
     const wroteIos = configureDependencies(
       tmpDir,

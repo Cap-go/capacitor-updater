@@ -92,7 +92,7 @@ final class ThreeFingerPinchGestureRecognizer: UIGestureRecognizer {
     }
 }
 
-extension CapacitorUpdaterPlugin: UIGestureRecognizerDelegate {
+extension CapacitorUpdaterPlugin {
     func syncShakeMenuGestureRecognizer() {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
@@ -151,20 +151,6 @@ extension CapacitorUpdaterPlugin: UIGestureRecognizerDelegate {
         self.shakeMenuPinchGestureTriggered = true
         self.logger.info("Three finger pinch detected")
         _ = window.showCapacitorUpdaterMenu(plugin: self, bridge: bridge, gestureName: "Three finger pinch")
-    }
-
-    public func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-        if gestureRecognizer === self.shakeMenuPinchGestureRecognizer {
-            self.shakeMenuPinchGestureTriggered = false
-        }
-        return true
-    }
-
-    public func gestureRecognizer(
-        _: UIGestureRecognizer,
-        shouldRecognizeSimultaneouslyWith _: UIGestureRecognizer
-    ) -> Bool {
-        true
     }
 }
 
