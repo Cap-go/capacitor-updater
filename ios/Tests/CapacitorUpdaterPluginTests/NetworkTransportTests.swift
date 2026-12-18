@@ -1260,11 +1260,36 @@ final class NetworkTransportTests: XCTestCase {
     }
 
     func testPerformDownloadRequestInactivityTimeoutAllowsActiveSlowStream() throws {
-        // Stream 10 chunks with 0.1s delay (~1.0s total) while inactivity timeout is 0.45s.
+        // A busy simulator can deschedule both loopback endpoints longer than 450 ms.
+        // Advance only after URLSession has acknowledged each preceding chunk.
         let payload = Data((0..<200_000).map { UInt8($0 % 251) })
-        server.respond { _ in .init(status: 200, body: payload, chunkSize: 20_000, chunkDelay: 0.1) }
+        let chunkSize = 50_000
+        let progress = ProgressObservingCapgoUpdater()
+        let clockLock = NSLock()
+        var acknowledged = 0
+        var checkedBeyondIdleLimit = false
+        let waiter = Thread.current
+        server.respond { _ in
+            .init(status: 200, body: payload, chunkSize: chunkSize, chunkDelay: 0.2, waitBeforeContinuingBody: {
+                let received = progress.partialDownloadBytes
+                return clockLock.withLock {
+                    if acknowledged < 3 {
+                        guard received >= Int64((acknowledged + 1) * chunkSize) else { return false }
+                        acknowledged += 1
+                    }
+                    // Hold back the final bytes until the timeout loop checks the third interval.
+                    return acknowledged < 3 || checkedBeyondIdleLimit
+                }
+            })
+        }
 
-        let updater = makeUpdater()
+        let updater = makeUpdater(progress)
+        updater.downloadActivityClockOverride = {
+            clockLock.withLock {
+                if acknowledged == 3 && Thread.current === waiter { checkedBeyondIdleLimit = true }
+                return Double(acknowledged) * 0.2
+            }
+        }
         updater.downloadInactivityTimeoutOverride = 0.45
         updater.downloadOverallTimeoutOverride = 10
         defer { releaseUpdater(updater) }
@@ -1278,6 +1303,7 @@ final class NetworkTransportTests: XCTestCase {
             }
         }
 
+        XCTAssertTrue(clockLock.withLock { checkedBeyondIdleLimit }, "the waiter must check at 0.6s, beyond the 0.45s idle limit")
         XCTAssertFalse(result.timedOut, "actively streaming download must not be killed by wall-clock timeout")
         XCTAssertNil(result.error)
         let fileURL = try XCTUnwrap(result.fileURL)

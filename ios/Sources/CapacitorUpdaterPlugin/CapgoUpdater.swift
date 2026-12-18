@@ -33,6 +33,7 @@ import UIKit
     /// Overall resource timeout cap for a single download (10 minutes per timeout policy).
     static let maxDownloadResourceTimeout: TimeInterval = 600
     internal var downloadInactivityTimeoutOverride: TimeInterval?
+    internal var downloadActivityClockOverride: (() -> TimeInterval)?
     internal var downloadOverallTimeoutOverride: TimeInterval?
     internal var statsRequestWaitTimeoutOverride: TimeInterval?
     /// Upper bounds for ZIP and Brotli decompression to defend against decompression bombs.
@@ -741,11 +742,14 @@ import UIKit
         }()
         let activityLock = NSLock()
         let startUptime = ProcessInfo.processInfo.systemUptime
-        var lastActivityUptime = startUptime
+        // Tests can drive inactivity independently of simulator scheduling. The overall
+        // deadline always uses real uptime, even if the test clock stops advancing.
+        let activityClock = downloadActivityClockOverride
+        var lastActivityUptime = activityClock?() ?? startUptime
         var lastObservedBytes: Int64 = 0
         func recordActivity() {
             activityLock.lock()
-            lastActivityUptime = ProcessInfo.processInfo.systemUptime
+            lastActivityUptime = activityClock?() ?? ProcessInfo.processInfo.systemUptime
             activityLock.unlock()
         }
         let progressObservation = downloadTask.progress.observe(\.fractionCompleted, options: [.new]) { progress, _ in
@@ -790,11 +794,12 @@ import UIKit
             activityLock.lock()
             let currentBytes = downloadTask.countOfBytesReceived
             let now = ProcessInfo.processInfo.systemUptime
+            let activityNow = activityClock?() ?? now
             if currentBytes > lastObservedBytes {
                 lastObservedBytes = currentBytes
-                lastActivityUptime = max(lastActivityUptime, now)
+                lastActivityUptime = max(lastActivityUptime, activityNow)
             }
-            let inactivityElapsed = max(0, now - lastActivityUptime)
+            let inactivityElapsed = max(0, activityNow - lastActivityUptime)
             activityLock.unlock()
             let overallElapsed = now - startUptime
             let remainingInactivity = inactivityTimeout - inactivityElapsed
