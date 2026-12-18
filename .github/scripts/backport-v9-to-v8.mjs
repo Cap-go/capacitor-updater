@@ -1943,7 +1943,7 @@ function readNextV8BaseVersion(repoRoot, targetBranch) {
   return highestVersion([pkgVersion, ...tags]) || pkgVersion;
 }
 
-function ensureLabels(repo, env) {
+function ensureLabels(repo, env, run = tryRun) {
   const labels = [
     ['automated', '0e8a16', 'Fully automated workflow-managed change'],
     ['needs-attention', 'b60205', 'Needs human follow-up'],
@@ -1952,8 +1952,8 @@ function ensureLabels(repo, env) {
     ['v9-backport', '5319e7', 'Automated backport from main (v9) onto v8'],
   ];
   for (const [name, color, description] of labels) {
-    if (!tryRun('gh', ['api', `repos/${repo}/labels/${name}`], { env, timeout: 30_000 }).ok) {
-      tryRun('gh', ['label', 'create', name, '--repo', repo, '--color', color, '--description', description], {
+    if (!run('gh', ['api', `repos/${repo}/labels/${name}`], { env, timeout: 30_000 }).ok) {
+      run('gh', ['label', 'create', name, '--repo', repo, '--color', color, '--description', description], {
         env,
         timeout: 30_000,
       });
@@ -1961,25 +1961,27 @@ function ensureLabels(repo, env) {
   }
 }
 
-function createOrUpdateIssue(repo, title, body, searchTitle, env, commentOnExisting = true) {
-  const hasIssuesRes = tryRun('gh', ['api', `repos/${repo}`, '--jq', '.has_issues'], { env, timeout: 30_000 });
+function createOrUpdateIssue(repo, title, body, searchTitle, env, commentOnExisting = true, run = tryRun) {
+  const hasIssuesRes = run('gh', ['api', `repos/${repo}`, '--jq', '.has_issues'], { env, timeout: 30_000 });
   if (!hasIssuesRes.ok || hasIssuesRes.stdout.trim() !== 'true') {
     return null;
   }
-  ensureLabels(repo, env);
-  const existing = tryRun(
+  const existing = run(
     'gh',
-    ['issue', 'list', '--repo', repo, '--state', 'open', '--search', `${searchTitle} in:title`, '--json', 'number', '-q', '.[0].number'],
+    ['issue', 'list', '--repo', repo, '--state', 'open', '--search', `${searchTitle} in:title`, '--json', 'number', '-q', '.[0].number // empty'],
     { env, timeout: 30_000 },
   );
-  if (existing.ok && existing.stdout.trim()) {
+  // Failed lookups cannot establish that creating a new issue is safe.
+  if (!existing.ok) return null;
+  if (existing.stdout.trim()) {
     const num = existing.stdout.trim();
     if (commentOnExisting) {
-      tryRun('gh', ['issue', 'comment', num, '--repo', repo, '--body', body], { env, timeout: 30_000 });
+      run('gh', ['issue', 'comment', num, '--repo', repo, '--body', body], { env, timeout: 30_000 });
     }
     return num;
   }
-  const created = tryRun(
+  ensureLabels(repo, env, run);
+  const created = run(
     'gh',
     [
       'issue',
@@ -7254,6 +7256,15 @@ function minimalCoreBackportWriteSelfTest(tmpRoot) {
 
 function selfTest({ fast = false } = {}) {
   // 1. Unit tests for classifyCommitForSkip, model resolution, budget math, PR states, skip decisions, output formatting
+  for (const [lookup, expected] of [[{ ok: false }, null], [{ ok: true, stdout: '123' }, '123']]) {
+    const requests = [];
+    const result = createOrUpdateIssue('owner/repo', 'title', 'body', 'title', {}, false, (_, args) => {
+      requests.push(args.slice(0, 2).join(' '));
+      return args[0] === 'api' ? { ok: true, stdout: 'true' } : lookup;
+    });
+    assert.equal(result, expected);
+    assert.deepEqual(requests, ['api repos/owner/repo', 'issue list']);
+  }
   const sampleState = {
     entries: {
       abcdef1234567: { status: 'backported' },
