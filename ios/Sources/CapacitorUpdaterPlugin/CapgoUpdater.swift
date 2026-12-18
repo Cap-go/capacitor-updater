@@ -68,7 +68,7 @@ import UIKit
     public var builtinMinimum: Bool = false
     private let versionFloorRejectionLock = NSLock()
     private var lastVersionFloorRejection: String?
-    private var pendingVersionBelowNativeStat: String?
+    private var pendingVersionBelowNativeStats: [String] = []
     /// Latch below-floor stats only during pre-stats startup recovery (for example stripped legacy preview cleanup).
     var versionBelowNativeStatDeferralEnabled = false
     /// Error raised when `httpsOnly` is set and a URL is not https.
@@ -856,12 +856,12 @@ import UIKit
             logger?.error(message)
             if self.canQueueStats() {
                 self.flushPendingVersionBelowNativeStat()
-                if self.recordVersionFloorRejection(message) {
-                    self.clearPendingVersionBelowNativeStat()
-                    self.sendStats(action: "version_below_native", versionName: version)
+                if self.sendStats(action: "version_below_native", versionName: version) {
+                    _ = self.recordVersionFloorRejection(message)
+                    self.removePendingVersionBelowNativeStat(version)
                 }
             } else if self.shouldLatchPendingVersionBelowNativeStat() {
-                self.setPendingVersionBelowNativeStat(version)
+                self.appendPendingVersionBelowNativeStat(version)
             }
             throw NSError(
                 domain: "CapgoUpdater",
@@ -883,24 +883,32 @@ import UIKit
         #endif
     }
 
-    private func setPendingVersionBelowNativeStat(_ version: String) {
+    private func appendPendingVersionBelowNativeStat(_ version: String) {
         versionFloorRejectionLock.lock()
-        pendingVersionBelowNativeStat = version
+        pendingVersionBelowNativeStats.append(version)
+        versionFloorRejectionLock.unlock()
+    }
+
+    private func removePendingVersionBelowNativeStat(_ version: String) {
+        versionFloorRejectionLock.lock()
+        if let index = pendingVersionBelowNativeStats.firstIndex(of: version) {
+            pendingVersionBelowNativeStats.remove(at: index)
+        }
         versionFloorRejectionLock.unlock()
     }
 
     private func clearPendingVersionBelowNativeStat() {
         versionFloorRejectionLock.lock()
-        pendingVersionBelowNativeStat = nil
+        pendingVersionBelowNativeStats = []
         versionFloorRejectionLock.unlock()
     }
 
-    private func takePendingVersionBelowNativeStat() -> String? {
+    private func takePendingVersionBelowNativeStats() -> [String] {
         versionFloorRejectionLock.lock()
         defer { versionFloorRejectionLock.unlock() }
-        let version = pendingVersionBelowNativeStat
-        pendingVersionBelowNativeStat = nil
-        return version
+        let versions = pendingVersionBelowNativeStats
+        pendingVersionBelowNativeStats = []
+        return versions
     }
 
     /// Sends a latched `version_below_native` stat once stats can be queued (for example after plugin load).
@@ -908,12 +916,15 @@ import UIKit
         guard self.canQueueStats() else {
             return
         }
-        guard let version = takePendingVersionBelowNativeStat() else {
+        let versions = takePendingVersionBelowNativeStats()
+        guard !versions.isEmpty else {
             return
         }
-        let message = "Bundle version \(version) is below native version \(self.versionBuild) (builtinMinimum)"
-        if self.recordVersionFloorRejection(message) {
-            self.sendStats(action: "version_below_native", versionName: version)
+        for version in versions {
+            let message = "Bundle version \(version) is below native version \(self.versionBuild) (builtinMinimum)"
+            if self.sendStats(action: "version_below_native", versionName: version) {
+                _ = self.recordVersionFloorRejection(message)
+            }
         }
     }
 
@@ -4645,38 +4656,42 @@ import UIKit
         return queue
     }()
 
-    func sendStats(action: String, versionName: String? = nil, oldVersionName: String? = "") {
+    @discardableResult
+    func sendStats(action: String, versionName: String? = nil, oldVersionName: String? = "") -> Bool {
         sendStatsWithMetadata(action: action, versionName: versionName, oldVersionName: oldVersionName, metadata: nil, onSent: nil)
     }
 
-    func sendStats(action: String, versionName: String?, oldVersionName: String?, metadata: [String: String]) {
+    @discardableResult
+    func sendStats(action: String, versionName: String?, oldVersionName: String?, metadata: [String: String]) -> Bool {
         sendStatsWithMetadata(action: action, versionName: versionName, oldVersionName: oldVersionName, metadata: metadata, onSent: nil)
     }
 
-    func sendStats(action: String, versionName: String?, oldVersionName: String?, metadata: [String: String], onSent: @escaping () -> Void) {
+    @discardableResult
+    func sendStats(action: String, versionName: String?, oldVersionName: String?, metadata: [String: String], onSent: @escaping () -> Void) -> Bool {
         sendStatsWithMetadata(action: action, versionName: versionName, oldVersionName: oldVersionName, metadata: metadata, onSent: onSent)
     }
 
+    @discardableResult
     private func sendStatsWithMetadata(
         action: String,
         versionName: String?,
         oldVersionName: String?,
         metadata: [String: String]?,
         onSent: (() -> Void)?
-    ) {
+    ) -> Bool {
         if statsStopped {
-            return
+            return false
         }
 
         #if CAPGO_UPDATER_PREVIEW
         if previewSession {
             logger.debug("Skipping sendStats during preview session.")
-            return
+            return false
         }
         #endif
 
         guard !statsUrl.isEmpty else {
-            return
+            return false
         }
 
         let resolvedVersionName = versionName ?? getCurrentBundle().getVersionName()
@@ -4707,7 +4722,7 @@ import UIKit
         statsQueueLock.lock()
         if statsStopped {
             statsQueueLock.unlock()
-            return
+            return false
         }
         if statsQueue.count >= CapgoUpdater.maxPendingStats {
             statsQueue.removeFirst(statsQueue.count - CapgoUpdater.maxPendingStats + 1)
@@ -4716,6 +4731,7 @@ import UIKit
         statsQueueLock.unlock()
 
         ensureStatsTimerStarted()
+        return true
     }
 
     func restorePendingStats() {

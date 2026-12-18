@@ -1248,11 +1248,29 @@ extension CapacitorUpdaterPlugin {
         UserDefaults.standard.synchronize()
     }
 
+    func restorePreviewPreviousNextBundleForTesting() {
+        self.restorePreviewPreviousNextBundle()
+    }
+
     private func restorePreviewPreviousNextBundle() {
         guard let previousNextBundleId = UserDefaults.standard.string(forKey: self.previewPreviousNextBundleDefaultsKey),
               !previousNextBundleId.isEmpty else {
             _ = self.implementation.setNextBundle(next: Optional<String>.none)
             return
+        }
+        let previousNext = self.implementation.getBundleInfo(id: previousNextBundleId)
+        if previousNext.isErrorStatus() {
+            _ = self.implementation.setNextBundle(next: Optional<String>.none)
+            return
+        }
+        if !previousNext.isBuiltin() {
+            do {
+                try self.implementation.requireVersionNotBelowBuiltin(previousNext.getVersionName())
+            } catch {
+                logger.warn("Pre-preview next bundle is below the native floor: \(previousNextBundleId)")
+                _ = self.implementation.setNextBundle(next: Optional<String>.none)
+                return
+            }
         }
         if !self.implementation.setNextBundle(next: previousNextBundleId) {
             logger.warn("Could not restore pre-preview next bundle: \(previousNextBundleId)")

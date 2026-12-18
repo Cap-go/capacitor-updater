@@ -450,6 +450,7 @@ private final class ResetTrackingCapgoUpdater: CapgoUpdater {
     var setPreviewFallbackBundleCalls = 0
     var lastPreviewFallbackBundle: String?
     var restoreResetStateCalls = 0
+    var lastSetNextBundleId: String?
     let capturedState = ResetState(
         currentBundlePath: "/stored/current",
         fallbackBundleId: "fallback-id",
@@ -502,6 +503,10 @@ private final class ResetTrackingCapgoUpdater: CapgoUpdater {
         if let previewFallbackBundleValue, id == previewFallbackBundleValue.getId() {
             return previewFallbackBundleValue
         }
+        if let id,
+           let match = listedBundles.first(where: { $0.getId() == id }) {
+            return match
+        }
         return BundleInfo(id: id ?? "missing-id", version: id ?? "missing", status: .PENDING, downloaded: Date(), checksum: "")
     }
 
@@ -525,7 +530,8 @@ private final class ResetTrackingCapgoUpdater: CapgoUpdater {
     }
 
     override func setNextBundle(next: String?) -> Bool {
-        true
+        lastSetNextBundleId = next
+        return true
     }
 
     override func stagePendingReload(bundle: BundleInfo) -> Bool {
@@ -2318,6 +2324,28 @@ class CapacitorUpdaterTests: XCTestCase {
     }
     #endif
 
+    #if CAPGO_UPDATER_PREVIEW
+    func testRestorePrePreviewNextBundleSkipsBelowNativeFloor() {
+        let previewsKey = "CapacitorUpdater.previewPreviousNextBundle"
+        let lowId = "below-floor-next"
+        UserDefaults.standard.set(lowId, forKey: previewsKey)
+        defer { UserDefaults.standard.removeObject(forKey: previewsKey) }
+
+        let plugin = TestableCapacitorUpdaterPlugin()
+        plugin.logger = Logger(withTag: "TestLogger", options: Logger.Options(level: .silent))
+        let updater = ResetTrackingCapgoUpdater()
+        updater.setLogger(Logger(withTag: "TestLogger", options: Logger.Options(level: .silent)))
+        updater.builtinMinimum = true
+        updater.versionBuild = "2.0.0"
+        updater.listedBundles = [
+            BundleInfo(id: lowId, version: "1.9.9", status: .SUCCESS, downloaded: Date(), checksum: "x")
+        ]
+        plugin.implementation = updater
+        plugin.restorePreviewPreviousNextBundleForTesting()
+        XCTAssertNil(updater.lastSetNextBundleId)
+    }
+    #endif
+
     #if !CAPGO_UPDATER_PREVIEW
     func testStrippedLegacyPreviewCleanupPreservesPreviewCatalog() {
         let sessionActiveKey = "CapacitorUpdater.previewSession"
@@ -3085,6 +3113,49 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertEqual(failedImplementation.lastStatsVersionName, "1.0.0")
         XCTAssertEqual(failedImplementation.lastStatsMetadata?["error"], "response_error")
         XCTAssertEqual(failedImplementation.lastStatsMetadata?["status_code"], "500")
+        XCTAssertFalse(testPlugin.notifiedEventNames.contains("noNeedUpdate"))
+    }
+
+    func testNoNeedUpdateNamedRetentionWhenPeriodicChecksAreEnabled() {
+        XCTAssertFalse(
+            CapacitorUpdaterPlugin.shouldRetainNamedEventWhenForwarding(
+                "noNeedUpdate",
+                retainUntilConsumed: true,
+                periodicNoNeedUpdateRetentionBound: true
+            )
+        )
+        XCTAssertTrue(
+            CapacitorUpdaterPlugin.shouldRetainNamedEventWhenForwarding(
+                "noNeedUpdate",
+                retainUntilConsumed: true,
+                periodicNoNeedUpdateRetentionBound: false
+            )
+        )
+        let testPlugin = TestableCapacitorUpdaterPlugin()
+        testPlugin.setPeriodCheckDelayForTesting(300)
+        testPlugin.notifyListenersOnMainForTesting("noNeedUpdate", data: ["bundle": [:]], retainUntilConsumed: true)
+        XCTAssertEqual(testPlugin.notifiedEventRetainValues["noNeedUpdate"], false)
+        testPlugin.setPeriodCheckDelayForTesting(0)
+        testPlugin.notifyListenersOnMainForTesting("noNeedUpdate", data: ["bundle": [:]], retainUntilConsumed: true)
+        XCTAssertEqual(testPlugin.notifiedEventRetainValues["noNeedUpdate"], true)
+    }
+
+    func testEndBackGroundTaskWithNotifSkipsNoNeedUpdateOnError() {
+        let testPlugin = TestableCapacitorUpdaterPlugin()
+        let current = BundleInfo(
+            id: "current",
+            version: "1.0.0",
+            status: .SUCCESS,
+            downloaded: Date(),
+            checksum: "c"
+        )
+        testPlugin.endBackGroundTaskWithNotifForTesting(
+            msg: "check failed",
+            latestVersionName: "1.0.0",
+            current: current,
+            error: true
+        )
+        XCTAssertFalse(testPlugin.notifiedEventNames.contains("noNeedUpdate"))
     }
 
     func testEveryEventIsForwardedToUpdaterEvent() {

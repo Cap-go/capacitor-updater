@@ -6,8 +6,19 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
     private final class StatsTrackingCapgoUpdater: CapgoUpdater {
         var sentStatsActions: [String] = []
 
-        override func sendStats(action: String, versionName: String? = nil, oldVersionName: String? = "") {
+        @discardableResult
+        override func sendStats(action: String, versionName: String? = nil, oldVersionName: String? = "") -> Bool {
             sentStatsActions.append(action)
+            return true
+        }
+    }
+
+    private final class RejectingSendStatsCapgoUpdater: CapgoUpdater {
+        var sentStatsActions: [String] = []
+
+        @discardableResult
+        override func sendStats(action: String, versionName: String? = nil, oldVersionName: String? = "") -> Bool {
+            return false
         }
     }
 
@@ -118,6 +129,30 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         startupRecovery.versionBelowNativeStatDeferralEnabled = false
         startupRecovery.flushPendingVersionBelowNativeStat()
         XCTAssertEqual(startupRecovery.sentStatsActions, ["version_below_native"])
+    }
+
+    func testBuiltinMinimumFlushesDistinctDeferredRejections() throws {
+        let updater = makeUpdater(statsUrl: "")
+        updater.builtinMinimum = true
+        updater.versionBuild = "2.0.0"
+        updater.versionBelowNativeStatDeferralEnabled = true
+        XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9.9"))
+        XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9.8"))
+        XCTAssertEqual(updater.sentStatsActions, [])
+        updater.statsUrl = "https://example.com/stats"
+        updater.flushPendingVersionBelowNativeStat()
+        XCTAssertEqual(updater.sentStatsActions, ["version_below_native", "version_below_native"])
+    }
+
+    func testVersionFloorRejectionMarkerOnlyAfterQueuedStat() throws {
+        let updater = RejectingSendStatsCapgoUpdater()
+        updater.setLogger(Logger(withTag: "HttpsOnlyBuiltinMinimumTests", options: Logger.Options(level: .silent)))
+        updater.statsUrl = "https://example.com/stats"
+        updater.builtinMinimum = true
+        updater.versionBuild = "2.0.0"
+        XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9.9"))
+        XCTAssertEqual(updater.sentStatsActions, [])
+        XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9.9"))
     }
 
     /// Duplicate reporting is suppressed without caching validation or hiding changes to the native floor or opt-out.
