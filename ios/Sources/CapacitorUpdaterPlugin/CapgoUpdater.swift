@@ -4186,6 +4186,12 @@ import UIKit
         return setChannel
     }
 
+    private func channelAssignmentInfo(_ requestAppId: (() -> String?)?) -> InfoObject? {
+        guard let requestAppId else { return self.createInfoObject() }
+        guard let issuingAppId = requestAppId() else { return nil }
+        return self.createInfoObject(appIdOverride: issuingAppId)
+    }
+
     func setChannel(
         channel: String,
         defaultChannelKey: String,
@@ -4225,17 +4231,10 @@ import UIKit
             setChannel.error = "invalid_config"
             return setChannel
         }
-        let issuingAppId: String
-        if let requestAppId {
-            guard let appId = requestAppId() else {
-                setChannel.error = "persistence_failed"
-                return setChannel
-            }
-            issuingAppId = appId
-        } else {
-            issuingAppId = self.appId
+        guard var parameters = channelAssignmentInfo(requestAppId) else {
+            setChannel.error = "persistence_failed"
+            return setChannel
         }
-        var parameters: InfoObject = self.createInfoObject(appIdOverride: issuingAppId)
         parameters.channel = channel
         guard let request = createRequest(url: channelURL, method: "POST", parameters: parameters.toParameters()) else {
             setChannel.error = "Request failed: invalid request"
