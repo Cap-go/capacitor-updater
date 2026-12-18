@@ -6,11 +6,12 @@ package_version() {
   gh api "$repo/contents/package.json?ref=$1" -H 'Accept: application/vnd.github.raw+json' | jq -er '.version'
 }
 
+stable='^8\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
 candidate=$(jq -er '.version' package.json)
 base=$(package_version v8)
 tags=$(gh api "$repo/git/matching-refs/tags/8." --jq '.[].ref | sub("^refs/tags/"; "")')
-floor=$(printf '%s\n' "$base" "$tags" | grep -E '^8\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
-if [[ ! "$candidate" =~ ^8\.[0-9]+\.[0-9]+$ || "$(printf '%s\n' "$candidate" "$floor" | sort -V | head -1)" == "$candidate" ]]; then
+floor=$(printf '%s\n' "$base" "$tags" | grep -E "$stable" | sort -V | tail -1)
+if [[ ! "$candidate" =~ $stable || "$(printf '%s\n' "$candidate" "$floor" | sort -V | head -1)" == "$candidate" ]]; then
   echo "::error::Choose a v8 version above $floor. This backport has $candidate."
   exit 1
 fi
