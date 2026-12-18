@@ -138,12 +138,17 @@ public class DataManager {
         JSONArray staged,
         androidx.work.Data.Builder inputs
     ) {
-        if (!isDownloadId(id)) throw new IllegalArgumentException("Invalid manifest download ID");
+        boolean snapshotSafe = isDownloadId(id);
+        if (!snapshotSafe && (inputs == null || requestId == null || id == null || id.isEmpty())) {
+            throw new IllegalArgumentException("Invalid manifest download ID");
+        }
         try {
             String digest = CryptoCipher.calcChecksumOrThrow(new ByteArrayInputStream(bytes));
             boolean liveOnly = false;
             File createdFile = null;
             try {
+                // Native queue IDs need not be filenames. Never pass a logical-only ID to storage.
+                if (!snapshotSafe) throw new IOException("Manifest ID requires live-only delivery");
                 File directory = snapshotDirectory(context);
                 if (directory == null) throw new IOException("Manifest storage unavailable");
                 File group = snapshotGroup(directory, id);

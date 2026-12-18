@@ -3132,6 +3132,28 @@ public class AndroidCoreHardeningTest {
     }
 
     @Test
+    public void logicalManifestIdsStayLiveWithoutBecomingSnapshotPaths() throws Exception {
+        Context context = mock(Context.class);
+        DataManager data = DataManager.getInstance();
+        for (String id : List.of("release/mobile", "é".repeat(124))) {
+            JSONArray manifest = new JSONArray().put("index.html");
+            data.setManifest(id, manifest);
+            UUID request = UUID.randomUUID();
+            try {
+                Data.Builder inputs = new Data.Builder();
+                String digest = data.prepareManifest(context, id, request, data.captureManifest(id), "1.0", manifest, inputs);
+                assertTrue(inputs.build().getBoolean(DataManager.LIVE_ONLY, false));
+                assertEquals(manifest.toString(), data.queuedManifest(id, digest, request).toString());
+                assertNull(data.queuedManifest(id, digest, UUID.randomUUID()));
+                assertFalse(DataManager.hasSnapshot(context, id));
+            } finally {
+                data.clearManifest(context, id);
+            }
+        }
+        verify(context, times(0)).getNoBackupFilesDir();
+    }
+
+    @Test
     public void launchCleanupPreservesPendingManifestAndRetiresFinishedWork() throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         DataManager manager = DataManager.getInstance();
@@ -3238,14 +3260,27 @@ public class AndroidCoreHardeningTest {
             release.countDown();
             drainCancellationExecutor();
         }
+        var order = org.mockito.Mockito.inOrder(manager);
+        order.verify(manager).cancelUniqueWork(name);
+        order.verify(manager).getWorkInfosForUniqueWork("bundle_release_x_1.0");
         verify(query).get(any(Long.class), any(TimeUnit.class));
         verify(manager).cancelUniqueWork(name);
         verify(manager, times(0)).cancelWorkById(any());
     }
 
     @Test
-    @SuppressWarnings("unchecked")
     public void replacementWaitsForPublicLegacyCancellationWithoutBeingCancelledByName() throws Exception {
+        assertPublicLegacyReplacement(false, true);
+    }
+
+    @Test
+    public void staleLegacyLookupCannotClaimReplacementAfterPublicCancellation() throws Exception {
+        assertPublicLegacyReplacement(true, true);
+        assertPublicLegacyReplacement(true, false);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void assertPublicLegacyReplacement(boolean overlap, boolean success) throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         WorkManager manager = mock(WorkManager.class);
         String id = "release_y";
@@ -3281,15 +3316,30 @@ public class AndroidCoreHardeningTest {
             .addListener(any(), any());
         try (var work = org.mockito.Mockito.mockStatic(WorkManager.class)) {
             work.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
-            DownloadWorkerManager.cancelBundleDownload(context, id, "1.0");
-            enqueuePublicDownload(context, id, "1.0", false);
+            Runnable replace = () -> {
+                DownloadWorkerManager.cancelBundleDownload(context, id, "1.0");
+                enqueuePublicDownload(context, id, "1.0", false);
+            };
+            if (overlap) {
+                AtomicInteger reads = new AtomicInteger();
+                org.mockito.Mockito.doAnswer((inv) -> {
+                    int read = reads.incrementAndGet();
+                    if (read == 1) replace.run();
+                    return read <= 2 || !success ? List.of(old) : List.of();
+                })
+                    .when(query)
+                    .get(any(Long.class), any(TimeUnit.class));
+                enqueuePublicDownload(context, id, "1.0", false);
+            } else replace.run();
             drainCancellationExecutor();
             var callback = org.mockito.ArgumentCaptor.forClass(Runnable.class);
             verify(result).addListener(callback.capture(), any());
             verify(continuation, times(0)).enqueue();
+            if (!success) when(result.get()).thenThrow(new java.util.concurrent.ExecutionException(new IOException("cancel failed")));
             callback.getValue().run();
             drainCancellationExecutor();
-            verify(continuation).enqueue();
+            verify(query, times(overlap ? 3 : 2)).get(any(Long.class), any(TimeUnit.class));
+            verify(continuation, times(success ? 1 : 0)).enqueue();
             verify(manager).cancelUniqueWork(name);
             verify(manager).cancelWorkById(uuid);
         }

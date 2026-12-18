@@ -24,6 +24,14 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
+/**
+ * Native enqueue calls are asynchronous. A return from enqueueDownload does not
+ * confirm WorkManager admission. Overlapping attempts for the same queue wait
+ * in memory until one succeeds or they are cancelled. If the process exits
+ * before handoff, resubmit required work after checking the unique queue.
+ * Only a committed WorkManager request with a saved manifest can recover on
+ * restart. Logical IDs unsuitable for snapshot paths support live transfer only.
+ */
 public class DownloadWorkerManager {
 
     // Keep independent attempts in arrival order until WorkManager accepts one.
@@ -94,6 +102,7 @@ public class DownloadWorkerManager {
         boolean inVersionSnapshot;
         boolean stillPreparing;
         Boolean acceptedDuringCancellation;
+        boolean lookupCrossedCancellation;
         UUID coalescedWith;
         UUID cancellationTarget;
 
@@ -106,6 +115,9 @@ public class DownloadWorkerManager {
 
         boolean cancelPendingRetry() {
             while (!parked.isEmpty()) parked.removeFirst().notifyUnsubmittedCancellation();
+            // A lookup already in flight may still select an old UUID after
+            // cancellation settles. Later callers must recheck it independently.
+            lookupCrossedCancellation = true;
             // A first call still preparing its payload has not returned to its
             // caller yet. Only parked calls and submitted work precede cancellation.
             return deferred || submittedId != null;
@@ -641,7 +653,10 @@ public class DownloadWorkerManager {
             settleEnqueue(
                 name,
                 reservation,
-                reservation.inVersionSnapshot || reservation.cancellationTarget == null || !reservation.cancellationTarget.equals(owner)
+                !reservation.lookupCrossedCancellation &&
+                    (reservation.inVersionSnapshot ||
+                        reservation.cancellationTarget == null ||
+                        !reservation.cancellationTarget.equals(owner))
             );
         }
     }

@@ -129,17 +129,6 @@ final class LoopbackHTTPServer {
         }
     }
 
-    /// A loopback port with nothing listening on it: bind a socket to an ephemeral port, then close it.
-    /// Connecting to it is refused at once.
-    static func closedLoopbackPort() throws -> UInt16 {
-        let socketFD = socket(AF_INET, SOCK_STREAM, 0)
-        guard socketFD >= 0 else {
-            throw SetupError.socket("socket", errno)
-        }
-        defer { close(socketFD) }
-        return try bindLoopback(socketFD)
-    }
-
     private static func bindLoopback(_ socketFD: Int32) throws -> UInt16 {
         var address = sockaddr_in()
         address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
@@ -950,16 +939,20 @@ final class NetworkTransportTests: XCTestCase {
     }
 
     func testPerformRequestWrapsTransportErrors() throws {
-        // A port that was never listening refuses the connection at once. Reusing the test server's port after
-        // stop() could still reach the listener while it shuts down, and that connection never gets a reply.
-        let port = try LoopbackHTTPServer.closedLoopbackPort()
-        var request = URLRequest(url: try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/closed")))
+        // Exercise a real URLSession failure without racing a loopback connection against the request timeout.
+        let url = try XCTUnwrap(URL(string: "capgo-unsupported://transport.test/request"))
+        var request = URLRequest(url: url)
         request.timeoutInterval = 5
 
         let result = makeUpdater().performRequest(request, label: "test")
 
         XCTAssertFalse(result.timedOut)
         XCTAssertNil(result.response)
+        let wrapped = try XCTUnwrap(result.error as? CapgoUpdater.NetworkError)
+        guard case let .sessionTaskFailed(underlying) = wrapped else {
+            return XCTFail("Expected a wrapped URLSession error")
+        }
+        XCTAssertEqual((underlying as NSError).code, NSURLErrorUnsupportedURL)
         let description = try XCTUnwrap(result.error?.localizedDescription)
         XCTAssertTrue(description.hasPrefix("URLSessionTask failed with error: "), description)
     }
