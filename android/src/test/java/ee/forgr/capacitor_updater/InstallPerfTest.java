@@ -86,28 +86,71 @@ public class InstallPerfTest {
 
     @Test
     public void largeArchiveRejectsTrailingDeflateByte() throws Exception {
+        assertTrailingDeflateByteRejected(true);
+    }
+
+    @Test
+    public void largeArchiveRejectsTrailingDeflateByteWithoutDescriptor() throws Exception {
+        assertTrailingDeflateByteRejected(false);
+    }
+
+    private void assertTrailingDeflateByteRejected(boolean descriptor) throws Exception {
         perfTestRoot = Files.createTempDirectory("capgo-tail").toFile();
         File zip = new File(perfTestRoot, "tail.zip");
         byte[] original = signedArchive();
-        byte[] padded = Arrays.copyOf(original, original.length + 1);
-        var records = java.nio.ByteBuffer.wrap(padded).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        var records = java.nio.ByteBuffer.wrap(original).order(java.nio.ByteOrder.LITTLE_ENDIAN);
         int directory = records.getInt(original.length - 6);
-        int descriptor = directory - 16;
+        int dataEnd = directory - 16;
+        assertEquals(0x08074b50, records.getInt(dataEnd));
         int last = directory;
         for (int i = 0; i < 31; i++) last += 46 + records.getShort(last + 28);
         assertEquals(0x02014b50, records.getInt(last));
-        int length = records.getInt(last + 20) + 1;
-        records.putInt(last + 20, length);
-        records.putInt(descriptor + 8, length);
-        records.putInt(original.length - 6, directory + 1);
-        System.arraycopy(padded, descriptor, padded, descriptor + 1, original.length - descriptor);
-        padded[descriptor] = 0;
-        Files.write(zip.toPath(), padded);
+        int local = records.getInt(last + 42);
+        assertEquals(0x04034b50, records.getInt(local));
+        if (!descriptor) {
+            // Move the final entry's CRC and sizes into its local header, then omit its descriptor.
+            records.putShort(local + 6, (short) (records.getShort(local + 6) & ~8));
+            records.putShort(last + 8, (short) (records.getShort(last + 8) & ~8));
+            System.arraycopy(original, dataEnd + 4, original, local + 14, 12);
+            System.arraycopy(original, directory, original, dataEnd, original.length - directory);
+            last -= 16;
+            directory = dataEnd;
+            original = Arrays.copyOf(original, original.length - 16);
+            records = java.nio.ByteBuffer.wrap(original).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            records.putInt(original.length - 6, directory);
+        }
         CapgoUpdater updater = new CapgoUpdater(mock(Logger.class)) {
             @Override
             public void sendStats(String action) {}
         };
         updater.documentsDir = perfTestRoot;
+        Files.write(zip.toPath(), original);
+        assertTrue(
+            ParallelZip.extract(
+                updater,
+                zip,
+                new File(perfTestRoot, "good").getCanonicalFile(),
+                4096,
+                256,
+                32,
+                () -> false,
+                (ignored) -> {}
+            )
+        );
+
+        // Keep both size declarations consistent while adding a byte outside the DEFLATE stream.
+        int length = records.getInt(last + 20) + 1;
+        records.putInt(last + 20, length);
+        records.putInt(descriptor ? dataEnd + 8 : local + 18, length);
+        records.putInt(original.length - 6, directory + 1);
+        byte[] padded = Arrays.copyOf(original, original.length + 1);
+        System.arraycopy(original, dataEnd, padded, dataEnd + 1, original.length - dataEnd);
+        padded[dataEnd] = 0;
+        Files.write(zip.toPath(), padded);
+        File target = new File(perfTestRoot, "parallel").getCanonicalFile();
+        org.junit.Assert.assertThrows(IOException.class, () ->
+            ParallelZip.extract(updater, zip, target, 4096, 256, 32, () -> false, (ignored) -> {})
+        );
         org.junit.Assert.assertThrows(IOException.class, () -> updater.unzip("test", zip, "output", 4096, 256, 32));
         org.junit.Assert.assertFalse(new File(perfTestRoot, "output").exists());
     }
