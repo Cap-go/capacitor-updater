@@ -2714,88 +2714,35 @@ export function commitPushAndOpenPr({
 }
 
 function openBackportPr({ repoRoot, branchName, targetBranch, sha, method, versionInfo, ghToken, repoSlug, ghEnv, secretsToRedact, prTitle, prBody }) {
-  if (ghToken && repoSlug) {
-    ensureLabels(repoSlug, ghEnv);
-    const existingRes = tryRun(
-      'gh',
-      ['pr', 'list', '--repo', repoSlug, '--base', targetBranch, '--head', branchName, '--state', 'open', '--json', 'number', '-q', '.[0].number'],
-      { cwd: repoRoot, env: ghEnv, timeout: 30_000 },
-    );
-    if (!existingRes.ok) {
-      throw new Error(
-        `Pushed backport branch ${branchName}, but failed to query existing open PRs: ${redactSecrets(formatCommandOutput(existingRes, 500), secretsToRedact)}`,
-      );
+  const result = { branch: branchName, sha, method, version: versionInfo?.toVersion || null };
+  if (!ghToken || !repoSlug) return result;
+
+  ensureLabels(repoSlug, ghEnv);
+  const options = { cwd: repoRoot, env: ghEnv, timeout: 30_000 };
+  const branchArgs = ['--repo', repoSlug, '--base', targetBranch, '--head', branchName];
+  const metadata = ['--title', prTitle, '--body', prBody];
+  const runPr = (args, failure) => {
+    const response = tryRun('gh', ['pr', ...args], options);
+    if (!response.ok) {
+      throw new Error(`${failure}: ${redactSecrets(formatCommandOutput(response, 500), secretsToRedact)}`);
     }
-    let prNumber = existingRes.stdout.trim();
-    if (prNumber) {
-      const editRes = tryRun(
-        'gh',
-        ['pr', 'edit', prNumber, '--repo', repoSlug, '--title', prTitle, '--body', prBody],
-        {
-          cwd: repoRoot,
-          env: ghEnv,
-          timeout: 30_000,
-        },
-      );
-      if (!editRes.ok) {
-        throw new Error(
-          `Pushed backport branch ${branchName}, but failed to update metadata for existing PR #${prNumber}: ${redactSecrets(formatCommandOutput(editRes, 500), secretsToRedact)}`,
-        );
-      }
-    } else {
-      const createRes = tryRun(
-        'gh',
-        [
-          'pr',
-          'create',
-          ...(method === 'conflict' ? ['--draft'] : []),
-          '--repo',
-          repoSlug,
-          '--base',
-          targetBranch,
-          '--head',
-          branchName,
-          '--title',
-          prTitle,
-          '--body',
-          prBody,
-          '--label',
-          'lts-backport',
-          '--label',
-          'automated',
-          '--label',
-          'v9-backport',
-        ],
-        { cwd: repoRoot, env: ghEnv, timeout: 30_000 },
-      );
-      if (!createRes.ok) {
-        const retryCreateRes = tryRun(
-          'gh',
-          ['pr', 'create', ...(method === 'conflict' ? ['--draft'] : []), '--repo', repoSlug, '--base', targetBranch, '--head', branchName, '--title', prTitle, '--body', prBody],
-          { cwd: repoRoot, env: ghEnv, timeout: 30_000 },
-        );
-        if (!retryCreateRes.ok) {
-          throw new Error(
-            `Pushed backport branch ${branchName}, but failed to create PR: ${redactSecrets(formatCommandOutput(retryCreateRes, 500), secretsToRedact)}`,
-          );
-        }
-      }
-      const lookup = tryRun(
-        'gh',
-        ['pr', 'list', '--repo', repoSlug, '--base', targetBranch, '--head', branchName, '--state', 'open', '--json', 'number', '-q', '.[0].number'],
-        { cwd: repoRoot, env: ghEnv, timeout: 30_000 },
-      );
-      if (!lookup.ok) {
-        throw new Error(
-          `Created PR from ${branchName}, but failed to read PR number: ${redactSecrets(formatCommandOutput(lookup, 500), secretsToRedact)}`,
-        );
-      }
-      prNumber = lookup.stdout.trim();
+    return response.stdout.trim();
+  };
+  const lookup = ['list', ...branchArgs, '--state', 'open', '--json', 'number', '-q', '.[0].number'];
+  let prNumber = runPr(lookup, `Pushed backport branch ${branchName}, but failed to query existing open PRs`);
+  if (prNumber) {
+    runPr(['edit', prNumber, '--repo', repoSlug, ...metadata],
+      `Pushed backport branch ${branchName}, but failed to update metadata for existing PR #${prNumber}`);
+  } else {
+    const create = ['create', ...(method === 'conflict' ? ['--draft'] : []), ...branchArgs, ...metadata];
+    const labels = ['--label', 'lts-backport', '--label', 'automated', '--label', 'v9-backport'];
+    if (!tryRun('gh', ['pr', ...create, ...labels], options).ok) {
+      runPr(create, `Pushed backport branch ${branchName}, but failed to create PR`);
     }
-    console.log(`Opened/updated v8 backport PR #${prNumber || '(unknown)'} from ${branchName}.`);
-    return { branch: branchName, sha, method, prNumber, version: versionInfo?.toVersion || null };
+    prNumber = runPr(lookup, `Created PR from ${branchName}, but failed to read PR number`);
   }
-  return { branch: branchName, sha, method, version: versionInfo?.toVersion || null };
+  console.log(`Opened/updated v8 backport PR #${prNumber || '(unknown)'} from ${branchName}.`);
+  return { ...result, prNumber };
 }
 
 const PREPARED_ARTIFACT_TYPE = 'capgo-v9-backport-prepared';
