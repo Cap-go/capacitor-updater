@@ -88,23 +88,23 @@ public class DataManager {
         if (context == null) return;
         File directory = snapshotDirectory(context);
         File[] files = directory == null ? null : directory.listFiles();
-        // A failed lookup can leave a fallback that no worker claimed. Capture
+        // A legacy worker can finish without a completion observer. Capture
         // before querying so a later handoff cannot be removed by a stale result.
-        Map<String, java.util.List<Stage>> unclaimed = new HashMap<>();
+        Map<String, java.util.List<Stage>> capturedReaders = new HashMap<>();
         synchronized (this) {
             legacyReaders.forEach((id, readers) -> {
                 for (Stage reader : readers.values()) {
-                    if (reader.owner() == null && !hasManifestRequest(id, reader.replacement())) {
-                        unclaimed.computeIfAbsent(id, (key) -> new java.util.ArrayList<>()).add(reader);
+                    if (!hasManifestRequest(id, reader.replacement())) {
+                        capturedReaders.computeIfAbsent(id, (key) -> new java.util.ArrayList<>()).add(reader);
                     }
                 }
             });
         }
-        if (unclaimed.isEmpty() && (files == null || files.length == 0)) return;
+        if (capturedReaders.isEmpty() && (files == null || files.length == 0)) return;
         var active = DownloadWorkerManager.getAllUnfinishedDownloadTags(context);
         if (active == null) return;
         synchronized (this) {
-            unclaimed.forEach((id, readers) -> {
+            capturedReaders.forEach((id, readers) -> {
                 if (!active.contains(id)) readers.forEach((reader) -> removeLegacyReader(id, reader));
             });
         }

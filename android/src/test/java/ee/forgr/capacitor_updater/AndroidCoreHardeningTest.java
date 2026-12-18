@@ -3339,6 +3339,34 @@ public class AndroidCoreHardeningTest {
     }
 
     @Test
+    public void idleSweepReleasesFinishedReaderButPreservesClaimDuringLookup() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        DataManager data = DataManager.getInstance();
+        String id = "claimedfallback";
+        UUID owner = UUID.randomUUID();
+        JSONArray fallback = new JSONArray().put("fallback");
+        data.setManifest(id, fallback);
+        data.bindLegacyReader(id, "1", fallback, null, UUID.randomUUID());
+        try (var work = org.mockito.Mockito.mockStatic(DownloadWorkerManager.class)) {
+            work.when(() -> DownloadWorkerManager.getAllUnfinishedDownloadTags(context))
+                .thenAnswer((inv) -> {
+                    assertSame(fallback, data.queuedManifest(id, null, owner, "1"));
+                    return Set.of();
+                })
+                .thenReturn(Set.of(id), Set.of());
+            data.cleanupFinishedManifests(context);
+            assertSame(fallback, data.queuedManifest(id, null, owner, "1"));
+            data.cleanupFinishedManifests(context);
+            assertSame(fallback, data.getManifest(id));
+            data.cleanupFinishedManifests(context);
+            assertNull(data.getManifest(id));
+            assertNull(data.queuedManifest(id, null, owner, "1"));
+        } finally {
+            data.clearManifest(context, id);
+        }
+    }
+
+    @Test
     public void idleSweepOnlyReleasesUnclaimedFallbackAfterQueueIsKnownEmpty() throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         DataManager data = DataManager.getInstance();

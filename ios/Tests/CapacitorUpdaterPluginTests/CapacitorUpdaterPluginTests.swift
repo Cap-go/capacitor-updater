@@ -67,9 +67,11 @@ private class TestableCapacitorUpdaterPlugin: CapacitorUpdaterPlugin {
 private final class ManifestReusePlugin: TestableCapacitorUpdaterPlugin {
     private(set) var readyCount = 0
 
-    override func beginDownloadBackgroundTask() {}
+    override func beginDownloadBackgroundTask() {
+        // The test controls the download lifecycle without requesting background time from UIKit.
+    }
 
-    override func sendReadyToJs(current: BundleInfo, msg: String) {
+    override func sendReadyToJs(current _: BundleInfo, msg _: String) {
         readyCount += 1
     }
 }
@@ -357,7 +359,9 @@ private final class SplashTimeoutCapacitorUpdaterPlugin: TestableCapacitorUpdate
     var reloadCalls = 0
     var resetCalls = 0
 
-    override func beginDownloadBackgroundTask() {}
+    override func beginDownloadBackgroundTask() {
+        // The test controls the download lifecycle without requesting background time from UIKit.
+    }
     override func checkAppReady() {}
 
     var onReload: (() -> Void)?
