@@ -417,6 +417,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             logger.error("Cannot parse versionName \(versionName)")
         }
         currentBuildVersion = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "0"
+        let nativeBuildVersionChanged = self.hasNativeBuildVersionChanged()
         logger.info("version native \(self.currentVersionNative.description)")
         implementation.versionBuild = getConfig().getString("version", Bundle.main.versionName)!
         autoDeleteFailed = getConfig().getBoolean("autoDeleteFailed", true)
@@ -503,7 +504,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             logger.info("Using preview appId \(previewAppId)")
         }
         #else
-        self.cleanupLegacySessionIfNeeded()
+        self.cleanupLegacySessionIfNeeded(nativeBuildVersionChanged: nativeBuildVersionChanged)
         #endif
         logger.info("appId \(implementation.appId)")
         implementation.statsUrl = getConfig().getString("statsUrl", CapacitorUpdaterPlugin.statsUrlDefault)!
@@ -524,7 +525,6 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         implementation.restorePendingStats()
 
-        let nativeBuildVersionChanged = self.hasNativeBuildVersionChanged()
         let defaultChannelPersistenceDisabled = !persistDefaultChannelOnReinstall
         let restoredReinstall = defaultChannelPersistenceDisabled && self.isRestoredReinstall()
         var installMarkerCanBePrepared = true
@@ -545,6 +545,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         if defaultChannelPersistenceDisabled && installMarkerCanBePrepared {
             self.prepareDefaultChannelInstallMarker()
         }
+        var pendingChannel = DefaultChannelPreviewSnapshot.missing
         #if CAPGO_UPDATER_PREVIEW
         if !previewSessionEnabled,
            !defaultChannelCleanupMustRetry,
@@ -554,10 +555,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         #else
         if !defaultChannelCleanupMustRetry {
-            let hasLegacyPrefs = UserDefaults.standard.object(forKey: "CapacitorUpdater.previewPreviousDefaultChannelWasSet") != nil
-            if !self.restoreLegacyChannelSnapshotIfNeeded(fallbackToDefaults: hasLegacyPrefs) {
-                logger.warn("Default channel legacy preview restore remains pending")
-            }
+            pendingChannel = self.restoreLegacyChannelSnapshotIfNeeded()
         }
         #endif
 
@@ -568,6 +566,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         if defaultChannelCleanupMustRetry {
             implementation.defaultChannel = configDefaultChannel
             logger.warn("Using configured defaultChannel until persisted cleanup can retry")
+        } else if case let .snapshot(liveChannel) = pendingChannel {
+            implementation.defaultChannel = liveChannel ?? configDefaultChannel
         } else if let state = state, state.exists, state.isReadable {
             self.reconcileDefaultChannelDefaults(with: state.channel)
             implementation.defaultChannel = state.channel ?? configDefaultChannel
@@ -581,7 +581,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         } else {
             implementation.defaultChannel = configDefaultChannel
         }
-        if !defaultChannelCleanupMustRetry,
+        if !defaultChannelCleanupMustRetry, pendingChannel == .missing,
            state?.exists != true || (!defaultChannelPersistenceDisabled && state?.isReadable != true) {
             _ = self.persistDefaultChannelStateFromDefaults()
         }
@@ -1005,12 +1005,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return UserDefaults.standard.string(forKey: defaultChannelDefaultsKey)
     }
 
-    func reconcileDefaultChannelDefaults(with channel: String?) {
+    func reconcileDefaultChannelDefaults(with channel: String?, defaults: UserDefaults = .standard) {
         if let channel = channel {
-            UserDefaults.standard.set(channel, forKey: defaultChannelDefaultsKey)
+            defaults.set(channel, forKey: defaultChannelDefaultsKey)
         } else {
-            UserDefaults.standard.removeObject(forKey: defaultChannelDefaultsKey)
-            UserDefaults.standard.removeObject(forKey: defaultChannelFromSetChannelDefaultsKey)
+            defaults.removeObject(forKey: defaultChannelDefaultsKey)
+            defaults.removeObject(forKey: defaultChannelFromSetChannelDefaultsKey)
         }
     }
 
@@ -5512,8 +5512,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
     func restorePreviewPreviousNextBundle(defaults: UserDefaults = .standard) {
         guard let previousNextBundleId = defaults.string(forKey: self.previewPreviousNextBundleDefaultsKey),
-              !previousNextBundleId.isEmpty,
-              self.fallbackMeetsVersionFloor(self.implementation.getBundleInfo(id: previousNextBundleId)) else {
+              !previousNextBundleId.isEmpty else {
+            _ = self.implementation.setNextBundle(next: Optional<String>.none)
+            return
+        }
+        let queued = self.implementation.getBundleInfo(id: previousNextBundleId)
+        guard !queued.isErrorStatus(), !queued.isDeleted(), !queued.isDeleting(), self.fallbackMeetsVersionFloor(queued) else {
             _ = self.implementation.setNextBundle(next: Optional<String>.none)
             return
         }
@@ -5539,26 +5543,36 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
     /// Restores the saved live bundle and channel state if an installed app upgrades
     /// from a preview-enabled build to a stripped build while a preview session was active.
-    func cleanupLegacySessionIfNeeded(defaults: UserDefaults = .standard) {
+    func cleanupLegacySessionIfNeeded(nativeBuildVersionChanged: Bool, defaults: UserDefaults = .standard) {
         let sessionActiveKey = "CapacitorUpdater.previewSession"
-        guard defaults.bool(forKey: sessionActiveKey) else {
+        let active = defaults.bool(forKey: sessionActiveKey)
+        let catalogKey = "CapacitorUpdater.previewSessions"
+        let fallbackKey = "previewFallbackVersion"
+        if nativeBuildVersionChanged && (active || defaults.string(forKey: fallbackKey) != nil ||
+            defaults.dictionary(forKey: catalogKey)?.isEmpty == false) {
+            _ = self.implementation.setNextBundle(next: Optional<String>.none)
+            defaults.removeObject(forKey: catalogKey)
+            if !active {
+                defaults.removeObject(forKey: fallbackKey)
+            }
+        }
+        guard active else {
             return
         }
 
         logger.info("Clearing persisted legacy session after upgrade to build without preview support")
         self.restorePreviewPreviousAppId(defaults: defaults)
-        let fallbackKey = "previewFallbackVersion"
         self.restoreLegacyFallbackBundle(fallbackId: defaults.string(forKey: fallbackKey))
 
-        self.restorePreviewPreviousNextBundle(defaults: defaults)
-
-        let channelRestored = self.restoreLegacyChannelSnapshotIfNeeded(fallbackToDefaults: true)
-        if !channelRestored,
-           defaults.object(forKey: "CapacitorUpdater.previewPreviousDefaultChannelWasSet") == nil {
-            defaults.set(false, forKey: "CapacitorUpdater.previewPreviousDefaultChannelWasSet")
+        if !nativeBuildVersionChanged {
+            self.restorePreviewPreviousNextBundle(defaults: defaults)
         }
 
-        // The saved preview catalog belongs to future sessions, not the active session.
+        // Restore the channel after the reinstall policy has had a chance to clear it.
+        if defaults.object(forKey: previewPreviousDefaultChannelWasSetDefaultsKey) == nil {
+            defaults.set(false, forKey: previewPreviousDefaultChannelWasSetDefaultsKey)
+        }
+
         let legacyKeys = [
             fallbackKey,
             sessionActiveKey,
@@ -5595,53 +5609,37 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
-    private func readLegacyChannelSnapshot(snapshotFile: URL, fallbackToDefaults: Bool) -> DefaultChannelPreviewSnapshot {
-        let saved = self.defaultChannelPreviewSnapshotWithoutLock(file: snapshotFile)
-        guard saved == .missing, fallbackToDefaults else {
-            return saved
-        }
-        let defaults = UserDefaults.standard
-        let hadPrevious = defaults.object(forKey: "CapacitorUpdater.previewPreviousDefaultChannelWasSet") as? Bool ?? false
-        let channel = hadPrevious ? defaults.string(forKey: "CapacitorUpdater.previewPreviousDefaultChannel") : nil
-        do {
-            try self.persistDefaultChannelPreviewSnapshotWithoutLock(channel: channel, isValid: true, file: snapshotFile)
-            return .snapshot(channel)
-        } catch {
-            logger.warn("Cannot migrate legacy defaultChannel snapshot: \(error.localizedDescription)")
-            return .unreadable
-        }
-    }
-
-    @discardableResult
-    private func restoreLegacyChannelSnapshotIfNeeded(fallbackToDefaults: Bool = false) -> Bool {
+    // A pending snapshot takes precedence over stale channel state until both writes succeed.
+    func restoreLegacyChannelSnapshotIfNeeded(defaults: UserDefaults = .standard) -> DefaultChannelPreviewSnapshot {
         guard let snapshotFile = self.defaultChannelPreviewSnapshotFile(),
               let stateFile = self.defaultChannelStateFile() else {
-            return false
+            return .unreadable
         }
-
         defaultChannelStateLock.lock()
         defer { defaultChannelStateLock.unlock() }
 
-        switch self.readLegacyChannelSnapshot(snapshotFile: snapshotFile, fallbackToDefaults: fallbackToDefaults) {
-        case .missing, .invalidated:
-            UserDefaults.standard.removeObject(forKey: "CapacitorUpdater.previewPreviousDefaultChannel")
-            UserDefaults.standard.removeObject(forKey: "CapacitorUpdater.previewPreviousDefaultChannelWasSet")
-            return true
+        var saved = self.defaultChannelPreviewSnapshotWithoutLock(file: snapshotFile)
+        if saved == .missing, let hadChannel = defaults.object(forKey: previewPreviousDefaultChannelWasSetDefaultsKey) as? Bool {
+            saved = .snapshot(hadChannel ? defaults.string(forKey: previewPreviousDefaultChannelDefaultsKey) : nil)
+        }
+        switch saved {
         case .unreadable:
-            return false
+            return .unreadable
         case let .snapshot(channel):
+            self.reconcileDefaultChannelDefaults(with: channel, defaults: defaults)
             do {
                 try self.persistDefaultChannelStateWithoutLock(channel: channel, file: stateFile)
                 try self.persistDefaultChannelPreviewSnapshotWithoutLock(channel: nil, isValid: false, file: snapshotFile)
-                self.reconcileDefaultChannelDefaults(with: channel)
-                UserDefaults.standard.removeObject(forKey: "CapacitorUpdater.previewPreviousDefaultChannel")
-                UserDefaults.standard.removeObject(forKey: "CapacitorUpdater.previewPreviousDefaultChannelWasSet")
-                return true
             } catch {
                 logger.warn("Cannot restore legacy defaultChannel state: \(error.localizedDescription)")
-                return false
+                return saved
             }
+        case .missing, .invalidated:
+            break
         }
+        defaults.removeObject(forKey: previewPreviousDefaultChannelDefaultsKey)
+        defaults.removeObject(forKey: previewPreviousDefaultChannelWasSetDefaultsKey)
+        return .missing
     }
     #endif
 

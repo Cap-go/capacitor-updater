@@ -282,6 +282,8 @@ jobs:
           CAPGO_IOS_STRIPPED: '1'
         run: |
           ./scripts/test-ios.sh \
+            -only-testing:CapacitorUpdaterPluginTests/UpdateLifecycleTests/testStrippedNativeChangeInvalidatesPreviewQueue \
+            -only-testing:CapacitorUpdaterPluginTests/UpdateLifecycleTests/testStrippedChannelWriteFailureKeepsLiveChannelUntilRetry \
             -only-testing:CapacitorUpdaterPluginTests/UpdateLifecycleTests/testStrippedUpgradeRestoresLiveIdAndKeepsCatalog \
             -only-testing:CapacitorUpdaterPluginTests/UpdateLifecycleTests/testStrippedGesturesKeepDisabledPublicInterface \
             -only-testing:CapacitorUpdaterPluginTests/UpdateLifecycleTests/testRestoringQueuedBundleHonorsNativeMinimum

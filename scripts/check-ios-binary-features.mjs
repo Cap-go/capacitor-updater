@@ -86,13 +86,9 @@ function main() {
   }
 
   const symbolDump = execFileSync(NM_BIN, ['-U', ...objects], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
-  const stringsDump = execFileSync(STRINGS_BIN, ['-', ...objects], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
-  const combined = `${symbolDump}\n${stringsDump}`;
-
-  const found = FORBIDDEN_SYMBOLS.filter((needle) => combined.includes(needle));
-  const missing = FORBIDDEN_SYMBOLS.filter((needle) => !combined.includes(needle));
-
   if (expectedMode === 'absent') {
+    const stringsDump = execFileSync(STRINGS_BIN, ['-', ...objects], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+    const found = FORBIDDEN_SYMBOLS.filter((needle) => symbolDump.includes(needle) || stringsDump.includes(needle));
     if (found.length > 0) {
       console.error(
         `[check-ios-binary-features] FAIL: expected optional symbols to be absent from default iOS build, found: ${found.join(', ')}`,
@@ -105,6 +101,9 @@ function main() {
     return;
   }
 
+  // Only defined text symbols count. Bridge registration strings alone do not prove inclusion.
+  const defined = symbolDump.split('\n').filter((line) => /^[0-9a-f]+\s+[Tt]\s+/i.test(line));
+  const missing = FORBIDDEN_SYMBOLS.filter((needle) => !defined.some((line) => line.includes(needle)));
   if (missing.length > 0) {
     console.error(
       `[check-ios-binary-features] FAIL: expected optional symbols to be present when enabled, missing: ${missing.join(', ')}`,

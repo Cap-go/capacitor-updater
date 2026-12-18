@@ -597,6 +597,9 @@ extension CapacitorUpdaterPlugin {
                     manifestEntries: payload.manifest
                 )
 
+                guard self.implementation.canSet(bundle: next) else {
+                    throw self.makePreviewError("Downloaded preview bundle is missing its entry page")
+                }
                 let wasActive = self.previewSessionEnabled && self.implementation.getCurrentBundleId() == id
                 if wasActive {
                     guard self.implementation.set(id: next.getId()) else {
