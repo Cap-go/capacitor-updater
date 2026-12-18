@@ -22,6 +22,8 @@ public class DataManager {
         }
     }
 
+    // A caller may restage an ID while a previous worker is still waiting to read it.
+    private final Map<String, Map<String, Stage>> legacyReaders = new HashMap<>();
     private final Map<String, Stage> manifestsById = new HashMap<>();
 
     // KEEP may discard a later request after its payload was saved. Only the original
@@ -86,9 +88,27 @@ public class DataManager {
         if (context == null) return;
         File directory = snapshotDirectory(context);
         File[] files = directory == null ? null : directory.listFiles();
-        if (files == null || files.length == 0) return;
+        // A failed lookup can leave a fallback that no worker claimed. Capture
+        // before querying so a later handoff cannot be removed by a stale result.
+        Map<String, java.util.List<Stage>> unclaimed = new HashMap<>();
+        synchronized (this) {
+            legacyReaders.forEach((id, readers) -> {
+                for (Stage reader : readers.values()) {
+                    if (reader.owner() == null && !hasManifestRequest(id, reader.replacement())) {
+                        unclaimed.computeIfAbsent(id, (key) -> new java.util.ArrayList<>()).add(reader);
+                    }
+                }
+            });
+        }
+        if (unclaimed.isEmpty() && (files == null || files.length == 0)) return;
         var active = DownloadWorkerManager.getAllUnfinishedDownloadTags(context);
         if (active == null) return;
+        synchronized (this) {
+            unclaimed.forEach((id, readers) -> {
+                if (!active.contains(id)) readers.forEach((reader) -> removeLegacyReader(id, reader));
+            });
+        }
+        if (files == null) return;
         for (File file : files) {
             String name = file.getName();
             String suffix = name.endsWith(GROUP_SUFFIX) ? GROUP_SUFFIX : name.endsWith(TEMP_SUFFIX) ? TEMP_SUFFIX : SNAPSHOT_SUFFIX;
@@ -200,15 +220,34 @@ public class DataManager {
     // Modern workers use their own UUID-bound bytes independently of this stage.
     synchronized void bindLegacyReader(String id, String version, JSONArray staged, UUID owner, UUID replacement) {
         if (staged == null || (owner != null && hasManifestRequest(id, owner))) return;
+        var readers = legacyReaders.computeIfAbsent(id, (key) -> new HashMap<>());
+        Stage previous = readers.get(version);
         Stage current = manifestsById.get(id);
-        if (current == null || current.value() == staged) manifestsById.put(id, new Stage(staged, owner, version, replacement));
+        boolean replaceStage = current == previous || (current != null && current.value() == staged);
+        if (previous != null && (owner == null || owner.equals(previous.owner()))) {
+            owner = previous.owner();
+            staged = previous.value();
+        }
+        Stage reader = new Stage(staged, owner, version, replacement);
+        readers.put(version, reader);
+        if (replaceStage) manifestsById.put(id, reader);
+    }
+
+    private void removeLegacyReader(String id, Stage reader) {
+        var readers = legacyReaders.get(id);
+        if (readers == null || readers.get(reader.legacyVersion()) != reader) return;
+        readers.remove(reader.legacyVersion());
+        if (readers.isEmpty()) legacyReaders.remove(id);
+        if (manifestsById.get(id) == reader) manifestsById.remove(id);
     }
 
     synchronized void confirmAdmission(String id, UUID requestId) {
-        Stage current = manifestsById.get(id);
-        if (current != null && requestId.equals(current.replacement()) && hasManifestRequest(id, requestId)) {
-            manifestsById.put(id, new Stage(current.value(), requestId));
-        }
+        var requests = queued.get(id);
+        QueuedRequest request = requests == null ? null : requests.get(requestId);
+        var readers = legacyReaders.get(id);
+        if (request == null || readers == null) return;
+        Stage reader = readers.get(request.version());
+        if (reader != null && requestId.equals(reader.replacement())) removeLegacyReader(id, reader);
     }
 
     // A missing KEEP candidate never ran. Its legacy predecessor still needs the array.
@@ -223,22 +262,21 @@ public class DataManager {
     }
 
     synchronized JSONArray queuedManifest(String id, String digest, UUID requestId, String version) throws IOException {
+        var readers = legacyReaders.get(id);
+        Stage reader = readers == null ? null : readers.get(version);
         if (digest == null) {
-            // Legacy workers consume the staged array directly. Bind it when the worker reads it.
-            Stage stage = manifestsById.get(id);
+            Stage stage = reader != null ? reader : manifestsById.get(id);
             if (stage == null || (stage.owner() != null && !stage.owner().equals(requestId))) return null;
             if (stage.owner() == null) {
-                // If the queue read failed, only a digest-less worker with the same
-                // logical queue identity can claim the fallback, exactly once.
                 if (stage.legacyVersion() != null && !stage.legacyVersion().equals(version)) return null;
-                manifestsById.put(id, new Stage(stage.value(), requestId, stage.legacyVersion(), stage.replacement()));
+                Stage claimed = new Stage(stage.value(), requestId, stage.legacyVersion(), stage.replacement());
+                if (reader != null) readers.put(version, claimed);
+                if (manifestsById.get(id) == stage) manifestsById.put(id, claimed);
             }
             return stage.value();
         }
-        // A surviving worker from a previous process may already have a digest.
-        // Its disk snapshot is authoritative and must remain eligible for cleanup.
-        Stage stage = manifestsById.get(id);
-        if (stage != null && stage.legacyVersion() != null && requestId.equals(stage.owner())) manifestsById.remove(id);
+        // A surviving digest-backed worker uses its own disk snapshot.
+        if (reader != null && requestId.equals(reader.owner())) removeLegacyReader(id, reader);
         Map<UUID, QueuedRequest> requests = queued.get(id);
         QueuedRequest request = requests == null ? null : requests.get(requestId);
         QueuedManifest payload = request == null ? null : request.payload();
@@ -369,23 +407,33 @@ public class DataManager {
             });
         }
         Stage staged = manifestsById.get(id);
+        java.util.List<Stage> captured = new java.util.ArrayList<>();
+        var readers = legacyReaders.get(id);
+        if (readers != null) {
+            for (Stage reader : readers.values()) {
+                // Canonical cancellation covers legacy work only when both names coincide.
+                if (
+                    exactRequest != null
+                        ? exactRequest.equals(reader.owner()) || exactRequest.equals(reader.replacement())
+                        : version == null ||
+                              (version.equals(reader.legacyVersion()) &&
+                                  DownloadWorkerManager.uniqueDownloadName(id, version).equals(
+                                      DownloadWorkerManager.legacyDownloadName(id, version)
+                                  ))
+                ) {
+                    captured.add(reader);
+                }
+            }
+        }
         return () -> {
             synchronized (this) {
                 for (UUID uuid : cancelled) rollbackEnqueue(id, uuid);
-                if (staged == null || manifestsById.get(id) != staged) return;
-                // Canonical cancellation covers a legacy worker only when both names coincide.
-                boolean legacyCovered =
-                    staged.legacyVersion() != null &&
-                    exactRequest == null &&
-                    (version == null ||
-                        (version.equals(staged.legacyVersion()) &&
-                            DownloadWorkerManager.uniqueDownloadName(id, version).equals(
-                                DownloadWorkerManager.legacyDownloadName(id, version)
-                            )));
+                for (Stage reader : captured) removeLegacyReader(id, reader);
                 if (
-                    legacyCovered ||
-                    cancelled.contains(staged.owner()) ||
-                    (exactRequest != null && (exactRequest.equals(staged.owner()) || exactRequest.equals(staged.replacement())))
+                    staged != null &&
+                    staged.legacyVersion() == null &&
+                    manifestsById.get(id) == staged &&
+                    (cancelled.contains(staged.owner()) || (exactRequest != null && exactRequest.equals(staged.owner())))
                 ) manifestsById.remove(id);
             }
         };
@@ -440,6 +488,7 @@ public class DataManager {
         java.util.List<Runnable> cleanups = new java.util.ArrayList<>();
         var ids = new java.util.HashSet<>(queued.keySet());
         ids.addAll(manifestsById.keySet());
+        ids.addAll(legacyReaders.keySet());
         for (String id : ids) {
             cleanups.add(cancellationCleanup(id, null, null));
         }
@@ -472,6 +521,7 @@ public class DataManager {
         if (downloadId == null) {
             return null;
         }
+        legacyReaders.remove(downloadId);
         queued.remove(downloadId);
         Stage stage = manifestsById.remove(downloadId);
         return stage == null ? null : stage.value();
@@ -483,12 +533,14 @@ public class DataManager {
 
     public synchronized void clearManifest(String downloadId) {
         if (downloadId != null) {
+            legacyReaders.remove(downloadId);
             queued.remove(downloadId);
             this.manifestsById.remove(downloadId);
         }
     }
 
     public synchronized void clearAllManifests() {
+        legacyReaders.clear();
         queued.clear();
         this.manifestsById.clear();
     }

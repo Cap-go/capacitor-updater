@@ -2936,6 +2936,37 @@ public class AndroidCoreHardeningTest {
     }
 
     @Test
+    public void parkingAnotherManifestCannotRevokeBoundLegacyReader() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        DataManager data = DataManager.getInstance();
+        String id = "overlappedlegacy";
+        UUID owner = UUID.randomUUID();
+        UUID candidate = UUID.randomUUID();
+        JSONArray first = new JSONArray().put("first");
+        JSONArray parked = new JSONArray().put("parked");
+        try {
+            data.setManifest(id, first);
+            data.persistManifest(context, id, candidate, data.captureManifest(id), "1");
+            data.bindLegacyReader(id, "1", first, owner, candidate);
+            data.markSubmitted(id, candidate);
+            data.setManifest(id, parked);
+            assertSame(parked, data.getManifest(id));
+            assertSame(first, data.queuedManifest(id, null, owner, "1"));
+            data.discardStagedManifest(id, parked);
+            data.discardKeepCandidate(id, candidate);
+            assertSame(first, data.queuedManifest(id, null, owner, "1"));
+            assertNull(data.queuedManifest(id, null, UUID.randomUUID(), "1"));
+            data.setManifest(id, parked);
+            data.retireObservedManifest(id, "1", owner);
+            assertSame(parked, data.getManifest(id));
+            data.discardStagedManifest(id, parked);
+            assertNull(data.queuedManifest(id, null, owner, "1"));
+        } finally {
+            data.clearManifest(context, id);
+        }
+    }
+
+    @Test
     public void legacyManifestRemainsReadableAfterKeepDiscardsReplacement() throws Exception {
         assertLegacyManifestHandoff("keptold", false);
     }
@@ -3305,6 +3336,28 @@ public class AndroidCoreHardeningTest {
             }
         }
         verify(context, times(0)).getNoBackupFilesDir();
+    }
+
+    @Test
+    public void idleSweepOnlyReleasesUnclaimedFallbackAfterQueueIsKnownEmpty() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        DataManager data = DataManager.getInstance();
+        String id = "unclaimedfallback";
+        JSONArray fallback = new JSONArray().put("fallback");
+        data.setManifest(id, fallback);
+        data.bindLegacyReader(id, "1", fallback, null, UUID.randomUUID());
+        try (var work = org.mockito.Mockito.mockStatic(DownloadWorkerManager.class)) {
+            work.when(() -> DownloadWorkerManager.getAllUnfinishedDownloadTags(context)).thenReturn(null, Set.of(id), Set.of());
+            data.cleanupFinishedManifests(context);
+            assertSame(fallback, data.getManifest(id));
+            data.cleanupFinishedManifests(context);
+            assertSame(fallback, data.getManifest(id));
+            data.cleanupFinishedManifests(context);
+            assertNull(data.getManifest(id));
+            assertNull(data.queuedManifest(id, null, UUID.randomUUID(), "1"));
+        } finally {
+            data.clearManifest(context, id);
+        }
     }
 
     @Test
