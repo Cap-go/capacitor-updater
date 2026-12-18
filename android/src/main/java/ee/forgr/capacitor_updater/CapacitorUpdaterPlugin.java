@@ -4571,7 +4571,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     }
                 } catch (final CapgoUpdater.UnconfirmedDownloadException pending) {
                     // The exact observer still owns publication and failure telemetry.
-                    call.reject(pending.getMessage(), pending);
+                    call.reject(pending.getMessage(), "DOWNLOAD_UNCONFIRMED", pending);
                 } catch (final Exception e) {
                     logger.error("Failed to download from: " + url + " " + e.getMessage());
                     call.reject("Failed to download from: " + url, e);

@@ -3085,6 +3085,8 @@ public class AndroidCoreHardeningTest {
     }
 
     private enum MissingRead {
+        CANCELLED,
+        RESET,
         RETRY,
         FAILED,
         ABSENT,
@@ -3117,6 +3119,16 @@ public class AndroidCoreHardeningTest {
     @Test
     public void liveOnlySubscriptionRetriesWithoutAnotherQueueEmission() throws Exception {
         assertMissingObserver(true, false, true, true, MissingRead.RETRY);
+    }
+
+    @Test
+    public void exactCancellationAfterWaiterReleaseReportsOnce() throws Exception {
+        assertMissingObserver(true, false, true, false, MissingRead.CANCELLED);
+    }
+
+    @Test
+    public void resetCancellationAfterWaiterReleaseDoesNotReportFailure() throws Exception {
+        assertMissingObserver(true, false, true, false, MissingRead.RESET);
     }
 
     @Test
@@ -3336,14 +3348,22 @@ public class AndroidCoreHardeningTest {
                 if (!liveOnly) assertNotNull(data.loadManifest(app, id, digest));
                 assertNotNull(updater.prefs.getString(id + CapgoUpdater.MANIFEST_DEST_SUFFIX, null));
                 assertTrue(data.reserveManifestPublication(id, original));
+                if (read == MissingRead.RESET) updater.prefs.edit().putLong(CapgoUpdater.RESET_GENERATION, 1L).commit();
+                if (read == MissingRead.CANCELLED || read == MissingRead.RESET) when(success.getState()).thenReturn(
+                    WorkInfo.State.CANCELLED
+                );
                 if (fallback) live.setValue(List.of(success));
                 else exact.setValue(success);
             }
             if (read != MissingRead.ABSENT) {
                 long limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
                 while (updater.hasPendingDownloadFinalizationForBundleId(id) && System.nanoTime() < limit) Thread.sleep(5);
+                io.submit(() -> {}).get(3, TimeUnit.SECONDS);
                 assertTrue(updater.hasStoredBundleInfoForRetry(id));
-                if (read == MissingRead.FAILED) {
+                if (read == MissingRead.RESET) {
+                    verify(updater, times(0)).notifyListeners(org.mockito.ArgumentMatchers.eq("downloadFailed"), any());
+                    verify(updater, times(0)).sendStats("download_fail", "1.2.3");
+                } else if (read == MissingRead.FAILED || read == MissingRead.CANCELLED) {
                     assertEquals(BundleStatus.ERROR, updater.getBundleInfo(id).getStatus());
                     verify(updater).notifyListeners(org.mockito.ArgumentMatchers.eq("downloadFailed"), any());
                     verify(updater).sendStats("download_fail", "1.2.3");
@@ -3364,6 +3384,9 @@ public class AndroidCoreHardeningTest {
             assertFalse(DataManager.getInstance().hasManifestRequest(id, original));
             assertEquals(successor, DataManager.hasSnapshot(app, id));
             if (read != MissingRead.ABSENT) return;
+            int failures = liveOnly || successor ? 0 : 1;
+            verify(updater, times(failures)).notifyListeners(org.mockito.ArgumentMatchers.eq("downloadFailed"), any());
+            verify(updater, times(failures)).sendStats("download_fail", "1.2.3");
             if (successor) {
                 assertFalse(nextWaiter.isDone());
                 assertTrue(DataManager.getInstance().hasManifestRequest(id, replacement.getId()));

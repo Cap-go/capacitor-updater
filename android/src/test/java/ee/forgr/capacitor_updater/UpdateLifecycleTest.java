@@ -610,7 +610,7 @@ public class UpdateLifecycleTest {
         this.updater.manualDownloadError = pending;
         var call = manualDownloadCall();
         this.plugin.download(call);
-        verify(call).reject(pending.getMessage(), pending);
+        verify(call).reject(pending.getMessage(), "DOWNLOAD_UNCONFIRMED", pending);
         assertEquals(0, this.plugin.count("downloadFailed"));
         assertEquals(0, this.updater.statCount("download_fail"));
     }

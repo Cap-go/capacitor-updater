@@ -2580,7 +2580,7 @@ public class CapgoUpdater {
         BackgroundDownloadContext downloadContext
     ) {
         var work = new DownloadWorkerManager.ObservedWork(WorkManager.getInstance(context.getApplicationContext()), id, observedVersion);
-        var finalization = prepareDownloadObserver(context, id, observedVersion, setNext, downloadContext, new Object());
+        var finalization = prepareDownloadObserver(context, id, observedVersion, setNext, downloadContext, new Object(), null);
         finalization.observe.accept(work);
         return finalization;
     }
@@ -2592,7 +2592,8 @@ public class CapgoUpdater {
         String observedVersion,
         boolean setNext,
         BackgroundDownloadContext downloadContext,
-        Object registration
+        Object registration,
+        String attemptDest
     ) {
         // A manual waiter can exit before WorkManager settles; its origin must survive the future entry.
         final CompletableFuture<BundleInfo> observerWaiter = downloadFutures.get(id);
@@ -2891,6 +2892,41 @@ public class CapgoUpdater {
             if (observerRemoved.get()) {
                 return;
             }
+            // Only the terminal observer reports the loss of an unconfirmed manual
+            // transfer. A reset, deletion or newer attempt can already own this row.
+            Runnable reportLostTransfer = () -> {
+                if (
+                    finalization.terminalDecision == null ||
+                    finalization.terminalDecision.get() != DownloadTerminalDecision.MISSING_WORK ||
+                    attemptDest == null ||
+                    liveCancellationDest.get() != null
+                ) return;
+                deleteLock.lock();
+                try {
+                    if (
+                        finalization.cancelled ||
+                        prefs == null ||
+                        finalization.manifestGeneration != prefs.getLong(RESET_GENERATION, 0) ||
+                        hasPendingDownloadFinalizationForBundleId(id) ||
+                        !hasStoredBundleInfo(id)
+                    ) return;
+                    BundleInfo row = getBundleInfo(id);
+                    String key = id + (isManifestStagingFolderName(attemptDest) ? MANIFEST_DEST_SUFFIX : ZIP_DEST_SUFFIX);
+                    if (
+                        row.getStatus() != BundleStatus.DOWNLOADING ||
+                        !observedVersion.equals(row.getVersionName()) ||
+                        !attemptDest.equals(prefs.getString(key, null)) ||
+                        !finalization.claimFailureReport()
+                    ) return;
+                } finally {
+                    deleteLock.unlock();
+                }
+                Map<String, Object> event = new HashMap<>();
+                event.put("version", observedVersion);
+                event.put("error", "Download work ended without a result");
+                sendStats("download_fail", observedVersion);
+                notifyListeners("downloadFailed", event);
+            };
             // Shutdown of a live-only request waits for terminal delivery.
             // If WorkManager prunes the row first, use the same destination
             // and successor guards as an explicit cancellation.
@@ -2906,6 +2942,7 @@ public class CapgoUpdater {
                         }
                         String liveDest = liveCancellationDest.get();
                         if (liveDest != null) settleCancelledManifest(id, liveDest, observedVersion);
+                        else reportLostTransfer.run();
                     } finally {
                         cancelled.run();
                     }
@@ -3218,12 +3255,23 @@ public class CapgoUpdater {
                             retireMissingOrCancelled.accept(workInfo.getId(), false);
                             break;
                         }
+                        boolean released =
+                            finalization.terminalDecision != null &&
+                            finalization.terminalDecision.get() == DownloadTerminalDecision.MISSING_WORK;
+                        boolean releasedManifest = released && isManifestStagingFolderName(attemptDest);
                         retireDownloadFinalization(finalization);
                         io.execute(() -> {
                             DataManager.getInstance().retireObservedManifest(id, observedVersion, workInfo.getId());
-                            this.cleanupManifestStagingAfterDownloadCancelled(id);
+                            if (released) {
+                                try {
+                                    reportLostTransfer.run();
+                                } finally {
+                                    if (releasedManifest) settleCancelledManifest(id, attemptDest, observedVersion);
+                                }
+                            } else this.cleanupManifestStagingAfterDownloadCancelled(id);
                         });
-                        this.retireChargedRetryAttempt(observedVersion, id, false);
+                        // Guarded manifest settlement retires the charge only if this attempt still owns the destination.
+                        if (!releasedManifest) this.retireChargedRetryAttempt(observedVersion, id, false);
                         cancelled.run();
                         break;
                 }
@@ -3284,7 +3332,7 @@ public class CapgoUpdater {
         }
         DownloadFinalization finalization = null;
         try {
-            finalization = prepareDownloadObserver(context, id, version, setNext, downloadContext, registration);
+            finalization = prepareDownloadObserver(context, id, version, setNext, downloadContext, registration, dest);
 
             if (manifest != null) {
                 DataManager.getInstance().setManifest(id, manifest);

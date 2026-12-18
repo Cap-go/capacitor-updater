@@ -732,6 +732,11 @@ export interface CapacitorUpdaterPlugin {
    * For encrypted bundles, provide the `sessionKey` and `checksum` parameters.
    * For multi-file delta updates, provide the `manifest` array.
    *
+   * On Android, a rejection with code `DOWNLOAD_UNCONFIRMED` means the plugin
+   * could not confirm the transfer status while waiting. The download may
+   * still finish. Check `list()` for the version before retrying. A completed
+   * manual download still requires `next()` or `set()` to activate it.
+   *
    * **Android Background Runner note:** `@capacitor/background-runner` loads its
    * configured runner script from native APK assets. Live updates cannot replace
    * that runner script. Keep it stable across OTA updates and ship a native app
