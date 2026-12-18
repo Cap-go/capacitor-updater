@@ -2113,15 +2113,47 @@ public class AndroidCoreHardeningTest {
                 // Drain queued dispatches while the old UUID is still visible.
                 Field field = DownloadWorkerManager.class.getDeclaredField("cancelExecutor");
                 field.setAccessible(true);
-                ((java.util.concurrent.ExecutorService) field.get(null)).submit(() -> {}).get(3, TimeUnit.SECONDS);
+                var executor = (java.util.concurrent.ExecutorService) field.get(null);
+                Thread dispatcher = executor.submit(Thread::currentThread).get(3, TimeUnit.SECONDS);
                 verify(query, times(1)).get(any(Long.class), any(TimeUnit.class));
                 if (success) active.set(false);
                 else when(cancelled.get()).thenThrow(new java.util.concurrent.ExecutionException(new IOException("cancel rejected")));
                 assertTrue(DownloadWorkerManager.isCancelling(id));
-                callback.getValue().run();
+                if (success) callback.getValue().run();
+                else {
+                    // Rejection goes straight to release without a cleanup sweep.
+                    // Stop it at deleteLock and check the queue marker mid-callback.
+                    Field markers = DownloadWorkerManager.class.getDeclaredField("outstandingCancellations");
+                    markers.setAccessible(true);
+                    Field reservations = DownloadWorkerManager.class.getDeclaredField("pendingEnqueues");
+                    reservations.setAccessible(true);
+                    String name = DownloadWorkerManager.uniqueDownloadName(id, "1.2.3");
+                    CapgoUpdater.deleteLock.lock();
+                    java.util.concurrent.Future<?> completion;
+                    try {
+                        synchronized (reservations.get(null)) {
+                            assertEquals(uuid, ((Map<?, ?>) markers.get(null)).get(name));
+                        }
+                        completion = executor.submit(callback.getValue());
+                        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+                        while (!CapgoUpdater.deleteLock.hasQueuedThread(dispatcher) && System.nanoTime() < deadline) {
+                            Thread.sleep(1);
+                        }
+                        assertTrue(CapgoUpdater.deleteLock.hasQueuedThread(dispatcher));
+                        synchronized (reservations.get(null)) {
+                            assertFalse(
+                                "Retire the marker before releasing the bundle claim",
+                                ((Map<?, ?>) markers.get(null)).containsKey(name)
+                            );
+                        }
+                    } finally {
+                        CapgoUpdater.deleteLock.unlock();
+                    }
+                    completion.get(3, TimeUnit.SECONDS);
+                }
                 assertFalse(DownloadWorkerManager.isCancelling(id));
                 if (!success) {
-                    ((java.util.concurrent.ExecutorService) field.get(null)).submit(() -> {}).get(3, TimeUnit.SECONDS);
+                    executor.submit(() -> {}).get(3, TimeUnit.SECONDS);
                     verify(query, times(2)).get(any(Long.class), any(TimeUnit.class));
                     verify(continuation, times(0)).enqueue();
                     return;
