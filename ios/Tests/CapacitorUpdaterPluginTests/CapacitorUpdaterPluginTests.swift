@@ -3167,7 +3167,10 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertNotNil(updateCheckIndex)
         XCTAssertNotNil(noNeedUpdateIndex)
         XCTAssertLessThan(updateCheckIndex!, noNeedUpdateIndex!)
-        let lateBlockedPayload = XCTUnwrap(testPlugin.retainedNamedEventStore["updateCheckResult"])
+        guard let lateBlockedPayload = testPlugin.retainedNamedEventStore["updateCheckResult"] else {
+            XCTFail("blocked updateCheckResult was not retained for a late listener")
+            return
+        }
         XCTAssertEqual(lateBlockedPayload["error"] as? String, "disable_auto_update_to_major")
         XCTAssertEqual(lateBlockedPayload["kind"] as? String, "blocked")
     }

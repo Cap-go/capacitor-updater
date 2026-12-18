@@ -1354,13 +1354,24 @@ public class CapgoUpdater {
         return character >= '0' && character <= '9';
     }
 
+    private static String stripFloorWhitespace(final String value) {
+        final StringBuilder compact = new StringBuilder(value.length());
+        for (int index = 0; index < value.length(); index++) {
+            final char character = value.charAt(index);
+            if (!Character.isWhitespace(character)) {
+                compact.append(character);
+            }
+        }
+        return compact.toString();
+    }
+
     /** Numeric-core floor parser: strip build metadata, whitespace, then prerelease suffix before reading M.m.p. */
     static String stripFloorNumericCore(final String version) {
         final String withoutBuild = stripBuildMetadata(version);
         if (withoutBuild == null) {
             return null;
         }
-        final String compact = withoutBuild.replaceAll("\\s", "");
+        final String compact = stripFloorWhitespace(withoutBuild);
         if (compact.isEmpty()) {
             return null;
         }
@@ -1384,6 +1395,9 @@ public class CapgoUpdater {
                     end++;
                 }
                 if (end == 0) {
+                    if (i == 0) {
+                        return null;
+                    }
                     components[i] = BigInteger.ZERO;
                 } else {
                     try {
