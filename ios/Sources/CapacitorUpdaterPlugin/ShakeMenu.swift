@@ -657,26 +657,24 @@ extension UIWindow {
                 topVC.present(progressAlert, animated: true) {
                     DispatchQueue.global(qos: .userInitiated).async {
                         // Set the channel - respect plugin's allowSetDefaultChannel config
+                        let assignment = plugin.channelAssignment()
                         let setResult = updater.setChannel(
                             channel: name,
                             defaultChannelKey: "CapacitorUpdater.defaultChannel",
                             defaultChannelFromSetChannelKey: CapacitorUpdaterPlugin.defaultChannelFromSetChannelStorageKey,
                             allowSetDefaultChannel: plugin.allowSetDefaultChannel,
-                            configDefaultChannel: plugin.getConfig().getString("defaultChannel", "") ?? ""
+                            configDefaultChannel: plugin.getConfig().getString("defaultChannel", "") ?? "",
+                            requestAppId: assignment.requestAppId,
+                            persist: assignment.persist
                         )
 
-                        if !setResult.error.isEmpty {
+                        if setResult.error == "persistence_failed" || !setResult.error.isEmpty {
                             DispatchQueue.main.async {
                                 progressAlert.dismiss(animated: true) {
-                                    self.showError(message: "Failed to set channel: \(setResult.error)", plugin: plugin)
-                                }
-                            }
-                            return
-                        }
-                        guard plugin.persistDefaultChannelStateFromDefaults() else {
-                            DispatchQueue.main.async {
-                                progressAlert.dismiss(animated: true) {
-                                    self.showError(message: "Channel set to \(name), but local persistence failed.", plugin: plugin)
+                                    let message = setResult.error == "persistence_failed"
+                                        ? "Could not persist channel for this session."
+                                        : "Failed to set channel: \(setResult.error)"
+                                    self.showError(message: message, plugin: plugin)
                                 }
                             }
                             return

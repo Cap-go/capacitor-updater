@@ -211,7 +211,7 @@ extension CapacitorUpdaterPlugin {
 
     private func updateCurrentPreviewSessionMetadata(from preview: [String: Any]) {
         if let appId = self.metadataString(preview, "appId") {
-            self.implementation.appId = appId
+            self.replaceAppIdentity(appId)
             UserDefaults.standard.set(appId, forKey: self.previewAppIdDefaultsKey)
         } else {
             self.restorePreviewPreviousAppId()
@@ -304,7 +304,16 @@ extension CapacitorUpdaterPlugin {
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(self.appReadyTimeout), execute: workItem)
     }
 
-    private func preparePreviewFallbackIfNeeded() -> Bool {
+    func preparePreviewFallbackIfNeeded() -> Bool {
+        guard beginPreviewChannelTransition() else { return false }
+        guard savePreviewFallbackIfNeeded() else {
+            finishPreviewChannelTransition()
+            return false
+        }
+        return true
+    }
+
+    private func savePreviewFallbackIfNeeded() -> Bool {
         if self.previewSessionEnabled {
             return true
         }
@@ -325,6 +334,7 @@ extension CapacitorUpdaterPlugin {
 
         let previousDefaultChannel = self.persistedDefaultChannel()
         guard self.persistDefaultChannelPreviewSnapshot(channel: previousDefaultChannel) else {
+            _ = self.implementation.setPreviewFallbackBundle(fallback: nil)
             logger.error("Could not durably save the default channel preview snapshot")
             return false
         }
@@ -348,6 +358,7 @@ extension CapacitorUpdaterPlugin {
         self.previewSessionEnabled = true
         self.previewSessionAlertPending = true
         self.implementation.previewSession = true
+        self.finishPreviewChannelTransition()
         self.shakeMenuEnabled = true
         self.syncShakeMenuGestureRecognizer()
         UserDefaults.standard.set(true, forKey: self.previewSessionDefaultsKey)
@@ -379,7 +390,7 @@ extension CapacitorUpdaterPlugin {
         }
 
         if let previewAppId = previewAppId, !previewAppId.isEmpty {
-            self.implementation.appId = previewAppId
+            self.replaceAppIdentity(previewAppId)
             UserDefaults.standard.set(previewAppId, forKey: self.previewAppIdDefaultsKey)
             logger.info("Preview session using appId: \(previewAppId)")
         }
@@ -627,6 +638,9 @@ extension CapacitorUpdaterPlugin {
                     manifestEntries: payload.manifest
                 )
 
+                guard self.implementation.canSet(bundle: next) else {
+                    throw self.makePreviewError("Downloaded preview bundle is missing its entry page")
+                }
                 let wasActive = self.previewSessionEnabled && self.implementation.getCurrentBundleId() == id
                 if wasActive {
                     guard self.implementation.set(id: next.getId()) else {
@@ -1172,27 +1186,33 @@ extension CapacitorUpdaterPlugin {
         }
     }
 
-    func clearPreviewSessionForNativeBuildChange() {
-        guard self.previewSessionEnabled || self.implementation.getPreviewFallbackBundle() != nil || !self.previewSessions().isEmpty else {
+    func clearPreviewSessionForNativeBuildChange(resetOnUpdate: Bool) {
+        guard self.previewSessionEnabled || self.implementation.getPreviewFallbackBundle() != nil else {
             return
         }
         logger.info("Native build changed; clearing preview session state")
+        defaultChannelStateLock.lock()
         self.previewSessionEnabled = false
         self.previewSessionAlertPending = false
         self.isLeavingPreviewForIncomingLink = false
         self.implementation.previewSession = false
-        self.shakeMenuEnabled = self.getBooleanConfig("shakeMenu", defaultValue: false)
-        self.shakeChannelSelectorEnabled = self.getBooleanConfig("allowShakeChannelSelector", defaultValue: false)
-        self.shakeMenuGesture = Self.normalizedShakeMenuGesture(self.getStringConfig("shakeMenuGesture", defaultValue: Self.shakeMenuGestureShake))
-        self.syncShakeMenuGestureRecognizer()
         self.restorePreviewPreviousAppId()
         if !self.restorePreviewPreviousDefaultChannel() {
             logger.warn("Default channel preview restore will retry on next launch")
         }
+        defaultChannelStateLock.unlock()
+        self.shakeMenuEnabled = self.getBooleanConfig("shakeMenu", defaultValue: false)
+        self.shakeChannelSelectorEnabled = self.getBooleanConfig("allowShakeChannelSelector", defaultValue: false)
+        self.shakeMenuGesture = Self.normalizedShakeMenuGesture(self.getStringConfig("shakeMenuGesture", defaultValue: Self.shakeMenuGestureShake))
+        self.syncShakeMenuGestureRecognizer()
         _ = self.implementation.setPreviewFallbackBundle(fallback: nil)
-        _ = self.implementation.setNextBundle(next: Optional<String>.none)
+        if resetOnUpdate {
+            _ = self.implementation.setNextBundle(next: Optional<String>.none)
+            UserDefaults.standard.removeObject(forKey: self.previewSessionsDefaultsKey)
+        } else {
+            self.restorePreviewPreviousNextBundle()
+        }
         self.clearPreviewSessionPreferences()
-        UserDefaults.standard.removeObject(forKey: self.previewSessionsDefaultsKey)
         UserDefaults.standard.synchronize()
     }
 

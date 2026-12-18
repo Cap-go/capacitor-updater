@@ -2407,6 +2407,15 @@ import UIKit
         // Execute all operations concurrently and wait for completion
         manifestDownloadQueue.addOperations(operations, waitUntilFinished: true)
 
+        let index = destFolder.appendingPathComponent("index.html")
+        if !hasError.value && (!index.exist || index.isDirectory) {
+            failureStage = "validate_manifest"
+            recordInvalidEntry(NSError(
+                domain: "ManifestEntryError", code: 4,
+                userInfo: [NSLocalizedDescriptionKey: "Manifest bundle is missing a root index.html"]
+            ), "index.html")
+        }
+
         if hasError.value {
             let resolvedError = downloadError ?? NSError(
                 domain: "ManifestDownloadError",
@@ -2419,6 +2428,7 @@ import UIKit
             let checksumFailure = hasChecksumError.value
                 || (resolvedError as NSError).domain == "ChecksumError"
                 || decryptFailed
+                || (resolvedError as NSError).domain == "ManifestEntryError"
             if checksumFailure {
                 self.markIntegrityBlockedVersion(version: version)
             } else {
@@ -4067,6 +4077,12 @@ import UIKit
         self.hasStoredBundleInfo(id: id) && self.bundleExists(id: id)
     }
 
+    var preserveSavedPreviews = false
+
+    func isProtectedPreview(_ id: String, defaults: UserDefaults = .standard) -> Bool {
+        preserveSavedPreviews && defaults.dictionary(forKey: "CapacitorUpdater.previewSessions")?[id] is [String: Any]
+    }
+
     func bundleExists(id: String) -> Bool {
         let destPersist: URL
         do {
@@ -4225,6 +4241,7 @@ import UIKit
             !fallback.isBuiltin() &&
             previousFallbackId != bundle.getId() &&
             !fallbackIsPreviewFallback &&
+            !self.isProtectedPreview(previousFallbackId) &&
             !previousIsNext
         if shouldDeletePrevious {
             // Mark durable intent before fallback switch so a kill mid-flight still retries.
@@ -4258,7 +4275,8 @@ import UIKit
         defaultChannelKey: String,
         defaultChannelFromSetChannelKey: String,
         configDefaultChannel: String,
-        allowSetDefaultChannel: Bool
+        allowSetDefaultChannel: Bool,
+        persist: ((String?, String) -> Bool)? = nil
     ) -> SetChannel {
         let setChannel: SetChannel = SetChannel()
 
@@ -4269,16 +4287,27 @@ import UIKit
             return setChannel
         }
 
-        // Clear persisted defaultChannel and revert to config value
-        UserDefaults.standard.removeObject(forKey: defaultChannelKey)
-        UserDefaults.standard.removeObject(forKey: defaultChannelFromSetChannelKey)
-        UserDefaults.standard.synchronize()
-        self.defaultChannel = configDefaultChannel
-        self.logger.info("Persisted defaultChannel cleared, reverted to config value: \(configDefaultChannel)")
+        if let persist {
+            guard persist(nil, configDefaultChannel) else {
+                setChannel.error = "persistence_failed"
+                return setChannel
+            }
+        } else {
+            UserDefaults.standard.removeObject(forKey: defaultChannelKey)
+            UserDefaults.standard.removeObject(forKey: defaultChannelFromSetChannelKey)
+            UserDefaults.standard.synchronize()
+            self.defaultChannel = configDefaultChannel
+        }
 
         setChannel.status = "ok"
         setChannel.message = "Channel override removed"
         return setChannel
+    }
+
+    private func channelAssignmentInfo(_ requestAppId: (() -> String?)?) -> InfoObject? {
+        guard let requestAppId else { return self.createInfoObject() }
+        guard let issuingAppId = requestAppId() else { return nil }
+        return self.createInfoObject(appIdOverride: issuingAppId)
     }
 
     func setChannel(
@@ -4286,7 +4315,9 @@ import UIKit
         defaultChannelKey: String,
         defaultChannelFromSetChannelKey: String,
         allowSetDefaultChannel: Bool,
-        configDefaultChannel: String = ""
+        configDefaultChannel: String = "",
+        requestAppId: (() -> String?)? = nil,
+        persist: ((String?, String) -> Bool)? = nil
     ) -> SetChannel {
         let setChannel: SetChannel = SetChannel()
 
@@ -4318,7 +4349,10 @@ import UIKit
             setChannel.error = "invalid_config"
             return setChannel
         }
-        var parameters: InfoObject = self.createInfoObject()
+        guard var parameters = channelAssignmentInfo(requestAppId) else {
+            setChannel.error = "persistence_failed"
+            return setChannel
+        }
         parameters.channel = channel
         guard let request = createRequest(url: channelURL, method: "POST", parameters: parameters.toParameters()) else {
             setChannel.error = "Request failed: invalid request"
@@ -4369,23 +4403,25 @@ import UIKit
 
         if let error = responseValue.error {
             setChannel.error = error
-        } else if responseValue.unset == true {
-            UserDefaults.standard.removeObject(forKey: defaultChannelKey)
-            UserDefaults.standard.removeObject(forKey: defaultChannelFromSetChannelKey)
+            return setChannel
+        }
+        let choice = responseValue.unset == true ? nil : channel
+        if let persist {
+            guard persist(choice, configDefaultChannel) else {
+                setChannel.error = "persistence_failed"
+                return setChannel
+            }
+        } else {
+            self.defaultChannel = choice ?? configDefaultChannel
+            UserDefaults.standard.set(choice, forKey: defaultChannelKey)
+            UserDefaults.standard.set(choice == nil ? nil : true, forKey: defaultChannelFromSetChannelKey)
             UserDefaults.standard.synchronize()
-            self.defaultChannel = configDefaultChannel
-            self.logger.info("Public channel requested, channel override removed")
-
+        }
+        if choice == nil {
             setChannel.status = responseValue.status ?? "ok"
             setChannel.message = responseValue.message
                 ?? "Public channel requested, channel override removed. Device will use public channel automatically."
         } else {
-            self.defaultChannel = channel
-            UserDefaults.standard.set(channel, forKey: defaultChannelKey)
-            UserDefaults.standard.set(true, forKey: defaultChannelFromSetChannelKey)
-            UserDefaults.standard.synchronize()
-            self.logger.info("defaultChannel persisted locally: \(channel)")
-
             setChannel.status = responseValue.status ?? ""
             setChannel.message = responseValue.message ?? ""
         }

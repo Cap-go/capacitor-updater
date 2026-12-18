@@ -295,7 +295,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private let cleanupLock = NSLock()
     // Short lock for cleanupComplete/cleanupTimedOut only. Never hold across cleanupGroup.wait.
     private let cleanupStateLock = NSLock()
-    let defaultChannelStateLock = NSLock()
+    let defaultChannelStateLock = NSRecursiveLock()
+    private var channelGeneration = 0
+    private var preparingPreviewChannel = false
     private let cleanupGroup = DispatchGroup()
     private var cleanupComplete = false
     private var cleanupTimedOut = false
@@ -320,10 +322,28 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     var shakeMenuPinchGestureTriggered = false
     #endif
     #if CAPGO_UPDATER_PREVIEW
-    public var previewSessionEnabled = false
+    private var activePreview = false
+    public var previewSessionEnabled: Bool {
+        get {
+            defaultChannelStateLock.lock()
+            defer { defaultChannelStateLock.unlock() }
+            return activePreview
+        }
+        set {
+            defaultChannelStateLock.lock()
+            defer { defaultChannelStateLock.unlock() }
+            if activePreview != newValue { channelGeneration &+= 1 }
+            activePreview = newValue
+        }
+    }
     var previewSessionAlertPending = false
     var isLeavingPreviewForIncomingLink = false
     var previewTransitionClearWorkItem: DispatchWorkItem?
+    #else
+    public var previewSessionEnabled: Bool {
+        get { false }
+        set { /* Disabled at build time. */ }
+    }
     #endif
     let semaphoreReady = DispatchSemaphore(value: 0)
     // Best-effort flag: set before we expect notifyAppReady (load/reload).
@@ -421,6 +441,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         implementation.httpsOnly = getConfig().getBoolean("httpsOnly", true)
         implementation.builtinMinimum = getConfig().getBoolean("builtinMinimum", false)
         resetWhenUpdate = getConfig().getBoolean("resetWhenUpdate", true)
+        implementation.preserveSavedPreviews = !resetWhenUpdate
         #if CAPGO_UPDATER_SHAKE_MENU
         shakeMenuEnabled = getConfig().getBoolean("shakeMenu", false)
         shakeChannelSelectorEnabled = getConfig().getBoolean("allowShakeChannelSelector", false)
@@ -1040,12 +1061,115 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return UserDefaults.standard.string(forKey: defaultChannelDefaultsKey)
     }
 
-    func reconcileDefaultChannelDefaults(with channel: String?) {
+    func reconcileDefaultChannelDefaults(with channel: String?, defaults: UserDefaults = .standard) {
         if let channel = channel {
-            UserDefaults.standard.set(channel, forKey: defaultChannelDefaultsKey)
+            defaults.set(channel, forKey: defaultChannelDefaultsKey)
         } else {
-            UserDefaults.standard.removeObject(forKey: defaultChannelDefaultsKey)
-            UserDefaults.standard.removeObject(forKey: defaultChannelFromSetChannelDefaultsKey)
+            defaults.removeObject(forKey: defaultChannelDefaultsKey)
+            defaults.removeObject(forKey: defaultChannelFromSetChannelDefaultsKey)
+        }
+    }
+
+    #if CAPGO_UPDATER_PREVIEW
+    func beginPreviewChannelTransition() -> Bool {
+        defaultChannelStateLock.lock()
+        defer { defaultChannelStateLock.unlock() }
+        guard !preparingPreviewChannel else { return false }
+        preparingPreviewChannel = true
+        channelGeneration &+= 1
+        return true
+    }
+
+    func finishPreviewChannelTransition() {
+        defaultChannelStateLock.lock()
+        defer { defaultChannelStateLock.unlock() }
+        preparingPreviewChannel = false
+        channelGeneration &+= 1
+    }
+    #endif
+
+    func replaceAppIdentity(_ appId: String) {
+        defaultChannelStateLock.lock()
+        defer { defaultChannelStateLock.unlock() }
+        guard implementation.appId != appId else { return }
+        channelGeneration &+= 1
+        implementation.appId = appId
+    }
+
+    func channelChangeWriter(defaults: UserDefaults = .standard) -> (String?, String) -> Bool {
+        channelAssignment(defaults: defaults).persist
+    }
+
+    func channelAssignment(defaults: UserDefaults = .standard) -> (requestAppId: () -> String?, persist: (String?, String) -> Bool) {
+        defaultChannelStateLock.lock()
+        defer { defaultChannelStateLock.unlock() }
+        let appId = implementation.appId
+        let generation = channelGeneration
+        let preview = previewSessionEnabled
+        let accepted = !preparingPreviewChannel && (preview || !implementation.previewSession)
+        let requestAppId = { [weak self] () -> String? in
+            guard let self else { return nil }
+            self.defaultChannelStateLock.lock()
+            defer { self.defaultChannelStateLock.unlock() }
+            guard accepted, !self.preparingPreviewChannel, generation == self.channelGeneration,
+                  appId == self.implementation.appId,
+                  preview == (self.previewSessionEnabled || self.implementation.previewSession) else { return nil }
+            return appId
+        }
+        let persist = { [weak self] (channel: String?, configured: String) -> Bool in
+            guard let self else { return false }
+            self.defaultChannelStateLock.lock()
+            defer { self.defaultChannelStateLock.unlock() }
+            guard requestAppId() != nil,
+                  self.persistExplicitChannelChange(channel, preview: preview, defaults: defaults) else { return false }
+            self.reconcileDefaultChannelDefaults(with: channel, defaults: defaults)
+            if channel != nil { defaults.set(true, forKey: self.defaultChannelFromSetChannelDefaultsKey) }
+            self.implementation.defaultChannel = channel ?? configured
+            return true
+        }
+        return (requestAppId, persist)
+    }
+
+    private func hasRecoverableChannelWithoutLock(_ snapshot: URL, defaults: UserDefaults) -> Bool {
+        switch self.defaultChannelPreviewSnapshotWithoutLock(file: snapshot) {
+        case .missing:
+            return defaults.object(forKey: previewPreviousDefaultChannelWasSetDefaultsKey) != nil
+        case .invalidated:
+            return false
+        case .snapshot, .unreadable:
+            return true
+        }
+    }
+
+    private func persistExplicitChannelChange(_ channel: String?, preview: Bool, defaults: UserDefaults) -> Bool {
+        guard let stateFile = self.defaultChannelStateFile() else { return false }
+        do {
+            if preview {
+                try self.persistDefaultChannelStateWithoutLock(channel: channel, file: stateFile)
+                return true
+            }
+            guard let snapshot = self.defaultChannelPreviewSnapshotFile() else { return false }
+            let pending = self.hasRecoverableChannelWithoutLock(snapshot, defaults: defaults)
+            if pending {
+                try self.persistDefaultChannelPreviewSnapshotWithoutLock(channel: channel, isValid: true, file: snapshot)
+            }
+            do {
+                try self.persistDefaultChannelStateWithoutLock(channel: channel, file: stateFile)
+                if pending {
+                    try self.persistDefaultChannelPreviewSnapshotWithoutLock(channel: nil, isValid: false, file: snapshot)
+                }
+            } catch {
+                guard pending, self.defaultChannelPreviewSnapshotWithoutLock(file: snapshot) == .snapshot(channel) else {
+                    throw error
+                }
+                logger.warn("Live channel saved in recovery snapshot. State cleanup will retry on launch.")
+            }
+            defaults.removeObject(forKey: previewPreviousDefaultChannelDefaultsKey)
+            defaults.removeObject(forKey: previewPreviousDefaultChannelWasSetDefaultsKey)
+            return true
+        } catch {
+            logger.warn("Cannot save channel choice: \(error.localizedDescription)")
+            return false
         }
     }
 
@@ -1240,7 +1364,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         #if CAPGO_UPDATER_PREVIEW
         let startupPreviewFloorDeferral = self.previewSessionEnabled
         if nativeBuildVersionChanged {
-            self.clearPreviewSessionForNativeBuildChange()
+            self.clearPreviewSessionForNativeBuildChange(resetOnUpdate: resetWhenUpdate)
         }
         self.leavePreviewSessionForLaunchURLIfNeeded()
         #else
@@ -2987,6 +3111,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
     @objc func unsetChannel(_ call: CAPPluginCall) {
         let triggerAutoUpdate = call.getBool("triggerAutoUpdate", false)
+        let persist = self.channelChangeWriter()
         self.saveCallForAsyncHandling(call)
         DispatchQueue.global(qos: .utility).async {
             let configDefaultChannel = self.getConfig().getString("defaultChannel", "")!
@@ -2994,8 +3119,13 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 defaultChannelKey: self.defaultChannelDefaultsKey,
                 defaultChannelFromSetChannelKey: self.defaultChannelFromSetChannelDefaultsKey,
                 configDefaultChannel: configDefaultChannel,
-                allowSetDefaultChannel: self.allowSetDefaultChannel
+                allowSetDefaultChannel: self.allowSetDefaultChannel,
+                persist: persist
             )
+            if res.error == "persistence_failed" {
+                self.rejectCall(call, message: "Could not persist channel for this session", code: "UNSETCHANNEL_PERSISTENCE_FAILED")
+                return
+            }
             if res.error != "" {
                 let message = res.message.isEmpty ? res.error : res.message
                 self.rejectCall(call, message: message, code: "UNSETCHANNEL_FAILED", data: [
@@ -3003,10 +3133,6 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     "error": res.error
                 ])
             } else {
-                guard self.persistDefaultChannelStateFromDefaults() else {
-                    self.rejectCall(call, message: "Channel override removed but local persistence failed", code: "UNSETCHANNEL_PERSISTENCE_FAILED")
-                    return
-                }
                 if self._isAutoUpdateEnabled() && triggerAutoUpdate {
                     self.logger.info("Calling autoupdater after channel change!")
                     // Check if download is already in progress (with timeout protection)
@@ -3031,6 +3157,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
         let triggerAutoUpdate = call.getBool("triggerAutoUpdate") ?? false
+        let assignment = self.channelAssignment()
         self.saveCallForAsyncHandling(call)
         DispatchQueue.global(qos: .utility).async {
             let configDefaultChannel = self.getConfig().getString("defaultChannel", "")!
@@ -3039,8 +3166,14 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 defaultChannelKey: self.defaultChannelDefaultsKey,
                 defaultChannelFromSetChannelKey: self.defaultChannelFromSetChannelDefaultsKey,
                 allowSetDefaultChannel: self.allowSetDefaultChannel,
-                configDefaultChannel: configDefaultChannel
+                configDefaultChannel: configDefaultChannel,
+                requestAppId: assignment.requestAppId,
+                persist: assignment.persist
             )
+            if res.error == "persistence_failed" {
+                self.rejectCall(call, message: "Could not persist channel for this session", code: "SETCHANNEL_PERSISTENCE_FAILED")
+                return
+            }
             if res.error != "" {
                 // Fire channelPrivate event if channel doesn't allow self-assignment
                 if res.error.contains("cannot_update_via_private_channel") || res.error.contains("channel_self_set_not_allowed") {
@@ -3065,10 +3198,6 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     "error": errorCode
                 ])
             } else {
-                guard self.persistDefaultChannelStateFromDefaults() else {
-                    self.rejectCall(call, message: "Channel changed but local persistence failed", code: "SETCHANNEL_PERSISTENCE_FAILED")
-                    return
-                }
                 if self._isAutoUpdateEnabled() && triggerAutoUpdate {
                     self.logger.info("Calling autoupdater after channel change!")
                     // Check if download is already in progress (with timeout protection)
@@ -4666,10 +4795,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         notifyNoNeedUpdate: Bool = true,
         admittedBackgroundCheckGeneration: UInt64? = nil
     ) {
-        // Clear download in progress flag - this is called at the end of every download attempt
-        // whether it succeeds, fails, or is skipped (e.g., already up to date)
         downloadLock.lock()
-        defer { downloadLock.unlock() }
         var generationStillCurrent = true
         if let admitted = admittedBackgroundCheckGeneration {
             generationStillCurrent = admitted == backgroundCheckGeneration
@@ -4677,6 +4803,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         downloadInProgress = false
         downloadActiveVersionName = nil
         downloadStartTime = nil
+        downloadLock.unlock()
 
         self.consumeOnLaunchDirectUpdateAttempt(plannedDirectUpdate: plannedDirectUpdate)
 
@@ -4940,7 +5067,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                             "updateAvailable",
                             data: ["bundle": builtinBundle.toJSON()],
                             retainUntilConsumed: true,
-                            clearRetainedEvents: ["noNeedUpdate"],
+                            clearRetainedEvents: ["noNeedUpdate", "updateCheckResult"],
                             admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                         )
                     }
@@ -5461,7 +5588,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                 self.notifyListenersOnMain(
                                     "updateAvailable",
                                     data: ["bundle": resolvedNext.toJSON()],
-                                    clearRetainedEvents: ["noNeedUpdate"],
+                                    clearRetainedEvents: ["noNeedUpdate", "updateCheckResult"],
                                     admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                                 )
                                 self.endBackGroundTaskWithNotif(
@@ -5509,7 +5636,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                             self.notifyListenersOnMain(
                                 "updateAvailable",
                                 data: ["bundle": resolvedNext.toJSON()],
-                                clearRetainedEvents: ["noNeedUpdate"],
+                                clearRetainedEvents: ["noNeedUpdate", "updateCheckResult"],
                                 admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                             )
                             let installed = self.installNextIfInBackground()
@@ -5554,7 +5681,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                             "updateAvailable",
                             data: ["bundle": resolvedNext.toJSON()],
                             retainUntilConsumed: true,
-                            clearRetainedEvents: ["noNeedUpdate"],
+                            clearRetainedEvents: ["noNeedUpdate", "updateCheckResult"],
                             admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                         )
                         self.endBackGroundTaskWithNotif(

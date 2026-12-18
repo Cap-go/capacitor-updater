@@ -544,6 +544,12 @@ declare module '@capacitor/cli' {
       shakeMenu?: boolean;
 
       /**
+       * @deprecated Use `shakeMenu` instead. Kept for backward-compatible TypeScript config.
+       * @since 8.48.0
+       */
+      stripShakeMenu?: boolean;
+
+      /**
        * Choose which native gesture opens the preview/channel menu.
        * This applies to both {@link PluginsConfig.CapacitorUpdater.shakeMenu}
        * and {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector}.

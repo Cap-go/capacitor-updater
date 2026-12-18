@@ -2414,7 +2414,7 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertTrue(plugin.shakeMenuEnabled)
         XCTAssertTrue(plugin.shakeChannelSelectorEnabled)
         XCTAssertEqual(updater.lastSetNextBundleId, validNextId)
-        XCTAssertNil(UserDefaults.standard.string(forKey: fallbackKey))
+        XCTAssertNil(updater.lastPreviewFallbackBundle)
         XCTAssertFalse(plugin.previewSessionEnabled)
         XCTAssertFalse(updater.previewSession)
     }
