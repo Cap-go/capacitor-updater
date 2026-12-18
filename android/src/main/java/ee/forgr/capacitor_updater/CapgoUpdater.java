@@ -1244,10 +1244,6 @@ public class CapgoUpdater {
         return ageMs >= LEGACY_MANIFEST_STAGING_MIN_AGE_MS;
     }
 
-    void saveManifestStagingDest(final String bundleId, final String dest) {
-        if (prefs != null) saveDownloadDestination(bundleId, dest, true, prefs.getLong(RESET_GENERATION, 0));
-    }
-
     void clearManifestStagingDest(final String bundleId) {
         final SharedPreferences.Editor prefsEditor = this.editPrefs();
         if (prefsEditor == null || bundleId == null) {
@@ -2761,9 +2757,12 @@ public class CapgoUpdater {
         // and failure handling so shutdown, cancellation and rejection settle once.
         finalization.failDownload = (failedData, failedWork) -> {
             boolean enqueueRejected = failedWork == null;
-            if (!terminalHandled.compareAndSet(false, true)) return;
-            removeObserver.run();
-            observedDownloadVersions.remove(registration);
+            // A failed worker already claimed terminal delivery in the observer.
+            if (enqueueRejected) {
+                if (!terminalHandled.compareAndSet(false, true)) return;
+                removeObserver.run();
+                observedDownloadVersions.remove(registration);
+            }
 
             String error = failedData.getString(DownloadService.ERROR);
             logger.error("Download failed");
@@ -3048,9 +3047,22 @@ public class CapgoUpdater {
                     if (observed.confirmedActive || observed.provisional) releaseMissing.run();
                     return;
                 }
+                WorkInfo.State state = workInfo.getState();
+                if (state.isFinished()) {
+                    // Serialize every terminal state with shutdown's cleanup-only claim.
+                    synchronized (terminalHandled) {
+                        if (!terminalHandled.compareAndSet(false, true)) return;
+                    }
+                    removeObserver.run();
+                    observedDownloadVersions.remove(registration);
+                    if (liveCancellationDest.get() != null) {
+                        retireMissingOrCancelled.accept(workInfo.getId(), false);
+                        return;
+                    }
+                }
                 Data progress = workInfo.getProgress();
 
-                switch (workInfo.getState()) {
+                switch (state) {
                     case ENQUEUED:
                         // A run attempt already happened, so WorkManager scheduled a retry (network lost midway,
                         // 5xx, ...). Retries back off without limit, so a direct install must not keep the launch
@@ -3084,17 +3096,6 @@ public class CapgoUpdater {
                         notifyDownload(id, percent);
                         break;
                     case SUCCEEDED:
-                        synchronized (terminalHandled) {
-                            if (!terminalHandled.compareAndSet(false, true)) break;
-                        }
-                        removeObserver.run();
-                        observedDownloadVersions.remove(registration);
-
-                        if (liveCancellationDest.get() != null) {
-                            // Cancellation lost the race. Keep the terminal callback for cleanup only.
-                            retireMissingOrCancelled.accept(workInfo.getId(), false);
-                            break;
-                        }
                         logger.info("Download succeeded: " + workInfo.getState());
                         Data outputData = workInfo.getOutputData();
                         String dest = outputData.getString(DownloadService.FILEDEST);
@@ -3287,13 +3288,6 @@ public class CapgoUpdater {
                         finalization.failDownload.accept(workInfo.getOutputData(), workInfo);
                         break;
                     case CANCELLED:
-                        if (!terminalHandled.compareAndSet(false, true)) break;
-                        removeObserver.run();
-                        observedDownloadVersions.remove(registration);
-                        if (liveCancellationDest.get() != null) {
-                            retireMissingOrCancelled.accept(workInfo.getId(), false);
-                            break;
-                        }
                         boolean released =
                             finalization.terminalDecision != null &&
                             finalization.terminalDecision.get() == DownloadTerminalDecision.MISSING_WORK;

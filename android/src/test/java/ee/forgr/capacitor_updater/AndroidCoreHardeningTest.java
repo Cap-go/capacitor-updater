@@ -3048,7 +3048,7 @@ public class AndroidCoreHardeningTest {
             // A terminal row skips matchesDownloadingRow, isolating the destination check.
             BundleStatus status = registered ? BundleStatus.DOWNLOADING : BundleStatus.PENDING;
             assertTrue(updater.saveBundleInfo(id, new BundleInfo(id, version, status, new Date(), "")));
-            updater.saveManifestStagingDest(id, dest);
+            stageTestManifest(updater, id, dest);
             assertTrue(staging.mkdirs());
             if (registered) {
                 // The successor has registered but has not written its own destination.
@@ -3140,6 +3140,10 @@ public class AndroidCoreHardeningTest {
         }
     }
 
+    private static void stageTestManifest(CapgoUpdater updater, String id, String dest) {
+        updater.saveDownloadDestination(id, dest, true, updater.prefs.getLong(CapgoUpdater.RESET_GENERATION, 0));
+    }
+
     private enum MissingRead {
         DELETED,
         ABSENT_RESET,
@@ -3169,6 +3173,11 @@ public class AndroidCoreHardeningTest {
     @Test
     public void liveOnlyShutdownRetiresRunningManifest() throws Exception {
         assertMissingObserver(true, false, true, true, MissingRead.RUNNING);
+    }
+
+    @Test
+    public void rejectedShutdownCancellationRetiresLateFailureWithoutReporting() throws Exception {
+        assertMissingObserver(true, false, true, true, MissingRead.FAILED);
     }
 
     @Test
@@ -3422,6 +3431,7 @@ public class AndroidCoreHardeningTest {
                 assertEquals(!liveOnly && !zip, DataManager.hasSnapshot(context, id));
                 if (liveOnly) {
                     assertTrue(requests.getValue().getWorkSpec().input.getBoolean(DataManager.LIVE_ONLY, false));
+                    if (read == MissingRead.FAILED) when(manager.cancelWorkById(original)).thenThrow(new IllegalStateException("rejected"));
                     updater.shutdown(true);
                     verify(manager).cancelWorkById(original);
                     assertNotNull(updater.prefs.getString(id + CapgoUpdater.MANIFEST_DEST_SUFFIX, null));
@@ -3492,6 +3502,7 @@ public class AndroidCoreHardeningTest {
                     assertEquals(BundleStatus.ERROR, updater.getBundleInfo(id).getStatus());
                     assertFalse(new File(updater.documentsDir, "versions/" + id + "/index.html").exists());
                     assertFalse(updater.prefs.contains(id + CapgoUpdater.MANIFEST_DEST_SUFFIX));
+                    verify(updater, times(0)).notifyListeners(org.mockito.ArgumentMatchers.eq("downloadFailed"), any());
                     verify(updater, times(0)).sendStats("download_fail", "1.2.3");
                 } else if (reset) {
                     verify(updater, times(0)).notifyListeners(org.mockito.ArgumentMatchers.eq("downloadFailed"), any());
@@ -5348,7 +5359,7 @@ public class AndroidCoreHardeningTest {
         String dest = "capgo_manifest_recover002";
         String version = "2.0.0";
         assertTrue(owner.saveBundleInfo(id, new BundleInfo(id, version, BundleStatus.DOWNLOADING, new Date(), "")));
-        owner.saveManifestStagingDest(id, dest);
+        stageTestManifest(owner, id, dest);
         DataManager data = DataManager.getInstance();
         data.setManifest(id, new JSONArray());
         String digest = data.persistManifest(context, id);
@@ -5405,7 +5416,7 @@ public class AndroidCoreHardeningTest {
                 assertTrue(
                     registry.saveBundleInfo(orphan, new BundleInfo(orphan, version, BundleStatus.DOWNLOADING, new java.util.Date(), ""))
                 );
-                registry.saveManifestStagingDest(orphan, dest);
+                stageTestManifest(registry, orphan, dest);
                 assertThrows(IOException.class, () ->
                     registry.recoverManifestDownload(
                         orphan,
@@ -5529,7 +5540,7 @@ public class AndroidCoreHardeningTest {
         String id = "resetjob01",
             dest = "capgo_manifest_" + id;
         assertTrue(owner.saveBundleInfo(id, new BundleInfo(id, "5.0.0", BundleStatus.DOWNLOADING, new Date(), "")));
-        owner.saveManifestStagingDest(id, dest);
+        stageTestManifest(owner, id, dest);
         try (var downloads = org.mockito.Mockito.mockStatic(DownloadWorkerManager.class)) {
             assertThrows(IOException.class, () ->
                 owner.recoverManifestDownload(
@@ -5813,7 +5824,7 @@ public class AndroidCoreHardeningTest {
         try {
             owner.recoveryGeneration = stored.getLong(CapgoUpdater.RESET_GENERATION, 0);
             assertTrue(owner.saveBundleInfo(id, new BundleInfo(id, "5.0.0", BundleStatus.DOWNLOADING, new Date(), "")));
-            owner.saveManifestStagingDest(id, dest);
+            stageTestManifest(owner, id, dest);
             SharedPreferences.Editor backing = stored.edit();
             var failing = mock(SharedPreferences.Editor.class, org.mockito.AdditionalAnswers.delegatesTo(backing));
             org.mockito.Mockito.doAnswer((inv) -> {
@@ -5964,7 +5975,7 @@ public class AndroidCoreHardeningTest {
             dest = "capgo_manifest_" + id;
         try {
             assertTrue(owner.saveBundleInfo(id, new BundleInfo(id, "5.0.0", BundleStatus.DOWNLOADING, new Date(), "")));
-            owner.saveManifestStagingDest(id, dest);
+            stageTestManifest(owner, id, dest);
             DownloadService worker = queuedTransferWorker(
                 context,
                 owner.documentsDir,
@@ -6042,7 +6053,7 @@ public class AndroidCoreHardeningTest {
             assertEquals(CapgoUpdater.PROCESS_ID, owner.prefs.getString(CapgoUpdater.RESET_STAGING_PROCESS, null));
             owner.recoveryGeneration = owner.prefs.getLong(CapgoUpdater.RESET_GENERATION, 0);
             assertTrue(owner.saveBundleInfo(id, new BundleInfo(id, "5.0.0", BundleStatus.DOWNLOADING, new Date(), "")));
-            owner.saveManifestStagingDest(id, dest);
+            stageTestManifest(owner, id, dest);
             // Simulate the stored identity belonging to the process that died before finalization.
             owner.prefs.edit().putString(CapgoUpdater.RESET_STAGING_PROCESS, "previous").commit();
             owner.recoveryProcess = "previous";
@@ -6098,7 +6109,7 @@ public class AndroidCoreHardeningTest {
         String id = "latejob001",
             dest = "capgo_manifest_" + id;
         assertTrue(owner.saveBundleInfo(id, new BundleInfo(id, "5.0.0", BundleStatus.DOWNLOADING, new Date(), "")));
-        owner.saveManifestStagingDest(id, dest);
+        stageTestManifest(owner, id, dest);
         try (var downloads = org.mockito.Mockito.mockStatic(DownloadWorkerManager.class)) {
             if (rollback) {
                 CapgoUpdater.ResetState previous = owner.captureResetState();
@@ -6357,7 +6368,7 @@ public class AndroidCoreHardeningTest {
         String dest = "capgo_manifest_" + id;
         BundleInfo row = new BundleInfo(id, "5.0.0", BundleStatus.DOWNLOADING, new java.util.Date(), "");
         assertTrue(owner.saveBundleInfo(id, row));
-        owner.saveManifestStagingDest(id, dest);
+        stageTestManifest(owner, id, dest);
         File index = new File(owner.documentsDir, "versions/" + id + "/index.html");
         Files.createDirectories(index.getParentFile().toPath());
         Files.write(index.toPath(), new byte[] { 1 });
@@ -6426,7 +6437,7 @@ public class AndroidCoreHardeningTest {
         String dest = "capgo_manifest_recover001";
         String version = "1.0.0";
         assertTrue(owner.saveBundleInfo(id, new BundleInfo(id, version, BundleStatus.DOWNLOADING, new java.util.Date(), "")));
-        owner.saveManifestStagingDest(id, dest);
+        stageTestManifest(owner, id, dest);
         assertThrows(IllegalStateException.class, () ->
             owner.recoverManifestDownload(
                 id,
@@ -6488,7 +6499,7 @@ public class AndroidCoreHardeningTest {
         }
         for (BundleStatus status : List.of(BundleStatus.DELETING, BundleStatus.DELETED, BundleStatus.PENDING)) {
             assertTrue(owner.saveBundleInfo(id, new BundleInfo(id, version, status, new java.util.Date(), "")));
-            owner.saveManifestStagingDest(id, dest);
+            stageTestManifest(owner, id, dest);
             owner.failRecoveredManifest(id, dest, version, false, false);
             assertEquals(status, owner.getBundleInfo(id).getStatus());
         }
@@ -6559,7 +6570,7 @@ public class AndroidCoreHardeningTest {
             worker.previewSession = id.startsWith("preview");
             String dest = "capgo_manifest_" + id;
             assertTrue(worker.saveBundleInfo(id, new BundleInfo(id, "3.0.0", BundleStatus.DOWNLOADING, new java.util.Date(), "")));
-            worker.saveManifestStagingDest(id, dest);
+            stageTestManifest(worker, id, dest);
             worker.failRecoveredManifest(id, dest, "3.0.0", false, false);
             assertTrue(worker.saveBundleInfo(id, null));
         }
@@ -6844,7 +6855,7 @@ public class AndroidCoreHardeningTest {
         registry.CAP_SERVER_PATH = com.getcapacitor.plugin.WebView.CAP_SERVER_PATH;
         registry.prefs = context.getSharedPreferences(com.getcapacitor.plugin.WebView.WEBVIEW_PREFS_NAME, Context.MODE_PRIVATE);
         assertTrue(registry.saveBundleInfo(id, new BundleInfo(id, "5.0.0", BundleStatus.DOWNLOADING, new java.util.Date(), "")));
-        registry.saveManifestStagingDest(id, "capgo_manifest_" + id);
+        stageTestManifest(registry, id, "capgo_manifest_" + id);
         DataManager data = DataManager.getInstance();
         data.setManifest(id, new JSONArray());
         data.persistManifest(context, id);
@@ -6941,7 +6952,7 @@ public class AndroidCoreHardeningTest {
         registry.CAP_SERVER_PATH = com.getcapacitor.plugin.WebView.CAP_SERVER_PATH;
         registry.prefs = context.getSharedPreferences(com.getcapacitor.plugin.WebView.WEBVIEW_PREFS_NAME, Context.MODE_PRIVATE);
         assertTrue(registry.saveBundleInfo(id, new BundleInfo(id, "5.0.0", BundleStatus.DOWNLOADING, new java.util.Date(), "")));
-        registry.saveManifestStagingDest(id, dest);
+        stageTestManifest(registry, id, dest);
         File stale = new File(docs, dest + "/stale.js");
         Files.createDirectories(stale.getParentFile().toPath());
         Files.write(stale.toPath(), new byte[] { 1 });
@@ -7176,7 +7187,7 @@ public class AndroidCoreHardeningTest {
             assertTrue(
                 registry.saveBundleInfo(successor, new BundleInfo(successor, "5.0.0", BundleStatus.DOWNLOADING, new java.util.Date(), ""))
             );
-            registry.saveManifestStagingDest(successor, "capgo_manifest_" + successor);
+            stageTestManifest(registry, successor, "capgo_manifest_" + successor);
             manager.setManifest(successor, manifest);
             manager.persistManifest(context, successor);
             manager.clearManifest(successor);
@@ -7199,7 +7210,7 @@ public class AndroidCoreHardeningTest {
             CapacitorUpdaterPlugin.instanceLoaded = true;
             try {
                 assertNull(CapacitorUpdaterPlugin.currentPlugin());
-                registry.saveManifestStagingDest(id, dest);
+                stageTestManifest(registry, id, dest);
                 assertTrue(runRecoveredWorker(context, params) instanceof androidx.work.ListenableWorker.Result.Success);
                 assertNull(manager.loadManifest(context, id, digest));
                 assertFalse(registry.prefs.contains(id + CapgoUpdater.MANIFEST_DEST_SUFFIX));
@@ -7576,7 +7587,7 @@ public class AndroidCoreHardeningTest {
         updater.saveBundleInfo(id, new BundleInfo(id, "3.0.0", BundleStatus.DOWNLOADING, new Date(), ""));
         DataManager.getInstance().setManifest(id, new JSONArray("[{\"file_name\":\"index.html\"}]"));
         updater.CAP_SERVER_PATH = com.getcapacitor.plugin.WebView.CAP_SERVER_PATH;
-        updater.saveManifestStagingDest(id, "capgo_manifest_" + id);
+        stageTestManifest(updater, id, "capgo_manifest_" + id);
         UUID submittedId = UUID.randomUUID();
         String digest = null;
         if (liveOnly) {
@@ -7662,7 +7673,7 @@ public class AndroidCoreHardeningTest {
                         assertTrue(updater.hasPendingRetryCharge("3.0.0"));
                         if (replaced) {
                             assertTrue(replacement.mkdirs());
-                            updater.saveManifestStagingDest(id, replacement.getName());
+                            stageTestManifest(updater, id, replacement.getName());
                         }
                     } finally {
                         release.countDown();
@@ -8151,7 +8162,7 @@ public class AndroidCoreHardeningTest {
         String id = "shrace0001";
         updater.saveBundleInfo(id, new BundleInfo(id, "6.0.0", BundleStatus.DOWNLOADING, new Date(), ""));
         File staging = new File(docs, "capgo_manifest_" + id);
-        updater.saveManifestStagingDest(id, staging.getName());
+        stageTestManifest(updater, id, staging.getName());
         if (!delaySuccess) {
             assertTrue(staging.mkdirs());
             Files.writeString(new File(staging, "index.html").toPath(), "finished-content");
