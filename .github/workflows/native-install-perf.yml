@@ -4,6 +4,7 @@ on:
     branches: [main]
     paths:
       - 'scripts/perf/**'
+      - 'android/src/androidTest/java/ee/forgr/capacitor_updater/StoredZipTest.java'
       - 'android/src/main/java/ee/forgr/capacitor_updater/ParallelZip.java'
       - 'android/src/main/java/ee/forgr/capacitor_updater/CapgoUpdater.java'
       - 'android/src/main/java/ee/forgr/capacitor_updater/DownloadService.java'

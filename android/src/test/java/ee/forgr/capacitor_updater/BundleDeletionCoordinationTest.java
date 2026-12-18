@@ -611,6 +611,10 @@ public class BundleDeletionCoordinationTest {
             harness.complete(state, harness.enqueuedDest, manifest, "", "");
             while (!harness.tasks.isEmpty()) harness.tasks.remove(0).run();
             verify(updater, never()).backgroundDownloadSettled(any(), anyString(), any());
+            if (manifest) {
+                verify(updater, times(deleted ? 0 : 1)).sendStats("download_fail", VERSION);
+                verify(updater, times(deleted ? 0 : 1)).notifyListeners(eq("downloadFailed"), anyMap());
+            }
             if (state == WorkInfo.State.SUCCEEDED && !deleted) {
                 // Interrupted waiter claimed terminal decision before finalization: late SUCCEEDED aborts publication.
                 assertFalse(Files.exists(root.resolve("versions").resolve(ID).resolve("index.html")));

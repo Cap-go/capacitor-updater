@@ -8121,43 +8121,65 @@ public class AndroidCoreHardeningTest {
             }
 
             // A cold worker may still recover before cancellation or the deferred ERROR write reaches disk.
-            for (String id : List.of("raceInt004", "raceOut005", "preview006", "preview007")) {
-                boolean interrupted = id.equals("raceInt004") || id.equals("preview006");
-                spyUpdater.previewSession = id.startsWith("preview");
-                assertTrue(spyUpdater.saveBundleInfo(id, new BundleInfo(id, "4.3.0", BundleStatus.DOWNLOADING, new Date(), "")));
-                CompletableFuture<BundleInfo> wait = new CompletableFuture<>() {
-                    @Override
-                    public BundleInfo get(long timeout, TimeUnit unit) throws TimeoutException, InterruptedException {
-                        if (interrupted) throw new InterruptedException();
-                        throw new TimeoutException();
+            org.mockito.Mockito.doNothing().when(spyUpdater).sendStats("download_fail", "4.3.0");
+            org.mockito.Mockito.doNothing().when(spyUpdater).sendStats("download_fail", "4.3.1");
+            boolean originalPreview = spyUpdater.previewSession;
+            try {
+                for (String id : List.of("raceInt004", "raceOut005", "preview006", "preview007")) {
+                    boolean interrupted = id.equals("raceInt004") || id.equals("preview006");
+                    spyUpdater.previewSession = id.startsWith("preview");
+                    String version = interrupted ? "4.3.1" : "4.3.0";
+                    assertTrue(spyUpdater.saveBundleInfo(id, new BundleInfo(id, version, BundleStatus.DOWNLOADING, new Date(), "")));
+                    CompletableFuture<BundleInfo> wait = new CompletableFuture<>() {
+                        @Override
+                        public BundleInfo get(long timeout, TimeUnit unit) throws TimeoutException, InterruptedException {
+                            if (interrupted) throw new InterruptedException();
+                            throw new TimeoutException();
+                        }
+                    };
+                    doReturn(wait).when(spyUpdater).newDownloadFuture();
+                    try {
+                        InvocationTargetException failure = assertThrows(InvocationTargetException.class, () ->
+                            awaitManual.invoke(
+                                spyUpdater,
+                                id,
+                                "https://example.com/update",
+                                spyUpdater.manifestStagingDest(),
+                                version,
+                                "",
+                                "",
+                                new JSONArray().put("file")
+                            )
+                        );
+                        assertTrue(failure.getCause() instanceof IOException);
+                        assertEquals(!spyUpdater.previewSession, failure.getCause() instanceof CapgoUpdater.UnconfirmedDownloadException);
+                        assertTrue(
+                            interrupted
+                                ? failure.getCause().getCause() instanceof InterruptedException
+                                : failure.getCause().getCause() instanceof TimeoutException
+                        );
+                        assertEquals(interrupted, Thread.currentThread().isInterrupted());
+                        dwmStatic.verify(() ->
+                            DownloadWorkerManager.cancelBundleDownload(any(), org.mockito.ArgumentMatchers.eq(id), any())
+                        );
+                    } finally {
+                        Thread.interrupted();
                     }
-                };
-                doReturn(wait).when(spyUpdater).newDownloadFuture();
-                try {
-                    InvocationTargetException failure = assertThrows(InvocationTargetException.class, () ->
-                        awaitManual.invoke(
-                            spyUpdater,
-                            id,
-                            "https://example.com/update",
-                            spyUpdater.manifestStagingDest(),
-                            "4.3.0",
-                            "",
-                            "",
-                            new JSONArray().put("file")
-                        )
-                    );
-                    assertTrue(failure.getCause() instanceof IOException);
-                    assertEquals(!spyUpdater.previewSession, failure.getCause() instanceof CapgoUpdater.UnconfirmedDownloadException);
-                    assertTrue(
-                        interrupted
-                            ? failure.getCause().getCause() instanceof InterruptedException
-                            : failure.getCause().getCause() instanceof TimeoutException
-                    );
-                    assertEquals(interrupted, Thread.currentThread().isInterrupted());
-                    dwmStatic.verify(() -> DownloadWorkerManager.cancelBundleDownload(any(), org.mockito.ArgumentMatchers.eq(id), any()));
-                } finally {
-                    Thread.interrupted();
                 }
+            } finally {
+                spyUpdater.previewSession = originalPreview;
+            }
+            Field ioField = CapgoUpdater.class.getDeclaredField("io");
+            ioField.setAccessible(true);
+            ((java.util.concurrent.ExecutorService) ioField.get(spyUpdater)).submit(() -> {}).get(5, TimeUnit.SECONDS);
+            assertEquals(BundleStatus.ERROR, spyUpdater.getBundleInfo("raceInt004").getStatus());
+            assertEquals(BundleStatus.ERROR, spyUpdater.getBundleInfo("raceOut005").getStatus());
+            for (String version : List.of("4.3.0", "4.3.1")) {
+                verify(spyUpdater).sendStats("download_fail", version);
+                verify(spyUpdater).notifyListeners(
+                    org.mockito.ArgumentMatchers.eq("downloadFailed"),
+                    org.mockito.ArgumentMatchers.argThat((event) -> version.equals(event.get("version")))
+                );
             }
         } finally {
             updater.shutdown(false);

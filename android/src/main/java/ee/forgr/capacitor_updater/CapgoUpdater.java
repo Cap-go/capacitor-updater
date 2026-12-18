@@ -4696,8 +4696,11 @@ public class CapgoUpdater {
                     DownloadWorkerManager.cancelBundleDownload(ctx, id, version);
                 }
                 logger.error(manifest != null ? "Timed out waiting for manifest download" : "Timed out waiting for download");
+                if (manifest != null && !previewDownload) {
+                    deferManifestWaitFailure(id, version, dest);
+                    throw new UnconfirmedDownloadException(e);
+                }
                 this.markDownloadErrorUnlessDeleted(id, version, deadlineNanos, false);
-                if (manifest != null && !previewDownload) throw new UnconfirmedDownloadException(e);
                 throw new IOException("Timed out waiting for download after " + DOWNLOAD_FUTURE_TIMEOUT_MINUTES + " minutes", e);
             }
             if (terminalDecision.get() == DownloadTerminalDecision.MISSING_WORK) {
@@ -4718,8 +4721,11 @@ public class CapgoUpdater {
                     DownloadWorkerManager.cancelBundleDownload(ctx, id, version);
                 }
                 logger.error(manifest != null ? "Interrupted waiting for manifest download" : "Interrupted waiting for download");
+                if (manifest != null && !previewDownload) {
+                    deferManifestWaitFailure(id, version, dest);
+                    throw new UnconfirmedDownloadException(e);
+                }
                 this.markDownloadErrorUnlessDeleted(id, version, null, true);
-                if (manifest != null && !previewDownload) throw new UnconfirmedDownloadException(e);
                 throw new IOException("Interrupted waiting for download: " + e.getMessage(), e);
             }
             if (terminalDecision.get() == DownloadTerminalDecision.MISSING_WORK) {
@@ -4747,6 +4753,47 @@ public class CapgoUpdater {
         } finally {
             downloadTerminalDecisions.remove(id, terminalDecision);
             unreportedDownloadFailures.remove(id);
+        }
+    }
+
+    // TIMED_OUT owns failure reporting. Keep disk work off the bounded waiter and only
+    // announce failure after ERROR is durable, when cold recovery can no longer publish.
+    private void deferManifestWaitFailure(String id, String version, String dest) {
+        try {
+            io.execute(() -> {
+                deleteLock.lock();
+                try {
+                    BundleInfo row = getBundleInfo(id);
+                    if (
+                        !version.equals(row.getVersionName()) ||
+                        isBundleBeingDeleted(id) ||
+                        (row.getStatus() != BundleStatus.DOWNLOADING && row.getStatus() != BundleStatus.ERROR)
+                    ) return;
+                    // Cancellation may already have cleared the original destination.
+                    String current = prefs.getString(id + MANIFEST_DEST_SUFFIX, null);
+                    if (current != null && !dest.equals(current)) return;
+                    long generation = prefs.getLong(RESET_GENERATION, 0);
+                    boolean reset = prefs.getLong(id + DOWNLOAD_GENERATION_SUFFIX, generation) != generation;
+                    markInterruptedDownloadBundle(id);
+                    if (
+                        !saveBundleInfo(id, new BundleInfo(id, version, BundleStatus.ERROR, new Date(), "")) ||
+                        reset ||
+                        prefs.getBoolean(INCOMPLETE_FAIL_REPORTED_PREFIX + id, false)
+                    ) return;
+                    SharedPreferences.Editor reported = prefs.edit();
+                    reported.putBoolean(INCOMPLETE_FAIL_REPORTED_PREFIX + id, true);
+                    reported.apply();
+                } finally {
+                    deleteLock.unlock();
+                }
+                Map<String, Object> event = new HashMap<>();
+                event.put("version", version);
+                event.put("error", "Manifest download wait ended before completion");
+                sendStats("download_fail", version);
+                notifyListeners("downloadFailed", event);
+            });
+        } catch (RejectedExecutionException ignored) {
+            // Shutdown left the outcome unconfirmed. Recovery owns the persisted row.
         }
     }
 
