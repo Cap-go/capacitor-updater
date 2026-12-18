@@ -1277,7 +1277,7 @@ function verifyChecklist(repoRoot, head, target, title, body) {
   if (git('rev-parse', 'FETCH_HEAD') !== head) throw new Error('Resolution branch changed during fetch');
   const parent = git('show', '-s', '--format=%P', head);
   if (!VALID_SHA_RE.test(parent) || git('show', '-s', '--format=%s', head) !== title ||
-      git('diff', '--name-only', parent, head) !== 'BACKPORT_CONFLICT.md' ||
+      !/^[AM]\tBACKPORT_CONFLICT\.md$/.test(git('diff', '--no-renames', '--name-status', parent, head)) ||
       !git('ls-tree', head, 'BACKPORT_CONFLICT.md').startsWith('100644 blob ') ||
       git('show', head + ':BACKPORT_CONFLICT.md') !== body) {
     throw new Error('Refusing to reuse a modified resolution branch');
@@ -1968,7 +1968,9 @@ function createOrUpdateIssue(repo, title, body, searchTitle, env, commentOnExist
   }
   const existing = run(
     'gh',
-    ['issue', 'list', '--repo', repo, '--state', 'open', '--search', `${searchTitle} in:title`, '--json', 'number', '-q', '.[0].number // empty'],
+    ['issue', 'list', '--repo', repo, '--state', commentOnExisting ? 'open' : 'all', '--search', `${searchTitle} in:title`,
+      '--json', 'number,title', '-q', commentOnExisting ? '.[0].number // empty' :
+        `[.[] | select(.title == ${JSON.stringify(title)})][0].number // empty`],
     { env, timeout: 30_000 },
   );
   // Failed lookups cannot establish that creating a new issue is safe.
@@ -2750,10 +2752,18 @@ export function commitPushAndOpenPr({
     ghToken,
     secretsToRedact,
   });
-  return openBackportPr({ repoRoot, branchName, targetBranch, sha, method, versionInfo, ghToken, repoSlug, ghEnv, secretsToRedact, prTitle, prBody });
+  const draftHead = method === 'conflict' ? runGit(['rev-parse', 'HEAD'], { cwd: repoRoot }).trim() : null;
+  return openBackportPr({ repoRoot, branchName, targetBranch, sha, method, versionInfo, ghToken, repoSlug, ghEnv, secretsToRedact, prTitle, prBody, draftHead });
 }
 
-function openBackportPr({ repoRoot, branchName, targetBranch, sha, method, versionInfo, ghToken, repoSlug, ghEnv, secretsToRedact, prTitle, prBody }) {
+function verifyDraftHead(runPr, repoSlug, prNumber, draftHead) {
+  if (!prNumber || !draftHead) throw new Error('Cannot verify published resolution draft');
+  const actual = runPr(['view', prNumber, '--repo', repoSlug, '--json', 'headRefOid', '-q', '.headRefOid'],
+    'Failed to read resolution draft head');
+  if (actual !== draftHead) throw new Error(`Resolution draft #${prNumber} changed during publication. Inspect the branch before continuing.`);
+}
+
+function openBackportPr({ repoRoot, branchName, targetBranch, sha, method, versionInfo, ghToken, repoSlug, ghEnv, secretsToRedact, prTitle, prBody, draftHead }) {
   const result = { branch: branchName, sha, method, version: versionInfo?.toVersion || null };
   if (!ghToken || !repoSlug) return result;
 
@@ -2771,6 +2781,7 @@ function openBackportPr({ repoRoot, branchName, targetBranch, sha, method, versi
   const lookup = ['list', ...branchArgs, '--state', 'open', '--json', 'number,isCrossRepository', '-q', '[.[] | select(.isCrossRepository == false)][0].number // empty'];
   let prNumber = runPr(lookup, `Pushed backport branch ${branchName}, but failed to query existing open PRs`);
   if (prNumber) {
+    if (method === 'conflict') verifyDraftHead(runPr, repoSlug, prNumber, draftHead);
     runPr(['edit', prNumber, '--repo', repoSlug, ...metadata],
       `Pushed backport branch ${branchName}, but failed to update metadata for existing PR #${prNumber}`);
   } else {
@@ -2781,6 +2792,7 @@ function openBackportPr({ repoRoot, branchName, targetBranch, sha, method, versi
     }
     prNumber = runPr(lookup, `Created PR from ${branchName}, but failed to read PR number`);
   }
+  if (method === 'conflict') verifyDraftHead(runPr, repoSlug, prNumber, draftHead);
   console.log(`Opened/updated v8 backport PR #${prNumber || '(unknown)'} from ${branchName}.`);
   return { ...result, prNumber };
 }
@@ -3250,6 +3262,11 @@ export function runBackportV9ToV8(options = {}) {
           subject: prior.subject || runGit(['log', '-1', '--format=%s', sha], { cwd: repoRoot }).trim(),
           updatedAt: new Date().toISOString(),
         });
+      } else if (['rejected', 'skipped'].includes(prior.status) &&
+          !['release-or-ci-chore', 'empty-commit', 'protected-paths-only'].includes(prior.reason) &&
+          (options.conflictDrafts ?? v9Cfg.conflictDrafts) &&
+          lookupPrState(`backport/v9-to-${targetBranch}-${sha.slice(0, 8)}-conflict`).status === 'merged') {
+        missingTrailers.push(sha);
       }
       continue;
     }
@@ -4280,7 +4297,13 @@ function readCurrentRemoteQueueState({ repoRoot, stateBranch, targetBranch, stat
 export function publishPreparedBackport(options = {}) {
   // Finish independent publications before surfacing notification failures.
   const failedNotices = [];
-  const result = publishBackportArtifact(options, failedNotices);
+  let result;
+  try {
+    result = publishBackportArtifact(options, failedNotices);
+  } catch (error) {
+    if (!failedNotices.length) throw error;
+    throw new Error(`${error.message || error}. Failed to notify maintainers of missing trailers for ${failedNotices.join(', ')}`, { cause: error });
+  }
   if (failedNotices.length) {
     throw new Error('Failed to notify maintainers of missing trailers for ' + failedNotices.join(', '));
   }
@@ -4343,10 +4366,16 @@ function publicationContext(options) {
     resolutions, findOpenPr, createIssue };
 }
 
-function fetchPublicationRefs({ options, repoRoot, targetBranch, stateBranch, ghToken, secretsToRedact }) {
+function fetchPublicationRefs({ options, repoRoot, targetBranch, stateBranch, ghToken, secretsToRedact, artifact, v9Cfg }) {
   if (!options.skipRemoteFetch) {
     const runRemote = options.runGitRemote || tryRunGitRemote;
-    const targetFetchRes = runRemote(['fetch', 'origin', targetBranch, '--tags'], {
+    const refs = [targetBranch];
+    if (artifact.pr?.method === 'conflict') {
+      const source = v9Cfg.sourceBranch || 'main';
+      if (!isSafeRef(source)) throw new Error('Invalid backport source branch');
+      refs.push(`+refs/heads/${source}:refs/remotes/origin/${source}`);
+    }
+    const targetFetchRes = runRemote(['fetch', 'origin', ...refs, '--tags'], {
       cwd: repoRoot,
       ghToken,
       secretsToRedact,
@@ -4406,6 +4435,21 @@ function persistPublicationDelta(context, incomingState, existingRemoteState) {
   return mergedState;
 }
 
+function publishTrailerNotices(context, failedNotices) {
+  const { artifact, createIssue, repoSlug, ghEnv } = context;
+  if (artifact.missingTrailers?.length) {
+    const history = runGit(['log', '--format=%B', 'origin/' + context.targetBranch], { cwd: context.repoRoot });
+    const delivered = extractBackportedShas(history);
+    for (const sha of new Set(artifact.missingTrailers)) {
+      if (!VALID_SHA_RE.test(sha)) throw new Error('Invalid missing-trailer SHA');
+      if (isShaInSet(sha, delivered)) continue;
+      const title = 'Verify undelivered v8 resolution ' + sha;
+      const body = `The merged resolution for ${sha} lacks a Backported-from trailer. Verify the target tree, remove any outstanding checklist and apply the source fix if missing. Add the source trailer only after confirming delivery. The queue has not acknowledged this commit.`;
+      if (!createIssue(repoSlug, title, body, title, ghEnv, false)) failedNotices.push(sha);
+    }
+  }
+}
+
 function publishNotices(context, escalationCheck, failedNotices) {
   const { artifact, skipPush, ghToken, repoSlug, createIssue, ghEnv, secretsToRedact } = context;
   if (escalationCheck.superseded) {
@@ -4415,14 +4459,7 @@ function publishNotices(context, escalationCheck, failedNotices) {
   }
 
   if (skipPush || !ghToken || !repoSlug) return;
-  if (artifact.missingTrailers) {
-    for (const sha of new Set(artifact.missingTrailers)) {
-      if (!VALID_SHA_RE.test(sha)) throw new Error('Invalid missing-trailer SHA');
-      const title = 'Verify undelivered v8 resolution ' + sha;
-      const body = `The merged resolution for ${sha} lacks a Backported-from trailer. Verify the target tree, remove any outstanding checklist and apply the source fix if missing. Add the source trailer only after confirming delivery. The queue has not acknowledged this commit.`;
-      if (!createIssue(repoSlug, title, body, title, ghEnv, false)) failedNotices.push(sha);
-    }
-  }
+  publishTrailerNotices(context, failedNotices);
   if (artifact.issue && !escalationCheck.superseded) {
     createIssue(
       repoSlug,
@@ -4500,6 +4537,23 @@ function publicationBlocker(context, ref) {
   return hasResolutionHistory(context, ref) ? { status: 'pr-exists', createdPrs: [] } : null;
 }
 
+function stageChecklist(repoRoot, checklist, git = runGit) {
+  const marker = 'BACKPORT_CONFLICT.md';
+  const file = path.join(repoRoot, marker);
+  const tracked = git(['ls-files', '--', marker], { cwd: repoRoot }).trim();
+  if (tracked) git(['rm', '--', marker], { cwd: repoRoot });
+  let created = false;
+  try {
+    fs.writeFileSync(file, checklist + '\n', { flag: 'wx' });
+    created = true;
+    git(['add', '-f', '--', marker], { cwd: repoRoot });
+  } catch (error) {
+    if (created) fs.rmSync(file, { force: true });
+    if (tracked) runGit(['restore', '--source=HEAD', '--staged', '--worktree', '--', marker], { cwd: repoRoot });
+    throw error;
+  }
+}
+
 function publishResolutionDraft(context, ref) {
   const { artifact, targetBranch, v9Cfg, repoRoot, repoSlug, ghToken, ghEnv, secretsToRedact, skipPush, protectedPaths } = context;
   const { expectedBranch, expectedRemoteHeadSha } = ref;
@@ -4529,17 +4583,11 @@ function publishResolutionDraft(context, ref) {
     runGitRemote(['fetch', 'origin', 'refs/heads/' + expectedBranch], { cwd: repoRoot, ghToken, secretsToRedact });
     verifyChecklist(repoRoot, remote.headSha, currentTargetSha, title, checklist);
     return skipPush ? { branch: expectedBranch, sha: pr.sha, method: 'conflict', dryRun: true } :
-      openBackportPr({ repoRoot, branchName: expectedBranch, targetBranch, sha: pr.sha, method: 'conflict',
+      openBackportPr({ repoRoot, branchName: expectedBranch, targetBranch, sha: pr.sha, method: 'conflict', draftHead: remote.headSha,
         ghToken, repoSlug, ghEnv, secretsToRedact, prTitle: title, prBody: body });
   } else {
     runGit(['checkout', '--no-overwrite-ignore', '-B', expectedBranch, currentTargetSha], { cwd: repoRoot });
-    // A mistakenly merged checklist must not prevent a new source's handoff.
-    // Replace only a tracked marker on this draft branch, never an untracked file.
-    if (runGit(['ls-files', '--', 'BACKPORT_CONFLICT.md'], { cwd: repoRoot }).trim()) {
-      runGit(['rm', '--', 'BACKPORT_CONFLICT.md'], { cwd: repoRoot });
-    }
-    fs.writeFileSync(path.join(repoRoot, 'BACKPORT_CONFLICT.md'), checklist + '\n', { flag: 'wx' });
-    runGit(['add', '--', 'BACKPORT_CONFLICT.md'], { cwd: repoRoot });
+    stageChecklist(repoRoot, checklist);
     return commitPushAndOpenPr({
       repoRoot, baseRef: currentTargetSha, targetBranch, branchName: expectedBranch, sha: pr.sha,
       method: 'conflict', commitMsg: title, prTitle: title, prBody: body, protectedPaths,
@@ -7259,6 +7307,10 @@ function selfTest({ fast = false } = {}) {
   for (const [lookup, expected] of [[{ ok: false }, null], [{ ok: true, stdout: '123' }, '123']]) {
     const requests = [];
     const result = createOrUpdateIssue('owner/repo', 'title', 'body', 'title', {}, false, (_, args) => {
+      if (args[0] === 'issue') {
+        assert.equal(args[args.indexOf('--state') + 1], 'all');
+        assert.ok(args.at(-1).includes('select(.title == "title")'));
+      }
       requests.push(args.slice(0, 2).join(' '));
       return args[0] === 'api' ? { ok: true, stdout: 'true' } : lookup;
     });
@@ -7839,7 +7891,19 @@ function selfTest({ fast = false } = {}) {
     runGit(['clone', fxB.remoteDir, draftClone]);
     runGit(['config', 'user.name', 'Test'], { cwd: draftClone });
     runGit(['config', 'user.email', 'test@example.invalid'], { cwd: draftClone });
+    assert.throws(() => verifyDraftHead(() => 'changed', 'owner/repo', '3', fixShaB), /changed during publication/);
+    verifyDraftHead(() => fixShaB, 'owner/repo', '3', fixShaB);
+    assert.throws(() => stageChecklist(draftClone, 'test', (args) => {
+      if (args[0] === 'add') throw new Error('add failed');
+      return '';
+    }), /add failed/);
+    assert.equal(fs.existsSync(path.join(draftClone, 'BACKPORT_CONFLICT.md')), false);
+    const excludes = path.join(draftClone, '.git/info/exclude');
+    const originalExcludes = fs.readFileSync(excludes, 'utf8');
+    runGit(['update-ref', '-d', 'refs/remotes/origin/main'], { cwd: draftClone });
+    fs.appendFileSync(excludes, '\nBACKPORT_CONFLICT.md\n');
     publishPreparedBackport({ repoRoot: draftClone, configPath: fxB.cfgPath, artifactDir: draftDir, skipPush: true });
+    fs.writeFileSync(excludes, originalExcludes);
     assert.equal(runGit(['diff', '--name-only', 'origin/v8', 'HEAD'], { cwd: draftClone }).trim(), 'BACKPORT_CONFLICT.md');
     assert.equal(extractBackportedShas(fs.readFileSync(path.join(draftClone, 'BACKPORT_CONFLICT.md'), 'utf8')).size, 0);
     assert.equal(extractBackportedShas('Example: Backported-from: ' + fixShaB).size, 0);
@@ -7894,6 +7958,10 @@ function selfTest({ fast = false } = {}) {
       return title.includes(fixShaB) ? null : '123';
     } }), new RegExp('Failed to notify maintainers of missing trailers for ' + fixShaB));
     assert.deepEqual(attempted, notices);
+    fs.writeFileSync(path.join(multipleDir, 'result.json'), JSON.stringify({ ...multiple, fatalError: 'publication failed' }));
+    assert.throws(() => publishPreparedBackport({ ...noticeOptions, createIssue: () => null }),
+      new RegExp('publication failed.*' + fixShaB));
+    fs.writeFileSync(path.join(multipleDir, 'result.json'), JSON.stringify(multiple));
     assert.deepEqual(notices, multiple.missingTrailers.map((sha) => 'Verify undelivered v8 resolution ' + sha));
     assert.equal(publishPreparedBackport({ ...nextPublish, conflictDrafts: true,
       lookupPrState: (branch) => ({ status: branch === sameSource ? 'closed-unmerged' : 'none' }) }).status, 'pr-exists');
@@ -7938,6 +8006,10 @@ function selfTest({ fast = false } = {}) {
       state: { lastReviewedMainSha: fixShaB, entries: { [fixShaB]: { status: 'rejected', reason: 'pr-closed-unmerged' } } },
     });
     assert.ok(rejectedState.ok, rejectedState.error);
+    const retryNoticeDir = path.join(dirB, 'retry-notice');
+    runBackportV9ToV8({ ...draftOptions, repoRoot: draftClone, outputDir: retryNoticeDir,
+      lookupPrState: (branch) => ({ status: branch === pending.headRefName ? 'merged' : 'none' }) });
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(retryNoticeDir, 'result.json'), 'utf8')).missingTrailers, [fixShaB]);
     const retryDir = path.join(dirB, 'retry');
     const retryOptions = { ...draftOptions, repoRoot: draftClone, commitSha: fixShaB, outputDir: retryDir };
     runGit(['checkout', 'main'], { cwd: draftClone });
@@ -7986,6 +8058,20 @@ function selfTest({ fast = false } = {}) {
     const mergedRetry = JSON.parse(fs.readFileSync(path.join(mergedDir, 'result.json'), 'utf8'));
     assert.equal(mergedRetry.stateDelta.entries[fixShaB].status, 'backported');
     assert.equal(mergedRetry.pr.method, 'cherry-pick');
+    const remaining = [];
+    publishPreparedBackport({ ...noticeOptions, createIssue: (_, title) => remaining.push(title) });
+    assert.deepEqual(remaining, [notices[1]]);
+
+    runGit(['checkout', '-b', 'rename-checklist'], { cwd: draftClone });
+    fs.writeFileSync(path.join(draftClone, 'previous.md'), 'same checklist');
+    runGit(['add', 'previous.md'], { cwd: draftClone });
+    runGit(['commit', '-m', 'prior document'], { cwd: draftClone });
+    runGit(['mv', 'previous.md', 'BACKPORT_CONFLICT.md'], { cwd: draftClone });
+    runGit(['commit', '-m', 'rename attempt'], { cwd: draftClone });
+    runGit(['push', 'origin', 'rename-checklist'], { cwd: draftClone });
+    runGit(['fetch', 'origin', 'rename-checklist'], { cwd: draftClone });
+    const renamed = runGit(['rev-parse', 'HEAD'], { cwd: draftClone }).trim();
+    assert.throws(() => verifyChecklist(draftClone, renamed, renamed, 'rename attempt', 'same checklist'), /modified resolution branch/);
 
     // 4c. mainUntil gate + open-PR gate + invalid targetConfig check
     const dirC = path.join(tmpRoot, 'case-c');
