@@ -6774,7 +6774,9 @@ public class CapgoUpdater {
             }
         }
         if (persistStopped) {
-            JSONArray saved = persistStatsQueue(true);
+            JSONArray saved = persistStatsQueue(true, adopted);
+            // Retry a transient atomic write failure before relying on process memory.
+            if (saved == null) saved = persistStatsQueue(true, adopted);
             if (saved != null) {
                 // Match mergePendingStats, which also retains identical events already on disk.
                 Set<String> retained = new HashSet<>();
@@ -6869,18 +6871,26 @@ public class CapgoUpdater {
 
     // Called under pendingStatsPersistLock. A stale worker cannot replace the
     // foreground queue or resurrect restored entries already sent by the plugin.
-    private JSONArray mergePendingStats(File file, List<QueuedStatsEvent> local) throws Exception {
+    private JSONArray mergePendingStats(File file, List<QueuedStatsEvent> local, boolean handoff) throws Exception {
         File source = file.exists() ? file : new File(file.getAbsolutePath() + ".bak");
         JSONArray latest = source.exists() ? new JSONArray(readFileUtf8(source)) : new JSONArray();
         Set<String> existing = new HashSet<>();
         for (int i = 0; i < latest.length(); i++) existing.add(latest.getJSONObject(i).toString());
         for (QueuedStatsEvent item : local) {
-            if (!item.restored && !existing.contains(item.event.toString()) && latest.length() < MAX_PENDING_STATS) latest.put(item.event);
+            if (item.restored || existing.contains(item.event.toString())) continue;
+            // A stopped owner forwards only the fresh handoff. Use the same
+            // oldest-first eviction as the live queue, even after ownership changes.
+            if (handoff && latest.length() >= MAX_PENDING_STATS) latest.remove(0);
+            if (latest.length() < MAX_PENDING_STATS) latest.put(item.event);
         }
         return latest;
     }
 
     private JSONArray persistStatsQueue(final boolean force) {
+        return persistStatsQueue(force, null);
+    }
+
+    private JSONArray persistStatsQueue(final boolean force, List<QueuedStatsEvent> handoff) {
         File file = pendingStatsFile();
         if (file == null) {
             return null;
@@ -6903,7 +6913,7 @@ public class CapgoUpdater {
                 JSONArray arr = new JSONArray();
                 if (restoredStatsGeneration != statsOwnershipGeneration) {
                     if (combined.stream().allMatch((item) -> item.restored)) return null;
-                    arr = mergePendingStats(file, combined);
+                    arr = mergePendingStats(file, handoff == null ? combined : handoff, handoff != null);
                 } else {
                     final int start = Math.max(0, combined.size() - MAX_PENDING_STATS);
                     for (int i = start; i < combined.size(); i++) arr.put(combined.get(i).event);

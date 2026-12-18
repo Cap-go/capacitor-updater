@@ -2036,6 +2036,61 @@ public class AndroidCoreHardeningTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
+    public void freshManifestDuringVersionSnapshotWaitsForOldOwnerCancellation() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        String id = "freshqueue";
+        WorkManager manager = mock(WorkManager.class);
+        WorkInfo old = mock(WorkInfo.class);
+        UUID uuid = UUID.randomUUID();
+        when(old.getId()).thenReturn(uuid);
+        when(old.getTags()).thenReturn(Set.of(id, "1.2.3", "capacitor_updater_download"));
+        when(old.getState()).thenReturn(WorkInfo.State.ENQUEUED);
+        ListenableFuture<List<WorkInfo>> query = mock(ListenableFuture.class);
+        ListenableFuture<List<WorkInfo>> snapshot = mock(ListenableFuture.class);
+        when(manager.getWorkInfosForUniqueWork("bundle_" + id + "_1.2.3")).thenReturn(query);
+        when(manager.getWorkInfosByTag("1.2.3")).thenReturn(snapshot);
+        var cancellation = mock(androidx.work.Operation.class);
+        ListenableFuture<androidx.work.Operation.State.SUCCESS> cancelled = mock(ListenableFuture.class);
+        when(manager.cancelWorkById(uuid)).thenReturn(cancellation);
+        when(cancellation.getResult()).thenReturn(cancelled);
+        var active = new java.util.concurrent.atomic.AtomicBoolean(true);
+        when(cancelled.get(any(Long.class), any(TimeUnit.class))).thenAnswer((inv) -> {
+            active.set(false);
+            return null;
+        });
+        when(query.get(any(Long.class), any(TimeUnit.class))).thenAnswer((inv) -> active.get() ? List.of(old) : List.of());
+        var continuation = mock(androidx.work.WorkContinuation.class);
+        when(manager.beginUniqueWork(anyString(), any(), any(androidx.work.OneTimeWorkRequest.class))).thenReturn(continuation);
+        var submission = mock(androidx.work.Operation.class);
+        when(continuation.enqueue()).thenReturn(submission);
+        ListenableFuture<androidx.work.Operation.State.SUCCESS> accepted = mock(ListenableFuture.class);
+        when(submission.getResult()).thenReturn(accepted);
+        var done = new CountDownLatch(1);
+        org.mockito.Mockito.doAnswer((inv) -> {
+            inv.<Runnable>getArgument(0).run();
+            done.countDown();
+            return null;
+        })
+            .when(accepted)
+            .addListener(any(), any());
+        DataManager data = DataManager.getInstance();
+        try (var work = org.mockito.Mockito.mockStatic(WorkManager.class)) {
+            work.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
+            when(snapshot.get(any(Long.class), any(TimeUnit.class))).thenAnswer((inv) -> {
+                data.setManifest(id, new JSONArray().put("fresh"));
+                enqueuePublicManifest(context, id);
+                return List.of(old);
+            });
+            assertTrue(DownloadWorkerManager.cancelVersionDownloadAndAwait(context, "1.2.3"));
+            assertTrue(done.await(3, TimeUnit.SECONDS));
+            verify(continuation).enqueue();
+        } finally {
+            data.clearManifest(context, id);
+        }
+    }
+
+    @Test
     public void manifestLookupSpanningCancellationPreservesLateSubmission() throws Exception {
         assertLookupDuringCancellation(true, false);
         assertLookupDuringCancellation(false, false);
@@ -3612,7 +3667,7 @@ public class AndroidCoreHardeningTest {
     }
 
     @Test
-    public void stoppedOwnerHandsOnlyOmittedEventsToNextOwner() throws Exception {
+    public void stoppedOwnerPersistsNewestHandoffEventsAtCapacity() throws Exception {
         CapgoUpdater owner = new CapgoUpdater(new Logger("test")),
             worker = new CapgoUpdater(new Logger("test")),
             next = new CapgoUpdater(new Logger("test"));
@@ -3629,6 +3684,8 @@ public class AndroidCoreHardeningTest {
             CapgoUpdater.statsAdoptionBeforeOwnerCheckForTests = owner::releaseStatsOwnership;
             worker.shutdownHeadless(false);
             next.restorePendingStats();
+            assertEquals(200, next.pendingStatsActionsForTests().size());
+            assertTrue(next.pendingStatsActionsForTests().contains("omitted"));
             assertTrue(next.pendingStatsActionsForTests().contains("saved"));
             next.claimStatsOwnership();
             assertEquals(1, Collections.frequency(next.pendingStatsActionsForTests(), "old198"));
@@ -4021,6 +4078,15 @@ public class AndroidCoreHardeningTest {
 
     @Test
     public void stoppedOwnerPersistsHeadlessEventsBeforeRelease() throws Exception {
+        assertStoppedOwnerPersistence(false);
+    }
+
+    @Test
+    public void stoppedOwnerRetriesTransientHandoffWriteFailure() throws Exception {
+        assertStoppedOwnerPersistence(true);
+    }
+
+    private void assertStoppedOwnerPersistence(boolean failFirstWrite) throws Exception {
         CapgoUpdater owner = new CapgoUpdater(new Logger("test")),
             worker = new CapgoUpdater(new Logger("test")),
             next = new CapgoUpdater(new Logger("test"));
@@ -4032,6 +4098,8 @@ public class AndroidCoreHardeningTest {
             owner.enqueuePendingStatsEventForTests("foreground");
             owner.shutdown(true);
             worker.enqueuePendingStatsEventForTests("headless");
+            // The atomic writer removes this empty directory after the first failed open.
+            if (failFirstWrite) assertTrue(new File(dir, "capgo_pending_stats.json.tmp").mkdir());
             worker.shutdownHeadless(false);
             next.restorePendingStats();
             assertEquals(List.of("foreground", "headless"), next.pendingStatsActionsForTests());

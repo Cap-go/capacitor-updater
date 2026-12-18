@@ -28,6 +28,9 @@ public class DownloadWorkerManager {
     // Keep one fallback per work name on each side of a pending cancellation cutoff.
     private static final HashMap<String, PendingEnqueue> pendingEnqueues = new HashMap<>();
 
+    // Guarded by pendingEnqueues, from the tag query until cancellation requests have been issued.
+    private static final Set<String> cancellingVersions = new HashSet<>();
+
     // Only deferred submissions share this gate with version cancellation. A
     // failed lookup leaves the reservation intact. Never wait under the data lock.
     private static final Object[] retryGates = java.util.stream.IntStream.range(0, 64)
@@ -482,40 +485,44 @@ public class DownloadWorkerManager {
                 enqueueFailed
             );
         boolean duplicate;
+        boolean defer;
         synchronized (pendingEnqueues) {
             PendingEnqueue current = pendingEnqueues.get(uniqueWorkName);
             duplicate = current != null;
+            defer = cancellingVersions.contains(version);
             if (!duplicate) {
                 pendingEnqueues.put(uniqueWorkName, reservation);
             } else {
                 // A pre-cutoff fallback may be cancelled with its parent. Allow
                 // one later submission to park behind it until the outcome is known.
                 PendingEnqueue slot = current.successor != null && current.successor.inVersionSnapshot ? current.successor : current;
-                if (slot.successor == null) {
-                    reservation.deferred = true;
-                    slot.successor = reservation;
-                    reservation.dispatch = () -> {
-                        try {
-                            synchronized (retryGate(version)) {
-                                synchronized (pendingEnqueues) {
-                                    if (pendingEnqueues.get(uniqueWorkName) != reservation) return;
-                                    if (reservation.inVersionSnapshot) {
-                                        reservation.dispatchHeld = true;
-                                        return;
-                                    }
+                if (slot.successor == null) slot.successor = reservation;
+            }
+            if (duplicate || defer) {
+                reservation.deferred = true;
+                reservation.dispatch = () -> {
+                    try {
+                        synchronized (retryGate(version)) {
+                            synchronized (pendingEnqueues) {
+                                if (pendingEnqueues.get(uniqueWorkName) != reservation) return;
+                                if (reservation.inVersionSnapshot) {
+                                    reservation.dispatchHeld = true;
+                                    return;
                                 }
-                                submit.run();
                             }
-                        } catch (RuntimeException error) {
-                            enqueueFailed.run();
+                            submit.run();
                         }
-                    };
-                }
+                    } catch (RuntimeException error) {
+                        enqueueFailed.run();
+                    }
+                };
             }
         }
-        if (duplicate) {
-            // The deferred submission owns frozen bytes, not the mutable staging slot.
+        if (duplicate || defer) {
+            // Even a fresh reservation can join an old UUID via KEEP between
+            // the cancellation snapshot and cancelWorkById. Wait behind its gate.
             if (isManifest) data.discardStagedManifest(id, staged);
+            if (!duplicate) cancelExecutor.execute(reservation.dispatch);
             return;
         }
         submit.run();
@@ -793,6 +800,7 @@ public class DownloadWorkerManager {
                             }
                         }
                     }
+                    if (cutoff != null) cancellingVersions.add(version);
                     query = manager.getWorkInfosByTag(version);
                 }
             }
@@ -875,9 +883,15 @@ public class DownloadWorkerManager {
         initializeIfNeeded(context.getApplicationContext());
         synchronized (retryGate(version)) {
             Set<PendingEnqueue> cutoff = new HashSet<>();
-            boolean cancelled = cancelOrphanedDownloads(context, version, (id) -> false, (id) -> {}, cutoff);
-            settleVersionSnapshot(cutoff, cancelled);
-            return cancelled;
+            try {
+                boolean cancelled = cancelOrphanedDownloads(context, version, (id) -> false, (id) -> {}, cutoff);
+                settleVersionSnapshot(cutoff, cancelled);
+                return cancelled;
+            } finally {
+                synchronized (pendingEnqueues) {
+                    cancellingVersions.remove(version);
+                }
+            }
         }
     }
 
