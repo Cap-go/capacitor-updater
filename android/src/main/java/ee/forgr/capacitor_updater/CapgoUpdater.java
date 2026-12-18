@@ -144,6 +144,7 @@ public class CapgoUpdater {
         final File bundle;
         final boolean headless;
         Runnable detachObserver;
+        java.util.function.Consumer<DownloadWorkerManager.ObservedWork> observe;
         java.util.function.BiConsumer<String, Boolean> cancelBeforeSubmission;
         java.util.function.BiConsumer<Data, WorkInfo> failDownload;
         long manifestGeneration;
@@ -2547,14 +2548,36 @@ public class CapgoUpdater {
         boolean setNext,
         BackgroundDownloadContext downloadContext
     ) {
+        var work = new DownloadWorkerManager.ObservedWork(WorkManager.getInstance(context.getApplicationContext()), id, observedVersion);
+        var finalization = prepareDownloadObserver(context, id, observedVersion, setNext, downloadContext);
+        finalization.observe.accept(work);
+        return finalization;
+    }
+
+    @SuppressWarnings("unchecked")
+    private DownloadFinalization prepareDownloadObserver(
+        Context context,
+        String id,
+        String observedVersion,
+        boolean setNext,
+        BackgroundDownloadContext downloadContext
+    ) {
         // A manual waiter can exit before WorkManager settles; its origin must survive the future entry.
         final CompletableFuture<BundleInfo> observerWaiter = downloadFutures.get(id);
         final boolean awaitedByCaller = observerWaiter != null;
         final AtomicBoolean terminalHandled = new AtomicBoolean(false);
         final AtomicBoolean launchReleasedWhileRetrying = new AtomicBoolean(false);
         final WorkManager manager = WorkManager.getInstance(context.getApplicationContext());
-        final DownloadWorkerManager.ObservedWork observed = new DownloadWorkerManager.ObservedWork(manager, id, observedVersion);
-        final LiveData<List<WorkInfo>> workInfosLiveData = manager.getWorkInfosForUniqueWorkLiveData(observed.name);
+        final AtomicReference<DownloadWorkerManager.ObservedWork> selected = new AtomicReference<>();
+        // Prepare LiveData synchronously so registration errors still reject the
+        // start. Only subscribe to the queue chosen after cancellation settles.
+        String currentName = DownloadWorkerManager.ObservedWork.name(id, observedVersion);
+        var current = manager.getWorkInfosForUniqueWorkLiveData(currentName);
+        var legacy =
+            id.contains("_") || observedVersion.contains("_")
+                ? manager.getWorkInfosForUniqueWorkLiveData(DownloadWorkerManager.legacyDownloadName(id, observedVersion))
+                : current;
+        final AtomicReference<LiveData<List<WorkInfo>>> source = new AtomicReference<>();
         final DownloadFinalization finalization = this.registerDownloadFinalization(
             id,
             setNext && downloadContext == null && !awaitedByCaller
@@ -2580,7 +2603,7 @@ public class CapgoUpdater {
             }
             mainHandler().post(() -> {
                 if (observerRef[0] != null) {
-                    workInfosLiveData.removeObserver(observerRef[0]);
+                    source.get().removeObserver(observerRef[0]);
                 }
             });
         };
@@ -2622,7 +2645,8 @@ public class CapgoUpdater {
                 synchronized (data) {
                     // Once the worker has handed off success, leave the observer in
                     // place to consume the pending WorkManager notification exactly once.
-                    java.util.UUID pinned = observed.pinnedId();
+                    var work = selected.get();
+                    java.util.UUID pinned = work == null ? null : work.pinnedId();
                     if (data.retainManifestObserver(id, observedVersion, pinned)) return;
                     boolean manifest = isManifestStagingFolderName(dest);
                     if (manifest) liveOnly = data.liveOnlyRequest(id, observedVersion, pinned);
@@ -2833,6 +2857,7 @@ public class CapgoUpdater {
             );
         };
         final Runnable attachObserver = () -> {
+            var observed = selected.get();
             if (observerRemoved.get()) {
                 return;
             }
@@ -3108,18 +3133,21 @@ public class CapgoUpdater {
                         break;
                 }
             };
+            var workInfosLiveData = currentName.equals(observed.name) ? current : legacy;
+            source.set(workInfosLiveData);
             workInfosLiveData.observeForever(observerRef[0]);
         };
-        try {
-            if (!mainHandler().post(attachObserver)) {
-                throw new IllegalStateException("Could not register download observer");
+        finalization.observe = (observed) -> {
+            selected.set(observed);
+            try {
+                if (!mainHandler().post(attachObserver)) {
+                    throw new IllegalStateException("Could not register download observer");
+                }
+            } catch (RuntimeException e) {
+                logger.error("Could not register download observer: " + e.getMessage());
+                io.execute(teardownRef[0]);
             }
-        } catch (RuntimeException e) {
-            activeObserverTeardowns.remove(teardownRef[0]);
-            finalization.cancelled = true;
-            retireDownloadFinalization(finalization);
-            throw e;
-        }
+        };
         return finalization;
     }
 
@@ -3160,7 +3188,7 @@ public class CapgoUpdater {
         }
         DownloadFinalization finalization = null;
         try {
-            finalization = observeWorkProgress(context, id, version, setNext, downloadContext);
+            finalization = prepareDownloadObserver(context, id, version, setNext, downloadContext);
 
             if (manifest != null) {
                 DataManager.getInstance().setManifest(id, manifest);
@@ -3195,6 +3223,7 @@ public class CapgoUpdater {
                 this.defaultChannel,
                 previewDownload,
                 owner.manifestGeneration,
+                owner.observe,
                 () -> owner.cancelBeforeSubmission.accept(dest, manifest != null),
                 () -> {
                     DataManager.getInstance().discardStagedManifest(id, manifest);

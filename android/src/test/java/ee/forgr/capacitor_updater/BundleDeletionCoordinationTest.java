@@ -1155,6 +1155,7 @@ public class BundleDeletionCoordinationTest {
         String enqueuedDest;
         final MockedStatic<DownloadWorkerManager> downloads = mockStatic(DownloadWorkerManager.class, (inv) -> {
             if (inv.getMethod().getName().equals("enqueueDownload")) {
+                MockDownloadSubmission.observe(inv);
                 enqueuedDest = inv.getArgument(4);
                 if (onEnqueue != null) onEnqueue.run();
             }

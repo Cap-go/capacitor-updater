@@ -2038,18 +2038,23 @@ public class AndroidCoreHardeningTest {
     @Test
     @SuppressWarnings("unchecked")
     public void resetSettlesDeferredManualWaiterWithoutWorkInfo() throws Exception {
-        Context context = RuntimeEnvironment.getApplication();
-        CapgoUpdater updater = new CapgoUpdater(new Logger("test"));
-        updater.appContext = context;
-        updater.documentsDir = temporary.newFolder();
-        updater.prefs = context.getSharedPreferences("deferred-reset", Context.MODE_PRIVATE);
-        updater.editor = updater.prefs.edit();
-        String id = "deferred01",
-            version = "1.2.3";
-        updater.saveBundleInfo(id, new BundleInfo(id, version, BundleStatus.DOWNLOADING, new Date(), ""));
+        assertResetSettlesWaiter(false);
+    }
+
+    @Test
+    public void resetSettlesParkedManualWaiterWithoutWorkInfo() throws Exception {
+        assertResetSettlesWaiter(true);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void startManualManifest(
+        CapgoUpdater updater,
+        String id,
+        String version,
+        CompletableFuture<BundleInfo> waiter
+    ) throws Exception {
         Field futures = CapgoUpdater.class.getDeclaredField("downloadFutures");
         futures.setAccessible(true);
-        CompletableFuture<BundleInfo> waiter = new CompletableFuture<>();
         ((Map<String, CompletableFuture<BundleInfo>>) futures.get(updater)).put(id, waiter);
         Method download = CapgoUpdater.class.getDeclaredMethod(
             "download",
@@ -2064,6 +2069,32 @@ public class AndroidCoreHardeningTest {
             CapgoUpdater.BackgroundDownloadContext.class
         );
         download.setAccessible(true);
+        download.invoke(
+            updater,
+            id,
+            "https://example.com/update",
+            updater.manifestStagingDest(),
+            version,
+            "",
+            "",
+            new JSONArray().put("fresh"),
+            false,
+            null
+        );
+    }
+
+    @SuppressWarnings("unchecked")
+    private void assertResetSettlesWaiter(boolean parked) throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        CapgoUpdater updater = new CapgoUpdater(new Logger("test"));
+        updater.appContext = context;
+        updater.documentsDir = temporary.newFolder();
+        updater.prefs = context.getSharedPreferences("deferred-reset", Context.MODE_PRIVATE);
+        updater.editor = updater.prefs.edit();
+        String id = "deferred01",
+            version = "1.2.3";
+        updater.saveBundleInfo(id, new BundleInfo(id, version, BundleStatus.DOWNLOADING, new Date(), ""));
+        CompletableFuture<BundleInfo> waiter = new CompletableFuture<>();
         WorkManager manager = mock(WorkManager.class);
         ListenableFuture<List<WorkInfo>> snapshot = mock(ListenableFuture.class);
         when(manager.getWorkInfosByTag(version)).thenReturn(snapshot);
@@ -2076,18 +2107,11 @@ public class AndroidCoreHardeningTest {
             work.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
             when(snapshot.get(any(Long.class), any(TimeUnit.class))).thenAnswer((inv) -> {
                 try {
-                    download.invoke(
-                        updater,
-                        id,
-                        "https://example.com/update",
-                        updater.manifestStagingDest(),
-                        version,
-                        "",
-                        "",
-                        new JSONArray().put("fresh"),
-                        false,
-                        null
-                    );
+                    if (parked) {
+                        DataManager.getInstance().setManifest(id, new JSONArray().put("first"));
+                        enqueuePublicManifest(context, id);
+                    }
+                    startManualManifest(updater, id, version, waiter);
                     DownloadWorkerManager.cancelAllDownloads(context);
                 } catch (Exception failure) {
                     throw new AssertionError(failure);
@@ -2180,10 +2204,28 @@ public class AndroidCoreHardeningTest {
         })
             .when(accepted)
             .addListener(any(), any());
+        CapgoUpdater updater = new CapgoUpdater(new Logger("test"));
+        updater.appContext = context;
+        updater.documentsDir = temporary.newFolder();
+        updater.prefs = context.getSharedPreferences("legacy-observer", Context.MODE_PRIVATE);
+        updater.editor = updater.prefs.edit();
+        MutableLiveData<List<WorkInfo>> legacyLive = new MutableLiveData<>(),
+            currentLive = new MutableLiveData<>();
+        when(manager.getWorkInfosForUniqueWorkLiveData("bundle_" + id + "_1.2.3")).thenReturn(legacyLive);
+        when(manager.getWorkInfosForUniqueWorkLiveData(DownloadWorkerManager.uniqueDownloadName(id, "1.2.3"))).thenReturn(currentLive);
+        CompletableFuture<BundleInfo> waiter = new CompletableFuture<>();
         DataManager data = DataManager.getInstance();
         try (var work = org.mockito.Mockito.mockStatic(WorkManager.class)) {
             work.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
             Runnable enqueue = () -> {
+                if (legacy) {
+                    try {
+                        startManualManifest(updater, id, "1.2.3", waiter);
+                    } catch (Exception ex) {
+                        throw new AssertionError(ex);
+                    }
+                    return;
+                }
                 data.setManifest(id, new JSONArray().put("fresh"));
                 enqueuePublicManifest(context, id);
             };
@@ -2196,6 +2238,10 @@ public class AndroidCoreHardeningTest {
                 var callback = org.mockito.ArgumentCaptor.forClass(Runnable.class);
                 verify(cancelled).addListener(callback.capture(), any());
                 if (afterTimeout) enqueue.run();
+                if (legacy) {
+                    org.robolectric.shadows.ShadowLooper.runUiThreadTasksIncludingDelayedTasks();
+                    assertFalse("Do not observe the cancelling legacy request", legacyLive.hasObservers());
+                }
                 // Drain queued dispatches while the old UUID is still visible.
                 Field field = DownloadWorkerManager.class.getDeclaredField("cancelExecutor");
                 field.setAccessible(true);
@@ -2241,13 +2287,25 @@ public class AndroidCoreHardeningTest {
                 if (!success) {
                     executor.submit(() -> {}).get(3, TimeUnit.SECONDS);
                     verify(query, times(2)).get(any(Long.class), any(TimeUnit.class));
+                    if (legacy) {
+                        org.robolectric.shadows.ShadowLooper.runUiThreadTasksIncludingDelayedTasks();
+                        assertTrue(legacyLive.hasObservers());
+                        assertFalse(currentLive.hasObservers());
+                    }
                     verify(continuation, times(0)).enqueue();
                     return;
                 }
             }
             assertTrue(done.await(3, TimeUnit.SECONDS));
             verify(continuation).enqueue();
+            if (legacy) {
+                org.robolectric.shadows.ShadowLooper.runUiThreadTasksIncludingDelayedTasks();
+                assertFalse(legacyLive.hasObservers());
+                assertTrue(currentLive.hasObservers());
+                assertFalse(waiter.isDone());
+            }
         } finally {
+            updater.shutdown(false);
             data.clearManifest(context, id);
         }
     }
@@ -2592,6 +2650,10 @@ public class AndroidCoreHardeningTest {
             enqueuePublicManifest(context, id, version);
             assertThrows(IllegalStateException.class, () -> new DownloadWorkerManager.ObservedWork(manager, id, version));
             verify(manager, times(10)).getWorkInfosForUniqueWork(legacy);
+            IllegalStateException zipFailure = assertThrows(IllegalStateException.class, () ->
+                enqueuePublicDownload(context, id, version, false)
+            );
+            assertEquals("Cannot confirm queued download ownership", zipFailure.getMessage());
             verify(continuation).enqueue();
         }
     }
@@ -5814,10 +5876,12 @@ public class AndroidCoreHardeningTest {
                         anyBoolean(),
                         org.mockito.ArgumentMatchers.anyLong(),
                         any(),
+                        any(),
                         any()
                     )
                 )
                 .thenAnswer((inv) -> {
+                    MockDownloadSubmission.observe(inv);
                     String bid = inv.getArgument(2);
                     File bundleDir = new File(new File(docs, "versions"), bid).getCanonicalFile();
                     Set<Object> set = finMap.get(bundleDir);
@@ -5911,10 +5975,12 @@ public class AndroidCoreHardeningTest {
                         anyBoolean(),
                         org.mockito.ArgumentMatchers.anyLong(),
                         any(),
+                        any(),
                         any()
                     )
                 )
                 .thenAnswer((inv) -> {
+                    MockDownloadSubmission.observe(inv);
                     File bundleDir = new File(new File(docs, "versions"), wonId).getCanonicalFile();
                     Object fin = finMap.get(bundleDir).iterator().next();
                     // Commit PENDING synchronously while leaving controllableFuture uncompleted so deadline expires.
@@ -5997,10 +6063,12 @@ public class AndroidCoreHardeningTest {
                         anyBoolean(),
                         org.mockito.ArgumentMatchers.anyLong(),
                         any(),
+                        any(),
                         any()
                     )
                 )
                 .thenAnswer((inv) -> {
+                    MockDownloadSubmission.observe(inv);
                     File bundleDir = new File(new File(docs, "versions"), intWonId).getCanonicalFile();
                     Object fin = finMap.get(bundleDir).iterator().next();
                     Boolean ok = (Boolean) finishMethod.invoke(
@@ -7557,10 +7625,12 @@ public class AndroidCoreHardeningTest {
                         anyBoolean(),
                         org.mockito.ArgumentMatchers.anyLong(),
                         any(),
+                        any(),
                         any()
                     )
                 )
                 .thenAnswer((inv) -> {
+                    MockDownloadSubmission.observe(inv);
                     org.robolectric.shadows.ShadowLooper.runUiThreadTasksIncludingDelayedTasks();
                     WorkInfo failed = mock(WorkInfo.class);
                     when(failed.getState()).thenReturn(WorkInfo.State.FAILED);
@@ -7644,10 +7714,12 @@ public class AndroidCoreHardeningTest {
                         anyBoolean(),
                         org.mockito.ArgumentMatchers.anyLong(),
                         any(),
+                        any(),
                         any()
                     )
                 )
                 .thenAnswer((inv) -> {
+                    MockDownloadSubmission.observe(inv);
                     assertEquals(1L, updater.prefs.getLong(CapgoUpdater.RESET_GENERATION, 0));
                     assertEquals(0L, (long) inv.<Long>getArgument(23));
                     org.robolectric.shadows.ShadowLooper.runUiThreadTasksIncludingDelayedTasks();

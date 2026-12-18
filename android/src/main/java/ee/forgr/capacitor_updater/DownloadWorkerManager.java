@@ -18,6 +18,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -56,7 +57,17 @@ public class DownloadWorkerManager {
         }
 
         Runnable dispatch;
-        Runnable cancelBeforeSubmission;
+        // Each caller follows the queue selected after the cancellation gate.
+        // A null selection means cancellation before any work was submitted.
+        final CompletableFuture<ObservedWork> selection = new CompletableFuture<>();
+
+        void follow(PendingEnqueue parent) {
+            parent.selection.whenComplete((work, failure) -> {
+                if (failure != null) selection.completeExceptionally(failure);
+                else selection.complete(work);
+            });
+        }
+
         boolean dispatchHeld;
         PendingEnqueue successor;
         boolean deferred;
@@ -70,11 +81,14 @@ public class DownloadWorkerManager {
         void notifyUnsubmittedCancellation() {
             if (deferred && submittedId == null && coalescedWith == null) {
                 // Never invoke observer code on the thread holding the reservation lock.
-                cancelExecutor.execute(cancelBeforeSubmission);
+                selection.complete(null);
             }
         }
 
         boolean cancelPendingRetry() {
+            for (PendingEnqueue parked = successor; parked != null; parked = parked.successor) {
+                parked.notifyUnsubmittedCancellation();
+            }
             successor = null;
             // A first call still preparing its payload has not returned to its
             // caller yet. Only parked calls and submitted work precede cancellation.
@@ -91,7 +105,11 @@ public class DownloadWorkerManager {
                 pending.acceptedDuringCancellation = accepted;
                 return;
             }
-            if (!pendingEnqueues.remove(name, pending) || accepted || pending.successor == null) return;
+            if (!pendingEnqueues.remove(name, pending) || pending.successor == null) return;
+            if (accepted) {
+                pending.successor.follow(pending);
+                return;
+            }
             retry = pending.successor.dispatch;
             pendingEnqueues.put(name, pending.successor);
         }
@@ -183,7 +201,7 @@ public class DownloadWorkerManager {
         return getVersionDownloadState(context, version) != ActiveDownloadState.INACTIVE;
     }
 
-    private static String legacyDownloadName(String id, String version) {
+    static String legacyDownloadName(String id, String version) {
         return "bundle_" + id + "_" + version;
     }
 
@@ -205,6 +223,11 @@ public class DownloadWorkerManager {
         static String name(String id, String version) {
             if (!id.contains("_") && !version.contains("_")) return "bundle_" + id + "_" + version;
             return "bundle2_" + id.length() + "_" + id + "_" + version;
+        }
+
+        ObservedWork(String name, UUID owner) {
+            this.name = name;
+            this.owner = owner;
         }
 
         ObservedWork(WorkManager manager, String id, String version) {
@@ -347,6 +370,7 @@ public class DownloadWorkerManager {
                       .getSharedPreferences(com.getcapacitor.plugin.WebView.WEBVIEW_PREFS_NAME, Context.MODE_PRIVATE)
                       .getLong(CapgoUpdater.RESET_GENERATION, 0)
                 : 0,
+            (work) -> {},
             () -> {},
             () -> {}
         );
@@ -377,6 +401,7 @@ public class DownloadWorkerManager {
         String defaultChannel,
         boolean previewDownload,
         long manifestGeneration,
+        java.util.function.Consumer<ObservedWork> observe,
         Runnable cancelBeforeSubmission,
         Runnable enqueueFailed
     ) {
@@ -470,21 +495,13 @@ public class DownloadWorkerManager {
         // KEEP is shared by ZIP and manifest downloads. Reserve the name through
         // commit so neither can insert a different UUID during the other's lookup.
         PendingEnqueue reservation = new PendingEnqueue(version);
-        reservation.cancelBeforeSubmission = cancelBeforeSubmission;
+        reservation.selection.whenComplete((selected, failure) -> {
+            if (failure != null) cancelExecutor.execute(enqueueFailed);
+            else if (selected == null) cancelExecutor.execute(cancelBeforeSubmission);
+            else observe.accept(new ObservedWork(selected.name, selected.pinnedId()));
+        });
         Runnable submit = () ->
-            submitReserved(
-                context,
-                manager,
-                reservation,
-                uniqueWorkName,
-                id,
-                version,
-                manifest,
-                staged,
-                inputs,
-                workRequestBuilder,
-                enqueueFailed
-            );
+            submitReserved(context, manager, reservation, uniqueWorkName, id, version, manifest, staged, inputs, workRequestBuilder);
         boolean duplicate;
         boolean defer;
         synchronized (pendingEnqueues) {
@@ -498,6 +515,7 @@ public class DownloadWorkerManager {
                 // one later submission to park behind it until the outcome is known.
                 PendingEnqueue slot = current.successor != null && current.successor.inVersionSnapshot ? current.successor : current;
                 if (slot.successor == null) slot.successor = reservation;
+                else reservation.follow(slot.successor);
             }
             if (duplicate || defer) {
                 reservation.deferred = true;
@@ -514,7 +532,7 @@ public class DownloadWorkerManager {
                             submit.run();
                         }
                     } catch (RuntimeException error) {
-                        enqueueFailed.run();
+                        reservation.selection.completeExceptionally(error);
                     }
                 };
             }
@@ -529,10 +547,11 @@ public class DownloadWorkerManager {
         submit.run();
     }
 
-    private static void coalesce(String name, PendingEnqueue reservation, UUID owner) {
+    private static void coalesce(String name, PendingEnqueue reservation, String selectedName, UUID owner) {
         synchronized (pendingEnqueues) {
             // A lookup can return an old result even after cancellation completed.
             reservation.coalescedWith = owner;
+            reservation.selection.complete(new ObservedWork(selectedName, owner));
             settleEnqueue(
                 name,
                 reservation,
@@ -551,8 +570,7 @@ public class DownloadWorkerManager {
         byte[] manifest,
         org.json.JSONArray staged,
         Data.Builder inputs,
-        OneTimeWorkRequest.Builder workRequestBuilder,
-        Runnable enqueueFailed
+        OneTimeWorkRequest.Builder workRequestBuilder
     ) {
         boolean isManifest = manifest != null;
         DataManager data = DataManager.getInstance();
@@ -566,7 +584,7 @@ public class DownloadWorkerManager {
                 if (!legacy.isEmpty()) {
                     if (isManifest) data.discardStagedManifest(id, staged);
                     submitted = true;
-                    coalesce(uniqueWorkName, reservation, legacy.get(0).getId());
+                    coalesce(uniqueWorkName, reservation, legacyDownloadName(id, version), legacy.get(0).getId());
                     return;
                 }
             }
@@ -588,7 +606,7 @@ public class DownloadWorkerManager {
                     if (!work.getState().isFinished()) {
                         data.discardStagedManifest(id, staged);
                         submitted = true;
-                        coalesce(uniqueWorkName, reservation, work.getId());
+                        coalesce(uniqueWorkName, reservation, uniqueWorkName, work.getId());
                         return;
                     }
                 }
@@ -619,22 +637,23 @@ public class DownloadWorkerManager {
                 } catch (java.util.concurrent.ExecutionException | java.util.concurrent.CancellationException failure) {
                     if (isManifest) data.rollbackEnqueue(id, requestId);
                     settleEnqueue(uniqueWorkName, reservation, false);
-                    enqueueFailed.run();
+                    reservation.selection.completeExceptionally(failure);
                     return;
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
                 }
+                reservation.selection.complete(new ObservedWork(uniqueWorkName, null));
                 settleEnqueue(uniqueWorkName, reservation, true);
                 if (verifyKeptRequest) retireDiscardedRequest(manager, id, version, requestId);
             }, Runnable::run);
             submitted = true;
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
-            throw new IllegalStateException("Interrupted checking queued manifest", interrupted);
+            throw new IllegalStateException("Interrupted checking queued download", interrupted);
         } catch (RuntimeException error) {
             throw error;
         } catch (Exception error) {
-            throw new IllegalStateException("Cannot confirm queued manifest ownership", error);
+            throw new IllegalStateException("Cannot confirm queued download ownership", error);
         } finally {
             if (!submitted) {
                 if (isManifest) data.rollbackEnqueue(id, requestId);
@@ -968,8 +987,13 @@ public class DownloadWorkerManager {
                 var pending = entry.getValue();
                 if (!cutoff.contains(pending)) continue;
                 if (cutoff.contains(pending.successor)) {
-                    if (cancelled) pending.successor = pending.successor.successor;
-                    else pending.successor.cancelPendingRetry();
+                    if (cancelled) {
+                        pending.successor.notifyUnsubmittedCancellation();
+                        pending.successor = pending.successor.successor;
+                    } else if (pending.successor.successor != null) {
+                        pending.successor.successor.follow(pending.successor);
+                        pending.successor.successor = null;
+                    }
                 }
                 Boolean accepted = pending.acceptedDuringCancellation;
                 pending.acceptedDuringCancellation = null;
@@ -987,8 +1011,9 @@ public class DownloadWorkerManager {
                     }
                     continue;
                 }
-                if (covered && pending.successor == null) pending.notifyUnsubmittedCancellation();
+                if (covered) pending.notifyUnsubmittedCancellation();
                 if (pending.successor == null || (!covered && Boolean.TRUE.equals(accepted))) {
+                    if (pending.successor != null) pending.successor.follow(pending);
                     entries.remove();
                 } else {
                     entry.setValue(pending.successor);

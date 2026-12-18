@@ -10510,7 +10510,7 @@ public class CapacitorUpdaterUnitTest {
             });
             MockedStatic<CapConfig> configs = mockStatic(CapConfig.class);
             MockedStatic<androidx.work.WorkManager> workManagers = mockStatic(androidx.work.WorkManager.class);
-            MockedStatic<DownloadWorkerManager> downloads = mockStatic(DownloadWorkerManager.class)
+            MockedStatic<DownloadWorkerManager> downloads = mockStatic(DownloadWorkerManager.class, MockDownloadSubmission::answer)
         ) {
             final Looper main = mock(Looper.class);
             loopers.when(Looper::getMainLooper).thenReturn(main);
@@ -12231,7 +12231,7 @@ public class CapacitorUpdaterUnitTest {
                     .post(any(Runnable.class));
             });
             MockedStatic<androidx.work.WorkManager> workManagers = mockStatic(androidx.work.WorkManager.class);
-            MockedStatic<DownloadWorkerManager> downloads = mockStatic(DownloadWorkerManager.class)
+            MockedStatic<DownloadWorkerManager> downloads = mockStatic(DownloadWorkerManager.class, MockDownloadSubmission::answer)
         ) {
             final Looper mainLooper = mock(Looper.class);
             looperMock.when(Looper::getMainLooper).thenReturn(mainLooper);
@@ -13018,7 +13018,7 @@ public class CapacitorUpdaterUnitTest {
         final java.util.function.Consumer<CapgoUpdater.BackgroundDownloadContext> start = (downloadContext) -> {
             try (
                 MockedStatic<androidx.work.WorkManager> workManagers = mockStatic(androidx.work.WorkManager.class);
-                MockedStatic<DownloadWorkerManager> downloads = mockStatic(DownloadWorkerManager.class)
+                MockedStatic<DownloadWorkerManager> downloads = mockStatic(DownloadWorkerManager.class, MockDownloadSubmission::answer)
             ) {
                 workManagers.when(() -> androidx.work.WorkManager.getInstance(context)).thenReturn(manager);
                 // WorkManager has not reported an active version: registration itself must deduplicate.
@@ -13097,7 +13097,7 @@ public class CapacitorUpdaterUnitTest {
             });
             MockedStatic<CapConfig> configMock = mockStatic(CapConfig.class);
             MockedStatic<androidx.work.WorkManager> workManagers = mockStatic(androidx.work.WorkManager.class);
-            MockedStatic<DownloadWorkerManager> downloads = mockStatic(DownloadWorkerManager.class)
+            MockedStatic<DownloadWorkerManager> downloads = mockStatic(DownloadWorkerManager.class, MockDownloadSubmission::answer)
         ) {
             final Looper mainLooper = mock(Looper.class);
             looperMock.when(Looper::getMainLooper).thenReturn(mainLooper);
