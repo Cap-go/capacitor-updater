@@ -3981,7 +3981,7 @@ public class CapgoUpdater {
     private boolean setCurrentBundle(final File bundle, BundleSwitch mode) {
         final SharedPreferences.Editor prefsEditor = this.editPrefs();
         if (mode == BundleSwitch.RESET_BEFORE_RELOAD && (prefsEditor == null || prefs == null)) return false;
-        this.resetBackgroundRunnerWorkForBundleSwitch(bundle);
+        if (mode != BundleSwitch.RESET_BEFORE_RELOAD) this.resetBackgroundRunnerWorkForBundleSwitch(bundle);
         if (prefsEditor != null) {
             prefsEditor.putString(this.CAP_SERVER_PATH, bundle.getPath());
             if (mode != BundleSwitch.NORMAL && prefs != null) {
@@ -4006,6 +4006,8 @@ public class CapgoUpdater {
                 prefsEditor.commit();
             }
         }
+        // Keep the old runner if staging rolls back. The new script must still be ready before reload.
+        if (mode == BundleSwitch.RESET_BEFORE_RELOAD) this.resetBackgroundRunnerWorkForBundleSwitch(bundle);
         logger.info("Current bundle set to: " + bundle);
         return true;
     }

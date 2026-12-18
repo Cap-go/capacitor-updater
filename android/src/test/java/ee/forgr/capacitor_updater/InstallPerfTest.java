@@ -46,6 +46,68 @@ public class InstallPerfTest {
         assertCorruptDescriptorRejected("index.html");
     }
 
+    @Test
+    public void largeArchiveRejectsCorruptStoredLocalCrc() throws Exception {
+        perfTestRoot = Files.createTempDirectory("capgo-stored-crc").toFile();
+        File zip = new File(perfTestRoot, "stored.zip");
+        writeStoredZip(zip, 32, 8);
+        byte[] archive = Files.readAllBytes(zip.toPath());
+        assertEquals(0, archive[6] & 8);
+        assertLocalCrcChecked(zip, archive, 14);
+    }
+
+    @Test
+    public void largeArchiveRejectsCorruptUnsignedDescriptor() throws Exception {
+        perfTestRoot = Files.createTempDirectory("capgo-unsigned-crc").toFile();
+        File zip = new File(perfTestRoot, "unsigned.zip");
+        java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        try (ZipOutputStream out = new ZipOutputStream(bytes)) {
+            for (int i = 0; i < 32; i++) {
+                out.putNextEntry(new ZipEntry("file-" + i));
+                out.write(i);
+                out.closeEntry();
+            }
+        }
+        // Removing the last descriptor signature shifts only the central directory.
+        byte[] signed = bytes.toByteArray();
+        var records = java.nio.ByteBuffer.wrap(signed).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        int directory = records.getInt(signed.length - 6);
+        int signature = directory - 16;
+        assertEquals(0x08074b50, records.getInt(signature));
+        records.putInt(signed.length - 6, directory - 4);
+        byte[] unsigned = Arrays.copyOf(signed, signed.length - 4);
+        System.arraycopy(signed, signature + 4, unsigned, signature, unsigned.length - signature);
+        assertLocalCrcChecked(zip, unsigned, signature);
+    }
+
+    private void assertLocalCrcChecked(File zip, byte[] archive, int crcOffset) throws Exception {
+        CapgoUpdater updater = new CapgoUpdater(mock(Logger.class)) {
+            @Override
+            public void sendStats(String action) {}
+        };
+        updater.documentsDir = perfTestRoot;
+        File target = new File(perfTestRoot, "output").getCanonicalFile();
+        Files.write(zip.toPath(), archive);
+        assertTrue(
+            ParallelZip.extract(
+                updater,
+                zip,
+                new File(perfTestRoot, "good").getCanonicalFile(),
+                4096,
+                256,
+                32,
+                () -> false,
+                (ignored) -> {}
+            )
+        );
+        archive[crcOffset] ^= 1;
+        Files.write(zip.toPath(), archive);
+        org.junit.Assert.assertFalse(ParallelZip.extract(updater, zip, target, 4096, 256, 32, () -> false, (ignored) -> {}));
+        org.junit.Assert.assertFalse(target.exists());
+        org.junit.Assert.assertThrows(IOException.class, () -> updater.unzip("test", zip, "output", 4096, 256, 32));
+        org.junit.Assert.assertFalse(target.exists());
+    }
+
     private void assertCorruptDescriptorRejected(String name) throws Exception {
         File root = Files.createTempDirectory("capgo-directory-crc").toFile();
         perfTestRoot = root;

@@ -4931,8 +4931,19 @@ public class AndroidCoreHardeningTest {
         when(owner.prefs.edit()).thenReturn(editor);
         when(owner.prefs.getString(anyString(), org.mockito.ArgumentMatchers.eq("public"))).thenReturn("previous");
         when(editor.commit()).thenReturn(false, true);
-        try {
+        owner.appContext = RuntimeEnvironment.getApplication();
+        WorkManager manager = mock(WorkManager.class);
+        try (
+            var assets = org.mockito.Mockito.mockStatic(InternalUtils.class);
+            var work = org.mockito.Mockito.mockStatic(WorkManager.class)
+        ) {
+            assets
+                .when(() -> InternalUtils.readAssetAsString(owner.appContext, InternalUtils.CAPACITOR_CONFIG_ASSET))
+                .thenReturn("{\"plugins\":{\"BackgroundRunner\":{\"label\":\"existing-runner\"}}}");
+            work.when(() -> WorkManager.getInstance(owner.appContext)).thenReturn(manager);
             assertFalse(owner.prepareResetStateForTransition());
+            verify(manager, times(0)).cancelUniqueWork("existing-runner");
+            verify(manager, times(0)).cancelAllWorkByTag("existing-runner");
             verify(editor).putString(anyString(), org.mockito.ArgumentMatchers.eq("previous"));
             verify(editor, times(2)).commit();
         } finally {

@@ -394,6 +394,8 @@ public class DataManager {
         }
     }
 
+    // Retire only this request. Legacy snapshots without a UUID wait for an idle
+    // sweep because a successor can already own the same queue name.
     synchronized void retireObservedManifest(String id, String version, UUID requestId) {
         cancellationCleanup(id, version, requestId).run();
     }
