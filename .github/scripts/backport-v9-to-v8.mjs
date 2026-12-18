@@ -2756,11 +2756,15 @@ export function commitPushAndOpenPr({
   return openBackportPr({ repoRoot, branchName, targetBranch, sha, method, versionInfo, ghToken, repoSlug, ghEnv, secretsToRedact, prTitle, prBody, draftHead });
 }
 
-function verifyDraftHead(runPr, repoSlug, prNumber, draftHead) {
+function verifyDraftHead(runPr, repoSlug, prNumber, draftHead, branchName, targetBranch) {
   if (!prNumber || !draftHead) throw new Error('Cannot verify published resolution draft');
-  const actual = runPr(['view', prNumber, '--repo', repoSlug, '--json', 'headRefOid', '-q', '.headRefOid'],
-    'Failed to read resolution draft head');
-  if (actual !== draftHead) throw new Error(`Resolution draft #${prNumber} changed during publication. Inspect the branch before continuing.`);
+  const fields = 'headRefOid,isDraft,state,headRefName,baseRefName,isCrossRepository';
+  const actual = JSON.parse(runPr(['view', prNumber, '--repo', repoSlug, '--json', fields],
+    'Failed to read resolution draft state'));
+  if (actual.headRefOid !== draftHead || actual.isDraft !== true || actual.state !== 'OPEN' ||
+      actual.headRefName !== branchName || actual.baseRefName !== targetBranch || actual.isCrossRepository !== false) {
+    throw new Error(`Resolution draft #${prNumber} changed during publication. Inspect the branch before continuing.`);
+  }
 }
 
 function openBackportPr({ repoRoot, branchName, targetBranch, sha, method, versionInfo, ghToken, repoSlug, ghEnv, secretsToRedact, prTitle, prBody, draftHead }) {
@@ -2781,7 +2785,7 @@ function openBackportPr({ repoRoot, branchName, targetBranch, sha, method, versi
   const lookup = ['list', ...branchArgs, '--state', 'open', '--json', 'number,isCrossRepository', '-q', '[.[] | select(.isCrossRepository == false)][0].number // empty'];
   let prNumber = runPr(lookup, `Pushed backport branch ${branchName}, but failed to query existing open PRs`);
   if (prNumber) {
-    if (method === 'conflict') verifyDraftHead(runPr, repoSlug, prNumber, draftHead);
+    if (method === 'conflict') verifyDraftHead(runPr, repoSlug, prNumber, draftHead, branchName, targetBranch);
     runPr(['edit', prNumber, '--repo', repoSlug, ...metadata],
       `Pushed backport branch ${branchName}, but failed to update metadata for existing PR #${prNumber}`);
   } else {
@@ -2792,7 +2796,7 @@ function openBackportPr({ repoRoot, branchName, targetBranch, sha, method, versi
     }
     prNumber = runPr(lookup, `Created PR from ${branchName}, but failed to read PR number`);
   }
-  if (method === 'conflict') verifyDraftHead(runPr, repoSlug, prNumber, draftHead);
+  if (method === 'conflict') verifyDraftHead(runPr, repoSlug, prNumber, draftHead, branchName, targetBranch);
   console.log(`Opened/updated v8 backport PR #${prNumber || '(unknown)'} from ${branchName}.`);
   return { ...result, prNumber };
 }
@@ -7891,8 +7895,15 @@ function selfTest({ fast = false } = {}) {
     runGit(['clone', fxB.remoteDir, draftClone]);
     runGit(['config', 'user.name', 'Test'], { cwd: draftClone });
     runGit(['config', 'user.email', 'test@example.invalid'], { cwd: draftClone });
-    assert.throws(() => verifyDraftHead(() => 'changed', 'owner/repo', '3', fixShaB), /changed during publication/);
-    verifyDraftHead(() => fixShaB, 'owner/repo', '3', fixShaB);
+    const checkDraft = (overrides) => verifyDraftHead(() => JSON.stringify({
+      headRefOid: fixShaB, isDraft: true, state: 'OPEN', headRefName: draft.pr.branchName,
+      baseRefName: 'v8', isCrossRepository: false, ...overrides,
+    }), 'owner/repo', '3', fixShaB, draft.pr.branchName, 'v8');
+    checkDraft({});
+    for (const change of [{ headRefOid: 'changed' }, { isDraft: false }, { state: 'CLOSED' },
+      { headRefName: 'other' }, { baseRefName: 'main' }, { isCrossRepository: true }]) {
+      assert.throws(() => checkDraft(change), /changed during publication/);
+    }
     assert.throws(() => stageChecklist(draftClone, 'test', (args) => {
       if (args[0] === 'add') throw new Error('add failed');
       return '';
