@@ -481,9 +481,11 @@ private final class ResetTrackingCapgoUpdater: CapgoUpdater {
         listedBundles
     }
 
+    #if CAPGO_UPDATER_PREVIEW
     override func getPreviewFallbackBundle() -> BundleInfo? {
         previewFallbackBundleValue
     }
+    #endif
 
     override func getBundleInfo(id: String?) -> BundleInfo {
         if id == BundleInfo.ID_BUILTIN {
@@ -535,6 +537,7 @@ private final class ResetTrackingCapgoUpdater: CapgoUpdater {
         return stagePendingReloadResult
     }
 
+    #if CAPGO_UPDATER_PREVIEW
     override func stagePreviewFallbackReload(bundle: BundleInfo) -> Bool {
         stagePreviewFallbackReloadCalls += 1
         stagedPreviewFallbackBundle = bundle
@@ -551,6 +554,7 @@ private final class ResetTrackingCapgoUpdater: CapgoUpdater {
         }
         return true
     }
+    #endif
 
     override func delete(id _: String, removeInfo _: Bool) -> Bool {
         true
@@ -2024,6 +2028,7 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertEqual(CapacitorUpdaterPlugin.normalizedPeriodCheckDelaySeconds(3600), 3600)
     }
 
+    #if CAPGO_UPDATER_PREVIEW
     func testCheckRevertSkipsRollbackDuringPreviewSession() {
         let previewPlugin = TestableCapacitorUpdaterPlugin()
         let previewImplementation = ResetTrackingCapgoUpdater()
@@ -2087,6 +2092,7 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertFalse(previewPlugin.notifiedEventNames.contains("downloadFailed"))
         XCTAssertFalse(previewPlugin.notifiedEventNames.contains("updateCheckResult"))
     }
+    #endif
 
     func testResetToPendingWithoutInstallablePendingBundleDoesNotResetState() {
         let resetPlugin = ResetTestableCapacitorUpdaterPlugin()
@@ -2187,6 +2193,7 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertEqual(resetImplementation.restoredState?.nextBundleId, resetImplementation.capturedState.nextBundleId)
     }
 
+    #if CAPGO_UPDATER_PREVIEW
     func testLeavePreviewUsesBuiltinWhenPreviewFallbackIsMissing() {
         let resetPlugin = ResetTestableCapacitorUpdaterPlugin()
         let resetImplementation = ResetTrackingCapgoUpdater()
@@ -2309,7 +2316,9 @@ class CapacitorUpdaterTests: XCTestCase {
         let savedSessions = try XCTUnwrap(UserDefaults.standard.dictionary(forKey: previewsKey))
         XCTAssertNil(savedSessions["missing-preview"])
     }
+    #endif
 
+    #if CAPGO_UPDATER_SHAKE_MENU
     func testNormalizeShakeMenuGestureSupportsThreeFingerPinch() {
         XCTAssertEqual(
             CapacitorUpdaterPlugin.normalizedShakeMenuGesture(nil),
@@ -2332,6 +2341,7 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertFalse(CapacitorUpdaterPlugin.isSupportedShakeMenuGesture(" "))
         XCTAssertFalse(CapacitorUpdaterPlugin.isSupportedShakeMenuGesture("pinch"))
     }
+    #endif
 
     func testResetToLastSuccessfulWithoutInstallableFallbackFallsBackToBuiltin() {
         let resetPlugin = ResetTestableCapacitorUpdaterPlugin()

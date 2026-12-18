@@ -19,7 +19,9 @@ import UIKit
     private let INFO_SUFFIX: String = "_info"
     private let FALLBACK_VERSION: String = "pastVersion"
     private let NEXT_VERSION: String = "nextVersion"
+    #if CAPGO_UPDATER_PREVIEW
     private let PREVIEW_FALLBACK_VERSION: String = "previewFallbackVersion"
+    #endif
     private let PENDING_DELETE_IDS: String = "pendingDeleteIds"
     private var unzipPercent = 0
     private let TEMP_UNZIP_PREFIX: String = "capgo_unzip_"
@@ -51,7 +53,14 @@ import UIKit
     public var defaultChannel: String = ""
     public var appId: String = ""
     public var deviceID = ""
+    #if CAPGO_UPDATER_PREVIEW
     public var previewSession = false
+    #else
+    public var previewSession: Bool {
+        get { false }
+        set { /* Disabled at build time. */ }
+    }
+    #endif
     public var publicKey: String = ""
     /// When true (default) every URL the updater talks to must be https, including redirect hops. Config `httpsOnly`.
     /// Config `http3` (default true): bundle and manifest downloads may use HTTP/3 (see `preferHTTP3`).
@@ -969,7 +978,12 @@ import UIKit
 
         // Claim last, and only when there is somewhere to send it, so a 429 burst with no
         // stats URL does not claim and release the latch once per response.
-        if errorCode == "too_many_requests" && !previewSession && !statsUrl.isEmpty && CapgoUpdater.claimRateLimitStatistic() {
+        #if CAPGO_UPDATER_PREVIEW
+        let allowRateLimitStat = !previewSession
+        #else
+        let allowRateLimitStat = true
+        #endif
+        if errorCode == "too_many_requests" && allowRateLimitStat && !statsUrl.isEmpty && CapgoUpdater.claimRateLimitStatistic() {
             DispatchQueue.global(qos: .utility).async {
                 self.sendRateLimitStatistic()
             }
@@ -2295,6 +2309,15 @@ import UIKit
         // Execute all operations concurrently and wait for completion
         manifestDownloadQueue.addOperations(operations, waitUntilFinished: true)
 
+        let index = destFolder.appendingPathComponent("index.html")
+        if !hasError.value && (!index.exist || index.isDirectory) {
+            failureStage = "validate_manifest"
+            recordInvalidEntry(NSError(
+                domain: "ManifestEntryError", code: 4,
+                userInfo: [NSLocalizedDescriptionKey: "Manifest bundle is missing a root index.html"]
+            ), "index.html")
+        }
+
         if hasError.value {
             let resolvedError = downloadError ?? NSError(
                 domain: "ManifestDownloadError",
@@ -2307,7 +2330,7 @@ import UIKit
             let checksumFailure = hasChecksumError.value
                 || (resolvedError as NSError).domain == "ChecksumError"
                 || decryptFailed
-            if checksumFailure {
+            if checksumFailure || (resolvedError as NSError).domain == "ManifestEntryError" {
                 self.markIntegrityBlockedVersion(version: version)
             } else {
                 self.markInterruptedDownloadBundle(bundleId: id)
@@ -3291,6 +3314,7 @@ import UIKit
             return false
         }
 
+        #if CAPGO_UPDATER_PREVIEW
         if let previewFallback = self.getPreviewFallbackBundle(),
            !previewFallback.isDeleted(),
            !previewFallback.isErrorStatus(),
@@ -3300,6 +3324,7 @@ import UIKit
             logger.debug("Bundle ID: \(id)")
             return false
         }
+        #endif
 
         // Check if this is the next bundle and prevent deletion if it is
         if let next = self.getNextBundle(),
@@ -3519,12 +3544,14 @@ import UIKit
                 allowedIds.insert(nextId)
             }
         }
+        #if CAPGO_UPDATER_PREVIEW
         if let previewFallback = self.getPreviewFallbackBundle() {
             let previewId = previewFallback.getId()
             if !previewId.isEmpty && !previewFallback.isDeleting() {
                 allowedIds.insert(previewId)
             }
         }
+        #endif
         return allowedIds
     }
 
@@ -3746,12 +3773,20 @@ import UIKit
 
     /// Preview sessions keep their own retry budget and reservation (same scope as the integrity block).
     private func retryScopedVersion(_ version: String) -> String {
-        (self.previewSession ? "preview:" : "") + version
+        #if CAPGO_UPDATER_PREVIEW
+        return (self.previewSession ? "preview:" : "") + version
+        #else
+        return version
+        #endif
     }
 
     private func integrityBlockedVersionKey(version: String) -> String {
+        #if CAPGO_UPDATER_PREVIEW
         let scope = self.previewSession ? "preview:" : ""
         return integrityBlockedVersionPrefix + scope + version
+        #else
+        return integrityBlockedVersionPrefix + version
+        #endif
     }
 
     func markIntegrityBlockedVersion(version: String) {
@@ -4000,6 +4035,7 @@ import UIKit
         }
     }
 
+    #if CAPGO_UPDATER_PREVIEW
     func stagePreviewFallbackReload(bundle: BundleInfo) -> Bool {
         guard !bundle.isErrorStatus() else {
             return false
@@ -4017,6 +4053,7 @@ import UIKit
         self.setCurrentBundle(bundle: bundleDir.path)
         return true
     }
+    #endif
 
     func finalizePendingReload(bundle: BundleInfo, previousBundleName: String) {
         guard !bundle.isBuiltin() else {
@@ -4054,6 +4091,12 @@ import UIKit
         self.finalizeResetTransition(previousBundleName: currentBundleName, isInternal: isInternal)
     }
 
+    var preserveSavedPreviews = false
+
+    func isProtectedPreview(_ id: String, defaults: UserDefaults = .standard) -> Bool {
+        preserveSavedPreviews && defaults.dictionary(forKey: "CapacitorUpdater.previewSessions")?[id] is [String: Any]
+    }
+
     public func setSuccess(bundle: BundleInfo, autoDeletePrevious: Bool) {
         self.setBundleStatus(id: bundle.getId(), status: BundleStatus.SUCCESS)
         let versionName = bundle.getVersionName()
@@ -4062,8 +4105,12 @@ import UIKit
         }
         self.clearInterruptedDownloadBundle(bundleId: bundle.getId())
         let fallback: BundleInfo = self.getFallbackBundle()
+        #if CAPGO_UPDATER_PREVIEW
         let previewFallback = self.getPreviewFallbackBundle()
         let fallbackIsPreviewFallback = previewFallback?.getId() == fallback.getId()
+        #else
+        let fallbackIsPreviewFallback = false
+        #endif
         logger.info("Fallback bundle is: \(fallback.toString())")
         logger.info("Version successfully loaded: \(bundle.toString())")
         let previousFallbackId = fallback.getId()
@@ -4076,6 +4123,7 @@ import UIKit
             !fallback.isBuiltin() &&
             previousFallbackId != bundle.getId() &&
             !fallbackIsPreviewFallback &&
+            !self.isProtectedPreview(previousFallbackId) &&
             !previousIsNext
         if shouldDeletePrevious {
             // Mark durable intent before fallback switch so a kill mid-flight still retries.
@@ -4109,7 +4157,8 @@ import UIKit
         defaultChannelKey: String,
         defaultChannelFromSetChannelKey: String,
         configDefaultChannel: String,
-        allowSetDefaultChannel: Bool
+        allowSetDefaultChannel: Bool,
+        persist: ((String?, String) -> Bool)? = nil
     ) -> SetChannel {
         let setChannel: SetChannel = SetChannel()
 
@@ -4120,16 +4169,27 @@ import UIKit
             return setChannel
         }
 
-        // Clear persisted defaultChannel and revert to config value
-        UserDefaults.standard.removeObject(forKey: defaultChannelKey)
-        UserDefaults.standard.removeObject(forKey: defaultChannelFromSetChannelKey)
-        UserDefaults.standard.synchronize()
-        self.defaultChannel = configDefaultChannel
-        self.logger.info("Persisted defaultChannel cleared, reverted to config value: \(configDefaultChannel)")
+        if let persist {
+            guard persist(nil, configDefaultChannel) else {
+                setChannel.error = "persistence_failed"
+                return setChannel
+            }
+        } else {
+            UserDefaults.standard.removeObject(forKey: defaultChannelKey)
+            UserDefaults.standard.removeObject(forKey: defaultChannelFromSetChannelKey)
+            UserDefaults.standard.synchronize()
+            self.defaultChannel = configDefaultChannel
+        }
 
         setChannel.status = "ok"
         setChannel.message = "Channel override removed"
         return setChannel
+    }
+
+    private func channelAssignmentInfo(_ requestAppId: (() -> String?)?) -> InfoObject? {
+        guard let requestAppId else { return self.createInfoObject() }
+        guard let issuingAppId = requestAppId() else { return nil }
+        return self.createInfoObject(appIdOverride: issuingAppId)
     }
 
     func setChannel(
@@ -4137,7 +4197,9 @@ import UIKit
         defaultChannelKey: String,
         defaultChannelFromSetChannelKey: String,
         allowSetDefaultChannel: Bool,
-        configDefaultChannel: String = ""
+        configDefaultChannel: String = "",
+        requestAppId: (() -> String?)? = nil,
+        persist: ((String?, String) -> Bool)? = nil
     ) -> SetChannel {
         let setChannel: SetChannel = SetChannel()
 
@@ -4169,7 +4231,10 @@ import UIKit
             setChannel.error = "invalid_config"
             return setChannel
         }
-        var parameters: InfoObject = self.createInfoObject()
+        guard var parameters = channelAssignmentInfo(requestAppId) else {
+            setChannel.error = "persistence_failed"
+            return setChannel
+        }
         parameters.channel = channel
         guard let request = createRequest(url: channelURL, method: "POST", parameters: parameters.toParameters()) else {
             setChannel.error = "Request failed: invalid request"
@@ -4220,23 +4285,25 @@ import UIKit
 
         if let error = responseValue.error {
             setChannel.error = error
-        } else if responseValue.unset == true {
-            UserDefaults.standard.removeObject(forKey: defaultChannelKey)
-            UserDefaults.standard.removeObject(forKey: defaultChannelFromSetChannelKey)
+            return setChannel
+        }
+        let choice = responseValue.unset == true ? nil : channel
+        if let persist {
+            guard persist(choice, configDefaultChannel) else {
+                setChannel.error = "persistence_failed"
+                return setChannel
+            }
+        } else {
+            self.defaultChannel = choice ?? configDefaultChannel
+            UserDefaults.standard.set(choice, forKey: defaultChannelKey)
+            UserDefaults.standard.set(choice == nil ? nil : true, forKey: defaultChannelFromSetChannelKey)
             UserDefaults.standard.synchronize()
-            self.defaultChannel = configDefaultChannel
-            self.logger.info("Public channel requested, channel override removed")
-
+        }
+        if choice == nil {
             setChannel.status = responseValue.status ?? "ok"
             setChannel.message = responseValue.message
                 ?? "Public channel requested, channel override removed. Device will use public channel automatically."
         } else {
-            self.defaultChannel = channel
-            UserDefaults.standard.set(channel, forKey: defaultChannelKey)
-            UserDefaults.standard.set(true, forKey: defaultChannelFromSetChannelKey)
-            UserDefaults.standard.synchronize()
-            self.logger.info("defaultChannel persisted locally: \(channel)")
-
             setChannel.status = responseValue.status ?? ""
             setChannel.message = responseValue.message ?? ""
         }
@@ -4546,10 +4613,12 @@ import UIKit
             return
         }
 
+        #if CAPGO_UPDATER_PREVIEW
         if previewSession {
             logger.debug("Skipping sendStats during preview session.")
             return
         }
+        #endif
 
         guard !statsUrl.isEmpty else {
             return
@@ -4957,6 +5026,7 @@ import UIKit
         return true
     }
 
+    #if CAPGO_UPDATER_PREVIEW
     public func getPreviewFallbackBundle() -> BundleInfo? {
         guard let id = UserDefaults.standard.string(forKey: self.PREVIEW_FALLBACK_VERSION) else {
             return nil
@@ -4983,6 +5053,11 @@ import UIKit
         UserDefaults.standard.synchronize()
         return true
     }
+    #else
+    public func getPreviewFallbackBundle() -> BundleInfo? { nil }
+
+    public func setPreviewFallbackBundle(fallback _: String?) -> Bool { false }
+    #endif
 
     /// Clears the stored next bundle only while it still refers to `bundleId` (atomic with `setNextBundle`).
     @discardableResult
