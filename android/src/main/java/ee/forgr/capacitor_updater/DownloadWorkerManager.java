@@ -32,7 +32,9 @@ public class DownloadWorkerManager {
     private static final Set<String> cancellingVersions = new HashSet<>();
 
     // A timed-out cancel outlives the version gate. Guard its exact queue under
-    // pendingEnqueues until WorkManager settles the old UUID.
+    // pendingEnqueues until WorkManager settles the old UUID. The cancelling
+    // set claims the bundle ID under deleteLock through completion, so only
+    // one cancellation can be outstanding for that bundle's unique queue.
     private static final HashMap<String, UUID> outstandingCancellations = new HashMap<>();
 
     // Only deferred submissions share this gate with version cancellation. A

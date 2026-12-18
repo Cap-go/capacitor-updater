@@ -6892,6 +6892,23 @@ public class CapgoUpdater {
         return latest;
     }
 
+    // Retry older foreground events only in space left after the latest disk
+    // contents and the fresh handoff. They must never evict a newer report.
+    private JSONArray recoverUnsavedStats(JSONArray latest, List<QueuedStatsEvent> combined) throws JSONException {
+        if (latest.length() >= MAX_PENDING_STATS) return latest;
+        Set<String> saved = new HashSet<>();
+        for (int i = 0; i < latest.length(); i++) saved.add(latest.getJSONObject(i).toString());
+        List<JSONObject> older = new ArrayList<>();
+        for (QueuedStatsEvent item : combined) {
+            if (!item.restored && !saved.contains(item.event.toString())) older.add(item.event);
+        }
+        JSONArray result = new JSONArray();
+        int start = Math.max(0, older.size() + latest.length() - MAX_PENDING_STATS);
+        for (int i = start; i < older.size(); i++) result.put(older.get(i));
+        for (int i = 0; i < latest.length(); i++) result.put(latest.getJSONObject(i));
+        return result;
+    }
+
     private JSONArray persistStatsQueue(final boolean force) {
         return persistStatsQueue(force, null);
     }
@@ -6919,7 +6936,8 @@ public class CapgoUpdater {
                 JSONArray arr = new JSONArray();
                 if (restoredStatsGeneration != statsOwnershipGeneration) {
                     if (combined.stream().allMatch((item) -> item.restored)) return null;
-                    arr = mergePendingStats(file, handoff == null || shutdownStatsWriteFailed ? combined : handoff, handoff != null);
+                    arr = mergePendingStats(file, handoff == null ? combined : handoff, handoff != null);
+                    if (handoff != null && shutdownStatsWriteFailed) arr = recoverUnsavedStats(arr, combined);
                 } else {
                     final int start = Math.max(0, combined.size() - MAX_PENDING_STATS);
                     for (int i = start; i < combined.size(); i++) arr.put(combined.get(i).event);
@@ -6937,6 +6955,7 @@ public class CapgoUpdater {
                 writeFileAtomically(file, arr.toString().getBytes(StandardCharsets.UTF_8));
                 return arr;
             } catch (Exception e) {
+                if (force && handoff == null) shutdownStatsWriteFailed = true;
                 if (logger != null) {
                     logger.error("Failed to persist stats queue");
                     logger.debug("Error: " + e.getMessage());
@@ -7723,7 +7742,8 @@ public class CapgoUpdater {
         // Write once, then ignore later callbacks so they cannot delete a newer instance's file.
         if (persistStats) {
             synchronized (pendingStatsPersistLock) {
-                shutdownStatsWriteFailed = persistStatsQueue(true) == null;
+                shutdownStatsWriteFailed = false;
+                persistStatsQueue(true);
             }
         }
 

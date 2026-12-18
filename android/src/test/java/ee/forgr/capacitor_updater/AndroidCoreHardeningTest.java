@@ -4135,6 +4135,42 @@ public class AndroidCoreHardeningTest {
         assertStoppedOwnerPersistence(false, true);
     }
 
+    @Test
+    public void failedShutdownCannotDisplaceNewerStatsDuringHandoff() throws Exception {
+        CapgoUpdater owner = new CapgoUpdater(new Logger("test")),
+            worker = new CapgoUpdater(new Logger("test")),
+            next = new CapgoUpdater(new Logger("test"));
+        File dir = temporary.newFolder("handoff-newer");
+        owner.noBackupDir = worker.noBackupDir = next.noBackupDir = dir;
+        CapgoUpdater.configureStatsFlushForTests(null, false);
+        try {
+            owner.claimStatsOwnership();
+            owner.enqueuePendingStatsEventForTests("older");
+            assertTrue(new File(dir, "capgo_pending_stats.json.tmp").mkdir());
+            owner.shutdown(true);
+            JSONArray newer = new JSONArray();
+            for (int i = 0; i < 200; i++) newer.put(new JSONObject().put("action", "new" + i));
+            java.nio.file.Files.write(
+                new File(dir, "capgo_pending_stats.json").toPath(),
+                newer.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8)
+            );
+            CapgoUpdater.statsAdoptionBeforeOwnerCheckForTests = owner::releaseStatsOwnership;
+            worker.enqueuePendingStatsEventForTests("headless");
+            worker.shutdownHeadless(false);
+            next.restorePendingStats();
+            List<String> actions = next.pendingStatsActionsForTests();
+            assertEquals(200, actions.size());
+            assertEquals("new1", actions.get(0));
+            assertEquals("headless", actions.get(199));
+            assertFalse(actions.contains("older"));
+        } finally {
+            CapgoUpdater.statsAdoptionBeforeOwnerCheckForTests = null;
+            owner.releaseStatsOwnership();
+            next.shutdown(false);
+            CapgoUpdater.resetStatsFlushForTests();
+        }
+    }
+
     private void assertStoppedOwnerPersistence(boolean failFirstWrite, boolean failShutdown) throws Exception {
         CapgoUpdater owner = new CapgoUpdater(new Logger("test")),
             worker = new CapgoUpdater(new Logger("test")),
