@@ -2995,6 +2995,69 @@ public class AndroidCoreHardeningTest {
     }
 
     @Test
+    public void provisionalLiveOnlyWorkSettlesShutdownDestination() throws Exception {
+        assertMissingObserver(true, false, true, true);
+    }
+
+    @Test
+    public void registeredSuccessorProtectsStagingBeforeDestinationWrite() throws Exception {
+        assertStagingGuard(true);
+    }
+
+    @Test
+    public void changedDestinationProtectsStagingAfterFinalizationRetires() throws Exception {
+        assertStagingGuard(false);
+    }
+
+    private void assertStagingGuard(boolean registered) throws Exception {
+        String id = "stagingguard" + registered;
+        String version = "1.2.3";
+        var updater = new CapgoUpdater(new Logger("test"));
+        updater.appContext = RuntimeEnvironment.getApplication();
+        updater.documentsDir = temporary.newFolder();
+        updater.prefs = updater.appContext.getSharedPreferences(id, Context.MODE_PRIVATE);
+        updater.editor = updater.prefs.edit();
+        String dest = updater.manifestStagingDest();
+        File staging = new File(updater.documentsDir, dest);
+        String key = id + CapgoUpdater.MANIFEST_DEST_SUFFIX;
+        Method settle = CapgoUpdater.class.getDeclaredMethod("settleCancelledManifest", String.class, String.class, String.class);
+        settle.setAccessible(true);
+        try {
+            // A terminal row skips matchesDownloadingRow, isolating the destination check.
+            BundleStatus status = registered ? BundleStatus.DOWNLOADING : BundleStatus.PENDING;
+            assertTrue(updater.saveBundleInfo(id, new BundleInfo(id, version, status, new Date(), "")));
+            updater.saveManifestStagingDest(id, dest);
+            assertTrue(staging.mkdirs());
+            if (registered) {
+                // The successor has registered but has not written its own destination.
+                Method register = CapgoUpdater.class.getDeclaredMethod("registerDownloadFinalization", String.class, boolean.class);
+                register.setAccessible(true);
+                Object owner = register.invoke(updater, id, false);
+                Method retire = CapgoUpdater.class.getDeclaredMethod("retireDownloadFinalization", owner.getClass());
+                retire.setAccessible(true);
+                try {
+                    assertTrue(updater.hasPendingDownloadFinalizationForBundleId(id));
+                    settle.invoke(updater, id, dest, version);
+                } finally {
+                    retire.invoke(null, owner);
+                }
+            } else {
+                assertFalse(updater.hasPendingDownloadFinalizationForBundleId(id));
+                settle.invoke(updater, id, updater.manifestStagingDest(), version);
+            }
+            assertEquals(status, updater.getBundleInfo(id).getStatus());
+            assertEquals(dest, updater.prefs.getString(key, null));
+            assertTrue(staging.isDirectory());
+            // Positive control: the exact destination is retired once unprotected.
+            settle.invoke(updater, id, dest, version);
+            assertNull(updater.prefs.getString(key, null));
+            assertFalse(staging.exists());
+        } finally {
+            updater.shutdown(false);
+        }
+    }
+
+    @Test
     public void prunedLiveOnlyShutdownPreservesReplacementStaging() throws Exception {
         assertMissingObserver(false, true, false, true);
     }
