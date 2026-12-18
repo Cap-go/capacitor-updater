@@ -175,6 +175,7 @@ public class DownloadWorkerManager {
     private static volatile boolean isInitialized = false;
     private static final long WORK_QUERY_TIMEOUT_SECONDS = 10;
     private static final java.util.concurrent.ExecutorService cancelExecutor = Executors.newSingleThreadExecutor();
+    private static final java.util.concurrent.ExecutorService ownerReads = Executors.newFixedThreadPool(2);
     // Cancellation can block on WorkManager queries. Keep confirmation timers off that queue.
     private static final ScheduledExecutorService keepScheduler = Executors.newSingleThreadScheduledExecutor();
     private static final long KEEP_CONFIRMATION_TIMEOUT_MS = 1000;
@@ -800,14 +801,16 @@ public class DownloadWorkerManager {
                 }
                 if (!waiting) reservation.selection.complete(new ObservedWork(uniqueWorkName, null, request.getId()));
                 if (verifyKeptRequest || waiting) {
-                    confirmKeep(manager, id, request.getId(), true, (owner, outcome) -> {
+                    confirmKeep(manager, id, request.getId(), true, (owner, outcome, terminal) -> {
                         if (!waiting) return;
                         if (outcome == KeepOutcome.DROPPED) {
-                            cancelExecutor.execute(() -> observeRetainedWork(manager, uniqueWorkName, reservation));
+                            ownerReads.execute(() -> observeRetainedWork(manager, uniqueWorkName, reservation));
                             return;
                         }
                         // Pin only a confirmed UUID before a successor can become observable.
-                        reservation.selection.complete(new ObservedWork(uniqueWorkName, owner, request.getId()));
+                        ObservedWork selected = new ObservedWork(uniqueWorkName, owner, request.getId());
+                        selected.retainedTerminal = terminal;
+                        reservation.selection.complete(selected);
                         settleEnqueue(uniqueWorkName, reservation, outcome == KeepOutcome.ACTIVE);
                     });
                 }
@@ -864,13 +867,11 @@ public class DownloadWorkerManager {
 
     // KEEP also reports success when another request won. Only a confirmed missing UUID
     // permits cleanup. Never wait on WorkManager's own completion thread for another query.
-    private static void confirmKeep(
-        WorkManager manager,
-        String id,
-        UUID requestId,
-        boolean retry,
-        java.util.function.BiConsumer<UUID, KeepOutcome> settle
-    ) {
+    private interface KeepDecision {
+        void accept(UUID owner, KeepOutcome outcome, WorkInfo terminal);
+    }
+
+    private static void confirmKeep(WorkManager manager, String id, UUID requestId, boolean retry, KeepDecision settle) {
         // Re-query the exact UUID once off the completion thread. An unknown
         // result is never evidence that KEEP discarded this payload.
         java.util.function.Consumer<Exception> unavailable = (failure) -> {
@@ -882,7 +883,7 @@ public class DownloadWorkerManager {
                 );
             } else {
                 if (logger != null) logger.warn("Cannot confirm KEEP outcome: " + failure);
-                settle.accept(null, KeepOutcome.UNKNOWN);
+                settle.accept(null, KeepOutcome.UNKNOWN, null);
             }
         };
         var completed = new java.util.concurrent.atomic.AtomicBoolean();
@@ -903,6 +904,7 @@ public class DownloadWorkerManager {
             lookup.addListener(() -> {
                 if (!completed.compareAndSet(false, true)) return;
                 UUID owner = null;
+                WorkInfo terminal = null;
                 KeepOutcome outcome = KeepOutcome.UNKNOWN;
                 try {
                     deadline.cancel(false);
@@ -915,6 +917,7 @@ public class DownloadWorkerManager {
                         owner = requestId;
                         DataManager.getInstance().confirmAdmission(id, requestId);
                         outcome = admitted.getState().isFinished() ? KeepOutcome.FINISHED : KeepOutcome.ACTIVE;
+                        if (outcome == KeepOutcome.FINISHED) terminal = admitted;
                     }
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
@@ -925,7 +928,7 @@ public class DownloadWorkerManager {
                     // The listener already owns completion. Do not strand parked callers.
                     if (logger != null) logger.warn("Unexpected KEEP confirmation failure: " + failure);
                 }
-                settle.accept(owner, outcome);
+                settle.accept(owner, outcome, terminal);
             }, Runnable::run);
         } catch (RuntimeException failure) {
             if (completed.compareAndSet(false, true)) unavailable.accept(failure);

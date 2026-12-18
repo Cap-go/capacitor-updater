@@ -38,12 +38,27 @@ public class InstallPerfTest {
 
     @Test
     public void largeArchiveRejectsCorruptEmptyDirectoryDescriptor() throws Exception {
+        assertCorruptDescriptorRejected("assets/");
+    }
+
+    @Test
+    public void largeArchiveRejectsCorruptRegularFileDescriptor() throws Exception {
+        assertCorruptDescriptorRejected("index.html");
+    }
+
+    private void assertCorruptDescriptorRejected(String name) throws Exception {
         File root = Files.createTempDirectory("capgo-directory-crc").toFile();
         perfTestRoot = root;
-        File zip = new File(root, "bad-directory.zip");
+        File zip = new File(root, "descriptor.zip");
+        CapgoUpdater updater = new CapgoUpdater(mock(Logger.class)) {
+            @Override
+            public void sendStats(String action) {}
+        };
+        updater.documentsDir = root;
         int descriptorEnd;
         try (java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream(); ZipOutputStream out = new ZipOutputStream(bytes)) {
-            out.putNextEntry(new ZipEntry("assets/"));
+            out.putNextEntry(new ZipEntry(name));
+            if (!name.endsWith("/")) out.write(42);
             out.closeEntry();
             descriptorEnd = bytes.size();
             for (int i = 0; i < 32; i++) {
@@ -53,15 +68,16 @@ public class InstallPerfTest {
             }
             out.finish();
             byte[] archive = bytes.toByteArray();
+            if (!name.endsWith("/")) {
+                Files.write(zip.toPath(), archive);
+                assertTrue(
+                    ParallelZip.extract(updater, zip, new File(root, "good").getCanonicalFile(), 4096, 40, 33, () -> false, (ignored) -> {})
+                );
+            }
             // The local data descriptor ends in CRC32, compressed size and uncompressed size.
             archive[descriptorEnd - 12] ^= 1;
             Files.write(zip.toPath(), archive);
         }
-        CapgoUpdater updater = new CapgoUpdater(mock(Logger.class)) {
-            @Override
-            public void sendStats(String action) {}
-        };
-        updater.documentsDir = root;
         org.junit.Assert.assertThrows(IOException.class, () -> updater.unzip("test", zip, "bad", 4096, 40, 33));
         org.junit.Assert.assertFalse(new File(root, "bad").exists());
     }

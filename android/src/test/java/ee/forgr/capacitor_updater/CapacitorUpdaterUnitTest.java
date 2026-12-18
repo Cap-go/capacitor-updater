@@ -918,9 +918,10 @@ public class CapacitorUpdaterUnitTest {
         }
 
         @Override
-        void prepareResetStateForTransition() {
+        boolean prepareResetStateForTransition() {
             this.prepareResetStateForTransitionCalled = true;
             this.prepareResetStateForTransitionCalls++;
+            return true;
         }
 
         @Override
@@ -1021,7 +1022,9 @@ public class CapacitorUpdaterUnitTest {
         }
 
         @Override
-        void prepareResetStateForTransition() {}
+        boolean prepareResetStateForTransition() {
+            return true;
+        }
 
         @Override
         public void setError(final BundleInfo bundle) {

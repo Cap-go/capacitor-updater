@@ -2988,10 +2988,16 @@ public class AndroidCoreHardeningTest {
             WorkInfo retained = mock(WorkInfo.class);
             when(retained.getId()).thenReturn(UUID.randomUUID());
             when(retained.getState()).thenReturn(WorkInfo.State.SUCCEEDED);
+            CountDownLatch reading = new CountDownLatch(1);
+            CountDownLatch resume = new CountDownLatch(1);
             if (running) {
                 when(retained.getState()).thenReturn(WorkInfo.State.RUNNING);
                 when(query.get(any(Long.class), any(TimeUnit.class)))
-                    .thenThrow(new TimeoutException())
+                    .thenAnswer((inv) -> {
+                        reading.countDown();
+                        if (!resume.await(5, TimeUnit.SECONDS)) throw new AssertionError("owner read not released");
+                        throw new TimeoutException();
+                    })
                     .thenReturn(List.of(retained));
             } else if (outcome == KeepOutcome.UNAVAILABLE) {
                 when(query.get(any(Long.class), any(TimeUnit.class)))
@@ -3003,13 +3009,31 @@ public class AndroidCoreHardeningTest {
             }
             var observed = new AtomicReference<DownloadWorkerManager.ObservedWork>();
             var failed = new AtomicReference<Throwable>();
-            enqueueObservedZip(context, id, observed::set, failed::set);
+            CountDownLatch originalSelected = new CountDownLatch(1);
+            enqueueObservedZip(
+                context,
+                id,
+                (selected) -> {
+                    observed.set(selected);
+                    originalSelected.countDown();
+                },
+                failed::set
+            );
             UUID original = request.getValue().getId();
             when(finished.getId()).thenReturn(original);
             JSONArray manifest = new JSONArray().put("successor");
             data.setManifest(id, manifest);
             var follower = new AtomicReference<DownloadWorkerManager.ObservedWork>();
-            if (running) enqueueObservedZip(context, id, follower::set, failed::set);
+            CountDownLatch followed = new CountDownLatch(1);
+            if (running) enqueueObservedZip(
+                context,
+                id,
+                (selected) -> {
+                    follower.set(selected);
+                    followed.countDown();
+                },
+                failed::set
+            );
             else if (!crossing) enqueuePublicManifest(context, id);
             verify(continuation).enqueue();
             var listener = org.mockito.ArgumentCaptor.forClass(Runnable.class);
@@ -3048,7 +3072,14 @@ public class AndroidCoreHardeningTest {
                 verify(hanging, times(0)).get();
             } else listener.getValue().run();
             if (running) {
-                drainCancellationExecutor();
+                try {
+                    assertTrue(reading.await(3, TimeUnit.SECONDS));
+                    drainCancellationExecutor();
+                } finally {
+                    resume.countDown();
+                }
+                assertTrue(originalSelected.await(3, TimeUnit.SECONDS));
+                assertTrue(followed.await(3, TimeUnit.SECONDS));
                 verify(query, times(2)).get(any(Long.class), any(TimeUnit.class));
                 verify(continuation).enqueue();
                 assertEquals(retained.getId(), observed.get().pinnedId());
@@ -3079,6 +3110,10 @@ public class AndroidCoreHardeningTest {
                 if (stalled) assertNull(observed.get().pinnedId());
                 else assertEquals(original, observed.get().pinnedId());
                 if (stalled) when(finished.getState()).thenReturn(WorkInfo.State.SUCCEEDED);
+                if (outcome == KeepOutcome.SUCCEEDED || outcome == KeepOutcome.FAILED) {
+                    assertSame(finished, observed.get().select(List.of(successor)));
+                    assertSame(finished, observed.get().select(List.of()));
+                }
                 assertSame(finished, observed.get().select(List.of(successor, finished)));
                 assertEquals(original, observed.get().pinnedId());
             }
@@ -4885,6 +4920,23 @@ public class AndroidCoreHardeningTest {
         } finally {
             owner.shutdown(false);
             stored.edit().clear().commit();
+        }
+    }
+
+    @Test
+    public void failedInitialResetWriteRefusesStagingAndRestoresPath() throws Exception {
+        CapgoUpdater owner = new CapgoUpdater(new Logger("test"));
+        owner.prefs = mock(SharedPreferences.class);
+        SharedPreferences.Editor editor = mock(SharedPreferences.Editor.class);
+        when(owner.prefs.edit()).thenReturn(editor);
+        when(owner.prefs.getString(anyString(), org.mockito.ArgumentMatchers.eq("public"))).thenReturn("previous");
+        when(editor.commit()).thenReturn(false, true);
+        try {
+            assertFalse(owner.prepareResetStateForTransition());
+            verify(editor).putString(anyString(), org.mockito.ArgumentMatchers.eq("previous"));
+            verify(editor, times(2)).commit();
+        } finally {
+            owner.shutdown(false);
         }
     }
 
@@ -8801,11 +8853,7 @@ public class AndroidCoreHardeningTest {
             org.mockito.MockedStatic<DownloadWorkerManager> dwmStatic = org.mockito.Mockito.mockStatic(DownloadWorkerManager.class)
         ) {
             wmStatic.when(() -> WorkManager.getInstance(any(Context.class))).thenReturn(mockWm);
-            dwmStatic
-                .when(() ->
-                    DownloadWorkerManager.cancelBundleDownload(any(Context.class), org.mockito.ArgumentMatchers.eq(id), anyString())
-                )
-                .thenThrow(new RuntimeException("cancelBundleDownload failed after publication"));
+            doThrow(new RuntimeException("cleanup failed after publication")).doCallRealMethod().when(updater).clearManifestStagingDest(id);
 
             observe.invoke(updater, appContext, id, "10.1.0", false, bgCtx);
             org.robolectric.shadows.ShadowLooper.runUiThreadTasksIncludingDelayedTasks();
@@ -8824,6 +8872,10 @@ public class AndroidCoreHardeningTest {
             );
             liveData.setValue(Collections.singletonList(succeeded));
 
+            dwmStatic.verify(
+                () -> DownloadWorkerManager.cancelBundleDownload(any(Context.class), org.mockito.ArgumentMatchers.eq(id), anyString()),
+                times(0)
+            );
             // Background finalization has no terminalDecision, so DownloadFinalization must still track published=true
             // and prevent the post-publication catch block from overwriting the committed PENDING row with ERROR.
             assertEquals(BundleStatus.PENDING, updater.getBundleInfo(id).getStatus());

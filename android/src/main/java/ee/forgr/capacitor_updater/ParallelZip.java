@@ -4,6 +4,9 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.RandomAccessFile;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
@@ -84,6 +87,7 @@ final class ParallelZip {
                     if (targets.contains(dir)) return false;
                 }
             }
+            if (!localRecordsMatch(source, entries)) return false;
             if (!root.mkdirs()) {
                 updater.sendStats("directory_path_fail");
                 throw new IOException("Cannot create extraction directory");
@@ -136,6 +140,42 @@ final class ParallelZip {
             if (failure.get() != null) throw failure.get();
             if (stopped.getAsBoolean()) throw new java.util.concurrent.CancellationException();
             return true;
+        }
+    }
+
+    // ZipFile skips local data descriptors. Only parallelize ordinary ZIP32 records
+    // in physical order. Let ZipInputStream validate other layouts before publication.
+    private static boolean localRecordsMatch(File source, ArrayList<ZipEntry> entries) throws IOException {
+        ByteBuffer record = ByteBuffer.allocate(30).order(ByteOrder.LITTLE_ENDIAN);
+        try (RandomAccessFile input = new RandomAccessFile(source, "r")) {
+            long length = input.length();
+            for (ZipEntry entry : entries) {
+                input.readFully(record.array());
+                if (record.getInt(0) != 0x04034b50 || record.getShort(8) != entry.getMethod()) return false;
+                int flags = Short.toUnsignedInt(record.getShort(6));
+                int nameLength = Short.toUnsignedInt(record.getShort(26));
+                int extraLength = Short.toUnsignedInt(record.getShort(28));
+                if ((flags & 1) != 0 || entry.getCompressedSize() < 0 || entry.getCompressedSize() > length) return false;
+                long end = input.getFilePointer() + nameLength + extraLength + entry.getCompressedSize();
+                if (end > length) return false;
+                input.seek(end);
+                int offset = 14;
+                if ((flags & 8) != 0) {
+                    if (entry.getMethod() != ZipEntry.DEFLATED) return false;
+                    input.readFully(record.array(), 0, 12);
+                    offset = 0;
+                    if (record.getInt(0) == 0x08074b50) {
+                        input.readFully(record.array(), 12, 4);
+                        offset = 4;
+                    }
+                }
+                if (
+                    Integer.toUnsignedLong(record.getInt(offset)) != entry.getCrc() ||
+                    Integer.toUnsignedLong(record.getInt(offset + 4)) != entry.getCompressedSize() ||
+                    Integer.toUnsignedLong(record.getInt(offset + 8)) != entry.getSize()
+                ) return false;
+            }
+            return Integer.reverseBytes(input.readInt()) == 0x02014b50;
         }
     }
 

@@ -131,7 +131,9 @@ public class UpdateLifecycleTest {
         }
 
         @Override
-        void prepareResetStateForTransition() {}
+        boolean prepareResetStateForTransition() {
+            return true;
+        }
 
         @Override
         boolean finalizeResetTransition(final String previousBundleName, final boolean internal) {

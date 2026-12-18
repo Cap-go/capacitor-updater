@@ -434,7 +434,23 @@ public class BundleDeletionCoordinationTest {
         CapgoUpdater updater = updater(temporary.newFolder().toPath(), new ConcurrentHashMap<>());
         assertTrue(updater.saveBundleInfo(ID, new BundleInfo(ID, VERSION, BundleStatus.DOWNLOADING, new Date(), "")));
         try (ObserverHarness harness = new ObserverHarness(updater)) {
+            var original = java.util.UUID.randomUUID();
+            var successor = java.util.UUID.randomUUID();
+            DataManager data = DataManager.getInstance();
+            for (var request : List.of(original, successor)) {
+                data.prepareManifest(
+                    harness.context,
+                    ID,
+                    request,
+                    "[]".getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                    VERSION,
+                    null,
+                    new Data.Builder()
+                );
+                data.markSubmitted(ID, request);
+            }
             WorkInfo failed = mock(WorkInfo.class);
+            when(failed.getId()).thenReturn(original);
             when(failed.getState()).thenReturn(WorkInfo.State.FAILED);
             when(failed.getProgress()).thenReturn(Data.EMPTY);
             when(failed.getOutputData()).thenReturn(Data.EMPTY);
@@ -445,7 +461,10 @@ public class BundleDeletionCoordinationTest {
 
             verify(updater).sendStats("download_fail", VERSION);
             verify(updater).notifyListeners("downloadFailed", Map.of("version", VERSION, "error", "download_fail"));
-            harness.downloads.verify(() -> DownloadWorkerManager.cancelBundleDownload(harness.context, ID, VERSION));
+            harness.downloads.verify(() -> DownloadWorkerManager.cancelBundleDownload(harness.context, ID, VERSION), never());
+            assertFalse(data.hasManifestRequest(ID, original));
+            assertTrue(data.hasManifestRequest(ID, successor));
+            data.retireObservedManifest(ID, VERSION, successor);
             assertEquals(BundleStatus.ERROR, updater.getBundleInfo(ID).getStatus());
             assertEquals(VERSION, updater.getBundleInfo(ID).getVersionName());
         }

@@ -2794,8 +2794,6 @@ public class CapgoUpdater {
                         } finally {
                             deleteLock.unlock();
                         }
-                        // Cleanup download tracking for failed downloads
-                        if (!enqueueRejected) DownloadWorkerManager.cancelBundleDownload(context, id, failedVersion);
                         Map<String, Object> ret = new HashMap<>();
                         ret.put("version", failedVersion);
                         if ("low_mem_fail".equals(error)) {
@@ -2882,7 +2880,7 @@ public class CapgoUpdater {
                 return;
             }
             observerRef[0] = (workInfos) -> {
-                if (workInfos == null || workInfos.isEmpty()) return;
+                if (workInfos == null) return;
 
                 WorkInfo workInfo = observed.select(workInfos);
                 if (workInfo == null) return;
@@ -2984,8 +2982,6 @@ public class CapgoUpdater {
                                             ""
                                         );
                                         markDownloadErrorUnlessDeleted(id, version, !finalization.isFinalized());
-                                        // Cleanup download tracking
-                                        DownloadWorkerManager.cancelBundleDownload(context, id, version);
                                         if (finalization.supersededByReset && finalization.claimFailureReport()) {
                                             Map<String, Object> event = new HashMap<>();
                                             event.put("version", version);
@@ -2996,8 +2992,6 @@ public class CapgoUpdater {
                                         }
                                         sendStats("finish_download_fail", version);
                                     } else {
-                                        // Successful download - cleanup tracking
-                                        DownloadWorkerManager.cancelBundleDownload(context, id, version);
                                         resultBundle = getBundleInfo(id);
                                     }
 
@@ -3975,20 +3969,36 @@ public class CapgoUpdater {
     }
 
     private void setCurrentBundle(final File bundle) {
-        setCurrentBundle(bundle, false);
+        setCurrentBundle(bundle, BundleSwitch.NORMAL);
     }
 
-    private void setCurrentBundle(final File bundle, boolean resetting) {
-        this.resetBackgroundRunnerWorkForBundleSwitch(bundle);
+    private enum BundleSwitch {
+        NORMAL,
+        NATIVE_RESET,
+        RESET_BEFORE_RELOAD
+    }
+
+    private boolean setCurrentBundle(final File bundle, BundleSwitch mode) {
         final SharedPreferences.Editor prefsEditor = this.editPrefs();
+        if (mode == BundleSwitch.RESET_BEFORE_RELOAD && (prefsEditor == null || prefs == null)) return false;
+        this.resetBackgroundRunnerWorkForBundleSwitch(bundle);
         if (prefsEditor != null) {
             prefsEditor.putString(this.CAP_SERVER_PATH, bundle.getPath());
-            if (resetting && prefs != null) {
+            if (mode != BundleSwitch.NORMAL && prefs != null) {
                 // A restart during reload must never see the new path with the old generation.
                 deleteLock.lock();
                 try {
+                    String previousPath = prefs.getString(CAP_SERVER_PATH, "public");
                     prefsEditor.putString(RESET_STAGING_PROCESS, PROCESS_ID);
-                    commitResetMarker(prefsEditor);
+                    if (!commitResetMarker(prefsEditor) && mode == BundleSwitch.RESET_BEFORE_RELOAD) {
+                        // commit may change memory even when the disk write fails. Keep the
+                        // generation monotonic, but do not reload or leave the new path staged.
+                        SharedPreferences.Editor rollback = prefs.edit();
+                        rollback.putString(CAP_SERVER_PATH, previousPath);
+                        rollback.remove(RESET_STAGING_PROCESS);
+                        if (!commitResetMarker(rollback)) logger.warn("Could not persist reset staging rollback");
+                        return false;
+                    }
                 } finally {
                     deleteLock.unlock();
                 }
@@ -3997,6 +4007,7 @@ public class CapgoUpdater {
             }
         }
         logger.info("Current bundle set to: " + bundle);
+        return true;
     }
 
     static boolean shouldResetForForeignBundle(final String bundlePath, final boolean isBuiltin, final boolean hasStoredBundleInfo) {
@@ -5276,10 +5287,18 @@ public class CapgoUpdater {
         }
     }
 
-    void prepareResetStateForTransition() {
-        this.setCurrentBundle(new File("public"), true);
+    boolean prepareResetStateForTransition() {
+        return prepareResetState(BundleSwitch.RESET_BEFORE_RELOAD);
+    }
+
+    private boolean prepareResetState(BundleSwitch mode) {
+        if (!this.setCurrentBundle(new File("public"), mode)) {
+            logger.warn("Reset staging failed to persist the manifest cutoff");
+            return false;
+        }
         this.setFallbackBundle(null);
         this.setNextBundle(null);
+        return true;
     }
 
     void prepareBuiltinTransition() {
@@ -5626,7 +5645,7 @@ public class CapgoUpdater {
     public void reset(final boolean internal) {
         logger.debug("reset: " + internal);
         final String currentBundleName = this.getCurrentBundle().getVersionName();
-        this.prepareResetStateForTransition();
+        this.prepareResetState(BundleSwitch.NATIVE_RESET);
         // Native callers must finish applying the builtin path even if revocation
         // could not be persisted. The JS reset path checks the result directly.
         this.finalizeResetTransition(currentBundleName, internal);

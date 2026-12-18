@@ -5568,8 +5568,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                         stagedSequence = this.stageBundleForReloadCapturingSequence(
                             () -> {
                                 if (next.isBuiltin()) {
-                                    this.implementation.prepareResetStateForTransition();
-                                    return true;
+                                    return this.implementation.prepareResetStateForTransition();
                                 }
                                 return this.implementation.stagePendingReload(next);
                             },
@@ -7621,7 +7620,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             }
             final Long stagedPendingSequence = internal
                 ? this.stageBundleForReloadCapturingSequence(() -> {
-                      this.implementation.prepareResetStateForTransition();
+                      if (!this.implementation.prepareResetStateForTransition()) return false;
                       logger.info("Resetting to pending bundle: " + pending.getVersionName());
                       final boolean applied = pending.isBuiltin() || this.implementation.set(pending);
                       if (applied && !pending.isBuiltin()) {
@@ -7631,7 +7630,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                   }, null)
                 : this.stageBundleForReloadCapturingSequence(
                       () -> {
-                          this.implementation.prepareResetStateForTransition();
+                          if (!this.implementation.prepareResetStateForTransition()) return false;
                           logger.info("Resetting to pending bundle: " + pending.getVersionName());
                           final boolean applied = pending.isBuiltin() || this.implementation.set(pending);
                           if (applied && !pending.isBuiltin()) {
@@ -7679,7 +7678,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             if (this.implementation.canSet(fallback) && this.fallbackMeetsVersionFloor(fallback)) {
                 final Long stagedFallbackSequence = internal
                     ? this.stageBundleForReloadCapturingSequence(() -> {
-                          this.implementation.prepareResetStateForTransition();
+                          if (!this.implementation.prepareResetStateForTransition()) return false;
                           logger.info("Resetting to: " + fallback);
                           if (this.implementation.set(fallback)) {
                               this.implementation.preserveFallbackForWatchdog(previousState);
@@ -7689,7 +7688,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                       }, null)
                     : this.stageBundleForReloadCapturingSequence(
                           () -> {
-                              this.implementation.prepareResetStateForTransition();
+                              if (!this.implementation.prepareResetStateForTransition()) return false;
                               logger.info("Resetting to: " + fallback);
                               if (this.implementation.set(fallback)) {
                                   this.implementation.preserveFallbackForWatchdog(previousState);
@@ -7746,13 +7745,13 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
         final Long stagedNativeSequence = internal
             ? this.stageBundleForReloadCapturingSequence(() -> {
-                  this.implementation.prepareResetStateForTransition();
+                  if (!this.implementation.prepareResetStateForTransition()) return false;
                   logger.info("Resetting to native.");
                   return true;
               }, null)
             : this.stageBundleForReloadCapturingSequence(
                   () -> {
-                      this.implementation.prepareResetStateForTransition();
+                      if (!this.implementation.prepareResetStateForTransition()) return false;
                       logger.info("Resetting to native.");
                       return true;
                   },
