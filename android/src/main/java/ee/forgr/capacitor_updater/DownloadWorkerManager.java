@@ -263,6 +263,7 @@ public class DownloadWorkerManager {
         private volatile UUID owner;
         private WorkInfo retainedTerminal;
         boolean confirmedActive;
+        boolean provisional;
 
         UUID pinnedId() {
             return owner;
@@ -621,6 +622,7 @@ public class DownloadWorkerManager {
                 ObservedWork copy = new ObservedWork(selected.name, selected.pinnedId());
                 copy.retainedTerminal = selected.retainedTerminal;
                 copy.confirmedActive = selected.confirmedActive;
+                copy.provisional = selected.provisional;
                 observe.accept(copy);
             }
         });
@@ -669,6 +671,8 @@ public class DownloadWorkerManager {
 
     private static void coalesce(String name, PendingEnqueue reservation, String selectedName, UUID owner) {
         ObservedWork selected = new ObservedWork(selectedName, owner);
+        // A legacy name can also contain rows for an unrelated ID/version pair.
+        selected.confirmedActive = name.equals(selectedName);
         synchronized (pendingEnqueues) {
             // A lookup can return an old result even after cancellation completed.
             reservation.coalescedWith = owner;
@@ -875,7 +879,9 @@ public class DownloadWorkerManager {
             else if (outcome == KeepOutcome.UNKNOWN) {
                 // Submission succeeded. Let LiveData reconcile this UUID only, without
                 // refunding a transfer or touching staging on an inconclusive read.
-                reservation.selection.complete(new ObservedWork(name, reservation.submittedId));
+                ObservedWork candidate = new ObservedWork(name, reservation.submittedId);
+                candidate.provisional = true;
+                reservation.selection.complete(candidate);
             } else reservation.selection.completeExceptionally(failure);
         }
         settleEnqueue(name, reservation, false);

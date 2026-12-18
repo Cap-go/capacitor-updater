@@ -2966,8 +2966,23 @@ public class AndroidCoreHardeningTest {
 
     @Test
     public void delayedActiveObserverSettlesWithoutTakingReplacement() throws Exception {
+        assertMissingObserver(false, false);
+    }
+
+    @Test
+    public void provisionalObserverReleasesWaiterWhenKeepRetainedAnotherUuid() throws Exception {
+        assertMissingObserver(true, false);
+    }
+
+    @Test
+    public void prunedObserverLeavesReplacementRegistrationAndSnapshotIntact() throws Exception {
+        assertMissingObserver(false, true);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void assertMissingObserver(boolean provisional, boolean successor) throws Exception {
         Context context = RuntimeEnvironment.getApplication();
-        String id = "prunedactive";
+        String id = "prunedactive" + provisional + successor;
         var updater = spy(new CapgoUpdater(new Logger("test")));
         updater.appContext = context;
         updater.documentsDir = temporary.newFolder();
@@ -2975,9 +2990,25 @@ public class AndroidCoreHardeningTest {
         updater.editor = updater.prefs.edit();
         var manager = mock(WorkManager.class);
         var continuation = mock(androidx.work.WorkContinuation.class);
-        when(manager.beginUniqueWork(anyString(), any(), any(androidx.work.OneTimeWorkRequest.class))).thenReturn(continuation);
+        var requests = org.mockito.ArgumentCaptor.forClass(androidx.work.OneTimeWorkRequest.class);
+        when(manager.beginUniqueWork(anyString(), any(), requests.capture())).thenReturn(continuation);
         stubKeptOwner(manager, continuation);
-        stubAdmittedCandidate(manager);
+        if (provisional) {
+            ListenableFuture<WorkInfo> unavailable = mock(ListenableFuture.class);
+            when(manager.getWorkInfoById(any(UUID.class))).thenReturn(unavailable);
+            when(unavailable.get()).thenThrow(new java.util.concurrent.ExecutionException(new IOException("unavailable")));
+            org.mockito.Mockito.doAnswer((inv) -> {
+                inv.<Runnable>getArgument(0).run();
+                return null;
+            })
+                .when(unavailable)
+                .addListener(any(), any());
+            ListenableFuture<List<WorkInfo>> queue = mock(ListenableFuture.class);
+            when(manager.getWorkInfosForUniqueWork(anyString())).thenReturn(queue);
+            when(queue.get(any(Long.class), any(TimeUnit.class)))
+                .thenReturn(List.of())
+                .thenThrow(new TimeoutException());
+        } else stubAdmittedCandidate(manager);
         var live = new MutableLiveData<List<WorkInfo>>();
         when(manager.getWorkInfosForUniqueWorkLiveData(anyString())).thenReturn(live);
         var waiter = new CompletableFuture<BundleInfo>();
@@ -2985,12 +3016,30 @@ public class AndroidCoreHardeningTest {
             work.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
             assertTrue(updater.saveBundleInfo(id, new BundleInfo(id, "1.2.3", BundleStatus.DOWNLOADING, new Date(), "")));
             startManualManifest(updater, id, "1.2.3", waiter);
+            UUID original = requests.getValue().getId();
+            assertTrue(DataManager.hasSnapshot(context, id));
+            assertTrue(updater.isVersionDownloadObservedInThisProcess("1.2.3"));
+            var nextWaiter = new CompletableFuture<BundleInfo>();
+            if (successor) startManualManifest(updater, id, "1.2.3", nextWaiter);
             WorkInfo replacement = mock(WorkInfo.class);
-            when(replacement.getId()).thenReturn(UUID.randomUUID());
+            when(replacement.getId()).thenReturn(successor ? requests.getValue().getId() : UUID.randomUUID());
+            when(replacement.getState()).thenReturn(WorkInfo.State.ENQUEUED);
+            when(replacement.getProgress()).thenReturn(Data.EMPTY);
             live.setValue(List.of(replacement));
-            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
+            while (!waiter.isDone() && System.nanoTime() < deadline) {
+                org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle();
+                Thread.sleep(5);
+            }
             assertTrue(waiter.isCancelled());
-            assertFalse(updater.hasPendingDownloadFinalizationForBundleId(id));
+            assertEquals(successor, updater.hasPendingDownloadFinalizationForBundleId(id));
+            assertEquals(successor, updater.isVersionDownloadObservedInThisProcess("1.2.3"));
+            assertFalse(DataManager.getInstance().hasManifestRequest(id, original));
+            assertEquals(successor, DataManager.hasSnapshot(context, id));
+            if (successor) {
+                assertFalse(nextWaiter.isDone());
+                assertTrue(DataManager.getInstance().hasManifestRequest(id, replacement.getId()));
+            }
             assertEquals(BundleStatus.DOWNLOADING, updater.getBundleInfo(id).getStatus());
         } finally {
             updater.shutdown(false);

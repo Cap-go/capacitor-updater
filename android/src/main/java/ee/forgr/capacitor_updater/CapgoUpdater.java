@@ -325,9 +325,8 @@ public class CapgoUpdater {
         }
     }
 
-    // Track each observer by bundle ID. Multiple attempts can share a version, and only the work
-    // survives a process restart.
-    private final Map<String, String> observedDownloadVersions = new ConcurrentHashMap<>();
+    // Same-name attempts can overlap. Each observer releases only its own registration.
+    private final Map<Object, String> observedDownloadVersions = new ConcurrentHashMap<>();
     private final Set<Runnable> activeObserverTeardowns = ConcurrentHashMap.newKeySet();
     private final Map<String, BackgroundDownloadContext> backgroundDownloadContexts = new ConcurrentHashMap<>();
     private final Object backgroundDownloadRegistrationLock = new Object();
@@ -2569,7 +2568,7 @@ public class CapgoUpdater {
         BackgroundDownloadContext downloadContext
     ) {
         var work = new DownloadWorkerManager.ObservedWork(WorkManager.getInstance(context.getApplicationContext()), id, observedVersion);
-        var finalization = prepareDownloadObserver(context, id, observedVersion, setNext, downloadContext);
+        var finalization = prepareDownloadObserver(context, id, observedVersion, setNext, downloadContext, new Object());
         finalization.observe.accept(work);
         return finalization;
     }
@@ -2580,7 +2579,8 @@ public class CapgoUpdater {
         String id,
         String observedVersion,
         boolean setNext,
-        BackgroundDownloadContext downloadContext
+        BackgroundDownloadContext downloadContext,
+        Object registration
     ) {
         // A manual waiter can exit before WorkManager settles; its origin must survive the future entry.
         final CompletableFuture<BundleInfo> observerWaiter = downloadFutures.get(id);
@@ -2631,7 +2631,7 @@ public class CapgoUpdater {
         finalization.cancelBeforeObservation = (dest, isManifest) -> {
             if (!terminalHandled.compareAndSet(false, true)) return;
             removeObserver.run();
-            observedDownloadVersions.remove(id, observedVersion);
+            observedDownloadVersions.remove(registration);
             retireDownloadFinalization(finalization);
             try {
                 if (isManifest) {
@@ -2692,7 +2692,7 @@ public class CapgoUpdater {
                 }
             }
             removeObserver.run();
-            observedDownloadVersions.remove(id, observedVersion);
+            observedDownloadVersions.remove(registration);
             if (staleManifest) {
                 // The old UUID has already retired. The work name may now belong to a replacement.
                 cancelled.run();
@@ -2742,7 +2742,7 @@ public class CapgoUpdater {
             boolean enqueueRejected = failedWork == null;
             if (!terminalHandled.compareAndSet(false, true)) return;
             removeObserver.run();
-            observedDownloadVersions.remove(id, observedVersion);
+            observedDownloadVersions.remove(registration);
 
             String error = failedData.getString(DownloadService.ERROR);
             logger.error("Download failed");
@@ -2884,12 +2884,26 @@ public class CapgoUpdater {
 
                 WorkInfo workInfo = observed.select(workInfos);
                 if (workInfo == null) {
-                    // KEEP can prune a previously confirmed active row before the
-                    // first delivery. Release only this waiter, never the new row.
-                    if (observed.confirmedActive && !workInfos.isEmpty() && terminalHandled.compareAndSet(false, true)) {
+                    // A nonempty queue without our UUID means KEEP pruned the
+                    // active row or never admitted the provisional candidate.
+                    // Leave the other observer's registration and legacy reader intact.
+                    if (
+                        (observed.confirmedActive || observed.provisional) &&
+                        !workInfos.isEmpty() &&
+                        terminalHandled.compareAndSet(false, true)
+                    ) {
                         removeObserver.run();
-                        retireDownloadFinalization(finalization);
-                        cancelled.run();
+                        observedDownloadVersions.remove(registration);
+                        io.execute(() -> {
+                            try {
+                                DataManager data = DataManager.getInstance();
+                                if (observed.provisional) data.discardKeepCandidate(id, observed.pinnedId());
+                                else data.retireObservedManifest(id, observedVersion, observed.pinnedId());
+                            } finally {
+                                retireDownloadFinalization(finalization);
+                                cancelled.run();
+                            }
+                        });
                     }
                     return;
                 }
@@ -2931,7 +2945,7 @@ public class CapgoUpdater {
                     case SUCCEEDED:
                         if (!terminalHandled.compareAndSet(false, true)) break;
                         removeObserver.run();
-                        observedDownloadVersions.remove(id, observedVersion);
+                        observedDownloadVersions.remove(registration);
 
                         logger.info("Download succeeded: " + workInfo.getState());
                         Data outputData = workInfo.getOutputData();
@@ -3127,7 +3141,7 @@ public class CapgoUpdater {
                     case CANCELLED:
                         if (!terminalHandled.compareAndSet(false, true)) break;
                         removeObserver.run();
-                        observedDownloadVersions.remove(id, observedVersion);
+                        observedDownloadVersions.remove(registration);
                         String liveDest = liveCancellationDest.get();
                         if (liveDest != null) {
                             // LiveData delivers on the main thread. Keep the finalization
@@ -3205,13 +3219,14 @@ public class CapgoUpdater {
             logger.error("No context, cannot observe work progress");
             return;
         }
-        observedDownloadVersions.put(id, version);
+        Object registration = new Object();
+        observedDownloadVersions.put(registration, version);
         if (downloadContext != null) {
             this.backgroundDownloadContexts.put(version, downloadContext);
         }
         DownloadFinalization finalization = null;
         try {
-            finalization = prepareDownloadObserver(context, id, version, setNext, downloadContext);
+            finalization = prepareDownloadObserver(context, id, version, setNext, downloadContext, registration);
 
             if (manifest != null) {
                 DataManager.getInstance().setManifest(id, manifest);
@@ -3279,7 +3294,7 @@ public class CapgoUpdater {
                     deleteLock.unlock();
                 }
             }
-            observedDownloadVersions.remove(id, version);
+            observedDownloadVersions.remove(registration);
             // No worker will retire this staging record. Avoid a blocking commit on manual waiters.
             if (manifest != null) {
                 final SharedPreferences.Editor cleanup = this.editPrefs();
