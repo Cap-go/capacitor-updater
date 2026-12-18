@@ -2314,6 +2314,72 @@ public class AndroidCoreHardeningTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
+    public void transientLegacyReadFailureRetriesObserverAndManifestAdmission() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        String id = "retryLegacy";
+        String version = "ios_stable";
+        String legacy = "bundle_" + id + "_" + version;
+        String name = DownloadWorkerManager.uniqueDownloadName(id, version);
+        WorkManager manager = mock(WorkManager.class);
+        ListenableFuture<List<WorkInfo>> failed = mock(ListenableFuture.class);
+        ListenableFuture<List<WorkInfo>> empty = mock(ListenableFuture.class);
+        ListenableFuture<List<WorkInfo>> retained = mock(ListenableFuture.class);
+        WorkInfo old = mock(WorkInfo.class);
+        when(old.getState()).thenReturn(WorkInfo.State.ENQUEUED);
+        when(old.getId()).thenReturn(UUID.randomUUID());
+        when(old.getTags()).thenReturn(java.util.Set.of(id, version, "capacitor_updater_download"));
+        when(failed.get(any(Long.class), any(TimeUnit.class)))
+            .thenThrow(new TimeoutException())
+            .thenThrow(new java.util.concurrent.ExecutionException(new IOException("transient")));
+        when(empty.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of());
+        when(retained.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of(old));
+        when(manager.getWorkInfosForUniqueWork(legacy)).thenReturn(
+            failed,
+            empty,
+            failed,
+            empty,
+            failed,
+            retained,
+            failed,
+            retained,
+            failed
+        );
+        when(manager.getWorkInfosForUniqueWork(name)).thenReturn(empty);
+        var continuation = mock(androidx.work.WorkContinuation.class);
+        when(
+            manager.beginUniqueWork(
+                org.mockito.ArgumentMatchers.eq(name),
+                org.mockito.ArgumentMatchers.eq(androidx.work.ExistingWorkPolicy.KEEP),
+                any(androidx.work.OneTimeWorkRequest.class)
+            )
+        ).thenReturn(continuation);
+        var operation = mock(androidx.work.Operation.class);
+        when(continuation.enqueue()).thenReturn(operation);
+        ListenableFuture<androidx.work.Operation.State.SUCCESS> result = mock(ListenableFuture.class);
+        when(operation.getResult()).thenReturn(result);
+        org.mockito.Mockito.doAnswer((inv) -> {
+            inv.<Runnable>getArgument(0).run();
+            return null;
+        })
+            .when(result)
+            .addListener(any(), any());
+        try (var work = org.mockito.Mockito.mockStatic(WorkManager.class)) {
+            work.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
+            assertEquals(name, new DownloadWorkerManager.ObservedWork(manager, id, version).name);
+            DataManager.getInstance().setManifest(id, new JSONArray().put("fresh"));
+            enqueuePublicManifest(context, id, version);
+            verify(continuation).enqueue();
+            assertEquals(old.getId(), new DownloadWorkerManager.ObservedWork(manager, id, version).pinnedId());
+            DataManager.getInstance().setManifest(id, new JSONArray().put("duplicate"));
+            enqueuePublicManifest(context, id, version);
+            assertThrows(IllegalStateException.class, () -> new DownloadWorkerManager.ObservedWork(manager, id, version));
+            verify(manager, times(10)).getWorkInfosForUniqueWork(legacy);
+            verify(continuation).enqueue();
+        }
+    }
+
+    @Test
     public void unavailableManifestLookupLetsKeepArbitrateAndRetiresOnlyDiscardedRequest() throws Exception {
         assertManifestLookupFallback(false);
     }

@@ -194,12 +194,7 @@ public class DownloadWorkerManager {
             String current = name(id, version);
             if (id.contains("_") || version.contains("_")) {
                 try {
-                    var legacy = legacyRequests(
-                        manager,
-                        id,
-                        version,
-                        System.nanoTime() + TimeUnit.SECONDS.toNanos(WORK_QUERY_TIMEOUT_SECONDS)
-                    );
+                    var legacy = legacyRequestsForAdmission(manager, id, version);
                     if (!legacy.isEmpty()) {
                         owner = legacy.get(0).getId();
                         current = legacyDownloadName(id, version);
@@ -381,9 +376,8 @@ public class DownloadWorkerManager {
         // KEEP only deduplicates identical names. Check pre-upgrade work before
         // replacing any manifest snapshot or scheduling under the new name.
         if (!uniqueWorkName.equals(legacyDownloadName(id, version))) {
-            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WORK_QUERY_TIMEOUT_SECONDS);
             try {
-                if (!legacyRequests(manager, id, version, deadline).isEmpty()) {
+                if (!legacyRequestsForAdmission(manager, id, version).isEmpty()) {
                     if (isManifest) data.discardStagedManifest(id, staged);
                     return;
                 }
@@ -696,6 +690,18 @@ public class DownloadWorkerManager {
             throw new IllegalStateException("Ambiguous legacy download identity");
         }
         return true;
+    }
+
+    // KEEP cannot arbitrate across names. Reserve half the existing budget for
+    // a fresh read if the first query fails. Never retry ambiguous ownership.
+    private static List<WorkInfo> legacyRequestsForAdmission(WorkManager manager, String id, String version) throws Exception {
+        long start = System.nanoTime();
+        long budget = TimeUnit.SECONDS.toNanos(WORK_QUERY_TIMEOUT_SECONDS);
+        try {
+            return legacyRequests(manager, id, version, start + budget / 2);
+        } catch (TimeoutException | java.util.concurrent.ExecutionException | java.util.concurrent.CancellationException unavailable) {
+            return legacyRequests(manager, id, version, start + budget);
+        }
     }
 
     private static List<WorkInfo> legacyRequests(WorkManager manager, String id, String version, long deadline) throws Exception {
