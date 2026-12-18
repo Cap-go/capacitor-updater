@@ -42,6 +42,7 @@ const TOTAL_BUDGET_MS = 450_000;
 const VERIFY_RESERVE_MS = 120_000;
 const MIN_CODEX_BUDGET_MS = 90_000;
 const MIN_CHERRY_PICK_BUDGET_MS = 60_000;
+const PR_HISTORY_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_BUDGET_DEFERS = 3;
 const DEFAULT_CMD_TIMEOUT_MS = 120_000;
 const MIN_STEP_TIMEOUT_MS = 15_000;
@@ -1430,7 +1431,7 @@ function lookupBackportPrState(repoSlug, targetBranch, branchName, ghEnv, secret
       '--json',
       'number,state,mergedAt,isCrossRepository',
     ],
-    { env: ghEnv, timeout: 30_000 },
+    { env: ghEnv, timeout: PR_HISTORY_TIMEOUT_MS },
   );
   if (!res.ok) {
     throw new Error(
@@ -3296,6 +3297,7 @@ export function runBackportV9ToV8(options = {}) {
       } else if (['rejected', 'skipped'].includes(prior.status) &&
           !['release-or-ci-chore', 'empty-commit', 'protected-paths-only'].includes(prior.reason) &&
           (options.conflictDrafts ?? v9Cfg.conflictDrafts)) {
+        if (totalBudgetMs - (now() - startTime) < MIN_CHERRY_PICK_BUDGET_MS + PR_HISTORY_TIMEOUT_MS) continue;
         // Only advisory for terminal entries. Each scheduled scan revisits the full range.
         try {
           if (lookupPrState(`backport/v9-to-${targetBranch}-${sha.slice(0, 8)}-conflict`).status === 'merged') {
@@ -3350,17 +3352,27 @@ export function runBackportV9ToV8(options = {}) {
     }
     if (!resolvedExplicitSha) {
       // Only a Backported-from trailer on the target proves delivery of a resolution.
-      let resolution;
-      if (options.conflictDrafts ?? v9Cfg.conflictDrafts) {
-        resolution = lookupPrState(branchName + '-conflict');
-        if (resolution.status === 'merged') {
-          missingTrailers.push(sha);
-          console.warn('Merged resolution missing Backported-from trailer for ' + sha + '; leaving unacknowledged.');
-          continue;
+      let prState;
+      try {
+        if (options.conflictDrafts ?? v9Cfg.conflictDrafts) {
+          const resolution = lookupPrState(branchName + '-conflict');
+          if (resolution.status === 'merged') {
+            missingTrailers.push(sha);
+            console.warn('Merged resolution missing Backported-from trailer for ' + sha + '; leaving unacknowledged.');
+            continue;
+          }
+          if (resolution.status === 'open') continue;
+          if (resolution.status === 'closed-unmerged') prState = resolution;
         }
-        if (resolution.status === 'open') continue;
+        prState ??= lookupPrState(branchName);
+      } catch (error) {
+        if (!(options.conflictDrafts ?? v9Cfg.conflictDrafts)) throw error;
+        // Ownership is unknown. Leave this source untouched for the next full scan.
+        console.warn(`Deferring ${sha} because PR history is unavailable: ${redactSecrets(error.message, secretsToRedact)}`);
+        deferred.push({ sha, reason: 'pr-history-unavailable' });
+        if (totalBudgetMs - (now() - startTime) < MIN_CHERRY_PICK_BUDGET_MS) break;
+        continue;
       }
-      const prState = resolution?.status === 'closed-unmerged' ? resolution : lookupPrState(branchName);
       if (prState.status === 'merged') {
         console.log(`Skipping ${sha.slice(0, 8)} (backport PR #${prState.prNumber || '?'} already merged into ${targetBranch}).`);
         recordStateEntry(sha, {
@@ -8004,6 +8016,15 @@ function selfTest({ fast = false } = {}) {
     assert.equal(publishPreparedBackport({ ...nextPublish, openResolutions: [[sameSource, '8.54.14']] }).status, 'pr-exists');
     assert.throws(() => publishPreparedBackport({ ...nextPublish, openResolutions: [[draft.pr.branchName, '8.54.13']] }), /not strictly higher/);
 
+    const activeHistoryDir = path.join(dirB, 'unknown-owner');
+    const unknownOwner = runBackportV9ToV8({ ...draftOptions, outputDir: activeHistoryDir,
+      lookupPrState: (branch) => {
+        if (branch === pending.headRefName) throw new Error('conflict history unavailable');
+        return { status: 'none' };
+      } });
+    assert.deepEqual(unknownOwner.deferred, [{ sha: fixShaB, reason: 'pr-history-unavailable' }]);
+    assert.equal(unknownOwner.createdPrs[0].sha, next.createdPrs[0].sha);
+
     const failedLookupDir = path.join(dirB, 'failed-peer-lookup');
     const beforeLookup = runGit(['rev-parse', 'HEAD'], { cwd: fxB.workDir });
     const failedLookup = runBackportV9ToV8({ ...draftOptions, outputDir: failedLookupDir, openResolutions: unavailablePeer,
@@ -8087,6 +8108,15 @@ function selfTest({ fast = false } = {}) {
       state: { lastReviewedMainSha: fixShaB, entries: { [fixShaB]: { status: 'rejected', reason: 'pr-closed-unmerged' } } },
     });
     assert.ok(rejectedState.ok, rejectedState.error);
+    const advisoryCalls = [];
+    const tightBudget = runBackportV9ToV8({ ...draftOptions, repoRoot: draftClone, outputDir: path.join(dirB, 'tight-history'),
+      now: () => 1, totalBudgetMs: MIN_CHERRY_PICK_BUDGET_MS + PR_HISTORY_TIMEOUT_MS - 1,
+      lookupPrState: (branch) => {
+        advisoryCalls.push(branch);
+        return { status: 'none' };
+      } });
+    assert.ok(!advisoryCalls.includes(pending.headRefName));
+    assert.equal(tightBudget.createdPrs[0].sha, next.createdPrs[0].sha);
     const historyDir = path.join(dirB, 'unavailable-history');
     let historyAttempts = 0;
     runBackportV9ToV8({ ...draftOptions, repoRoot: draftClone, outputDir: historyDir,
