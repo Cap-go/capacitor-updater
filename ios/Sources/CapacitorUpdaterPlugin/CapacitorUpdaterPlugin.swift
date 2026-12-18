@@ -310,6 +310,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     var pendingDurableDefaultChannelRestore = false
     private var persistCustomId = false
     private var persistModifyUrl = false
+
+    static func persistedEndpoint(_ key: String, enabled: Bool, defaults: UserDefaults = .standard) -> String? {
+        guard enabled else { return nil }
+        return defaults.object(forKey: key) as? String
+    }
+
     private var allowManualBundleError = false
     #if CAPGO_UPDATER_PREVIEW
     var allowPreview = false
@@ -323,6 +329,19 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     public var shakeMenuGesture = CapacitorUpdaterPlugin.shakeMenuGestureShake
     var shakeMenuPinchGestureRecognizer: ThreeFingerPinchGestureRecognizer?
     var shakeMenuPinchGestureTriggered = false
+    #else
+    public var shakeMenuEnabled: Bool {
+        get { false }
+        set { /* Disabled at build time. */ }
+    }
+    public var shakeChannelSelectorEnabled: Bool {
+        get { false }
+        set { /* Disabled at build time. */ }
+    }
+    public var shakeMenuGesture: String {
+        get { "shake" }
+        set { /* Disabled at build time. */ }
+    }
     #endif
     #if CAPGO_UPDATER_PREVIEW
     private var activePreview = false

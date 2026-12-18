@@ -1003,7 +1003,7 @@ extension CapacitorUpdaterPlugin {
                 )
             } catch {
                 logger.warn("Cannot migrate default channel preview snapshot: \(error.localizedDescription)")
-                self.applyRestoredDefaultChannelFromPreview(channel: previousDefaultChannel)
+                self.applyRestoredDefaultChannelFromPreview(previousDefaultChannel)
                 self.pendingDurableDefaultChannelRestore = true
                 return false
             }
