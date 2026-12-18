@@ -339,10 +339,17 @@ async function handleControlState(requestUrl) {
 
   const debugState = scenarioDebugState.get(scenario.id) ?? createScenarioDebugState();
 
-  // During a cold launch XCTest can treat an early hierarchy read as a crash.
-  // Let the app reach the clean transfer first, without delaying normal state reads.
-  if (requestUrl.searchParams.get('waitForCleanBundle') === '1') {
-    for (let poll = 0; poll < 50 && debugState.bundleDownloads.served === 0; poll += 1) {
+  // An early hierarchy read can look like a crash to XCTest on either launch.
+  // Bound the readiness hint and always leave the actual assertion to Maestro.
+  const waitForDownload = requestUrl.searchParams.get('waitForCleanBundle') === '1';
+  const waitForApplied = requestUrl.searchParams.get('waitForAppliedBundle') === '1';
+  if (waitForDownload || waitForApplied) {
+    const version = getActiveReleaseForScenario(scenario).version;
+    for (let poll = 0; poll < 50; poll += 1) {
+      const ready = waitForApplied
+        ? debugState.lastUpdateRequest?.payload.version_name === version
+        : debugState.bundleDownloads.served > 0;
+      if (ready) break;
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
   }
