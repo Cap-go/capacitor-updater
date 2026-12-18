@@ -2850,39 +2850,54 @@ public class AndroidCoreHardeningTest {
 
     @Test
     public void parkedManifestGetsOwnSubmissionAfterKeepDropsZip() throws Exception {
-        assertParkedManifestAfterKeep(false, null);
+        assertParkedManifestAfterKeep(KeepOutcome.DROPPED);
     }
 
     @Test
     public void parkedManifestGetsOwnSubmissionAfterPredecessorFinishes() throws Exception {
-        assertParkedManifestAfterKeep(false, WorkInfo.State.SUCCEEDED);
+        assertParkedManifestAfterKeep(KeepOutcome.SUCCEEDED);
     }
 
     @Test
     public void parkedManifestGetsOwnSubmissionAfterPredecessorFails() throws Exception {
-        assertParkedManifestAfterKeep(false, WorkInfo.State.FAILED);
+        assertParkedManifestAfterKeep(KeepOutcome.FAILED);
     }
 
     @Test
     public void stalledKeepConfirmationReleasesParkedManifest() throws Exception {
-        assertParkedManifestAfterKeep(true, null);
+        assertParkedManifestAfterKeep(KeepOutcome.STALLED);
+    }
+
+    @Test
+    public void parkedManifestSurvivesUnexpectedConfirmationFailure() throws Exception {
+        assertParkedManifestAfterKeep(KeepOutcome.THREW);
+    }
+
+    private enum KeepOutcome {
+        DROPPED,
+        STALLED,
+        SUCCEEDED,
+        FAILED,
+        THREW
     }
 
     @SuppressWarnings("unchecked")
-    private void assertParkedManifestAfterKeep(boolean stalled, WorkInfo.State terminal) throws Exception {
+    private void assertParkedManifestAfterKeep(KeepOutcome outcome) throws Exception {
+        boolean stalled = outcome == KeepOutcome.STALLED;
         Context context = RuntimeEnvironment.getApplication();
         DataManager data = DataManager.getInstance();
-        String id = stalled ? "stalledkeep" : "parkedafterkeep" + terminal;
+        String id = "parkedafterkeep" + outcome;
         WorkManager manager = mock(WorkManager.class);
         var continuation = mock(androidx.work.WorkContinuation.class);
         var request = org.mockito.ArgumentCaptor.forClass(androidx.work.OneTimeWorkRequest.class);
         when(manager.beginUniqueWork(anyString(), any(), request.capture())).thenReturn(continuation);
         var next = stubKeptOwner(manager, continuation);
         ListenableFuture<WorkInfo> hanging = mock(ListenableFuture.class);
-        if (stalled || terminal != null) when(manager.getWorkInfoById(any(UUID.class))).thenReturn(hanging);
-        if (terminal != null) {
+        if (outcome != KeepOutcome.DROPPED) when(manager.getWorkInfoById(any(UUID.class))).thenReturn(hanging);
+        if (!stalled && outcome != KeepOutcome.DROPPED) {
             WorkInfo finished = mock(WorkInfo.class);
-            when(finished.getState()).thenReturn(terminal);
+            if (outcome == KeepOutcome.THREW) when(finished.getState()).thenThrow(new IllegalStateException("unreadable state"));
+            else when(finished.getState()).thenReturn(WorkInfo.State.valueOf(outcome.name()));
             when(hanging.get()).thenReturn(finished);
             org.mockito.Mockito.doAnswer((inv) -> {
                 inv.<Runnable>getArgument(0).run();

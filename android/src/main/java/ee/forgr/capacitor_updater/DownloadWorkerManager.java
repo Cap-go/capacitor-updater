@@ -834,19 +834,25 @@ public class DownloadWorkerManager {
             );
             lookup.addListener(() -> {
                 if (!completed.compareAndSet(false, true)) return;
-                deadline.cancel(false);
+                boolean active = false;
                 try {
+                    deadline.cancel(false);
                     WorkInfo admitted = lookup.get();
+                    // A terminal UUID proves admission, but cannot serve a parked caller.
+                    active = admitted != null && !admitted.getState().isFinished();
                     if (admitted == null) DataManager.getInstance().discardKeepCandidate(id, requestId);
                     else DataManager.getInstance().confirmAdmission(id, requestId);
-                    // A terminal UUID proves admission, but cannot serve a parked caller.
-                    settle.accept(admitted != null && !admitted.getState().isFinished());
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
-                    settle.accept(false);
                 } catch (java.util.concurrent.ExecutionException | java.util.concurrent.CancellationException failure) {
                     unavailable.accept(failure);
+                    return;
+                } catch (RuntimeException failure) {
+                    // The listener already owns completion. Do not strand parked callers.
+                    active = false;
+                    if (logger != null) logger.warn("Unexpected KEEP confirmation failure: " + failure);
                 }
+                settle.accept(active);
             }, Runnable::run);
         } catch (RuntimeException failure) {
             if (completed.compareAndSet(false, true)) unavailable.accept(failure);
