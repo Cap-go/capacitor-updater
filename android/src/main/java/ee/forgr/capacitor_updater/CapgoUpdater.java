@@ -2905,11 +2905,13 @@ public class CapgoUpdater {
                 boolean manifest = isManifestStagingFolderName(attemptDest);
                 deleteLock.lock();
                 try {
+                    if (prefs == null || hasPendingDownloadFinalizationForBundleId(id)) return;
+                    // A terminal ZIP consumes its attempt even when reset or deletion suppresses reporting.
+                    // The charge is keyed by attempt ID, so a different same-version retry keeps its charge.
+                    if (!manifest) retireChargedRetryAttempt(observedVersion, id, false);
                     if (
                         finalization.cancelled ||
-                        prefs == null ||
                         finalization.manifestGeneration != prefs.getLong(RESET_GENERATION, 0) ||
-                        hasPendingDownloadFinalizationForBundleId(id) ||
                         isBundleBeingDeleted(id) ||
                         !hasStoredBundleInfo(id)
                     ) return;
@@ -2926,7 +2928,7 @@ public class CapgoUpdater {
                     SharedPreferences.Editor edit = prefs.edit().putBoolean(INCOMPLETE_FAIL_REPORTED_PREFIX + id, true);
                     if (manifest || removeAbandonedZip(id)) edit.remove(key);
                     edit.commit();
-                    retireChargedRetryAttempt(observedVersion, id, false);
+                    if (manifest) retireChargedRetryAttempt(observedVersion, id, false);
                 } finally {
                     deleteLock.unlock();
                 }
@@ -3282,7 +3284,7 @@ public class CapgoUpdater {
                                 }
                             } else this.cleanupManifestStagingAfterDownloadCancelled(id);
                         });
-                        // Guarded settlement retires the charge only if this attempt still owns the destination.
+                        // Released waits settle their charge in reportLostTransfer.
                         if (!released) this.retireChargedRetryAttempt(observedVersion, id, false);
                         cancelled.run();
                         break;

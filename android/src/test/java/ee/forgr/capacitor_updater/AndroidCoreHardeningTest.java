@@ -3099,7 +3099,13 @@ public class AndroidCoreHardeningTest {
         assertMissingObserver(false, false, false, false, MissingRead.ZIP_CANCELLED);
     }
 
+    @Test
+    public void resetCancelledZipRetiresChargeWithoutRefundOrFailure() throws Exception {
+        assertMissingObserver(false, false, false, false, MissingRead.ZIP_RESET);
+    }
+
     private enum MissingRead {
+        ZIP_RESET,
         ZIP_CANCELLED,
         CANCELLED,
         RESET,
@@ -3181,7 +3187,8 @@ public class AndroidCoreHardeningTest {
                   }
               }
             : app;
-        boolean zip = read == MissingRead.ZIP_CANCELLED;
+        boolean zip = read == MissingRead.ZIP_CANCELLED || read == MissingRead.ZIP_RESET;
+        boolean reset = read == MissingRead.RESET || read == MissingRead.ZIP_RESET;
         String id = zip ? "lostzip001" : "prunedactive" + provisional + successor + empty + liveOnly;
         var updater = spy(new CapgoUpdater(new Logger("test")));
         updater.appContext = context;
@@ -3374,7 +3381,12 @@ public class AndroidCoreHardeningTest {
                     assertNotNull(updater.prefs.getString(id + CapgoUpdater.MANIFEST_DEST_SUFFIX, null));
                     assertTrue(data.reserveManifestPublication(id, original));
                 }
-                if (read == MissingRead.RESET) updater.prefs.edit().putLong(CapgoUpdater.RESET_GENERATION, 1L).commit();
+                if (zip) {
+                    assertEquals(CapgoUpdater.RETRY_CHARGED, updater.chargeIncompleteDownloadRetry("1.2.3", true));
+                    updater.bindChargedRetryAttempt("1.2.3", id);
+                    assertEquals(id, updater.pendingRetryChargeAttempt("1.2.3"));
+                }
+                if (reset) updater.prefs.edit().putLong(CapgoUpdater.RESET_GENERATION, 1L).commit();
                 if (zip || read == MissingRead.CANCELLED || read == MissingRead.RESET) when(success.getState()).thenReturn(
                     WorkInfo.State.CANCELLED
                 );
@@ -3386,7 +3398,11 @@ public class AndroidCoreHardeningTest {
                 while (updater.hasPendingDownloadFinalizationForBundleId(id) && System.nanoTime() < limit) Thread.sleep(5);
                 io.submit(() -> {}).get(3, TimeUnit.SECONDS);
                 assertTrue(updater.hasStoredBundleInfoForRetry(id));
-                if (read == MissingRead.RESET) {
+                if (zip) {
+                    assertNull(updater.pendingRetryChargeAttempt("1.2.3"));
+                    assertEquals(1, updater.incompleteDownloadRetryCount("1.2.3"));
+                }
+                if (reset) {
                     verify(updater, times(0)).notifyListeners(org.mockito.ArgumentMatchers.eq("downloadFailed"), any());
                     verify(updater, times(0)).sendStats("download_fail", "1.2.3");
                 } else if (zip || read == MissingRead.FAILED || read == MissingRead.CANCELLED) {
@@ -3409,7 +3425,7 @@ public class AndroidCoreHardeningTest {
             assertEquals(successor, next.isVersionDownloadObservedInThisProcess("1.2.3"));
             assertFalse(DataManager.getInstance().hasManifestRequest(id, original));
             assertEquals(successor, DataManager.hasSnapshot(app, id));
-            if (partial != null) {
+            if (partial != null && !reset) {
                 assertFalse(partial.exists());
                 assertFalse(updater.prefs.contains(id + (zip ? CapgoUpdater.ZIP_DEST_SUFFIX : CapgoUpdater.MANIFEST_DEST_SUFFIX)));
                 assertTrue(updater.prefs.getBoolean("capgo_incomplete_fail_reported_" + id, false));
