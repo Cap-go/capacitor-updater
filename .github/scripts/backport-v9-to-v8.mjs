@@ -1170,7 +1170,7 @@ export function extractBackportedShas(logText) {
   if (!logText) {
     return shas;
   }
-  const re = /(?:Backported-from:\s*|cherry picked from commit\s+)([0-9a-f]{7,40})/gi;
+  const re = /^(?:Backported-from:[ \t]*|\(?cherry picked from commit[ \t]+)([0-9a-f]{7,40})\)?[ \t]*$/gim;
   let match;
   while ((match = re.exec(logText)) !== null) {
     shas.add(match[1].toLowerCase());
@@ -4484,7 +4484,7 @@ export function publishPreparedBackport(options = {}) {
         const body = [
           '## What', `Resolve the [source commit](https://github.com/${repoSlug}/commit/${pr.sha}) on ${targetBranch}.`,
           '## Why', paths.length ? `Conflicting files: ${paths.join(', ')}` : 'Automatic application or verification failed. Inspect the prepare job log.',
-          '## How', `Update this branch from ${targetBranch}. Run \`git rm BACKPORT_CONFLICT.md\` and commit the removal, then \`git cherry-pick --no-commit ${pr.sha}\`. Resolve conflicts, preserve LTS pins and APIs, assign a fresh v8 package version and matching native versions before verification and merge, and include \`Backported-from: ${pr.sha}\` in the final commit.`,
+          '## How', `Update this branch from ${targetBranch}. Run \`git rm BACKPORT_CONFLICT.md\` and commit the removal, then \`git cherry-pick --no-commit ${pr.sha}\`. Resolve conflicts, preserve LTS pins and APIs, assign a fresh v8 package version and matching native versions before verification and merge, and add the full source SHA as a standalone \`Backported-from\` trailer to the final merge commit after applying the fix.`,
           '## Testing', 'Run bun run fmt and bun run verify before requesting review.',
           '## Not Tested', 'This automated draft contains only this checklist. No source changes have been applied.',
         ].join('\n\n');
@@ -7783,6 +7783,8 @@ function selfTest({ fast = false } = {}) {
     const missingTrailer = JSON.parse(fs.readFileSync(path.join(missingTrailerDir, 'result.json'), 'utf8'));
     assert.equal(missingTrailer.stateDelta?.entries?.[fixShaB], undefined);
     assert.equal(missingTrailer.pr.sha, next.createdPrs[0].sha);
+    assert.equal(extractBackportedShas(fs.readFileSync(path.join(draftClone, 'BACKPORT_CONFLICT.md'), 'utf8')).size, 0);
+    assert.equal(extractBackportedShas('Example: Backported-from: ' + fixShaB).size, 0);
     assert.match(fs.readFileSync(path.join(draftClone, 'BACKPORT_CONFLICT.md'), 'utf8'), /fresh v8 package version and matching native versions/);
 
     const mockCodexPath = path.join(tmpRoot, 'mock-codex.mjs');
