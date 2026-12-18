@@ -281,6 +281,8 @@ extension CapacitorUpdaterPlugin {
     }
 
     func clearIncomingPreviewTransition() {
+        defaultChannelStateLock.lock()
+        defer { defaultChannelStateLock.unlock() }
         self.previewTransitionClearWorkItem?.cancel()
         self.previewTransitionClearWorkItem = nil
         self.isLeavingPreviewForIncomingLink = false
@@ -802,8 +804,8 @@ extension CapacitorUpdaterPlugin {
         let previousShakeChannelSelectorEnabled = UserDefaults.standard.object(forKey: self.previewPreviousShakeChannelSelectorDefaultsKey) as? Bool
             ?? self.getBooleanConfig("allowShakeChannelSelector", defaultValue: false)
         self.restorePreviewPreviousNextBundle()
-        self.restorePreviewPreviousAppId()
         defaultChannelStateLock.lock()
+        self.restorePreviewPreviousAppId()
         if !self.restorePreviewPreviousDefaultChannel() {
             logger.warn("Default channel preview restore will retry on next launch")
         }
@@ -833,6 +835,7 @@ extension CapacitorUpdaterPlugin {
         }
 
         self.restorePreviewPreviousNextBundle()
+        defaultChannelStateLock.lock()
         self.restorePreviewPreviousAppId()
         if !self.restorePreviewPreviousDefaultChannel() {
             logger.warn("Default channel preview restore will retry on next launch")
@@ -841,6 +844,7 @@ extension CapacitorUpdaterPlugin {
         self.previewSessionAlertPending = false
         self.isLeavingPreviewForIncomingLink = false
         self.implementation.previewSession = false
+        defaultChannelStateLock.unlock()
         self.hidePreviewTransitionLoader(reason: "preview-session-disabled")
         self.shakeMenuEnabled = self.getBooleanConfig("shakeMenu", defaultValue: false)
         self.shakeChannelSelectorEnabled = self.getBooleanConfig("allowShakeChannelSelector", defaultValue: false)
@@ -1141,18 +1145,20 @@ extension CapacitorUpdaterPlugin {
             return
         }
         logger.info("Native build changed; clearing preview session state")
+        defaultChannelStateLock.lock()
         self.previewSessionEnabled = false
         self.previewSessionAlertPending = false
         self.isLeavingPreviewForIncomingLink = false
         self.implementation.previewSession = false
-        self.shakeMenuEnabled = self.getBooleanConfig("shakeMenu", defaultValue: false)
-        self.shakeChannelSelectorEnabled = self.getBooleanConfig("allowShakeChannelSelector", defaultValue: false)
-        self.shakeMenuGesture = Self.normalizedShakeMenuGesture(self.getStringConfig("shakeMenuGesture", defaultValue: Self.shakeMenuGestureShake))
-        self.syncShakeMenuGestureRecognizer()
         self.restorePreviewPreviousAppId()
         if !self.restorePreviewPreviousDefaultChannel() {
             logger.warn("Default channel preview restore will retry on next launch")
         }
+        defaultChannelStateLock.unlock()
+        self.shakeMenuEnabled = self.getBooleanConfig("shakeMenu", defaultValue: false)
+        self.shakeChannelSelectorEnabled = self.getBooleanConfig("allowShakeChannelSelector", defaultValue: false)
+        self.shakeMenuGesture = Self.normalizedShakeMenuGesture(self.getStringConfig("shakeMenuGesture", defaultValue: Self.shakeMenuGestureShake))
+        self.syncShakeMenuGestureRecognizer()
         _ = self.implementation.setPreviewFallbackBundle(fallback: nil)
         if resetOnUpdate {
             _ = self.implementation.setNextBundle(next: Optional<String>.none)

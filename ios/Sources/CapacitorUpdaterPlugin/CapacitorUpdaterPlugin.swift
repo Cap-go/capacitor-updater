@@ -1015,43 +1015,40 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
     #endif
 
-    func channelAssignment() -> (requestAppId: () -> String?, persist: (String?, String) -> Bool) {
+    func channelChangeWriter(defaults: UserDefaults = .standard) -> (String?, String) -> Bool {
+        channelAssignment(defaults: defaults).persist
+    }
+
+    // Capture one identity for both the outgoing request and its eventual local commit.
+    func channelAssignment(defaults: UserDefaults = .standard) -> (requestAppId: () -> String?, persist: (String?, String) -> Bool) {
         defaultChannelStateLock.lock()
         defer { defaultChannelStateLock.unlock() }
         let appId = implementation.appId
         let generation = channelGeneration
-        let preview = previewSessionEnabled || implementation.previewSession
+        let preview = previewSessionEnabled
+        // The outgoing preview page may still be running while the live app reloads.
+        let accepted = !preparingPreviewChannel && (preview || !implementation.previewSession)
         let requestAppId = { [weak self] () -> String? in
             guard let self else { return nil }
             self.defaultChannelStateLock.lock()
             defer { self.defaultChannelStateLock.unlock() }
-            guard !self.preparingPreviewChannel, generation == self.channelGeneration,
+            guard accepted, !self.preparingPreviewChannel, generation == self.channelGeneration,
                   appId == self.implementation.appId,
                   preview == (self.previewSessionEnabled || self.implementation.previewSession) else { return nil }
             return appId
         }
-        return (requestAppId, channelChangeWriter())
-    }
-
-    // Bind the write to the session that issued the request, without locking across the network.
-    func channelChangeWriter(defaults: UserDefaults = .standard) -> (String?, String) -> Bool {
-        defaultChannelStateLock.lock()
-        defer { defaultChannelStateLock.unlock() }
-        let appId = implementation.appId
-        let generation = channelGeneration
-        let preview = previewSessionEnabled || implementation.previewSession
-        return { [weak self] channel, configured in
+        let persist = { [weak self] (channel: String?, configured: String) -> Bool in
             guard let self else { return false }
             self.defaultChannelStateLock.lock()
             defer { self.defaultChannelStateLock.unlock() }
-            guard !self.preparingPreviewChannel, generation == self.channelGeneration, appId == self.implementation.appId,
-                  preview == (self.previewSessionEnabled || self.implementation.previewSession),
+            guard requestAppId() != nil,
                   self.persistExplicitChannelChange(channel, preview: preview, defaults: defaults) else { return false }
             self.reconcileDefaultChannelDefaults(with: channel, defaults: defaults)
             if channel != nil { defaults.set(true, forKey: self.defaultChannelFromSetChannelDefaultsKey) }
             self.implementation.defaultChannel = channel ?? configured
             return true
         }
+        return (requestAppId, persist)
     }
 
     private func hasRecoverableChannelWithoutLock(_ snapshot: URL, defaults: UserDefaults) -> Bool {

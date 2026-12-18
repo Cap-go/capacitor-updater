@@ -412,6 +412,18 @@ final class UpdateLifecycleTests: XCTestCase {
         XCTAssertNil(assignment.requestAppId())
     }
 
+    func testOutgoingPreviewCannotAssignChannelsDuringLiveReload() {
+        updater.appId = "live"
+        updater.previewSession = true
+        plugin.previewSessionEnabled = false
+        let outgoing = plugin.channelAssignment()
+        XCTAssertNil(outgoing.requestAppId())
+        plugin.clearIncomingPreviewTransition()
+        XCTAssertNil(outgoing.requestAppId())
+        XCTAssertFalse(outgoing.persist("late", "configured"))
+        XCTAssertEqual(plugin.channelAssignment().requestAppId(), "live")
+    }
+
     func testCancelledFirstPreviewDoesNotRecoverAnObsoleteQueue() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
