@@ -4,6 +4,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
+#if CAPGO_UPDATER_SHAKE_MENU
 import UIKit
 import Capacitor
 
@@ -91,31 +92,7 @@ final class ThreeFingerPinchGestureRecognizer: UIGestureRecognizer {
     }
 }
 
-extension UIApplication {
-    public class func topViewController(_ base: UIViewController? = nil) -> UIViewController? {
-        let resolvedBase = base ?? keyWindowRootViewController
-        if let nav = resolvedBase as? UINavigationController {
-            return topViewController(nav.visibleViewController)
-        }
-        if let tab = resolvedBase as? UITabBarController, let selected = tab.selectedViewController {
-            return topViewController(selected)
-        }
-        if let presented = resolvedBase?.presentedViewController {
-            return topViewController(presented)
-        }
-        return resolvedBase
-    }
-
-    private static var keyWindowRootViewController: UIViewController? {
-        let scenes = shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        let foregroundScenes = scenes.filter { $0.activationState == .foregroundActive }
-        let candidates = foregroundScenes.isEmpty ? scenes : foregroundScenes
-        let window = candidates.flatMap(\.windows).first(where: \.isKeyWindow) ?? candidates.first?.windows.first
-        return window?.rootViewController
-    }
-}
-
-extension CapacitorUpdaterPlugin: UIGestureRecognizerDelegate {
+extension CapacitorUpdaterPlugin {
     func syncShakeMenuGestureRecognizer() {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
@@ -175,20 +152,6 @@ extension CapacitorUpdaterPlugin: UIGestureRecognizerDelegate {
         self.logger.info("Three finger pinch detected")
         _ = window.showCapacitorUpdaterMenu(plugin: self, bridge: bridge, gestureName: "Three finger pinch")
     }
-
-    public func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-        if gestureRecognizer === self.shakeMenuPinchGestureRecognizer {
-            self.shakeMenuPinchGestureTriggered = false
-        }
-        return true
-    }
-
-    public func gestureRecognizer(
-        _: UIGestureRecognizer,
-        shouldRecognizeSimultaneouslyWith _: UIGestureRecognizer
-    ) -> Bool {
-        true
-    }
 }
 
 extension UIWindow {
@@ -213,7 +176,11 @@ extension UIWindow {
 
     @discardableResult
     fileprivate func showCapacitorUpdaterMenu(plugin: CapacitorUpdaterPlugin, bridge: CAPBridgeProtocol, gestureName: String) -> Bool {
+        #if CAPGO_UPDATER_PREVIEW
         let canShowPreviewMenu = plugin.shakeMenuEnabled && plugin.hasActivePreviewSession()
+        #else
+        let canShowPreviewMenu = false
+        #endif
         let canShowChannelSelector = plugin.shakeChannelSelectorEnabled
 
         if !canShowPreviewMenu && !canShowChannelSelector {
@@ -229,9 +196,13 @@ extension UIWindow {
             return false
         }
 
+        #if CAPGO_UPDATER_PREVIEW
         let didShow = canShowPreviewMenu
             ? showDefaultMenu(plugin: plugin, bridge: bridge)
             : showChannelSelector(plugin: plugin, bridge: bridge)
+        #else
+        let didShow = showChannelSelector(plugin: plugin, bridge: bridge)
+        #endif
 
         if didShow {
             lastShakeMenuShownAt = now
@@ -239,6 +210,7 @@ extension UIWindow {
         return didShow
     }
 
+    #if CAPGO_UPDATER_PREVIEW
     @discardableResult
     private func showDefaultMenu(plugin: CapacitorUpdaterPlugin, bridge: CAPBridgeProtocol) -> Bool {
         // Prevent multiple alerts from showing
@@ -319,6 +291,7 @@ extension UIWindow {
         }
         return true
     }
+    #endif
 
     private func showConfiguredDefaultMenu(plugin: CapacitorUpdaterPlugin, bridge: CAPBridgeProtocol) {
         let appName = Bundle.main.infoDictionary?["CFBundleDisplayName"] as? String ?? "App"
@@ -386,6 +359,7 @@ extension UIWindow {
         }
     }
 
+    #if CAPGO_UPDATER_PREVIEW
     private func previewLabel(_ preview: [String: Any]) -> String {
         let bundle = preview["bundle"] as? [String: Any]
         let name = preview["name"] as? String
@@ -509,6 +483,7 @@ extension UIWindow {
             }
         }
     }
+    #endif
 
     @discardableResult
     private func showChannelSelector(plugin: CapacitorUpdaterPlugin, bridge: CAPBridgeProtocol) -> Bool {
@@ -650,6 +625,7 @@ extension UIWindow {
 
     private func selectChannel(name: String, plugin: CapacitorUpdaterPlugin, bridge: CAPBridgeProtocol) {
         let updater = plugin.implementation
+        let assignment = plugin.channelAssignment()
 
         // Show progress indicator
         let progressAlert = UIAlertController(title: "Switching to \(name)", message: "Setting channel...", preferredStyle: .alert)
@@ -673,7 +649,9 @@ extension UIWindow {
                             defaultChannelKey: "CapacitorUpdater.defaultChannel",
                             defaultChannelFromSetChannelKey: CapacitorUpdaterPlugin.defaultChannelFromSetChannelStorageKey,
                             allowSetDefaultChannel: plugin.allowSetDefaultChannel,
-                            configDefaultChannel: plugin.getConfig().getString("defaultChannel", "") ?? ""
+                            configDefaultChannel: plugin.getConfig().getString("defaultChannel", "") ?? "",
+                            requestAppId: assignment.requestAppId,
+                            persist: assignment.persist
                         )
 
                         if !setResult.error.isEmpty {
@@ -684,15 +662,6 @@ extension UIWindow {
                             }
                             return
                         }
-                        guard plugin.persistDefaultChannelStateFromDefaults() else {
-                            DispatchQueue.main.async {
-                                progressAlert.dismiss(animated: true) {
-                                    self.showError(message: "Channel set to \(name), but local persistence failed.", plugin: plugin)
-                                }
-                            }
-                            return
-                        }
-
                         // Update progress message
                         DispatchQueue.main.async {
                             progressAlert.message = "Checking for updates..."
@@ -869,3 +838,4 @@ extension UIWindow {
         }
     }
 }
+#endif

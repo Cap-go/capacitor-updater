@@ -128,6 +128,29 @@ final class PopulateDeltaCacheTests: XCTestCase {
         return file
     }
 
+    private func cachedFixtureURL(_ name: String) -> String {
+        "https://\(UUID().uuidString).invalid/\(name)"
+    }
+
+    func testMissingManifestIndexFailsBeforeCompletion() throws {
+        let updater = try XCTUnwrap(implementation)
+        updater.setLogger(Logger(withTag: "missing-index-test", options: Logger.Options(level: .silent)))
+        let source = try write("body{}", named: "style.css", in: builtinFolder)
+        let entry = ManifestEntry(file_name: "style.css", file_hash: CryptoCipher.calcChecksum(filePath: source),
+                                  download_url: cachedFixtureURL("style.css"))
+        let version = UUID().uuidString
+        defer { updater.resetIncompleteDownloadRetryCount(version: version) }
+        updater.notifyDownloadRaw = { _, percent, _, _ in XCTAssertLessThan(percent, 100) }
+        XCTAssertThrowsError(try updater.downloadManifest(manifest: [entry], version: version, sessionKey: "")) { error in
+            XCTAssertTrue(error.localizedDescription.contains("missing a root index.html"))
+        }
+        let failed = try XCTUnwrap(updater.list(raw: true).first { $0.getVersionName() == version })
+        defer { _ = updater.delete(id: failed.getId(), removeInfo: true) }
+        XCTAssertTrue(failed.isErrorStatus())
+        let folder = try updater.getBundleDirectory(id: failed.getId())
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
+    }
+
     func testManifestProgressIsMonotonicAndDoesNotRepeatPercentages() throws {
         let updater = try XCTUnwrap(implementation)
         updater.setLogger(Logger(withTag: "manifest-progress-test", options: Logger.Options(level: .silent)))
@@ -139,7 +162,7 @@ final class PopulateDeltaCacheTests: XCTestCase {
         for index in 0..<120 {
             let name = index == 0 ? "index.html" : "file-\(index).txt"
             try Data(content.utf8).write(to: expectedCacheFile(hash: hash, name: name))
-            entries.append(ManifestEntry(file_name: name, file_hash: hash, download_url: "https://cached-fixture.invalid/\(name)"))
+            entries.append(ManifestEntry(file_name: name, file_hash: hash, download_url: cachedFixtureURL(name)))
         }
         let completed = expectation(description: "manifest completed")
         var percents: [Int] = []
@@ -388,12 +411,13 @@ extension PopulateDeltaCacheTests {
         let source = try write("", named: name, in: builtinFolder.appendingPathComponent("assets"))
         let (signedHash, plainHash) = Fixture.firstDecryptChecksumCase
         XCTAssertEqual(CryptoCipher.calcChecksum(filePath: source), plainHash)
+        try write("", named: "index.html", in: builtinFolder)
         let manifest = [ManifestEntry(
             file_name: "assets/\(name).br",
             file_hash: signedHash,
             // Invalid URL makes any attempted download fail immediately: this must reuse builtin.
             download_url: "http://["
-        )]
+        ), ManifestEntry(file_name: "index.html", file_hash: signedHash, download_url: cachedFixtureURL("index.html"))]
 
         // Only checksum recovery is needed when builtin matches; no file/session decryption occurs.
         let result = try implementation.downloadManifest(manifest: manifest, version: "1.0.0", sessionKey: "a:b")
