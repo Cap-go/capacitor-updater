@@ -5021,7 +5021,7 @@ import UIKit
     #else
     public func getPreviewFallbackBundle() -> BundleInfo? { nil }
 
-    public func setPreviewFallbackBundle(fallback: String?) -> Bool { false }
+    public func setPreviewFallbackBundle(fallback _: String?) -> Bool { false }
     #endif
 
     /// Clears the stored next bundle only while it still refers to `bundleId` (atomic with `setNextBundle`).

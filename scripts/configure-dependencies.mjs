@@ -136,17 +136,21 @@ export function renderPackageSwift(content, flags) {
   ];
 
   if (excludes.length > 0) {
-    mainLines.push(`${mainIndent}exclude: [`);
-    mainLines.push(excludes.map((file) => `${innerIndent}"${file}"`).join(',\n'));
-    mainLines.push(`${mainIndent}],`);
+    mainLines.push(
+      `${mainIndent}exclude: [`,
+      excludes.map((file) => `${innerIndent}"${file}"`).join(',\n'),
+      `${mainIndent}],`,
+    );
   } else {
     mainLines.push(`${mainIndent}exclude: [],`);
   }
 
   if (defines.length > 0) {
-    mainLines.push(`${mainIndent}swiftSettings: [`);
-    mainLines.push(defines.map((flag) => `${innerIndent}.define("${flag}")`).join(',\n'));
-    mainLines.push(`${mainIndent}]`);
+    mainLines.push(
+      `${mainIndent}swiftSettings: [`,
+      defines.map((flag) => `${innerIndent}.define("${flag}")`).join(',\n'),
+      `${mainIndent}]`,
+    );
   } else {
     mainLines.push(`${mainIndent}swiftSettings: []`);
   }
@@ -159,9 +163,11 @@ export function renderPackageSwift(content, flags) {
     `${testIndent}// capgo-updater-test-features: ${summaryComment(flags)}`,
   ];
   if (defines.length > 0) {
-    testLines.push(`${testIndent}swiftSettings: [`);
-    testLines.push(defines.map((flag) => `${testInnerIndent}.define("${flag}")`).join(',\n'));
-    testLines.push(`${testIndent}]`);
+    testLines.push(
+      `${testIndent}swiftSettings: [`,
+      defines.map((flag) => `${testInnerIndent}.define("${flag}")`).join(',\n'),
+      `${testIndent}]`,
+    );
   } else {
     testLines.push(`${testIndent}swiftSettings: []`);
   }
