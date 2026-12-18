@@ -232,7 +232,16 @@ function writeIfChanged(filePath, next) {
   if (current === next) {
     return false;
   }
-  fs.writeFileSync(filePath, next, 'utf8');
+  // Bun can hardlink these files across installations. Replace only this directory entry.
+  const tempDir = fs.mkdtempSync(path.join(path.dirname(filePath), '.capgo-features-'));
+  try {
+    const tempFile = path.join(tempDir, path.basename(filePath));
+    fs.writeFileSync(tempFile, next, 'utf8');
+    if (current !== null) fs.chmodSync(tempFile, fs.statSync(filePath).mode & 0o777);
+    fs.renameSync(tempFile, filePath);
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
   return true;
 }
 

@@ -68,7 +68,42 @@ function testReadFeatureFlags() {
   );
 }
 
+const legacyCli = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8')).version.startsWith('5.');
+const allFeatures = { shakeMenu: true, preview: true, allowModifyUrl: true, allowModifyAppId: true };
+
+function testHardlinkIsolation() {
+  const tmpDir = makeTempFixture();
+  try {
+    configureDependencies(tmpDir, DEFAULT_FEATURE_FLAGS);
+    const files = ['Package.swift', 'CapgoCapacitorUpdater.podspec', 'android/gradle.properties'];
+    const snapshots = files.map((name) => {
+      const file = path.join(tmpDir, name);
+      fs.linkSync(file, file + '.other');
+      return fs.readFileSync(file, 'utf8');
+    });
+    assert.deepEqual(configureDependencies(tmpDir, allFeatures), files);
+    files.forEach((name, index) => {
+      const file = path.join(tmpDir, name);
+      assert.equal(fs.readFileSync(file + '.other', 'utf8'), snapshots[index]);
+      assert.notEqual(fs.readFileSync(file, 'utf8'), snapshots[index]);
+      assert.ok(!fs.readdirSync(path.dirname(file)).some((entry) => entry.startsWith('.capgo-features-')));
+    });
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 function testCheckedInDefaults() {
+  if (legacyCli) {
+    // Capacitor 5 runs app hooks only. Its package must include the runtime-gated features.
+    const tmpDir = makeTempFixture();
+    try {
+      assert.deepEqual(configureDependencies(tmpDir, allFeatures), []);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+    return;
+  }
   const pkg = fs.readFileSync(path.join(repoRoot, 'Package.swift'), 'utf8');
   assert.match(pkg, /"PreviewSession\.swift"/);
   assert.match(pkg, /"ShakeMenu\.swift"/);
@@ -90,7 +125,8 @@ function testCheckedInDefaults() {
 function testConfigureRoundTrip() {
   const tmpDir = makeTempFixture();
   try {
-    // Default run should be a no-op on checked-in defaults
+    if (legacyCli) configureDependencies(tmpDir, DEFAULT_FEATURE_FLAGS);
+    // Reapplying defaults should be a no-op.
     assert.deepEqual(configureDependencies(tmpDir, DEFAULT_FEATURE_FLAGS), []);
 
     // Web platform should never modify native files
@@ -160,5 +196,6 @@ function testConfigureRoundTrip() {
 
 testReadFeatureFlags();
 testCheckedInDefaults();
+testHardlinkIsolation();
 testConfigureRoundTrip();
 console.log('configure-dependencies tests OK.');

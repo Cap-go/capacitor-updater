@@ -224,8 +224,9 @@ jobs:
       - name: Build plugin bundle
         id: build_code
         run: bun run build
-      - name: Build iOS plugin (default stripped)
+      - name: Build iOS plugin (stripped configuration)
         run: |
+          CAPACITOR_PLATFORM_NAME=ios CAPACITOR_CONFIG='{}' node scripts/configure-dependencies.mjs
           bun run verify:ios -derivedDataPath "$RUNNER_TEMP/ios-device-dd"
           node scripts/check-ios-binary-features.mjs "$RUNNER_TEMP/ios-device-dd" absent
       - name: Verify iOS plugin with shakeMenu only
