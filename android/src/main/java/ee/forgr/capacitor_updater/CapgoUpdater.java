@@ -4769,6 +4769,11 @@ public class CapgoUpdater {
                         isBundleBeingDeleted(id) ||
                         (row.getStatus() != BundleStatus.DOWNLOADING && row.getStatus() != BundleStatus.ERROR)
                     ) return;
+                    // An earlier build may have queued recovery telemetry without the durable claim.
+                    if (
+                        row.getStatus() == BundleStatus.ERROR &&
+                        (prefs.contains(RECOVERED_FAILURE_PREFIX + id) || prefs.getBoolean(INCOMPLETE_FAIL_REPORTED_PREFIX + id, false))
+                    ) return;
                     // Cancellation may already have cleared the original destination.
                     String current = prefs.getString(id + MANIFEST_DEST_SUFFIX, null);
                     if (current != null && !dest.equals(current)) return;
@@ -7798,6 +7803,9 @@ public class CapgoUpdater {
             if (recoveredFailure) {
                 prefsEditor.putBoolean(INTERRUPTED_DOWNLOAD_BUNDLE_PREFIX + id, true);
                 if (!previewSession && !prefs.getBoolean(INCOMPLETE_FAIL_REPORTED_PREFIX + id, false)) {
+                    // Claim the report with ERROR. The queue removes its handoff key after persistence,
+                    // but a delayed waiter must still see that recovery owns the failure.
+                    prefsEditor.putBoolean(INCOMPLETE_FAIL_REPORTED_PREFIX + id, true);
                     prefsEditor.putString(RECOVERED_FAILURE_PREFIX + id, info.getVersionName());
                 }
             }

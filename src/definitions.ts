@@ -736,8 +736,10 @@ export interface CapacitorUpdaterPlugin {
    * could not confirm the transfer status while waiting. This includes a timeout
    * or interruption while waiting for a non-preview manifest download. Android
    * requests cancellation in that case, but if the app exits before cancellation
-   * is saved, the download may still finish after restart. Check `list()` for
-   * the version before retrying. A completed manual download still requires
+   * is saved, the download may still finish after restart. If Android later
+   * confirms failure, a `downloadFailed` event for the same version may follow
+   * the rejection. Check `list()` for the version before retrying.
+   * A completed manual download still requires
    * `next()` or `set()` to activate it.
    *
    * **Android Background Runner note:** `@capacitor/background-runner` loads its

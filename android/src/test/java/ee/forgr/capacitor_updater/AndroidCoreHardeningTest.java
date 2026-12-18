@@ -6455,9 +6455,21 @@ public class AndroidCoreHardeningTest {
         assertFailedColdWorkerReport(true);
     }
 
+    // Exercise both sides of the handoff from the recovery preference to the persisted stats queue.
+    private void assertLateWaitDoesNotRepeatRecoveryFailure(CapgoUpdater owner, String id, String version, String dest) throws Exception {
+        Method defer = CapgoUpdater.class.getDeclaredMethod("deferManifestWaitFailure", String.class, String.class, String.class);
+        defer.setAccessible(true);
+        defer.invoke(owner, id, version, dest);
+        Field io = CapgoUpdater.class.getDeclaredField("io");
+        io.setAccessible(true);
+        ((java.util.concurrent.ExecutorService) io.get(owner)).submit(() -> {}).get(5, TimeUnit.SECONDS);
+        verify(owner, times(0)).sendStats("download_fail", version);
+        verify(owner, times(0)).notifyListeners(org.mockito.ArgumentMatchers.eq("downloadFailed"), any());
+    }
+
     private void assertFailedColdWorkerReport(boolean preview) throws Exception {
         Context context = RuntimeEnvironment.getApplication();
-        CapgoUpdater owner = new CapgoUpdater(new Logger("test"));
+        CapgoUpdater owner = spy(new CapgoUpdater(new Logger("test")));
         owner.appContext = context;
         owner.documentsDir = context.getFilesDir();
         owner.CAP_SERVER_PATH = com.getcapacitor.plugin.WebView.CAP_SERVER_PATH;
@@ -6518,10 +6530,15 @@ public class AndroidCoreHardeningTest {
         owner.statsUrl = "https://example.com/stats";
         CapgoUpdater.configureStatsFlushForTests(null, false);
         try {
+            if (!preview) {
+                assertTrue(owner.prefs.contains("capgo_recovered_failure_" + id));
+                assertLateWaitDoesNotRepeatRecoveryFailure(owner, id, version, dest);
+            }
             owner.reconcileInterruptedDownloadsOnLaunch();
             owner.reconcileInterruptedDownloadsOnLaunch();
-            assertEquals(preview ? List.of() : List.of("download_fail"), owner.pendingStatsActionsForTests());
             assertFalse(owner.prefs.contains("capgo_recovered_failure_" + id));
+            if (!preview) assertLateWaitDoesNotRepeatRecoveryFailure(owner, id, version, dest);
+            assertEquals(preview ? List.of() : List.of("download_fail"), owner.pendingStatsActionsForTests());
         } finally {
             owner.shutdown(false);
             CapgoUpdater.resetStatsFlushForTests();
