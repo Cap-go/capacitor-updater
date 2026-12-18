@@ -2901,6 +2901,8 @@ public class CapgoUpdater {
                     attemptDest == null ||
                     liveCancellationDest.get() != null
                 ) return;
+                boolean reportFailure;
+                boolean manifest = isManifestStagingFolderName(attemptDest);
                 deleteLock.lock();
                 try {
                     if (
@@ -2908,19 +2910,28 @@ public class CapgoUpdater {
                         prefs == null ||
                         finalization.manifestGeneration != prefs.getLong(RESET_GENERATION, 0) ||
                         hasPendingDownloadFinalizationForBundleId(id) ||
+                        isBundleBeingDeleted(id) ||
                         !hasStoredBundleInfo(id)
                     ) return;
                     BundleInfo row = getBundleInfo(id);
-                    String key = id + (isManifestStagingFolderName(attemptDest) ? MANIFEST_DEST_SUFFIX : ZIP_DEST_SUFFIX);
+                    String key = id + (manifest ? MANIFEST_DEST_SUFFIX : ZIP_DEST_SUFFIX);
                     if (
                         row.getStatus() != BundleStatus.DOWNLOADING ||
                         !observedVersion.equals(row.getVersionName()) ||
                         !attemptDest.equals(prefs.getString(key, null)) ||
                         !finalization.claimFailureReport()
                     ) return;
+                    reportFailure = !prefs.getBoolean(INCOMPLETE_FAIL_REPORTED_PREFIX + id, false);
+                    markDownloadErrorUnlessDeleted(id, observedVersion);
+                    SharedPreferences.Editor edit = prefs.edit().putBoolean(INCOMPLETE_FAIL_REPORTED_PREFIX + id, true);
+                    if (manifest || removeAbandonedZip(id)) edit.remove(key);
+                    edit.commit();
+                    retireChargedRetryAttempt(observedVersion, id, false);
                 } finally {
                     deleteLock.unlock();
                 }
+                if (manifest) deleteManifestStagingFolder(attemptDest);
+                if (!reportFailure) return;
                 Map<String, Object> event = new HashMap<>();
                 event.put("version", observedVersion);
                 event.put("error", "Download work ended without a result");
@@ -2938,6 +2949,7 @@ public class CapgoUpdater {
                             if (discard) data.discardKeepCandidate(id, requestId);
                             else data.retireObservedManifest(id, observedVersion, requestId);
                         } finally {
+                            // Retire first so the successor check in reportLostTransfer cannot see this attempt.
                             retireDownloadFinalization(finalization);
                         }
                         String liveDest = liveCancellationDest.get();
@@ -3270,8 +3282,8 @@ public class CapgoUpdater {
                                 }
                             } else this.cleanupManifestStagingAfterDownloadCancelled(id);
                         });
-                        // Guarded manifest settlement retires the charge only if this attempt still owns the destination.
-                        if (!releasedManifest) this.retireChargedRetryAttempt(observedVersion, id, false);
+                        // Guarded settlement retires the charge only if this attempt still owns the destination.
+                        if (!released) this.retireChargedRetryAttempt(observedVersion, id, false);
                         cancelled.run();
                         break;
                 }

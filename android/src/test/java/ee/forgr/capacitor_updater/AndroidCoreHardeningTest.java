@@ -2121,12 +2121,22 @@ public class AndroidCoreHardeningTest {
         assertTrue(failure.get(3, TimeUnit.SECONDS) instanceof java.util.concurrent.CancellationException);
     }
 
-    @SuppressWarnings("unchecked")
     private void startManualManifest(
         CapgoUpdater updater,
         String id,
         String version,
         CompletableFuture<BundleInfo> waiter
+    ) throws Exception {
+        startManualTransfer(updater, id, version, waiter, true);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void startManualTransfer(
+        CapgoUpdater updater,
+        String id,
+        String version,
+        CompletableFuture<BundleInfo> waiter,
+        boolean manifest
     ) throws Exception {
         Field futures = CapgoUpdater.class.getDeclaredField("downloadFutures");
         futures.setAccessible(true);
@@ -2148,11 +2158,11 @@ public class AndroidCoreHardeningTest {
             updater,
             id,
             "https://example.com/update",
-            updater.manifestStagingDest(),
+            manifest ? updater.manifestStagingDest() : "zipfile001",
             version,
             "",
             "",
-            new JSONArray().put("fresh"),
+            manifest ? new JSONArray().put("fresh") : null,
             false,
             null
         );
@@ -3084,7 +3094,13 @@ public class AndroidCoreHardeningTest {
         assertMissingObserver(provisional, successor, empty, liveOnly, MissingRead.ABSENT);
     }
 
+    @Test
+    public void cancelledZipAfterWaiterReleaseReportsOnceAndClearsArchive() throws Exception {
+        assertMissingObserver(false, false, false, false, MissingRead.ZIP_CANCELLED);
+    }
+
     private enum MissingRead {
+        ZIP_CANCELLED,
         CANCELLED,
         RESET,
         RETRY,
@@ -3165,7 +3181,8 @@ public class AndroidCoreHardeningTest {
                   }
               }
             : app;
-        String id = "prunedactive" + provisional + successor + empty + liveOnly;
+        boolean zip = read == MissingRead.ZIP_CANCELLED;
+        String id = zip ? "lostzip001" : "prunedactive" + provisional + successor + empty + liveOnly;
         var updater = spy(new CapgoUpdater(new Logger("test")));
         updater.appContext = context;
         updater.documentsDir = temporary.newFolder();
@@ -3210,7 +3227,7 @@ public class AndroidCoreHardeningTest {
             Field decisions = CapgoUpdater.class.getDeclaredField("downloadTerminalDecisions");
             decisions.setAccessible(true);
             ((Map<String, AtomicReference<CapgoUpdater.DownloadTerminalDecision>>) decisions.get(updater)).put(id, decision);
-            startManualManifest(updater, id, "1.2.3", waiter);
+            startManualTransfer(updater, id, "1.2.3", waiter, !zip);
             UUID original = requests.getValue().getId();
             String digest = requests.getValue().getWorkSpec().input.getString(DataManager.MANIFEST_DIGEST);
             var exact = new MutableLiveData<WorkInfo>();
@@ -3232,7 +3249,14 @@ public class AndroidCoreHardeningTest {
             when(success.getId()).thenReturn(original);
             when(success.getState()).thenReturn(WorkInfo.State.SUCCEEDED);
             when(success.getProgress()).thenReturn(Data.EMPTY);
-            if (read != MissingRead.ABSENT) {
+            File partial = null;
+            if (zip) {
+                partial = new File(updater.documentsDir, updater.prefs.getString(id + CapgoUpdater.ZIP_DEST_SUFFIX, null));
+                assertTrue(partial.createNewFile());
+            } else if (read == MissingRead.ABSENT && !liveOnly && !successor) {
+                partial = new File(updater.documentsDir, updater.prefs.getString(id + CapgoUpdater.MANIFEST_DEST_SUFFIX, null));
+                assertTrue(partial.mkdirs());
+            } else if (read != MissingRead.ABSENT) {
                 String dest = updater.prefs.getString(id + CapgoUpdater.MANIFEST_DEST_SUFFIX, null);
                 var folder = new File(updater.documentsDir, dest);
                 assertTrue(folder.mkdirs());
@@ -3247,7 +3271,7 @@ public class AndroidCoreHardeningTest {
                 if (read == MissingRead.FAILED) when(success.getState()).thenReturn(WorkInfo.State.FAILED);
                 if (read == MissingRead.FINISHED) exact.setValue(success);
             }
-            assertEquals(!liveOnly, DataManager.hasSnapshot(context, id));
+            assertEquals(!liveOnly && !zip, DataManager.hasSnapshot(context, id));
             assertTrue(updater.isVersionDownloadObservedInThisProcess("1.2.3"));
             var nextWaiter = new CompletableFuture<BundleInfo>();
             if (restart) {
@@ -3297,7 +3321,7 @@ public class AndroidCoreHardeningTest {
                 main.idleFor(1100, TimeUnit.MILLISECONDS);
                 assertTrue(live.hasObservers());
                 assertFalse(waiter.isDone());
-                assertEquals(!liveOnly, DataManager.hasSnapshot(context, id));
+                assertEquals(!liveOnly && !zip, DataManager.hasSnapshot(context, id));
                 if (liveOnly) {
                     assertTrue(requests.getValue().getWorkSpec().input.getBoolean(DataManager.LIVE_ONLY, false));
                     updater.shutdown(true);
@@ -3343,13 +3367,15 @@ public class AndroidCoreHardeningTest {
                 assertEquals(fallback, live.hasObservers());
                 assertTrue(updater.hasPendingDownloadFinalizationForBundleId(id));
                 assertTrue(updater.isVersionDownloadObservedInThisProcess("1.2.3"));
-                var data = DataManager.getInstance();
-                assertNotNull(data.queuedManifest(id, digest, original));
-                if (!liveOnly) assertNotNull(data.loadManifest(app, id, digest));
-                assertNotNull(updater.prefs.getString(id + CapgoUpdater.MANIFEST_DEST_SUFFIX, null));
-                assertTrue(data.reserveManifestPublication(id, original));
+                if (!zip) {
+                    var data = DataManager.getInstance();
+                    assertNotNull(data.queuedManifest(id, digest, original));
+                    if (!liveOnly) assertNotNull(data.loadManifest(app, id, digest));
+                    assertNotNull(updater.prefs.getString(id + CapgoUpdater.MANIFEST_DEST_SUFFIX, null));
+                    assertTrue(data.reserveManifestPublication(id, original));
+                }
                 if (read == MissingRead.RESET) updater.prefs.edit().putLong(CapgoUpdater.RESET_GENERATION, 1L).commit();
-                if (read == MissingRead.CANCELLED || read == MissingRead.RESET) when(success.getState()).thenReturn(
+                if (zip || read == MissingRead.CANCELLED || read == MissingRead.RESET) when(success.getState()).thenReturn(
                     WorkInfo.State.CANCELLED
                 );
                 if (fallback) live.setValue(List.of(success));
@@ -3363,7 +3389,7 @@ public class AndroidCoreHardeningTest {
                 if (read == MissingRead.RESET) {
                     verify(updater, times(0)).notifyListeners(org.mockito.ArgumentMatchers.eq("downloadFailed"), any());
                     verify(updater, times(0)).sendStats("download_fail", "1.2.3");
-                } else if (read == MissingRead.FAILED || read == MissingRead.CANCELLED) {
+                } else if (zip || read == MissingRead.FAILED || read == MissingRead.CANCELLED) {
                     assertEquals(BundleStatus.ERROR, updater.getBundleInfo(id).getStatus());
                     verify(updater).notifyListeners(org.mockito.ArgumentMatchers.eq("downloadFailed"), any());
                     verify(updater).sendStats("download_fail", "1.2.3");
@@ -3383,6 +3409,14 @@ public class AndroidCoreHardeningTest {
             assertEquals(successor, next.isVersionDownloadObservedInThisProcess("1.2.3"));
             assertFalse(DataManager.getInstance().hasManifestRequest(id, original));
             assertEquals(successor, DataManager.hasSnapshot(app, id));
+            if (partial != null) {
+                assertFalse(partial.exists());
+                assertFalse(updater.prefs.contains(id + (zip ? CapgoUpdater.ZIP_DEST_SUFFIX : CapgoUpdater.MANIFEST_DEST_SUFFIX)));
+                assertTrue(updater.prefs.getBoolean("capgo_incomplete_fail_reported_" + id, false));
+                assertEquals(BundleStatus.ERROR, updater.getBundleInfo(id).getStatus());
+                updater.reconcileInterruptedDownloadsOnLaunch();
+                verify(updater).sendStats("download_fail", "1.2.3");
+            }
             if (read != MissingRead.ABSENT) return;
             int failures = liveOnly || successor ? 0 : 1;
             verify(updater, times(failures)).notifyListeners(org.mockito.ArgumentMatchers.eq("downloadFailed"), any());
@@ -3397,7 +3431,7 @@ public class AndroidCoreHardeningTest {
                 assertEquals(replacementFolder.getName(), next.prefs.getString(id + CapgoUpdater.MANIFEST_DEST_SUFFIX, null));
                 assertEquals(id, next.pendingRetryChargeAttempt("1.2.3"));
             } else if (liveOnly) assertNull(updater.prefs.getString(id + CapgoUpdater.MANIFEST_DEST_SUFFIX, null));
-            assertEquals(liveOnly && !successor ? BundleStatus.ERROR : BundleStatus.DOWNLOADING, updater.getBundleInfo(id).getStatus());
+            assertEquals(successor ? BundleStatus.DOWNLOADING : BundleStatus.ERROR, updater.getBundleInfo(id).getStatus());
         } finally {
             updater.shutdown(false);
             if (restart) next.shutdown(false);
