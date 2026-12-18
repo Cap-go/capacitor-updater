@@ -3086,6 +3086,45 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertFalse(blockedImplementation.sentStatsActions.contains("download_fail"))
     }
 
+    func testBlockedUpdateCheckResultIsRetainedForLateSubscribersWhenPeriodicChecksOff() {
+        let current = BundleInfo(
+            id: "test-id",
+            version: "1.0.0",
+            status: .SUCCESS,
+            downloaded: Date(),
+            checksum: "abc123"
+        )
+        let latest = AppVersion()
+        latest.version = "2.0.0"
+        latest.error = "disable_auto_update_to_major"
+        latest.kind = "blocked"
+        latest.message = "Cannot upgrade major version"
+        latest.statusCode = 200
+
+        let blockedImplementation = FreshDownloadCapgoUpdater()
+        blockedImplementation.currentBundleValue = current
+        blockedImplementation.latestResponse = latest
+
+        let testPlugin = TestableCapacitorUpdaterPlugin()
+        testPlugin.setPeriodCheckDelayForTesting(0)
+        testPlugin.implementation = blockedImplementation
+        testPlugin.setUpdateUrlForTesting("https://example.com/channel")
+
+        testPlugin.backgroundDownload()
+
+        XCTAssertEqual(testPlugin.notifiedEventRetainValues["updateCheckResult"], true)
+        XCTAssertEqual(testPlugin.notifiedEventRetainValues["noNeedUpdate"], true)
+        let updateCheckIndex = testPlugin.notifiedEventNames.firstIndex(of: "updateCheckResult")
+        let noNeedUpdateIndex = testPlugin.notifiedEventNames.firstIndex(of: "noNeedUpdate")
+        XCTAssertEqual(
+            testPlugin.notifiedEventPayloads["updateCheckResult"]?["kind"] as? String,
+            "blocked"
+        )
+        XCTAssertNotNil(updateCheckIndex)
+        XCTAssertNotNil(noNeedUpdateIndex)
+        XCTAssertLessThan(updateCheckIndex!, noNeedUpdateIndex!)
+    }
+
     func testBreakingNoUrlUpdateCheckNotifiesBreakingListeners() {
         let current = BundleInfo(
             id: "test-id",

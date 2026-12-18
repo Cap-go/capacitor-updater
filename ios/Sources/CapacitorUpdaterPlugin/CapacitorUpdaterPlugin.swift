@@ -483,9 +483,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             logger.info("Using preview appId \(previewAppId)")
         }
         #else
-        self.implementation.versionBelowNativeStatDeferralEnabled = true
         self.cleanupLegacySessionIfNeeded()
-        self.implementation.versionBelowNativeStatDeferralEnabled = false
         #endif
         logger.info("appId \(implementation.appId)")
         implementation.statsUrl = getConfig().getString("statsUrl", CapacitorUpdaterPlugin.statsUrlDefault)!
@@ -1133,9 +1131,6 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         self.wasRecentlyInstalledOrUpdated = self.checkIfRecentlyInstalledOrUpdated()
         #if CAPGO_UPDATER_PREVIEW
         let startupPreviewFloorDeferral = self.previewSessionEnabled
-        if startupPreviewFloorDeferral {
-            self.implementation.versionBelowNativeStatDeferralEnabled = true
-        }
         if nativeBuildVersionChanged {
             self.clearPreviewSessionForNativeBuildChange()
         }
@@ -1156,7 +1151,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         let currentBundle = self.implementation.getCurrentBundle()
         if !currentBundle.isBuiltin() {
             do {
-                try self.implementation.requireVersionNotBelowBuiltin(currentBundle.getVersionName())
+                try self.implementation.requireVersionNotBelowBuiltin(
+                    currentBundle.getVersionName(),
+                    deferVersionBelowNativeStat: startupPreviewFloorDeferral
+                )
             } catch {
                 self.logger.warn("Stored bundle is below the native version. Resetting startup bundle to builtin.")
                 self.implementation.resetRejectedStartupBundle()
@@ -1169,11 +1167,6 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             }
         }
         self.reportAppLaunchStart()
-        #if CAPGO_UPDATER_PREVIEW
-        if startupPreviewFloorDeferral {
-            self.implementation.versionBelowNativeStatDeferralEnabled = false
-        }
-        #endif
         return didResetCurrentBundle
     }
 
@@ -2078,11 +2071,16 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         NSError(domain: "CapacitorUpdater", code: 0, userInfo: [NSLocalizedDescriptionKey: message])
     }
 
-    func fallbackMeetsVersionFloor(_ fallback: BundleInfo) -> Bool {
+    func fallbackMeetsVersionFloor(_ fallback: BundleInfo, deferVersionBelowNativeStat: Bool = false) -> Bool {
         if fallback.isBuiltin() {
             return true
         }
-        return (try? self.implementation.requireVersionNotBelowBuiltin(fallback.getVersionName())) != nil
+        return (
+            try? self.implementation.requireVersionNotBelowBuiltin(
+                fallback.getVersionName(),
+                deferVersionBelowNativeStat: deferVersionBelowNativeStat
+            )
+        ) != nil
     }
 
     func downloadBundle(urlString: String?, version: String, sessionKey: String, checksum rawChecksum: String, manifestEntries: [ManifestEntry]?) throws -> BundleInfo {
@@ -4443,6 +4441,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         let responseMessage = res.message?.isEmpty == false ? res.message : nil
         let message = responseMessage ?? (backendError.isEmpty ? "server did not provide a message" : backendError)
         let latestVersionName = res.version.isEmpty ? current.getVersionName() : res.version
+        let retainBlockedUpdateCheckResult = responseKind == "blocked" && periodCheckDelay == 0
         self.notifyListenersOnMain("updateCheckResult", data: [
             "kind": responseKind,
             "error": backendError,
@@ -4450,7 +4449,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             "statusCode": res.statusCode,
             "version": latestVersionName,
             "bundle": current.toJSON()
-        ])
+        ], retainUntilConsumed: retainBlockedUpdateCheckResult)
 
         if responseKind == "up_to_date" {
             self.logger.info("No new version available")
@@ -4544,7 +4543,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 "noNeedUpdate",
                 data: ["bundle": current.toJSON()],
                 retainUntilConsumed: true,
-                clearRetainedEvents: ["noNeedUpdate"]
+                clearRetainedEvents: ["noNeedUpdate", "updateCheckResult"]
             )
         }
         self.sendReadyToJs(current: current, msg: msg)
@@ -5835,7 +5834,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
         logger.info("Clearing persisted legacy session after upgrade to build without preview support")
         let fallbackKey = "previewFallbackVersion"
-        self.restoreLegacyFallbackBundle(fallbackId: defaults.string(forKey: fallbackKey))
+        self.restoreLegacyFallbackBundle(
+            fallbackId: defaults.string(forKey: fallbackKey),
+            deferVersionBelowNativeStat: true
+        )
 
         let prevNextKey = "CapacitorUpdater.previewPreviousNextBundle"
         let previousNextId = defaults.string(forKey: prevNextKey) ?? ""
@@ -5847,7 +5849,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         } else {
             let previousNext = self.implementation.getBundleInfo(id: previousNextId)
             if previousNext.isErrorStatus()
-                || !self.fallbackMeetsVersionFloor(previousNext)
+                || !self.fallbackMeetsVersionFloor(previousNext, deferVersionBelowNativeStat: true)
                 || !self.implementation.setNextBundle(next: previousNextId) {
                 _ = self.implementation.setNextBundle(next: Optional<String>.none)
             }
@@ -5884,7 +5886,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         defaults.synchronize()
     }
 
-    private func restoreLegacyFallbackBundle(fallbackId: String?) {
+    private func restoreLegacyFallbackBundle(fallbackId: String?, deferVersionBelowNativeStat: Bool = false) {
         let builtin = self.implementation.getBundleInfo(id: BundleInfo.ID_BUILTIN)
         guard let fallbackId, !fallbackId.isEmpty else {
             self.implementation.restoreCurrentBundle(builtin)
@@ -5893,7 +5895,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         let fallback = self.implementation.getBundleInfo(id: fallbackId)
         let canRestore = !fallback.isErrorStatus()
             && self.implementation.canSet(bundle: fallback)
-            && self.fallbackMeetsVersionFloor(fallback)
+            && self.fallbackMeetsVersionFloor(fallback, deferVersionBelowNativeStat: deferVersionBelowNativeStat)
         if canRestore, !fallback.isBuiltin(), self.implementation.bundleExists(id: fallback.getId()) {
             self.implementation.restoreCurrentBundle(fallback)
         } else {

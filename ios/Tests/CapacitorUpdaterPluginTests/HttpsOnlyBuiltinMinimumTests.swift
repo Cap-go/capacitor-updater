@@ -104,9 +104,8 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         let previewDeferred = makeUpdater(statsUrl: "https://example.com/stats")
         previewDeferred.builtinMinimum = true
         previewDeferred.versionBuild = "2.0.0"
-        previewDeferred.versionBelowNativeStatDeferralEnabled = true
         previewDeferred.previewSession = true
-        XCTAssertThrowsError(try previewDeferred.requireVersionNotBelowBuiltin("1.9.9"))
+        XCTAssertThrowsError(try previewDeferred.requireVersionNotBelowBuiltin("1.9.9", deferVersionBelowNativeStat: true))
         XCTAssertEqual(previewDeferred.sentStatsActions, [])
         previewDeferred.previewSession = false
         previewDeferred.flushPendingVersionBelowNativeStat()
@@ -133,23 +132,33 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         let startupRecovery = makeUpdater(statsUrl: "")
         startupRecovery.builtinMinimum = true
         startupRecovery.versionBuild = "2.0.0"
-        startupRecovery.versionBelowNativeStatDeferralEnabled = true
-        XCTAssertThrowsError(try startupRecovery.requireVersionNotBelowBuiltin("1.9.9"))
+        XCTAssertThrowsError(try startupRecovery.requireVersionNotBelowBuiltin("1.9.9", deferVersionBelowNativeStat: true))
         XCTAssertEqual(startupRecovery.sentStatsActions, [])
         startupRecovery.statsUrl = "https://example.com/stats"
-        startupRecovery.versionBelowNativeStatDeferralEnabled = false
         startupRecovery.flushPendingVersionBelowNativeStat()
         XCTAssertEqual(startupRecovery.sentStatsActions, ["version_below_native"])
+    }
+
+    func testPreviewFloorRejectionDoesNotLatchWithoutExplicitDeferral() throws {
+        #if CAPGO_UPDATER_PREVIEW
+        let updater = makeUpdater(statsUrl: "https://example.com/stats")
+        updater.builtinMinimum = true
+        updater.versionBuild = "2.0.0"
+        updater.previewSession = true
+        XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9.9"))
+        XCTAssertEqual(updater.sentStatsActions, [])
+        updater.previewSession = false
+        updater.flushPendingVersionBelowNativeStat()
+        XCTAssertEqual(updater.sentStatsActions, [])
+        #endif
     }
 
     func testBuiltinMinimumDiscardsDeferredRejectionsWhenStatsUrlExplicitlyEmpty() throws {
         let updater = makeUpdater(statsUrl: "")
         updater.builtinMinimum = true
         updater.versionBuild = "2.0.0"
-        updater.versionBelowNativeStatDeferralEnabled = true
-        XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9.9"))
+        XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9.9", deferVersionBelowNativeStat: true))
         XCTAssertEqual(updater.sentStatsActions, [])
-        updater.versionBelowNativeStatDeferralEnabled = false
         updater.flushPendingVersionBelowNativeStat()
         XCTAssertEqual(updater.sentStatsActions, [])
         updater.statsUrl = "https://example.com/stats"
@@ -162,9 +171,8 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         let updater = makeUpdater(statsUrl: "")
         updater.builtinMinimum = true
         updater.versionBuild = "2.0.0"
-        updater.versionBelowNativeStatDeferralEnabled = true
-        XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9.9"))
-        XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9.8"))
+        XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9.9", deferVersionBelowNativeStat: true))
+        XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9.8", deferVersionBelowNativeStat: true))
         XCTAssertEqual(updater.sentStatsActions, [])
         updater.statsUrl = "https://example.com/stats"
         updater.flushPendingVersionBelowNativeStat()

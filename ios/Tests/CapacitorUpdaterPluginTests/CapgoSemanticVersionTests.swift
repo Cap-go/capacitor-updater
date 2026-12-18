@@ -61,4 +61,13 @@ final class CapgoSemanticVersionTests: XCTestCase {
     func testDefaultVersionDescription() {
         XCTAssertEqual(CapgoSemanticVersion(major: 0, minor: 0, patch: 0).description, "0.0.0")
     }
+
+    /// Floor parser grammar shared with Android `parseCoreVersionComponents` (not the public SemVer parser).
+    func testFloorNumericCoreMatchesAndroidGrammar() {
+        let native = "2.0.0"
+        XCTAssertEqual(CapgoSemanticVersion.compareNumericCore(" 1.9.9", native), .orderedAscending)
+        XCTAssertEqual(CapgoSemanticVersion.compareNumericCore("1.2-beta.4", native), .orderedAscending)
+        XCTAssertEqual(CapgoSemanticVersion.compareNumericCore("2.0.0-beta.1", native), .orderedSame)
+        XCTAssertEqual(CapgoSemanticVersion.compareNumericCore("2.0.0+build.9", native), .orderedSame)
+    }
 }

@@ -69,8 +69,6 @@ import UIKit
     private let versionFloorRejectionLock = NSLock()
     private var lastVersionFloorRejection: String?
     private var pendingVersionBelowNativeStats: [String] = []
-    /// Latch below-floor stats only during pre-stats startup recovery (for example stripped legacy preview cleanup).
-    var versionBelowNativeStatDeferralEnabled = false
     /// Error raised when `httpsOnly` is set and a URL is not https.
     public static func httpsOnlyError(_ url: URL) -> NSError {
         return NSError(
@@ -839,7 +837,7 @@ import UIKit
     /// `builtinMinimum`: refuse any bundle version lower than the native app version (`versionBuild`).
     /// Versions that do not parse as semver skip the check so odd native version strings never block updates.
     /// Consecutive identical rejections report one stat per updater instance; every attempt still validates and throws.
-    func requireVersionNotBelowBuiltin(_ version: String) throws {
+    func requireVersionNotBelowBuiltin(_ version: String, deferVersionBelowNativeStat: Bool = false) throws {
         guard self.builtinMinimum else {
             _ = self.recordVersionFloorRejection(nil)
             return
@@ -863,7 +861,7 @@ import UIKit
                         _ = self.recordVersionFloorRejection(nil)
                     }
                 }
-            } else if self.shouldLatchPendingVersionBelowNativeStat() {
+            } else if deferVersionBelowNativeStat {
                 self.appendPendingVersionBelowNativeStat(version)
             }
             throw NSError(
@@ -873,10 +871,6 @@ import UIKit
             )
         }
         _ = self.recordVersionFloorRejection(nil)
-    }
-
-    private func shouldLatchPendingVersionBelowNativeStat() -> Bool {
-        versionBelowNativeStatDeferralEnabled
     }
 
     private func appendPendingVersionBelowNativeStat(_ version: String) {
@@ -909,7 +903,7 @@ import UIKit
 
     /// Sends a latched `version_below_native` stat once stats can be queued (for example after plugin load).
     func flushPendingVersionBelowNativeStat() {
-        if !self.versionBelowNativeStatDeferralEnabled && self.statsUrl.isEmpty {
+        if self.statsUrl.isEmpty {
             _ = takePendingVersionBelowNativeStats()
             return
         }

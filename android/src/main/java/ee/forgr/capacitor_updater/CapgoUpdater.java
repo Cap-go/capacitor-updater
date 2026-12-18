@@ -1350,13 +1350,27 @@ public class CapgoUpdater {
         return 0;
     }
 
+    /** Numeric-core floor parser: strip build metadata, whitespace, then prerelease suffix before reading M.m.p. */
+    static String stripFloorNumericCore(final String version) {
+        final String withoutBuild = stripBuildMetadata(version);
+        if (withoutBuild == null) {
+            return null;
+        }
+        final String compact = withoutBuild.replaceAll("\\s", "");
+        if (compact.isEmpty()) {
+            return null;
+        }
+        final int dash = compact.indexOf('-');
+        return dash >= 0 ? compact.substring(0, dash) : compact;
+    }
+
     /** Parses major, minor, patch as arbitrary-precision integers; returns null when the core is not numeric. */
     static BigInteger[] parseCoreVersionComponents(final String version) {
-        final String core = stripBuildMetadata(version);
+        final String core = stripFloorNumericCore(version);
         if (core == null || core.isEmpty() || !Character.isDigit(core.charAt(0))) {
             return null;
         }
-        final String[] tokens = core.replaceAll("\\s", "").split("\\.");
+        final String[] tokens = core.split("\\.");
         final BigInteger[] components = new BigInteger[3];
         for (int i = 0; i < 3; i++) {
             if (i < tokens.length) {

@@ -372,9 +372,8 @@ extension CapacitorUpdaterPlugin {
         self.shakeChannelSelectorEnabled = self.getBooleanConfig("allowShakeChannelSelector", defaultValue: false)
         self.shakeMenuGesture = Self.normalizedShakeMenuGesture(self.getStringConfig("shakeMenuGesture", defaultValue: Self.shakeMenuGestureShake))
         self.syncShakeMenuGestureRecognizer()
-        UserDefaults.standard.set(false, forKey: self.previewSessionDefaultsKey)
-        UserDefaults.standard.set(false, forKey: self.previewSessionAlertPendingDefaultsKey)
-        UserDefaults.standard.synchronize()
+        _ = self.implementation.setPreviewFallbackBundle(fallback: nil)
+        self.clearPreviewSessionPreferences()
     }
 
     func shouldBlockAutoUpdateForPreviewSession() -> Bool {
@@ -807,12 +806,13 @@ extension CapacitorUpdaterPlugin {
 
     private func leavePreviewSessionForIncomingPreviewLink() -> Bool {
         self.showPreviewTransitionLoader(reason: "incoming-preview-deeplink")
-        self.implementation.versionBelowNativeStatDeferralEnabled = true
         defer {
-            self.implementation.versionBelowNativeStatDeferralEnabled = false
             self.implementation.flushPendingVersionBelowNativeStat()
         }
-        guard let previewFallbackBundle = self.resolvePreviewFallbackBundle(reason: "incoming preview deeplink") else {
+        guard let previewFallbackBundle = self.resolvePreviewFallbackBundle(
+            reason: "incoming preview deeplink",
+            deferVersionBelowNativeStat: true
+        ) else {
             self.clearIncomingPreviewTransition()
             self.hidePreviewTransitionLoader(reason: "incoming-preview-deeplink-failed")
             return false
@@ -860,12 +860,13 @@ extension CapacitorUpdaterPlugin {
 
     func resetToPreviewFallbackBundle() -> Bool {
         guard self.canPerformResetTransition() else { return false }
-        self.implementation.versionBelowNativeStatDeferralEnabled = true
         defer {
-            self.implementation.versionBelowNativeStatDeferralEnabled = false
             self.implementation.flushPendingVersionBelowNativeStat()
         }
-        guard let fallback = self.resolvePreviewFallbackBundle(reason: "leave preview") else {
+        guard let fallback = self.resolvePreviewFallbackBundle(
+            reason: "leave preview",
+            deferVersionBelowNativeStat: true
+        ) else {
             return false
         }
 
@@ -882,11 +883,16 @@ extension CapacitorUpdaterPlugin {
         return false
     }
 
-    private func resolvePreviewFallbackBundle(reason: String, enforceVersionFloor: Bool = true) -> BundleInfo? {
+    private func resolvePreviewFallbackBundle(
+        reason: String,
+        enforceVersionFloor: Bool = true,
+        deferVersionBelowNativeStat: Bool = false
+    ) -> BundleInfo? {
         let fallback = self.implementation.getPreviewFallbackBundle()
         let usable = fallback.map { !$0.isErrorStatus() && self.implementation.canSet(bundle: $0) } ?? false
         // A native upgrade during preview can leave the fallback below the version floor; never reactivate it.
-        if let fallback, usable, !enforceVersionFloor || self.fallbackMeetsVersionFloor(fallback) {
+        if let fallback, usable,
+           !enforceVersionFloor || self.fallbackMeetsVersionFloor(fallback, deferVersionBelowNativeStat: deferVersionBelowNativeStat) {
             return fallback
         }
 
@@ -916,11 +922,7 @@ extension CapacitorUpdaterPlugin {
             ?? self.getBooleanConfig("shakeMenu", defaultValue: false)
         let previousShakeChannelSelectorEnabled = UserDefaults.standard.object(forKey: self.previewPreviousShakeChannelSelectorDefaultsKey) as? Bool
             ?? self.getBooleanConfig("allowShakeChannelSelector", defaultValue: false)
-        self.implementation.versionBelowNativeStatDeferralEnabled = true
-        defer {
-            self.implementation.versionBelowNativeStatDeferralEnabled = false
-        }
-        self.restorePreviewPreviousNextBundle()
+        self.restorePreviewPreviousNextBundle(deferVersionBelowNativeStat: true)
         self.restorePreviewPreviousAppId()
         if !self.restorePreviewPreviousDefaultChannel() {
             logger.warn("Default channel preview restore will retry on next launch")
@@ -945,17 +947,16 @@ extension CapacitorUpdaterPlugin {
 
     func clearPreviewSessionBecauseDisabled() {
         logger.info("Preview session disabled by config; restoring preview fallback")
-        implementation.versionBelowNativeStatDeferralEnabled = true
-        defer {
-            implementation.versionBelowNativeStatDeferralEnabled = false
-        }
-        if let bundleToRestore = self.resolvePreviewFallbackBundle(reason: "preview disabled") {
+        if let bundleToRestore = self.resolvePreviewFallbackBundle(
+            reason: "preview disabled",
+            deferVersionBelowNativeStat: true
+        ) {
             _ = self.implementation.stagePreviewFallbackReload(bundle: bundleToRestore)
         } else {
             logger.warn("Could not restore preview fallback while disabling preview")
         }
 
-        self.restorePreviewPreviousNextBundle()
+        self.restorePreviewPreviousNextBundle(deferVersionBelowNativeStat: true)
         self.restorePreviewPreviousAppId()
         if !self.restorePreviewPreviousDefaultChannel() {
             logger.warn("Default channel preview restore will retry on next launch")
@@ -1299,7 +1300,7 @@ extension CapacitorUpdaterPlugin {
         self.restorePreviewPreviousNextBundle()
     }
 
-    private func restorePreviewPreviousNextBundle() {
+    private func restorePreviewPreviousNextBundle(deferVersionBelowNativeStat: Bool = false) {
         guard let previousNextBundleId = UserDefaults.standard.string(forKey: self.previewPreviousNextBundleDefaultsKey),
               !previousNextBundleId.isEmpty else {
             _ = self.implementation.setNextBundle(next: Optional<String>.none)
@@ -1312,7 +1313,10 @@ extension CapacitorUpdaterPlugin {
         }
         if !previousNext.isBuiltin() {
             do {
-                try self.implementation.requireVersionNotBelowBuiltin(previousNext.getVersionName())
+                try self.implementation.requireVersionNotBelowBuiltin(
+                    previousNext.getVersionName(),
+                    deferVersionBelowNativeStat: deferVersionBelowNativeStat
+                )
             } catch {
                 logger.warn("Pre-preview next bundle is below the native floor: \(previousNextBundleId)")
                 _ = self.implementation.setNextBundle(next: Optional<String>.none)
