@@ -175,23 +175,27 @@ public class CapgoUpdater {
         }
 
         // The manual waiter claims TIMED_OUT on this same gate. Neither side waits for callbacks.
+        boolean hasManualWaiter() {
+            return terminalDecision != null && terminalDecision.get() != DownloadTerminalDecision.MISSING_WORK;
+        }
+
         boolean claimFailureReport() {
             return (
-                terminalDecision == null ||
+                !hasManualWaiter() ||
                 terminalDecision.compareAndSet(DownloadTerminalDecision.IN_PROGRESS, DownloadTerminalDecision.REPORTING_FAILURE)
             );
         }
 
         boolean tryBeginPublishing() {
             return (
-                terminalDecision == null ||
+                !hasManualWaiter() ||
                 terminalDecision.compareAndSet(DownloadTerminalDecision.IN_PROGRESS, DownloadTerminalDecision.PUBLISHING)
             );
         }
 
         boolean tryMarkFinalized() {
             if (
-                terminalDecision != null &&
+                hasManualWaiter() &&
                 !terminalDecision.compareAndSet(DownloadTerminalDecision.PUBLISHING, DownloadTerminalDecision.FINALIZED)
             ) {
                 return false;
@@ -2883,32 +2887,11 @@ public class CapgoUpdater {
             // Shutdown of a live-only request waits for terminal delivery.
             // If WorkManager prunes the row first, use the same destination
             // and successor guards as an explicit cancellation.
-            java.util.function.BiConsumer<java.util.UUID, Boolean> retireMissingOrCancelled = (requestId, missing) ->
+            java.util.function.BiConsumer<java.util.UUID, Boolean> retireMissingOrCancelled = (requestId, discard) ->
                 io.execute(() -> {
                     try {
                         try {
                             DataManager data = DataManager.getInstance();
-                            // A stale queue emission can settle a caller, but it cannot
-                            // revoke a worker's payload. Only retire a missing or finished UUID.
-                            boolean discard = false;
-                            if (missing) {
-                                try {
-                                    WorkInfo exact = manager.getWorkInfoById(requestId).get(1, TimeUnit.SECONDS);
-                                    if (exact != null && !exact.getState().isFinished()) {
-                                        data.retainUntilIdle(id, requestId);
-                                        return;
-                                    }
-                                    discard = exact == null && observed.provisional;
-                                } catch (InterruptedException interrupted) {
-                                    Thread.currentThread().interrupt();
-                                    data.retainUntilIdle(id, requestId);
-                                    return;
-                                } catch (ExecutionException | TimeoutException | RuntimeException unavailable) {
-                                    data.retainUntilIdle(id, requestId);
-                                    logger.warn("Keeping manifest because work ownership could not be verified");
-                                    return;
-                                }
-                            }
                             if (discard) data.discardKeepCandidate(id, requestId);
                             else data.retireObservedManifest(id, observedVersion, requestId);
                         } finally {
@@ -2920,28 +2903,35 @@ public class CapgoUpdater {
                         cancelled.run();
                     }
                 });
-            // WorkManager may prune a terminal row before LiveData reports it.
-            // Without the terminal output we cannot publish success. Release the
-            // waiter. Outside live-only shutdown, leave DOWNLOADING for orphan recovery without
-            // rewriting a bundle row that may already belong to a successor.
+            // A stale name query can end a manual wait, but only the exact UUID
+            // may finish publication or prove that its payload can be retired.
+            final AtomicBoolean exact = new AtomicBoolean();
             Runnable releaseMissing = () -> {
-                if (observerRemoved.get() || !terminalHandled.compareAndSet(false, true)) return;
-                removeObserver.run();
-                observedDownloadVersions.remove(registration);
-                try {
-                    if (observerWaiter != null && liveCancellationDest.get() == null) {
-                        // Claim the manual outcome before waking the caller. Neither its
-                        // timeout nor its error handler should update a successor's row.
-                        if (finalization.terminalDecision != null) {
-                            finalization.terminalDecision.compareAndSet(
-                                DownloadTerminalDecision.IN_PROGRESS,
-                                DownloadTerminalDecision.MISSING_WORK
-                            );
-                        }
-                        cancelled.run();
+                if (observerRemoved.get() || terminalHandled.get() || exact.get()) return;
+                if (observerWaiter != null) {
+                    if (finalization.terminalDecision != null) {
+                        finalization.terminalDecision.compareAndSet(
+                            DownloadTerminalDecision.IN_PROGRESS,
+                            DownloadTerminalDecision.MISSING_WORK
+                        );
                     }
-                } finally {
-                    retireMissingOrCancelled.accept(observed.pinnedId(), true);
+                    cancelled.run();
+                }
+                var queue = source.get();
+                try {
+                    LiveData<List<WorkInfo>> pinned = androidx.lifecycle.Transformations.map(
+                        manager.getWorkInfoByIdLiveData(observed.pinnedId()),
+                        (row) -> row == null ? java.util.Collections.emptyList() : java.util.Collections.singletonList(row)
+                    );
+                    exact.set(true);
+                    source.set(pinned);
+                    pinned.observeForever(observerRef[0]);
+                    queue.removeObserver(observerRef[0]);
+                } catch (RuntimeException unavailable) {
+                    if (source.get() != queue) source.get().removeObserver(observerRef[0]);
+                    source.set(queue);
+                    exact.set(false);
+                    logger.warn("Keeping queue observer because exact work observation is unavailable");
                 }
             };
             // Allow a transient empty emission to be superseded. Repeated empty
@@ -2955,6 +2945,13 @@ public class CapgoUpdater {
                 if (workInfos == null) return;
 
                 WorkInfo workInfo = observed.select(workInfos);
+                if (workInfo == null && exact.get()) {
+                    if (!workInfos.isEmpty() || !terminalHandled.compareAndSet(false, true)) return;
+                    removeObserver.run();
+                    observedDownloadVersions.remove(registration);
+                    retireMissingOrCancelled.accept(observed.pinnedId(), observed.provisional);
+                    return;
+                }
                 if (workInfo == null && workInfos.isEmpty()) {
                     if ((observed.provisional || observed.confirmedActive) && emptyPending.compareAndSet(false, true)) {
                         if (!handler.postDelayed(releaseEmpty, 1000)) releaseEmpty.run();

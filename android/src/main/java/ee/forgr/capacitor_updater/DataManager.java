@@ -33,14 +33,7 @@ public class DataManager {
     // WorkRequest can use the live observer, even when a retry has identical bytes.
     private record QueuedManifest(String digest, byte[] bytes, File createdFile) {}
 
-    private record QueuedRequest(
-        String version,
-        QueuedManifest payload,
-        boolean submitted,
-        boolean completed,
-        boolean liveOnly,
-        boolean unobserved
-    ) {}
+    private record QueuedRequest(String version, QueuedManifest payload, boolean submitted, boolean completed, boolean liveOnly) {}
 
     private final Map<String, Map<UUID, QueuedRequest>> queued = new HashMap<>();
 
@@ -93,14 +86,6 @@ public class DataManager {
         }
     }
 
-    // A missing queue row ended observation without proving the worker stopped.
-    synchronized void retainUntilIdle(String id, UUID requestId) {
-        var requests = queued.get(id);
-        if (requests != null) requests.computeIfPresent(requestId, (uuid, request) ->
-            new QueuedRequest(request.version(), request.payload(), request.submitted(), request.completed(), request.liveOnly(), true)
-        );
-    }
-
     // WorkManager may finish in a new process without the original completion observer.
     void cleanupFinishedManifests(Context context) {
         if (context == null) return;
@@ -108,14 +93,8 @@ public class DataManager {
         File[] files = directory == null ? null : directory.listFiles();
         // A legacy worker can finish without a completion observer. Capture
         // before querying so a later handoff cannot be removed by a stale result.
-        Map<String, java.util.List<UUID>> unobserved = new HashMap<>();
         Map<String, java.util.List<Stage>> capturedReaders = new HashMap<>();
         synchronized (this) {
-            queued.forEach((id, requests) ->
-                requests.forEach((uuid, request) -> {
-                    if (request.unobserved()) unobserved.computeIfAbsent(id, (key) -> new java.util.ArrayList<>()).add(uuid);
-                })
-            );
             legacyReaders.forEach((id, readers) -> {
                 for (Stage reader : readers.values()) {
                     if (!hasManifestRequest(id, reader.replacement())) {
@@ -124,13 +103,10 @@ public class DataManager {
                 }
             });
         }
-        if (unobserved.isEmpty() && capturedReaders.isEmpty() && (files == null || files.length == 0)) return;
+        if (capturedReaders.isEmpty() && (files == null || files.length == 0)) return;
         var active = DownloadWorkerManager.getAllUnfinishedDownloadTags(context);
         if (active == null) return;
         synchronized (this) {
-            unobserved.forEach((id, ids) -> {
-                if (!active.contains(id)) ids.forEach((uuid) -> retireObservedManifest(id, null, uuid));
-            });
             capturedReaders.forEach((id, readers) -> {
                 if (!active.contains(id)) readers.forEach((reader) -> removeLegacyReader(id, reader));
             });
@@ -234,7 +210,7 @@ public class DataManager {
                         break;
                     }
                 }
-                requests.put(requestId, new QueuedRequest(version, payload, false, false, liveOnly, false));
+                requests.put(requestId, new QueuedRequest(version, payload, false, false, liveOnly));
                 if (staged != null && staged == getManifest(id)) manifestsById.put(id, new Stage(staged, requestId));
             }
             return digest;
@@ -317,10 +293,7 @@ public class DataManager {
         var requests = queued.get(id);
         var request = requests == null ? null : requests.get(requestId);
         if (request == null) return false;
-        requests.put(
-            requestId,
-            new QueuedRequest(request.version(), request.payload(), request.submitted(), true, request.liveOnly(), request.unobserved())
-        );
+        requests.put(requestId, new QueuedRequest(request.version(), request.payload(), request.submitted(), true, request.liveOnly()));
         return true;
     }
 
@@ -382,14 +355,7 @@ public class DataManager {
                 QueuedManifest durable = new QueuedManifest(shared.digest(), shared.bytes(), null);
                 requests.replaceAll((key, other) ->
                     other.payload() == shared
-                        ? new QueuedRequest(
-                              other.version(),
-                              durable,
-                              other.submitted(),
-                              other.completed(),
-                              other.liveOnly(),
-                              other.unobserved()
-                          )
+                        ? new QueuedRequest(other.version(), durable, other.submitted(), other.completed(), other.liveOnly())
                         : other
                 );
             }
@@ -423,7 +389,7 @@ public class DataManager {
         Map<UUID, QueuedRequest> requests = queued.get(id);
         if (requests != null) {
             requests.computeIfPresent(requestId, (key, request) ->
-                new QueuedRequest(request.version(), request.payload(), true, request.completed(), request.liveOnly(), request.unobserved())
+                new QueuedRequest(request.version(), request.payload(), true, request.completed(), request.liveOnly())
             );
         }
     }
