@@ -136,6 +136,7 @@ public class CapgoUpdater {
         PUBLISHING,
         FINALIZED,
         REPORTING_FAILURE,
+        MISSING_WORK,
         TIMED_OUT
     }
 
@@ -2906,7 +2907,21 @@ public class CapgoUpdater {
                 if (observerRemoved.get() || !terminalHandled.compareAndSet(false, true)) return;
                 removeObserver.run();
                 observedDownloadVersions.remove(registration);
-                retireMissingOrCancelled.accept(observed.pinnedId(), observed.provisional);
+                try {
+                    if (observerWaiter != null && liveCancellationDest.get() == null) {
+                        // Claim the manual outcome before waking the caller. Neither its
+                        // timeout nor its error handler should update a successor's row.
+                        if (finalization.terminalDecision != null) {
+                            finalization.terminalDecision.compareAndSet(
+                                DownloadTerminalDecision.IN_PROGRESS,
+                                DownloadTerminalDecision.MISSING_WORK
+                            );
+                        }
+                        cancelled.run();
+                    }
+                } finally {
+                    retireMissingOrCancelled.accept(observed.pinnedId(), observed.provisional);
+                }
             };
             // Allow a transient empty emission to be superseded. Repeated empty
             // lists must not restart the deadline and strand the registration.

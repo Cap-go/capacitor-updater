@@ -2933,7 +2933,17 @@ public class AndroidCoreHardeningTest {
         var manager = mock(WorkManager.class);
         var continuation = mock(androidx.work.WorkContinuation.class);
         when(manager.beginUniqueWork(anyString(), any(), any(androidx.work.OneTimeWorkRequest.class))).thenReturn(continuation);
-        var operation = stubKeptOwner(manager, continuation);
+        stubKeptOwner(manager, continuation);
+        var operation = mock(androidx.work.Operation.class);
+        ListenableFuture<androidx.work.Operation.State.SUCCESS> rejected = mock(ListenableFuture.class);
+        when(operation.getResult()).thenReturn(rejected);
+        when(rejected.get()).thenThrow(new java.util.concurrent.ExecutionException(new IOException("rejected")));
+        org.mockito.Mockito.doAnswer((inv) -> {
+            inv.<Runnable>getArgument(0).run();
+            return null;
+        })
+            .when(rejected)
+            .addListener(any(), any());
         when(manager.cancelUniqueWork(anyString())).thenReturn(operation);
         when(manager.cancelAllWorkByTag(anyString())).thenReturn(operation);
         ListenableFuture<List<WorkInfo>> query = mock(ListenableFuture.class);
@@ -2954,9 +2964,11 @@ public class AndroidCoreHardeningTest {
             String id = "rejectedcancel" + all;
             enqueueObservedZip(context, id, selected::complete, selected::completeExceptionally);
             assertTrue(reading.await(3, TimeUnit.SECONDS));
-            when(operation.getResult().get()).thenThrow(new java.util.concurrent.ExecutionException(new IOException("rejected")));
             if (all) DownloadWorkerManager.cancelAllDownloads(context);
             else DownloadWorkerManager.cancelBundleDownload(context, id, "1.2.3");
+            if (all) verify(manager).cancelAllWorkByTag("capacitor_updater_download");
+            else verify(manager).cancelUniqueWork(DownloadWorkerManager.uniqueDownloadName(id, "1.2.3"));
+            verify(rejected).get();
             release.countDown();
             assertSame(row, selected.get(3, TimeUnit.SECONDS).select(List.of(row)));
         } finally {
@@ -3119,6 +3131,13 @@ public class AndroidCoreHardeningTest {
             work.when(() -> WorkManager.getInstance(app)).thenReturn(manager);
             if (liveOnly) work.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
             assertTrue(updater.saveBundleInfo(id, new BundleInfo(id, "1.2.3", BundleStatus.DOWNLOADING, new Date(), "")));
+            Field ioField = CapgoUpdater.class.getDeclaredField("io");
+            ioField.setAccessible(true);
+            var io = (java.util.concurrent.ExecutorService) ioField.get(updater);
+            var decision = new AtomicReference<>(CapgoUpdater.DownloadTerminalDecision.IN_PROGRESS);
+            Field decisions = CapgoUpdater.class.getDeclaredField("downloadTerminalDecisions");
+            decisions.setAccessible(true);
+            ((Map<String, AtomicReference<CapgoUpdater.DownloadTerminalDecision>>) decisions.get(updater)).put(id, decision);
             startManualManifest(updater, id, "1.2.3", waiter);
             UUID original = requests.getValue().getId();
             assertEquals(!liveOnly, DataManager.hasSnapshot(context, id));
@@ -3178,11 +3197,25 @@ public class AndroidCoreHardeningTest {
                     verify(manager).cancelWorkById(original);
                     assertNotNull(updater.prefs.getString(id + CapgoUpdater.MANIFEST_DEST_SUFFIX, null));
                 }
-                live.setValue(List.of());
-                main.idleFor(600, TimeUnit.MILLISECONDS);
-                assertFalse(waiter.isDone());
-                live.setValue(List.of());
-                main.idleFor(500, TimeUnit.MILLISECONDS);
+                var unblock = new CountDownLatch(1);
+                var blocked = io.submit(() -> unblock.await(5, TimeUnit.SECONDS));
+                try {
+                    live.setValue(List.of());
+                    main.idleFor(600, TimeUnit.MILLISECONDS);
+                    assertTrue(updater.isVersionDownloadObservedInThisProcess("1.2.3"));
+                    assertFalse(waiter.isDone());
+                    live.setValue(List.of());
+                    main.idleFor(500, TimeUnit.MILLISECONDS);
+                    if (!liveOnly) {
+                        assertTrue(waiter.isCancelled());
+                        assertEquals(CapgoUpdater.DownloadTerminalDecision.MISSING_WORK, decision.get());
+                        assertTrue(updater.hasPendingDownloadFinalizationForBundleId(id));
+                        assertTrue(DataManager.getInstance().hasManifestRequest(id, original));
+                    }
+                } finally {
+                    unblock.countDown();
+                }
+                assertTrue(blocked.get(3, TimeUnit.SECONDS));
             }
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
             while (!waiter.isDone() && System.nanoTime() < deadline) {
@@ -3190,6 +3223,7 @@ public class AndroidCoreHardeningTest {
                 Thread.sleep(5);
             }
             assertTrue(waiter.isCancelled());
+            io.submit(() -> {}).get(3, TimeUnit.SECONDS);
             if (provisional) verify(queue, times(empty ? 2 : 3)).get(any(Long.class), any(TimeUnit.class));
             assertEquals(successor, updater.hasPendingDownloadFinalizationForBundleId(id));
             assertEquals(successor, next.isVersionDownloadObservedInThisProcess("1.2.3"));
@@ -3400,6 +3434,9 @@ public class AndroidCoreHardeningTest {
             when(retained.getState()).thenReturn(WorkInfo.State.SUCCEEDED);
             CountDownLatch reading = new CountDownLatch(1);
             CountDownLatch resume = new CountDownLatch(1);
+            var ownerReads = new AtomicInteger();
+            var readsAtSelection = new AtomicInteger();
+            ListenableFuture<List<WorkInfo>> preflight = mock(ListenableFuture.class);
             if (outcome == KeepOutcome.STALLED) {
                 when(finished.getState()).thenReturn(WorkInfo.State.SUCCEEDED);
                 when(query.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of(finished), List.of());
@@ -3413,10 +3450,12 @@ public class AndroidCoreHardeningTest {
                     })
                     .thenReturn(List.of(retained));
             } else if (outcome == KeepOutcome.UNAVAILABLE || outcome == KeepOutcome.STALLED_UNAVAILABLE) {
-                when(query.get(any(Long.class), any(TimeUnit.class)))
-                    .thenThrow(new TimeoutException())
-                    .thenThrow(new TimeoutException())
-                    .thenReturn(List.of());
+                when(preflight.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of());
+                when(manager.getWorkInfosForUniqueWork(anyString())).thenReturn(query, query, preflight);
+                when(query.get(any(Long.class), any(TimeUnit.class))).thenAnswer((inv) -> {
+                    ownerReads.incrementAndGet();
+                    throw new TimeoutException();
+                });
             } else if (outcome == KeepOutcome.DROPPED) {
                 when(query.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of(retained));
             }
@@ -3427,6 +3466,7 @@ public class AndroidCoreHardeningTest {
                 context,
                 id,
                 (selected) -> {
+                    readsAtSelection.set(ownerReads.get());
                     observed.set(selected);
                     originalSelected.countDown();
                 },
@@ -3507,11 +3547,14 @@ public class AndroidCoreHardeningTest {
             WorkInfo successor = mock(WorkInfo.class);
             when(successor.getId()).thenReturn(admitted.getId());
             when(successor.getState()).thenReturn(WorkInfo.State.ENQUEUED);
+            if (outcome == KeepOutcome.UNAVAILABLE || outcome == KeepOutcome.STALLED_UNAVAILABLE) {
+                verify(query, times(2)).get(any(Long.class), any(TimeUnit.class));
+                verify(preflight).get(any(Long.class), any(TimeUnit.class));
+                if (outcome == KeepOutcome.STALLED_UNAVAILABLE) assertEquals(2, readsAtSelection.get());
+            }
             if (outcome == KeepOutcome.UNAVAILABLE) {
                 assertNull(observed.get());
                 assertTrue(failed.get() instanceof TimeoutException);
-                // Two retained-owner reads and the successor's own preflight.
-                verify(query, times(3)).get(any(Long.class), any(TimeUnit.class));
             } else if (outcome == KeepOutcome.STALLED_MISSING || outcome == KeepOutcome.STALLED_UNAVAILABLE) {
                 assertNull(failed.get());
                 assertEquals(original, observed.get().pinnedId());
@@ -4181,6 +4224,7 @@ public class AndroidCoreHardeningTest {
             work.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
             DownloadWorkerManager.cancelBundleDownload(context, id, "1.0");
             verify(manager).cancelUniqueWork(name);
+            verify(manager, times(0)).getWorkInfosForUniqueWork("bundle_release_x_1.0");
         } finally {
             release.countDown();
             drainCancellationExecutor();
@@ -6252,6 +6296,14 @@ public class AndroidCoreHardeningTest {
             var sent = org.mockito.ArgumentCaptor.forClass(okhttp3.Request.class);
             verify(client).newCall(sent.capture());
             assertEquals(original, sent.getValue().url().toString());
+            when(prefs.getString(CapacitorUpdaterPlugin.STATS_URL_PREF_KEY, original)).thenReturn(original);
+            send.invoke(worker, "download_manifest_complete", "1.0");
+            verify(client, times(2)).newCall(sent.capture());
+            verify(call, times(2)).enqueue(any());
+            assertEquals(original, sent.getValue().url().toString());
+            var body = new okio.Buffer();
+            sent.getValue().body().writeTo(body);
+            assertEquals("download_manifest_complete", new org.json.JSONObject(body.readUtf8()).getString("action"));
         } finally {
             DownloadService.sharedClient = previous;
         }
