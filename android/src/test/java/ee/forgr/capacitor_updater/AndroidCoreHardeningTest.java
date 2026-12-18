@@ -3003,13 +3003,19 @@ public class AndroidCoreHardeningTest {
             drainCancellationExecutor();
             verify(continuation, times(2)).enqueue();
             var admitted = request.getValue();
-            if (outcome == KeepOutcome.THREW) assertEquals(original, observed.get().pinnedId());
-            else if (crossing || outcome == KeepOutcome.SUCCEEDED || outcome == KeepOutcome.FAILED) {
-                WorkInfo successor = mock(WorkInfo.class);
-                when(successor.getId()).thenReturn(admitted.getId());
-                when(successor.getState()).thenReturn(WorkInfo.State.ENQUEUED);
+            WorkInfo successor = mock(WorkInfo.class);
+            when(successor.getId()).thenReturn(admitted.getId());
+            when(successor.getState()).thenReturn(WorkInfo.State.ENQUEUED);
+            if (stalled || outcome == KeepOutcome.DROPPED) assertNull(observed.get().pinnedId());
+            else assertEquals(original, observed.get().pinnedId());
+            if (outcome == KeepOutcome.DROPPED) {
+                assertSame(successor, observed.get().select(List.of(successor)));
+                assertEquals(admitted.getId(), observed.get().pinnedId());
+            } else {
+                if (stalled) when(finished.getState()).thenReturn(WorkInfo.State.SUCCEEDED);
                 assertSame(finished, observed.get().select(List.of(successor, finished)));
-            } else assertNull(observed.get().pinnedId());
+                assertEquals(original, observed.get().pinnedId());
+            }
             String digest = admitted.getWorkSpec().input.getString(DataManager.MANIFEST_DIGEST);
             assertEquals(manifest.toString(), data.queuedManifest(id, digest, admitted.getId()).toString());
         } finally {

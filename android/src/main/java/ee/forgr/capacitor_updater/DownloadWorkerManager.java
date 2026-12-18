@@ -256,6 +256,7 @@ public class DownloadWorkerManager {
     static final class ObservedWork {
 
         final String name;
+        private final UUID candidate;
         private volatile UUID owner;
 
         UUID pinnedId() {
@@ -268,11 +269,17 @@ public class DownloadWorkerManager {
         }
 
         ObservedWork(String name, UUID owner) {
+            this(name, owner, null);
+        }
+
+        private ObservedWork(String name, UUID owner, UUID candidate) {
             this.name = name;
+            this.candidate = candidate;
             this.owner = owner;
         }
 
         ObservedWork(WorkManager manager, String id, String version) {
+            candidate = null;
             String current = name(id, version);
             if (id.contains("_") || version.contains("_")) {
                 try {
@@ -292,6 +299,16 @@ public class DownloadWorkerManager {
         }
 
         WorkInfo select(List<WorkInfo> work) {
+            if (owner == null && candidate != null) {
+                // KEEP may have dropped our request. Only a matching row proves admission
+                // in this queue, even if a newer request is already active.
+                for (WorkInfo item : work) {
+                    if (candidate.equals(item.getId())) {
+                        owner = candidate;
+                        return item;
+                    }
+                }
+            }
             if (owner == null) {
                 for (WorkInfo item : work) {
                     if (!item.getState().isFinished()) {
@@ -605,7 +622,7 @@ public class DownloadWorkerManager {
         reservation.selection.whenComplete((selected, failure) -> {
             if (failure != null) cancelExecutor.execute(() -> enqueueFailed.accept(failure));
             else if (selected == null) cancelExecutor.execute(cancelBeforeSubmission);
-            else observe.accept(new ObservedWork(selected.name, selected.pinnedId()));
+            else observe.accept(new ObservedWork(selected.name, selected.pinnedId(), selected.candidate));
         });
         Runnable submit = () ->
             submitReserved(context, manager, reservation, uniqueWorkName, id, version, manifest, staged, inputs, workRequestBuilder);
@@ -771,12 +788,12 @@ public class DownloadWorkerManager {
                     waiting = !reservation.parked.isEmpty() || reservation.inVersionSnapshot;
                     if (!waiting) settleEnqueue(uniqueWorkName, reservation, true);
                 }
-                if (!waiting) reservation.selection.complete(new ObservedWork(uniqueWorkName, null));
+                if (!waiting) reservation.selection.complete(new ObservedWork(uniqueWorkName, null, request.getId()));
                 if (verifyKeptRequest || waiting) {
                     confirmKeep(manager, id, request.getId(), true, (owner, active) -> {
                         if (!waiting) return;
                         // Pin only a confirmed UUID before a successor can become observable.
-                        reservation.selection.complete(new ObservedWork(uniqueWorkName, owner));
+                        reservation.selection.complete(new ObservedWork(uniqueWorkName, owner, request.getId()));
                         settleEnqueue(uniqueWorkName, reservation, active);
                     });
                 }
