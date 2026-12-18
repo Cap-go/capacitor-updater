@@ -1431,13 +1431,14 @@ public class DownloadWorkerManager {
 
     private static void sweepCancelledSnapshots(WorkManager manager, Context context, String id, long deadline) {
         DataManager data = DataManager.getInstance();
-        if (!data.needsSnapshotSweep(context, id)) return;
+        Runnable cleanup = data.captureIdleCleanup(context, id);
+        if (cleanup == null) return;
         var remaining = manager.getWorkInfosByTag(id);
         Runnable sweep = () -> {
             try {
                 List<WorkInfo> work = deadline == 0 ? remaining.get() : remaining.get(remainingNanos(deadline), TimeUnit.NANOSECONDS);
                 for (WorkInfo item : work) if (!item.getState().isFinished()) return;
-                data.clearIdleSnapshots(context, id);
+                cleanup.run();
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
             } catch (Exception ignored) {

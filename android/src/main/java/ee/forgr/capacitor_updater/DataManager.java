@@ -86,6 +86,22 @@ public class DataManager {
         }
     }
 
+    // Identity tokens only authorize the query that captured them. A collected
+    // key is also a cache miss, so the worst case is deferring cleanup.
+    private final Map<String, Object> snapshotRevisions = new java.util.WeakHashMap<>();
+
+    private Object snapshotRevision(String id) {
+        return snapshotRevisions.computeIfAbsent(id, (key) -> new Object());
+    }
+
+    private static String snapshotId(File file) {
+        String name = file.getName();
+        String suffix = name.endsWith(GROUP_SUFFIX) ? GROUP_SUFFIX : name.endsWith(TEMP_SUFFIX) ? TEMP_SUFFIX : SNAPSHOT_SUFFIX;
+        if (!name.endsWith(suffix)) return null;
+        String id = name.substring(0, name.length() - suffix.length());
+        return isDownloadId(id) ? id : null;
+    }
+
     // WorkManager may finish in a new process without the original completion observer.
     void cleanupFinishedManifests(Context context) {
         if (context == null) return;
@@ -93,8 +109,13 @@ public class DataManager {
         File[] files = directory == null ? null : directory.listFiles();
         // A legacy worker can finish without a completion observer. Capture
         // before querying so a later handoff cannot be removed by a stale result.
+        Map<String, Object> revisions = new HashMap<>();
         Map<String, java.util.List<Stage>> capturedReaders = new HashMap<>();
         synchronized (this) {
+            if (files != null) for (File file : files) {
+                String id = snapshotId(file);
+                if (id != null) revisions.put(id, snapshotRevision(id));
+            }
             legacyReaders.forEach((id, readers) -> {
                 for (Stage reader : readers.values()) {
                     if (!hasManifestRequest(id, reader.replacement())) {
@@ -113,12 +134,10 @@ public class DataManager {
         }
         if (files == null) return;
         for (File file : files) {
-            String name = file.getName();
-            String suffix = name.endsWith(GROUP_SUFFIX) ? GROUP_SUFFIX : name.endsWith(TEMP_SUFFIX) ? TEMP_SUFFIX : SNAPSHOT_SUFFIX;
-            if (!name.endsWith(suffix)) continue;
-            String id = name.substring(0, name.length() - suffix.length());
-            if (!isDownloadId(id) || active.contains(id)) continue;
+            String id = snapshotId(file);
+            if (id == null || active.contains(id)) continue;
             synchronized (this) {
+                if (snapshotRevisions.get(id) != revisions.get(id)) continue;
                 if (getManifest(id) == null && !queued.containsKey(id)) removeSnapshot(file);
             }
         }
@@ -165,6 +184,7 @@ public class DataManager {
         JSONArray staged,
         androidx.work.Data.Builder inputs
     ) {
+        snapshotRevisions.remove(id);
         boolean snapshotSafe = isDownloadId(id);
         if (!snapshotSafe && (inputs == null || requestId == null || id == null)) {
             throw new IllegalArgumentException("Invalid manifest download ID");
@@ -346,6 +366,7 @@ public class DataManager {
             UUID uuid = entry.getKey();
             if (pinned != null && !pinned.equals(uuid)) continue;
             QueuedManifest shared = entry.getValue().payload();
+            snapshotRevisions.remove(id);
             entries.remove();
             if (requests.isEmpty()) {
                 queued.remove(id);
@@ -386,6 +407,7 @@ public class DataManager {
     }
 
     synchronized void markSubmitted(String id, UUID requestId) {
+        snapshotRevisions.remove(id);
         Map<UUID, QueuedRequest> requests = queued.get(id);
         if (requests != null) {
             requests.computeIfPresent(requestId, (key, request) ->
@@ -457,8 +479,14 @@ public class DataManager {
         return !queued.containsKey(id) && getManifest(id) == null && hasSnapshot(context, id);
     }
 
-    synchronized void clearIdleSnapshots(Context context, String id) {
-        if (needsSnapshotSweep(context, id)) clearManifest(context, id);
+    synchronized Runnable captureIdleCleanup(Context context, String id) {
+        if (!needsSnapshotSweep(context, id)) return null;
+        Object revision = snapshotRevision(id);
+        return () -> {
+            synchronized (this) {
+                if (snapshotRevisions.get(id) == revision && needsSnapshotSweep(context, id)) clearManifest(context, id);
+            }
+        };
     }
 
     synchronized JSONArray loadManifest(Context context, String id, String expectedDigest) throws IOException {

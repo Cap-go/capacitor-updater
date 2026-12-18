@@ -604,6 +604,17 @@ public class UpdateLifecycleTest {
         return call;
     }
 
+    @Test
+    public void unconfirmedManualWaitRejectsWithoutReportingTransferFailure() {
+        var pending = new CapgoUpdater.UnconfirmedDownloadException();
+        this.updater.manualDownloadError = pending;
+        var call = manualDownloadCall();
+        this.plugin.download(call);
+        verify(call).reject(pending.getMessage(), pending);
+        assertEquals(0, this.plugin.count("downloadFailed"));
+        assertEquals(0, this.updater.statCount("download_fail"));
+    }
+
     // Bug: a failed manual download sent downloadFailed and download_fail from the updater and again
     // from the plugin.
     @Test

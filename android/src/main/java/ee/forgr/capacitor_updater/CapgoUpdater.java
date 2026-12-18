@@ -322,6 +322,13 @@ public class CapgoUpdater {
     private final Set<String> unreportedDownloadFailures = ConcurrentHashMap.newKeySet();
     long downloadFutureTimeoutMs = TimeUnit.MINUTES.toMillis(DOWNLOAD_FUTURE_TIMEOUT_MINUTES);
 
+    static final class UnconfirmedDownloadException extends IOException {
+
+        UnconfirmedDownloadException() {
+            super("Download status could not be confirmed. The transfer may still finish.");
+        }
+    }
+
     /** A download failure whose downloadFailed event and stats were already sent by the updater. */
     static final class ReportedDownloadFailureException extends IOException {
 
@@ -2906,32 +2913,41 @@ public class CapgoUpdater {
             // A stale name query can end a manual wait, but only the exact UUID
             // may finish publication or prove that its payload can be retired.
             final AtomicBoolean exact = new AtomicBoolean();
-            Runnable releaseMissing = () -> {
-                if (observerRemoved.get() || terminalHandled.get() || exact.get()) return;
-                if (observerWaiter != null) {
-                    if (finalization.terminalDecision != null) {
-                        finalization.terminalDecision.compareAndSet(
-                            DownloadTerminalDecision.IN_PROGRESS,
-                            DownloadTerminalDecision.MISSING_WORK
-                        );
+            Runnable releaseMissing = new Runnable() {
+                private boolean retried;
+
+                @Override
+                public void run() {
+                    if (observerRemoved.get() || terminalHandled.get() || exact.get()) return;
+                    if (observerWaiter != null) {
+                        if (finalization.terminalDecision != null) {
+                            finalization.terminalDecision.compareAndSet(
+                                DownloadTerminalDecision.IN_PROGRESS,
+                                DownloadTerminalDecision.MISSING_WORK
+                            );
+                        }
+                        cancelled.run();
                     }
-                    cancelled.run();
-                }
-                var queue = source.get();
-                try {
-                    LiveData<List<WorkInfo>> pinned = androidx.lifecycle.Transformations.map(
-                        manager.getWorkInfoByIdLiveData(observed.pinnedId()),
-                        (row) -> row == null ? java.util.Collections.emptyList() : java.util.Collections.singletonList(row)
-                    );
-                    exact.set(true);
-                    source.set(pinned);
-                    pinned.observeForever(observerRef[0]);
-                    queue.removeObserver(observerRef[0]);
-                } catch (RuntimeException unavailable) {
-                    if (source.get() != queue) source.get().removeObserver(observerRef[0]);
-                    source.set(queue);
-                    exact.set(false);
-                    logger.warn("Keeping queue observer because exact work observation is unavailable");
+                    var queue = source.get();
+                    try {
+                        LiveData<List<WorkInfo>> pinned = androidx.lifecycle.Transformations.map(
+                            manager.getWorkInfoByIdLiveData(observed.pinnedId()),
+                            (row) -> row == null ? java.util.Collections.emptyList() : java.util.Collections.singletonList(row)
+                        );
+                        exact.set(true);
+                        source.set(pinned);
+                        pinned.observeForever(observerRef[0]);
+                        queue.removeObserver(observerRef[0]);
+                    } catch (RuntimeException unavailable) {
+                        if (source.get() != queue) source.get().removeObserver(observerRef[0]);
+                        source.set(queue);
+                        exact.set(false);
+                        logger.warn("Keeping queue observer because exact work observation is unavailable");
+                        if (!retried) {
+                            retried = true;
+                            mainHandler().postDelayed(this, 1000);
+                        }
+                    }
                 }
             };
             // Allow a transient empty emission to be superseded. Repeated empty
@@ -3400,8 +3416,9 @@ public class CapgoUpdater {
     private void cleanupRecoveredManifest(String id) {
         // A cold worker has no local UUID map. Its own WorkInfo is still RUNNING.
         DataManager data = DataManager.getInstance();
-        if (data.needsSnapshotSweep(context(), id) && !DownloadWorkerManager.isBundleWorkUnfinished(context(), id, recoveryRequestId)) {
-            data.clearIdleSnapshots(context(), id);
+        Runnable cleanup = data.captureIdleCleanup(context(), id);
+        if (cleanup != null && !DownloadWorkerManager.isBundleWorkUnfinished(context(), id, recoveryRequestId)) {
+            cleanup.run();
         }
     }
 
@@ -4587,6 +4604,10 @@ public class CapgoUpdater {
                 this.markDownloadErrorUnlessDeleted(id, version, deadlineNanos, false);
                 throw new IOException("Timed out waiting for download after " + DOWNLOAD_FUTURE_TIMEOUT_MINUTES + " minutes", e);
             }
+            if (terminalDecision.get() == DownloadTerminalDecision.MISSING_WORK) {
+                downloadFutures.remove(id, downloadFuture);
+                throw new UnconfirmedDownloadException();
+            }
             if (terminalDecision.get() == DownloadTerminalDecision.REPORTING_FAILURE) {
                 downloadFutures.remove(id, downloadFuture);
                 throw new ReportedDownloadFailureException("Download failed");
@@ -4604,6 +4625,10 @@ public class CapgoUpdater {
                 this.markDownloadErrorUnlessDeleted(id, version, null, true);
                 throw new IOException("Interrupted waiting for download: " + e.getMessage(), e);
             }
+            if (terminalDecision.get() == DownloadTerminalDecision.MISSING_WORK) {
+                downloadFutures.remove(id, downloadFuture);
+                throw new UnconfirmedDownloadException();
+            }
             if (terminalDecision.get() == DownloadTerminalDecision.REPORTING_FAILURE) {
                 downloadFutures.remove(id, downloadFuture);
                 throw new ReportedDownloadFailureException("Download failed");
@@ -4612,6 +4637,7 @@ public class CapgoUpdater {
         } catch (Exception e) {
             // Clean up on failure
             downloadFutures.remove(id, downloadFuture);
+            if (terminalDecision.get() == DownloadTerminalDecision.MISSING_WORK) throw new UnconfirmedDownloadException();
             logger.error("Error waiting for download");
             logger.debug("Error: " + e.getMessage());
             if (terminalDecision.compareAndSet(DownloadTerminalDecision.IN_PROGRESS, DownloadTerminalDecision.TIMED_OUT)) {

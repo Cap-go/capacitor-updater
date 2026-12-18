@@ -3085,6 +3085,8 @@ public class AndroidCoreHardeningTest {
     }
 
     private enum MissingRead {
+        RETRY,
+        FAILED,
         ABSENT,
         UNAVAILABLE,
         FINISHED,
@@ -3110,6 +3112,16 @@ public class AndroidCoreHardeningTest {
     @Test
     public void liveOnlyShutdownPublishesDelayedManifest() throws Exception {
         assertMissingObserver(true, false, true, true, MissingRead.DELAYED);
+    }
+
+    @Test
+    public void liveOnlySubscriptionRetriesWithoutAnotherQueueEmission() throws Exception {
+        assertMissingObserver(true, false, true, true, MissingRead.RETRY);
+    }
+
+    @Test
+    public void exactFailureAfterWaiterReleaseReportsOnce() throws Exception {
+        assertMissingObserver(true, false, true, false, MissingRead.FAILED);
     }
 
     @Test
@@ -3192,6 +3204,9 @@ public class AndroidCoreHardeningTest {
             var exact = new MutableLiveData<WorkInfo>();
             boolean fallback = read == MissingRead.UNAVAILABLE;
             if (fallback) when(manager.getWorkInfoByIdLiveData(original)).thenThrow(new IllegalStateException("unavailable"));
+            else if (read == MissingRead.RETRY) when(manager.getWorkInfoByIdLiveData(original))
+                .thenThrow(new IllegalStateException("transient"))
+                .thenReturn(exact);
             else when(manager.getWorkInfoByIdLiveData(original)).thenReturn(exact);
             if (read == MissingRead.ABSENT) exact.setValue(null);
             else if (read == MissingRead.RUNNING) {
@@ -3217,6 +3232,7 @@ public class AndroidCoreHardeningTest {
                         .putBoolean(DownloadService.IS_MANIFEST, true)
                         .build()
                 );
+                if (read == MissingRead.FAILED) when(success.getState()).thenReturn(WorkInfo.State.FAILED);
                 if (read == MissingRead.FINISHED) exact.setValue(success);
             }
             assertEquals(!liveOnly, DataManager.hasSnapshot(context, id));
@@ -3304,8 +3320,12 @@ public class AndroidCoreHardeningTest {
             assertTrue(waiter.isCancelled());
             io.submit(() -> {}).get(3, TimeUnit.SECONDS);
             if (provisional) verify(queue, times(empty ? 2 : 3)).get(any(Long.class), any(TimeUnit.class));
-            verify(manager).getWorkInfoByIdLiveData(original);
-            boolean keep = fallback || read == MissingRead.RUNNING || read == MissingRead.DELAYED;
+            if (read == MissingRead.RETRY) {
+                assertTrue(live.hasObservers());
+                org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idleFor(1000, TimeUnit.MILLISECONDS);
+            }
+            verify(manager, times(read == MissingRead.RETRY ? 2 : 1)).getWorkInfoByIdLiveData(original);
+            boolean keep = read != MissingRead.FINISHED && read != MissingRead.ABSENT;
             if (keep) {
                 assertEquals(!fallback, exact.hasObservers());
                 assertEquals(fallback, live.hasObservers());
@@ -3322,7 +3342,19 @@ public class AndroidCoreHardeningTest {
             if (read != MissingRead.ABSENT) {
                 long limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
                 while (updater.hasPendingDownloadFinalizationForBundleId(id) && System.nanoTime() < limit) Thread.sleep(5);
-                assertEquals(BundleStatus.PENDING, updater.getBundleInfo(id).getStatus());
+                assertTrue(updater.hasStoredBundleInfoForRetry(id));
+                if (read == MissingRead.FAILED) {
+                    assertEquals(BundleStatus.ERROR, updater.getBundleInfo(id).getStatus());
+                    verify(updater).notifyListeners(org.mockito.ArgumentMatchers.eq("downloadFailed"), any());
+                    verify(updater).sendStats("download_fail", "1.2.3");
+                } else {
+                    assertEquals(BundleStatus.PENDING, updater.getBundleInfo(id).getStatus());
+                    assertEquals(
+                        "retained",
+                        java.nio.file.Files.readString(new File(updater.documentsDir, "versions/" + id + "/index.html").toPath())
+                    );
+                    verify(updater, times(0)).notifyListeners(org.mockito.ArgumentMatchers.eq("downloadFailed"), any());
+                }
                 assertTrue(waiter.isCancelled());
             }
             org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle();
@@ -4219,6 +4251,36 @@ public class AndroidCoreHardeningTest {
             data.cleanupFinishedManifests(context);
             assertNull(data.getManifest(id));
             assertNull(data.queuedManifest(id, null, UUID.randomUUID(), "1"));
+        } finally {
+            data.clearManifest(context, id);
+        }
+    }
+
+    @Test
+    public void staleIdleResultsCannotDeleteNewlyDetachedSnapshot() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        DataManager data = DataManager.getInstance();
+        String id = "sweepguard";
+        var request = UUID.randomUUID();
+        data.setManifest(id, new JSONArray().put("old"));
+        data.persistManifest(context, id);
+        data.clearManifest(id);
+        try (var work = org.mockito.Mockito.mockStatic(DownloadWorkerManager.class)) {
+            Runnable stale = data.captureIdleCleanup(context, id);
+            assertNotNull(stale);
+            data.setManifest(id, new JSONArray().put("current"));
+            String digest = data.persistManifest(context, id, request, data.captureManifest(id), "1");
+            work.when(() -> DownloadWorkerManager.getAllUnfinishedDownloadTags(context)).thenAnswer((inv) -> {
+                data.markSubmitted(id, request);
+                assertEquals(request, data.detachManifestObserver(id, "1", request));
+                return Set.of();
+            });
+            data.cleanupFinishedManifests(context);
+            assertNotNull(data.loadManifest(context, id, digest));
+            stale.run();
+            assertNotNull(data.loadManifest(context, id, digest));
+            data.captureIdleCleanup(context, id).run();
+            assertNull(data.loadManifest(context, id, digest));
         } finally {
             data.clearManifest(context, id);
         }
