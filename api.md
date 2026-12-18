@@ -706,7 +706,10 @@ Use this to:
 - Monitor bundle download status
 
 After `DOWNLOAD_UNCONFIRMED`, use `list({ raw: true })` to include downloads
-that have no bundle directory yet. Wait for a terminal status before retrying.
+that have no bundle directory yet. Avoid retrying while the status is
+`downloading`. If Android fails to save a manifest download failure to disk,
+the current process can show `error` while the saved status is still
+`downloading`. Check the raw list again after restart before retrying.
 
 **Parameters**
 
