@@ -3153,6 +3153,14 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertFalse(testPlugin.notifiedEventNames.contains("noNeedUpdate"))
     }
 
+    func testRetainedUpdaterEventPayloadsMaterializesNSArray() {
+        let noNeed: [String: Any] = ["type": "noNeedUpdate", "data": ["bundle": [:]]]
+        let array = NSMutableArray(array: [noNeed])
+        let payloads = CapacitorUpdaterPlugin.retainedUpdaterEventPayloads(from: array)
+        XCTAssertEqual(payloads?.count, 1)
+        XCTAssertTrue(CapacitorUpdaterPlugin.retainedPayloadIsUpdaterEventNoNeedUpdate(payloads?.first as Any))
+    }
+
     func testRetainedUpdaterEventPayloadsRemoveOnlyNoNeedUpdateEntries() {
         let appReady: [String: Any] = ["type": "appReady", "data": ["status": "ok"]]
         let noNeed: [String: Any] = ["type": "noNeedUpdate", "data": ["bundle": [:]]]
