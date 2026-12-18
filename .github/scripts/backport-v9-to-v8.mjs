@@ -3237,6 +3237,15 @@ export function runBackportV9ToV8(options = {}) {
 
   for (const sha of candidates) {
     if (!resolvedExplicitSha && state.entries[sha] && state.entries[sha].status !== 'deferred') {
+      // A retry can merge after an earlier rejection. Only target history proves delivery.
+      const prior = state.entries[sha];
+      if (['rejected', 'skipped'].includes(prior.status) && isShaInSet(sha, backportedShas)) {
+        recordStateEntry(sha, {
+          status: 'backported', method: 'git', reason: 'already-in-v8',
+          subject: prior.subject || runGit(['log', '-1', '--format=%s', sha], { cwd: repoRoot }).trim(),
+          updatedAt: new Date().toISOString(),
+        });
+      }
       continue;
     }
 
@@ -7783,6 +7792,17 @@ function selfTest({ fast = false } = {}) {
     runGit(['push', 'origin', draft.pr.branchName], { cwd: draftClone });
     runGit(['checkout', 'main'], { cwd: draftClone });
     assert.throws(() => runBackportV9ToV8({ ...retryOptions, outputDir: path.join(dirB, 'existing') }), /Cannot replace an existing branch/);
+
+    runGit(['checkout', 'v8'], { cwd: draftClone });
+    runGit(['cherry-pick', '-Xtheirs', '--no-commit', fixShaB], { cwd: draftClone });
+    runGit(['commit', '-m', 'fix: resolved retry', '-m', `Backported-from: ${fixShaB}`], { cwd: draftClone });
+    runGit(['push', 'origin', 'v8'], { cwd: draftClone });
+    runGit(['checkout', 'main'], { cwd: draftClone });
+    const mergedDir = path.join(dirB, 'merged-retry');
+    runBackportV9ToV8({ ...draftOptions, repoRoot: draftClone, outputDir: mergedDir });
+    const mergedRetry = JSON.parse(fs.readFileSync(path.join(mergedDir, 'result.json'), 'utf8'));
+    assert.equal(mergedRetry.stateDelta.entries[fixShaB].status, 'backported');
+    assert.equal(mergedRetry.pr.method, 'cherry-pick');
 
     // 4c. mainUntil gate + open-PR gate + invalid targetConfig check
     const dirC = path.join(tmpRoot, 'case-c');
