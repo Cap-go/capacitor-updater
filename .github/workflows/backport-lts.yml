@@ -45,11 +45,6 @@ on:
         required: false
         default: false
         type: boolean
-      model:
-        description: 'Optional OpenAI model override for Codex fallback'
-        required: false
-        default: ''
-        type: string
 
 jobs:
   matrix:
@@ -181,6 +176,9 @@ jobs:
           TARGET_BRANCH: ${{ matrix.branch }}
         run: bash .github/scripts/backport-lts.sh "$TARGET_BRANCH"
 
+  # Before rolling back to a runner without per-source draft support, finish or
+  # close open backport/v9-to-v8-*-conflict drafts. Otherwise the old matcher
+  # blocks the entire queue. Keep the draft-aware matcher until they are resolved.
   backport-v9-to-v8-prepare:
     needs: [matrix, backport-v8]
     if: >-
@@ -217,29 +215,13 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-      - name: Enable Linux user namespaces for Codex bubblewrap
-        if: runner.os == 'Linux' && runner.environment == 'github-hosted'
-        run: |
-          set -euo pipefail
-          current_userns="$(sysctl -n kernel.unprivileged_userns_clone 2>/dev/null || true)"
-          if [ -n "$current_userns" ] && [ "$current_userns" != "1" ]; then
-            echo "Enabling kernel.unprivileged_userns_clone for bubblewrap."
-            sudo sysctl -w kernel.unprivileged_userns_clone=1
-          fi
-          current_apparmor="$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || true)"
-          if [ -n "$current_apparmor" ] && [ "$current_apparmor" != "0" ]; then
-            echo "Disabling kernel.apparmor_restrict_unprivileged_userns for bubblewrap."
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          fi
       - name: Prepare post-v9 main backport for v8
         id: prepare
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CODEX_API_KEY: ${{ secrets.OPENAI_API_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           DRY_RUN: ${{ inputs.dry_run || false }}
           COMMIT_SHA: ${{ inputs.commit_sha || '' }}
-          BACKPORT_MODEL: ${{ inputs.model || '' }}
           BACKPORT_ARTIFACT_DIR: ${{ runner.temp }}/v9-backport-artifact
         run: |
           set -euo pipefail
