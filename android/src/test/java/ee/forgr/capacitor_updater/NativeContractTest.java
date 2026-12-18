@@ -1,11 +1,16 @@
 package ee.forgr.capacitor_updater;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.fail;
+import static org.mockito.Mockito.mock;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.junit.Test;
@@ -100,6 +105,119 @@ public class NativeContractTest {
             String expected = testCase.getJSONObject("expect").getString("kind");
 
             assertEquals(id, expected, CapacitorUpdaterPlugin.normalizedUpdateResponseKind(kind));
+        }
+    }
+
+    private static String orderName(final int comparison) {
+        if (comparison == Integer.MIN_VALUE) {
+            return "unparseable";
+        }
+        if (comparison < 0) {
+            return "below";
+        }
+        return comparison == 0 ? "same" : "above";
+    }
+
+    @Test
+    public void builtinMinimumMatchesNativeContract() throws Exception {
+        JSONArray cases = contract().getJSONArray("builtinMinimum");
+        for (int index = 0; index < cases.length(); index++) {
+            JSONObject testCase = cases.getJSONObject(index);
+            String id = testCase.getString("id");
+            JSONObject input = testCase.getJSONObject("input");
+            JSONObject expect = testCase.getJSONObject("expect");
+            String order = orderName(
+                CapgoUpdater.compareCoreVersionStrings(input.getString("bundleVersion"), input.getString("nativeVersion"))
+            );
+            boolean blocked = input.getBoolean("builtinMinimum") && "below".equals(order);
+
+            assertEquals(id, expect.getString("order"), order);
+            assertEquals(id, expect.getBoolean("blocked"), blocked);
+        }
+    }
+
+    @Test
+    public void httpsOnlyMatchesNativeContract() throws Exception {
+        JSONArray cases = contract().getJSONArray("httpsOnly");
+        for (int index = 0; index < cases.length(); index++) {
+            JSONObject testCase = cases.getJSONObject(index);
+            String id = testCase.getString("id");
+            JSONObject input = testCase.getJSONObject("input");
+            CapgoUpdater updater = new CapgoUpdater(mock(Logger.class));
+            updater.httpsOnly = input.getBoolean("httpsOnly");
+            boolean allowed;
+            try {
+                updater.requireHttpsUrls(input.getString("url"), null);
+                allowed = true;
+            } catch (IOException error) {
+                allowed = false;
+            }
+
+            assertEquals(id, testCase.getJSONObject("expect").getBoolean("allowed"), allowed);
+        }
+    }
+
+    @Test
+    public void sessionKeyRequiredMatchesNativeContract() throws Exception {
+        JSONArray cases = contract().getJSONArray("sessionKeyRequired");
+        for (int index = 0; index < cases.length(); index++) {
+            JSONObject testCase = cases.getJSONObject(index);
+            String id = testCase.getString("id");
+            JSONObject input = testCase.getJSONObject("input");
+            JSONObject expect = testCase.getJSONObject("expect");
+            boolean valid = CryptoCipher.isValidSessionKey(input.getString("sessionKey"));
+
+            assertEquals(id, expect.getBoolean("sessionKeyValid"), valid);
+            assertEquals(id, expect.getBoolean("required"), input.getBoolean("publicKeyPresent") && !valid);
+        }
+    }
+
+    @Test
+    public void ciphertextChecksumMatchesNativeContract() throws Exception {
+        JSONArray cases = contract().getJSONArray("ciphertextChecksum");
+        for (int index = 0; index < cases.length(); index++) {
+            JSONObject testCase = cases.getJSONObject(index);
+            String id = testCase.getString("id");
+            JSONObject input = testCase.getJSONObject("input");
+            Path file = Files.createTempFile("native-contract-checksum", ".bin");
+            String result;
+            try {
+                Files.write(file, input.getString("content").getBytes(StandardCharsets.UTF_8));
+                CryptoCipher.verifyCiphertextChecksum(file.toFile(), nullableString(input, "expectedSha256"));
+                result = "ok";
+            } catch (IOException error) {
+                result = CryptoCipher.CIPHERTEXT_CHECKSUM_MISMATCH.equals(error.getMessage()) ? "mismatch" : "missing";
+            } finally {
+                Files.deleteIfExists(file);
+            }
+
+            assertEquals(id, testCase.getJSONObject("expect").getString("result"), result);
+        }
+    }
+
+    @Test
+    public void allowSetDefaultChannelMatchesNativeContract() throws Exception {
+        JSONArray cases = contract().getJSONArray("allowSetDefaultChannel");
+        for (int index = 0; index < cases.length(); index++) {
+            JSONObject testCase = cases.getJSONObject(index);
+            String id = testCase.getString("id");
+            JSONObject input = testCase.getJSONObject("input");
+            JSONObject expect = testCase.getJSONObject("expect");
+            CapgoUpdater updater = new CapgoUpdater(mock(Logger.class));
+            AtomicReference<Map<String, Object>> response = new AtomicReference<>();
+            boolean allow = input.getBoolean("allowSetDefaultChannel");
+            String operation = input.getString("operation");
+            if ("set".equals(operation)) {
+                updater.setChannel(input.getString("channel"), null, "CapacitorUpdater.defaultChannel", allow, "", response::set);
+            } else if ("unset".equals(operation)) {
+                updater.unsetChannel(null, "CapacitorUpdater.defaultChannel", "", allow, response::set);
+            } else {
+                fail(id + ": unknown operation " + operation);
+            }
+
+            assertNotNull(id, response.get());
+            assertEquals(id, expect.getString("error"), response.get().get("error"));
+            assertEquals(id, expect.getString("message"), response.get().get("message"));
         }
     }
 }

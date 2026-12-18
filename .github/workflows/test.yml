@@ -175,6 +175,13 @@ jobs:
           bun run native:contract:cli:android
 
   build_android_next_capacitor:
+    if: >-
+      github.ref != 'refs/heads/v5' &&
+      github.ref != 'refs/heads/v6' &&
+      github.ref != 'refs/heads/v7' &&
+      github.base_ref != 'v5' &&
+      github.base_ref != 'v6' &&
+      github.base_ref != 'v7'
     permissions:
       contents: read
     # Keep this job capped at 10 minutes; never raise it unless explicitly asked.
