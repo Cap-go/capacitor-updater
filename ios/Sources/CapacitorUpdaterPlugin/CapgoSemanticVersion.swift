@@ -101,10 +101,17 @@ public struct CapgoSemanticVersion: Comparable, Hashable, CustomStringConvertibl
     /// Major, minor and patch digit strings without leading zeros (missing components are "0"). Mirrors Android's
     /// `parseCoreVersionComponents`: drop build metadata and whitespace, cut the prerelease at the first `-`, then
     /// read the leading digits of the first three dot-separated tokens.
+    private static func isFloorAsciiDigit(_ character: Character) -> Bool {
+        guard let scalar = character.unicodeScalars.first, character.unicodeScalars.count == 1 else {
+            return false
+        }
+        return scalar.value >= 48 && scalar.value <= 57
+    }
+
     private static func numericCore(_ string: String) -> [String]? {
         let withoutBuild = string.split(separator: "+", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
         let compact = withoutBuild.filter { !$0.isWhitespace }
-        guard let first = compact.first, first.isASCII, first.isNumber else {
+        guard let first = compact.first, isFloorAsciiDigit(first) else {
             return nil
         }
         let core = compact.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
@@ -113,7 +120,7 @@ public struct CapgoSemanticVersion: Comparable, Hashable, CustomStringConvertibl
             guard index < tokens.count else {
                 return "0"
             }
-            let digits = tokens[index].prefix { $0.isASCII && $0.isNumber }.drop { $0 == "0" }
+            let digits = tokens[index].prefix { isFloorAsciiDigit($0) }.drop { $0 == "0" }
             return digits.isEmpty ? "0" : String(digits)
         }
     }

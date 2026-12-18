@@ -69,5 +69,8 @@ final class CapgoSemanticVersionTests: XCTestCase {
         XCTAssertEqual(CapgoSemanticVersion.compareNumericCore("1.2-beta.4", native), .orderedAscending)
         XCTAssertEqual(CapgoSemanticVersion.compareNumericCore("2.0.0-beta.1", native), .orderedSame)
         XCTAssertEqual(CapgoSemanticVersion.compareNumericCore("2.0.0+build.9", native), .orderedSame)
+        let nbspLeading = "\u{00A0}1.9.9"
+        XCTAssertEqual(CapgoSemanticVersion.compareNumericCore(nbspLeading, native), .orderedAscending)
+        XCTAssertNil(CapgoSemanticVersion.compareNumericCore("\u{FF11}.0.0", native))
     }
 }

@@ -1350,6 +1350,10 @@ public class CapgoUpdater {
         return 0;
     }
 
+    private static boolean isFloorAsciiDigit(final char character) {
+        return character >= '0' && character <= '9';
+    }
+
     /** Numeric-core floor parser: strip build metadata, whitespace, then prerelease suffix before reading M.m.p. */
     static String stripFloorNumericCore(final String version) {
         final String withoutBuild = stripBuildMetadata(version);
@@ -1367,7 +1371,7 @@ public class CapgoUpdater {
     /** Parses major, minor, patch as arbitrary-precision integers; returns null when the core is not numeric. */
     static BigInteger[] parseCoreVersionComponents(final String version) {
         final String core = stripFloorNumericCore(version);
-        if (core == null || core.isEmpty() || !Character.isDigit(core.charAt(0))) {
+        if (core == null || core.isEmpty() || !isFloorAsciiDigit(core.charAt(0))) {
             return null;
         }
         final String[] tokens = core.split("\\.");
@@ -1376,7 +1380,7 @@ public class CapgoUpdater {
             if (i < tokens.length) {
                 final String token = tokens[i];
                 int end = 0;
-                while (end < token.length() && Character.isDigit(token.charAt(end))) {
+                while (end < token.length() && isFloorAsciiDigit(token.charAt(end))) {
                     end++;
                 }
                 if (end == 0) {

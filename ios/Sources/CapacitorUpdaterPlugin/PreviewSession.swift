@@ -354,23 +354,31 @@ extension CapacitorUpdaterPlugin {
         self.previewSessionEnabled || self.isLeavingPreviewForIncomingLink || self.implementation.previewSession
     }
 
+    func endActivePreviewSessionForStartupFloorRejectionForTesting() {
+        self.endActivePreviewSessionForStartupFloorRejection()
+    }
+
     func endActivePreviewSessionForStartupFloorRejection() {
         guard self.isPreviewSessionStateActive() else {
             return
         }
         logger.warn("Ending active preview session after startup version floor rejection")
+        let previousShakeMenuEnabled = UserDefaults.standard.object(forKey: self.previewPreviousShakeMenuDefaultsKey) as? Bool
+            ?? self.getBooleanConfig("shakeMenu", defaultValue: false)
+        let previousShakeChannelSelectorEnabled = UserDefaults.standard.object(forKey: self.previewPreviousShakeChannelSelectorDefaultsKey) as? Bool
+            ?? self.getBooleanConfig("allowShakeChannelSelector", defaultValue: false)
         self.restorePreviewPreviousAppId()
         if !self.restorePreviewPreviousDefaultChannel() {
             logger.warn("Default channel preview restore will retry on next launch")
         }
+        self.restorePreviewPreviousNextBundle(deferVersionBelowNativeStat: true)
         self.previewSessionEnabled = false
         self.previewSessionAlertPending = false
         self.isLeavingPreviewForIncomingLink = false
         self.implementation.previewSession = false
         self.implementation.flushPendingVersionBelowNativeStat()
-        self.shakeMenuEnabled = self.getBooleanConfig("shakeMenu", defaultValue: false)
-        self.shakeChannelSelectorEnabled = self.getBooleanConfig("allowShakeChannelSelector", defaultValue: false)
-        self.shakeMenuGesture = Self.normalizedShakeMenuGesture(self.getStringConfig("shakeMenuGesture", defaultValue: Self.shakeMenuGestureShake))
+        self.shakeMenuEnabled = previousShakeMenuEnabled
+        self.shakeChannelSelectorEnabled = previousShakeChannelSelectorEnabled
         self.syncShakeMenuGestureRecognizer()
         _ = self.implementation.setPreviewFallbackBundle(fallback: nil)
         self.clearPreviewSessionPreferences()

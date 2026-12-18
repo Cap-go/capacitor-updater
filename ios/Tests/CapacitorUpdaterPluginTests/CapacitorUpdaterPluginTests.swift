@@ -20,6 +20,7 @@ private class TestableCapacitorUpdaterPlugin: CapacitorUpdaterPlugin {
     private(set) var notifiedEventPayloads: [String: [String: Any]] = [:]
     private(set) var notifiedEventRetainValues: [String: Bool] = [:]
     private(set) var notifiedEvents: [(name: String, data: [String: Any]?, retain: Bool)] = []
+    private(set) var retainedNamedEventStore: [String: [String: Any]] = [:]
 
     override func notifyListeners(_ eventName: String, data: [String: Any]?, retainUntilConsumed retain: Bool) {
         notifiedEventNames.append(eventName)
@@ -27,6 +28,9 @@ private class TestableCapacitorUpdaterPlugin: CapacitorUpdaterPlugin {
         notifiedEventRetainValues[eventName] = retain
         if let data {
             notifiedEventPayloads[eventName] = data
+            if retain {
+                retainedNamedEventStore[eventName] = data
+            }
         }
     }
 
@@ -2360,6 +2364,46 @@ class CapacitorUpdaterTests: XCTestCase {
         plugin.restorePreviewPreviousNextBundleForTesting()
         XCTAssertNil(updater.lastSetNextBundleId)
     }
+
+    func testStartupFloorRejectionRestoresShakeMenuAndPrePreviewQueue() {
+        let shakeKey = "CapacitorUpdater.previewPreviousShakeMenu"
+        let channelKey = "CapacitorUpdater.previewPreviousShakeChannelSelector"
+        let nextKey = "CapacitorUpdater.previewPreviousNextBundle"
+        let fallbackKey = "previewFallbackVersion"
+        let validNextId = "valid-next"
+        UserDefaults.standard.set(true, forKey: shakeKey)
+        UserDefaults.standard.set(true, forKey: channelKey)
+        UserDefaults.standard.set(validNextId, forKey: nextKey)
+        UserDefaults.standard.set("stale-fallback", forKey: fallbackKey)
+        defer {
+            UserDefaults.standard.removeObject(forKey: shakeKey)
+            UserDefaults.standard.removeObject(forKey: channelKey)
+            UserDefaults.standard.removeObject(forKey: nextKey)
+            UserDefaults.standard.removeObject(forKey: fallbackKey)
+        }
+
+        let plugin = TestableCapacitorUpdaterPlugin()
+        plugin.logger = Logger(withTag: "TestLogger", options: Logger.Options(level: .silent))
+        let updater = ResetTrackingCapgoUpdater()
+        updater.setLogger(Logger(withTag: "TestLogger", options: Logger.Options(level: .silent)))
+        updater.builtinMinimum = true
+        updater.versionBuild = "2.0.0"
+        updater.listedBundles = [
+            BundleInfo(id: validNextId, version: "2.1.0", status: .SUCCESS, downloaded: Date(), checksum: "x")
+        ]
+        plugin.implementation = updater
+        plugin.previewSessionEnabled = true
+        updater.previewSession = true
+
+        plugin.endActivePreviewSessionForStartupFloorRejectionForTesting()
+
+        XCTAssertTrue(plugin.shakeMenuEnabled)
+        XCTAssertTrue(plugin.shakeChannelSelectorEnabled)
+        XCTAssertEqual(updater.lastSetNextBundleId, validNextId)
+        XCTAssertNil(UserDefaults.standard.string(forKey: fallbackKey))
+        XCTAssertFalse(plugin.previewSessionEnabled)
+        XCTAssertFalse(updater.previewSession)
+    }
     #endif
 
     #if !CAPGO_UPDATER_PREVIEW
@@ -3123,6 +3167,9 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertNotNil(updateCheckIndex)
         XCTAssertNotNil(noNeedUpdateIndex)
         XCTAssertLessThan(updateCheckIndex!, noNeedUpdateIndex!)
+        let lateBlockedPayload = XCTUnwrap(testPlugin.retainedNamedEventStore["updateCheckResult"])
+        XCTAssertEqual(lateBlockedPayload["error"] as? String, "disable_auto_update_to_major")
+        XCTAssertEqual(lateBlockedPayload["kind"] as? String, "blocked")
     }
 
     func testBreakingNoUrlUpdateCheckNotifiesBreakingListeners() {

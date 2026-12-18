@@ -416,9 +416,10 @@ declare module '@capacitor/cli' {
        * Allow JavaScript to start a native preview session and temporarily request updates for another app id.
        * This is intended for trusted container apps that implement Expo Go-style preview flows.
        *
-       * On iOS, native preview session code (`PreviewSession.swift`) and the associated shake menu are excluded from
-       * compilation by default and compiled in only when this option is set to `true` in `capacitor.config` before
-       * running `cap sync`.
+       * On iOS, native preview session code in `PreviewSession.swift` is excluded from compilation by default and compiled
+       * in only when this option is set to `true` in `capacitor.config` before running `cap sync`. This flag does not
+       * control the shared shake menu; see {@link PluginsConfig.CapacitorUpdater.shakeMenu} and
+       * {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector} for that build-time inclusion rule.
        *
        * Only available for Android and iOS.
        *
@@ -534,7 +535,8 @@ declare module '@capacitor/cli' {
        *
        * Native shake/gesture menu code is excluded from iOS and Android compilation by default and compiled in only
        * when `shakeMenu`, `allowShakeChannelSelector`, or `allowPreview` is set to `true` in `capacitor.config` before
-       * running `cap sync`.
+       * running `cap sync`. Preview session native code (`PreviewSession.swift` on iOS) follows
+       * {@link PluginsConfig.CapacitorUpdater.allowPreview} only, not this flag alone.
        *
        * @default false
        * @since  7.5.0
@@ -561,7 +563,8 @@ declare module '@capacitor/cli' {
        *
        * Native shake/gesture menu code is excluded from iOS and Android compilation by default and compiled in only
        * when `shakeMenu`, `allowShakeChannelSelector`, or `allowPreview` is set to `true` in `capacitor.config` before
-       * running `cap sync`.
+       * running `cap sync`. Preview session native code (`PreviewSession.swift` on iOS) follows
+       * {@link PluginsConfig.CapacitorUpdater.allowPreview} only.
        *
        * Only available for Android and iOS.
        *

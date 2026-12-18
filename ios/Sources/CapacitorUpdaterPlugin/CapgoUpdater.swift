@@ -839,13 +839,13 @@ import UIKit
     /// Consecutive identical rejections report one stat per updater instance; every attempt still validates and throws.
     func requireVersionNotBelowBuiltin(_ version: String, deferVersionBelowNativeStat: Bool = false) throws {
         guard self.builtinMinimum else {
-            _ = self.recordVersionFloorRejection(nil)
+            recordVersionFloorRejection(nil)
             return
         }
         // Only major.minor.patch matter: a prerelease bundle at the native version is not a rollback.
         // Components are compared without an Int limit, like Android.
         guard let order = CapgoSemanticVersion.compareNumericCore(version, self.versionBuild) else {
-            _ = self.recordVersionFloorRejection(nil)
+            recordVersionFloorRejection(nil)
             logger?.debug("builtinMinimum skipped: cannot parse bundle version \(version) or native version \(self.versionBuild)")
             return
         }
@@ -854,11 +854,10 @@ import UIKit
             logger?.error(message)
             if self.canQueueStats() {
                 self.flushPendingVersionBelowNativeStat()
-                if self.recordVersionFloorRejection(message) {
+                if self.shouldReportVersionBelowNativeStat(message: message) {
                     if self.sendStats(action: "version_below_native", versionName: version) {
+                        self.markVersionFloorRejectionReported(message: message)
                         self.removePendingVersionBelowNativeStat(version)
-                    } else {
-                        _ = self.recordVersionFloorRejection(nil)
                     }
                 }
             } else if deferVersionBelowNativeStat {
@@ -870,7 +869,7 @@ import UIKit
                 userInfo: [NSLocalizedDescriptionKey: message]
             )
         }
-        _ = self.recordVersionFloorRejection(nil)
+        recordVersionFloorRejection(nil)
     }
 
     private func appendPendingVersionBelowNativeStat(_ version: String) {
@@ -916,9 +915,10 @@ import UIKit
         }
         for version in versions {
             let message = "Bundle version \(version) is below native version \(self.versionBuild) (builtinMinimum)"
-            if self.recordVersionFloorRejection(message) {
-                if !self.sendStats(action: "version_below_native", versionName: version) {
-                    _ = self.recordVersionFloorRejection(nil)
+            if self.shouldReportVersionBelowNativeStat(message: message) {
+                if self.sendStats(action: "version_below_native", versionName: version) {
+                    self.markVersionFloorRejectionReported(message: message)
+                } else {
                     self.appendPendingVersionBelowNativeStat(version)
                 }
             }
@@ -934,13 +934,28 @@ import UIKit
         #endif
     }
 
-    /// Records the latest rejection atomically and returns whether it needs a stat. Nil clears the last rejection.
-    private func recordVersionFloorRejection(_ message: String?) -> Bool {
+    private func shouldReportVersionBelowNativeStat(message: String) -> Bool {
         versionFloorRejectionLock.lock()
         defer { versionFloorRejectionLock.unlock() }
-        let shouldReport = message != nil && lastVersionFloorRejection != message
+        return lastVersionFloorRejection != message
+    }
+
+    private func markVersionFloorRejectionReported(message: String) {
+        versionFloorRejectionLock.lock()
         lastVersionFloorRejection = message
-        return shouldReport
+        versionFloorRejectionLock.unlock()
+    }
+
+    private func clearVersionFloorRejectionMarker() {
+        versionFloorRejectionLock.lock()
+        lastVersionFloorRejection = nil
+        versionFloorRejectionLock.unlock()
+    }
+
+    private func recordVersionFloorRejection(_ message: String?) {
+        if message == nil {
+            clearVersionFloorRejectionMarker()
+        }
     }
 
     public func setPublicKey(_ publicKey: String) {
