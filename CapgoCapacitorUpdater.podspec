@@ -14,4 +14,13 @@ Pod::Spec.new do |s|
   s.ios.deployment_target = '14.0'
   s.dependency 'Capacitor', '~> 7.0'
   s.swift_version = '5.1'
+  # `cap sync` rewrites this block via scripts/configure-dependencies.mjs.
+  # By default, optional internal/dev-only features are excluded from compilation.
+  # capgo-updater-features:begin
+  # capgo-updater-features: shakeMenu=true, preview=false, allowModifyUrl=false, allowModifyAppId=false
+  s.exclude_files = [
+    'ios/Sources/CapacitorUpdaterPlugin/PreviewSession.swift',
+  ]
+  s.pod_target_xcconfig = { 'SWIFT_ACTIVE_COMPILATION_CONDITIONS' => '$(inherited) CAPGO_UPDATER_SHAKE_MENU' }
+  # capgo-updater-features:end
 end
