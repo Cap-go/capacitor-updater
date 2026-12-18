@@ -287,6 +287,8 @@ public class CapgoUpdater {
     private static CapgoUpdater statsOwner = null;
     // A worker can outlive an entire foreground session, including its release.
     private static volatile long statsOwnershipGeneration;
+    // Guarded by pendingStatsPersistLock. A later handoff can retry unsaved foreground events.
+    private boolean shutdownStatsWriteFailed;
     private volatile long restoredStatsGeneration = statsOwnershipGeneration;
     private static final List<JSONObject> orphanedStats = new ArrayList<>();
 
@@ -6778,6 +6780,7 @@ public class CapgoUpdater {
             // Retry a transient atomic write failure before relying on process memory.
             if (saved == null) saved = persistStatsQueue(true, adopted);
             if (saved != null) {
+                shutdownStatsWriteFailed = false;
                 // Match mergePendingStats, which also retains identical events already on disk.
                 Set<String> retained = new HashSet<>();
                 for (int i = 0; i < saved.length(); i++) retained.add(saved.optJSONObject(i).toString());
@@ -6874,13 +6877,16 @@ public class CapgoUpdater {
     private JSONArray mergePendingStats(File file, List<QueuedStatsEvent> local, boolean handoff) throws Exception {
         File source = file.exists() ? file : new File(file.getAbsolutePath() + ".bak");
         JSONArray latest = source.exists() ? new JSONArray(readFileUtf8(source)) : new JSONArray();
-        Set<String> existing = new HashSet<>();
-        for (int i = 0; i < latest.length(); i++) existing.add(latest.getJSONObject(i).toString());
+        Map<String, Integer> existing = new HashMap<>();
+        for (int i = 0; i < latest.length(); i++) existing.merge(latest.getJSONObject(i).toString(), 1, Integer::sum);
         for (QueuedStatsEvent item : local) {
-            if (item.restored || existing.contains(item.event.toString())) continue;
-            // A stopped owner forwards only the fresh handoff. Use the same
-            // oldest-first eviction as the live queue, even after ownership changes.
-            if (handoff && latest.length() >= MAX_PENDING_STATS) latest.remove(0);
+            if (item.restored || existing.containsKey(item.event.toString())) continue;
+            // Match live FIFO eviction. An evicted disk entry no longer
+            // satisfies a later item in this handoff.
+            if (handoff && latest.length() >= MAX_PENDING_STATS) {
+                String removed = latest.remove(0).toString();
+                existing.computeIfPresent(removed, (key, count) -> count == 1 ? null : count - 1);
+            }
             if (latest.length() < MAX_PENDING_STATS) latest.put(item.event);
         }
         return latest;
@@ -6913,7 +6919,7 @@ public class CapgoUpdater {
                 JSONArray arr = new JSONArray();
                 if (restoredStatsGeneration != statsOwnershipGeneration) {
                     if (combined.stream().allMatch((item) -> item.restored)) return null;
-                    arr = mergePendingStats(file, handoff == null ? combined : handoff, handoff != null);
+                    arr = mergePendingStats(file, handoff == null || shutdownStatsWriteFailed ? combined : handoff, handoff != null);
                 } else {
                     final int start = Math.max(0, combined.size() - MAX_PENDING_STATS);
                     for (int i = start; i < combined.size(); i++) arr.put(combined.get(i).event);
@@ -7716,7 +7722,9 @@ public class CapgoUpdater {
 
         // Write once, then ignore later callbacks so they cannot delete a newer instance's file.
         if (persistStats) {
-            persistStatsQueue(true);
+            synchronized (pendingStatsPersistLock) {
+                shutdownStatsWriteFailed = persistStatsQueue(true) == null;
+            }
         }
 
         try {

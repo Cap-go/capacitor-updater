@@ -28,8 +28,12 @@ public class DownloadWorkerManager {
     // Keep one fallback per work name on each side of a pending cancellation cutoff.
     private static final HashMap<String, PendingEnqueue> pendingEnqueues = new HashMap<>();
 
-    // Guarded by pendingEnqueues, from the tag query until cancellation requests have been issued.
+    // Guarded by pendingEnqueues, from the tag query through the synchronous cancellation pass.
     private static final Set<String> cancellingVersions = new HashSet<>();
+
+    // A timed-out cancel outlives the version gate. Guard its exact queue under
+    // pendingEnqueues until WorkManager settles the old UUID.
+    private static final HashMap<String, UUID> outstandingCancellations = new HashMap<>();
 
     // Only deferred submissions share this gate with version cancellation. A
     // failed lookup leaves the reservation intact. Never wait under the data lock.
@@ -489,7 +493,7 @@ public class DownloadWorkerManager {
         synchronized (pendingEnqueues) {
             PendingEnqueue current = pendingEnqueues.get(uniqueWorkName);
             duplicate = current != null;
-            defer = cancellingVersions.contains(version);
+            defer = cancellingVersions.contains(version) || outstandingCancellations.containsKey(uniqueWorkName);
             if (!duplicate) {
                 pendingEnqueues.put(uniqueWorkName, reservation);
             } else {
@@ -505,7 +509,7 @@ public class DownloadWorkerManager {
                         synchronized (retryGate(version)) {
                             synchronized (pendingEnqueues) {
                                 if (pendingEnqueues.get(uniqueWorkName) != reservation) return;
-                                if (reservation.inVersionSnapshot) {
+                                if (reservation.inVersionSnapshot || outstandingCancellations.containsKey(uniqueWorkName)) {
                                     reservation.dispatchHeld = true;
                                     return;
                                 }
@@ -841,18 +845,28 @@ public class DownloadWorkerManager {
                     } catch (TimeoutException | InterruptedException e) {
                         // The operation still owns this request even though the caller stopped waiting.
                         var deferred = takeCancellation(cutoff, active.name(), work.getId());
-                        finishCancellationAsync(
-                            cancellation,
-                            () -> {
-                                sweepCancelledSnapshots(manager, context, id, 0);
-                                retire.accept(id);
-                            },
-                            (succeeded) -> {
-                                releaseCancellation(id);
-                                settleVersionSnapshot(deferred, succeeded);
-                            },
-                            cancelExecutor
-                        );
+                        String name = active.name();
+                        UUID target = work.getId();
+                        synchronized (pendingEnqueues) {
+                            outstandingCancellations.put(name, target);
+                        }
+                        try {
+                            finishCancellationAsync(
+                                cancellation,
+                                () -> {
+                                    sweepCancelledSnapshots(manager, context, id, 0);
+                                    retire.accept(id);
+                                },
+                                (succeeded) -> {
+                                    releaseCancellation(id);
+                                    finishTimedOutCancellation(name, target, deferred, succeeded);
+                                },
+                                cancelExecutor
+                            );
+                        } catch (RuntimeException failure) {
+                            finishTimedOutCancellation(name, target, deferred, false);
+                            throw failure;
+                        }
                         release = false;
                         throw e;
                     }
@@ -911,6 +925,20 @@ public class DownloadWorkerManager {
             }
             cutoff.removeAll(captured);
             return captured;
+        }
+    }
+
+    private static void finishTimedOutCancellation(String name, UUID target, Set<PendingEnqueue> captured, boolean succeeded) {
+        synchronized (pendingEnqueues) {
+            outstandingCancellations.remove(name, target);
+            settleVersionSnapshot(captured, succeeded);
+            // A fresh reservation was never in the cutoff. Recheck ownership on
+            // either outcome, unless another cancellation now controls dispatch.
+            PendingEnqueue fresh = pendingEnqueues.get(name);
+            if (fresh != null && fresh.dispatchHeld && !fresh.inVersionSnapshot && !outstandingCancellations.containsKey(name)) {
+                fresh.dispatchHeld = false;
+                cancelExecutor.execute(fresh.dispatch);
+            }
         }
     }
 
