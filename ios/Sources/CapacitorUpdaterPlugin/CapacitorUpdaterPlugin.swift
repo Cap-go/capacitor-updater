@@ -1200,7 +1200,6 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return (requestAppId, persist)
     }
 
-    #if CAPGO_UPDATER_PREVIEW
     private func hasRecoverableChannelWithoutLock(_ snapshot: URL, defaults: UserDefaults) -> Bool {
         switch self.defaultChannelPreviewSnapshotWithoutLock(file: snapshot) {
         case .missing:
@@ -1211,7 +1210,6 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return true
         }
     }
-    #endif
 
     private func persistExplicitChannelChange(_ channel: String?, preview: Bool, defaults: UserDefaults) -> Bool {
         guard let stateFile = self.defaultChannelStateFile() else { return false }
@@ -1221,6 +1219,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 try self.persistDefaultChannelStateWithoutLock(channel: channel, file: stateFile)
                 return true
             }
+            #else
+            _ = preview
+            #endif
             guard let snapshot = self.defaultChannelPreviewSnapshotFile() else { return false }
             let pending = self.hasRecoverableChannelWithoutLock(snapshot, defaults: defaults)
             if pending {
@@ -1240,11 +1241,6 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             defaults.removeObject(forKey: previewPreviousDefaultChannelDefaultsKey)
             defaults.removeObject(forKey: previewPreviousDefaultChannelWasSetDefaultsKey)
             return true
-            #else
-            _ = preview
-            try self.persistDefaultChannelStateWithoutLock(channel: channel, file: stateFile)
-            return true
-            #endif
         } catch {
             logger.warn("Cannot save channel choice: \(error.localizedDescription)")
             return false
