@@ -330,14 +330,27 @@ final class UpdateLifecycleTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let snapshot = root.appendingPathComponent("snapshot")
         plugin.snapshotURL = snapshot
-        plugin.stateURL = root
-        defaults.set("preview", forKey: plugin.defaultChannelDefaultsKey)
-        try plugin.persistDefaultChannelPreviewSnapshot(channel: "live", file: snapshot)
-        XCTAssertEqual(plugin.restoreLegacyChannelSnapshotIfNeeded(defaults: defaults), .snapshot("live"))
-        XCTAssertEqual(defaults.string(forKey: plugin.defaultChannelDefaultsKey), "live")
-        XCTAssertEqual(plugin.defaultChannelPreviewSnapshot(file: snapshot), .snapshot("live"))
         let state = root.appendingPathComponent("state")
         plugin.stateURL = state
+        defaults.set("preview", forKey: plugin.defaultChannelDefaultsKey)
+        try plugin.persistDefaultChannelState(channel: "preview", file: state)
+        try Data().write(to: snapshot)
+        let unreadable = plugin.restoreLegacyChannelSnapshotIfNeeded(defaults: defaults)
+        XCTAssertEqual(unreadable, .unreadable)
+        plugin.loadStartupChannel(configDefaultChannel: "configured", pendingChannel: unreadable, defaults: defaults)
+        XCTAssertEqual(updater.defaultChannel, "configured")
+        XCTAssertEqual(plugin.defaultChannelPreviewSnapshot(file: snapshot), .unreadable)
+        XCTAssertEqual(plugin.defaultChannelState(file: state).channel, "preview")
+
+        plugin.stateURL = root
+        try plugin.persistDefaultChannelPreviewSnapshot(channel: "live", file: snapshot)
+        let pending = plugin.restoreLegacyChannelSnapshotIfNeeded(defaults: defaults)
+        XCTAssertEqual(pending, .snapshot("live"))
+        XCTAssertEqual(defaults.string(forKey: plugin.defaultChannelDefaultsKey), "live")
+        XCTAssertEqual(plugin.defaultChannelPreviewSnapshot(file: snapshot), .snapshot("live"))
+        plugin.stateURL = state
+        plugin.loadStartupChannel(configDefaultChannel: "configured", pendingChannel: pending, defaults: defaults)
+        XCTAssertEqual(updater.defaultChannel, "live")
         XCTAssertEqual(plugin.restoreLegacyChannelSnapshotIfNeeded(defaults: defaults), .missing)
         XCTAssertEqual(plugin.defaultChannelState(file: state).channel, "live")
         XCTAssertEqual(plugin.defaultChannelPreviewSnapshot(file: snapshot), .invalidated)
