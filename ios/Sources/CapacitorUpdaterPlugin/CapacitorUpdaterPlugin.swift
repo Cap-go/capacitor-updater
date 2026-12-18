@@ -1469,6 +1469,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             if filtered.count == payloads.count {
                 return
             }
+            guard let stillRaw = retainedEventArguments?.object(forKey: Self.updaterEvent) as AnyObject?,
+                  stillRaw === raw as AnyObject else {
+                return
+            }
             applyRetainedUpdaterEventPayloads(filtered)
             return
         }
@@ -5511,6 +5515,18 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         if next != nil && !next!.isErrorStatus() && next!.getVersionName() != current.getVersionName() {
             logger.info("Next bundle is: \(next!.toString())")
             let resetState = self.implementation.captureResetState()
+            if !next!.isBuiltin() {
+                do {
+                    try self.implementation.requireVersionNotBelowBuiltin(next!.getVersionName())
+                } catch {
+                    if self.implementation.clearNextBundleIfMatches(bundleId: next!.getId()) {
+                        self.queuedBundleGeneration &+= 1
+                    }
+                    self.nextBundleLock.unlock()
+                    logger.warn("Queued bundle below native floor; clearing from installNext")
+                    return false
+                }
+            }
             guard self.implementation.set(bundle: next!) else {
                 self.nextBundleLock.unlock()
                 logger.error("Update to bundle: \(next!.toString()) Failed!")
@@ -5797,8 +5813,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
         logger.info("Native build changed; invalidating legacy preview catalog and pre-preview queue")
         defaults.removeObject(forKey: "previewFallbackVersion")
+        _ = self.implementation.setNextBundle(next: Optional<String>.none)
         if hasActivePreviewSession || hasPrePreviewNextBundle {
-            _ = self.implementation.setNextBundle(next: Optional<String>.none)
             defaults.removeObject(forKey: prevNextKey)
         }
         if hasNonEmptyPreviewCatalog {
@@ -5823,7 +5839,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
         let prevNextKey = "CapacitorUpdater.previewPreviousNextBundle"
         let previousNextId = defaults.string(forKey: prevNextKey) ?? ""
-        if previousNextId.isEmpty {
+        let skipPrePreviewQueueRestore = self.hasNativeBuildVersionChanged()
+        if skipPrePreviewQueueRestore {
+            _ = self.implementation.setNextBundle(next: Optional<String>.none)
+        } else if previousNextId.isEmpty {
             _ = self.implementation.setNextBundle(next: Optional<String>.none)
         } else {
             let previousNext = self.implementation.getBundleInfo(id: previousNextId)

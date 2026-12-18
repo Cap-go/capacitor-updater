@@ -360,6 +360,9 @@ extension CapacitorUpdaterPlugin {
         }
         logger.warn("Ending active preview session after startup version floor rejection")
         self.restorePreviewPreviousAppId()
+        if !self.restorePreviewPreviousDefaultChannel() {
+            logger.warn("Default channel preview restore will retry on next launch")
+        }
         self.previewSessionEnabled = false
         self.previewSessionAlertPending = false
         self.isLeavingPreviewForIncomingLink = false
@@ -804,6 +807,11 @@ extension CapacitorUpdaterPlugin {
 
     private func leavePreviewSessionForIncomingPreviewLink() -> Bool {
         self.showPreviewTransitionLoader(reason: "incoming-preview-deeplink")
+        self.implementation.versionBelowNativeStatDeferralEnabled = true
+        defer {
+            self.implementation.versionBelowNativeStatDeferralEnabled = false
+            self.implementation.flushPendingVersionBelowNativeStat()
+        }
         guard let previewFallbackBundle = self.resolvePreviewFallbackBundle(reason: "incoming preview deeplink") else {
             self.clearIncomingPreviewTransition()
             self.hidePreviewTransitionLoader(reason: "incoming-preview-deeplink-failed")

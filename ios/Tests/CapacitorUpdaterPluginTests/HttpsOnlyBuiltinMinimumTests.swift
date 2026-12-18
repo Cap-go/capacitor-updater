@@ -142,6 +142,22 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         XCTAssertEqual(startupRecovery.sentStatsActions, ["version_below_native"])
     }
 
+    func testBuiltinMinimumDiscardsDeferredRejectionsWhenStatsUrlExplicitlyEmpty() throws {
+        let updater = makeUpdater(statsUrl: "")
+        updater.builtinMinimum = true
+        updater.versionBuild = "2.0.0"
+        updater.versionBelowNativeStatDeferralEnabled = true
+        XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9.9"))
+        XCTAssertEqual(updater.sentStatsActions, [])
+        updater.versionBelowNativeStatDeferralEnabled = false
+        updater.flushPendingVersionBelowNativeStat()
+        XCTAssertEqual(updater.sentStatsActions, [])
+        updater.statsUrl = "https://example.com/stats"
+        XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9.8"))
+        updater.flushPendingVersionBelowNativeStat()
+        XCTAssertEqual(updater.sentStatsActions, ["version_below_native"])
+    }
+
     func testBuiltinMinimumFlushesDistinctDeferredRejections() throws {
         let updater = makeUpdater(statsUrl: "")
         updater.builtinMinimum = true
