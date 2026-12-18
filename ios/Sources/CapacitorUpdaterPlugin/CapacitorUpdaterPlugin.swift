@@ -1435,6 +1435,18 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         payloads.filter { !retainedPayloadIsUpdaterEventNoNeedUpdate($0) }
     }
 
+    static func retainedUpdaterEventPayloads(from raw: Any) -> [Any]? {
+        guard let array = raw as? NSArray else {
+            return nil
+        }
+        var payloads: [Any] = []
+        payloads.reserveCapacity(array.count)
+        for index in 0..<array.count {
+            payloads.append(array.object(at: index))
+        }
+        return payloads
+    }
+
     private func applyRetainedUpdaterEventPayloads(_ payloads: [Any]) {
         if payloads.isEmpty {
             retainedEventArguments?.removeObject(forKey: Self.updaterEvent)
@@ -1447,8 +1459,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         guard let raw = retainedEventArguments?.object(forKey: Self.updaterEvent) else {
             return
         }
-        if let array = raw as? NSArray {
-            let payloads: [Any] = array.map { $0 }
+        if let payloads = CapacitorUpdaterPlugin.retainedUpdaterEventPayloads(from: raw) {
             let filtered = CapacitorUpdaterPlugin.retainedUpdaterEventPayloadsRemovingNoNeedUpdate(payloads)
             if filtered.count == payloads.count {
                 return
@@ -4187,12 +4198,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         guard let raw = retainedEventArguments?.object(forKey: Self.updaterEvent) else {
             return []
         }
-        let payloads: [Any]
-        if let array = raw as? NSArray {
-            payloads = array.map { $0 }
-        } else {
-            payloads = [raw]
-        }
+        let payloads = CapacitorUpdaterPlugin.retainedUpdaterEventPayloads(from: raw) ?? [raw]
         return payloads.compactMap { payload in
             (payload as? [String: Any])?["type"] as? String
         }
@@ -5779,7 +5785,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
 
         logger.info("Native build changed; invalidating legacy preview catalog and pre-preview queue")
-        _ = self.implementation.setPreviewFallbackBundle(fallback: nil)
+        defaults.removeObject(forKey: "previewFallbackVersion")
         _ = self.implementation.setNextBundle(next: Optional<String>.none)
         defaults.removeObject(forKey: prevNextKey)
         defaults.removeObject(forKey: sessionsKey)
