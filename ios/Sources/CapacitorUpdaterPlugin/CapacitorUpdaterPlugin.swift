@@ -1161,6 +1161,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 self.logger.warn("Stored bundle is below the native version. Resetting startup bundle to builtin.")
                 self.implementation.resetRejectedStartupBundle()
                 didResetCurrentBundle = true
+                #if CAPGO_UPDATER_PREVIEW
+                if self.isPreviewSessionStateActive() {
+                    self.endActivePreviewSessionForStartupFloorRejection()
+                }
+                #endif
             }
         }
         self.reportAppLaunchStart()
@@ -4457,7 +4462,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         backendError: String,
         res: AppVersion,
         current: BundleInfo,
-        plannedDirectUpdate: Bool
+        plannedDirectUpdate: Bool,
+        admittedBackgroundCheckGeneration: UInt64
     ) {
         let (responseKind, message, latestVersionName) = self.notifyUpdateCheckResult(
             backendError: backendError,
@@ -4482,7 +4488,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             current: current,
             error: isFailure,
             plannedDirectUpdate: plannedDirectUpdate,
-            sendStats: false
+            sendStats: false,
+            admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
         )
     }
 
@@ -4502,6 +4509,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         // whether it succeeds, fails, or is skipped (e.g., already up to date)
         downloadLock.lock()
         defer { downloadLock.unlock() }
+        var generationStillCurrent = true
+        if let admitted = admittedBackgroundCheckGeneration {
+            generationStillCurrent = admitted == backgroundCheckGeneration
+        }
         downloadInProgress = false
         downloadActiveVersionName = nil
         downloadStartTime = nil
@@ -4512,19 +4523,17 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             if sendStats {
                 self.implementation.sendStats(action: failureAction, versionName: current.getVersionName())
             }
+            var clearRetainedOnFailure: [String] = []
+            if generationStillCurrent {
+                clearRetainedOnFailure.append("noNeedUpdate")
+            }
             self.notifyListenersOnMain(
                 failureEvent,
                 data: ["version": latestVersionName],
-                clearRetainedEvents: ["noNeedUpdate"]
+                clearRetainedEvents: clearRetainedOnFailure
             )
         }
-        var shouldNotifyNoNeedUpdate = notifyNoNeedUpdate && !error
-        if shouldNotifyNoNeedUpdate, let admitted = admittedBackgroundCheckGeneration {
-            downloadLock.lock()
-            let stillCurrent = admitted == backgroundCheckGeneration
-            downloadLock.unlock()
-            shouldNotifyNoNeedUpdate = stillCurrent
-        }
+        let shouldNotifyNoNeedUpdate = notifyNoNeedUpdate && !error && generationStillCurrent
         if shouldNotifyNoNeedUpdate {
             // Retained like updateAvailable/appReady: the check can finish before the JS listener attaches.
             self.notifyListenersOnMain(
@@ -4703,7 +4712,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     backendError: backendError,
                     res: res,
                     current: current,
-                    plannedDirectUpdate: plannedDirectUpdate
+                    plannedDirectUpdate: plannedDirectUpdate,
+                    admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                 )
                 return
             }
@@ -5777,19 +5787,26 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         let defaults = UserDefaults.standard
         let prevNextKey = "CapacitorUpdater.previewPreviousNextBundle"
         let sessionsKey = "CapacitorUpdater.previewSessions"
-        let hasPreviewArtifacts = defaults.bool(forKey: "CapacitorUpdater.previewSession")
-            || defaults.object(forKey: prevNextKey) != nil
-            || defaults.object(forKey: sessionsKey) != nil
-        guard hasPreviewArtifacts else {
+        let hasActivePreviewSession = defaults.bool(forKey: "CapacitorUpdater.previewSession")
+        let previousNextBundleId = defaults.string(forKey: prevNextKey) ?? ""
+        let hasPrePreviewNextBundle = !previousNextBundleId.isEmpty
+        let hasNonEmptyPreviewCatalog = (defaults.dictionary(forKey: sessionsKey)?.isEmpty == false)
+        guard hasActivePreviewSession || hasPrePreviewNextBundle || hasNonEmptyPreviewCatalog else {
             return
         }
 
         logger.info("Native build changed; invalidating legacy preview catalog and pre-preview queue")
         defaults.removeObject(forKey: "previewFallbackVersion")
-        _ = self.implementation.setNextBundle(next: Optional<String>.none)
-        defaults.removeObject(forKey: prevNextKey)
-        defaults.removeObject(forKey: sessionsKey)
-        defaults.removeObject(forKey: "CapacitorUpdater.previewSession")
+        if hasActivePreviewSession || hasPrePreviewNextBundle {
+            _ = self.implementation.setNextBundle(next: Optional<String>.none)
+            defaults.removeObject(forKey: prevNextKey)
+        }
+        if hasNonEmptyPreviewCatalog {
+            defaults.removeObject(forKey: sessionsKey)
+        }
+        if hasActivePreviewSession {
+            defaults.removeObject(forKey: "CapacitorUpdater.previewSession")
+        }
         defaults.synchronize()
     }
 

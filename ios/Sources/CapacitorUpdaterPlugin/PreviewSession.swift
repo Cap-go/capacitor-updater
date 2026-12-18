@@ -354,6 +354,26 @@ extension CapacitorUpdaterPlugin {
         self.previewSessionEnabled || self.isLeavingPreviewForIncomingLink || self.implementation.previewSession
     }
 
+    func endActivePreviewSessionForStartupFloorRejection() {
+        guard self.isPreviewSessionStateActive() else {
+            return
+        }
+        logger.warn("Ending active preview session after startup version floor rejection")
+        self.restorePreviewPreviousAppId()
+        self.previewSessionEnabled = false
+        self.previewSessionAlertPending = false
+        self.isLeavingPreviewForIncomingLink = false
+        self.implementation.previewSession = false
+        self.implementation.flushPendingVersionBelowNativeStat()
+        self.shakeMenuEnabled = self.getBooleanConfig("shakeMenu", defaultValue: false)
+        self.shakeChannelSelectorEnabled = self.getBooleanConfig("allowShakeChannelSelector", defaultValue: false)
+        self.shakeMenuGesture = Self.normalizedShakeMenuGesture(self.getStringConfig("shakeMenuGesture", defaultValue: Self.shakeMenuGestureShake))
+        self.syncShakeMenuGestureRecognizer()
+        UserDefaults.standard.set(false, forKey: self.previewSessionDefaultsKey)
+        UserDefaults.standard.set(false, forKey: self.previewSessionAlertPendingDefaultsKey)
+        UserDefaults.standard.synchronize()
+    }
+
     func shouldBlockAutoUpdateForPreviewSession() -> Bool {
         guard self.isPreviewSessionStateActive() else {
             return false
