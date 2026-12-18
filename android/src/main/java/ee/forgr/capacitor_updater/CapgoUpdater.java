@@ -1304,6 +1304,10 @@ public class CapgoUpdater {
     }
 
     private void settleCancelledManifest(String id, String dest, String version) {
+        settleCancelledManifest(id, dest, version, false);
+    }
+
+    private void settleCancelledManifest(String id, String dest, String version, boolean preRequestRefusal) {
         deleteLock.lock();
         try {
             // Terminal rows still own their staging files and retry marker. A replacement
@@ -1324,10 +1328,11 @@ public class CapgoUpdater {
                 .edit()
                 .remove(id + MANIFEST_DEST_SUFFIX)
                 .commit();
+            // Settle before releasing the destination guard to a replacement.
+            retireChargedRetryAttempt(version, id, preRequestRefusal);
         } finally {
             deleteLock.unlock();
         }
-        retireChargedRetryAttempt(version, id, false);
         deleteManifestStagingFolder(dest);
     }
 
@@ -2960,20 +2965,26 @@ public class CapgoUpdater {
             // Shutdown of a live-only request waits for terminal delivery.
             // If WorkManager prunes the row first, use the same destination
             // and successor guards as an explicit cancellation.
-            java.util.function.BiConsumer<java.util.UUID, Boolean> retireMissingOrCancelled = (requestId, discard) ->
+            java.util.function.BiConsumer<java.util.UUID, WorkInfo> retireTerminal = (requestId, terminal) ->
                 io.execute(() -> {
                     try {
                         try {
                             DataManager data = DataManager.getInstance();
-                            if (discard) data.discardKeepCandidate(id, requestId);
+                            if (terminal == null && observed.provisional) data.discardKeepCandidate(id, requestId);
                             else data.retireObservedManifest(id, observedVersion, requestId);
                         } finally {
                             // Retire first so the successor check in reportLostTransfer cannot see this attempt.
                             retireDownloadFinalization(finalization);
                         }
                         String liveDest = liveCancellationDest.get();
-                        if (liveDest != null) settleCancelledManifest(id, liveDest, observedVersion);
-                        else reportLostTransfer.run();
+                        if (liveDest != null) {
+                            // Missing and cancelled work cannot prove that no bytes were requested.
+                            boolean refused =
+                                terminal != null &&
+                                terminal.getState() == WorkInfo.State.FAILED &&
+                                terminal.getOutputData().getBoolean(DownloadService.PRE_REQUEST_REFUSAL, false);
+                            settleCancelledManifest(id, liveDest, observedVersion, refused);
+                        } else reportLostTransfer.run();
                     } finally {
                         cancelled.run();
                     }
@@ -3033,7 +3044,7 @@ public class CapgoUpdater {
                     if (!workInfos.isEmpty() || !terminalHandled.compareAndSet(false, true)) return;
                     removeObserver.run();
                     observedDownloadVersions.remove(registration);
-                    retireMissingOrCancelled.accept(observed.pinnedId(), observed.provisional);
+                    retireTerminal.accept(observed.pinnedId(), null);
                     return;
                 }
                 if (workInfo == null && workInfos.isEmpty()) {
@@ -3056,7 +3067,7 @@ public class CapgoUpdater {
                     removeObserver.run();
                     observedDownloadVersions.remove(registration);
                     if (liveCancellationDest.get() != null) {
-                        retireMissingOrCancelled.accept(workInfo.getId(), false);
+                        retireTerminal.accept(workInfo.getId(), workInfo);
                         return;
                     }
                 }

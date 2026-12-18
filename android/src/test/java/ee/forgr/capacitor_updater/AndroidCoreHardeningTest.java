@@ -3147,6 +3147,7 @@ public class AndroidCoreHardeningTest {
     private enum MissingRead {
         DELETED,
         ABSENT_RESET,
+        REFUSED,
         ZIP_RESET,
         ZIP_CANCELLED,
         CANCELLED,
@@ -3173,6 +3174,11 @@ public class AndroidCoreHardeningTest {
     @Test
     public void liveOnlyShutdownRetiresRunningManifest() throws Exception {
         assertMissingObserver(true, false, true, true, MissingRead.RUNNING);
+    }
+
+    @Test
+    public void rejectedShutdownCancellationRefundsConfirmedPreRequestRefusal() throws Exception {
+        assertMissingObserver(true, false, true, true, MissingRead.REFUSED);
     }
 
     @Test
@@ -3351,7 +3357,9 @@ public class AndroidCoreHardeningTest {
             when(success.getState()).thenReturn(WorkInfo.State.SUCCEEDED);
             when(success.getProgress()).thenReturn(Data.EMPTY);
             File partial = null;
-            if (zip || read == MissingRead.ABSENT_RESET) {
+            boolean refusal = read == MissingRead.REFUSED;
+            boolean failed = refusal || read == MissingRead.FAILED;
+            if (zip || read == MissingRead.ABSENT_RESET || (liveOnly && failed)) {
                 assertEquals(CapgoUpdater.RETRY_CHARGED, updater.chargeIncompleteDownloadRetry("1.2.3", true));
                 updater.bindChargedRetryAttempt("1.2.3", id);
                 assertEquals(id, updater.pendingRetryChargeAttempt("1.2.3"));
@@ -3373,9 +3381,10 @@ public class AndroidCoreHardeningTest {
                         .putString(DownloadService.FILEDEST, dest)
                         .putString(DownloadService.VERSION, "1.2.3")
                         .putBoolean(DownloadService.IS_MANIFEST, true)
+                        .putBoolean(DownloadService.PRE_REQUEST_REFUSAL, refusal)
                         .build()
                 );
-                if (read == MissingRead.FAILED) when(success.getState()).thenReturn(WorkInfo.State.FAILED);
+                if (failed) when(success.getState()).thenReturn(WorkInfo.State.FAILED);
                 if (read == MissingRead.FINISHED) exact.setValue(success);
             }
             assertEquals(!liveOnly && !zip, DataManager.hasSnapshot(context, id));
@@ -3431,7 +3440,7 @@ public class AndroidCoreHardeningTest {
                 assertEquals(!liveOnly && !zip, DataManager.hasSnapshot(context, id));
                 if (liveOnly) {
                     assertTrue(requests.getValue().getWorkSpec().input.getBoolean(DataManager.LIVE_ONLY, false));
-                    if (read == MissingRead.FAILED) when(manager.cancelWorkById(original)).thenThrow(new IllegalStateException("rejected"));
+                    if (failed) when(manager.cancelWorkById(original)).thenThrow(new IllegalStateException("rejected"));
                     updater.shutdown(true);
                     verify(manager).cancelWorkById(original);
                     assertNotNull(updater.prefs.getString(id + CapgoUpdater.MANIFEST_DEST_SUFFIX, null));
@@ -3480,7 +3489,7 @@ public class AndroidCoreHardeningTest {
                     assertNotNull(data.queuedManifest(id, digest, original));
                     if (!liveOnly) assertNotNull(data.loadManifest(app, id, digest));
                     assertNotNull(updater.prefs.getString(id + CapgoUpdater.MANIFEST_DEST_SUFFIX, null));
-                    assertTrue(data.reserveManifestPublication(id, original));
+                    if (!failed) assertTrue(data.reserveManifestPublication(id, original));
                 }
                 if (reset) updater.prefs.edit().putLong(CapgoUpdater.RESET_GENERATION, 1L).commit();
                 if (zip || read == MissingRead.CANCELLED || read == MissingRead.RESET) when(success.getState()).thenReturn(
@@ -3499,6 +3508,11 @@ public class AndroidCoreHardeningTest {
                     assertEquals(1, updater.incompleteDownloadRetryCount("1.2.3"));
                 }
                 if (liveOnly) {
+                    if (failed) {
+                        assertNull(updater.pendingRetryChargeAttempt("1.2.3"));
+                        assertEquals(refusal ? 0 : 1, updater.incompleteDownloadRetryCount("1.2.3"));
+                        assertEquals(refusal, updater.hasIncompleteDownloadRetryReservation("1.2.3"));
+                    }
                     assertEquals(BundleStatus.ERROR, updater.getBundleInfo(id).getStatus());
                     assertFalse(new File(updater.documentsDir, "versions/" + id + "/index.html").exists());
                     assertFalse(updater.prefs.contains(id + CapgoUpdater.MANIFEST_DEST_SUFFIX));
