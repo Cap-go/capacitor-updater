@@ -1448,7 +1448,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
         if let array = raw as? NSArray {
-            let payloads = array as [Any]
+            let payloads: [Any] = array.map { $0 }
             let filtered = CapacitorUpdaterPlugin.retainedUpdaterEventPayloadsRemovingNoNeedUpdate(payloads)
             if filtered.count == payloads.count {
                 return
@@ -4189,7 +4189,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         let payloads: [Any]
         if let array = raw as? NSArray {
-            payloads = array as [Any]
+            payloads = array.map { $0 }
         } else {
             payloads = [raw]
         }
