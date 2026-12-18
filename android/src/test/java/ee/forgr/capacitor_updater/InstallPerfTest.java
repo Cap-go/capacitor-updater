@@ -47,6 +47,25 @@ public class InstallPerfTest {
     }
 
     @Test
+    public void storedLocalNameMismatchUsesOrderedReader() throws Exception {
+        perfTestRoot = Files.createTempDirectory("capgo-local-name").toFile();
+        File zip = new File(perfTestRoot, "stored.zip");
+        writeStoredZip(zip, 32, 8);
+        CapgoUpdater updater = new CapgoUpdater(mock(Logger.class));
+        updater.documentsDir = perfTestRoot;
+        File target = new File(perfTestRoot, "parallel").getCanonicalFile();
+        byte[] archive = Files.readAllBytes(zip.toPath());
+        assertEquals('f', archive[34]);
+        archive[34] = 'g';
+        Files.write(zip.toPath(), archive);
+        org.junit.Assert.assertFalse(ParallelZip.extract(updater, zip, target, 4096, 256, 32, () -> false, (ignored) -> {}));
+        org.junit.Assert.assertFalse(target.exists());
+        File output = updater.unzip("test", zip, "ordered", 4096, 256, 32);
+        assertTrue(new File(output, "www/g0.js").isFile());
+        org.junit.Assert.assertFalse(new File(output, "www/f0.js").exists());
+    }
+
+    @Test
     public void largeArchiveRejectsCorruptStoredLocalCrc() throws Exception {
         perfTestRoot = Files.createTempDirectory("capgo-stored-crc").toFile();
         File zip = new File(perfTestRoot, "stored.zip");

@@ -115,6 +115,7 @@ public class CapgoUpdater {
     static final long DOWNLOAD_FUTURE_TIMEOUT_MINUTES = 10;
     static final String MANIFEST_STAGING_PREFIX = "capgo_manifest_";
     private static final String RECOVERY_RECEIPT_SUFFIX = "_manifest_publication";
+    private static final String DOWNLOAD_GENERATION_SUFFIX = "_download_generation";
     static final String MANIFEST_DEST_SUFFIX = "_manifest_dest";
     /** ZIP archive name (under documentsDir) a background download renames its temp file to before unzip. */
     static final String ZIP_DEST_SUFFIX = "_zip_dest";
@@ -1046,6 +1047,10 @@ public class CapgoUpdater {
                 ) {
                     continue;
                 }
+                // A process can exit after retiring the payload but before committing ERROR.
+                // Legacy rows without a generation still count as genuinely interrupted.
+                long generation = prefs.getLong(RESET_GENERATION, 0);
+                boolean reset = prefs.getLong(info.getId() + DOWNLOAD_GENERATION_SUFFIX, generation) != generation;
                 this.cleanupManifestStagingAfterDownloadCancelled(info.getId());
                 if (this.context() != null) {
                     // Cancel only the stale bundle's unique work, never a newer same-version download.
@@ -1054,7 +1059,7 @@ public class CapgoUpdater {
                 this.markInterruptedDownloadBundle(info.getId());
                 this.saveBundleInfo(info.getId(), info.setStatus(BundleStatus.ERROR));
                 this.removeCappedInterruptedBundleFilesLocked(info.getId(), version);
-                if (this.prefs != null && !this.prefs.getBoolean(reportedKey, false)) {
+                if (!reset && this.prefs != null && !this.prefs.getBoolean(reportedKey, false)) {
                     reportFailure = true;
                     final SharedPreferences.Editor prefsEditor = this.editPrefs();
                     if (prefsEditor != null) {
@@ -1240,12 +1245,7 @@ public class CapgoUpdater {
     }
 
     void saveManifestStagingDest(final String bundleId, final String dest) {
-        final SharedPreferences.Editor prefsEditor = this.editPrefs();
-        if (prefsEditor == null || bundleId == null || dest == null || dest.isEmpty()) {
-            return;
-        }
-        prefsEditor.putString(bundleId + MANIFEST_DEST_SUFFIX, dest);
-        prefsEditor.commit();
+        if (prefs != null) saveDownloadDestination(bundleId, dest, true, prefs.getLong(RESET_GENERATION, 0));
     }
 
     void clearManifestStagingDest(final String bundleId) {
@@ -1262,12 +1262,13 @@ public class CapgoUpdater {
         prefsEditor.commit();
     }
 
-    void saveZipDest(final String bundleId, final String dest) {
+    void saveDownloadDestination(final String bundleId, final String dest, boolean manifest, long generation) {
         final SharedPreferences.Editor prefsEditor = this.editPrefs();
         if (prefsEditor == null || bundleId == null || dest == null || dest.isEmpty()) {
             return;
         }
-        prefsEditor.putString(bundleId + ZIP_DEST_SUFFIX, dest);
+        prefsEditor.putString(bundleId + (manifest ? MANIFEST_DEST_SUFFIX : ZIP_DEST_SUFFIX), dest);
+        prefsEditor.putLong(bundleId + DOWNLOAD_GENERATION_SUFFIX, generation);
         prefsEditor.commit();
     }
 
@@ -1354,7 +1355,7 @@ public class CapgoUpdater {
         if (this.prefs != null) {
             for (final String key : new ArrayList<>(this.prefs.getAll().keySet())) {
                 if (!isZipDestKey(key)) {
-                    // Only keys written by saveZipDest (ten-character bundle id + suffix): other preferences such as
+                    // Only ZIP keys written by saveDownloadDestination (ten-character bundle id + suffix): other preferences such as
                     // retry counters of a version named "x_zip_dest" share the suffix but are not archive records.
                     continue;
                 }
@@ -2684,7 +2685,14 @@ public class CapgoUpdater {
                     boolean manifest = isManifestStagingFolderName(dest);
                     if (manifest) liveOnly = data.liveOnlyRequest(id, observedVersion, pinned);
                     if (liveOnly != null) {
-                        liveCancellationDest.set(dest);
+                        // Shutdown owns cleanup only if publication has not already been claimed.
+                        synchronized (terminalHandled) {
+                            if (terminalHandled.get()) {
+                                liveOnly = null;
+                                return;
+                            }
+                            liveCancellationDest.set(dest);
+                        }
                         return;
                     }
                     if (!terminalHandled.compareAndSet(false, true)) return;
@@ -2909,7 +2917,17 @@ public class CapgoUpdater {
                     // A terminal ZIP consumes its attempt even when reset or deletion suppresses reporting.
                     // The charge is keyed by attempt ID, so a different same-version retry keeps its charge.
                     if (!manifest) retireChargedRetryAttempt(observedVersion, id, false);
-                    if (isBundleBeingDeleted(id) || !hasStoredBundleInfo(id)) return;
+                    if (isBundleBeingDeleted(id) || !hasStoredBundleInfo(id) || getBundleInfo(id).isDeleting()) {
+                        if (manifest && attemptDest.equals(prefs.getString(id + MANIFEST_DEST_SUFFIX, null))) {
+                            prefs
+                                .edit()
+                                .remove(id + MANIFEST_DEST_SUFFIX)
+                                .commit();
+                            retireChargedRetryAttempt(observedVersion, id, false);
+                            deleteManifestStagingFolder(attemptDest);
+                        }
+                        return;
+                    }
                     BundleInfo row = getBundleInfo(id);
                     String key = id + (manifest ? MANIFEST_DEST_SUFFIX : ZIP_DEST_SUFFIX);
                     if (
@@ -3066,10 +3084,17 @@ public class CapgoUpdater {
                         notifyDownload(id, percent);
                         break;
                     case SUCCEEDED:
-                        if (!terminalHandled.compareAndSet(false, true)) break;
+                        synchronized (terminalHandled) {
+                            if (!terminalHandled.compareAndSet(false, true)) break;
+                        }
                         removeObserver.run();
                         observedDownloadVersions.remove(registration);
 
+                        if (liveCancellationDest.get() != null) {
+                            // Cancellation lost the race. Keep the terminal callback for cleanup only.
+                            retireMissingOrCancelled.accept(workInfo.getId(), false);
+                            break;
+                        }
                         logger.info("Download succeeded: " + workInfo.getState());
                         Data outputData = workInfo.getOutputData();
                         String dest = outputData.getString(DownloadService.FILEDEST);
@@ -3348,12 +3373,8 @@ public class CapgoUpdater {
         try {
             finalization = prepareDownloadObserver(context, id, version, setNext, downloadContext, registration, dest);
 
-            if (manifest != null) {
-                DataManager.getInstance().setManifest(id, manifest);
-                this.saveManifestStagingDest(id, dest);
-            } else {
-                this.saveZipDest(id, dest);
-            }
+            if (manifest != null) DataManager.getInstance().setManifest(id, manifest);
+            saveDownloadDestination(id, dest, manifest != null, finalization.manifestGeneration);
 
             final DownloadFinalization owner = finalization;
             DownloadWorkerManager.enqueueDownload(
@@ -7711,6 +7732,7 @@ public class CapgoUpdater {
             if (prefsEditor == null) {
                 return false;
             }
+            if (info == null || info.getStatus() != BundleStatus.DOWNLOADING) prefsEditor.remove(id + DOWNLOAD_GENERATION_SUFFIX);
             // Save the failure handoff atomically with ERROR, before the next launch can skip the row.
             if (recoveredFailure) {
                 prefsEditor.putBoolean(INTERRUPTED_DOWNLOAD_BUNDLE_PREFIX + id, true);

@@ -169,7 +169,11 @@ final class ParallelZip {
                 int nameLength = Short.toUnsignedInt(record.getShort(26));
                 int extraLength = Short.toUnsignedInt(record.getShort(28));
                 if ((flags & 1) != 0 || entry.getCompressedSize() < 0 || entry.getCompressedSize() > length) return false;
-                long end = input.getFilePointer() + nameLength + extraLength + entry.getCompressedSize();
+                // ZipFile uses the central name for STORED data; the ordered reader uses the local name.
+                byte[] name = new byte[nameLength];
+                input.readFully(name);
+                if (!java.util.Arrays.equals(name, entry.getName().getBytes(java.nio.charset.StandardCharsets.UTF_8))) return false;
+                long end = input.getFilePointer() + extraLength + entry.getCompressedSize();
                 if (end > length) return false;
                 input.seek(end);
                 int offset = 14;
