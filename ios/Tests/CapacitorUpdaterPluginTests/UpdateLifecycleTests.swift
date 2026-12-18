@@ -359,8 +359,18 @@ final class UpdateLifecycleTests: XCTestCase {
         let state = root.appendingPathComponent("state")
         plugin.snapshotURL = snapshot
         plugin.stateURL = state
+        let liveWriter = plugin.channelChangeWriter(defaults: defaults)
+        XCTAssertTrue(liveWriter("live", "configured"))
+        XCTAssertTrue(plugin.beginPreviewChannelTransition())
+        XCTAssertFalse(plugin.beginPreviewChannelTransition())
         try plugin.persistDefaultChannelPreviewSnapshot(channel: "live", file: snapshot)
+        let duringEntry = plugin.channelChangeWriter(defaults: defaults)
+        XCTAssertFalse(liveWriter("late", "configured"))
+        XCTAssertFalse(duringEntry(nil, "configured"))
+        XCTAssertEqual(plugin.defaultChannelState(file: state).channel, "live")
         plugin.previewSessionEnabled = true
+        plugin.finishPreviewChannelTransition()
+        XCTAssertFalse(duringEntry("late", "configured"))
         let writer = plugin.channelChangeWriter(defaults: defaults)
         XCTAssertTrue(writer("preview", "configured"))
         XCTAssertEqual(plugin.defaultChannelPreviewSnapshot(file: snapshot), .snapshot("live"))

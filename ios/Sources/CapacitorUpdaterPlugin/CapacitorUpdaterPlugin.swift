@@ -297,6 +297,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private let cleanupStateLock = NSLock()
     let defaultChannelStateLock = NSRecursiveLock()
     private var channelGeneration = 0
+    private var preparingPreviewChannel = false
     private let cleanupGroup = DispatchGroup()
     private var cleanupComplete = false
     private var cleanupTimedOut = false
@@ -995,6 +996,25 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return self.persistDefaultChannelStateFromDefaultsWithoutLock(stateFile: stateFile, defaults: .standard)
     }
 
+    #if CAPGO_UPDATER_PREVIEW
+    // Close the live write window before reading the channel for the preview snapshot.
+    func beginPreviewChannelTransition() -> Bool {
+        defaultChannelStateLock.lock()
+        defer { defaultChannelStateLock.unlock() }
+        guard !preparingPreviewChannel else { return false }
+        preparingPreviewChannel = true
+        channelGeneration &+= 1
+        return true
+    }
+
+    func finishPreviewChannelTransition() {
+        defaultChannelStateLock.lock()
+        defer { defaultChannelStateLock.unlock() }
+        preparingPreviewChannel = false
+        channelGeneration &+= 1
+    }
+    #endif
+
     // Bind the write to the session that issued the request, without locking across the network.
     func channelChangeWriter(defaults: UserDefaults = .standard) -> (String?, String) -> Bool {
         defaultChannelStateLock.lock()
@@ -1005,7 +1025,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             guard let self else { return false }
             self.defaultChannelStateLock.lock()
             defer { self.defaultChannelStateLock.unlock() }
-            guard generation == self.channelGeneration,
+            guard !self.preparingPreviewChannel, generation == self.channelGeneration,
                   preview == (self.previewSessionEnabled || self.implementation.previewSession),
                   self.persistExplicitChannelChange(channel, preview: preview, defaults: defaults) else { return false }
             self.reconcileDefaultChannelDefaults(with: channel, defaults: defaults)

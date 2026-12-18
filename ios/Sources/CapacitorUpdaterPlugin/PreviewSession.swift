@@ -299,6 +299,15 @@ extension CapacitorUpdaterPlugin {
     }
 
     private func preparePreviewFallbackIfNeeded() -> Bool {
+        guard beginPreviewChannelTransition() else { return false }
+        guard savePreviewFallbackIfNeeded() else {
+            finishPreviewChannelTransition()
+            return false
+        }
+        return true
+    }
+
+    private func savePreviewFallbackIfNeeded() -> Bool {
         if self.previewSessionEnabled {
             return true
         }
@@ -342,6 +351,7 @@ extension CapacitorUpdaterPlugin {
         self.previewSessionEnabled = true
         self.previewSessionAlertPending = true
         self.implementation.previewSession = true
+        self.finishPreviewChannelTransition()
         self.shakeMenuEnabled = true
         self.syncShakeMenuGestureRecognizer()
         UserDefaults.standard.set(true, forKey: self.previewSessionDefaultsKey)
@@ -444,6 +454,7 @@ extension CapacitorUpdaterPlugin {
             }
 
             guard self.implementation.set(id: id) else {
+                self.finishPreviewChannelTransition()
                 self.hidePreviewTransitionLoader(reason: "set-preview-failed")
                 call.reject("Preview \(id) cannot be applied")
                 return
@@ -481,6 +492,7 @@ extension CapacitorUpdaterPlugin {
         }
 
         guard self.implementation.set(id: id) else {
+            self.finishPreviewChannelTransition()
             self.hidePreviewTransitionLoader(reason: "set-preview-menu-failed")
             return false
         }
