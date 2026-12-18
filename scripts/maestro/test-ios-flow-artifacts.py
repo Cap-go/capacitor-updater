@@ -113,6 +113,33 @@ class IOSFlowArtifactTests(unittest.TestCase):
         self.artifacts = self.root / 'assets'
         self.artifacts.mkdir()
 
+    def test_boot_only_leaves_xctest_startup_to_the_flow(self):
+        tools = self.root / '.maestro' / 'bin'
+        tools.mkdir(parents=True)
+        for name, body in {
+            'xcrun': f"""if [ "$*" = "simctl list devices available" ]; then
+  echo "-- iOS 18.5 --"
+  echo "    iPhone SE (3rd generation) ({SIMULATOR_ID}) (Shutdown)"
+  echo "-- iOS 26.2 --"
+  echo "    iPhone 16e (11111111-2222-3333-4444-555555555555) (Shutdown)"
+fi""",
+            'maestro': 'touch "$HOME/driver"; exit 1',
+        }.items():
+            tool = tools / name
+            tool.write_text(f'#!/bin/sh\n{body}\n')
+            tool.chmod(0o755)
+        env = {'PATH': f'{tools}:{os.environ["PATH"]}', 'HOME': str(self.root),
+               'CAPGO_MAESTRO_IOS_BOOTSTRAP_DIR': str(self.root / 'state'),
+               'CAPGO_MAESTRO_IOS_KEEP_DAEMONS': '1', 'CAPGO_MAESTRO_IOS_PREWARM_DRIVER': '0'}
+        script = pathlib.Path(__file__).with_name('ios-ci-bootstrap.sh')
+        for command in ('start', 'maestro-ready', 'wait'):
+            result = subprocess.run(['bash', str(script), command], env=env,
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('deferring Maestro startup', result.stdout)
+        self.assertEqual((self.root / 'state' / 'simulator-id').read_text().strip(), SIMULATOR_ID)
+        self.assertFalse((self.root / 'driver').exists())
+
     def run_shell(self, script, ending='pass'):
         return subprocess.run(
             ['bash', '-c', 'set -euo pipefail\n' + script],

@@ -198,6 +198,14 @@ run_bootstrap() {
   done
   stage_done
 
+  # The CI matrices each run one scenario. Avoid a second Maestro process and driver handshake.
+  if [[ "${CAPGO_MAESTRO_IOS_PREWARM_DRIVER:-1}" == "0" ]]; then
+    echo "[bootstrap] deferring Maestro startup to the test flow"
+    echo ok > "$STATUS_FILE.tmp"
+    mv "$STATUS_FILE.tmp" "$STATUS_FILE"
+    return 0
+  fi
+
   stage_started "maestro driver"
   MAESTRO_CLI_NO_ANALYTICS=1 run_with_timeout "$DRIVER_TIMEOUT_SECONDS" \
     "$MAESTRO_BIN_DIR/maestro" test \
