@@ -3102,6 +3102,16 @@ public class AndroidCoreHardeningTest {
     }
 
     @Test
+    public void liveOnlyShutdownKeepsRunningManifestUntilIdle() throws Exception {
+        assertMissingObserver(true, false, true, true, MissingRead.RUNNING);
+    }
+
+    @Test
+    public void liveOnlyShutdownKeepsUnverifiedManifestUntilIdle() throws Exception {
+        assertMissingObserver(true, false, true, true, MissingRead.TIMEOUT);
+    }
+
+    @Test
     public void emptyQueueRetiresConfirmedFinishedManifest() throws Exception {
         assertMissingObserver(true, false, true, false, MissingRead.FINISHED);
     }
@@ -3273,10 +3283,24 @@ public class AndroidCoreHardeningTest {
             if (provisional) verify(unavailable).get(1L, TimeUnit.SECONDS);
             boolean keep = read == MissingRead.RUNNING || read == MissingRead.TIMEOUT;
             assertEquals(keep, DataManager.getInstance().hasManifestRequest(id, original));
-            assertEquals(successor || keep, DataManager.hasSnapshot(app, id));
+            assertEquals(successor || (keep && !liveOnly), DataManager.hasSnapshot(app, id));
             if (keep) {
-                assertNotNull(DataManager.getInstance().queuedManifest(id, digest, original));
-                assertNotNull(DataManager.getInstance().loadManifest(app, id, digest));
+                var data = DataManager.getInstance();
+                assertNotNull(data.queuedManifest(id, digest, original));
+                if (!liveOnly) assertNotNull(data.loadManifest(app, id, digest));
+                if (liveOnly) assertNotNull(updater.prefs.getString(id + CapgoUpdater.MANIFEST_DEST_SUFFIX, null));
+                try (var downloads = org.mockito.Mockito.mockStatic(DownloadWorkerManager.class)) {
+                    downloads
+                        .when(() -> DownloadWorkerManager.getAllUnfinishedDownloadTags(context))
+                        .thenReturn(null, Set.of(id), Set.of());
+                    data.cleanupFinishedManifests(context);
+                    assertTrue(data.hasManifestRequest(id, original));
+                    data.cleanupFinishedManifests(context);
+                    assertNotNull(data.queuedManifest(id, digest, original));
+                    data.cleanupFinishedManifests(context);
+                    assertFalse(data.hasManifestRequest(id, original));
+                    assertFalse(DataManager.hasSnapshot(app, id));
+                }
             }
             if (successor) {
                 assertFalse(nextWaiter.isDone());
@@ -3287,8 +3311,11 @@ public class AndroidCoreHardeningTest {
                 assertTrue(replacementFolder.isDirectory());
                 assertEquals(replacementFolder.getName(), next.prefs.getString(id + CapgoUpdater.MANIFEST_DEST_SUFFIX, null));
                 assertEquals(id, next.pendingRetryChargeAttempt("1.2.3"));
-            } else if (liveOnly) assertNull(updater.prefs.getString(id + CapgoUpdater.MANIFEST_DEST_SUFFIX, null));
-            assertEquals(liveOnly && !successor ? BundleStatus.ERROR : BundleStatus.DOWNLOADING, updater.getBundleInfo(id).getStatus());
+            } else if (liveOnly && !keep) assertNull(updater.prefs.getString(id + CapgoUpdater.MANIFEST_DEST_SUFFIX, null));
+            assertEquals(
+                liveOnly && !successor && !keep ? BundleStatus.ERROR : BundleStatus.DOWNLOADING,
+                updater.getBundleInfo(id).getStatus()
+            );
         } finally {
             updater.shutdown(false);
             if (restart) next.shutdown(false);

@@ -2894,12 +2894,17 @@ public class CapgoUpdater {
                             if (missing) {
                                 try {
                                     WorkInfo exact = manager.getWorkInfoById(requestId).get(1, TimeUnit.SECONDS);
-                                    if (exact != null && !exact.getState().isFinished()) return;
+                                    if (exact != null && !exact.getState().isFinished()) {
+                                        data.retainUntilIdle(id, requestId);
+                                        return;
+                                    }
                                     discard = exact == null && observed.provisional;
                                 } catch (InterruptedException interrupted) {
                                     Thread.currentThread().interrupt();
+                                    data.retainUntilIdle(id, requestId);
                                     return;
                                 } catch (ExecutionException | TimeoutException | RuntimeException unavailable) {
+                                    data.retainUntilIdle(id, requestId);
                                     logger.warn("Keeping manifest because work ownership could not be verified");
                                     return;
                                 }
