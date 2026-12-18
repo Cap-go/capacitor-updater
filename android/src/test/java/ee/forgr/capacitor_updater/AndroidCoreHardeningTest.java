@@ -2117,7 +2117,9 @@ public class AndroidCoreHardeningTest {
                 verify(query, times(1)).get(any(Long.class), any(TimeUnit.class));
                 if (success) active.set(false);
                 else when(cancelled.get()).thenThrow(new java.util.concurrent.ExecutionException(new IOException("cancel rejected")));
+                assertTrue(DownloadWorkerManager.isCancelling(id));
                 callback.getValue().run();
+                assertFalse(DownloadWorkerManager.isCancelling(id));
                 if (!success) {
                     ((java.util.concurrent.ExecutorService) field.get(null)).submit(() -> {}).get(3, TimeUnit.SECONDS);
                     verify(query, times(2)).get(any(Long.class), any(TimeUnit.class));

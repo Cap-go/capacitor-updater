@@ -860,8 +860,13 @@ public class DownloadWorkerManager {
                                     retire.accept(id);
                                 },
                                 (succeeded) -> {
-                                    releaseCancellation(id);
-                                    finishTimedOutCancellation(name, target, deferred, succeeded);
+                                    // Keep the bundle claimed until its marker is retired. Retries
+                                    // dispatched on cancelExecutor run after this callback returns.
+                                    try {
+                                        finishTimedOutCancellation(name, target, deferred, succeeded);
+                                    } finally {
+                                        releaseCancellation(id);
+                                    }
                                 },
                                 cancelExecutor
                             );
