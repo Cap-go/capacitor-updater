@@ -2994,6 +2994,11 @@ public class AndroidCoreHardeningTest {
         assertMissingObserver(false, false, true, true);
     }
 
+    @Test
+    public void prunedLiveOnlyShutdownPreservesReplacementStaging() throws Exception {
+        assertMissingObserver(false, true, false, true);
+    }
+
     private void assertMissingObserver(boolean provisional, boolean successor, boolean empty) throws Exception {
         assertMissingObserver(provisional, successor, empty, false);
     }
@@ -3042,6 +3047,9 @@ public class AndroidCoreHardeningTest {
         var live = new MutableLiveData<List<WorkInfo>>();
         when(manager.getWorkInfosForUniqueWorkLiveData(anyString())).thenReturn(live);
         var waiter = new CompletableFuture<BundleInfo>();
+        boolean restart = liveOnly && successor;
+        var next = restart ? new CapgoUpdater(new Logger("replacement")) : updater;
+        File replacementFolder = null;
         try (var work = org.mockito.Mockito.mockStatic(WorkManager.class)) {
             work.when(() -> WorkManager.getInstance(app)).thenReturn(manager);
             if (liveOnly) work.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
@@ -3051,7 +3059,30 @@ public class AndroidCoreHardeningTest {
             assertEquals(!liveOnly, DataManager.hasSnapshot(context, id));
             assertTrue(updater.isVersionDownloadObservedInThisProcess("1.2.3"));
             var nextWaiter = new CompletableFuture<BundleInfo>();
-            if (successor) startManualManifest(updater, id, "1.2.3", nextWaiter);
+            if (restart) {
+                // Start a new updater after shutdown requests cancellation but
+                // before the original observer sees the replacement's row.
+                org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle();
+                assertTrue(live.hasObservers());
+                assertTrue(requests.getValue().getWorkSpec().input.getBoolean(DataManager.LIVE_ONLY, false));
+                updater.shutdown(true);
+                verify(manager).cancelWorkById(original);
+                assertFalse(waiter.isDone());
+                next.appContext = app;
+                next.documentsDir = updater.documentsDir;
+                next.prefs = updater.prefs;
+                next.editor = next.prefs.edit();
+            }
+            if (successor) startManualManifest(next, id, "1.2.3", nextWaiter);
+            if (restart) {
+                String dest = next.prefs.getString(id + CapgoUpdater.MANIFEST_DEST_SUFFIX, null);
+                assertNotNull(dest);
+                replacementFolder = new File(next.documentsDir, dest);
+                assertTrue(replacementFolder.mkdirs());
+                assertEquals(CapgoUpdater.RETRY_CHARGED, next.chargeIncompleteDownloadRetry("1.2.3", true));
+                next.bindChargedRetryAttempt("1.2.3", id);
+                org.junit.Assert.assertNotEquals(original, requests.getValue().getId());
+            }
             WorkInfo replacement = mock(WorkInfo.class);
             when(replacement.getId()).thenReturn(successor ? requests.getValue().getId() : UUID.randomUUID());
             when(replacement.getState()).thenReturn(WorkInfo.State.ENQUEUED);
@@ -3096,18 +3127,24 @@ public class AndroidCoreHardeningTest {
             assertTrue(waiter.isCancelled());
             if (provisional) verify(queue, times(empty ? 2 : 3)).get(any(Long.class), any(TimeUnit.class));
             assertEquals(successor, updater.hasPendingDownloadFinalizationForBundleId(id));
-            assertEquals(successor, updater.isVersionDownloadObservedInThisProcess("1.2.3"));
+            assertEquals(successor, next.isVersionDownloadObservedInThisProcess("1.2.3"));
             assertFalse(DataManager.getInstance().hasManifestRequest(id, original));
-            assertEquals(successor, DataManager.hasSnapshot(context, id));
+            assertEquals(successor, DataManager.hasSnapshot(app, id));
             if (successor) {
                 assertFalse(nextWaiter.isDone());
                 assertTrue(DataManager.getInstance().hasManifestRequest(id, replacement.getId()));
             }
-            if (liveOnly) assertNull(updater.prefs.getString(id + CapgoUpdater.MANIFEST_DEST_SUFFIX, null));
-            assertEquals(liveOnly ? BundleStatus.ERROR : BundleStatus.DOWNLOADING, updater.getBundleInfo(id).getStatus());
+            if (restart) {
+                assertFalse(updater.isVersionDownloadObservedInThisProcess("1.2.3"));
+                assertTrue(replacementFolder.isDirectory());
+                assertEquals(replacementFolder.getName(), next.prefs.getString(id + CapgoUpdater.MANIFEST_DEST_SUFFIX, null));
+                assertEquals(id, next.pendingRetryChargeAttempt("1.2.3"));
+            } else if (liveOnly) assertNull(updater.prefs.getString(id + CapgoUpdater.MANIFEST_DEST_SUFFIX, null));
+            assertEquals(liveOnly && !successor ? BundleStatus.ERROR : BundleStatus.DOWNLOADING, updater.getBundleInfo(id).getStatus());
         } finally {
             updater.shutdown(false);
-            DataManager.getInstance().clearManifest(context, id);
+            if (restart) next.shutdown(false);
+            DataManager.getInstance().clearManifest(app, id);
         }
     }
 
