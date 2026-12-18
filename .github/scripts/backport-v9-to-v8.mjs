@@ -3535,6 +3535,11 @@ export function runBackportV9ToV8(options = {}) {
       } catch (error) {
         const cleanup = resetCandidateCheckout(sha, 'after resolution version lookup');
         const restored = restoreStartingHead(repoRoot, startingHeadState);
+        if (prepareOnly) {
+          if (!restored.ok) recordRecoveryFailure(restored.error);
+          preparedFatalError = redactSecrets(error.message, secretsToRedact);
+          break;
+        }
         throw new Error(error.message + cleanup.errSuffix + (restored.ok ? '' : ' ' + restored.error), { cause: error });
       }
     }
@@ -7992,6 +7997,19 @@ function selfTest({ fast = false } = {}) {
     const sameSource = 'backport/v9-to-v8-' + next.createdPrs[0].sha.slice(0, 8) + '-conflict';
     assert.equal(publishPreparedBackport({ ...nextPublish, openResolutions: [[sameSource, '8.54.14']] }).status, 'pr-exists');
     assert.throws(() => publishPreparedBackport({ ...nextPublish, openResolutions: [[draft.pr.branchName, '8.54.13']] }), /not strictly higher/);
+
+    const failedLookupDir = path.join(dirB, 'failed-peer-lookup');
+    const beforeLookup = runGit(['rev-parse', 'HEAD'], { cwd: fxB.workDir });
+    const failedLookup = runBackportV9ToV8({ ...draftOptions, outputDir: failedLookupDir, openResolutions: unavailablePeer,
+      lookupPrState: (branch) => classifyPrListStates(branch === pending.headRefName ? [{ state: 'MERGED' }] : []) });
+    assert.equal(failedLookup.status, 'prepared-error');
+    const lookupArtifact = JSON.parse(fs.readFileSync(path.join(failedLookupDir, 'result.json'), 'utf8'));
+    assert.match(lookupArtifact.fatalError, /peer unavailable/);
+    assert.deepEqual(lookupArtifact.missingTrailers, [fixShaB]);
+    assert.equal(lookupArtifact.pr, null);
+    assert.equal(lookupArtifact.patchFile, null);
+    assert.equal(runGit(['rev-parse', 'HEAD'], { cwd: fxB.workDir }), beforeLookup);
+    assert.equal(runGit(['status', '--porcelain'], { cwd: fxB.workDir }).trim(), '');
 
     const missingTrailerDir = path.join(dirB, 'missing-trailer');
     runBackportV9ToV8({ ...draftOptions, outputDir: missingTrailerDir,
