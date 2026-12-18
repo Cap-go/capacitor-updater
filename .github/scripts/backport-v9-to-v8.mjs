@@ -4605,7 +4605,10 @@ function publicationBlocker(context, ref) {
 function stageChecklist(repoRoot, checklist, git = runGit) {
   const marker = 'BACKPORT_CONFLICT.md';
   const file = path.join(repoRoot, marker);
-  const tracked = git(['ls-files', '--', marker], { cwd: repoRoot }).trim();
+  const tracked = git(['ls-files', '--stage', '--', marker], { cwd: repoRoot }).trim();
+  if (tracked && !/^100(?:644|755) [a-f0-9]+ 0\tBACKPORT_CONFLICT\.md$/.test(tracked)) {
+    throw new Error('Tracked BACKPORT_CONFLICT.md must be a regular file');
+  }
   if (tracked) git(['rm', '--', marker], { cwd: repoRoot });
   let created = false;
   try {
@@ -7971,6 +7974,12 @@ function selfTest({ fast = false } = {}) {
       return '';
     }), /add failed/);
     assert.equal(fs.existsSync(path.join(draftClone, 'BACKPORT_CONFLICT.md')), false);
+    const markerPath = path.join(draftClone, 'BACKPORT_CONFLICT.md');
+    fs.symlinkSync('package.json', markerPath);
+    runGit(['add', '-f', 'BACKPORT_CONFLICT.md'], { cwd: draftClone });
+    assert.throws(() => stageChecklist(draftClone, 'test'), /must be a regular file/);
+    assert.equal(fs.readlinkSync(markerPath), 'package.json');
+    runGit(['rm', '-f', 'BACKPORT_CONFLICT.md'], { cwd: draftClone });
     const excludes = path.join(draftClone, '.git/info/exclude');
     const originalExcludes = fs.readFileSync(excludes, 'utf8');
     runGit(['update-ref', '-d', 'refs/remotes/origin/main'], { cwd: draftClone });
