@@ -3270,20 +3270,23 @@ public class AndroidCoreHardeningTest {
 
     @Test
     public void replacementWaitsForPublicLegacyCancellationWithoutBeingCancelledByName() throws Exception {
-        assertPublicLegacyReplacement(false, true);
+        assertPublicLegacyReplacement("release_y", false, true);
     }
 
     @Test
     public void staleLegacyLookupCannotClaimReplacementAfterPublicCancellation() throws Exception {
-        assertPublicLegacyReplacement(true, true);
-        assertPublicLegacyReplacement(true, false);
+        assertPublicLegacyReplacement("release_cancelled", true, true);
+    }
+
+    @Test
+    public void failedPublicCancellationRechecksSurvivingLegacyOwner() throws Exception {
+        assertPublicLegacyReplacement("release_surviving", true, false);
     }
 
     @SuppressWarnings("unchecked")
-    private void assertPublicLegacyReplacement(boolean overlap, boolean success) throws Exception {
+    private void assertPublicLegacyReplacement(String id, boolean overlap, boolean success) throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         WorkManager manager = mock(WorkManager.class);
-        String id = "release_y";
         String name = DownloadWorkerManager.uniqueDownloadName(id, "1.0");
         WorkInfo old = mock(WorkInfo.class);
         UUID uuid = UUID.randomUUID();
@@ -3291,7 +3294,7 @@ public class AndroidCoreHardeningTest {
         when(old.getTags()).thenReturn(Set.of(id, "1.0", "capacitor_updater_download"));
         when(old.getState()).thenReturn(WorkInfo.State.ENQUEUED);
         ListenableFuture<List<WorkInfo>> query = mock(ListenableFuture.class);
-        when(manager.getWorkInfosForUniqueWork("bundle_release_y_1.0")).thenReturn(query);
+        when(manager.getWorkInfosForUniqueWork(DownloadWorkerManager.legacyDownloadName(id, "1.0"))).thenReturn(query);
         when(query.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of(old), List.of());
         var canonical = mock(androidx.work.Operation.class);
         when(manager.cancelUniqueWork(name)).thenReturn(canonical);

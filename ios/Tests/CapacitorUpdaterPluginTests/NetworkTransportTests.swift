@@ -940,7 +940,9 @@ final class NetworkTransportTests: XCTestCase {
 
     func testPerformRequestWrapsTransportErrors() throws {
         // Exercise a real URLSession failure without racing a loopback connection against the request timeout.
-        let url = try XCTUnwrap(URL(string: "capgo-unsupported://transport.test/request"))
+        var components = try XCTUnwrap(URLComponents(url: server.baseURL, resolvingAgainstBaseURL: false))
+        components.scheme = "capgo-unsupported"
+        let url = try XCTUnwrap(components.url)
         var request = URLRequest(url: url)
         request.timeoutInterval = 5
 
