@@ -37,6 +37,461 @@ public class InstallPerfTest {
     private static final int OLD_HASH_BUFFER = 1024;
 
     @Test
+    public void largeArchiveRejectsCorruptEmptyDirectoryDescriptor() throws Exception {
+        assertCorruptDescriptorRejected("assets/");
+    }
+
+    @Test
+    public void largeArchiveRejectsCorruptRegularFileDescriptor() throws Exception {
+        assertCorruptDescriptorRejected("index.html");
+    }
+
+    @Test
+    public void storedEntriesUsePhysicalRecordsWhenDirectoryOffsetsAreSwapped() throws Exception {
+        perfTestRoot = Files.createTempDirectory("capgo-stored-offset").toFile();
+        File zip = new File(perfTestRoot, "stored.zip");
+        // These two distinct strings have the same size and CRC32.
+        try (var out = new ZipOutputStream(new FileOutputStream(zip))) {
+            for (int i = 0; i < 32; i++) {
+                byte[] content = (i == 0 ? "plumless" : "buckeroo").getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+                CRC32 crc = new CRC32();
+                crc.update(content);
+                var entry = new ZipEntry("f" + i);
+                entry.setMethod(ZipEntry.STORED);
+                entry.setSize(content.length);
+                entry.setCrc(crc.getValue());
+                out.putNextEntry(entry);
+                out.write(content);
+                out.closeEntry();
+            }
+        }
+        byte[] bytes = Files.readAllBytes(zip.toPath());
+        var records = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        int first = records.getInt(bytes.length - 6);
+        int second = first + 46 + records.getShort(first + 28) + records.getShort(first + 30) + records.getShort(first + 32);
+        assertEquals(0x02014b50, records.getInt(second));
+        assertEquals(records.getInt(first + 16), records.getInt(second + 16));
+        int original = records.getInt(first + 42);
+        records.putInt(first + 42, records.getInt(second + 42));
+        records.putInt(second + 42, original);
+        Files.write(zip.toPath(), bytes);
+        var updater = new CapgoUpdater(mock(Logger.class));
+        updater.documentsDir = perfTestRoot;
+        File target = new File(perfTestRoot, "output").getCanonicalFile();
+        assertTrue(ParallelZip.extract(updater, zip, target, 4096, 256, 32, () -> false, (ignored) -> {}));
+        assertEquals("plumless", Files.readString(new File(target, "f0").toPath()));
+        assertEquals("buckeroo", Files.readString(new File(target, "f1").toPath()));
+    }
+
+    @Test
+    public void storedLocalNameMismatchUsesOrderedReader() throws Exception {
+        perfTestRoot = Files.createTempDirectory("capgo-local-name").toFile();
+        File zip = new File(perfTestRoot, "stored.zip");
+        writeStoredZip(zip, 32, 8);
+        CapgoUpdater updater = new CapgoUpdater(mock(Logger.class));
+        updater.documentsDir = perfTestRoot;
+        File target = new File(perfTestRoot, "parallel").getCanonicalFile();
+        byte[] archive = Files.readAllBytes(zip.toPath());
+        assertEquals('f', archive[34]);
+        archive[34] = 'g';
+        Files.write(zip.toPath(), archive);
+        org.junit.Assert.assertFalse(ParallelZip.extract(updater, zip, target, 4096, 256, 32, () -> false, (ignored) -> {}));
+        org.junit.Assert.assertFalse(target.exists());
+        File output = updater.unzip("test", zip, "ordered", 4096, 256, 32);
+        assertTrue(new File(output, "www/g0.js").isFile());
+        org.junit.Assert.assertFalse(new File(output, "www/f0.js").exists());
+    }
+
+    @Test
+    public void largeArchiveRejectsCorruptStoredLocalCrc() throws Exception {
+        perfTestRoot = Files.createTempDirectory("capgo-stored-crc").toFile();
+        File zip = new File(perfTestRoot, "stored.zip");
+        writeStoredZip(zip, 32, 8);
+        byte[] archive = Files.readAllBytes(zip.toPath());
+        assertEquals(0, archive[6] & 8);
+        assertLocalCrcChecked(zip, archive, 14);
+    }
+
+    @Test
+    public void largeArchiveRejectsCorruptUnsignedDescriptor() throws Exception {
+        perfTestRoot = Files.createTempDirectory("capgo-unsigned-crc").toFile();
+        File zip = new File(perfTestRoot, "unsigned.zip");
+        byte[] signed = signedArchive();
+        // Removing the last descriptor signature shifts only the central directory.
+        var records = java.nio.ByteBuffer.wrap(signed).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        int directory = records.getInt(signed.length - 6);
+        int signature = directory - 16;
+        assertEquals(0x08074b50, records.getInt(signature));
+        records.putInt(signed.length - 6, directory - 4);
+        byte[] unsigned = Arrays.copyOf(signed, signed.length - 4);
+        System.arraycopy(signed, signature + 4, unsigned, signature, unsigned.length - signature);
+        assertLocalCrcChecked(zip, unsigned, signature);
+    }
+
+    private static byte[] signedArchive() throws IOException {
+        java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        try (ZipOutputStream out = new ZipOutputStream(bytes)) {
+            for (int i = 0; i < 32; i++) {
+                out.putNextEntry(new ZipEntry("file-" + i));
+                out.write(i);
+                out.closeEntry();
+            }
+        }
+        return bytes.toByteArray();
+    }
+
+    @Test
+    public void largeArchiveRejectsTrailingDeflateByte() throws Exception {
+        assertTrailingDeflateByteRejected(true);
+    }
+
+    @Test
+    public void largeArchiveRejectsTrailingDeflateByteWithoutDescriptor() throws Exception {
+        assertTrailingDeflateByteRejected(false);
+    }
+
+    private void assertTrailingDeflateByteRejected(boolean descriptor) throws Exception {
+        perfTestRoot = Files.createTempDirectory("capgo-tail").toFile();
+        File zip = new File(perfTestRoot, "tail.zip");
+        byte[] original = signedArchive();
+        var records = java.nio.ByteBuffer.wrap(original).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        int directory = records.getInt(original.length - 6);
+        int dataEnd = directory - 16;
+        assertEquals(0x08074b50, records.getInt(dataEnd));
+        int last = directory;
+        for (int i = 0; i < 31; i++) last += 46 + records.getShort(last + 28);
+        assertEquals(0x02014b50, records.getInt(last));
+        int local = records.getInt(last + 42);
+        assertEquals(0x04034b50, records.getInt(local));
+        if (!descriptor) {
+            // Move the final entry's CRC and sizes into its local header, then omit its descriptor.
+            records.putShort(local + 6, (short) (records.getShort(local + 6) & ~8));
+            records.putShort(last + 8, (short) (records.getShort(last + 8) & ~8));
+            System.arraycopy(original, dataEnd + 4, original, local + 14, 12);
+            System.arraycopy(original, directory, original, dataEnd, original.length - directory);
+            last -= 16;
+            directory = dataEnd;
+            original = Arrays.copyOf(original, original.length - 16);
+            records = java.nio.ByteBuffer.wrap(original).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            records.putInt(original.length - 6, directory);
+        }
+        CapgoUpdater updater = new CapgoUpdater(mock(Logger.class)) {
+            @Override
+            public void sendStats(String action) {}
+        };
+        updater.documentsDir = perfTestRoot;
+        Files.write(zip.toPath(), original);
+        assertTrue(
+            ParallelZip.extract(
+                updater,
+                zip,
+                new File(perfTestRoot, "good").getCanonicalFile(),
+                4096,
+                256,
+                32,
+                () -> false,
+                (ignored) -> {}
+            )
+        );
+
+        // Keep both size declarations consistent while adding a byte outside the DEFLATE stream.
+        int length = records.getInt(last + 20) + 1;
+        records.putInt(last + 20, length);
+        records.putInt(descriptor ? dataEnd + 8 : local + 18, length);
+        records.putInt(original.length - 6, directory + 1);
+        byte[] padded = Arrays.copyOf(original, original.length + 1);
+        System.arraycopy(original, dataEnd, padded, dataEnd + 1, original.length - dataEnd);
+        padded[dataEnd] = 0;
+        Files.write(zip.toPath(), padded);
+        File target = new File(perfTestRoot, "parallel").getCanonicalFile();
+        org.junit.Assert.assertThrows(IOException.class, () ->
+            ParallelZip.extract(updater, zip, target, 4096, 256, 32, () -> false, (ignored) -> {})
+        );
+        org.junit.Assert.assertThrows(IOException.class, () -> updater.unzip("test", zip, "output", 4096, 256, 32));
+        org.junit.Assert.assertFalse(new File(perfTestRoot, "output").exists());
+    }
+
+    private void assertLocalCrcChecked(File zip, byte[] archive, int crcOffset) throws Exception {
+        CapgoUpdater updater = new CapgoUpdater(mock(Logger.class)) {
+            @Override
+            public void sendStats(String action) {}
+        };
+        updater.documentsDir = perfTestRoot;
+        File target = new File(perfTestRoot, "output").getCanonicalFile();
+        Files.write(zip.toPath(), archive);
+        assertTrue(
+            ParallelZip.extract(
+                updater,
+                zip,
+                new File(perfTestRoot, "good").getCanonicalFile(),
+                4096,
+                256,
+                32,
+                () -> false,
+                (ignored) -> {}
+            )
+        );
+        archive[crcOffset] ^= 1;
+        Files.write(zip.toPath(), archive);
+        org.junit.Assert.assertFalse(ParallelZip.extract(updater, zip, target, 4096, 256, 32, () -> false, (ignored) -> {}));
+        org.junit.Assert.assertFalse(target.exists());
+        org.junit.Assert.assertThrows(IOException.class, () -> updater.unzip("test", zip, "output", 4096, 256, 32));
+        org.junit.Assert.assertFalse(target.exists());
+    }
+
+    private void assertCorruptDescriptorRejected(String name) throws Exception {
+        File root = Files.createTempDirectory("capgo-directory-crc").toFile();
+        perfTestRoot = root;
+        File zip = new File(root, "descriptor.zip");
+        CapgoUpdater updater = new CapgoUpdater(mock(Logger.class)) {
+            @Override
+            public void sendStats(String action) {}
+        };
+        updater.documentsDir = root;
+        int descriptorEnd;
+        try (java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream(); ZipOutputStream out = new ZipOutputStream(bytes)) {
+            out.putNextEntry(new ZipEntry(name));
+            if (!name.endsWith("/")) out.write(42);
+            out.closeEntry();
+            descriptorEnd = bytes.size();
+            for (int i = 0; i < 32; i++) {
+                out.putNextEntry(new ZipEntry("assets/" + i));
+                out.write(i);
+                out.closeEntry();
+            }
+            out.finish();
+            byte[] archive = bytes.toByteArray();
+            if (!name.endsWith("/")) {
+                Files.write(zip.toPath(), archive);
+                assertTrue(
+                    ParallelZip.extract(updater, zip, new File(root, "good").getCanonicalFile(), 4096, 40, 33, () -> false, (ignored) -> {})
+                );
+            }
+            // The local data descriptor ends in CRC32, compressed size and uncompressed size.
+            archive[descriptorEnd - 12] ^= 1;
+            Files.write(zip.toPath(), archive);
+        }
+        org.junit.Assert.assertThrows(IOException.class, () -> updater.unzip("test", zip, "bad", 4096, 40, 33));
+        org.junit.Assert.assertFalse(new File(root, "bad").exists());
+    }
+
+    @Test
+    public void largeArchiveCountsDirectoryPayloadAgainstLimit() throws Exception {
+        File root = Files.createTempDirectory("capgo-payload").toFile();
+        perfTestRoot = root;
+        File zip = new File(root, "payload.zip");
+        try (ZipOutputStream out = new ZipOutputStream(new FileOutputStream(zip))) {
+            out.putNextEntry(new ZipEntry("assets/"));
+            out.write(new byte[8]);
+            out.closeEntry();
+            for (int i = 0; i < 32; i++) {
+                out.putNextEntry(new ZipEntry("assets/" + i));
+                out.write(i);
+                out.closeEntry();
+            }
+        }
+        CapgoUpdater updater = new CapgoUpdater(mock(Logger.class)) {
+            @Override
+            public void sendStats(String action) {}
+        };
+        updater.documentsDir = root;
+        File output = updater.unzip("test", zip, "payload", 4096, 40, 33);
+        assertEquals(32, countFiles(output));
+        org.junit.Assert.assertThrows(IOException.class, () -> updater.unzip("test", zip, "over", 4096, 39, 33));
+        org.junit.Assert.assertFalse(new File(root, "over").exists());
+    }
+
+    @Test
+    public void largeArchivePreservesLastWriteForSameDestination() throws Exception {
+        File root = Files.createTempDirectory("capgo-ordered").toFile();
+        perfTestRoot = root;
+        File zip = new File(root, "ordered.zip");
+        try (ZipOutputStream out = new ZipOutputStream(new FileOutputStream(zip))) {
+            for (int i = 0; i < 34; i++) {
+                String name = "files/" + i;
+                if (i == 0) name = "index.html";
+                if (i == 33) name = "./index.html";
+                out.putNextEntry(new ZipEntry(name));
+                out.write(i);
+                out.closeEntry();
+            }
+        }
+        CapgoUpdater updater = new CapgoUpdater(mock(Logger.class)) {
+            @Override
+            public void sendStats(String action) {}
+        };
+        updater.documentsDir = root;
+        File output = updater.unzip("test", zip, "ordered", 4096, 34, 34);
+        org.junit.Assert.assertArrayEquals(new byte[] { 33 }, Files.readAllBytes(new File(output, "index.html").toPath()));
+    }
+
+    @Test
+    public void zipPathDiagnosticsMatchAcrossParallelThreshold() throws Exception {
+        File root = Files.createTempDirectory("capgo-zip-stats").toFile();
+        perfTestRoot = root;
+        List<String> events = new ArrayList<>();
+        CapgoUpdater updater = new CapgoUpdater(mock(Logger.class)) {
+            @Override
+            public void sendStats(String action) {
+                events.add(action);
+            }
+        };
+        updater.documentsDir = root;
+        for (int count : new int[] { 31, 32 }) {
+            List<String> directoryFailure = Arrays.asList("directory_path_fail", "unzip_fail");
+            assertZipFailure(updater, events, count, Arrays.asList("windows_path_fail", "unzip_fail"), "assets\\index.js");
+            assertZipFailure(updater, events, count, Arrays.asList("canonical_path_fail", "unzip_fail"), "../index.js");
+            assertZipFailure(updater, events, count, directoryFailure, "x".repeat(256) + "/index.js");
+            for (String child : Arrays.asList("assets/index.js", "assets/nested/index.js")) {
+                assertZipFailure(updater, events, count, directoryFailure, "assets", child);
+                // In reverse order the directory exists and opening it as a file fails.
+                assertZipFailure(updater, events, count, Arrays.asList("unzip_fail"), child, "assets");
+            }
+        }
+    }
+
+    private void assertZipFailure(
+        CapgoUpdater updater,
+        List<String> events,
+        int count,
+        List<String> expected,
+        String... paths
+    ) throws Exception {
+        events.clear();
+        File zip = new File(perfTestRoot, "invalid.zip");
+        try (ZipOutputStream out = new ZipOutputStream(new FileOutputStream(zip))) {
+            for (int i = 0; i < count; i++) {
+                out.putNextEntry(new ZipEntry(i < paths.length ? paths[i] : "file" + i));
+                out.write(i);
+                out.closeEntry();
+            }
+        }
+        org.junit.Assert.assertThrows(IOException.class, () -> updater.unzip("test", zip, "output", 4096, 100, count));
+        assertEquals("entry count " + count, expected, events);
+        org.junit.Assert.assertFalse(new File(perfTestRoot, "output").exists());
+    }
+
+    @Test
+    public void orderedZipCancellationStopsBeforeOpeningEntry() throws Exception {
+        assertOrderedZipCancellation("empty/", 0, (target) -> true);
+    }
+
+    @Test
+    public void orderedZipCancellationStopsWhileReadingDirectoryPayload() throws Exception {
+        assertOrderedZipCancellation("assets/", 8192, File::isDirectory);
+    }
+
+    @Test
+    public void orderedZipCancellationStopsAfterPartialFileWrite() throws Exception {
+        assertOrderedZipCancellation("index.html", 8192, (target) -> target.length() > 0);
+    }
+
+    private void assertOrderedZipCancellation(String entry, int bytes, java.util.function.Predicate<File> stop) throws Exception {
+        perfTestRoot = Files.createTempDirectory("capgo-ordered-cancel").toFile();
+        File zip = new File(perfTestRoot, "ordered.zip");
+        try (ZipOutputStream out = new ZipOutputStream(new FileOutputStream(zip))) {
+            out.putNextEntry(new ZipEntry(entry));
+            out.write(new byte[bytes]);
+            out.closeEntry();
+        }
+        CapgoUpdater updater = new CapgoUpdater(mock(Logger.class)) {
+            @Override
+            public void sendStats(String action) {
+                org.junit.Assert.fail(action);
+            }
+        };
+        updater.documentsDir = perfTestRoot;
+        File output = new File(perfTestRoot, "cancelled");
+        File target = new File(output, entry);
+        org.junit.Assert.assertThrows(java.util.concurrent.CancellationException.class, () ->
+            updater.unzip("test", zip, output.getName(), 1024, () -> stop.test(target))
+        );
+        org.junit.Assert.assertFalse(output.exists());
+    }
+
+    @Test
+    public void cancelledParallelZipStopsWithoutInterruptOrFailureStats() throws Exception {
+        perfTestRoot = Files.createTempDirectory("capgo-cancelled").toFile();
+        File zip = new File(perfTestRoot, "parallel.zip");
+        writeStoredZip(zip, 48, 2048);
+        AtomicInteger progress = new AtomicInteger();
+        CapgoUpdater updater = new CapgoUpdater(mock(Logger.class)) {
+            @Override
+            public void sendStats(String action) {
+                org.junit.Assert.fail(action);
+            }
+
+            @Override
+            void notifyDownload(String id, int percent) {
+                progress.set(percent);
+            }
+        };
+        updater.documentsDir = perfTestRoot;
+        org.junit.Assert.assertThrows(java.util.concurrent.CancellationException.class, () ->
+            updater.unzip("test", zip, "cancelled", 4096, () -> progress.get() > 75)
+        );
+        assertTrue(progress.get() < 90);
+        org.junit.Assert.assertFalse(new File(perfTestRoot, "cancelled").exists());
+    }
+
+    @Test
+    public void interruptedParallelZipStopsAndCleansUp() throws Exception {
+        perfTestRoot = Files.createTempDirectory("capgo-interrupted").toFile();
+        File zip = new File(perfTestRoot, "parallel.zip");
+        writeStoredZip(zip, 48, 2048);
+        Thread caller = Thread.currentThread();
+        CapgoUpdater updater = new CapgoUpdater(mock(Logger.class)) {
+            @Override
+            public void sendStats(String action) {}
+
+            @Override
+            void notifyDownload(String id, int percent) {
+                if (percent > 75) caller.interrupt();
+            }
+        };
+        updater.documentsDir = perfTestRoot;
+        try {
+            IOException error = org.junit.Assert.assertThrows(IOException.class, () -> updater.unzip("test", zip, "interrupted"));
+            assertTrue(error.getCause() instanceof java.io.InterruptedIOException);
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+        org.junit.Assert.assertFalse(new File(perfTestRoot, "interrupted").exists());
+    }
+
+    @Test
+    public void parallelZipValidatesLimitsAndCrcAndCleansUp() throws Exception {
+        File root = Files.createTempDirectory("capgo-parallel").toFile();
+        perfTestRoot = root;
+        File zip = new File(root, "parallel.zip");
+        writeStoredZip(zip, 48, 2048);
+        CapgoUpdater updater = new CapgoUpdater(mock(Logger.class)) {
+            @Override
+            public void sendStats(String action) {}
+        };
+        updater.documentsDir = root;
+        File output = updater.unzip("test", zip, "good", 4096, 48 * 2048, 48);
+        assertEquals(48, countFiles(output));
+        for (int i = 0; i < 48; i++) {
+            byte[] expected = new byte[2048];
+            Arrays.fill(expected, (byte) i);
+            expected[1] = 0;
+            org.junit.Assert.assertArrayEquals(expected, Files.readAllBytes(new File(output, "www/f" + i + ".js").toPath()));
+        }
+        org.junit.Assert.assertThrows(IOException.class, () -> updater.unzip("test", zip, "size", 4096, 48 * 2048 - 1, 48));
+        org.junit.Assert.assertThrows(IOException.class, () -> updater.unzip("test", zip, "count", 4096, 48 * 2048, 47));
+        try (java.io.RandomAccessFile file = new java.io.RandomAccessFile(zip, "rw")) {
+            file.seek(500);
+            file.write(42);
+        }
+        org.junit.Assert.assertThrows(IOException.class, () -> updater.unzip("test", zip, "bad"));
+        for (String name : Arrays.asList("size", "count", "bad")) {
+            org.junit.Assert.assertFalse(new File(root, name).exists());
+        }
+    }
+
+    @Test
     public void compareZipAndManifestInstallBeforeAfter() throws Exception {
         CryptoCipher.setLogger(mock(Logger.class));
         DownloadService.setLogger(mock(Logger.class));

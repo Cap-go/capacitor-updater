@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Compile a standalone benchmark APK with each revision's production sources and the same instrumentation.
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/capgo-bench.XXXXXX")
+trap 'rm -rf "$scratch"' EXIT
+ln -s "$PWD/node_modules" "$scratch/node_modules"
+for revision in "$BASE_SHA" "$HEAD_SHA"; do
+  echo "Android benchmark $revision"
+  dir="$scratch/$revision"
+  mkdir -p "$dir/android/src/androidTest/java"
+  git archive "$revision" android/src/main android/src/shakeMenuStub android/gradle android/gradlew android/gradle.properties android/settings.gradle android/build.gradle android/consumer-rules.pro android/proguard-rules.pro | tar -xf - -C "$dir"
+  ln -s "$scratch/node_modules" "$dir/node_modules"
+  cp scripts/perf/NativeInstallBenchmark.java "$dir/android/src/androidTest/java/"
+  # Only the candidate has ParallelZip. Keep the timed fixtures identical on both revisions.
+  if [[ "$revision" == "$HEAD_SHA" ]]; then
+    cp android/src/androidTest/java/ee/forgr/capacitor_updater/StoredZipTest.java "$dir/android/src/androidTest/java/"
+  fi
+  (cd "$dir/android" && ./gradlew assembleDebugAndroidTest)
+  if [[ "${BUILD_ONLY:-0}" == 1 ]]; then continue; fi
+  if ! (cd "$dir/android" && ./gradlew connectedDebugAndroidTest); then
+    # The scratch directory is removed on exit, so surface the failing instrumentation case in CI.
+    find "$dir/android/build/outputs/androidTest-results" -name 'TEST-*.xml' -exec \
+      sed -n '/<failure/,/<\/failure>/p; /<error /,/<\/error>/p' {} \;
+    exit 1
+  fi
+  grep -hE 'CapgoBench.*(run=|STORED ordered parity)' "$dir"/android/build/outputs/androidTest-results/connected/debug/*/logcat* || adb logcat -d -s CapgoBench:I
+done

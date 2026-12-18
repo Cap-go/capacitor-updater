@@ -303,8 +303,9 @@ final class Http3 {
     }
 
     static boolean shouldUseEngine(@NonNull Request request) {
+        DownloadService.ManifestTransport policy = request.tag(DownloadService.ManifestTransport.class);
         return (
-            enabled &&
+            (policy == null ? enabled : policy.http3) &&
             request.tag(Download.class) != null &&
             "GET".equals(request.method()) &&
             request.body() == null &&

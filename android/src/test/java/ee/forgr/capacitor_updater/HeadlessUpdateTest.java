@@ -17,6 +17,7 @@ import static org.mockito.Mockito.when;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
+import android.os.Looper;
 import com.getcapacitor.PluginConfig;
 import java.io.IOException;
 import java.lang.reflect.Method;
@@ -30,6 +31,8 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.RuntimeEnvironment;
+import org.robolectric.Shadows;
+import org.robolectric.annotation.LooperMode;
 
 @RunWith(RobolectricTestRunner.class)
 public class HeadlessUpdateTest {
@@ -37,8 +40,9 @@ public class HeadlessUpdateTest {
     @After
     public void resetInstanceFlag() {
         synchronized (CapacitorUpdaterPlugin.INSTANCE_LOADED_LOCK) {
-            CapacitorUpdaterPlugin.instanceLoaded = false;
+            CapacitorUpdaterPlugin.registerLoadedPlugin(null);
         }
+        Http3.resetForTest();
         DownloadService.setHttpsOnly(true);
         DownloadService.setAllowHttpsToHttpRedirect(false);
         DownloadService.setLogger(null);
@@ -93,6 +97,42 @@ public class HeadlessUpdateTest {
 
         assertTrue(HeadlessUpdateWorker.applyIfNoUi(updater, bundle, new Logger("test")));
         verify(updater).setNextBundle(null);
+    }
+
+    @Test
+    @LooperMode(LooperMode.Mode.PAUSED)
+    public void completedHeadlessDownloadDelegatesToCurrentBackgroundInstallGuard() {
+        CapacitorUpdaterPlugin plugin = mock(CapacitorUpdaterPlugin.class);
+        when(plugin.getConfig()).thenReturn(mock(PluginConfig.class));
+        CapacitorUpdaterPlugin.registerLoadedPlugin(plugin);
+        CapgoUpdater owner = updaterWithDelays("[]");
+        BundleInfo bundle = new BundleInfo("id1", "1.0.1", BundleStatus.PENDING, "", "");
+        CapgoUpdater.deleteLock.lock();
+        try {
+            assertFalse(HeadlessUpdateWorker.applyIfNoUi(owner, bundle, new Logger("test")));
+            verify(plugin, never()).installNextIfInBackground();
+        } finally {
+            CapgoUpdater.deleteLock.unlock();
+        }
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        verify(plugin).installNextIfInBackground();
+        verify(owner, never()).set(any(BundleInfo.class));
+    }
+
+    @Test
+    @LooperMode(LooperMode.Mode.PAUSED)
+    public void queuedNotificationUsesThePluginStillLoadedAtDispatch() {
+        CapacitorUpdaterPlugin previous = mock(CapacitorUpdaterPlugin.class);
+        CapacitorUpdaterPlugin current = mock(CapacitorUpdaterPlugin.class);
+        when(previous.getConfig()).thenReturn(mock(PluginConfig.class));
+        when(current.getConfig()).thenReturn(mock(PluginConfig.class));
+        CapacitorUpdaterPlugin.registerLoadedPlugin(previous);
+        BundleInfo bundle = new BundleInfo("id1", "1.0.1", BundleStatus.PENDING, "", "");
+        assertFalse(HeadlessUpdateWorker.applyIfNoUi(updaterWithDelays("[]"), bundle, new Logger("test")));
+        CapacitorUpdaterPlugin.registerLoadedPlugin(current);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        verify(previous, never()).installNextIfInBackground();
+        verify(current).installNextIfInBackground();
     }
 
     @Test

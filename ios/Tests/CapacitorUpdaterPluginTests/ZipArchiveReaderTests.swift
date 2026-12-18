@@ -284,6 +284,23 @@ final class ZipArchiveReaderTests: XCTestCase {
         }
     }
 
+    func testEntryTruncatedAfterReadingDirectory() throws {
+        for method in [TestZipWriter.Method.stored, .deflate] {
+            var writer = TestZipWriter()
+            writer.addFile("entry", compressibleData(count: 4096), method: method)
+            let url = try writeZip(writer, name: "entry-\(method).zip")
+            let reader = try ZipArchiveReader(url: url)
+            let entry = try XCTUnwrap(reader.entries.first)
+            let handle = try FileHandle(forWritingTo: url)
+            defer { try? handle.close() }
+            // Keep the local header, the file name and one byte of payload.
+            try handle.truncate(atOffset: entry.localHeaderOffset + 30 + UInt64(entry.path.utf8.count) + 1)
+            XCTAssertThrowsError(try readAll(reader, entry)) { error in
+                XCTAssertEqual(error as? ZipError, .truncatedEntryData)
+            }
+        }
+    }
+
     func testRejectsTruncatedDeflateStream() throws {
         let payload = compressibleData(count: 100_000)
         var writer = TestZipWriter()
