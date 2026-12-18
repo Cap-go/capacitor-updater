@@ -1422,16 +1422,38 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return true
     }
 
-    static func retainedPayloadIsUpdaterEventNoNeedUpdate(_ payload: Any) -> Bool {
+    static func retainedPayloadIsUpdaterEventType(_ payload: Any, type: String) -> Bool {
         guard let dict = payload as? [String: Any],
-              let type = dict["type"] as? String else {
+              let payloadType = dict["type"] as? String else {
             return false
         }
-        return type == "noNeedUpdate"
+        return payloadType == type
+    }
+
+    static func retainedPayloadIsUpdaterEventNoNeedUpdate(_ payload: Any) -> Bool {
+        retainedPayloadIsUpdaterEventType(payload, type: "noNeedUpdate")
+    }
+
+    static func retainedPayloadIsUpdaterEventUpdateCheckResult(_ payload: Any) -> Bool {
+        retainedPayloadIsUpdaterEventType(payload, type: "updateCheckResult")
+    }
+
+    static func retainedUpdaterEventPayloadsRemovingTypes(_ payloads: [Any], types: Set<String>) -> [Any] {
+        payloads.filter { payload in
+            guard let dict = payload as? [String: Any],
+                  let type = dict["type"] as? String else {
+                return true
+            }
+            return !types.contains(type)
+        }
     }
 
     static func retainedUpdaterEventPayloadsRemovingNoNeedUpdate(_ payloads: [Any]) -> [Any] {
-        payloads.filter { !retainedPayloadIsUpdaterEventNoNeedUpdate($0) }
+        retainedUpdaterEventPayloadsRemovingTypes(payloads, types: ["noNeedUpdate"])
+    }
+
+    static func retainedUpdaterEventPayloadsRemovingUpdateCheckResult(_ payloads: [Any]) -> [Any] {
+        retainedUpdaterEventPayloadsRemovingTypes(payloads, types: ["updateCheckResult"])
     }
 
     static func retainedUpdaterEventPayloads(from raw: Any) -> [Any]? {
@@ -1454,12 +1476,15 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         retainedEventArguments?.setObject(NSMutableArray(array: payloads), forKey: Self.updaterEvent as NSString)
     }
 
-    private func clearSupersededNoNeedUpdateUpdaterEventIfPresent() {
+    private func clearSupersededForwardedUpdaterEventTypes(_ types: Set<String>) {
+        guard !types.isEmpty else {
+            return
+        }
         guard let raw = retainedEventArguments?.object(forKey: Self.updaterEvent) else {
             return
         }
         if let payloads = CapacitorUpdaterPlugin.retainedUpdaterEventPayloads(from: raw) {
-            let filtered = CapacitorUpdaterPlugin.retainedUpdaterEventPayloadsRemovingNoNeedUpdate(payloads)
+            let filtered = CapacitorUpdaterPlugin.retainedUpdaterEventPayloadsRemovingTypes(payloads, types: types)
             if filtered.count == payloads.count {
                 return
             }
@@ -1471,14 +1496,15 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
         if let dict = raw as? [String: Any],
-           CapacitorUpdaterPlugin.retainedPayloadIsUpdaterEventNoNeedUpdate(dict) {
+           let type = dict["type"] as? String,
+           types.contains(type) {
             retainedEventArguments?.removeObject(forKey: Self.updaterEvent)
         }
     }
 
     private func clearAllRetainedNoNeedUpdateReplay() {
         retainedEventArguments?.removeObject(forKey: "noNeedUpdate")
-        clearSupersededNoNeedUpdateUpdaterEventIfPresent()
+        clearSupersededForwardedUpdaterEventTypes(["noNeedUpdate"])
     }
 
     private func clearAllRetainedNoNeedUpdateReplayOnMain() {
@@ -1524,6 +1550,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             }
             for retainedEventName in clearRetainedEvents {
                 self.retainedEventArguments?.removeObject(forKey: retainedEventName)
+            }
+            if clearRetainedEvents.contains("updateCheckResult") {
+                self.clearSupersededForwardedUpdaterEventTypes(["updateCheckResult"])
             }
             if clearRetainedEvents.contains("noNeedUpdate") || (eventName == "noNeedUpdate" && retainNamedEvent) {
                 self.clearAllRetainedNoNeedUpdateReplay()

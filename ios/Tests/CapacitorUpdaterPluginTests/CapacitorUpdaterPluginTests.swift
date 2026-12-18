@@ -32,6 +32,20 @@ private class TestableCapacitorUpdaterPlugin: CapacitorUpdaterPlugin {
                 retainedNamedEventStore[eventName] = data
             }
         }
+        if eventName == CapacitorUpdaterPlugin.updaterEvent, retain, let data {
+            if retainedEventArguments == nil {
+                retainedEventArguments = NSMutableDictionary()
+            }
+            let existing = CapacitorUpdaterPlugin.retainedUpdaterEventPayloads(
+                from: retainedEventArguments?.object(forKey: Self.updaterEvent) as Any
+            ) ?? []
+            var updated = existing
+            updated.append(data)
+            retainedEventArguments?.setObject(
+                NSMutableArray(array: updated),
+                forKey: Self.updaterEvent as NSString
+            )
+        }
     }
 
     override func endBackGroundTask() {
@@ -3258,6 +3272,68 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertEqual(filtered.count, 2)
         XCTAssertTrue(CapacitorUpdaterPlugin.retainedPayloadIsUpdaterEventNoNeedUpdate(noNeed))
         XCTAssertFalse(CapacitorUpdaterPlugin.retainedPayloadIsUpdaterEventNoNeedUpdate(appReady))
+    }
+
+    func testRetainedUpdaterEventPayloadsRemoveOnlyUpdateCheckResultEntries() {
+        let appReady: [String: Any] = ["type": "appReady", "data": ["status": "ok"]]
+        let blocked: [String: Any] = ["type": "updateCheckResult", "data": ["kind": "blocked", "error": "old"]]
+        let setEvent: [String: Any] = ["type": "set", "data": [:]]
+        let filtered = CapacitorUpdaterPlugin.retainedUpdaterEventPayloadsRemovingUpdateCheckResult([appReady, blocked, setEvent])
+        XCTAssertEqual(filtered.count, 2)
+        XCTAssertTrue(CapacitorUpdaterPlugin.retainedPayloadIsUpdaterEventUpdateCheckResult(blocked))
+    }
+
+    func testRepeatedBlockedChecksCoalesceForwardedUpdateCheckResultOnUpdaterEvent() {
+        let current = BundleInfo(
+            id: "test-id",
+            version: "1.0.0",
+            status: .SUCCESS,
+            downloaded: Date(),
+            checksum: "abc123"
+        )
+        let firstBlocked = AppVersion()
+        firstBlocked.version = "2.0.0"
+        firstBlocked.error = "disable_auto_update_to_major"
+        firstBlocked.kind = "blocked"
+        firstBlocked.message = "Blocked first"
+        firstBlocked.statusCode = 200
+
+        let implementation = FreshDownloadCapgoUpdater()
+        implementation.currentBundleValue = current
+        implementation.latestResponse = firstBlocked
+
+        let testPlugin = TestableCapacitorUpdaterPlugin()
+        testPlugin.setPeriodCheckDelayForTesting(0)
+        testPlugin.implementation = implementation
+        testPlugin.setUpdateUrlForTesting("https://example.com/channel")
+
+        testPlugin.backgroundDownload()
+
+        let secondBlocked = AppVersion()
+        secondBlocked.version = "3.0.0"
+        secondBlocked.error = "disable_auto_update_to_minor"
+        secondBlocked.kind = "blocked"
+        secondBlocked.message = "Blocked second"
+        secondBlocked.statusCode = 200
+        implementation.latestResponse = secondBlocked
+        testPlugin.backgroundDownload()
+
+        let forwardedTypes = testPlugin.retainedUpdaterEventPayloadTypesForTesting()
+            .filter { $0 == "updateCheckResult" }
+        XCTAssertEqual(forwardedTypes.count, 1)
+
+        let raw = testPlugin.retainedEventArguments?.object(forKey: CapacitorUpdaterPlugin.updaterEvent)
+        let payloads = CapacitorUpdaterPlugin.retainedUpdaterEventPayloads(from: raw as Any) ?? []
+        let blockedPayloads = payloads.compactMap { payload -> [String: Any]? in
+            guard CapacitorUpdaterPlugin.retainedPayloadIsUpdaterEventUpdateCheckResult(payload),
+                  let dict = payload as? [String: Any],
+                  let data = dict["data"] as? [String: Any] else {
+                return nil
+            }
+            return data
+        }
+        XCTAssertEqual(blockedPayloads.count, 1)
+        XCTAssertEqual(blockedPayloads.first?["error"] as? String, "disable_auto_update_to_minor")
     }
 
     func testUpdateAvailableClearsRetainedNoNeedUpdateFromUpdaterEventArray() {
