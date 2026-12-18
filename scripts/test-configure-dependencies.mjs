@@ -54,6 +54,25 @@ function testReadFeatureFlags() {
     { shakeMenu: true, preview: true, allowModifyUrl: false, allowModifyAppId: false },
   );
 
+  const stripped = {
+    shakeMenu: false,
+    preview: false,
+    allowModifyUrl: false,
+    allowModifyAppId: false,
+  };
+  assert.deepEqual(
+    readFeatureFlags(JSON.stringify({ plugins: { CapacitorUpdater: { stripShakeMenu: true } } })),
+    stripped,
+  );
+  for (const key of ['shakeMenu', 'allowShakeChannelSelector', 'allowPreview']) {
+    assert.equal(
+      readFeatureFlags(
+        JSON.stringify({ plugins: { CapacitorUpdater: { stripShakeMenu: true, [key]: true } } }),
+      ).shakeMenu,
+      true,
+    );
+  }
+
   assert.deepEqual(
     readFeatureFlags(
       JSON.stringify({

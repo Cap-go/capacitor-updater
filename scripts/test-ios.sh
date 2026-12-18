@@ -57,6 +57,30 @@ if [[ "$ACTION" != "build-for-testing" && -n "${CI:-}" && "${CAPGO_IOS_RUN_PERF:
   EXTRA_ARGS+=(-skip-testing:CapacitorUpdaterPluginTests/InstallPerfTests)
 fi
 
+# Local runs exercise all feature tests by default. CI configures its own build
+# before sharding. Preserve the developer's exact manifest and podspec.
+if [[ "$ACTION" == "test" ]]; then
+  backup="$(mktemp -d "${TMPDIR:-/tmp}/capgo-ios-features.XXXXXX")"
+  restore_features() {
+    for file in Package.swift CapgoCapacitorUpdater.podspec; do
+      if [[ -f "$backup/$file" ]]; then
+        mv -f "$backup/$file" "$file"
+      fi
+    done
+    rmdir "$backup"
+  }
+  if ! cp -p Package.swift CapgoCapacitorUpdater.podspec "$backup/"; then
+    rm -rf "$backup"
+    exit 1
+  fi
+  trap restore_features EXIT
+  config='{"plugins":{"CapacitorUpdater":{"allowPreview":true,"allowModifyUrl":true,"allowModifyAppId":true}}}'
+  if [[ "${CAPGO_IOS_STRIPPED:-0}" == "1" ]]; then
+    config='{"plugins":{"CapacitorUpdater":{"stripShakeMenu":true}}}'
+  fi
+  CAPACITOR_PLATFORM_NAME=ios CAPACITOR_CONFIG="$config" node scripts/configure-dependencies.mjs
+fi
+
 xcodebuild "$ACTION" \
   "${BUILD_SELECTION[@]}" \
   -destination "id=${SIMULATOR_ID}" \

@@ -45,6 +45,7 @@ const GRADLE_BLOCK_PATTERN =
   /^# capgo-updater-features:begin\r?\n[\s\S]*?^# capgo-updater-features:end\r?\n?/m;
 
 const BOOLEAN_KEYS = [
+  'stripShakeMenu',
   'shakeMenu',
   'allowShakeChannelSelector',
   'allowPreview',

@@ -8,6 +8,7 @@
     "mobile"
   ],
   "scripts": {
+    "postinstall": "node scripts/detach-plugin-manifest.mjs",
     "start": "vite",
     "build": "vite build",
     "preview": "vite preview",

@@ -24,6 +24,7 @@ jobs:
   check_wiring:
     permissions:
       contents: read
+      pull-requests: read
     timeout-minutes: 10
     name: check:wiring / ${{ matrix.os }}
     strategy:
@@ -36,6 +37,19 @@ jobs:
         uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Reject unresolved backport drafts
+        shell: bash
+        run: |
+          if git ls-files --error-unmatch BACKPORT_CONFLICT.md >/dev/null 2>&1; then
+            echo "::error::Resolve the backport and remove BACKPORT_CONFLICT.md before merging."
+            exit 1
+          fi
+      - name: Check v8 backport version against live releases and open backports
+        if: runner.os == 'Linux' && github.event_name == 'pull_request' && github.base_ref == 'v8' && startsWith(github.head_ref, 'backport/v9-to-v8-')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: bash scripts/check-v8-backport-version.sh
       - name: Setup Bun
         if: runner.os != 'Windows'
         uses: ./.github/actions/setup-bun
@@ -115,9 +129,14 @@ jobs:
       - name: Build and test Android plugin
         id: build_code
         run: bun run verify:android
-      - name: Verify Android plugin compiles with shakeMenu enabled
-        working-directory: android
-        run: ./gradlew compileDebugJavaWithJavac -PcapgoUpdater.shakeMenu.include=true
+      - name: Verify Android plugin compiles with shakeMenu stripped
+        run: |
+          export CAPACITOR_PLATFORM_NAME=android
+          trap "CAPACITOR_CONFIG='{}' node scripts/configure-dependencies.mjs" EXIT
+          CAPACITOR_CONFIG='{"plugins":{"CapacitorUpdater":{"stripShakeMenu":true}}}' node scripts/configure-dependencies.mjs
+          (cd android && ./gradlew compileDebugJavaWithJavac -PcapgoUpdater.shakeMenu.include=true)
+          test -n "$(find android/build/intermediates/javac/debug -name ShakeMenuFactory.class -print -quit)"
+          test -z "$(find android/build/intermediates/javac/debug -name ShakeMenu.class -print -quit)"
       - name: Verify packed package in example app (Android)
         shell: bash
         run: CAPGO_VERIFY_PACKED_SKIP_BUILD=1 CAPGO_VERIFY_PACKED_RELEASE_ANDROID=1 bash ./.github/scripts/verify-packed-example.sh android
@@ -217,8 +236,9 @@ jobs:
       - name: Build plugin bundle
         id: build_code
         run: bun run build
-      - name: Build iOS plugin (default stripped)
+      - name: Build iOS plugin (stripped configuration)
         run: |
+          CAPACITOR_PLATFORM_NAME=ios CAPACITOR_CONFIG='{"plugins":{"CapacitorUpdater":{"stripShakeMenu":true}}}' node scripts/configure-dependencies.mjs
           bun run verify:ios -derivedDataPath "$RUNNER_TEMP/ios-device-dd"
           node scripts/check-ios-binary-features.mjs "$RUNNER_TEMP/ios-device-dd" absent
       - name: Verify iOS plugin with shakeMenu only
@@ -254,6 +274,31 @@ jobs:
       - name: Verify packed package in example app (iOS)
         shell: bash
         run: CAPGO_VERIFY_PACKED_SKIP_BUILD=1 bash ./.github/scripts/verify-packed-example.sh ios
+
+  test_ios_stripped_upgrade:
+    permissions:
+      contents: read
+    timeout-minutes: 5
+    runs-on: macOS-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Verify upgrade from a preview build to a stripped build
+        env:
+          CAPGO_IOS_STRIPPED: '1'
+        run: |
+          ./scripts/test-ios.sh \
+            -only-testing:CapacitorUpdaterPluginTests/CapacitorUpdaterTests/testDefaultChannelCleanupClearsRestoredPreviewSnapshot \
+            -only-testing:CapacitorUpdaterPluginTests/CapacitorUpdaterTests/testDefaultChannelCleanupReportsStateWriteFailure \
+            -only-testing:CapacitorUpdaterPluginTests/CapacitorUpdaterTests/testDefaultChannelPreviewSnapshotStatesRoundTrip \
+            -only-testing:CapacitorUpdaterPluginTests/UpdateLifecycleTests/testExplicitChannelChangeSupersedesPendingSnapshot \
+            -only-testing:CapacitorUpdaterPluginTests/UpdateLifecycleTests/testStrippedNativeChangeInvalidatesPreviewQueue \
+            -only-testing:CapacitorUpdaterPluginTests/UpdateLifecycleTests/testStrippedNativeUpgradeKeepsSavedLiveQueueWithoutReset \
+            -only-testing:CapacitorUpdaterPluginTests/UpdateLifecycleTests/testStrippedChannelWriteFailureKeepsLiveChannelUntilRetry \
+            -only-testing:CapacitorUpdaterPluginTests/UpdateLifecycleTests/testStrippedUpgradeRestoresLiveIdAndKeepsCatalog \
+            -only-testing:CapacitorUpdaterPluginTests/UpdateLifecycleTests/testStrippedGesturesKeepDisabledPublicInterface \
+            -only-testing:CapacitorUpdaterPluginTests/UpdateLifecycleTests/testRestoringQueuedBundleHonorsNativeMinimum
 
   test_ios_setup:
     permissions:
