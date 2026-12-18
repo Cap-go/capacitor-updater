@@ -2837,7 +2837,9 @@ public class AndroidCoreHardeningTest {
     private void stubAdmittedCandidate(WorkManager manager) throws Exception {
         ListenableFuture<WorkInfo> accepted = mock(ListenableFuture.class);
         when(manager.getWorkInfoById(any(UUID.class))).thenReturn(accepted);
-        when(accepted.get()).thenReturn(mock(WorkInfo.class));
+        WorkInfo active = mock(WorkInfo.class);
+        when(active.getState()).thenReturn(WorkInfo.State.RUNNING);
+        when(accepted.get()).thenReturn(active);
         org.mockito.Mockito.doAnswer((inv) -> {
             inv.<Runnable>getArgument(0).run();
             return null;
@@ -2848,26 +2850,47 @@ public class AndroidCoreHardeningTest {
 
     @Test
     public void parkedManifestGetsOwnSubmissionAfterKeepDropsZip() throws Exception {
-        assertParkedManifestAfterKeep(false);
+        assertParkedManifestAfterKeep(false, null);
+    }
+
+    @Test
+    public void parkedManifestGetsOwnSubmissionAfterPredecessorFinishes() throws Exception {
+        assertParkedManifestAfterKeep(false, WorkInfo.State.SUCCEEDED);
+    }
+
+    @Test
+    public void parkedManifestGetsOwnSubmissionAfterPredecessorFails() throws Exception {
+        assertParkedManifestAfterKeep(false, WorkInfo.State.FAILED);
     }
 
     @Test
     public void stalledKeepConfirmationReleasesParkedManifest() throws Exception {
-        assertParkedManifestAfterKeep(true);
+        assertParkedManifestAfterKeep(true, null);
     }
 
     @SuppressWarnings("unchecked")
-    private void assertParkedManifestAfterKeep(boolean stalled) throws Exception {
+    private void assertParkedManifestAfterKeep(boolean stalled, WorkInfo.State terminal) throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         DataManager data = DataManager.getInstance();
-        String id = stalled ? "stalledkeep" : "parkedafterkeep";
+        String id = stalled ? "stalledkeep" : "parkedafterkeep" + terminal;
         WorkManager manager = mock(WorkManager.class);
         var continuation = mock(androidx.work.WorkContinuation.class);
         var request = org.mockito.ArgumentCaptor.forClass(androidx.work.OneTimeWorkRequest.class);
         when(manager.beginUniqueWork(anyString(), any(), request.capture())).thenReturn(continuation);
         var next = stubKeptOwner(manager, continuation);
         ListenableFuture<WorkInfo> hanging = mock(ListenableFuture.class);
-        if (stalled) when(manager.getWorkInfoById(any(UUID.class))).thenReturn(hanging);
+        if (stalled || terminal != null) when(manager.getWorkInfoById(any(UUID.class))).thenReturn(hanging);
+        if (terminal != null) {
+            WorkInfo finished = mock(WorkInfo.class);
+            when(finished.getState()).thenReturn(terminal);
+            when(hanging.get()).thenReturn(finished);
+            org.mockito.Mockito.doAnswer((inv) -> {
+                inv.<Runnable>getArgument(0).run();
+                return null;
+            })
+                .when(hanging)
+                .addListener(any(), any());
+        }
         var pending = mock(androidx.work.Operation.class);
         ListenableFuture<androidx.work.Operation.State.SUCCESS> result = mock(ListenableFuture.class);
         when(pending.getResult()).thenReturn(result);
@@ -2884,14 +2907,29 @@ public class AndroidCoreHardeningTest {
             verify(continuation).enqueue();
             var listener = org.mockito.ArgumentCaptor.forClass(Runnable.class);
             verify(result).addListener(listener.capture(), any());
-            listener.getValue().run();
             if (stalled) {
-                verify(continuation, org.mockito.Mockito.timeout(5000).times(2)).enqueue();
+                Field field = DownloadWorkerManager.class.getDeclaredField("cancelExecutor");
+                field.setAccessible(true);
+                CountDownLatch blocked = new CountDownLatch(1);
+                CountDownLatch release = new CountDownLatch(1);
+                var blocker = ((java.util.concurrent.ExecutorService) field.get(null)).submit(() -> {
+                    blocked.countDown();
+                    return release.await(8, TimeUnit.SECONDS);
+                });
+                try {
+                    assertTrue(blocked.await(2, TimeUnit.SECONDS));
+                    listener.getValue().run();
+                    verify(hanging, org.mockito.Mockito.timeout(5000).times(2)).cancel(false);
+                } finally {
+                    release.countDown();
+                }
+                assertTrue(blocker.get(2, TimeUnit.SECONDS));
+                verify(continuation, org.mockito.Mockito.timeout(3000).times(2)).enqueue();
                 var late = org.mockito.ArgumentCaptor.forClass(Runnable.class);
                 verify(hanging, times(2)).addListener(late.capture(), any());
                 for (Runnable callback : late.getAllValues()) callback.run();
                 verify(hanging, times(0)).get();
-            }
+            } else listener.getValue().run();
             drainCancellationExecutor();
             verify(continuation, times(2)).enqueue();
             var admitted = request.getValue();
@@ -3093,7 +3131,9 @@ public class AndroidCoreHardeningTest {
                     .thenThrow(new java.util.concurrent.ExecutionException(new IOException("transient failure")))
                     .thenReturn(null);
             } else {
-                when(byId.get()).thenReturn(mock(WorkInfo.class)).thenReturn(null);
+                WorkInfo active = mock(WorkInfo.class);
+                when(active.getState()).thenReturn(WorkInfo.State.ENQUEUED);
+                when(byId.get()).thenReturn(active).thenReturn(null);
             }
             CountDownLatch retainedChecked = new CountDownLatch(2);
             CountDownLatch discardedChecked = new CountDownLatch(4);

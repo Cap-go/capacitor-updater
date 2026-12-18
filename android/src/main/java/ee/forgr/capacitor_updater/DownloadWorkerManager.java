@@ -174,7 +174,9 @@ public class DownloadWorkerManager {
 
     private static volatile boolean isInitialized = false;
     private static final long WORK_QUERY_TIMEOUT_SECONDS = 10;
-    private static final ScheduledExecutorService cancelExecutor = Executors.newSingleThreadScheduledExecutor();
+    private static final java.util.concurrent.ExecutorService cancelExecutor = Executors.newSingleThreadExecutor();
+    // Cancellation can block on WorkManager queries. Keep confirmation timers off that queue.
+    private static final ScheduledExecutorService keepScheduler = Executors.newSingleThreadScheduledExecutor();
     private static final long KEEP_CONFIRMATION_TIMEOUT_MS = 1000;
     private static final long KEEP_CONFIRMATION_RETRY_MS = 100;
 
@@ -771,8 +773,8 @@ public class DownloadWorkerManager {
                     if (!waiting) settleEnqueue(uniqueWorkName, reservation, true);
                 }
                 if (verifyKeptRequest || waiting) {
-                    confirmKeep(manager, id, request.getId(), true, (admitted) -> {
-                        if (waiting) settleEnqueue(uniqueWorkName, reservation, admitted);
+                    confirmKeep(manager, id, request.getId(), true, (active) -> {
+                        if (waiting) settleEnqueue(uniqueWorkName, reservation, active);
                     });
                 }
             }, Runnable::run);
@@ -805,7 +807,7 @@ public class DownloadWorkerManager {
         // result is never evidence that KEEP discarded this payload.
         java.util.function.Consumer<Exception> unavailable = (failure) -> {
             if (retry) {
-                cancelExecutor.schedule(
+                keepScheduler.schedule(
                     () -> confirmKeep(manager, id, requestId, false, settle),
                     KEEP_CONFIRMATION_RETRY_MS,
                     TimeUnit.MILLISECONDS
@@ -818,7 +820,7 @@ public class DownloadWorkerManager {
         var completed = new java.util.concurrent.atomic.AtomicBoolean();
         try {
             var lookup = manager.getWorkInfoById(requestId);
-            var deadline = cancelExecutor.schedule(
+            var deadline = keepScheduler.schedule(
                 () -> {
                     if (!completed.compareAndSet(false, true)) return;
                     try {
@@ -837,7 +839,8 @@ public class DownloadWorkerManager {
                     WorkInfo admitted = lookup.get();
                     if (admitted == null) DataManager.getInstance().discardKeepCandidate(id, requestId);
                     else DataManager.getInstance().confirmAdmission(id, requestId);
-                    settle.accept(admitted != null);
+                    // A terminal UUID proves admission, but cannot serve a parked caller.
+                    settle.accept(admitted != null && !admitted.getState().isFinished());
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
                     settle.accept(false);
