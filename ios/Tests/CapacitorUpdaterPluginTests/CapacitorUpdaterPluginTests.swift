@@ -64,6 +64,16 @@ private class TestableCapacitorUpdaterPlugin: CapacitorUpdaterPlugin {
     }
 }
 
+private final class ManifestReusePlugin: TestableCapacitorUpdaterPlugin {
+    private(set) var readyCount = 0
+
+    override func beginDownloadBackgroundTask() {}
+
+    override func sendReadyToJs(current: BundleInfo, msg: String) {
+        readyCount += 1
+    }
+}
+
 private final class RealSendReadyCapacitorUpdaterPlugin: CapacitorUpdaterPlugin {
     override init() {
         super.init()
@@ -5805,7 +5815,9 @@ class CapacitorUpdaterTests: XCTestCase {
         updater.latestResponse = latest
         updater.manifestDownloadBundles = [manifestABundle, manifestBBundle]
 
-        let testPlugin = ConcurrentDownloadCapacitorUpdaterPlugin()
+        // These checks are sequential. Run the mocked transfers inline so queue latency
+        // cannot determine whether the second check observes the completed bundle.
+        let testPlugin = ManifestReusePlugin()
         testPlugin.implementation = updater
         testPlugin.setAutoUpdateModeForTesting(CapacitorUpdaterPlugin.autoUpdateModeBackground)
         testPlugin.setUpdateUrlForTesting("https://example.com/channel")
@@ -5821,24 +5833,16 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertEqual(updater.manifestDownloadCalls, 1)
         updater.existingBundleValue = manifestABundle
 
-        let mismatchHandled = expectation(description: "backgroundDownload downloaded manifest B instead of reusing manifest A")
-        testPlugin.onSendReadyToJs = { _ in
-            mismatchHandled.fulfill()
-        }
-        testPlugin.backgroundDownload()
-        wait(for: [mismatchHandled], timeout: 5.0)
+        XCTAssertEqual(testPlugin.backgroundDownload(), .queued)
+        XCTAssertEqual(testPlugin.readyCount, 1)
 
         XCTAssertEqual(updater.manifestDownloadCalls, 2)
         XCTAssertEqual(updater.lastSetNextBundleId, "manifest-b-id")
 
         // A subsequent backgroundDownload requesting the same manifest B should reuse it.
         updater.existingBundleValue = manifestBBundle
-        let matchReused = expectation(description: "backgroundDownload reused matching manifest B")
-        testPlugin.onSendReadyToJs = { _ in
-            matchReused.fulfill()
-        }
-        testPlugin.backgroundDownload()
-        wait(for: [matchReused], timeout: 5.0)
+        XCTAssertEqual(testPlugin.backgroundDownload(), .queued)
+        XCTAssertEqual(testPlugin.readyCount, 2)
 
         XCTAssertEqual(updater.manifestDownloadCalls, 2)
         XCTAssertEqual(updater.lastSetNextBundleId, "manifest-b-id")
