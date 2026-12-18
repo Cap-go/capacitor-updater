@@ -117,9 +117,12 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
         )
     }
 
+    var receivedManifestFiles: [String] = []
+
     override func downloadManifest(
-        manifest _: [ManifestEntry], version _: String, sessionKey _: String, link _: String? = nil, comment _: String? = nil
+        manifest: [ManifestEntry], version _: String, sessionKey _: String, link _: String? = nil, comment _: String? = nil
     ) throws -> BundleInfo {
+        receivedManifestFiles = manifest.compactMap { $0.file_name }
         guard let downloadedBundleValue else { throw NSError(domain: "UpdateLifecycleTests", code: 2) }
         return downloadedBundleValue
     }
@@ -324,6 +327,7 @@ final class UpdateLifecycleTests: XCTestCase {
             ))
             plugin.download(call)
             wait(for: [finished], timeout: 5)
+            XCTAssertEqual(updater.receivedManifestFiles, [file])
             XCTAssertEqual(plugin.events.contains("updateAvailable"), file == "index.html")
         }
     }

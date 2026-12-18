@@ -1739,6 +1739,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         call.resolve(["version": self.pluginVersion])
     }
 
+    private func manifestOptions(_ call: CAPPluginCall) -> [Any]? {
+        // Capacitor's JSArray cast can reject nested NSDictionary entries from the bridge.
+        call.options["manifest"] as? [Any]
+    }
+
     private func manifestEntries(from manifestArray: [Any]?) -> [ManifestEntry]? {
         guard let manifestArray = manifestArray else {
             return nil
@@ -2209,7 +2214,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
         let sessionKey = call.getString("sessionKey", "")
         let checksum = call.getString("checksum", "")
-        let manifestArray = call.getArray("manifest")
+        let manifestArray = manifestOptions(call)
         logger.info("Downloading \(urlString)")
         self.saveCallForAsyncHandling(call)
         self.runBackgroundDownloadWork {
@@ -2782,7 +2787,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     @objc func getMissingBundleFiles(_ call: CAPPluginCall) {
-        guard let manifest = manifestEntries(from: call.getArray("manifest")) else {
+        guard let manifest = manifestEntries(from: manifestOptions(call)) else {
             call.reject("getMissingBundleFiles called without manifest")
             return
         }
@@ -2795,7 +2800,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     @objc func getBundleDownloadSize(_ call: CAPPluginCall) {
-        guard let manifest = manifestEntries(from: call.getArray("manifest")) else {
+        guard let manifest = manifestEntries(from: manifestOptions(call)) else {
             call.reject("getBundleDownloadSize called without manifest")
             return
         }
