@@ -2771,6 +2771,37 @@ public class AndroidCoreHardeningTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
+    public void cancelledWorkManagerSubmissionLogsAdmissionFailure() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        WorkManager manager = mock(WorkManager.class);
+        var continuation = mock(androidx.work.WorkContinuation.class);
+        var operation = mock(androidx.work.Operation.class);
+        ListenableFuture<androidx.work.Operation.State.SUCCESS> result = mock(ListenableFuture.class);
+        when(manager.beginUniqueWork(anyString(), any(), any(androidx.work.OneTimeWorkRequest.class))).thenReturn(continuation);
+        when(continuation.enqueue()).thenReturn(operation);
+        when(operation.getResult()).thenReturn(result);
+        when(result.get()).thenThrow(new java.util.concurrent.CancellationException("submission cancelled"));
+        org.mockito.Mockito.doAnswer((inv) -> {
+            inv.<Runnable>getArgument(0).run();
+            return null;
+        })
+            .when(result)
+            .addListener(any(), any());
+        Logger previous = DownloadWorkerManager.getLogger();
+        Logger log = mock(Logger.class);
+        DownloadWorkerManager.setLogger(log);
+        try (var work = org.mockito.Mockito.mockStatic(WorkManager.class)) {
+            work.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
+            enqueuePublicDownload(context, "cancelledsubmission", "1.2.3", false);
+            drainCancellationExecutor();
+            verify(log).warn(org.mockito.ArgumentMatchers.contains("submission cancelled"));
+        } finally {
+            DownloadWorkerManager.setLogger(previous);
+        }
+    }
+
+    @Test
     public void unavailableManifestLookupLetsKeepArbitrateAndRetiresOnlyDiscardedRequest() throws Exception {
         assertManifestLookupFallback(false);
     }
@@ -2832,9 +2863,17 @@ public class AndroidCoreHardeningTest {
             } else {
                 when(byId.get()).thenReturn(mock(WorkInfo.class)).thenReturn(null);
             }
+            CountDownLatch retainedChecked = new CountDownLatch(2);
+            CountDownLatch discardedChecked = new CountDownLatch(4);
+            List<Long> checks = new java.util.concurrent.CopyOnWriteArrayList<>();
             for (ListenableFuture<?> future : List.of(result, byId)) {
                 org.mockito.Mockito.doAnswer((inv) -> {
+                    if (future == byId) checks.add(System.nanoTime());
                     inv.<Runnable>getArgument(0).run();
+                    if (future == byId) {
+                        retainedChecked.countDown();
+                        discardedChecked.countDown();
+                    }
                     return null;
                 })
                     .when(future)
@@ -2844,7 +2883,10 @@ public class AndroidCoreHardeningTest {
             data.setManifest(id, first);
             enqueuePublicManifest(context, id);
             var accepted = requests.getValue();
-            if (confirmationFails) drainCancellationExecutor();
+            if (confirmationFails) {
+                assertTrue(retainedChecked.await(3, TimeUnit.SECONDS));
+                assertTrue(checks.get(1) - checks.get(0) >= TimeUnit.MILLISECONDS.toNanos(100));
+            }
             String digest = accepted.getWorkSpec().input.getString(DataManager.MANIFEST_DIGEST);
             assertNotNull(digest);
             assertEquals(first.toString(), data.queuedManifest(id, digest, accepted.getId()).toString());
@@ -2852,7 +2894,7 @@ public class AndroidCoreHardeningTest {
             enqueuePublicManifest(context, id);
             verify(continuation, times(2)).enqueue();
             var discarded = requests.getValue();
-            if (confirmationFails) drainCancellationExecutor();
+            if (confirmationFails) assertTrue(discardedChecked.await(3, TimeUnit.SECONDS));
             verify(manager, times(confirmationFails ? 2 : 1)).getWorkInfoById(accepted.getId());
             verify(manager, times(confirmationFails ? 2 : 1)).getWorkInfoById(discarded.getId());
             assertFalse(data.hasManifestRequest(id, discarded.getId()));

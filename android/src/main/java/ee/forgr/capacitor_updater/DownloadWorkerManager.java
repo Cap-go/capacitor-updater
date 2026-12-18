@@ -19,8 +19,8 @@ import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
@@ -143,7 +143,15 @@ public class DownloadWorkerManager {
 
     private static volatile boolean isInitialized = false;
     private static final long WORK_QUERY_TIMEOUT_SECONDS = 10;
-    private static final ExecutorService cancelExecutor = Executors.newSingleThreadExecutor();
+    private static final ScheduledExecutorService cancelExecutor = Executors.newSingleThreadScheduledExecutor();
+    private static final long KEEP_CONFIRMATION_RETRY_MS = 100;
+
+    private static final class CancelledBeforeSubmission extends java.util.concurrent.CancellationException {
+
+        CancelledBeforeSubmission() {
+            super("Download cancelled before submission");
+        }
+    }
 
     private static synchronized void initializeIfNeeded(Context context) {
         if (!isInitialized) {
@@ -366,7 +374,7 @@ public class DownloadWorkerManager {
             defaultChannel,
             previewDownload,
             (failure) -> {
-                if (failure instanceof java.util.concurrent.CancellationException) return;
+                if (failure instanceof CancelledBeforeSubmission) return;
                 Logger log = logger;
                 if (log != null) log.warn("Deferred download admission failed: " + failure);
                 else android.util.Log.w("CapgoUpdater", "Deferred download admission failed", failure);
@@ -436,7 +444,7 @@ public class DownloadWorkerManager {
                       .getLong(CapgoUpdater.RESET_GENERATION, 0)
                 : 0,
             (work) -> {},
-            () -> onAdmissionFailure.accept(new java.util.concurrent.CancellationException("Download cancelled before submission")),
+            () -> onAdmissionFailure.accept(new CancelledBeforeSubmission()),
             onAdmissionFailure
         );
     }
@@ -742,8 +750,13 @@ public class DownloadWorkerManager {
         // Re-query the exact UUID once off the completion thread. An unknown
         // result is never evidence that KEEP discarded this payload.
         java.util.function.Consumer<Exception> unavailable = (failure) -> {
-            if (retry) cancelExecutor.execute(() -> retireDiscardedRequest(manager, id, version, requestId, false));
-            else if (logger != null) logger.warn("Cannot confirm KEEP outcome: " + failure);
+            if (retry) {
+                cancelExecutor.schedule(
+                    () -> retireDiscardedRequest(manager, id, version, requestId, false),
+                    KEEP_CONFIRMATION_RETRY_MS,
+                    TimeUnit.MILLISECONDS
+                );
+            } else if (logger != null) logger.warn("Cannot confirm KEEP outcome: " + failure);
         };
         try {
             var lookup = manager.getWorkInfoById(requestId);
