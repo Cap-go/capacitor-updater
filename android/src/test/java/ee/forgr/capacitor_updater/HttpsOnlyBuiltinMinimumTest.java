@@ -6,6 +6,8 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
@@ -117,6 +119,45 @@ public class HttpsOnlyBuiltinMinimumTest {
     }
 
     // --- builtinMinimum ---
+
+    /** PluginConfig mock that behaves like the real one: configured keys win, unset keys return the caller default. */
+    private static PluginConfig pluginConfig(final Map<String, Boolean> values) {
+        final PluginConfig config = mock(PluginConfig.class);
+        when(config.getBoolean(anyString(), anyBoolean())).thenAnswer((invocation) -> {
+            final String key = invocation.getArgument(0);
+            final Boolean configured = values.get(key);
+            return configured != null ? configured : invocation.getArgument(1);
+        });
+        return config;
+    }
+
+    /**
+     * Preview container apps (allowPreview, like the Capgo app) load other apps' bundles, so the floor defaults off
+     * for them: a container at native 28.0.0 must accept a customer's 1.3.290 preview. An explicit value wins.
+     */
+    @Test
+    public void builtinMinimumDefaultsOffForPreviewContainerApps() throws Exception {
+        final PluginConfig unset = pluginConfig(Map.of());
+        assertTrue(CapacitorUpdaterPlugin.builtinMinimumFromConfig(unset, false));
+        assertFalse(CapacitorUpdaterPlugin.builtinMinimumFromConfig(unset, true));
+        assertTrue(CapacitorUpdaterPlugin.builtinMinimumFromConfig(pluginConfig(Map.of("builtinMinimum", true)), true));
+        assertFalse(CapacitorUpdaterPlugin.builtinMinimumFromConfig(pluginConfig(Map.of("builtinMinimum", false)), false));
+
+        final StatsCapturingUpdater updater = new StatsCapturingUpdater();
+        updater.versionBuild = "28.0.0";
+        updater.builtinMinimum = CapacitorUpdaterPlugin.builtinMinimumFromConfig(unset, true);
+        updater.runPreDownloadSecurityGates("https://example.com/preview.zip", "1.3.290", null);
+        updater.runPreDownloadSecurityGates("https://example.com/preview.zip", "1.3.299", null);
+        updater.requireVersionNotBelowBuiltin("1.3.290");
+        assertTrue(updater.stats.isEmpty());
+
+        // A regular app on the same native version still refuses the old bundle.
+        updater.builtinMinimum = CapacitorUpdaterPlugin.builtinMinimumFromConfig(unset, false);
+        final IOException error = assertThrows(IOException.class, () ->
+            updater.runPreDownloadSecurityGates("https://example.com/preview.zip", "1.3.290", null)
+        );
+        assertEquals("Bundle version 1.3.290 is below native version 28.0.0 (builtinMinimum)", error.getMessage());
+    }
 
     /** A native upgrade during preview must not let leaving preview reactivate a fallback below the new floor. */
     @Test
