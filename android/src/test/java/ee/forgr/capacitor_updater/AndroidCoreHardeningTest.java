@@ -3104,7 +3104,13 @@ public class AndroidCoreHardeningTest {
         assertMissingObserver(false, false, false, false, MissingRead.ZIP_RESET);
     }
 
+    @Test
+    public void missingManifestAfterResetSettlesWithoutReporting() throws Exception {
+        assertMissingObserver(false, false, false, false, MissingRead.ABSENT_RESET);
+    }
+
     private enum MissingRead {
+        ABSENT_RESET,
         ZIP_RESET,
         ZIP_CANCELLED,
         CANCELLED,
@@ -3188,7 +3194,8 @@ public class AndroidCoreHardeningTest {
               }
             : app;
         boolean zip = read == MissingRead.ZIP_CANCELLED || read == MissingRead.ZIP_RESET;
-        boolean reset = read == MissingRead.RESET || read == MissingRead.ZIP_RESET;
+        boolean absent = read == MissingRead.ABSENT || read == MissingRead.ABSENT_RESET;
+        boolean reset = read == MissingRead.ABSENT_RESET || read == MissingRead.RESET || read == MissingRead.ZIP_RESET;
         String id = zip ? "lostzip001" : "prunedactive" + provisional + successor + empty + liveOnly;
         var updater = spy(new CapgoUpdater(new Logger("test")));
         updater.appContext = context;
@@ -3234,17 +3241,61 @@ public class AndroidCoreHardeningTest {
             Field decisions = CapgoUpdater.class.getDeclaredField("downloadTerminalDecisions");
             decisions.setAccessible(true);
             ((Map<String, AtomicReference<CapgoUpdater.DownloadTerminalDecision>>) decisions.get(updater)).put(id, decision);
-            startManualTransfer(updater, id, "1.2.3", waiter, !zip);
+            var exact = new MutableLiveData<WorkInfo>();
+            if (read == MissingRead.DELAYED && !empty) {
+                when(manager.getWorkInfoByIdLiveData(any(UUID.class))).thenReturn(exact);
+                waiter = new CompletableFuture<BundleInfo>() {
+                    @Override
+                    public BundleInfo get(long timeout, TimeUnit unit)
+                        throws InterruptedException, java.util.concurrent.ExecutionException, TimeoutException
+                    {
+                        WorkInfo other = mock(WorkInfo.class);
+                        when(other.getId()).thenReturn(UUID.randomUUID());
+                        live.setValue(List.of(other));
+                        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+                        while (!isDone() && System.nanoTime() < deadline) {
+                            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle();
+                            Thread.sleep(5);
+                        }
+                        assertTrue(isCancelled());
+                        return super.get(timeout, unit);
+                    }
+                };
+                org.mockito.Mockito.doReturn(waiter).when(updater).newDownloadFuture();
+                Method await = CapgoUpdater.class.getDeclaredMethod(
+                    "awaitManualDownload",
+                    String.class,
+                    String.class,
+                    String.class,
+                    String.class,
+                    String.class,
+                    String.class,
+                    JSONArray.class
+                );
+                await.setAccessible(true);
+                var failure = org.junit.Assert.assertThrows(java.lang.reflect.InvocationTargetException.class, () ->
+                    await.invoke(
+                        updater,
+                        id,
+                        "https://example.com/update",
+                        updater.manifestStagingDest(),
+                        "1.2.3",
+                        "",
+                        "",
+                        new JSONArray().put("fresh")
+                    )
+                );
+                assertTrue(failure.getCause() instanceof CapgoUpdater.UnconfirmedDownloadException);
+            } else startManualTransfer(updater, id, "1.2.3", waiter, !zip);
             UUID original = requests.getValue().getId();
             String digest = requests.getValue().getWorkSpec().input.getString(DataManager.MANIFEST_DIGEST);
-            var exact = new MutableLiveData<WorkInfo>();
             boolean fallback = read == MissingRead.UNAVAILABLE;
             if (fallback) when(manager.getWorkInfoByIdLiveData(original)).thenThrow(new IllegalStateException("unavailable"));
             else if (read == MissingRead.RETRY) when(manager.getWorkInfoByIdLiveData(original))
                 .thenThrow(new IllegalStateException("transient"))
                 .thenReturn(exact);
             else when(manager.getWorkInfoByIdLiveData(original)).thenReturn(exact);
-            if (read == MissingRead.ABSENT) exact.setValue(null);
+            if (absent) exact.setValue(null);
             else if (read == MissingRead.RUNNING) {
                 WorkInfo activeRow = mock(WorkInfo.class);
                 when(activeRow.getId()).thenReturn(original);
@@ -3257,13 +3308,19 @@ public class AndroidCoreHardeningTest {
             when(success.getState()).thenReturn(WorkInfo.State.SUCCEEDED);
             when(success.getProgress()).thenReturn(Data.EMPTY);
             File partial = null;
+            if (zip || read == MissingRead.ABSENT_RESET) {
+                assertEquals(CapgoUpdater.RETRY_CHARGED, updater.chargeIncompleteDownloadRetry("1.2.3", true));
+                updater.bindChargedRetryAttempt("1.2.3", id);
+                assertEquals(id, updater.pendingRetryChargeAttempt("1.2.3"));
+            }
+            if (read == MissingRead.ABSENT_RESET) updater.prefs.edit().putLong(CapgoUpdater.RESET_GENERATION, 1L).commit();
             if (zip) {
                 partial = new File(updater.documentsDir, updater.prefs.getString(id + CapgoUpdater.ZIP_DEST_SUFFIX, null));
                 assertTrue(partial.createNewFile());
-            } else if (read == MissingRead.ABSENT && !liveOnly && !successor) {
+            } else if (absent && !liveOnly && !successor) {
                 partial = new File(updater.documentsDir, updater.prefs.getString(id + CapgoUpdater.MANIFEST_DEST_SUFFIX, null));
                 assertTrue(partial.mkdirs());
-            } else if (read != MissingRead.ABSENT) {
+            } else if (!absent) {
                 String dest = updater.prefs.getString(id + CapgoUpdater.MANIFEST_DEST_SUFFIX, null);
                 var folder = new File(updater.documentsDir, dest);
                 assertTrue(folder.mkdirs());
@@ -3368,7 +3425,7 @@ public class AndroidCoreHardeningTest {
                 org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idleFor(1000, TimeUnit.MILLISECONDS);
             }
             verify(manager, times(read == MissingRead.RETRY ? 2 : 1)).getWorkInfoByIdLiveData(original);
-            boolean keep = read != MissingRead.FINISHED && read != MissingRead.ABSENT;
+            boolean keep = read != MissingRead.FINISHED && !absent;
             if (keep) {
                 assertEquals(!fallback, exact.hasObservers());
                 assertEquals(fallback, live.hasObservers());
@@ -3381,11 +3438,6 @@ public class AndroidCoreHardeningTest {
                     assertNotNull(updater.prefs.getString(id + CapgoUpdater.MANIFEST_DEST_SUFFIX, null));
                     assertTrue(data.reserveManifestPublication(id, original));
                 }
-                if (zip) {
-                    assertEquals(CapgoUpdater.RETRY_CHARGED, updater.chargeIncompleteDownloadRetry("1.2.3", true));
-                    updater.bindChargedRetryAttempt("1.2.3", id);
-                    assertEquals(id, updater.pendingRetryChargeAttempt("1.2.3"));
-                }
                 if (reset) updater.prefs.edit().putLong(CapgoUpdater.RESET_GENERATION, 1L).commit();
                 if (zip || read == MissingRead.CANCELLED || read == MissingRead.RESET) when(success.getState()).thenReturn(
                     WorkInfo.State.CANCELLED
@@ -3393,7 +3445,7 @@ public class AndroidCoreHardeningTest {
                 if (fallback) live.setValue(List.of(success));
                 else exact.setValue(success);
             }
-            if (read != MissingRead.ABSENT) {
+            if (!absent) {
                 long limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
                 while (updater.hasPendingDownloadFinalizationForBundleId(id) && System.nanoTime() < limit) Thread.sleep(5);
                 io.submit(() -> {}).get(3, TimeUnit.SECONDS);
@@ -3425,16 +3477,20 @@ public class AndroidCoreHardeningTest {
             assertEquals(successor, next.isVersionDownloadObservedInThisProcess("1.2.3"));
             assertFalse(DataManager.getInstance().hasManifestRequest(id, original));
             assertEquals(successor, DataManager.hasSnapshot(app, id));
-            if (partial != null && !reset) {
+            if (partial != null) {
                 assertFalse(partial.exists());
                 assertFalse(updater.prefs.contains(id + (zip ? CapgoUpdater.ZIP_DEST_SUFFIX : CapgoUpdater.MANIFEST_DEST_SUFFIX)));
-                assertTrue(updater.prefs.getBoolean("capgo_incomplete_fail_reported_" + id, false));
+                assertEquals(!reset, updater.prefs.getBoolean("capgo_incomplete_fail_reported_" + id, false));
+                if (reset) {
+                    assertNull(updater.pendingRetryChargeAttempt("1.2.3"));
+                    assertEquals(1, updater.incompleteDownloadRetryCount("1.2.3"));
+                }
                 assertEquals(BundleStatus.ERROR, updater.getBundleInfo(id).getStatus());
                 updater.reconcileInterruptedDownloadsOnLaunch();
-                verify(updater).sendStats("download_fail", "1.2.3");
+                verify(updater, times(reset ? 0 : 1)).sendStats("download_fail", "1.2.3");
             }
-            if (read != MissingRead.ABSENT) return;
-            int failures = liveOnly || successor ? 0 : 1;
+            if (!absent) return;
+            int failures = reset || liveOnly || successor ? 0 : 1;
             verify(updater, times(failures)).notifyListeners(org.mockito.ArgumentMatchers.eq("downloadFailed"), any());
             verify(updater, times(failures)).sendStats("download_fail", "1.2.3");
             if (successor) {
@@ -4324,6 +4380,56 @@ public class AndroidCoreHardeningTest {
             data.cleanupFinishedManifests(context);
             assertNull(data.getManifest(id));
             assertNull(data.queuedManifest(id, null, UUID.randomUUID(), "1"));
+        } finally {
+            data.clearManifest(context, id);
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void cancellationSweepCapturesBeforeQueryingWorkManager() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        DataManager data = DataManager.getInstance();
+        String id = "cancelidle";
+        UUID request = UUID.randomUUID();
+        WorkManager manager = mock(WorkManager.class);
+        var operation = mock(androidx.work.Operation.class);
+        ListenableFuture<androidx.work.Operation.State.SUCCESS> done = mock(ListenableFuture.class);
+        ListenableFuture<List<WorkInfo>> idle = mock(ListenableFuture.class);
+        when(manager.cancelWorkById(any(UUID.class))).thenReturn(operation);
+        when(operation.getResult()).thenReturn(done);
+        org.mockito.Mockito.doAnswer((inv) -> {
+            inv.<Runnable>getArgument(0).run();
+            return null;
+        })
+            .when(done)
+            .addListener(any(), any());
+        var listener = org.mockito.ArgumentCaptor.forClass(Runnable.class);
+        when(idle.get()).thenReturn(List.of());
+        var digest = new AtomicReference<String>();
+        when(manager.getWorkInfosByTag(id)).thenAnswer((inv) -> {
+            // The query has sampled idle. Change ownership before it returns its future.
+            if (digest.get() == null) {
+                data.setManifest(id, new JSONArray().put("current"));
+                digest.set(data.persistManifest(context, id, request, data.captureManifest(id), "1"));
+                data.markSubmitted(id, request);
+                assertEquals(request, data.detachManifestObserver(id, "1", request));
+            }
+            return idle;
+        });
+        try (var work = org.mockito.Mockito.mockStatic(WorkManager.class)) {
+            work.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
+            data.setManifest(id, new JSONArray().put("old"));
+            data.persistManifest(context, id);
+            data.clearManifest(id);
+            DownloadWorkerManager.cancelDetachedManifest(context, id, UUID.randomUUID(), () -> {});
+            verify(idle).addListener(listener.capture(), any());
+            listener.getValue().run();
+            assertNotNull(data.loadManifest(context, id, digest.get()));
+            DownloadWorkerManager.cancelDetachedManifest(context, id, UUID.randomUUID(), () -> {});
+            verify(idle, times(2)).addListener(listener.capture(), any());
+            listener.getValue().run();
+            assertNull(data.loadManifest(context, id, digest.get()));
         } finally {
             data.clearManifest(context, id);
         }

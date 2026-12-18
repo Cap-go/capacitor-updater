@@ -2909,23 +2909,23 @@ public class CapgoUpdater {
                     // A terminal ZIP consumes its attempt even when reset or deletion suppresses reporting.
                     // The charge is keyed by attempt ID, so a different same-version retry keeps its charge.
                     if (!manifest) retireChargedRetryAttempt(observedVersion, id, false);
-                    if (
-                        finalization.cancelled ||
-                        finalization.manifestGeneration != prefs.getLong(RESET_GENERATION, 0) ||
-                        isBundleBeingDeleted(id) ||
-                        !hasStoredBundleInfo(id)
-                    ) return;
+                    if (isBundleBeingDeleted(id) || !hasStoredBundleInfo(id)) return;
                     BundleInfo row = getBundleInfo(id);
                     String key = id + (manifest ? MANIFEST_DEST_SUFFIX : ZIP_DEST_SUFFIX);
                     if (
                         row.getStatus() != BundleStatus.DOWNLOADING ||
                         !observedVersion.equals(row.getVersionName()) ||
-                        !attemptDest.equals(prefs.getString(key, null)) ||
-                        !finalization.claimFailureReport()
+                        !attemptDest.equals(prefs.getString(key, null))
                     ) return;
-                    reportFailure = !prefs.getBoolean(INCOMPLETE_FAIL_REPORTED_PREFIX + id, false);
+                    // Reset suppresses notifications, but terminal work still owns its matching files and row.
+                    reportFailure =
+                        !finalization.cancelled &&
+                        finalization.manifestGeneration == prefs.getLong(RESET_GENERATION, 0) &&
+                        !prefs.getBoolean(INCOMPLETE_FAIL_REPORTED_PREFIX + id, false) &&
+                        finalization.claimFailureReport();
                     markDownloadErrorUnlessDeleted(id, observedVersion);
-                    SharedPreferences.Editor edit = prefs.edit().putBoolean(INCOMPLETE_FAIL_REPORTED_PREFIX + id, true);
+                    SharedPreferences.Editor edit = prefs.edit();
+                    if (reportFailure) edit.putBoolean(INCOMPLETE_FAIL_REPORTED_PREFIX + id, true);
                     if (manifest || removeAbandonedZip(id)) edit.remove(key);
                     edit.commit();
                     if (manifest) retireChargedRetryAttempt(observedVersion, id, false);
@@ -5332,7 +5332,9 @@ public class CapgoUpdater {
                     prefsEditor.putString(NEXT_VERSION, state.nextBundleId);
                 }
                 if (prefs != null && PROCESS_ID.equals(prefs.getString(RESET_STAGING_PROCESS, null))) {
-                    // Retire work admitted during this switch in the same write as the restored path.
+                    // Restore selection, never publication authority. Pre-reset workers may already
+                    // have observed the durable cutoff and stopped. A fresh generation also excludes
+                    // work admitted during reload, even across another reset or a process restart.
                     prefsEditor.remove(RESET_STAGING_PROCESS);
                     if (!commitResetMarker(prefsEditor)) logger.warn("Could not persist reset rollback and manifest cutoff");
                 } else {
