@@ -163,6 +163,32 @@ public class InstallPerfTest {
     }
 
     @Test
+    public void interruptedParallelZipStopsAndCleansUp() throws Exception {
+        perfTestRoot = Files.createTempDirectory("capgo-interrupted").toFile();
+        File zip = new File(perfTestRoot, "parallel.zip");
+        writeStoredZip(zip, 48, 2048);
+        Thread caller = Thread.currentThread();
+        CapgoUpdater updater = new CapgoUpdater(mock(Logger.class)) {
+            @Override
+            public void sendStats(String action) {}
+
+            @Override
+            void notifyDownload(String id, int percent) {
+                if (percent > 75) caller.interrupt();
+            }
+        };
+        updater.documentsDir = perfTestRoot;
+        try {
+            IOException error = org.junit.Assert.assertThrows(IOException.class, () -> updater.unzip("test", zip, "interrupted"));
+            assertTrue(error.getCause() instanceof java.io.InterruptedIOException);
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+        org.junit.Assert.assertFalse(new File(perfTestRoot, "interrupted").exists());
+    }
+
+    @Test
     public void parallelZipValidatesLimitsAndCrcAndCleansUp() throws Exception {
         File root = Files.createTempDirectory("capgo-parallel").toFile();
         perfTestRoot = root;

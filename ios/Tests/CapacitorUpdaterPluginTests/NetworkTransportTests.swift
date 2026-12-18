@@ -1269,18 +1269,22 @@ final class NetworkTransportTests: XCTestCase {
         var acknowledged = 0
         var checkedBeyondIdleLimit = false
         let waiter = Thread.current
-        server.respond { _ in
-            .init(status: 200, body: payload, chunkSize: chunkSize, chunkDelay: 0.2, waitBeforeContinuingBody: {
-                let received = progress.partialDownloadBytes
-                return clockLock.withLock {
-                    if acknowledged < 3 {
-                        guard received >= Int64((acknowledged + 1) * chunkSize) else { return false }
-                        acknowledged += 1
-                    }
-                    // Hold back the final bytes until the timeout loop checks the third interval.
-                    return acknowledged < 3 || checkedBeyondIdleLimit
+        let canSendNextChunk = {
+            let received = progress.partialDownloadBytes
+            return clockLock.withLock {
+                if acknowledged < 3 {
+                    guard received >= Int64((acknowledged + 1) * chunkSize) else { return false }
+                    acknowledged += 1
                 }
-            })
+                // Hold back the final bytes until the timeout loop checks the third interval.
+                return acknowledged < 3 || checkedBeyondIdleLimit
+            }
+        }
+        server.respond { _ in
+            .init(
+                status: 200, body: payload, chunkSize: chunkSize, chunkDelay: 0.2,
+                waitBeforeContinuingBody: canSendNextChunk
+            )
         }
 
         let updater = makeUpdater(progress)

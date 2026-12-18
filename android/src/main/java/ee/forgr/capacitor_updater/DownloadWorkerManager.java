@@ -835,20 +835,28 @@ public class DownloadWorkerManager {
     // Read the retained row before the next submission can replace it in the unique queue.
     private static void observeRetainedWork(WorkManager manager, String name, PendingEnqueue reservation) {
         try {
-            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(KEEP_CONFIRMATION_TIMEOUT_MS);
-            List<WorkInfo> rows = queryName(manager, name, deadline);
+            long start = System.nanoTime();
+            long budget = TimeUnit.SECONDS.toNanos(WORK_QUERY_TIMEOUT_SECONDS);
+            List<WorkInfo> rows;
+            try {
+                rows = queryName(manager, name, start + budget / 2);
+            } catch (TimeoutException | java.util.concurrent.ExecutionException | java.util.concurrent.CancellationException unavailable) {
+                rows = queryName(manager, name, start + budget);
+            }
             if (rows.size() != 1) throw new IllegalStateException("Cannot identify retained download");
             WorkInfo retained = rows.get(0);
+            if (!retained.getState().isFinished()) {
+                coalesce(name, reservation, name, retained.getId());
+                return;
+            }
             ObservedWork selected = new ObservedWork(name, retained.getId());
-            if (retained.getState().isFinished()) selected.retainedTerminal = retained;
+            selected.retainedTerminal = retained;
             reservation.selection.complete(selected);
         } catch (Exception failure) {
             if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
             reservation.selection.completeExceptionally(failure);
-        } finally {
-            // KEEP must still decide whether the retained worker can serve the next caller.
-            settleEnqueue(name, reservation, false);
         }
+        settleEnqueue(name, reservation, false);
     }
 
     // KEEP also reports success when another request won. Only a confirmed missing UUID

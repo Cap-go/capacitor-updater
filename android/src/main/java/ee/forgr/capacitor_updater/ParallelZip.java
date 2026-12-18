@@ -11,7 +11,7 @@ import java.util.Enumeration;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -104,8 +104,8 @@ final class ParallelZip {
                                 while (failure.get() == null) {
                                     int index = next.getAndIncrement();
                                     if (index >= files.size()) return;
-                                    unpack(zip, entries.get(index), files.get(index), buffer);
-                                    progress.accept(files.size());
+                                    unpack(zip, entries.get(index), files.get(index), buffer, failure);
+                                    if (failure.get() == null) progress.accept(files.size());
                                 }
                             } catch (IOException error) {
                                 failure.compareAndSet(null, error);
@@ -116,9 +116,18 @@ final class ParallelZip {
             } finally {
                 pool.shutdown();
                 // Cleanup must never race a worker, even on cancellation or submission failure.
+                CompletableFuture<Void> done = CompletableFuture.allOf(workers.toArray(new CompletableFuture<?>[0]));
                 try {
-                    CompletableFuture.allOf(workers.toArray(new CompletableFuture<?>[0])).join();
-                } catch (CompletionException error) {
+                    if (Thread.interrupted()) throw new InterruptedException();
+                    done.get();
+                } catch (InterruptedException interrupted) {
+                    failure.compareAndSet(null, new java.io.InterruptedIOException("ZIP extraction interrupted"));
+                    try {
+                        done.handle((ignored, error) -> null).join();
+                    } finally {
+                        Thread.currentThread().interrupt();
+                    }
+                } catch (ExecutionException error) {
                     throw new IOException("ZIP extraction failed", error.getCause());
                 }
             }
@@ -128,7 +137,13 @@ final class ParallelZip {
     }
 
     // ZipFile does not guarantee the streaming reader's CRC check. Enforce both size and CRC here.
-    private static void unpack(ZipFile zip, ZipEntry entry, File target, byte[] buffer) throws IOException {
+    private static void unpack(
+        ZipFile zip,
+        ZipEntry entry,
+        File target,
+        byte[] buffer,
+        AtomicReference<IOException> failure
+    ) throws IOException {
         CRC32 crc = new CRC32();
         long remaining = entry.getSize();
         try (
@@ -137,6 +152,7 @@ final class ParallelZip {
         ) {
             int read;
             while ((read = input.read(buffer)) != -1) {
+                if (failure.get() != null) return;
                 if (read > remaining) throw new IOException("ZIP entry exceeds declared size");
                 remaining -= read;
                 crc.update(buffer, 0, read);
