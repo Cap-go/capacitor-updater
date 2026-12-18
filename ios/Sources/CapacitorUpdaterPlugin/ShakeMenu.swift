@@ -625,7 +625,7 @@ extension UIWindow {
 
     private func selectChannel(name: String, plugin: CapacitorUpdaterPlugin, bridge: CAPBridgeProtocol) {
         let updater = plugin.implementation
-        let persist = plugin.channelChangeWriter()
+        let assignment = plugin.channelAssignment()
 
         // Show progress indicator
         let progressAlert = UIAlertController(title: "Switching to \(name)", message: "Setting channel...", preferredStyle: .alert)
@@ -650,7 +650,8 @@ extension UIWindow {
                             defaultChannelFromSetChannelKey: CapacitorUpdaterPlugin.defaultChannelFromSetChannelStorageKey,
                             allowSetDefaultChannel: plugin.allowSetDefaultChannel,
                             configDefaultChannel: plugin.getConfig().getString("defaultChannel", "") ?? "",
-                            persist: persist
+                            requestAppId: assignment.requestAppId,
+                            persist: assignment.persist
                         )
 
                         if !setResult.error.isEmpty {

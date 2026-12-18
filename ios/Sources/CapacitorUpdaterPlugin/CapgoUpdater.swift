@@ -4192,6 +4192,7 @@ import UIKit
         defaultChannelFromSetChannelKey: String,
         allowSetDefaultChannel: Bool,
         configDefaultChannel: String = "",
+        requestAppId: (() -> String?)? = nil,
         persist: ((String?, String) -> Bool)? = nil
     ) -> SetChannel {
         let setChannel: SetChannel = SetChannel()
@@ -4224,7 +4225,17 @@ import UIKit
             setChannel.error = "invalid_config"
             return setChannel
         }
-        var parameters: InfoObject = self.createInfoObject()
+        let issuingAppId: String
+        if let requestAppId {
+            guard let appId = requestAppId() else {
+                setChannel.error = "persistence_failed"
+                return setChannel
+            }
+            issuingAppId = appId
+        } else {
+            issuingAppId = self.appId
+        }
+        var parameters: InfoObject = self.createInfoObject(appIdOverride: issuingAppId)
         parameters.channel = channel
         guard let request = createRequest(url: channelURL, method: "POST", parameters: parameters.toParameters()) else {
             setChannel.error = "Request failed: invalid request"

@@ -1015,17 +1015,36 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
     #endif
 
+    func channelAssignment() -> (requestAppId: () -> String?, persist: (String?, String) -> Bool) {
+        defaultChannelStateLock.lock()
+        defer { defaultChannelStateLock.unlock() }
+        let appId = implementation.appId
+        let generation = channelGeneration
+        let preview = previewSessionEnabled || implementation.previewSession
+        let requestAppId = { [weak self] () -> String? in
+            guard let self else { return nil }
+            self.defaultChannelStateLock.lock()
+            defer { self.defaultChannelStateLock.unlock() }
+            guard !self.preparingPreviewChannel, generation == self.channelGeneration,
+                  appId == self.implementation.appId,
+                  preview == (self.previewSessionEnabled || self.implementation.previewSession) else { return nil }
+            return appId
+        }
+        return (requestAppId, channelChangeWriter())
+    }
+
     // Bind the write to the session that issued the request, without locking across the network.
     func channelChangeWriter(defaults: UserDefaults = .standard) -> (String?, String) -> Bool {
         defaultChannelStateLock.lock()
         defer { defaultChannelStateLock.unlock() }
+        let appId = implementation.appId
         let generation = channelGeneration
         let preview = previewSessionEnabled || implementation.previewSession
         return { [weak self] channel, configured in
             guard let self else { return false }
             self.defaultChannelStateLock.lock()
             defer { self.defaultChannelStateLock.unlock() }
-            guard !self.preparingPreviewChannel, generation == self.channelGeneration,
+            guard !self.preparingPreviewChannel, generation == self.channelGeneration, appId == self.implementation.appId,
                   preview == (self.previewSessionEnabled || self.implementation.previewSession),
                   self.persistExplicitChannelChange(channel, preview: preview, defaults: defaults) else { return false }
             self.reconcileDefaultChannelDefaults(with: channel, defaults: defaults)
@@ -2872,7 +2891,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
         let triggerAutoUpdate = call.getBool("triggerAutoUpdate") ?? false
-        let persist = self.channelChangeWriter()
+        let assignment = self.channelAssignment()
         self.saveCallForAsyncHandling(call)
         DispatchQueue.global(qos: .utility).async {
             let configDefaultChannel = self.getConfig().getString("defaultChannel", "")!
@@ -2882,7 +2901,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 defaultChannelFromSetChannelKey: self.defaultChannelFromSetChannelDefaultsKey,
                 allowSetDefaultChannel: self.allowSetDefaultChannel,
                 configDefaultChannel: configDefaultChannel,
-                persist: persist
+                requestAppId: assignment.requestAppId,
+                persist: assignment.persist
             )
             if res.error == "persistence_failed" {
                 self.rejectCall(call, message: "Could not persist channel for this session", code: "SETCHANNEL_PERSISTENCE_FAILED")
