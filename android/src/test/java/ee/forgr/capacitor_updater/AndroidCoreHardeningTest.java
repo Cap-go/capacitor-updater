@@ -1815,6 +1815,35 @@ public class AndroidCoreHardeningTest {
         );
     }
 
+    private void enqueueWithFailure(Context context, String id, String version, CompletableFuture<Throwable> failure) {
+        DownloadWorkerManager.enqueueDownload(
+            context,
+            "https://example.com/update",
+            id,
+            temporary.getRoot().getPath(),
+            "dest",
+            version,
+            "",
+            "",
+            "",
+            true,
+            false,
+            "app",
+            "8",
+            true,
+            "store",
+            "",
+            "device",
+            "build",
+            "code",
+            "os",
+            "custom",
+            "channel",
+            false,
+            failure::complete
+        );
+    }
+
     @Test
     @SuppressWarnings("unchecked")
     public void deferredPublicAdmissionReportsLegacyReadFailure() throws Exception {
@@ -1833,32 +1862,7 @@ public class AndroidCoreHardeningTest {
             work.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
             when(snapshot.get(any(Long.class), any(TimeUnit.class))).thenAnswer((inv) -> {
                 DataManager.getInstance().setManifest(id, new JSONArray().put("deferred"));
-                DownloadWorkerManager.enqueueDownload(
-                    context,
-                    "https://example.com/update",
-                    id,
-                    temporary.getRoot().getPath(),
-                    "dest",
-                    version,
-                    "",
-                    "",
-                    "",
-                    true,
-                    false,
-                    "app",
-                    "8",
-                    true,
-                    "store",
-                    "",
-                    "device",
-                    "build",
-                    "code",
-                    "os",
-                    "custom",
-                    "channel",
-                    false,
-                    failure::complete
-                );
+                enqueueWithFailure(context, id, version, failure);
                 verify(manager, times(0)).getWorkInfosForUniqueWork(anyString());
                 return List.of();
             });
@@ -2090,6 +2094,11 @@ public class AndroidCoreHardeningTest {
     }
 
     @Test
+    public void thirdSubmissionSurvivesTwoRejections() throws Exception {
+        assertParkedSubmission("twice");
+    }
+
+    @Test
     public void rejectedZipResumesCapturedRetryWhenCancellationFails() throws Exception {
         assertParkedSubmission("reject-resume");
     }
@@ -2097,12 +2106,15 @@ public class AndroidCoreHardeningTest {
     @Test
     @SuppressWarnings("unchecked")
     public void resetSettlesDeferredManualWaiterWithoutWorkInfo() throws Exception {
-        assertResetSettlesWaiter(false);
+        assertResetSettlesWaiter(false, null);
     }
 
     @Test
     public void resetSettlesParkedManualWaiterWithoutWorkInfo() throws Exception {
-        assertResetSettlesWaiter(true);
+        assertResetSettlesWaiter(true, null);
+        CompletableFuture<Throwable> failure = new CompletableFuture<>();
+        assertResetSettlesWaiter(true, failure);
+        assertTrue(failure.get(3, TimeUnit.SECONDS) instanceof java.util.concurrent.CancellationException);
     }
 
     @SuppressWarnings("unchecked")
@@ -2143,7 +2155,7 @@ public class AndroidCoreHardeningTest {
     }
 
     @SuppressWarnings("unchecked")
-    private void assertResetSettlesWaiter(boolean parked) throws Exception {
+    private void assertResetSettlesWaiter(boolean parked, CompletableFuture<Throwable> failureResult) throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         CapgoUpdater updater = new CapgoUpdater(new Logger("test"));
         updater.appContext = context;
@@ -2171,7 +2183,8 @@ public class AndroidCoreHardeningTest {
                 try {
                     if (parked) {
                         DataManager.getInstance().setManifest(id, new JSONArray().put("first"));
-                        enqueuePublicManifest(context, id);
+                        if (failureResult == null) enqueuePublicManifest(context, id);
+                        else enqueueWithFailure(context, id, version, failureResult);
                     }
                     startManualManifest(updater, id, version, waiter);
                     DownloadWorkerManager.cancelAllDownloads(context);
@@ -2283,6 +2296,8 @@ public class AndroidCoreHardeningTest {
         updater.documentsDir = temporary.newFolder();
         updater.prefs = context.getSharedPreferences("legacy-observer", Context.MODE_PRIVATE);
         updater.editor = updater.prefs.edit();
+        // A missing row would make the observer immediately cancel its own fresh request.
+        if (legacy) assertTrue(updater.saveBundleInfo(id, new BundleInfo(id, "1.2.3", BundleStatus.DOWNLOADING, new Date(), "")));
         MutableLiveData<List<WorkInfo>> legacyLive = new MutableLiveData<>(),
             currentLive = new MutableLiveData<>();
         when(manager.getWorkInfosForUniqueWorkLiveData("bundle_" + id + "_1.2.3")).thenReturn(legacyLive);
@@ -2542,7 +2557,8 @@ public class AndroidCoreHardeningTest {
             boolean rejected = resume || "reject-held".equals(cancel);
             boolean keptZip = rejected || "late-zip".equals(cancel);
             boolean failedLookup = "occupied-failed".equals(cancel);
-            boolean occupied = rejected || "late-occupied".equals(cancel) || failedLookup;
+            boolean twice = "twice".equals(cancel);
+            boolean occupied = twice || rejected || "late-occupied".equals(cancel) || failedLookup;
             if (keptZip) enqueuePublicDownload(context, id, "1.2.3", false);
             else enqueue.run();
             JSONArray before = new JSONArray().put("before cutoff");
@@ -2555,7 +2571,7 @@ public class AndroidCoreHardeningTest {
             boolean failCleanup = "late-cleanup".equals(cancel);
             boolean timedOut = keptZip || failCleanup || "late-timeout".equals(cancel);
             boolean partial = "late-partial".equals(cancel);
-            boolean lateSuccess = (occupied && !failedLookup) || timedOut || partial || "late-success".equals(cancel);
+            boolean lateSuccess = (occupied && !failedLookup && !twice) || timedOut || partial || "late-success".equals(cancel);
             if (lateSuccess && !rejected) org.mockito.Mockito.doReturn(null).when(committed).get();
             verify(continuation).enqueue();
             var callback = org.mockito.ArgumentCaptor.forClass(Runnable.class);
@@ -2569,7 +2585,18 @@ public class AndroidCoreHardeningTest {
             })
                 .when(accepted)
                 .addListener(any(), any());
-            when(operation.getResult()).thenReturn(accepted);
+            if (twice) {
+                ListenableFuture<androidx.work.Operation.State.SUCCESS> secondFailure = mock(ListenableFuture.class);
+                when(secondFailure.get()).thenThrow(new java.util.concurrent.CancellationException());
+                org.mockito.Mockito.doAnswer((inv) -> {
+                    inv.<Runnable>getArgument(0).run();
+                    return null;
+                })
+                    .when(secondFailure)
+                    .addListener(any(), any());
+                when(operation.getResult()).thenReturn(secondFailure, accepted);
+                cancel = null;
+            } else when(operation.getResult()).thenReturn(accepted);
             JSONArray next = new JSONArray().put("second");
             String frozen = failedLookup || resume ? originalBytes : next.toString();
             data.setManifest(id, next);
@@ -2669,7 +2696,7 @@ public class AndroidCoreHardeningTest {
                 }
             } else if (!lateSuccess) callback.getValue().run();
             assertTrue(done.await(3, TimeUnit.SECONDS));
-            verify(continuation, times(2)).enqueue();
+            verify(continuation, times(twice ? 3 : 2)).enqueue();
             var second = request.getValue();
             String digest = second.getWorkSpec().input.getString(DataManager.MANIFEST_DIGEST);
             assertEquals(frozen, data.queuedManifest(id, digest, second.getId()).toString());
@@ -3183,6 +3210,88 @@ public class AndroidCoreHardeningTest {
             assertTrue(waiter.isCancelled());
         } finally {
             updater.shutdown(false);
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void publicCancellationSubmitsCanonicalCancelBeforeLegacyLookupCanFail() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        WorkManager manager = mock(WorkManager.class);
+        String id = "release_x";
+        String name = DownloadWorkerManager.uniqueDownloadName(id, "1.0");
+        var operation = mock(androidx.work.Operation.class);
+        when(manager.cancelUniqueWork(name)).thenReturn(operation);
+        when(operation.getResult()).thenReturn(mock(ListenableFuture.class));
+        ListenableFuture<List<WorkInfo>> query = mock(ListenableFuture.class);
+        when(manager.getWorkInfosForUniqueWork("bundle_release_x_1.0")).thenReturn(query);
+        when(query.get(any(Long.class), any(TimeUnit.class))).thenThrow(new TimeoutException());
+        CountDownLatch release = new CountDownLatch(1);
+        Field field = DownloadWorkerManager.class.getDeclaredField("cancelExecutor");
+        field.setAccessible(true);
+        ((java.util.concurrent.ExecutorService) field.get(null)).submit(() -> release.await(5, TimeUnit.SECONDS));
+        try (var work = org.mockito.Mockito.mockStatic(WorkManager.class)) {
+            work.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
+            DownloadWorkerManager.cancelBundleDownload(context, id, "1.0");
+            verify(manager).cancelUniqueWork(name);
+        } finally {
+            release.countDown();
+            drainCancellationExecutor();
+        }
+        verify(query).get(any(Long.class), any(TimeUnit.class));
+        verify(manager).cancelUniqueWork(name);
+        verify(manager, times(0)).cancelWorkById(any());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void replacementWaitsForPublicLegacyCancellationWithoutBeingCancelledByName() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        WorkManager manager = mock(WorkManager.class);
+        String id = "release_y";
+        String name = DownloadWorkerManager.uniqueDownloadName(id, "1.0");
+        WorkInfo old = mock(WorkInfo.class);
+        UUID uuid = UUID.randomUUID();
+        when(old.getId()).thenReturn(uuid);
+        when(old.getTags()).thenReturn(Set.of(id, "1.0", "capacitor_updater_download"));
+        when(old.getState()).thenReturn(WorkInfo.State.ENQUEUED);
+        ListenableFuture<List<WorkInfo>> query = mock(ListenableFuture.class);
+        when(manager.getWorkInfosForUniqueWork("bundle_release_y_1.0")).thenReturn(query);
+        when(query.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of(old), List.of());
+        var canonical = mock(androidx.work.Operation.class);
+        when(manager.cancelUniqueWork(name)).thenReturn(canonical);
+        when(canonical.getResult()).thenReturn(mock(ListenableFuture.class));
+        var legacy = mock(androidx.work.Operation.class);
+        when(manager.cancelWorkById(uuid)).thenReturn(legacy);
+        ListenableFuture<androidx.work.Operation.State.SUCCESS> result = mock(ListenableFuture.class);
+        when(legacy.getResult()).thenReturn(result);
+        var continuation = mock(androidx.work.WorkContinuation.class);
+        when(manager.beginUniqueWork(org.mockito.ArgumentMatchers.eq(name), any(), any(androidx.work.OneTimeWorkRequest.class))).thenReturn(
+            continuation
+        );
+        var accepted = mock(androidx.work.Operation.class);
+        when(continuation.enqueue()).thenReturn(accepted);
+        ListenableFuture<androidx.work.Operation.State.SUCCESS> submitted = mock(ListenableFuture.class);
+        when(accepted.getResult()).thenReturn(submitted);
+        org.mockito.Mockito.doAnswer((inv) -> {
+            inv.<Runnable>getArgument(0).run();
+            return null;
+        })
+            .when(submitted)
+            .addListener(any(), any());
+        try (var work = org.mockito.Mockito.mockStatic(WorkManager.class)) {
+            work.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
+            DownloadWorkerManager.cancelBundleDownload(context, id, "1.0");
+            enqueuePublicDownload(context, id, "1.0", false);
+            drainCancellationExecutor();
+            var callback = org.mockito.ArgumentCaptor.forClass(Runnable.class);
+            verify(result).addListener(callback.capture(), any());
+            verify(continuation, times(0)).enqueue();
+            callback.getValue().run();
+            drainCancellationExecutor();
+            verify(continuation).enqueue();
+            verify(manager).cancelUniqueWork(name);
+            verify(manager).cancelWorkById(uuid);
         }
     }
 
@@ -5907,6 +6016,8 @@ public class AndroidCoreHardeningTest {
                     assertFalse(data.hasManifestRequest(id, submittedId));
                     assertFalse(updater.hasPendingDownloadFinalizationForBundleId(id));
                     if (replaced) {
+                        assertTrue(originalWaiter.isCancelled());
+                        assertNotSame(originalWaiter, waiters.get(id));
                         assertTrue(replacement.isDirectory());
                         assertEquals(replacement.getName(), updater.prefs.getString(id + CapgoUpdater.MANIFEST_DEST_SUFFIX, null));
                         assertEquals(id, updater.pendingRetryChargeAttempt("3.0.0"));
@@ -6941,6 +7052,9 @@ public class AndroidCoreHardeningTest {
             assertTrue(ex.getCause().getMessage().contains("exceeds maximum uncompressed size"));
         }
         assertFalse("Oversized chunked partial must be discarded immediately", partial1.exists());
+        String[] fresh = cacheFolder.list((dir, name) -> name.startsWith(partial1.getName() + ".fresh-") && name.endsWith(".tmp"));
+        assertNotNull(fresh);
+        assertEquals(0, fresh.length);
         assertFalse(target1.exists());
 
         // 2. Valid resumed 206 transfer where existing + new bytes exceeds maxUncompressedBytes aborts & deletes partial
@@ -6949,8 +7063,10 @@ public class AndroidCoreHardeningTest {
         File partial2 = DownloadService.manifestPartialFile(cacheFolder, service.getId().toString(), hash2, "resumed.js");
         assertTrue(cacheFolder.exists() || cacheFolder.mkdirs());
         Files.write(partial2.toPath(), new byte[50]);
+        AtomicReference<String> range2 = new AtomicReference<>();
         try (
             TestHttpServer server = new TestHttpServer((requestLine, headers, out) -> {
+                range2.set(headers.get("range"));
                 String hdr =
                     "HTTP/1.1 206 Partial Content\r\n" +
                     "Content-Range: bytes 50-99/100\r\n" +
@@ -6977,6 +7093,7 @@ public class AndroidCoreHardeningTest {
             );
             assertTrue(ex.getCause().getMessage().contains("exceeds maximum uncompressed size"));
         }
+        assertEquals("bytes=50-", range2.get());
         assertFalse("Oversized resumed partial must be discarded immediately", partial2.exists());
         assertFalse(target2.exists());
 
@@ -7075,8 +7192,10 @@ public class AndroidCoreHardeningTest {
             "oversized-resumed-secret.js"
         );
         Files.write(partial5.toPath(), new byte[24]);
+        AtomicReference<String> range5 = new AtomicReference<>();
         try (
             TestHttpServer server = new TestHttpServer((requestLine, headers, out) -> {
+                range5.set(headers.get("range"));
                 String hdr =
                     "HTTP/1.1 206 Partial Content\r\n" +
                     "Content-Range: bytes 24-47/48\r\n" +
@@ -7103,6 +7222,7 @@ public class AndroidCoreHardeningTest {
             );
             assertTrue(ex.getCause().getMessage().contains("exceeds maximum uncompressed size"));
         }
+        assertEquals("bytes=24-", range5.get());
         assertFalse("Oversized resumed encrypted partial must be discarded immediately", partial5.exists());
         assertFalse(target5.exists());
     }

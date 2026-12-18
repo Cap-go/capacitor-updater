@@ -26,7 +26,7 @@ import java.util.concurrent.TimeoutException;
 
 public class DownloadWorkerManager {
 
-    // Keep one fallback per work name on each side of a pending cancellation cutoff.
+    // Keep independent attempts in arrival order until WorkManager accepts one.
     private static final HashMap<String, PendingEnqueue> pendingEnqueues = new HashMap<>();
 
     // Guarded by pendingEnqueues, from the tag query through the synchronous cancellation pass.
@@ -37,6 +37,13 @@ public class DownloadWorkerManager {
     // set claims the bundle ID under deleteLock through completion, so only
     // one cancellation can be outstanding for that bundle's unique queue.
     private static final HashMap<String, UUID> outstandingCancellations = new HashMap<>();
+
+    // Count outstanding legacy lookups and UUID cancellations under pendingEnqueues.
+    private static final HashMap<String, Integer> legacyCancellations = new HashMap<>();
+
+    private static boolean cancellationPending(String name) {
+        return outstandingCancellations.containsKey(name) || legacyCancellations.containsKey(name);
+    }
 
     // Only deferred submissions share this gate with version cancellation. A
     // failed lookup leaves the reservation intact. Never wait under the data lock.
@@ -69,7 +76,19 @@ public class DownloadWorkerManager {
         }
 
         boolean dispatchHeld;
-        PendingEnqueue successor;
+        java.util.ArrayDeque<PendingEnqueue> parked = new java.util.ArrayDeque<>();
+
+        PendingEnqueue promote() {
+            PendingEnqueue next = parked.removeFirst();
+            next.parked = parked;
+            parked = new java.util.ArrayDeque<>();
+            return next;
+        }
+
+        void followAccepted() {
+            while (!parked.isEmpty()) parked.removeFirst().follow(this);
+        }
+
         boolean deferred;
         UUID submittedId;
         boolean inVersionSnapshot;
@@ -86,10 +105,7 @@ public class DownloadWorkerManager {
         }
 
         boolean cancelPendingRetry() {
-            for (PendingEnqueue parked = successor; parked != null; parked = parked.successor) {
-                parked.notifyUnsubmittedCancellation();
-            }
-            successor = null;
+            while (!parked.isEmpty()) parked.removeFirst().notifyUnsubmittedCancellation();
             // A first call still preparing its payload has not returned to its
             // caller yet. Only parked calls and submitted work precede cancellation.
             return deferred || submittedId != null;
@@ -105,13 +121,14 @@ public class DownloadWorkerManager {
                 pending.acceptedDuringCancellation = accepted;
                 return;
             }
-            if (!pendingEnqueues.remove(name, pending) || pending.successor == null) return;
+            if (!pendingEnqueues.remove(name, pending) || pending.parked.isEmpty()) return;
             if (accepted) {
-                pending.successor.follow(pending);
+                pending.followAccepted();
                 return;
             }
-            retry = pending.successor.dispatch;
-            pendingEnqueues.put(name, pending.successor);
+            PendingEnqueue next = pending.promote();
+            retry = next.dispatch;
+            pendingEnqueues.put(name, next);
         }
         // Never block WorkManager's completion thread on another WorkManager query.
         cancelExecutor.execute(retry);
@@ -580,15 +597,11 @@ public class DownloadWorkerManager {
         synchronized (pendingEnqueues) {
             PendingEnqueue current = pendingEnqueues.get(uniqueWorkName);
             duplicate = current != null;
-            defer = cancellingVersions.contains(version) || outstandingCancellations.containsKey(uniqueWorkName);
+            defer = cancellingVersions.contains(version) || cancellationPending(uniqueWorkName);
             if (!duplicate) {
                 pendingEnqueues.put(uniqueWorkName, reservation);
             } else {
-                // A pre-cutoff fallback may be cancelled with its parent. Allow
-                // one later submission to park behind it until the outcome is known.
-                PendingEnqueue slot = current.successor != null && current.successor.inVersionSnapshot ? current.successor : current;
-                if (slot.successor == null) slot.successor = reservation;
-                else reservation.follow(slot.successor);
+                current.parked.addLast(reservation);
             }
             if (duplicate || defer) {
                 reservation.deferred = true;
@@ -597,7 +610,7 @@ public class DownloadWorkerManager {
                         synchronized (retryGate(version)) {
                             synchronized (pendingEnqueues) {
                                 if (pendingEnqueues.get(uniqueWorkName) != reservation) return;
-                                if (reservation.inVersionSnapshot || outstandingCancellations.containsKey(uniqueWorkName)) {
+                                if (reservation.inVersionSnapshot || cancellationPending(uniqueWorkName)) {
                                     reservation.dispatchHeld = true;
                                     return;
                                 }
@@ -919,9 +932,9 @@ public class DownloadWorkerManager {
                             pending.stillPreparing = !pending.deferred && pending.submittedId == null;
                             pending.inVersionSnapshot = true;
                             cutoff.add(pending);
-                            if (pending.successor != null) {
-                                pending.successor.inVersionSnapshot = true;
-                                cutoff.add(pending.successor);
+                            for (PendingEnqueue attempt : pending.parked) {
+                                attempt.inVersionSnapshot = true;
+                                cutoff.add(attempt);
                             }
                         }
                     }
@@ -1036,7 +1049,7 @@ public class DownloadWorkerManager {
         }
     }
 
-    // Transfer only the cancelled request and its pre-cutoff successor to the
+    // Transfer only the cancelled request and its pre-cutoff attempts to the
     // individual operation. Later arrivals must survive the cancellation.
     private static Set<PendingEnqueue> takeCancellation(Set<PendingEnqueue> cutoff, String name, UUID target) {
         if (cutoff == null) return java.util.Collections.emptySet();
@@ -1048,7 +1061,9 @@ public class DownloadWorkerManager {
             if (pending != null && cutoff.contains(pending)) {
                 pending.cancellationTarget = target;
                 captured.add(pending);
-                if (cutoff.contains(pending.successor)) captured.add(pending.successor);
+                for (PendingEnqueue attempt : pending.parked) {
+                    if (cutoff.contains(attempt)) captured.add(attempt);
+                }
             }
             cutoff.removeAll(captured);
             return captured;
@@ -1061,11 +1076,15 @@ public class DownloadWorkerManager {
             settleVersionSnapshot(captured, succeeded);
             // A fresh reservation was never in the cutoff. Recheck ownership on
             // either outcome, unless another cancellation now controls dispatch.
-            PendingEnqueue fresh = pendingEnqueues.get(name);
-            if (fresh != null && fresh.dispatchHeld && !fresh.inVersionSnapshot && !outstandingCancellations.containsKey(name)) {
-                fresh.dispatchHeld = false;
-                cancelExecutor.execute(fresh.dispatch);
-            }
+            resumeHeldSubmission(name);
+        }
+    }
+
+    private static void resumeHeldSubmission(String name) {
+        PendingEnqueue fresh = pendingEnqueues.get(name);
+        if (fresh != null && fresh.dispatchHeld && !fresh.inVersionSnapshot && !cancellationPending(name)) {
+            fresh.dispatchHeld = false;
+            cancelExecutor.execute(fresh.dispatch);
         }
     }
 
@@ -1078,14 +1097,8 @@ public class DownloadWorkerManager {
                 var entry = entries.next();
                 var pending = entry.getValue();
                 if (!cutoff.contains(pending)) continue;
-                if (cutoff.contains(pending.successor)) {
-                    if (cancelled) {
-                        pending.successor.notifyUnsubmittedCancellation();
-                        pending.successor = pending.successor.successor;
-                    } else if (pending.successor.successor != null) {
-                        pending.successor.successor.follow(pending.successor);
-                        pending.successor.successor = null;
-                    }
+                while (cancelled && !pending.parked.isEmpty() && cutoff.contains(pending.parked.getFirst())) {
+                    pending.parked.removeFirst().notifyUnsubmittedCancellation();
                 }
                 Boolean accepted = pending.acceptedDuringCancellation;
                 pending.acceptedDuringCancellation = null;
@@ -1104,12 +1117,13 @@ public class DownloadWorkerManager {
                     continue;
                 }
                 if (covered) pending.notifyUnsubmittedCancellation();
-                if (pending.successor == null || (!covered && Boolean.TRUE.equals(accepted))) {
-                    if (pending.successor != null) pending.successor.follow(pending);
+                if (pending.parked.isEmpty() || (!covered && Boolean.TRUE.equals(accepted))) {
+                    pending.followAccepted();
                     entries.remove();
                 } else {
-                    entry.setValue(pending.successor);
-                    cancelExecutor.execute(pending.successor.dispatch);
+                    PendingEnqueue next = pending.promote();
+                    entry.setValue(next);
+                    cancelExecutor.execute(next.dispatch);
                 }
             }
         }
@@ -1267,15 +1281,64 @@ public class DownloadWorkerManager {
     }
 
     public static void cancelBundleDownload(Context context, String id, String version) {
-        String uniqueWorkName = uniqueDownloadName(id, version);
-        if (!uniqueWorkName.equals(legacyDownloadName(id, version))) {
-            cancelExecutor.execute(() -> cancelBundleDownloadAndAwait(context, id, version));
-            return;
-        }
         initializeIfNeeded(context.getApplicationContext());
-        WorkManager workManager = WorkManager.getInstance(context);
-        var cancellation = submitCancellation(workManager, id, version);
-        finishCancellationAsync(cancellation, () -> sweepCancelledSnapshots(workManager, context, id, 0));
+        WorkManager manager = WorkManager.getInstance(context);
+        String name = uniqueDownloadName(id, version);
+        // Hand the canonical cancel to WorkManager before returning. Only legacy
+        // UUIDs require a lookup, which must never cancel a later canonical retry.
+        boolean legacy = !name.equals(legacyDownloadName(id, version));
+        if (legacy) holdLegacyCancellation(name);
+        Cancellation cancellation;
+        try {
+            cancellation = submitCancellation(manager, id, version);
+            if (legacy) cancelExecutor.execute(() -> cancelLegacyWork(manager, context, id, version, name));
+        } catch (RuntimeException failure) {
+            if (legacy) releaseLegacyCancellation(name);
+            throw failure;
+        }
+        finishCancellationAsync(cancellation, () -> sweepCancelledSnapshots(manager, context, id, 0));
+    }
+
+    private static void holdLegacyCancellation(String name) {
+        synchronized (pendingEnqueues) {
+            legacyCancellations.merge(name, 1, Integer::sum);
+        }
+    }
+
+    private static void releaseLegacyCancellation(String name) {
+        synchronized (pendingEnqueues) {
+            legacyCancellations.compute(name, (key, count) -> count == 1 ? null : count - 1);
+            resumeHeldSubmission(name);
+        }
+    }
+
+    private static void cancelLegacyWork(WorkManager manager, Context context, String id, String version, String name) {
+        try {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WORK_QUERY_TIMEOUT_SECONDS);
+            for (WorkInfo work : legacyRequests(manager, id, version, deadline)) {
+                var cancellation = new Cancellation(manager.cancelWorkById(work.getId()), () -> {});
+                holdLegacyCancellation(name);
+                try {
+                    finishCancellationAsync(
+                        cancellation,
+                        () -> sweepCancelledSnapshots(manager, context, id, 0),
+                        (ignored) -> releaseLegacyCancellation(name),
+                        cancelExecutor
+                    );
+                } catch (RuntimeException error) {
+                    releaseLegacyCancellation(name);
+                    throw error;
+                }
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        } catch (Exception failure) {
+            final Logger log = logger;
+            if (log != null) log.warn("Cannot cancel legacy download: " + failure);
+            else android.util.Log.w("CapgoUpdater", "Cannot cancel legacy download", failure);
+        } finally {
+            releaseLegacyCancellation(name);
+        }
     }
 
     private static void finishCancellationAsync(Cancellation cancellation, Runnable sweep) {
