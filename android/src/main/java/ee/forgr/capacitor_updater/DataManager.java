@@ -16,7 +16,11 @@ public class DataManager {
 
     private static DataManager instance;
 
-    private record Stage(JSONArray value, UUID owner) {}
+    private record Stage(JSONArray value, UUID owner, String legacyVersion, UUID replacement) {
+        Stage(JSONArray value, UUID owner) {
+            this(value, owner, null, null);
+        }
+    }
 
     private final Map<String, Stage> manifestsById = new HashMap<>();
 
@@ -139,7 +143,7 @@ public class DataManager {
         androidx.work.Data.Builder inputs
     ) {
         boolean snapshotSafe = isDownloadId(id);
-        if (!snapshotSafe && (inputs == null || requestId == null || id == null || id.isEmpty())) {
+        if (!snapshotSafe && (inputs == null || requestId == null || id == null)) {
             throw new IllegalArgumentException("Invalid manifest download ID");
         }
         try {
@@ -192,14 +196,33 @@ public class DataManager {
         }
     }
 
+    // Pre-digest workers need the staged array even while KEEP is deciding.
+    // Modern workers use their own UUID-bound bytes independently of this stage.
+    synchronized void bindLegacyReader(String id, String version, JSONArray staged, UUID owner, UUID replacement) {
+        if (staged == null || owner == null || hasManifestRequest(id, owner)) return;
+        Stage current = manifestsById.get(id);
+        if (current == null || current.value() == staged) manifestsById.put(id, new Stage(staged, owner, version, replacement));
+    }
+
+    synchronized void confirmAdmission(String id, UUID requestId) {
+        Stage current = manifestsById.get(id);
+        if (current != null && requestId.equals(current.replacement())) {
+            manifestsById.put(id, new Stage(current.value(), requestId));
+        }
+    }
+
     synchronized JSONArray queuedManifest(String id, String digest, UUID requestId) throws IOException {
         if (digest == null) {
             // Legacy workers consume the staged array directly. Bind it when the worker reads it.
             Stage stage = manifestsById.get(id);
             if (stage == null || (stage.owner() != null && !stage.owner().equals(requestId))) return null;
-            manifestsById.put(id, new Stage(stage.value(), requestId));
+            if (stage.owner() == null) manifestsById.put(id, new Stage(stage.value(), requestId));
             return stage.value();
         }
+        // A surviving worker from a previous process may already have a digest.
+        // Its disk snapshot is authoritative and must remain eligible for cleanup.
+        Stage stage = manifestsById.get(id);
+        if (stage != null && stage.legacyVersion() != null && stage.owner().equals(requestId)) manifestsById.remove(id);
         Map<UUID, QueuedRequest> requests = queued.get(id);
         QueuedRequest request = requests == null ? null : requests.get(requestId);
         QueuedManifest payload = request == null ? null : request.payload();
@@ -336,7 +359,11 @@ public class DataManager {
                 if (
                     staged != null &&
                     staged.owner() != null &&
-                    (staged.owner().equals(exactRequest) || cancelled.contains(staged.owner())) &&
+                    (staged.owner().equals(exactRequest) ||
+                        cancelled.contains(staged.owner()) ||
+                        (exactRequest == null &&
+                            staged.legacyVersion() != null &&
+                            (version == null || version.equals(staged.legacyVersion())))) &&
                     manifestsById.get(id) == staged
                 ) manifestsById.remove(id);
             }
@@ -390,7 +417,9 @@ public class DataManager {
 
     synchronized Runnable allSubmittedCleanup() {
         java.util.List<Runnable> cleanups = new java.util.ArrayList<>();
-        for (String id : queued.keySet()) {
+        var ids = new java.util.HashSet<>(queued.keySet());
+        ids.addAll(manifestsById.keySet());
+        for (String id : ids) {
             cleanups.add(cancellationCleanup(id, null, null));
         }
         return () -> cleanups.forEach(Runnable::run);

@@ -2766,6 +2766,8 @@ public class AndroidCoreHardeningTest {
             assertEquals(old.getId(), new DownloadWorkerManager.ObservedWork(manager, id, version).pinnedId());
             DataManager.getInstance().setManifest(id, new JSONArray().put("duplicate"));
             enqueuePublicManifest(context, id, version);
+            assertEquals("duplicate", DataManager.getInstance().queuedManifest(id, null, old.getId()).getString(0));
+            DataManager.getInstance().retireObservedManifest(id, version, old.getId());
             assertThrows(IllegalStateException.class, () -> new DownloadWorkerManager.ObservedWork(manager, id, version));
             verify(manager, times(10)).getWorkInfosForUniqueWork(legacy);
             IllegalStateException zipFailure = assertThrows(IllegalStateException.class, () ->
@@ -2829,6 +2831,50 @@ public class AndroidCoreHardeningTest {
     }
 
     @Test
+    public void legacyManifestRemainsReadableAfterKeepDiscardsReplacement() throws Exception {
+        assertLegacyManifestHandoff("keptold", false);
+    }
+
+    @Test
+    public void legacyManifestCanStartWhileKeepIsPending() throws Exception {
+        assertLegacyManifestHandoff("readingold", true);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void assertLegacyManifestHandoff(String id, boolean early) throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        DataManager data = DataManager.getInstance();
+        WorkManager manager = mock(WorkManager.class);
+        var continuation = mock(androidx.work.WorkContinuation.class);
+        stubKeptOwner(manager, continuation);
+        UUID old = UUID.randomUUID();
+        WorkInfo existing = mock(WorkInfo.class);
+        when(existing.getId()).thenReturn(old);
+        when(existing.getState()).thenReturn(WorkInfo.State.ENQUEUED);
+        ListenableFuture<List<WorkInfo>> query = mock(ListenableFuture.class);
+        when(manager.getWorkInfosForUniqueWork(DownloadWorkerManager.uniqueDownloadName(id, "1.2.3"))).thenReturn(query);
+        when(query.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of(existing));
+        JSONArray manifest = new JSONArray().put("index.html");
+        data.setManifest(id, manifest);
+        try (var work = org.mockito.Mockito.mockStatic(WorkManager.class)) {
+            work.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
+            when(manager.beginUniqueWork(anyString(), any(), any(androidx.work.OneTimeWorkRequest.class))).thenAnswer((inv) -> {
+                assertNull(data.queuedManifest(id, null, UUID.randomUUID()));
+                if (early) assertSame(manifest, data.queuedManifest(id, null, old));
+                return continuation;
+            });
+            enqueuePublicManifest(context, id);
+            verify(continuation).enqueue();
+            assertNull(data.queuedManifest(id, null, UUID.randomUUID()));
+            assertSame(manifest, data.queuedManifest(id, null, old));
+            data.retireObservedManifest(id, "1.2.3", old);
+            assertNull(data.getManifest(id));
+        } finally {
+            data.clearManifest(context, id);
+        }
+    }
+
+    @Test
     public void unavailableManifestLookupLetsKeepArbitrateAndRetiresOnlyDiscardedRequest() throws Exception {
         assertManifestLookupFallback(false);
     }
@@ -2863,10 +2909,11 @@ public class AndroidCoreHardeningTest {
         try (var work = org.mockito.Mockito.mockStatic(WorkManager.class)) {
             work.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
             when(manager.getWorkInfosForUniqueWork(name)).thenReturn(query);
+            UUID staleId = UUID.randomUUID();
             if (stale) {
                 WorkInfo previous = mock(WorkInfo.class);
                 when(previous.getState()).thenReturn(WorkInfo.State.ENQUEUED);
-                when(previous.getId()).thenReturn(UUID.randomUUID());
+                when(previous.getId()).thenReturn(staleId);
                 when(query.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of(previous));
             } else when(query.get(any(Long.class), any(TimeUnit.class)))
                 .thenThrow(new TimeoutException())
@@ -2910,6 +2957,7 @@ public class AndroidCoreHardeningTest {
             data.setManifest(id, first);
             enqueuePublicManifest(context, id);
             var accepted = requests.getValue();
+            if (stale) assertNull(data.queuedManifest(id, null, staleId));
             if (confirmationFails) {
                 assertTrue(retainedChecked.await(3, TimeUnit.SECONDS));
                 assertTrue(checks.get(1) - checks.get(0) >= TimeUnit.MILLISECONDS.toNanos(100));
@@ -3135,7 +3183,7 @@ public class AndroidCoreHardeningTest {
     public void logicalManifestIdsStayLiveWithoutBecomingSnapshotPaths() throws Exception {
         Context context = mock(Context.class);
         DataManager data = DataManager.getInstance();
-        for (String id : List.of("release/mobile", "é".repeat(124))) {
+        for (String id : List.of("", "release/mobile", "é".repeat(124))) {
             JSONArray manifest = new JSONArray().put("index.html");
             data.setManifest(id, manifest);
             UUID request = UUID.randomUUID();

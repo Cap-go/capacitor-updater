@@ -683,7 +683,7 @@ public class DownloadWorkerManager {
             if (!uniqueWorkName.equals(legacyDownloadName(id, version))) {
                 List<WorkInfo> legacy = legacyRequestsForAdmission(manager, id, version);
                 if (!legacy.isEmpty()) {
-                    if (isManifest) data.discardStagedManifest(id, staged);
+                    if (isManifest) data.bindLegacyReader(id, version, staged, legacy.get(0).getId(), null);
                     submitted = true;
                     coalesce(uniqueWorkName, reservation, legacyDownloadName(id, version), legacy.get(0).getId());
                     return;
@@ -703,6 +703,7 @@ public class DownloadWorkerManager {
                     existing = java.util.Collections.emptyList();
                     checkKeepOutcome = true;
                 }
+                UUID legacyReader = null;
                 for (WorkInfo work : existing) {
                     if (work.getState().isFinished()) continue;
                     // A cancelled reservation must not resurrect its captured UUID.
@@ -718,9 +719,14 @@ public class DownloadWorkerManager {
                         coalesce(uniqueWorkName, reservation, uniqueWorkName, work.getId());
                         return;
                     }
+                    if (uniqueWorkName.equals(legacyDownloadName(id, version))) legacyReader = work.getId();
                     checkKeepOutcome = true;
                 }
-                String digest = data.prepareManifest(context, id, requestId, manifest, version, staged, inputs);
+                String digest;
+                synchronized (data) {
+                    digest = data.prepareManifest(context, id, requestId, manifest, version, staged, inputs);
+                    data.bindLegacyReader(id, version, staged, legacyReader, requestId);
+                }
                 workRequestBuilder.setId(requestId).setInputData(inputs.putString(DataManager.MANIFEST_DIGEST, digest).build());
             }
             OneTimeWorkRequest request = workRequestBuilder.build();
@@ -791,6 +797,7 @@ public class DownloadWorkerManager {
             lookup.addListener(() -> {
                 try {
                     if (lookup.get() == null) DataManager.getInstance().retireObservedManifest(id, version, requestId);
+                    else DataManager.getInstance().confirmAdmission(id, requestId);
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
                 } catch (java.util.concurrent.ExecutionException | java.util.concurrent.CancellationException failure) {
