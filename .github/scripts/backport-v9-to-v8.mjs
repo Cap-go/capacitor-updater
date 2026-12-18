@@ -1305,6 +1305,25 @@ export function matchOpenManagedBackportPr(prs, targetBranch) {
   return null;
 }
 
+function readResolutionVersion(repoSlug, sha, env, run = tryRun) {
+  const options = { env, timeout: 30_000 };
+  const pkg = run('gh', ['api', `repos/${repoSlug}/contents/package.json?ref=${sha}`, '-H', 'Accept: application/vnd.github.raw+json'], options);
+  if (!pkg.ok) {
+    // Distinguish an incomplete resolution from a failed API request.
+    const tree = run('gh', ['api', `repos/${repoSlug}/git/trees/${sha}`], options);
+    if (tree.ok) {
+      const root = JSON.parse(tree.stdout);
+      if (root.truncated === false && Array.isArray(root.tree) && !root.tree.some((item) => item.path === 'package.json')) return null;
+    }
+    throw new Error('Failed to inspect resolution package at ' + sha);
+  }
+  try {
+    return JSON.parse(pkg.stdout).version;
+  } catch {
+    return null;
+  }
+}
+
 function collectResolutions(prs, targetBranch, readVersion) {
   const versions = new Map();
   for (const { head } of prs) {
@@ -1340,16 +1359,7 @@ function findOpenManagedBackportPr(repoSlug, targetBranch, ghEnv, secretsToRedac
     throw new Error(`Invalid JSON from gh api pulls lookup: ${err instanceof Error ? err.message : String(err)}`);
   }
   const upstream = prs.filter((pr) => pr.head?.repo?.full_name?.toLowerCase() === repoSlug.toLowerCase());
-  const versions = collectResolutions(upstream, targetBranch, (sha) => {
-    const pkg = tryRun('gh', ['api', `repos/${repoSlug}/contents/package.json?ref=${sha}`, '-H', 'Accept: application/vnd.github.raw+json'],
-      { env: ghEnv, timeout: 30_000 });
-    if (!pkg.ok) throw new Error('Failed to inspect resolution package at ' + sha);
-    try {
-      return JSON.parse(pkg.stdout).version;
-    } catch {
-      return null;
-    }
-  });
+  const versions = collectResolutions(upstream, targetBranch, (sha) => readResolutionVersion(repoSlug, sha, ghEnv));
   for (const [branch, version] of versions) resolutions.set(branch, version);
   return matchOpenManagedBackportPr(upstream, targetBranch);
 }
@@ -7758,6 +7768,13 @@ function selfTest({ fast = false } = {}) {
     assert.match(fs.readFileSync(path.join(draftClone, 'BACKPORT_CONFLICT.md'), 'utf8'), /fresh v8 package version and matching native versions/);
 
     assert.equal(classifyPrListStates([{ state: 'CLOSED', isCrossRepository: true }]).status, 'none');
+    const missingPackage = (_, args) => args[1].includes('/git/trees/')
+      ? { ok: true, stdout: JSON.stringify({ truncated: false, tree: [{ path: 'src' }] }) }
+      : { ok: false };
+    const incomplete = collectResolutions([{ head: { ref: draft.pr.branchName, sha: fixShaB } }], 'v8',
+      (sha) => readResolutionVersion('owner/repo', sha, {}, missingPackage));
+    assert.equal(incomplete.get(draft.pr.branchName), null);
+    assert.throws(() => readResolutionVersion('owner/repo', fixShaB, {}, () => ({ ok: false })), /Failed to inspect/);
     const reservations = collectResolutions([{ head: { ref: draft.pr.branchName, sha: fixShaB } }], 'v8', () => '8.54.12');
     assert.equal(reservations.get(draft.pr.branchName), '8.54.12');
     const pending = { state: 'OPEN', title: conflictPrefix + 'test', draft: true, headRefName: draft.pr.branchName };
