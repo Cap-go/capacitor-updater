@@ -69,7 +69,10 @@ public class DownloadWorkerManager {
 
         final String version;
 
-        PendingEnqueue(String version) {
+        final boolean observed;
+
+        PendingEnqueue(String version, boolean observed) {
+            this.observed = observed;
             this.version = version;
         }
 
@@ -257,7 +260,6 @@ public class DownloadWorkerManager {
     static final class ObservedWork {
 
         final String name;
-        private final UUID candidate;
         private volatile UUID owner;
         private WorkInfo retainedTerminal;
 
@@ -271,17 +273,11 @@ public class DownloadWorkerManager {
         }
 
         ObservedWork(String name, UUID owner) {
-            this(name, owner, null);
-        }
-
-        private ObservedWork(String name, UUID owner, UUID candidate) {
             this.name = name;
-            this.candidate = candidate;
             this.owner = owner;
         }
 
         ObservedWork(WorkManager manager, String id, String version) {
-            candidate = null;
             String current = name(id, version);
             if (id.contains("_") || version.contains("_")) {
                 try {
@@ -303,16 +299,6 @@ public class DownloadWorkerManager {
         WorkInfo select(List<WorkInfo> work) {
             // A subsequent KEEP can prune a finished row before LiveData attaches.
             if (retainedTerminal != null) return retainedTerminal;
-            if (owner == null && candidate != null) {
-                // KEEP may have dropped our request. Only a matching row proves admission
-                // in this queue, even if a newer request is already active.
-                for (WorkInfo item : work) {
-                    if (candidate.equals(item.getId())) {
-                        owner = candidate;
-                        return item;
-                    }
-                }
-            }
             if (owner == null) {
                 for (WorkInfo item : work) {
                     if (!item.getState().isFinished()) {
@@ -498,7 +484,7 @@ public class DownloadWorkerManager {
                       .getSharedPreferences(com.getcapacitor.plugin.WebView.WEBVIEW_PREFS_NAME, Context.MODE_PRIVATE)
                       .getLong(CapgoUpdater.RESET_GENERATION, 0)
                 : 0,
-            (work) -> {},
+            null,
             () -> onAdmissionFailure.accept(new CancelledBeforeSubmission()),
             onAdmissionFailure
         );
@@ -622,12 +608,12 @@ public class DownloadWorkerManager {
 
         // KEEP is shared by ZIP and manifest downloads. Reserve the name through
         // commit so neither can insert a different UUID during the other's lookup.
-        PendingEnqueue reservation = new PendingEnqueue(version);
+        PendingEnqueue reservation = new PendingEnqueue(version, observe != null);
         reservation.selection.whenComplete((selected, failure) -> {
             if (failure != null) cancelExecutor.execute(() -> enqueueFailed.accept(failure));
             else if (selected == null) cancelExecutor.execute(cancelBeforeSubmission);
-            else {
-                ObservedWork copy = new ObservedWork(selected.name, selected.pinnedId(), selected.candidate);
+            else if (observe != null) {
+                ObservedWork copy = new ObservedWork(selected.name, selected.pinnedId());
                 copy.retainedTerminal = selected.retainedTerminal;
                 observe.accept(copy);
             }
@@ -796,10 +782,10 @@ public class DownloadWorkerManager {
                 // KEEP success alone cannot tell parked callers which work was admitted.
                 boolean waiting;
                 synchronized (pendingEnqueues) {
-                    waiting = !reservation.parked.isEmpty() || reservation.inVersionSnapshot;
+                    // Even without parked callers a new request can arrive before LiveData attaches.
+                    waiting = reservation.observed || !reservation.parked.isEmpty() || reservation.inVersionSnapshot;
                     if (!waiting) settleEnqueue(uniqueWorkName, reservation, true);
                 }
-                if (!waiting) reservation.selection.complete(new ObservedWork(uniqueWorkName, null, request.getId()));
                 if (verifyKeptRequest || waiting) {
                     confirmKeep(manager, id, request.getId(), true, (owner, outcome, terminal) -> {
                         if (!waiting) return;
@@ -810,7 +796,7 @@ public class DownloadWorkerManager {
                             return;
                         }
                         // Pin only a confirmed UUID before a successor can become observable.
-                        ObservedWork selected = new ObservedWork(uniqueWorkName, owner, request.getId());
+                        ObservedWork selected = new ObservedWork(uniqueWorkName, owner);
                         selected.retainedTerminal = terminal;
                         reservation.selection.complete(selected);
                         settleEnqueue(uniqueWorkName, reservation, outcome == KeepOutcome.ACTIVE);
@@ -853,6 +839,13 @@ public class DownloadWorkerManager {
             }
             if (rows.size() != 1) throw new IllegalStateException("Cannot identify retained download");
             WorkInfo retained = rows.get(0);
+            // Cancellation can release the name during either blocking read. Only
+            // an exact match can still establish ownership after that handoff.
+            synchronized (pendingEnqueues) {
+                if (pendingEnqueues.get(name) != reservation && !retained.getId().equals(reservation.submittedId)) {
+                    throw new java.util.concurrent.CancellationException("Download reservation superseded");
+                }
+            }
             if (!retained.getState().isFinished()) {
                 coalesce(name, reservation, name, retained.getId());
                 return;

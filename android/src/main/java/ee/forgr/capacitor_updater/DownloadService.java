@@ -309,7 +309,12 @@ public class DownloadService extends Worker {
         final int timeoutSeconds;
         final String userAgent;
 
+        final String configuredStatsUrl;
+        final boolean persistModifyUrl;
+
         ManifestTransport(Data inputs, PluginConfig config) {
+            configuredStatsUrl = config.getString("statsUrl", CapacitorUpdaterPlugin.statsUrlDefault);
+            persistModifyUrl = config.getBoolean("persistModifyUrl", false);
             httpsOnly = inputs.getBoolean(QUEUED_HTTPS_ONLY, true) || config.getBoolean("httpsOnly", true);
             allowDowngrade = inputs.getBoolean(QUEUED_ALLOW_DOWNGRADE, false) && config.getBoolean("allowHttpsToHttpRedirect", false);
             http3 = inputs.getBoolean(HTTP3, true) && config.getBoolean("http3", true);
@@ -320,6 +325,19 @@ public class DownloadService extends Worker {
     }
 
     private ManifestTransport recoveredTransport;
+
+    // A recovered request must never redirect queued identifiers to a different recipient.
+    // Recheck persisted overrides at send time, including changes during a long transfer.
+    static boolean permitsRecoveredStats(String queued, ManifestTransport transport, android.content.SharedPreferences prefs) {
+        String current = transport.configuredStatsUrl;
+        if (transport.persistModifyUrl) current = prefs.getString(CapacitorUpdaterPlugin.STATS_URL_PREF_KEY, current);
+        if (current == null || current.trim().isEmpty() || !current.trim().equals(queued)) return false;
+        synchronized (CapacitorUpdaterPlugin.INSTANCE_LOADED_LOCK) {
+            CapacitorUpdaterPlugin plugin = CapacitorUpdaterPlugin.currentPlugin();
+            if (plugin == null) return !CapacitorUpdaterPlugin.instanceLoaded;
+            return plugin.implementation != null && queued.equals(plugin.implementation.statsUrl);
+        }
+    }
 
     static boolean requiresHttps(Request request) {
         ManifestTransport policy = request.tag(ManifestTransport.class);
@@ -1399,6 +1417,15 @@ public class DownloadService extends Worker {
             if (statsUrl == null || statsUrl.isEmpty()) {
                 return;
             }
+
+            if (
+                recoveredTransport != null &&
+                !permitsRecoveredStats(
+                    statsUrl,
+                    recoveredTransport,
+                    getApplicationContext().getSharedPreferences(com.getcapacitor.plugin.WebView.WEBVIEW_PREFS_NAME, Context.MODE_PRIVATE)
+                )
+            ) return;
 
             JSONObject json = new JSONObject();
             json.put("platform", "android");

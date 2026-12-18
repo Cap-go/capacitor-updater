@@ -2295,6 +2295,7 @@ public class AndroidCoreHardeningTest {
             .when(accepted)
             .addListener(any(), any());
         if (!success && !legacy) stubKeptOwner(manager, continuation);
+        if (success && legacy) stubAdmittedCandidate(manager);
         CapgoUpdater updater = new CapgoUpdater(new Logger("test"));
         updater.appContext = context;
         updater.documentsDir = temporary.newFolder();
@@ -2395,6 +2396,7 @@ public class AndroidCoreHardeningTest {
             assertTrue(done.await(3, TimeUnit.SECONDS));
             verify(continuation).enqueue();
             if (legacy) {
+                verify(manager).getWorkInfoById(any(UUID.class));
                 org.robolectric.shadows.ShadowLooper.runUiThreadTasksIncludingDelayedTasks();
                 assertFalse(legacyLive.hasObservers());
                 assertTrue(currentLive.hasObservers());
@@ -2912,6 +2914,62 @@ public class AndroidCoreHardeningTest {
             () -> {},
             failed
         );
+    }
+
+    @Test
+    public void unparkedObserverPinsRetainedResultBeforeLaterEnqueue() throws Exception {
+        assertRetainedReadAcrossCancellation(false);
+    }
+
+    @Test
+    public void cancelledOwnerLookupCannotSelectReplacement() throws Exception {
+        assertRetainedReadAcrossCancellation(true);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void assertRetainedReadAcrossCancellation(boolean cancel) throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        String id = "retainedread" + cancel;
+        var manager = mock(WorkManager.class);
+        var continuation = mock(androidx.work.WorkContinuation.class);
+        var request = org.mockito.ArgumentCaptor.forClass(androidx.work.OneTimeWorkRequest.class);
+        when(manager.beginUniqueWork(anyString(), any(), request.capture())).thenReturn(continuation);
+        var operation = stubKeptOwner(manager, continuation);
+        when(manager.cancelUniqueWork(anyString())).thenReturn(operation);
+        ListenableFuture<List<WorkInfo>> query = mock(ListenableFuture.class);
+        when(manager.getWorkInfosForUniqueWork(anyString())).thenReturn(query);
+        var reading = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        WorkInfo row = mock(WorkInfo.class);
+        when(row.getId()).thenReturn(UUID.randomUUID());
+        when(row.getState()).thenReturn(cancel ? WorkInfo.State.RUNNING : WorkInfo.State.SUCCEEDED);
+        when(query.get(any(Long.class), any(TimeUnit.class))).thenAnswer((inv) -> {
+            reading.countDown();
+            if (!release.await(5, TimeUnit.SECONDS)) throw new AssertionError("owner lookup blocked");
+            return List.of(row);
+        });
+        var selected = new java.util.concurrent.CompletableFuture<DownloadWorkerManager.ObservedWork>();
+        try (var work = org.mockito.Mockito.mockStatic(WorkManager.class)) {
+            work.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
+            enqueueObservedZip(context, id, selected::complete, selected::completeExceptionally);
+            assertTrue(reading.await(3, TimeUnit.SECONDS));
+            if (cancel) {
+                DownloadWorkerManager.cancelBundleDownload(context, id, "1.2.3");
+                enqueueZip(context, id, "1.2.3");
+                verify(continuation, times(2)).enqueue();
+                when(row.getId()).thenReturn(request.getValue().getId());
+            }
+            release.countDown();
+            if (cancel) {
+                assertThrows(java.util.concurrent.CancellationException.class, () -> selected.get(3, TimeUnit.SECONDS));
+            } else {
+                var observed = selected.get(3, TimeUnit.SECONDS);
+                assertEquals(row.getId(), observed.pinnedId());
+                assertSame(row, observed.select(List.of()));
+            }
+        } finally {
+            release.countDown();
+        }
     }
 
     @Test
@@ -5808,6 +5866,25 @@ public class AndroidCoreHardeningTest {
         } finally {
             data.clearManifest(context, id);
         }
+    }
+
+    @Test
+    public void recoveredStatsRequireCurrentDestinationEvenAfterTransferStarts() {
+        String original = "https://original.example/stats";
+        String changed = "https://replacement.example/stats";
+        PluginConfig config = mock(PluginConfig.class);
+        when(config.getString("statsUrl", CapacitorUpdaterPlugin.statsUrlDefault)).thenReturn(original);
+        when(config.getBoolean("persistModifyUrl", false)).thenReturn(true);
+        var policy = new DownloadService.ManifestTransport(Data.EMPTY, config);
+        SharedPreferences prefs = mock(SharedPreferences.class);
+        when(prefs.getString(CapacitorUpdaterPlugin.STATS_URL_PREF_KEY, original)).thenReturn(original, changed, "");
+        assertTrue(DownloadService.permitsRecoveredStats(original, policy, prefs));
+        assertFalse(DownloadService.permitsRecoveredStats(original, policy, prefs));
+        assertFalse(DownloadService.permitsRecoveredStats(original, policy, prefs));
+        when(config.getBoolean("persistModifyUrl", false)).thenReturn(false);
+        var fixed = new DownloadService.ManifestTransport(Data.EMPTY, config);
+        assertTrue(DownloadService.permitsRecoveredStats(original, fixed, prefs));
+        assertFalse(DownloadService.permitsRecoveredStats(changed, fixed, prefs));
     }
 
     @Test
