@@ -78,7 +78,7 @@ public class DownloadWorkerManager {
 
         Runnable dispatch;
         // Each caller follows the queue selected after the cancellation gate.
-        // A null selection means cancellation before any work was submitted.
+        // A null selection means cancellation before an observer could attach.
         final CompletableFuture<ObservedWork> selection = new CompletableFuture<>();
 
         void follow(PendingEnqueue parent) {
@@ -184,10 +184,10 @@ public class DownloadWorkerManager {
     private static final long KEEP_CONFIRMATION_TIMEOUT_MS = 1000;
     private static final long KEEP_CONFIRMATION_RETRY_MS = 100;
 
-    private static final class CancelledBeforeSubmission extends java.util.concurrent.CancellationException {
+    private static final class CancelledBeforeObservation extends java.util.concurrent.CancellationException {
 
-        CancelledBeforeSubmission() {
-            super("Download cancelled before submission");
+        CancelledBeforeObservation() {
+            super("Download cancelled before observer selection");
         }
     }
 
@@ -415,7 +415,7 @@ public class DownloadWorkerManager {
             defaultChannel,
             previewDownload,
             (failure) -> {
-                if (failure instanceof CancelledBeforeSubmission) return;
+                if (failure instanceof CancelledBeforeObservation) return;
                 Logger log = logger;
                 if (log != null) log.warn("Download admission failed: " + failure);
                 else android.util.Log.w("CapgoUpdater", "Download admission failed", failure);
@@ -485,7 +485,7 @@ public class DownloadWorkerManager {
                       .getLong(CapgoUpdater.RESET_GENERATION, 0)
                 : 0,
             null,
-            () -> onAdmissionFailure.accept(new CancelledBeforeSubmission()),
+            () -> onAdmissionFailure.accept(new CancelledBeforeObservation()),
             onAdmissionFailure
         );
     }
@@ -516,7 +516,7 @@ public class DownloadWorkerManager {
         boolean previewDownload,
         long manifestGeneration,
         java.util.function.Consumer<ObservedWork> observe,
-        Runnable cancelBeforeSubmission,
+        Runnable cancelBeforeObservation,
         java.util.function.Consumer<Throwable> enqueueFailed
     ) {
         // Freeze the caller's payload before any queue lookup can block.
@@ -611,7 +611,7 @@ public class DownloadWorkerManager {
         PendingEnqueue reservation = new PendingEnqueue(version, observe != null);
         reservation.selection.whenComplete((selected, failure) -> {
             if (failure != null) cancelExecutor.execute(() -> enqueueFailed.accept(failure));
-            else if (selected == null) cancelExecutor.execute(cancelBeforeSubmission);
+            else if (selected == null) cancelExecutor.execute(cancelBeforeObservation);
             else if (observe != null) {
                 ObservedWork copy = new ObservedWork(selected.name, selected.pinnedId());
                 copy.retainedTerminal = selected.retainedTerminal;
@@ -783,6 +783,8 @@ public class DownloadWorkerManager {
                 boolean waiting;
                 synchronized (pendingEnqueues) {
                     // Even without parked callers a new request can arrive before LiveData attaches.
+                    // Pay for the bounded UUID read on observed downloads: KEEP success alone
+                    // cannot distinguish the submitted UUID from a retained predecessor.
                     waiting = reservation.observed || !reservation.parked.isEmpty() || reservation.inVersionSnapshot;
                     if (!waiting) settleEnqueue(uniqueWorkName, reservation, true);
                 }
@@ -855,7 +857,15 @@ public class DownloadWorkerManager {
             reservation.selection.complete(selected);
         } catch (Exception failure) {
             if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
-            reservation.selection.completeExceptionally(failure);
+            // Loss of the reservation during a lookup is cancellation, including when
+            // the read timed out or returned no row. Do not report an enqueue failure
+            // or refund an attempt that already reached WorkManager.
+            boolean cancelled;
+            synchronized (pendingEnqueues) {
+                cancelled = pendingEnqueues.get(name) != reservation;
+            }
+            if (cancelled) reservation.selection.complete(null);
+            else reservation.selection.completeExceptionally(failure);
         }
         settleEnqueue(name, reservation, false);
     }

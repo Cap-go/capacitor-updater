@@ -2918,18 +2918,23 @@ public class AndroidCoreHardeningTest {
 
     @Test
     public void unparkedObserverPinsRetainedResultBeforeLaterEnqueue() throws Exception {
-        assertRetainedReadAcrossCancellation(false);
+        assertRetainedReadAcrossCancellation(false, false);
     }
 
     @Test
     public void cancelledOwnerLookupCannotSelectReplacement() throws Exception {
-        assertRetainedReadAcrossCancellation(true);
+        assertRetainedReadAcrossCancellation(true, false);
+    }
+
+    @Test
+    public void cancelledOwnerLookupWithPrunedRowSettlesManualWaiter() throws Exception {
+        assertRetainedReadAcrossCancellation(true, true);
     }
 
     @SuppressWarnings("unchecked")
-    private void assertRetainedReadAcrossCancellation(boolean cancel) throws Exception {
+    private void assertRetainedReadAcrossCancellation(boolean cancel, boolean pruned) throws Exception {
         Context context = RuntimeEnvironment.getApplication();
-        String id = "retainedread" + cancel;
+        String id = "retainedread" + cancel + pruned;
         var manager = mock(WorkManager.class);
         var continuation = mock(androidx.work.WorkContinuation.class);
         var request = org.mockito.ArgumentCaptor.forClass(androidx.work.OneTimeWorkRequest.class);
@@ -2943,25 +2948,60 @@ public class AndroidCoreHardeningTest {
         WorkInfo row = mock(WorkInfo.class);
         when(row.getId()).thenReturn(UUID.randomUUID());
         when(row.getState()).thenReturn(cancel ? WorkInfo.State.RUNNING : WorkInfo.State.SUCCEEDED);
+        var updater = spy(new CapgoUpdater(new Logger("test")));
+        updater.appContext = context;
+        updater.documentsDir = temporary.newFolder();
+        updater.prefs = context.getSharedPreferences(id, Context.MODE_PRIVATE);
+        updater.editor = updater.prefs.edit();
+        var waiter = new CompletableFuture<BundleInfo>();
+        String version = "1.2.3";
+        String replacement = updater.manifestStagingDest();
+        when(manager.getWorkInfosForUniqueWorkLiveData(anyString())).thenReturn(new MutableLiveData<>());
+        var preflight = new java.util.concurrent.atomic.AtomicBoolean(cancel);
         when(query.get(any(Long.class), any(TimeUnit.class))).thenAnswer((inv) -> {
+            if (preflight.getAndSet(false)) return List.of();
             reading.countDown();
             if (!release.await(5, TimeUnit.SECONDS)) throw new AssertionError("owner lookup blocked");
-            return List.of(row);
+            return pruned ? List.of() : List.of(row);
         });
         var selected = new java.util.concurrent.CompletableFuture<DownloadWorkerManager.ObservedWork>();
         try (var work = org.mockito.Mockito.mockStatic(WorkManager.class)) {
             work.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
-            enqueueObservedZip(context, id, selected::complete, selected::completeExceptionally);
+            if (cancel) {
+                assertTrue(updater.saveBundleInfo(id, new BundleInfo(id, version, BundleStatus.DOWNLOADING, new Date(), "")));
+                startManualManifest(updater, id, version, waiter);
+            } else enqueueObservedZip(context, id, selected::complete, selected::completeExceptionally);
             assertTrue(reading.await(3, TimeUnit.SECONDS));
             if (cancel) {
                 DownloadWorkerManager.cancelBundleDownload(context, id, "1.2.3");
-                enqueueZip(context, id, "1.2.3");
+                preflight.set(true);
+                stubAdmittedCandidate(manager);
+                DataManager.getInstance().setManifest(id, new JSONArray().put("replacement"));
+                enqueuePublicManifest(context, id, version);
+                updater.prefs
+                    .edit()
+                    .putString(id + CapgoUpdater.MANIFEST_DEST_SUFFIX, replacement)
+                    .commit();
+                assertEquals(CapgoUpdater.RETRY_CHARGED, updater.chargeIncompleteDownloadRetry(version, true));
+                updater.bindChargedRetryAttempt(version, id);
                 verify(continuation, times(2)).enqueue();
                 when(row.getId()).thenReturn(request.getValue().getId());
             }
             release.countDown();
             if (cancel) {
-                assertThrows(java.util.concurrent.CancellationException.class, () -> selected.get(3, TimeUnit.SECONDS));
+                assertThrows(java.util.concurrent.CancellationException.class, () -> waiter.get(3, TimeUnit.SECONDS));
+                assertEquals(BundleStatus.DOWNLOADING, updater.getBundleInfo(id).getStatus());
+                assertEquals(replacement, updater.prefs.getString(id + CapgoUpdater.MANIFEST_DEST_SUFFIX, null));
+                var successor = request.getValue();
+                String digest = successor.getWorkSpec().input.getString(DataManager.MANIFEST_DIGEST);
+                assertEquals("replacement", DataManager.getInstance().queuedManifest(id, digest, successor.getId()).getString(0));
+                assertEquals(id, updater.pendingRetryChargeAttempt(version));
+                assertFalse(updater.hasPendingDownloadFinalizationForBundleId(id));
+                verify(updater, times(0)).notifyListeners(
+                    org.mockito.ArgumentMatchers.eq("downloadFailed"),
+                    org.mockito.ArgumentMatchers.anyMap()
+                );
+                verify(updater, times(0)).sendStats("download_fail", version);
             } else {
                 var observed = selected.get(3, TimeUnit.SECONDS);
                 assertEquals(row.getId(), observed.pinnedId());
@@ -2969,6 +3009,8 @@ public class AndroidCoreHardeningTest {
             }
         } finally {
             release.countDown();
+            updater.shutdown(false);
+            DataManager.getInstance().clearManifest(context, id);
         }
     }
 

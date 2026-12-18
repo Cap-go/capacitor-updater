@@ -145,7 +145,7 @@ public class CapgoUpdater {
         final boolean headless;
         Runnable detachObserver;
         java.util.function.Consumer<DownloadWorkerManager.ObservedWork> observe;
-        java.util.function.BiConsumer<String, Boolean> cancelBeforeSubmission;
+        java.util.function.BiConsumer<String, Boolean> cancelBeforeObservation;
         java.util.function.BiConsumer<Data, WorkInfo> failDownload;
         long manifestGeneration;
         boolean supersededByReset;
@@ -2628,7 +2628,7 @@ public class CapgoUpdater {
             });
         };
         finalization.detachObserver = removeObserver;
-        finalization.cancelBeforeSubmission = (dest, isManifest) -> {
+        finalization.cancelBeforeObservation = (dest, isManifest) -> {
             if (!terminalHandled.compareAndSet(false, true)) return;
             removeObserver.run();
             observedDownloadVersions.remove(id, observedVersion);
@@ -3238,7 +3238,7 @@ public class CapgoUpdater {
                 previewDownload,
                 owner.manifestGeneration,
                 owner.observe,
-                () -> owner.cancelBeforeSubmission.accept(dest, manifest != null),
+                () -> owner.cancelBeforeObservation.accept(dest, manifest != null),
                 (failure) -> {
                     DataManager.getInstance().discardStagedManifest(id, manifest);
                     owner.failDownload.accept(
