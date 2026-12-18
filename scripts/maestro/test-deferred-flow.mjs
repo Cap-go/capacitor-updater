@@ -51,9 +51,13 @@ const coldLaunch = recovery.findIndex((step) => step.runFlow === '../helpers/col
 const relaunch = recovery.findIndex((step) => step.launchApp?.arguments?.isE2E);
 assert.ok(coldLaunch >= 0 && relaunch > coldLaunch, 'Both recovery launches must run in order');
 assert.deepEqual(recovery[coldLaunch + 1]?.runScript, {
-  file: 'edge-case-wait-download.js',
-  env: { HOST_SERVER_URL: '${HOST_SERVER_URL}', SCENARIO_ID: '${SCENARIO_ID}' },
+  file: 'edge-case-wait-recovery.js',
+  env: { RECOVERY_WAIT: 'waitForCleanBundle', HOST_SERVER_URL: '${HOST_SERVER_URL}', SCENARIO_ID: '${SCENARIO_ID}' },
 });
 assert.equal(recovery[coldLaunch + 2]?.runFlow?.env?.SUMMARY_PATTERN, '${DOWNLOADED_PATTERN}');
-assert.equal(recovery[relaunch + 1]?.runFlow?.env?.SUMMARY_PATTERN, '${APPLIED_PATTERN}');
+assert.deepEqual(recovery[relaunch + 1]?.runScript, {
+  file: 'edge-case-wait-recovery.js',
+  env: { RECOVERY_WAIT: 'waitForAppliedBundle', HOST_SERVER_URL: '${HOST_SERVER_URL}', SCENARIO_ID: '${SCENARIO_ID}' },
+});
+assert.equal(recovery[relaunch + 2]?.runFlow?.env?.SUMMARY_PATTERN, '${APPLIED_PATTERN}');
 console.log('Deferred flow checks passed, including original, queued and active recovery states.');
