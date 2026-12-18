@@ -6533,6 +6533,17 @@ public class AndroidCoreHardeningTest {
             if (!preview) {
                 assertTrue(owner.prefs.contains("capgo_recovered_failure_" + id));
                 assertLateWaitDoesNotRepeatRecoveryFailure(owner, id, version, dest);
+                // Older rows can have only the queued report. It must suppress the waiter on its own.
+                String claim = "capgo_incomplete_fail_reported_" + id;
+                assertTrue(owner.prefs.getBoolean(claim, false));
+                assertTrue(owner.prefs.edit().remove(claim).commit());
+                try {
+                    assertLateWaitDoesNotRepeatRecoveryFailure(owner, id, version, dest);
+                    assertFalse(owner.prefs.contains(claim));
+                    assertEquals(version, owner.prefs.getString("capgo_recovered_failure_" + id, null));
+                } finally {
+                    assertTrue(owner.prefs.edit().putBoolean(claim, true).commit());
+                }
             }
             owner.reconcileInterruptedDownloadsOnLaunch();
             owner.reconcileInterruptedDownloadsOnLaunch();
