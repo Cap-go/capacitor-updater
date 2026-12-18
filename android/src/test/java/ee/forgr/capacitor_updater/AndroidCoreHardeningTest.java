@@ -2185,7 +2185,7 @@ public class AndroidCoreHardeningTest {
             org.robolectric.shadows.ShadowLooper.runUiThreadTasksIncludingDelayedTasks();
             if (parked) {
                 drainCancellationExecutor();
-                verify(log, times(0)).warn(org.mockito.ArgumentMatchers.startsWith("Deferred download admission failed"));
+                verify(log, times(0)).warn(org.mockito.ArgumentMatchers.startsWith("Download admission failed"));
             }
             assertFalse(live.hasObservers());
             assertEquals(BundleStatus.ERROR, updater.getBundleInfo(id).getStatus());
@@ -2795,7 +2795,7 @@ public class AndroidCoreHardeningTest {
             work.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
             enqueuePublicDownload(context, "cancelledsubmission", "1.2.3", false);
             drainCancellationExecutor();
-            verify(log).warn(org.mockito.ArgumentMatchers.contains("submission cancelled"));
+            verify(log).warn("Download admission failed: java.util.concurrent.CancellationException: submission cancelled");
         } finally {
             DownloadWorkerManager.setLogger(previous);
         }

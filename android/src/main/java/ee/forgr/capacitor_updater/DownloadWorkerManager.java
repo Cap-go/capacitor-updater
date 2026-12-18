@@ -376,8 +376,8 @@ public class DownloadWorkerManager {
             (failure) -> {
                 if (failure instanceof CancelledBeforeSubmission) return;
                 Logger log = logger;
-                if (log != null) log.warn("Deferred download admission failed: " + failure);
-                else android.util.Log.w("CapgoUpdater", "Deferred download admission failed", failure);
+                if (log != null) log.warn("Download admission failed: " + failure);
+                else android.util.Log.w("CapgoUpdater", "Download admission failed", failure);
             }
         );
     }
