@@ -199,7 +199,7 @@ public class DataManager {
     // Pre-digest workers need the staged array even while KEEP is deciding.
     // Modern workers use their own UUID-bound bytes independently of this stage.
     synchronized void bindLegacyReader(String id, String version, JSONArray staged, UUID owner, UUID replacement) {
-        if (staged == null || owner == null || hasManifestRequest(id, owner)) return;
+        if (staged == null || (owner != null && hasManifestRequest(id, owner))) return;
         Stage current = manifestsById.get(id);
         if (current == null || current.value() == staged) manifestsById.put(id, new Stage(staged, owner, version, replacement));
     }
@@ -219,17 +219,26 @@ public class DataManager {
     }
 
     synchronized JSONArray queuedManifest(String id, String digest, UUID requestId) throws IOException {
+        return queuedManifest(id, digest, requestId, null);
+    }
+
+    synchronized JSONArray queuedManifest(String id, String digest, UUID requestId, String version) throws IOException {
         if (digest == null) {
             // Legacy workers consume the staged array directly. Bind it when the worker reads it.
             Stage stage = manifestsById.get(id);
             if (stage == null || (stage.owner() != null && !stage.owner().equals(requestId))) return null;
-            if (stage.owner() == null) manifestsById.put(id, new Stage(stage.value(), requestId));
+            if (stage.owner() == null) {
+                // If the queue read failed, only a digest-less worker with the same
+                // logical queue identity can claim the fallback, exactly once.
+                if (stage.legacyVersion() != null && !stage.legacyVersion().equals(version)) return null;
+                manifestsById.put(id, new Stage(stage.value(), requestId, stage.legacyVersion(), stage.replacement()));
+            }
             return stage.value();
         }
         // A surviving worker from a previous process may already have a digest.
         // Its disk snapshot is authoritative and must remain eligible for cleanup.
         Stage stage = manifestsById.get(id);
-        if (stage != null && stage.legacyVersion() != null && stage.owner().equals(requestId)) manifestsById.remove(id);
+        if (stage != null && stage.legacyVersion() != null && requestId.equals(stage.owner())) manifestsById.remove(id);
         Map<UUID, QueuedRequest> requests = queued.get(id);
         QueuedRequest request = requests == null ? null : requests.get(requestId);
         QueuedManifest payload = request == null ? null : request.payload();
@@ -363,16 +372,20 @@ public class DataManager {
         return () -> {
             synchronized (this) {
                 for (UUID uuid : cancelled) rollbackEnqueue(id, uuid);
+                if (staged == null || manifestsById.get(id) != staged) return;
+                // Canonical cancellation covers a legacy worker only when both names coincide.
+                boolean legacyCovered =
+                    staged.legacyVersion() != null &&
+                    exactRequest == null &&
+                    (version == null ||
+                        (version.equals(staged.legacyVersion()) &&
+                            DownloadWorkerManager.uniqueDownloadName(id, version).equals(
+                                DownloadWorkerManager.legacyDownloadName(id, version)
+                            )));
                 if (
-                    staged != null &&
-                    staged.owner() != null &&
-                    (staged.owner().equals(exactRequest) ||
-                        (exactRequest != null && exactRequest.equals(staged.replacement())) ||
-                        cancelled.contains(staged.owner()) ||
-                        (exactRequest == null &&
-                            staged.legacyVersion() != null &&
-                            (version == null || version.equals(staged.legacyVersion())))) &&
-                    manifestsById.get(id) == staged
+                    legacyCovered ||
+                    cancelled.contains(staged.owner()) ||
+                    (exactRequest != null && (exactRequest.equals(staged.owner()) || exactRequest.equals(staged.replacement())))
                 ) manifestsById.remove(id);
             }
         };

@@ -2781,7 +2781,7 @@ public class AndroidCoreHardeningTest {
     // KEEP succeeds without creating a row for the submitted UUID when
     // WorkManager retains another request. Deliver both completed futures.
     @SuppressWarnings("unchecked")
-    private void stubKeptOwner(WorkManager manager, androidx.work.WorkContinuation continuation) throws Exception {
+    private androidx.work.Operation stubKeptOwner(WorkManager manager, androidx.work.WorkContinuation continuation) throws Exception {
         var operation = mock(androidx.work.Operation.class);
         ListenableFuture<androidx.work.Operation.State.SUCCESS> committed = mock(ListenableFuture.class);
         ListenableFuture<WorkInfo> absent = mock(ListenableFuture.class);
@@ -2797,6 +2797,7 @@ public class AndroidCoreHardeningTest {
                 .when(future)
                 .addListener(any(), any());
         }
+        return operation;
     }
 
     @Test
@@ -2827,6 +2828,86 @@ public class AndroidCoreHardeningTest {
             verify(log).warn("Download admission failed: java.util.concurrent.CancellationException: submission cancelled");
         } finally {
             DownloadWorkerManager.setLogger(previous);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private void stubAdmittedCandidate(WorkManager manager) throws Exception {
+        ListenableFuture<WorkInfo> accepted = mock(ListenableFuture.class);
+        when(manager.getWorkInfoById(any(UUID.class))).thenReturn(accepted);
+        when(accepted.get()).thenReturn(mock(WorkInfo.class));
+        org.mockito.Mockito.doAnswer((inv) -> {
+            inv.<Runnable>getArgument(0).run();
+            return null;
+        })
+            .when(accepted)
+            .addListener(any(), any());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void parkedManifestGetsOwnSubmissionAfterKeepDropsZip() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        DataManager data = DataManager.getInstance();
+        String id = "parkedafterkeep";
+        WorkManager manager = mock(WorkManager.class);
+        var continuation = mock(androidx.work.WorkContinuation.class);
+        var request = org.mockito.ArgumentCaptor.forClass(androidx.work.OneTimeWorkRequest.class);
+        when(manager.beginUniqueWork(anyString(), any(), request.capture())).thenReturn(continuation);
+        var next = stubKeptOwner(manager, continuation);
+        var pending = mock(androidx.work.Operation.class);
+        ListenableFuture<androidx.work.Operation.State.SUCCESS> result = mock(ListenableFuture.class);
+        when(pending.getResult()).thenReturn(result);
+        when(continuation.enqueue()).thenReturn(pending, next);
+        ListenableFuture<List<WorkInfo>> query = mock(ListenableFuture.class);
+        when(manager.getWorkInfosForUniqueWork(anyString())).thenReturn(query);
+        when(query.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of());
+        try (var work = org.mockito.Mockito.mockStatic(WorkManager.class)) {
+            work.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
+            enqueuePublicDownload(context, id, "1.2.3", false);
+            JSONArray manifest = new JSONArray().put("successor");
+            data.setManifest(id, manifest);
+            enqueuePublicManifest(context, id);
+            verify(continuation).enqueue();
+            var listener = org.mockito.ArgumentCaptor.forClass(Runnable.class);
+            verify(result).addListener(listener.capture(), any());
+            listener.getValue().run();
+            drainCancellationExecutor();
+            verify(continuation, times(2)).enqueue();
+            var admitted = request.getValue();
+            String digest = admitted.getWorkSpec().input.getString(DataManager.MANIFEST_DIGEST);
+            assertEquals(manifest.toString(), data.queuedManifest(id, digest, admitted.getId()).toString());
+        } finally {
+            data.clearManifest(context, id);
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void unreadableQueueAllowsOnlyMatchingLegacyWorkerToClaimKeptManifest() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        DataManager data = DataManager.getInstance();
+        String id = "unknownlegacy";
+        WorkManager manager = mock(WorkManager.class);
+        var continuation = mock(androidx.work.WorkContinuation.class);
+        stubKeptOwner(manager, continuation);
+        when(manager.beginUniqueWork(anyString(), any(), any(androidx.work.OneTimeWorkRequest.class))).thenReturn(continuation);
+        ListenableFuture<List<WorkInfo>> query = mock(ListenableFuture.class);
+        when(manager.getWorkInfosForUniqueWork(anyString())).thenReturn(query);
+        when(query.get(any(Long.class), any(TimeUnit.class))).thenThrow(new TimeoutException());
+        try (var work = org.mockito.Mockito.mockStatic(WorkManager.class)) {
+            work.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
+            JSONArray manifest = new JSONArray().put("legacy");
+            data.setManifest(id, manifest);
+            enqueuePublicManifest(context, id);
+            UUID old = UUID.randomUUID();
+            assertNull(data.queuedManifest(id, null, UUID.randomUUID(), "other"));
+            assertSame(manifest, data.queuedManifest(id, null, old, "1.2.3"));
+            assertNull(data.queuedManifest(id, null, UUID.randomUUID(), "1.2.3"));
+            data.retireObservedManifest(id, "1.2.3", old);
+            assertNull(data.getManifest(id));
+        } finally {
+            data.clearManifest(context, id);
         }
     }
 
@@ -3058,6 +3139,7 @@ public class AndroidCoreHardeningTest {
             org.mockito.Mockito.doReturn(List.of(retained)).when(query).get(any(Long.class), any(TimeUnit.class));
             org.mockito.ArgumentCaptor<Runnable> listener = org.mockito.ArgumentCaptor.forClass(Runnable.class);
             verify(committed).addListener(listener.capture(), any());
+            stubAdmittedCandidate(manager);
             listener.getValue().run();
             UUID retainedId = request.getValue().getId();
             when(retained.getId()).thenReturn(retainedId);
@@ -3370,7 +3452,12 @@ public class AndroidCoreHardeningTest {
         when(query.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of(old), List.of());
         var canonical = mock(androidx.work.Operation.class);
         when(manager.cancelUniqueWork(name)).thenReturn(canonical);
-        when(canonical.getResult()).thenReturn(mock(ListenableFuture.class));
+        ListenableFuture<androidx.work.Operation.State.SUCCESS> canonicalResult = mock(ListenableFuture.class);
+        when(canonical.getResult()).thenReturn(canonicalResult);
+        DataManager data = DataManager.getInstance();
+        JSONArray stage = new JSONArray().put("old");
+        data.setManifest(id, stage);
+        data.bindLegacyReader(id, "1.0", stage, uuid, null);
         var legacy = mock(androidx.work.Operation.class);
         when(manager.cancelWorkById(uuid)).thenReturn(legacy);
         ListenableFuture<androidx.work.Operation.State.SUCCESS> result = mock(ListenableFuture.class);
@@ -3408,6 +3495,9 @@ public class AndroidCoreHardeningTest {
             } else replace.run();
             drainCancellationExecutor();
             var callback = org.mockito.ArgumentCaptor.forClass(Runnable.class);
+            verify(canonicalResult).addListener(callback.capture(), any());
+            callback.getValue().run();
+            assertSame(stage, data.queuedManifest(id, null, uuid));
             verify(result).addListener(callback.capture(), any());
             verify(continuation, times(0)).enqueue();
             if (!success) when(result.get()).thenThrow(new java.util.concurrent.ExecutionException(new IOException("cancel failed")));
@@ -3417,6 +3507,9 @@ public class AndroidCoreHardeningTest {
             verify(continuation, times(success ? 1 : 0)).enqueue();
             verify(manager).cancelUniqueWork(name);
             verify(manager).cancelWorkById(uuid);
+            assertSame(success ? null : stage, data.getManifest(id));
+        } finally {
+            data.clearManifest(context, id);
         }
     }
 
@@ -3499,6 +3592,7 @@ public class AndroidCoreHardeningTest {
         DataManager data = DataManager.getInstance();
         String id = "mixedQueue";
         WorkManager manager = mock(WorkManager.class);
+        stubAdmittedCandidate(manager);
         try (var managers = org.mockito.Mockito.mockStatic(WorkManager.class)) {
             managers.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
             ListenableFuture<List<WorkInfo>> query = mock(ListenableFuture.class);

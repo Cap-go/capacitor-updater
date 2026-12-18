@@ -31,6 +31,8 @@ import java.util.concurrent.TimeoutException;
  * before handoff, resubmit required work after checking the unique queue.
  * Only a committed WorkManager request with a saved manifest can recover on
  * restart. Logical IDs unsuitable for snapshot paths support live transfer only.
+ * If swapping ID and version produces the same legacy name and tags, wait for
+ * that legacy work to finish before retrying. Neither role can be verified.
  */
 public class DownloadWorkerManager {
 
@@ -725,7 +727,9 @@ public class DownloadWorkerManager {
                 String digest;
                 synchronized (data) {
                     digest = data.prepareManifest(context, id, requestId, manifest, version, staged, inputs);
-                    data.bindLegacyReader(id, version, staged, legacyReader, requestId);
+                    if (checkKeepOutcome && uniqueWorkName.equals(legacyDownloadName(id, version))) {
+                        data.bindLegacyReader(id, version, staged, legacyReader, requestId);
+                    }
                 }
                 workRequestBuilder.setId(requestId).setInputData(inputs.putString(DataManager.MANIFEST_DIGEST, digest).build());
             }
@@ -759,8 +763,17 @@ public class DownloadWorkerManager {
                     Thread.currentThread().interrupt();
                 }
                 reservation.selection.complete(new ObservedWork(uniqueWorkName, null));
-                settleEnqueue(uniqueWorkName, reservation, true);
-                if (verifyKeptRequest) retireDiscardedRequest(manager, id, requestId, true);
+                // KEEP success alone cannot tell parked callers which work was admitted.
+                boolean waiting;
+                synchronized (pendingEnqueues) {
+                    waiting = !reservation.parked.isEmpty() || reservation.inVersionSnapshot;
+                    if (!waiting) settleEnqueue(uniqueWorkName, reservation, true);
+                }
+                if (verifyKeptRequest || waiting) {
+                    confirmKeep(manager, id, request.getId(), true, (admitted) -> {
+                        if (waiting) settleEnqueue(uniqueWorkName, reservation, admitted);
+                    });
+                }
             }, Runnable::run);
             submitted = true;
         } catch (InterruptedException interrupted) {
@@ -780,26 +793,38 @@ public class DownloadWorkerManager {
 
     // KEEP also reports success when another request won. Only a confirmed missing UUID
     // permits cleanup. Never wait on WorkManager's own completion thread for another query.
-    private static void retireDiscardedRequest(WorkManager manager, String id, UUID requestId, boolean retry) {
+    private static void confirmKeep(
+        WorkManager manager,
+        String id,
+        UUID requestId,
+        boolean retry,
+        java.util.function.Consumer<Boolean> settle
+    ) {
         // Re-query the exact UUID once off the completion thread. An unknown
         // result is never evidence that KEEP discarded this payload.
         java.util.function.Consumer<Exception> unavailable = (failure) -> {
             if (retry) {
                 cancelExecutor.schedule(
-                    () -> retireDiscardedRequest(manager, id, requestId, false),
+                    () -> confirmKeep(manager, id, requestId, false, settle),
                     KEEP_CONFIRMATION_RETRY_MS,
                     TimeUnit.MILLISECONDS
                 );
-            } else if (logger != null) logger.warn("Cannot confirm KEEP outcome: " + failure);
+            } else {
+                if (logger != null) logger.warn("Cannot confirm KEEP outcome: " + failure);
+                settle.accept(false);
+            }
         };
         try {
             var lookup = manager.getWorkInfoById(requestId);
             lookup.addListener(() -> {
                 try {
-                    if (lookup.get() == null) DataManager.getInstance().discardKeepCandidate(id, requestId);
+                    WorkInfo admitted = lookup.get();
+                    if (admitted == null) DataManager.getInstance().discardKeepCandidate(id, requestId);
                     else DataManager.getInstance().confirmAdmission(id, requestId);
+                    settle.accept(admitted != null);
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
+                    settle.accept(false);
                 } catch (java.util.concurrent.ExecutionException | java.util.concurrent.CancellationException failure) {
                     unavailable.accept(failure);
                 }
@@ -1158,7 +1183,14 @@ public class DownloadWorkerManager {
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WORK_QUERY_TIMEOUT_SECONDS);
             // Resolve ownership before cancelling anything. A legacy name may cover another pair.
             for (WorkInfo work : legacyRequests(manager, id, version, deadline)) {
-                manager.cancelWorkById(work.getId()).getResult().get(remainingNanos(deadline), TimeUnit.NANOSECONDS);
+                Cancellation legacy = submitLegacyCancellation(manager, id, version, work.getId());
+                try {
+                    legacy.operation().getResult().get(remainingNanos(deadline), TimeUnit.NANOSECONDS);
+                } catch (TimeoutException | InterruptedException pending) {
+                    finishCancellationAsync(legacy, () -> sweepCancelledSnapshots(manager, context, id, 0));
+                    throw pending;
+                }
+                legacy.cleanup().run();
             }
             var cancellation = submitCancellation(manager, id, version);
             try {
@@ -1334,11 +1366,19 @@ public class DownloadWorkerManager {
         }
     }
 
+    private static Cancellation submitLegacyCancellation(WorkManager manager, String id, String version, UUID owner) {
+        DataManager data = DataManager.getInstance();
+        synchronized (data) {
+            Runnable cleanup = data.cancellationCleanup(id, version, owner);
+            return new Cancellation(manager.cancelWorkById(owner), cleanup);
+        }
+    }
+
     private static void cancelLegacyWork(WorkManager manager, Context context, String id, String version, String name) {
         try {
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WORK_QUERY_TIMEOUT_SECONDS);
             for (WorkInfo work : legacyRequests(manager, id, version, deadline)) {
-                var cancellation = new Cancellation(manager.cancelWorkById(work.getId()), () -> {});
+                var cancellation = submitLegacyCancellation(manager, id, version, work.getId());
                 holdLegacyCancellation(name);
                 try {
                     finishCancellationAsync(
