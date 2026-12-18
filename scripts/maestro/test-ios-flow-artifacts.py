@@ -172,7 +172,10 @@ run_edge_case_once edge-direct-network-drop
         xcrun.write_text(f"""#!/bin/sh
 echo "$*" >> "$HOME/calls"
 if [ "$*" = "simctl list devices available" ]; then
-  echo "    iPhone 16e ({simulator}) (Shutdown)"
+  echo "-- iOS 18.5 --"
+  echo "    iPhone SE (3rd generation) ({simulator}) (Shutdown)"
+  echo "-- iOS 26.2 --"
+  echo "    iPhone 16e (11111111-2222-3333-4444-555555555555) (Shutdown)"
 fi
 """)
         sysctl = tools / 'sysctl'
