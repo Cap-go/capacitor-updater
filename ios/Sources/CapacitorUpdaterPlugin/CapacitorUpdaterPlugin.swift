@@ -118,20 +118,16 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     static let autoUpdateModeLaunch = "onLaunch"
     static let autoUpdateModeAlways = "always"
     static let autoUpdateModeOnlyDownload = "onlyDownload"
-    #if CAPGO_UPDATER_SHAKE_MENU
     static let shakeMenuGestureShake = "shake"
     static let shakeMenuGestureThreeFingerPinch = "threeFingerPinch"
-    #endif
     #if CAPGO_UPDATER_PREVIEW
     static let previewLoaderTimeoutMs = 60000
     #endif
     private let keepUrlPathFlagKey = "__capgo_keep_url_path_after_reload"
     private let customIdDefaultsKey = "CapacitorUpdater.customId"
-    #if CAPGO_UPDATER_ALLOW_MODIFY_URL
     private let updateUrlDefaultsKey = "CapacitorUpdater.updateUrl"
     private let statsUrlDefaultsKey = "CapacitorUpdater.statsUrl"
     private let channelUrlDefaultsKey = "CapacitorUpdater.channelUrl"
-    #endif
     let defaultChannelDefaultsKey = "CapacitorUpdater.defaultChannel"
     static let defaultChannelFromSetChannelStorageKey = "CapacitorUpdater.defaultChannelFromSetChannel"
     let defaultChannelFromSetChannelDefaultsKey = CapacitorUpdaterPlugin.defaultChannelFromSetChannelStorageKey
@@ -307,9 +303,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     /// Readable snapshot channel applied to defaults while durable `defaultChannel` state restore is still pending.
     var pendingDurableDefaultChannelRestore = false
     private var persistCustomId = false
-    #if CAPGO_UPDATER_ALLOW_MODIFY_URL
     private var persistModifyUrl = false
-    #endif
     private var allowManualBundleError = false
     #if CAPGO_UPDATER_PREVIEW
     var allowPreview = false
@@ -385,9 +379,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 logger.info("Loaded persisted customId")
             }
         }
-        #if CAPGO_UPDATER_ALLOW_MODIFY_URL
         persistModifyUrl = getConfig().getBoolean("persistModifyUrl", false)
-        #endif
         allowManualBundleError = getConfig().getBoolean("allowManualBundleError", false)
         #if CAPGO_UPDATER_PREVIEW
         allowPreview = getConfig().getBoolean("allowPreview", false)
@@ -416,12 +408,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         let splashscreenTimeoutValue = getConfig().getInt("autoSplashscreenTimeout", 10000)
         autoSplashscreenTimeout = max(0, splashscreenTimeoutValue)
         updateUrl = getConfig().getString("updateUrl", CapacitorUpdaterPlugin.updateUrlDefault)!
-        #if CAPGO_UPDATER_ALLOW_MODIFY_URL
         if persistModifyUrl, let storedUpdateUrl = UserDefaults.standard.object(forKey: updateUrlDefaultsKey) as? String {
             updateUrl = storedUpdateUrl
             logger.info("Loaded persisted updateUrl")
         }
-        #endif
         configureAutoUpdateModeFromConfig()
         appReadyTimeout = max(1000, getConfig().getInt("appReadyTimeout", 10000))  // Minimum 1 second
         implementation.timeout = Double(getConfig().getInt("responseTimeout", 20))
@@ -499,7 +489,6 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         logger.info("appId \(implementation.appId)")
         implementation.statsUrl = getConfig().getString("statsUrl", CapacitorUpdaterPlugin.statsUrlDefault)!
         implementation.channelUrl = getConfig().getString("channelUrl", CapacitorUpdaterPlugin.channelUrlDefault)!
-        #if CAPGO_UPDATER_ALLOW_MODIFY_URL
         if persistModifyUrl {
             if let storedStatsUrl = UserDefaults.standard.object(forKey: statsUrlDefaultsKey) as? String {
                 implementation.statsUrl = storedStatsUrl
@@ -510,7 +499,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 logger.info("Loaded persisted channelUrl")
             }
         }
-        #endif
+        self.implementation.flushPendingVersionBelowNativeStat()
         if implementation.httpsOnly {
             for (label, value) in [("updateUrl", updateUrl), ("statsUrl", implementation.statsUrl), ("channelUrl", implementation.channelUrl)]
             where !value.isEmpty && !Self.isHttpsUrl(value) {
@@ -1430,13 +1419,57 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return true
     }
 
-    private func clearSupersededNoNeedUpdateUpdaterEventIfPresent() {
-        guard let retained = retainedEventArguments?.object(forKey: Self.updaterEvent) as? [String: Any],
-              let type = retained["type"] as? String,
-              type == "noNeedUpdate" else {
+    static func retainedPayloadIsUpdaterEventNoNeedUpdate(_ payload: Any) -> Bool {
+        guard let dict = payload as? [String: Any],
+              let type = dict["type"] as? String else {
+            return false
+        }
+        return type == "noNeedUpdate"
+    }
+
+    static func retainedUpdaterEventPayloadsRemovingNoNeedUpdate(_ payloads: [Any]) -> [Any] {
+        payloads.filter { !retainedPayloadIsUpdaterEventNoNeedUpdate($0) }
+    }
+
+    private func applyRetainedUpdaterEventPayloads(_ payloads: [Any]) {
+        if payloads.isEmpty {
+            retainedEventArguments?.removeObject(forKey: Self.updaterEvent)
             return
         }
-        retainedEventArguments?.removeObject(forKey: Self.updaterEvent)
+        retainedEventArguments?.setObject(NSMutableArray(array: payloads), forKey: Self.updaterEvent as NSString)
+    }
+
+    private func clearSupersededNoNeedUpdateUpdaterEventIfPresent() {
+        guard let raw = retainedEventArguments?.object(forKey: Self.updaterEvent) else {
+            return
+        }
+        if let array = raw as? NSMutableArray {
+            let payloads = array as [Any]
+            let filtered = CapacitorUpdaterPlugin.retainedUpdaterEventPayloadsRemovingNoNeedUpdate(payloads)
+            if filtered.count == payloads.count {
+                return
+            }
+            applyRetainedUpdaterEventPayloads(filtered)
+            return
+        }
+        if let dict = raw as? [String: Any],
+           CapacitorUpdaterPlugin.retainedPayloadIsUpdaterEventNoNeedUpdate(dict) {
+            retainedEventArguments?.removeObject(forKey: Self.updaterEvent)
+        }
+    }
+
+    private func clearAllRetainedNoNeedUpdateReplay() {
+        retainedEventArguments?.removeObject(forKey: "noNeedUpdate")
+        clearSupersededNoNeedUpdateUpdaterEventIfPresent()
+    }
+
+    private func clearAllRetainedNoNeedUpdateReplayOnMain() {
+        let work = { self.clearAllRetainedNoNeedUpdateReplay() }
+        if Thread.isMainThread {
+            work()
+        } else {
+            DispatchQueue.main.sync(execute: work)
+        }
     }
 
     /// CAPPlugin's listener storage is not thread-safe (ionic-team/capacitor#8157), so every
@@ -1464,8 +1497,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 self.retainedEventArguments?.removeObject(forKey: retainedEventName)
             }
             if clearRetainedEvents.contains("noNeedUpdate") || (eventName == "noNeedUpdate" && retainNamedEvent) {
-                self.retainedEventArguments?.removeObject(forKey: "noNeedUpdate")
-                self.clearSupersededNoNeedUpdateUpdaterEventIfPresent()
+                self.clearAllRetainedNoNeedUpdateReplay()
             }
             self.notifyListeners(eventName, data: data, retainUntilConsumed: retainNamedEvent)
             if forwardToUpdaterEvent {
@@ -3929,7 +3961,6 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
-    #if CAPGO_UPDATER_SHAKE_MENU
     static func normalizedShakeMenuGesture(_ value: String?) -> String {
         guard let value, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return shakeMenuGestureShake
@@ -3941,6 +3972,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return shakeMenuGestureShake
     }
 
+    #if CAPGO_UPDATER_SHAKE_MENU
     static func isSupportedShakeMenuGesture(_ value: String?) -> Bool {
         guard let value else {
             return true
@@ -4126,8 +4158,41 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         self.updateUrl = updateUrl
     }
 
-    func notifyListenersOnMainForTesting(_ eventName: String, data: [String: Any]?, retainUntilConsumed: Bool) {
-        self.notifyListenersOnMain(eventName, data: data, retainUntilConsumed: retainUntilConsumed)
+    func notifyListenersOnMainForTesting(
+        _ eventName: String,
+        data: [String: Any]?,
+        retainUntilConsumed: Bool,
+        clearRetainedEvents: [String] = []
+    ) {
+        self.notifyListenersOnMain(
+            eventName,
+            data: data,
+            retainUntilConsumed: retainUntilConsumed,
+            clearRetainedEvents: clearRetainedEvents
+        )
+    }
+
+    func seedRetainedUpdaterEventsForTesting(_ payloads: [Any]) {
+        if retainedEventArguments == nil {
+            retainedEventArguments = NSMutableDictionary()
+        }
+        retainedEventArguments?.setObject(NSMutableArray(array: payloads), forKey: Self.updaterEvent as NSString)
+    }
+
+    func retainedUpdaterEventPayloadTypesForTesting() -> [String] {
+        guard let raw = retainedEventArguments?.object(forKey: Self.updaterEvent) as? [Any] else {
+            return []
+        }
+        return raw.compactMap { payload in
+            (payload as? [String: Any])?["type"] as? String
+        }
+    }
+
+    func simulateTimedOutDownloadInProgressForTesting() {
+        downloadLock.lock()
+        downloadInProgress = true
+        downloadStartTime = Date().addingTimeInterval(-(downloadTimeout + 1))
+        downloadLock.unlock()
     }
 
     func setPeriodCheckDelayForTesting(_ delay: Int) {
@@ -4548,6 +4613,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         // Test and set the in-progress flag in one lock section so two checks cannot both start
         // (and both charge a retry for) the same version.
         downloadLock.lock()
+        var supersededTimedOutCheck = false
         if downloadInProgress {
             let timedOut = downloadStartTime.map { Date().timeIntervalSince($0) > downloadTimeout } ?? false
             if !timedOut {
@@ -4555,10 +4621,14 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 logger.info("Auto-update download already in progress, skipping this check")
                 return .alreadyRunning
             }
+            supersededTimedOutCheck = true
         }
         downloadInProgress = true
         downloadStartTime = Date()
         downloadLock.unlock()
+        if supersededTimedOutCheck {
+            clearAllRetainedNoNeedUpdateReplayOnMain()
+        }
 
         let timeoutGeneration = self.getSplashscreenTimeoutGeneration()
         let plannedDirectUpdate = self.shouldUseDirectUpdate()
@@ -4646,7 +4716,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         current: current,
                         error: false,
                         plannedDirectUpdate: plannedDirectUpdate,
-                        notifyNoNeedUpdate: false
+                        notifyNoNeedUpdate: current.isBuiltin()
                     )
                 } else {
                     self.logger.info("autoUpdate is set to onlyDownload, builtin version will not be set as next bundle")
@@ -5606,9 +5676,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
     #else
     @objc func isShakeMenuEnabled(_ call: CAPPluginCall) {
+        let rawGesture = getConfig().getString("shakeMenuGesture", Self.shakeMenuGestureShake) ?? Self.shakeMenuGestureShake
         call.resolve([
             "enabled": false,
-            "gesture": "shake"
+            "gesture": Self.normalizedShakeMenuGesture(rawGesture)
         ])
     }
 

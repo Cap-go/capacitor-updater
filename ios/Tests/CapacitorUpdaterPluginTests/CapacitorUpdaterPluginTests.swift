@@ -2790,6 +2790,27 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertEqual(freshDownloadImplementation.setNextBundleCalls, 0)
     }
 
+    func testAtBackgroundModeBuiltinNotifiesNoNeedUpdateWhenBuiltinIsCurrent() {
+        let current = BundleInfo(
+            id: BundleInfo.ID_BUILTIN,
+            version: "builtin",
+            status: .SUCCESS,
+            downloaded: BundleInfo.DOWNLOADED_BUILTIN,
+            checksum: "builtin"
+        )
+        let (testPlugin, freshDownloadImplementation) = makeAtBackgroundPlugin()
+        freshDownloadImplementation.currentBundleValue = current
+        let latest = AppVersion()
+        latest.version = "builtin"
+        freshDownloadImplementation.latestResponse = latest
+
+        testPlugin.backgroundDownload()
+
+        XCTAssertFalse(testPlugin.notifiedEventNames.contains("updateAvailable"))
+        XCTAssertTrue(testPlugin.notifiedEventNames.contains("noNeedUpdate"))
+        XCTAssertEqual(freshDownloadImplementation.setNextBundleCalls, 1)
+    }
+
     func testStaleDownloadingBundleIsRedownloadedInsteadOfQueued() {
         let stale = makeOnlyDownloadBundle(id: "stale-id", status: .DOWNLOADING, checksum: "")
         let downloaded = makeOnlyDownloadBundle(id: "fresh-id")
@@ -3130,6 +3151,42 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertEqual(failedImplementation.lastStatsMetadata?["error"], "response_error")
         XCTAssertEqual(failedImplementation.lastStatsMetadata?["status_code"], "500")
         XCTAssertFalse(testPlugin.notifiedEventNames.contains("noNeedUpdate"))
+    }
+
+    func testRetainedUpdaterEventPayloadsRemoveOnlyNoNeedUpdateEntries() {
+        let appReady: [String: Any] = ["type": "appReady", "data": ["status": "ok"]]
+        let noNeed: [String: Any] = ["type": "noNeedUpdate", "data": ["bundle": [:]]]
+        let setEvent: [String: Any] = ["type": "set", "data": [:]]
+        let filtered = CapacitorUpdaterPlugin.retainedUpdaterEventPayloadsRemovingNoNeedUpdate([appReady, noNeed, setEvent])
+        XCTAssertEqual(filtered.count, 2)
+        XCTAssertTrue(CapacitorUpdaterPlugin.retainedPayloadIsUpdaterEventNoNeedUpdate(noNeed))
+        XCTAssertFalse(CapacitorUpdaterPlugin.retainedPayloadIsUpdaterEventNoNeedUpdate(appReady))
+    }
+
+    func testUpdateAvailableClearsRetainedNoNeedUpdateFromUpdaterEventArray() {
+        let testPlugin = TestableCapacitorUpdaterPlugin()
+        testPlugin.seedRetainedUpdaterEventsForTesting([
+            ["type": "noNeedUpdate", "data": ["bundle": [:]]],
+            ["type": "appReady", "data": ["status": "ok"]]
+        ])
+        testPlugin.notifyListenersOnMainForTesting(
+            "updateAvailable",
+            data: ["bundle": [:]],
+            retainUntilConsumed: true,
+            clearRetainedEvents: ["noNeedUpdate"]
+        )
+        XCTAssertEqual(testPlugin.retainedUpdaterEventPayloadTypesForTesting(), ["appReady"])
+    }
+
+    func testBackgroundDownloadTakeoverAfterTimeoutClearsRetainedNoNeedUpdate() {
+        let (testPlugin, _) = makeAtBackgroundPlugin()
+        testPlugin.seedRetainedUpdaterEventsForTesting([
+            ["type": "noNeedUpdate", "data": ["bundle": [:]]],
+            ["type": "appReady", "data": ["status": "ok"]]
+        ])
+        testPlugin.simulateTimedOutDownloadInProgressForTesting()
+        testPlugin.backgroundDownload()
+        XCTAssertEqual(testPlugin.retainedUpdaterEventPayloadTypesForTesting(), ["appReady"])
     }
 
     func testNoNeedUpdateUpdaterEventRetentionWhenPeriodicChecksAreDisabled() {

@@ -908,6 +908,10 @@ extension CapacitorUpdaterPlugin {
 
     func clearPreviewSessionBecauseDisabled() {
         logger.info("Preview session disabled by config; restoring preview fallback")
+        implementation.versionBelowNativeStatDeferralEnabled = true
+        defer {
+            implementation.versionBelowNativeStatDeferralEnabled = false
+        }
         if let bundleToRestore = self.resolvePreviewFallbackBundle(reason: "preview disabled") {
             _ = self.implementation.stagePreviewFallbackReload(bundle: bundleToRestore)
         } else {

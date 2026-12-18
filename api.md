@@ -37,7 +37,7 @@ CapacitorUpdater can be configured with these options:
 | **`localSupaAnon`** | `string` | Configure the CLI to use a local server for testing. | `undefined` | 4.17.48 |
 | **`localApi`** | `string` | Configure the CLI to use a local api for testing. | `undefined` | 6.3.3 |
 | **`localApiFiles`** | `string` | Configure the CLI to use a local file api for testing. | `undefined` | 6.3.3 |
-| **`allowModifyUrl`** | `boolean` | Allow the plugin to modify the updateUrl, statsUrl and channelUrl dynamically from the JavaScript side. On iOS, native URL mutation code is excluded from compilation by default and compiled in only when this option is set to `true` in `capacitor.config` before running `cap sync`. | `false` | 5.4.0 |
+| **`allowModifyUrl`** | `boolean` | Allow the plugin to modify the updateUrl, statsUrl and channelUrl dynamically from the JavaScript side via {@link CapacitorUpdaterPlugin.setUpdateUrl}, {@link CapacitorUpdaterPlugin.setStatsUrl}, and {@link CapacitorUpdaterPlugin.setChannelUrl}. On iOS, the JavaScript setter implementations are excluded from compilation by default and compiled in only when this option is set to `true` in `capacitor.config` before running `cap sync` and rebuilding the native app. Read-only restoration of URLs saved with {@link PluginsConfig.CapacitorUpdater.persistModifyUrl} does not require this flag. | `false` | 5.4.0 |
 | **`allowHttpsToHttpRedirect`** | `boolean` | Allow the plugin to follow redirects from HTTPS to plain HTTP for its own network requests (update checks, stats, channel calls, and bundle/manifest downloads). Blocked by default so a redirect can never downgrade updater traffic to an unencrypted connection. Only enable this if your self-hosted update server or CDN must redirect to an HTTP URL. `httpsOnly` (default `true`) rejects every non-https URL and redirect hop regardless of this setting, so an HTTP redirect also needs `httpsOnly: false`. Direct HTTP URLs (for example `localApi` during development) are only allowed with `httpsOnly: false` as well. Only available for Android and iOS. | `false` | 8.52.0 |
 | **`httpsOnly`** | `boolean` | Require https for every URL the plugin talks to: `updateUrl`, `statsUrl`, `channelUrl` (from config, persisted values and `setUpdateUrl` / `setStatsUrl` / `setChannelUrl`), bundle zip URLs, every manifest `download_url`, preview payload URLs and every redirect hop. When enabled it overrides `allowHttpsToHttpRedirect`. A non-https URL fails the call or download with `httpsOnly is enabled and <url> is not https`. Set to `false` only for local development servers (for example a plain-http `localApi` on loopback) or a self-hosted plain-http update server you control. Upgrading with a plain-http `updateUrl`, `statsUrl`, `channelUrl` or `allowHttpsToHttpRedirect: true` requires setting this to `false` explicitly. Only available for Android and iOS. | `true` | 8.54.0 |
 | **`http3`** | `boolean` | Let bundle and manifest downloads use HTTP/3 when the server advertises it. Android 14+ (and Android 12 or 13 with the S extension at level 7) sends https downloads through the platform `HttpEngine`, which keeps the server's HTTP/3 support across app launches and falls back to HTTP/2 on its own when QUIC is blocked. Older Android versions keep the current HTTP/2 client. iOS marks download requests as HTTP/3 capable, and URLSession falls back to HTTP/2 when QUIC fails. Update checks, stats and channel calls are not affected. Set to `false` to stop preferring HTTP/3. Android then keeps downloads on the previous OkHttp client (HTTP/2 or HTTP/1.1). iOS no longer marks downloads as HTTP/3 capable, but URLSession can still pick HTTP/3 on its own if it already learned the server supports it, so `false` is not a hard HTTP/2 guarantee there. Only available for Android and iOS. | `true` | 8.55.0 |
@@ -46,7 +46,7 @@ CapacitorUpdater can be configured with these options:
 | **`allowManualBundleError`** | `boolean` | Allow marking bundles as errored from JavaScript while using manual update flows. When enabled, {@link CapacitorUpdaterPlugin.setBundleError} can change a bundle status to `error`. | `false` | 7.20.0 |
 | **`allowPreview`** | `boolean` | Allow JavaScript to start a native preview session and temporarily request updates for another app id. This is intended for trusted container apps that implement Expo Go-style preview flows. On iOS, native preview session code (`PreviewSession.swift`) and the associated shake menu are excluded from compilation by default and compiled in only when this option is set to `true` in `capacitor.config` before running `cap sync`. Only available for Android and iOS. | `false` | 8.47.0 |
 | **`persistCustomId`** | `boolean` | Persist the customId set through {@link CapacitorUpdaterPlugin.setCustomId} across app restarts. Only available for Android and iOS. | `false (will be true by default in a future major release v8.x.x)` | 7.17.3 |
-| **`persistModifyUrl`** | `boolean` | Persist the updateUrl, statsUrl and channelUrl set through {@link CapacitorUpdaterPlugin.setUpdateUrl}, {@link CapacitorUpdaterPlugin.setStatsUrl} and {@link CapacitorUpdaterPlugin.setChannelUrl} across app restarts. Only available for Android and iOS. | `false` | 7.20.0 |
+| **`persistModifyUrl`** | `boolean` | Persist the updateUrl, statsUrl and channelUrl set through {@link CapacitorUpdaterPlugin.setUpdateUrl}, {@link CapacitorUpdaterPlugin.setStatsUrl} and {@link CapacitorUpdaterPlugin.setChannelUrl} across app restarts. On startup, saved URLs are restored whenever this flag is `true`, including when {@link PluginsConfig.CapacitorUpdater.allowModifyUrl} is `false` (restoration only; setters stay disabled). Only available for Android and iOS. | `false` | 7.20.0 |
 | **`allowSetDefaultChannel`** | `boolean` | Allow or disallow the {@link CapacitorUpdaterPlugin.setChannel} method to modify the defaultChannel. When set to `false`, calling `setChannel()` will return an error with code `disabled_by_config`. | `true` | 7.34.0 |
 | **`persistDefaultChannelOnReinstall`** | `boolean` | Keep the default channel stored by {@link CapacitorUpdaterPlugin.setChannel} or refreshed by {@link CapacitorUpdaterPlugin.getChannel} when app data is restored into a new app install. `setChannel()` and a successful `getChannel()` still persist the selected channel across app restarts. When this option is `false`, native startup clears that persisted channel when it detects app data restored into a new installation. Native build cleanup clears the persisted channel only when `persistDefaultChannelOnReinstall` is `false`, `resetWhenUpdate` is `true`, and the native build version has changed. Only available for Android and iOS. | `true` | 8.51.0 |
 | **`defaultChannel`** | `string` | Set the default channel for the app in the config. Case sensitive. This will setting will override the default channel set in the cloud, but will still respect overrides made in the cloud. This requires the channel to allow devices to self dissociate/associate in the channel settings. https://capgo.app/docs/public-api/channels/#channel-configuration-options | `undefined` | 5.5.0 |
@@ -2043,7 +2043,12 @@ shown outside preview sessions when {@link PluginsConfig.CapacitorUpdater.allowS
 
 **Important:** Disable this in production builds or only enable for internal testers.
 
-This can also be configured via {@link PluginsConfig.CapacitorUpdater.shakeMenu}.
+The preview menu native code is included only when {@link PluginsConfig.CapacitorUpdater.shakeMenu},
+{@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector}, or {@link PluginsConfig.CapacitorUpdater.allowPreview}
+is enabled in `capacitor.config` before `cap sync`, followed by a native rebuild. This runtime setter cannot
+enable the menu when that build-time opt-in was not compiled in.
+
+Default enablement can also be set via {@link PluginsConfig.CapacitorUpdater.shakeMenu}.
 The native gesture is configured via {@link PluginsConfig.CapacitorUpdater.shakeMenuGesture}.
 
 **Parameters**
@@ -2104,7 +2109,12 @@ When enabled, the configured native gesture can show a channel selector, includi
 If {@link setShakeMenu} is also enabled while a preview session is active, the shake menu includes
 both preview actions and channel switching.
 
-This can also be configured via {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector}.
+The channel selector native code is included only when {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector},
+{@link PluginsConfig.CapacitorUpdater.shakeMenu}, or {@link PluginsConfig.CapacitorUpdater.allowPreview} is enabled
+in `capacitor.config` before `cap sync`, followed by a native rebuild. This runtime setter cannot enable the selector
+when that build-time opt-in was not compiled in.
+
+Default enablement can also be set via {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector}.
 The native gesture is configured via {@link PluginsConfig.CapacitorUpdater.shakeMenuGesture}.
 
 **Parameters**
