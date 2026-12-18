@@ -3295,9 +3295,15 @@ export function runBackportV9ToV8(options = {}) {
         });
       } else if (['rejected', 'skipped'].includes(prior.status) &&
           !['release-or-ci-chore', 'empty-commit', 'protected-paths-only'].includes(prior.reason) &&
-          (options.conflictDrafts ?? v9Cfg.conflictDrafts) &&
-          lookupPrState(`backport/v9-to-${targetBranch}-${sha.slice(0, 8)}-conflict`).status === 'merged') {
-        missingTrailers.push(sha);
+          (options.conflictDrafts ?? v9Cfg.conflictDrafts)) {
+        // Only advisory for terminal entries. Each scheduled scan revisits the full range.
+        try {
+          if (lookupPrState(`backport/v9-to-${targetBranch}-${sha.slice(0, 8)}-conflict`).status === 'merged') {
+            missingTrailers.push(sha);
+          }
+        } catch {
+          console.warn(`Could not recheck resolution history for ${sha}. Keeping ${prior.status} and retrying next scan.`);
+        }
       }
       continue;
     }
@@ -8081,6 +8087,21 @@ function selfTest({ fast = false } = {}) {
       state: { lastReviewedMainSha: fixShaB, entries: { [fixShaB]: { status: 'rejected', reason: 'pr-closed-unmerged' } } },
     });
     assert.ok(rejectedState.ok, rejectedState.error);
+    const historyDir = path.join(dirB, 'unavailable-history');
+    let historyAttempts = 0;
+    runBackportV9ToV8({ ...draftOptions, repoRoot: draftClone, outputDir: historyDir,
+      lookupPrState: (branch) => {
+        if (branch === pending.headRefName) {
+          historyAttempts++;
+          throw new Error('history unavailable');
+        }
+        return { status: 'none' };
+      } });
+    const historyArtifact = JSON.parse(fs.readFileSync(path.join(historyDir, 'result.json'), 'utf8'));
+    assert.equal(historyAttempts, 1);
+    assert.equal(historyArtifact.pr.sha, next.createdPrs[0].sha);
+    assert.equal(historyArtifact.stateDelta?.entries?.[fixShaB], undefined);
+    assert.deepEqual(historyArtifact.missingTrailers, []);
     const retryNoticeDir = path.join(dirB, 'retry-notice');
     runBackportV9ToV8({ ...draftOptions, repoRoot: draftClone, outputDir: retryNoticeDir,
       lookupPrState: (branch) => ({ status: branch === pending.headRefName ? 'merged' : 'none' }) });

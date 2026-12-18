@@ -176,6 +176,9 @@ jobs:
           TARGET_BRANCH: ${{ matrix.branch }}
         run: bash .github/scripts/backport-lts.sh "$TARGET_BRANCH"
 
+  # Before rolling back to a runner without per-source draft support, finish or
+  # close open backport/v9-to-v8-*-conflict drafts. Otherwise the old matcher
+  # blocks the entire queue. Keep the draft-aware matcher until they are resolved.
   backport-v9-to-v8-prepare:
     needs: [matrix, backport-v8]
     if: >-
