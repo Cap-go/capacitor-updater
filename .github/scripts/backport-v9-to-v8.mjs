@@ -4276,6 +4276,16 @@ function readCurrentRemoteQueueState({ repoRoot, stateBranch, targetBranch, stat
 }
 
 export function publishPreparedBackport(options = {}) {
+  // Finish independent publications before surfacing notification failures.
+  const failedNotices = [];
+  const result = publishBackportArtifact(options, failedNotices);
+  if (failedNotices.length) {
+    throw new Error('Failed to notify maintainers of missing trailers for ' + failedNotices.join(', '));
+  }
+  return result;
+}
+
+function publishBackportArtifact(options, failedNotices) {
   const repoRoot = options.repoRoot || REPO_ROOT;
   const artifactDir = path.resolve(options.artifactDir || '');
   if (!options.artifactDir || !fs.existsSync(artifactDir)) {
@@ -4389,7 +4399,7 @@ export function publishPreparedBackport(options = {}) {
       if (!VALID_SHA_RE.test(sha)) throw new Error('Invalid missing-trailer SHA');
       const title = 'Verify undelivered v8 resolution ' + sha;
       const body = `The merged resolution for ${sha} lacks a Backported-from trailer. Verify the target tree, remove any outstanding checklist and apply the source fix if missing. Add the source trailer only after confirming delivery. The queue has not acknowledged this commit.`;
-      createIssue(repoSlug, title, body, title, ghEnv, false);
+      if (!createIssue(repoSlug, title, body, title, ghEnv, false)) failedNotices.push(sha);
     }
   }
   if (artifact.issue && !escalationCheck.superseded && !skipPush && ghToken && repoSlug) {
@@ -7823,8 +7833,15 @@ function selfTest({ fast = false } = {}) {
     const multiple = JSON.parse(fs.readFileSync(path.join(multipleDir, 'result.json'), 'utf8'));
     assert.deepEqual(multiple.missingTrailers, [fixShaB, next.createdPrs[0].sha]);
     const notices = [];
-    publishPreparedBackport({ ...nextPublish, artifactDir: multipleDir, skipPush: false, ghToken: 'test',
-      repoSlug: 'owner/repo', skipRemoteFetch: true, createIssue: (...args) => notices.push(args[1]) });
+    const noticeOptions = { ...nextPublish, artifactDir: multipleDir, skipPush: false, ghToken: 'test',
+      repoSlug: 'owner/repo', skipRemoteFetch: true };
+    publishPreparedBackport({ ...noticeOptions, createIssue: (...args) => notices.push(args[1]) });
+    const attempted = [];
+    assert.throws(() => publishPreparedBackport({ ...noticeOptions, createIssue: (_, title) => {
+      attempted.push(title);
+      return title.includes(fixShaB) ? null : '123';
+    } }), new RegExp('Failed to notify maintainers of missing trailers for ' + fixShaB));
+    assert.deepEqual(attempted, notices);
     assert.deepEqual(notices, multiple.missingTrailers.map((sha) => 'Verify undelivered v8 resolution ' + sha));
     assert.equal(publishPreparedBackport({ ...nextPublish, conflictDrafts: true,
       lookupPrState: (branch) => ({ status: branch === sameSource ? 'closed-unmerged' : 'none' }) }).status, 'pr-exists');
