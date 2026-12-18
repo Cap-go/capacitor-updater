@@ -675,10 +675,10 @@ public class DownloadWorkerManager {
     }
 
     private static void coalesce(String name, PendingEnqueue reservation, String selectedName, UUID owner) {
+        ObservedWork selected = new ObservedWork(selectedName, owner);
         synchronized (pendingEnqueues) {
             // A lookup can return an old result even after cancellation completed.
             reservation.coalescedWith = owner;
-            reservation.selection.complete(new ObservedWork(selectedName, owner));
             settleEnqueue(
                 name,
                 reservation,
@@ -688,6 +688,9 @@ public class DownloadWorkerManager {
                         !reservation.cancellationTarget.equals(owner))
             );
         }
+        // Followers above attach to the pending selection. Deliver it outside the lock
+        // because observers can synchronously re-enter cancellation.
+        reservation.selection.complete(selected);
     }
 
     private static void submitReserved(

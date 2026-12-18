@@ -207,7 +207,9 @@ public class AndroidCoreHardeningTest {
         writeSimpleZip(zipFile, "index.html", "hello");
         String checksum = CryptoCipher.calcChecksum(zipFile);
 
-        doThrow(new RuntimeException("boom")).when(updater).unzip(anyString(), any(File.class), anyString());
+        doThrow(new RuntimeException("boom"))
+            .when(updater)
+            .unzip(anyString(), any(File.class), anyString(), anyInt(), any(java.util.function.BooleanSupplier.class));
         assertFalse(updater.finishDownload("id12345678", "archive1.zip", "1.0.1", "", checksum, false, false));
         assertFalse("Downloaded archive must be cleaned up on RuntimeException", zipFile.exists());
         verify(updater, times(1)).notifyListeners(org.mockito.ArgumentMatchers.eq("downloadFailed"), org.mockito.ArgumentMatchers.anyMap());
@@ -216,7 +218,9 @@ public class AndroidCoreHardeningTest {
         writeSimpleZip(zipFile2, "index.html", "hello2");
         String checksum2 = CryptoCipher.calcChecksum(zipFile2);
 
-        doThrow(new OutOfMemoryError("oom")).when(updater).unzip(anyString(), any(File.class), anyString());
+        doThrow(new OutOfMemoryError("oom"))
+            .when(updater)
+            .unzip(anyString(), any(File.class), anyString(), anyInt(), any(java.util.function.BooleanSupplier.class));
         assertFalse(updater.finishDownload("id87654321", "archive2.zip", "1.0.2", "", checksum2, false, false));
         assertFalse("Downloaded archive must be cleaned up on OutOfMemoryError", zipFile2.exists());
         verify(updater, times(2)).notifyListeners(org.mockito.ArgumentMatchers.eq("downloadFailed"), org.mockito.ArgumentMatchers.anyMap());
@@ -2925,7 +2929,13 @@ public class AndroidCoreHardeningTest {
         assertParkedManifestAfterKeep(KeepOutcome.RUNNING);
     }
 
+    @Test
+    public void droppedZipFailsOriginalAndReleasesSuccessorAfterBothReadsTimeout() throws Exception {
+        assertParkedManifestAfterKeep(KeepOutcome.UNAVAILABLE);
+    }
+
     private enum KeepOutcome {
+        UNAVAILABLE,
         RUNNING,
         MISSING_OWNER,
         CROSSED_CANCELLATION,
@@ -2940,7 +2950,8 @@ public class AndroidCoreHardeningTest {
     private void assertParkedManifestAfterKeep(KeepOutcome outcome) throws Exception {
         boolean stalled = outcome == KeepOutcome.STALLED;
         boolean running = outcome == KeepOutcome.RUNNING;
-        boolean dropped = running || outcome == KeepOutcome.DROPPED || outcome == KeepOutcome.MISSING_OWNER;
+        boolean dropped =
+            outcome == KeepOutcome.UNAVAILABLE || running || outcome == KeepOutcome.DROPPED || outcome == KeepOutcome.MISSING_OWNER;
         Context context = RuntimeEnvironment.getApplication();
         DataManager data = DataManager.getInstance();
         String id = "parkedafterkeep" + outcome;
@@ -2982,6 +2993,11 @@ public class AndroidCoreHardeningTest {
                 when(query.get(any(Long.class), any(TimeUnit.class)))
                     .thenThrow(new TimeoutException())
                     .thenReturn(List.of(retained));
+            } else if (outcome == KeepOutcome.UNAVAILABLE) {
+                when(query.get(any(Long.class), any(TimeUnit.class)))
+                    .thenThrow(new TimeoutException())
+                    .thenThrow(new TimeoutException())
+                    .thenReturn(List.of());
             } else if (outcome == KeepOutcome.DROPPED) {
                 when(query.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of(retained));
             }
@@ -3047,7 +3063,12 @@ public class AndroidCoreHardeningTest {
             WorkInfo successor = mock(WorkInfo.class);
             when(successor.getId()).thenReturn(admitted.getId());
             when(successor.getState()).thenReturn(WorkInfo.State.ENQUEUED);
-            if (outcome == KeepOutcome.MISSING_OWNER) {
+            if (outcome == KeepOutcome.UNAVAILABLE) {
+                assertNull(observed.get());
+                assertTrue(failed.get() instanceof TimeoutException);
+                // Two retained-owner reads and the successor's own preflight.
+                verify(query, times(3)).get(any(Long.class), any(TimeUnit.class));
+            } else if (outcome == KeepOutcome.MISSING_OWNER) {
                 assertNull(observed.get());
                 assertTrue(failed.get() instanceof IllegalStateException);
             } else if (dropped) {

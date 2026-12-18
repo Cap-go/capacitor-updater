@@ -34,6 +34,7 @@ final class ParallelZip {
         int bufferSize,
         long limit,
         int maxEntries,
+        java.util.function.BooleanSupplier stopped,
         IntConsumer progress
     ) throws IOException {
         if (source.length() > 48L * 1024 * 1024 || root.exists() || bufferSize <= 0) return false;
@@ -94,6 +95,7 @@ final class ParallelZip {
             ExecutorService pool = Executors.newFixedThreadPool(count);
             AtomicInteger next = new AtomicInteger();
             AtomicReference<IOException> failure = new AtomicReference<>();
+            java.util.function.BooleanSupplier abort = () -> failure.get() != null || stopped.getAsBoolean();
             ArrayList<CompletableFuture<Void>> workers = new ArrayList<>();
             try {
                 for (int i = 0; i < count; i++) {
@@ -101,11 +103,11 @@ final class ParallelZip {
                         CompletableFuture.runAsync(() -> {
                             byte[] buffer = new byte[bufferSize];
                             try {
-                                while (failure.get() == null) {
+                                while (!abort.getAsBoolean()) {
                                     int index = next.getAndIncrement();
                                     if (index >= files.size()) return;
-                                    unpack(zip, entries.get(index), files.get(index), buffer, failure);
-                                    if (failure.get() == null) progress.accept(files.size());
+                                    unpack(zip, entries.get(index), files.get(index), buffer, abort);
+                                    if (!abort.getAsBoolean()) progress.accept(files.size());
                                 }
                             } catch (IOException error) {
                                 failure.compareAndSet(null, error);
@@ -132,6 +134,7 @@ final class ParallelZip {
                 }
             }
             if (failure.get() != null) throw failure.get();
+            if (stopped.getAsBoolean()) throw new java.util.concurrent.CancellationException();
             return true;
         }
     }
@@ -142,7 +145,7 @@ final class ParallelZip {
         ZipEntry entry,
         File target,
         byte[] buffer,
-        AtomicReference<IOException> failure
+        java.util.function.BooleanSupplier abort
     ) throws IOException {
         CRC32 crc = new CRC32();
         long remaining = entry.getSize();
@@ -152,7 +155,7 @@ final class ParallelZip {
         ) {
             int read;
             while ((read = input.read(buffer)) != -1) {
-                if (failure.get() != null) return;
+                if (abort.getAsBoolean()) return;
                 if (read > remaining) throw new IOException("ZIP entry exceeds declared size");
                 remaining -= read;
                 crc.update(buffer, 0, read);

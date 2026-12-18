@@ -1906,6 +1906,10 @@ public class CapgoUpdater {
     }
 
     File unzip(final String id, final File zipFile, final String dest, final int bufferSize) throws IOException {
+        return unzip(id, zipFile, dest, bufferSize, () -> false);
+    }
+
+    File unzip(String id, File zipFile, String dest, int bufferSize, java.util.function.BooleanSupplier stopped) throws IOException {
         long maxBytes = MAX_UNZIP_BYTES;
         if (this.documentsDir != null && this.documentsDir.exists()) {
             final long usableSpace = this.documentsDir.getUsableSpace();
@@ -1913,7 +1917,7 @@ public class CapgoUpdater {
                 maxBytes = Math.min(MAX_UNZIP_BYTES, usableSpace);
             }
         }
-        return unzip(id, zipFile, dest, bufferSize, maxBytes, MAX_UNZIP_ENTRIES);
+        return unzip(id, zipFile, dest, bufferSize, maxBytes, MAX_UNZIP_ENTRIES, stopped);
     }
 
     File unzip(
@@ -1923,6 +1927,18 @@ public class CapgoUpdater {
         final int bufferSize,
         final long maxUnzipBytes,
         final int maxUnzipEntries
+    ) throws IOException {
+        return unzip(id, zipFile, dest, bufferSize, maxUnzipBytes, maxUnzipEntries, () -> false);
+    }
+
+    private File unzip(
+        String id,
+        File zipFile,
+        String dest,
+        int bufferSize,
+        long maxUnzipBytes,
+        int maxUnzipEntries,
+        java.util.function.BooleanSupplier stopped
     ) throws IOException {
         final File targetDirectory = resolvePathInsideDirectory(this.documentsDir, dest);
         boolean succeeded = false;
@@ -1936,6 +1952,7 @@ public class CapgoUpdater {
                     bufferSize,
                     maxUnzipBytes,
                     maxUnzipEntries,
+                    stopped,
                     new java.util.function.IntConsumer() {
                         int completed;
                         int previous = 75;
@@ -1968,6 +1985,7 @@ public class CapgoUpdater {
 
                 ZipEntry entry;
                 while ((entry = zis.getNextEntry()) != null) {
+                    if (stopped.getAsBoolean()) throw new java.util.concurrent.CancellationException();
                     entryCount++;
                     if (maxUnzipEntries > 0 && entryCount > maxUnzipEntries) {
                         throw new IOException("Zip archive exceeds maximum entry count (" + maxUnzipEntries + ")");
@@ -1979,6 +1997,7 @@ public class CapgoUpdater {
 
                     if (entry.isDirectory()) {
                         while ((count = zis.read(buffer)) != -1) {
+                            if (stopped.getAsBoolean()) throw new java.util.concurrent.CancellationException();
                             totalUncompressedBytes += count;
                             if (maxUnzipBytes > 0 && totalUncompressedBytes > maxUnzipBytes) {
                                 throw new IOException("Zip archive exceeds maximum uncompressed size (" + maxUnzipBytes + " bytes)");
@@ -1989,6 +2008,7 @@ public class CapgoUpdater {
 
                     try (final FileOutputStream outputStream = new FileOutputStream(file)) {
                         while ((count = zis.read(buffer)) != -1) {
+                            if (stopped.getAsBoolean()) throw new java.util.concurrent.CancellationException();
                             totalUncompressedBytes += count;
                             if (maxUnzipBytes > 0 && totalUncompressedBytes > maxUnzipBytes) {
                                 throw new IOException("Zip archive exceeds maximum uncompressed size (" + maxUnzipBytes + " bytes)");
@@ -3541,7 +3561,13 @@ public class CapgoUpdater {
             }
             bundleDir = this.getBundleDirectory(id);
             if (!isManifest) {
-                extractedDir = this.unzip(id, downloaded, TEMP_UNZIP_PREFIX + this.randomString());
+                extractedDir = this.unzip(
+                    id,
+                    downloaded,
+                    TEMP_UNZIP_PREFIX + this.randomString(),
+                    CryptoCipher.ioBufferBytes(),
+                    () -> finalization != null && (finalization.cancelled || finalization.isTimedOut())
+                );
                 if (finalization != null && (finalization.cancelled || finalization.isTimedOut())) {
                     safeDelete(extractedDir);
                     safeDelete(downloaded);
@@ -3652,7 +3678,7 @@ public class CapgoUpdater {
                     deleteLock.unlock();
                 }
             }
-            if (finalization != null && finalization.isTimedOut()) {
+            if (finalization != null && (finalization.cancelled || finalization.isTimedOut())) {
                 return false;
             }
             logger.error("Failed to finish download: " + e.getMessage());
