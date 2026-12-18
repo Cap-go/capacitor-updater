@@ -4546,6 +4546,24 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertNotEqual(observedQoS, QOS_CLASS_BACKGROUND)
     }
 
+    private func startBackgroundCheck(
+        _ updater: CoalescingDownloadCapgoUpdater,
+        plugin: ConcurrentDownloadCapacitorUpdaterPlugin,
+        waitingFor downloadEntered: OnceSignal
+    ) {
+        // Hold the background caller just before its version snapshot. This keeps slow
+        // update checks outside the five-second window for the two transfers to join.
+        let backgroundReady = expectation(description: "background version validated")
+        let firstValidation = OnceSignal()
+        updater.onVersionValidated = {
+            guard firstValidation.signal() else { return }
+            backgroundReady.fulfill()
+            XCTAssertEqual(downloadEntered.wait(timeout: .now() + 5.0), .success)
+        }
+        plugin.backgroundDownload()
+        wait(for: [backgroundReady], timeout: 5.0)
+    }
+
     func testConcurrentJsDownloadAndBackgroundDownloadCoalesceWithoutDeletingActiveBundle() throws {
         let testLogger = Logger(withTag: "TestLogger", options: Logger.Options(level: .silent))
         CryptoCipher.setLogger(testLogger)
@@ -4624,17 +4642,7 @@ class CapacitorUpdaterTests: XCTestCase {
             }
         ))
 
-        // Hold the background caller just before its version snapshot. This keeps slow
-        // update checks outside the five-second window for the two transfers to join.
-        let backgroundReady = expectation(description: "background version validated")
-        let firstValidation = OnceSignal()
-        updater.onVersionValidated = {
-            guard firstValidation.signal() else { return }
-            backgroundReady.fulfill()
-            XCTAssertEqual(downloadEntered.wait(timeout: .now() + 5.0), .success)
-        }
-        concurrentPlugin.backgroundDownload()
-        wait(for: [backgroundReady], timeout: 5.0)
+        startBackgroundCheck(updater, plugin: concurrentPlugin, waitingFor: downloadEntered)
         concurrentPlugin.download(call)
         XCTAssertEqual(waiterJoined.wait(timeout: .now() + 5.0), .success)
         allowDownloadFinish.signal()
@@ -4876,7 +4884,7 @@ class CapacitorUpdaterTests: XCTestCase {
                 checksum: ""
             )
             manifestEntered.signal()
-            _ = allowManifestFinish.wait(timeout: .now() + 5.0)
+            XCTAssertEqual(allowManifestFinish.wait(timeout: .now() + 5.0), .success)
             updater.existingBundleValue = manifestBundle
         }
         let backgroundFinished = expectation(description: "background zip download finished")
@@ -4904,6 +4912,7 @@ class CapacitorUpdaterTests: XCTestCase {
             )
         ]
 
+        startBackgroundCheck(updater, plugin: testPlugin, waitingFor: manifestEntered)
         DispatchQueue.global(qos: .userInitiated).async {
             defer { manifestDone.fulfill() }
             do {
@@ -4922,7 +4931,6 @@ class CapacitorUpdaterTests: XCTestCase {
 
         XCTAssertEqual(manifestEntered.wait(timeout: .now() + 5.0), .success)
 
-        testPlugin.backgroundDownload()
         XCTAssertEqual(waiterJoined.wait(timeout: .now() + 5.0), .success)
         XCTAssertEqual(updater.downloadCalls, 0)
 
