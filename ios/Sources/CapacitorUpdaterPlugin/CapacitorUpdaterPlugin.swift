@@ -5456,10 +5456,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         self.implementation.finalizeResetTransition(previousBundleName: previousBundleName, isInternal: false)
                         resetSucceeded = true
                     } else if stagedReset {
-                        let stillOwnsRollback = admittedBackgroundCheckGeneration.map {
-                            self.backgroundCheckGenerationStillCurrent($0)
-                        } ?? true
-                        if stillOwnsRollback {
+                        if self.backgroundCheckGenerationStillCurrent(admittedBackgroundCheckGeneration) {
                             self.restoreResetStateKeepingAppQueue(
                                 previousState,
                                 stagedQueueGeneration: stagedQueueGeneration
