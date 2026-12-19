@@ -468,14 +468,6 @@ extension CapacitorUpdaterPlugin {
         )
     }
 
-    private func restoreActivePreviewDefaultChannel(_ channel: String?) {
-        guard let channel, !channel.isEmpty else {
-            return
-        }
-        UserDefaults.standard.set(channel, forKey: self.defaultChannelDefaultsKey)
-        self.implementation.defaultChannel = channel
-    }
-
     private func revertFailedPreviewSelection(_ rollback: PreviewSelectionRollbackState) {
         if let targetId = rollback.previewTargetBundleId,
            let previousStatus = rollback.previewTargetBundlePreviousStatus {
@@ -505,7 +497,9 @@ extension CapacitorUpdaterPlugin {
         self.shakeMenuGesture = rollback.shakeMenuGesture
         self.syncShakeMenuGestureRecognizer()
         if rollback.previewSessionWasActive {
-            self.restoreActivePreviewDefaultChannel(rollback.activePreviewDefaultChannel)
+            if let channel = rollback.activePreviewDefaultChannel, !channel.isEmpty {
+                self.applyRestoredDefaultChannelFromPreview(channel)
+            }
             self.previewSessionEnabled = true
             self.implementation.previewSession = true
         } else {

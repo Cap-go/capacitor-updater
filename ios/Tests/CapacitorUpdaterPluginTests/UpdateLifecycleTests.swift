@@ -569,49 +569,19 @@ final class UpdateLifecycleTests: XCTestCase {
     }
 
     func testSwitchingPreviewReloadFailureKeepsSessionAndBundle() throws {
-        let key = plugin.previewSessionsDefaultsKey
-        let savedCatalog = UserDefaults.standard.object(forKey: key)
-        defer { UserDefaults.standard.set(savedCatalog, forKey: key) }
-
-        let active = BundleInfo(id: "preview-current", version: "2.0.0", status: .SUCCESS, downloaded: Date(), checksum: "a")
-        let target = BundleInfo(id: "preview-next", version: "2.1.0", status: .SUCCESS, downloaded: Date(), checksum: "b")
-        updater.storedBundles = [
-            active.getId(): active,
-            target.getId(): target
-        ]
-        updater.currentBundleValue = active
-        _ = updater.setPreviewFallbackBundle(fallback: active.getId())
-        plugin.allowPreview = true
-        plugin.previewSessionEnabled = true
-        updater.previewSession = true
-        plugin.reloadResult = false
-        UserDefaults.standard.set([
-            "preview-next": ["name": "Next preview"]
-        ], forKey: key)
-
-        XCTAssertFalse(plugin.setPreviewFromShakeMenu(id: "preview-next"))
-        XCTAssertTrue(plugin.previewSessionEnabled)
-        XCTAssertTrue(updater.previewSession)
-        XCTAssertEqual(updater.currentBundleValue.getId(), "preview-current")
-        XCTAssertEqual(updater.previewFallbackId, "preview-current")
-        XCTAssertEqual(updater.storedBundles["preview-next"]?.getStatus(), BundleStatus.SUCCESS.storedValue)
-    }
-
-    func testSwitchingPreviewReloadFailurePreservesActivePreviewChannelAndLiveSnapshot() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let snapshot = root.appendingPathComponent("snapshot")
-        let state = root.appendingPathComponent("state")
         plugin.snapshotURL = snapshot
-        plugin.stateURL = state
+        plugin.stateURL = root.appendingPathComponent("state")
         try plugin.persistDefaultChannelPreviewSnapshot(channel: "live-channel", file: snapshot)
 
         let key = plugin.previewSessionsDefaultsKey
-        let savedCatalog = UserDefaults.standard.object(forKey: key)
         let wasSetKey = plugin.previewPreviousDefaultChannelWasSetDefaultsKey
         let channelKey = plugin.previewPreviousDefaultChannelDefaultsKey
         let defaultChannelKey = plugin.defaultChannelDefaultsKey
+        let savedCatalog = UserDefaults.standard.object(forKey: key)
         let savedWasSet = UserDefaults.standard.object(forKey: wasSetKey)
         let savedChannel = UserDefaults.standard.string(forKey: channelKey)
         let savedDefaultChannel = UserDefaults.standard.string(forKey: defaultChannelKey)
@@ -656,6 +626,10 @@ final class UpdateLifecycleTests: XCTestCase {
 
         XCTAssertFalse(plugin.setPreviewFromShakeMenu(id: "preview-next"))
         XCTAssertTrue(plugin.previewSessionEnabled)
+        XCTAssertTrue(updater.previewSession)
+        XCTAssertEqual(updater.currentBundleValue.getId(), "preview-current")
+        XCTAssertEqual(updater.previewFallbackId, "preview-current")
+        XCTAssertEqual(updater.storedBundles["preview-next"]?.getStatus(), BundleStatus.SUCCESS.storedValue)
         XCTAssertEqual(updater.defaultChannel, "preview-active-channel")
         XCTAssertEqual(UserDefaults.standard.string(forKey: defaultChannelKey), "preview-active-channel")
         XCTAssertEqual(plugin.defaultChannelPreviewSnapshot(file: snapshot), .snapshot("live-channel"))
