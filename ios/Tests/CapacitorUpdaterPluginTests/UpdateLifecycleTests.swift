@@ -589,6 +589,36 @@ final class UpdateLifecycleTests: XCTestCase {
         XCTAssertEqual(updater.storedBundles["preview-next"]?.getStatus(), BundleStatus.SUCCESS.storedValue)
     }
 
+    func testExplicitSetChannelClearsPendingDurableRestoreBeforePreviewReentry() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let snapshot = root.appendingPathComponent("snapshot")
+        let state = root.appendingPathComponent("state")
+        plugin.snapshotURL = snapshot
+        plugin.stateURL = state
+        try Data("stale-snapshot".utf8).write(to: snapshot)
+
+        plugin.pendingDurableDefaultChannelRestore = true
+        defaults.set(true, forKey: plugin.previewPreviousDefaultChannelWasSetDefaultsKey)
+        defaults.set("stale-live", forKey: plugin.previewPreviousDefaultChannelDefaultsKey)
+        updater.defaultChannel = "stale-live"
+
+        let writer = plugin.channelChangeWriter(defaults: defaults)
+        XCTAssertTrue(writer("user-selected", "configured"))
+        XCTAssertFalse(plugin.pendingDurableDefaultChannelRestore)
+        XCTAssertNil(defaults.object(forKey: plugin.previewPreviousDefaultChannelWasSetDefaultsKey))
+        XCTAssertEqual(updater.defaultChannel, "user-selected")
+        XCTAssertEqual(plugin.defaultChannelState(file: state).channel, "user-selected")
+
+        XCTAssertTrue(plugin.preparePreviewFallbackIfNeeded())
+        XCTAssertEqual(updater.defaultChannel, "user-selected")
+        XCTAssertEqual(plugin.defaultChannelPreviewSnapshot(file: snapshot), .snapshot("user-selected"))
+    }
+
     func testUnreadableChannelSnapshotUsesConfiguredChannelWithoutClearingSnapshot() throws {
         let suite = UUID().uuidString
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(suite)

@@ -1243,6 +1243,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             }
             defaults.removeObject(forKey: previewPreviousDefaultChannelDefaultsKey)
             defaults.removeObject(forKey: previewPreviousDefaultChannelWasSetDefaultsKey)
+            self.pendingDurableDefaultChannelRestore = false
             return true
         } catch {
             logger.warn("Cannot save channel choice: \(error.localizedDescription)")

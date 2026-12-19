@@ -315,6 +315,10 @@ extension CapacitorUpdaterPlugin {
         guard self.pendingDurableDefaultChannelRestore else {
             return true
         }
+        if UserDefaults.standard.object(forKey: self.previewPreviousDefaultChannelWasSetDefaultsKey) == nil {
+            self.pendingDurableDefaultChannelRestore = false
+            return true
+        }
         guard let stateFile = self.defaultChannelStateFile(),
               let previewSnapshotFile = self.defaultChannelPreviewSnapshotFile() else {
             return false
