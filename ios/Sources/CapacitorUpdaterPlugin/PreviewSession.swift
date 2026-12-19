@@ -482,13 +482,7 @@ extension CapacitorUpdaterPlugin {
         if let targetId = rollback.previewTargetBundleId,
            let previousStatus = rollback.previewTargetBundlePreviousStatus {
             self.nextBundleLock.lock()
-            let bundle = self.implementation.getBundleInfo(id: targetId)
-            if !bundle.isErrorStatus() {
-                _ = self.implementation.saveBundleInfo(
-                    id: targetId,
-                    bundle: bundle.setStatus(status: previousStatus)
-                )
-            }
+            self.implementation.restoreBundleStatusIfPresent(id: targetId, status: previousStatus)
             self.nextBundleLock.unlock()
         }
         self.restoreResetStateKeepingAppQueue(
@@ -711,7 +705,8 @@ extension CapacitorUpdaterPlugin {
                 previewTargetBundleId: id,
                 previewTargetBundlePreviousStatus: candidate.getStatus()
             )
-            guard self.implementation.set(id: id) else {
+            let previousBundleName = self.implementation.getCurrentBundle().getVersionName()
+            guard self.implementation.stageBundleActivation(id: id) else {
                 self.cancelPreviewEntry()
                 self.hidePreviewTransitionLoader(reason: "set-preview-failed")
                 call.reject("Preview \(id) cannot be applied")
@@ -727,6 +722,7 @@ extension CapacitorUpdaterPlugin {
                 call.reject("Reload failed after setting preview \(id)")
                 return
             }
+            self.implementation.finalizeBundleActivation(bundle: bundle, previousBundleName: previousBundleName)
             _ = self.recordPreviewBundle(bundle)
             self.finishPreviewChannelTransition()
             self.notifyBundleSet(bundle)
@@ -769,7 +765,8 @@ extension CapacitorUpdaterPlugin {
             previewTargetBundleId: id,
             previewTargetBundlePreviousStatus: candidate.getStatus()
         )
-        guard self.implementation.set(id: id) else {
+        let previousBundleName = self.implementation.getCurrentBundle().getVersionName()
+        guard self.implementation.stageBundleActivation(id: id) else {
             self.cancelPreviewEntry()
             self.hidePreviewTransitionLoader(reason: "set-preview-menu-failed")
             return false
@@ -783,6 +780,7 @@ extension CapacitorUpdaterPlugin {
             self.hidePreviewTransitionLoader(reason: "set-preview-menu-reload-failed")
             return false
         }
+        self.implementation.finalizeBundleActivation(bundle: bundle, previousBundleName: previousBundleName)
         _ = self.recordPreviewBundle(bundle)
         self.finishPreviewChannelTransition()
         self.notifyBundleSet(bundle)

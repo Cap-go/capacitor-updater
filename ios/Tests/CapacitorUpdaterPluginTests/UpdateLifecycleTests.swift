@@ -82,12 +82,18 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
 
     #if CAPGO_UPDATER_PREVIEW
     var previewFallbackId: String?
+    private(set) var finalizeBundleActivationCalls = 0
 
-    override func set(id: String) -> Bool {
+    override func stageBundleActivation(id: String) -> Bool {
         let bundle = getBundleInfo(id: id)
         currentBundleValue = bundle.setStatus(status: BundleStatus.PENDING.storedValue)
         storedBundles[id] = currentBundleValue
         return true
+    }
+
+    override func finalizeBundleActivation(bundle: BundleInfo, previousBundleName: String) {
+        finalizeBundleActivationCalls += 1
+        super.finalizeBundleActivation(bundle: bundle, previousBundleName: previousBundleName)
     }
 
     override func setPreviewFallbackBundle(fallback: String?) -> Bool {
@@ -631,6 +637,8 @@ final class UpdateLifecycleTests: XCTestCase {
         ))
         plugin.setPreview(setPreviewCall)
         wait(for: [setPreviewResolved], timeout: 5.0)
+        XCTAssertEqual(updater.statCount("set"), 1)
+        XCTAssertEqual(updater.finalizeBundleActivationCalls, 1)
         #endif
 
         var secondResolved = false
@@ -701,6 +709,8 @@ final class UpdateLifecycleTests: XCTestCase {
         ], forKey: key)
 
         XCTAssertFalse(plugin.setPreviewFromShakeMenu(id: "preview-next"))
+        XCTAssertEqual(updater.statCount("set"), 0)
+        XCTAssertEqual(updater.finalizeBundleActivationCalls, 0)
         XCTAssertTrue(plugin.previewSessionEnabled)
         XCTAssertTrue(updater.previewSession)
         XCTAssertEqual(updater.currentBundleValue.getId(), "preview-current")
@@ -762,6 +772,13 @@ final class UpdateLifecycleTests: XCTestCase {
     #endif
 
     #if !CAPGO_UPDATER_PREVIEW
+    func testPreviewFallbackBundleStubsWhenPreviewDisabled() {
+        let updater = CapgoUpdater()
+        XCTAssertNil(updater.getPreviewFallbackBundle())
+        XCTAssertFalse(updater.setPreviewFallbackBundle(fallback: "any-id"))
+        XCTAssertFalse(updater.setPreviewFallbackBundle(fallback: nil))
+    }
+
     func testExplicitChannelChangeSupersedesPendingSnapshot() throws {
         let suite = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

@@ -4135,8 +4135,8 @@ import UIKit
         return false
     }
 
-    /// Activates a stored bundle only if it meets the native version floor. Builtin reset is always allowed.
-    public func set(id: String) -> Bool {
+    /// Stages a bundle path and pending status without emitting activation stats (finalize after reload).
+    func stageBundleActivation(id: String) -> Bool {
         let newBundle: BundleInfo = self.getBundleInfo(id: id)
         if newBundle.isBuiltin() {
             self.reset()
@@ -4148,20 +4148,39 @@ import UIKit
             } catch {
                 return false
             }
-            let currentBundleName = self.getCurrentBundle().getVersionName()
             guard let bundleDir = try? self.getBundleDirectory(id: id) else {
                 self.setBundleStatus(id: id, status: BundleStatus.ERROR)
-                self.sendStats(action: "set_fail", versionName: newBundle.getVersionName())
                 return false
             }
             self.setCurrentBundle(bundle: bundleDir.path)
             self.setBundleStatus(id: id, status: BundleStatus.PENDING)
-            self.sendStats(action: "set", versionName: newBundle.getVersionName(), oldVersionName: currentBundleName)
             return true
         }
         self.setBundleStatus(id: id, status: BundleStatus.ERROR)
-        self.sendStats(action: "set_fail", versionName: newBundle.getVersionName())
         return false
+    }
+
+    func finalizeBundleActivation(bundle: BundleInfo, previousBundleName: String) {
+        guard !bundle.isBuiltin() else {
+            return
+        }
+        self.finalizePendingReload(bundle: bundle, previousBundleName: previousBundleName)
+    }
+
+    /// Activates a stored bundle only if it meets the native version floor. Builtin reset is always allowed.
+    public func set(id: String) -> Bool {
+        let newBundle: BundleInfo = self.getBundleInfo(id: id)
+        let currentBundleName = self.getCurrentBundle().getVersionName()
+        guard self.stageBundleActivation(id: id) else {
+            if !newBundle.isBuiltin() {
+                self.sendStats(action: "set_fail", versionName: newBundle.getVersionName())
+            }
+            return false
+        }
+        if !newBundle.isBuiltin() {
+            self.sendStats(action: "set", versionName: newBundle.getVersionName(), oldVersionName: currentBundleName)
+        }
+        return true
     }
 
     /// Stages a pending bundle without finalizing it, checking the version floor before changing the active path.
@@ -5076,6 +5095,20 @@ import UIKit
 
     /// Fills a missing link/comment on the stored record of `id` and returns it, or returns nil without writing
     /// when the record or its folder no longer exists. Runs under `deleteLock` so it cannot race `delete`.
+    /// Restores a bundle status only while the stored record still exists and is not being deleted.
+    func restoreBundleStatusIfPresent(id: String, status: String) {
+        self.deleteLock.lock()
+        defer { self.deleteLock.unlock() }
+        guard self.hasStoredBundleInfo(id: id), self.bundleExists(id: id) else {
+            return
+        }
+        let stored = self.getBundleInfo(id: id)
+        guard stored.getId() == id, !stored.isDeleted(), !stored.isDeleting() else {
+            return
+        }
+        _ = self.saveBundleInfo(id: id, bundle: stored.setStatus(status: status))
+    }
+
     func fillStoredBundleMetadataIfPresent(id: String, link: String?, comment: String?) -> BundleInfo? {
         self.deleteLock.lock()
         defer { self.deleteLock.unlock() }
@@ -5240,6 +5273,14 @@ import UIKit
         UserDefaults.standard.set(fallbackId, forKey: self.PREVIEW_FALLBACK_VERSION)
         UserDefaults.standard.synchronize()
         return true
+    }
+    #else
+    public func getPreviewFallbackBundle() -> BundleInfo? {
+        return nil
+    }
+
+    public func setPreviewFallbackBundle(fallback: String?) -> Bool {
+        return false
     }
     #endif
 

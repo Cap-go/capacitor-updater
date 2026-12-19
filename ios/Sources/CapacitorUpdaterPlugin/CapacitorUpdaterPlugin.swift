@@ -3095,6 +3095,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return self.activeBundleGeneration
     }
 
+    internal func bumpActiveBundleGenerationForTesting() {
+        self.nextBundleLock.lock()
+        self.activeBundleGeneration &+= 1
+        self.nextBundleLock.unlock()
+    }
+
     func appChangedQueueSincePreviewRollback(_ stagedGeneration: UInt64) -> Bool {
         self.nextBundleLock.lock()
         defer { self.nextBundleLock.unlock() }
@@ -3670,11 +3676,14 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         let previousBundleName = self.implementation.getCurrentBundle().getVersionName()
 
         if usePendingBundle {
+            self.nextBundleLock.lock()
             guard let pending = pending, !pending.isErrorStatus() else {
+                self.nextBundleLock.unlock()
                 logger.error("No pending bundle available to reset to")
                 return false
             }
             guard self.implementation.canSet(bundle: pending) else {
+                self.nextBundleLock.unlock()
                 logger.error("Pending bundle is not installable")
                 return false
             }
@@ -3684,16 +3693,47 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             if pending.isBuiltin() {
                 didApplyPendingBundle = true
             } else {
-                didApplyPendingBundle = self.implementation.set(bundle: pending)
+                didApplyPendingBundle = self.implementation.stagePendingReload(bundle: pending)
             }
+            if didApplyPendingBundle {
+                self.activeBundleGeneration &+= 1
+            }
+            let stagedActiveGeneration = self.activeBundleGeneration
+            let stagedQueueGeneration = self.queuedBundleGeneration
+            self.nextBundleLock.unlock()
+
             if didApplyPendingBundle && self._reload() {
-                self.implementation.finalizeResetTransition(previousBundleName: previousBundleName, isInternal: isInternal)
+                self.nextBundleLock.lock()
+                guard self.activeBundleGeneration == stagedActiveGeneration else {
+                    self.nextBundleLock.unlock()
+                    logger.info("Reset to pending bundle \(pending.getId()) was superseded by a concurrent activation.")
+                    return true
+                }
                 self.notifyBundleSet(pending)
                 _ = self.implementation.setNextBundle(next: Optional<String>.none)
+                self.nextBundleLock.unlock()
+                if pending.isBuiltin() {
+                    self.implementation.finalizeResetTransition(previousBundleName: previousBundleName, isInternal: isInternal)
+                } else {
+                    self.implementation.finalizePendingReload(bundle: pending, previousBundleName: previousBundleName)
+                }
                 return true
             }
-            self.implementation.restoreResetState(previousState)
-            self.restoreLiveBundleStateAfterFailedReload()
+            self.nextBundleLock.lock()
+            guard !didApplyPendingBundle || self.activeBundleGeneration == stagedActiveGeneration else {
+                self.nextBundleLock.unlock()
+                logger.info("Reset to pending bundle \(pending.getId()) failed after reload but a concurrent activation replaced it.")
+                return true
+            }
+            self.restoreResetStateKeepingAppQueueUnderLock(
+                previousState,
+                stagedQueueGeneration: stagedQueueGeneration,
+                stagedActiveGeneration: stagedActiveGeneration
+            )
+            self.nextBundleLock.unlock()
+            if didApplyPendingBundle {
+                self.restoreLiveBundleStateAfterFailedReload()
+            }
             return false
         }
 

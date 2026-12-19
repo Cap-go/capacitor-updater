@@ -528,6 +528,14 @@ private final class ChannelRequestCapgoUpdater: CapgoUpdater {
     }
 }
 
+private final class BundleRestoreTestCapgoUpdater: CapgoUpdater {
+    var existingBundleIds = Set<String>()
+
+    override func bundleExists(id: String) -> Bool {
+        self.existingBundleIds.contains(id)
+    }
+}
+
 private final class ResetTrackingCapgoUpdater: CapgoUpdater {
     var currentBundleValue = BundleInfo(
         id: "current-id",
@@ -746,6 +754,13 @@ private final class ReloadFailureCapacitorUpdaterPlugin: TestableCapacitorUpdate
 
     override func restoreLiveBundleStateAfterFailedReload() {
         restoreLiveBundleStateAfterFailedReloadCalls += 1
+    }
+}
+
+private final class SupersedingResetCapacitorUpdaterPlugin: ResetTestableCapacitorUpdaterPlugin {
+    override func _reload() -> Bool {
+        self.bumpActiveBundleGenerationForTesting()
+        return true
     }
 }
 
@@ -1548,6 +1563,40 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertEqual(decoded.storedValue, "deleting")
     }
 
+    func testRestoreBundleStatusIfPresentSkipsDeletingBundle() {
+        let updater = BundleRestoreTestCapgoUpdater()
+        updater.setLogger(Logger(withTag: "TestLogger"))
+        let bundleId = "deleting-bundle"
+        updater.existingBundleIds.insert(bundleId)
+        let deleting = BundleInfo(
+            id: bundleId,
+            version: "1.0.0",
+            status: .DELETING,
+            downloaded: Date(),
+            checksum: "abc"
+        )
+        XCTAssertTrue(updater.saveBundleInfo(id: bundleId, bundle: deleting))
+        updater.restoreBundleStatusIfPresent(id: bundleId, status: BundleStatus.SUCCESS.storedValue)
+        XCTAssertEqual(updater.getBundleInfo(id: bundleId).getStatus(), BundleStatus.DELETING.storedValue)
+    }
+
+    func testRestoreBundleStatusIfPresentRestoresLiveBundle() {
+        let updater = BundleRestoreTestCapgoUpdater()
+        updater.setLogger(Logger(withTag: "TestLogger"))
+        let bundleId = "pending-bundle"
+        updater.existingBundleIds.insert(bundleId)
+        let pending = BundleInfo(
+            id: bundleId,
+            version: "1.0.0",
+            status: .PENDING,
+            downloaded: Date(),
+            checksum: "abc"
+        )
+        XCTAssertTrue(updater.saveBundleInfo(id: bundleId, bundle: pending))
+        updater.restoreBundleStatusIfPresent(id: bundleId, status: BundleStatus.SUCCESS.storedValue)
+        XCTAssertEqual(updater.getBundleInfo(id: bundleId).getStatus(), BundleStatus.SUCCESS.storedValue)
+    }
+
     func testBundleStatusDecodesLegacyCaseKeyObject() throws {
         let data = try XCTUnwrap("""
         {"SUCCESS":{}}
@@ -2272,7 +2321,48 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertFalse(resetPlugin._reset(toLastSuccessful: false, usePendingBundle: true))
         XCTAssertEqual(resetImplementation.canSetCalls, 1)
         XCTAssertEqual(resetImplementation.setCalls, 0)
+        XCTAssertEqual(resetImplementation.stagePendingReloadCalls, 0)
         XCTAssertFalse(resetImplementation.resetCalled)
+        XCTAssertEqual(resetImplementation.restoreResetStateCalls, 0)
+    }
+
+    func testResetToPendingFinalizesAfterSuccessfulStaging() {
+        let resetPlugin = ResetTestableCapacitorUpdaterPlugin()
+        let resetImplementation = ResetTrackingCapgoUpdater()
+        resetImplementation.nextBundleValue = BundleInfo(
+            id: "pending-id",
+            version: "2.0.0",
+            status: .PENDING,
+            downloaded: Date(),
+            checksum: "pending"
+        )
+
+        resetPlugin.implementation = resetImplementation
+
+        XCTAssertTrue(resetPlugin._reset(toLastSuccessful: false, usePendingBundle: true))
+        XCTAssertEqual(resetImplementation.stagePendingReloadCalls, 1)
+        XCTAssertEqual(resetImplementation.setCalls, 0)
+        XCTAssertEqual(resetImplementation.finalizePendingReloadCalls, 1)
+        XCTAssertEqual(resetImplementation.finalizedPendingReloadBundle?.getId(), "pending-id")
+        XCTAssertEqual(resetImplementation.restoreResetStateCalls, 0)
+    }
+
+    func testResetToPendingSkipsFinalizeWhenSupersededDuringReload() {
+        let resetPlugin = SupersedingResetCapacitorUpdaterPlugin()
+        let resetImplementation = ResetTrackingCapgoUpdater()
+        resetImplementation.nextBundleValue = BundleInfo(
+            id: "pending-id",
+            version: "2.0.0",
+            status: .PENDING,
+            downloaded: Date(),
+            checksum: "pending"
+        )
+
+        resetPlugin.implementation = resetImplementation
+
+        XCTAssertTrue(resetPlugin._reset(toLastSuccessful: false, usePendingBundle: true))
+        XCTAssertEqual(resetImplementation.stagePendingReloadCalls, 1)
+        XCTAssertEqual(resetImplementation.finalizePendingReloadCalls, 0)
         XCTAssertEqual(resetImplementation.restoreResetStateCalls, 0)
     }
 
@@ -2295,7 +2385,8 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertTrue(resetImplementation.prepareResetStateForTransitionCalled)
         XCTAssertFalse(resetImplementation.finalizeResetTransitionCalled)
         XCTAssertEqual(resetImplementation.canSetCalls, 1)
-        XCTAssertEqual(resetImplementation.setCalls, 1)
+        XCTAssertEqual(resetImplementation.setCalls, 0)
+        XCTAssertEqual(resetImplementation.stagePendingReloadCalls, 1)
         XCTAssertEqual(resetImplementation.restoreResetStateCalls, 1)
         XCTAssertEqual(resetImplementation.restoredState?.currentBundlePath, resetImplementation.capturedState.currentBundlePath)
         XCTAssertEqual(resetImplementation.restoredState?.fallbackBundleId, resetImplementation.capturedState.fallbackBundleId)
@@ -2320,7 +2411,8 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertTrue(resetImplementation.prepareResetStateForTransitionCalled)
         XCTAssertFalse(resetImplementation.finalizeResetTransitionCalled)
         XCTAssertEqual(resetImplementation.canSetCalls, 1)
-        XCTAssertEqual(resetImplementation.setCalls, 1)
+        XCTAssertEqual(resetImplementation.setCalls, 0)
+        XCTAssertEqual(resetImplementation.stagePendingReloadCalls, 1)
         XCTAssertEqual(resetImplementation.restoreResetStateCalls, 1)
         XCTAssertEqual(resetPlugin.restoreLiveBundleStateAfterFailedReloadCalls, 1)
         XCTAssertEqual(resetImplementation.restoredState?.currentBundlePath, resetImplementation.capturedState.currentBundlePath)
