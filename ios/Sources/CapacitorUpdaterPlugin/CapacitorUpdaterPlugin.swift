@@ -1458,9 +1458,17 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         let currentBundle = self.implementation.getCurrentBundle()
         if !currentBundle.isBuiltin() {
             do {
+                #if CAPGO_UPDATER_PREVIEW
+                let startupDeferredStatAppId = startupPreviewFloorDeferral
+                    ? self.deferredVersionFloorStatsAppId()
+                    : nil
+                #else
+                let startupDeferredStatAppId: String? = nil
+                #endif
                 try self.implementation.requireVersionNotBelowBuiltin(
                     currentBundle.getVersionName(),
-                    deferVersionBelowNativeStat: startupPreviewFloorDeferral
+                    deferVersionBelowNativeStat: startupPreviewFloorDeferral,
+                    deferredStatAppId: startupDeferredStatAppId
                 )
             } catch {
                 self.logger.warn("Stored bundle is below the native version. Resetting startup bundle to builtin.")
@@ -5326,7 +5334,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                             data: ["bundle": builtinBundle.toJSON()],
                             retainUntilConsumed: true,
                             clearRetainedEvents: ["noNeedUpdate", "updateCheckResult"],
-                            admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
+                            admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
+                            applyBackgroundCheckGenerationGuard: false,
+                            applyBackgroundCheckGenerationGuardToRetainedClears: true
                         )
                     }
                     self.endBackGroundTaskWithNotif(
@@ -5958,9 +5968,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                             data: ["bundle": resolvedNext.toJSON()],
                             retainUntilConsumed: true,
                             clearRetainedEvents: ["noNeedUpdate", "updateCheckResult"],
-                            admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
-                            applyBackgroundCheckGenerationGuard: false,
-                            applyBackgroundCheckGenerationGuardToRetainedClears: true
+                            admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                         )
                         self.endBackGroundTaskWithNotif(
                             msg: "update downloaded, autoUpdate onlyDownload",

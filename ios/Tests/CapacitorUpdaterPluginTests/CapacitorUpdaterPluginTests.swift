@@ -383,6 +383,10 @@ private class HealthStatsCapgoUpdater: CapgoUpdater {
     )
     var sentStatsActions: [String] = []
     var sentStatsMetadata: [[String: String]?] = []
+
+    func statCount(_ action: String) -> Int {
+        sentStatsActions.filter { $0 == action }.count
+    }
     var lastStatsVersionName: String?
     var lastStatsOldVersionName: String?
     var lastStatsMetadata: [String: String]?
@@ -391,6 +395,8 @@ private class HealthStatsCapgoUpdater: CapgoUpdater {
     override func getCurrentBundle() -> BundleInfo {
         currentBundleValue
     }
+
+    var sentStatsAppIdOverrides: [String?] = []
 
     @discardableResult
     override func sendStats(
@@ -404,6 +410,7 @@ private class HealthStatsCapgoUpdater: CapgoUpdater {
         lastStatsVersionName = versionName
         lastStatsOldVersionName = oldVersionName
         lastStatsMetadata = nil
+        sentStatsAppIdOverrides.append(appIdOverride)
         return true
     }
 
@@ -2430,6 +2437,41 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertNil(updater.lastSetNextBundleId)
     }
 
+    func testStartupPreviewFloorRejectionDeferredStatUsesLiveAppId() {
+        let appIdKey = "CapacitorUpdater.previewPreviousAppId"
+        UserDefaults.standard.set("live.app", forKey: appIdKey)
+        defer { UserDefaults.standard.removeObject(forKey: appIdKey) }
+
+        let plugin = TestableCapacitorUpdaterPlugin()
+        plugin.logger = Logger(withTag: "TestLogger", options: Logger.Options(level: .silent))
+        let updater = HealthStatsCapgoUpdater()
+        updater.setLogger(Logger(withTag: "TestLogger", options: Logger.Options(level: .silent)))
+        updater.builtinMinimum = true
+        updater.versionBuild = "2.0.0"
+        updater.appId = "preview.app"
+        updater.statsUrl = ""
+        updater.currentBundleValue = BundleInfo(
+            id: "below-floor",
+            version: "1.9.9",
+            status: .SUCCESS,
+            downloaded: Date(),
+            checksum: "x"
+        )
+        plugin.implementation = updater
+        plugin.previewSessionEnabled = true
+
+        _ = plugin.resetStartupBundleAndReportAppLaunchStartForTesting(
+            resetWhenUpdate: false,
+            nativeBuildVersionChanged: false
+        )
+
+        XCTAssertEqual(updater.statCount("version_below_native"), 0)
+        updater.statsUrl = "https://example.com/stats"
+        updater.flushPendingVersionBelowNativeStat()
+        XCTAssertEqual(updater.statCount("version_below_native"), 1)
+        XCTAssertEqual(updater.sentStatsAppIdOverrides.last ?? updater.appId, "live.app")
+    }
+
     func testStartupFloorRejectionRestoresShakeMenuAndPrePreviewQueue() {
         let shakeKey = "CapacitorUpdater.previewPreviousShakeMenu"
         let channelKey = "CapacitorUpdater.previewPreviousShakeChannelSelector"
@@ -2877,6 +2919,91 @@ class CapacitorUpdaterTests: XCTestCase {
         assertOnlyDownloadLeavesUpdateManual(plugin: testPlugin, implementation: freshDownloadImplementation)
         let updateBundle = testPlugin.notifiedEventPayloads["updateAvailable"]?["bundle"] as? [String: String]
         XCTAssertEqual(updateBundle?["id"], BundleInfo.ID_BUILTIN)
+    }
+
+    func testOnlyDownloadBuiltinUpdateAvailableSurvivesSupersededBackgroundCheck() {
+        let gate = DispatchSemaphore(value: 0)
+        var firstCheckEntered = false
+        let updater = FreshDownloadCapgoUpdater()
+        updater.currentBundleValue = makeOnlyDownloadBundle(
+            id: "live-id",
+            version: "1.0.0",
+            status: .SUCCESS
+        )
+        let latest = AppVersion()
+        latest.version = "builtin"
+        updater.latestResponse = latest
+        updater.onGetLatest = {
+            if !firstCheckEntered {
+                firstCheckEntered = true
+                gate.wait()
+            }
+        }
+
+        let testPlugin = TestableCapacitorUpdaterPlugin()
+        testPlugin.implementation = updater
+        testPlugin.setAutoUpdateModeForTesting("onlyDownload")
+        testPlugin.setUpdateUrlForTesting("https://example.com/channel")
+
+        let firstDone = expectation(description: "first background check finished")
+        DispatchQueue.global(qos: .userInitiated).async {
+            testPlugin.backgroundDownload()
+            firstDone.fulfill()
+        }
+        let waitStart = Date()
+        while !firstCheckEntered && Date().timeIntervalSince(waitStart) < 5 {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        XCTAssertTrue(firstCheckEntered)
+        testPlugin.simulateTimedOutDownloadInProgressForTesting()
+        testPlugin.backgroundDownload()
+        gate.signal()
+        wait(for: [firstDone], timeout: 5.0)
+        XCTAssertTrue(testPlugin.notifiedEventNames.contains("updateAvailable"))
+    }
+
+    func testOnlyDownloadOtaUpdateAvailableSkippedWhenCheckGenerationSuperseded() {
+        let gate = DispatchSemaphore(value: 0)
+        var firstCheckEntered = false
+        let downloaded = makeOnlyDownloadBundle()
+        let updater = FreshDownloadCapgoUpdater()
+        updater.currentBundleValue = makeOnlyDownloadBundle(
+            id: "live-id",
+            version: "1.0.0",
+            status: .SUCCESS
+        )
+        updater.latestResponse = makeOnlyDownloadLatest()
+        updater.existingBundleValue = downloaded
+        updater.onGetLatest = {
+            if !firstCheckEntered {
+                firstCheckEntered = true
+                gate.wait()
+            }
+        }
+
+        let testPlugin = TestableCapacitorUpdaterPlugin()
+        testPlugin.implementation = updater
+        testPlugin.setAutoUpdateModeForTesting("onlyDownload")
+        testPlugin.setUpdateUrlForTesting("https://example.com/channel")
+
+        let firstDone = expectation(description: "first background check finished")
+        DispatchQueue.global(qos: .userInitiated).async {
+            testPlugin.backgroundDownload()
+            firstDone.fulfill()
+        }
+        let waitStart = Date()
+        while !firstCheckEntered && Date().timeIntervalSince(waitStart) < 5 {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        XCTAssertTrue(firstCheckEntered)
+        testPlugin.simulateTimedOutDownloadInProgressForTesting()
+        testPlugin.backgroundDownload()
+        gate.signal()
+        wait(for: [firstDone], timeout: 5.0)
+        XCTAssertEqual(
+            testPlugin.notifiedEventNames.filter { $0 == "updateAvailable" }.count,
+            1
+        )
     }
 
     func testOnlyDownloadModeBuiltinDoesNotNotifyWhenBuiltinIsCurrent() {

@@ -84,7 +84,9 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
     var previewFallbackId: String?
 
     override func set(id: String) -> Bool {
-        currentBundleValue = getBundleInfo(id: id)
+        let bundle = getBundleInfo(id: id)
+        currentBundleValue = bundle.setStatus(status: BundleStatus.PENDING.storedValue)
+        storedBundles[id] = currentBundleValue
         return true
     }
 
@@ -156,7 +158,10 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
     }
 
     override func saveBundleInfo(id: String, bundle: BundleInfo?) -> Bool {
-        true
+        if let bundle {
+            storedBundles[id] = bundle
+        }
+        return true
     }
 
     override func delete(id: String, removeInfo: Bool) -> Bool {
@@ -581,6 +586,22 @@ final class UpdateLifecycleTests: XCTestCase {
         XCTAssertTrue(updater.previewSession)
         XCTAssertEqual(updater.currentBundleValue.getId(), "preview-current")
         XCTAssertEqual(updater.previewFallbackId, "preview-current")
+        XCTAssertEqual(updater.storedBundles["preview-next"]?.getStatus(), BundleStatus.SUCCESS.storedValue)
+    }
+
+    func testUnreadableChannelSnapshotUsesConfiguredChannelWithoutClearingSnapshot() throws {
+        let suite = UUID().uuidString
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let snapshot = root.appendingPathComponent("snapshot")
+        try Data("not-valid-channel-state".utf8).write(to: snapshot)
+        plugin.snapshotURL = snapshot
+        plugin.stateURL = root.appendingPathComponent("state")
+        updater.defaultChannel = "preview-channel"
+        XCTAssertTrue(plugin.restorePreviewPreviousDefaultChannel())
+        XCTAssertEqual(updater.defaultChannel, "")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: snapshot.path))
     }
     #endif
 

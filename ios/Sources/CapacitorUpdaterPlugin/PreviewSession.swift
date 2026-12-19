@@ -309,6 +309,31 @@ extension CapacitorUpdaterPlugin {
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(self.appReadyTimeout), execute: workItem)
     }
 
+    private func resolvePendingDurableDefaultChannelRestoreBeforePreviewEntry() -> Bool {
+        guard self.pendingDurableDefaultChannelRestore else {
+            return true
+        }
+        guard let stateFile = self.defaultChannelStateFile(),
+              let previewSnapshotFile = self.defaultChannelPreviewSnapshotFile() else {
+            return false
+        }
+        let hadPreviousDefaultChannel = UserDefaults.standard.object(
+            forKey: self.previewPreviousDefaultChannelWasSetDefaultsKey
+        ) as? Bool ?? false
+        let recoveredLiveChannel = hadPreviousDefaultChannel
+            ? UserDefaults.standard.string(forKey: self.previewPreviousDefaultChannelDefaultsKey)
+            : nil
+        guard self.persistRestoredDefaultChannelFromPreview(
+            channel: recoveredLiveChannel,
+            stateFile: stateFile,
+            previewSnapshotFile: previewSnapshotFile
+        ) else {
+            return false
+        }
+        self.pendingDurableDefaultChannelRestore = false
+        return true
+    }
+
     func preparePreviewFallbackIfNeeded() -> Bool {
         guard beginPreviewChannelTransition() else { return false }
         guard savePreviewFallbackIfNeeded() else {
@@ -337,6 +362,12 @@ extension CapacitorUpdaterPlugin {
             UserDefaults.standard.removeObject(forKey: self.previewPreviousNextBundleDefaultsKey)
         }
 
+        guard self.resolvePendingDurableDefaultChannelRestoreBeforePreviewEntry() else {
+            _ = self.implementation.setPreviewFallbackBundle(fallback: nil)
+            logger.error("Cannot enter preview until durable default channel restore succeeds")
+            return false
+        }
+
         let previousDefaultChannel = self.persistedDefaultChannel()
         guard self.persistDefaultChannelPreviewSnapshot(channel: previousDefaultChannel) else {
             _ = self.implementation.setPreviewFallbackBundle(fallback: nil)
@@ -361,6 +392,8 @@ extension CapacitorUpdaterPlugin {
         let previewSessionWasActive: Bool
         let resetState: CapgoUpdater.ResetState
         let stagedQueueGeneration: UInt64
+        let previewTargetBundleId: String?
+        let previewTargetBundlePreviousStatus: String?
         let appId: String
         let previewAppId: String?
         let previewPayloadUrl: String?
@@ -371,12 +404,17 @@ extension CapacitorUpdaterPlugin {
         let shakeMenuGesture: String
     }
 
-    private func capturePreviewSelectionRollbackState() -> PreviewSelectionRollbackState {
+    private func capturePreviewSelectionRollbackState(
+        previewTargetBundleId: String? = nil,
+        previewTargetBundlePreviousStatus: String? = nil
+    ) -> PreviewSelectionRollbackState {
         let stagedQueueGeneration = self.captureQueuedBundleGenerationForPreviewRollback()
         return PreviewSelectionRollbackState(
             previewSessionWasActive: self.previewSessionEnabled,
             resetState: self.implementation.captureResetState(),
             stagedQueueGeneration: stagedQueueGeneration,
+            previewTargetBundleId: previewTargetBundleId,
+            previewTargetBundlePreviousStatus: previewTargetBundlePreviousStatus,
             appId: self.implementation.appId,
             previewAppId: UserDefaults.standard.string(forKey: self.previewAppIdDefaultsKey),
             previewPayloadUrl: UserDefaults.standard.string(forKey: self.previewPayloadUrlDefaultsKey),
@@ -389,6 +427,14 @@ extension CapacitorUpdaterPlugin {
     }
 
     private func revertFailedPreviewSelection(_ rollback: PreviewSelectionRollbackState) {
+        if let targetId = rollback.previewTargetBundleId,
+           let previousStatus = rollback.previewTargetBundlePreviousStatus {
+            let bundle = self.implementation.getBundleInfo(id: targetId)
+            _ = self.implementation.saveBundleInfo(
+                id: targetId,
+                bundle: bundle.setStatus(status: previousStatus)
+            )
+        }
         self.restoreResetStateKeepingAppQueue(
             rollback.resetState,
             stagedQueueGeneration: rollback.stagedQueueGeneration
@@ -583,7 +629,10 @@ extension CapacitorUpdaterPlugin {
                 return
             }
 
-            let rollback = self.capturePreviewSelectionRollbackState()
+            let rollback = self.capturePreviewSelectionRollbackState(
+                previewTargetBundleId: id,
+                previewTargetBundlePreviousStatus: candidate.getStatus()
+            )
             guard self.implementation.set(id: id) else {
                 self.cancelPreviewEntry()
                 self.hidePreviewTransitionLoader(reason: "set-preview-failed")
@@ -634,7 +683,10 @@ extension CapacitorUpdaterPlugin {
             return false
         }
 
-        let rollback = self.capturePreviewSelectionRollbackState()
+        let rollback = self.capturePreviewSelectionRollbackState(
+            previewTargetBundleId: id,
+            previewTargetBundlePreviousStatus: candidate.getStatus()
+        )
         guard self.implementation.set(id: id) else {
             self.cancelPreviewEntry()
             self.hidePreviewTransitionLoader(reason: "set-preview-menu-failed")
@@ -1077,8 +1129,11 @@ extension CapacitorUpdaterPlugin {
                 return false
             }
         case .unreadable:
-            logger.warn("Cannot restore default channel from an unreadable preview snapshot")
-            return false
+            logger.warn("Cannot read default channel preview snapshot; using configured channel for this launch")
+            let configDefaultChannel = self.getStringConfig("defaultChannel", defaultValue: "")
+            self.implementation.defaultChannel = configDefaultChannel
+            self.pendingDurableDefaultChannelRestore = true
+            return true
         }
 
         return self.persistRestoredDefaultChannelFromPreview(
