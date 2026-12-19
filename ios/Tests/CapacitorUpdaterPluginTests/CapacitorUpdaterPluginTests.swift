@@ -2376,7 +2376,7 @@ class CapacitorUpdaterTests: XCTestCase {
             downloaded: Date(),
             checksum: "pending"
         )
-        resetImplementation.setResult = false
+        resetImplementation.stagePendingReloadResult = false
 
         resetPlugin.implementation = resetImplementation
 

@@ -91,6 +91,17 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
         return true
     }
 
+    override func restoreBundleStatusIfPresent(id: String, status: String) {
+        guard var bundle = storedBundles[id] else {
+            return
+        }
+        bundle = bundle.setStatus(status: status)
+        storedBundles[id] = bundle
+        if currentBundleValue.getId() == id {
+            currentBundleValue = bundle
+        }
+    }
+
     override func finalizeBundleActivation(bundle: BundleInfo, previousBundleName: String) {
         finalizeBundleActivationCalls += 1
         super.finalizeBundleActivation(bundle: bundle, previousBundleName: previousBundleName)

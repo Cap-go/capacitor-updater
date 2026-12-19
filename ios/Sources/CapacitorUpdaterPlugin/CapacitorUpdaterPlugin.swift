@@ -5494,6 +5494,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 )
                 return
             }
+            if !self.backgroundCheckGenerationStillCurrent(admittedBackgroundCheckGeneration) {
+                self.clearDownloadInProgressState(forCheckGeneration: admittedBackgroundCheckGeneration)
+                self.endBackGroundTask(forCheckGeneration: admittedBackgroundCheckGeneration)
+                return
+            }
             // File mutations wait here. getLatest already ran in parallel with cleanup.
             do {
                 try self.waitForCleanupIfNeeded()
