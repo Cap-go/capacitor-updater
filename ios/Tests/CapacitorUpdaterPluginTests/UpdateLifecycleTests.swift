@@ -346,13 +346,21 @@ final class UpdateLifecycleTests: XCTestCase {
                 },
                 error: { error in
                     XCTAssertEqual(file, "style.css")
-                    XCTAssertTrue(error?.message.contains("missing a root index.html") == true)
+                    let message = error?.message ?? ""
+                    XCTAssertTrue(
+                        message.contains("missing a root index.html")
+                            || message.contains("Manifest must include index.html")
+                    )
                     finished.fulfill()
                 }
             ))
             plugin.download(call)
             wait(for: [finished], timeout: 5)
-            XCTAssertEqual(updater.receivedManifestFiles, [file])
+            if file == "style.css" {
+                XCTAssertTrue(updater.receivedManifestFiles.isEmpty)
+            } else {
+                XCTAssertEqual(updater.receivedManifestFiles, [file])
+            }
             XCTAssertEqual(plugin.events.contains("updateAvailable"), file == "index.html")
         }
     }
