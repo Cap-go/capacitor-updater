@@ -3736,7 +3736,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
 
-        self.implementation.flushPendingVersionBelowNativeStat()
+        if !self.implementation.statsUrl.isEmpty {
+            self.implementation.flushPendingVersionBelowNativeStat()
+        }
 
         guard !self.implementation.statsUrl.isEmpty else {
             return

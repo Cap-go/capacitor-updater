@@ -4539,7 +4539,11 @@ class CapacitorUpdaterTests: XCTestCase {
         let queuedId = try XCTUnwrap(implementation.downloadedBundleValue?.getId())
         testPlugin.reloadResult = { _ in false }
         testPlugin.onReload = {
-            XCTAssertTrue(implementation.setNextBundle(next: queuedId))
+            guard let call = self.makeNextCall(id: queuedId, onResolve: {}) else {
+                XCTFail("could not build next() call")
+                return
+            }
+            testPlugin.next(call)
         }
 
         testPlugin.backgroundDownload()
