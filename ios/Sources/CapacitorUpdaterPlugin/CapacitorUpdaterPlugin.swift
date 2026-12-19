@@ -283,7 +283,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     private let downloadLock = NSLock()
-    private let nextBundleLock = NSLock()
+    let nextBundleLock = NSLock()
     /// Bumped under `nextBundleLock` whenever the active bundle actually changes (set() or a staged direct update),
     /// so a direct update that releases the lock to reload can tell whether another activation happened meanwhile.
     private var activeBundleGeneration: UInt64 = 0
