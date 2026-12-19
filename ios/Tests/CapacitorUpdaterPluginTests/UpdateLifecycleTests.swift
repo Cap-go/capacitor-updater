@@ -578,12 +578,12 @@ final class UpdateLifecycleTests: XCTestCase {
         updater.appId = "live.app"
 
         var firstResolved = false
-        let firstCall = CAPPluginCall(
+        let firstCall = try XCTUnwrap(CAPPluginCall(
             callbackId: "start-preview-first",
             options: [:],
             success: { _, _ in firstResolved = true },
             error: { _ in XCTFail("first startPreviewSession should resolve") }
-        )
+        ))
         plugin.startPreviewSession(firstCall)
         XCTAssertTrue(firstResolved)
         XCTAssertTrue(plugin.previewSessionEnabled)
@@ -593,12 +593,12 @@ final class UpdateLifecycleTests: XCTestCase {
         XCTAssertTrue(assignment.persist("preview-channel", "configured"))
 
         var secondResolved = false
-        let secondCall = CAPPluginCall(
+        let secondCall = try XCTUnwrap(CAPPluginCall(
             callbackId: "start-preview-second",
             options: [:],
             success: { _, _ in secondResolved = true },
             error: { _ in XCTFail("second startPreviewSession should resolve") }
-        )
+        ))
         plugin.startPreviewSession(secondCall)
         XCTAssertTrue(secondResolved)
     }
