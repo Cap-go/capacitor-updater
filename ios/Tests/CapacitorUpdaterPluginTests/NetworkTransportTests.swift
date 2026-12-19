@@ -502,7 +502,8 @@ final class NetworkTransportTests: XCTestCase {
             trace.append("GET " + (activeBundleID ?? "missing"))
         }
 
-        override func sendStats(action: String, versionName _: String?, oldVersionName _: String?, metadata: [String: String]) {
+        @discardableResult
+        override func sendStats(action: String, versionName _: String?, oldVersionName _: String?, metadata: [String: String]) -> Bool {
             if action == "download_manifest_file_fail" { summaries.append(metadata) }
             traceLock.lock()
             defer { traceLock.unlock() }
@@ -514,6 +515,7 @@ final class NetworkTransportTests: XCTestCase {
                 trace.append("complete " + id)
                 activeBundleID = nil
             }
+            return true
         }
 
         var initialConnectionLosses = 0

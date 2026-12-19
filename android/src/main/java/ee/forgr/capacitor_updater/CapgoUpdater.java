@@ -1350,22 +1350,81 @@ public class CapgoUpdater {
         return 0;
     }
 
-    /** Parses major, minor, patch as arbitrary-precision integers; returns null when the core is not numeric. */
-    static BigInteger[] parseCoreVersionComponents(final String version) {
-        final String core = stripBuildMetadata(version);
-        if (core == null || core.isEmpty() || !Character.isDigit(core.charAt(0))) {
+    private static boolean isFloorAsciiDigit(final char character) {
+        return character >= '0' && character <= '9';
+    }
+
+    /**
+     * Unicode White_Space scalars stripped before floor numeric-core parsing (matches iOS
+     * {@code Character.isWhitespace} on Foundation, not {@link Character#isWhitespace(int)} on the JVM).
+     */
+    private static boolean isFloorUnicodeWhitespace(final int codePoint) {
+        switch (codePoint) {
+            case '\t':
+            case '\n':
+            case '\u000B':
+            case '\u000C':
+            case '\r':
+            case '\u0085':
+            case '\u00A0':
+            case '\u1680':
+            case '\u2028':
+            case '\u2029':
+            case '\u202F':
+            case '\u205F':
+            case '\u3000':
+                return true;
+            default:
+                if (codePoint >= '\u2000' && codePoint <= '\u200A') {
+                    return true;
+                }
+                return Character.getType(codePoint) == Character.SPACE_SEPARATOR;
+        }
+    }
+
+    private static String stripFloorWhitespace(final String value) {
+        final StringBuilder compact = new StringBuilder(value.length());
+        value.codePoints().forEach((codePoint) -> {
+            if (!isFloorUnicodeWhitespace(codePoint)) {
+                compact.appendCodePoint(codePoint);
+            }
+        });
+        return compact.toString();
+    }
+
+    /** Numeric-core floor parser: strip build metadata, whitespace, then prerelease suffix before reading M.m.p. */
+    static String stripFloorNumericCore(final String version) {
+        final String withoutBuild = stripBuildMetadata(version);
+        if (withoutBuild == null) {
             return null;
         }
-        final String[] tokens = core.replaceAll("\\s", "").split("\\.");
+        final String compact = stripFloorWhitespace(withoutBuild);
+        if (compact.isEmpty()) {
+            return null;
+        }
+        final int dash = compact.indexOf('-');
+        return dash >= 0 ? compact.substring(0, dash) : compact;
+    }
+
+    /** Parses major, minor, patch as arbitrary-precision integers; returns null when the core is not numeric. */
+    static BigInteger[] parseCoreVersionComponents(final String version) {
+        final String core = stripFloorNumericCore(version);
+        if (core == null || core.isEmpty() || !isFloorAsciiDigit(core.charAt(0))) {
+            return null;
+        }
+        final String[] tokens = core.split("\\.");
         final BigInteger[] components = new BigInteger[3];
         for (int i = 0; i < 3; i++) {
             if (i < tokens.length) {
                 final String token = tokens[i];
                 int end = 0;
-                while (end < token.length() && Character.isDigit(token.charAt(end))) {
+                while (end < token.length() && isFloorAsciiDigit(token.charAt(end))) {
                     end++;
                 }
                 if (end == 0) {
+                    if (i == 0) {
+                        return null;
+                    }
                     components[i] = BigInteger.ZERO;
                 } else {
                     try {

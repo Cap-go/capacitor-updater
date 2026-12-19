@@ -5,7 +5,9 @@
  * Reads `plugins.CapacitorUpdater` from `CAPACITOR_CONFIG` and excludes optional
  * internal/dev-only native features from compilation unless explicitly enabled
  * in `capacitor.config`:
- * - Gesture support stays available for runtime setters unless stripShakeMenu explicitly opts out.
+ * - `shakeMenu` / `allowShakeChannelSelector` / runtime `setShakeChannelSelector` / `setShakeMenu` (also enabled when
+ *   `allowPreview` is true). On plugin major v8, native shake/gesture code is included by default unless
+ *   `stripShakeMenu: true`. On newer majors, it is omitted unless one of those flags is true.
  *   -> iOS `ShakeMenu.swift` + `CAPGO_UPDATER_SHAKE_MENU`, Android `ShakeMenu`/`ShakeDetector`/`ThreeFingerPinchDetector`
  * - `allowPreview` -> iOS `PreviewSession.swift` + `CAPGO_UPDATER_PREVIEW`
  * - `allowModifyUrl` -> iOS `CAPGO_UPDATER_ALLOW_MODIFY_URL`
@@ -19,6 +21,21 @@ import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 
+/** Break Bun hardlinks to the source tree before rewriting generated native config files. */
+export function detachPathBeforeWrite(filePath) {
+  if (!fs.existsSync(filePath)) {
+    return;
+  }
+  const tempDir = fs.mkdtempSync(path.join(path.dirname(filePath), '.capgo-detach-'));
+  try {
+    const detached = path.join(tempDir, path.basename(filePath));
+    fs.copyFileSync(filePath, detached);
+    fs.renameSync(detached, filePath);
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+}
+
 const IOS_SOURCE_DIR = 'ios/Sources/CapacitorUpdaterPlugin';
 const PACKAGE_FEATURES_PATTERN =
   /^([ \t]*)\/\/ capgo-updater-features:begin\r?\n[\s\S]*?^[ \t]*\/\/ capgo-updater-features:end/m;
@@ -26,7 +43,8 @@ const PACKAGE_TEST_FEATURES_PATTERN =
   /^([ \t]*)\/\/ capgo-updater-test-features:begin\r?\n[\s\S]*?^[ \t]*\/\/ capgo-updater-test-features:end/m;
 const PODSPEC_FEATURES_PATTERN =
   /^([ \t]*)# capgo-updater-features:begin\r?\n[\s\S]*?^[ \t]*# capgo-updater-features:end/m;
-const GRADLE_BLOCK_PATTERN = /^# capgo-updater-features:begin\r?\n[\s\S]*?^# capgo-updater-features:end\r?\n?/m;
+const GRADLE_BLOCK_PATTERN =
+  /^# capgo-updater-features:begin\r?\n[\s\S]*?^# capgo-updater-features:end\r?\n?/m;
 
 const BOOLEAN_KEYS = [
   'stripShakeMenu',
@@ -37,8 +55,21 @@ const BOOLEAN_KEYS = [
   'allowModifyAppId',
 ];
 
+function pluginMajorVersion() {
+  try {
+    const pkgPath = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'package.json');
+    const version = JSON.parse(fs.readFileSync(pkgPath, 'utf8')).version;
+    const major = Number.parseInt(String(version).split('.')[0], 10);
+    return Number.isFinite(major) ? major : 0;
+  } catch {
+    return 8;
+  }
+}
+
+const PLUGIN_MAJOR_VERSION = pluginMajorVersion();
+
 export const DEFAULT_FEATURE_FLAGS = Object.freeze({
-  shakeMenu: true,
+  shakeMenu: PLUGIN_MAJOR_VERSION === 8,
   preview: false,
   allowModifyUrl: false,
   allowModifyAppId: false,
@@ -66,11 +97,16 @@ export function readFeatureFlags(configJson) {
   }
 
   const preview = pluginConfig.allowPreview === true;
-  const shakeMenu =
-    pluginConfig.stripShakeMenu !== true ||
-    pluginConfig.shakeMenu === true ||
-    pluginConfig.allowShakeChannelSelector === true ||
-    preview;
+  const stripShakeMenu = pluginConfig.stripShakeMenu === true;
+  if (preview && stripShakeMenu) {
+    throw new Error(
+      'CapacitorUpdater.allowPreview cannot be combined with stripShakeMenu: true. Preview requires shake menu native code.',
+    );
+  }
+  const runtimeShakeMenuEnabled =
+    pluginConfig.shakeMenu === true || pluginConfig.allowShakeChannelSelector === true || preview;
+  const v8DefaultShakeMenu = PLUGIN_MAJOR_VERSION === 8 && !stripShakeMenu;
+  const shakeMenu = stripShakeMenu ? false : (runtimeShakeMenuEnabled || v8DefaultShakeMenu);
   const allowModifyUrl = pluginConfig.allowModifyUrl === true;
   const allowModifyAppId = pluginConfig.allowModifyAppId === true;
 
@@ -136,21 +172,21 @@ export function renderPackageSwift(content, flags) {
   ];
 
   if (excludes.length > 0) {
-    mainLines.push(
-      `${mainIndent}exclude: [`,
-      excludes.map((file) => `${innerIndent}"${file}"`).join(',\n'),
-      `${mainIndent}],`,
-    );
+    mainLines.push(`${mainIndent}exclude: [`);
+    for (const file of excludes) {
+      mainLines.push(`${innerIndent}"${file}",`);
+    }
+    mainLines.push(`${mainIndent}],`);
   } else {
     mainLines.push(`${mainIndent}exclude: [],`);
   }
 
   if (defines.length > 0) {
-    mainLines.push(
-      `${mainIndent}swiftSettings: [`,
-      defines.map((flag) => `${innerIndent}.define("${flag}")`).join(',\n'),
-      `${mainIndent}]`,
-    );
+    mainLines.push(`${mainIndent}swiftSettings: [`);
+    for (const flag of defines) {
+      mainLines.push(`${innerIndent}.define("${flag}"),`);
+    }
+    mainLines.push(`${mainIndent}]`);
   } else {
     mainLines.push(`${mainIndent}swiftSettings: []`);
   }
@@ -163,11 +199,11 @@ export function renderPackageSwift(content, flags) {
     `${testIndent}// capgo-updater-test-features: ${summaryComment(flags)}`,
   ];
   if (defines.length > 0) {
-    testLines.push(
-      `${testIndent}swiftSettings: [`,
-      defines.map((flag) => `${testInnerIndent}.define("${flag}")`).join(',\n'),
-      `${testIndent}]`,
-    );
+    testLines.push(`${testIndent}swiftSettings: [`);
+    for (const flag of defines) {
+      testLines.push(`${testInnerIndent}.define("${flag}"),`);
+    }
+    testLines.push(`${testIndent}]`);
   } else {
     testLines.push(`${testIndent}swiftSettings: []`);
   }
@@ -235,7 +271,6 @@ function writeIfChanged(filePath, next) {
   if (current === next) {
     return false;
   }
-  // Bun can hardlink these files across installations. Replace only this directory entry.
   const tempDir = fs.mkdtempSync(path.join(path.dirname(filePath), '.capgo-features-'));
   try {
     const tempFile = path.join(tempDir, path.basename(filePath));

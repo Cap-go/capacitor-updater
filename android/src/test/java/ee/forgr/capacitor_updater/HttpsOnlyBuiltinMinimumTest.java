@@ -12,6 +12,7 @@ import static org.mockito.Mockito.when;
 import android.content.Context;
 import java.io.File;
 import java.io.IOException;
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
@@ -94,6 +95,33 @@ public class HttpsOnlyBuiltinMinimumTest {
         assertTrue(updater.stats.isEmpty());
         updater.versionBuild = "2.0.0";
         assertThrows(IOException.class, () -> updater.requireVersionNotBelowBuiltin("1.9.9+build.42"));
+    }
+
+    @Test
+    public void floorNumericCoreMatchesIosGrammar() {
+        BigInteger[] leadingWhitespace = CapgoUpdater.parseCoreVersionComponents(" 1.9.9");
+        assertEquals(BigInteger.ONE, leadingWhitespace[0]);
+        assertEquals(BigInteger.valueOf(9), leadingWhitespace[1]);
+        assertEquals(BigInteger.valueOf(9), leadingWhitespace[2]);
+        assertEquals(-1, CapgoUpdater.compareCoreVersionStrings(" 1.9.9", "2.0.0"));
+
+        BigInteger[] prereleaseSuffix = CapgoUpdater.parseCoreVersionComponents("1.2-beta.4");
+        assertEquals(BigInteger.ONE, prereleaseSuffix[0]);
+        assertEquals(BigInteger.valueOf(2), prereleaseSuffix[1]);
+        assertEquals(BigInteger.ZERO, prereleaseSuffix[2]);
+        assertEquals(-1, CapgoUpdater.compareCoreVersionStrings("1.2-beta.4", "2.0.0"));
+        assertEquals(0, CapgoUpdater.compareCoreVersionStrings("2.0.0-beta.1", "2.0.0"));
+
+        BigInteger[] nbspLeading = CapgoUpdater.parseCoreVersionComponents("\u00a01.9.9");
+        assertEquals(BigInteger.ONE, nbspLeading[0]);
+        assertEquals(BigInteger.valueOf(9), nbspLeading[1]);
+        assertEquals(BigInteger.valueOf(9), nbspLeading[2]);
+        assertEquals(-1, CapgoUpdater.compareCoreVersionStrings("\u00a01.9.9", "2.0.0"));
+        assertNull(CapgoUpdater.parseCoreVersionComponents("\uff11.0.0"));
+
+        assertEquals(0, CapgoUpdater.compareCoreVersionStrings("2.\u00851.0", "2.1.0"));
+        assertEquals(0, CapgoUpdater.compareCoreVersionStrings("2.1\u0301.0", "2.1.0"));
+        assertEquals(-1, CapgoUpdater.compareCoreVersionStrings("2.\u001c1.0", "2.1.0"));
     }
 
     @Test

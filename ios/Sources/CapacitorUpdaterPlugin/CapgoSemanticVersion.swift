@@ -81,6 +81,79 @@ public struct CapgoSemanticVersion: Comparable, Hashable, CustomStringConvertibl
         self.build = group(5)
     }
 
+    /// Compares only `MAJOR.MINOR.PATCH` of two version strings, with numeric components of any length
+    /// (no `Int` limit). Prerelease and build parts are ignored, missing minor/patch count as `0`, and extra
+    /// components (a `2.0.0.4` native version) are ignored, like Android's floor parser.
+    /// Returns nil when either string does not start with a digit.
+    static func compareNumericCore(_ lhs: String, _ rhs: String) -> ComparisonResult? {
+        guard let left = numericCore(lhs), let right = numericCore(rhs) else {
+            return nil
+        }
+        for (leftComponent, rightComponent) in zip(left, right) where leftComponent != rightComponent {
+            if leftComponent.count != rightComponent.count {
+                return leftComponent.count < rightComponent.count ? .orderedAscending : .orderedDescending
+            }
+            return leftComponent < rightComponent ? .orderedAscending : .orderedDescending
+        }
+        return .orderedSame
+    }
+
+    /// Major, minor and patch digit strings without leading zeros (missing components are "0"). Mirrors Android's
+    /// `parseCoreVersionComponents`: drop build metadata and whitespace, cut the prerelease at the first `-`, then
+    /// read the leading digits of the first three dot-separated tokens.
+    private static func isFloorUnicodeWhitespace(_ scalar: Unicode.Scalar) -> Bool {
+        Character(scalar).isWhitespace
+    }
+
+    private static func isFloorAsciiDigitScalar(_ scalar: Unicode.Scalar) -> Bool {
+        scalar.value >= 48 && scalar.value <= 57
+    }
+
+    private static func stripFloorWhitespace(_ string: String) -> String {
+        String(string.unicodeScalars.filter { !isFloorUnicodeWhitespace($0) })
+    }
+
+    private static func floorTokenLeadingDigits(_ token: Substring) -> String {
+        var digits = ""
+        for scalar in token.unicodeScalars {
+            if isFloorAsciiDigitScalar(scalar) {
+                digits.unicodeScalars.append(scalar)
+            } else {
+                break
+            }
+        }
+        let trimmed = digits.drop { $0 == "0" }
+        return trimmed.isEmpty ? "0" : String(trimmed)
+    }
+
+    private static func splitFloorCoreTokens(_ core: String) -> [String] {
+        var tokens: [String] = []
+        var current = ""
+        for scalar in core.unicodeScalars {
+            if scalar == "." {
+                tokens.append(floorTokenLeadingDigits(Substring(current)))
+                current = ""
+            } else {
+                current.unicodeScalars.append(scalar)
+            }
+        }
+        tokens.append(floorTokenLeadingDigits(Substring(current)))
+        return tokens
+    }
+
+    private static func numericCore(_ string: String) -> [String]? {
+        let withoutBuild = string.split(separator: "+", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
+        let compact = stripFloorWhitespace(String(withoutBuild))
+        guard let firstScalar = compact.unicodeScalars.first, isFloorAsciiDigitScalar(firstScalar) else {
+            return nil
+        }
+        let corePart = compact.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
+        let tokens = splitFloorCoreTokens(String(corePart))
+        return (0..<3).map { index in
+            index < tokens.count ? tokens[index] : "0"
+        }
+    }
+
     public var description: String {
         var result = "\(major)"
         if let minor {

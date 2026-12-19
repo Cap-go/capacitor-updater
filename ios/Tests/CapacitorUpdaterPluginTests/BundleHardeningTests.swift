@@ -32,8 +32,15 @@ final class BundleHardeningTests: XCTestCase {
         var extractionCalls = 0
         var sentStatsActions: [String] = []
 
-        override func sendStats(action: String, versionName _: String? = nil, oldVersionName _: String? = "") {
+        @discardableResult
+        override func sendStats(
+            action: String,
+            versionName _: String? = nil,
+            oldVersionName _: String? = "",
+            appIdOverride _: String? = nil
+        ) -> Bool {
             sentStatsActions.append(action)
+            return true
         }
 
         override func performDownloadRequest(

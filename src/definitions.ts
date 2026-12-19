@@ -301,10 +301,15 @@ declare module '@capacitor/cli' {
        */
       localApiFiles?: string;
       /**
-       * Allow the plugin to modify the updateUrl, statsUrl and channelUrl dynamically from the JavaScript side.
+       * Allow the plugin to modify the updateUrl, statsUrl and channelUrl dynamically from the JavaScript side
+       * via {@link CapacitorUpdaterPlugin.setUpdateUrl}, {@link CapacitorUpdaterPlugin.setStatsUrl}, and
+       * {@link CapacitorUpdaterPlugin.setChannelUrl}.
        *
-       * On iOS, native URL mutation code is excluded from compilation by default and compiled in only when this option
-       * is set to `true` in `capacitor.config` before running `cap sync`.
+       * On iOS, the JavaScript setter implementations are excluded from compilation by default and compiled in only
+       * when this option is set to `true` in `capacitor.config` before running `cap sync` and rebuilding the native app.
+       *
+       * Read-only restoration of URLs saved with {@link PluginsConfig.CapacitorUpdater.persistModifyUrl} does not
+       * require this flag.
        *
        * @default false
        * @since  5.4.0
@@ -371,8 +376,10 @@ declare module '@capacitor/cli' {
        * (`version` config override, else `CFBundleShortVersionString` / `versionName`). This is the on-device
        * counterpart of the Capgo channel setting "disable auto update under native" and protects against a
        * replayed old update response rolling the app back below its store version. Only the numeric
-       * `major.minor.patch` part is compared (a `1.2.3-beta.1` bundle is accepted on native `1.2.3`), and
-       * versions that do not parse as semver skip the check. Rejections are reported as the
+       * `major.minor.patch` core is compared numerically (a `1.2.3-beta.1` bundle is accepted on native `1.2.3`).
+       * Extra dot segments after patch are ignored on both sides (for example bundle `1.9.9.4` compares as `1.9.9`).
+       * The check is skipped when either string has no leading digit core (unusual native or bundle version names).
+       * Rejections are reported as the
        * `version_below_native` stat. Keep it off if you version web bundles independently of the native app
        * (for example native `2.0.0` with bundle `1.4.7`).
        *
@@ -409,9 +416,11 @@ declare module '@capacitor/cli' {
        * Allow JavaScript to start a native preview session and temporarily request updates for another app id.
        * This is intended for trusted container apps that implement Expo Go-style preview flows.
        *
-       * On iOS, native preview session code (`PreviewSession.swift`) is excluded from
-       * compilation by default and compiled in only when this option is set to `true` in `capacitor.config` before
-       * running `cap sync`.
+       * On iOS, native preview session code in `PreviewSession.swift` is excluded from compilation by default and compiled
+       * in only when this option is set to `true` in `capacitor.config` before running `cap sync`. This flag is the only
+       * opt-in for iOS preview-session native code. It is also one of three opt-ins for the shared shake/gesture menu on
+       * iOS and Android (`shakeMenu` and {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector} are the others).
+       * `shakeMenu` alone does not include `PreviewSession.swift`.
        *
        * Only available for Android and iOS.
        *
@@ -433,6 +442,9 @@ declare module '@capacitor/cli' {
       /**
        * Persist the updateUrl, statsUrl and channelUrl set through {@link CapacitorUpdaterPlugin.setUpdateUrl},
        * {@link CapacitorUpdaterPlugin.setStatsUrl} and {@link CapacitorUpdaterPlugin.setChannelUrl} across app restarts.
+       *
+       * On startup, saved URLs are restored whenever this flag is `true`, including when
+       * {@link PluginsConfig.CapacitorUpdater.allowModifyUrl} is `false` (restoration only; setters stay disabled).
        *
        * Only available for Android and iOS.
        *
@@ -522,7 +534,12 @@ declare module '@capacitor/cli' {
        * Outside preview sessions this preview menu is ignored, unless
        * {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector} is enabled.
        *
-       * Native gesture support is included by default so runtime setters work even when disabled at launch.
+       * Native shake/gesture menu code is compiled in when `shakeMenu`, `allowShakeChannelSelector`, or
+       * `allowPreview` is `true`, or on Capacitor Updater v8 when the gesture keys are left unset and
+       * {@link PluginsConfig.CapacitorUpdater.stripShakeMenu} is not `true` (v8 keeps legacy apps working with runtime
+       * `setShakeMenu` / `setShakeChannelSelector`). Set `stripShakeMenu: true` before `cap sync` to omit the native
+       * menu from the build. Preview session native code (`PreviewSession.swift` on iOS) follows
+       * {@link PluginsConfig.CapacitorUpdater.allowPreview} only, not this flag alone.
        *
        * @default false
        * @since  7.5.0
@@ -530,10 +547,12 @@ declare module '@capacitor/cli' {
       shakeMenu?: boolean;
 
       /**
-       * Exclude native gesture code from iOS and Android during `cap sync` when the app never uses
-       * the runtime menu setters. Enabling shakeMenu, allowShakeChannelSelector or allowPreview overrides this flag.
-       * Capacitor 5 keeps gesture support compiled because its CLI skips plugin sync hooks.
-       * @default false
+       * When `true` before `cap sync`, native shake/gesture menu sources are omitted from the iOS and Android build even
+       * on v8. When omitted on v8, native menu code stays included so runtime `setShakeMenu` /
+       * {@link CapacitorUpdaterPlugin.setShakeChannelSelector} can enable the gesture without a rebuild. On newer plugin
+       * majors, the menu is omitted unless `shakeMenu`, {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector},
+       * or {@link PluginsConfig.CapacitorUpdater.allowPreview} is `true`.
+       * @since 8.48.0
        */
       stripShakeMenu?: boolean;
 
@@ -555,7 +574,11 @@ declare module '@capacitor/cli' {
        * the shake menu includes both preview actions and channel switching.
        * The native gesture can be changed with {@link PluginsConfig.CapacitorUpdater.shakeMenuGesture}.
        *
-       * Native gesture support is included by default so runtime setters work even when disabled at launch.
+       * Native shake/gesture menu code follows the same `cap sync` rules as {@link PluginsConfig.CapacitorUpdater.shakeMenu}
+       * (v8 includes it unless {@link PluginsConfig.CapacitorUpdater.stripShakeMenu} is `true`). Runtime
+       * {@link CapacitorUpdaterPlugin.setShakeChannelSelector} requires the native code to be present in the build.
+       * Preview session native code (`PreviewSession.swift` on iOS) follows
+       * {@link PluginsConfig.CapacitorUpdater.allowPreview} only.
        *
        * Only available for Android and iOS.
        *
@@ -1769,7 +1792,12 @@ export interface CapacitorUpdaterPlugin {
    *
    * **Important:** Disable this in production builds or only enable for internal testers.
    *
-   * This can also be configured via {@link PluginsConfig.CapacitorUpdater.shakeMenu}.
+   * The preview menu native code is included only when {@link PluginsConfig.CapacitorUpdater.shakeMenu},
+   * {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector}, or {@link PluginsConfig.CapacitorUpdater.allowPreview}
+   * is enabled in `capacitor.config` before `cap sync`, followed by a native rebuild. This runtime setter cannot
+   * enable the menu when that build-time opt-in was not compiled in.
+   *
+   * Default enablement can also be set via {@link PluginsConfig.CapacitorUpdater.shakeMenu}.
    * The native gesture is configured via {@link PluginsConfig.CapacitorUpdater.shakeMenuGesture}.
    *
    * @param options {@link SetShakeMenuOptions} with `enabled: true` to enable or `enabled: false` to disable.
@@ -1803,7 +1831,12 @@ export interface CapacitorUpdaterPlugin {
    * If {@link setShakeMenu} is also enabled while a preview session is active, the shake menu includes
    * both preview actions and channel switching.
    *
-   * This can also be configured via {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector}.
+   * The channel selector native code is included only when {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector},
+   * {@link PluginsConfig.CapacitorUpdater.shakeMenu}, or {@link PluginsConfig.CapacitorUpdater.allowPreview} is enabled
+   * in `capacitor.config` before `cap sync`, followed by a native rebuild. This runtime setter cannot enable the selector
+   * when that build-time opt-in was not compiled in.
+   *
+   * Default enablement can also be set via {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector}.
    * The native gesture is configured via {@link PluginsConfig.CapacitorUpdater.shakeMenuGesture}.
    *
    * @param options {@link SetShakeChannelSelectorOptions} with `enabled: true` to enable or `enabled: false` to disable.

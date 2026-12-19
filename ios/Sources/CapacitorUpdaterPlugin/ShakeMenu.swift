@@ -92,7 +92,7 @@ final class ThreeFingerPinchGestureRecognizer: UIGestureRecognizer {
     }
 }
 
-extension CapacitorUpdaterPlugin {
+extension CapacitorUpdaterPlugin: UIGestureRecognizerDelegate {
     func syncShakeMenuGestureRecognizer() {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
@@ -151,6 +151,20 @@ extension CapacitorUpdaterPlugin {
         self.shakeMenuPinchGestureTriggered = true
         self.logger.info("Three finger pinch detected")
         _ = window.showCapacitorUpdaterMenu(plugin: self, bridge: bridge, gestureName: "Three finger pinch")
+    }
+
+    public func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === self.shakeMenuPinchGestureRecognizer {
+            self.shakeMenuPinchGestureTriggered = false
+        }
+        return true
+    }
+
+    public func gestureRecognizer(
+        _: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith _: UIGestureRecognizer
+    ) -> Bool {
+        true
     }
 }
 
@@ -654,14 +668,18 @@ extension UIWindow {
                             persist: assignment.persist
                         )
 
-                        if !setResult.error.isEmpty {
+                        if setResult.error == "persistence_failed" || !setResult.error.isEmpty {
                             DispatchQueue.main.async {
                                 progressAlert.dismiss(animated: true) {
-                                    self.showError(message: "Failed to set channel: \(setResult.error)", plugin: plugin)
+                                    let message = setResult.error == "persistence_failed"
+                                        ? "Could not persist channel for this session."
+                                        : "Failed to set channel: \(setResult.error)"
+                                    self.showError(message: message, plugin: plugin)
                                 }
                             }
                             return
                         }
+
                         // Update progress message
                         DispatchQueue.main.async {
                             progressAlert.message = "Checking for updates..."

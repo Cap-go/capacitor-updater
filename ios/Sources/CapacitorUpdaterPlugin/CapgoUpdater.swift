@@ -55,11 +55,6 @@ import UIKit
     public var deviceID = ""
     #if CAPGO_UPDATER_PREVIEW
     public var previewSession = false
-    #else
-    public var previewSession: Bool {
-        get { false }
-        set { /* Disabled at build time. */ }
-    }
     #endif
     public var publicKey: String = ""
     /// When true (default) every URL the updater talks to must be https, including redirect hops. Config `httpsOnly`.
@@ -71,6 +66,14 @@ import UIKit
     }
     /// When true a bundle whose version is lower than the native app version is refused. Config `builtinMinimum`.
     public var builtinMinimum: Bool = false
+    private let versionFloorRejectionLock = NSLock()
+    private var lastVersionFloorRejection: String?
+    private struct PendingVersionBelowNativeStat {
+        let appId: String
+        let version: String
+    }
+
+    private var pendingVersionBelowNativeStats: [PendingVersionBelowNativeStat] = []
     /// Error raised when `httpsOnly` is set and a URL is not https.
     public static func httpsOnlyError(_ url: URL) -> NSError {
         return NSError(
@@ -838,29 +841,155 @@ import UIKit
 
     /// `builtinMinimum`: refuse any bundle version lower than the native app version (`versionBuild`).
     /// Versions that do not parse as semver skip the check so odd native version strings never block updates.
-    func requireVersionNotBelowBuiltin(_ version: String) throws {
+    /// Consecutive identical rejections report one stat per updater instance; every attempt still validates and throws.
+    func requireVersionNotBelowBuiltin(
+        _ version: String,
+        deferVersionBelowNativeStat: Bool = false,
+        deferredStatAppId: String? = nil
+    ) throws {
         guard self.builtinMinimum else {
-            return
-        }
-        // Build metadata (+...) never takes part in ordering, and may contain dots the parser rejects.
-        let bundleCore = String(version.split(separator: "+", maxSplits: 1).first ?? "")
-        let nativeCore = String(self.versionBuild.split(separator: "+", maxSplits: 1).first ?? "")
-        guard let parsedBundle = try? CapgoSemanticVersion(bundleCore),
-              let parsedNative = try? CapgoSemanticVersion(nativeCore) else {
-            logger?.debug("builtinMinimum skipped: cannot parse bundle version \(version) or native version \(self.versionBuild)")
+            recordVersionFloorRejection(nil)
             return
         }
         // Only major.minor.patch matter: a prerelease bundle at the native version is not a rollback.
-        let bundleVersion = CapgoSemanticVersion(major: parsedBundle.major, minor: parsedBundle.minor, patch: parsedBundle.patch)
-        let nativeVersion = CapgoSemanticVersion(major: parsedNative.major, minor: parsedNative.minor, patch: parsedNative.patch)
-        if bundleVersion < nativeVersion {
-            logger?.error("Bundle version \(version) is below native version \(self.versionBuild) (builtinMinimum)")
-            self.sendStats(action: "version_below_native", versionName: version)
+        // Components are compared without an Int limit, like Android.
+        guard let order = CapgoSemanticVersion.compareNumericCore(version, self.versionBuild) else {
+            recordVersionFloorRejection(nil)
+            logger?.debug("builtinMinimum skipped: cannot parse bundle version \(version) or native version \(self.versionBuild)")
+            return
+        }
+        if order == .orderedAscending {
+            let message = "Bundle version \(version) is below native version \(self.versionBuild) (builtinMinimum)"
+            logger?.error(message)
+            let statsAppId = deferredStatAppId ?? self.appId
+            if self.canQueueStats() {
+                self.flushPendingVersionBelowNativeStat()
+                if self.sendVersionBelowNativeStatIfNeeded(version: version, message: message, appId: statsAppId) {
+                    self.removePendingVersionBelowNativeStat(version, appId: statsAppId)
+                }
+            } else if deferVersionBelowNativeStat {
+                self.appendPendingVersionBelowNativeStat(version, appId: statsAppId)
+            }
             throw NSError(
                 domain: "CapgoUpdater",
                 code: 8,
-                userInfo: [NSLocalizedDescriptionKey: "Bundle version \(version) is below native version \(self.versionBuild) (builtinMinimum)"]
+                userInfo: [NSLocalizedDescriptionKey: message]
             )
+        }
+        recordVersionFloorRejection(nil)
+    }
+
+    private func appendPendingVersionBelowNativeStat(_ version: String, appId: String) {
+        versionFloorRejectionLock.lock()
+        pendingVersionBelowNativeStats.append(PendingVersionBelowNativeStat(appId: appId, version: version))
+        versionFloorRejectionLock.unlock()
+    }
+
+    private func removePendingVersionBelowNativeStat(_ version: String, appId: String? = nil) {
+        versionFloorRejectionLock.lock()
+        if let index = pendingVersionBelowNativeStats.firstIndex(where: { entry in
+            entry.version == version && (appId == nil || entry.appId == appId)
+        }) {
+            pendingVersionBelowNativeStats.remove(at: index)
+        }
+        versionFloorRejectionLock.unlock()
+    }
+
+    private func clearPendingVersionBelowNativeStat() {
+        versionFloorRejectionLock.lock()
+        pendingVersionBelowNativeStats = []
+        versionFloorRejectionLock.unlock()
+    }
+
+    private func takePendingVersionBelowNativeStats() -> [PendingVersionBelowNativeStat] {
+        versionFloorRejectionLock.lock()
+        defer { versionFloorRejectionLock.unlock() }
+        let entries = pendingVersionBelowNativeStats
+        pendingVersionBelowNativeStats = []
+        return entries
+    }
+
+    /// Sends a latched `version_below_native` stat once stats can be queued (for example after plugin load).
+    func flushPendingVersionBelowNativeStat() {
+        if self.statsUrl.isEmpty {
+            _ = takePendingVersionBelowNativeStats()
+            return
+        }
+        guard self.canQueueStats() else {
+            return
+        }
+        let entries = takePendingVersionBelowNativeStats()
+        guard !entries.isEmpty else {
+            return
+        }
+        for entry in entries {
+            let message = "Bundle version \(entry.version) is below native version \(self.versionBuild) (builtinMinimum)"
+            if !self.sendVersionBelowNativeStatIfNeeded(version: entry.version, message: message, appId: entry.appId) {
+                versionFloorRejectionLock.lock()
+                pendingVersionBelowNativeStats.append(entry)
+                versionFloorRejectionLock.unlock()
+            }
+        }
+    }
+
+    private func versionFloorRejectionMarker(version: String, appId: String, nativeFloor: String) -> String {
+        "\(appId)|\(version)|\(nativeFloor)"
+    }
+
+    @discardableResult
+    private func sendVersionBelowNativeStatIfNeeded(version: String, message: String, appId: String? = nil) -> Bool {
+        let resolvedAppId = appId ?? self.appId
+        let marker = self.versionFloorRejectionMarker(
+            version: version,
+            appId: resolvedAppId,
+            nativeFloor: self.versionBuild
+        )
+        var previousMarker: String?
+        var shouldSend = false
+        versionFloorRejectionLock.lock()
+        if lastVersionFloorRejection != marker {
+            shouldSend = true
+            previousMarker = lastVersionFloorRejection
+            lastVersionFloorRejection = marker
+        }
+        versionFloorRejectionLock.unlock()
+        guard shouldSend else {
+            return true
+        }
+        if self.sendStats(
+            action: "version_below_native",
+            versionName: version,
+            oldVersionName: "",
+            appIdOverride: appId
+        ) {
+            return true
+        }
+        versionFloorRejectionLock.lock()
+        if lastVersionFloorRejection == marker {
+            lastVersionFloorRejection = previousMarker
+        }
+        versionFloorRejectionLock.unlock()
+        return false
+    }
+
+    /// Whether `sendStats` would queue an event right now (not stopped, not previewing, stats URL set).
+    func canQueueStats() -> Bool {
+        #if CAPGO_UPDATER_PREVIEW
+        return !statsStopped && !previewSession && !statsUrl.isEmpty
+        #else
+        return !statsStopped && !statsUrl.isEmpty
+        #endif
+    }
+
+    private func clearVersionFloorRejectionMarker() {
+        versionFloorRejectionLock.lock()
+        lastVersionFloorRejection = nil
+        versionFloorRejectionLock.unlock()
+    }
+
+    private func recordVersionFloorRejection(_ message: String?) {
+        if message == nil {
+            clearVersionFloorRejectionMarker()
         }
     }
 
@@ -2330,7 +2459,8 @@ import UIKit
             let checksumFailure = hasChecksumError.value
                 || (resolvedError as NSError).domain == "ChecksumError"
                 || decryptFailed
-            if checksumFailure || (resolvedError as NSError).domain == "ManifestEntryError" {
+                || (resolvedError as NSError).domain == "ManifestEntryError"
+            if checksumFailure {
                 self.markIntegrityBlockedVersion(version: version)
             } else {
                 self.markInterruptedDownloadBundle(bundleId: id)
@@ -3678,6 +3808,14 @@ import UIKit
         nextBundleLock.unlock()
     }
 
+    /// Startup floor fallback: an internal reset to builtin that keeps a distinct queued update pending,
+    /// because activating that update runs its own floor check.
+    func resetRejectedStartupBundle() {
+        self.clearNextBundleIfCurrent()
+        self.setCurrentBundle(bundle: "")
+        self.setFallbackBundle(fallback: Optional<BundleInfo>.none)
+    }
+
     func prepareResetStateForTransition() {
         self.setCurrentBundle(bundle: "")
         self.setFallbackBundle(fallback: Optional<BundleInfo>.none)
@@ -3970,7 +4108,13 @@ import UIKit
         self.hasStoredBundleInfo(id: id) && self.bundleExists(id: id)
     }
 
-    private func bundleExists(id: String) -> Bool {
+    var preserveSavedPreviews = false
+
+    func isProtectedPreview(_ id: String, defaults: UserDefaults = .standard) -> Bool {
+        preserveSavedPreviews && defaults.dictionary(forKey: "CapacitorUpdater.previewSessions")?[id] is [String: Any]
+    }
+
+    func bundleExists(id: String) -> Bool {
         let destPersist: URL
         do {
             destPersist = try self.getBundleDirectory(id: id)
@@ -3991,6 +4135,7 @@ import UIKit
         return false
     }
 
+    /// Activates a stored bundle only if it meets the native version floor. Builtin reset is always allowed.
     public func set(id: String) -> Bool {
         let newBundle: BundleInfo = self.getBundleInfo(id: id)
         if newBundle.isBuiltin() {
@@ -3998,6 +4143,11 @@ import UIKit
             return true
         }
         if bundleExists(id: id) {
+            do {
+                try self.requireVersionNotBelowBuiltin(newBundle.getVersionName())
+            } catch {
+                return false
+            }
             let currentBundleName = self.getCurrentBundle().getVersionName()
             guard let bundleDir = try? self.getBundleDirectory(id: id) else {
                 self.setBundleStatus(id: id, status: BundleStatus.ERROR)
@@ -4014,15 +4164,19 @@ import UIKit
         return false
     }
 
+    /// Stages a pending bundle without finalizing it, checking the version floor before changing the active path.
     func stagePendingReload(bundle: BundleInfo) -> Bool {
         guard !bundle.isBuiltin(), bundleExists(id: bundle.getId()) else {
             return false
         }
-        guard let bundleDir = try? self.getBundleDirectory(id: bundle.getId()) else {
+        do {
+            try self.requireVersionNotBelowBuiltin(bundle.getVersionName())
+            let bundleDir = try self.getBundleDirectory(id: bundle.getId())
+            self.setCurrentBundle(bundle: bundleDir.path)
+            return true
+        } catch {
             return false
         }
-        self.setCurrentBundle(bundle: bundleDir.path)
-        return true
     }
 
     /// Points the current bundle back at `bundle` without sending stats, after an
@@ -4030,8 +4184,9 @@ import UIKit
     func restoreCurrentBundle(_ bundle: BundleInfo) {
         if bundle.isBuiltin() {
             self.setCurrentBundle(bundle: "")
-        } else {
-            _ = self.stagePendingReload(bundle: bundle)
+        } else if bundleExists(id: bundle.getId()),
+                  let bundleDir = try? self.getBundleDirectory(id: bundle.getId()) {
+            self.setCurrentBundle(bundle: bundleDir.path)
         }
     }
 
@@ -4089,12 +4244,6 @@ import UIKit
         let currentBundleName = self.getCurrentBundle().getVersionName()
         self.prepareResetStateForTransition()
         self.finalizeResetTransition(previousBundleName: currentBundleName, isInternal: isInternal)
-    }
-
-    var preserveSavedPreviews = false
-
-    func isProtectedPreview(_ id: String, defaults: UserDefaults = .standard) -> Bool {
-        preserveSavedPreviews && defaults.dictionary(forKey: "CapacitorUpdater.previewSessions")?[id] is [String: Any]
     }
 
     public func setSuccess(bundle: BundleInfo, autoDeletePrevious: Bool) {
@@ -4590,47 +4739,85 @@ import UIKit
         return queue
     }()
 
-    func sendStats(action: String, versionName: String? = nil, oldVersionName: String? = "") {
-        sendStatsWithMetadata(action: action, versionName: versionName, oldVersionName: oldVersionName, metadata: nil, onSent: nil)
+    @discardableResult
+    func sendStats(
+        action: String,
+        versionName: String? = nil,
+        oldVersionName: String? = "",
+        appIdOverride: String? = nil
+    ) -> Bool {
+        sendStatsWithMetadata(
+            action: action,
+            versionName: versionName,
+            oldVersionName: oldVersionName,
+            metadata: nil,
+            appIdOverride: appIdOverride,
+            onSent: nil
+        )
     }
 
-    func sendStats(action: String, versionName: String?, oldVersionName: String?, metadata: [String: String]) {
-        sendStatsWithMetadata(action: action, versionName: versionName, oldVersionName: oldVersionName, metadata: metadata, onSent: nil)
+    @discardableResult
+    func sendStats(action: String, versionName: String?, oldVersionName: String?, metadata: [String: String]) -> Bool {
+        sendStatsWithMetadata(
+            action: action,
+            versionName: versionName,
+            oldVersionName: oldVersionName,
+            metadata: metadata,
+            appIdOverride: nil,
+            onSent: nil
+        )
     }
 
-    func sendStats(action: String, versionName: String?, oldVersionName: String?, metadata: [String: String], onSent: @escaping () -> Void) {
-        sendStatsWithMetadata(action: action, versionName: versionName, oldVersionName: oldVersionName, metadata: metadata, onSent: onSent)
+    @discardableResult
+    func sendStats(
+        action: String,
+        versionName: String?,
+        oldVersionName: String?,
+        metadata: [String: String],
+        onSent: @escaping () -> Void
+    ) -> Bool {
+        sendStatsWithMetadata(
+            action: action,
+            versionName: versionName,
+            oldVersionName: oldVersionName,
+            metadata: metadata,
+            appIdOverride: nil,
+            onSent: onSent
+        )
     }
 
+    @discardableResult
     private func sendStatsWithMetadata(
         action: String,
         versionName: String?,
         oldVersionName: String?,
         metadata: [String: String]?,
+        appIdOverride: String? = nil,
         onSent: (() -> Void)?
-    ) {
+    ) -> Bool {
         if statsStopped {
-            return
+            return false
         }
 
         #if CAPGO_UPDATER_PREVIEW
         if previewSession {
             logger.debug("Skipping sendStats during preview session.")
-            return
+            return false
         }
         #endif
 
         guard !statsUrl.isEmpty else {
-            return
+            return false
         }
 
         let resolvedVersionName = versionName ?? getCurrentBundle().getVersionName()
         let info = createInfoObject()
+        let resolvedAppId = appIdOverride ?? info.app_id
 
         let event = StatsEvent(
             platform: info.platform,
             device_id: info.device_id,
-            app_id: info.app_id,
+            app_id: resolvedAppId,
             custom_id: info.custom_id,
             version_build: info.version_build,
             version_code: info.version_code,
@@ -4652,7 +4839,7 @@ import UIKit
         statsQueueLock.lock()
         if statsStopped {
             statsQueueLock.unlock()
-            return
+            return false
         }
         if statsQueue.count >= CapgoUpdater.maxPendingStats {
             statsQueue.removeFirst(statsQueue.count - CapgoUpdater.maxPendingStats + 1)
@@ -4661,6 +4848,7 @@ import UIKit
         statsQueueLock.unlock()
 
         ensureStatsTimerStarted()
+        return true
     }
 
     func restorePendingStats() {
@@ -5053,10 +5241,6 @@ import UIKit
         UserDefaults.standard.synchronize()
         return true
     }
-    #else
-    public func getPreviewFallbackBundle() -> BundleInfo? { nil }
-
-    public func setPreviewFallbackBundle(fallback _: String?) -> Bool { false }
     #endif
 
     /// Clears the stored next bundle only while it still refers to `bundleId` (atomic with `setNextBundle`).

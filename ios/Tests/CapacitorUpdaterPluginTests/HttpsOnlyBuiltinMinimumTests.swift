@@ -6,14 +6,58 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
     private final class StatsTrackingCapgoUpdater: CapgoUpdater {
         var sentStatsActions: [String] = []
 
-        override func sendStats(action: String, versionName: String? = nil, oldVersionName: String? = "") {
+        @discardableResult
+        override func sendStats(
+            action: String,
+            versionName: String? = nil,
+            oldVersionName: String? = "",
+            appIdOverride: String? = nil
+        ) -> Bool {
             sentStatsActions.append(action)
+            return true
         }
     }
 
-    private func makeUpdater() -> StatsTrackingCapgoUpdater {
+    private final class RejectingSendStatsCapgoUpdater: CapgoUpdater {
+        var sentStatsActions: [String] = []
+        var sendStatsAttemptCount = 0
+
+        @discardableResult
+        override func sendStats(
+            action: String,
+            versionName: String? = nil,
+            oldVersionName: String? = "",
+            appIdOverride: String? = nil
+        ) -> Bool {
+            sendStatsAttemptCount += 1
+            return false
+        }
+    }
+
+    private final class FlakySendStatsCapgoUpdater: CapgoUpdater {
+        var sentStatsActions: [String] = []
+        var sendStatsAttemptCount = 0
+
+        @discardableResult
+        override func sendStats(
+            action: String,
+            versionName: String? = nil,
+            oldVersionName: String? = "",
+            appIdOverride: String? = nil
+        ) -> Bool {
+            sendStatsAttemptCount += 1
+            if sendStatsAttemptCount == 1 {
+                return false
+            }
+            sentStatsActions.append(action)
+            return true
+        }
+    }
+
+    private func makeUpdater(statsUrl: String = "https://example.com/stats") -> StatsTrackingCapgoUpdater {
         let updater = StatsTrackingCapgoUpdater()
         updater.setLogger(Logger(withTag: "HttpsOnlyBuiltinMinimumTests", options: Logger.Options(level: .silent)))
+        updater.statsUrl = statsUrl
         return updater
     }
 
@@ -55,6 +99,163 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("builtin"))
         updater.versionBuild = "not-a-version"
         XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("0.0.1"))
+    }
+
+    /// Numeric components larger than Int still take part in the floor, matching Android.
+    func testBuiltinMinimumSkipsEmptyNumericCore() {
+        let updater = makeUpdater()
+        updater.builtinMinimum = true
+        updater.versionBuild = "+2.0.0"
+        XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("1.9.9"))
+        XCTAssertTrue(updater.sentStatsActions.isEmpty)
+    }
+
+    func testBuiltinMinimumComparesComponentsBeyondIntRange() {
+        let updater = makeUpdater()
+        updater.builtinMinimum = true
+        updater.versionBuild = "2.0.0"
+        XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9223372036854775808.0")) { error in
+            XCTAssertEqual(
+                (error as NSError).localizedDescription,
+                "Bundle version 1.9223372036854775808.0 is below native version 2.0.0 (builtinMinimum)"
+            )
+        }
+        XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("9223372036854775808.0.0"))
+        XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("002.0.0"))
+        updater.versionBuild = "1.0.0"
+        XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("1.9223372036854775808.0"))
+        XCTAssertEqual(updater.sentStatsActions, ["version_below_native"])
+    }
+
+    /// A rejection whose stat is dropped must not suppress the first report once stats can be queued.
+    func testBuiltinMinimumReportsRejectionDroppedByPreviewOrMissingStatsUrl() {
+        let updater = makeUpdater()
+        updater.builtinMinimum = true
+        updater.versionBuild = "2.0.0"
+        #if CAPGO_UPDATER_PREVIEW
+        let previewDeferred = makeUpdater(statsUrl: "https://example.com/stats")
+        previewDeferred.builtinMinimum = true
+        previewDeferred.versionBuild = "2.0.0"
+        previewDeferred.previewSession = true
+        XCTAssertThrowsError(try previewDeferred.requireVersionNotBelowBuiltin("1.9.9", deferVersionBelowNativeStat: true))
+        XCTAssertEqual(previewDeferred.sentStatsActions, [])
+        previewDeferred.previewSession = false
+        previewDeferred.flushPendingVersionBelowNativeStat()
+        XCTAssertEqual(previewDeferred.sentStatsActions, ["version_below_native"])
+
+        updater.previewSession = true
+        XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9.9"))
+        XCTAssertEqual(updater.sentStatsActions, [])
+        updater.previewSession = false
+        XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9.9"))
+        XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9.9"))
+        XCTAssertEqual(updater.sentStatsActions, ["version_below_native"])
+        #endif
+
+        let withoutStatsUrl = makeUpdater(statsUrl: "")
+        withoutStatsUrl.builtinMinimum = true
+        withoutStatsUrl.versionBuild = "2.0.0"
+        XCTAssertThrowsError(try withoutStatsUrl.requireVersionNotBelowBuiltin("1.9.9"))
+        XCTAssertEqual(withoutStatsUrl.sentStatsActions, [])
+        withoutStatsUrl.statsUrl = "https://example.com/stats"
+        XCTAssertThrowsError(try withoutStatsUrl.requireVersionNotBelowBuiltin("1.9.9"))
+        XCTAssertEqual(withoutStatsUrl.sentStatsActions, ["version_below_native"])
+
+        let startupRecovery = makeUpdater(statsUrl: "")
+        startupRecovery.builtinMinimum = true
+        startupRecovery.versionBuild = "2.0.0"
+        XCTAssertThrowsError(try startupRecovery.requireVersionNotBelowBuiltin("1.9.9", deferVersionBelowNativeStat: true))
+        XCTAssertEqual(startupRecovery.sentStatsActions, [])
+        startupRecovery.statsUrl = "https://example.com/stats"
+        startupRecovery.flushPendingVersionBelowNativeStat()
+        XCTAssertEqual(startupRecovery.sentStatsActions, ["version_below_native"])
+    }
+
+    func testPreviewFloorRejectionDoesNotLatchWithoutExplicitDeferral() throws {
+        #if CAPGO_UPDATER_PREVIEW
+        let updater = makeUpdater(statsUrl: "https://example.com/stats")
+        updater.builtinMinimum = true
+        updater.versionBuild = "2.0.0"
+        updater.previewSession = true
+        XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9.9"))
+        XCTAssertEqual(updater.sentStatsActions, [])
+        updater.previewSession = false
+        updater.flushPendingVersionBelowNativeStat()
+        XCTAssertEqual(updater.sentStatsActions, [])
+        #endif
+    }
+
+    func testBuiltinMinimumDiscardsDeferredRejectionsWhenStatsUrlExplicitlyEmpty() throws {
+        let updater = makeUpdater(statsUrl: "")
+        updater.builtinMinimum = true
+        updater.versionBuild = "2.0.0"
+        XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9.9", deferVersionBelowNativeStat: true))
+        XCTAssertEqual(updater.sentStatsActions, [])
+        updater.flushPendingVersionBelowNativeStat()
+        XCTAssertEqual(updater.sentStatsActions, [])
+        updater.statsUrl = "https://example.com/stats"
+        XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9.8"))
+        updater.flushPendingVersionBelowNativeStat()
+        XCTAssertEqual(updater.sentStatsActions, ["version_below_native"])
+    }
+
+    func testBuiltinMinimumFlushesDistinctDeferredRejections() throws {
+        let updater = makeUpdater(statsUrl: "")
+        updater.builtinMinimum = true
+        updater.versionBuild = "2.0.0"
+        XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9.9", deferVersionBelowNativeStat: true))
+        XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9.8", deferVersionBelowNativeStat: true))
+        XCTAssertEqual(updater.sentStatsActions, [])
+        updater.statsUrl = "https://example.com/stats"
+        updater.flushPendingVersionBelowNativeStat()
+        XCTAssertEqual(updater.sentStatsActions, ["version_below_native", "version_below_native"])
+    }
+
+    func testVersionFloorRejectionMarkerOnlyAfterQueuedStat() throws {
+        let flakyUpdater = FlakySendStatsCapgoUpdater()
+        flakyUpdater.setLogger(Logger(withTag: "HttpsOnlyBuiltinMinimumTests", options: Logger.Options(level: .silent)))
+        flakyUpdater.statsUrl = "https://example.com/stats"
+        flakyUpdater.builtinMinimum = true
+        flakyUpdater.versionBuild = "2.0.0"
+        XCTAssertThrowsError(try flakyUpdater.requireVersionNotBelowBuiltin("1.9.9"))
+        XCTAssertEqual(flakyUpdater.sentStatsActions, [])
+        XCTAssertEqual(flakyUpdater.sendStatsAttemptCount, 1)
+        XCTAssertThrowsError(try flakyUpdater.requireVersionNotBelowBuiltin("1.9.9"))
+        XCTAssertEqual(flakyUpdater.sentStatsActions, ["version_below_native"])
+        XCTAssertEqual(flakyUpdater.sendStatsAttemptCount, 2)
+
+        let rejectingUpdater = RejectingSendStatsCapgoUpdater()
+        rejectingUpdater.setLogger(Logger(withTag: "HttpsOnlyBuiltinMinimumTests", options: Logger.Options(level: .silent)))
+        rejectingUpdater.statsUrl = "https://example.com/stats"
+        rejectingUpdater.builtinMinimum = true
+        rejectingUpdater.versionBuild = "2.0.0"
+        XCTAssertThrowsError(try rejectingUpdater.requireVersionNotBelowBuiltin("1.9.9"))
+        XCTAssertEqual(rejectingUpdater.sentStatsActions, [])
+        XCTAssertEqual(rejectingUpdater.sendStatsAttemptCount, 1)
+        XCTAssertThrowsError(try rejectingUpdater.requireVersionNotBelowBuiltin("1.9.9"))
+        XCTAssertEqual(rejectingUpdater.sentStatsActions, [])
+        XCTAssertEqual(rejectingUpdater.sendStatsAttemptCount, 2)
+    }
+
+    /// Duplicate reporting is suppressed without caching validation or hiding changes to the native floor or opt-out.
+    func testVersionFloorStatsFollowPolicyChanges() throws {
+        let updater = makeUpdater()
+        updater.builtinMinimum = true
+        updater.versionBuild = "2.0.0"
+        XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9.9"))
+        XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9.9"))
+        XCTAssertEqual(updater.sentStatsActions.count, 1)
+        updater.versionBuild = "3.0.0"
+        XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9.9"))
+        XCTAssertEqual(updater.sentStatsActions.count, 2)
+        updater.builtinMinimum = false
+        XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("1.9.9"))
+        updater.builtinMinimum = true
+        XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9.9"))
+        XCTAssertEqual(updater.sentStatsActions.count, 3)
+        XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("3.0.0"))
+        XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9.9"))
+        XCTAssertEqual(updater.sentStatsActions.count, 4)
     }
 
     func testBuiltinMinimumGatesDownloadBeforeNetwork() throws {
