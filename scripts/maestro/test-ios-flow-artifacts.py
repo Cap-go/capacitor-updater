@@ -70,13 +70,24 @@ class IOSFlowArtifactTests(unittest.TestCase):
         self.artifacts = self.root / 'assets'
         self.artifacts.mkdir()
 
-    def test_smoke_timeout_stops_nested_launch(self):
+    def run_smoke_helper(self, command):
         smoke = (pathlib.Path(__file__).parent.parent / 'test-maestro-ios.sh').read_text()
         start = smoke.index('run_with_timeout() {')
         helper = smoke[start:smoke.index('\n}', start) + 2]
+        return self.run_shell(helper + '\nrun_with_timeout ' + command)
+
+    def test_smoke_interrupt_stops_nested_launch(self):
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signal=sig):
+                result = self.run_smoke_helper(
+                    f"""5 bash -c '(sleep 1; echo late-launch) & echo starting; kill -{sig.name[3:]} "$PPID"; wait'"""
+                )
+                self.assertEqual(result.returncode, 128 + sig, result.stderr)
+                self.assertEqual(result.stdout.strip(), 'starting')
+
+    def test_smoke_timeout_stops_nested_launch(self):
         # A surviving child keeps the output pipe open and emits a late launch marker.
-        result = self.run_shell(helper + """
-run_with_timeout 1 bash -c '(echo starting; sleep 3; echo late-launch) & wait'
+        result = self.run_smoke_helper("""1 bash -c '(echo starting; sleep 3; echo late-launch) & wait'
 """)
         self.assertEqual(result.returncode, 124, result.stderr)
         self.assertEqual(result.stdout.strip(), 'starting')
