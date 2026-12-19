@@ -28,8 +28,18 @@ appId: app.capgo.updater
     file: edge-case-wait-summary.yaml
     env:
       SUMMARY_PATTERN: '${DOWNLOADED_PATTERN}'
-# Background applies the queued release; the next launch runs it.
+# Home starts activation. After a killed transfer, let the recovered process
+# acknowledge the update before the cold launch checks persistence.
 - pressKey: Home
+- runFlow:
+    when:
+      true: '${EDGE_CASE_ID == "edge-kill-download"}'
+    commands:
+      - launchApp:
+          stopApp: false
+      - extendedWaitUntil:
+          visible: '${APPLIED_PATTERN}'
+          timeout: '${CAPGO_MAESTRO_SUMMARY_WAIT_MS || 120000}'
 - launchApp:
     arguments:
       isE2E: true
