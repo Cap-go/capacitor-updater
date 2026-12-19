@@ -101,27 +101,56 @@ public struct CapgoSemanticVersion: Comparable, Hashable, CustomStringConvertibl
     /// Major, minor and patch digit strings without leading zeros (missing components are "0"). Mirrors Android's
     /// `parseCoreVersionComponents`: drop build metadata and whitespace, cut the prerelease at the first `-`, then
     /// read the leading digits of the first three dot-separated tokens.
-    private static func isFloorAsciiDigit(_ character: Character) -> Bool {
-        guard let scalar = character.unicodeScalars.first, character.unicodeScalars.count == 1 else {
-            return false
+    private static func isFloorUnicodeWhitespace(_ scalar: Unicode.Scalar) -> Bool {
+        Character(scalar).isWhitespace
+    }
+
+    private static func isFloorAsciiDigitScalar(_ scalar: Unicode.Scalar) -> Bool {
+        scalar.value >= 48 && scalar.value <= 57
+    }
+
+    private static func stripFloorWhitespace(_ string: String) -> String {
+        String(string.unicodeScalars.filter { !isFloorUnicodeWhitespace($0) })
+    }
+
+    private static func floorTokenLeadingDigits(_ token: Substring) -> String {
+        var digits = ""
+        for scalar in token.unicodeScalars {
+            if isFloorAsciiDigitScalar(scalar) {
+                digits.unicodeScalars.append(scalar)
+            } else {
+                break
+            }
         }
-        return scalar.value >= 48 && scalar.value <= 57
+        let trimmed = digits.drop { $0 == "0" }
+        return trimmed.isEmpty ? "0" : String(trimmed)
+    }
+
+    private static func splitFloorCoreTokens(_ core: String) -> [String] {
+        var tokens: [String] = []
+        var current = ""
+        for scalar in core.unicodeScalars {
+            if scalar == "." {
+                tokens.append(floorTokenLeadingDigits(Substring(current)))
+                current = ""
+            } else {
+                current.unicodeScalars.append(scalar)
+            }
+        }
+        tokens.append(floorTokenLeadingDigits(Substring(current)))
+        return tokens
     }
 
     private static func numericCore(_ string: String) -> [String]? {
         let withoutBuild = string.split(separator: "+", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
-        let compact = withoutBuild.filter { !$0.isWhitespace }
-        guard let first = compact.first, isFloorAsciiDigit(first) else {
+        let compact = stripFloorWhitespace(String(withoutBuild))
+        guard let firstScalar = compact.unicodeScalars.first, isFloorAsciiDigitScalar(firstScalar) else {
             return nil
         }
-        let core = compact.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
-        let tokens = core.split(separator: ".", omittingEmptySubsequences: false)
+        let corePart = compact.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
+        let tokens = splitFloorCoreTokens(String(corePart))
         return (0..<3).map { index in
-            guard index < tokens.count else {
-                return "0"
-            }
-            let digits = tokens[index].prefix { isFloorAsciiDigit($0) }.drop { $0 == "0" }
-            return digits.isEmpty ? "0" : String(digits)
+            index < tokens.count ? tokens[index] : "0"
         }
     }
 

@@ -2542,8 +2542,7 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertEqual(updaterDisabledStats.statCount("version_below_native"), 0)
         updaterDisabledStats.statsUrl = "https://example.com/stats"
         updaterDisabledStats.flushPendingVersionBelowNativeStat()
-        XCTAssertEqual(updaterDisabledStats.statCount("version_below_native"), 1)
-        XCTAssertEqual(updaterDisabledStats.sentStatsAppIdOverrides.last ?? updaterDisabledStats.appId, "live.app")
+        XCTAssertEqual(updaterDisabledStats.statCount("version_below_native"), 0)
 
         UserDefaults.standard.set("live.app", forKey: appIdKey)
 

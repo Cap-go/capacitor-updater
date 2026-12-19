@@ -98,6 +98,11 @@ export function readFeatureFlags(configJson) {
 
   const preview = pluginConfig.allowPreview === true;
   const stripShakeMenu = pluginConfig.stripShakeMenu === true;
+  if (preview && stripShakeMenu) {
+    throw new Error(
+      'CapacitorUpdater.allowPreview cannot be combined with stripShakeMenu: true. Preview requires shake menu native code.',
+    );
+  }
   const runtimeShakeMenuEnabled =
     pluginConfig.shakeMenu === true || pluginConfig.allowShakeChannelSelector === true || preview;
   const v8DefaultShakeMenu = PLUGIN_MAJOR_VERSION === 8 && !stripShakeMenu;

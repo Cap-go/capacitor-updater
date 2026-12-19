@@ -75,7 +75,7 @@ function testReadFeatureFlags() {
     readFeatureFlags(JSON.stringify({ plugins: { CapacitorUpdater: { stripShakeMenu: false } } })),
     v8DefaultShake,
   );
-  for (const key of ['shakeMenu', 'allowShakeChannelSelector', 'allowPreview']) {
+  for (const key of ['shakeMenu', 'allowShakeChannelSelector']) {
     assert.equal(
       readFeatureFlags(
         JSON.stringify({ plugins: { CapacitorUpdater: { stripShakeMenu: true, [key]: true } } }),
@@ -102,36 +102,41 @@ function testReadFeatureFlags() {
     () => readFeatureFlags(JSON.stringify({ plugins: { CapacitorUpdater: { allowPreview: 1 } } })),
     /CapacitorUpdater\.allowPreview must be a boolean/,
   );
+  assert.throws(
+    () =>
+      readFeatureFlags(
+        JSON.stringify({
+          plugins: { CapacitorUpdater: { allowPreview: true, stripShakeMenu: true } },
+        }),
+      ),
+    /allowPreview cannot be combined with stripShakeMenu/,
+  );
 }
 
 function testCheckedInDefaults() {
   const pkg = fs.readFileSync(path.join(repoRoot, 'Package.swift'), 'utf8');
   assert.match(pkg, /"PreviewSession\.swift"/);
-  assert.match(pkg, /"ShakeMenu\.swift"/);
-  assert.doesNotMatch(pkg, /CAPGO_UPDATER_SHAKE_MENU/);
+  assert.doesNotMatch(pkg, /"ShakeMenu\.swift"/);
+  assert.match(pkg, /CAPGO_UPDATER_SHAKE_MENU/);
   assert.doesNotMatch(pkg, /CAPGO_UPDATER_PREVIEW/);
   assert.doesNotMatch(pkg, /CAPGO_UPDATER_ALLOW_MODIFY_URL/);
   assert.doesNotMatch(pkg, /CAPGO_UPDATER_ALLOW_MODIFY_APP_ID/);
 
   const podspec = fs.readFileSync(path.join(repoRoot, 'CapgoCapacitorUpdater.podspec'), 'utf8');
   assert.match(podspec, /PreviewSession\.swift/);
-  assert.match(podspec, /ShakeMenu\.swift/);
-  assert.doesNotMatch(podspec, /CAPGO_UPDATER_SHAKE_MENU/);
+  assert.doesNotMatch(podspec, /ShakeMenu\.swift/);
+  assert.match(podspec, /CAPGO_UPDATER_SHAKE_MENU/);
   assert.doesNotMatch(podspec, /CAPGO_UPDATER_PREVIEW/);
 
   const gradleProps = fs.readFileSync(path.join(repoRoot, 'android', 'gradle.properties'), 'utf8');
-  assert.match(gradleProps, /capgoUpdater\.shakeMenu\.include=false/);
+  assert.match(gradleProps, /capgoUpdater\.shakeMenu\.include=true/);
 }
 
 function testConfigureRoundTrip() {
   const tmpDir = makeTempFixture();
   try {
-    // v8 defaults compile native shake/gesture from the checked-in stripped template
-    assert.deepEqual(configureDependencies(tmpDir, DEFAULT_FEATURE_FLAGS), [
-      'Package.swift',
-      'CapgoCapacitorUpdater.podspec',
-      'android/gradle.properties',
-    ]);
+    // v8 checked-in manifests already match DEFAULT_FEATURE_FLAGS (shake on, preview off)
+    assert.deepEqual(configureDependencies(tmpDir, DEFAULT_FEATURE_FLAGS), []);
     assert.deepEqual(configureDependencies(tmpDir, DEFAULT_FEATURE_FLAGS), []);
 
     // Web platform should never modify native files
@@ -151,7 +156,7 @@ function testConfigureRoundTrip() {
         { shakeMenu: true, preview: false, allowModifyUrl: false, allowModifyAppId: false },
         'ios',
       );
-      assert.deepEqual(wroteIos, ['Package.swift', 'CapgoCapacitorUpdater.podspec']);
+      assert.deepEqual(wroteIos, []);
 
       const pkgShakeOnly = fs.readFileSync(path.join(tmpIosOnly, 'Package.swift'), 'utf8');
       assert.match(pkgShakeOnly, /"PreviewSession\.swift"/);
@@ -163,7 +168,7 @@ function testConfigureRoundTrip() {
         path.join(tmpIosOnly, 'android', 'gradle.properties'),
         'utf8',
       );
-      assert.match(gradleUnchanged, /capgoUpdater\.shakeMenu\.include=false/);
+      assert.match(gradleUnchanged, /capgoUpdater\.shakeMenu\.include=true/);
     } finally {
       fs.rmSync(tmpIosOnly, { recursive: true, force: true });
     }

@@ -437,6 +437,7 @@ extension CapacitorUpdaterPlugin {
         let previewSessionWasActive: Bool
         let resetState: CapgoUpdater.ResetState
         let stagedQueueGeneration: UInt64
+        let stagedActiveGeneration: UInt64
         let previewTargetBundleId: String?
         let previewTargetBundlePreviousStatus: String?
         let appId: String
@@ -448,6 +449,7 @@ extension CapacitorUpdaterPlugin {
         let shakeChannelSelectorEnabled: Bool
         let shakeMenuGesture: String
         let activePreviewDefaultChannel: String?
+        let previewSessionAlertPending: Bool
     }
 
     private func capturePreviewSelectionRollbackState(
@@ -455,10 +457,12 @@ extension CapacitorUpdaterPlugin {
         previewTargetBundlePreviousStatus: String? = nil
     ) -> PreviewSelectionRollbackState {
         let stagedQueueGeneration = self.captureQueuedBundleGenerationForPreviewRollback()
+        let stagedActiveGeneration = self.captureActiveBundleGenerationForPreviewRollback()
         return PreviewSelectionRollbackState(
             previewSessionWasActive: self.previewSessionEnabled,
             resetState: self.implementation.captureResetState(),
             stagedQueueGeneration: stagedQueueGeneration,
+            stagedActiveGeneration: stagedActiveGeneration,
             previewTargetBundleId: previewTargetBundleId,
             previewTargetBundlePreviousStatus: previewTargetBundlePreviousStatus,
             appId: self.implementation.appId,
@@ -469,7 +473,8 @@ extension CapacitorUpdaterPlugin {
             shakeMenuEnabled: self.shakeMenuEnabled,
             shakeChannelSelectorEnabled: self.shakeChannelSelectorEnabled,
             shakeMenuGesture: self.shakeMenuGesture,
-            activePreviewDefaultChannel: self.previewSessionEnabled ? self.implementation.defaultChannel : nil
+            activePreviewDefaultChannel: self.previewSessionEnabled ? self.implementation.defaultChannel : nil,
+            previewSessionAlertPending: self.previewSessionAlertPending
         )
     }
 
@@ -488,7 +493,8 @@ extension CapacitorUpdaterPlugin {
         }
         self.restoreResetStateKeepingAppQueue(
             rollback.resetState,
-            stagedQueueGeneration: rollback.stagedQueueGeneration
+            stagedQueueGeneration: rollback.stagedQueueGeneration,
+            stagedActiveGeneration: rollback.stagedActiveGeneration
         )
         self.replaceAppIdentity(rollback.appId)
         self.restorePreviewMetadataDefaults(
@@ -507,6 +513,11 @@ extension CapacitorUpdaterPlugin {
             }
             self.previewSessionEnabled = true
             self.implementation.previewSession = true
+            self.previewSessionAlertPending = rollback.previewSessionAlertPending
+            UserDefaults.standard.set(
+                rollback.previewSessionAlertPending,
+                forKey: self.previewSessionAlertPendingDefaultsKey
+            )
         } else {
             if !self.restorePreviewPreviousDefaultChannel() {
                 logger.warn("Default channel preview restore will retry after failed preview selection")
@@ -514,7 +525,7 @@ extension CapacitorUpdaterPlugin {
             self.previewSessionEnabled = false
             self.previewSessionAlertPending = false
             self.implementation.previewSession = false
-            self.cancelPreviewEntry(clearFallback: false)
+            self.cancelPreviewEntry(clearFallback: false, releasePreviewChannelTransition: false)
         }
         self.restoreLiveBundleStateAfterFailedReload()
         self.finishPreviewChannelTransition()
@@ -549,8 +560,10 @@ extension CapacitorUpdaterPlugin {
         UserDefaults.standard.synchronize()
     }
 
-    func cancelPreviewEntry(clearFallback: Bool = true) {
-        defer { self.finishPreviewChannelTransition() }
+    func cancelPreviewEntry(clearFallback: Bool = true, releasePreviewChannelTransition: Bool = true) {
+        if releasePreviewChannelTransition {
+            defer { self.finishPreviewChannelTransition() }
+        }
         // Switching between saved previews reuses the active session's live fallback.
         guard !previewSessionEnabled else { return }
         let retireChannelSnapshot = !self.pendingDurableDefaultChannelRestore

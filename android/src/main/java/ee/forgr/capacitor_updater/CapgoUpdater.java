@@ -1354,14 +1354,17 @@ public class CapgoUpdater {
         return character >= '0' && character <= '9';
     }
 
+    private static boolean isFloorUnicodeWhitespace(final int codePoint) {
+        return Character.isWhitespace(codePoint);
+    }
+
     private static String stripFloorWhitespace(final String value) {
         final StringBuilder compact = new StringBuilder(value.length());
-        for (int index = 0; index < value.length(); index++) {
-            final char character = value.charAt(index);
-            if (!Character.isWhitespace(character) && !Character.isSpaceChar(character)) {
-                compact.append(character);
+        value.codePoints().forEach((codePoint) -> {
+            if (!isFloorUnicodeWhitespace(codePoint)) {
+                compact.appendCodePoint(codePoint);
             }
-        }
+        });
         return compact.toString();
     }
 
