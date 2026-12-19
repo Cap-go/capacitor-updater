@@ -347,25 +347,30 @@ extension CapacitorUpdaterPlugin {
               let stateFile = self.defaultChannelStateFile() else {
             return false
         }
-        guard case let .snapshot(authoritativeChannel) = self.defaultChannelPreviewSnapshot(file: snapshotFile) else {
+        switch self.defaultChannelPreviewSnapshot(file: snapshotFile) {
+        case .invalidated, .missing:
             return true
-        }
-        let state = self.defaultChannelState(file: stateFile)
-        if state.exists, state.isReadable, state.channel == authoritativeChannel {
-            return true
-        }
-        do {
-            try self.persistDefaultChannelState(channel: authoritativeChannel, file: stateFile)
-        } catch {
-            logger.error("Cannot reconcile recovery snapshot channel before preview entry")
+        case .unreadable:
+            logger.error("Cannot reconcile unreadable default channel preview snapshot before preview entry")
             return false
+        case let .snapshot(authoritativeChannel):
+            let state = self.defaultChannelState(file: stateFile)
+            if state.exists, state.isReadable, state.channel == authoritativeChannel {
+                return true
+            }
+            do {
+                try self.persistDefaultChannelState(channel: authoritativeChannel, file: stateFile)
+            } catch {
+                logger.error("Cannot reconcile recovery snapshot channel before preview entry")
+                return false
+            }
+            self.reconcileDefaultChannelDefaults(with: authoritativeChannel)
+            let configDefaultChannel = self.getStringConfig("defaultChannel", defaultValue: "")
+            self.implementation.defaultChannel = authoritativeChannel ?? configDefaultChannel
+            self.pendingDurableDefaultChannelRestore = false
+            self.pendingDurableDefaultChannelRestorePrefersConfiguredChannel = false
+            return true
         }
-        self.reconcileDefaultChannelDefaults(with: authoritativeChannel)
-        let configDefaultChannel = self.getStringConfig("defaultChannel", defaultValue: "")
-        self.implementation.defaultChannel = authoritativeChannel ?? configDefaultChannel
-        self.pendingDurableDefaultChannelRestore = false
-        self.pendingDurableDefaultChannelRestorePrefersConfiguredChannel = false
-        return true
     }
 
     func preparePreviewFallbackIfNeeded() -> Bool {
@@ -512,6 +517,7 @@ extension CapacitorUpdaterPlugin {
             self.cancelPreviewEntry(clearFallback: false)
         }
         self.restoreLiveBundleStateAfterFailedReload()
+        self.finishPreviewChannelTransition()
     }
 
     private func restorePreviewMetadataDefaults(
@@ -547,7 +553,8 @@ extension CapacitorUpdaterPlugin {
         defer { self.finishPreviewChannelTransition() }
         // Switching between saved previews reuses the active session's live fallback.
         guard !previewSessionEnabled else { return }
-        if let file = self.defaultChannelPreviewSnapshotFile() {
+        let retireChannelSnapshot = !self.pendingDurableDefaultChannelRestore
+        if retireChannelSnapshot, let file = self.defaultChannelPreviewSnapshotFile() {
             do {
                 try self.invalidateDefaultChannelPreviewSnapshot(file: file)
             } catch {
@@ -566,7 +573,6 @@ extension CapacitorUpdaterPlugin {
         self.previewSessionEnabled = true
         self.previewSessionAlertPending = true
         self.implementation.previewSession = true
-        self.finishPreviewChannelTransition()
         self.shakeMenuEnabled = true
         self.syncShakeMenuGestureRecognizer()
         UserDefaults.standard.set(true, forKey: self.previewSessionDefaultsKey)
@@ -701,14 +707,14 @@ extension CapacitorUpdaterPlugin {
             let bundle = self.implementation.getBundleInfo(id: id)
             self.updateCurrentPreviewSessionMetadata(from: preview)
             self.activatePreviewSessionState()
-            _ = self.recordPreviewBundle(bundle)
             guard self.reloadWithoutWaitingForAppReady() else {
                 self.revertFailedPreviewSelection(rollback)
                 self.hidePreviewTransitionLoader(reason: "set-preview-reload-failed")
                 call.reject("Reload failed after setting preview \(id)")
                 return
             }
-
+            _ = self.recordPreviewBundle(bundle)
+            self.finishPreviewChannelTransition()
             self.notifyBundleSet(bundle)
             self.showPreviewSessionNoticeIfNeeded()
             call.resolve()
@@ -758,13 +764,13 @@ extension CapacitorUpdaterPlugin {
         let bundle = self.implementation.getBundleInfo(id: id)
         self.updateCurrentPreviewSessionMetadata(from: preview)
         self.activatePreviewSessionState()
-        _ = self.recordPreviewBundle(bundle)
         guard self.reloadWithoutWaitingForAppReady() else {
             self.revertFailedPreviewSelection(rollback)
             self.hidePreviewTransitionLoader(reason: "set-preview-menu-reload-failed")
             return false
         }
-
+        _ = self.recordPreviewBundle(bundle)
+        self.finishPreviewChannelTransition()
         self.notifyBundleSet(bundle)
         self.showPreviewSessionNoticeIfNeeded()
         return true

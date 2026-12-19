@@ -1966,20 +1966,20 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             }
         }
         let notify = {
-            let holdDownloadLockForNoNeedOwnership = eventName == "noNeedUpdate"
-                && retainNamedEvent
+            let holdDownloadLockForRetentionOwnership = guardRetainedRetention
                 && admittedBackgroundCheckGeneration != nil
-                && guardRetainedRetention
-            if holdDownloadLockForNoNeedOwnership {
+                && (retainNamedEvent || retainUpdaterEvent)
+                && (eventName == "noNeedUpdate" || eventName == "updateCheckResult" || eventName == "updateAvailable")
+            if holdDownloadLockForRetentionOwnership {
                 self.downloadLock.lock()
             }
             defer {
-                if holdDownloadLockForNoNeedOwnership {
+                if holdDownloadLockForRetentionOwnership {
                     self.downloadLock.unlock()
                 }
             }
             let backgroundCheckStillOwnsGeneration: (UInt64) -> Bool = { admitted in
-                if holdDownloadLockForNoNeedOwnership {
+                if holdDownloadLockForRetentionOwnership {
                     return self.backgroundCheckGenerationStillCurrentUnlocked(admitted)
                 }
                 return self.backgroundCheckGenerationStillCurrent(admitted)
@@ -5443,9 +5443,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 let directUpdateAllowed = plannedDirectUpdate && self.isDirectUpdateAllowedAfterDownload(timeoutGeneration: timeoutGeneration)
                 if directUpdateAllowed {
                     self.logger.info("Direct update to builtin version")
+                    self.nextBundleLock.lock()
                     let previousState = self.implementation.captureResetState()
                     let previousBundleName = self.implementation.getCurrentBundle().getVersionName()
-                    let stagedQueueGeneration = self.captureQueuedBundleGenerationForPreviewRollback()
+                    let stagedActiveGeneration = self.activeBundleGeneration
+                    let stagedQueueGeneration = self.queuedBundleGeneration
+                    self.nextBundleLock.unlock()
                     let stagedReset = self.performIfBackgroundCheckOwnsBundleCommit(
                         admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                     ) {
@@ -5456,12 +5459,16 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         self.implementation.finalizeResetTransition(previousBundleName: previousBundleName, isInternal: false)
                         resetSucceeded = true
                     } else if stagedReset {
-                        if self.backgroundCheckGenerationStillCurrent(admittedBackgroundCheckGeneration) {
-                            self.restoreResetStateKeepingAppQueue(
+                        self.nextBundleLock.lock()
+                        if self.activeBundleGeneration == stagedActiveGeneration {
+                            self.restoreResetStateKeepingAppQueueUnderLock(
                                 previousState,
                                 stagedQueueGeneration: stagedQueueGeneration
                             )
+                            self.nextBundleLock.unlock()
                             self.restoreLiveBundleStateAfterFailedReload()
+                        } else {
+                            self.nextBundleLock.unlock()
                         }
                         resetSucceeded = false
                     } else {

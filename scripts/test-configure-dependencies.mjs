@@ -64,6 +64,10 @@ function testReadFeatureFlags() {
     readFeatureFlags(JSON.stringify({ plugins: { CapacitorUpdater: { stripShakeMenu: true } } })),
     stripped,
   );
+  assert.deepEqual(
+    readFeatureFlags(JSON.stringify({ plugins: { CapacitorUpdater: { stripShakeMenu: false } } })),
+    { shakeMenu: true, preview: false, allowModifyUrl: false, allowModifyAppId: false },
+  );
   for (const key of ['shakeMenu', 'allowShakeChannelSelector', 'allowPreview']) {
     assert.equal(
       readFeatureFlags(

@@ -83,7 +83,10 @@ export function readFeatureFlags(configJson) {
 
   const preview = pluginConfig.allowPreview === true;
   const shakeMenu =
-    pluginConfig.shakeMenu === true || pluginConfig.allowShakeChannelSelector === true || preview;
+    pluginConfig.shakeMenu === true
+    || pluginConfig.allowShakeChannelSelector === true
+    || preview
+    || pluginConfig.stripShakeMenu === false;
   const allowModifyUrl = pluginConfig.allowModifyUrl === true;
   const allowModifyAppId = pluginConfig.allowModifyAppId === true;
 
