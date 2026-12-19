@@ -2513,6 +2513,56 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertEqual(updater.sentStatsAppIdOverrides.last ?? updater.appId, "live.app")
     }
 
+    func testStartupFloorRejectionEndsPreviewBeforeBuiltinReset() throws {
+        final class PreviewOrderUpdater: HealthStatsCapgoUpdater {
+            var previewActiveWhenResetCalled: Bool?
+            weak var plugin: TestableCapacitorUpdaterPlugin?
+
+            override func resetRejectedStartupBundle() {
+                previewActiveWhenResetCalled = plugin?.previewSessionEnabled
+                super.resetRejectedStartupBundle()
+            }
+        }
+
+        let latestNativeKey = "LatestNativeBuildVersion"
+        let sessionActiveKey = "CapacitorUpdater.previewSession"
+        UserDefaults.standard.set("2.0.0", forKey: latestNativeKey)
+        UserDefaults.standard.set(true, forKey: sessionActiveKey)
+        defer {
+            UserDefaults.standard.removeObject(forKey: latestNativeKey)
+            UserDefaults.standard.removeObject(forKey: sessionActiveKey)
+        }
+
+        let belowFloor = BundleInfo(
+            id: "below-floor",
+            version: "1.9.9",
+            status: .SUCCESS,
+            downloaded: Date(),
+            checksum: "x"
+        )
+        let plugin = TestableCapacitorUpdaterPlugin()
+        plugin.logger = Logger(withTag: "TestLogger", options: Logger.Options(level: .silent))
+        let updater = PreviewOrderUpdater()
+        updater.setLogger(Logger(withTag: "TestLogger", options: Logger.Options(level: .silent)))
+        updater.builtinMinimum = true
+        updater.versionBuild = "2.0.0"
+        updater.statsUrl = "https://example.com/stats"
+        updater.currentBundleValue = belowFloor
+        plugin.implementation = updater
+        plugin.previewSessionEnabled = true
+        updater.previewSession = true
+        updater.plugin = plugin
+
+        _ = plugin.resetStartupBundleAndReportAppLaunchStartForTesting(
+            resetWhenUpdate: false,
+            nativeBuildVersionChanged: false
+        )
+
+        XCTAssertEqual(updater.previewActiveWhenResetCalled, false)
+        XCTAssertFalse(plugin.previewSessionEnabled)
+        XCTAssertTrue(updater.getCurrentBundle().isBuiltin())
+    }
+
     func testStartupFloorRejectionRestoresShakeMenuAndPrePreviewQueue() throws {
         let shakeKey = "CapacitorUpdater.previewPreviousShakeMenu"
         let channelKey = "CapacitorUpdater.previewPreviousShakeChannelSelector"
@@ -2976,7 +3026,7 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertEqual(updateBundle?["id"], BundleInfo.ID_BUILTIN)
     }
 
-    func testOnlyDownloadBuiltinUpdateAvailableSkippedWhenCheckGenerationSuperseded() {
+    func testOnlyDownloadBuiltinUpdateAvailableDeliveredWhenCheckGenerationSupersededAtNotify() {
         let firstCheckEntered = OnceSignal()
         let releaseFirstCheck = OnceSignal()
         let updater = FreshDownloadCapgoUpdater()
@@ -3010,11 +3060,11 @@ class CapacitorUpdaterTests: XCTestCase {
         wait(for: [firstDone], timeout: 5.0)
         XCTAssertEqual(
             testPlugin.notifiedEventNames.filter { $0 == "updateAvailable" }.count,
-            0
+            1
         )
     }
 
-    func testOnlyDownloadOtaUpdateAvailableSkippedWhenCheckGenerationSuperseded() {
+    func testOnlyDownloadOtaUpdateAvailableDeliveredWhenCheckGenerationSupersededAtNotify() {
         let firstCheckEntered = OnceSignal()
         let releaseFirstCheck = OnceSignal()
         let downloaded = makeOnlyDownloadBundle()
@@ -3090,8 +3140,48 @@ class CapacitorUpdaterTests: XCTestCase {
         wait(for: [firstDone], timeout: 5.0)
         XCTAssertEqual(
             testPlugin.notifiedEventNames.filter { $0 == "noNeedUpdate" }.count,
+            0
+        )
+    }
+
+    func testAtBackgroundVerifiedUpdateAvailableWhenQueueSupersededBeforeWrite() {
+        let firstCheckEntered = OnceSignal()
+        let releaseFirstCheck = OnceSignal()
+        let downloaded = makeOnlyDownloadBundle()
+        let updater = FreshDownloadCapgoUpdater()
+        updater.currentBundleValue = makeOnlyDownloadBundle(
+            id: "live-id",
+            version: "1.0.0",
+            status: .SUCCESS
+        )
+        updater.latestResponse = makeOnlyDownloadLatest()
+        updater.existingBundleValue = downloaded
+        updater.onGetLatest = {
+            if firstCheckEntered.signal() {
+                _ = releaseFirstCheck.wait(timeout: .now() + 5.0)
+            }
+        }
+
+        let testPlugin = TestableCapacitorUpdaterPlugin()
+        testPlugin.implementation = updater
+        testPlugin.setAutoUpdateModeForTesting("atBackground")
+        testPlugin.setUpdateUrlForTesting("https://example.com/channel")
+
+        let firstDone = expectation(description: "first background check finished")
+        DispatchQueue.global(qos: .userInitiated).async {
+            testPlugin.backgroundDownload()
+            firstDone.fulfill()
+        }
+        XCTAssertEqual(firstCheckEntered.wait(timeout: .now() + 5.0), .success)
+        testPlugin.simulateTimedOutDownloadInProgressForTesting()
+        testPlugin.backgroundDownload()
+        XCTAssertTrue(releaseFirstCheck.signal())
+        wait(for: [firstDone], timeout: 5.0)
+        XCTAssertEqual(
+            testPlugin.notifiedEventNames.filter { $0 == "updateAvailable" }.count,
             1
         )
+        XCTAssertNil(updater.lastSetNextBundleId)
     }
 
     func testOnlyDownloadModeBuiltinDoesNotNotifyWhenBuiltinIsCurrent() {

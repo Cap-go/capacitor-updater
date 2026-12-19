@@ -20,6 +20,7 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
 
     private final class RejectingSendStatsCapgoUpdater: CapgoUpdater {
         var sentStatsActions: [String] = []
+        var sendStatsAttemptCount = 0
 
         @discardableResult
         override func sendStats(
@@ -28,7 +29,28 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
             oldVersionName: String? = "",
             appIdOverride: String? = nil
         ) -> Bool {
+            sendStatsAttemptCount += 1
             return false
+        }
+    }
+
+    private final class FlakySendStatsCapgoUpdater: CapgoUpdater {
+        var sentStatsActions: [String] = []
+        var sendStatsAttemptCount = 0
+
+        @discardableResult
+        override func sendStats(
+            action: String,
+            versionName: String? = nil,
+            oldVersionName: String? = "",
+            appIdOverride: String? = nil
+        ) -> Bool {
+            sendStatsAttemptCount += 1
+            if sendStatsAttemptCount == 1 {
+                return false
+            }
+            sentStatsActions.append(action)
+            return true
         }
     }
 
@@ -190,14 +212,29 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
     }
 
     func testVersionFloorRejectionMarkerOnlyAfterQueuedStat() throws {
-        let updater = RejectingSendStatsCapgoUpdater()
-        updater.setLogger(Logger(withTag: "HttpsOnlyBuiltinMinimumTests", options: Logger.Options(level: .silent)))
-        updater.statsUrl = "https://example.com/stats"
-        updater.builtinMinimum = true
-        updater.versionBuild = "2.0.0"
-        XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9.9"))
-        XCTAssertEqual(updater.sentStatsActions, [])
-        XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9.9"))
+        let flakyUpdater = FlakySendStatsCapgoUpdater()
+        flakyUpdater.setLogger(Logger(withTag: "HttpsOnlyBuiltinMinimumTests", options: Logger.Options(level: .silent)))
+        flakyUpdater.statsUrl = "https://example.com/stats"
+        flakyUpdater.builtinMinimum = true
+        flakyUpdater.versionBuild = "2.0.0"
+        XCTAssertThrowsError(try flakyUpdater.requireVersionNotBelowBuiltin("1.9.9"))
+        XCTAssertEqual(flakyUpdater.sentStatsActions, [])
+        XCTAssertEqual(flakyUpdater.sendStatsAttemptCount, 1)
+        XCTAssertThrowsError(try flakyUpdater.requireVersionNotBelowBuiltin("1.9.9"))
+        XCTAssertEqual(flakyUpdater.sentStatsActions, ["version_below_native"])
+        XCTAssertEqual(flakyUpdater.sendStatsAttemptCount, 2)
+
+        let rejectingUpdater = RejectingSendStatsCapgoUpdater()
+        rejectingUpdater.setLogger(Logger(withTag: "HttpsOnlyBuiltinMinimumTests", options: Logger.Options(level: .silent)))
+        rejectingUpdater.statsUrl = "https://example.com/stats"
+        rejectingUpdater.builtinMinimum = true
+        rejectingUpdater.versionBuild = "2.0.0"
+        XCTAssertThrowsError(try rejectingUpdater.requireVersionNotBelowBuiltin("1.9.9"))
+        XCTAssertEqual(rejectingUpdater.sentStatsActions, [])
+        XCTAssertEqual(rejectingUpdater.sendStatsAttemptCount, 1)
+        XCTAssertThrowsError(try rejectingUpdater.requireVersionNotBelowBuiltin("1.9.9"))
+        XCTAssertEqual(rejectingUpdater.sentStatsActions, [])
+        XCTAssertEqual(rejectingUpdater.sendStatsAttemptCount, 2)
     }
 
     /// Duplicate reporting is suppressed without caching validation or hiding changes to the native floor or opt-out.

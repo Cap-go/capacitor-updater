@@ -11,8 +11,7 @@
     "postinstall": "node scripts/detach-plugin-manifest.mjs",
     "start": "vite",
     "build": "vite build",
-    "preview": "vite preview",
-    "postinstall": "node scripts/detach-plugin-manifest.mjs"
+    "preview": "vite preview"
   },
   "dependencies": {
     "@capacitor/app": "^8.0.0",

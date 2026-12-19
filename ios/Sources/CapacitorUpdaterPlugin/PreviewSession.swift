@@ -469,11 +469,15 @@ extension CapacitorUpdaterPlugin {
     private func revertFailedPreviewSelection(_ rollback: PreviewSelectionRollbackState) {
         if let targetId = rollback.previewTargetBundleId,
            let previousStatus = rollback.previewTargetBundlePreviousStatus {
+            self.nextBundleLock.lock()
             let bundle = self.implementation.getBundleInfo(id: targetId)
-            _ = self.implementation.saveBundleInfo(
-                id: targetId,
-                bundle: bundle.setStatus(status: previousStatus)
-            )
+            if !bundle.isErrorStatus() {
+                _ = self.implementation.saveBundleInfo(
+                    id: targetId,
+                    bundle: bundle.setStatus(status: previousStatus)
+                )
+            }
+            self.nextBundleLock.unlock()
         }
         self.restoreResetStateKeepingAppQueue(
             rollback.resetState,
