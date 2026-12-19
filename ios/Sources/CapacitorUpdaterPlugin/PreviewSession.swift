@@ -367,9 +367,7 @@ extension CapacitorUpdaterPlugin {
     }
 
     private func capturePreviewSelectionRollbackState() -> PreviewSelectionRollbackState {
-        self.nextBundleLock.lock()
-        let stagedQueueGeneration = self.queuedBundleGeneration
-        self.nextBundleLock.unlock()
+        let stagedQueueGeneration = self.captureQueuedBundleGenerationForPreviewRollback()
         return PreviewSelectionRollbackState(
             previewSessionWasActive: self.previewSessionEnabled,
             resetState: self.implementation.captureResetState(),
@@ -386,9 +384,7 @@ extension CapacitorUpdaterPlugin {
     }
 
     private func revertFailedPreviewSelection(_ rollback: PreviewSelectionRollbackState) {
-        self.nextBundleLock.lock()
-        let appChangedQueue = self.queuedBundleGeneration != rollback.stagedQueueGeneration
-        self.nextBundleLock.unlock()
+        let appChangedQueue = self.appChangedQueueSincePreviewRollback(rollback.stagedQueueGeneration)
         self.restoreResetStateKeepingAppQueue(rollback.resetState, appChangedQueue: appChangedQueue)
         self.replaceAppIdentity(rollback.appId)
         self.restorePreviewMetadataDefaults(

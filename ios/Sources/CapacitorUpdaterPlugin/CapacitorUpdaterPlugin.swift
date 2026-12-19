@@ -2849,6 +2849,18 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
     /// Rolls back a failed activation. When the app queued a bundle with next() during the reload, keeps that
     /// queue instead of restoring the snapshot's. Call with nextBundleLock held.
+    func captureQueuedBundleGenerationForPreviewRollback() -> UInt64 {
+        self.nextBundleLock.lock()
+        defer { self.nextBundleLock.unlock() }
+        return self.queuedBundleGeneration
+    }
+
+    func appChangedQueueSincePreviewRollback(_ stagedGeneration: UInt64) -> Bool {
+        self.nextBundleLock.lock()
+        defer { self.nextBundleLock.unlock() }
+        return self.queuedBundleGeneration != stagedGeneration
+    }
+
     func restoreResetStateKeepingAppQueue(_ previousState: CapgoUpdater.ResetState, appChangedQueue: Bool) {
         guard appChangedQueue else {
             self.implementation.restoreResetState(previousState)

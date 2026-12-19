@@ -941,7 +941,14 @@ import UIKit
         guard shouldSend else {
             return true
         }
-        if self.sendStats(action: "version_below_native", versionName: version, appIdOverride: appId) {
+        if self.sendStatsWithMetadata(
+            action: "version_below_native",
+            versionName: version,
+            oldVersionName: "",
+            metadata: nil,
+            appIdOverride: appId,
+            onSent: nil
+        ) {
             return true
         }
         versionFloorRejectionLock.lock()
@@ -4720,15 +4727,8 @@ import UIKit
     }()
 
     @discardableResult
-    func sendStats(action: String, versionName: String? = nil, oldVersionName: String? = "", appIdOverride: String? = nil) -> Bool {
-        sendStatsWithMetadata(
-            action: action,
-            versionName: versionName,
-            oldVersionName: oldVersionName,
-            metadata: nil,
-            appIdOverride: appIdOverride,
-            onSent: nil
-        )
+    func sendStats(action: String, versionName: String? = nil, oldVersionName: String? = "") -> Bool {
+        sendStatsWithMetadata(action: action, versionName: versionName, oldVersionName: oldVersionName, metadata: nil, appIdOverride: nil, onSent: nil)
     }
 
     @discardableResult
