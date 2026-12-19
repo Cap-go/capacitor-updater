@@ -54,26 +54,33 @@ function testReadFeatureFlags() {
     { shakeMenu: true, preview: true, allowModifyUrl: false, allowModifyAppId: false },
   );
 
+  const v8DefaultShake = {
+    shakeMenu: true,
+    preview: false,
+    allowModifyUrl: false,
+    allowModifyAppId: false,
+  };
   const stripped = {
     shakeMenu: false,
     preview: false,
     allowModifyUrl: false,
     allowModifyAppId: false,
   };
+  assert.deepEqual(readFeatureFlags('{}'), v8DefaultShake);
   assert.deepEqual(
     readFeatureFlags(JSON.stringify({ plugins: { CapacitorUpdater: { stripShakeMenu: true } } })),
     stripped,
   );
   assert.deepEqual(
     readFeatureFlags(JSON.stringify({ plugins: { CapacitorUpdater: { stripShakeMenu: false } } })),
-    { shakeMenu: true, preview: false, allowModifyUrl: false, allowModifyAppId: false },
+    v8DefaultShake,
   );
   for (const key of ['shakeMenu', 'allowShakeChannelSelector', 'allowPreview']) {
     assert.equal(
       readFeatureFlags(
         JSON.stringify({ plugins: { CapacitorUpdater: { stripShakeMenu: true, [key]: true } } }),
       ).shakeMenu,
-      true,
+      false,
     );
   }
 
@@ -83,7 +90,7 @@ function testReadFeatureFlags() {
         plugins: { CapacitorUpdater: { allowModifyUrl: true, allowModifyAppId: true } },
       }),
     ),
-    { shakeMenu: false, preview: false, allowModifyUrl: true, allowModifyAppId: true },
+    { shakeMenu: true, preview: false, allowModifyUrl: true, allowModifyAppId: true },
   );
 
   assert.throws(() => readFeatureFlags('{not-json'), /CAPACITOR_CONFIG is not valid JSON/);
@@ -119,7 +126,12 @@ function testCheckedInDefaults() {
 function testConfigureRoundTrip() {
   const tmpDir = makeTempFixture();
   try {
-    // Default run should be a no-op on checked-in defaults
+    // v8 defaults compile native shake/gesture from the checked-in stripped template
+    assert.deepEqual(configureDependencies(tmpDir, DEFAULT_FEATURE_FLAGS), [
+      'Package.swift',
+      'CapgoCapacitorUpdater.podspec',
+      'android/gradle.properties',
+    ]);
     assert.deepEqual(configureDependencies(tmpDir, DEFAULT_FEATURE_FLAGS), []);
 
     // Web platform should never modify native files
@@ -132,22 +144,29 @@ function testConfigureRoundTrip() {
       [],
     );
 
-    // Enable shakeMenu only on iOS
-    const wroteIos = configureDependencies(
-      tmpDir,
-      { shakeMenu: true, preview: false, allowModifyUrl: false, allowModifyAppId: false },
-      'ios',
-    );
-    assert.deepEqual(wroteIos, ['Package.swift', 'CapgoCapacitorUpdater.podspec']);
+    const tmpIosOnly = makeTempFixture();
+    try {
+      const wroteIos = configureDependencies(
+        tmpIosOnly,
+        { shakeMenu: true, preview: false, allowModifyUrl: false, allowModifyAppId: false },
+        'ios',
+      );
+      assert.deepEqual(wroteIos, ['Package.swift', 'CapgoCapacitorUpdater.podspec']);
 
-    const pkgShakeOnly = fs.readFileSync(path.join(tmpDir, 'Package.swift'), 'utf8');
-    assert.match(pkgShakeOnly, /"PreviewSession\.swift"/);
-    assert.doesNotMatch(pkgShakeOnly, /"ShakeMenu\.swift"/);
-    assert.match(pkgShakeOnly, /\.define\("CAPGO_UPDATER_SHAKE_MENU"\)/);
-    assert.doesNotMatch(pkgShakeOnly, /CAPGO_UPDATER_PREVIEW/);
+      const pkgShakeOnly = fs.readFileSync(path.join(tmpIosOnly, 'Package.swift'), 'utf8');
+      assert.match(pkgShakeOnly, /"PreviewSession\.swift"/);
+      assert.doesNotMatch(pkgShakeOnly, /"ShakeMenu\.swift"/);
+      assert.match(pkgShakeOnly, /\.define\("CAPGO_UPDATER_SHAKE_MENU"\)/);
+      assert.doesNotMatch(pkgShakeOnly, /CAPGO_UPDATER_PREVIEW/);
 
-    const gradleUnchanged = fs.readFileSync(path.join(tmpDir, 'android', 'gradle.properties'), 'utf8');
-    assert.match(gradleUnchanged, /capgoUpdater\.shakeMenu\.include=false/);
+      const gradleUnchanged = fs.readFileSync(
+        path.join(tmpIosOnly, 'android', 'gradle.properties'),
+        'utf8',
+      );
+      assert.match(gradleUnchanged, /capgoUpdater\.shakeMenu\.include=false/);
+    } finally {
+      fs.rmSync(tmpIosOnly, { recursive: true, force: true });
+    }
 
     // Enable all features across all platforms
     const allFlags = {

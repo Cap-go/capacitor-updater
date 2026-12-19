@@ -568,6 +568,41 @@ final class UpdateLifecycleTests: XCTestCase {
         XCTAssertNotNil(UserDefaults.standard.object(forKey: wasSetKey))
     }
 
+    func testRepeatedStartPreviewSessionAllowsChannelAssignment() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        plugin.snapshotURL = root.appendingPathComponent("snapshot")
+        plugin.stateURL = root.appendingPathComponent("state")
+        plugin.allowPreview = true
+        updater.appId = "live.app"
+
+        var firstResolved = false
+        let firstCall = CAPPluginCall(
+            callbackId: "start-preview-first",
+            options: [:],
+            success: { _, _ in firstResolved = true },
+            error: { _ in XCTFail("first startPreviewSession should resolve") }
+        )
+        plugin.startPreviewSession(firstCall)
+        XCTAssertTrue(firstResolved)
+        XCTAssertTrue(plugin.previewSessionEnabled)
+
+        let assignment = plugin.channelAssignment()
+        XCTAssertEqual(assignment.requestAppId(), "live.app")
+        XCTAssertTrue(assignment.persist("preview-channel", "configured"))
+
+        var secondResolved = false
+        let secondCall = CAPPluginCall(
+            callbackId: "start-preview-second",
+            options: [:],
+            success: { _, _ in secondResolved = true },
+            error: { _ in XCTFail("second startPreviewSession should resolve") }
+        )
+        plugin.startPreviewSession(secondCall)
+        XCTAssertTrue(secondResolved)
+    }
+
     func testSwitchingPreviewReloadFailureKeepsSessionAndBundle() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

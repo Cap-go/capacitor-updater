@@ -5,7 +5,9 @@
  * Reads `plugins.CapacitorUpdater` from `CAPACITOR_CONFIG` and excludes optional
  * internal/dev-only native features from compilation unless explicitly enabled
  * in `capacitor.config`:
- * - `shakeMenu` / `allowShakeChannelSelector` (also enabled when `allowPreview` is true)
+ * - `shakeMenu` / `allowShakeChannelSelector` / runtime `setShakeChannelSelector` / `setShakeMenu` (also enabled when
+ *   `allowPreview` is true). On plugin major v8, native shake/gesture code is included by default unless
+ *   `stripShakeMenu: true`. On newer majors, it is omitted unless one of those flags is true.
  *   -> iOS `ShakeMenu.swift` + `CAPGO_UPDATER_SHAKE_MENU`, Android `ShakeMenu`/`ShakeDetector`/`ThreeFingerPinchDetector`
  * - `allowPreview` -> iOS `PreviewSession.swift` + `CAPGO_UPDATER_PREVIEW`
  * - `allowModifyUrl` -> iOS `CAPGO_UPDATER_ALLOW_MODIFY_URL`
@@ -53,8 +55,21 @@ const BOOLEAN_KEYS = [
   'allowModifyAppId',
 ];
 
+function pluginMajorVersion() {
+  try {
+    const pkgPath = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'package.json');
+    const version = JSON.parse(fs.readFileSync(pkgPath, 'utf8')).version;
+    const major = Number.parseInt(String(version).split('.')[0], 10);
+    return Number.isFinite(major) ? major : 0;
+  } catch {
+    return 8;
+  }
+}
+
+const PLUGIN_MAJOR_VERSION = pluginMajorVersion();
+
 export const DEFAULT_FEATURE_FLAGS = Object.freeze({
-  shakeMenu: false,
+  shakeMenu: PLUGIN_MAJOR_VERSION === 8,
   preview: false,
   allowModifyUrl: false,
   allowModifyAppId: false,
@@ -82,11 +97,11 @@ export function readFeatureFlags(configJson) {
   }
 
   const preview = pluginConfig.allowPreview === true;
-  const shakeMenu =
-    pluginConfig.shakeMenu === true
-    || pluginConfig.allowShakeChannelSelector === true
-    || preview
-    || pluginConfig.stripShakeMenu === false;
+  const stripShakeMenu = pluginConfig.stripShakeMenu === true;
+  const runtimeShakeMenuEnabled =
+    pluginConfig.shakeMenu === true || pluginConfig.allowShakeChannelSelector === true || preview;
+  const v8DefaultShakeMenu = PLUGIN_MAJOR_VERSION === 8 && !stripShakeMenu;
+  const shakeMenu = stripShakeMenu ? false : (runtimeShakeMenuEnabled || v8DefaultShakeMenu);
   const allowModifyUrl = pluginConfig.allowModifyUrl === true;
   const allowModifyAppId = pluginConfig.allowModifyAppId === true;
 

@@ -534,9 +534,11 @@ declare module '@capacitor/cli' {
        * Outside preview sessions this preview menu is ignored, unless
        * {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector} is enabled.
        *
-       * Native shake/gesture menu code is excluded from iOS and Android compilation by default and compiled in only
-       * when `shakeMenu`, `allowShakeChannelSelector`, or `allowPreview` is set to `true` in `capacitor.config` before
-       * running `cap sync`. Preview session native code (`PreviewSession.swift` on iOS) follows
+       * Native shake/gesture menu code is compiled in when `shakeMenu`, `allowShakeChannelSelector`, or
+       * `allowPreview` is `true`, or on Capacitor Updater v8 when the gesture keys are left unset and
+       * {@link PluginsConfig.CapacitorUpdater.stripShakeMenu} is not `true` (v8 keeps legacy apps working with runtime
+       * `setShakeMenu` / `setShakeChannelSelector`). Set `stripShakeMenu: true` before `cap sync` to omit the native
+       * menu from the build. Preview session native code (`PreviewSession.swift` on iOS) follows
        * {@link PluginsConfig.CapacitorUpdater.allowPreview} only, not this flag alone.
        *
        * @default false
@@ -545,10 +547,11 @@ declare module '@capacitor/cli' {
       shakeMenu?: boolean;
 
       /**
-       * @deprecated No longer controls native menu inclusion at build time. Kept for backward-compatible TypeScript config.
-       * To keep the shared menu excluded, leave `shakeMenu`, {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector},
-       * and {@link PluginsConfig.CapacitorUpdater.allowPreview} unset or `false`. Setting `shakeMenu: true` compiles the menu
-       * in even if this flag was previously used to exclude it.
+       * When `true` before `cap sync`, native shake/gesture menu sources are omitted from the iOS and Android build even
+       * on v8. When omitted on v8, native menu code stays included so runtime `setShakeMenu` /
+       * {@link CapacitorUpdaterPlugin.setShakeChannelSelector} can enable the gesture without a rebuild. On newer plugin
+       * majors, the menu is omitted unless `shakeMenu`, {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector},
+       * or {@link PluginsConfig.CapacitorUpdater.allowPreview} is `true`.
        * @since 8.48.0
        */
       stripShakeMenu?: boolean;
@@ -571,9 +574,10 @@ declare module '@capacitor/cli' {
        * the shake menu includes both preview actions and channel switching.
        * The native gesture can be changed with {@link PluginsConfig.CapacitorUpdater.shakeMenuGesture}.
        *
-       * Native shake/gesture menu code is excluded from iOS and Android compilation by default and compiled in only
-       * when `shakeMenu`, `allowShakeChannelSelector`, or `allowPreview` is set to `true` in `capacitor.config` before
-       * running `cap sync`. Preview session native code (`PreviewSession.swift` on iOS) follows
+       * Native shake/gesture menu code follows the same `cap sync` rules as {@link PluginsConfig.CapacitorUpdater.shakeMenu}
+       * (v8 includes it unless {@link PluginsConfig.CapacitorUpdater.stripShakeMenu} is `true`). Runtime
+       * {@link CapacitorUpdaterPlugin.setShakeChannelSelector} requires the native code to be present in the build.
+       * Preview session native code (`PreviewSession.swift` on iOS) follows
        * {@link PluginsConfig.CapacitorUpdater.allowPreview} only.
        *
        * Only available for Android and iOS.

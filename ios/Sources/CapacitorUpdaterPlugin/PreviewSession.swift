@@ -629,6 +629,7 @@ extension CapacitorUpdaterPlugin {
         }
 
         self.activatePreviewSessionState()
+        self.finishPreviewChannelTransition()
         call.resolve()
     }
 

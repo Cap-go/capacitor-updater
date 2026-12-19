@@ -3028,11 +3028,16 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     private func bundleAllowsLiveUpdateAvailableNotification(_ bundle: BundleInfo) -> Bool {
+        if bundle.isBuiltin() {
+            return true
+        }
         self.nextBundleLock.lock()
+        defer { self.nextBundleLock.unlock() }
         let stored = self.implementation.getBundleInfo(id: bundle.getId())
-        let allowed = !stored.isErrorStatus()
-        self.nextBundleLock.unlock()
-        return allowed
+        if stored.isErrorStatus() || stored.isDeleted() || stored.isDeleting() {
+            return false
+        }
+        return self.implementation.hasStoredDownloadedBundle(id: bundle.getId())
     }
 
     private func notifySupersededVerifiedUpdateAvailable(
@@ -3055,12 +3060,13 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         )
     }
 
+    @discardableResult
     private func notifyOnlyDownloadUpdateAvailable(
         _ bundle: BundleInfo,
         admittedBackgroundCheckGeneration: UInt64?
-    ) {
+    ) -> Bool {
         guard self.bundleAllowsLiveUpdateAvailableNotification(bundle) else {
-            return
+            return false
         }
         self.notifyListenersOnMain(
             "updateAvailable",
@@ -3072,6 +3078,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             applyBackgroundCheckGenerationGuardToRetainedClears: true,
             applyBackgroundCheckGenerationGuardToRetainedRetention: true
         )
+        return true
     }
 
     /// Rolls back a failed activation. When the app queued a bundle with next() during the reload, keeps that
@@ -5448,21 +5455,30 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     self.nextBundleLock.lock()
                     let previousState = self.implementation.captureResetState()
                     let previousBundleName = self.implementation.getCurrentBundle().getVersionName()
-                    let stagedActiveGeneration = self.activeBundleGeneration
                     let stagedQueueGeneration = self.queuedBundleGeneration
                     self.nextBundleLock.unlock()
+                    var stagedActivationGeneration: UInt64 = 0
                     let stagedReset = self.performIfBackgroundCheckOwnsBundleCommit(
                         admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                     ) {
                         self.implementation.prepareResetStateForTransition()
+                        self.activeBundleGeneration &+= 1
+                        stagedActivationGeneration = self.activeBundleGeneration
                     }
                     let resetSucceeded: Bool
                     if stagedReset && self._reload() {
-                        self.implementation.finalizeResetTransition(previousBundleName: previousBundleName, isInternal: false)
-                        resetSucceeded = true
+                        self.nextBundleLock.lock()
+                        let stillOwnsActivation = self.activeBundleGeneration == stagedActivationGeneration
+                        self.nextBundleLock.unlock()
+                        if stillOwnsActivation {
+                            self.implementation.finalizeResetTransition(previousBundleName: previousBundleName, isInternal: false)
+                            resetSucceeded = true
+                        } else {
+                            resetSucceeded = false
+                        }
                     } else if stagedReset {
                         self.nextBundleLock.lock()
-                        if self.activeBundleGeneration == stagedActiveGeneration {
+                        if self.activeBundleGeneration == stagedActivationGeneration {
                             self.restoreResetStateKeepingAppQueueUnderLock(
                                 previousState,
                                 stagedQueueGeneration: stagedQueueGeneration
@@ -5538,20 +5554,20 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     self.logger.info("autoUpdate is set to onlyDownload, builtin version will not be set as next bundle")
                     let activeIsBuiltin = self.isCurrentBundleBuiltinUnderNextBundleLock()
                     let builtinUpdateAvailable = !activeIsBuiltin
-                    if builtinUpdateAvailable {
-                        let builtinBundle = self.implementation.getBundleInfo(id: BundleInfo.ID_BUILTIN)
-                        self.notifyOnlyDownloadUpdateAvailable(
-                            builtinBundle,
+                    let offeredBuiltinUpdate = builtinUpdateAvailable
+                        && self.notifyOnlyDownloadUpdateAvailable(
+                            self.implementation.getBundleInfo(id: BundleInfo.ID_BUILTIN),
                             admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                         )
-                    }
                     self.endBackGroundTaskWithNotif(
-                        msg: "Latest version is builtin, autoUpdate onlyDownload",
+                        msg: offeredBuiltinUpdate
+                            ? "Latest version is builtin, autoUpdate onlyDownload"
+                            : "Latest version is builtin, autoUpdate onlyDownload, offer not available",
                         latestVersionName: res.version,
                         current: self.implementation.getCurrentBundle(),
                         error: false,
                         plannedDirectUpdate: plannedDirectUpdate,
-                        notifyNoNeedUpdate: !builtinUpdateAvailable,
+                        notifyNoNeedUpdate: !offeredBuiltinUpdate,
                         admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                     )
                 }
@@ -6138,14 +6154,16 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                             admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                         ) {
                         case .queued:
-                            self.notifyListenersOnMain(
-                                "updateAvailable",
-                                data: ["bundle": resolvedNext.toJSON()],
-                                clearRetainedEvents: ["noNeedUpdate", "updateCheckResult"],
-                                admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
-                                applyBackgroundCheckGenerationGuard: false,
-                                applyBackgroundCheckGenerationGuardToRetainedClears: true
-                            )
+                            if self.bundleAllowsLiveUpdateAvailableNotification(resolvedNext) {
+                                self.notifyListenersOnMain(
+                                    "updateAvailable",
+                                    data: ["bundle": resolvedNext.toJSON()],
+                                    clearRetainedEvents: ["noNeedUpdate", "updateCheckResult"],
+                                    admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
+                                    applyBackgroundCheckGenerationGuard: false,
+                                    applyBackgroundCheckGenerationGuardToRetainedClears: true
+                                )
+                            }
                             let installed = self.installNextIfInBackground()
                             self.endBackGroundTaskWithNotif(
                                 msg: installed ? "update downloaded and installed in background" : "update downloaded, will install next background",
@@ -6199,17 +6217,19 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         }
                     } else {
                         self.logger.info("autoUpdate is set to onlyDownload, downloaded update will not be set as next bundle")
-                        self.notifyOnlyDownloadUpdateAvailable(
+                        let offeredDownload = self.notifyOnlyDownloadUpdateAvailable(
                             resolvedNext,
                             admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                         )
                         self.endBackGroundTaskWithNotif(
-                            msg: "update downloaded, autoUpdate onlyDownload",
+                            msg: offeredDownload
+                                ? "update downloaded, autoUpdate onlyDownload"
+                                : "update downloaded, autoUpdate onlyDownload, offer not available",
                             latestVersionName: latestVersionName,
                             current: current,
                             error: false,
                             plannedDirectUpdate: plannedDirectUpdate,
-                            notifyNoNeedUpdate: false,
+                            notifyNoNeedUpdate: !offeredDownload,
                             admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                         )
                     }
