@@ -2977,6 +2977,8 @@ class CapacitorUpdaterTests: XCTestCase {
     func testOnlyDownloadBuiltinUpdateAvailableSkippedWhenCheckGenerationSuperseded() {
         let firstCheckEntered = OnceSignal()
         let releaseFirstCheck = OnceSignal()
+        let secondCheckEntered = OnceSignal()
+        let releaseSecondCheck = OnceSignal()
         let updater = FreshDownloadCapgoUpdater()
         updater.currentBundleValue = makeOnlyDownloadBundle(
             id: "live-id",
@@ -2989,6 +2991,10 @@ class CapacitorUpdaterTests: XCTestCase {
         updater.onGetLatest = {
             if firstCheckEntered.signal() {
                 _ = releaseFirstCheck.wait(timeout: .now() + 5.0)
+                return
+            }
+            if secondCheckEntered.signal() {
+                _ = releaseSecondCheck.wait(timeout: .now() + 5.0)
             }
         }
 
@@ -3004,13 +3010,20 @@ class CapacitorUpdaterTests: XCTestCase {
         }
         XCTAssertEqual(firstCheckEntered.wait(timeout: .now() + 5.0), .success)
         testPlugin.simulateTimedOutDownloadInProgressForTesting()
-        testPlugin.backgroundDownload()
+        let secondDone = expectation(description: "second background check finished")
+        DispatchQueue.global(qos: .userInitiated).async {
+            testPlugin.backgroundDownload()
+            secondDone.fulfill()
+        }
+        XCTAssertEqual(secondCheckEntered.wait(timeout: .now() + 5.0), .success)
         XCTAssertTrue(releaseFirstCheck.signal())
         wait(for: [firstDone], timeout: 5.0)
         XCTAssertEqual(
             testPlugin.notifiedEventNames.filter { $0 == "updateAvailable" }.count,
             0
         )
+        XCTAssertTrue(releaseSecondCheck.signal())
+        wait(for: [secondDone], timeout: 5.0)
     }
 
     func testOnlyDownloadOtaUpdateAvailableSkippedWhenCheckGenerationSuperseded() {
