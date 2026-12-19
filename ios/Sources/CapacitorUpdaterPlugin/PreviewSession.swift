@@ -268,7 +268,9 @@ extension CapacitorUpdaterPlugin {
         self.previewSessionAlertPending = false
         self.isLeavingPreviewForIncomingLink = false
         self.implementation.previewSession = false
-        self.implementation.flushPendingVersionBelowNativeStat()
+        if self.implementation.canQueueStats() {
+            self.implementation.flushPendingVersionBelowNativeStat()
+        }
         self.shakeMenuEnabled = previousShakeMenuEnabled
         self.shakeChannelSelectorEnabled = previousShakeChannelSelectorEnabled
         self.syncShakeMenuGestureRecognizer()
