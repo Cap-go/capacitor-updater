@@ -4772,6 +4772,14 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         downloadLock.unlock()
     }
 
+    /// Bumps `backgroundCheckGeneration` the same way a timed-out takeover does, without starting another check.
+    func supersedeInFlightBackgroundCheckGenerationForTesting() {
+        downloadLock.lock()
+        backgroundCheckGeneration &+= 1
+        downloadLock.unlock()
+        clearAllRetainedNoNeedUpdateReplayOnMain()
+    }
+
     func setPeriodCheckDelayForTesting(_ delay: Int) {
         self.periodCheckDelay = delay
     }

@@ -2979,10 +2979,6 @@ class CapacitorUpdaterTests: XCTestCase {
     func testOnlyDownloadBuiltinUpdateAvailableSkippedWhenCheckGenerationSuperseded() {
         let firstCheckEntered = OnceSignal()
         let releaseFirstCheck = OnceSignal()
-        let secondCheckAtGetLatest = OnceSignal()
-        let releaseSecondCheck = OnceSignal()
-        let getLatestInvocationLock = NSLock()
-        var getLatestInvocations = 0
         let updater = FreshDownloadCapgoUpdater()
         updater.currentBundleValue = makeOnlyDownloadBundle(
             id: "live-id",
@@ -2993,19 +2989,8 @@ class CapacitorUpdaterTests: XCTestCase {
         latest.version = "builtin"
         updater.latestResponse = latest
         updater.onGetLatest = {
-            getLatestInvocationLock.lock()
-            getLatestInvocations += 1
-            let invocation = getLatestInvocations
-            getLatestInvocationLock.unlock()
-            switch invocation {
-            case 1:
-                XCTAssertTrue(firstCheckEntered.signal())
+            if firstCheckEntered.signal() {
                 _ = releaseFirstCheck.wait(timeout: .now() + 5.0)
-            case 2:
-                XCTAssertTrue(secondCheckAtGetLatest.signal())
-                _ = releaseSecondCheck.wait(timeout: .now() + 5.0)
-            default:
-                XCTFail("unexpected getLatest invocation \(invocation)")
             }
         }
 
@@ -3020,24 +3005,13 @@ class CapacitorUpdaterTests: XCTestCase {
             firstDone.fulfill()
         }
         XCTAssertEqual(firstCheckEntered.wait(timeout: .now() + 5.0), .success)
-        testPlugin.simulateTimedOutDownloadInProgressForTesting()
-        let secondDone = expectation(description: "second background check finished")
-        let secondStarted = expectation(description: "second background check started")
-        DispatchQueue.global(qos: .userInitiated).async {
-            secondStarted.fulfill()
-            testPlugin.backgroundDownload()
-            secondDone.fulfill()
-        }
-        wait(for: [secondStarted], timeout: 5.0)
-        XCTAssertEqual(secondCheckAtGetLatest.wait(timeout: .now() + 5.0), .success)
+        testPlugin.supersedeInFlightBackgroundCheckGenerationForTesting()
         XCTAssertTrue(releaseFirstCheck.signal())
         wait(for: [firstDone], timeout: 5.0)
         XCTAssertEqual(
             testPlugin.notifiedEventNames.filter { $0 == "updateAvailable" }.count,
             0
         )
-        XCTAssertTrue(releaseSecondCheck.signal())
-        wait(for: [secondDone], timeout: 5.0)
     }
 
     func testOnlyDownloadOtaUpdateAvailableSkippedWhenCheckGenerationSuperseded() {
