@@ -794,6 +794,7 @@ class CapacitorUpdaterTests: XCTestCase {
 
     override func setUp() {
         super.setUp()
+        CryptoCipher.setLogger(Logger(withTag: "CapacitorUpdaterTests", options: Logger.Options(level: .silent)))
         plugin = TestableCapacitorUpdaterPlugin()
         implementation = CapgoUpdater()
         // Retry budgets persist in UserDefaults until a successful install; start every test from a clean one.
