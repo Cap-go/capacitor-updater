@@ -4427,8 +4427,12 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertEqual(testPlugin.appReadyRetainUntilConsumed, true)
     }
 
-    func testSendReadyToJsWaitsOnlyWhenArmed() {
+    @MainActor
+    func testSendReadyToJsWaitsOnlyWhenArmed() async {
         let testPlugin = RealSendReadyCapacitorUpdaterPlugin()
+        // The expected timeout logs synchronously before dispatching appReady to main.
+        // Keep simulator log delivery out of the measured path.
+        testPlugin.logger.level = .silent
         testPlugin.setAppReadyTimeoutForTesting(200)
         testPlugin.armPendingNotifyAppReadyForTesting()
         let bundle = BundleInfo(
@@ -4443,7 +4447,9 @@ class CapacitorUpdaterTests: XCTestCase {
         testPlugin.onAppReady = { expectation.fulfill() }
         let start = Date()
         testPlugin.sendReadyToJs(current: bundle, msg: "update installed")
-        wait(for: [expectation], timeout: 3.0)
+        await fulfillment(of: [expectation], timeout: 3.0)
+        XCTAssertTrue(testPlugin.didEnterSemaphoreWaitForTestingState)
+        XCTAssertEqual(testPlugin.appReadyNotifiedOnMainThread, true)
         guard let notifiedAt = testPlugin.appReadyNotifiedAt else {
             return XCTFail("Missing appReady notification")
         }
