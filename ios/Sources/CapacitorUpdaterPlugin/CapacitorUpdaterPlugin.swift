@@ -1898,10 +1898,15 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
     /// CAPPlugin's listener storage is not thread-safe (ionic-team/capacitor#8157), so every
     /// event this plugin emits goes through the main thread. Calls already on main stay synchronous.
+    /// Caller must hold `downloadLock`.
+    private func backgroundCheckGenerationStillCurrentUnlocked(_ admitted: UInt64) -> Bool {
+        admitted == backgroundCheckGeneration
+    }
+
     private func backgroundCheckGenerationStillCurrent(_ admitted: UInt64) -> Bool {
         downloadLock.lock()
         defer { downloadLock.unlock() }
-        return admitted == backgroundCheckGeneration
+        return backgroundCheckGenerationStillCurrentUnlocked(admitted)
     }
 
     private func notifyListenersOnMain(
@@ -1941,17 +1946,23 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     self.downloadLock.unlock()
                 }
             }
+            let backgroundCheckStillOwnsGeneration: (UInt64) -> Bool = { admitted in
+                if holdDownloadLockForNoNeedOwnership {
+                    return self.backgroundCheckGenerationStillCurrentUnlocked(admitted)
+                }
+                return self.backgroundCheckGenerationStillCurrent(admitted)
+            }
             if applyBackgroundCheckGenerationGuard,
                let admitted = admittedBackgroundCheckGeneration,
-               !self.backgroundCheckGenerationStillCurrent(admitted) {
+               !backgroundCheckStillOwnsGeneration(admitted) {
                 return
             }
             let retainedClearsAllowed = !(guardRetainedClears
                 && admittedBackgroundCheckGeneration != nil
-                && !self.backgroundCheckGenerationStillCurrent(admittedBackgroundCheckGeneration!))
+                && !backgroundCheckStillOwnsGeneration(admittedBackgroundCheckGeneration!))
             let retainedRetentionAllowed = !(guardRetainedRetention
                 && admittedBackgroundCheckGeneration != nil
-                && !self.backgroundCheckGenerationStillCurrent(admittedBackgroundCheckGeneration!))
+                && !backgroundCheckStillOwnsGeneration(admittedBackgroundCheckGeneration!))
             let effectiveRetainNamedEvent = retainNamedEvent && retainedRetentionAllowed
             let effectiveRetainUpdaterEvent = retainUpdaterEvent && retainedRetentionAllowed
             if retainedClearsAllowed {
