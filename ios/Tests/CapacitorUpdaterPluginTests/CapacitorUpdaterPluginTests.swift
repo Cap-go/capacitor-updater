@@ -3201,6 +3201,12 @@ class CapacitorUpdaterTests: XCTestCase {
         testPlugin.implementation = updater
         testPlugin.setAutoUpdateModeForTesting("onlyDownload")
         testPlugin.setUpdateUrlForTesting("https://example.com/channel")
+        let updateAvailable = expectation(description: "updateAvailable notified")
+        testPlugin.onNotifyListeners = { eventName, _ in
+            if eventName == "updateAvailable" {
+                updateAvailable.fulfill()
+            }
+        }
 
         let firstDone = expectation(description: "first background check finished")
         DispatchQueue.global(qos: .userInitiated).async {
@@ -3210,7 +3216,7 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertEqual(firstCheckEntered.wait(timeout: .now() + 5.0), .success)
         testPlugin.supersedeInFlightBackgroundCheckGenerationForTesting()
         XCTAssertTrue(releaseFirstCheck.signal())
-        wait(for: [firstDone], timeout: 5.0)
+        wait(for: [updateAvailable, firstDone], timeout: 5.0)
         XCTAssertEqual(
             testPlugin.notifiedEventNames.filter { $0 == "updateAvailable" }.count,
             1
