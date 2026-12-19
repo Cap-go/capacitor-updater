@@ -1354,12 +1354,32 @@ public class CapgoUpdater {
         return character >= '0' && character <= '9';
     }
 
+    /**
+     * Unicode White_Space scalars stripped before floor numeric-core parsing (matches iOS
+     * {@code Character.isWhitespace} on Foundation, not {@link Character#isWhitespace(int)} on the JVM).
+     */
     private static boolean isFloorUnicodeWhitespace(final int codePoint) {
-        final int type = Character.getType(codePoint);
-        if (type == Character.SPACE_SEPARATOR) {
-            return true;
+        switch (codePoint) {
+            case '\t':
+            case '\n':
+            case '\u000B':
+            case '\u000C':
+            case '\r':
+            case '\u0085':
+            case '\u00A0':
+            case '\u1680':
+            case '\u2028':
+            case '\u2029':
+            case '\u202F':
+            case '\u205F':
+            case '\u3000':
+                return true;
+            default:
+                if (codePoint >= '\u2000' && codePoint <= '\u200A') {
+                    return true;
+                }
+                return Character.getType(codePoint) == Character.SPACE_SEPARATOR;
         }
-        return Character.isWhitespace(codePoint);
     }
 
     private static String stripFloorWhitespace(final String value) {
