@@ -2490,6 +2490,8 @@ class CapacitorUpdaterTests: XCTestCase {
         updaterDisabledStats.flushPendingVersionBelowNativeStat()
         XCTAssertEqual(updaterDisabledStats.statCount("version_below_native"), 0)
 
+        UserDefaults.standard.set("live.app", forKey: appIdKey)
+
         let plugin = TestableCapacitorUpdaterPlugin()
         plugin.logger = Logger(withTag: "TestLogger", options: Logger.Options(level: .silent))
         let updater = HealthStatsCapgoUpdater()
@@ -2977,8 +2979,10 @@ class CapacitorUpdaterTests: XCTestCase {
     func testOnlyDownloadBuiltinUpdateAvailableSkippedWhenCheckGenerationSuperseded() {
         let firstCheckEntered = OnceSignal()
         let releaseFirstCheck = OnceSignal()
-        let secondCheckEntered = OnceSignal()
+        let secondCheckAtGetLatest = OnceSignal()
         let releaseSecondCheck = OnceSignal()
+        let getLatestInvocationLock = NSLock()
+        var getLatestInvocations = 0
         let updater = FreshDownloadCapgoUpdater()
         updater.currentBundleValue = makeOnlyDownloadBundle(
             id: "live-id",
@@ -2989,12 +2993,19 @@ class CapacitorUpdaterTests: XCTestCase {
         latest.version = "builtin"
         updater.latestResponse = latest
         updater.onGetLatest = {
-            if firstCheckEntered.signal() {
+            getLatestInvocationLock.lock()
+            getLatestInvocations += 1
+            let invocation = getLatestInvocations
+            getLatestInvocationLock.unlock()
+            switch invocation {
+            case 1:
+                XCTAssertTrue(firstCheckEntered.signal())
                 _ = releaseFirstCheck.wait(timeout: .now() + 5.0)
-                return
-            }
-            if secondCheckEntered.signal() {
+            case 2:
+                XCTAssertTrue(secondCheckAtGetLatest.signal())
                 _ = releaseSecondCheck.wait(timeout: .now() + 5.0)
+            default:
+                XCTFail("unexpected getLatest invocation \(invocation)")
             }
         }
 
@@ -3011,11 +3022,14 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertEqual(firstCheckEntered.wait(timeout: .now() + 5.0), .success)
         testPlugin.simulateTimedOutDownloadInProgressForTesting()
         let secondDone = expectation(description: "second background check finished")
+        let secondStarted = expectation(description: "second background check started")
         DispatchQueue.global(qos: .userInitiated).async {
+            secondStarted.fulfill()
             testPlugin.backgroundDownload()
             secondDone.fulfill()
         }
-        XCTAssertEqual(secondCheckEntered.wait(timeout: .now() + 5.0), .success)
+        wait(for: [secondStarted], timeout: 5.0)
+        XCTAssertEqual(secondCheckAtGetLatest.wait(timeout: .now() + 5.0), .success)
         XCTAssertTrue(releaseFirstCheck.signal())
         wait(for: [firstDone], timeout: 5.0)
         XCTAssertEqual(

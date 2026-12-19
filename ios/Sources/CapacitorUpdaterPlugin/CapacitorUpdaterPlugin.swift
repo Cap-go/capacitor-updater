@@ -1952,9 +1952,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 }
                 return self.backgroundCheckGenerationStillCurrent(admitted)
             }
-            if applyBackgroundCheckGenerationGuard,
-               let admitted = admittedBackgroundCheckGeneration,
-               !backgroundCheckStillOwnsGeneration(admitted) {
+            if let admitted = admittedBackgroundCheckGeneration,
+               !backgroundCheckStillOwnsGeneration(admitted),
+               (applyBackgroundCheckGenerationGuard || guardRetainedRetention) {
                 return
             }
             let retainedClearsAllowed = !(guardRetainedClears
