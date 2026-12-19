@@ -441,7 +441,8 @@ if [[ "${CAPGO_MAESTRO_PREBUILT_SMOKE_DRIVER:-0}" == "1" ]]; then
   # Charge setup to the existing smoke budget. A failed launch must fail the job.
   driver_start="$SECONDS"
   run_with_timeout "$((MAESTRO_DRIVER_STARTUP_TIMEOUT / 1000))" bash \
-    "$ROOT_DIR/scripts/maestro/start-ios-smoke-driver.sh" "$SIMULATOR_ID" "$IOS_MAESTRO_BIN_DIR"
+    "$ROOT_DIR/scripts/maestro/start-ios-smoke-driver.sh" "$SIMULATOR_ID" "$IOS_MAESTRO_BIN_DIR" \
+    "${CAPGO_MAESTRO_SMOKE_DRIVER_DIR:?missing prebuilt smoke driver directory}"
   MAESTRO_TIMEOUT_SECONDS=$((MAESTRO_TIMEOUT_SECONDS - (SECONDS - driver_start)))
   (( MAESTRO_TIMEOUT_SECONDS > 0 )) || exit 124
   # Attach only. Maestro must not start a second driver via xcodebuild.

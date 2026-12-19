@@ -992,6 +992,11 @@ jobs:
           maestro-version: ${{ env.MAESTRO_VERSION }}
       - name: Confirm Maestro installation
         run: ./scripts/maestro/ios-ci-bootstrap.sh maestro-ready
+      - name: Extract smoke driver during simulator boot
+        run: |
+          driver_dir="$(mktemp -d "$RUNNER_TEMP/smoke-driver.XXXXXX")"
+          bash scripts/maestro/start-ios-smoke-driver.sh --extract "$driver_dir"
+          echo "CAPGO_MAESTRO_SMOKE_DRIVER_DIR=$driver_dir" >> "$GITHUB_ENV"
       - name: Download iOS app and web assets
         uses: actions/download-artifact@v8
         with:

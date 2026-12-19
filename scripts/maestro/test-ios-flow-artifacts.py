@@ -112,11 +112,19 @@ if [ "$2" = install ]; then test -f "$4/Info.plist"; else exit "$LAUNCH"; fi''',
             tool.chmod(0o755)
         script = pathlib.Path(__file__).with_name('start-ios-smoke-driver.sh')
         calls = self.root / 'calls'
+        prepared = self.root / 'prepared'
+        prepared.mkdir()
+        subprocess.run(['bash', str(script), '--extract', str(prepared)],
+                       env={'HOME': str(self.root), 'PATH': f'{self.root}:/usr/bin:/bin'},
+                       check=True, timeout=5)
+        self.assertFalse(calls.exists())
+        # Launch must use the already extracted app.
+        (lib / 'maestro-ios-driver.jar').unlink()
         for free, launch, expected in [('0', '0', 1), ('1', '7', 7), ('1', '0', 0)]:
             work = self.root / f'work-{free}-{launch}'
             work.mkdir()
             calls.write_text('')
-            result = subprocess.run(['bash', str(script), 'selected', str(work)],
+            result = subprocess.run(['bash', str(script), 'selected', str(work), str(prepared)],
                                     env={'HOME': str(self.root), 'PATH': f'{self.root}:/usr/bin:/bin',
                                          'FREE': free, 'LAUNCH': launch},
                                     capture_output=True, text=True, timeout=5)
@@ -125,7 +133,7 @@ if [ "$2" = install ]; then test -f "$4/Info.plist"; else exit "$LAUNCH"; fi''',
             if free == '0':
                 self.assertEqual(log, '')
                 continue
-            self.assertIn(f'simctl install selected {work}/{runner}.app', log)
+            self.assertIn(f'simctl install selected {prepared}/{runner}.app', log)
             self.assertEqual(log.count('simctl launch selected dev.mobile.maestro-driver-iosUITests.xctrunner port=7001'), 1)
             self.assertEqual('http://127.0.0.1:7001/status' in log, expected == 0)
 
