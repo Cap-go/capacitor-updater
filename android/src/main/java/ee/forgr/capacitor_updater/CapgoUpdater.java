@@ -1355,6 +1355,10 @@ public class CapgoUpdater {
     }
 
     private static boolean isFloorUnicodeWhitespace(final int codePoint) {
+        final int type = Character.getType(codePoint);
+        if (type == Character.SPACE_SEPARATOR) {
+            return true;
+        }
         return Character.isWhitespace(codePoint);
     }
 
