@@ -331,7 +331,7 @@ public struct CryptoCipher {
                 throw NSError(domain: "Invalid decrypted session key", code: 5, userInfo: nil)
             }
 
-            return AES128Key(iv: ivData, aes128Key: sessionKeyDataDecrypted, logger: logger)
+            return AES128Key(iv: ivData, aes128Key: sessionKeyDataDecrypted, logger: resolvedLogger())
         } catch {
             logError("File decryption failed")
             throw CustomError.cannotDecode
