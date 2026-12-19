@@ -602,6 +602,7 @@ extension CapacitorUpdaterPlugin {
             call.reject("Could not save current bundle as preview fallback")
             return
         }
+        defer { self.finishPreviewChannelTransition() }
 
         if let previewAppId = previewAppId, !previewAppId.isEmpty {
             self.replaceAppIdentity(previewAppId)
@@ -629,7 +630,6 @@ extension CapacitorUpdaterPlugin {
         }
 
         self.activatePreviewSessionState()
-        self.finishPreviewChannelTransition()
         call.resolve()
     }
 

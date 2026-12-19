@@ -587,10 +587,38 @@ final class UpdateLifecycleTests: XCTestCase {
         plugin.startPreviewSession(firstCall)
         XCTAssertTrue(firstResolved)
         XCTAssertTrue(plugin.previewSessionEnabled)
+        XCTAssertTrue(plugin.beginPreviewChannelTransition())
+        plugin.finishPreviewChannelTransition()
 
         let assignment = plugin.channelAssignment()
         XCTAssertEqual(assignment.requestAppId(), "live.app")
-        XCTAssertTrue(assignment.persist("preview-channel", "configured"))
+        XCTAssertTrue(assignment.persist("post-session-channel", "configured"))
+
+        #if CAPGO_UPDATER_PREVIEW
+        let previewId = "session-preview-bundle"
+        let previewBundle = BundleInfo(
+            id: previewId,
+            version: "2.0.0",
+            status: .SUCCESS,
+            downloaded: Date(),
+            checksum: "preview"
+        )
+        updater.storedBundles[previewId] = previewBundle
+        UserDefaults.standard.set(
+            [previewId: ["name": "Session preview"]],
+            forKey: plugin.previewSessionsDefaultsKey
+        )
+        plugin.reloadResult = true
+        let setPreviewResolved = expectation(description: "setPreview after startPreviewSession")
+        let setPreviewCall = try XCTUnwrap(CAPPluginCall(
+            callbackId: "set-preview-after-session",
+            options: ["id": previewId],
+            success: { _, _ in setPreviewResolved.fulfill() },
+            error: { _ in XCTFail("setPreview should resolve after startPreviewSession") }
+        ))
+        plugin.setPreview(setPreviewCall)
+        wait(for: [setPreviewResolved], timeout: 5.0)
+        #endif
 
         var secondResolved = false
         let secondCall = try XCTUnwrap(CAPPluginCall(
