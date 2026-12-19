@@ -5450,7 +5450,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             if res.version == "builtin" {
                 self.logger.info("Latest version is builtin")
                 let directUpdateAllowed = plannedDirectUpdate && self.isDirectUpdateAllowedAfterDownload(timeoutGeneration: timeoutGeneration)
-                if directUpdateAllowed {
+                if directUpdateAllowed && !current.isBuiltin() {
                     self.logger.info("Direct update to builtin version")
                     self.nextBundleLock.lock()
                     let previousState = self.implementation.captureResetState()

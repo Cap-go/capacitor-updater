@@ -214,7 +214,33 @@ private class FreshDownloadCapgoUpdater: CapgoUpdater {
         if let id, let override = storedBundleInfoOverrides[id] {
             return override
         }
+        if let id, let existingBundleValue, existingBundleValue.getId() == id {
+            return existingBundleValue
+        }
+        if let id, let downloadedBundleValue, downloadedBundleValue.getId() == id {
+            return downloadedBundleValue
+        }
         return currentBundleValue
+    }
+
+    override func hasStoredDownloadedBundle(id: String) -> Bool {
+        if id == BundleInfo.ID_BUILTIN {
+            return true
+        }
+        let stored = self.getBundleInfo(id: id)
+        if stored.isErrorStatus() || stored.isDeleted() || stored.isDeleting() {
+            return false
+        }
+        if let id, storedBundleInfoOverrides[id] != nil {
+            return self.canSet(bundle: stored)
+        }
+        if let existingBundleValue, existingBundleValue.getId() == id {
+            return self.canSet(bundle: existingBundleValue)
+        }
+        if let downloadedBundleValue, downloadedBundleValue.getId() == id {
+            return self.canSet(bundle: downloadedBundleValue)
+        }
+        return super.hasStoredDownloadedBundle(id: id)
     }
 
     override func downloadVerifiedWithTransferHook(
