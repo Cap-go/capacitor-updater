@@ -5494,19 +5494,16 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 )
                 return
             }
-            if !self.backgroundCheckGenerationStillCurrent(admittedBackgroundCheckGeneration) {
-                self.clearDownloadInProgressState(forCheckGeneration: admittedBackgroundCheckGeneration)
-                self.endBackGroundTask(forCheckGeneration: admittedBackgroundCheckGeneration)
-                return
-            }
             // File mutations wait here. getLatest already ran in parallel with cleanup.
-            do {
-                try self.waitForCleanupIfNeeded()
-            } catch {
-                self.logger.error("Cleanup still running, skipping download")
-                self.clearDownloadInProgressState(forCheckGeneration: admittedBackgroundCheckGeneration)
-                self.endBackGroundTask(forCheckGeneration: admittedBackgroundCheckGeneration)
-                return
+            if self.backgroundCheckGenerationStillCurrent(admittedBackgroundCheckGeneration) {
+                do {
+                    try self.waitForCleanupIfNeeded()
+                } catch {
+                    self.logger.error("Cleanup still running, skipping download")
+                    self.clearDownloadInProgressState(forCheckGeneration: admittedBackgroundCheckGeneration)
+                    self.endBackGroundTask(forCheckGeneration: admittedBackgroundCheckGeneration)
+                    return
+                }
             }
             current = self.implementation.getCurrentBundle()
             if res.version == "builtin" {
