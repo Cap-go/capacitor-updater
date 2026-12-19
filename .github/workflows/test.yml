@@ -1007,14 +1007,17 @@ jobs:
       - name: Wait for the iOS simulator to boot
         run: ./scripts/maestro/ios-ci-bootstrap.sh wait-boot 300
       - name: Run Maestro smoke tests
+        # The short-lived CLI shares CPU with first-boot services and XCTest.
+        # Avoid C2 compilation and parallel GC workers during driver startup.
+        env:
+          JAVA_TOOL_OPTIONS: '-XX:TieredStopAtLevel=1 -XX:+UseSerialGC'
         run: >-
           CAPGO_MAESTRO_SKIP_BUILD=1
           CAPGO_MAESTRO_SKIP_BUNDLE_BUILD=1
           CAPGO_MAESTRO_IOS_ASSUME_CLEAN_INSTALL=1
           CAPGO_MAESTRO_IOS_APP_PATH=maestro-ios-apps/${{ matrix.scenario }}/App.app
           CAPGO_MAESTRO_SMOKE_SCENARIO=${{ matrix.scenario }}
-          CAPGO_MAESTRO_TEST_RETRIES=2
-          CAPGO_MAESTRO_IOS_REINSTALL_ON_RETRY=1
+          CAPGO_MAESTRO_TEST_RETRIES=1
           CAPGO_MAESTRO_TIMEOUT_SECONDS=300
           CAPGO_MAESTRO_IOS_BOOT_WAIT_SECONDS=45
           CAPGO_MAESTRO_FAST_SERVER_POLL=1
