@@ -177,6 +177,7 @@ private class FreshDownloadCapgoUpdater: CapgoUpdater {
     var lastStatsVersionName: String?
     var lastStatsMetadata: [String: String]?
     var lastSetNextBundleId: String?
+    var nextBundleValue: BundleInfo?
     var setNextBundleSucceeds = true
     var sentStatsActions: [String] = []
 
@@ -290,9 +291,22 @@ private class FreshDownloadCapgoUpdater: CapgoUpdater {
         return super.isBundleOnDisk(id: id)
     }
 
+    override func getNextBundle() -> BundleInfo? {
+        nextBundleValue
+    }
+
     override func setNextBundle(next: String?) -> Bool {
         setNextBundleCalls += 1
         lastSetNextBundleId = next
+        if next == nil {
+            nextBundleValue = nil
+        } else if next == BundleInfo.ID_BUILTIN {
+            nextBundleValue = builtinBundleValue
+        } else if let existingBundleValue, existingBundleValue.getId() == next {
+            nextBundleValue = existingBundleValue
+        } else if let downloadedBundleValue, downloadedBundleValue.getId() == next {
+            nextBundleValue = downloadedBundleValue
+        }
         return setNextBundleSucceeds
     }
 

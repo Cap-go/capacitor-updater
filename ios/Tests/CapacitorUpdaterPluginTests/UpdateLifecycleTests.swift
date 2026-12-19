@@ -106,6 +106,15 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
         storedBundles[id ?? ""] ?? currentBundleValue
     }
 
+    override func list(raw: Bool = false) -> [BundleInfo] {
+        let ids = Set(storedBundles.keys)
+        var bundles = storedBundles.values.filter { ids.contains($0.getId()) }
+        if !ids.contains(currentBundleValue.getId()) {
+            bundles.append(currentBundleValue)
+        }
+        return bundles
+    }
+
     override func getBundleInfoByVersionName(version: String) -> BundleInfo? {
         nil
     }

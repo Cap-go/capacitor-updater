@@ -3054,7 +3054,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             retainUntilConsumed: retainUntilConsumed,
             clearRetainedEvents: ["noNeedUpdate", "updateCheckResult"],
             admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
-            applyBackgroundCheckGenerationGuard: false,
+            applyBackgroundCheckGenerationGuard: !retainUntilConsumed,
             applyBackgroundCheckGenerationGuardToRetainedClears: true,
             applyBackgroundCheckGenerationGuardToRetainedRetention: retainUntilConsumed
         )
@@ -6091,7 +6091,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                     data: ["bundle": resolvedNext.toJSON()],
                                     clearRetainedEvents: ["noNeedUpdate", "updateCheckResult"],
                                     admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
-                                    applyBackgroundCheckGenerationGuard: false,
+                                    applyBackgroundCheckGenerationGuard: true,
                                     applyBackgroundCheckGenerationGuardToRetainedClears: true
                                 )
                                 self.endBackGroundTaskWithNotif(
@@ -6160,7 +6160,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                     data: ["bundle": resolvedNext.toJSON()],
                                     clearRetainedEvents: ["noNeedUpdate", "updateCheckResult"],
                                     admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
-                                    applyBackgroundCheckGenerationGuard: false,
+                                    applyBackgroundCheckGenerationGuard: true,
                                     applyBackgroundCheckGenerationGuardToRetainedClears: true
                                 )
                             }
