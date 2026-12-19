@@ -3555,6 +3555,10 @@ class CapacitorUpdaterTests: XCTestCase {
 
     func testDirectUpdateIsSupersededByBackgroundInstallDuringItsReload() throws {
         let (testPlugin, implementation) = try makeSplashTimeoutPlugin()
+        // installNext logs synchronously under nextBundleLock before returning.
+        // Simulator log backpressure must not gate the background completion signal.
+        testPlugin.logger.level = .silent
+        implementation.setLogger(Logger(withTag: "TestLogger", options: Logger.Options(level: .silent)))
         defer { testPlugin.onReload = nil; clearDelayStorage() }
         let builtin = implementation.builtinBundleValue
         let directVersion = try XCTUnwrap(implementation.downloadedBundleValue?.getVersionName())
@@ -3566,15 +3570,13 @@ class CapacitorUpdaterTests: XCTestCase {
             backgroundInstalled = true
             // While the direct update reloads, the app goes to background and installs a queued bundle from
             // another thread, as the background-task path does.
-            _ = implementation.setNextBundle(next: BundleInfo.ID_BUILTIN)
-            var installed = false
+            XCTAssertTrue(implementation.setNextBundle(next: BundleInfo.ID_BUILTIN))
             let installDone = DispatchSemaphore(value: 0)
             DispatchQueue.global().async {
-                installed = testPlugin.installNextForTesting()
+                XCTAssertTrue(testPlugin.installNextForTesting())
                 installDone.signal()
             }
             XCTAssertEqual(installDone.wait(timeout: .now() + 5), .success)
-            XCTAssertTrue(installed)
         }
 
         testPlugin.backgroundDownload()
