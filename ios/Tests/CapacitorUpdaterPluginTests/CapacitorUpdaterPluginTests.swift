@@ -231,7 +231,7 @@ private class FreshDownloadCapgoUpdater: CapgoUpdater {
         if stored.isErrorStatus() || stored.isDeleted() || stored.isDeleting() {
             return false
         }
-        if let id, storedBundleInfoOverrides[id] != nil {
+        if storedBundleInfoOverrides[id] != nil {
             return self.canSet(bundle: stored)
         }
         if let existingBundleValue, existingBundleValue.getId() == id {
