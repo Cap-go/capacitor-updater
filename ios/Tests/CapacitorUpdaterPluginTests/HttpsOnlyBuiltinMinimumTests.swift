@@ -7,7 +7,12 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         var sentStatsActions: [String] = []
 
         @discardableResult
-        override func sendStats(action: String, versionName: String? = nil, oldVersionName: String? = "") -> Bool {
+        override func sendStats(
+            action: String,
+            versionName: String? = nil,
+            oldVersionName: String? = "",
+            appIdOverride: String? = nil
+        ) -> Bool {
             sentStatsActions.append(action)
             return true
         }
@@ -17,7 +22,12 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         var sentStatsActions: [String] = []
 
         @discardableResult
-        override func sendStats(action: String, versionName: String? = nil, oldVersionName: String? = "") -> Bool {
+        override func sendStats(
+            action: String,
+            versionName: String? = nil,
+            oldVersionName: String? = "",
+            appIdOverride: String? = nil
+        ) -> Bool {
             return false
         }
     }

@@ -6304,10 +6304,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
         if !queued.isBuiltin() {
+            let deferredStatAppId = deferVersionBelowNativeStat ? self.deferredVersionFloorStatsAppId() : nil
             do {
                 try self.implementation.requireVersionNotBelowBuiltin(
                     queued.getVersionName(),
-                    deferVersionBelowNativeStat: deferVersionBelowNativeStat
+                    deferVersionBelowNativeStat: deferVersionBelowNativeStat,
+                    deferredStatAppId: deferredStatAppId
                 )
             } catch {
                 logger.warn("Pre-preview next bundle is below the native floor: \(previousNextBundleId)")

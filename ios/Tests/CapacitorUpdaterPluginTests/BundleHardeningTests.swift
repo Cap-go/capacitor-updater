@@ -33,7 +33,12 @@ final class BundleHardeningTests: XCTestCase {
         var sentStatsActions: [String] = []
 
         @discardableResult
-        override func sendStats(action: String, versionName _: String? = nil, oldVersionName _: String? = "") -> Bool {
+        override func sendStats(
+            action: String,
+            versionName _: String? = nil,
+            oldVersionName _: String? = "",
+            appIdOverride _: String? = nil
+        ) -> Bool {
             sentStatsActions.append(action)
             return true
         }

@@ -4757,19 +4757,13 @@ import UIKit
     }
 
     @discardableResult
-    func sendStats(
-        action: String,
-        versionName: String?,
-        oldVersionName: String?,
-        metadata: [String: String],
-        appIdOverride: String? = nil
-    ) -> Bool {
+    func sendStats(action: String, versionName: String?, oldVersionName: String?, metadata: [String: String]) -> Bool {
         sendStatsWithMetadata(
             action: action,
             versionName: versionName,
             oldVersionName: oldVersionName,
             metadata: metadata,
-            appIdOverride: appIdOverride,
+            appIdOverride: nil,
             onSent: nil
         )
     }
@@ -4780,15 +4774,14 @@ import UIKit
         versionName: String?,
         oldVersionName: String?,
         metadata: [String: String],
-        onSent: @escaping () -> Void,
-        appIdOverride: String? = nil
+        onSent: @escaping () -> Void
     ) -> Bool {
         sendStatsWithMetadata(
             action: action,
             versionName: versionName,
             oldVersionName: oldVersionName,
             metadata: metadata,
-            appIdOverride: appIdOverride,
+            appIdOverride: nil,
             onSent: onSent
         )
     }

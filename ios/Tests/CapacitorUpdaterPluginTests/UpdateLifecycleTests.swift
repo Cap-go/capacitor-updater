@@ -12,6 +12,7 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
     var setErrorCalls = 0
     private let statsLock = NSLock()
     private var sentStats: [String] = []
+    private(set) var sentStatsAppIdOverrides: [String?] = []
 
     func statCount(_ action: String) -> Int {
         statsLock.lock()
@@ -165,8 +166,16 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
     override func persistPendingStats() {}
 
     @discardableResult
-    override func sendStats(action: String, versionName: String? = nil, oldVersionName: String? = "") -> Bool {
+    override func sendStats(
+        action: String,
+        versionName: String? = nil,
+        oldVersionName: String? = "",
+        appIdOverride: String? = nil
+    ) -> Bool {
         record(action)
+        statsLock.lock()
+        sentStatsAppIdOverrides.append(appIdOverride)
+        statsLock.unlock()
         return true
     }
 
@@ -213,10 +222,6 @@ private final class LifecyclePlugin: CapacitorUpdaterPlugin {
     override func endBackGroundTask(forCheckGeneration generation: UInt64? = nil) {}
 
     override func beginDownloadBackgroundTask(forCheckGeneration generation: UInt64) {}
-
-    override func runBackgroundDownloadWork(_ work: @escaping () -> Void) {
-        work()
-    }
 
     override func runGetLatestWork(_ work: @escaping () -> Void) {
         work()
@@ -355,6 +360,27 @@ final class UpdateLifecycleTests: XCTestCase {
                 XCTAssertEqual(error.localizedDescription, "Manifest is empty")
             }
         }
+    }
+
+    func testRestoringQueuedBundleDeferredFloorStatUsesLiveAppId() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let queued = BundleInfo(id: "bundle-low", version: "1.9.9", status: .PENDING, downloaded: Date(), checksum: "abc")
+        updater.currentBundleValue = queued
+        updater.downloadedBundleValue = queued
+        defaults.set(queued.getId(), forKey: plugin.previewPreviousNextBundleDefaultsKey)
+        defaults.set("live.app", forKey: plugin.previewPreviousAppIdDefaultsKey)
+        updater.statsUrl = "https://example.com/stats"
+        updater.appId = "preview.app"
+        updater.builtinMinimum = true
+        updater.versionBuild = "2.0.0"
+        plugin.restorePreviewPreviousNextBundle(defaults: defaults, deferVersionBelowNativeStat: true)
+        XCTAssertNil(updater.nextBundleValue)
+        XCTAssertEqual(updater.statCount("version_below_native"), 0)
+        updater.flushPendingVersionBelowNativeStat()
+        XCTAssertEqual(updater.statCount("version_below_native"), 1)
+        XCTAssertEqual(updater.sentStatsAppIdOverrides.last ?? updater.appId, "live.app")
     }
 
     func testRestoringQueuedBundleHonorsNativeMinimum() throws {

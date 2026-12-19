@@ -249,7 +249,12 @@ private class FreshDownloadCapgoUpdater: CapgoUpdater {
     }
 
     @discardableResult
-    override func sendStats(action: String, versionName: String? = nil, oldVersionName: String? = "") -> Bool {
+    override func sendStats(
+        action: String,
+        versionName: String? = nil,
+        oldVersionName: String? = "",
+        appIdOverride: String? = nil
+    ) -> Bool {
         sentStatsActions.append(action)
         return true
     }
@@ -388,7 +393,12 @@ private class HealthStatsCapgoUpdater: CapgoUpdater {
     }
 
     @discardableResult
-    override func sendStats(action: String, versionName: String? = nil, oldVersionName: String? = "") -> Bool {
+    override func sendStats(
+        action: String,
+        versionName: String? = nil,
+        oldVersionName: String? = "",
+        appIdOverride: String? = nil
+    ) -> Bool {
         sentStatsActions.append(action)
         sentStatsMetadata.append(nil)
         lastStatsVersionName = versionName
@@ -706,7 +716,12 @@ private final class PendingReloadFinalizeCapgoUpdater: CapgoUpdater {
     }
 
     @discardableResult
-    override func sendStats(action: String, versionName: String? = nil, oldVersionName: String? = "") -> Bool {
+    override func sendStats(
+        action: String,
+        versionName: String? = nil,
+        oldVersionName: String? = "",
+        appIdOverride: String? = nil
+    ) -> Bool {
         lastStatsAction = action
         lastStatsVersionName = versionName
         lastStatsOldVersionName = oldVersionName
@@ -6821,8 +6836,16 @@ private final class CoalescingDownloadCapgoUpdater: FreshDownloadCapgoUpdater {
         throw NSError(domain: "CapacitorUpdaterPluginTests", code: 1)
     }
 
-    override func requireVersionNotBelowBuiltin(_ version: String, deferVersionBelowNativeStat: Bool = false) throws {
-        try super.requireVersionNotBelowBuiltin(version, deferVersionBelowNativeStat: deferVersionBelowNativeStat)
+    override func requireVersionNotBelowBuiltin(
+        _ version: String,
+        deferVersionBelowNativeStat: Bool = false,
+        deferredStatAppId: String? = nil
+    ) throws {
+        try super.requireVersionNotBelowBuiltin(
+            version,
+            deferVersionBelowNativeStat: deferVersionBelowNativeStat,
+            deferredStatAppId: deferredStatAppId
+        )
         onVersionValidated?()
     }
 

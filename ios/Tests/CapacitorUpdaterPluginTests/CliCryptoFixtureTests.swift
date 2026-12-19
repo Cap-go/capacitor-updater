@@ -116,7 +116,12 @@ final class CliCryptoFixtureTests: XCTestCase {
         var payload = Data()
 
         @discardableResult
-        override func sendStats(action _: String, versionName _: String? = nil, oldVersionName _: String? = "") -> Bool {
+        override func sendStats(
+            action _: String,
+            versionName _: String? = nil,
+            oldVersionName _: String? = "",
+            appIdOverride _: String? = nil
+        ) -> Bool {
             true
         }
 
