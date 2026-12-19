@@ -1,4 +1,6 @@
+import io
 import os
+import zipfile
 import pathlib
 import signal
 import subprocess
@@ -67,6 +69,43 @@ class IOSFlowArtifactTests(unittest.TestCase):
         self.results.mkdir()
         self.artifacts = self.root / 'assets'
         self.artifacts.mkdir()
+
+    def test_prebuilt_smoke_driver(self):
+        runner = 'maestro-driver-iosUITests-Runner'
+        lib = self.root / '.maestro/lib'
+        lib.mkdir(parents=True)
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, 'w') as bundle:
+            bundle.writestr(f'{runner}.app/Info.plist', 'fixture')
+        with zipfile.ZipFile(lib / 'maestro-ios-driver.jar', 'w') as jar:
+            jar.writestr(f'driver-iPhoneSimulator/Debug-iphonesimulator/{runner}.zip', archive.getvalue())
+        for name, body in {
+            'nc': 'exit "$FREE"',
+            'curl': 'echo "$*" >> "$HOME/calls"',
+            'xcrun': '''echo "$* port=${SIMCTL_CHILD_PORT:-}" >> "$HOME/calls"
+if [ "$2" = install ]; then test -f "$4/Info.plist"; else exit "$LAUNCH"; fi''',
+        }.items():
+            tool = self.root / name
+            tool.write_text('#!/bin/sh\n' + body + '\n')
+            tool.chmod(0o755)
+        script = pathlib.Path(__file__).with_name('start-ios-smoke-driver.sh')
+        calls = self.root / 'calls'
+        for free, launch, expected in [('0', '0', 1), ('1', '7', 7), ('1', '0', 0)]:
+            work = self.root / f'work-{free}-{launch}'
+            work.mkdir()
+            calls.write_text('')
+            result = subprocess.run(['bash', str(script), 'selected', str(work)],
+                                    env={'HOME': str(self.root), 'PATH': f'{self.root}:/usr/bin:/bin',
+                                         'FREE': free, 'LAUNCH': launch},
+                                    capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, expected, result.stderr)
+            log = calls.read_text()
+            if free == '0':
+                self.assertEqual(log, '')
+                continue
+            self.assertIn(f'simctl install selected {work}/{runner}.app', log)
+            self.assertEqual(log.count('simctl launch selected dev.mobile.maestro-driver-iosUITests.xctrunner port=7001'), 1)
+            self.assertEqual('http://127.0.0.1:7001/status' in log, expected == 0)
 
     def run_shell(self, script, ending='pass'):
         return subprocess.run(

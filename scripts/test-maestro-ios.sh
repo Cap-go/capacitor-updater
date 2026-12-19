@@ -73,6 +73,9 @@ maestro_runtime_js() {
 
 IOS_MAESTRO_BIN_DIR=""
 cleanup() {
+  if [[ -n "$IOS_MAESTRO_BIN_DIR" && -f "$IOS_MAESTRO_BIN_DIR/driver-started" ]]; then
+    run_cleanup_command 10 xcrun simctl terminate "$SIMULATOR_ID" dev.mobile.maestro-driver-iosUITests.xctrunner
+  fi
   if [[ -n "$IOS_MAESTRO_BIN_DIR" ]]; then
     rm -rf "$IOS_MAESTRO_BIN_DIR"
   fi
@@ -406,6 +409,17 @@ fi
 
 install_example_app
 await_ios_bootstrap_driver
+
+if [[ "${CAPGO_MAESTRO_PREBUILT_SMOKE_DRIVER:-0}" == "1" ]]; then
+  # Charge setup to the existing smoke budget. A failed launch must fail the job.
+  driver_start="$SECONDS"
+  run_with_timeout "$((MAESTRO_DRIVER_STARTUP_TIMEOUT / 1000))" bash \
+    "$ROOT_DIR/scripts/maestro/start-ios-smoke-driver.sh" "$SIMULATOR_ID" "$IOS_MAESTRO_BIN_DIR"
+  MAESTRO_TIMEOUT_SECONDS=$((MAESTRO_TIMEOUT_SECONDS - (SECONDS - driver_start)))
+  (( MAESTRO_TIMEOUT_SECONDS > 0 )) || exit 124
+  # Attach only. Maestro must not start a second driver via xcodebuild.
+  IOS_MAESTRO_ENV+=("USE_XCODE_TEST_RUNNER=1")
+fi
 
 attempt=1
 while (( attempt <= MAESTRO_TEST_RETRIES )); do

@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Hosted smoke jobs only. Mirror Maestro 2.4.0's prebuilt simulator runner path
+# without spawning xcodebuild test-without-building on a first-boot simulator.
+set -euo pipefail
+
+device="${1:?simulator ID required}"
+work="${2:?private scratch directory required}"
+runner=maestro-driver-iosUITests-Runner
+bundle=dev.mobile.maestro-driver-iosUITests.xctrunner
+jar="$HOME/.maestro/lib/maestro-ios-driver.jar"
+port=7001
+
+if nc -z 127.0.0.1 "$port"; then
+  echo "Refusing to attach to an existing listener on port $port" >&2
+  exit 1
+fi
+
+unzip -p "$jar" "driver-iPhoneSimulator/Debug-iphonesimulator/$runner.zip" > "$work/runner.zip"
+unzip -q "$work/runner.zip" -d "$work"
+xcrun simctl install "$device" "$work/$runner.app"
+touch "$work/driver-started"
+SIMCTL_CHILD_PORT="$port" xcrun simctl launch "$device" "$bundle"
+# Only poll readiness. Never restart the runner or the test on failure.
+until curl --noproxy '*' --silent --fail --max-time 1 "http://127.0.0.1:$port/status" >/dev/null; do
+  if (( SECONDS >= 90 )); then
+    echo "Maestro XCTest runner did not become ready on $device" >&2
+    exit 124
+  fi
+  sleep 0.5
+done
+echo "Prebuilt Maestro XCTest runner ready on $device after ${SECONDS}s"
