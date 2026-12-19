@@ -47,9 +47,15 @@ assert.deepEqual(
   ['${BUILTIN_PATTERN}', '${DOWNLOADED_PATTERN}', '${APPLIED_PATTERN}'],
   'Recovery must prove the original, queued and active bundle states in order',
 );
-const coldLaunch = recovery.findIndex((step) => step.runFlow === '../helpers/cold-launch-app.yaml');
+const coldLaunch = recovery.findIndex((step) => step.runFlow?.file === '../helpers/cold-launch-app.yaml');
 const relaunch = recovery.findIndex((step) => step.launchApp?.arguments?.isE2E);
-assert.ok(coldLaunch >= 0 && relaunch > coldLaunch, 'Both recovery launches must run in order');
+assert.ok(coldLaunch >= 0 && relaunch > coldLaunch, 'The conditional launch must precede activation');
+assert.equal(recovery[coldLaunch].runFlow.when.true, '${EDGE_CASE_ID != "edge-kill-download"}');
+const runner = await readFile(new URL('run-ios-live-update.sh', import.meta.url), 'utf8');
+assert.match(runner, /edge-case-recover-deferred\.yaml[^|]+"EDGE_CASE_ID=\$edge_case_id"/);
+const killRecovery = runner.split('if [[ "$edge_case_id" == "edge-kill-download" ]]; then')[1]?.split('  else')[0];
+assert.ok(killRecovery, 'The runner must handle kill-download before Maestro starts');
+assert.match(killRecovery, /downloads\.aborted >= 1.*bundle none.*launch_example_app/s);
 assert.deepEqual(recovery[coldLaunch + 1]?.runScript, {
   file: 'edge-case-wait-recovery.js',
   env: { RECOVERY_WAIT: 'waitForCleanBundle', HOST_SERVER_URL: '${HOST_SERVER_URL}', SCENARIO_ID: '${SCENARIO_ID}' },
