@@ -389,8 +389,10 @@ extension CapacitorUpdaterPlugin {
     }
 
     private func revertFailedPreviewSelection(_ rollback: PreviewSelectionRollbackState) {
-        let appChangedQueue = self.appChangedQueueSincePreviewRollback(rollback.stagedQueueGeneration)
-        self.restoreResetStateKeepingAppQueue(rollback.resetState, appChangedQueue: appChangedQueue)
+        self.restoreResetStateKeepingAppQueue(
+            rollback.resetState,
+            stagedQueueGeneration: rollback.stagedQueueGeneration
+        )
         self.replaceAppIdentity(rollback.appId)
         self.restorePreviewMetadataDefaults(
             appId: rollback.previewAppId,

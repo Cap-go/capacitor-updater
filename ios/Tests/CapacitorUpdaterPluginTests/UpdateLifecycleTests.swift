@@ -371,13 +371,14 @@ final class UpdateLifecycleTests: XCTestCase {
         updater.downloadedBundleValue = queued
         defaults.set(queued.getId(), forKey: plugin.previewPreviousNextBundleDefaultsKey)
         defaults.set("live.app", forKey: plugin.previewPreviousAppIdDefaultsKey)
-        updater.statsUrl = "https://example.com/stats"
+        updater.statsUrl = ""
         updater.appId = "preview.app"
         updater.builtinMinimum = true
         updater.versionBuild = "2.0.0"
         plugin.restorePreviewPreviousNextBundle(defaults: defaults, deferVersionBelowNativeStat: true)
         XCTAssertNil(updater.nextBundleValue)
         XCTAssertEqual(updater.statCount("version_below_native"), 0)
+        updater.statsUrl = "https://example.com/stats"
         updater.flushPendingVersionBelowNativeStat()
         XCTAssertEqual(updater.statCount("version_below_native"), 1)
         XCTAssertEqual(updater.sentStatsAppIdOverrides.last ?? updater.appId, "live.app")

@@ -1835,6 +1835,22 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
+    private func backgroundCheckOwnsRetainedReplay(_ admittedBackgroundCheckGeneration: UInt64?) -> Bool {
+        guard let admitted = admittedBackgroundCheckGeneration else {
+            return true
+        }
+        return self.backgroundCheckGenerationStillCurrent(admitted)
+    }
+
+    private func clearSupersededRetainedCheckReplayOnMainIfCheckOwnsReplay(
+        admittedBackgroundCheckGeneration: UInt64?
+    ) {
+        guard self.backgroundCheckOwnsRetainedReplay(admittedBackgroundCheckGeneration) else {
+            return
+        }
+        self.clearSupersededRetainedCheckReplayOnMain()
+    }
+
     /// CAPPlugin's listener storage is not thread-safe (ionic-team/capacitor#8157), so every
     /// event this plugin emits goes through the main thread. Calls already on main stay synchronous.
     private func backgroundCheckGenerationStillCurrent(_ admitted: UInt64) -> Bool {
@@ -2469,19 +2485,25 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         NSError(domain: "CapacitorUpdater", code: 0, userInfo: [NSLocalizedDescriptionKey: message])
     }
 
-    func deferredVersionFloorStatsAppId() -> String {
-        if let previous = UserDefaults.standard.string(forKey: self.previewPreviousAppIdDefaultsKey),
+    func deferredVersionFloorStatsAppId(defaults: UserDefaults = .standard) -> String {
+        if let previous = defaults.string(forKey: self.previewPreviousAppIdDefaultsKey),
            !previous.isEmpty {
             return previous
         }
         return self.implementation.appId
     }
 
-    func fallbackMeetsVersionFloor(_ fallback: BundleInfo, deferVersionBelowNativeStat: Bool = false) -> Bool {
+    func fallbackMeetsVersionFloor(
+        _ fallback: BundleInfo,
+        deferVersionBelowNativeStat: Bool = false,
+        defaults: UserDefaults = .standard
+    ) -> Bool {
         if fallback.isBuiltin() {
             return true
         }
-        let deferredStatAppId = deferVersionBelowNativeStat ? self.deferredVersionFloorStatsAppId() : nil
+        let deferredStatAppId = deferVersionBelowNativeStat
+            ? self.deferredVersionFloorStatsAppId(defaults: defaults)
+            : nil
         return (
             try? self.implementation.requireVersionNotBelowBuiltin(
                 fallback.getVersionName(),
@@ -2815,7 +2837,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 call.reject("Reload failed after applying pending bundle")
                 return
             }
-            self.restoreResetStateKeepingAppQueue(previousState, appChangedQueue: self.queuedBundleGeneration != stagedQueueGeneration)
+            self.restoreResetStateKeepingAppQueueUnderLock(
+                previousState,
+                stagedQueueGeneration: stagedQueueGeneration
+            )
             self.nextBundleLock.unlock()
             self.restoreLiveBundleStateAfterFailedReload()
             logger.error("Reload failed after applying pending bundle: \(next.toString())")
@@ -2900,7 +2925,17 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return self.queuedBundleGeneration != stagedGeneration
     }
 
-    func restoreResetStateKeepingAppQueue(_ previousState: CapgoUpdater.ResetState, appChangedQueue: Bool) {
+    func restoreResetStateKeepingAppQueue(_ previousState: CapgoUpdater.ResetState, stagedQueueGeneration: UInt64) {
+        self.nextBundleLock.lock()
+        defer { self.nextBundleLock.unlock() }
+        self.restoreResetStateKeepingAppQueueUnderLock(previousState, stagedQueueGeneration: stagedQueueGeneration)
+    }
+
+    func restoreResetStateKeepingAppQueueUnderLock(
+        _ previousState: CapgoUpdater.ResetState,
+        stagedQueueGeneration: UInt64
+    ) {
+        let appChangedQueue = self.queuedBundleGeneration != stagedQueueGeneration
         guard appChangedQueue else {
             self.implementation.restoreResetState(previousState)
             return
@@ -2966,7 +3001,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             self.implementation.finalizePendingReload(bundle: next, previousBundleName: previousBundleName)
             return .applied
         }
-        self.restoreResetStateKeepingAppQueue(previousState, appChangedQueue: appChangedQueue)
+        self.restoreResetStateKeepingAppQueueUnderLock(
+            previousState,
+            stagedQueueGeneration: stagedQueueGeneration
+        )
         self.nextBundleLock.unlock()
         self.restoreLiveBundleStateAfterFailedReload()
         if markedErrorDuringReload {
@@ -4983,7 +5021,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         self.consumeOnLaunchDirectUpdateAttempt(plannedDirectUpdate: plannedDirectUpdate)
 
         if clearSupersededRetainedReplay && !error {
-            self.clearSupersededRetainedCheckReplayOnMain()
+            self.clearSupersededRetainedCheckReplayOnMainIfCheckOwnsReplay(
+                admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
+            )
         }
         if error {
             if sendStats {
@@ -5375,7 +5415,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     if !inFlightDownload, diskMatch == nil, let registryRow = nextImpl, registryRow.isDownloading(),
                        !self.implementation.isInterruptedDownloadBundle(bundleId: registryRow.getId()) {
                         self.logger.info("Latest version has a download in progress, skipping this check.")
-                        self.clearAllRetainedNoNeedUpdateReplayOnMain()
+                        self.clearSupersededRetainedCheckReplayOnMainIfCheckOwnsReplay(
+                            admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
+                        )
                         self.endBackGroundTaskWithNotif(
                             msg: "Latest version is already downloading.",
                             latestVersionName: latestVersionName,
@@ -5467,7 +5509,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     if !needsDownload, !inFlightDownload, let active = nextImpl, active.isDownloading() {
                         // Another download still owns this row: it is neither verified nor reusable yet.
                         self.logger.info("Latest bundle is still downloading elsewhere, skipping reuse.")
-                        self.clearAllRetainedNoNeedUpdateReplayOnMain()
+                        self.clearSupersededRetainedCheckReplayOnMainIfCheckOwnsReplay(
+                            admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
+                        )
                         self.endBackGroundTaskWithNotif(
                             msg: "Latest version is already downloading.",
                             latestVersionName: latestVersionName,
@@ -5776,7 +5820,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                 error: false,
                                 plannedDirectUpdate: plannedDirectUpdate,
                                 notifyNoNeedUpdate: false,
-                                admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
+                                admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
+                                clearSupersededRetainedReplay: true
                             )
                         } else if directUpdateResult == .alreadyActive {
                             self.endBackGroundTaskWithNotif(
@@ -5913,7 +5958,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                             data: ["bundle": resolvedNext.toJSON()],
                             retainUntilConsumed: true,
                             clearRetainedEvents: ["noNeedUpdate", "updateCheckResult"],
-                            admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
+                            admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
+                            applyBackgroundCheckGenerationGuard: false,
+                            applyBackgroundCheckGenerationGuardToRetainedClears: true
                         )
                         self.endBackGroundTaskWithNotif(
                             msg: "update downloaded, autoUpdate onlyDownload",
@@ -6077,7 +6124,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 }
                 // Built-in `set` may reset fallback/next; restore the pre-install state for retry, but keep a
                 // bundle the app queued with next() during the reload.
-                self.restoreResetStateKeepingAppQueue(resetState, appChangedQueue: self.queuedBundleGeneration != stagedQueueGeneration)
+                self.restoreResetStateKeepingAppQueueUnderLock(
+                    resetState,
+                    stagedQueueGeneration: stagedQueueGeneration
+                )
                 self.nextBundleLock.unlock()
                 logger.error("Update to bundle: \(next!.toString()) Failed! Reload failed, keeping it as next")
                 return false
@@ -6333,7 +6383,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
         if !queued.isBuiltin() {
-            let deferredStatAppId = deferVersionBelowNativeStat ? self.deferredVersionFloorStatsAppId() : nil
+            let deferredStatAppId = deferVersionBelowNativeStat
+                ? self.deferredVersionFloorStatsAppId(defaults: defaults)
+                : nil
             do {
                 try self.implementation.requireVersionNotBelowBuiltin(
                     queued.getVersionName(),
@@ -6345,7 +6397,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 _ = self.implementation.setNextBundle(next: Optional<String>.none)
                 return
             }
-        } else if !self.fallbackMeetsVersionFloor(queued, deferVersionBelowNativeStat: deferVersionBelowNativeStat) {
+        } else if !self.fallbackMeetsVersionFloor(
+            queued,
+            deferVersionBelowNativeStat: deferVersionBelowNativeStat,
+            defaults: defaults
+        ) {
             _ = self.implementation.setNextBundle(next: Optional<String>.none)
             return
         }
