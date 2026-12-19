@@ -713,7 +713,7 @@ private final class ResetTrackingCapgoUpdater: CapgoUpdater {
     }
 }
 
-private final class ResetTestableCapacitorUpdaterPlugin: TestableCapacitorUpdaterPlugin {
+private class ResetTestableCapacitorUpdaterPlugin: TestableCapacitorUpdaterPlugin {
     override func canPerformResetTransition() -> Bool {
         true
     }
