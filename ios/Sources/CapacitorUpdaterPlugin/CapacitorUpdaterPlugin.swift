@@ -1822,6 +1822,19 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
+    private func clearSupersededRetainedCheckReplayOnMain() {
+        let work = {
+            self.retainedEventArguments?.removeObject(forKey: "noNeedUpdate")
+            self.retainedEventArguments?.removeObject(forKey: "updateCheckResult")
+            self.clearSupersededForwardedUpdaterEventTypes(["noNeedUpdate", "updateCheckResult"])
+        }
+        if Thread.isMainThread {
+            work()
+        } else {
+            DispatchQueue.main.sync(execute: work)
+        }
+    }
+
     /// CAPPlugin's listener storage is not thread-safe (ionic-team/capacitor#8157), so every
     /// event this plugin emits goes through the main thread. Calls already on main stay synchronous.
     private func backgroundCheckGenerationStillCurrent(_ admitted: UInt64) -> Bool {
@@ -1837,7 +1850,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         clearRetainedEvents: [String] = [],
         admittedBackgroundCheckGeneration: UInt64? = nil,
         applyBackgroundCheckGenerationGuard: Bool = true,
-        applyBackgroundCheckGenerationGuardToRetainedClears: Bool? = nil
+        applyBackgroundCheckGenerationGuardToRetainedClears: Bool? = nil,
+        applyBackgroundCheckGenerationGuardToRetainedRetention: Bool? = nil
     ) {
         let forwardToUpdaterEvent = CapacitorUpdaterPlugin.shouldForwardToUpdaterEvent(eventName)
         let periodicNoNeedUpdateRetentionBound = eventName == "noNeedUpdate" && periodCheckDelay > 0
@@ -1852,6 +1866,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             periodicNoNeedUpdateRetentionBound: periodicNoNeedUpdateRetentionBound
         )
         let guardRetainedClears = applyBackgroundCheckGenerationGuardToRetainedClears ?? applyBackgroundCheckGenerationGuard
+        let guardRetainedRetention = applyBackgroundCheckGenerationGuardToRetainedRetention ?? false
         let notify = {
             if applyBackgroundCheckGenerationGuard,
                let admitted = admittedBackgroundCheckGeneration,
@@ -1861,6 +1876,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             let retainedClearsAllowed = !(guardRetainedClears
                 && admittedBackgroundCheckGeneration != nil
                 && !self.backgroundCheckGenerationStillCurrent(admittedBackgroundCheckGeneration!))
+            let retainedRetentionAllowed = !(guardRetainedRetention
+                && admittedBackgroundCheckGeneration != nil
+                && !self.backgroundCheckGenerationStillCurrent(admittedBackgroundCheckGeneration!))
+            let effectiveRetainNamedEvent = retainNamedEvent && retainedRetentionAllowed
+            let effectiveRetainUpdaterEvent = retainUpdaterEvent && retainedRetentionAllowed
             if retainedClearsAllowed {
                 for retainedEventName in clearRetainedEvents {
                     self.retainedEventArguments?.removeObject(forKey: retainedEventName)
@@ -1868,16 +1888,18 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 if clearRetainedEvents.contains("updateCheckResult") {
                     self.clearSupersededForwardedUpdaterEventTypes(["updateCheckResult"])
                 }
-                if clearRetainedEvents.contains("noNeedUpdate") || (eventName == "noNeedUpdate" && retainNamedEvent) {
+                if clearRetainedEvents.contains("noNeedUpdate") {
+                    self.clearAllRetainedNoNeedUpdateReplay()
+                } else if eventName == "noNeedUpdate" && effectiveRetainNamedEvent {
                     self.clearAllRetainedNoNeedUpdateReplay()
                 }
             }
-            self.notifyListeners(eventName, data: data, retainUntilConsumed: retainNamedEvent)
+            self.notifyListeners(eventName, data: data, retainUntilConsumed: effectiveRetainNamedEvent)
             if forwardToUpdaterEvent {
                 self.notifyListeners(
                     CapacitorUpdaterPlugin.updaterEvent,
                     data: CapacitorUpdaterPlugin.updaterEventPayload(eventName: eventName, data: data),
-                    retainUntilConsumed: retainUpdaterEvent
+                    retainUntilConsumed: effectiveRetainUpdaterEvent
                 )
             }
         }
@@ -4955,10 +4977,14 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         sendStats: Bool = true,
         notifyNoNeedUpdate: Bool = true,
         preserveBlockedUpdateCheckResult: Bool = false,
-        admittedBackgroundCheckGeneration: UInt64? = nil
+        admittedBackgroundCheckGeneration: UInt64? = nil,
+        clearSupersededRetainedReplay: Bool = false
     ) {
         self.consumeOnLaunchDirectUpdateAttempt(plannedDirectUpdate: plannedDirectUpdate)
 
+        if clearSupersededRetainedReplay && !error {
+            self.clearSupersededRetainedCheckReplayOnMain()
+        }
         if error {
             if sendStats {
                 self.implementation.sendStats(action: failureAction, versionName: current.getVersionName())
@@ -4966,7 +4992,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             self.notifyListenersOnMain(
                 failureEvent,
                 data: ["version": latestVersionName],
-                clearRetainedEvents: ["noNeedUpdate"],
+                clearRetainedEvents: ["noNeedUpdate", "updateCheckResult"],
                 admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
             )
         }
@@ -4987,7 +5013,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         preserveBlockedUpdateCheckResult: preserveBlockedUpdateCheckResult
                     ),
                     admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
-                    applyBackgroundCheckGenerationGuard: false
+                    applyBackgroundCheckGenerationGuard: false,
+                    applyBackgroundCheckGenerationGuardToRetainedClears: true,
+                    applyBackgroundCheckGenerationGuardToRetainedRetention: true
                 )
             }
         }
@@ -5725,7 +5753,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                 error: false,
                                 plannedDirectUpdate: plannedDirectUpdate,
                                 notifyNoNeedUpdate: false,
-                                admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
+                                admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
+                                clearSupersededRetainedReplay: true
                             )
                             return
                         }

@@ -288,9 +288,14 @@ extension CapacitorUpdaterPlugin {
     func clearIncomingPreviewTransition() {
         self.previewTransitionClearWorkItem?.cancel()
         self.previewTransitionClearWorkItem = nil
+        defaultChannelStateLock.lock()
         self.isLeavingPreviewForIncomingLink = false
-        if !self.previewSessionEnabled {
+        let shouldFlush = !self.previewSessionEnabled
+        if shouldFlush {
             self.implementation.previewSession = false
+        }
+        defaultChannelStateLock.unlock()
+        if shouldFlush {
             self.implementation.flushPendingVersionBelowNativeStat()
         }
     }
