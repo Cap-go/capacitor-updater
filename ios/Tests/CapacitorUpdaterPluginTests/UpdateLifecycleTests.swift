@@ -639,6 +639,8 @@ final class UpdateLifecycleTests: XCTestCase {
         updater.defaultChannel = "preview-channel"
         XCTAssertTrue(plugin.restorePreviewPreviousDefaultChannel())
         XCTAssertEqual(updater.defaultChannel, "")
+        XCTAssertTrue(plugin.pendingDurableDefaultChannelRestore)
+        XCTAssertTrue(plugin.pendingDurableDefaultChannelRestorePrefersConfiguredChannel)
         XCTAssertTrue(FileManager.default.fileExists(atPath: snapshot.path))
     }
     #endif

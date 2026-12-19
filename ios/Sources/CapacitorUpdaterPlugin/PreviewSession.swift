@@ -317,6 +317,7 @@ extension CapacitorUpdaterPlugin {
         }
         if UserDefaults.standard.object(forKey: self.previewPreviousDefaultChannelWasSetDefaultsKey) == nil {
             self.pendingDurableDefaultChannelRestore = false
+            self.pendingDurableDefaultChannelRestorePrefersConfiguredChannel = false
             return true
         }
         guard let stateFile = self.defaultChannelStateFile(),
@@ -337,6 +338,33 @@ extension CapacitorUpdaterPlugin {
             return false
         }
         self.pendingDurableDefaultChannelRestore = false
+        self.pendingDurableDefaultChannelRestorePrefersConfiguredChannel = false
+        return true
+    }
+
+    private func reconcileDefaultChannelRecoverySnapshotBeforePreviewEntry() -> Bool {
+        guard let snapshotFile = self.defaultChannelPreviewSnapshotFile(),
+              let stateFile = self.defaultChannelStateFile() else {
+            return false
+        }
+        guard case let .snapshot(authoritativeChannel) = self.defaultChannelPreviewSnapshot(file: snapshotFile) else {
+            return true
+        }
+        let state = self.defaultChannelState(file: stateFile)
+        if state.exists, state.isReadable, state.channel == authoritativeChannel {
+            return true
+        }
+        do {
+            try self.persistDefaultChannelState(channel: authoritativeChannel, file: stateFile)
+        } catch {
+            logger.error("Cannot reconcile recovery snapshot channel before preview entry")
+            return false
+        }
+        self.reconcileDefaultChannelDefaults(with: authoritativeChannel)
+        let configDefaultChannel = self.getStringConfig("defaultChannel", defaultValue: "")
+        self.implementation.defaultChannel = authoritativeChannel ?? configDefaultChannel
+        self.pendingDurableDefaultChannelRestore = false
+        self.pendingDurableDefaultChannelRestorePrefersConfiguredChannel = false
         return true
     }
 
@@ -371,6 +399,12 @@ extension CapacitorUpdaterPlugin {
         guard self.resolvePendingDurableDefaultChannelRestoreBeforePreviewEntry() else {
             _ = self.implementation.setPreviewFallbackBundle(fallback: nil)
             logger.error("Cannot enter preview until durable default channel restore succeeds")
+            return false
+        }
+
+        guard self.reconcileDefaultChannelRecoverySnapshotBeforePreviewEntry() else {
+            _ = self.implementation.setPreviewFallbackBundle(fallback: nil)
+            logger.error("Cannot reconcile recovery snapshot before preview entry")
             return false
         }
 
@@ -616,6 +650,12 @@ extension CapacitorUpdaterPlugin {
 
         self.showPreviewTransitionLoader(reason: "set-preview")
         DispatchQueue.global(qos: .userInitiated).async {
+            guard self.beginPreviewSelectionIfIdle() else {
+                self.hidePreviewTransitionLoader(reason: "set-preview-overlap")
+                call.reject("Another preview selection is already in progress")
+                return
+            }
+            defer { self.endPreviewSelection() }
             let candidate = self.implementation.getBundleInfo(id: id)
             if candidate.isErrorStatus() {
                 self.hidePreviewTransitionLoader(reason: "set-preview-invalid")
@@ -671,6 +711,10 @@ extension CapacitorUpdaterPlugin {
         guard self.allowPreview, let preview = self.storedPreviewInfo(id: id) else {
             return false
         }
+        guard self.beginPreviewSelectionIfIdle() else {
+            return false
+        }
+        defer { self.endPreviewSelection() }
 
         self.showPreviewTransitionLoader(reason: "set-preview-menu")
         let candidate = self.implementation.getBundleInfo(id: id)
@@ -1132,6 +1176,7 @@ extension CapacitorUpdaterPlugin {
                 logger.warn("Cannot migrate default channel preview snapshot: \(error.localizedDescription)")
                 self.applyRestoredDefaultChannelFromPreview(previousDefaultChannel)
                 self.pendingDurableDefaultChannelRestore = true
+                self.pendingDurableDefaultChannelRestorePrefersConfiguredChannel = false
                 return false
             }
         case .unreadable:
@@ -1139,6 +1184,7 @@ extension CapacitorUpdaterPlugin {
             let configDefaultChannel = self.getStringConfig("defaultChannel", defaultValue: "")
             self.implementation.defaultChannel = configDefaultChannel
             self.pendingDurableDefaultChannelRestore = true
+            self.pendingDurableDefaultChannelRestorePrefersConfiguredChannel = true
             return true
         }
 
@@ -1196,6 +1242,7 @@ extension CapacitorUpdaterPlugin {
         self.applyRestoredDefaultChannelFromPreview(channel)
         if !didPersist {
             self.pendingDurableDefaultChannelRestore = true
+            self.pendingDurableDefaultChannelRestorePrefersConfiguredChannel = false
         }
         return didPersist
     }
