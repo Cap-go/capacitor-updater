@@ -68,7 +68,12 @@ import UIKit
     public var builtinMinimum: Bool = false
     private let versionFloorRejectionLock = NSLock()
     private var lastVersionFloorRejection: String?
-    private var pendingVersionBelowNativeStats: [String] = []
+    private struct PendingVersionBelowNativeStat {
+        let appId: String
+        let version: String
+    }
+
+    private var pendingVersionBelowNativeStats: [PendingVersionBelowNativeStat] = []
     /// Error raised when `httpsOnly` is set and a URL is not https.
     public static func httpsOnlyError(_ url: URL) -> NSError {
         return NSError(
@@ -854,8 +859,8 @@ import UIKit
             logger?.error(message)
             if self.canQueueStats() {
                 self.flushPendingVersionBelowNativeStat()
-                if self.sendVersionBelowNativeStatIfNeeded(version: version, message: message) {
-                    self.removePendingVersionBelowNativeStat(version)
+                if self.sendVersionBelowNativeStatIfNeeded(version: version, message: message, appId: self.appId) {
+                    self.removePendingVersionBelowNativeStat(version, appId: self.appId)
                 }
             } else if deferVersionBelowNativeStat {
                 self.appendPendingVersionBelowNativeStat(version)
@@ -871,13 +876,15 @@ import UIKit
 
     private func appendPendingVersionBelowNativeStat(_ version: String) {
         versionFloorRejectionLock.lock()
-        pendingVersionBelowNativeStats.append(version)
+        pendingVersionBelowNativeStats.append(PendingVersionBelowNativeStat(appId: self.appId, version: version))
         versionFloorRejectionLock.unlock()
     }
 
-    private func removePendingVersionBelowNativeStat(_ version: String) {
+    private func removePendingVersionBelowNativeStat(_ version: String, appId: String? = nil) {
         versionFloorRejectionLock.lock()
-        if let index = pendingVersionBelowNativeStats.firstIndex(of: version) {
+        if let index = pendingVersionBelowNativeStats.firstIndex(where: { entry in
+            entry.version == version && (appId == nil || entry.appId == appId)
+        }) {
             pendingVersionBelowNativeStats.remove(at: index)
         }
         versionFloorRejectionLock.unlock()
@@ -889,12 +896,12 @@ import UIKit
         versionFloorRejectionLock.unlock()
     }
 
-    private func takePendingVersionBelowNativeStats() -> [String] {
+    private func takePendingVersionBelowNativeStats() -> [PendingVersionBelowNativeStat] {
         versionFloorRejectionLock.lock()
         defer { versionFloorRejectionLock.unlock() }
-        let versions = pendingVersionBelowNativeStats
+        let entries = pendingVersionBelowNativeStats
         pendingVersionBelowNativeStats = []
-        return versions
+        return entries
     }
 
     /// Sends a latched `version_below_native` stat once stats can be queued (for example after plugin load).
@@ -906,20 +913,22 @@ import UIKit
         guard self.canQueueStats() else {
             return
         }
-        let versions = takePendingVersionBelowNativeStats()
-        guard !versions.isEmpty else {
+        let entries = takePendingVersionBelowNativeStats()
+        guard !entries.isEmpty else {
             return
         }
-        for version in versions {
-            let message = "Bundle version \(version) is below native version \(self.versionBuild) (builtinMinimum)"
-            if !self.sendVersionBelowNativeStatIfNeeded(version: version, message: message) {
-                self.appendPendingVersionBelowNativeStat(version)
+        for entry in entries {
+            let message = "Bundle version \(entry.version) is below native version \(self.versionBuild) (builtinMinimum)"
+            if !self.sendVersionBelowNativeStatIfNeeded(version: entry.version, message: message, appId: entry.appId) {
+                versionFloorRejectionLock.lock()
+                pendingVersionBelowNativeStats.append(entry)
+                versionFloorRejectionLock.unlock()
             }
         }
     }
 
     @discardableResult
-    private func sendVersionBelowNativeStatIfNeeded(version: String, message: String) -> Bool {
+    private func sendVersionBelowNativeStatIfNeeded(version: String, message: String, appId: String? = nil) -> Bool {
         var previousMarker: String?
         var shouldSend = false
         versionFloorRejectionLock.lock()
@@ -932,7 +941,7 @@ import UIKit
         guard shouldSend else {
             return true
         }
-        if self.sendStats(action: "version_below_native", versionName: version) {
+        if self.sendStats(action: "version_below_native", versionName: version, appIdOverride: appId) {
             return true
         }
         versionFloorRejectionLock.lock()
@@ -4711,18 +4720,25 @@ import UIKit
     }()
 
     @discardableResult
-    func sendStats(action: String, versionName: String? = nil, oldVersionName: String? = "") -> Bool {
-        sendStatsWithMetadata(action: action, versionName: versionName, oldVersionName: oldVersionName, metadata: nil, onSent: nil)
+    func sendStats(action: String, versionName: String? = nil, oldVersionName: String? = "", appIdOverride: String? = nil) -> Bool {
+        sendStatsWithMetadata(
+            action: action,
+            versionName: versionName,
+            oldVersionName: oldVersionName,
+            metadata: nil,
+            appIdOverride: appIdOverride,
+            onSent: nil
+        )
     }
 
     @discardableResult
     func sendStats(action: String, versionName: String?, oldVersionName: String?, metadata: [String: String]) -> Bool {
-        sendStatsWithMetadata(action: action, versionName: versionName, oldVersionName: oldVersionName, metadata: metadata, onSent: nil)
+        sendStatsWithMetadata(action: action, versionName: versionName, oldVersionName: oldVersionName, metadata: metadata, appIdOverride: nil, onSent: nil)
     }
 
     @discardableResult
     func sendStats(action: String, versionName: String?, oldVersionName: String?, metadata: [String: String], onSent: @escaping () -> Void) -> Bool {
-        sendStatsWithMetadata(action: action, versionName: versionName, oldVersionName: oldVersionName, metadata: metadata, onSent: onSent)
+        sendStatsWithMetadata(action: action, versionName: versionName, oldVersionName: oldVersionName, metadata: metadata, appIdOverride: nil, onSent: onSent)
     }
 
     @discardableResult
@@ -4731,6 +4747,7 @@ import UIKit
         versionName: String?,
         oldVersionName: String?,
         metadata: [String: String]?,
+        appIdOverride: String? = nil,
         onSent: (() -> Void)?
     ) -> Bool {
         if statsStopped {
@@ -4750,11 +4767,12 @@ import UIKit
 
         let resolvedVersionName = versionName ?? getCurrentBundle().getVersionName()
         let info = createInfoObject()
+        let resolvedAppId = appIdOverride ?? info.app_id
 
         let event = StatsEvent(
             platform: info.platform,
             device_id: info.device_id,
-            app_id: info.app_id,
+            app_id: resolvedAppId,
             custom_id: info.custom_id,
             version_build: info.version_build,
             version_code: info.version_code,

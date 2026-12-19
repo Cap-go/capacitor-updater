@@ -490,20 +490,38 @@ final class UpdateLifecycleTests: XCTestCase {
 
     func testPreviewChannelRestoreAppliesChannelWhenSnapshotMigrationFails() throws {
         let suite = UUID().uuidString
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
-        plugin.snapshotURL = root
+        let parentFile = root.appendingPathComponent("parent")
+        try Data("x".utf8).write(to: parentFile)
+        let snapshot = parentFile.appendingPathComponent("snapshot")
+        plugin.snapshotURL = snapshot
         plugin.stateURL = root.appendingPathComponent("state")
-        defaults.set(true, forKey: plugin.previewPreviousDefaultChannelWasSetDefaultsKey)
-        defaults.set("live-channel", forKey: plugin.previewPreviousDefaultChannelDefaultsKey)
+
+        let wasSetKey = plugin.previewPreviousDefaultChannelWasSetDefaultsKey
+        let channelKey = plugin.previewPreviousDefaultChannelDefaultsKey
+        let savedWasSet = UserDefaults.standard.object(forKey: wasSetKey)
+        let savedChannel = UserDefaults.standard.string(forKey: channelKey)
+        defer {
+            if let savedWasSet {
+                UserDefaults.standard.set(savedWasSet, forKey: wasSetKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: wasSetKey)
+            }
+            if let savedChannel {
+                UserDefaults.standard.set(savedChannel, forKey: channelKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: channelKey)
+            }
+        }
+        UserDefaults.standard.set(true, forKey: wasSetKey)
+        UserDefaults.standard.set("live-channel", forKey: channelKey)
         updater.defaultChannel = "preview-channel"
         XCTAssertFalse(plugin.restorePreviewPreviousDefaultChannel())
         XCTAssertEqual(updater.defaultChannel, "live-channel")
-        XCTAssertEqual(defaults.string(forKey: plugin.previewPreviousDefaultChannelDefaultsKey), "live-channel")
-        XCTAssertNotNil(defaults.object(forKey: plugin.previewPreviousDefaultChannelWasSetDefaultsKey))
+        XCTAssertEqual(UserDefaults.standard.string(forKey: channelKey), "live-channel")
+        XCTAssertNotNil(UserDefaults.standard.object(forKey: wasSetKey))
     }
 
     func testSwitchingPreviewReloadFailureKeepsSessionAndBundle() throws {

@@ -417,9 +417,10 @@ declare module '@capacitor/cli' {
        * This is intended for trusted container apps that implement Expo Go-style preview flows.
        *
        * On iOS, native preview session code in `PreviewSession.swift` is excluded from compilation by default and compiled
-       * in only when this option is set to `true` in `capacitor.config` before running `cap sync`. This flag does not
-       * control the shared shake menu; see {@link PluginsConfig.CapacitorUpdater.shakeMenu} and
-       * {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector} for that build-time inclusion rule.
+       * in only when this option is set to `true` in `capacitor.config` before running `cap sync`. This flag is the only
+       * opt-in for iOS preview-session native code. It is also one of three opt-ins for the shared shake/gesture menu on
+       * iOS and Android (`shakeMenu` and {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector} are the others).
+       * `shakeMenu` alone does not include `PreviewSession.swift`.
        *
        * Only available for Android and iOS.
        *
@@ -544,7 +545,10 @@ declare module '@capacitor/cli' {
       shakeMenu?: boolean;
 
       /**
-       * @deprecated Use `shakeMenu` instead. Kept for backward-compatible TypeScript config.
+       * @deprecated No longer controls native menu inclusion at build time. Kept for backward-compatible TypeScript config.
+       * To keep the shared menu excluded, leave `shakeMenu`, {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector},
+       * and {@link PluginsConfig.CapacitorUpdater.allowPreview} unset or `false`. Setting `shakeMenu: true` compiles the menu
+       * in even if this flag was previously used to exclude it.
        * @since 8.48.0
        */
       stripShakeMenu?: boolean;

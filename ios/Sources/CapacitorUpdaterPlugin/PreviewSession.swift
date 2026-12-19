@@ -355,17 +355,52 @@ extension CapacitorUpdaterPlugin {
     private struct PreviewSelectionRollbackState {
         let previewSessionWasActive: Bool
         let resetState: CapgoUpdater.ResetState
+        let stagedQueueGeneration: UInt64
+        let appId: String
+        let previewAppId: String?
+        let previewPayloadUrl: String?
+        let previewName: String?
+        let previewSource: String?
+        let shakeMenuEnabled: Bool
+        let shakeChannelSelectorEnabled: Bool
+        let shakeMenuGesture: String
     }
 
     private func capturePreviewSelectionRollbackState() -> PreviewSelectionRollbackState {
-        PreviewSelectionRollbackState(
+        self.nextBundleLock.lock()
+        let stagedQueueGeneration = self.queuedBundleGeneration
+        self.nextBundleLock.unlock()
+        return PreviewSelectionRollbackState(
             previewSessionWasActive: self.previewSessionEnabled,
-            resetState: self.implementation.captureResetState()
+            resetState: self.implementation.captureResetState(),
+            stagedQueueGeneration: stagedQueueGeneration,
+            appId: self.implementation.appId,
+            previewAppId: UserDefaults.standard.string(forKey: self.previewAppIdDefaultsKey),
+            previewPayloadUrl: UserDefaults.standard.string(forKey: self.previewPayloadUrlDefaultsKey),
+            previewName: UserDefaults.standard.string(forKey: self.previewNameDefaultsKey),
+            previewSource: UserDefaults.standard.string(forKey: self.previewSourceDefaultsKey),
+            shakeMenuEnabled: self.shakeMenuEnabled,
+            shakeChannelSelectorEnabled: self.shakeChannelSelectorEnabled,
+            shakeMenuGesture: self.shakeMenuGesture
         )
     }
 
     private func revertFailedPreviewSelection(_ rollback: PreviewSelectionRollbackState) {
-        self.implementation.restoreResetState(rollback.resetState)
+        self.nextBundleLock.lock()
+        let appChangedQueue = self.queuedBundleGeneration != rollback.stagedQueueGeneration
+        self.nextBundleLock.unlock()
+        self.restoreResetStateKeepingAppQueue(rollback.resetState, appChangedQueue: appChangedQueue)
+        self.replaceAppIdentity(rollback.appId)
+        self.restorePreviewMetadataDefaults(
+            appId: rollback.previewAppId,
+            payloadUrl: rollback.previewPayloadUrl,
+            name: rollback.previewName,
+            source: rollback.previewSource
+        )
+        self.shakeMenuEnabled = rollback.shakeMenuEnabled
+        self.shakeChannelSelectorEnabled = rollback.shakeChannelSelectorEnabled
+        self.shakeMenuGesture = rollback.shakeMenuGesture
+        self.syncShakeMenuGestureRecognizer()
         if rollback.previewSessionWasActive {
             self.previewSessionEnabled = true
             self.implementation.previewSession = true
@@ -376,6 +411,35 @@ extension CapacitorUpdaterPlugin {
             self.cancelPreviewEntry()
         }
         self.restoreLiveBundleStateAfterFailedReload()
+    }
+
+    private func restorePreviewMetadataDefaults(
+        appId: String?,
+        payloadUrl: String?,
+        name: String?,
+        source: String?
+    ) {
+        if let appId, !appId.isEmpty {
+            UserDefaults.standard.set(appId, forKey: self.previewAppIdDefaultsKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: self.previewAppIdDefaultsKey)
+        }
+        if let payloadUrl, !payloadUrl.isEmpty {
+            UserDefaults.standard.set(payloadUrl, forKey: self.previewPayloadUrlDefaultsKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: self.previewPayloadUrlDefaultsKey)
+        }
+        if let name, !name.isEmpty {
+            UserDefaults.standard.set(name, forKey: self.previewNameDefaultsKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: self.previewNameDefaultsKey)
+        }
+        if let source, !source.isEmpty {
+            UserDefaults.standard.set(source, forKey: self.previewSourceDefaultsKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: self.previewSourceDefaultsKey)
+        }
+        UserDefaults.standard.synchronize()
     }
 
     func cancelPreviewEntry() {
@@ -513,7 +577,6 @@ extension CapacitorUpdaterPlugin {
                 call.reject("Could not save current bundle as preview fallback")
                 return
             }
-            let rollback = self.capturePreviewSelectionRollbackState()
 
             guard self.implementation.set(id: id) else {
                 self.cancelPreviewEntry()
@@ -523,6 +586,7 @@ extension CapacitorUpdaterPlugin {
             }
 
             let bundle = self.implementation.getBundleInfo(id: id)
+            let rollback = self.capturePreviewSelectionRollbackState()
             self.updateCurrentPreviewSessionMetadata(from: preview)
             self.activatePreviewSessionState()
             _ = self.recordPreviewBundle(bundle)
@@ -564,7 +628,6 @@ extension CapacitorUpdaterPlugin {
             self.hidePreviewTransitionLoader(reason: "set-preview-menu-fallback-failed")
             return false
         }
-        let rollback = self.capturePreviewSelectionRollbackState()
 
         guard self.implementation.set(id: id) else {
             self.cancelPreviewEntry()
@@ -573,6 +636,7 @@ extension CapacitorUpdaterPlugin {
         }
 
         let bundle = self.implementation.getBundleInfo(id: id)
+        let rollback = self.capturePreviewSelectionRollbackState()
         self.updateCurrentPreviewSessionMetadata(from: preview)
         self.activatePreviewSessionState()
         _ = self.recordPreviewBundle(bundle)

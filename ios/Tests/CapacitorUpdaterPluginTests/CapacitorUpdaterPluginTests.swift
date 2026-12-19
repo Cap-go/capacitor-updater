@@ -3398,6 +3398,17 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertEqual(testPlugin.retainedUpdaterEventPayloadTypesForTesting(), ["appReady"])
     }
 
+    func testTriggerBackgroundUpdateCheckTakeoverAfterTimeoutClearsRetainedNoNeedUpdate() {
+        let (testPlugin, _) = makeAtBackgroundPlugin()
+        testPlugin.seedRetainedUpdaterEventsForTesting([
+            ["type": "noNeedUpdate", "data": ["bundle": [:]]],
+            ["type": "appReady", "data": ["status": "ok"]]
+        ])
+        testPlugin.simulateTimedOutDownloadInProgressForTesting()
+        XCTAssertEqual(testPlugin.triggerBackgroundUpdateCheck(), "queued")
+        XCTAssertEqual(testPlugin.retainedUpdaterEventPayloadTypesForTesting(), ["appReady"])
+    }
+
     func testNoNeedUpdateUpdaterEventRetentionWhenPeriodicChecksAreDisabled() {
         XCTAssertTrue(
             CapacitorUpdaterPlugin.shouldRetainUpdaterEventWhenForwarding(
