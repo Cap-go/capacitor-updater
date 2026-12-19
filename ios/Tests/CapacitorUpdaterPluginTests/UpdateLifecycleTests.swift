@@ -199,6 +199,10 @@ private final class LifecyclePlugin: CapacitorUpdaterPlugin {
         reloadResult
     }
 
+    override func runBackgroundDownloadWork(_ work: @escaping () -> Void) {
+        work()
+    }
+
     override func notifyListeners(_ eventName: String, data: [String: Any]?, retainUntilConsumed retain: Bool) {
         events.append(eventName)
         if let data {
@@ -348,7 +352,7 @@ final class UpdateLifecycleTests: XCTestCase {
             XCTAssertThrowsError(try plugin.downloadBundle(
                 urlString: url, version: "2.0.0", sessionKey: "", checksum: "", manifestEntries: []
             )) { error in
-                XCTAssertEqual(error.localizedDescription, "Empty download manifest")
+                XCTAssertEqual(error.localizedDescription, "Manifest is empty")
             }
         }
     }
