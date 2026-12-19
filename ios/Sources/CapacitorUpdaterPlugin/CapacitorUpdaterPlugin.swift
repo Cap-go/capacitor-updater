@@ -3074,7 +3074,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             retainUntilConsumed: true,
             clearRetainedEvents: ["noNeedUpdate", "updateCheckResult"],
             admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
-            applyBackgroundCheckGenerationGuard: false,
+            applyBackgroundCheckGenerationGuard: !bundle.isBuiltin(),
             applyBackgroundCheckGenerationGuardToRetainedClears: true,
             applyBackgroundCheckGenerationGuardToRetainedRetention: true
         )

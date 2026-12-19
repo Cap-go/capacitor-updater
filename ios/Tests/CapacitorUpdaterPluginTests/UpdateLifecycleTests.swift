@@ -222,6 +222,10 @@ private final class LifecyclePlugin: CapacitorUpdaterPlugin {
         reloadResult
     }
 
+    override func reloadWithoutWaitingForAppReady() -> Bool {
+        reloadResult
+    }
+
     override func runBackgroundDownloadWork(_ work: @escaping () -> Void) {
         work()
     }
