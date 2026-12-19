@@ -346,7 +346,7 @@ case "${1:-}" in
     # A caller in the same step needs the selected device on stdout, not in a later step.
     unset GITHUB_ENV
     wait_for_simulator_boot "${2:-300}" >&2 || exit 1
-    test -s "$SIMULATOR_ID_FILE"
+    [[ -s "$SIMULATOR_ID_FILE" ]]
     cat "$SIMULATOR_ID_FILE"
     ;;
   wait-boot)
