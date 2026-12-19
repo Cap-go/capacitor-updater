@@ -99,7 +99,12 @@ else
   DERIVED_DATA_PATH="$(mktemp -d "${TMPDIR:-/tmp}/capgo-maestro-ios-derived-data.XXXXXX")"
 fi
 
-SIMULATOR_ID="${CAPGO_MAESTRO_IOS_SIMULATOR_ID:-$(default_simulator_id)}"
+WAIT_FOR_BOOT="${CAPGO_MAESTRO_IOS_WAIT_FOR_BOOT:-0}"
+if [[ "$WAIT_FOR_BOOT" == "1" ]]; then
+  SIMULATOR_ID=""
+else
+  SIMULATOR_ID="${CAPGO_MAESTRO_IOS_SIMULATOR_ID:-$(default_simulator_id)}"
+fi
 APP_PATH="${CAPGO_MAESTRO_IOS_APP_PATH:-$DERIVED_DATA_PATH/Build/Products/Debug-iphonesimulator/App.app}"
 
 maestro_runtime_js() {
@@ -1373,7 +1378,7 @@ if [[ "$SCENARIO_SELECTION" != "all" ]] && ! is_supported_scenario "$SCENARIO_SE
   exit 1
 fi
 
-if [[ -z "${SIMULATOR_ID:-}" ]]; then
+if [[ "$WAIT_FOR_BOOT" != "1" && -z "${SIMULATOR_ID:-}" ]]; then
   echo "No available iPhone simulator found. Please install one via Xcode." >&2
   exit 1
 fi
@@ -1385,8 +1390,8 @@ mkdir -p "$RESULTS_DIR"
 
 echo "Using iOS device server URL: $DEVICE_SERVER_URL"
 
-if [[ "${CAPGO_MAESTRO_IOS_BOOTSTRAPPED:-0}" == "1" ]]; then
-  # scripts/maestro/ios-ci-bootstrap.sh already booted the simulator and disabled animations.
+if [[ "$WAIT_FOR_BOOT" == "1" || "${CAPGO_MAESTRO_IOS_BOOTSTRAPPED:-0}" == "1" ]]; then
+  # The CI bootstrap owns simulator startup and animation settings.
   :
 elif [[ "${CAPGO_MAESTRO_IOS_SKIP_BOOT:-0}" == "1" ]]; then
   xcrun simctl boot "$SIMULATOR_ID" >/dev/null 2>&1 || true
@@ -1411,6 +1416,12 @@ else
   bun "$ROOT_DIR/scripts/maestro/build-bundles.mjs" "$SCENARIO_SELECTION"
 fi
 
+# Prepare the server and assets while CoreSimulator starts. Only installation needs the device.
 start_fake_server
+if [[ "$WAIT_FOR_BOOT" == "1" ]]; then
+  SIMULATOR_ID="$("$ROOT_DIR/scripts/maestro/ios-ci-bootstrap.sh" wait-boot-id 300)"
+  [[ -n "$SIMULATOR_ID" ]] || exit 1
+  CAPGO_MAESTRO_IOS_DRIVER_PENDING=1
+fi
 
 run_selected_scenarios
