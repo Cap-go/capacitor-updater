@@ -14,7 +14,7 @@ port=7001
 if [[ "$device" == "--extract" ]]; then
   unzip -p "$jar" "driver-iPhoneSimulator/Debug-iphonesimulator/$runner.zip" > "$work/runner.zip"
   unzip -q "$work/runner.zip" -d "$work"
-  test -f "$work/$runner.app/Info.plist"
+  [[ -f "$work/$runner.app/Info.plist" ]]
   echo "Extracted Maestro XCTest runner in ${SECONDS}s"
   exit 0
 fi
