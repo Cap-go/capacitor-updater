@@ -9,9 +9,17 @@ import CryptoKit
 
 public struct CryptoCipher {
     private static var logger: Logger?
+    private static let fallbackLogger = Logger(
+        withTag: "CryptoCipher",
+        options: Logger.Options(level: .silent)
+    )
 
     public static func setLogger(_ logger: Logger) {
         self.logger = logger
+    }
+
+    private static func resolvedLogger() -> Logger {
+        logger ?? fallbackLogger
     }
 
     private static func logInfo(_ message: String) {
