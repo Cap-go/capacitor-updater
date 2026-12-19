@@ -70,6 +70,17 @@ class IOSFlowArtifactTests(unittest.TestCase):
         self.artifacts = self.root / 'assets'
         self.artifacts.mkdir()
 
+    def test_smoke_timeout_stops_nested_launch(self):
+        smoke = (pathlib.Path(__file__).parent.parent / 'test-maestro-ios.sh').read_text()
+        start = smoke.index('run_with_timeout() {')
+        helper = smoke[start:smoke.index('\n}', start) + 2]
+        # A surviving child keeps the output pipe open and emits a late launch marker.
+        result = self.run_shell(helper + """
+run_with_timeout 1 bash -c '(echo starting; sleep 3; echo late-launch) & wait'
+""")
+        self.assertEqual(result.returncode, 124, result.stderr)
+        self.assertEqual(result.stdout.strip(), 'starting')
+
     def test_prebuilt_smoke_driver(self):
         runner = 'maestro-driver-iosUITests-Runner'
         lib = self.root / '.maestro/lib'

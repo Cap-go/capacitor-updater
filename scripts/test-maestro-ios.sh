@@ -106,18 +106,22 @@ run_with_timeout() {
   shift
 
   python3 - "$timeout_seconds" "$@" <<'PY'
+import os
+import signal
 import subprocess
 import sys
 
-timeout_seconds = int(sys.argv[1])
-command = sys.argv[2:]
-
+# A stalled simulator launch must not outlive its helper and race EXIT cleanup.
+process = subprocess.Popen(sys.argv[2:], start_new_session=True)
 try:
-    completed = subprocess.run(command, timeout=timeout_seconds)
+    sys.exit(process.wait(timeout=int(sys.argv[1])))
 except subprocess.TimeoutExpired:
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    process.wait()
     sys.exit(124)
-
-sys.exit(completed.returncode)
 PY
   return $?
 }
