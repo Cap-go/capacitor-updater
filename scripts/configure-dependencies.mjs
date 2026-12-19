@@ -248,7 +248,6 @@ function writeIfChanged(filePath, next) {
   if (current === next) {
     return false;
   }
-  detachPathBeforeWrite(filePath);
   const tempDir = fs.mkdtempSync(path.join(path.dirname(filePath), '.capgo-features-'));
   try {
     const tempFile = path.join(tempDir, path.basename(filePath));

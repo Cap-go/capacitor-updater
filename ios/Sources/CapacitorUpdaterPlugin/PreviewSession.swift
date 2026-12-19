@@ -494,6 +494,9 @@ extension CapacitorUpdaterPlugin {
         self.shakeChannelSelectorEnabled = rollback.shakeChannelSelectorEnabled
         self.shakeMenuGesture = rollback.shakeMenuGesture
         self.syncShakeMenuGestureRecognizer()
+        if !self.restorePreviewPreviousDefaultChannel() {
+            logger.warn("Default channel preview restore will retry after failed preview selection")
+        }
         if rollback.previewSessionWasActive {
             self.previewSessionEnabled = true
             self.implementation.previewSession = true

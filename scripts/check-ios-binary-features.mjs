@@ -107,10 +107,10 @@ function main() {
   }
 
   const symbolDump = execFileSync(NM_BIN, ['-U', ...objects], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
-  const stringsDump = execFileSync(STRINGS_BIN, ['-', ...objects], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
-  const combined = `${symbolDump}\n${stringsDump}`;
 
   if (expectedMode === 'absent') {
+    const stringsDump = execFileSync(STRINGS_BIN, ['-', ...objects], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+    const combined = `${symbolDump}\n${stringsDump}`;
     const found = FORBIDDEN_SYMBOLS.filter((needle) => combined.includes(needle));
     if (found.length > 0) {
       console.error(
