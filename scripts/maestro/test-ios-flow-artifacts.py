@@ -226,6 +226,34 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
         self.assertNotIn('bootout', calls)
         self.assertFalse(list(self.root.glob('capgo-ios-maestro-bin.*')))
 
+        for status, expected in [('ok', simulator), ('failed:simulator boot', '')]:
+            (state / 'status').write_text(status)
+            result = subprocess.run(['bash', str(script), 'wait-boot-id'], env=env,
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode == 0, bool(expected), result.stderr)
+            self.assertEqual(result.stdout.strip(), expected)
+
+    def test_server_precedes_boot_wait_and_failed_boot_blocks_scenario(self):
+        helper = self.root / 'scripts/maestro/ios-ci-bootstrap.sh'
+        helper.parent.mkdir(parents=True)
+        helper.write_text("""#!/bin/bash
+[[ "$1" == wait-boot-id && -f "$RESULTS_DIR/server" ]] || exit 2
+[[ "$TEST_END" == pass ]] || exit 7
+echo selected-device
+""")
+        helper.chmod(0o755)
+        script = f'''ROOT_DIR="{self.root}"
+WAIT_FOR_BOOT=1
+start_fake_server() {{ touch "$RESULTS_DIR/server"; }}
+run_selected_scenarios() {{ echo "$SIMULATOR_ID:$CAPGO_MAESTRO_IOS_DRIVER_PENDING"; }}
+''' + RUNNER[RUNNER.rindex('\nstart_fake_server\n'):]
+        result = self.run_shell(script)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), 'selected-device:1')
+        result = self.run_shell(script, 'fail')
+        self.assertEqual(result.returncode, 7, result.stderr)
+        self.assertEqual(result.stdout, '')
+
     def test_selection_failure_leaves_no_runner_directories(self):
         xcrun = self.root / 'xcrun'
         xcrun.write_text('#!/bin/sh\necho "selection failed" >&2\nexit 17\n')

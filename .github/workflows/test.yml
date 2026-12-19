@@ -1074,9 +1074,9 @@ jobs:
           mkdir -p "maestro-ios-apps/$MAESTRO_APP_SCENARIO"
           tar -xzf "maestro-ios-apps/$MAESTRO_APP_SCENARIO.tar.gz" \
             -C "maestro-ios-apps/$MAESTRO_APP_SCENARIO"
-      - name: Wait for the iOS simulator to boot
-        run: ./scripts/maestro/ios-ci-bootstrap.sh wait-boot 300
       - name: Run live update Maestro flows
+        env:
+          CAPGO_MAESTRO_IOS_WAIT_FOR_BOOT: '1'
         run: |
           set -euo pipefail
           CAPGO_MAESTRO_SKIP_BUILD=1 \
@@ -1237,9 +1237,9 @@ jobs:
           APP_SCENARIO: ${{ matrix.app }}
         run: |
           tar -xzf "maestro-ios-edge-apps/$APP_SCENARIO.tar.gz" -C .
-      - name: Wait for the iOS simulator to boot
-        run: ./scripts/maestro/ios-ci-bootstrap.sh wait-boot 300
       - name: Run edge case Maestro flows
+        env:
+          CAPGO_MAESTRO_IOS_WAIT_FOR_BOOT: '1'
         run: |
           set -euo pipefail
           CAPGO_MAESTRO_SKIP_BUILD=1 \
