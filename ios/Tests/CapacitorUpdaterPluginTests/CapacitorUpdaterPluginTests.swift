@@ -4520,6 +4520,30 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertEqual(implementation.getCurrentBundle().getId(), previousActiveId)
     }
 
+    func testFailedDirectBuiltinResetKeepsQueueWrittenDuringReload() throws {
+        let (testPlugin, implementation) = try makeSplashTimeoutPlugin(mode: "always")
+        implementation.setLogger(Logger(withTag: "TestLogger", options: Logger.Options(level: .silent)))
+        implementation.latestResponse.version = "builtin"
+        let savedResetState = implementation.captureResetState()
+        defer {
+            testPlugin.onReload = nil
+            testPlugin.reloadResult = nil
+            implementation.restoreResetState(savedResetState)
+            clearDelayStorage()
+        }
+        let previousActiveId = implementation.currentBundleValue.getId()
+        let queuedId = try XCTUnwrap(implementation.downloadedBundleValue?.getId())
+        testPlugin.reloadResult = { _ in false }
+        testPlugin.onReload = {
+            XCTAssertTrue(implementation.setNextBundle(next: queuedId))
+        }
+
+        testPlugin.backgroundDownload()
+
+        XCTAssertEqual(implementation.captureResetState().nextBundleId, queuedId)
+        XCTAssertEqual(implementation.getCurrentBundle().getId(), previousActiveId)
+    }
+
     func testFailedBackgroundInstallKeepsBuiltinQueuedByUpdateCheckDuringReload() throws {
         let (testPlugin, implementation) = try makeSplashTimeoutPlugin()
         implementation.setLogger(Logger(withTag: "TestLogger", options: Logger.Options(level: .silent)))

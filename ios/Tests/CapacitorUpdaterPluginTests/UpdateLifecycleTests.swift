@@ -597,6 +597,72 @@ final class UpdateLifecycleTests: XCTestCase {
         XCTAssertEqual(updater.storedBundles["preview-next"]?.getStatus(), BundleStatus.SUCCESS.storedValue)
     }
 
+    func testSwitchingPreviewReloadFailurePreservesActivePreviewChannelAndLiveSnapshot() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let snapshot = root.appendingPathComponent("snapshot")
+        let state = root.appendingPathComponent("state")
+        plugin.snapshotURL = snapshot
+        plugin.stateURL = state
+        try plugin.persistDefaultChannelPreviewSnapshot(channel: "live-channel", file: snapshot)
+
+        let key = plugin.previewSessionsDefaultsKey
+        let savedCatalog = UserDefaults.standard.object(forKey: key)
+        let wasSetKey = plugin.previewPreviousDefaultChannelWasSetDefaultsKey
+        let channelKey = plugin.previewPreviousDefaultChannelDefaultsKey
+        let defaultChannelKey = plugin.defaultChannelDefaultsKey
+        let savedWasSet = UserDefaults.standard.object(forKey: wasSetKey)
+        let savedChannel = UserDefaults.standard.string(forKey: channelKey)
+        let savedDefaultChannel = UserDefaults.standard.string(forKey: defaultChannelKey)
+        defer {
+            UserDefaults.standard.set(savedCatalog, forKey: key)
+            if let savedWasSet {
+                UserDefaults.standard.set(savedWasSet, forKey: wasSetKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: wasSetKey)
+            }
+            if let savedChannel {
+                UserDefaults.standard.set(savedChannel, forKey: channelKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: channelKey)
+            }
+            if let savedDefaultChannel {
+                UserDefaults.standard.set(savedDefaultChannel, forKey: defaultChannelKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: defaultChannelKey)
+            }
+        }
+        UserDefaults.standard.set(true, forKey: wasSetKey)
+        UserDefaults.standard.set("live-channel", forKey: channelKey)
+        UserDefaults.standard.set("preview-active-channel", forKey: defaultChannelKey)
+        updater.defaultChannel = "preview-active-channel"
+
+        let active = BundleInfo(id: "preview-current", version: "2.0.0", status: .SUCCESS, downloaded: Date(), checksum: "a")
+        let target = BundleInfo(id: "preview-next", version: "2.1.0", status: .SUCCESS, downloaded: Date(), checksum: "b")
+        updater.storedBundles = [
+            active.getId(): active,
+            target.getId(): target
+        ]
+        updater.currentBundleValue = active
+        _ = updater.setPreviewFallbackBundle(fallback: active.getId())
+        plugin.allowPreview = true
+        plugin.previewSessionEnabled = true
+        updater.previewSession = true
+        plugin.reloadResult = false
+        UserDefaults.standard.set([
+            "preview-next": ["name": "Next preview"]
+        ], forKey: key)
+
+        XCTAssertFalse(plugin.setPreviewFromShakeMenu(id: "preview-next"))
+        XCTAssertTrue(plugin.previewSessionEnabled)
+        XCTAssertEqual(updater.defaultChannel, "preview-active-channel")
+        XCTAssertEqual(UserDefaults.standard.string(forKey: defaultChannelKey), "preview-active-channel")
+        XCTAssertEqual(plugin.defaultChannelPreviewSnapshot(file: snapshot), .snapshot("live-channel"))
+        XCTAssertTrue(plugin.restorePreviewPreviousDefaultChannel())
+        XCTAssertEqual(updater.defaultChannel, "live-channel")
+    }
+
     func testExplicitSetChannelClearsPendingDurableRestoreBeforePreviewReentry() throws {
         let suite = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

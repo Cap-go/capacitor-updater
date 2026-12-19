@@ -5445,6 +5445,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     self.logger.info("Direct update to builtin version")
                     let previousState = self.implementation.captureResetState()
                     let previousBundleName = self.implementation.getCurrentBundle().getVersionName()
+                    let stagedQueueGeneration = self.captureQueuedBundleGenerationForPreviewRollback()
                     let stagedReset = self.performIfBackgroundCheckOwnsBundleCommit(
                         admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                     ) {
@@ -5455,8 +5456,16 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         self.implementation.finalizeResetTransition(previousBundleName: previousBundleName, isInternal: false)
                         resetSucceeded = true
                     } else if stagedReset {
-                        self.implementation.restoreResetState(previousState)
-                        self.restoreLiveBundleStateAfterFailedReload()
+                        let stillOwnsRollback = admittedBackgroundCheckGeneration.map {
+                            self.backgroundCheckGenerationStillCurrent($0)
+                        } ?? true
+                        if stillOwnsRollback {
+                            self.restoreResetStateKeepingAppQueue(
+                                previousState,
+                                stagedQueueGeneration: stagedQueueGeneration
+                            )
+                            self.restoreLiveBundleStateAfterFailedReload()
+                        }
                         resetSucceeded = false
                     } else {
                         resetSucceeded = false

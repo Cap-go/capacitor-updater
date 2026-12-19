@@ -442,6 +442,7 @@ extension CapacitorUpdaterPlugin {
         let shakeMenuEnabled: Bool
         let shakeChannelSelectorEnabled: Bool
         let shakeMenuGesture: String
+        let activePreviewDefaultChannel: String?
     }
 
     private func capturePreviewSelectionRollbackState(
@@ -462,8 +463,17 @@ extension CapacitorUpdaterPlugin {
             previewSource: UserDefaults.standard.string(forKey: self.previewSourceDefaultsKey),
             shakeMenuEnabled: self.shakeMenuEnabled,
             shakeChannelSelectorEnabled: self.shakeChannelSelectorEnabled,
-            shakeMenuGesture: self.shakeMenuGesture
+            shakeMenuGesture: self.shakeMenuGesture,
+            activePreviewDefaultChannel: self.previewSessionEnabled ? self.implementation.defaultChannel : nil
         )
+    }
+
+    private func restoreActivePreviewDefaultChannel(_ channel: String?) {
+        guard let channel, !channel.isEmpty else {
+            return
+        }
+        UserDefaults.standard.set(channel, forKey: self.defaultChannelDefaultsKey)
+        self.implementation.defaultChannel = channel
     }
 
     private func revertFailedPreviewSelection(_ rollback: PreviewSelectionRollbackState) {
@@ -494,13 +504,14 @@ extension CapacitorUpdaterPlugin {
         self.shakeChannelSelectorEnabled = rollback.shakeChannelSelectorEnabled
         self.shakeMenuGesture = rollback.shakeMenuGesture
         self.syncShakeMenuGestureRecognizer()
-        if !self.restorePreviewPreviousDefaultChannel() {
-            logger.warn("Default channel preview restore will retry after failed preview selection")
-        }
         if rollback.previewSessionWasActive {
+            self.restoreActivePreviewDefaultChannel(rollback.activePreviewDefaultChannel)
             self.previewSessionEnabled = true
             self.implementation.previewSession = true
         } else {
+            if !self.restorePreviewPreviousDefaultChannel() {
+                logger.warn("Default channel preview restore will retry after failed preview selection")
+            }
             self.previewSessionEnabled = false
             self.previewSessionAlertPending = false
             self.implementation.previewSession = false
