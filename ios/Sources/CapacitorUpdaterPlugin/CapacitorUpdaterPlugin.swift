@@ -1836,7 +1836,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         retainUntilConsumed: Bool = false,
         clearRetainedEvents: [String] = [],
         admittedBackgroundCheckGeneration: UInt64? = nil,
-        applyBackgroundCheckGenerationGuard: Bool = true
+        applyBackgroundCheckGenerationGuard: Bool = true,
+        applyBackgroundCheckGenerationGuardToRetainedClears: Bool? = nil
     ) {
         let forwardToUpdaterEvent = CapacitorUpdaterPlugin.shouldForwardToUpdaterEvent(eventName)
         let periodicNoNeedUpdateRetentionBound = eventName == "noNeedUpdate" && periodCheckDelay > 0
@@ -1850,20 +1851,26 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             retainUntilConsumed: retainUntilConsumed,
             periodicNoNeedUpdateRetentionBound: periodicNoNeedUpdateRetentionBound
         )
+        let guardRetainedClears = applyBackgroundCheckGenerationGuardToRetainedClears ?? applyBackgroundCheckGenerationGuard
         let notify = {
             if applyBackgroundCheckGenerationGuard,
                let admitted = admittedBackgroundCheckGeneration,
                !self.backgroundCheckGenerationStillCurrent(admitted) {
                 return
             }
-            for retainedEventName in clearRetainedEvents {
-                self.retainedEventArguments?.removeObject(forKey: retainedEventName)
-            }
-            if clearRetainedEvents.contains("updateCheckResult") {
-                self.clearSupersededForwardedUpdaterEventTypes(["updateCheckResult"])
-            }
-            if clearRetainedEvents.contains("noNeedUpdate") || (eventName == "noNeedUpdate" && retainNamedEvent) {
-                self.clearAllRetainedNoNeedUpdateReplay()
+            let retainedClearsAllowed = !(guardRetainedClears
+                && admittedBackgroundCheckGeneration != nil
+                && !self.backgroundCheckGenerationStillCurrent(admittedBackgroundCheckGeneration!))
+            if retainedClearsAllowed {
+                for retainedEventName in clearRetainedEvents {
+                    self.retainedEventArguments?.removeObject(forKey: retainedEventName)
+                }
+                if clearRetainedEvents.contains("updateCheckResult") {
+                    self.clearSupersededForwardedUpdaterEventTypes(["updateCheckResult"])
+                }
+                if clearRetainedEvents.contains("noNeedUpdate") || (eventName == "noNeedUpdate" && retainNamedEvent) {
+                    self.clearAllRetainedNoNeedUpdateReplay()
+                }
             }
             self.notifyListeners(eventName, data: data, retainUntilConsumed: retainNamedEvent)
             if forwardToUpdaterEvent {
@@ -2440,14 +2447,24 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         NSError(domain: "CapacitorUpdater", code: 0, userInfo: [NSLocalizedDescriptionKey: message])
     }
 
+    func deferredVersionFloorStatsAppId() -> String {
+        if let previous = UserDefaults.standard.string(forKey: self.previewPreviousAppIdDefaultsKey),
+           !previous.isEmpty {
+            return previous
+        }
+        return self.implementation.appId
+    }
+
     func fallbackMeetsVersionFloor(_ fallback: BundleInfo, deferVersionBelowNativeStat: Bool = false) -> Bool {
         if fallback.isBuiltin() {
             return true
         }
+        let deferredStatAppId = deferVersionBelowNativeStat ? self.deferredVersionFloorStatsAppId() : nil
         return (
             try? self.implementation.requireVersionNotBelowBuiltin(
                 fallback.getVersionName(),
-                deferVersionBelowNativeStat: deferVersionBelowNativeStat
+                deferVersionBelowNativeStat: deferVersionBelowNativeStat,
+                deferredStatAppId: deferredStatAppId
             )
         ) != nil
     }
@@ -4954,16 +4971,25 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             )
         }
         if notifyNoNeedUpdate && !error {
-            // Retained like updateAvailable/appReady: the check can finish before the JS listener attaches.
-            self.notifyListenersOnMain(
-                "noNeedUpdate",
-                data: ["bundle": current.toJSON()],
-                retainUntilConsumed: true,
-                clearRetainedEvents: self.clearRetainedEventsForAutomaticNoNeedUpdate(
-                    preserveBlockedUpdateCheckResult: preserveBlockedUpdateCheckResult
-                ),
-                admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
-            )
+            let ownsNoNeedUpdate: Bool
+            if let admitted = admittedBackgroundCheckGeneration {
+                ownsNoNeedUpdate = self.backgroundCheckGenerationStillCurrent(admitted)
+            } else {
+                ownsNoNeedUpdate = true
+            }
+            if ownsNoNeedUpdate {
+                // Retained like updateAvailable/appReady: the check can finish before the JS listener attaches.
+                self.notifyListenersOnMain(
+                    "noNeedUpdate",
+                    data: ["bundle": current.toJSON()],
+                    retainUntilConsumed: true,
+                    clearRetainedEvents: self.clearRetainedEventsForAutomaticNoNeedUpdate(
+                        preserveBlockedUpdateCheckResult: preserveBlockedUpdateCheckResult
+                    ),
+                    admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
+                    applyBackgroundCheckGenerationGuard: false
+                )
+            }
         }
         self.sendReadyToJs(current: current, msg: msg)
         logger.info("endBackGroundTaskWithNotif \(msg) current: \(current.getVersionName()) latestVersionName: \(latestVersionName)")
@@ -5194,11 +5220,23 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         self.logger.info("Direct update skipped because splashscreen timeout occurred. Update will apply later.")
                     }
                     self.logger.info("Setting next bundle to builtin")
+                    var didQueueBuiltin = false
                     if self.shouldApplyBackgroundCheckStateMutation(
                         admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                     ) {
-                        _ = self.queueBuiltinBundleAsNext(
+                        didQueueBuiltin = self.queueBuiltinBundleAsNext(
                             admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
+                        )
+                    }
+                    if didQueueBuiltin && !current.isBuiltin() {
+                        let builtinBundle = self.implementation.getBundleInfo(id: BundleInfo.ID_BUILTIN)
+                        self.notifyListenersOnMain(
+                            "updateAvailable",
+                            data: ["bundle": builtinBundle.toJSON()],
+                            clearRetainedEvents: ["noNeedUpdate", "updateCheckResult"],
+                            admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
+                            applyBackgroundCheckGenerationGuard: false,
+                            applyBackgroundCheckGenerationGuardToRetainedClears: true
                         )
                     }
                     self.endBackGroundTaskWithNotif(
@@ -5220,8 +5258,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                             data: ["bundle": builtinBundle.toJSON()],
                             retainUntilConsumed: true,
                             clearRetainedEvents: ["noNeedUpdate", "updateCheckResult"],
-                            admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
-                            applyBackgroundCheckGenerationGuard: false
+                            admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                         )
                     }
                     self.endBackGroundTaskWithNotif(
@@ -5310,6 +5347,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     if !inFlightDownload, diskMatch == nil, let registryRow = nextImpl, registryRow.isDownloading(),
                        !self.implementation.isInterruptedDownloadBundle(bundleId: registryRow.getId()) {
                         self.logger.info("Latest version has a download in progress, skipping this check.")
+                        self.clearAllRetainedNoNeedUpdateReplayOnMain()
                         self.endBackGroundTaskWithNotif(
                             msg: "Latest version is already downloading.",
                             latestVersionName: latestVersionName,
@@ -5401,6 +5439,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     if !needsDownload, !inFlightDownload, let active = nextImpl, active.isDownloading() {
                         // Another download still owns this row: it is neither verified nor reusable yet.
                         self.logger.info("Latest bundle is still downloading elsewhere, skipping reuse.")
+                        self.clearAllRetainedNoNeedUpdateReplayOnMain()
                         self.endBackGroundTaskWithNotif(
                             msg: "Latest version is already downloading.",
                             latestVersionName: latestVersionName,
@@ -5746,7 +5785,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                     data: ["bundle": resolvedNext.toJSON()],
                                     clearRetainedEvents: ["noNeedUpdate", "updateCheckResult"],
                                     admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
-                                    applyBackgroundCheckGenerationGuard: false
+                                    applyBackgroundCheckGenerationGuard: false,
+                                    applyBackgroundCheckGenerationGuardToRetainedClears: true
                                 )
                                 self.endBackGroundTaskWithNotif(
                                     msg: "Direct update reload failed, update will install next background",
@@ -5798,7 +5838,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                 data: ["bundle": resolvedNext.toJSON()],
                                 clearRetainedEvents: ["noNeedUpdate", "updateCheckResult"],
                                 admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
-                                applyBackgroundCheckGenerationGuard: false
+                                applyBackgroundCheckGenerationGuard: false,
+                                applyBackgroundCheckGenerationGuardToRetainedClears: true
                             )
                             let installed = self.installNextIfInBackground()
                             self.endBackGroundTaskWithNotif(
@@ -5843,8 +5884,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                             data: ["bundle": resolvedNext.toJSON()],
                             retainUntilConsumed: true,
                             clearRetainedEvents: ["noNeedUpdate", "updateCheckResult"],
-                            admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
-                            applyBackgroundCheckGenerationGuard: false
+                            admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                         )
                         self.endBackGroundTaskWithNotif(
                             msg: "update downloaded, autoUpdate onlyDownload",

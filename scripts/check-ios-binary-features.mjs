@@ -47,6 +47,27 @@ function isIntermediatePluginObject(entry, fullPath) {
   );
 }
 
+function parseDefinedSymbolText(symbolDump) {
+  const defined = new Set();
+  for (const line of symbolDump.split('\n')) {
+    const match = /^[0-9a-fA-F]+ ([A-Za-z]) (.+)$/.exec(line);
+    if (!match) {
+      continue;
+    }
+    defined.add(match[2].trim());
+  }
+  return defined;
+}
+
+function definedSymbolsInclude(defined, needle) {
+  for (const symbol of defined) {
+    if (symbol.includes(needle)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function findPluginObjects(rootDir) {
   const linkedProducts = [];
   const intermediates = [];
@@ -103,7 +124,8 @@ function main() {
     return;
   }
 
-  const missing = FORBIDDEN_SYMBOLS.filter((needle) => !symbolDump.includes(needle));
+  const definedSymbols = parseDefinedSymbolText(symbolDump);
+  const missing = FORBIDDEN_SYMBOLS.filter((needle) => !definedSymbolsInclude(definedSymbols, needle));
   if (missing.length > 0) {
     console.error(
       `[check-ios-binary-features] FAIL: expected optional symbols to be present when enabled, missing: ${missing.join(', ')}`,

@@ -5695,10 +5695,10 @@ class CapacitorUpdaterTests: XCTestCase {
         DispatchQueue.global(qos: .userInitiated).async {
             testPlugin.backgroundDownload()
         }
-        XCTAssertEqual(waiterJoined.wait(timeout: .now() + 15.0), .success)
+        XCTAssertEqual(waiterJoined.wait(timeout: .now() + 5.0), .success)
         allowFinish.signal()
 
-        wait(for: [jsDone, bgDone], timeout: 15.0)
+        wait(for: [jsDone, bgDone], timeout: 5.0)
         XCTAssertEqual(updater.setNextBundleCalls, 0)
         XCTAssertEqual(updater.getCurrentBundle().getStatus(), BundleStatus.SUCCESS.storedValue)
     }

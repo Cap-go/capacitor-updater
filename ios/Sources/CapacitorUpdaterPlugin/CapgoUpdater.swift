@@ -842,7 +842,11 @@ import UIKit
     /// `builtinMinimum`: refuse any bundle version lower than the native app version (`versionBuild`).
     /// Versions that do not parse as semver skip the check so odd native version strings never block updates.
     /// Consecutive identical rejections report one stat per updater instance; every attempt still validates and throws.
-    func requireVersionNotBelowBuiltin(_ version: String, deferVersionBelowNativeStat: Bool = false) throws {
+    func requireVersionNotBelowBuiltin(
+        _ version: String,
+        deferVersionBelowNativeStat: Bool = false,
+        deferredStatAppId: String? = nil
+    ) throws {
         guard self.builtinMinimum else {
             recordVersionFloorRejection(nil)
             return
@@ -857,13 +861,14 @@ import UIKit
         if order == .orderedAscending {
             let message = "Bundle version \(version) is below native version \(self.versionBuild) (builtinMinimum)"
             logger?.error(message)
+            let statsAppId = deferredStatAppId ?? self.appId
             if self.canQueueStats() {
                 self.flushPendingVersionBelowNativeStat()
-                if self.sendVersionBelowNativeStatIfNeeded(version: version, message: message, appId: self.appId) {
-                    self.removePendingVersionBelowNativeStat(version, appId: self.appId)
+                if self.sendVersionBelowNativeStatIfNeeded(version: version, message: message, appId: statsAppId) {
+                    self.removePendingVersionBelowNativeStat(version, appId: statsAppId)
                 }
             } else if deferVersionBelowNativeStat {
-                self.appendPendingVersionBelowNativeStat(version)
+                self.appendPendingVersionBelowNativeStat(version, appId: statsAppId)
             }
             throw NSError(
                 domain: "CapgoUpdater",
@@ -874,9 +879,9 @@ import UIKit
         recordVersionFloorRejection(nil)
     }
 
-    private func appendPendingVersionBelowNativeStat(_ version: String) {
+    private func appendPendingVersionBelowNativeStat(_ version: String, appId: String) {
         versionFloorRejectionLock.lock()
-        pendingVersionBelowNativeStats.append(PendingVersionBelowNativeStat(appId: self.appId, version: version))
+        pendingVersionBelowNativeStats.append(PendingVersionBelowNativeStat(appId: appId, version: version))
         versionFloorRejectionLock.unlock()
     }
 
@@ -927,32 +932,40 @@ import UIKit
         }
     }
 
+    private func versionFloorRejectionMarker(version: String, appId: String, nativeFloor: String) -> String {
+        "\(appId)|\(version)|\(nativeFloor)"
+    }
+
     @discardableResult
     private func sendVersionBelowNativeStatIfNeeded(version: String, message: String, appId: String? = nil) -> Bool {
+        let resolvedAppId = appId ?? self.appId
+        let marker = self.versionFloorRejectionMarker(
+            version: version,
+            appId: resolvedAppId,
+            nativeFloor: self.versionBuild
+        )
         var previousMarker: String?
         var shouldSend = false
         versionFloorRejectionLock.lock()
-        if lastVersionFloorRejection != message {
+        if lastVersionFloorRejection != marker {
             shouldSend = true
             previousMarker = lastVersionFloorRejection
-            lastVersionFloorRejection = message
+            lastVersionFloorRejection = marker
         }
         versionFloorRejectionLock.unlock()
         guard shouldSend else {
             return true
         }
-        if self.sendStatsWithMetadata(
+        if self.sendStats(
             action: "version_below_native",
             versionName: version,
             oldVersionName: "",
-            metadata: nil,
-            appIdOverride: appId,
-            onSent: nil
+            appIdOverride: appId
         ) {
             return true
         }
         versionFloorRejectionLock.lock()
-        if lastVersionFloorRejection == message {
+        if lastVersionFloorRejection == marker {
             lastVersionFloorRejection = previousMarker
         }
         versionFloorRejectionLock.unlock()
@@ -4727,18 +4740,57 @@ import UIKit
     }()
 
     @discardableResult
-    func sendStats(action: String, versionName: String? = nil, oldVersionName: String? = "") -> Bool {
-        sendStatsWithMetadata(action: action, versionName: versionName, oldVersionName: oldVersionName, metadata: nil, appIdOverride: nil, onSent: nil)
+    func sendStats(
+        action: String,
+        versionName: String? = nil,
+        oldVersionName: String? = "",
+        appIdOverride: String? = nil
+    ) -> Bool {
+        sendStatsWithMetadata(
+            action: action,
+            versionName: versionName,
+            oldVersionName: oldVersionName,
+            metadata: nil,
+            appIdOverride: appIdOverride,
+            onSent: nil
+        )
     }
 
     @discardableResult
-    func sendStats(action: String, versionName: String?, oldVersionName: String?, metadata: [String: String]) -> Bool {
-        sendStatsWithMetadata(action: action, versionName: versionName, oldVersionName: oldVersionName, metadata: metadata, appIdOverride: nil, onSent: nil)
+    func sendStats(
+        action: String,
+        versionName: String?,
+        oldVersionName: String?,
+        metadata: [String: String],
+        appIdOverride: String? = nil
+    ) -> Bool {
+        sendStatsWithMetadata(
+            action: action,
+            versionName: versionName,
+            oldVersionName: oldVersionName,
+            metadata: metadata,
+            appIdOverride: appIdOverride,
+            onSent: nil
+        )
     }
 
     @discardableResult
-    func sendStats(action: String, versionName: String?, oldVersionName: String?, metadata: [String: String], onSent: @escaping () -> Void) -> Bool {
-        sendStatsWithMetadata(action: action, versionName: versionName, oldVersionName: oldVersionName, metadata: metadata, appIdOverride: nil, onSent: onSent)
+    func sendStats(
+        action: String,
+        versionName: String?,
+        oldVersionName: String?,
+        metadata: [String: String],
+        onSent: @escaping () -> Void,
+        appIdOverride: String? = nil
+    ) -> Bool {
+        sendStatsWithMetadata(
+            action: action,
+            versionName: versionName,
+            oldVersionName: oldVersionName,
+            metadata: metadata,
+            appIdOverride: appIdOverride,
+            onSent: onSent
+        )
     }
 
     @discardableResult

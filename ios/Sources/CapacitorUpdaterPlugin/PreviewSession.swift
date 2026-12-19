@@ -404,7 +404,7 @@ extension CapacitorUpdaterPlugin {
             self.previewSessionEnabled = false
             self.previewSessionAlertPending = false
             self.implementation.previewSession = false
-            self.cancelPreviewEntry()
+            self.cancelPreviewEntry(clearFallback: false)
         }
         self.restoreLiveBundleStateAfterFailedReload()
     }
@@ -438,7 +438,7 @@ extension CapacitorUpdaterPlugin {
         UserDefaults.standard.synchronize()
     }
 
-    func cancelPreviewEntry() {
+    func cancelPreviewEntry(clearFallback: Bool = true) {
         defer { self.finishPreviewChannelTransition() }
         // Switching between saved previews reuses the active session's live fallback.
         guard !previewSessionEnabled else { return }
@@ -449,7 +449,9 @@ extension CapacitorUpdaterPlugin {
                 logger.warn("Could not retire cancelled preview snapshot: \(error.localizedDescription)")
             }
         }
-        _ = self.implementation.setPreviewFallbackBundle(fallback: nil)
+        if clearFallback {
+            _ = self.implementation.setPreviewFallbackBundle(fallback: nil)
+        }
         self.clearPreviewSessionPreferences()
     }
 
@@ -574,6 +576,7 @@ extension CapacitorUpdaterPlugin {
                 return
             }
 
+            let rollback = self.capturePreviewSelectionRollbackState()
             guard self.implementation.set(id: id) else {
                 self.cancelPreviewEntry()
                 self.hidePreviewTransitionLoader(reason: "set-preview-failed")
@@ -582,7 +585,6 @@ extension CapacitorUpdaterPlugin {
             }
 
             let bundle = self.implementation.getBundleInfo(id: id)
-            let rollback = self.capturePreviewSelectionRollbackState()
             self.updateCurrentPreviewSessionMetadata(from: preview)
             self.activatePreviewSessionState()
             _ = self.recordPreviewBundle(bundle)
@@ -625,6 +627,7 @@ extension CapacitorUpdaterPlugin {
             return false
         }
 
+        let rollback = self.capturePreviewSelectionRollbackState()
         guard self.implementation.set(id: id) else {
             self.cancelPreviewEntry()
             self.hidePreviewTransitionLoader(reason: "set-preview-menu-failed")
@@ -632,7 +635,6 @@ extension CapacitorUpdaterPlugin {
         }
 
         let bundle = self.implementation.getBundleInfo(id: id)
-        let rollback = self.capturePreviewSelectionRollbackState()
         self.updateCurrentPreviewSessionMetadata(from: preview)
         self.activatePreviewSessionState()
         _ = self.recordPreviewBundle(bundle)
