@@ -8,7 +8,11 @@ ln -s "$PWD/node_modules" "$scratch/node_modules"
 revisions=("$BASE_SHA" "$HEAD_SHA")
 # During the parallel ZIP rollout, time the last ordered release on the same emulator.
 ordered=0d3164cca9d965f2f739b82e444cea10c21f9071
-if [[ "$(git rev-parse "$BASE_SHA")" != "$ordered" ]] && git cat-file -e "$ordered^{commit}" 2>/dev/null; then
+# The merge checkout only includes its parents. Never silently omit the baseline.
+if ! git cat-file -e "$ordered^{commit}" 2>/dev/null; then
+  git fetch --no-tags --depth=1 origin "$ordered"
+fi
+if [[ "$(git rev-parse --verify "$BASE_SHA^{commit}")" != "$ordered" ]]; then
   revisions=("$ordered" "${revisions[@]}")
 fi
 for revision in "${revisions[@]}"; do
@@ -18,7 +22,7 @@ for revision in "${revisions[@]}"; do
   git archive "$revision" android/src/main android/src/shakeMenuStub android/gradle android/gradlew android/gradle.properties android/settings.gradle android/build.gradle android/consumer-rules.pro android/proguard-rules.pro | tar -xf - -C "$dir"
   ln -s "$scratch/node_modules" "$dir/node_modules"
   cp scripts/perf/NativeInstallBenchmark.java "$dir/android/src/androidTest/java/"
-  # The ordered release predates ParallelZip. Keep the timed fixtures identical on both revisions.
+  # The ordered release predates ParallelZip. Keep the timed fixtures identical across revisions.
   if [[ "$revision" == "$HEAD_SHA" ]]; then
     cp android/src/androidTest/java/ee/forgr/capacitor_updater/StoredZipTest.java "$dir/android/src/androidTest/java/"
   fi
