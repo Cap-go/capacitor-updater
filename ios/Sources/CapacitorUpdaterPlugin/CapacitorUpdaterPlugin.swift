@@ -3099,21 +3099,28 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         switch self.queueBundleForNextBackgroundInstall(bundle, admittedBackgroundCheckGeneration: nil) {
         case .queued:
-            if self.bundleAllowsLiveUpdateAvailableNotification(bundle) {
-                self.notifyListenersOnMain(
-                    "updateAvailable",
-                    data: ["bundle": bundle.toJSON()],
-                    retainUntilConsumed: false,
-                    clearRetainedEvents: ["noNeedUpdate", "updateCheckResult"],
-                    admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
-                    applyBackgroundCheckGenerationGuard: true,
-                    applyBackgroundCheckGenerationGuardToRetainedClears: true
-                )
-            }
+            self.notifySupersededVerifiedUpdateAvailable(
+                bundle,
+                admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
+                retainUntilConsumed: false
+            )
             _ = self.installNextIfInBackground()
         case .alreadyActive, .rejectedError, .superseded, .failed:
             break
         }
+    }
+
+    private func recordAndNotifySupersededVerifiedBundleHandoff(
+        _ bundle: BundleInfo,
+        admittedBackgroundCheckGeneration: UInt64?,
+        retainUntilConsumed: Bool
+    ) {
+        self.recordSupersededVerifiedBundleHandoff(bundle)
+        self.notifySupersededVerifiedUpdateAvailable(
+            bundle,
+            admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
+            retainUntilConsumed: retainUntilConsumed
+        )
     }
 
     private func notifySupersededVerifiedUpdateAvailable(
@@ -6294,8 +6301,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                     admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                                 )
                             case .superseded:
-                                self.recordSupersededVerifiedBundleHandoff(resolvedNext)
-                                self.notifySupersededVerifiedUpdateAvailable(
+                                self.recordAndNotifySupersededVerifiedBundleHandoff(
                                     resolvedNext,
                                     admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
                                     retainUntilConsumed: false
@@ -6366,8 +6372,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                 admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                             )
                         case .superseded:
-                            self.recordSupersededVerifiedBundleHandoff(resolvedNext)
-                            self.notifySupersededVerifiedUpdateAvailable(
+                            self.recordAndNotifySupersededVerifiedBundleHandoff(
                                 resolvedNext,
                                 admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
                                 retainUntilConsumed: false
