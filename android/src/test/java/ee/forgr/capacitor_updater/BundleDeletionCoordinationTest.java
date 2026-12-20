@@ -462,6 +462,7 @@ public class BundleDeletionCoordinationTest {
             verify(updater).sendStats("download_fail", VERSION);
             verify(updater).notifyListeners("downloadFailed", Map.of("version", VERSION, "error", "download_fail"));
             harness.downloads.verify(() -> DownloadWorkerManager.cancelBundleDownload(harness.context, ID, VERSION), never());
+            harness.downloads.verify(() -> DownloadWorkerManager.cancelBundleDownloadAndAwait(harness.context, ID, VERSION), never());
             assertFalse(data.hasManifestRequest(ID, original));
             assertTrue(data.hasManifestRequest(ID, successor));
             data.retireObservedManifest(ID, VERSION, successor);

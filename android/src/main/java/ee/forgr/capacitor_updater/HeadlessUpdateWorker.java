@@ -263,7 +263,20 @@ public class HeadlessUpdateWorker extends Worker {
                         ) {
                             return "skipped";
                         }
-                        if (latestRow.getStatus() != BundleStatus.DOWNLOADING) {
+                        if (latestRow.isErrorStatus()) {
+                            existing = latestRow;
+                            if (
+                                !CapgoUpdater.shouldRetryDownloadForExistingBundle(
+                                    existing,
+                                    updater.isBundleOnDisk(existing.getId()),
+                                    updater.incompleteDownloadRetryCount(version),
+                                    updater.isIntegrityBlockedVersion(version),
+                                    updater.isInterruptedDownloadBundle(existing.getId()),
+                                    isCurrent,
+                                    isQueuedNext
+                                )
+                            ) return "failed";
+                        } else if (latestRow.getStatus() != BundleStatus.DOWNLOADING) {
                             String reused = reuseDownloadedBundle(updater, latestRow, version, setNext, logger);
                             return reused == null ? "skipped" : reused;
                         }
@@ -625,7 +638,7 @@ public class HeadlessUpdateWorker extends Worker {
         updater.deviceID = DeviceIdHelper.getOrCreateDeviceId(context, prefs);
 
         final int responseTimeoutSeconds = config.getInt("responseTimeout", 20);
-        final long responseTimeoutMillis = responseTimeoutSeconds > 0 ? (long) responseTimeoutSeconds * 1000L : 20_000L;
+        final long responseTimeoutMillis = DownloadService.responseTimeoutSeconds(responseTimeoutSeconds) * 1000L;
         updater.timeout = (int) Math.min(Integer.MAX_VALUE, responseTimeoutMillis);
         DownloadService.applyHttpTimeouts(updater.timeout);
         DownloadService.updateUserAgent(updater.appId, updater.pluginVersion, updater.versionOs);

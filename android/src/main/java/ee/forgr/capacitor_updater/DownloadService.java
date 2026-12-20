@@ -324,8 +324,12 @@ public class DownloadService extends Worker {
             http3 = inputs.getBoolean(HTTP3, true) && config.getBoolean("http3", true);
             userAgent = buildUserAgent(inputs.getString(APP_ID), inputs.getString(pluginVersion), inputs.getString(VERSION_OS));
             int seconds = config.getInt("responseTimeout", 20);
-            timeoutSeconds = seconds > 0 ? Math.min(seconds, 600) : 20;
+            timeoutSeconds = responseTimeoutSeconds(seconds);
         }
+    }
+
+    static int responseTimeoutSeconds(int seconds) {
+        return seconds > 0 ? Math.min(seconds, 600) : 20;
     }
 
     private ManifestTransport recoveredTransport;
@@ -1274,6 +1278,12 @@ public class DownloadService extends Worker {
                     if (!context.getFilesDir().getCanonicalFile().equals(new File(documentsDir).getCanonicalFile())) {
                         throw new IOException("Unexpected recovery directory");
                     }
+                    if (owner.hasPendingFailureSettlement(id, dest)) {
+                        if (isStopped() || hasActiveManifestExecutor(dest)) return Result.retry();
+                        if (!owner.failRecoveredManifest(id, dest, version, false, false)) return Result.retry();
+                        deleteManifestStagingAfterUnregister = true;
+                        return createFailureResult("Recovered manifest failed", version, dest, true);
+                    }
                     // A cold worker cannot re-establish the original preview session.
                     // Never publish its files as a regular, version-reusable bundle.
                     if (owner.previewSession) throw new PreRequestRefusalException("Preview session ended");
@@ -1289,7 +1299,7 @@ public class DownloadService extends Worker {
                     restoreManifestPolicy(version, publicKey);
                     manifest = DataManager.getInstance().loadManifest(getApplicationContext(), id, digest);
                 }
-                if (recoveredTransport == null || recoveredTransport.http3) Http3.init(getApplicationContext(), logger);
+                Http3.init(getApplicationContext(), logger, recoveredTransport == null ? Http3.isEnabled() : recoveredTransport.http3);
                 // Keep the manifest in DataManager until CapgoUpdater observes terminal completion or cancels it,
                 // so a stop/retry after the final stop check never loses the manifest before WorkManager accepts it.
                 if (manifest != null) {
@@ -1345,6 +1355,7 @@ public class DownloadService extends Worker {
                     }
                     deleteManifestStagingAfterUnregister =
                         owner == null || isStopped() || owner.failRecoveredManifest(id, dest, version, false, false);
+                    if (!deleteManifestStagingAfterUnregister) return Result.retry();
                     return createFailureResult("Manifest is null", version, dest, true);
                 }
             } else {
@@ -1359,6 +1370,7 @@ public class DownloadService extends Worker {
                     logger.error("Download exceeded max WorkManager retries (" + MAX_ZIP_WORK_RETRIES + "): " + e.getMessage());
                 }
                 if (isManifest) {
+                    if (!settled) return Result.retry();
                     deleteManifestStagingAfterUnregister = settled;
                 } else if (documentsDir != null && id != null && !isStopped()) {
                     deleteZipTempFiles(new File(documentsDir, "temp_" + id + ".tmp"), new File(documentsDir, "update_" + id + ".dat"));
@@ -1391,6 +1403,7 @@ public class DownloadService extends Worker {
             final boolean preRequestRefusal = e instanceof PreRequestRefusalException && getRunAttemptCount() == 0;
             if (owner != null && !isStopped() && !owner.failRecoveredManifest(id, dest, version, preRequestRefusal, incompleteDrain)) {
                 deleteManifestStagingAfterUnregister = false;
+                return Result.retry();
             }
             return createFailureResult(e.getMessage(), version, dest, isManifest, preRequestRefusal, incompleteDrain);
         } finally {

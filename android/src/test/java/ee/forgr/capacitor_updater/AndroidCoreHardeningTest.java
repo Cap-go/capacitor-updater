@@ -2333,8 +2333,11 @@ public class AndroidCoreHardeningTest {
                 }
                 data.setManifest(id, new JSONArray().put("fresh"));
                 enqueuePublicManifest(context, id);
+                if (success) enqueuePublicManifest(context, id);
             };
             when(snapshot.get(any(Long.class), any(TimeUnit.class))).thenAnswer((inv) -> {
+                assertEquals(TimeUnit.NANOSECONDS, inv.getArgument(1));
+                assertTrue(inv.<Long>getArgument(0) < TimeUnit.SECONDS.toNanos(10));
                 if (!afterTimeout) enqueue.run();
                 return List.of(old);
             });
@@ -5392,13 +5395,24 @@ public class AndroidCoreHardeningTest {
             assertTrue(owner.saveBundleInfo(id, new BundleInfo(id, version, BundleStatus.DOWNLOADING, new Date(), "")));
             SharedPreferences.Editor failed = mock(SharedPreferences.Editor.class, org.mockito.Mockito.RETURNS_SELF);
             owner.prefs = mock(SharedPreferences.class, org.mockito.AdditionalAnswers.delegatesTo(prefs));
+            org.mockito.Mockito.doAnswer((call) -> {
+                prefs
+                    .edit()
+                    .putString(id + "_info", new BundleInfo(id, version, BundleStatus.ERROR, new Date(), "").toString())
+                    .apply();
+                return false;
+            })
+                .when(failed)
+                .commit();
             org.mockito.Mockito.doReturn(failed).when(owner.prefs).edit();
             assertLateWaitDoesNotRepeatRecoveryFailure(owner, id, version, dest);
             verify(failed, times(2)).commit();
             owner.prefs = prefs;
-            assertTrue(owner.saveBundleInfo(id, new BundleInfo(id, version, BundleStatus.ERROR, new Date(), "")));
+            assertEquals(BundleStatus.ERROR, owner.getBundleInfo(id).getStatus());
+            assertTrue(owner.saveBundleInfo(id, new BundleInfo(id, version, BundleStatus.DOWNLOADING, new Date(), "")));
             prefs.edit().putLong(CapgoUpdater.RESET_GENERATION, 1L).commit();
             assertLateWaitDoesNotRepeatRecoveryFailure(owner, id, version, dest);
+            assertEquals(BundleStatus.ERROR, owner.getBundleInfo(id).getStatus());
         } finally {
             owner.prefs = prefs;
             owner.shutdown(false);
@@ -5450,13 +5464,22 @@ public class AndroidCoreHardeningTest {
         try {
             SharedPreferences.Editor failed = mock(SharedPreferences.Editor.class, org.mockito.Mockito.RETURNS_SELF);
             owner.prefs = mock(SharedPreferences.class, org.mockito.AdditionalAnswers.delegatesTo(prefs));
-            org.mockito.Mockito.doReturn(failed).when(owner.prefs).edit();
+            owner.recoveryRequestId = UUID.randomUUID();
+            // The first editor checks the retry charge. Reject the three ERROR writes only.
+            org.mockito.Mockito.doReturn(prefs.edit(), failed, failed, failed, prefs.edit()).when(owner.prefs).edit();
             assertFalse(owner.failRecoveredManifest(id, dest, version, false, false));
+            assertTrue(owner.hasPendingFailureSettlement(id, dest));
+            assertFalse(owner.hasPendingFailureSettlement(id, dest + "new"));
+            prefs
+                .edit()
+                .putString(id + "_info", new BundleInfo(id, version, BundleStatus.ERROR, new Date(), "").toString())
+                .apply();
             verify(failed, times(3)).commit();
             assertEquals(dest, prefs.getString(id + CapgoUpdater.MANIFEST_DEST_SUFFIX, null));
             assertNotNull(data.loadManifest(context, id, digest));
             org.mockito.Mockito.doReturn(failed, prefs.edit(), prefs.edit()).when(owner.prefs).edit();
             assertTrue(owner.failRecoveredManifest(id, dest, version, false, false));
+            assertFalse(owner.hasPendingFailureSettlement(id, dest));
             assertEquals(BundleStatus.ERROR, owner.getBundleInfo(id).getStatus());
             assertFalse(prefs.contains(id + CapgoUpdater.MANIFEST_DEST_SUFFIX));
         } finally {
@@ -5619,6 +5642,7 @@ public class AndroidCoreHardeningTest {
             dest = "capgo_manifest_" + id;
         assertTrue(owner.saveBundleInfo(id, new BundleInfo(id, "5.0.0", BundleStatus.DOWNLOADING, new Date(), "")));
         stageTestManifest(owner, id, dest);
+        AtomicReference<SharedPreferences.Editor> rejectedWrite = new AtomicReference<>();
         SharedPreferences stored = owner.prefs;
         try (var downloads = org.mockito.Mockito.mockStatic(DownloadWorkerManager.class)) {
             assertThrows(IOException.class, () ->
@@ -5649,6 +5673,7 @@ public class AndroidCoreHardeningTest {
                             .when(rejected)
                             .commit();
                         owner.prefs = mock(SharedPreferences.class, org.mockito.AdditionalAnswers.delegatesTo(real));
+                        rejectedWrite.set(rejected);
                         org.mockito.Mockito.doReturn(rejected, real.edit()).when(owner.prefs).edit();
                     },
                     () -> false
@@ -5656,6 +5681,12 @@ public class AndroidCoreHardeningTest {
             );
             assertEquals(BundleStatus.DOWNLOADING, owner.getBundleInfo(id).getStatus());
             assertFalse(owner.prefs.contains(id + "_manifest_publication"));
+            verify(rejectedWrite.get()).putString(
+                org.mockito.ArgumentMatchers.eq(id + "_info"),
+                org.mockito.ArgumentMatchers.contains("pending")
+            );
+            verify(rejectedWrite.get()).putString(id + "_manifest_publication", "receipt");
+            verify(rejectedWrite.get()).commit();
             owner.prefs = stored;
             assertTrue(owner.failRecoveredManifest(id, dest, "5.0.0", false, false));
             assertEquals("5.0.0", owner.prefs.getString("capgo_recovered_failure_" + id, null));
@@ -6801,6 +6832,42 @@ public class AndroidCoreHardeningTest {
     }
 
     @Test
+    public void flushAdmitsRecoveredReportAfterFullQueueDrains() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        CapgoUpdater owner = new CapgoUpdater(new Logger("test"));
+        owner.appContext = context;
+        owner.documentsDir = context.getFilesDir();
+        owner.noBackupDir = temporary.newFolder();
+        owner.prefs = context.getSharedPreferences("fullQueue", Context.MODE_PRIVATE);
+        owner.statsUrl = "https://example.com/stats";
+        owner.CAP_SERVER_PATH = com.getcapacitor.plugin.WebView.CAP_SERVER_PATH;
+        String key = "capgo_recovered_failure_regular001";
+        CapgoUpdater.configureStatsFlushForTests(null, false);
+        OkHttpClient original = DownloadService.sharedClient;
+        try {
+            owner.restorePendingStats();
+            for (int i = 0; i < 200; i++) owner.enqueuePendingStatsEventForTests("event" + i);
+            owner.prefs.edit().putString(key, "3.0.0").commit();
+            owner.reconcileInterruptedDownloadsOnLaunch();
+            assertTrue(owner.prefs.contains(key));
+            assertFalse(owner.pendingStatsActionsForTests().contains("download_fail"));
+            Field queue = CapgoUpdater.class.getDeclaredField("statsQueue");
+            queue.setAccessible(true);
+            ((List<?>) queue.get(owner)).clear();
+            OkHttpClient sender = mock(OkHttpClient.class);
+            DownloadService.sharedClient = sender;
+            when(sender.newCall(any())).thenReturn(mock(okhttp3.Call.class));
+            owner.flushStatsQueueForTests();
+            verify(sender).newCall(any());
+            assertFalse(owner.prefs.contains(key));
+        } finally {
+            DownloadService.sharedClient = original;
+            owner.shutdown(false);
+            CapgoUpdater.resetStatsFlushForTests();
+        }
+    }
+
+    @Test
     public void recoveredFailureReportSurvivesRowRemovalAndSkipsPreview() {
         Context context = RuntimeEnvironment.getApplication();
         CapgoUpdater worker = new CapgoUpdater(new Logger("test"));
@@ -6808,12 +6875,15 @@ public class AndroidCoreHardeningTest {
         worker.documentsDir = context.getFilesDir();
         worker.CAP_SERVER_PATH = com.getcapacitor.plugin.WebView.CAP_SERVER_PATH;
         worker.prefs = context.getSharedPreferences(com.getcapacitor.plugin.WebView.WEBVIEW_PREFS_NAME, Context.MODE_PRIVATE);
-        for (String id : List.of("regular001", "preview001")) {
+        for (String id : List.of("regular001", "preview001", "oldreset01")) {
+            worker.recoveryGeneration = id.equals("oldreset01") ? -1 : 0;
             worker.previewSession = id.startsWith("preview");
             String dest = "capgo_manifest_" + id;
             assertTrue(worker.saveBundleInfo(id, new BundleInfo(id, "3.0.0", BundleStatus.DOWNLOADING, new java.util.Date(), "")));
             stageTestManifest(worker, id, dest);
             worker.failRecoveredManifest(id, dest, "3.0.0", false, false);
+            assertEquals(BundleStatus.ERROR, worker.getBundleInfo(id).getStatus());
+            if (id.equals("oldreset01")) assertFalse(worker.prefs.contains("capgo_recovered_failure_" + id));
             assertTrue(worker.saveBundleInfo(id, null));
         }
         worker.previewSession = false;
@@ -7077,10 +7147,14 @@ public class AndroidCoreHardeningTest {
         when(config.getBoolean("httpsOnly", true)).thenReturn(false);
         when(config.getBoolean("allowHttpsToHttpRedirect", false)).thenReturn(true);
         when(config.getBoolean("http3", true)).thenReturn(true);
+        when(config.getInt("responseTimeout", 20)).thenReturn(900);
+        assertEquals(600, DownloadService.responseTimeoutSeconds(900));
+        assertEquals(20, DownloadService.responseTimeoutSeconds(0));
         DownloadService.ManifestTransport strict = new DownloadService.ManifestTransport(
             new Data.Builder().putBoolean(DownloadService.HTTP3, false).build(),
             config
         );
+        assertEquals(600, strict.timeoutSeconds);
         okhttp3.Request first = Http3.markDownload(new okhttp3.Request.Builder().url("https://example.com/a"))
             .tag(DownloadService.ManifestTransport.class, strict)
             .build();
@@ -7194,6 +7268,47 @@ public class AndroidCoreHardeningTest {
             when(manager.getWorkInfosByTag(params.getInputData().getString(DownloadService.ID))).thenReturn(query);
             when(query.get(any(Long.class), any(TimeUnit.class))).thenReturn(active);
             return new DownloadService(context, params).doWork();
+        }
+    }
+
+    @Test
+    public void recoveryRetrySettlesFailureBeforeAttemptingTransfer() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        var owner = new CapgoUpdater(new Logger("test"));
+        owner.appContext = context;
+        owner.documentsDir = context.getFilesDir();
+        owner.prefs = context.getSharedPreferences(com.getcapacitor.plugin.WebView.WEBVIEW_PREFS_NAME, Context.MODE_PRIVATE);
+        String id = "settle0001",
+            dest = "capgo_manifest_" + id,
+            version = "2.0.0";
+        UUID request = UUID.randomUUID();
+        try {
+            assertTrue(owner.saveBundleInfo(id, new BundleInfo(id, version, BundleStatus.DOWNLOADING, new Date(), "")));
+            stageTestManifest(owner, id, dest);
+            owner.prefs
+                .edit()
+                .putString(id + "_failure_settlement", request + ":" + dest)
+                .commit();
+            WorkerParameters params = mock(WorkerParameters.class);
+            when(params.getId()).thenReturn(request);
+            when(params.getInputData()).thenReturn(
+                new Data.Builder()
+                    .putString(DownloadService.ID, id)
+                    .putString(DownloadService.VERSION, version)
+                    .putString(DownloadService.FILEDEST, dest)
+                    .putString(DownloadService.DOCDIR, context.getFilesDir().getAbsolutePath())
+                    .putString(DataManager.MANIFEST_DIGEST, "missing")
+                    .putBoolean(DownloadService.IS_MANIFEST, true)
+                    .build()
+            );
+            var result = runRecoveredWorker(context, params);
+            assertEquals("Recovered manifest failed", result.getOutputData().getString(DownloadService.ERROR));
+            assertEquals(BundleStatus.ERROR, owner.getBundleInfo(id).getStatus());
+            assertEquals(version, owner.prefs.getString("capgo_recovered_failure_" + id, null));
+            assertFalse(owner.prefs.contains(id + "_failure_settlement"));
+            assertFalse(owner.prefs.contains(id + CapgoUpdater.MANIFEST_DEST_SUFFIX));
+        } finally {
+            owner.shutdown(false);
         }
     }
 
@@ -8375,14 +8490,19 @@ public class AndroidCoreHardeningTest {
             org.mockito.Mockito.doNothing().when(spyUpdater).sendStats("download_fail", "4.3.1");
             boolean originalPreview = spyUpdater.previewSession;
             try {
-                for (String id : List.of("raceInt004", "raceOut005", "preview006", "preview007")) {
-                    boolean interrupted = id.equals("raceInt004") || id.equals("preview006");
+                for (String id : List.of("raceInt004", "raceOut005", "preview006", "preview007", "finalInt08", "finalOut09")) {
+                    boolean finalized = id.startsWith("final");
+                    Field decisions = CapgoUpdater.class.getDeclaredField("downloadTerminalDecisions");
+                    decisions.setAccessible(true);
+                    var byId = (Map<String, AtomicReference<CapgoUpdater.DownloadTerminalDecision>>) decisions.get(spyUpdater);
+                    boolean interrupted = id.equals("raceInt004") || id.equals("preview006") || id.equals("finalInt08");
                     spyUpdater.previewSession = id.startsWith("preview");
                     String version = interrupted ? "4.3.1" : "4.3.0";
                     assertTrue(spyUpdater.saveBundleInfo(id, new BundleInfo(id, version, BundleStatus.DOWNLOADING, new Date(), "")));
                     CompletableFuture<BundleInfo> wait = new CompletableFuture<>() {
                         @Override
                         public BundleInfo get(long timeout, TimeUnit unit) throws TimeoutException, InterruptedException {
+                            if (finalized) byId.get(id).set(CapgoUpdater.DownloadTerminalDecision.FINALIZED);
                             if (interrupted) throw new InterruptedException();
                             throw new TimeoutException();
                         }
@@ -8408,15 +8528,16 @@ public class AndroidCoreHardeningTest {
                         );
                         assertTrue(failure.getCause() instanceof IOException);
                         assertEquals(!spyUpdater.previewSession, failure.getCause() instanceof CapgoUpdater.UnconfirmedDownloadException);
-                        assertEquals(spyUpdater.previewSession ? 0 : 1, failure.getCause().getCause().getSuppressed().length);
+                        assertEquals(spyUpdater.previewSession || finalized ? 0 : 1, failure.getCause().getCause().getSuppressed().length);
                         assertTrue(
                             interrupted
                                 ? failure.getCause().getCause() instanceof InterruptedException
                                 : failure.getCause().getCause() instanceof TimeoutException
                         );
                         assertEquals(interrupted, Thread.currentThread().isInterrupted());
-                        dwmStatic.verify(() ->
-                            DownloadWorkerManager.cancelBundleDownload(any(), org.mockito.ArgumentMatchers.eq(id), any())
+                        dwmStatic.verify(
+                            () -> DownloadWorkerManager.cancelBundleDownload(any(), org.mockito.ArgumentMatchers.eq(id), any()),
+                            times(finalized ? 0 : 1)
                         );
                     } finally {
                         Thread.interrupted();
@@ -8428,6 +8549,8 @@ public class AndroidCoreHardeningTest {
             Field ioField = CapgoUpdater.class.getDeclaredField("io");
             ioField.setAccessible(true);
             ((java.util.concurrent.ExecutorService) ioField.get(spyUpdater)).submit(() -> {}).get(5, TimeUnit.SECONDS);
+            for (String id : List.of("finalInt08", "finalOut09"))
+                assertEquals(BundleStatus.DOWNLOADING, spyUpdater.getBundleInfo(id).getStatus());
             assertEquals(BundleStatus.ERROR, spyUpdater.getBundleInfo("raceInt004").getStatus());
             assertEquals(BundleStatus.ERROR, spyUpdater.getBundleInfo("raceOut005").getStatus());
             for (String version : List.of("4.3.0", "4.3.1")) {

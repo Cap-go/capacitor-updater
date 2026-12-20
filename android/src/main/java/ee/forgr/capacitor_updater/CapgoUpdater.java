@@ -114,6 +114,7 @@ public class CapgoUpdater {
     static final int MAX_UNZIP_ENTRIES = 50_000;
     static final long DOWNLOAD_FUTURE_TIMEOUT_MINUTES = 10;
     static final String MANIFEST_STAGING_PREFIX = "capgo_manifest_";
+    private static final String FAILURE_SETTLEMENT_SUFFIX = "_failure_settlement";
     private static final String RECOVERY_RECEIPT_SUFFIX = "_manifest_publication";
     private static final String DOWNLOAD_GENERATION_SUFFIX = "_download_generation";
     static final String MANIFEST_DEST_SUFFIX = "_manifest_dest";
@@ -143,10 +144,12 @@ public class CapgoUpdater {
 
     private static final class ManualDecision extends AtomicReference<DownloadTerminalDecision> {
 
+        final boolean recoverable;
         volatile long generation;
 
-        ManualDecision() {
+        ManualDecision(boolean recoverable) {
             super(DownloadTerminalDecision.IN_PROGRESS);
+            this.recoverable = recoverable;
         }
     }
 
@@ -1099,9 +1102,12 @@ public class CapgoUpdater {
 
     // The preference remains the source of truth until the exact event is in the
     // persisted queue. A crash between those writes leaves a deduplicable pair.
+    private volatile boolean recoveredReportsWaiting;
+
     private void reportRecoveredFailures() {
         if (prefs == null || !canQueueStats()) return;
         synchronized (pendingStatsPersistLock) {
+            recoveredReportsWaiting = false;
             Set<String> queued = new HashSet<>();
             synchronized (statsQueue) {
                 for (QueuedStatsEvent item : statsQueue) queued.add(recoveredFailureId(item.event));
@@ -1114,8 +1120,13 @@ public class CapgoUpdater {
                 String version = prefs.getString(key, null);
                 if (version == null) continue;
                 if (!queued.contains(id)) {
-                    if (statsQueue.size() >= MAX_PENDING_STATS) continue;
-                    if (!enqueueStats("download_fail", version, "", java.util.Collections.singletonMap("attempt_id", id), null)) continue;
+                    if (
+                        statsQueue.size() >= MAX_PENDING_STATS ||
+                        !enqueueStats("download_fail", version, "", java.util.Collections.singletonMap("attempt_id", id), null)
+                    ) {
+                        recoveredReportsWaiting = true;
+                        continue;
+                    }
                 }
                 reports.put(id, version);
             }
@@ -3474,13 +3485,17 @@ public class CapgoUpdater {
     }
 
     private boolean matchesDownloadingRow(String id, String dest, String version) {
+        return matchesStagingRow(id, dest, version, BundleStatus.DOWNLOADING);
+    }
+
+    private boolean matchesStagingRow(String id, String dest, String version, BundleStatus status) {
         if (id == null || version == null || !isManifestStagingFolderName(dest)) return false;
         BundleInfo row = getBundleInfo(id);
         return (
             dest.equals(prefs.getString(id + MANIFEST_DEST_SUFFIX, null)) &&
             id.equals(row.getId()) &&
             version.equals(row.getVersionName()) &&
-            row.getStatus() == BundleStatus.DOWNLOADING &&
+            row.getStatus() == status &&
             !id.equals(getCurrentBundleId()) &&
             !id.equals(prefs.getString(NEXT_VERSION, null)) &&
             !id.equals(prefs.getString(FALLBACK_VERSION, null)) &&
@@ -3525,11 +3540,22 @@ public class CapgoUpdater {
         }
     }
 
+    // Only this WorkRequest can resume a rejected terminal write. SharedPreferences
+    // may already expose ERROR in memory despite returning false from commit().
+    boolean hasPendingFailureSettlement(String id, String dest) {
+        return recoveryRequestId != null && (recoveryRequestId + ":" + dest).equals(prefs.getString(id + FAILURE_SETTLEMENT_SUFFIX, null));
+    }
+
     boolean failRecoveredManifest(String id, String dest, String version, boolean refund, boolean incompleteDrain) {
         retireChargedRetryAttempt(version, id, refund);
         deleteLock.lock();
         try {
-            if (!matchesRecoveryRow(id, dest, version) || hasPendingDownloadFinalizationForBundleId(id)) return true;
+            boolean retry = hasPendingFailureSettlement(id, dest);
+            if (
+                !matchesRecoveryRow(id, dest, version) &&
+                !(retry && !DownloadWorkerManager.isCancelling(id) && matchesStagingRow(id, dest, version, BundleStatus.ERROR))
+            ) return true;
+            if (hasPendingDownloadFinalizationForBundleId(id)) return true;
             if (isBundleBeingDeleted(id)) return true;
             BundleInfo failed = new BundleInfo(id, version, BundleStatus.ERROR, new Date(), "");
             // Retry only the terminal transaction. A failed commit can already have
@@ -3539,6 +3565,10 @@ public class CapgoUpdater {
                 committed = saveBundleInfo(id, failed, null, true);
             }
             if (!committed) {
+                if (recoveryRequestId != null) prefs
+                    .edit()
+                    .putString(id + FAILURE_SETTLEMENT_SUFFIX, recoveryRequestId + ":" + dest)
+                    .commit();
                 logger.error("Could not persist recovered manifest failure; retaining recovery inputs");
                 return false;
             }
@@ -4693,7 +4723,7 @@ public class CapgoUpdater {
         // are asynchronous, so a cold worker may still recover a non-preview manifest after
         // timeout or interruption. Do not report a definitive failure to the bridge in that window.
         final CompletableFuture<BundleInfo> downloadFuture = this.newDownloadFuture();
-        final ManualDecision terminalDecision = new ManualDecision();
+        final ManualDecision terminalDecision = new ManualDecision(manifest != null && !previewDownload);
         downloadFutures.put(id, downloadFuture);
         downloadTerminalDecisions.put(id, terminalDecision);
 
@@ -4735,7 +4765,7 @@ public class CapgoUpdater {
             try {
                 return this.resolveFinalizedBundleWithinDeadline(id, downloadFuture, deadlineNanos, terminalDecision, e);
             } catch (IOException failure) {
-                if (manifest == null || previewDownload || terminalDecision.get() != DownloadTerminalDecision.TIMED_OUT) throw failure;
+                if (!terminalDecision.recoverable || terminalDecision.get() != DownloadTerminalDecision.TIMED_OUT) throw failure;
                 deferManifestWaitFailure(id, version, dest, terminalDecision.generation);
                 throw new UnconfirmedDownloadException(e);
             }
@@ -4763,7 +4793,7 @@ public class CapgoUpdater {
             try {
                 return this.resolveFinalizedBundleOnInterrupt(id, downloadFuture, terminalDecision, e);
             } catch (IOException failure) {
-                if (manifest == null || previewDownload || terminalDecision.get() != DownloadTerminalDecision.TIMED_OUT) throw failure;
+                if (!terminalDecision.recoverable || terminalDecision.get() != DownloadTerminalDecision.TIMED_OUT) throw failure;
                 deferManifestWaitFailure(id, version, dest, terminalDecision.generation);
                 throw new UnconfirmedDownloadException(e);
             }
@@ -4894,6 +4924,9 @@ public class CapgoUpdater {
                 if (justCommitted != null) {
                     return justCommitted;
                 }
+                if (terminalDecision instanceof ManualDecision manual && manual.recoverable) throw new UnconfirmedDownloadException(
+                    originalTimeout
+                );
             }
         }
         throw new IOException("Timed out waiting for download after " + DOWNLOAD_FUTURE_TIMEOUT_MINUTES + " minutes", originalTimeout);
@@ -4927,6 +4960,9 @@ public class CapgoUpdater {
                 if (justCommitted != null) {
                     return justCommitted;
                 }
+                if (terminalDecision instanceof ManualDecision manual && manual.recoverable) throw new UnconfirmedDownloadException(
+                    originalInterrupt
+                );
             }
         }
         throw new IOException("Interrupted waiting for download: " + originalInterrupt.getMessage(), originalInterrupt);
@@ -7455,9 +7491,7 @@ public class CapgoUpdater {
         if (statsStopped.get() || restoredStatsGeneration != statsOwnershipGeneration) {
             return;
         }
-        if (statsQueue.isEmpty()) {
-            return;
-        }
+        if (statsQueue.isEmpty() && !recoveredReportsWaiting) return;
 
         // While Retry-After is active, keep stats queued and skip the network call.
         if (isRemoteBlocked()) {
@@ -7482,10 +7516,11 @@ public class CapgoUpdater {
         // Retry one failed handoff per periodic flush, outside the queue lock.
         if (
             prefs != null &&
-            statsQueue.stream().anyMatch((item) -> {
-                String id = recoveredFailureId(item.event);
-                return id != null && prefs.contains(RECOVERED_FAILURE_PREFIX + id);
-            })
+            (recoveredReportsWaiting ||
+                statsQueue.stream().anyMatch((item) -> {
+                    String id = recoveredFailureId(item.event);
+                    return id != null && prefs.contains(RECOVERED_FAILURE_PREFIX + id);
+                }))
         ) {
             reportRecoveredFailures();
         }
@@ -7852,9 +7887,16 @@ public class CapgoUpdater {
             }
             if (info == null || info.getStatus() != BundleStatus.DOWNLOADING) prefsEditor.remove(id + DOWNLOAD_GENERATION_SUFFIX);
             // Save the failure handoff atomically with ERROR, before the next launch can skip the row.
+            if (recoveredFailure || info == null || info.isDeleted() || info.getStatus() == BundleStatus.DOWNLOADING) prefsEditor.remove(
+                id + FAILURE_SETTLEMENT_SUFFIX
+            );
             if (recoveredFailure) {
                 prefsEditor.putBoolean(INTERRUPTED_DOWNLOAD_BUNDLE_PREFIX + id, true);
-                if (!previewSession && !prefs.getBoolean(INCOMPLETE_FAIL_REPORTED_PREFIX + id, false)) {
+                if (
+                    recoveryGeneration == prefs.getLong(RESET_GENERATION, 0) &&
+                    !previewSession &&
+                    !prefs.getBoolean(INCOMPLETE_FAIL_REPORTED_PREFIX + id, false)
+                ) {
                     // Claim the report with ERROR. The queue removes its handoff key after persistence,
                     // but a delayed waiter must still see that recovery owns the failure.
                     prefsEditor.putBoolean(INCOMPLETE_FAIL_REPORTED_PREFIX + id, true);

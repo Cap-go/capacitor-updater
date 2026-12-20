@@ -1506,7 +1506,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         int splashscreenTimeoutValue = this.getConfig().getInt("autoSplashscreenTimeout", 10000);
         this.autoSplashscreenTimeout = Math.max(0, splashscreenTimeoutValue);
         int responseTimeoutSeconds = this.getConfig().getInt("responseTimeout", 20);
-        long responseTimeoutMillis = responseTimeoutSeconds > 0 ? (long) responseTimeoutSeconds * 1000L : 20_000L;
+        long responseTimeoutMillis = DownloadService.responseTimeoutSeconds(responseTimeoutSeconds) * 1000L;
         this.implementation.timeout = (int) Math.min(Integer.MAX_VALUE, responseTimeoutMillis);
         DownloadService.applyHttpTimeouts(this.implementation.timeout);
         this.implementation.httpsOnly = this.getConfig().getBoolean("httpsOnly", true);
@@ -7696,12 +7696,16 @@ public class CapacitorUpdaterPlugin extends Plugin {
         if (Boolean.TRUE.equals(toLastSuccessful) && !fallback.isBuiltin()) {
             // A last successful bundle below the native version floor cannot be activated: use builtin instead.
             if (this.implementation.canSet(fallback) && this.fallbackMeetsVersionFloor(fallback)) {
+                final AtomicBoolean fallbackSelected = new AtomicBoolean();
                 final AtomicBoolean prepared = new AtomicBoolean();
                 final java.util.function.BooleanSupplier stage = () -> {
                     if (!this.implementation.prepareResetStateForTransition()) return false;
                     prepared.set(true);
                     logger.info("Resetting to: " + fallback);
-                    if (!this.implementation.set(fallback)) return false;
+                    // Preparation already selected builtin. A watchdog can reload it
+                    // under this same stage if the fallback disappeared.
+                    if (!this.implementation.set(fallback)) return internal;
+                    fallbackSelected.set(true);
                     this.implementation.preserveFallbackForWatchdog(previousState);
                     return true;
                 };
@@ -7714,7 +7718,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     if (this.reloadForUntrackedStage(stagedFallbackSequence)) {
                         this.clearPendingUntrackedRollback(stagedFallbackSequence);
                         boolean markerSaved = this.implementation.finalizeResetTransition(previousBundleName, internal);
-                        this.notifyBundleSetAfterReload(fallback);
+                        if (fallbackSelected.get()) this.notifyBundleSetAfterReload(fallback);
                         return markerSaved ? ResetOutcome.APPLIED : ResetOutcome.CANCELLATION_UNCONFIRMED;
                     }
                     if (!internal && this.reloadSupersededByPageReplacement.get()) {

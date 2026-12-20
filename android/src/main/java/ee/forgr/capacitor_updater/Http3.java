@@ -169,7 +169,11 @@ final class Http3 {
 
     /** Builds the shared engine once per process. Safe to call before every download. */
     static void init(@NonNull Context context, @Nullable Logger logger) {
-        if (transport != null || !enabled) {
+        init(context, logger, enabled);
+    }
+
+    static void init(Context context, Logger logger, boolean allowed) {
+        if (transport != null || !allowed) {
             return;
         }
         int sdkInt = Build.VERSION.SDK_INT;
@@ -179,7 +183,7 @@ final class Http3 {
         } catch (RuntimeException e) {
             extension = 0;
         }
-        init(context, logger, sdkInt, extension, HttpEngineTransport::create);
+        initializeEngine(context, logger, sdkInt, extension, HttpEngineTransport::create);
     }
 
     static synchronized void init(
@@ -189,7 +193,11 @@ final class Http3 {
         int sExtensionVersion,
         @NonNull TransportFactory factory
     ) {
-        if (initialized || !enabled) {
+        if (enabled) initializeEngine(context, logger, sdkInt, sExtensionVersion, factory);
+    }
+
+    static synchronized void initializeEngine(Context context, Logger logger, int sdkInt, int sExtensionVersion, TransportFactory factory) {
+        if (initialized) {
             return;
         }
         initialized = true;

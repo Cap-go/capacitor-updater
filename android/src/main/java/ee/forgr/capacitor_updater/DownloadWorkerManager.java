@@ -57,11 +57,11 @@ public class DownloadWorkerManager {
 
     // Only deferred submissions share this gate with version cancellation. A
     // failed lookup leaves the reservation intact. Never wait under the data lock.
-    private static final Object[] retryGates = java.util.stream.IntStream.range(0, 64)
-        .mapToObj((i) -> new Object())
-        .toArray();
+    private static final java.util.concurrent.locks.ReentrantLock[] retryGates = java.util.stream.IntStream.range(0, 64)
+        .mapToObj((i) -> new java.util.concurrent.locks.ReentrantLock())
+        .toArray(java.util.concurrent.locks.ReentrantLock[]::new);
 
-    private static Object retryGate(String version) {
+    private static java.util.concurrent.locks.ReentrantLock retryGate(String version) {
         return retryGates[Math.floorMod(version.hashCode(), retryGates.length)];
     }
 
@@ -639,7 +639,9 @@ public class DownloadWorkerManager {
                 reservation.deferred = true;
                 reservation.dispatch = () -> {
                     try {
-                        synchronized (retryGate(version)) {
+                        var gate = retryGate(version);
+                        gate.lock();
+                        try {
                             synchronized (pendingEnqueues) {
                                 if (pendingEnqueues.get(uniqueWorkName) != reservation) return;
                                 if (reservation.inVersionSnapshot || cancellationPending(uniqueWorkName)) {
@@ -648,6 +650,8 @@ public class DownloadWorkerManager {
                                 }
                             }
                             submit.run();
+                        } finally {
+                            gate.unlock();
                         }
                     } catch (RuntimeException error) {
                         reservation.selection.completeExceptionally(error);
@@ -658,7 +662,9 @@ public class DownloadWorkerManager {
         if (duplicate || defer) {
             // Even a fresh reservation can join an old UUID via KEEP between
             // the cancellation snapshot and cancelWorkById. Wait behind its gate.
-            if (isManifest) data.discardUnownedStage(id, staged);
+            // Keep the array available for repeat calls until admission settles.
+            // Selection can complete under pendingEnqueues, so release outside that lock.
+            if (isManifest) reservation.selection.whenCompleteAsync((work, error) -> data.discardUnownedStage(id, staged), cancelExecutor);
             if (!duplicate) cancelExecutor.execute(reservation.dispatch);
             return;
         }
@@ -1083,7 +1089,14 @@ public class DownloadWorkerManager {
         java.util.function.Predicate<String> observed,
         java.util.function.Consumer<String> retire
     ) {
-        return cancelOrphanedDownloads(context, version, observed, retire, null);
+        return cancelOrphanedDownloads(
+            context,
+            version,
+            observed,
+            retire,
+            null,
+            System.nanoTime() + TimeUnit.SECONDS.toNanos(WORK_QUERY_TIMEOUT_SECONDS)
+        );
     }
 
     private static boolean cancelOrphanedDownloads(
@@ -1091,11 +1104,11 @@ public class DownloadWorkerManager {
         String version,
         java.util.function.Predicate<String> observed,
         java.util.function.Consumer<String> retire,
-        Set<PendingEnqueue> cutoff
+        Set<PendingEnqueue> cutoff,
+        long deadline
     ) {
         try {
             WorkManager manager = WorkManager.getInstance(context);
-            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WORK_QUERY_TIMEOUT_SECONDS);
             java.util.concurrent.Future<List<WorkInfo>> query;
             // Capture the exact parked calls at the same boundary as the WorkManager
             // query. Neither submission nor parking can interleave with this snapshot.
@@ -1124,14 +1137,12 @@ public class DownloadWorkerManager {
                     query = manager.getWorkInfosByTag(version);
                 }
             }
-            List<WorkInfo> snapshot = query.get(WORK_QUERY_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            List<WorkInfo> snapshot = query.get(remainingNanos(deadline), TimeUnit.NANOSECONDS);
             for (WorkInfo work : snapshot) {
                 ActiveDownload active = activeDownload(manager, work, version, deadline);
                 if (active == null) continue;
                 String id = active.id();
-                long remaining = deadline - System.nanoTime();
-                if (remaining <= 0) return false;
-                CapgoUpdater.deleteLock.lock();
+                if (!CapgoUpdater.deleteLock.tryLock(remainingNanos(deadline), TimeUnit.NANOSECONDS)) return false;
                 try {
                     if (observed.test(id) || !cancelling.add(id)) return false;
                 } finally {
@@ -1157,7 +1168,7 @@ public class DownloadWorkerManager {
                         cancellation = new Cancellation(manager.cancelWorkById(work.getId()), cleanup);
                     }
                     try {
-                        cancellation.operation().getResult().get(remaining, TimeUnit.NANOSECONDS);
+                        cancellation.operation().getResult().get(remainingNanos(deadline), TimeUnit.NANOSECONDS);
                     } catch (TimeoutException | InterruptedException e) {
                         // The operation still owns this request even though the caller stopped waiting.
                         var deferred = takeCancellation(cutoff, active.reservationName(), work.getId());
@@ -1217,10 +1228,18 @@ public class DownloadWorkerManager {
 
     public static boolean cancelVersionDownloadAndAwait(Context context, String version) {
         initializeIfNeeded(context.getApplicationContext());
-        synchronized (retryGate(version)) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WORK_QUERY_TIMEOUT_SECONDS);
+        var gate = retryGate(version);
+        try {
+            if (!gate.tryLock(deadline - System.nanoTime(), TimeUnit.NANOSECONDS)) return false;
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+        try {
             Set<PendingEnqueue> cutoff = new HashSet<>();
             try {
-                boolean cancelled = cancelOrphanedDownloads(context, version, (id) -> false, (id) -> {}, cutoff);
+                boolean cancelled = cancelOrphanedDownloads(context, version, (id) -> false, (id) -> {}, cutoff, deadline);
                 settleVersionSnapshot(cutoff, cancelled);
                 return cancelled;
             } finally {
@@ -1228,6 +1247,8 @@ public class DownloadWorkerManager {
                     cancellingVersions.remove(version);
                 }
             }
+        } finally {
+            gate.unlock();
         }
     }
 

@@ -3620,6 +3620,27 @@ public class CapacitorUpdaterUnitTest {
     }
 
     @Test
+    public void watchdogReusesPreparedBuiltinWhenFallbackDisappears() throws Exception {
+        try (
+            MockedStatic<Looper> looper = mockStatic(Looper.class);
+            MockedConstruction<Handler> ignored = mockConstruction(Handler.class)
+        ) {
+            looper.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+            var plugin = new SequenceReloadCapacitorUpdaterPlugin(true);
+            var updater = new ResetTrackingCapgoUpdater();
+            updater.currentBundle = new BundleInfo("current-id", "2.0.0", BundleStatus.ERROR, new Date(), "");
+            updater.fallbackBundle = new BundleInfo("fallback-id", "1.5.0", BundleStatus.SUCCESS, new Date(), "");
+            updater.setResult = false;
+            plugin.implementation = updater;
+            plugin.setLoggerForTesting(mock(Logger.class));
+            assertTrue(invokePrivateInternalResetMethod(plugin, true, false, true));
+            assertEquals(1, updater.setCalls);
+            assertEquals(1, updater.prepareResetStateForTransitionCalls);
+            assertEquals(1, updater.finalizeResetTransitionCalls);
+        }
+    }
+
+    @Test
     public void testInternalResetToLastSuccessfulFallsBackToBuiltinWhenFallbackReloadFails() throws Exception {
         try (
             MockedStatic<Looper> looperMock = mockStatic(Looper.class);

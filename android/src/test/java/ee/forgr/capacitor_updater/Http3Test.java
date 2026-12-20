@@ -234,6 +234,15 @@ public class Http3Test {
     }
 
     @Test
+    public void recoveredPolicyCanBuildEngineWithoutChangingZipOptOut() {
+        Http3.restoreSavedOption(false);
+        assertFalse(Http3.isEnabled());
+        Http3.initializeEngine(context, null, 34, 0, (ctx, logger) -> new FakeTransport());
+        assertTrue(Http3.transport() != null);
+        assertFalse(Http3.isEnabled());
+    }
+
+    @Test
     public void disabledAtInitDoesNotBuildTheEngine() {
         Http3.setEnabled(false);
         AtomicInteger factoryCalls = new AtomicInteger();

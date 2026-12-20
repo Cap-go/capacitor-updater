@@ -25,9 +25,9 @@ declare module '@capacitor/cli' {
 
       /**
        * Configure the number of seconds the native plugin should wait before considering an HTTP timeout.
-       * Applies to update checks and file downloads. On Android these are idle connect/read/write
-       * timeouts and do not cap total download time; on iOS the request timeout also bounds the
-       * total download duration.
+       * Applies to update checks and file downloads. Android caps each connect, read and write
+       * timeout at 600 seconds. These limits do not cap total download time. On iOS the request
+       * timeout also bounds the total download duration.
        *
        * Only available for Android and iOS.
        *
