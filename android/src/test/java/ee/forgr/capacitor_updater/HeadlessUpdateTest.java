@@ -254,6 +254,19 @@ public class HeadlessUpdateTest {
     }
 
     @Test
+    public void configureDefaultsBuiltinMinimumOffForPreviewContainerApps() throws Exception {
+        final PluginConfig config = mockHeadlessPluginConfig();
+        when(config.getBoolean("allowPreview", false)).thenReturn(true);
+        when(config.getBoolean("builtinMinimum", false)).thenReturn(false);
+        when(config.getBoolean("builtinMinimum", true)).thenReturn(true);
+        final Logger headlessLogger = new Logger("headless-preview-config-test");
+        final CapgoUpdater updater = new CapgoUpdater(headlessLogger);
+        invokeHeadlessConfigureWith("headless-preview-config-test", config, headlessLogger, updater);
+
+        assertFalse(updater.builtinMinimum);
+    }
+
+    @Test
     public void builtinMinimumSkipsExistingBundleBelowNativeInHeadlessPath() {
         final CapgoUpdater updater = new CapgoUpdater(new Logger("test"));
         updater.builtinMinimum = true;

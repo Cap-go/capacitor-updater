@@ -363,9 +363,13 @@ declare module '@capacitor/cli' {
        * `version_below_native` stat. Set it to `false` if you version web bundles independently of the native
        * app (for example native `2.0.0` with bundle `1.4.7`). The default was `false` before 9.0.0.
        *
+       * When {@link PluginsConfig.CapacitorUpdater.allowPreview} is `true` the default is `false`: a preview
+       * container app loads other apps' bundles, whose versions have nothing to do with the container's own native
+       * version. Set `builtinMinimum: true` explicitly to keep the floor in such an app.
+       *
        * Only available for Android and iOS.
        *
-       * @default true
+       * @default true (false when allowPreview is true)
        * @since 8.54.0
        */
       builtinMinimum?: boolean;

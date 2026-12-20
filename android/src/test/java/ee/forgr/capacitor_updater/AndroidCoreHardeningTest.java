@@ -7052,14 +7052,24 @@ public class AndroidCoreHardeningTest {
 
     @Test
     public void survivingWorkerPublishesAfterShutdownCancellationFails() throws Exception {
-        assertRestartedManifest("index.html", true, true);
+        assertRestartedManifest("index.html", true, true, false);
+    }
+
+    @Test
+    public void restartedManifestUsesPreviewContainerDefaultBelowNativeVersion() throws Exception {
+        assertRestartedManifest("index.html", true, false, true);
     }
 
     private void assertRestartedManifest(String fileName, boolean launchable) throws Exception {
-        assertRestartedManifest(fileName, launchable, false);
+        assertRestartedManifest(fileName, launchable, false, false);
     }
 
-    private void assertRestartedManifest(String fileName, boolean launchable, boolean failedCancellation) throws Exception {
+    private void assertRestartedManifest(
+        String fileName,
+        boolean launchable,
+        boolean failedCancellation,
+        boolean allowPreview
+    ) throws Exception {
         Http3.resetForTest();
         DownloadService.setHttpsOnly(true);
         DownloadService.setLogger(new Logger("test"));
@@ -7120,10 +7130,12 @@ public class AndroidCoreHardeningTest {
             when(config.getBoolean("httpsOnly", true)).thenReturn(false);
             when(config.getBoolean("http3", true)).thenReturn(false);
             when(config.getInt("responseTimeout", 20)).thenReturn(60);
+            when(config.getBoolean("allowPreview", false)).thenReturn(allowPreview);
             when(config.getBoolean("builtinMinimum", true)).thenReturn(true);
+            when(config.getBoolean("builtinMinimum", false)).thenReturn(false);
             when(
                 config.getString(org.mockito.ArgumentMatchers.eq("version"), org.mockito.ArgumentMatchers.nullable(String.class))
-            ).thenReturn("4.0.0");
+            ).thenReturn(allowPreview ? "6.0.0" : "4.0.0");
             JSONArray manifest = new JSONArray(
                 "[{\"file_name\":\"" + fileName + "\",\"file_hash\":\"" + hash + "\",\"download_url\":\"" + server.url() + "\"}]"
             );

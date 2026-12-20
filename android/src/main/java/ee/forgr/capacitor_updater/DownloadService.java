@@ -1194,7 +1194,7 @@ public class DownloadService extends Worker {
             if (!currentKey.equals(CapacitorUpdaterPlugin.normalizeConfiguredPublicKey(queuedPublicKey))) {
                 throw new PreRequestRefusalException("Manifest public key changed");
             }
-            if (config.getBoolean("builtinMinimum", true)) {
+            if (CapacitorUpdaterPlugin.builtinMinimumFromConfig(config, config.getBoolean("allowPreview", false))) {
                 String floor = config.getString("version", installed.versionName);
                 int comparison = CapgoUpdater.compareCoreVersionStrings(version, floor);
                 if (comparison != Integer.MIN_VALUE && comparison < 0) {
