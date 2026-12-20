@@ -3045,6 +3045,26 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return self.implementation.hasStoredDownloadedBundle(id: bundle.getId())
     }
 
+    private func attemptVerifiedDiskBundleHandoffAfterSupersededCheck(latestVersionName: String) {
+        guard self.shouldAutoSetNextBundle() else {
+            return
+        }
+        guard !latestVersionName.isEmpty, latestVersionName != "builtin" else {
+            return
+        }
+        guard let disk = self.implementation.getBundleInfoByVersionName(version: latestVersionName) else {
+            return
+        }
+        let stored = self.implementation.getBundleInfo(id: disk.getId())
+        guard !stored.isErrorStatus(), !stored.isDeleted(), !stored.isDeleting() else {
+            return
+        }
+        guard self.implementation.hasStoredDownloadedBundle(id: disk.getId()) else {
+            return
+        }
+        _ = self.attemptQueueVerifiedHandoffBundle(stored, admittedBackgroundCheckGeneration: nil)
+    }
+
     @discardableResult
     private func attemptQueueVerifiedHandoffBundle(
         _ bundle: BundleInfo,
@@ -5625,6 +5645,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 return
             }
             if !self.backgroundCheckGenerationStillCurrent(admittedBackgroundCheckGeneration) {
+                let latestVersionName = res.version.isEmpty ? current.getVersionName() : res.version
+                self.attemptVerifiedDiskBundleHandoffAfterSupersededCheck(latestVersionName: latestVersionName)
                 self.clearDownloadInProgressState(forCheckGeneration: admittedBackgroundCheckGeneration)
                 self.endBackGroundTask(forCheckGeneration: admittedBackgroundCheckGeneration)
                 return
