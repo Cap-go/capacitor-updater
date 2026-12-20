@@ -268,9 +268,6 @@ extension CapacitorUpdaterPlugin {
         self.previewSessionAlertPending = false
         self.isLeavingPreviewForIncomingLink = false
         self.implementation.previewSession = false
-        if self.implementation.canQueueStats() {
-            self.implementation.flushPendingVersionBelowNativeStat()
-        }
         self.shakeMenuEnabled = previousShakeMenuEnabled
         self.shakeChannelSelectorEnabled = previousShakeChannelSelectorEnabled
         self.syncShakeMenuGestureRecognizer()
@@ -324,18 +321,31 @@ extension CapacitorUpdaterPlugin {
               let previewSnapshotFile = self.defaultChannelPreviewSnapshotFile() else {
             return false
         }
-        let hadPreviousDefaultChannel = UserDefaults.standard.object(
-            forKey: self.previewPreviousDefaultChannelWasSetDefaultsKey
-        ) as? Bool ?? false
-        let recoveredLiveChannel = hadPreviousDefaultChannel
-            ? UserDefaults.standard.string(forKey: self.previewPreviousDefaultChannelDefaultsKey)
-            : nil
-        guard self.persistRestoredDefaultChannelFromPreview(
-            channel: recoveredLiveChannel,
-            stateFile: stateFile,
-            previewSnapshotFile: previewSnapshotFile
-        ) else {
+        switch self.defaultChannelPreviewSnapshot(file: previewSnapshotFile) {
+        case .unreadable:
             return false
+        case let .snapshot(authoritativeChannel):
+            guard self.persistRestoredDefaultChannelFromPreview(
+                channel: authoritativeChannel,
+                stateFile: stateFile,
+                previewSnapshotFile: previewSnapshotFile
+            ) else {
+                return false
+            }
+        case .missing, .invalidated:
+            let hadPreviousDefaultChannel = UserDefaults.standard.object(
+                forKey: self.previewPreviousDefaultChannelWasSetDefaultsKey
+            ) as? Bool ?? false
+            let recoveredLiveChannel = hadPreviousDefaultChannel
+                ? UserDefaults.standard.string(forKey: self.previewPreviousDefaultChannelDefaultsKey)
+                : nil
+            guard self.persistRestoredDefaultChannelFromPreview(
+                channel: recoveredLiveChannel,
+                stateFile: stateFile,
+                previewSnapshotFile: previewSnapshotFile
+            ) else {
+                return false
+            }
         }
         self.pendingDurableDefaultChannelRestore = false
         self.pendingDurableDefaultChannelRestorePrefersConfiguredChannel = false

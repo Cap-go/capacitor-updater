@@ -1513,7 +1513,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 #endif
                 try self.implementation.requireVersionNotBelowBuiltin(
                     currentBundle.getVersionName(),
-                    deferVersionBelowNativeStat: startupPreviewFloorDeferral,
+                    deferVersionBelowNativeStat: startupPreviewFloorDeferral && !self.isPreviewSessionStateActive(),
                     deferredStatAppId: startupDeferredStatAppId
                 )
             } catch {
@@ -3143,34 +3143,55 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         ))
     }
 
-    private func applyDownloadedBundleForDirectUpdate(_ next: BundleInfo) -> DirectUpdateResult {
-        // Recheck the active bundle and stage under nextBundleLock (like queueBundleForNextBackgroundInstall),
-        // so a concurrent JS set() of the same bundle is not staged and reloaded a second time.
-        self.nextBundleLock.lock()
-        let activeBundle = self.implementation.getCurrentBundle()
-        if activeBundle.getId() == next.getId() {
-            self.nextBundleLock.unlock()
-            logger.info("Downloaded bundle \(next.getId()) is already active; skipping direct update.")
-            return .alreadyActive
+    private func applyDownloadedBundleForDirectUpdate(
+        _ next: BundleInfo,
+        admittedBackgroundCheckGeneration: UInt64?
+    ) -> DirectUpdateResult {
+        var previousState: CapgoUpdater.ResetState?
+        var previousBundleName = ""
+        var stagedActiveGeneration: UInt64 = 0
+        var stagedQueueGeneration: UInt64 = 0
+        var preflight: DirectUpdateResult?
+        let staged = self.performIfBackgroundCheckOwnsBundleCommit(
+            admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
+        ) {
+            self.nextBundleLock.lock()
+            defer { self.nextBundleLock.unlock() }
+            let activeBundle = self.implementation.getCurrentBundle()
+            if activeBundle.getId() == next.getId() {
+                logger.info("Downloaded bundle \(next.getId()) is already active; skipping direct update.")
+                preflight = .alreadyActive
+                return
+            }
+            if self.implementation.getBundleInfo(id: next.getId()).isErrorStatus() {
+                logger.error("Downloaded bundle \(next.getId()) was marked as error; skipping direct update.")
+                preflight = .rejectedError
+                return
+            }
+            previousState = self.implementation.captureResetState()
+            previousBundleName = activeBundle.getVersionName()
+            guard self.implementation.stagePendingReload(bundle: next) else {
+                if let previousState {
+                    self.implementation.restoreResetState(previousState)
+                }
+                logger.error("Direct update failed to stage downloaded bundle: \(next.toString())")
+                preflight = .failed
+                return
+            }
+            self.activeBundleGeneration &+= 1
+            stagedActiveGeneration = self.activeBundleGeneration
+            stagedQueueGeneration = self.queuedBundleGeneration
         }
-        // setBundleError takes nextBundleLock, so this status check is ordered with manual error marks.
-        if self.implementation.getBundleInfo(id: next.getId()).isErrorStatus() {
-            self.nextBundleLock.unlock()
-            logger.error("Downloaded bundle \(next.getId()) was marked as error; skipping direct update.")
-            return .rejectedError
+        if let preflight {
+            return preflight
         }
-        let previousState = self.implementation.captureResetState()
-        let previousBundleName = activeBundle.getVersionName()
-        guard self.implementation.stagePendingReload(bundle: next) else {
-            self.implementation.restoreResetState(previousState)
-            self.nextBundleLock.unlock()
-            logger.error("Direct update failed to stage downloaded bundle: \(next.toString())")
+        if !staged {
+            logger.info("Direct update of \(next.getId()) was superseded before staging.")
+            return .superseded
+        }
+        guard let previousState else {
             return .failed
         }
-        self.activeBundleGeneration &+= 1
-        let stagedActiveGeneration = self.activeBundleGeneration
-        let stagedQueueGeneration = self.queuedBundleGeneration
-        self.nextBundleLock.unlock()
 
         // The reload hops to the main thread, so it must not run under nextBundleLock.
         let reloaded = self._reload()
@@ -3670,14 +3691,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     func performReset(toLastSuccessful: Bool, usePendingBundle: Bool, isInternal: Bool) -> Bool {
         guard self.canPerformResetTransition() else { return false }
 
-        let fallback: BundleInfo = self.implementation.getFallbackBundle()
-        let pending: BundleInfo? = self.implementation.getNextBundle()
-        let previousState = self.implementation.captureResetState()
-        let previousBundleName = self.implementation.getCurrentBundle().getVersionName()
-
         if usePendingBundle {
             self.nextBundleLock.lock()
-            guard let pending = pending, !pending.isErrorStatus() else {
+            guard let pending = self.implementation.getNextBundle(), !pending.isErrorStatus() else {
                 self.nextBundleLock.unlock()
                 logger.error("No pending bundle available to reset to")
                 return false
@@ -3687,6 +3703,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 logger.error("Pending bundle is not installable")
                 return false
             }
+            let previousState = self.implementation.captureResetState()
+            let previousBundleName = self.implementation.getCurrentBundle().getVersionName()
             self.implementation.prepareResetStateForTransition()
             logger.info("Resetting to pending bundle: \(pending.toString())")
             let didApplyPendingBundle: Bool
@@ -3723,7 +3741,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             guard !didApplyPendingBundle || self.activeBundleGeneration == stagedActiveGeneration else {
                 self.nextBundleLock.unlock()
                 logger.info("Reset to pending bundle \(pending.getId()) failed after reload but a concurrent activation replaced it.")
-                return true
+                return false
             }
             self.restoreResetStateKeepingAppQueueUnderLock(
                 previousState,
@@ -3736,6 +3754,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             }
             return false
         }
+
+        let fallback: BundleInfo = self.implementation.getFallbackBundle()
+        let previousState = self.implementation.captureResetState()
+        let previousBundleName = self.implementation.getCurrentBundle().getVersionName()
 
         // If developer wants to reset to the last successful bundle, and that bundle is not
         // the built-in bundle, set it as the bundle to use and reload.
@@ -5494,16 +5516,19 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 )
                 return
             }
+            if !self.backgroundCheckGenerationStillCurrent(admittedBackgroundCheckGeneration) {
+                self.clearDownloadInProgressState(forCheckGeneration: admittedBackgroundCheckGeneration)
+                self.endBackGroundTask(forCheckGeneration: admittedBackgroundCheckGeneration)
+                return
+            }
             // File mutations wait here. getLatest already ran in parallel with cleanup.
-            if self.backgroundCheckGenerationStillCurrent(admittedBackgroundCheckGeneration) {
-                do {
-                    try self.waitForCleanupIfNeeded()
-                } catch {
-                    self.logger.error("Cleanup still running, skipping download")
-                    self.clearDownloadInProgressState(forCheckGeneration: admittedBackgroundCheckGeneration)
-                    self.endBackGroundTask(forCheckGeneration: admittedBackgroundCheckGeneration)
-                    return
-                }
+            do {
+                try self.waitForCleanupIfNeeded()
+            } catch {
+                self.logger.error("Cleanup still running, skipping download")
+                self.clearDownloadInProgressState(forCheckGeneration: admittedBackgroundCheckGeneration)
+                self.endBackGroundTask(forCheckGeneration: admittedBackgroundCheckGeneration)
+                return
             }
             current = self.implementation.getCurrentBundle()
             if res.version == "builtin" {
@@ -5536,13 +5561,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                             resetSucceeded = true
                             self.nextBundleLock.unlock()
                         } else {
-                            self.restoreResetStateKeepingAppQueueUnderLock(
-                                previousState,
-                                stagedQueueGeneration: stagedQueueGeneration,
-                                stagedActiveGeneration: stagedActivationGeneration
-                            )
                             self.nextBundleLock.unlock()
-                            self.restoreLiveBundleStateAfterFailedReload()
                         }
                     } else if stagedReset, let previousState {
                         self.nextBundleLock.lock()
@@ -6100,7 +6119,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                             )
                             return
                         }
-                        let directUpdateResult = self.applyDownloadedBundleForDirectUpdate(resolvedNext)
+                        let directUpdateResult = self.applyDownloadedBundleForDirectUpdate(
+                            resolvedNext,
+                            admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
+                        )
                         if directUpdateResult == .applied {
                             self.endBackGroundTaskWithNotif(
                                 msg: "update installed",

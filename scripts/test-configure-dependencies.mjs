@@ -75,14 +75,21 @@ function testReadFeatureFlags() {
     readFeatureFlags(JSON.stringify({ plugins: { CapacitorUpdater: { stripShakeMenu: false } } })),
     v8DefaultShake,
   );
-  for (const key of ['shakeMenu', 'allowShakeChannelSelector']) {
-    assert.equal(
+  assert.equal(
+    readFeatureFlags(
+      JSON.stringify({ plugins: { CapacitorUpdater: { stripShakeMenu: true, shakeMenu: true } } }),
+    ).shakeMenu,
+    false,
+  );
+  assert.throws(
+    () =>
       readFeatureFlags(
-        JSON.stringify({ plugins: { CapacitorUpdater: { stripShakeMenu: true, [key]: true } } }),
-      ).shakeMenu,
-      false,
-    );
-  }
+        JSON.stringify({
+          plugins: { CapacitorUpdater: { stripShakeMenu: true, allowShakeChannelSelector: true } },
+        }),
+      ),
+    /allowShakeChannelSelector cannot be combined with stripShakeMenu/,
+  );
 
   assert.deepEqual(
     readFeatureFlags(

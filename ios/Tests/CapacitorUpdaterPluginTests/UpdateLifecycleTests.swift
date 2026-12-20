@@ -92,7 +92,8 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
     }
 
     override func restoreBundleStatusIfPresent(id: String, status: String) {
-        guard var bundle = storedBundles[id] else {
+        guard var bundle = storedBundles[id],
+              bundle.getStatus() == BundleStatus.PENDING.storedValue else {
             return
         }
         bundle = bundle.setStatus(status: status)
@@ -734,6 +735,30 @@ final class UpdateLifecycleTests: XCTestCase {
         XCTAssertEqual(updater.defaultChannel, "live-channel")
     }
 
+    func testPendingDurableRestoreRejectsUnreadableSnapshotBeforePreviewReentry() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let snapshot = root.appendingPathComponent("snapshot")
+        let state = root.appendingPathComponent("state")
+        plugin.snapshotURL = snapshot
+        plugin.stateURL = state
+        try Data("not-valid-channel-state".utf8).write(to: snapshot)
+
+        plugin.pendingDurableDefaultChannelRestore = true
+        defaults.set(true, forKey: plugin.previewPreviousDefaultChannelWasSetDefaultsKey)
+        defaults.set("legacy-live", forKey: plugin.previewPreviousDefaultChannelDefaultsKey)
+        updater.defaultChannel = "legacy-live"
+
+        XCTAssertFalse(plugin.preparePreviewFallbackIfNeeded())
+        XCTAssertTrue(plugin.pendingDurableDefaultChannelRestore)
+        XCTAssertEqual(updater.defaultChannel, "legacy-live")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: snapshot.path))
+    }
+
     func testExplicitSetChannelClearsPendingDurableRestoreBeforePreviewReentry() throws {
         let suite = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -788,6 +813,13 @@ final class UpdateLifecycleTests: XCTestCase {
         XCTAssertNil(updater.getPreviewFallbackBundle())
         XCTAssertFalse(updater.setPreviewFallbackBundle(fallback: "any-id"))
         XCTAssertFalse(updater.setPreviewFallbackBundle(fallback: nil))
+    }
+
+    func testPreviewSessionPropertyAvailableWhenPreviewDisabled() {
+        let updater = CapgoUpdater()
+        XCTAssertFalse(updater.previewSession)
+        updater.previewSession = true
+        XCTAssertFalse(updater.previewSession)
     }
 
     func testExplicitChannelChangeSupersedesPendingSnapshot() throws {

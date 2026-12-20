@@ -55,6 +55,11 @@ import UIKit
     public var deviceID = ""
     #if CAPGO_UPDATER_PREVIEW
     public var previewSession = false
+    #else
+    public var previewSession: Bool {
+        get { false }
+        set { }
+    }
     #endif
     public var publicKey: String = ""
     /// When true (default) every URL the updater talks to must be https, including redirect hops. Config `httpsOnly`.
@@ -5104,6 +5109,9 @@ import UIKit
         }
         let stored = self.getBundleInfo(id: id)
         guard stored.getId() == id, !stored.isDeleted(), !stored.isDeleting() else {
+            return
+        }
+        guard stored.getStatus() == BundleStatus.PENDING.storedValue else {
             return
         }
         _ = self.saveBundleInfo(id: id, bundle: stored.setStatus(status: status))
