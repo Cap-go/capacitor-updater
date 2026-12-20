@@ -288,6 +288,17 @@ public class CryptoCipher {
             boolean allowEmptyOutput,
             BooleanSupplier shouldStop
         ) throws IOException {
+            decryptFile(sourceFile, targetFile, expectedCiphertextSha256, allowEmptyOutput, shouldStop, null);
+        }
+
+        void decryptFile(
+            File sourceFile,
+            File targetFile,
+            String expectedCiphertextSha256,
+            boolean allowEmptyOutput,
+            BooleanSupplier shouldStop,
+            MessageDigest plaintext
+        ) throws IOException {
             if (!isEncrypted()) {
                 final Logger log = logger;
                 if (log != null) log.info("Encryption not set, no public key or session, ignored");
@@ -302,7 +313,7 @@ public class CryptoCipher {
                 throw new IOException(DOWNLOAD_STOPPED_ERROR);
             }
             PreparedKey key = key();
-            decryptAesFile(sourceFile, targetFile, key.key, key.iv, allowEmptyOutput, shouldStop);
+            decryptAesFile(sourceFile, targetFile, key.key, key.iv, allowEmptyOutput, shouldStop, plaintext);
         }
     }
 
@@ -370,6 +381,18 @@ public class CryptoCipher {
         boolean allowEmptyOutput,
         BooleanSupplier shouldStop
     ) throws IOException {
+        decryptAesFile(inputFile, outputFile, key, iv, allowEmptyOutput, shouldStop, null);
+    }
+
+    static void decryptAesFile(
+        File inputFile,
+        File outputFile,
+        SecretKey key,
+        byte[] iv,
+        boolean allowEmptyOutput,
+        BooleanSupplier shouldStop,
+        MessageDigest plaintext
+    ) throws IOException {
         if (key == null) {
             throw new IOException("AES file decryption failed: missing session key");
         }
@@ -410,6 +433,7 @@ public class CryptoCipher {
                     int outLen = cipher.update(inBuf, 0, n, outBuf, 0);
                     if (outLen > 0) {
                         fos.write(outBuf, 0, outLen);
+                        if (plaintext != null) plaintext.update(outBuf, 0, outLen);
                     }
                 }
                 if (Thread.currentThread().isInterrupted() || (shouldStop != null && shouldStop.getAsBoolean())) {
@@ -418,6 +442,7 @@ public class CryptoCipher {
                 int last = cipher.doFinal(outBuf, 0);
                 if (last > 0) {
                     fos.write(outBuf, 0, last);
+                    if (plaintext != null) plaintext.update(outBuf, 0, last);
                 }
             }
             if (!allowEmptyOutput && tempFile.length() == 0) {

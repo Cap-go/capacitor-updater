@@ -131,10 +131,14 @@ public class UpdateLifecycleTest {
         }
 
         @Override
-        void prepareResetStateForTransition() {}
+        boolean prepareResetStateForTransition() {
+            return true;
+        }
 
         @Override
-        void finalizeResetTransition(final String previousBundleName, final boolean internal) {}
+        boolean finalizeResetTransition(final String previousBundleName, final boolean internal) {
+            return true;
+        }
 
         @Override
         public Boolean delete(final String id, final Boolean removeInfo, final boolean cancelActiveDownload) {
@@ -598,6 +602,17 @@ public class UpdateLifecycleTest {
         when(call.getString("checksum", "")).thenReturn("abc123");
         when(call.getData()).thenReturn(new JSObject());
         return call;
+    }
+
+    @Test
+    public void unconfirmedManualWaitRejectsWithoutReportingTransferFailure() {
+        var pending = new CapgoUpdater.UnconfirmedDownloadException();
+        this.updater.manualDownloadError = pending;
+        var call = manualDownloadCall();
+        this.plugin.download(call);
+        verify(call).reject(pending.getMessage(), "DOWNLOAD_UNCONFIRMED", pending);
+        assertEquals(0, this.plugin.count("downloadFailed"));
+        assertEquals(0, this.updater.statCount("download_fail"));
     }
 
     // Bug: a failed manual download sent downloadFailed and download_fail from the updater and again

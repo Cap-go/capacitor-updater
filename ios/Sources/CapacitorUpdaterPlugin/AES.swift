@@ -141,7 +141,7 @@ public struct AES128Key {
     }
 
     /// AES-CBC file-to-file. Never holds the whole ciphertext in RAM.
-    func decrypt(from source: URL, to destination: URL) throws {
+    func decrypt(from source: URL, to destination: URL, checksum: CryptoCipher.RunningChecksum? = nil) throws {
         try requireBlockAlignedCiphertext(at: source)
         let cryptor = try makeDecryptor()
         defer {
@@ -178,10 +178,12 @@ public struct AES128Key {
             }
             if !heldBlock.isEmpty {
                 try Self.writeAll(fd: outFd, buffer: &heldBlock, count: heldBlock.count)
+                checksum?.update(Data(heldBlock))
             }
             let writeCount = count - AESConstants.blockSize
             if writeCount > 0 {
                 try Self.writeAll(fd: outFd, buffer: &outBuf, count: writeCount)
+                checksum?.update(Data(outBuf.prefix(writeCount)))
             }
             heldBlock = Array(outBuf[writeCount..<count])
         }
@@ -230,6 +232,7 @@ public struct AES128Key {
             throw NSError(domain: "AESDecryptError", code: Int(kCCDecodeError), userInfo: [NSLocalizedDescriptionKey: "Invalid AES padding"])
         }
         try Self.writeAll(fd: outFd, buffer: &heldBlock, count: heldBlock.count - padding)
+        checksum?.update(Data(heldBlock.dropLast(padding)))
         try output.close()
 
         do {

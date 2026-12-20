@@ -259,7 +259,9 @@ final class BundleHardeningTests: XCTestCase {
         let file = root.appendingPathComponent("round-trip.bin")
         try ciphertext.write(to: file)
 
-        try aesKey.decrypt(from: file, to: file)
+        let checksum = CryptoCipher.RunningChecksum()
+        try aesKey.decrypt(from: file, to: file, checksum: checksum)
+        XCTAssertEqual(checksum.hex(), CryptoCipher.calcChecksum(filePath: file))
 
         XCTAssertEqual(try Data(contentsOf: file), Data(expected))
         let fullPadding = makeCiphertext(blocks: 2, lastPlainBlock: [UInt8](repeating: 16, count: 16))
@@ -377,7 +379,9 @@ extension BundleHardeningTests {
         let file = root.appendingPathComponent("empty-encrypted.bin")
         try Data(encrypted).write(to: file)
 
-        try aesKey.decrypt(from: file, to: file)
+        let checksum = CryptoCipher.RunningChecksum()
+        try aesKey.decrypt(from: file, to: file, checksum: checksum)
+        XCTAssertEqual(checksum.hex(), CryptoCipher.calcChecksum(filePath: file))
 
         let decrypted = try Data(contentsOf: file)
         XCTAssertTrue(decrypted.isEmpty, "0-byte encrypted file must decrypt cleanly to 0 bytes")

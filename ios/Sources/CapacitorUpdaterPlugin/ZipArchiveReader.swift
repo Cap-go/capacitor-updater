@@ -161,14 +161,14 @@ final class ZipArchiveReader {
         guard size <= fileSize, offset <= fileSize - size else {
             throw ZipError.truncatedEntryData
         }
-        try fileHandle.seek(toOffset: offset)
         var remaining = size
         while remaining > 0 {
             let chunkSize = Int(min(UInt64(bufferSize), remaining))
             try autoreleasepool {
-                guard let chunk = try fileHandle.read(upToCount: chunkSize), chunk.count == chunkSize else {
-                    throw ZipError.truncatedEntryData
-                }
+                let chunk = try ZipBytes.readChunk(
+                    handle: fileHandle, fileSize: fileSize, at: offset + (size - remaining),
+                    count: chunkSize, eofError: .truncatedEntryData
+                )
                 try consumer(chunk)
             }
             remaining -= UInt64(chunkSize)
@@ -187,7 +187,6 @@ final class ZipArchiveReader {
         guard compressedSize <= fileSize, offset <= fileSize - compressedSize else {
             throw ZipError.truncatedEntryData
         }
-        try fileHandle.seek(toOffset: offset)
 
         let stream = UnsafeMutablePointer<compression_stream>.allocate(capacity: 1)
         defer { stream.deallocate() }
@@ -212,10 +211,10 @@ final class ZipArchiveReader {
             try autoreleasepool {
                 if stream.pointee.src_size == 0 && remaining > 0 {
                     let chunkSize = Int(min(UInt64(bufferSize), remaining))
-                    guard let chunk = try fileHandle.read(upToCount: chunkSize), chunk.count == chunkSize else {
-                        throw ZipError.truncatedEntryData
-                    }
-                    chunk.copyBytes(to: sourceBuffer, count: chunkSize)
+                    try ZipBytes.readExactly(
+                        handle: fileHandle, into: sourceBuffer, at: offset + (compressedSize - remaining),
+                        count: chunkSize, eofError: .truncatedEntryData
+                    )
                     stream.pointee.src_ptr = UnsafePointer(sourceBuffer)
                     stream.pointee.src_size = chunkSize
                     remaining -= UInt64(chunkSize)

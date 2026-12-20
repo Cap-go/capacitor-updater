@@ -25,9 +25,9 @@ declare module '@capacitor/cli' {
 
       /**
        * Configure the number of seconds the native plugin should wait before considering an HTTP timeout.
-       * Applies to update checks and file downloads. On Android these are idle connect/read/write
-       * timeouts and do not cap total download time; on iOS the request timeout also bounds the
-       * total download duration.
+       * Applies to update checks and file downloads. Android caps each connect, read and write
+       * timeout at 600 seconds. These limits do not cap total download time. On iOS the request
+       * timeout also bounds the total download duration.
        *
        * Only available for Android and iOS.
        *
@@ -736,6 +736,20 @@ export interface CapacitorUpdaterPlugin {
    * For encrypted bundles, provide the `sessionKey` and `checksum` parameters.
    * For multi-file delta updates, provide the `manifest` array.
    *
+   * On Android, a rejection with code `DOWNLOAD_UNCONFIRMED` means the plugin
+   * could not confirm the transfer status while waiting. The download may still
+   * finish in the same process if Android loses track of the queued request
+   * by name but continues observing the request by ID. For a timeout or
+   * interruption of a non-preview manifest download, Android tries to cancel
+   * the transfer. It may still finish after restart if the app exits before
+   * cancellation takes effect. A `downloadFailed` event for the same version
+   * may follow the rejection if Android confirms failure.
+   *
+   * Check `list({ raw: true })` before retrying. The default list can omit
+   * an in-progress manifest. A `downloading` row is still unresolved.
+   * A completed manual download still requires
+   * `next()` or `set()` to activate it.
+   *
    * **Android Background Runner note:** `@capacitor/background-runner` loads its
    * configured runner script from native APK assets. Live updates cannot replace
    * that runner script. Keep it stable across OTA updates and ship a native app
@@ -959,6 +973,12 @@ export interface CapacitorUpdaterPlugin {
    * - Delete old bundles with {@link delete}
    * - Monitor bundle download status
    *
+   * After `DOWNLOAD_UNCONFIRMED`, use `list({ raw: true })` to include downloads
+   * that have no bundle directory yet. Avoid retrying while the status is
+   * `downloading`. If Android cannot save the failure status to disk,
+   * the current process can show `error` while the saved status is still
+   * `downloading`. Check the raw list again after restart before retrying.
+   *
    * @param options The {@link ListOptions} for customizing the bundle list output.
    * @returns {Promise<BundleListResult>} A promise containing the array of {@link BundleInfo} objects.
    * @throws {Error} If the operation fails.
@@ -979,6 +999,22 @@ export interface CapacitorUpdaterPlugin {
    * - Emergency recovery when an update causes critical issues
    * - Testing rollback functionality
    * - Providing users a "reset to factory" option
+   *
+   * Android requests cancellation of pending downloads without waiting for it to finish. A successful
+   * reset does not confirm that all downloads stopped. Once Android starts switching bundles, older
+   * manifest downloads can no longer publish their results. If Android restores the previous bundle
+   * after a failed switch, it also blocks unfinished manifest downloads started during the switch.
+   * Restart any downloads you still need after the rollback.
+   *
+   * On Android, a manifest download that finishes before cancellation but cannot publish its files
+   * can still trigger `downloadFailed` after a successful reset. A download stopped by cancellation
+   * may emit no event. Check that you still want the reported version before retrying it.
+   *
+   * If the reset takes effect but Android cannot save the marker that prevents older manifest downloads
+   * from resuming after a restart, the native plugin logs a warning and rejects the call with
+   * `RESET_CANCELLATION_UNCONFIRMED`. This code reports the failed marker write, not the outcome of cancellation.
+   * The reload may already have destroyed the calling JavaScript context, so do not rely on catching the
+   * rejection. After reload, use `current()` to check the active bundle before retrying.
    *
    * @param options {@link ResetOptions} to control reset behavior.
    * If `toLastSuccessful` is `false` (or omitted), resets to builtin.

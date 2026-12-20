@@ -430,6 +430,48 @@ public class BundleDeletionCoordinationTest {
     }
 
     @Test
+    public void emptyWorkerFailureReportsObservedVersionOnce() throws Exception {
+        CapgoUpdater updater = updater(temporary.newFolder().toPath(), new ConcurrentHashMap<>());
+        assertTrue(updater.saveBundleInfo(ID, new BundleInfo(ID, VERSION, BundleStatus.DOWNLOADING, new Date(), "")));
+        try (ObserverHarness harness = new ObserverHarness(updater)) {
+            var original = java.util.UUID.randomUUID();
+            var successor = java.util.UUID.randomUUID();
+            DataManager data = DataManager.getInstance();
+            for (var request : List.of(original, successor)) {
+                data.prepareManifest(
+                    harness.context,
+                    ID,
+                    request,
+                    "[]".getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                    VERSION,
+                    null,
+                    new Data.Builder()
+                );
+                data.markSubmitted(ID, request);
+            }
+            WorkInfo failed = mock(WorkInfo.class);
+            when(failed.getId()).thenReturn(original);
+            when(failed.getState()).thenReturn(WorkInfo.State.FAILED);
+            when(failed.getProgress()).thenReturn(Data.EMPTY);
+            when(failed.getOutputData()).thenReturn(Data.EMPTY);
+            harness.observer.get().onChanged(List.of(failed));
+            harness.observer.get().onChanged(List.of(failed));
+            assertEquals(1, harness.tasks.size());
+            harness.tasks.remove(0).run();
+
+            verify(updater).sendStats("download_fail", VERSION);
+            verify(updater).notifyListeners("downloadFailed", Map.of("version", VERSION, "error", "download_fail"));
+            harness.downloads.verify(() -> DownloadWorkerManager.cancelBundleDownload(harness.context, ID, VERSION), never());
+            harness.downloads.verify(() -> DownloadWorkerManager.cancelBundleDownloadAndAwait(harness.context, ID, VERSION), never());
+            assertFalse(data.hasManifestRequest(ID, original));
+            assertTrue(data.hasManifestRequest(ID, successor));
+            data.retireObservedManifest(ID, VERSION, successor);
+            assertEquals(BundleStatus.ERROR, updater.getBundleInfo(ID).getStatus());
+            assertEquals(VERSION, updater.getBundleInfo(ID).getVersionName());
+        }
+    }
+
+    @Test
     public void checksumCleanupPreservesReportedManualDownloadFailure() throws Exception {
         assertSelfCleanupReportsFailure(false, true);
     }
@@ -459,7 +501,7 @@ public class BundleDeletionCoordinationTest {
             doReturn(null).when(updater).getPreviewFallbackBundle();
             doReturn(null).when(updater).getNextBundle();
             doReturn(ID, dest).when(updater).randomString();
-            harness.downloads.when(() -> DownloadWorkerManager.cancelVersionDownloadAndAwait(harness.context, VERSION)).thenReturn(true);
+            harness.downloads.when(() -> DownloadWorkerManager.cancelBundleDownloadAndAwait(harness.context, ID, VERSION)).thenReturn(true);
             final Runnable completion = () -> {
                 harness.complete(WorkInfo.State.SUCCEEDED, dest, false, invalidSessionKey ? "invalid" : "", checksum);
                 harness.tasks.remove(0).run();
@@ -570,10 +612,139 @@ public class BundleDeletionCoordinationTest {
             harness.complete(state, harness.enqueuedDest, manifest, "", "");
             while (!harness.tasks.isEmpty()) harness.tasks.remove(0).run();
             verify(updater, never()).backgroundDownloadSettled(any(), anyString(), any());
+            if (manifest) {
+                verify(updater, times(deleted ? 0 : 1)).sendStats("download_fail", VERSION);
+                verify(updater, times(deleted ? 0 : 1)).notifyListeners(eq("downloadFailed"), anyMap());
+            }
             if (state == WorkInfo.State.SUCCEEDED && !deleted) {
                 // Interrupted waiter claimed terminal decision before finalization: late SUCCEEDED aborts publication.
                 assertFalse(Files.exists(root.resolve("versions").resolve(ID).resolve("index.html")));
                 assertEquals(BundleStatus.ERROR, updater.getBundleInfo(ID).getStatus());
+            }
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void foregroundRecoveryPreservesHeadlessOwnerUntilCompletion() throws Exception {
+        final Path root = temporary.newFolder().toPath();
+        final Map<String, String> store = new ConcurrentHashMap<>();
+        final CapgoUpdater owner = updater(root, store);
+        final CapgoUpdater foreground = updater(root, store);
+        try (ObserverHarness harness = new ObserverHarness(owner, false)) {
+            doReturn(harness.context).when(owner).context();
+            doReturn(harness.context).when(foreground).context();
+            assertTrue(owner.saveBundleInfo(ID, new BundleInfo(ID, VERSION, BundleStatus.DOWNLOADING, new Date(), "")));
+            harness.start(owner, new JSONArray(), null);
+            assertTrue(foreground.hasPendingDownloadFinalizationForBundleId(ID));
+            final WorkInfo work = mock(WorkInfo.class);
+            when(work.getId()).thenReturn(java.util.UUID.randomUUID());
+            when(work.getState()).thenReturn(WorkInfo.State.RUNNING);
+            when(work.getTags()).thenReturn(java.util.Set.of("capacitor_updater_download", VERSION, ID));
+            final com.google.common.util.concurrent.ListenableFuture<List<WorkInfo>> query = mock(
+                com.google.common.util.concurrent.ListenableFuture.class
+            );
+            when(harness.manager.getWorkInfosByTag(VERSION)).thenReturn(query);
+            when(harness.manager.getWorkInfosForUniqueWork("bundle_" + ID + "_" + VERSION)).thenReturn(query);
+            when(query.get(anyLong(), any(TimeUnit.class))).thenReturn(List.of(work));
+            harness.downloads
+                .when(() -> DownloadWorkerManager.getVersionDownloadState(harness.context, VERSION))
+                .thenReturn(DownloadWorkerManager.ActiveDownloadState.ACTIVE);
+            harness.downloads
+                .when(() -> DownloadWorkerManager.cancelOrphanedDownloads(eq(harness.context), eq(VERSION), any(), any()))
+                .thenCallRealMethod();
+            assertNull(foreground.downloadBackground("https://example.com/update", VERSION, "", "", new JSONArray(), true));
+            verify(harness.manager).getWorkInfosByTag(VERSION);
+            verify(harness.manager, never()).cancelWorkById(any());
+            assertNotNull(DataManager.getInstance().getManifest(ID));
+            harness.complete(WorkInfo.State.CANCELLED, harness.enqueuedDest);
+            assertFalse(foreground.hasPendingDownloadFinalizationForBundleId(ID));
+        }
+    }
+
+    @Test
+    public void failedAdmissionDoesNotOrphanAnotherAttemptOfSameVersion() throws Exception {
+        final CapgoUpdater updater = updater(temporary.newFolder().toPath(), new ConcurrentHashMap<>());
+        try (ObserverHarness harness = new ObserverHarness(updater, false)) {
+            doReturn(harness.context).when(updater).context();
+            harness.start(updater, null, null);
+            final String peer = "manual0001";
+            doReturn(peer, "manual0002").when(updater).randomString();
+            when(harness.manager.getWorkInfosForUniqueWorkLiveData("bundle_" + peer + "_" + VERSION)).thenReturn(mock(LiveData.class));
+            harness.beforeSelection = () -> {
+                throw new IllegalStateException("Admission rejected");
+            };
+            final IOException failure = assertThrows(IOException.class, () ->
+                updater.downloadManifest("https://example.com/update", VERSION, "", "", new JSONArray())
+            );
+            assertEquals("Admission rejected", failure.getCause().getMessage());
+            assertTrue(updater.isVersionDownloadObservedInThisProcess(VERSION));
+            while (!harness.tasks.isEmpty()) harness.tasks.remove(0).run();
+            final BundleInfo failed = updater.getBundleInfo(peer);
+            assertEquals(BundleStatus.ERROR, failed.getStatus());
+            doReturn(failed).when(updater).getBundleInfoByName(VERSION);
+            harness.downloads
+                .when(() -> DownloadWorkerManager.getVersionDownloadState(harness.context, VERSION))
+                .thenReturn(DownloadWorkerManager.ActiveDownloadState.ACTIVE);
+            updater.downloadBackground("https://example.com/update", VERSION, "", "", new JSONArray());
+            harness.downloads.verify(() -> DownloadWorkerManager.getVersionDownloadState(harness.context, VERSION));
+            harness.downloads.verify(
+                () -> DownloadWorkerManager.cancelOrphanedDownloads(eq(harness.context), eq(VERSION), any(), any()),
+                never()
+            );
+            harness.downloads.verify(() -> DownloadWorkerManager.cancelBundleDownloadAndAwait(harness.context, ID, VERSION), never());
+            harness.complete(WorkInfo.State.CANCELLED, "download.zip");
+            assertFalse(updater.isVersionDownloadObservedInThisProcess(VERSION));
+        }
+    }
+
+    @Test
+    public void failedManualAdmissionClearsStagingBeforeDeferredErrorWrite() throws Exception {
+        final Map<String, String> store = new ConcurrentHashMap<>();
+        final CapgoUpdater updater = updater(temporary.newFolder().toPath(), store);
+        try (ObserverHarness harness = new ObserverHarness(updater, false)) {
+            doReturn(harness.context).when(updater).context();
+            doReturn(ID, "manual0001").when(updater).randomString();
+            harness.beforeSelection = () -> {
+                throw new IllegalStateException("Admission rejected");
+            };
+            final IOException failure = assertThrows(IOException.class, () ->
+                updater.downloadManifest("https://example.com/update", VERSION, "", "", new JSONArray())
+            );
+            assertEquals("Admission rejected", failure.getCause().getMessage());
+            assertFalse(store.containsKey(ID + CapgoUpdater.MANIFEST_DEST_SUFFIX));
+            assertNull(DataManager.getInstance().getManifest(ID));
+            assertNull(harness.observer.get());
+            assertFalse(updater.hasPendingDownloadFinalizationForBundleId(ID));
+            assertEquals(BundleStatus.DOWNLOADING, updater.getBundleInfo(ID).getStatus());
+            while (!harness.tasks.isEmpty()) harness.tasks.remove(0).run();
+            assertEquals(BundleStatus.ERROR, updater.getBundleInfo(ID).getStatus());
+        }
+    }
+
+    @Test
+    public void failedManifestAdmissionMarksOnlyActiveBackgroundAttempts() throws Exception {
+        for (BundleStatus status : List.of(BundleStatus.DOWNLOADING, BundleStatus.DELETING, BundleStatus.DELETED)) {
+            final Map<String, String> store = new ConcurrentHashMap<>();
+            final CapgoUpdater updater = updater(temporary.newFolder().toPath(), store);
+            try (ObserverHarness harness = new ObserverHarness(updater, false)) {
+                doReturn(harness.context).when(updater).context();
+                // Inject refusal after the row changes but before worker selection.
+                harness.beforeSelection = () -> {
+                    assertTrue(updater.saveBundleInfo(ID, new BundleInfo(ID, VERSION, status, new Date(), "")));
+                    throw new IllegalStateException("Admission rejected");
+                };
+                final java.lang.reflect.InvocationTargetException failure = assertThrows(
+                    java.lang.reflect.InvocationTargetException.class,
+                    () -> harness.start(updater, mock(JSONArray.class))
+                );
+                assertEquals("Admission rejected", failure.getCause().getMessage());
+                assertEquals(status == BundleStatus.DOWNLOADING ? BundleStatus.ERROR : status, updater.getBundleInfo(ID).getStatus());
+                assertNull(DataManager.getInstance().getManifest(ID));
+                assertFalse(store.containsKey(ID + CapgoUpdater.MANIFEST_DEST_SUFFIX));
+                assertFalse(updater.hasPendingDownloadFinalizationForBundleId(ID));
+                assertNull(harness.observer.get());
+                verify(harness.manager.getWorkInfosForUniqueWorkLiveData("bundle_" + ID + "_" + VERSION), never()).observeForever(any());
             }
         }
     }
@@ -595,7 +766,7 @@ public class BundleDeletionCoordinationTest {
         try (ObserverHarness harness = new ObserverHarness(updater, false)) {
             doReturn(harness.context).when(updater).context();
             harness.downloads
-                .when(() -> DownloadWorkerManager.cancelVersionDownloadAndAwait(harness.context, VERSION))
+                .when(() -> DownloadWorkerManager.cancelBundleDownloadAndAwait(harness.context, ID, VERSION))
                 .thenAnswer((inv) -> {
                     events.add("cancel-existing");
                     return true;
@@ -610,12 +781,12 @@ public class BundleDeletionCoordinationTest {
                 }
                 events.add("enqueued");
             };
-            doAnswer((inv) -> {
-                events.add("cancel-new");
-                return null;
-            })
-                .when(harness.manager)
-                .cancelAllWorkByTag(ID);
+            harness.downloads
+                .when(() -> DownloadWorkerManager.cancelBundleDownload(harness.context, ID, VERSION))
+                .thenAnswer((inv) -> {
+                    events.add("cancel-new");
+                    return null;
+                });
             harness.start(updater);
             assertEquals(deleted ? List.of("cancel-existing", "enqueued", "cancel-new") : List.of("enqueued"), events);
             harness.complete(WorkInfo.State.CANCELLED, harness.enqueuedDest, false, "", "");
@@ -1006,10 +1177,13 @@ public class BundleDeletionCoordinationTest {
         final List<Runnable> tasks = new ArrayList<>();
         final AtomicReference<Observer<List<WorkInfo>>> observer = new AtomicReference<>();
         final MockedStatic<WorkManager> managers = mockStatic(WorkManager.class);
+        Runnable beforeSelection;
         Runnable onEnqueue;
         String enqueuedDest;
         final MockedStatic<DownloadWorkerManager> downloads = mockStatic(DownloadWorkerManager.class, (inv) -> {
             if (inv.getMethod().getName().equals("enqueueDownload")) {
+                if (beforeSelection != null) beforeSelection.run();
+                MockDownloadSubmission.observe(inv);
                 enqueuedDest = inv.getArgument(4);
                 if (onEnqueue != null) onEnqueue.run();
             }
@@ -1025,7 +1199,7 @@ public class BundleDeletionCoordinationTest {
             when(context.getApplicationContext()).thenReturn(context);
             managers.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
             final LiveData<List<WorkInfo>> live = mock(LiveData.class);
-            when(manager.getWorkInfosByTagLiveData(ID)).thenReturn(live);
+            when(manager.getWorkInfosForUniqueWorkLiveData("bundle_" + ID + "_" + VERSION)).thenReturn(live);
             doAnswer((inv) -> {
                 observer.set(inv.getArgument(0));
                 return null;
@@ -1065,6 +1239,18 @@ public class BundleDeletionCoordinationTest {
         }
 
         void start(final CapgoUpdater updater) throws Exception {
+            start(updater, null);
+        }
+
+        void start(final CapgoUpdater updater, final JSONArray manifest) throws Exception {
+            start(updater, manifest, new CapgoUpdater.BackgroundDownloadContext(0, true));
+        }
+
+        void start(
+            final CapgoUpdater updater,
+            final JSONArray manifest,
+            final CapgoUpdater.BackgroundDownloadContext downloadContext
+        ) throws Exception {
             final Method download = CapgoUpdater.class.getDeclaredMethod(
                 "download",
                 String.class,
@@ -1086,9 +1272,9 @@ public class BundleDeletionCoordinationTest {
                 VERSION,
                 "",
                 "",
-                null,
+                manifest,
                 true,
-                new CapgoUpdater.BackgroundDownloadContext(0, true)
+                downloadContext
             );
         }
 

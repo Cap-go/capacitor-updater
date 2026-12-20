@@ -901,8 +901,22 @@ public class AndroidPluginHardeningTest {
 
             // Destroy with null getActivity() and throwing cleanup steps
             plugin.testActivity = null;
+            plugin.testConfig = mock(PluginConfig.class);
+            AppUpdateManager manager = mock(AppUpdateManager.class);
+            InstallStateUpdatedListener listener = mock(InstallStateUpdatedListener.class);
+            setField(plugin, "appUpdateManager", manager);
+            setField(plugin, "installStateUpdatedListener", listener);
+            org.mockito.Mockito.doAnswer((inv) -> {
+                assertFalse(CapacitorUpdaterPlugin.isInstanceLoaded());
+                assertNull(CapacitorUpdaterPlugin.currentPlugin());
+                return null;
+            })
+                .when(manager)
+                .unregisterListener(listener);
+            CapacitorUpdaterPlugin.registerLoadedPlugin(plugin);
             invokePrivate(plugin, "handleOnDestroyInternal", new Class<?>[0]);
 
+            verify(manager).unregisterListener(listener);
             verify(secondTimer, times(1)).cancel();
             assertNull(getField(plugin, "periodicCheckTimer"));
             assertNull(getField(plugin, "pendingAppUpdateCall"));

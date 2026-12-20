@@ -549,6 +549,53 @@ final class StreamDecodeTests: XCTestCase {
         XCTAssertFalse(unsafe.lastPathComponent.contains(".."))
     }
 
+    func testMissingCacheMoveRetriesAfterSiblingRestoresDirectory() throws {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try manager.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: root) }
+        let cache = root.appendingPathComponent("cache")
+        let source = root.appendingPathComponent("download")
+        let destination = cache.appendingPathComponent("partial.tmp")
+        let payload = Data("complete".utf8)
+        try payload.write(to: source)
+        var attempts = 0
+        try CapgoUpdater.moveDownload(to: destination, cacheFolder: cache) {
+            attempts += 1
+            do {
+                try manager.moveItem(at: source, to: destination)
+            } catch {
+                // A sibling repairs the missing parent before this worker handles its error.
+                try manager.createDirectory(at: cache, withIntermediateDirectories: true)
+                throw error
+            }
+        }
+        XCTAssertEqual(attempts, 2)
+        XCTAssertEqual(try Data(contentsOf: destination), payload)
+    }
+
+    func testCacheMoveRetriesOnlyMissingCachePathsAndOnlyOnce() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cache = root.appendingPathComponent("cache")
+        let destination = cache.appendingPathComponent("partial.tmp")
+        let cases: [(URL, CocoaError.Code, Int)] = [
+            (root.appendingPathComponent("other.tmp"), .fileNoSuchFile, 1),
+            (destination, .fileWriteNoPermission, 1),
+            (destination, .fileNoSuchFile, 2)
+        ]
+        for (path, code, expectedAttempts) in cases {
+            var attempts = 0
+            XCTAssertThrowsError(try CapgoUpdater.moveDownload(to: path, cacheFolder: cache) {
+                attempts += 1
+                throw CocoaError(code)
+            }) { error in
+                XCTAssertEqual((error as? CocoaError)?.code, code)
+            }
+            XCTAssertEqual(attempts, expectedAttempts)
+        }
+    }
+
     func testStoreDownloadedFileReplacesOn200AndAppendsOn206() throws {
         let updater = TestableCapgoUpdater()
         updater.setLogger(Logger(withTag: "StreamDecodeTests", options: Logger.Options(level: .silent)))

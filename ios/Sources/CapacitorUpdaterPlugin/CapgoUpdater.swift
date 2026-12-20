@@ -33,6 +33,7 @@ import UIKit
     /// Overall resource timeout cap for a single download (10 minutes per timeout policy).
     static let maxDownloadResourceTimeout: TimeInterval = 600
     internal var downloadInactivityTimeoutOverride: TimeInterval?
+    internal var downloadActivityClockOverride: (() -> TimeInterval)?
     internal var downloadOverallTimeoutOverride: TimeInterval?
     internal var statsRequestWaitTimeoutOverride: TimeInterval?
     /// Upper bounds for ZIP and Brotli decompression to defend against decompression bombs.
@@ -741,11 +742,14 @@ import UIKit
         }()
         let activityLock = NSLock()
         let startUptime = ProcessInfo.processInfo.systemUptime
-        var lastActivityUptime = startUptime
+        // Tests can drive inactivity independently of simulator scheduling. The overall
+        // deadline always uses real uptime, even if the test clock stops advancing.
+        let activityClock = downloadActivityClockOverride
+        var lastActivityUptime = activityClock?() ?? startUptime
         var lastObservedBytes: Int64 = 0
         func recordActivity() {
             activityLock.lock()
-            lastActivityUptime = ProcessInfo.processInfo.systemUptime
+            lastActivityUptime = activityClock?() ?? ProcessInfo.processInfo.systemUptime
             activityLock.unlock()
         }
         let progressObservation = downloadTask.progress.observe(\.fractionCompleted, options: [.new]) { progress, _ in
@@ -790,11 +794,12 @@ import UIKit
             activityLock.lock()
             let currentBytes = downloadTask.countOfBytesReceived
             let now = ProcessInfo.processInfo.systemUptime
+            let activityNow = activityClock?() ?? now
             if currentBytes > lastObservedBytes {
                 lastObservedBytes = currentBytes
-                lastActivityUptime = max(lastActivityUptime, now)
+                lastActivityUptime = max(lastActivityUptime, activityNow)
             }
-            let inactivityElapsed = max(0, now - lastActivityUptime)
+            let inactivityElapsed = max(0, activityNow - lastActivityUptime)
             activityLock.unlock()
             let overallElapsed = now - startUptime
             let remainingInactivity = inactivityTimeout - inactivityElapsed
@@ -963,7 +968,19 @@ import UIKit
         }
 
         removeFileIfPresent(at: tempPath)
-        try fileManager.moveItem(at: downloadedFileURL, to: tempPath)
+        try Self.moveDownload(to: tempPath, cacheFolder: cacheFolder) {
+            try fileManager.moveItem(at: downloadedFileURL, to: tempPath)
+        }
+    }
+
+    static func moveDownload(to tempPath: URL, cacheFolder: URL, move: () throws -> Void) throws {
+        do {
+            try move()
+        } catch CocoaError.fileNoSuchFile where tempPath.deletingLastPathComponent().path == cacheFolder.path {
+            // A sibling may already have restored the directory after the failed move.
+            try FileManager.default.createDirectory(at: cacheFolder, withIntermediateDirectories: true)
+            try move()
+        }
     }
 
     private func persistPartialDownload(_ downloadResult: DownloadRequestResult, id: String, tempPath: URL, existingBytes: Int64) {
@@ -1673,6 +1690,75 @@ import UIKit
         return (archive, totalUncompressedBytes)
     }
 
+    private static func extractRegularFile(_ archive: ZipArchiveReader, entry: ZipEntry, target: URL, bufferSize: Int) throws {
+        let descriptor = Darwin.open(target.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o644)
+        guard descriptor >= 0 else { throw CustomError.cannotUnzip }
+        let output = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        try archive.extract(entry, bufferSize: bufferSize) { try output.write(contentsOf: $0) }
+        try output.close()
+    }
+
+    // Explicit directory entries and implicit ancestors can both be replaced by a later file.
+    private static func hasDirectoryCollision(_ directories: Set<URL>, targets: Set<String>, root: URL) -> Bool {
+        var checked = Set<String>()
+        let rootPath = root.standardizedFileURL.path
+        for directory in directories {
+            var path = directory.path
+            while path != rootPath && !path.isEmpty && checked.insert(path).inserted {
+                if targets.contains(path.folding(options: .caseInsensitive, locale: nil)) { return true }
+                path = (path as NSString).deletingLastPathComponent
+            }
+        }
+        return false
+    }
+
+    // Only for a newly created, private staging directory and an archive without links.
+    // Repeated destinations must retain archive order. Decide before creating any files.
+    private func extractRegularFiles(_ archive: ZipArchiveReader, root: URL, bufferSize: Int, progress: (Int) -> Void) throws -> Bool {
+        var targets = Set<String>()
+        var directories = Set<URL>()
+        var files: [(ZipEntry, URL)] = []
+        for entry in archive.entries {
+            let target = try resolveZipEntry(path: entry.path, destUnZip: root)
+            let parent = entry.type == .directory ? target : target.deletingLastPathComponent()
+            directories.insert(parent)
+            if entry.type == .file {
+                guard targets.insert(target.path.folding(options: .caseInsensitive, locale: nil)).inserted else { return false }
+                files.append((entry, target))
+            }
+        }
+        if Self.hasDirectoryCollision(directories, targets: targets, root: root) { return false }
+        for parent in directories {
+            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+            try Self.assertPhysicallyInsideDirectory(parent, root: root)
+        }
+
+        let lock = NSLock()
+        var failure: Error?
+        var completed = archive.entries.count - files.count
+        let workers = min(4, ProcessInfo.processInfo.activeProcessorCount, files.count)
+        DispatchQueue.concurrentPerform(iterations: workers) { worker in
+            for index in stride(from: worker, to: files.count, by: workers) {
+                if lock.withLock({ failure != nil }) { return }
+                do {
+                    try autoreleasepool {
+                        let (entry, target) = files[index]
+                        try Self.extractRegularFile(archive, entry: entry, target: target, bufferSize: bufferSize)
+                    }
+                    lock.withLock {
+                        completed += 1
+                        progress(completed)
+                    }
+                } catch {
+                    lock.withLock { if failure == nil { failure = error } }
+                    return
+                }
+            }
+        }
+        if let failure { throw failure }
+        return true
+    }
+
     func saveDownloaded(sourceZip: URL, id: String, base: URL, notify: Bool, bufferSize: Int = CryptoCipher.ioBufferBytes()) throws {
         try prepareFolder(source: base)
         let destPersist: URL = base.appendingPathComponent(id)
@@ -1695,28 +1781,60 @@ import UIKit
         try checkDiskSpace(estimatedSize: estimatedDiskBytes)
 
         // Create destination directory
-        try FileManager.default.createDirectory(at: destUnZip, withIntermediateDirectories: true, attributes: nil)
+        try FileManager.default.createDirectory(at: destUnZip, withIntermediateDirectories: false, attributes: nil)
 
         // Count total entries for progress
         let totalEntries = archive.entries.count
         var processedEntries = 0
 
         do {
-            for entry in archive.entries {
-                try autoreleasepool {
-                    let destPath = try resolveZipEntry(path: entry.path, destUnZip: destUnZip)
-                    do {
-                        // Symlinks extracted earlier must not move this entry out of the bundle folder.
-                        try Self.assertPhysicallyInsideDirectory(destPath.deletingLastPathComponent(), root: destUnZip)
-                    } catch {
-                        logger.error("Unzip failed: entry resolves outside the bundle folder")
-                        logger.debug("Entry: \(entry.path)")
-                        self.sendStats(action: "canonical_path_fail")
-                        throw CustomError.cannotUnzip
+            var extracted = false
+            if totalEntries >= 32 && !archive.entries.contains(where: { $0.type == .symlink }) {
+                extracted = try extractRegularFiles(archive, root: destUnZip, bufferSize: bufferSize) { completed in
+                    guard notify else { return }
+                    let percent = self.calcTotalPercent(percent: completed * 100 / totalEntries, min: 75, max: 81)
+                    if percent != unzipPercent {
+                        unzipPercent = percent
+                        self.notifyDownload(id: id, percent: percent)
                     }
+                }
+            }
+            if !extracted {
+                for entry in archive.entries {
+                    try autoreleasepool {
+                        let destPath = try resolveZipEntry(path: entry.path, destUnZip: destUnZip)
+                        do {
+                            // Symlinks extracted earlier must not move this entry out of the bundle folder.
+                            try Self.assertPhysicallyInsideDirectory(destPath.deletingLastPathComponent(), root: destUnZip)
+                        } catch {
+                            logger.error("Unzip failed: entry resolves outside the bundle folder")
+                            logger.debug("Entry: \(entry.path)")
+                            self.sendStats(action: "canonical_path_fail")
+                            throw CustomError.cannotUnzip
+                        }
 
-                    if entry.type == .directory {
-                        try FileManager.default.createDirectory(at: destPath, withIntermediateDirectories: true, attributes: nil)
+                        if entry.type == .directory {
+                            try FileManager.default.createDirectory(at: destPath, withIntermediateDirectories: true, attributes: nil)
+                            processedEntries += 1
+                            if notify && totalEntries > 0 {
+                                let newPercent = self.calcTotalPercent(percent: Int(Double(processedEntries) / Double(totalEntries) * 100), min: 75, max: 81)
+                                if newPercent != unzipPercent {
+                                    unzipPercent = newPercent
+                                    self.notifyDownload(id: id, percent: newPercent)
+                                }
+                            }
+                            return
+                        }
+
+                        // Create parent directories if needed
+                        let parentDir = destPath.deletingLastPathComponent()
+                        if !FileManager.default.fileExists(atPath: parentDir.path) {
+                            try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true, attributes: nil)
+                        }
+
+                        try self.extractZipEntry(archive, entry: entry, to: destPath, bufferSize: bufferSize)
+
+                        // Update progress
                         processedEntries += 1
                         if notify && totalEntries > 0 {
                             let newPercent = self.calcTotalPercent(percent: Int(Double(processedEntries) / Double(totalEntries) * 100), min: 75, max: 81)
@@ -1724,25 +1842,6 @@ import UIKit
                                 unzipPercent = newPercent
                                 self.notifyDownload(id: id, percent: newPercent)
                             }
-                        }
-                        return
-                    }
-
-                    // Create parent directories if needed
-                    let parentDir = destPath.deletingLastPathComponent()
-                    if !FileManager.default.fileExists(atPath: parentDir.path) {
-                        try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true, attributes: nil)
-                    }
-
-                    try self.extractZipEntry(archive, entry: entry, to: destPath, bufferSize: bufferSize)
-
-                    // Update progress
-                    processedEntries += 1
-                    if notify && totalEntries > 0 {
-                        let newPercent = self.calcTotalPercent(percent: Int(Double(processedEntries) / Double(totalEntries) * 100), min: 75, max: 81)
-                        if newPercent != unzipPercent {
-                            unzipPercent = newPercent
-                            self.notifyDownload(id: id, percent: newPercent)
                         }
                     }
                 }
@@ -2158,8 +2257,8 @@ import UIKit
         return hashes
     }
 
-    private func builtinTableVerdict(relativePath: String, fileURL: URL, expectedHash: String) -> Bool? {
-        guard let entry = builtinHashes()[relativePath] else {
+    private func builtinTableVerdict(relativePath: String, fileURL: URL, expectedHash: String, hashes: [String: BuiltinHashEntry]) -> Bool? {
+        guard let entry = hashes[relativePath] else {
             return nil
         }
         guard FileManager.default.fileExists(atPath: fileURL.path) else {
@@ -2174,12 +2273,12 @@ import UIKit
         return entry.hash.lowercased() == expectedHash.lowercased()
     }
 
-    private func builtinFileMatches(_ builtinFilePath: URL, expectedHash: String) -> Bool {
+    private func builtinFileMatches(_ builtinFilePath: URL, expectedHash: String, hashes: [String: BuiltinHashEntry]? = nil) -> Bool {
         let basePath = builtinFolderURL().standardizedFileURL.path
         let filePath = builtinFilePath.standardizedFileURL.path
         if filePath.hasPrefix(basePath + "/") {
             let relativePath = String(filePath.dropFirst(basePath.count + 1))
-            if let verdict = builtinTableVerdict(relativePath: relativePath, fileURL: builtinFilePath, expectedHash: expectedHash) {
+            if let verdict = builtinTableVerdict(relativePath: relativePath, fileURL: builtinFilePath, expectedHash: expectedHash, hashes: hashes ?? builtinHashes()) {
                 return verdict
             }
         }
@@ -2217,10 +2316,6 @@ import UIKit
         guard let builtinFilePath = try? Self.resolveManifestTargetPath(baseDirectory: builtinFolder, fileName: fileName) else {
             return false
         }
-        if builtinFileMatches(builtinFilePath, expectedHash: fileHash) {
-            return true
-        }
-
         let fileNameWithoutPath = (fileName as NSString).lastPathComponent
         let isBrotli = fileName.hasSuffix(".br")
         let cacheBaseName = isBrotli ? String(fileNameWithoutPath.dropLast(3)) : fileNameWithoutPath
@@ -2241,7 +2336,7 @@ import UIKit
             }
         }
 
-        return false
+        return builtinFileMatches(builtinFilePath, expectedHash: fileHash)
     }
 
     /// SHA-256 hash-named cache files were verified when written. Existence is
@@ -2610,10 +2705,13 @@ import UIKit
         }
 
         // Prepare every parent directory first: a failure here submits no file operation and charges no retry.
+        var preparedParents = Set<URL>()
         for task in tasks {
+            let parent = task.destFilePath.deletingLastPathComponent()
+            guard preparedParents.insert(parent).inserted else { continue }
             do {
                 try FileManager.default.createDirectory(
-                    at: task.destFilePath.deletingLastPathComponent(),
+                    at: parent,
                     withIntermediateDirectories: true,
                     attributes: nil
                 )
@@ -2640,6 +2738,7 @@ import UIKit
         }
 
         var operations: [Operation] = []
+        let builtinIndex = builtinHashes()
         let taskTracker = ActiveDownloadTaskTracker()
 
         for task in tasks {
@@ -2653,18 +2752,18 @@ import UIKit
                 }
 
                 do {
-                    // Try builtin first
-                    if self.builtinFileMatches(task.builtinFilePath, expectedHash: task.finalFileHash) {
-                        try self.copyItemReplacing(from: task.builtinFilePath, to: task.destFilePath)
-                        self.logger.info("downloadManifest \(task.fileName) using builtin file \(id)")
-                    }
                     // Try cache
-                    else if
+                    if
                         (task.cacheFilePath != nil &&
                             self.tryCopyFromCache(from: task.cacheFilePath!, to: task.destFilePath, expectedHash: task.finalFileHash)) ||
                             (task.legacyCacheFilePath != nil &&
                                 self.tryCopyFromCache(from: task.legacyCacheFilePath!, to: task.destFilePath, expectedHash: task.finalFileHash)) {
-                        self.logger.info("downloadManifest \(task.fileName) copy from cache \(id)")
+                        self.logger.debug("downloadManifest \(task.fileName) copy from cache \(id)")
+                    }
+                    // Try builtin
+                    else if self.builtinFileMatches(task.builtinFilePath, expectedHash: task.finalFileHash, hashes: builtinIndex) {
+                        try self.copyItemReplacing(from: task.builtinFilePath, to: task.destFilePath)
+                        self.logger.debug("downloadManifest \(task.fileName) using builtin file \(id)")
                     }
                     // Download
                     else {
@@ -2750,7 +2849,7 @@ import UIKit
 
         self.takeDecryptFailure(bundleId: id)
         self.notifyDownload(id: id, percent: 100, bundle: updatedBundle)
-        logger.info("downloadManifest done \(id)")
+        logger.info("downloadManifest done \(id), \(completedFiles) files")
         return updatedBundle
     }
 
@@ -2841,7 +2940,6 @@ import UIKit
             )
         }
 
-        try FileManager.default.createDirectory(at: cacheFolder, withIntermediateDirectories: true, attributes: nil)
         let partialURL = Self.manifestPartialURL(cacheFolder: cacheFolder, downloadId: bundleId, hash: fileHash, fileName: fileName)
         let resumeData = resume.data
         resume.data = nil
@@ -2850,7 +2948,8 @@ import UIKit
             try? FileManager.default.removeItem(at: partialURL)
         }
         let existingBytes: Int64
-        if FileManager.default.fileExists(atPath: partialURL.path) {
+        let hasPartial = FileManager.default.fileExists(atPath: partialURL.path)
+        if hasPartial {
             existingBytes = Int64((try FileManager.default.attributesOfItem(atPath: partialURL.path)[.size] as? NSNumber)?.int64Value ?? 0)
         } else {
             existingBytes = 0
@@ -2897,6 +2996,7 @@ import UIKit
         }
 
         let statusCode = result.response?.statusCode ?? 200
+        var inputURL = partialURL
         var storeOffset = existingBytes
         if statusCode == 206 && existingBytes > 0 {
             switch Self.contentRangeStart(result.response?.value(forHTTPHeaderField: "Content-Range")) {
@@ -2935,10 +3035,18 @@ import UIKit
                     userInfo: [NSLocalizedDescriptionKey: "Manifest file response was empty for \(fileName) at url \(downloadUrl)"]
                 )
             }
-            try storeDownloadedFile(downloadedFileURL, at: partialURL, existingBytes: storeOffset, response: result.response)
+            // A complete plain GET already has a private URLSession file. Snapshot it
+            // directly, keeping the partial path for retries, ranges and transforms.
+            if statusCode == 200 && !hasPartial && !resumed && !isBrotli && !decryptionSession.isEncrypted {
+                inputURL = downloadedFileURL
+            } else {
+                try storeDownloadedFile(
+                    downloadedFileURL, at: partialURL, existingBytes: storeOffset, response: result.response
+                )
+            }
         }
 
-        guard FileManager.default.fileExists(atPath: partialURL.path) else {
+        guard inputURL != partialURL || FileManager.default.fileExists(atPath: partialURL.path) else {
             throw NSError(
                 domain: "ManifestDownloadError",
                 code: 3,
@@ -2995,17 +3103,23 @@ import UIKit
                     throw error
                 }
             } else {
-                let handle = try FileHandle(forReadingFrom: partialURL)
-                defer { try? handle.close() }
-                let length = (try FileManager.default.attributesOfItem(atPath: partialURL.path)[.size] as? NSNumber)?.uint64Value ?? 0
-                calculatedChecksum = try streamCopy(from: handle, count: length, to: destFilePath)
+                // Isolate resumable bytes from outstanding writers before verification.
+                if clonefile(inputURL.path, destFilePath.path, 0) == 0 {
+                    calculatedChecksum = try CryptoCipher.calcChecksumOrThrow(filePath: destFilePath)
+                } else {
+                    let handle = try FileHandle(forReadingFrom: inputURL)
+                    defer { try? handle.close() }
+                    let length = try handle.seekToEnd()
+                    try handle.seek(toOffset: 0)
+                    calculatedChecksum = try streamCopy(from: handle, count: length, to: destFilePath)
+                }
             }
 
             CryptoCipher.logChecksumInfo(label: "Calculated checksum", hexChecksum: calculatedChecksum)
             CryptoCipher.logChecksumInfo(label: "Expected checksum", hexChecksum: fileHash)
             if calculatedChecksum.lowercased() != fileHash.lowercased() {
                 try? FileManager.default.removeItem(at: destFilePath)
-                try? FileManager.default.removeItem(at: partialURL)
+                if inputURL == partialURL { try? FileManager.default.removeItem(at: partialURL) }
                 let mismatch = NSError(domain: "ChecksumError", code: 1, userInfo: [NSLocalizedDescriptionKey: "Computed checksum is not equal to required checksum (\(calculatedChecksum) != \(fileHash)) for file \(fileName) at url \(downloadUrl)"])
                 if resumed { throw Self.resumeVerificationError(mismatch, fileName: fileName) }
                 self.sendStats(action: "download_manifest_checksum_fail", versionName: "\(version):\(destFileName)")
@@ -3019,9 +3133,8 @@ import UIKit
                     logger.debug("Delta cache write failed: \(error.localizedDescription)")
                 }
             }
-            try? FileManager.default.removeItem(at: partialURL)
+            if inputURL == partialURL { try? FileManager.default.removeItem(at: partialURL) }
 
-            self.logger.info("Manifest file downloaded and cached")
             self.logger.debug("Bundle: \(bundleId), File: \(fileName), Brotli: \(isBrotli), Encrypted: \(decryptionSession.isEncrypted)")
         } catch {
             self.logger.error("Manifest file download failed")
@@ -3109,16 +3222,20 @@ import UIKit
     /// Only updater-owned verified bundle/cache files, which are never rewritten in place.
     func linkOrCopyImmutableFile(from source: URL, to destination: URL) throws {
         let manager = FileManager.default
-        try manager.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let temp = destination.deletingLastPathComponent().appendingPathComponent("capgo-link-\(UUID().uuidString).tmp")
-        defer { try? manager.removeItem(at: temp) }
-        do {
-            try manager.linkItem(at: source.resolvingSymlinksInPath(), to: temp)
-        } catch {
-            try copyItemAtomically(from: source.resolvingSymlinksInPath(), to: destination)
+        let resolved = source.resolvingSymlinksInPath()
+        if Darwin.link(resolved.path, destination.path) == 0 { return }
+        let parent = destination.deletingLastPathComponent()
+        try manager.createDirectory(at: parent, withIntermediateDirectories: true)
+        let temp = parent.appendingPathComponent("capgo-link-\(UUID().uuidString).tmp")
+        guard Darwin.link(resolved.path, temp.path) == 0 else {
+            try copyItemAtomically(from: resolved, to: destination)
             return
         }
-        try replaceItemAtomically(at: destination, withItemAt: temp)
+        // POSIX rename can succeed without consuming temp when both names refer to the same inode.
+        defer { try? manager.removeItem(at: temp) }
+        if Darwin.rename(temp.path, destination.path) != 0 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
     }
 
     /// One-step replace when dest exists, move when it does not. Avoids the
@@ -3565,15 +3682,11 @@ import UIKit
         }
 
         let finalPath = tempPath.deletingLastPathComponent().appendingPathComponent("\(id)")
+        let session = CryptoCipher.DecryptionSession(publicKey: self.publicKey, sessionKey: sessionKey)
+        let plaintext = session.isEncrypted ? CryptoCipher.RunningChecksum() : nil
         do {
-            // The encrypted zip is hashed and checked against the signed digest before decrypting.
-            try CryptoCipher.decryptFile(
-                filePath: tempPath,
-                publicKey: self.publicKey,
-                sessionKey: sessionKey,
-                version: version,
-                expectedCiphertextSha256: expectedChecksums?.ciphertext
-            )
+            // Authenticate ciphertext first, then hash the unpadded plaintext as it is written.
+            try session.decryptFile(filePath: tempPath, expectedCiphertextSha256: expectedChecksums?.ciphertext, checksum: plaintext)
         } catch {
             let ciphertextMismatch: Bool
             if case CryptoCipher.CiphertextChecksumError.mismatch = error {
@@ -3606,7 +3719,7 @@ import UIKit
             throw error
         }
 
-        checksum = CryptoCipher.calcChecksum(filePath: finalPath)
+        checksum = plaintext?.hex() ?? CryptoCipher.calcChecksum(filePath: finalPath)
         CryptoCipher.logChecksumInfo(label: "Calculated bundle checksum", hexChecksum: checksum)
         if let expectedHash, checksum.isEmpty || checksum.lowercased() != expectedHash.lowercased() {
             // Never extract an archive that failed verification.

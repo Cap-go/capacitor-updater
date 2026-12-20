@@ -314,14 +314,14 @@ public struct CryptoCipher {
             !publicKey.isEmpty
         }
 
-        func decryptFile(filePath: URL, expectedCiphertextSha256: String?) throws {
+        func decryptFile(filePath: URL, expectedCiphertextSha256: String?, checksum: RunningChecksum? = nil) throws {
             guard isEncrypted else {
                 CryptoCipher.logger?.info("Encryption not set, no public key, ignored")
                 return
             }
             // Authenticate the encrypted bytes first: tampered ciphertext never reaches the cipher.
             try CryptoCipher.verifyCiphertextChecksum(filePath: filePath, expectedCiphertextSha256: expectedCiphertextSha256)
-            try CryptoCipher.decryptPreparedFile(filePath: filePath, aesPrivateKey: key())
+            try CryptoCipher.decryptPreparedFile(filePath: filePath, aesPrivateKey: key(), checksum: checksum)
         }
     }
 
@@ -375,7 +375,7 @@ public struct CryptoCipher {
         }
     }
 
-    private static func decryptPreparedFile(filePath: URL, aesPrivateKey: AES128Key) throws {
+    private static func decryptPreparedFile(filePath: URL, aesPrivateKey: AES128Key, checksum: RunningChecksum?) throws {
         do {
             let encryptedSize = (try FileManager.default.attributesOfItem(atPath: filePath.path)[.size] as? NSNumber)?.uint64Value ?? 0
             if encryptedSize == 0 {
@@ -383,7 +383,7 @@ public struct CryptoCipher {
                 throw NSError(domain: "Empty encrypted data", code: 6, userInfo: nil)
             }
 
-            try aesPrivateKey.decrypt(from: filePath, to: filePath)
+            try aesPrivateKey.decrypt(from: filePath, to: filePath, checksum: checksum)
         } catch {
             logger?.error("File decryption failed")
             throw CustomError.cannotDecode

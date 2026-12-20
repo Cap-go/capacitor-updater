@@ -8,7 +8,7 @@ import XCTest
 /// kernel completes connections into the backlog even while this process is starved of CPU. An NWListener only
 /// reports `.ready` asynchronously, and on loaded CI runners it was not ready within 5s, so a test could send its
 /// request to port 0. `stop()` closes the socket synchronously, so later connections are refused at once.
-private final class LoopbackHTTPServer {
+final class LoopbackHTTPServer {
     struct Response {
         var status: Int
         var body: Data
@@ -127,17 +127,6 @@ private final class LoopbackHTTPServer {
             }
             RunLoop.current.run(until: Date().addingTimeInterval(0.05))
         }
-    }
-
-    /// A loopback port with nothing listening on it: bind a socket to an ephemeral port, then close it.
-    /// Connecting to it is refused at once.
-    static func closedLoopbackPort() throws -> UInt16 {
-        let socketFD = socket(AF_INET, SOCK_STREAM, 0)
-        guard socketFD >= 0 else {
-            throw SetupError.socket("socket", errno)
-        }
-        defer { close(socketFD) }
-        return try bindLoopback(socketFD)
     }
 
     private static func bindLoopback(_ socketFD: Int32) throws -> UInt16 {
@@ -950,16 +939,22 @@ final class NetworkTransportTests: XCTestCase {
     }
 
     func testPerformRequestWrapsTransportErrors() throws {
-        // A port that was never listening refuses the connection at once. Reusing the test server's port after
-        // stop() could still reach the listener while it shuts down, and that connection never gets a reply.
-        let port = try LoopbackHTTPServer.closedLoopbackPort()
-        var request = URLRequest(url: try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/closed")))
+        // Exercise a real URLSession failure without racing a loopback connection against the request timeout.
+        var components = try XCTUnwrap(URLComponents(url: server.baseURL, resolvingAgainstBaseURL: false))
+        components.scheme = "capgo-unsupported"
+        let url = try XCTUnwrap(components.url)
+        var request = URLRequest(url: url)
         request.timeoutInterval = 5
 
         let result = makeUpdater().performRequest(request, label: "test")
 
         XCTAssertFalse(result.timedOut)
         XCTAssertNil(result.response)
+        let wrapped = try XCTUnwrap(result.error as? CapgoUpdater.NetworkError)
+        guard case let .sessionTaskFailed(underlying) = wrapped else {
+            return XCTFail("Expected a wrapped URLSession error")
+        }
+        XCTAssertEqual((underlying as NSError).code, NSURLErrorUnsupportedURL)
         let description = try XCTUnwrap(result.error?.localizedDescription)
         XCTAssertTrue(description.hasPrefix("URLSessionTask failed with error: "), description)
     }
@@ -1265,11 +1260,40 @@ final class NetworkTransportTests: XCTestCase {
     }
 
     func testPerformDownloadRequestInactivityTimeoutAllowsActiveSlowStream() throws {
-        // Stream 10 chunks with 0.1s delay (~1.0s total) while inactivity timeout is 0.45s.
+        // A busy simulator can deschedule both loopback endpoints longer than 450 ms.
+        // Advance only after URLSession has acknowledged each preceding chunk.
         let payload = Data((0..<200_000).map { UInt8($0 % 251) })
-        server.respond { _ in .init(status: 200, body: payload, chunkSize: 20_000, chunkDelay: 0.1) }
+        let chunkSize = 50_000
+        let progress = ProgressObservingCapgoUpdater()
+        let clockLock = NSLock()
+        var acknowledged = 0
+        var checkedBeyondIdleLimit = false
+        let waiter = Thread.current
+        let canSendNextChunk = {
+            let received = progress.partialDownloadBytes
+            return clockLock.withLock {
+                if acknowledged < 3 {
+                    guard received >= Int64((acknowledged + 1) * chunkSize) else { return false }
+                    acknowledged += 1
+                }
+                // Hold back the final bytes until the timeout loop checks the third interval.
+                return acknowledged < 3 || checkedBeyondIdleLimit
+            }
+        }
+        server.respond { _ in
+            .init(
+                status: 200, body: payload, chunkSize: chunkSize, chunkDelay: 0.2,
+                waitBeforeContinuingBody: canSendNextChunk
+            )
+        }
 
-        let updater = makeUpdater()
+        let updater = makeUpdater(progress)
+        updater.downloadActivityClockOverride = {
+            clockLock.withLock {
+                if acknowledged == 3 && Thread.current === waiter { checkedBeyondIdleLimit = true }
+                return Double(acknowledged) * 0.2
+            }
+        }
         updater.downloadInactivityTimeoutOverride = 0.45
         updater.downloadOverallTimeoutOverride = 10
         defer { releaseUpdater(updater) }
@@ -1283,6 +1307,7 @@ final class NetworkTransportTests: XCTestCase {
             }
         }
 
+        XCTAssertTrue(clockLock.withLock { checkedBeyondIdleLimit }, "the waiter must check at 0.6s, beyond the 0.45s idle limit")
         XCTAssertFalse(result.timedOut, "actively streaming download must not be killed by wall-clock timeout")
         XCTAssertNil(result.error)
         let fileURL = try XCTUnwrap(result.fileURL)
@@ -1430,6 +1455,58 @@ final class NetworkTransportTests: XCTestCase {
         deinit {
             // SwiftLint required_deinit; no owned resources to release.
         }
+    }
+
+    func testFreshManifestIsolatesVerifiedBytesFromDownloadWriter() throws {
+        let body = Data(UUID().uuidString.utf8)
+        let manager = FileManager.default
+        let source = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try body.write(to: source)
+        defer { try? manager.removeItem(at: source) }
+        let writer = try FileHandle(forWritingTo: source)
+        defer { try? writer.close() }
+        let hash = CryptoCipher.calcChecksum(filePath: source)
+        let cache = manager.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("capgo_downloads/\(hash)_index.html")
+        defer { try? manager.removeItem(at: cache) }
+        let url = server.baseURL.appendingPathComponent("index.html")
+        let updater = ScriptedResumeFallbackUpdater(targetURL: url)
+        _ = makeUpdater(updater)
+        defer { releaseUpdater(updater) }
+        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)
+        updater.outcomes[1] = CapgoUpdater.DownloadRequestResult(
+            fileURL: source, response: response, error: nil, timedOut: false, resumeData: nil
+        )
+        let installed = try updater.downloadManifest(
+            manifest: [ManifestEntry(file_name: "index.html", file_hash: hash, download_url: url.absoluteString)],
+            version: UUID().uuidString, sessionKey: ""
+        )
+        defer { _ = updater.delete(id: installed.getId()) }
+        XCTAssertFalse(manager.fileExists(atPath: source.path))
+        try writer.write(contentsOf: Data("changed".utf8))
+        let target = try updater.getBundleDirectory(id: installed.getId()).appendingPathComponent("index.html")
+        XCTAssertEqual(try Data(contentsOf: target), body)
+        XCTAssertEqual(try Data(contentsOf: cache), body)
+    }
+
+    func testFreshManifestRejectsWrongChecksumBeforeCaching() throws {
+        let url = server.baseURL.appendingPathComponent("index.html")
+        let updater = ScriptedResumeFallbackUpdater(targetURL: url)
+        _ = makeUpdater(updater)
+        defer { releaseUpdater(updater) }
+        updater.payload = Data("wrong bytes".utf8)
+        let hash = CryptoCipher.RunningChecksum()
+        hash.update(Data(UUID().uuidString.utf8))
+        let expected = hash.hex()
+        let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("capgo_downloads/\(expected)_index.html")
+        defer { try? FileManager.default.removeItem(at: cache) }
+        XCTAssertThrowsError(try updater.downloadManifest(
+            manifest: [ManifestEntry(file_name: "index.html", file_hash: expected, download_url: url.absoluteString)],
+            version: UUID().uuidString, sessionKey: ""
+        ))
+        XCTAssertEqual(updater.calls, [false])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cache.path))
     }
 
     func testManifestFallsBackToCleanGetWhenAttempt3ResumeIsRejectedWith416() throws {
