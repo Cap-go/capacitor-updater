@@ -3045,19 +3045,48 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return self.implementation.hasStoredDownloadedBundle(id: bundle.getId())
     }
 
+    @discardableResult
+    private func attemptQueueVerifiedHandoffBundle(
+        _ bundle: BundleInfo,
+        admittedBackgroundCheckGeneration: UInt64?
+    ) -> Bool {
+        guard self.shouldAutoSetNextBundle() else {
+            return false
+        }
+        if self.implementation.getCurrentBundle().getId() == bundle.getId() {
+            return false
+        }
+        if let queued = self.implementation.getNextBundle(),
+           queued.getId() == bundle.getId(),
+           !queued.isErrorStatus() {
+            return false
+        }
+        switch self.queueBundleForNextBackgroundInstall(bundle, admittedBackgroundCheckGeneration: nil) {
+        case .queued:
+            self.notifySupersededVerifiedUpdateAvailable(
+                bundle,
+                admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
+                retainUntilConsumed: false
+            )
+            _ = self.installNextIfInBackground()
+            return true
+        case .alreadyActive, .rejectedError, .superseded, .failed:
+            return false
+        }
+    }
+
     private func recordSupersededVerifiedBundleHandoff(_ bundle: BundleInfo) {
+        if self.attemptQueueVerifiedHandoffBundle(bundle, admittedBackgroundCheckGeneration: nil) {
+            self.downloadLock.lock()
+            self.pendingVerifiedBundleHandoff = nil
+            self.pendingVerifiedBundleHandoffForGeneration = nil
+            self.downloadLock.unlock()
+            return
+        }
         self.downloadLock.lock()
         self.pendingVerifiedBundleHandoff = bundle
         self.pendingVerifiedBundleHandoffForGeneration = self.backgroundCheckGeneration
-        let flushWhileIdle = !self.downloadInProgress
         self.downloadLock.unlock()
-        if flushWhileIdle {
-            self.flushPendingVerifiedBundleHandoff(
-                admittedBackgroundCheckGeneration: nil,
-                plannedDirectUpdate: false,
-                consumeForOwningFailedCheck: false
-            )
-        }
     }
 
     /// Queues a verified bundle left behind when a superseded check could not write next, or when a replacement check failed before it had an offer.
@@ -3089,25 +3118,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         guard let bundle = handoff else {
             return
         }
-        if self.implementation.getCurrentBundle().getId() == bundle.getId() {
-            return
-        }
-        if let queued = self.implementation.getNextBundle(),
-           queued.getId() == bundle.getId(),
-           !queued.isErrorStatus() {
-            return
-        }
-        switch self.queueBundleForNextBackgroundInstall(bundle, admittedBackgroundCheckGeneration: nil) {
-        case .queued:
-            self.notifySupersededVerifiedUpdateAvailable(
-                bundle,
-                admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
-                retainUntilConsumed: false
-            )
-            _ = self.installNextIfInBackground()
-        case .alreadyActive, .rejectedError, .superseded, .failed:
-            break
-        }
+        _ = self.attemptQueueVerifiedHandoffBundle(bundle, admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration)
     }
 
     private func recordAndNotifySupersededVerifiedBundleHandoff(
@@ -3137,7 +3148,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             retainUntilConsumed: retainUntilConsumed,
             clearRetainedEvents: ["noNeedUpdate", "updateCheckResult"],
             admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
-            applyBackgroundCheckGenerationGuard: !retainUntilConsumed,
+            applyBackgroundCheckGenerationGuard: false,
             applyBackgroundCheckGenerationGuardToRetainedClears: true,
             applyBackgroundCheckGenerationGuardToRetainedRetention: retainUntilConsumed
         )
@@ -5471,14 +5482,24 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     private func clearDownloadInProgressState(forCheckGeneration generation: UInt64? = nil) {
+        var didClear = false
         downloadLock.lock()
-        defer { downloadLock.unlock() }
         if let generation, generation != backgroundCheckGeneration {
+            downloadLock.unlock()
             return
         }
         downloadInProgress = false
         downloadActiveVersionName = nil
         downloadStartTime = nil
+        didClear = true
+        downloadLock.unlock()
+        if didClear {
+            self.flushPendingVerifiedBundleHandoff(
+                admittedBackgroundCheckGeneration: generation,
+                plannedDirectUpdate: false,
+                consumeForOwningFailedCheck: false
+            )
+        }
     }
 
     func runBackgroundDownloadWork(_ work: @escaping () -> Void) {
