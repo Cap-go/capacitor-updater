@@ -3371,8 +3371,6 @@ class CapacitorUpdaterTests: XCTestCase {
     ) -> (TestableCapacitorUpdaterPlugin, FreshDownloadCapgoUpdater, String) {
         let firstCheckEntered = OnceSignal()
         let releaseFirstCheck = OnceSignal()
-        let supersedingGetLatestCompleted = OnceSignal()
-        let waitForSupersedingGetLatestBeforeFirstContinues = onSupersedingGetLatest != nil
         let updateAvailable = expectation(description: "updateAvailable notified")
         let downloaded = makeOnlyDownloadBundle()
         let updater = FreshDownloadCapgoUpdater()
@@ -3389,17 +3387,10 @@ class CapacitorUpdaterTests: XCTestCase {
             getLatestCalls += 1
             if getLatestCalls == 1 {
                 if firstCheckEntered.signal() {
-                    if waitForSupersedingGetLatestBeforeFirstContinues {
-                        _ = supersedingGetLatestCompleted.wait(timeout: .now() + 5.0)
-                    } else {
-                        _ = releaseFirstCheck.wait(timeout: .now() + 5.0)
-                    }
+                    _ = releaseFirstCheck.wait(timeout: .now() + 5.0)
                 }
             } else {
                 onSupersedingGetLatest?(updater)
-                if waitForSupersedingGetLatestBeforeFirstContinues {
-                    XCTAssertTrue(supersedingGetLatestCompleted.signal())
-                }
             }
         }
 
@@ -3424,9 +3415,7 @@ class CapacitorUpdaterTests: XCTestCase {
             _ = testPlugin.backgroundDownload()
         }
         wait(for: [updateAvailable], timeout: 5.0)
-        if !waitForSupersedingGetLatestBeforeFirstContinues {
-            XCTAssertTrue(releaseFirstCheck.signal(), file: file, line: line)
-        }
+        XCTAssertTrue(releaseFirstCheck.signal(), file: file, line: line)
         wait(for: [firstDone], timeout: 5.0)
         return (testPlugin, updater, queuedId)
     }
@@ -3441,11 +3430,54 @@ class CapacitorUpdaterTests: XCTestCase {
     }
 
     func testAtBackgroundVerifiedUpdateQueuedWhenReplacementCheckFailsBeforeOffer() {
-        let (testPlugin, updater, queuedId) = runSupersededVerifiedAtBackgroundCheckRace { updater in
-            let failed = AppVersion()
-            failed.error = "network down"
-            updater.latestResponse = failed
+        let firstCheckEntered = OnceSignal()
+        let releaseFirstCheckAfterSupersedingFailed = OnceSignal()
+        let updateAvailable = expectation(description: "updateAvailable notified")
+        let downloaded = makeOnlyDownloadBundle()
+        let updater = FreshDownloadCapgoUpdater()
+        updater.currentBundleValue = makeOnlyDownloadBundle(
+            id: "live-id",
+            version: "1.0.0",
+            status: .SUCCESS
+        )
+        updater.latestResponse = makeOnlyDownloadLatest()
+        updater.existingBundleValue = downloaded
+        let queuedId = downloaded.getId()
+        var getLatestCalls = 0
+        updater.onGetLatest = {
+            getLatestCalls += 1
+            if getLatestCalls == 1 {
+                if firstCheckEntered.signal() {
+                    _ = releaseFirstCheckAfterSupersedingFailed.wait(timeout: .now() + 5.0)
+                }
+            } else {
+                let failed = AppVersion()
+                failed.error = "network down"
+                updater.latestResponse = failed
+                XCTAssertTrue(releaseFirstCheckAfterSupersedingFailed.signal())
+            }
         }
+
+        let testPlugin = TestableCapacitorUpdaterPlugin()
+        testPlugin.implementation = updater
+        testPlugin.setAutoUpdateModeForTesting("atBackground")
+        testPlugin.setUpdateUrlForTesting("https://example.com/channel")
+        testPlugin.onNotifyListeners = { eventName, _ in
+            if eventName == "updateAvailable" {
+                updateAvailable.fulfill()
+            }
+        }
+
+        let firstDone = expectation(description: "first background check finished")
+        DispatchQueue.global(qos: .userInitiated).async {
+            testPlugin.backgroundDownload()
+            firstDone.fulfill()
+        }
+        XCTAssertEqual(firstCheckEntered.wait(timeout: .now() + 5.0), .success)
+        testPlugin.simulateTimedOutDownloadInProgressForTesting()
+        _ = testPlugin.backgroundDownload()
+        wait(for: [updateAvailable], timeout: 5.0)
+        wait(for: [firstDone], timeout: 5.0)
         XCTAssertEqual(updater.lastSetNextBundleId, queuedId)
         XCTAssertGreaterThanOrEqual(testPlugin.notifiedEventNames.filter { $0 == "updateAvailable" }.count, 1)
         XCTAssertEqual(testPlugin.notifiedEventNames.filter { $0 == "noNeedUpdate" }.count, 0)
