@@ -166,12 +166,17 @@ final class ParallelZip {
     // ZipFile skips local data descriptors. Only parallelize ordinary ZIP32 records
     // in physical order. Let ZipInputStream validate other layouts before publication.
     private static boolean localRecordsMatch(File source, ArrayList<ZipEntry> entries, long[] offsets) throws IOException {
-        ByteBuffer record = ByteBuffer.allocate(30).order(ByteOrder.LITTLE_ENDIAN);
+        // ZIP32 names have a 16-bit byte length. Read each header and name together.
+        final int headerSize = 30;
+        ByteBuffer record = ByteBuffer.allocate(headerSize + 0xffff).order(ByteOrder.LITTLE_ENDIAN);
         try (RandomAccessFile input = new RandomAccessFile(source, "r")) {
             long length = input.length();
+            long position = 0;
             for (int i = 0; i < entries.size(); i++) {
                 ZipEntry entry = entries.get(i);
-                input.readFully(record.array());
+                byte[] name = entry.getName().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                if (name.length > 0xffff || position + headerSize + name.length > length) return false;
+                input.readFully(record.array(), 0, headerSize + name.length);
                 if (record.getInt(0) != 0x04034b50 || record.getShort(8) != entry.getMethod()) return false;
                 int flags = Short.toUnsignedInt(record.getShort(6));
                 int nameLength = Short.toUnsignedInt(record.getShort(26));
@@ -181,26 +186,28 @@ final class ParallelZip {
                     extraLength != 0 || (flags & ~0x080e) != 0 || entry.getCompressedSize() < 0 || entry.getCompressedSize() > length
                 ) return false;
                 // ZipFile uses the central name for STORED data; the ordered reader uses the local name.
-                byte[] name = new byte[nameLength];
-                input.readFully(name);
-                if (!java.util.Arrays.equals(name, entry.getName().getBytes(java.nio.charset.StandardCharsets.UTF_8))) return false;
+                if (nameLength != name.length) return false;
+                for (int j = 0; j < name.length; j++) {
+                    if (record.array()[headerSize + j] != name[j]) return false;
+                }
                 if (
                     entry.getMethod() != ZipEntry.DEFLATED &&
                     (entry.getMethod() != ZipEntry.STORED || entry.getSize() != entry.getCompressedSize())
                 ) return false;
-                offsets[i] = input.getFilePointer();
+                offsets[i] = position + headerSize + nameLength;
                 long end = offsets[i] + entry.getCompressedSize();
                 if (end > length) return false;
                 input.seek(end);
+                position = end;
                 int offset = 14;
                 if ((flags & 8) != 0) {
                     if (entry.getMethod() != ZipEntry.DEFLATED) return false;
-                    input.readFully(record.array(), 0, 12);
-                    offset = 0;
-                    if (record.getInt(0) == 0x08074b50) {
-                        input.readFully(record.array(), 12, 4);
-                        offset = 4;
-                    }
+                    // A valid descriptor is always followed by another header. Read the
+                    // signed form in one call and put back four bytes for unsigned records.
+                    input.readFully(record.array(), 0, 16);
+                    offset = record.getInt(0) == 0x08074b50 ? 4 : 0;
+                    position += 12 + offset;
+                    if (offset == 0) input.seek(position);
                 }
                 if (
                     Integer.toUnsignedLong(record.getInt(offset)) != entry.getCrc() ||

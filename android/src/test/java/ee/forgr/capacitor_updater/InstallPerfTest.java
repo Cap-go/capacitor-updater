@@ -120,6 +120,23 @@ public class InstallPerfTest {
     }
 
     @Test
+    public void mismatchedLocalNameLengthDeclinesBeforeWriting() throws Exception {
+        perfTestRoot = Files.createTempDirectory("capgo-local-length").toFile();
+        File zip = new File(perfTestRoot, "names.zip");
+        byte[] archive = signedArchive();
+        var updater = new CapgoUpdater(mock(Logger.class));
+        updater.documentsDir = perfTestRoot;
+        File target = new File(perfTestRoot, "parallel").getCanonicalFile();
+        int length = archive[26];
+        for (int delta : new int[] { -1, 1 }) {
+            archive[26] = (byte) (length + delta);
+            Files.write(zip.toPath(), archive);
+            org.junit.Assert.assertFalse(ParallelZip.extract(updater, zip, target, 4096, 256, 32, () -> false, (ignored) -> {}));
+            org.junit.Assert.assertFalse(target.exists());
+        }
+    }
+
+    @Test
     public void storedLocalNameMismatchUsesOrderedReader() throws Exception {
         perfTestRoot = Files.createTempDirectory("capgo-local-name").toFile();
         File zip = new File(perfTestRoot, "stored.zip");
