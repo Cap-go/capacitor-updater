@@ -181,6 +181,35 @@ public class InstallPerfTest {
         assertLocalCrcChecked(zip, unsigned, signature);
     }
 
+    @Test
+    public void unsignedDescriptorBeforeLastFileKeepsParallelOffsets() throws Exception {
+        perfTestRoot = Files.createTempDirectory("capgo-unsigned-offset").toFile();
+        File zip = new File(perfTestRoot, "unsigned.zip");
+        byte[] signed = signedArchive();
+        var records = java.nio.ByteBuffer.wrap(signed).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        int directory = records.getInt(signed.length - 6);
+        // This fixture has no central extras or comments. Only the final file moves.
+        int last = directory;
+        for (int i = 0; i < 31; i++) last += 46 + records.getShort(last + 28);
+        assertEquals(0x02014b50, records.getInt(last));
+        int local = records.getInt(last + 42);
+        assertEquals(0x04034b50, records.getInt(local));
+        int signature = local - 16;
+        assertEquals(0x08074b50, records.getInt(signature));
+        records.putInt(last + 42, local - 4);
+        records.putInt(signed.length - 6, directory - 4);
+        byte[] unsigned = Arrays.copyOf(signed, signed.length - 4);
+        System.arraycopy(signed, signature + 4, unsigned, signature, unsigned.length - signature);
+        Files.write(zip.toPath(), unsigned);
+        var updater = new CapgoUpdater(mock(Logger.class));
+        updater.documentsDir = perfTestRoot;
+        File target = new File(perfTestRoot, "parallel").getCanonicalFile();
+        assertTrue(ParallelZip.extract(updater, zip, target, 4096, 32, 32, () -> false, (ignored) -> {}));
+        for (int i = 0; i < 32; i++) {
+            org.junit.Assert.assertArrayEquals(new byte[] { (byte) i }, Files.readAllBytes(new File(target, "file-" + i).toPath()));
+        }
+    }
+
     private static byte[] signedArchive() throws IOException {
         java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
         try (ZipOutputStream out = new ZipOutputStream(bytes)) {
