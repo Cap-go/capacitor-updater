@@ -11,8 +11,12 @@ appId: app.capgo.updater
     env:
       HOST_SERVER_URL: '${HOST_SERVER_URL}'
       SCENARIO_ID: '${SCENARIO_ID}'
-# Cold launch: the launch check downloads the release and queues it as next.
-- runFlow: ../helpers/cold-launch-app.yaml
+# For kill-download the runner already relaunched on a clean connection after
+# confirming the disconnect. Keep that process alive to verify its queued bundle.
+- runFlow:
+    when:
+      true: '${EDGE_CASE_ID != "edge-kill-download"}'
+    file: ../helpers/cold-launch-app.yaml
 # Wait for the launch transition before XCTest queries the app hierarchy.
 - waitForAnimationToEnd:
     timeout: 5000

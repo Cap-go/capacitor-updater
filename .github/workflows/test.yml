@@ -920,7 +920,8 @@ jobs:
       actions: write
     needs: maestro_ios_apps
     timeout-minutes: 10
-    runs-on: macOS-latest
+    # Use the preinstalled iOS 18 SE for UI automation. Native tests and builds stay on latest.
+    runs-on: macos-15
     env:
       CAPGO_MAESTRO_IOS_SKIP_BOOT: '1'
       CAPGO_MAESTRO_BOOT_VERIFY_ATTEMPTS: '25'
@@ -938,17 +939,18 @@ jobs:
         uses: actions/checkout@v7
         with:
           persist-credentials: false
-      # Boot the simulator and start the Maestro XCTest driver while Maestro and the artifacts download.
-      - name: Start iOS simulator and Maestro driver in background
+      # Start XCTest only once, in the real flow.
+      - name: Boot iOS simulator in background
         env:
-          MAESTRO_DRIVER_STARTUP_TIMEOUT: '120000'
+          CAPGO_MAESTRO_IOS_PREWARM_DRIVER: '0'
+          CAPGO_MAESTRO_IOS_KEEP_DAEMONS: '1'
         run: ./scripts/maestro/ios-ci-bootstrap.sh start
       # A cache restore is one tar extract; a fresh zip install was too slow next to the booting simulator.
       - name: Setup Maestro
         uses: ./.github/actions/setup-maestro
         with:
           maestro-version: ${{ env.MAESTRO_VERSION }}
-      - name: Start Maestro driver once the simulator is booted
+      - name: Confirm Maestro installation
         run: ./scripts/maestro/ios-ci-bootstrap.sh maestro-ready
       - name: Download iOS app and web assets
         uses: actions/download-artifact@v8
@@ -960,7 +962,7 @@ jobs:
           MAESTRO_APP_SCENARIO: ${{ matrix.scenario }}
         run: |
           tar -xzf "$MAESTRO_APP_SCENARIO.tar.gz" -C .
-      - name: Wait for the iOS simulator to boot (the Maestro driver keeps starting)
+      - name: Wait for the iOS simulator to boot
         run: ./scripts/maestro/ios-ci-bootstrap.sh wait-boot 300
       - name: Run Maestro smoke tests
         run: >-
@@ -989,7 +991,8 @@ jobs:
       actions: write
     needs: maestro_ios_apps
     timeout-minutes: 10
-    runs-on: macOS-latest
+    # Use the preinstalled iOS 18 SE for UI automation. Native tests and builds stay on latest.
+    runs-on: macos-15
     env:
       CAPGO_MAESTRO_IOS_SKIP_BOOT: '1'
     name: iOS example app Maestro live update / ${{ matrix.scenario }}
@@ -1004,17 +1007,18 @@ jobs:
         uses: actions/checkout@v7
         with:
           persist-credentials: false
-      # Boot the simulator and start the Maestro XCTest driver while Maestro and the artifacts download.
-      - name: Start iOS simulator and Maestro driver in background
+      # Start XCTest only once, in the real flow.
+      - name: Boot iOS simulator in background
         env:
-          MAESTRO_DRIVER_STARTUP_TIMEOUT: '120000'
+          CAPGO_MAESTRO_IOS_PREWARM_DRIVER: '0'
+          CAPGO_MAESTRO_IOS_KEEP_DAEMONS: '1'
         run: ./scripts/maestro/ios-ci-bootstrap.sh start
       # A cache restore is one tar extract; a fresh zip install was too slow next to the booting simulator.
       - name: Setup Maestro
         uses: ./.github/actions/setup-maestro
         with:
           maestro-version: ${{ env.MAESTRO_VERSION }}
-      - name: Start Maestro driver once the simulator is booted
+      - name: Confirm Maestro installation
         run: ./scripts/maestro/ios-ci-bootstrap.sh maestro-ready
       - name: Download iOS app and web assets
         uses: actions/download-artifact@v8
@@ -1026,9 +1030,9 @@ jobs:
           MAESTRO_APP_SCENARIO: ${{ matrix.scenario }}
         run: |
           tar -xzf "$MAESTRO_APP_SCENARIO.tar.gz" -C .
-      - name: Wait for the iOS simulator to boot (the Maestro driver keeps starting)
-        run: ./scripts/maestro/ios-ci-bootstrap.sh wait-boot 300
       - name: Run live update Maestro flows
+        env:
+          CAPGO_MAESTRO_IOS_WAIT_FOR_BOOT: '1'
         run: |
           set -euo pipefail
           CAPGO_MAESTRO_SKIP_BUILD=1 \
@@ -1131,7 +1135,8 @@ jobs:
     needs:
       - maestro_ios_edge_apps
     timeout-minutes: 10
-    runs-on: macOS-latest
+    # Use the preinstalled iOS 18 SE for UI automation. Native tests and builds stay on latest.
+    runs-on: macos-15
     env:
       CAPGO_MAESTRO_IOS_SKIP_BOOT: '1'
     name: iOS example app Maestro edge case / ${{ matrix.scenario }}
@@ -1159,17 +1164,18 @@ jobs:
         uses: actions/checkout@v7
         with:
           persist-credentials: false
-      # Boot the simulator and start the Maestro XCTest driver while Maestro and the artifacts download.
-      - name: Start iOS simulator and Maestro driver in background
+      # Start XCTest only once, in the real flow.
+      - name: Boot iOS simulator in background
         env:
-          MAESTRO_DRIVER_STARTUP_TIMEOUT: '120000'
+          CAPGO_MAESTRO_IOS_PREWARM_DRIVER: '0'
+          CAPGO_MAESTRO_IOS_KEEP_DAEMONS: '1'
         run: ./scripts/maestro/ios-ci-bootstrap.sh start
       # A cache restore is one tar extract; a fresh zip install was too slow next to the booting simulator.
       - name: Setup Maestro
         uses: ./.github/actions/setup-maestro
         with:
           maestro-version: ${{ env.MAESTRO_VERSION }}
-      - name: Start Maestro driver once the simulator is booted
+      - name: Confirm Maestro installation
         run: ./scripts/maestro/ios-ci-bootstrap.sh maestro-ready
       - name: Download iOS apps and web assets
         uses: actions/download-artifact@v8
@@ -1181,9 +1187,9 @@ jobs:
           APP_SCENARIO: ${{ matrix.app }}
         run: |
           tar -xzf "maestro-ios-edge-apps/$APP_SCENARIO.tar.gz" -C .
-      - name: Wait for the iOS simulator to boot (the Maestro driver keeps starting)
-        run: ./scripts/maestro/ios-ci-bootstrap.sh wait-boot 300
       - name: Run edge case Maestro flows
+        env:
+          CAPGO_MAESTRO_IOS_WAIT_FOR_BOOT: '1'
         run: |
           set -euo pipefail
           CAPGO_MAESTRO_SKIP_BUILD=1 \

@@ -113,6 +113,60 @@ class IOSFlowArtifactTests(unittest.TestCase):
         self.artifacts = self.root / 'assets'
         self.artifacts.mkdir()
 
+    def test_boot_only_leaves_xctest_startup_to_the_flow(self):
+        tools = self.root / '.maestro' / 'bin'
+        tools.mkdir(parents=True)
+        for name, body in {
+            'xcrun': f"""if [ "$*" = "simctl list devices available" ]; then
+  echo "-- iOS 18.5 --"
+  echo "    iPhone SE (3rd generation) ({SIMULATOR_ID}) (Shutdown)"
+  echo "-- iOS 26.2 --"
+  echo "    iPhone 16e (11111111-2222-3333-4444-555555555555) (Shutdown)"
+fi""",
+            'maestro': 'touch "$HOME/driver"; exit 1',
+        }.items():
+            tool = tools / name
+            tool.write_text(f'#!/bin/sh\n{body}\n')
+            tool.chmod(0o755)
+        env = {'PATH': f'{tools}:{os.environ["PATH"]}', 'HOME': str(self.root),
+               'CAPGO_MAESTRO_IOS_BOOTSTRAP_DIR': str(self.root / 'state'),
+               'CAPGO_MAESTRO_IOS_KEEP_DAEMONS': '1', 'CAPGO_MAESTRO_IOS_PREWARM_DRIVER': '0'}
+        script = pathlib.Path(__file__).with_name('ios-ci-bootstrap.sh')
+        for command in ('start', 'maestro-ready', 'wait'):
+            result = subprocess.run(['bash', str(script), command], env=env,
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('deferring Maestro startup', result.stdout)
+        self.assertEqual((self.root / 'state' / 'simulator-id').read_text().strip(), SIMULATOR_ID)
+        self.assertFalse((self.root / 'driver').exists())
+        for status, expected in [('ok', SIMULATOR_ID), ('failed:simulator boot', '')]:
+            (self.root / 'state' / 'status').write_text(status)
+            result = subprocess.run(['bash', str(script), 'wait-boot-id'], env=env,
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode == 0, bool(expected), result.stderr)
+            self.assertEqual(result.stdout.strip(), expected)
+
+    def test_server_precedes_boot_wait_and_failed_boot_blocks_scenario(self):
+        helper = self.root / 'scripts/maestro/ios-ci-bootstrap.sh'
+        helper.parent.mkdir(parents=True)
+        helper.write_text("""#!/bin/bash
+[[ "$1" == wait-boot-id && -f "$RESULTS_DIR/server" ]] || exit 2
+[[ "$TEST_END" == pass ]] || exit 7
+echo selected-device
+""")
+        helper.chmod(0o755)
+        script = f'''ROOT_DIR="{self.root}"
+WAIT_FOR_BOOT=1
+start_fake_server() {{ touch "$RESULTS_DIR/server"; }}
+run_selected_scenarios() {{ echo "$SIMULATOR_ID:$CAPGO_MAESTRO_IOS_DRIVER_PENDING"; }}
+''' + RUNNER[RUNNER.rindex('\nstart_fake_server\n'):]
+        result = self.run_shell(script)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), 'selected-device:1')
+        result = self.run_shell(script, 'fail')
+        self.assertEqual(result.returncode, 7, result.stderr)
+        self.assertEqual(result.stdout, '')
+
     def run_shell(self, script, ending='pass'):
         return subprocess.run(
             ['bash', '-c', 'set -euo pipefail\n' + script],
