@@ -3149,51 +3149,38 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         _ next: BundleInfo,
         admittedBackgroundCheckGeneration: UInt64?
     ) -> DirectUpdateResult {
-        var previousState: CapgoUpdater.ResetState?
-        var previousBundleName = ""
-        var stagedActiveGeneration: UInt64 = 0
-        var stagedQueueGeneration: UInt64 = 0
-        var preflight: DirectUpdateResult?
-        let staged = self.performIfBackgroundCheckOwnsBundleCommit(
-            admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
-        ) {
-            self.nextBundleLock.lock()
-            defer { self.nextBundleLock.unlock() }
-            let activeBundle = self.implementation.getCurrentBundle()
-            if activeBundle.getId() == next.getId() {
-                logger.info("Downloaded bundle \(next.getId()) is already active; skipping direct update.")
-                preflight = .alreadyActive
-                return
-            }
-            if self.implementation.getBundleInfo(id: next.getId()).isErrorStatus() {
-                logger.error("Downloaded bundle \(next.getId()) was marked as error; skipping direct update.")
-                preflight = .rejectedError
-                return
-            }
-            previousState = self.implementation.captureResetState()
-            previousBundleName = activeBundle.getVersionName()
-            guard self.implementation.stagePendingReload(bundle: next) else {
-                if let previousState {
-                    self.implementation.restoreResetState(previousState)
-                }
-                logger.error("Direct update failed to stage downloaded bundle: \(next.toString())")
-                preflight = .failed
-                return
-            }
-            self.activeBundleGeneration &+= 1
-            stagedActiveGeneration = self.activeBundleGeneration
-            stagedQueueGeneration = self.queuedBundleGeneration
-        }
-        if let preflight {
-            return preflight
-        }
-        if !staged {
+        if let admitted = admittedBackgroundCheckGeneration,
+           !self.backgroundCheckGenerationStillCurrent(admitted) {
             logger.info("Direct update of \(next.getId()) was superseded before staging.")
             return .superseded
         }
-        guard let previousState else {
+        // Recheck the active bundle and stage under nextBundleLock (like queueBundleForNextBackgroundInstall),
+        // so a concurrent JS set() of the same bundle is not staged and reloaded a second time.
+        self.nextBundleLock.lock()
+        let activeBundle = self.implementation.getCurrentBundle()
+        if activeBundle.getId() == next.getId() {
+            self.nextBundleLock.unlock()
+            logger.info("Downloaded bundle \(next.getId()) is already active; skipping direct update.")
+            return .alreadyActive
+        }
+        // setBundleError takes nextBundleLock, so this status check is ordered with manual error marks.
+        if self.implementation.getBundleInfo(id: next.getId()).isErrorStatus() {
+            self.nextBundleLock.unlock()
+            logger.error("Downloaded bundle \(next.getId()) was marked as error; skipping direct update.")
+            return .rejectedError
+        }
+        let previousState = self.implementation.captureResetState()
+        let previousBundleName = activeBundle.getVersionName()
+        guard self.implementation.stagePendingReload(bundle: next) else {
+            self.implementation.restoreResetState(previousState)
+            self.nextBundleLock.unlock()
+            logger.error("Direct update failed to stage downloaded bundle: \(next.toString())")
             return .failed
         }
+        self.activeBundleGeneration &+= 1
+        let stagedActiveGeneration = self.activeBundleGeneration
+        let stagedQueueGeneration = self.queuedBundleGeneration
+        self.nextBundleLock.unlock()
 
         // The reload hops to the main thread, so it must not run under nextBundleLock.
         let reloaded = self._reload()
