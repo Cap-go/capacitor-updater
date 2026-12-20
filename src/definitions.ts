@@ -552,6 +552,12 @@ declare module '@capacitor/cli' {
        * {@link CapacitorUpdaterPlugin.setShakeChannelSelector} can enable the gesture without a rebuild. On newer plugin
        * majors, the menu is omitted unless `shakeMenu`, {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector},
        * or {@link PluginsConfig.CapacitorUpdater.allowPreview} is `true`.
+       *
+       * `cap sync` rejects this flag together with `shakeMenu: true`, {@link PluginsConfig.CapacitorUpdater.allowPreview},
+       * or {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector}: those options need the native menu in the
+       * build. Runtime {@link CapacitorUpdaterPlugin.setShakeChannelSelector} only works when native shake menu code was
+       * not stripped.
+       *
        * @since 8.48.0
        */
       stripShakeMenu?: boolean;

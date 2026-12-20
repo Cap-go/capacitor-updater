@@ -492,7 +492,9 @@ extension CapacitorUpdaterPlugin {
         if let targetId = rollback.previewTargetBundleId,
            let previousStatus = rollback.previewTargetBundlePreviousStatus {
             self.nextBundleLock.lock()
-            self.implementation.restoreBundleStatusIfPresent(id: targetId, status: previousStatus)
+            if self.activeBundleGeneration == rollback.stagedActiveGeneration {
+                self.implementation.restoreBundleStatusIfPresent(id: targetId, status: previousStatus)
+            }
             self.nextBundleLock.unlock()
         }
         self.restoreResetStateKeepingAppQueue(

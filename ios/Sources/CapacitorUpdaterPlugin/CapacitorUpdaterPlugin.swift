@@ -301,6 +301,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private let downloadTimeout: TimeInterval = 600 // 10 minute timeout
     private var downloadTimedOutAwaitingTakeover = false
     private var backgroundCheckGeneration: UInt64 = 0
+    /// Verified bundle a superseded check could not queue; the owning check generation may flush it on failure or when idle.
+    private var pendingVerifiedBundleHandoff: BundleInfo?
+    private var pendingVerifiedBundleHandoffForGeneration: UInt64?
 
     // Lock to ensure cleanup completes before downloads start
     private let cleanupLock = NSLock()
@@ -3042,6 +3045,77 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return self.implementation.hasStoredDownloadedBundle(id: bundle.getId())
     }
 
+    private func recordSupersededVerifiedBundleHandoff(_ bundle: BundleInfo) {
+        self.downloadLock.lock()
+        self.pendingVerifiedBundleHandoff = bundle
+        self.pendingVerifiedBundleHandoffForGeneration = self.backgroundCheckGeneration
+        let flushWhileIdle = !self.downloadInProgress
+        self.downloadLock.unlock()
+        if flushWhileIdle {
+            self.flushPendingVerifiedBundleHandoff(
+                admittedBackgroundCheckGeneration: nil,
+                plannedDirectUpdate: false,
+                consumeForOwningFailedCheck: false
+            )
+        }
+    }
+
+    /// Queues a verified bundle left behind when a superseded check could not write next, or when a replacement check failed before it had an offer.
+    private func flushPendingVerifiedBundleHandoff(
+        admittedBackgroundCheckGeneration: UInt64?,
+        plannedDirectUpdate: Bool,
+        consumeForOwningFailedCheck: Bool
+    ) {
+        guard self.shouldAutoSetNextBundle(), !plannedDirectUpdate else {
+            return
+        }
+        var handoff: BundleInfo?
+        self.downloadLock.lock()
+        if let pending = self.pendingVerifiedBundleHandoff {
+            if consumeForOwningFailedCheck {
+                if let admitted = admittedBackgroundCheckGeneration,
+                   admitted == self.pendingVerifiedBundleHandoffForGeneration {
+                    handoff = pending
+                    self.pendingVerifiedBundleHandoff = nil
+                    self.pendingVerifiedBundleHandoffForGeneration = nil
+                }
+            } else if !self.downloadInProgress {
+                handoff = pending
+                self.pendingVerifiedBundleHandoff = nil
+                self.pendingVerifiedBundleHandoffForGeneration = nil
+            }
+        }
+        self.downloadLock.unlock()
+        guard let bundle = handoff else {
+            return
+        }
+        if self.implementation.getCurrentBundle().getId() == bundle.getId() {
+            return
+        }
+        if let queued = self.implementation.getNextBundle(),
+           queued.getId() == bundle.getId(),
+           !queued.isErrorStatus() {
+            return
+        }
+        switch self.queueBundleForNextBackgroundInstall(bundle, admittedBackgroundCheckGeneration: nil) {
+        case .queued:
+            if self.bundleAllowsLiveUpdateAvailableNotification(bundle) {
+                self.notifyListenersOnMain(
+                    "updateAvailable",
+                    data: ["bundle": bundle.toJSON()],
+                    retainUntilConsumed: false,
+                    clearRetainedEvents: ["noNeedUpdate", "updateCheckResult"],
+                    admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
+                    applyBackgroundCheckGenerationGuard: true,
+                    applyBackgroundCheckGenerationGuardToRetainedClears: true
+                )
+            }
+            _ = self.installNextIfInBackground()
+        case .alreadyActive, .rejectedError, .superseded, .failed:
+            break
+        }
+    }
+
     private func notifySupersededVerifiedUpdateAvailable(
         _ bundle: BundleInfo,
         admittedBackgroundCheckGeneration: UInt64?,
@@ -5250,6 +5324,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 oldVersionName: "",
                 metadata: CapacitorUpdaterPlugin.updateCheckErrorMetadata(error: backendError, statusCode: res.statusCode)
             )
+            self.flushPendingVerifiedBundleHandoff(
+                admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
+                plannedDirectUpdate: plannedDirectUpdate,
+                consumeForOwningFailedCheck: true
+            )
         }
         self.endBackGroundTaskWithNotif(
             msg: message,
@@ -5515,6 +5594,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 try self.waitForCleanupIfNeeded()
             } catch {
                 self.logger.error("Cleanup still running, skipping download")
+                self.flushPendingVerifiedBundleHandoff(
+                    admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
+                    plannedDirectUpdate: plannedDirectUpdate,
+                    consumeForOwningFailedCheck: true
+                )
                 self.clearDownloadInProgressState(forCheckGeneration: admittedBackgroundCheckGeneration)
                 self.endBackGroundTask(forCheckGeneration: admittedBackgroundCheckGeneration)
                 return
@@ -6198,6 +6282,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                     admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                                 )
                             case .superseded:
+                                self.recordSupersededVerifiedBundleHandoff(resolvedNext)
                                 self.notifySupersededVerifiedUpdateAvailable(
                                     resolvedNext,
                                     admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
@@ -6269,6 +6354,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                 admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                             )
                         case .superseded:
+                            self.recordSupersededVerifiedBundleHandoff(resolvedNext)
                             self.notifySupersededVerifiedUpdateAvailable(
                                 resolvedNext,
                                 admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,

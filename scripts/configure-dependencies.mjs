@@ -108,6 +108,11 @@ export function readFeatureFlags(configJson) {
       'CapacitorUpdater.allowShakeChannelSelector cannot be combined with stripShakeMenu: true. Channel selector requires shake menu native code.',
     );
   }
+  if (stripShakeMenu && pluginConfig.shakeMenu === true) {
+    throw new Error(
+      'CapacitorUpdater.shakeMenu cannot be combined with stripShakeMenu: true. Stripping removes native shake menu code that shakeMenu requires.',
+    );
+  }
   const runtimeShakeMenuEnabled =
     pluginConfig.shakeMenu === true || pluginConfig.allowShakeChannelSelector === true || preview;
   const v8DefaultShakeMenu = PLUGIN_MAJOR_VERSION === 8 && !stripShakeMenu;

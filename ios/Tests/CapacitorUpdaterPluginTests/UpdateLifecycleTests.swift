@@ -751,6 +751,12 @@ final class UpdateLifecycleTests: XCTestCase {
         plugin.pendingDurableDefaultChannelRestore = true
         defaults.set(true, forKey: plugin.previewPreviousDefaultChannelWasSetDefaultsKey)
         defaults.set("legacy-live", forKey: plugin.previewPreviousDefaultChannelDefaultsKey)
+        UserDefaults.standard.set(true, forKey: plugin.previewPreviousDefaultChannelWasSetDefaultsKey)
+        UserDefaults.standard.set("legacy-live", forKey: plugin.previewPreviousDefaultChannelDefaultsKey)
+        defer {
+            UserDefaults.standard.removeObject(forKey: plugin.previewPreviousDefaultChannelWasSetDefaultsKey)
+            UserDefaults.standard.removeObject(forKey: plugin.previewPreviousDefaultChannelDefaultsKey)
+        }
         updater.defaultChannel = "legacy-live"
 
         XCTAssertFalse(plugin.preparePreviewFallbackIfNeeded())
