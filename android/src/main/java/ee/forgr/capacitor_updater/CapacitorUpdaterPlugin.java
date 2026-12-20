@@ -7701,10 +7701,13 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 final java.util.function.BooleanSupplier stage = () -> {
                     if (!this.implementation.prepareResetStateForTransition()) return false;
                     prepared.set(true);
-                    logger.info("Resetting to: " + fallback);
                     // Preparation already selected builtin. A watchdog can reload it
                     // under this same stage if the fallback disappeared.
-                    if (!this.implementation.set(fallback)) return internal;
+                    if (!this.implementation.set(fallback)) {
+                        if (internal) logger.warn("Fallback unavailable, reloading the prepared builtin bundle");
+                        return internal;
+                    }
+                    logger.info("Resetting to: " + fallback);
                     fallbackSelected.set(true);
                     this.implementation.preserveFallbackForWatchdog(previousState);
                     return true;

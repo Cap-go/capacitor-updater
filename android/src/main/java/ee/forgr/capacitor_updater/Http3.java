@@ -196,7 +196,13 @@ final class Http3 {
         if (enabled) initializeEngine(context, logger, sdkInt, sExtensionVersion, factory);
     }
 
-    static synchronized void initializeEngine(Context context, Logger logger, int sdkInt, int sExtensionVersion, TransportFactory factory) {
+    private static synchronized void initializeEngine(
+        Context context,
+        Logger logger,
+        int sdkInt,
+        int sExtensionVersion,
+        TransportFactory factory
+    ) {
         if (initialized) {
             return;
         }

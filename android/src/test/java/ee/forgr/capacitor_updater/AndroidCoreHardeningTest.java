@@ -4210,6 +4210,12 @@ public class AndroidCoreHardeningTest {
             DataManager data = DataManager.getInstance();
             JSONArray original = data.getManifest(id);
             org.mockito.Mockito.doAnswer((invocation) -> {
+                // The first lookup has no UUID owner yet. Both repeat calls must
+                // capture the same stage without requiring the caller to restage it.
+                enqueue.run();
+                assertSame(original, data.getManifest(id));
+                enqueue.run();
+                assertSame(original, data.getManifest(id));
                 data.setManifest(id, new JSONArray().put("concurrent retry"));
                 enqueue.run();
                 return List.of();
@@ -4217,6 +4223,7 @@ public class AndroidCoreHardeningTest {
                 .when(query)
                 .get(any(Long.class), any(TimeUnit.class));
             enqueue.run();
+            verify(query).get(any(Long.class), any(TimeUnit.class));
             verify(continuation).enqueue();
             Data input = request.getValue().getWorkSpec().input;
             assertTrue(input.getBoolean(DownloadService.IS_MANIFEST, false));
@@ -7269,6 +7276,15 @@ public class AndroidCoreHardeningTest {
             when(query.get(any(Long.class), any(TimeUnit.class))).thenReturn(active);
             return new DownloadService(context, params).doWork();
         }
+    }
+
+    @Test
+    public void settlementRetriesOutlastTransfersButStopOnPersistentWriteFailure() {
+        WorkerParameters params = mock(WorkerParameters.class);
+        when(params.getRunAttemptCount()).thenReturn(DownloadService.MAX_ZIP_WORK_RETRIES, DownloadService.MAX_SETTLEMENT_ATTEMPT);
+        var worker = new DownloadService(RuntimeEnvironment.getApplication(), params);
+        assertTrue(worker.retryFailureSettlement("1", "stage") instanceof androidx.work.ListenableWorker.Result.Retry);
+        assertTrue(worker.retryFailureSettlement("1", "stage") instanceof androidx.work.ListenableWorker.Result.Failure);
     }
 
     @Test

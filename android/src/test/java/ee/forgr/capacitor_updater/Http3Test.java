@@ -234,11 +234,26 @@ public class Http3Test {
     }
 
     @Test
-    public void recoveredPolicyCanBuildEngineWithoutChangingZipOptOut() {
+    public void recoveredPolicyCanBuildEngineWithoutChangingZipOptOut() throws Exception {
         Http3.restoreSavedOption(false);
         assertFalse(Http3.isEnabled());
-        Http3.initializeEngine(context, null, 34, 0, (ctx, logger) -> new FakeTransport());
-        assertTrue(Http3.transport() != null);
+        var config = mock(com.getcapacitor.PluginConfig.class);
+        when(config.getBoolean("http3", true)).thenReturn(true);
+        var service = worker(
+            new androidx.work.Data.Builder()
+                .putBoolean(DownloadService.IS_MANIFEST, true)
+                .putString(DownloadService.ID, "http3retry")
+                .build()
+        );
+        var policy = DownloadService.class.getDeclaredField("recoveredTransport");
+        policy.setAccessible(true);
+        policy.set(service, new DownloadService.ManifestTransport(androidx.work.Data.EMPTY, config));
+        var transport = new FakeTransport();
+        try (var engine = org.mockito.Mockito.mockStatic(HttpEngineTransport.class)) {
+            engine.when(() -> HttpEngineTransport.create(any(), any())).thenReturn(transport);
+            service.doWork();
+            assertSame(transport, Http3.transport());
+        }
         assertFalse(Http3.isEnabled());
     }
 
