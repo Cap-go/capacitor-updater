@@ -39,7 +39,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
       - uses: ./.github/actions/setup-bun
       - uses: ./.github/actions/setup-android-gradle

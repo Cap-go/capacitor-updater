@@ -37,6 +37,42 @@ public class InstallPerfTest {
     private static final int OLD_HASH_BUFFER = 1024;
 
     @Test
+    public void parallelZipValidatesDirectoriesAndMultiBlockFiles() throws Exception {
+        perfTestRoot = Files.createTempDirectory("capgo-bulk").toFile();
+        File zip = new File(perfTestRoot, "bulk.zip");
+        byte[] data = new byte[300001];
+        new java.util.Random(37).nextBytes(data);
+        try (var out = new ZipOutputStream(new FileOutputStream(zip))) {
+            out.putNextEntry(new ZipEntry("empty/"));
+            out.closeEntry();
+            out.putNextEntry(new ZipEntry("assets/"));
+            out.closeEntry();
+            for (int i = 0; i < 32; i++) {
+                out.putNextEntry(new ZipEntry("assets/" + i));
+                out.write(data, 0, i == 0 ? 0 : data.length);
+                out.closeEntry();
+            }
+        }
+        var updater = new CapgoUpdater(mock(Logger.class)) {
+            @Override
+            public void sendStats(String action) {}
+        };
+        updater.documentsDir = perfTestRoot;
+        File target = new File(perfTestRoot, "parallel").getCanonicalFile();
+        assertTrue(ParallelZip.extract(updater, zip, target, 4096, 31L * data.length, 34, () -> false, (ignored) -> {}));
+        assertTrue(new File(target, "empty").isDirectory());
+        for (int i = 0; i < 32; i++) {
+            org.junit.Assert.assertArrayEquals(i == 0 ? new byte[0] : data, Files.readAllBytes(new File(target, "assets/" + i).toPath()));
+        }
+        // Keep both size and CRC declarations intact but damage the empty directory stream.
+        byte[] bytes = Files.readAllBytes(zip.toPath());
+        bytes[30 + "empty/".length()] = 7;
+        Files.write(zip.toPath(), bytes);
+        org.junit.Assert.assertThrows(IOException.class, () -> updater.unzip("test", zip, "bad", 4096, 31L * data.length, 34));
+        org.junit.Assert.assertFalse(new File(perfTestRoot, "bad").exists());
+    }
+
+    @Test
     public void largeArchiveRejectsCorruptEmptyDirectoryDescriptor() throws Exception {
         assertCorruptDescriptorRejected("assets/");
     }
