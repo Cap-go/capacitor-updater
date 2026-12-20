@@ -7289,6 +7289,15 @@ public class AndroidCoreHardeningTest {
 
     @Test
     public void settlementRetriesOutlastTransfersButStopOnPersistentWriteFailure() throws Exception {
+        assertSettlementLimit(false);
+    }
+
+    @Test
+    public void settlementStopsEvenWhenRestartsLoseTheRetryCounter() throws Exception {
+        assertSettlementLimit(true);
+    }
+
+    private void assertSettlementLimit(boolean lostCounter) throws Exception {
         Context app = RuntimeEnvironment.getApplication();
         SharedPreferences stored = app.getSharedPreferences("settlementBudget", Context.MODE_PRIVATE);
         String id = "settle0002",
@@ -7325,7 +7334,7 @@ public class AndroidCoreHardeningTest {
         };
         WorkerParameters params = mock(WorkerParameters.class);
         when(params.getId()).thenReturn(request);
-        when(params.getRunAttemptCount()).thenReturn(50);
+        when(params.getRunAttemptCount()).thenReturn(lostCounter ? DownloadService.SETTLEMENT_RUN_LIMIT - 1 : 50);
         when(params.getInputData()).thenReturn(
             new Data.Builder()
                 .putString(DownloadService.ID, id)
@@ -7338,9 +7347,16 @@ public class AndroidCoreHardeningTest {
                 .build()
         );
         try {
-            for (int i = 1; i <= DownloadService.MAX_SETTLEMENT_RETRIES; i++) {
+            int retries = lostCounter ? 1 : DownloadService.MAX_SETTLEMENT_RETRIES;
+            for (int i = 1; i <= retries; i++) {
                 assertTrue(runRecoveredWorker(context, params) instanceof androidx.work.ListenableWorker.Result.Retry);
                 assertEquals(i, stored.getInt(id + "_failure_settlement_count", 0));
+            }
+            if (lostCounter) {
+                stored.edit().clear().commit();
+                assertTrue(owner.saveBundleInfo(id, new BundleInfo(id, version, BundleStatus.DOWNLOADING, new Date(), "")));
+                stageTestManifest(owner, id, dest);
+                when(params.getRunAttemptCount()).thenReturn(DownloadService.SETTLEMENT_RUN_LIMIT);
             }
             var terminal = runRecoveredWorker(context, params);
             assertEquals("Unable to persist manifest failure", terminal.getOutputData().getString(DownloadService.ERROR));

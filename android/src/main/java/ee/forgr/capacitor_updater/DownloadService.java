@@ -195,6 +195,9 @@ public class DownloadService extends Worker {
     static final int MANIFEST_LOW_RAM_CONCURRENT_FILES = 6;
     static final int MAX_ZIP_WORK_RETRIES = 4;
     static final int MAX_SETTLEMENT_RETRIES = 3;
+    // WorkManager retains this count across process restarts even if preferences lose the
+    // settlement counter. Leave room for transfer retries and waits for an old executor.
+    static final int SETTLEMENT_RUN_LIMIT = 64;
     static final long MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES = 512L * 1024L * 1024L;
     private static final int SHARED_MAX_REQUESTS = 64;
     private static final String UPDATE_FILE = "update.dat";
@@ -1422,7 +1425,7 @@ public class DownloadService extends Worker {
     }
 
     private Result retryFailureSettlement(CapgoUpdater owner, String version, String dest) {
-        if (owner.failedSettlements <= MAX_SETTLEMENT_RETRIES) return Result.retry();
+        if (owner.failedSettlements <= MAX_SETTLEMENT_RETRIES && getRunAttemptCount() < SETTLEMENT_RUN_LIMIT) return Result.retry();
         // Keep the staging inputs for launch reconciliation if storage stays unavailable.
         return createFailureResult("Unable to persist manifest failure", version, dest, true);
     }
