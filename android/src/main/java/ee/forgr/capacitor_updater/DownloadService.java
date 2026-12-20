@@ -272,6 +272,10 @@ public class DownloadService extends Worker {
         if (activeRuns != null && activeRuns.get() > 0) {
             return true;
         }
+        return hasActiveManifestExecutor(dest);
+    }
+
+    private static boolean hasActiveManifestExecutor(String dest) {
         final AtomicBoolean active = new AtomicBoolean(false);
         ACTIVE_MANIFEST_EXECUTORS.computeIfPresent(dest, (key, existing) -> {
             existing.removeIf(ExecutorService::isTerminated);
@@ -1314,6 +1318,11 @@ public class DownloadService extends Worker {
                             digest != null && !isStopped() && !DataManager.getInstance().reserveManifestPublication(id, getId())
                         ) return Result.retry();
                     } else {
+                        // This run is already registered. Only prior runs or draining executors block recovery.
+                        if (registeredManifestRun) {
+                            AtomicInteger runs = ACTIVE_MANIFEST_STAGING_RUNS.get(dest);
+                            if ((runs != null && runs.get() > 1) || hasActiveManifestExecutor(dest)) return Result.retry();
+                        }
                         owner.setPublicKey(publicKey);
                         final JSONArray recovered = manifest;
                         owner.recoverManifestDownload(

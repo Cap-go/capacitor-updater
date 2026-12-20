@@ -256,10 +256,16 @@ public class HeadlessUpdateWorker extends Worker {
                         BundleInfo latestRow = updater.getBundleInfo(existing.getId());
                         if (
                             latestRow == null ||
-                            latestRow.getStatus() != BundleStatus.DOWNLOADING ||
-                            !version.equals(latestRow.getVersionName())
+                            !existing.getId().equals(latestRow.getId()) ||
+                            !version.equals(latestRow.getVersionName()) ||
+                            latestRow.isDeleted() ||
+                            latestRow.isDeleting()
                         ) {
                             return "skipped";
+                        }
+                        if (latestRow.getStatus() != BundleStatus.DOWNLOADING) {
+                            String reused = reuseDownloadedBundle(updater, latestRow, version, setNext, logger);
+                            return reused == null ? "skipped" : reused;
                         }
                     }
                     // An ordinary deletion tombstone (a retired bundle) carries no retry history: removing it is

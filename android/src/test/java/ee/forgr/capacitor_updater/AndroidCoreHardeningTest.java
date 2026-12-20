@@ -2684,7 +2684,7 @@ public class AndroidCoreHardeningTest {
                 field.setAccessible(true);
                 var executor = (java.util.concurrent.ExecutorService) field.get(null);
                 var release = new java.util.concurrent.CountDownLatch(1);
-                executor.submit(() -> release.await(5, TimeUnit.SECONDS));
+                var blocker = executor.submit(() -> release.await(5, TimeUnit.SECONDS));
                 try {
                     callback.getValue().run();
                     when(manager.cancelUniqueWork("bundle_" + id + "_1.2.3")).thenReturn(operation);
@@ -2703,6 +2703,7 @@ public class AndroidCoreHardeningTest {
                     if ("all".equals(cancel) || "bundle".equals(cancel)) assertEquals(0, done.getCount());
                 } finally {
                     release.countDown();
+                    assertTrue(blocker.get(5, TimeUnit.SECONDS));
                 }
                 executor.submit(() -> {}).get(3, TimeUnit.SECONDS);
                 if (!"1.2.30".equals(cancel) && !"timeout".equals(cancel)) {
@@ -4654,7 +4655,7 @@ public class AndroidCoreHardeningTest {
         CountDownLatch release = new CountDownLatch(1);
         Field field = DownloadWorkerManager.class.getDeclaredField("cancelExecutor");
         field.setAccessible(true);
-        ((java.util.concurrent.ExecutorService) field.get(null)).submit(() -> release.await(5, TimeUnit.SECONDS));
+        var blocker = ((java.util.concurrent.ExecutorService) field.get(null)).submit(() -> release.await(5, TimeUnit.SECONDS));
         try (var work = org.mockito.Mockito.mockStatic(WorkManager.class)) {
             work.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
             DownloadWorkerManager.cancelBundleDownload(context, id, "1.0");
@@ -4662,6 +4663,7 @@ public class AndroidCoreHardeningTest {
             verify(manager, times(0)).getWorkInfosForUniqueWork("bundle_release_x_1.0");
         } finally {
             release.countDown();
+            assertTrue(blocker.get(5, TimeUnit.SECONDS));
             drainCancellationExecutor();
         }
         var order = org.mockito.Mockito.inOrder(manager);
@@ -5376,6 +5378,58 @@ public class AndroidCoreHardeningTest {
     }
 
     @Test
+    public void deferredManifestFailureRequiresDurableWriteAndOriginalGeneration() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        CapgoUpdater owner = spy(new CapgoUpdater(new Logger("test")));
+        owner.appContext = context;
+        owner.documentsDir = context.getFilesDir();
+        SharedPreferences prefs = context.getSharedPreferences("waitCommit", Context.MODE_PRIVATE);
+        String id = "waitfail01",
+            version = "1.0.0",
+            dest = "capgo_manifest_" + id;
+        try {
+            owner.prefs = prefs;
+            assertTrue(owner.saveBundleInfo(id, new BundleInfo(id, version, BundleStatus.DOWNLOADING, new Date(), "")));
+            SharedPreferences.Editor failed = mock(SharedPreferences.Editor.class, org.mockito.Mockito.RETURNS_SELF);
+            owner.prefs = mock(SharedPreferences.class, org.mockito.AdditionalAnswers.delegatesTo(prefs));
+            org.mockito.Mockito.doReturn(failed).when(owner.prefs).edit();
+            assertLateWaitDoesNotRepeatRecoveryFailure(owner, id, version, dest);
+            verify(failed, times(2)).commit();
+            owner.prefs = prefs;
+            assertTrue(owner.saveBundleInfo(id, new BundleInfo(id, version, BundleStatus.ERROR, new Date(), "")));
+            prefs.edit().putLong(CapgoUpdater.RESET_GENERATION, 1L).commit();
+            assertLateWaitDoesNotRepeatRecoveryFailure(owner, id, version, dest);
+        } finally {
+            owner.prefs = prefs;
+            owner.shutdown(false);
+            prefs.edit().clear().commit();
+        }
+    }
+
+    @Test
+    public void detachedSubmissionProtectsSnapshotAndSharedStageUntilSettlement() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        DataManager data = DataManager.getInstance();
+        String id = "detachtest";
+        UUID request = UUID.randomUUID();
+        JSONArray stage = new JSONArray().put("index.html");
+        data.setManifest(id, stage);
+        try {
+            data.persistManifest(context, id, request, data.captureManifest(id), "1");
+            data.beginSubmission(id, request);
+            data.discardUnownedStage(id, stage);
+            assertSame(stage, data.getManifest(id));
+            assertEquals(request, data.detachManifestObserver(id, "1", request));
+            assertNull(data.captureIdleCleanup(context, id));
+            data.endSubmission(request);
+            assertNotNull(data.captureIdleCleanup(context, id));
+        } finally {
+            data.endSubmission(request);
+            data.clearManifest(context, id);
+        }
+    }
+
+    @Test
     public void failedRecoveryCommitRetainsInputsAndRetriesOnlySettlement() throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         CapgoUpdater owner = new CapgoUpdater(new Logger("test"));
@@ -5549,6 +5603,66 @@ public class AndroidCoreHardeningTest {
         } finally {
             CapacitorUpdaterPlugin.registerLoadedPlugin(null);
             Http3.resetForTest();
+        }
+    }
+
+    @Test
+    public void failedRecoveredPublicationHandsOffDurableFailure() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        var owner = new CapgoUpdater(new Logger("test"));
+        owner.appContext = context;
+        owner.documentsDir = temporary.newFolder("pendingCommit");
+        owner.CAP_SERVER_PATH = com.getcapacitor.plugin.WebView.CAP_SERVER_PATH;
+        owner.prefs = context.getSharedPreferences("pendingCommit", Context.MODE_PRIVATE);
+        owner.builtinMinimum = false;
+        String id = "commitfail",
+            dest = "capgo_manifest_" + id;
+        assertTrue(owner.saveBundleInfo(id, new BundleInfo(id, "5.0.0", BundleStatus.DOWNLOADING, new Date(), "")));
+        stageTestManifest(owner, id, dest);
+        SharedPreferences stored = owner.prefs;
+        try (var downloads = org.mockito.Mockito.mockStatic(DownloadWorkerManager.class)) {
+            assertThrows(IOException.class, () ->
+                owner.recoverManifestDownload(
+                    id,
+                    dest,
+                    "5.0.0",
+                    "",
+                    "receipt",
+                    () -> {
+                        File folder = new File(owner.documentsDir, dest);
+                        assertTrue(folder.mkdirs());
+                        try {
+                            Files.writeString(new File(folder, "index.html").toPath(), "ready");
+                        } catch (IOException e) {
+                            throw new AssertionError(e);
+                        }
+                        SharedPreferences real = owner.prefs;
+                        SharedPreferences.Editor backing = real.edit();
+                        SharedPreferences.Editor rejected = mock(
+                            SharedPreferences.Editor.class,
+                            org.mockito.AdditionalAnswers.delegatesTo(backing)
+                        );
+                        org.mockito.Mockito.doAnswer((call) -> {
+                            backing.apply();
+                            return false;
+                        })
+                            .when(rejected)
+                            .commit();
+                        owner.prefs = mock(SharedPreferences.class, org.mockito.AdditionalAnswers.delegatesTo(real));
+                        org.mockito.Mockito.doReturn(rejected, real.edit()).when(owner.prefs).edit();
+                    },
+                    () -> false
+                )
+            );
+            assertEquals(BundleStatus.DOWNLOADING, owner.getBundleInfo(id).getStatus());
+            assertFalse(owner.prefs.contains(id + "_manifest_publication"));
+            owner.prefs = stored;
+            assertTrue(owner.failRecoveredManifest(id, dest, "5.0.0", false, false));
+            assertEquals("5.0.0", owner.prefs.getString("capgo_recovered_failure_" + id, null));
+            assertEquals(BundleStatus.ERROR, owner.getBundleInfo(id).getStatus());
+            assertFalse(owner.bundleExists(id));
+        } finally {
+            owner.shutdown(false);
         }
     }
 
@@ -6056,6 +6170,10 @@ public class AndroidCoreHardeningTest {
                 new byte[] { 42 },
                 false
             );
+            String coldId = "coldreset1";
+            String coldDest = "capgo_manifest_" + coldId;
+            assertTrue(owner.saveBundleInfo(coldId, new BundleInfo(coldId, "5.0.0", BundleStatus.DOWNLOADING, new Date(), "")));
+            stageTestManifest(owner, coldId, coldDest);
             Method register = CapgoUpdater.class.getDeclaredMethod("registerDownloadFinalization", String.class, boolean.class);
             register.setAccessible(true);
             Object observer = register.invoke(owner, id, false);
@@ -6067,8 +6185,8 @@ public class AndroidCoreHardeningTest {
                 assertEquals(1L, owner.prefs.getLong(CapgoUpdater.RESET_GENERATION, 0));
                 assertThrows(IOException.class, () ->
                     owner.recoverManifestDownload(
-                        id,
-                        dest,
+                        coldId,
+                        coldDest,
                         "5.0.0",
                         "",
                         "receipt",
@@ -6076,6 +6194,21 @@ public class AndroidCoreHardeningTest {
                         () -> false
                     )
                 );
+                owner.recoveryGeneration = 1;
+                assertThrows(IllegalStateException.class, () ->
+                    owner.recoverManifestDownload(
+                        coldId,
+                        coldDest,
+                        "5.0.0",
+                        "",
+                        "receipt",
+                        () -> {
+                            throw new IllegalStateException("entered transfer");
+                        },
+                        () -> false
+                    )
+                );
+                owner.recoveryGeneration = 0;
                 var result = (androidx.work.ListenableWorker.Result.Failure) worker.doWork();
                 assertEquals("Manifest superseded by reset", result.getOutputData().getString(DownloadService.ERROR));
 
@@ -6268,6 +6401,11 @@ public class AndroidCoreHardeningTest {
             Data.Builder inputs = new Data.Builder();
             String digest = data.prepareManifest(context, id, request, data.captureManifest(id), "1", staged, inputs);
             data.markSubmitted(id, request);
+            when(context.getNoBackupFilesDir()).thenReturn(temporary.newFolder());
+            UUID retry = UUID.randomUUID();
+            assertEquals(digest, data.prepareManifest(context, id, retry, data.captureManifest(id), "1", staged, new Data.Builder()));
+            assertTrue(DataManager.hasSnapshot(context, id));
+            data.rollbackEnqueue(id, retry);
             staged.put("changed");
             assertTrue(inputs.build().getBoolean(DataManager.LIVE_ONLY, false));
             assertEquals("[\"original\"]", data.queuedManifest(id, digest, request).toString());
@@ -6498,9 +6636,15 @@ public class AndroidCoreHardeningTest {
 
     // Exercise both sides of the handoff from the recovery preference to the persisted stats queue.
     private void assertLateWaitDoesNotRepeatRecoveryFailure(CapgoUpdater owner, String id, String version, String dest) throws Exception {
-        Method defer = CapgoUpdater.class.getDeclaredMethod("deferManifestWaitFailure", String.class, String.class, String.class);
+        Method defer = CapgoUpdater.class.getDeclaredMethod(
+            "deferManifestWaitFailure",
+            String.class,
+            String.class,
+            String.class,
+            long.class
+        );
         defer.setAccessible(true);
-        defer.invoke(owner, id, version, dest);
+        defer.invoke(owner, id, version, dest, 0L);
         Field io = CapgoUpdater.class.getDeclaredField("io");
         io.setAccessible(true);
         ((java.util.concurrent.ExecutorService) io.get(owner)).submit(() -> {}).get(5, TimeUnit.SECONDS);
@@ -6703,9 +6847,12 @@ public class AndroidCoreHardeningTest {
                 verify(rejected).commit();
                 worker.prefs = real;
                 assertTrue(real.contains(key));
-                worker.flushStatsQueueForTests();
                 org.mockito.Mockito.verifyNoInteractions(sender);
-                assertEquals(List.of("download_fail"), worker.pendingStatsActionsForTests());
+                when(sender.newCall(any())).thenReturn(mock(okhttp3.Call.class));
+                worker.flushStatsQueueForTests();
+                assertFalse(real.contains(key));
+                verify(sender).newCall(any());
+                assertTrue(worker.pendingStatsActionsForTests().isEmpty());
             } finally {
                 DownloadService.sharedClient = original;
             }
@@ -8945,10 +9092,12 @@ public class AndroidCoreHardeningTest {
                 String hdr =
                     "HTTP/1.1 206 Partial Content\r\n" +
                     "Content-Range: bytes 50-99/100\r\n" +
-                    "Content-Length: 50\r\n" +
+                    "Transfer-Encoding: chunked\r\n" +
                     "Connection: close\r\n\r\n";
                 out.write(hdr.getBytes(StandardCharsets.US_ASCII));
+                out.write("32\r\n".getBytes(StandardCharsets.US_ASCII));
                 out.write(new byte[50]);
+                out.write("\r\n0\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
             })
         ) {
             InvocationTargetException ex = assertThrows(InvocationTargetException.class, () ->
@@ -9074,10 +9223,12 @@ public class AndroidCoreHardeningTest {
                 String hdr =
                     "HTTP/1.1 206 Partial Content\r\n" +
                     "Content-Range: bytes 24-47/48\r\n" +
-                    "Content-Length: 24\r\n" +
+                    "Transfer-Encoding: chunked\r\n" +
                     "Connection: close\r\n\r\n";
                 out.write(hdr.getBytes(StandardCharsets.US_ASCII));
+                out.write("18\r\n".getBytes(StandardCharsets.US_ASCII));
                 out.write(new byte[24]);
+                out.write("\r\n0\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
             })
         ) {
             InvocationTargetException ex = assertThrows(InvocationTargetException.class, () ->

@@ -137,7 +137,7 @@ public class DataManager {
             String id = snapshotId(file);
             if (id == null || active.contains(id)) continue;
             synchronized (this) {
-                if (snapshotRevisions.get(id) != revisions.get(id)) continue;
+                if (pendingSubmissions.containsValue(id) || snapshotRevisions.get(id) != revisions.get(id)) continue;
                 if (getManifest(id) == null && !queued.containsKey(id)) removeSnapshot(file);
             }
         }
@@ -225,7 +225,7 @@ public class DataManager {
                 QueuedManifest payload = new QueuedManifest(digest, bytes, createdFile);
                 for (QueuedRequest request : requests.values()) {
                     QueuedManifest other = request.payload();
-                    if (other.digest().equals(digest)) {
+                    if (other.digest().equals(digest) && request.liveOnly() == liveOnly && createdFile == null) {
                         payload = other;
                         break;
                     }
@@ -406,6 +406,19 @@ public class DataManager {
         failed.createdFile().getParentFile().delete();
     }
 
+    // A shutdown can detach the observer before WorkManager commits the enqueue.
+    private final Map<UUID, String> pendingSubmissions = new HashMap<>();
+
+    synchronized void beginSubmission(String id, UUID requestId) {
+        pendingSubmissions.put(requestId, id);
+        markSubmitted(id, requestId);
+    }
+
+    synchronized void endSubmission(UUID requestId) {
+        String id = pendingSubmissions.remove(requestId);
+        if (id != null) snapshotRevisions.remove(id);
+    }
+
     synchronized void markSubmitted(String id, UUID requestId) {
         snapshotRevisions.remove(id);
         Map<UUID, QueuedRequest> requests = queued.get(id);
@@ -476,7 +489,7 @@ public class DataManager {
     // After process death there is no UUID map. Keep disk snapshots until WorkManager
     // confirms there are no survivors, including work for other versions of this ID.
     synchronized boolean needsSnapshotSweep(Context context, String id) {
-        return !queued.containsKey(id) && getManifest(id) == null && hasSnapshot(context, id);
+        return !pendingSubmissions.containsValue(id) && !queued.containsKey(id) && getManifest(id) == null && hasSnapshot(context, id);
     }
 
     synchronized Runnable captureIdleCleanup(Context context, String id) {
@@ -565,6 +578,11 @@ public class DataManager {
         queued.remove(downloadId);
         Stage stage = manifestsById.remove(downloadId);
         return stage == null ? null : stage.value();
+    }
+
+    synchronized void discardUnownedStage(String id, JSONArray expected) {
+        Stage stage = manifestsById.get(id);
+        if (stage != null && stage.owner() == null && stage.value() == expected) manifestsById.remove(id);
     }
 
     synchronized void discardStagedManifest(String id, JSONArray expected) {

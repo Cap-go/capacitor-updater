@@ -141,6 +141,15 @@ public class CapgoUpdater {
         TIMED_OUT
     }
 
+    private static final class ManualDecision extends AtomicReference<DownloadTerminalDecision> {
+
+        volatile long generation;
+
+        ManualDecision() {
+            super(DownloadTerminalDecision.IN_PROGRESS);
+        }
+    }
+
     private static final class DownloadFinalization {
 
         final File bundle;
@@ -2403,6 +2412,7 @@ public class CapgoUpdater {
             final DownloadFinalization finalization = new DownloadFinalization(bundle, headless, downloadTerminalDecisions.get(id));
             final BundleInfo info = this.getBundleInfo(id);
             if (prefs != null) finalization.manifestGeneration = prefs.getLong(RESET_GENERATION, 0);
+            if (finalization.terminalDecision instanceof ManualDecision manual) manual.generation = finalization.manifestGeneration;
             finalization.cancelled =
                 activeBundleDeletes.contains(bundle) || !this.hasStoredBundleInfo(id) || info.isDeleting() || info.isDeleted();
             if (!finalization.cancelled) {
@@ -3813,6 +3823,17 @@ public class CapgoUpdater {
                     if (finalization != null) {
                         finalization.abortPublishing();
                     }
+                    if (receipt != null) {
+                        // Undo the in-memory PENDING write. The worker will use failRecoveredManifest
+                        // after retiring this owner, with its checked ERROR + report transaction.
+                        prefs
+                            .edit()
+                            .remove(id + RECOVERY_RECEIPT_SUFFIX)
+                            .putString(id + INFO_SUFFIX, storedInfo.toString())
+                            .putLong(id + DOWNLOAD_GENERATION_SUFFIX, recoveryGeneration)
+                            .apply();
+                        throw new IOException("Failed to persist recovered bundle metadata");
+                    }
                     // AOSP SharedPreferencesImpl updates in-memory reads before commit() returns false;
                     // replace or clear the uncommitted PENDING row before deleting bundleDir so
                     // in-memory reads never observe PENDING without files.
@@ -3868,6 +3889,7 @@ public class CapgoUpdater {
                 return false;
             }
             logger.error("Failed to finish download: " + e.getMessage());
+            if (finalization != null && finalization.recoveryReceipt != null) return false;
             final Map<String, Object> ret = new HashMap<>();
             ret.put("version", version);
             CapgoUpdater.this.notifyListeners("downloadFailed", ret);
@@ -4671,7 +4693,7 @@ public class CapgoUpdater {
         // are asynchronous, so a cold worker may still recover a non-preview manifest after
         // timeout or interruption. Do not report a definitive failure to the bridge in that window.
         final CompletableFuture<BundleInfo> downloadFuture = this.newDownloadFuture();
-        final AtomicReference<DownloadTerminalDecision> terminalDecision = new AtomicReference<>(DownloadTerminalDecision.IN_PROGRESS);
+        final ManualDecision terminalDecision = new ManualDecision();
         downloadFutures.put(id, downloadFuture);
         downloadTerminalDecisions.put(id, terminalDecision);
 
@@ -4696,7 +4718,7 @@ public class CapgoUpdater {
                 cancelManualWait(id, version, manifest != null && !previewDownload, e);
                 logger.error(manifest != null ? "Timed out waiting for manifest download" : "Timed out waiting for download");
                 if (manifest != null && !previewDownload) {
-                    deferManifestWaitFailure(id, version, dest);
+                    deferManifestWaitFailure(id, version, dest, terminalDecision.generation);
                     throw new UnconfirmedDownloadException(e);
                 }
                 this.markDownloadErrorUnlessDeleted(id, version, deadlineNanos, false);
@@ -4710,7 +4732,13 @@ public class CapgoUpdater {
                 downloadFutures.remove(id, downloadFuture);
                 throw new ReportedDownloadFailureException("Download failed");
             }
-            return this.resolveFinalizedBundleWithinDeadline(id, downloadFuture, deadlineNanos, terminalDecision, e);
+            try {
+                return this.resolveFinalizedBundleWithinDeadline(id, downloadFuture, deadlineNanos, terminalDecision, e);
+            } catch (IOException failure) {
+                if (manifest == null || previewDownload || terminalDecision.get() != DownloadTerminalDecision.TIMED_OUT) throw failure;
+                deferManifestWaitFailure(id, version, dest, terminalDecision.generation);
+                throw new UnconfirmedDownloadException(e);
+            }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             if (terminalDecision.compareAndSet(DownloadTerminalDecision.IN_PROGRESS, DownloadTerminalDecision.TIMED_OUT)) {
@@ -4718,7 +4746,7 @@ public class CapgoUpdater {
                 cancelManualWait(id, version, manifest != null && !previewDownload, e);
                 logger.error(manifest != null ? "Interrupted waiting for manifest download" : "Interrupted waiting for download");
                 if (manifest != null && !previewDownload) {
-                    deferManifestWaitFailure(id, version, dest);
+                    deferManifestWaitFailure(id, version, dest, terminalDecision.generation);
                     throw new UnconfirmedDownloadException(e);
                 }
                 this.markDownloadErrorUnlessDeleted(id, version, null, true);
@@ -4732,7 +4760,13 @@ public class CapgoUpdater {
                 downloadFutures.remove(id, downloadFuture);
                 throw new ReportedDownloadFailureException("Download failed");
             }
-            return this.resolveFinalizedBundleOnInterrupt(id, downloadFuture, terminalDecision, e);
+            try {
+                return this.resolveFinalizedBundleOnInterrupt(id, downloadFuture, terminalDecision, e);
+            } catch (IOException failure) {
+                if (manifest == null || previewDownload || terminalDecision.get() != DownloadTerminalDecision.TIMED_OUT) throw failure;
+                deferManifestWaitFailure(id, version, dest, terminalDecision.generation);
+                throw new UnconfirmedDownloadException(e);
+            }
         } catch (Exception e) {
             // Clean up on failure
             downloadFutures.remove(id, downloadFuture);
@@ -4766,7 +4800,7 @@ public class CapgoUpdater {
 
     // TIMED_OUT owns failure reporting. Keep disk work off the bounded waiter and only
     // announce failure after ERROR is durable, when cold recovery can no longer publish.
-    private void deferManifestWaitFailure(String id, String version, String dest) {
+    private void deferManifestWaitFailure(String id, String version, String dest, long attemptGeneration) {
         try {
             io.execute(() -> {
                 deleteLock.lock();
@@ -4786,7 +4820,7 @@ public class CapgoUpdater {
                     String current = prefs.getString(id + MANIFEST_DEST_SUFFIX, null);
                     if (current != null && !dest.equals(current)) return;
                     long generation = prefs.getLong(RESET_GENERATION, 0);
-                    boolean reset = prefs.getLong(id + DOWNLOAD_GENERATION_SUFFIX, generation) != generation;
+                    boolean reset = attemptGeneration != generation;
                     markInterruptedDownloadBundle(id);
                     if (
                         !saveBundleInfo(id, new BundleInfo(id, version, BundleStatus.ERROR, new Date(), "")) ||
@@ -7445,6 +7479,16 @@ public class CapgoUpdater {
             return;
         }
 
+        // Retry one failed handoff per periodic flush, outside the queue lock.
+        if (
+            prefs != null &&
+            statsQueue.stream().anyMatch((item) -> {
+                String id = recoveredFailureId(item.event);
+                return id != null && prefs.contains(RECOVERED_FAILURE_PREFIX + id);
+            })
+        ) {
+            reportRecoveredFailures();
+        }
         final List<QueuedStatsEvent> eventsToSend;
         synchronized (statsQueue) {
             if (statsQueue.isEmpty()) {

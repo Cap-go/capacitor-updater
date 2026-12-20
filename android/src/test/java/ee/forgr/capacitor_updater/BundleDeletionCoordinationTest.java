@@ -662,7 +662,7 @@ public class BundleDeletionCoordinationTest {
     }
 
     @Test
-    public void failedSnapshotDoesNotOrphanAnotherAttemptOfSameVersion() throws Exception {
+    public void failedAdmissionDoesNotOrphanAnotherAttemptOfSameVersion() throws Exception {
         final CapgoUpdater updater = updater(temporary.newFolder().toPath(), new ConcurrentHashMap<>());
         try (ObserverHarness harness = new ObserverHarness(updater, false)) {
             doReturn(harness.context).when(updater).context();
@@ -670,12 +670,13 @@ public class BundleDeletionCoordinationTest {
             final String peer = "manual0001";
             doReturn(peer, "manual0002").when(updater).randomString();
             when(harness.manager.getWorkInfosForUniqueWorkLiveData("bundle_" + peer + "_" + VERSION)).thenReturn(mock(LiveData.class));
-            when(harness.context.getNoBackupFilesDir()).thenReturn(temporary.newFile());
-            harness.beforeSelection = () -> DataManager.getInstance().persistManifest(harness.context, peer);
+            harness.beforeSelection = () -> {
+                throw new IllegalStateException("Admission rejected");
+            };
             final IOException failure = assertThrows(IOException.class, () ->
                 updater.downloadManifest("https://example.com/update", VERSION, "", "", new JSONArray())
             );
-            assertEquals("Cannot save download manifest", failure.getCause().getMessage());
+            assertEquals("Admission rejected", failure.getCause().getMessage());
             assertTrue(updater.isVersionDownloadObservedInThisProcess(VERSION));
             while (!harness.tasks.isEmpty()) harness.tasks.remove(0).run();
             final BundleInfo failed = updater.getBundleInfo(peer);
@@ -697,18 +698,19 @@ public class BundleDeletionCoordinationTest {
     }
 
     @Test
-    public void failedManualSnapshotClearsStagingBeforeDeferredErrorWrite() throws Exception {
+    public void failedManualAdmissionClearsStagingBeforeDeferredErrorWrite() throws Exception {
         final Map<String, String> store = new ConcurrentHashMap<>();
         final CapgoUpdater updater = updater(temporary.newFolder().toPath(), store);
         try (ObserverHarness harness = new ObserverHarness(updater, false)) {
             doReturn(harness.context).when(updater).context();
             doReturn(ID, "manual0001").when(updater).randomString();
-            when(harness.context.getNoBackupFilesDir()).thenReturn(temporary.newFile());
-            harness.beforeSelection = () -> DataManager.getInstance().persistManifest(harness.context, ID);
+            harness.beforeSelection = () -> {
+                throw new IllegalStateException("Admission rejected");
+            };
             final IOException failure = assertThrows(IOException.class, () ->
                 updater.downloadManifest("https://example.com/update", VERSION, "", "", new JSONArray())
             );
-            assertEquals("Cannot save download manifest", failure.getCause().getMessage());
+            assertEquals("Admission rejected", failure.getCause().getMessage());
             assertFalse(store.containsKey(ID + CapgoUpdater.MANIFEST_DEST_SUFFIX));
             assertNull(DataManager.getInstance().getManifest(ID));
             assertNull(harness.observer.get());
@@ -720,23 +722,22 @@ public class BundleDeletionCoordinationTest {
     }
 
     @Test
-    public void failedManifestSnapshotMarksOnlyActiveBackgroundAttempts() throws Exception {
+    public void failedManifestAdmissionMarksOnlyActiveBackgroundAttempts() throws Exception {
         for (BundleStatus status : List.of(BundleStatus.DOWNLOADING, BundleStatus.DELETING, BundleStatus.DELETED)) {
             final Map<String, String> store = new ConcurrentHashMap<>();
             final CapgoUpdater updater = updater(temporary.newFolder().toPath(), store);
             try (ObserverHarness harness = new ObserverHarness(updater, false)) {
                 doReturn(harness.context).when(updater).context();
-                // A regular file in place of the storage directory forces persistence to fail before enqueue.
-                when(harness.context.getNoBackupFilesDir()).thenReturn(temporary.newFile());
+                // Inject refusal after the row changes but before worker selection.
                 harness.beforeSelection = () -> {
                     assertTrue(updater.saveBundleInfo(ID, new BundleInfo(ID, VERSION, status, new Date(), "")));
-                    DataManager.getInstance().persistManifest(harness.context, ID);
+                    throw new IllegalStateException("Admission rejected");
                 };
                 final java.lang.reflect.InvocationTargetException failure = assertThrows(
                     java.lang.reflect.InvocationTargetException.class,
                     () -> harness.start(updater, mock(JSONArray.class))
                 );
-                assertEquals("Cannot save download manifest", failure.getCause().getMessage());
+                assertEquals("Admission rejected", failure.getCause().getMessage());
                 assertEquals(status == BundleStatus.DOWNLOADING ? BundleStatus.ERROR : status, updater.getBundleInfo(ID).getStatus());
                 assertNull(DataManager.getInstance().getManifest(ID));
                 assertFalse(store.containsKey(ID + CapgoUpdater.MANIFEST_DEST_SUFFIX));

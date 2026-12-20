@@ -658,7 +658,7 @@ public class DownloadWorkerManager {
         if (duplicate || defer) {
             // Even a fresh reservation can join an old UUID via KEEP between
             // the cancellation snapshot and cancelWorkById. Wait behind its gate.
-            if (isManifest) data.discardStagedManifest(id, staged);
+            if (isManifest) data.discardUnownedStage(id, staged);
             if (!duplicate) cancelExecutor.execute(reservation.dispatch);
             return;
         }
@@ -769,11 +769,12 @@ public class DownloadWorkerManager {
                     reservation.submittedId = request.getId();
                 }
                 submission = continuation.enqueue();
-                if (isManifest) data.markSubmitted(id, requestId);
+                if (isManifest) data.beginSubmission(id, requestId);
             }
             final boolean verifyKeptRequest = checkKeepOutcome;
             var result = submission.getResult();
             result.addListener(() -> {
+                if (isManifest) data.endSubmission(requestId);
                 try {
                     // A completion listener only runs once the future is done.
                     result.get();
@@ -822,6 +823,7 @@ public class DownloadWorkerManager {
             throw new IllegalStateException("Cannot confirm queued download ownership", error);
         } finally {
             if (!submitted) {
+                if (isManifest) data.endSubmission(requestId);
                 if (isManifest) data.rollbackEnqueue(id, requestId);
                 settleEnqueue(uniqueWorkName, reservation, false);
             }
