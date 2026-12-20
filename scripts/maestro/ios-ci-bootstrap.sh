@@ -256,11 +256,18 @@ case "${1:-}" in
   wait)
     wait_for_bootstrap "${2:-300}"
     ;;
+  wait-boot-id)
+    # A caller in the same step needs the selected device on stdout, not in a later step.
+    unset GITHUB_ENV
+    wait_for_simulator_boot "${2:-300}" >&2 || exit 1
+    [[ -s "$SIMULATOR_ID_FILE" ]]
+    cat "$SIMULATOR_ID_FILE"
+    ;;
   wait-boot)
     wait_for_simulator_boot "${2:-300}"
     ;;
   *)
-    echo "Usage: $0 start | maestro-ready | wait [seconds] | wait-boot [seconds]" >&2
+    echo "Usage: $0 start | maestro-ready | wait [seconds] | wait-boot [seconds] | wait-boot-id [seconds]" >&2
     exit 64
     ;;
 esac
