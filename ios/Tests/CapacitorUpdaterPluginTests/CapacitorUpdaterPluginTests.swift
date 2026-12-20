@@ -3371,6 +3371,8 @@ class CapacitorUpdaterTests: XCTestCase {
     ) -> (TestableCapacitorUpdaterPlugin, FreshDownloadCapgoUpdater, String) {
         let firstCheckEntered = OnceSignal()
         let releaseFirstCheck = OnceSignal()
+        let supersedingGetLatestCompleted = OnceSignal()
+        let waitForSupersedingGetLatestBeforeFirstContinues = onSupersedingGetLatest != nil
         let updateAvailable = expectation(description: "updateAvailable notified")
         let downloaded = makeOnlyDownloadBundle()
         let updater = FreshDownloadCapgoUpdater()
@@ -3387,10 +3389,17 @@ class CapacitorUpdaterTests: XCTestCase {
             getLatestCalls += 1
             if getLatestCalls == 1 {
                 if firstCheckEntered.signal() {
-                    _ = releaseFirstCheck.wait(timeout: .now() + 5.0)
+                    if waitForSupersedingGetLatestBeforeFirstContinues {
+                        _ = supersedingGetLatestCompleted.wait(timeout: .now() + 5.0)
+                    } else {
+                        _ = releaseFirstCheck.wait(timeout: .now() + 5.0)
+                    }
                 }
             } else {
                 onSupersedingGetLatest?(updater)
+                if waitForSupersedingGetLatestBeforeFirstContinues {
+                    XCTAssertTrue(supersedingGetLatestCompleted.signal())
+                }
             }
         }
 
@@ -3415,7 +3424,9 @@ class CapacitorUpdaterTests: XCTestCase {
             _ = testPlugin.backgroundDownload()
         }
         wait(for: [updateAvailable], timeout: 5.0)
-        XCTAssertTrue(releaseFirstCheck.signal(), file: file, line: line)
+        if !waitForSupersedingGetLatestBeforeFirstContinues {
+            XCTAssertTrue(releaseFirstCheck.signal(), file: file, line: line)
+        }
         wait(for: [firstDone], timeout: 5.0)
         return (testPlugin, updater, queuedId)
     }
