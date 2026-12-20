@@ -182,8 +182,9 @@ private class FreshDownloadCapgoUpdater: CapgoUpdater {
     var sentStatsActions: [String] = []
 
     override func getLatest(url: URL, channel: String?, appIdOverride: String? = nil) -> AppVersion {
+        let responseAtEntry = latestResponse
         onGetLatest?()
-        return latestResponse
+        return responseAtEntry
     }
 
     override func getCurrentBundle() -> BundleInfo {
@@ -3444,6 +3445,8 @@ class CapacitorUpdaterTests: XCTestCase {
         updater.existingBundleValue = downloaded
         let queuedId = downloaded.getId()
         var getLatestCalls = 0
+        let failedResponse = AppVersion()
+        failedResponse.error = "network down"
         updater.onGetLatest = {
             getLatestCalls += 1
             if getLatestCalls == 1 {
@@ -3451,9 +3454,6 @@ class CapacitorUpdaterTests: XCTestCase {
                     _ = releaseFirstCheckAfterSupersedingFailed.wait(timeout: .now() + 5.0)
                 }
             } else {
-                let failed = AppVersion()
-                failed.error = "network down"
-                updater.latestResponse = failed
                 XCTAssertTrue(releaseFirstCheckAfterSupersedingFailed.signal())
             }
         }
@@ -3475,7 +3475,10 @@ class CapacitorUpdaterTests: XCTestCase {
         }
         XCTAssertEqual(firstCheckEntered.wait(timeout: .now() + 5.0), .success)
         testPlugin.simulateTimedOutDownloadInProgressForTesting()
-        _ = testPlugin.backgroundDownload()
+        updater.latestResponse = failedResponse
+        DispatchQueue.global(qos: .userInitiated).async {
+            _ = testPlugin.backgroundDownload()
+        }
         wait(for: [updateAvailable], timeout: 5.0)
         wait(for: [firstDone], timeout: 5.0)
         XCTAssertEqual(updater.lastSetNextBundleId, queuedId)
