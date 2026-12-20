@@ -194,8 +194,7 @@ public class DownloadService extends Worker {
     static final int MANIFEST_MAX_CONCURRENT_FILES = 32;
     static final int MANIFEST_LOW_RAM_CONCURRENT_FILES = 6;
     static final int MAX_ZIP_WORK_RETRIES = 4;
-    // Leave room for metadata retries even after exhausting the transfer budget.
-    static final int MAX_SETTLEMENT_ATTEMPT = MAX_ZIP_WORK_RETRIES + 3;
+    static final int MAX_SETTLEMENT_RETRIES = 3;
     static final long MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES = 512L * 1024L * 1024L;
     private static final int SHARED_MAX_REQUESTS = 64;
     private static final String UPDATE_FILE = "update.dat";
@@ -1282,7 +1281,11 @@ public class DownloadService extends Worker {
                     }
                     if (owner.hasPendingFailureSettlement(id, dest)) {
                         if (isStopped() || hasActiveManifestExecutor(dest)) return Result.retry();
-                        if (!owner.failRecoveredManifest(id, dest, version, false, false)) return retryFailureSettlement(version, dest);
+                        if (!owner.failRecoveredManifest(id, dest, version, false, false)) return retryFailureSettlement(
+                            owner,
+                            version,
+                            dest
+                        );
                         deleteManifestStagingAfterUnregister = true;
                         return createFailureResult("Recovered manifest failed", version, dest, true);
                     }
@@ -1357,7 +1360,7 @@ public class DownloadService extends Worker {
                     }
                     deleteManifestStagingAfterUnregister =
                         owner == null || isStopped() || owner.failRecoveredManifest(id, dest, version, false, false);
-                    if (!deleteManifestStagingAfterUnregister) return retryFailureSettlement(version, dest);
+                    if (!deleteManifestStagingAfterUnregister) return retryFailureSettlement(owner, version, dest);
                     return createFailureResult("Manifest is null", version, dest, true);
                 }
             } else {
@@ -1372,7 +1375,7 @@ public class DownloadService extends Worker {
                     logger.error("Download exceeded max WorkManager retries (" + MAX_ZIP_WORK_RETRIES + "): " + e.getMessage());
                 }
                 if (isManifest) {
-                    if (!settled) return retryFailureSettlement(version, dest);
+                    if (!settled) return retryFailureSettlement(owner, version, dest);
                     deleteManifestStagingAfterUnregister = settled;
                 } else if (documentsDir != null && id != null && !isStopped()) {
                     deleteZipTempFiles(new File(documentsDir, "temp_" + id + ".tmp"), new File(documentsDir, "update_" + id + ".dat"));
@@ -1405,7 +1408,7 @@ public class DownloadService extends Worker {
             final boolean preRequestRefusal = e instanceof PreRequestRefusalException && getRunAttemptCount() == 0;
             if (owner != null && !isStopped() && !owner.failRecoveredManifest(id, dest, version, preRequestRefusal, incompleteDrain)) {
                 deleteManifestStagingAfterUnregister = false;
-                return retryFailureSettlement(version, dest);
+                return retryFailureSettlement(owner, version, dest);
             }
             return createFailureResult(e.getMessage(), version, dest, isManifest, preRequestRefusal, incompleteDrain);
         } finally {
@@ -1418,8 +1421,8 @@ public class DownloadService extends Worker {
         }
     }
 
-    Result retryFailureSettlement(String version, String dest) {
-        if (getRunAttemptCount() < MAX_SETTLEMENT_ATTEMPT) return Result.retry();
+    private Result retryFailureSettlement(CapgoUpdater owner, String version, String dest) {
+        if (owner.failedSettlements <= MAX_SETTLEMENT_RETRIES) return Result.retry();
         // Keep the staging inputs for launch reconciliation if storage stays unavailable.
         return createFailureResult("Unable to persist manifest failure", version, dest, true);
     }

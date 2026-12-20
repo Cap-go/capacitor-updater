@@ -3133,10 +3133,19 @@ public class AndroidCoreHardeningTest {
                 boolean old = id.equals("lostold001");
                 assertTrue(updater.saveBundleInfo(id, new BundleInfo(id, old ? "1" : "2", BundleStatus.DOWNLOADING, new Date(), "")));
                 updater.saveDownloadDestination(id, "capgo_manifest_" + id, true, old ? 1L : 2L);
+                updater.prefs
+                    .edit()
+                    .putString(id + "_failure_settlement", UUID.randomUUID() + ":capgo_manifest_" + id)
+                    .putInt(id + "_failure_settlement_count", 4)
+                    .commit();
             }
             updater.reconcileInterruptedDownloadsOnLaunch();
             updater.reconcileInterruptedDownloadsOnLaunch();
-            for (String id : List.of("lostold001", "lostnew001")) assertEquals(BundleStatus.ERROR, updater.getBundleInfo(id).getStatus());
+            for (String id : List.of("lostold001", "lostnew001")) {
+                assertEquals(BundleStatus.ERROR, updater.getBundleInfo(id).getStatus());
+                assertFalse(updater.prefs.contains(id + "_failure_settlement"));
+                assertFalse(updater.prefs.contains(id + "_failure_settlement_count"));
+            }
             verify(updater, times(0)).sendStats("download_fail", "1");
             verify(updater).sendStats("download_fail", "2");
         } finally {
@@ -7279,12 +7288,76 @@ public class AndroidCoreHardeningTest {
     }
 
     @Test
-    public void settlementRetriesOutlastTransfersButStopOnPersistentWriteFailure() {
+    public void settlementRetriesOutlastTransfersButStopOnPersistentWriteFailure() throws Exception {
+        Context app = RuntimeEnvironment.getApplication();
+        SharedPreferences stored = app.getSharedPreferences("settlementBudget", Context.MODE_PRIVATE);
+        String id = "settle0002",
+            dest = "capgo_manifest_" + id,
+            version = "3.0.0";
+        UUID request = UUID.randomUUID();
+        var owner = new CapgoUpdater(new Logger("test"));
+        owner.appContext = app;
+        owner.documentsDir = app.getFilesDir();
+        owner.CAP_SERVER_PATH = com.getcapacitor.plugin.WebView.CAP_SERVER_PATH;
+        owner.prefs = stored;
+        assertTrue(owner.saveBundleInfo(id, new BundleInfo(id, version, BundleStatus.DOWNLOADING, new Date(), "")));
+        stageTestManifest(owner, id, dest);
+        // Reject ERROR commits after making the edits visible, as SharedPreferences can do.
+        SharedPreferences failing = mock(SharedPreferences.class, org.mockito.AdditionalAnswers.delegatesTo(stored));
+        org.mockito.Mockito.doAnswer((inv) -> {
+            var backing = stored.edit();
+            var editor = mock(SharedPreferences.Editor.class, org.mockito.AdditionalAnswers.delegatesTo(backing));
+            org.mockito.Mockito.doAnswer((call) -> {
+                backing.apply();
+                return false;
+            })
+                .when(editor)
+                .commit();
+            return editor;
+        })
+            .when(failing)
+            .edit();
+        Context context = new android.content.ContextWrapper(app) {
+            @Override
+            public SharedPreferences getSharedPreferences(String name, int mode) {
+                return com.getcapacitor.plugin.WebView.WEBVIEW_PREFS_NAME.equals(name) ? failing : super.getSharedPreferences(name, mode);
+            }
+        };
         WorkerParameters params = mock(WorkerParameters.class);
-        when(params.getRunAttemptCount()).thenReturn(DownloadService.MAX_ZIP_WORK_RETRIES, DownloadService.MAX_SETTLEMENT_ATTEMPT);
-        var worker = new DownloadService(RuntimeEnvironment.getApplication(), params);
-        assertTrue(worker.retryFailureSettlement("1", "stage") instanceof androidx.work.ListenableWorker.Result.Retry);
-        assertTrue(worker.retryFailureSettlement("1", "stage") instanceof androidx.work.ListenableWorker.Result.Failure);
+        when(params.getId()).thenReturn(request);
+        when(params.getRunAttemptCount()).thenReturn(50);
+        when(params.getInputData()).thenReturn(
+            new Data.Builder()
+                .putString(DownloadService.ID, id)
+                .putString(DownloadService.VERSION, version)
+                .putString(DownloadService.FILEDEST, dest)
+                .putString(DownloadService.DOCDIR, context.getFilesDir().getAbsolutePath())
+                .putString(DataManager.MANIFEST_DIGEST, "missing")
+                .putBoolean(DownloadService.IS_MANIFEST, true)
+                .putBoolean(DownloadService.QUEUED_PREVIEW, true)
+                .build()
+        );
+        try {
+            for (int i = 1; i <= DownloadService.MAX_SETTLEMENT_RETRIES; i++) {
+                assertTrue(runRecoveredWorker(context, params) instanceof androidx.work.ListenableWorker.Result.Retry);
+                assertEquals(i, stored.getInt(id + "_failure_settlement_count", 0));
+            }
+            var terminal = runRecoveredWorker(context, params);
+            assertEquals("Unable to persist manifest failure", terminal.getOutputData().getString(DownloadService.ERROR));
+            assertEquals(BundleStatus.ERROR, owner.getBundleInfo(id).getStatus());
+            try (var work = org.mockito.Mockito.mockStatic(DownloadWorkerManager.class)) {
+                work.when(() -> DownloadWorkerManager.hasUnfinishedRequest(app, id, version)).thenReturn(true, false);
+                owner.reconcileInterruptedDownloadsOnLaunch();
+                assertTrue(stored.contains(id + "_failure_settlement"));
+                owner.reconcileInterruptedDownloadsOnLaunch();
+                assertFalse(stored.contains(id + "_failure_settlement"));
+                assertFalse(stored.contains(id + "_failure_settlement_count"));
+                assertFalse(stored.contains(id + CapgoUpdater.MANIFEST_DEST_SUFFIX));
+            }
+        } finally {
+            owner.shutdown(false);
+            stored.edit().clear().commit();
+        }
     }
 
     @Test

@@ -114,6 +114,7 @@ public class CapgoUpdater {
     static final int MAX_UNZIP_ENTRIES = 50_000;
     static final long DOWNLOAD_FUTURE_TIMEOUT_MINUTES = 10;
     static final String MANIFEST_STAGING_PREFIX = "capgo_manifest_";
+    private static final String FAILURE_COUNT_SUFFIX = "_failure_settlement_count";
     private static final String FAILURE_SETTLEMENT_SUFFIX = "_failure_settlement";
     private static final String RECOVERY_RECEIPT_SUFFIX = "_manifest_publication";
     private static final String DOWNLOAD_GENERATION_SUFFIX = "_download_generation";
@@ -1014,7 +1015,38 @@ public class CapgoUpdater {
     }
 
     boolean hasQueuedManifest(String id, String version) {
-        return hasDurableManifest(id) && DownloadWorkerManager.hasUnfinishedRequest(context(), id, version);
+        return (
+            (hasDurableManifest(id) || (prefs != null && prefs.contains(id + FAILURE_SETTLEMENT_SUFFIX))) &&
+            DownloadWorkerManager.hasUnfinishedRequest(context(), id, version)
+        );
+    }
+
+    // A failed commit can expose ERROR while the worker is retrying. Query outside
+    // deleteLock and recheck the exact attempt before retiring its staging files.
+    private void retireOrphanedSettlement(String id, String version) {
+        String marker = prefs == null ? null : prefs.getString(id + FAILURE_SETTLEMENT_SUFFIX, null);
+        if (marker == null || hasQueuedManifest(id, version)) return;
+        deleteLock.lock();
+        try {
+            if (
+                !marker.equals(prefs.getString(id + FAILURE_SETTLEMENT_SUFFIX, null)) ||
+                getBundleInfo(id).getStatus() != BundleStatus.ERROR ||
+                hasPendingDownloadFinalizationForBundleId(id) ||
+                DownloadWorkerManager.isCancelling(id)
+            ) return;
+            String dest = prefs.getString(id + MANIFEST_DEST_SUFFIX, null);
+            SharedPreferences.Editor cleanup = prefs.edit();
+            if (isManifestStagingFolderName(dest) && marker.endsWith(":" + dest)) {
+                if (DownloadService.hasActiveManifestStagingDest(dest)) return;
+                deleteManifestStagingFolder(dest);
+                cleanup.remove(id + MANIFEST_DEST_SUFFIX);
+            }
+            cleanup.remove(id + FAILURE_SETTLEMENT_SUFFIX);
+            cleanup.remove(id + FAILURE_COUNT_SUFFIX);
+            cleanup.commit();
+        } finally {
+            deleteLock.unlock();
+        }
     }
 
     /**
@@ -1034,6 +1066,7 @@ public class CapgoUpdater {
                 continue;
             }
             if (info.getStatus() == BundleStatus.ERROR) {
+                retireOrphanedSettlement(info.getId(), version);
                 // Recoverable capped cleanup: a previous launch may have died after the ERROR write, or failed to
                 // remove the directory. Retry on every launch until the files are gone.
                 this.removeCappedInterruptedBundleFiles(info.getId(), version);
@@ -1274,6 +1307,8 @@ public class CapgoUpdater {
             return;
         }
         prefsEditor.remove(bundleId + MANIFEST_DEST_SUFFIX);
+        prefsEditor.remove(bundleId + FAILURE_SETTLEMENT_SUFFIX);
+        prefsEditor.remove(bundleId + FAILURE_COUNT_SUFFIX);
         // The renamed ZIP is only temporary: retire its record once the archive is confirmed gone and the attempt's
         // worker has finished (a cancelled worker may still rename it), otherwise keep it for the launch sweep.
         if (this.removeAbandonedZip(bundleId) && !this.isBundleWorkUnfinished(bundleId)) {
@@ -3546,6 +3581,10 @@ public class CapgoUpdater {
         return recoveryRequestId != null && (recoveryRequestId + ":" + dest).equals(prefs.getString(id + FAILURE_SETTLEMENT_SUFFIX, null));
     }
 
+    // WorkManager also counts waits for an old executor and transfer retries.
+    // Charge only exhausted ERROR transactions against the settlement budget.
+    int failedSettlements;
+
     boolean failRecoveredManifest(String id, String dest, String version, boolean refund, boolean incompleteDrain) {
         retireChargedRetryAttempt(version, id, refund);
         deleteLock.lock();
@@ -3557,6 +3596,7 @@ public class CapgoUpdater {
             ) return true;
             if (hasPendingDownloadFinalizationForBundleId(id)) return true;
             if (isBundleBeingDeleted(id)) return true;
+            failedSettlements = retry ? prefs.getInt(id + FAILURE_COUNT_SUFFIX, 0) : 0;
             BundleInfo failed = new BundleInfo(id, version, BundleStatus.ERROR, new Date(), "");
             // Retry only the terminal transaction. A failed commit can already have
             // changed the in-memory preferences, so retain ownership under deleteLock.
@@ -3565,9 +3605,11 @@ public class CapgoUpdater {
                 committed = saveBundleInfo(id, failed, null, true);
             }
             if (!committed) {
+                failedSettlements++;
                 if (recoveryRequestId != null) prefs
                     .edit()
                     .putString(id + FAILURE_SETTLEMENT_SUFFIX, recoveryRequestId + ":" + dest)
+                    .putInt(id + FAILURE_COUNT_SUFFIX, failedSettlements)
                     .commit();
                 logger.error("Could not persist recovered manifest failure; retaining recovery inputs");
                 return false;
@@ -7887,9 +7929,10 @@ public class CapgoUpdater {
             }
             if (info == null || info.getStatus() != BundleStatus.DOWNLOADING) prefsEditor.remove(id + DOWNLOAD_GENERATION_SUFFIX);
             // Save the failure handoff atomically with ERROR, before the next launch can skip the row.
-            if (recoveredFailure || info == null || info.isDeleted() || info.getStatus() == BundleStatus.DOWNLOADING) prefsEditor.remove(
-                id + FAILURE_SETTLEMENT_SUFFIX
-            );
+            if (recoveredFailure || info == null || info.isDeleted() || info.getStatus() == BundleStatus.DOWNLOADING) {
+                prefsEditor.remove(id + FAILURE_SETTLEMENT_SUFFIX);
+                prefsEditor.remove(id + FAILURE_COUNT_SUFFIX);
+            }
             if (recoveredFailure) {
                 prefsEditor.putBoolean(INTERRUPTED_DOWNLOAD_BUNDLE_PREFIX + id, true);
                 if (
