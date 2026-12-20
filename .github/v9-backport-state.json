@@ -1,6 +1,6 @@
 {
-  "lastReviewedMainSha": "1be74ec79d88dff8b95d71af0c5bf6b3130ff13e",
-  "updatedAt": "2026-12-18T22:37:27.958Z",
+  "lastReviewedMainSha": "831e29e9cd1b9678d69c44fe4e3669b10d47d165",
+  "updatedAt": "2026-12-20T06:05:54.123Z",
   "entries": {
     "180775cdcb73f375e4507e4f1f826c20d2b830fd": {
       "status": "skipped",
@@ -78,6 +78,27 @@
       "reason": "already-in-v8",
       "subject": "feat: exclude optional internal native features by default via cap sync hook (#1053)",
       "updatedAt": "2026-12-18T22:37:27.958Z"
+    },
+    "5d8d3c01e1d7c20c79a82d9237b580557291a9d4": {
+      "status": "skipped",
+      "method": "skip",
+      "reason": "release-or-ci-chore",
+      "subject": "chore(release): 9.1.0",
+      "updatedAt": "2026-12-20T06:05:54.112Z"
+    },
+    "3c64943efb4303eab0a8a6141389f49f474dffdb": {
+      "status": "skipped",
+      "method": "skip",
+      "reason": "config-skip-list",
+      "subject": "fix(release): fix empty release notes by switching AI changelog to active Cloudflare Workers AI model (#1057)",
+      "updatedAt": "2026-12-20T06:05:54.118Z"
+    },
+    "831e29e9cd1b9678d69c44fe4e3669b10d47d165": {
+      "status": "skipped",
+      "method": "skip",
+      "reason": "release-or-ci-chore",
+      "subject": "chore(release): 9.1.1",
+      "updatedAt": "2026-12-20T06:05:54.123Z"
     }
   }
 }
