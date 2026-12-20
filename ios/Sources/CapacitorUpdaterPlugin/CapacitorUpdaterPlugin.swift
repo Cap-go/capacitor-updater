@@ -3197,6 +3197,18 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         )
     }
 
+    func restoreBundleStatusIfActivationUnchanged(
+        id: String,
+        status: String,
+        stagedActiveGeneration: UInt64
+    ) {
+        self.nextBundleLock.lock()
+        defer { self.nextBundleLock.unlock() }
+        if self.activeBundleGeneration == stagedActiveGeneration {
+            self.implementation.restoreBundleStatusIfPresent(id: id, status: status)
+        }
+    }
+
     func restoreResetStateKeepingAppQueueUnderLock(
         _ previousState: CapgoUpdater.ResetState,
         stagedQueueGeneration: UInt64,
