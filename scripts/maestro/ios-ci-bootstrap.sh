@@ -173,7 +173,7 @@ run_bootstrap() {
   stage_done
 
   stage_started "simulator boot"
-  xcrun simctl boot "$simulator_id" >/dev/null 2>&1 || true
+  # bootstatus -b also starts a stopped device under the same deadline.
   run_with_timeout "$BOOT_TIMEOUT_SECONDS" xcrun simctl bootstatus "$simulator_id" -b >/dev/null
   start_daemon_trim "$simulator_id"
   # Diagnostic: what keeps the runner busy right after the boot (load averages of 300-500 were logged).
@@ -197,6 +197,14 @@ run_bootstrap() {
     waited=$((waited + 1))
   done
   stage_done
+
+  # The CI matrices each run one scenario. Avoid a second Maestro process and driver handshake.
+  if [[ "${CAPGO_MAESTRO_IOS_PREWARM_DRIVER:-1}" == "0" ]]; then
+    echo "[bootstrap] deferring Maestro startup to the test flow"
+    echo ok > "$STATUS_FILE.tmp"
+    mv "$STATUS_FILE.tmp" "$STATUS_FILE"
+    return 0
+  fi
 
   stage_started "maestro driver"
   MAESTRO_CLI_NO_ANALYTICS=1 run_with_timeout "$DRIVER_TIMEOUT_SECONDS" \
@@ -313,7 +321,7 @@ wait_for_simulator_boot() {
 
   cat "$LOG_FILE" || true
   export_simulator_id
-  echo "iOS simulator booted after waiting $((SECONDS - started))s; the Maestro driver keeps starting in the background."
+  echo "iOS simulator booted after waiting $((SECONDS - started))s; bootstrap continues in the background."
   if [[ -n "${GITHUB_ENV:-}" ]]; then
     echo "CAPGO_MAESTRO_IOS_BOOTSTRAPPED=1" >> "$GITHUB_ENV"
     echo "CAPGO_MAESTRO_IOS_DRIVER_PENDING=1" >> "$GITHUB_ENV"
@@ -334,11 +342,18 @@ case "${1:-}" in
   wait)
     wait_for_bootstrap "${2:-300}"
     ;;
+  wait-boot-id)
+    # A caller in the same step needs the selected device on stdout, not in a later step.
+    unset GITHUB_ENV
+    wait_for_simulator_boot "${2:-300}" >&2 || exit 1
+    [[ -s "$SIMULATOR_ID_FILE" ]]
+    cat "$SIMULATOR_ID_FILE"
+    ;;
   wait-boot)
     wait_for_simulator_boot "${2:-300}"
     ;;
   *)
-    echo "Usage: $0 start | maestro-ready | wait [seconds] | wait-boot [seconds]" >&2
+    echo "Usage: $0 start | maestro-ready | wait [seconds] | wait-boot [seconds] | wait-boot-id [seconds]" >&2
     exit 64
     ;;
 esac
