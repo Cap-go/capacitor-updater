@@ -2995,6 +2995,23 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
+    /// Caller must hold `downloadLock` and `nextBundleLock`.
+    private func queueNextBundleUnderLocks(_ next: BundleInfo) -> QueueNextBundleResult {
+        let currentBundle = self.implementation.getCurrentBundle()
+        if currentBundle.getId() == next.getId() {
+            return .alreadyActive
+        }
+        // setBundleError takes nextBundleLock, so this status check is ordered with manual error marks.
+        if self.implementation.getBundleInfo(id: next.getId()).isErrorStatus() {
+            return .rejectedError
+        }
+        if self.implementation.setNextBundle(next: next.getId()) {
+            self.queuedBundleGeneration &+= 1
+            return .queued
+        }
+        return .failed
+    }
+
     private func queueBundleForNextBackgroundInstall(
         _ next: BundleInfo,
         admittedBackgroundCheckGeneration: UInt64? = nil
@@ -3003,25 +3020,16 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         let ownsCommit = self.performIfBackgroundCheckOwnsBundleCommit(
             admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
         ) {
-            let currentBundle = self.implementation.getCurrentBundle()
-            if currentBundle.getId() == next.getId() {
+            queueResult = self.queueNextBundleUnderLocks(next)
+            switch queueResult {
+            case .alreadyActive:
                 self.logger.info("Downloaded bundle \(next.getId()) is already active; skipping next queue.")
-                queueResult = .alreadyActive
-                return
-            }
-            // setBundleError takes nextBundleLock, so this status check is ordered with manual error marks.
-            if self.implementation.getBundleInfo(id: next.getId()).isErrorStatus() {
+            case .rejectedError:
                 self.logger.error("Downloaded bundle \(next.getId()) was marked as error; not queuing it.")
-                queueResult = .rejectedError
-                return
-            }
-            let didSetNext = self.implementation.setNextBundle(next: next.getId())
-            if didSetNext {
-                self.queuedBundleGeneration &+= 1
-                queueResult = .queued
-            } else {
+            case .failed:
                 self.logger.error("Failed to queue downloaded bundle as next: \(next.toString())")
-                queueResult = .failed
+            case .queued, .superseded:
+                break
             }
         }
         if !ownsCommit {
@@ -3289,24 +3297,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
            !self.backgroundCheckGenerationStillCurrentUnlocked(admitted) {
             return .superseded
         }
-        var queueResult: QueueNextBundleResult = .failed
-        let currentBundle = self.implementation.getCurrentBundle()
-        if currentBundle.getId() == bundle.getId() {
-            queueResult = .alreadyActive
-            return queueResult
-        }
-        if self.implementation.getBundleInfo(id: bundle.getId()).isErrorStatus() {
-            queueResult = .rejectedError
-            return queueResult
-        }
-        let didSetNext = self.implementation.setNextBundle(next: bundle.getId())
-        if didSetNext {
-            self.queuedBundleGeneration &+= 1
-            queueResult = .queued
-        } else {
-            queueResult = .failed
-        }
-        return queueResult
+        return self.queueNextBundleUnderLocks(bundle)
     }
 
     @discardableResult
