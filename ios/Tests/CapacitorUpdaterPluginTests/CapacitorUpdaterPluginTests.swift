@@ -3536,6 +3536,7 @@ class CapacitorUpdaterTests: XCTestCase {
         testPlugin.implementation = updater
         updater.setNextBundleSucceeds = false
         testPlugin.setAutoUpdateModeForTesting("atBackground")
+        testPlugin.simulateTimedOutDownloadInProgressForTesting()
         testPlugin.supersedeInFlightBackgroundCheckGenerationForTesting()
         XCTAssertFalse(
             testPlugin.recordSupersededVerifiedBundleHandoffForTesting(
