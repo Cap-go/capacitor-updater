@@ -3524,6 +3524,79 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertNil(updater.lastSetNextBundleId)
     }
 
+    func testSupersededHandoffStoresAdmittedGenerationNotReplacementGeneration() {
+        let handoffBundle = makeOnlyDownloadBundle(id: "handoff-id", version: "2.0.0")
+        let updater = FreshDownloadCapgoUpdater()
+        updater.currentBundleValue = makeOnlyDownloadBundle(
+            id: "live-id",
+            version: "1.0.0",
+            status: .SUCCESS
+        )
+        let testPlugin = TestableCapacitorUpdaterPlugin()
+        testPlugin.implementation = updater
+        updater.setNextBundleSucceeds = false
+        testPlugin.setAutoUpdateModeForTesting("atBackground")
+        testPlugin.supersedeInFlightBackgroundCheckGenerationForTesting()
+        XCTAssertFalse(
+            testPlugin.recordSupersededVerifiedBundleHandoffForTesting(
+                handoffBundle,
+                admittedBackgroundCheckGeneration: 1
+            )
+        )
+        XCTAssertEqual(testPlugin.pendingVerifiedBundleHandoffGenerationForTesting(), 1)
+    }
+
+    func testRejectedHandoffDoesNotStorePendingWhenNewerSelectionCommitted() {
+        let handoffBundle = makeOnlyDownloadBundle(id: "handoff-id", version: "2.0.0")
+        let committedBundle = makeOnlyDownloadBundle(id: "committed-id", version: "2.0.0")
+        let updater = FreshDownloadCapgoUpdater()
+        updater.currentBundleValue = makeOnlyDownloadBundle(
+            id: "live-id",
+            version: "1.0.0",
+            status: .SUCCESS
+        )
+        let testPlugin = TestableCapacitorUpdaterPlugin()
+        testPlugin.implementation = updater
+        testPlugin.setAutoUpdateModeForTesting("atBackground")
+        testPlugin.recordBackgroundCheckInstallSelectionCommittedForTesting(
+            generation: 2,
+            bundleId: committedBundle.getId()
+        )
+        XCTAssertFalse(
+            testPlugin.recordSupersededVerifiedBundleHandoffForTesting(
+                handoffBundle,
+                admittedBackgroundCheckGeneration: 1
+            )
+        )
+        XCTAssertNil(testPlugin.pendingVerifiedBundleHandoffGenerationForTesting())
+    }
+
+    func testPublishInstallMarkerClearsNextBeforeHandoffCanQueue() {
+        let queued = makeOnlyDownloadBundle(id: "queued-id", version: "2.0.0")
+        let handoffBundle = makeOnlyDownloadBundle(id: "handoff-id", version: "2.0.0")
+        let updater = FreshDownloadCapgoUpdater()
+        updater.currentBundleValue = makeOnlyDownloadBundle(
+            id: "live-id",
+            version: "1.0.0",
+            status: .SUCCESS
+        )
+        updater.nextBundleValue = queued
+        let testPlugin = TestableCapacitorUpdaterPlugin()
+        testPlugin.implementation = updater
+        testPlugin.setAutoUpdateModeForTesting("atBackground")
+        testPlugin.publishSuccessfulBackgroundInstallSelectionClearingNextForTesting(
+            bundleId: BundleInfo.ID_BUILTIN,
+            admittedBackgroundCheckGeneration: 2
+        )
+        XCTAssertNil(updater.lastSetNextBundleId)
+        XCTAssertFalse(
+            testPlugin.attemptQueueVerifiedHandoffBundleForTesting(
+                handoffBundle,
+                admittedBackgroundCheckGeneration: 1
+            )
+        )
+    }
+
     func testCommittedInstallClearsSupersededPendingHandoff() {
         let handoffBundle = makeOnlyDownloadBundle(id: "handoff-id", version: "2.0.0")
         let committedBundle = makeOnlyDownloadBundle(id: "committed-id", version: "2.0.0")
@@ -3595,13 +3668,15 @@ class CapacitorUpdaterTests: XCTestCase {
         plugin.implementation = updater
         plugin.previewSessionEnabled = false
         updater.previewSession = false
+        let liveAppId = updater.appId
         plugin.revertFailedPreviewSelectionForTesting(
             previewSessionWasActive: true,
             resetState: updater.captureResetState(),
-            appId: updater.appId
+            appId: "preview-app-id-should-not-apply"
         )
         XCTAssertFalse(plugin.previewSessionEnabled)
         XCTAssertFalse(updater.previewSession)
+        XCTAssertEqual(updater.appId, liveAppId)
     }
     #endif
 

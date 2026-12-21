@@ -515,6 +515,13 @@ extension CapacitorUpdaterPlugin {
     }
 
     private func revertFailedPreviewSelection(_ rollback: PreviewSelectionRollbackState) {
+        if rollback.previewSessionWasActive,
+           !UserDefaults.standard.bool(forKey: self.previewSessionDefaultsKey) {
+            self.previewSessionEnabled = false
+            self.previewSessionAlertPending = false
+            self.implementation.previewSession = false
+            return
+        }
         if let targetId = rollback.previewTargetBundleId,
            let previousStatus = rollback.previewTargetBundlePreviousStatus {
             self.restoreBundleStatusIfActivationUnchanged(

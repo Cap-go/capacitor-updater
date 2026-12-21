@@ -3005,8 +3005,16 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return queueResult
     }
 
-    private func recordBackgroundCheckInstallSelectionCommitted(generation: UInt64, bundleId: String) {
+    private func backgroundCheckGenerationForInstallMark() -> UInt64 {
         self.downloadLock.lock()
+        defer { self.downloadLock.unlock() }
+        return self.backgroundCheckGeneration
+    }
+
+    private func recordBackgroundCheckInstallSelectionCommittedUnlocked(
+        generation: UInt64,
+        bundleId: String
+    ) {
         if generation >= (self.backgroundCheckLastCommittedInstallGeneration ?? 0) {
             self.backgroundCheckLastCommittedInstallGeneration = generation
             self.backgroundCheckLastCommittedInstallBundleId = bundleId
@@ -3018,6 +3026,25 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             self.pendingVerifiedBundleHandoff = nil
             self.pendingVerifiedBundleHandoffForGeneration = nil
         }
+    }
+
+    private func recordBackgroundCheckInstallSelectionCommitted(generation: UInt64, bundleId: String) {
+        self.downloadLock.lock()
+        self.recordBackgroundCheckInstallSelectionCommittedUnlocked(generation: generation, bundleId: bundleId)
+        self.downloadLock.unlock()
+    }
+
+    /// Publishes a successful install marker under downloadLock, then clears next under nextBundleLock.
+    private func publishSuccessfulBackgroundInstallSelectionClearingNext(
+        bundleId: String,
+        admittedBackgroundCheckGeneration: UInt64?
+    ) {
+        self.downloadLock.lock()
+        let generation = admittedBackgroundCheckGeneration ?? self.backgroundCheckGeneration
+        self.recordBackgroundCheckInstallSelectionCommittedUnlocked(generation: generation, bundleId: bundleId)
+        self.nextBundleLock.lock()
+        _ = self.implementation.setNextBundle(next: Optional<String>.none)
+        self.nextBundleLock.unlock()
         self.downloadLock.unlock()
     }
 
@@ -3232,9 +3259,16 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             self.downloadLock.unlock()
             return true
         }
+        if self.shouldDiscardVerifiedHandoffForNewerCommittedSelection(
+            bundle,
+            handoffCheckGeneration: admittedBackgroundCheckGeneration
+        ) {
+            return false
+        }
         self.downloadLock.lock()
         self.pendingVerifiedBundleHandoff = bundle
-        self.pendingVerifiedBundleHandoffForGeneration = self.backgroundCheckGeneration
+        self.pendingVerifiedBundleHandoffForGeneration =
+            admittedBackgroundCheckGeneration ?? self.backgroundCheckGeneration
         let flushIdleHandoff = !self.downloadInProgress
         self.downloadLock.unlock()
         if flushIdleHandoff {
@@ -3478,12 +3512,21 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         // setBundleError (ordered by nextBundleLock) may have failed this bundle during the reload: roll it back.
         let markedErrorDuringReload = self.implementation.getBundleInfo(id: next.getId()).isErrorStatus()
         if reloaded && !markedErrorDuringReload {
-            if !appChangedQueue {
-                _ = self.implementation.setNextBundle(next: Optional<String>.none)
-            }
             // Publish while holding the lock so a later set() cannot emit its event before this one.
             self.notifyBundleSet(next)
+            let installedBundleId = next.getId()
             self.nextBundleLock.unlock()
+            if appChangedQueue {
+                self.recordBackgroundCheckInstallSelectionCommitted(
+                    generation: admittedBackgroundCheckGeneration ?? self.backgroundCheckGenerationForInstallMark(),
+                    bundleId: installedBundleId
+                )
+            } else {
+                self.publishSuccessfulBackgroundInstallSelectionClearingNext(
+                    bundleId: installedBundleId,
+                    admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
+                )
+            }
             self.implementation.finalizePendingReload(bundle: next, previousBundleName: previousBundleName)
             return .applied
         }
@@ -5277,6 +5320,33 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         self.downloadLock.unlock()
     }
 
+    func pendingVerifiedBundleHandoffGenerationForTesting() -> UInt64? {
+        self.downloadLock.lock()
+        defer { self.downloadLock.unlock() }
+        return self.pendingVerifiedBundleHandoffForGeneration
+    }
+
+    @discardableResult
+    func recordSupersededVerifiedBundleHandoffForTesting(
+        _ bundle: BundleInfo,
+        admittedBackgroundCheckGeneration: UInt64?
+    ) -> Bool {
+        return self.recordSupersededVerifiedBundleHandoff(
+            bundle,
+            admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
+        )
+    }
+
+    func publishSuccessfulBackgroundInstallSelectionClearingNextForTesting(
+        bundleId: String,
+        admittedBackgroundCheckGeneration: UInt64?
+    ) {
+        self.publishSuccessfulBackgroundInstallSelectionClearingNext(
+            bundleId: bundleId,
+            admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
+        )
+    }
+
     func flushPendingVerifiedBundleHandoffForTesting() {
         self.flushPendingVerifiedBundleHandoff(
             admittedBackgroundCheckGeneration: nil,
@@ -5923,6 +5993,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         }
                     }
                     if resetSucceeded {
+                        self.recordBackgroundCheckInstallSelectionCommitted(
+                            generation: admittedBackgroundCheckGeneration
+                                ?? self.backgroundCheckGenerationForInstallMark(),
+                            bundleId: BundleInfo.ID_BUILTIN
+                        )
                         self.endBackGroundTaskWithNotif(
                             msg: "Updated to builtin version",
                             latestVersionName: res.version,
@@ -6850,14 +6925,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             logger.info("Updated to bundle: \(next.toString())")
             self.notifyBundleSet(next)
             let installedBundleId = next.getId()
-            _ = self.implementation.setNextBundle(next: Optional<String>.none)
             self.nextBundleLock.unlock()
-            self.downloadLock.lock()
-            let installGeneration = self.backgroundCheckGeneration
-            self.downloadLock.unlock()
-            self.recordBackgroundCheckInstallSelectionCommitted(
-                generation: installGeneration,
-                bundleId: installedBundleId
+            self.publishSuccessfulBackgroundInstallSelectionClearingNext(
+                bundleId: installedBundleId,
+                admittedBackgroundCheckGeneration: nil
             )
             return true
         }
