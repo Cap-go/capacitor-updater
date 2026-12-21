@@ -275,7 +275,7 @@ private final class ResetReloadLifecyclePlugin: LifecyclePlugin {
     }
 }
 
-private final class LifecyclePlugin: CapacitorUpdaterPlugin {
+private class LifecyclePlugin: CapacitorUpdaterPlugin {
     var snapshotURL: URL?
     var stateURL: URL?
     override func defaultChannelPreviewSnapshotFile() -> URL? { snapshotURL }
