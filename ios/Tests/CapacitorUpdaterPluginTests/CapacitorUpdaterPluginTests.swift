@@ -3584,7 +3584,9 @@ class CapacitorUpdaterTests: XCTestCase {
         defer { UserDefaults.standard.removeObject(forKey: sessionActiveKey) }
 
         let plugin = TestableCapacitorUpdaterPlugin()
+        plugin.logger = Logger(withTag: "TestLogger", options: Logger.Options(level: .silent))
         let updater = FreshDownloadCapgoUpdater()
+        updater.setLogger(Logger(withTag: "TestLogger", options: Logger.Options(level: .silent)))
         updater.currentBundleValue = makeOnlyDownloadBundle(
             id: "live-id",
             version: "1.0.0",
