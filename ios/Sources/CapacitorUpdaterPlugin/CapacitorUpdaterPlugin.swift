@@ -1940,6 +1940,26 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
+    /// Clears the retained noNeedUpdate replay only while `replayToken` (the background check generation captured
+    /// under downloadLock at the handoff queue commit) is still current, so a stale worker cannot erase a newer
+    /// check's retained result.
+    private func clearRetainedNoNeedUpdateReplayOnMainIfReplayTokenCurrent(_ replayToken: UInt64) {
+        let work = {
+            self.downloadLock.lock()
+            let ownsReplay = self.backgroundCheckGenerationStillCurrentUnlocked(replayToken)
+            self.downloadLock.unlock()
+            guard ownsReplay else {
+                return
+            }
+            self.clearAllRetainedNoNeedUpdateReplay()
+        }
+        if Thread.isMainThread {
+            work()
+        } else {
+            DispatchQueue.main.sync(execute: work)
+        }
+    }
+
     private func clearSupersededRetainedCheckReplayOnMainIfCheckOwnsReplay(
         admittedBackgroundCheckGeneration: UInt64?
     ) {
@@ -3329,7 +3349,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private func queueVerifiedHandoffBundleAtomically(
         _ bundle: BundleInfo,
         handoffCheckGeneration: UInt64?,
-        bypassBackgroundCheckGenerationGuard: Bool
+        bypassBackgroundCheckGenerationGuard: Bool,
+        replayClearToken: inout UInt64?
     ) -> QueueNextBundleResult {
         self.downloadLock.lock()
         if self.shouldDiscardVerifiedHandoffCommittedSelectionUnlocked(
@@ -3359,6 +3380,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return .superseded
         }
         let queueResult = self.queueNextBundleUnderLocks(bundle)
+        if queueResult == .queued {
+            replayClearToken = self.backgroundCheckGeneration
+        }
         if queueResult == .queued,
            let admitted = handoffCheckGeneration,
            !bypassBackgroundCheckGenerationGuard {
@@ -3392,13 +3416,17 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         } catch {
             return false
         }
+        var replayClearToken: UInt64?
         switch self.queueVerifiedHandoffBundleAtomically(
             bundle,
             handoffCheckGeneration: admittedBackgroundCheckGeneration,
-            bypassBackgroundCheckGenerationGuard: bypassBackgroundCheckGenerationGuard
+            bypassBackgroundCheckGenerationGuard: bypassBackgroundCheckGenerationGuard,
+            replayClearToken: &replayClearToken
         ) {
         case .queued:
-            self.clearAllRetainedNoNeedUpdateReplayOnMain()
+            if let replayClearToken {
+                self.clearRetainedNoNeedUpdateReplayOnMainIfReplayTokenCurrent(replayClearToken)
+            }
             self.notifySupersededVerifiedUpdateAvailable(
                 bundle,
                 admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
@@ -3481,9 +3509,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         self.downloadLock.lock()
         if let pending = self.pendingVerifiedBundleHandoff {
             if consumeForOwningFailedCheck {
+                // Only the check that still owns recovery (the current generation) may detach the pending work;
+                // a superseded failed check must leave it for the newer replacement check to decide.
                 if let admitted = admittedBackgroundCheckGeneration,
+                   self.backgroundCheckGenerationStillCurrentUnlocked(admitted),
                    let pendingGeneration = self.pendingVerifiedBundleHandoffForGeneration {
-                    if pendingGeneration == admitted || pendingGeneration < admitted {
+                    if pendingGeneration <= admitted {
                         handoff = pending
                         handoffCheckGeneration = pendingGeneration
                         self.pendingVerifiedBundleHandoff = nil
@@ -5638,6 +5669,19 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
             stagedQueueGeneration: stagedQueueGeneration
         )
+    }
+
+    @discardableResult
+    func flushPendingVerifiedBundleHandoffForOwningFailedCheckForTesting(admittedBackgroundCheckGeneration: UInt64) -> Bool {
+        return self.flushPendingVerifiedBundleHandoff(
+            admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
+            plannedDirectUpdate: false,
+            consumeForOwningFailedCheck: true
+        )
+    }
+
+    func clearRetainedNoNeedUpdateReplayIfReplayTokenCurrentForTesting(_ replayToken: UInt64) {
+        self.clearRetainedNoNeedUpdateReplayOnMainIfReplayTokenCurrent(replayToken)
     }
 
     func flushPendingVerifiedBundleHandoffForTesting() {

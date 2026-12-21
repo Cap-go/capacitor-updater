@@ -451,7 +451,7 @@ extension CapacitorUpdaterPlugin {
         let stagedActiveGeneration: UInt64
         let previewTargetBundleId: String?
         let previewTargetBundlePreviousStatus: String?
-        let appId: String
+        var appId: String
         let previewAppId: String?
         let previewPayloadUrl: String?
         let previewName: String?
@@ -466,19 +466,33 @@ extension CapacitorUpdaterPlugin {
         mutating func recordPostSelectionAppIdentityGeneration(_ generation: UInt64) {
             stagedAppIdentityGeneration = generation
         }
+
+        mutating func recordPreSelectionAppId(_ previousAppId: String) {
+            appId = previousAppId
+        }
     }
 
     private func stagePreviewSelectionIdentity(
         from preview: [String: Any],
         rollback: inout PreviewSelectionRollbackState
     ) {
-        let stagedAppIdentityGeneration: UInt64
-        self.defaultChannelStateLock.lock()
-        self.updateCurrentPreviewSessionMetadata(from: preview)
-        stagedAppIdentityGeneration = self.captureAppIdentityGenerationForPreviewRollback()
-        self.defaultChannelStateLock.unlock()
+        let staged = self.stagePreviewIdentityCapturingPreviousAppId(from: preview)
         self.activatePreviewSessionState()
-        rollback.recordPostSelectionAppIdentityGeneration(stagedAppIdentityGeneration)
+        rollback.recordPreSelectionAppId(staged.previousAppId)
+        rollback.recordPostSelectionAppIdentityGeneration(staged.stagedAppIdentityGeneration)
+    }
+
+    /// Captures the previous app ID, stages the preview identity, and captures the resulting identity generation
+    /// within one defaultChannelStateLock section (innermost in downloadLock -> nextBundleLock -> defaultChannelStateLock).
+    func stagePreviewIdentityCapturingPreviousAppId(
+        from preview: [String: Any]
+    ) -> (previousAppId: String, stagedAppIdentityGeneration: UInt64) {
+        self.defaultChannelStateLock.lock()
+        defer { self.defaultChannelStateLock.unlock() }
+        let previousAppId = self.implementation.appId
+        self.updateCurrentPreviewSessionMetadata(from: preview)
+        let stagedAppIdentityGeneration = self.captureAppIdentityGenerationForPreviewRollback()
+        return (previousAppId, stagedAppIdentityGeneration)
     }
 
     private func capturePreviewSelectionRollbackState(

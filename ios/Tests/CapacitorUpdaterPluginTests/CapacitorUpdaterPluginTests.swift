@@ -3684,6 +3684,48 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertEqual(testPlugin.pendingVerifiedBundleHandoffGenerationForTesting(), 2)
     }
 
+    func testSupersededFailedCheckCannotConsumeNewerRecoveryWork() {
+        let handoffBundle = makeOnlyDownloadBundle(id: "handoff-id", version: "2.0.0")
+        let updater = FreshDownloadCapgoUpdater()
+        updater.currentBundleValue = makeOnlyDownloadBundle(
+            id: "live-id",
+            version: "1.0.0",
+            status: .SUCCESS
+        )
+        let testPlugin = TestableCapacitorUpdaterPlugin()
+        testPlugin.implementation = updater
+        testPlugin.setAutoUpdateModeForTesting("atBackground")
+        testPlugin.supersedeInFlightBackgroundCheckGenerationForTesting()
+        testPlugin.supersedeInFlightBackgroundCheckGenerationForTesting()
+        testPlugin.supersedeInFlightBackgroundCheckGenerationForTesting()
+        testPlugin.seedPendingVerifiedBundleHandoffForTesting(bundle: handoffBundle, generation: 1)
+        // Check 2 failed after check 3 replaced it: it no longer owns recovery.
+        XCTAssertFalse(
+            testPlugin.flushPendingVerifiedBundleHandoffForOwningFailedCheckForTesting(admittedBackgroundCheckGeneration: 2)
+        )
+        XCTAssertNil(updater.lastSetNextBundleId)
+        XCTAssertEqual(testPlugin.pendingVerifiedBundleHandoffGenerationForTesting(), 1)
+        // The current owner (check 3) may still drain it.
+        XCTAssertTrue(
+            testPlugin.flushPendingVerifiedBundleHandoffForOwningFailedCheckForTesting(admittedBackgroundCheckGeneration: 3)
+        )
+        XCTAssertEqual(updater.lastSetNextBundleId, handoffBundle.getId())
+        XCTAssertNil(testPlugin.pendingVerifiedBundleHandoffGenerationForTesting())
+    }
+
+    func testStaleHandoffReplayTokenDoesNotClearNewerRetainedNoNeedUpdate() {
+        let testPlugin = TestableCapacitorUpdaterPlugin()
+        testPlugin.supersedeInFlightBackgroundCheckGenerationForTesting()
+        testPlugin.supersedeInFlightBackgroundCheckGenerationForTesting()
+        let retained = NSMutableDictionary()
+        retained.setObject(["marker": "newer"], forKey: "noNeedUpdate" as NSString)
+        testPlugin.retainedEventArguments = retained
+        testPlugin.clearRetainedNoNeedUpdateReplayIfReplayTokenCurrentForTesting(1)
+        XCTAssertNotNil(testPlugin.retainedEventArguments?.object(forKey: "noNeedUpdate"))
+        testPlugin.clearRetainedNoNeedUpdateReplayIfReplayTokenCurrentForTesting(2)
+        XCTAssertNil(testPlugin.retainedEventArguments?.object(forKey: "noNeedUpdate"))
+    }
+
     func testCommittedInstallClearsSupersededPendingHandoff() {
         let handoffBundle = makeOnlyDownloadBundle(id: "handoff-id", version: "2.0.0")
         let committedBundle = makeOnlyDownloadBundle(id: "committed-id", version: "2.0.0")
@@ -3824,6 +3866,21 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertFalse(plugin.previewSessionEnabled)
         XCTAssertFalse(updater.previewSession)
         XCTAssertEqual(updater.appId, liveAppId)
+    }
+
+    func testPreviewIdentityStagingCapturesPreviousAppIdAtomically() {
+        let plugin = TestableCapacitorUpdaterPlugin()
+        plugin.logger = Logger(withTag: "TestLogger", options: Logger.Options(level: .silent))
+        let updater = FreshDownloadCapgoUpdater()
+        updater.setLogger(Logger(withTag: "TestLogger", options: Logger.Options(level: .silent)))
+        updater.appId = "live.app"
+        plugin.implementation = updater
+        // An identity change after the early rollback snapshot but before staging must be the restore target.
+        plugin.replaceAppIdentity("changed.app")
+        let staged = plugin.stagePreviewIdentityCapturingPreviousAppId(from: ["appId": "preview.app"])
+        XCTAssertEqual(staged.previousAppId, "changed.app")
+        XCTAssertEqual(updater.appId, "preview.app")
+        XCTAssertEqual(staged.stagedAppIdentityGeneration, plugin.captureAppIdentityGenerationForPreviewRollback())
     }
 
     func testStagePreviewFallbackReloadAdvancesActiveBundleGeneration() {
