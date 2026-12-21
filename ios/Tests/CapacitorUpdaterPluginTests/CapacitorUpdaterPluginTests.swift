@@ -3237,8 +3237,8 @@ class CapacitorUpdaterTests: XCTestCase {
     }
 
     func testOnlyDownloadBuiltinUpdateAvailableDeliveredWhenCheckGenerationSupersededAtNotify() {
-        let firstCheckEntered = OnceSignal()
-        let releaseFirstCheck = OnceSignal()
+        let notifyAdmissionReached = OnceSignal()
+        let releaseNotifyAdmission = OnceSignal()
         let updateAvailable = expectation(description: "updateAvailable notified")
         let updater = FreshDownloadCapgoUpdater()
         updater.currentBundleValue = makeOnlyDownloadBundle(
@@ -3249,16 +3249,17 @@ class CapacitorUpdaterTests: XCTestCase {
         let latest = AppVersion()
         latest.version = "builtin"
         updater.latestResponse = latest
-        updater.onGetLatest = {
-            if firstCheckEntered.signal() {
-                _ = releaseFirstCheck.wait(timeout: .now() + 5.0)
-            }
-        }
 
         let testPlugin = TestableCapacitorUpdaterPlugin()
         testPlugin.implementation = updater
         testPlugin.setAutoUpdateModeForTesting("onlyDownload")
         testPlugin.setUpdateUrlForTesting("https://example.com/channel")
+        testPlugin.backgroundCheckNotifyAdmissionCheckpointForTesting = { eventName, _ in
+            guard eventName == "updateAvailable" else { return }
+            if notifyAdmissionReached.signal() {
+                _ = releaseNotifyAdmission.wait(timeout: .now() + 5.0)
+            }
+        }
         testPlugin.onNotifyListeners = { eventName, _ in
             if eventName == "updateAvailable" {
                 updateAvailable.fulfill()
@@ -3270,13 +3271,16 @@ class CapacitorUpdaterTests: XCTestCase {
             testPlugin.backgroundDownload()
             firstDone.fulfill()
         }
-        XCTAssertEqual(firstCheckEntered.wait(timeout: .now() + 5.0), .success)
+        XCTAssertEqual(notifyAdmissionReached.wait(timeout: .now() + 5.0), .success)
         testPlugin.simulateTimedOutDownloadInProgressForTesting()
+        let failedResponse = AppVersion()
+        failedResponse.error = "network down"
+        updater.latestResponse = failedResponse
         DispatchQueue.global(qos: .userInitiated).async {
             _ = testPlugin.backgroundDownload()
         }
+        XCTAssertTrue(releaseNotifyAdmission.signal())
         wait(for: [updateAvailable], timeout: 5.0)
-        XCTAssertTrue(releaseFirstCheck.signal())
         wait(for: [firstDone], timeout: 5.0)
         XCTAssertEqual(
             testPlugin.notifiedEventNames.filter { $0 == "updateAvailable" }.count,
@@ -3285,8 +3289,8 @@ class CapacitorUpdaterTests: XCTestCase {
     }
 
     func testOnlyDownloadOtaUpdateAvailableDeliveredWhenCheckGenerationSupersededAtNotify() {
-        let firstCheckEntered = OnceSignal()
-        let releaseFirstCheck = OnceSignal()
+        let notifyAdmissionReached = OnceSignal()
+        let releaseNotifyAdmission = OnceSignal()
         let updateAvailable = expectation(description: "updateAvailable notified")
         let downloaded = makeOnlyDownloadBundle()
         let updater = FreshDownloadCapgoUpdater()
@@ -3297,16 +3301,17 @@ class CapacitorUpdaterTests: XCTestCase {
         )
         updater.latestResponse = makeOnlyDownloadLatest()
         updater.existingBundleValue = downloaded
-        updater.onGetLatest = {
-            if firstCheckEntered.signal() {
-                _ = releaseFirstCheck.wait(timeout: .now() + 5.0)
-            }
-        }
 
         let testPlugin = TestableCapacitorUpdaterPlugin()
         testPlugin.implementation = updater
         testPlugin.setAutoUpdateModeForTesting("onlyDownload")
         testPlugin.setUpdateUrlForTesting("https://example.com/channel")
+        testPlugin.backgroundCheckNotifyAdmissionCheckpointForTesting = { eventName, _ in
+            guard eventName == "updateAvailable" else { return }
+            if notifyAdmissionReached.signal() {
+                _ = releaseNotifyAdmission.wait(timeout: .now() + 5.0)
+            }
+        }
         testPlugin.onNotifyListeners = { eventName, _ in
             if eventName == "updateAvailable" {
                 updateAvailable.fulfill()
@@ -3318,21 +3323,23 @@ class CapacitorUpdaterTests: XCTestCase {
             testPlugin.backgroundDownload()
             firstDone.fulfill()
         }
-        XCTAssertEqual(firstCheckEntered.wait(timeout: .now() + 5.0), .success)
+        XCTAssertEqual(notifyAdmissionReached.wait(timeout: .now() + 5.0), .success)
         testPlugin.simulateTimedOutDownloadInProgressForTesting()
+        let failedResponse = AppVersion()
+        failedResponse.error = "network down"
+        updater.latestResponse = failedResponse
         DispatchQueue.global(qos: .userInitiated).async {
             _ = testPlugin.backgroundDownload()
         }
+        XCTAssertTrue(releaseNotifyAdmission.signal())
         wait(for: [updateAvailable], timeout: 5.0)
-        XCTAssertEqual(testPlugin.notifiedEventNames.filter { $0 == "updateAvailable" }.count, 1)
-        XCTAssertTrue(releaseFirstCheck.signal())
         wait(for: [firstDone], timeout: 5.0)
         XCTAssertEqual(testPlugin.notifiedEventNames.filter { $0 == "updateAvailable" }.count, 1)
     }
 
     func testNoNeedUpdateNotRetainedWhenCheckGenerationSupersededBeforeNotify() {
-        let firstCheckEntered = OnceSignal()
-        let releaseFirstCheck = OnceSignal()
+        let notifyAdmissionReached = OnceSignal()
+        let releaseNotifyAdmission = OnceSignal()
         let noNeedUpdate = expectation(description: "noNeedUpdate notified")
         let updater = FreshDownloadCapgoUpdater()
         updater.currentBundleValue = BundleInfo(
@@ -3345,16 +3352,17 @@ class CapacitorUpdaterTests: XCTestCase {
         let latest = AppVersion()
         latest.version = "builtin"
         updater.latestResponse = latest
-        updater.onGetLatest = {
-            if firstCheckEntered.signal() {
-                _ = releaseFirstCheck.wait(timeout: .now() + 5.0)
-            }
-        }
 
         let testPlugin = TestableCapacitorUpdaterPlugin()
         testPlugin.implementation = updater
         testPlugin.setAutoUpdateModeForTesting("atBackground")
         testPlugin.setUpdateUrlForTesting("https://example.com/channel")
+        testPlugin.backgroundCheckNotifyAdmissionCheckpointForTesting = { eventName, _ in
+            guard eventName == "noNeedUpdate" else { return }
+            if notifyAdmissionReached.signal() {
+                _ = releaseNotifyAdmission.wait(timeout: .now() + 5.0)
+            }
+        }
         testPlugin.onNotifyListeners = { eventName, _ in
             if eventName == "noNeedUpdate" {
                 noNeedUpdate.fulfill()
@@ -3366,16 +3374,26 @@ class CapacitorUpdaterTests: XCTestCase {
             testPlugin.backgroundDownload()
             firstDone.fulfill()
         }
-        XCTAssertEqual(firstCheckEntered.wait(timeout: .now() + 5.0), .success)
+        XCTAssertEqual(notifyAdmissionReached.wait(timeout: .now() + 5.0), .success)
         testPlugin.simulateTimedOutDownloadInProgressForTesting()
+        let failedResponse = AppVersion()
+        failedResponse.error = "network down"
+        updater.latestResponse = failedResponse
         DispatchQueue.global(qos: .userInitiated).async {
             _ = testPlugin.backgroundDownload()
         }
+        XCTAssertTrue(releaseNotifyAdmission.signal())
         wait(for: [noNeedUpdate], timeout: 5.0)
-        XCTAssertEqual(testPlugin.notifiedEventNames.filter { $0 == "noNeedUpdate" }.count, 1)
-        XCTAssertTrue(releaseFirstCheck.signal())
         wait(for: [firstDone], timeout: 5.0)
         XCTAssertEqual(testPlugin.notifiedEventNames.filter { $0 == "noNeedUpdate" }.count, 1)
+        XCTAssertNil(testPlugin.retainedNamedEventStore["noNeedUpdate"])
+        let updaterPayloads = CapacitorUpdaterPlugin.retainedUpdaterEventPayloads(
+            from: testPlugin.retainedEventArguments?.object(forKey: CapacitorUpdaterPlugin.updaterEvent) as Any
+        ) ?? []
+        XCTAssertEqual(
+            CapacitorUpdaterPlugin.retainedUpdaterEventPayloadsRemovingNoNeedUpdate(updaterPayloads).count,
+            updaterPayloads.count
+        )
     }
 
     private func runSupersededVerifiedAtBackgroundCheckRace(

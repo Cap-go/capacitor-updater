@@ -314,6 +314,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private let cleanupStateLock = NSLock()
     let defaultChannelStateLock = NSRecursiveLock()
     private var channelGeneration = 0
+    internal var backgroundCheckNotifyAdmissionCheckpointForTesting: ((_ eventName: String, _ admitted: UInt64) -> Void)?
     #if CAPGO_UPDATER_PREVIEW
     private var preparingPreviewChannel = false
     private var previewSelectionInProgress = false
@@ -1976,6 +1977,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 return
             }
         }
+        if let admitted = admittedBackgroundCheckGeneration,
+           let checkpoint = self.backgroundCheckNotifyAdmissionCheckpointForTesting,
+           eventName == "updateAvailable" || eventName == "noNeedUpdate" {
+            checkpoint(eventName, admitted)
+        }
         let notify = {
             let holdDownloadLockForRetentionOwnership = guardRetainedRetention
                 && admittedBackgroundCheckGeneration != nil
@@ -2460,6 +2466,23 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     /// Called by the slot owner: returns a stored copy of `version` that already satisfies `descriptor`,
     /// deleting incomplete leftovers on the way. Copies are only reused on an exact in-process fingerprint
     /// (manifest) or checksum (ZIP) match.
+    private func retainedErrorBlocksAutomaticUpdate(
+        latestVersionName: String,
+        current: BundleInfo
+    ) -> Bool {
+        let matchingBundles = self.implementation.getBundleInfosByVersionName(version: latestVersionName)
+        guard let retainedError = matchingBundles.first(where: { $0.isErrorStatus() }) else {
+            return false
+        }
+        let interrupted = self.implementation.isInterruptedDownloadBundle(bundleId: retainedError.getId())
+        let retryable = self.shouldRetryDownloadForExistingBundle(
+            retainedError,
+            latestVersionName: latestVersionName,
+            current: current
+        )
+        return !(interrupted && retryable)
+    }
+
     private func findReusableStoredBundle(
         version: String,
         descriptor: VersionDownloadDescriptor,
@@ -3082,6 +3105,13 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             if didSetNext {
                 self.queuedBundleGeneration &+= 1
                 queueResult = activeIsBuiltin ? .queuedWhileActiveIsBuiltin : .queuedWhileActiveIsOTA
+                if !activeIsBuiltin {
+                    let generation = admittedBackgroundCheckGeneration ?? self.backgroundCheckGeneration
+                    self.recordBackgroundCheckInstallSelectionCommittedUnlocked(
+                        generation: generation,
+                        bundleId: BundleInfo.ID_BUILTIN
+                    )
+                }
             }
         }
         guard ownsCommit else {
@@ -3149,6 +3179,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 )
             } else {
                 expectedZipChecksum = nil
+            }
+            if self.retainedErrorBlocksAutomaticUpdate(
+                latestVersionName: latestVersionName,
+                current: current
+            ) {
+                return nil
             }
             return self.findReusableStoredBundle(
                 version: latestVersionName,
@@ -3470,6 +3506,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         self.nextBundleLock.lock()
         defer { self.nextBundleLock.unlock() }
         return self.activeBundleGeneration
+    }
+
+    func captureChannelGenerationForPreviewRollback() -> UInt64 {
+        self.defaultChannelStateLock.lock()
+        defer { self.defaultChannelStateLock.unlock() }
+        return self.channelGeneration
     }
 
     internal func bumpActiveBundleGenerationForTesting() {

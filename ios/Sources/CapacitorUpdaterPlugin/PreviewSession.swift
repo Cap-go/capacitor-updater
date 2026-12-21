@@ -461,6 +461,7 @@ extension CapacitorUpdaterPlugin {
         let shakeMenuGesture: String
         let activePreviewDefaultChannel: String?
         let previewSessionAlertPending: Bool
+        let stagedChannelGeneration: UInt64
     }
 
     private func capturePreviewSelectionRollbackState(
@@ -485,7 +486,8 @@ extension CapacitorUpdaterPlugin {
             shakeChannelSelectorEnabled: self.shakeChannelSelectorEnabled,
             shakeMenuGesture: self.shakeMenuGesture,
             activePreviewDefaultChannel: self.previewSessionEnabled ? self.implementation.defaultChannel : nil,
-            previewSessionAlertPending: self.previewSessionAlertPending
+            previewSessionAlertPending: self.previewSessionAlertPending,
+            stagedChannelGeneration: self.captureChannelGenerationForPreviewRollback()
         )
     }
 
@@ -510,7 +512,8 @@ extension CapacitorUpdaterPlugin {
             shakeChannelSelectorEnabled: false,
             shakeMenuGesture: "shake",
             activePreviewDefaultChannel: nil,
-            previewSessionAlertPending: false
+            previewSessionAlertPending: false,
+            stagedChannelGeneration: 0
         )
         self.revertFailedPreviewSelection(rollback)
     }
@@ -538,7 +541,7 @@ extension CapacitorUpdaterPlugin {
             stagedQueueGeneration: rollback.stagedQueueGeneration,
             stagedActiveGeneration: rollback.stagedActiveGeneration
         )
-        self.replaceAppIdentity(rollback.appId)
+        self.restoreAppIdentityIfStillOwnedByPreviewSelection(rollback)
         self.restorePreviewMetadataDefaults(
             appId: rollback.previewAppId,
             payloadUrl: rollback.previewPayloadUrl,
@@ -576,6 +579,15 @@ extension CapacitorUpdaterPlugin {
         }
         self.restoreLiveBundleStateAfterFailedReload()
         self.finishPreviewChannelTransition()
+    }
+
+    private func restoreAppIdentityIfStillOwnedByPreviewSelection(_ rollback: PreviewSelectionRollbackState) {
+        self.defaultChannelStateLock.lock()
+        let stillOwned = self.channelGeneration == rollback.stagedChannelGeneration
+        self.defaultChannelStateLock.unlock()
+        if stillOwned {
+            self.replaceAppIdentity(rollback.appId)
+        }
     }
 
     private func restorePreviewMetadataDefaults(
