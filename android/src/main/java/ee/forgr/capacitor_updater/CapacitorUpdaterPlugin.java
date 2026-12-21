@@ -298,6 +298,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
         int pendingCompletions;
         int waitPhase;
         boolean pageReplaced;
+        int acknowledgedPhaseSnapshot = -1;
+        BundleInfo acknowledgedBundleSnapshot;
+        /** Newest armed phase that timed out without notifyAppReady, retained for superseded completions. */
+        int lastTimedOutReadyPhase = -1;
 
         BackgroundReadyState(final int waitPhase) {
             this.waitPhase = waitPhase;
@@ -407,6 +411,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private static final int NO_READY_GENERATION = Integer.MIN_VALUE;
     // The document actually dispatched to the WebView, not a bundle staged for a future load.
     private ReadyPageState liveReadyPage;
+    // Guarded by readyGuardLock: committed together with newestNavigatedReload after loadUrl succeeds.
+    private ReadyPageState pendingNavigationLivePage;
     // Guarded by readyGuardLock: the live page when notifyAppReady last accepted a report, so a preview
     // exit that finalizes afterwards knows that page already reported ready.
     private ReadyPageState readyReportedPage;
@@ -1795,6 +1801,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
         logger.info("Cleaning up stale app ready wait for phase " + phase);
         semaphoreReady.arriveAndDeregister();
         this.retirePendingNotifyAppReadyPhase(phase);
+        if (this.backgroundReadyState.lastTimedOutReadyPhase < phase) {
+            this.backgroundReadyState.lastTimedOutReadyPhase = phase;
+        }
     }
 
     private void retirePendingNotifyAppReadyPhase(final int phase) {
@@ -1910,11 +1919,16 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
         final ReadyPageState livePage;
         synchronized (this.readyGuardLock) {
-            livePage = this.liveReadyPage;
+            livePage = this.currentNavigationReadyPageLocked();
         }
         if (livePage != null && stagedPath.equals(livePage.bundlePath) && this.previewSelections.get() == previewSelectionsAtStart) {
             this.lastReloadSuperseded.set(Boolean.FALSE);
         }
+    }
+
+    private ReadyPageState currentNavigationReadyPageLocked() {
+        final ReadyPageState pending = this.pendingNavigationLivePage;
+        return pending != null ? pending : this.liveReadyPage;
     }
 
     /**
@@ -1928,17 +1942,25 @@ public class CapacitorUpdaterPlugin extends Plugin {
         final String stagedPath,
         final long previewSelectionsAtStart,
         final long previewSessionGenerationAtStart,
-        final Runnable finish
+        final Runnable finish,
+        final java.util.concurrent.atomic.AtomicBoolean exitFinalized
     ) {
         synchronized (this.previewSelectionLock) {
+            if (exitFinalized != null && exitFinalized.get()) {
+                return true;
+            }
             if (
                 this.previewSelections.get() != previewSelectionsAtStart ||
-                this.previewSessionGeneration.get() != previewSessionGenerationAtStart ||
-                (this.lastFinalizedPreviewSelectionToken == previewSelectionsAtStart &&
-                    this.lastFinalizedPreviewSessionGeneration == previewSessionGenerationAtStart)
+                this.previewSessionGeneration.get() != previewSessionGenerationAtStart
             ) {
-                // A preview or new session was activated after this exit began, or another overlapping exit
-                // already finalized this preview session: this exit finalizes nothing.
+                // A preview or new session was activated after this exit began: this exit finalizes nothing.
+                return false;
+            }
+            if (
+                this.lastFinalizedPreviewSelectionToken == previewSelectionsAtStart &&
+                this.lastFinalizedPreviewSessionGeneration == previewSessionGenerationAtStart
+            ) {
+                // Only this exit's own finalize counts: another exit in the same session shares the token pair.
                 return false;
             }
             this.adoptNewerLoadOfTheSameBundle(stagedPath, previewSelectionsAtStart);
@@ -2040,6 +2062,21 @@ public class CapacitorUpdaterPlugin extends Plugin {
             if (shouldWait) {
                 readyState.pendingCompletions++;
             }
+            if ((readyState.pageReplaced || current == null) && this.acknowledgedReadyPhase >= 0 && this.acknowledgedReadyBundle != null) {
+                readyState.acknowledgedPhaseSnapshot = this.acknowledgedReadyPhase;
+                readyState.acknowledgedBundleSnapshot = this.acknowledgedReadyBundle;
+                if (
+                    !shouldWait &&
+                    readyState.waitPhase < 0 &&
+                    this.semaphoreReady.getPhase() == readyState.acknowledgedPhaseSnapshot &&
+                    this.semaphoreReady.getRegisteredParties() > 0
+                ) {
+                    readyState.waitPhase = readyState.acknowledgedPhaseSnapshot;
+                    pendingPhase[0] = readyState.waitPhase;
+                    shouldWait = true;
+                    readyState.pendingCompletions++;
+                }
+            }
         }
 
         final Runnable emitReady = () -> {
@@ -2052,13 +2089,30 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 // that ended without that acknowledgement (timeout, retired phase) names the bundle
                 // selected when it ended.
                 final BundleInfo readyBundle;
-                if (readyState.pageReplaced || current == null) {
-                    readyBundle =
+                if (
+                    current == null &&
+                    readyState.acknowledgedBundleSnapshot != null &&
+                    readyState.acknowledgedPhaseSnapshot >= 0 &&
+                    readyState.waitPhase == readyState.acknowledgedPhaseSnapshot &&
+                    (readyState.lastTimedOutReadyPhase < 0 || readyState.acknowledgedPhaseSnapshot >= readyState.lastTimedOutReadyPhase)
+                ) {
+                    readyBundle = readyState.acknowledgedBundleSnapshot;
+                } else if (readyState.pageReplaced || current == null) {
+                    if (
+                        readyState.acknowledgedBundleSnapshot != null &&
+                        readyState.acknowledgedPhaseSnapshot >= 0 &&
+                        readyState.waitPhase == readyState.acknowledgedPhaseSnapshot
+                    ) {
+                        readyBundle = readyState.acknowledgedBundleSnapshot;
+                    } else if (
                         this.acknowledgedReadyBundle != null &&
                         readyState.waitPhase >= 0 &&
                         readyState.waitPhase == this.acknowledgedReadyPhase
-                            ? this.acknowledgedReadyBundle
-                            : this.implementation.getCurrentBundle();
+                    ) {
+                        readyBundle = this.acknowledgedReadyBundle;
+                    } else {
+                        readyBundle = this.implementation.getCurrentBundle();
+                    }
                 } else {
                     readyBundle = current;
                 }
@@ -4845,10 +4899,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
                         awaitingPageStart,
                         capturedStageOwner
                     );
-                    // Publish before loadUrl so a synchronous onPageStarted associates with this dispatch;
-                    // restore previousLiveReadyPage (and JS generation tag) if loadUrl throws before navigation starts.
+                    // Associate onPageStarted with this dispatch while loadUrl runs; publish liveReadyPage
+                    // and the navigation marker together only after loadUrl succeeds.
                     synchronized (this.readyGuardLock) {
-                        this.liveReadyPage = nextLiveReadyPage;
+                        this.pendingNavigationLivePage = nextLiveReadyPage;
                     }
                     if (!guardArmed) {
                         // Stamp the outgoing page with stale generation 0 only after hosting succeeds,
@@ -4861,8 +4915,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
                         webView.loadUrl(targetUrl);
                     } catch (final RuntimeException e) {
                         synchronized (this.readyGuardLock) {
-                            if (this.liveReadyPage == nextLiveReadyPage) {
-                                this.liveReadyPage = previousLiveReadyPage;
+                            if (this.pendingNavigationLivePage == nextLiveReadyPage) {
+                                this.pendingNavigationLivePage = null;
                             }
                         }
                         if (!guardArmed && previousLiveReadyPage != null) {
@@ -4872,7 +4926,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
                         }
                         throw e;
                     }
-                    this.newestNavigatedReload.accumulateAndGet(reloadNumber, Math::max);
+                    synchronized (this.readyGuardLock) {
+                        this.liveReadyPage = nextLiveReadyPage;
+                        this.pendingNavigationLivePage = null;
+                        this.newestNavigatedReload.accumulateAndGet(reloadNumber, Math::max);
+                    }
                     if (hold != PageTransitionEventGate.NO_HOLD) {
                         this.pageTransitionEvents.navigationStarted(hold);
                     }
@@ -4970,6 +5028,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
         final AtomicBoolean barrierReached = new AtomicBoolean(false);
         final LongConsumer dispatchFromHoldBarrier = (hold) -> {
             pageTransitionHold.compareAndSet(PageTransitionEventGate.NO_HOLD, hold);
+            if (!this.pageTransitionEvents.refreshPendingDeadlineBeforeBarrierDispatch(hold, this::deliverHeldPluginEvent)) {
+                logger.error("Page transition hold expired before the reload could dispatch from the plugin barrier");
+                rejectDispatch.run();
+                return;
+            }
             postDispatch.run();
             // Set once the post was submitted: a stall before it lets the fallback post too, and the
             // second posted runnable finds the dispatch already done.
@@ -4983,8 +5046,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                   if (barrierReached.get()) {
                       return false;
                   }
-                  logger.warn("Plugin thread busy, dispatching the reload without waiting for its queued calls");
-                  postDispatch.run();
+                  logger.warn("Plugin thread busy, waiting for the barrier before dispatching the reload");
                   return true;
               }
             : null;
@@ -6508,7 +6570,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     } else {
                         final ReadyPageState livePage;
                         synchronized (this.readyGuardLock) {
-                            livePage = this.liveReadyPage;
+                            livePage = this.currentNavigationReadyPageLocked();
                         }
                         if (livePage != null && !stagedPath.equals(livePage.bundlePath)) {
                             return false;
@@ -6661,15 +6723,16 @@ public class CapacitorUpdaterPlugin extends Plugin {
                         stagedPath,
                         previewSelectionsAtStart,
                         previewSessionGenerationAtStart,
-                        runFinalizeOnce
+                        runFinalizeOnce,
+                        exitFinalized
                     );
                     if (adopted) {
                         this.clearPendingUntrackedRollback(stagedSequence);
                     } else {
                         this.finishSupersededUntrackedStage(stagedSequence);
                     }
-                    didReload = true;
-                    return true;
+                    didReload = adopted;
+                    return adopted;
                 }
                 if (this.lastDispatchSkippedSuperseded.get()) {
                     final boolean rolledBack = this.finishSupersededUntrackedStage(stagedSequence);
@@ -6845,14 +6908,15 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     stagedPath,
                     previewSelectionsAtStart,
                     previewSessionGenerationAtStart,
-                    runFinalizeOnce
+                    runFinalizeOnce,
+                    exitFinalized
                 );
                 if (adopted) {
                     this.clearPendingUntrackedRollback(stagedSequence);
                 } else {
                     this.finishSupersededUntrackedStage(stagedSequence);
                 }
-                return true;
+                return adopted;
             }
             if (this.lastDispatchSkippedSuperseded.get()) {
                 final boolean rolledBack = this.finishSupersededUntrackedStage(stagedSequence);
@@ -6938,7 +7002,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
             // clear it. With notifyAppReady recording its report under the same lock, a report either
             // comes first (no guard kept) or clears this guard afterwards (the session has ended).
             synchronized (this.readyGuardLock) {
-                if (this.readyReportedPage == null || this.readyReportedPage != this.liveReadyPage) {
+                final ReadyPageState navigationPage = this.currentNavigationReadyPageLocked();
+                if (this.readyReportedPage == null || this.readyReportedPage != navigationPage) {
                     this.implementation.previewSession = true;
                     keptPreviewGuard = true;
                 }
@@ -9155,7 +9220,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             // stale generation 0 before loadUrl, rejects stale tagged readiness in shouldAcceptReadyCall,
             // and disarms the guard via bridge.execute() on Capacitor's FIFO CapacitorPlugins thread so
             // any untagged notifyAppReady() already queued by the outgoing page runs first and is rejected.
-            livePage = this.liveReadyPage;
+            livePage = this.currentNavigationReadyPageLocked();
             if (livePage != null && livePage.awaitingPageStart && !livePage.pageStartDisarmScheduled) {
                 livePage.pageStartDisarmScheduled = true;
                 unstampedGeneration = livePage.generation;
@@ -9166,7 +9231,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         if (unstampedGeneration >= 0) {
             final Runnable disarmOnPluginQueue = () -> {
                 synchronized (this.readyGuardLock) {
-                    if (this.liveReadyPage == livePage && livePage.awaitingPageStart) {
+                    if (this.currentNavigationReadyPageLocked() == livePage && livePage.awaitingPageStart) {
                         livePage.awaitingPageStart = false;
                         livePage.guardArmed = false;
                         if (livePage.stageOwner != null && livePage.stageOwner.dispatchedGeneration == unstampedGeneration) {
