@@ -3392,6 +3392,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             bypassBackgroundCheckGenerationGuard: bypassBackgroundCheckGenerationGuard
         ) {
         case .queued:
+            self.clearAllRetainedNoNeedUpdateReplayOnMain()
             self.notifySupersededVerifiedUpdateAvailable(
                 bundle,
                 admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
@@ -5462,6 +5463,14 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         downloadLock.unlock()
     }
 
+    func simulateDownloadInProgressForTesting() {
+        downloadLock.lock()
+        downloadInProgress = true
+        downloadActiveVersionName = nil
+        downloadStartTime = Date()
+        downloadLock.unlock()
+    }
+
     /// Bumps `backgroundCheckGeneration` the same way a timed-out takeover does, without starting another check.
     func supersedeInFlightBackgroundCheckGenerationForTesting() {
         downloadLock.lock()
@@ -5945,7 +5954,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         self.sendReadyToJs(current: current, msg: msg)
         logger.info("endBackGroundTaskWithNotif \(msg) current: \(current.getVersionName()) latestVersionName: \(latestVersionName)")
-        self.clearDownloadInProgressState(forCheckGeneration: admittedBackgroundCheckGeneration)
+        let successfulNoOfferCompletion = notifyNoNeedUpdate && !error
+        self.clearDownloadInProgressState(
+            forCheckGeneration: admittedBackgroundCheckGeneration,
+            discardOlderPendingHandoffOnSuccessfulNoOffer: successfulNoOfferCompletion
+        )
         self.endBackGroundTask(forCheckGeneration: admittedBackgroundCheckGeneration)
     }
 
@@ -5997,7 +6010,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return true
     }
 
-    private func clearDownloadInProgressState(forCheckGeneration generation: UInt64? = nil) {
+    private func clearDownloadInProgressState(
+        forCheckGeneration generation: UInt64? = nil,
+        discardOlderPendingHandoffOnSuccessfulNoOffer: Bool = false
+    ) {
         var didClear = false
         downloadLock.lock()
         if let generation, generation != backgroundCheckGeneration {
@@ -6010,11 +6026,27 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         didClear = true
         downloadLock.unlock()
         if didClear {
-            self.flushPendingVerifiedBundleHandoff(
-                admittedBackgroundCheckGeneration: generation,
-                plannedDirectUpdate: false,
-                consumeForOwningFailedCheck: false
-            )
+            if discardOlderPendingHandoffOnSuccessfulNoOffer, let generation {
+                self.discardPendingVerifiedBundleHandoffOlderThanCompletingCheck(generation)
+            } else {
+                self.flushPendingVerifiedBundleHandoff(
+                    admittedBackgroundCheckGeneration: generation,
+                    plannedDirectUpdate: false,
+                    consumeForOwningFailedCheck: false
+                )
+            }
+        }
+    }
+
+    private func discardPendingVerifiedBundleHandoffOlderThanCompletingCheck(_ completingGeneration: UInt64) {
+        self.downloadLock.lock()
+        defer { self.downloadLock.unlock() }
+        guard let pendingGeneration = self.pendingVerifiedBundleHandoffForGeneration else {
+            return
+        }
+        if pendingGeneration < completingGeneration {
+            self.pendingVerifiedBundleHandoff = nil
+            self.pendingVerifiedBundleHandoffForGeneration = nil
         }
     }
 

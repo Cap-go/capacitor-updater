@@ -1251,4 +1251,73 @@ final class UpdateLifecycleTests: XCTestCase {
         XCTAssertEqual(updater.downloadCalls, 1)
         XCTAssertEqual(plugin.readyMessages, ["Update delayed until delay conditions met"])
     }
+
+    func testSuccessfulNoOfferCompletionDiscardsOlderPendingHandoff() {
+        plugin.setAutoUpdateModeForTesting("atBackground")
+        let handoff = BundleInfo(
+            id: "handoff-id",
+            version: "2.0.0",
+            status: .SUCCESS,
+            downloaded: Date(),
+            checksum: "handoff"
+        )
+        updater.storedBundles[handoff.getId()] = handoff
+        updater.downloadedBundleValue = handoff
+        plugin.seedPendingVerifiedBundleHandoffForTesting(bundle: handoff, generation: 1)
+        plugin.supersedeInFlightBackgroundCheckGenerationForTesting()
+        plugin.supersedeInFlightBackgroundCheckGenerationForTesting()
+        XCTAssertEqual(plugin.captureBackgroundCheckGenerationForTesting(), 2)
+
+        plugin.simulateDownloadInProgressForTesting()
+        let current = updater.getCurrentBundle()
+        plugin.endBackGroundTaskWithNotif(
+            msg: "No need to update",
+            latestVersionName: "1.0.0",
+            current: current,
+            error: false,
+            notifyNoNeedUpdate: true,
+            admittedBackgroundCheckGeneration: 2
+        )
+
+        XCTAssertNil(plugin.pendingVerifiedBundleHandoffGenerationForTesting())
+        XCTAssertNil(updater.nextBundleValue)
+        XCTAssertFalse(plugin.events.contains("updateAvailable"))
+        XCTAssertTrue(plugin.events.contains("noNeedUpdate"))
+    }
+
+    func testHandoffQueueClearsRetainedNoNeedUpdateWhenOlderGenerationQueues() {
+        plugin.setAutoUpdateModeForTesting("atBackground")
+        let handoff = BundleInfo(
+            id: "handoff-id",
+            version: "2.0.0",
+            status: .SUCCESS,
+            downloaded: Date(),
+            checksum: "handoff"
+        )
+        updater.storedBundles[handoff.getId()] = handoff
+        updater.downloadedBundleValue = handoff
+
+        let olderGeneration = plugin.captureBackgroundCheckGenerationForTesting()
+        plugin.supersedeInFlightBackgroundCheckGenerationForTesting()
+        plugin.seedRetainedUpdaterEventsForTesting([
+            ["type": "noNeedUpdate", "data": ["bundle": [:]]],
+            ["type": "appReady", "data": ["status": "ok"]]
+        ])
+        plugin.notifyListeners(
+            "noNeedUpdate",
+            data: ["bundle": updater.getCurrentBundle().toJSON()],
+            retainUntilConsumed: true
+        )
+
+        XCTAssertTrue(
+            plugin.attemptQueueVerifiedHandoffBundleForTesting(
+                handoff,
+                admittedBackgroundCheckGeneration: olderGeneration
+            )
+        )
+        XCTAssertEqual(updater.nextBundleValue?.getId(), handoff.getId())
+        XCTAssertFalse(plugin.retainedUpdaterEventPayloadTypesForTesting().contains("noNeedUpdate"))
+        XCTAssertEqual(plugin.retainedUpdaterEventPayloadTypesForTesting(), ["appReady"])
+        XCTAssertEqual(plugin.events.filter { $0 == "updateAvailable" }.count, 1)
+    }
 }
