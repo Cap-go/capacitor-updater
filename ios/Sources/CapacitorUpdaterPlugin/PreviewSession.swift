@@ -537,6 +537,8 @@ extension CapacitorUpdaterPlugin {
     }
 
     private func revertFailedPreviewSelection(_ rollback: PreviewSelectionRollbackState) {
+        // Global lock order: downloadLock -> nextBundleLock -> defaultChannelStateLock.
+        self.nextBundleLock.lock()
         self.defaultChannelStateLock.lock()
         if rollback.previewSessionWasActive,
            !(self.previewSessionEnabled && UserDefaults.standard.bool(forKey: self.previewSessionDefaultsKey)) {
@@ -545,18 +547,19 @@ extension CapacitorUpdaterPlugin {
             self.implementation.previewSession = false
             self.finishPreviewChannelTransition()
             self.defaultChannelStateLock.unlock()
+            self.nextBundleLock.unlock()
             self.restoreLiveBundleStateAfterFailedReload()
             return
         }
         if let targetId = rollback.previewTargetBundleId,
            let previousStatus = rollback.previewTargetBundlePreviousStatus {
-            self.restoreBundleStatusIfActivationUnchanged(
+            self.restoreBundleStatusIfActivationUnchangedUnderLock(
                 id: targetId,
                 status: previousStatus,
                 stagedActiveGeneration: rollback.stagedActiveGeneration
             )
         }
-        self.restoreResetStateKeepingAppQueue(
+        self.restoreResetStateKeepingAppQueueUnderLock(
             rollback.resetState,
             stagedQueueGeneration: rollback.stagedQueueGeneration,
             stagedActiveGeneration: rollback.stagedActiveGeneration
@@ -595,6 +598,7 @@ extension CapacitorUpdaterPlugin {
             stagedAppIdentityGeneration: rollback.stagedAppIdentityGeneration
         )
         self.defaultChannelStateLock.unlock()
+        self.nextBundleLock.unlock()
         self.syncShakeMenuGestureRecognizer()
         self.restoreLiveBundleStateAfterFailedReload()
     }
