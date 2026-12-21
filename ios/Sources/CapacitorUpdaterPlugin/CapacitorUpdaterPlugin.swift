@@ -240,7 +240,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         case manifest([ManifestFingerprintEntry])
     }
 
-    private enum DirectUpdateResult {
+    enum DirectUpdateResult {
         case applied
         case alreadyActive
         /// A newer background check finished before direct-update staging began.
