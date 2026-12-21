@@ -2180,10 +2180,13 @@ shown outside preview sessions when {@link PluginsConfig.CapacitorUpdater.allowS
 
 **Important:** Disable this in production builds or only enable for internal testers.
 
-The preview menu native code is included only when {@link PluginsConfig.CapacitorUpdater.shakeMenu},
+The preview menu native code is included when {@link PluginsConfig.CapacitorUpdater.shakeMenu},
 {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector}, or {@link PluginsConfig.CapacitorUpdater.allowPreview}
-is enabled in `capacitor.config` before `cap sync`, followed by a native rebuild. This runtime setter cannot
-enable the menu when that build-time opt-in was not compiled in.
+is enabled in `capacitor.config` before `cap sync`, followed by a native rebuild. On Capacitor Updater v8, native menu
+code is also included by default whenever {@link PluginsConfig.CapacitorUpdater.stripShakeMenu} is not `true`, even
+when all enable flags are unset, so this runtime setter works without changing configuration or rebuilding. For builds
+that exclude native menu code (such as v8 with `stripShakeMenu: true` and no overriding enable flag, or later plugin
+majors without a build-time enable flag), this runtime setter cannot enable the menu.
 
 Default enablement can also be set via {@link PluginsConfig.CapacitorUpdater.shakeMenu}.
 The native gesture is configured via {@link PluginsConfig.CapacitorUpdater.shakeMenuGesture}.
@@ -2232,10 +2235,13 @@ When enabled, the configured native gesture can show a channel selector, includi
 If {@link setShakeMenu} is also enabled while a preview session is active, the shake menu includes
 both preview actions and channel switching.
 
-The channel selector native code is included only when {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector},
+The channel selector native code is included when {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector},
 {@link PluginsConfig.CapacitorUpdater.shakeMenu}, or {@link PluginsConfig.CapacitorUpdater.allowPreview} is enabled
-in `capacitor.config` before `cap sync`, followed by a native rebuild. This runtime setter cannot enable the selector
-when that build-time opt-in was not compiled in.
+in `capacitor.config` before `cap sync`, followed by a native rebuild. On Capacitor Updater v8, native menu code is
+also included by default whenever {@link PluginsConfig.CapacitorUpdater.stripShakeMenu} is not `true`, even when all
+enable flags are unset, so this runtime setter works without changing configuration or rebuilding. For builds that
+exclude native menu code (such as v8 with `stripShakeMenu: true` and no overriding enable flag, or later plugin majors
+without a build-time enable flag), this runtime setter cannot enable the selector.
 
 Default enablement can also be set via {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector}.
 The native gesture is configured via {@link PluginsConfig.CapacitorUpdater.shakeMenuGesture}.

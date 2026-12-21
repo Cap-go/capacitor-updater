@@ -3613,6 +3613,77 @@ class CapacitorUpdaterTests: XCTestCase {
         )
     }
 
+    func testLateHandoffRejectedAfterSuccessfulNoOfferCompletion() {
+        let olderHandoffBundle = makeOnlyDownloadBundle(id: "older-handoff-id", version: "2.0.0")
+        let newerHandoffBundle = makeOnlyDownloadBundle(id: "newer-handoff-id", version: "2.1.0")
+        let updater = FreshDownloadCapgoUpdater()
+        updater.currentBundleValue = makeOnlyDownloadBundle(
+            id: "live-id",
+            version: "1.0.0",
+            status: .SUCCESS
+        )
+        let testPlugin = TestableCapacitorUpdaterPlugin()
+        testPlugin.implementation = updater
+        testPlugin.setAutoUpdateModeForTesting("atBackground")
+        testPlugin.simulateTimedOutDownloadInProgressForTesting()
+        testPlugin.supersedeInFlightBackgroundCheckGenerationForTesting()
+        testPlugin.supersedeInFlightBackgroundCheckGenerationForTesting()
+        // Generation 2 completes with a successful no-offer (up-to-date) result.
+        testPlugin.clearDownloadInProgressStateForTesting(
+            forCheckGeneration: 2,
+            discardOlderPendingHandoffOnSuccessfulNoOffer: true
+        )
+        // Older check 1 arriving late must be rejected by both record and disk-handoff queue paths.
+        XCTAssertFalse(
+            testPlugin.recordSupersededVerifiedBundleHandoffForTesting(
+                olderHandoffBundle,
+                admittedBackgroundCheckGeneration: 1
+            )
+        )
+        XCTAssertNil(updater.lastSetNextBundleId)
+        XCTAssertNil(testPlugin.pendingVerifiedBundleHandoffGenerationForTesting())
+        XCTAssertFalse(
+            testPlugin.attemptQueueVerifiedHandoffBundleForTesting(
+                olderHandoffBundle,
+                admittedBackgroundCheckGeneration: 1
+            )
+        )
+        XCTAssertNil(updater.lastSetNextBundleId)
+        // Newer check 3 can still hand off for recovery when check 4 fails without a no-offer completion.
+        testPlugin.supersedeInFlightBackgroundCheckGenerationForTesting()
+        testPlugin.supersedeInFlightBackgroundCheckGenerationForTesting()
+        XCTAssertTrue(
+            testPlugin.attemptQueueVerifiedHandoffBundleForTesting(
+                newerHandoffBundle,
+                admittedBackgroundCheckGeneration: 3
+            )
+        )
+        XCTAssertEqual(updater.lastSetNextBundleId, newerHandoffBundle.getId())
+    }
+
+    func testSuccessfulHandoffDoesNotClearNewerSuccessorPendingFallback() {
+        let olderBundle = makeOnlyDownloadBundle(id: "older-id", version: "2.0.0")
+        let newerFallback = makeOnlyDownloadBundle(id: "newer-fallback-id", version: "2.1.0")
+        let updater = FreshDownloadCapgoUpdater()
+        updater.currentBundleValue = makeOnlyDownloadBundle(
+            id: "live-id",
+            version: "1.0.0",
+            status: .SUCCESS
+        )
+        let testPlugin = TestableCapacitorUpdaterPlugin()
+        testPlugin.implementation = updater
+        testPlugin.setAutoUpdateModeForTesting("atBackground")
+        testPlugin.supersedeInFlightBackgroundCheckGenerationForTesting()
+        testPlugin.seedPendingVerifiedBundleHandoffForTesting(bundle: newerFallback, generation: 2)
+        XCTAssertTrue(
+            testPlugin.recordSupersededVerifiedBundleHandoffForTesting(
+                olderBundle,
+                admittedBackgroundCheckGeneration: 1
+            )
+        )
+        XCTAssertEqual(testPlugin.pendingVerifiedBundleHandoffGenerationForTesting(), 2)
+    }
+
     func testCommittedInstallClearsSupersededPendingHandoff() {
         let handoffBundle = makeOnlyDownloadBundle(id: "handoff-id", version: "2.0.0")
         let committedBundle = makeOnlyDownloadBundle(id: "committed-id", version: "2.0.0")
@@ -3753,6 +3824,19 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertFalse(plugin.previewSessionEnabled)
         XCTAssertFalse(updater.previewSession)
         XCTAssertEqual(updater.appId, liveAppId)
+    }
+
+    func testStagePreviewFallbackReloadAdvancesActiveBundleGeneration() {
+        let plugin = TestableCapacitorUpdaterPlugin()
+        plugin.logger = Logger(withTag: "TestLogger", options: Logger.Options(level: .silent))
+        let updater = FreshDownloadCapgoUpdater()
+        updater.setLogger(Logger(withTag: "TestLogger", options: Logger.Options(level: .silent)))
+        plugin.implementation = updater
+        let before = plugin.captureActiveBundleGenerationForPreviewRollback()
+        let builtin = BundleInfo(id: BundleInfo.ID_BUILTIN, version: "", status: .SUCCESS, downloaded: "", checksum: "")
+        XCTAssertTrue(plugin.stagePreviewFallbackReloadUnderNextBundleLock(bundle: builtin))
+        let after = plugin.captureActiveBundleGenerationForPreviewRollback()
+        XCTAssertEqual(after, before &+ 1)
     }
     #endif
 

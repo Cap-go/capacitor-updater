@@ -309,6 +309,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     /// Newest background check generation that queued or installed a distinct bundle selection.
     private var backgroundCheckLastCommittedInstallGeneration: UInt64?
     private var backgroundCheckLastCommittedInstallBundleId: String?
+    /// Newest background check generation that completed with a successful no-offer outcome.
+    private var backgroundCheckLastSuccessfulNoOfferGeneration: UInt64?
     internal var directUpdateBeforeDownloadLockForTesting: (() -> Void)?
     internal var directUpdateBeforeStagingLockForTesting: (() -> Void)?
 
@@ -3295,16 +3297,19 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         _ handoff: BundleInfo,
         handoffCheckGeneration: UInt64?
     ) -> Bool {
+        let effectiveHandoffGeneration = handoffCheckGeneration ?? self.pendingVerifiedBundleHandoffForGeneration
+        if let noOfferGeneration = self.backgroundCheckLastSuccessfulNoOfferGeneration,
+           let handoffGeneration = effectiveHandoffGeneration,
+           handoffGeneration < noOfferGeneration {
+            return true
+        }
         guard let committedGeneration = self.backgroundCheckLastCommittedInstallGeneration,
               let committedBundleId = self.backgroundCheckLastCommittedInstallBundleId,
               committedBundleId != handoff.getId() else {
             return false
         }
-        if let handoffGeneration = handoffCheckGeneration {
+        if let handoffGeneration = effectiveHandoffGeneration {
             return handoffGeneration < committedGeneration
-        }
-        if let pendingGeneration = self.pendingVerifiedBundleHandoffForGeneration {
-            return pendingGeneration < committedGeneration
         }
         return false
     }
@@ -3411,13 +3416,19 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         _ bundle: BundleInfo,
         admittedBackgroundCheckGeneration: UInt64?
     ) -> Bool {
+        let handledGeneration = admittedBackgroundCheckGeneration ?? self.backgroundCheckGenerationForInstallMark()
         if self.attemptQueueVerifiedHandoffBundle(
             bundle,
             admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
         ) {
             self.downloadLock.lock()
-            self.pendingVerifiedBundleHandoff = nil
-            self.pendingVerifiedBundleHandoffForGeneration = nil
+            if let pending = self.pendingVerifiedBundleHandoff,
+               let pendingGeneration = self.pendingVerifiedBundleHandoffForGeneration,
+               pending.getId() == bundle.getId(),
+               pendingGeneration <= handledGeneration {
+                self.pendingVerifiedBundleHandoff = nil
+                self.pendingVerifiedBundleHandoffForGeneration = nil
+            }
             self.downloadLock.unlock()
             return true
         }
@@ -3428,9 +3439,21 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return false
         }
         self.downloadLock.lock()
+        if self.shouldDiscardVerifiedHandoffCommittedSelectionUnlocked(
+            bundle,
+            handoffCheckGeneration: admittedBackgroundCheckGeneration
+        ) {
+            self.downloadLock.unlock()
+            return false
+        }
+        let candidateGeneration = admittedBackgroundCheckGeneration ?? self.backgroundCheckGeneration
+        if let existingGeneration = self.pendingVerifiedBundleHandoffForGeneration,
+           existingGeneration > candidateGeneration {
+            self.downloadLock.unlock()
+            return false
+        }
         self.pendingVerifiedBundleHandoff = bundle
-        self.pendingVerifiedBundleHandoffForGeneration =
-            admittedBackgroundCheckGeneration ?? self.backgroundCheckGeneration
+        self.pendingVerifiedBundleHandoffForGeneration = candidateGeneration
         let flushIdleHandoff = !self.downloadInProgress
         self.downloadLock.unlock()
         if flushIdleHandoff {
@@ -3612,6 +3635,18 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             self.implementation.restoreBundleStatusIfPresent(id: id, status: status)
         }
     }
+
+    #if CAPGO_UPDATER_PREVIEW
+    func stagePreviewFallbackReloadUnderNextBundleLock(bundle: BundleInfo) -> Bool {
+        self.nextBundleLock.lock()
+        defer { self.nextBundleLock.unlock() }
+        guard self.implementation.stagePreviewFallbackReload(bundle: bundle) else {
+            return false
+        }
+        self.activeBundleGeneration &+= 1
+        return true
+    }
+    #endif
 
     func restoreResetStateKeepingAppQueueUnderLock(
         _ previousState: CapgoUpdater.ResetState,
@@ -5505,6 +5540,16 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         self.recordBackgroundCheckInstallSelectionCommitted(generation: generation, bundleId: bundleId)
     }
 
+    func clearDownloadInProgressStateForTesting(
+        forCheckGeneration generation: UInt64?,
+        discardOlderPendingHandoffOnSuccessfulNoOffer: Bool
+    ) {
+        self.clearDownloadInProgressState(
+            forCheckGeneration: generation,
+            discardOlderPendingHandoffOnSuccessfulNoOffer: discardOlderPendingHandoffOnSuccessfulNoOffer
+        )
+    }
+
     @discardableResult
     func attemptQueueVerifiedHandoffBundleForTesting(
         _ bundle: BundleInfo,
@@ -6023,6 +6068,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         discardOlderPendingHandoffOnSuccessfulNoOffer: Bool = false
     ) {
         var didClear = false
+        var recordedSuccessfulNoOffer = false
         downloadLock.lock()
         if let generation, generation != backgroundCheckGeneration {
             downloadLock.unlock()
@@ -6031,24 +6077,25 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         downloadInProgress = false
         downloadActiveVersionName = nil
         downloadStartTime = nil
+        if discardOlderPendingHandoffOnSuccessfulNoOffer, let generation {
+            if generation >= (self.backgroundCheckLastSuccessfulNoOfferGeneration ?? 0) {
+                self.backgroundCheckLastSuccessfulNoOfferGeneration = generation
+            }
+            self.discardPendingVerifiedBundleHandoffOlderThanCompletingCheckUnlocked(generation)
+            recordedSuccessfulNoOffer = true
+        }
         didClear = true
         downloadLock.unlock()
-        if didClear {
-            if discardOlderPendingHandoffOnSuccessfulNoOffer, let generation {
-                self.discardPendingVerifiedBundleHandoffOlderThanCompletingCheck(generation)
-            } else {
-                self.flushPendingVerifiedBundleHandoff(
-                    admittedBackgroundCheckGeneration: generation,
-                    plannedDirectUpdate: false,
-                    consumeForOwningFailedCheck: false
-                )
-            }
+        if didClear, !recordedSuccessfulNoOffer {
+            self.flushPendingVerifiedBundleHandoff(
+                admittedBackgroundCheckGeneration: generation,
+                plannedDirectUpdate: false,
+                consumeForOwningFailedCheck: false
+            )
         }
     }
 
-    private func discardPendingVerifiedBundleHandoffOlderThanCompletingCheck(_ completingGeneration: UInt64) {
-        self.downloadLock.lock()
-        defer { self.downloadLock.unlock() }
+    private func discardPendingVerifiedBundleHandoffOlderThanCompletingCheckUnlocked(_ completingGeneration: UInt64) {
         guard let pendingGeneration = self.pendingVerifiedBundleHandoffForGeneration else {
             return
         }
@@ -6228,15 +6275,19 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     var completionCurrent = self.implementation.getCurrentBundle()
                     let reloaded = stagedReset && self._reload()
                     if stagedReset, let previousState, reloaded {
+                        self.downloadLock.lock()
                         self.nextBundleLock.lock()
                         if self.activeBundleGeneration == stagedActivationGeneration {
                             self.implementation.finalizeResetTransition(previousBundleName: previousBundleName, isInternal: false)
                             completionCurrent = self.implementation.getCurrentBundle()
                             resetSucceeded = true
-                            self.nextBundleLock.unlock()
-                        } else {
-                            self.nextBundleLock.unlock()
+                            self.recordBackgroundCheckInstallSelectionCommittedUnlocked(
+                                generation: admittedBackgroundCheckGeneration ?? self.backgroundCheckGeneration,
+                                bundleId: BundleInfo.ID_BUILTIN
+                            )
                         }
+                        self.nextBundleLock.unlock()
+                        self.downloadLock.unlock()
                     } else if stagedReset, let previousState {
                         self.nextBundleLock.lock()
                         if self.activeBundleGeneration == stagedActivationGeneration {
@@ -6252,11 +6303,6 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         }
                     }
                     if resetSucceeded {
-                        self.recordBackgroundCheckInstallSelectionCommitted(
-                            generation: admittedBackgroundCheckGeneration
-                                ?? self.backgroundCheckGenerationForInstallMark(),
-                            bundleId: BundleInfo.ID_BUILTIN
-                        )
                         self.endBackGroundTaskWithNotif(
                             msg: "Updated to builtin version",
                             latestVersionName: res.version,
