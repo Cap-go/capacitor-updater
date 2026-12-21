@@ -3432,7 +3432,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         let flushIdleHandoff = !self.downloadInProgress
         self.downloadLock.unlock()
         if flushIdleHandoff {
-            self.flushPendingVerifiedBundleHandoff(
+            return self.flushPendingVerifiedBundleHandoff(
                 admittedBackgroundCheckGeneration: nil,
                 plannedDirectUpdate: false,
                 consumeForOwningFailedCheck: false
@@ -3442,13 +3442,14 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     /// Queues a verified bundle left behind when a superseded check could not write next, or when a replacement check failed before it had an offer.
+    @discardableResult
     private func flushPendingVerifiedBundleHandoff(
         admittedBackgroundCheckGeneration: UInt64?,
         plannedDirectUpdate: Bool,
         consumeForOwningFailedCheck: Bool
-    ) {
+    ) -> Bool {
         guard self.shouldAutoSetNextBundle(), !plannedDirectUpdate else {
-            return
+            return false
         }
         var handoff: BundleInfo?
         var handoffCheckGeneration: UInt64?
@@ -3478,9 +3479,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         self.downloadLock.unlock()
         guard let bundle = handoff else {
-            return
+            return false
         }
-        _ = self.attemptQueueVerifiedHandoffBundle(
+        return self.attemptQueueVerifiedHandoffBundle(
             bundle,
             admittedBackgroundCheckGeneration: handoffCheckGeneration ?? admittedBackgroundCheckGeneration,
             bypassBackgroundCheckGenerationGuard: true
@@ -3641,25 +3642,34 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             logger.info("Direct update of \(next.getId()) was superseded before staging.")
             return .supersededBeforeStaging
         }
+        self.downloadLock.lock()
         self.directUpdateBeforeStagingLockForTesting?()
-        // Recheck the active bundle and stage under nextBundleLock (like queueBundleForNextBackgroundInstall),
-        // so a concurrent JS set() of the same bundle is not staged and reloaded a second time.
+        if let admitted = admittedBackgroundCheckGeneration,
+           !self.backgroundCheckGenerationStillCurrentUnlocked(admitted) {
+            self.downloadLock.unlock()
+            logger.info("Direct update of \(next.getId()) was superseded before staging.")
+            return .supersededBeforeStaging
+        }
+        // Hold downloadLock through staging (same order as performIfBackgroundCheckOwnsBundleCommit).
         self.nextBundleLock.lock()
         if let admitted = admittedBackgroundCheckGeneration,
            !self.backgroundCheckGenerationStillCurrentUnlocked(admitted) {
             self.nextBundleLock.unlock()
+            self.downloadLock.unlock()
             logger.info("Direct update of \(next.getId()) was superseded before staging.")
             return .supersededBeforeStaging
         }
         let activeBundle = self.implementation.getCurrentBundle()
         if activeBundle.getId() == next.getId() {
             self.nextBundleLock.unlock()
+            self.downloadLock.unlock()
             logger.info("Downloaded bundle \(next.getId()) is already active; skipping direct update.")
             return .alreadyActive
         }
         // setBundleError takes nextBundleLock, so this status check is ordered with manual error marks.
         if self.implementation.getBundleInfo(id: next.getId()).isErrorStatus() {
             self.nextBundleLock.unlock()
+            self.downloadLock.unlock()
             logger.error("Downloaded bundle \(next.getId()) was marked as error; skipping direct update.")
             return .rejectedError
         }
@@ -3668,6 +3678,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         guard self.implementation.stagePendingReload(bundle: next) else {
             self.implementation.restoreResetState(previousState)
             self.nextBundleLock.unlock()
+            self.downloadLock.unlock()
             logger.error("Direct update failed to stage downloaded bundle: \(next.toString())")
             return .failed
         }
@@ -3675,6 +3686,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         let stagedActiveGeneration = self.activeBundleGeneration
         let stagedQueueGeneration = self.queuedBundleGeneration
         self.nextBundleLock.unlock()
+        self.downloadLock.unlock()
 
         // The reload hops to the main thread, so it must not run under nextBundleLock.
         let reloaded = self._reload()
@@ -5528,6 +5540,17 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return self.recordSupersededVerifiedBundleHandoff(
             bundle,
             admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
+        )
+    }
+
+    func recordAndNotifySupersededVerifiedBundleHandoffForTesting(
+        _ bundle: BundleInfo,
+        admittedBackgroundCheckGeneration: UInt64?
+    ) {
+        self.recordAndNotifySupersededVerifiedBundleHandoff(
+            bundle,
+            admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
+            retainUntilConsumed: false
         )
     }
 

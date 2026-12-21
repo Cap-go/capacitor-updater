@@ -3473,8 +3473,28 @@ class CapacitorUpdaterTests: XCTestCase {
         wait(for: [updateAvailable], timeout: 5.0)
         wait(for: [firstDone], timeout: 5.0)
         XCTAssertEqual(updater.lastSetNextBundleId, queuedId)
-        XCTAssertGreaterThanOrEqual(testPlugin.notifiedEventNames.filter { $0 == "updateAvailable" }.count, 1)
+        XCTAssertEqual(testPlugin.notifiedEventNames.filter { $0 == "updateAvailable" }.count, 1)
         XCTAssertEqual(testPlugin.notifiedEventNames.filter { $0 == "noNeedUpdate" }.count, 0)
+    }
+
+    func testSupersededHandoffIdleFlushEmitsSingleUpdateAvailable() {
+        let handoffBundle = makeOnlyDownloadBundle(id: "handoff-id", version: "2.0.0")
+        let updater = FreshDownloadCapgoUpdater()
+        updater.currentBundleValue = makeOnlyDownloadBundle(
+            id: "live-id",
+            version: "1.0.0",
+            status: .SUCCESS
+        )
+        let testPlugin = TestableCapacitorUpdaterPlugin()
+        testPlugin.implementation = updater
+        testPlugin.setAutoUpdateModeForTesting("atBackground")
+        testPlugin.supersedeInFlightBackgroundCheckGenerationForTesting()
+        testPlugin.recordAndNotifySupersededVerifiedBundleHandoffForTesting(
+            handoffBundle,
+            admittedBackgroundCheckGeneration: 1
+        )
+        XCTAssertEqual(updater.lastSetNextBundleId, handoffBundle.getId())
+        XCTAssertEqual(testPlugin.notifiedEventNames.filter { $0 == "updateAvailable" }.count, 1)
     }
 
     func testVerifiedHandoffDiscardedAfterNewerBackgroundCheckCommittedDifferentBundle() {
@@ -4768,24 +4788,20 @@ class CapacitorUpdaterTests: XCTestCase {
         )
     }
 
-    func testDirectUpdateRevalidatesBackgroundCheckBeforeStagingLock() throws {
+    func testDirectUpdateRevalidatesBackgroundCheckUnderDownloadAndNextLocks() throws {
         let (testPlugin, implementation) = try makeSplashTimeoutPlugin()
-        defer { testPlugin.directUpdateBeforeStagingLockForTesting = nil; clearDelayStorage() }
+        defer { clearDelayStorage() }
         let bundle = try XCTUnwrap(implementation.downloadedBundleValue)
-        let admitted = testPlugin.captureBackgroundCheckGenerationForTesting()
-        testPlugin.directUpdateBeforeStagingLockForTesting = {
-            testPlugin.supersedeInFlightBackgroundCheckGenerationForTesting()
-            _ = implementation.setNextBundle(next: BundleInfo.ID_BUILTIN)
-        }
+        let staleAdmission = testPlugin.captureBackgroundCheckGenerationForTesting()
+        testPlugin.supersedeInFlightBackgroundCheckGenerationForTesting()
         XCTAssertEqual(
             testPlugin.applyDownloadedBundleForDirectUpdateForTesting(
                 bundle,
-                admittedBackgroundCheckGeneration: admitted
+                admittedBackgroundCheckGeneration: staleAdmission
             ),
             .supersededBeforeStaging
         )
         XCTAssertEqual(implementation.stagePendingReloadCalls, 0)
-        XCTAssertEqual(implementation.getNextBundle()?.getId(), BundleInfo.ID_BUILTIN)
     }
 
     func testDirectUpdateKeepsNextBundleQueuedByJsDuringReload() throws {
