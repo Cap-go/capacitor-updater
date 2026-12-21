@@ -3726,6 +3726,73 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertNil(testPlugin.retainedEventArguments?.object(forKey: "noNeedUpdate"))
     }
 
+    func testFailedCheckDrainLosingOwnershipCannotQueueBeforeReplacementDecides() {
+        let handoffBundle = makeOnlyDownloadBundle(id: "handoff-id", version: "2.0.0")
+        let updater = FreshDownloadCapgoUpdater()
+        updater.currentBundleValue = makeOnlyDownloadBundle(
+            id: "live-id",
+            version: "1.0.0",
+            status: .SUCCESS
+        )
+        let testPlugin = TestableCapacitorUpdaterPlugin()
+        testPlugin.implementation = updater
+        testPlugin.setAutoUpdateModeForTesting("atBackground")
+        testPlugin.simulateTimedOutDownloadInProgressForTesting()
+        testPlugin.supersedeInFlightBackgroundCheckGenerationForTesting()
+        testPlugin.supersedeInFlightBackgroundCheckGenerationForTesting()
+        testPlugin.supersedeInFlightBackgroundCheckGenerationForTesting()
+        // Failed check 2 detached pending work while current, then replacement check 3 was admitted before the write.
+        XCTAssertFalse(
+            testPlugin.attemptQueueVerifiedHandoffBundleForTesting(
+                handoffBundle,
+                admittedBackgroundCheckGeneration: 1,
+                ownerGeneration: 2
+            )
+        )
+        XCTAssertNil(updater.lastSetNextBundleId)
+        XCTAssertEqual(testPlugin.pendingVerifiedBundleHandoffGenerationForTesting(), 1)
+        // Replacement check 3 returns no offer: the stale bundle was never queued and its pending work is dropped.
+        testPlugin.clearDownloadInProgressStateForTesting(
+            forCheckGeneration: 3,
+            discardOlderPendingHandoffOnSuccessfulNoOffer: true
+        )
+        XCTAssertNil(updater.lastSetNextBundleId)
+        XCTAssertNil(testPlugin.pendingVerifiedBundleHandoffGenerationForTesting())
+    }
+
+    func testSupersededDiskHandoffCannotQueueWhileReplacementUndecided() {
+        let handoffBundle = makeOnlyDownloadBundle(id: "handoff-id", version: "2.0.0")
+        let updater = FreshDownloadCapgoUpdater()
+        updater.currentBundleValue = makeOnlyDownloadBundle(
+            id: "live-id",
+            version: "1.0.0",
+            status: .SUCCESS
+        )
+        let testPlugin = TestableCapacitorUpdaterPlugin()
+        testPlugin.implementation = updater
+        testPlugin.setAutoUpdateModeForTesting("atBackground")
+        testPlugin.simulateTimedOutDownloadInProgressForTesting()
+        testPlugin.supersedeInFlightBackgroundCheckGenerationForTesting()
+        testPlugin.supersedeInFlightBackgroundCheckGenerationForTesting()
+        testPlugin.supersedeInFlightBackgroundCheckGenerationForTesting()
+        // Superseded check 1 matched a reusable verified disk bundle while replacement check 3 is still running.
+        XCTAssertFalse(
+            testPlugin.attemptQueueVerifiedHandoffBundleForTesting(
+                handoffBundle,
+                admittedBackgroundCheckGeneration: 1
+            )
+        )
+        XCTAssertNil(updater.lastSetNextBundleId)
+        XCTAssertEqual(testPlugin.pendingVerifiedBundleHandoffGenerationForTesting(), 1)
+        // Replacement check 3 returns no offer: the stale bundle was never queued and its pending work is dropped.
+        testPlugin.clearDownloadInProgressStateForTesting(
+            forCheckGeneration: 3,
+            discardOlderPendingHandoffOnSuccessfulNoOffer: true
+        )
+        XCTAssertNil(updater.lastSetNextBundleId)
+        XCTAssertNil(testPlugin.pendingVerifiedBundleHandoffGenerationForTesting())
+    }
+
     func testCommittedInstallClearsSupersededPendingHandoff() {
         let handoffBundle = makeOnlyDownloadBundle(id: "handoff-id", version: "2.0.0")
         let committedBundle = makeOnlyDownloadBundle(id: "committed-id", version: "2.0.0")

@@ -3350,6 +3350,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         _ bundle: BundleInfo,
         handoffCheckGeneration: UInt64?,
         bypassBackgroundCheckGenerationGuard: Bool,
+        ownerGeneration: UInt64? = nil,
         replayClearToken: inout UInt64?
     ) -> QueueNextBundleResult {
         self.downloadLock.lock()
@@ -3379,6 +3380,19 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
            !self.backgroundCheckGenerationStillCurrentUnlocked(admitted) {
             return .superseded
         }
+        // A bypassed write must still lose to an admitted replacement check that has not decided yet: leave the
+        // bundle in the pending slot so that check flushes it on failure or discards it on a no-offer result.
+        if bypassBackgroundCheckGenerationGuard,
+           self.downloadInProgress,
+           let owner = ownerGeneration ?? handoffCheckGeneration,
+           !self.backgroundCheckGenerationStillCurrentUnlocked(owner) {
+            let stashGeneration = handoffCheckGeneration ?? owner
+            if (self.pendingVerifiedBundleHandoffForGeneration ?? 0) <= stashGeneration {
+                self.pendingVerifiedBundleHandoff = bundle
+                self.pendingVerifiedBundleHandoffForGeneration = stashGeneration
+            }
+            return .superseded
+        }
         let queueResult = self.queueNextBundleUnderLocks(bundle)
         if queueResult == .queued {
             replayClearToken = self.backgroundCheckGeneration
@@ -3398,7 +3412,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private func attemptQueueVerifiedHandoffBundle(
         _ bundle: BundleInfo,
         admittedBackgroundCheckGeneration: UInt64?,
-        bypassBackgroundCheckGenerationGuard: Bool = false
+        bypassBackgroundCheckGenerationGuard: Bool = false,
+        ownerGeneration: UInt64? = nil
     ) -> Bool {
         guard self.shouldAutoSetNextBundle() else {
             return false
@@ -3421,6 +3436,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             bundle,
             handoffCheckGeneration: admittedBackgroundCheckGeneration,
             bypassBackgroundCheckGenerationGuard: bypassBackgroundCheckGenerationGuard,
+            ownerGeneration: ownerGeneration,
             replayClearToken: &replayClearToken
         ) {
         case .queued:
@@ -3540,7 +3556,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return self.attemptQueueVerifiedHandoffBundle(
             bundle,
             admittedBackgroundCheckGeneration: handoffCheckGeneration ?? admittedBackgroundCheckGeneration,
-            bypassBackgroundCheckGenerationGuard: true
+            bypassBackgroundCheckGenerationGuard: true,
+            ownerGeneration: consumeForOwningFailedCheck ? admittedBackgroundCheckGeneration : nil
         )
     }
 
@@ -5590,6 +5607,20 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         self.clearDownloadInProgressState(
             forCheckGeneration: generation,
             discardOlderPendingHandoffOnSuccessfulNoOffer: discardOlderPendingHandoffOnSuccessfulNoOffer
+        )
+    }
+
+    @discardableResult
+    func attemptQueueVerifiedHandoffBundleForTesting(
+        _ bundle: BundleInfo,
+        admittedBackgroundCheckGeneration: UInt64?,
+        ownerGeneration: UInt64?
+    ) -> Bool {
+        return self.attemptQueueVerifiedHandoffBundle(
+            bundle,
+            admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
+            bypassBackgroundCheckGenerationGuard: true,
+            ownerGeneration: ownerGeneration
         )
     }
 
