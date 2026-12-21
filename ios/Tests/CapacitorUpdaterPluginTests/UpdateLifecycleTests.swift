@@ -269,6 +269,12 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
     }
 }
 
+private final class ResetReloadLifecyclePlugin: LifecyclePlugin {
+    override func canPerformResetTransition() -> Bool {
+        true
+    }
+}
+
 private final class LifecyclePlugin: CapacitorUpdaterPlugin {
     var snapshotURL: URL?
     var stateURL: URL?
@@ -1328,6 +1334,52 @@ final class UpdateLifecycleTests: XCTestCase {
         XCTAssertNil(updater.nextBundleValue)
         XCTAssertFalse(plugin.events.contains("updateAvailable"))
         XCTAssertTrue(plugin.events.contains("noNeedUpdate"))
+    }
+
+    func testResetToPendingQueuedSuccessBundleMarksPendingForRevert() {
+        let resetPlugin = ResetReloadLifecyclePlugin()
+        let resetUpdater = LifecycleCapgoUpdater()
+        resetUpdater.setLogger(Logger(withTag: "UpdateLifecycleTests", options: Logger.Options(level: .silent)))
+        resetPlugin.implementation = resetUpdater
+        resetPlugin.reloadResult = true
+        let queued = BundleInfo(
+            id: "queued-success",
+            version: "2.0.0",
+            status: .SUCCESS,
+            downloaded: Date(),
+            checksum: "queued"
+        )
+        resetUpdater.storedBundles[queued.getId()] = queued
+        resetUpdater.nextBundleValue = queued
+
+        XCTAssertTrue(resetPlugin._reset(toLastSuccessful: false, usePendingBundle: true))
+        XCTAssertEqual(resetUpdater.getCurrentBundle().getStatus(), BundleStatus.PENDING.storedValue)
+        resetPlugin.checkRevert()
+        XCTAssertTrue(resetPlugin.events.contains("updateFailed"))
+        XCTAssertEqual(resetUpdater.setErrorCalls, 1)
+    }
+
+    func testResetToPendingQueuedSuccessBundleRestoresStatusWhenReloadFails() {
+        let resetPlugin = ResetReloadLifecyclePlugin()
+        let resetUpdater = LifecycleCapgoUpdater()
+        resetUpdater.setLogger(Logger(withTag: "UpdateLifecycleTests", options: Logger.Options(level: .silent)))
+        resetPlugin.implementation = resetUpdater
+        resetPlugin.reloadResult = false
+        let live = BundleInfo(id: "current-id", version: "1.0.0", status: .SUCCESS, downloaded: Date(), checksum: "live")
+        resetUpdater.currentBundleValue = live
+        let queued = BundleInfo(
+            id: "queued-success",
+            version: "2.0.0",
+            status: .SUCCESS,
+            downloaded: Date(),
+            checksum: "queued"
+        )
+        resetUpdater.storedBundles[queued.getId()] = queued
+        resetUpdater.nextBundleValue = queued
+
+        XCTAssertFalse(resetPlugin._reset(toLastSuccessful: false, usePendingBundle: true))
+        XCTAssertEqual(resetUpdater.getBundleInfo(id: queued.getId()).getStatus(), BundleStatus.SUCCESS.storedValue)
+        XCTAssertEqual(resetUpdater.getCurrentBundle().getId(), live.getId())
     }
 
     func testHandoffQueueClearsRetainedNoNeedUpdateWhenOlderGenerationQueues() {

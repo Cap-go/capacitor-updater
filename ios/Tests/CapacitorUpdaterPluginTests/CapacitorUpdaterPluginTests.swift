@@ -675,7 +675,14 @@ private final class ResetTrackingCapgoUpdater: CapgoUpdater {
 
     override func stagePendingReload(bundle: BundleInfo) -> Bool {
         stagePendingReloadCalls += 1
-        return stagePendingReloadResult
+        guard stagePendingReloadResult else {
+            return false
+        }
+        if let nextBundleValue, nextBundleValue.getId() == bundle.getId() {
+            self.nextBundleValue = bundle.setStatus(status: BundleStatus.PENDING.storedValue)
+        }
+        currentBundleValue = bundle.setStatus(status: BundleStatus.PENDING.storedValue)
+        return true
     }
 
     #if CAPGO_UPDATER_PREVIEW
