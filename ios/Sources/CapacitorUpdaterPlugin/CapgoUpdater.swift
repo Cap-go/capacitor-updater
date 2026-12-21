@@ -919,6 +919,7 @@ import UIKit
     /// Sends a latched `version_below_native` stat once stats can be queued (for example after plugin load).
     func flushPendingVersionBelowNativeStat() {
         if self.statsUrl.isEmpty {
+            clearPendingVersionBelowNativeStat()
             return
         }
         guard self.canQueueStats() else {
