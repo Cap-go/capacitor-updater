@@ -2467,32 +2467,23 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     /// deleting incomplete leftovers on the way. Copies are only reused on an exact in-process fingerprint
     /// (manifest) or checksum (ZIP) match.
     private func retainedErrorBlocksAutomaticUpdate(
-        retainedError: BundleInfo?,
         latestVersionName: String,
-        current: BundleInfo
+        current: BundleInfo,
+        retainedError: BundleInfo? = nil
     ) -> Bool {
-        guard let retainedError else {
+        let resolved = retainedError
+            ?? self.implementation.getBundleInfosByVersionName(version: latestVersionName)
+            .first(where: { $0.isErrorStatus() })
+        guard let resolved else {
             return false
         }
-        let interrupted = self.implementation.isInterruptedDownloadBundle(bundleId: retainedError.getId())
+        let interrupted = self.implementation.isInterruptedDownloadBundle(bundleId: resolved.getId())
         let retryable = self.shouldRetryDownloadForExistingBundle(
-            retainedError,
+            resolved,
             latestVersionName: latestVersionName,
             current: current
         )
         return !(interrupted && retryable)
-    }
-
-    private func retainedErrorBlocksAutomaticUpdate(
-        latestVersionName: String,
-        current: BundleInfo
-    ) -> Bool {
-        let matchingBundles = self.implementation.getBundleInfosByVersionName(version: latestVersionName)
-        return self.retainedErrorBlocksAutomaticUpdate(
-            retainedError: matchingBundles.first(where: { $0.isErrorStatus() }),
-            latestVersionName: latestVersionName,
-            current: current
-        )
     }
 
     private func findReusableStoredBundle(

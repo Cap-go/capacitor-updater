@@ -468,6 +468,15 @@ extension CapacitorUpdaterPlugin {
         }
     }
 
+    private func stagePreviewSelectionIdentity(
+        from preview: [String: Any],
+        rollback: inout PreviewSelectionRollbackState
+    ) {
+        self.updateCurrentPreviewSessionMetadata(from: preview)
+        self.activatePreviewSessionState()
+        rollback.recordPostSelectionChannelGeneration(self.captureChannelGenerationForPreviewRollback())
+    }
+
     private func capturePreviewSelectionRollbackState(
         previewTargetBundleId: String? = nil,
         previewTargetBundlePreviousStatus: String? = nil
