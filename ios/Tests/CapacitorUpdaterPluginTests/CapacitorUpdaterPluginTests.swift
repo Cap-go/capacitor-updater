@@ -3485,13 +3485,15 @@ class CapacitorUpdaterTests: XCTestCase {
             version: "1.0.0",
             status: .SUCCESS
         )
+        updater.downloadedBundleValue = handoffBundle
         let testPlugin = TestableCapacitorUpdaterPlugin()
         testPlugin.implementation = updater
         testPlugin.setAutoUpdateModeForTesting("atBackground")
+        let staleAdmission = testPlugin.captureBackgroundCheckGenerationForTesting()
         testPlugin.supersedeInFlightBackgroundCheckGenerationForTesting()
         testPlugin.recordAndNotifySupersededVerifiedBundleHandoffForTesting(
             handoffBundle,
-            admittedBackgroundCheckGeneration: 1
+            admittedBackgroundCheckGeneration: staleAdmission
         )
         XCTAssertEqual(updater.lastSetNextBundleId, handoffBundle.getId())
         XCTAssertEqual(testPlugin.notifiedEventNames.filter { $0 == "updateAvailable" }.count, 1)
