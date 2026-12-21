@@ -787,9 +787,7 @@ extension CapacitorUpdaterPlugin {
             }
 
             let bundle = self.implementation.getBundleInfo(id: id)
-            self.updateCurrentPreviewSessionMetadata(from: preview)
-            self.activatePreviewSessionState()
-            rollback.recordPostSelectionChannelGeneration(self.captureChannelGenerationForPreviewRollback())
+            self.stagePreviewSelectionIdentity(from: preview, rollback: &rollback)
             guard self.reloadWithoutWaitingForAppReady() else {
                 self.revertFailedPreviewSelection(rollback)
                 self.hidePreviewTransitionLoader(reason: "set-preview-reload-failed")
@@ -847,9 +845,7 @@ extension CapacitorUpdaterPlugin {
         }
 
         let bundle = self.implementation.getBundleInfo(id: id)
-        self.updateCurrentPreviewSessionMetadata(from: preview)
-        self.activatePreviewSessionState()
-        rollback.recordPostSelectionChannelGeneration(self.captureChannelGenerationForPreviewRollback())
+        self.stagePreviewSelectionIdentity(from: preview, rollback: &rollback)
         guard self.reloadWithoutWaitingForAppReady() else {
             self.revertFailedPreviewSelection(rollback)
             self.hidePreviewTransitionLoader(reason: "set-preview-menu-reload-failed")

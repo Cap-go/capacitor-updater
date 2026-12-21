@@ -6300,9 +6300,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     // the ERROR copy is listed after a newer same-version bundle.
                     let retainedError = versionSnapshot.retainedErrorBundle
                     let retainedErrorBlocksAutoUpdate = self.retainedErrorBlocksAutomaticUpdate(
-                        retainedError: retainedError,
                         latestVersionName: latestVersionName,
-                        current: current
+                        current: current,
+                        retainedError: retainedError
                     )
                     if retainedErrorBlocksAutoUpdate, let retainedError {
                         nextImpl = retainedError
@@ -6530,9 +6530,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         if let retainedError = self.implementation.getBundleInfosByVersionName(version: latestVersionName)
                             .first(where: { $0.isErrorStatus() }),
                            self.retainedErrorBlocksAutomaticUpdate(
-                               retainedError: retainedError,
                                latestVersionName: latestVersionName,
-                               current: current
+                               current: current,
+                               retainedError: retainedError
                            ) {
                             nextImpl = retainedError
                         }
