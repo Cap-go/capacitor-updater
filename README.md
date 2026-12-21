@@ -591,8 +591,8 @@ export default config;
 
 If you only need one isolated capability from this plugin without the full feature set:
 
-- [`@capgo/capacitor-live-reload`](https://github.com/Cap-go/capacitor-live-reload) ([docs](https://capgo.app/docs/plugins/live-reload/)) — Focused alternative if you only need Reloading WebView bundles and files remotely on device. Development-only live reload connected directly to a remote Vite dev server (`configureServer`, `connect`, `reloadFile`) for fast iteration.
-- [`@capgo/capacitor-app-update`](https://github.com/Cap-go/capacitor-app-update) ([docs](https://capgo.app/docs/plugins/app-update/)) — Focused alternative if you only need native Google Play In-App Updates (immediate/flexible) and Apple App Store version checks (`getAppUpdateInfo`, `performImmediateUpdate`, `startFlexibleUpdate`) without OTA live updates, channels, or bundle rollback.
+- [`@capgo/capacitor-live-reload`](https://github.com/Cap-go/capacitor-live-reload) ([docs](https://capgo.app/docs/plugins/live-reload/)): Focused alternative if you only need reloading WebView bundles and files remotely on device. Development-only live reload connected directly to a remote Vite dev server (`configureServer`, `connect`, `reloadFile`) for fast iteration.
+- [`@capgo/capacitor-app-update`](https://github.com/Cap-go/capacitor-app-update) ([docs](https://capgo.app/docs/plugins/app-update/)): Requires Capacitor 9 (no Capacitor 8 release is published). Focused alternative if you only need native Google Play In-App Updates (immediate/flexible) and Apple App Store version checks (`getAppUpdateInfo`, `performImmediateUpdate`, `startFlexibleUpdate`) without OTA live updates, channels, or bundle rollback.
 
 <!-- capgo-related-plugins:end -->
 
