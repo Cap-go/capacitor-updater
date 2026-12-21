@@ -3592,25 +3592,11 @@ class CapacitorUpdaterTests: XCTestCase {
         plugin.implementation = updater
         plugin.previewSessionEnabled = false
         updater.previewSession = false
-        let rollback = CapacitorUpdaterPlugin.PreviewSelectionRollbackState(
+        plugin.revertFailedPreviewSelectionForTesting(
             previewSessionWasActive: true,
             resetState: updater.captureResetState(),
-            stagedQueueGeneration: 0,
-            stagedActiveGeneration: 0,
-            previewTargetBundleId: nil,
-            previewTargetBundlePreviousStatus: nil,
-            appId: updater.appId,
-            previewAppId: nil,
-            previewPayloadUrl: nil,
-            previewName: nil,
-            previewSource: nil,
-            shakeMenuEnabled: false,
-            shakeChannelSelectorEnabled: false,
-            shakeMenuGesture: "shake",
-            activePreviewDefaultChannel: nil,
-            previewSessionAlertPending: false
+            appId: updater.appId
         )
-        plugin.revertFailedPreviewSelectionForTesting(rollback)
         XCTAssertFalse(plugin.previewSessionEnabled)
         XCTAssertFalse(updater.previewSession)
     }

@@ -443,7 +443,7 @@ extension CapacitorUpdaterPlugin {
         return true
     }
 
-    internal struct PreviewSelectionRollbackState {
+    private struct PreviewSelectionRollbackState {
         let previewSessionWasActive: Bool
         let resetState: CapgoUpdater.ResetState
         let stagedQueueGeneration: UInt64
@@ -488,7 +488,29 @@ extension CapacitorUpdaterPlugin {
         )
     }
 
-    internal func revertFailedPreviewSelectionForTesting(_ rollback: PreviewSelectionRollbackState) {
+    internal func revertFailedPreviewSelectionForTesting(
+        previewSessionWasActive: Bool,
+        resetState: CapgoUpdater.ResetState,
+        appId: String
+    ) {
+        let rollback = PreviewSelectionRollbackState(
+            previewSessionWasActive: previewSessionWasActive,
+            resetState: resetState,
+            stagedQueueGeneration: 0,
+            stagedActiveGeneration: 0,
+            previewTargetBundleId: nil,
+            previewTargetBundlePreviousStatus: nil,
+            appId: appId,
+            previewAppId: nil,
+            previewPayloadUrl: nil,
+            previewName: nil,
+            previewSource: nil,
+            shakeMenuEnabled: false,
+            shakeChannelSelectorEnabled: false,
+            shakeMenuGesture: "shake",
+            activePreviewDefaultChannel: nil,
+            previewSessionAlertPending: false
+        )
         self.revertFailedPreviewSelection(rollback)
     }
 
