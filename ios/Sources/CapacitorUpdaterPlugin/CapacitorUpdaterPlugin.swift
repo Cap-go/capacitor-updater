@@ -3045,24 +3045,78 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return self.implementation.hasStoredDownloadedBundle(id: bundle.getId())
     }
 
-    private func attemptVerifiedDiskBundleHandoffAfterSupersededCheck(latestVersionName: String) {
+    private func verifiedStoredBundleMatchingLatestOffer(res: AppVersion, current: BundleInfo) -> BundleInfo? {
+        let latestVersionName = res.version.isEmpty ? current.getVersionName() : res.version
+        guard !latestVersionName.isEmpty, latestVersionName != "builtin" else {
+            return nil
+        }
+        let sessionKey = res.sessionKey ?? ""
+        if !self.implementation.publicKey.isEmpty, !CryptoCipher.isValidSessionKey(sessionKey) {
+            return nil
+        }
+        do {
+            let descriptor: VersionDownloadDescriptor
+            if let manifest = res.manifest {
+                guard let downloadUrl = URL(string: res.url) else {
+                    return nil
+                }
+                descriptor = try self.validateAndBuildDownloadDescriptor(
+                    url: downloadUrl,
+                    version: latestVersionName,
+                    sessionKey: sessionKey,
+                    expectedZipChecksum: "",
+                    manifestEntries: manifest
+                )
+            } else {
+                let offeredZipChecksum = try? CryptoCipher.decryptChecksum(
+                    checksum: res.checksum,
+                    publicKey: self.implementation.publicKey
+                )
+                guard let expectedZipChecksum = offeredZipChecksum, !expectedZipChecksum.isEmpty else {
+                    return nil
+                }
+                descriptor = try self.validateAndBuildDownloadDescriptor(
+                    url: URL(string: res.url),
+                    version: latestVersionName,
+                    sessionKey: sessionKey,
+                    expectedZipChecksum: expectedZipChecksum,
+                    manifestEntries: nil
+                )
+            }
+            let expectedZipChecksum: String?
+            if res.manifest == nil {
+                expectedZipChecksum = try? CryptoCipher.decryptChecksum(
+                    checksum: res.checksum,
+                    publicKey: self.implementation.publicKey
+                )
+            } else {
+                expectedZipChecksum = nil
+            }
+            return self.findReusableStoredBundle(
+                version: latestVersionName,
+                descriptor: descriptor,
+                expectedZipChecksum: expectedZipChecksum
+            )
+        } catch {
+            return nil
+        }
+    }
+
+    private func attemptVerifiedDiskBundleHandoffAfterSupersededCheck(
+        res: AppVersion,
+        current: BundleInfo,
+        admittedBackgroundCheckGeneration: UInt64
+    ) {
         guard self.shouldAutoSetNextBundle() else {
             return
         }
-        guard !latestVersionName.isEmpty, latestVersionName != "builtin" else {
+        guard let stored = self.verifiedStoredBundleMatchingLatestOffer(res: res, current: current) else {
             return
         }
-        guard let disk = self.implementation.getBundleInfoByVersionName(version: latestVersionName) else {
-            return
-        }
-        let stored = self.implementation.getBundleInfo(id: disk.getId())
-        guard !stored.isErrorStatus(), !stored.isDeleted(), !stored.isDeleting() else {
-            return
-        }
-        guard self.implementation.hasStoredDownloadedBundle(id: disk.getId()) else {
-            return
-        }
-        _ = self.attemptQueueVerifiedHandoffBundle(stored, admittedBackgroundCheckGeneration: nil)
+        _ = self.attemptQueueVerifiedHandoffBundle(
+            stored,
+            admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
+        )
     }
 
     @discardableResult
@@ -3081,7 +3135,15 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
            !queued.isErrorStatus() {
             return false
         }
-        switch self.queueBundleForNextBackgroundInstall(bundle, admittedBackgroundCheckGeneration: nil) {
+        do {
+            try self.implementation.requireVersionNotBelowBuiltin(bundle.getVersionName())
+        } catch {
+            return false
+        }
+        switch self.queueBundleForNextBackgroundInstall(
+            bundle,
+            admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
+        ) {
         case .queued:
             self.notifySupersededVerifiedUpdateAvailable(
                 bundle,
@@ -3095,18 +3157,26 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
-    private func recordSupersededVerifiedBundleHandoff(_ bundle: BundleInfo) {
-        if self.attemptQueueVerifiedHandoffBundle(bundle, admittedBackgroundCheckGeneration: nil) {
+    @discardableResult
+    private func recordSupersededVerifiedBundleHandoff(
+        _ bundle: BundleInfo,
+        admittedBackgroundCheckGeneration: UInt64?
+    ) -> Bool {
+        if self.attemptQueueVerifiedHandoffBundle(
+            bundle,
+            admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
+        ) {
             self.downloadLock.lock()
             self.pendingVerifiedBundleHandoff = nil
             self.pendingVerifiedBundleHandoffForGeneration = nil
             self.downloadLock.unlock()
-            return
+            return true
         }
         self.downloadLock.lock()
         self.pendingVerifiedBundleHandoff = bundle
         self.pendingVerifiedBundleHandoffForGeneration = self.backgroundCheckGeneration
         self.downloadLock.unlock()
+        return false
     }
 
     /// Queues a verified bundle left behind when a superseded check could not write next, or when a replacement check failed before it had an offer.
@@ -3129,13 +3199,24 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     self.pendingVerifiedBundleHandoffForGeneration = nil
                 }
             } else if !self.downloadInProgress {
-                handoff = pending
-                self.pendingVerifiedBundleHandoff = nil
-                self.pendingVerifiedBundleHandoffForGeneration = nil
+                let pendingGeneration = self.pendingVerifiedBundleHandoffForGeneration
+                if pendingGeneration != self.backgroundCheckGeneration {
+                    self.pendingVerifiedBundleHandoff = nil
+                    self.pendingVerifiedBundleHandoffForGeneration = nil
+                } else {
+                    handoff = pending
+                    self.pendingVerifiedBundleHandoff = nil
+                    self.pendingVerifiedBundleHandoffForGeneration = nil
+                }
             }
         }
         self.downloadLock.unlock()
         guard let bundle = handoff else {
+            return
+        }
+        if let queued = self.implementation.getNextBundle(),
+           queued.getId() != bundle.getId(),
+           !queued.isErrorStatus() {
             return
         }
         _ = self.attemptQueueVerifiedHandoffBundle(bundle, admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration)
@@ -3146,12 +3227,17 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         admittedBackgroundCheckGeneration: UInt64?,
         retainUntilConsumed: Bool
     ) {
-        self.recordSupersededVerifiedBundleHandoff(bundle)
-        self.notifySupersededVerifiedUpdateAvailable(
+        let alreadyNotified = self.recordSupersededVerifiedBundleHandoff(
             bundle,
-            admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
-            retainUntilConsumed: retainUntilConsumed
+            admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
         )
+        if !alreadyNotified {
+            self.notifySupersededVerifiedUpdateAvailable(
+                bundle,
+                admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
+                retainUntilConsumed: retainUntilConsumed
+            )
+        }
     }
 
     private func notifySupersededVerifiedUpdateAvailable(
@@ -5645,8 +5731,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 return
             }
             if !self.backgroundCheckGenerationStillCurrent(admittedBackgroundCheckGeneration) {
-                let latestVersionName = res.version.isEmpty ? current.getVersionName() : res.version
-                self.attemptVerifiedDiskBundleHandoffAfterSupersededCheck(latestVersionName: latestVersionName)
+                self.attemptVerifiedDiskBundleHandoffAfterSupersededCheck(
+                    res: res,
+                    current: current,
+                    admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
+                )
                 self.clearDownloadInProgressState(forCheckGeneration: admittedBackgroundCheckGeneration)
                 self.endBackGroundTask(forCheckGeneration: admittedBackgroundCheckGeneration)
                 return

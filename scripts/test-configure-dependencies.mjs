@@ -161,16 +161,40 @@ function testConfigureRoundTrip() {
 
     const tmpIosOnly = makeTempFixture();
     try {
+      const strippedFlags = {
+        shakeMenu: false,
+        preview: false,
+        allowModifyUrl: false,
+        allowModifyAppId: false,
+      };
+      const wroteStripAll = configureDependencies(tmpIosOnly, strippedFlags);
+      assert.deepEqual(wroteStripAll.sort(), [
+        'CapgoCapacitorUpdater.podspec',
+        'Package.swift',
+        'android/gradle.properties',
+      ]);
+
+      const pkgStripped = fs.readFileSync(path.join(tmpIosOnly, 'Package.swift'), 'utf8');
+      assert.match(pkgStripped, /shakeMenu=false/);
+      assert.match(pkgStripped, /exclude: \[\s*"PreviewSession\.swift",\s*"ShakeMenu\.swift",/);
+      assert.doesNotMatch(pkgStripped, /CAPGO_UPDATER_SHAKE_MENU/);
+      const gradleStripped = fs.readFileSync(
+        path.join(tmpIosOnly, 'android', 'gradle.properties'),
+        'utf8',
+      );
+      assert.match(gradleStripped, /capgoUpdater\.shakeMenu\.include=false/);
+
       const wroteIos = configureDependencies(
         tmpIosOnly,
         { shakeMenu: true, preview: false, allowModifyUrl: false, allowModifyAppId: false },
         'ios',
       );
-      assert.deepEqual(wroteIos, []);
+      assert.deepEqual(wroteIos.sort(), ['CapgoCapacitorUpdater.podspec', 'Package.swift']);
 
       const pkgShakeOnly = fs.readFileSync(path.join(tmpIosOnly, 'Package.swift'), 'utf8');
-      assert.match(pkgShakeOnly, /"PreviewSession\.swift"/);
-      assert.doesNotMatch(pkgShakeOnly, /"ShakeMenu\.swift"/);
+      assert.match(pkgShakeOnly, /shakeMenu=true/);
+      assert.match(pkgShakeOnly, /exclude: \[\s*"PreviewSession\.swift",\s*\],/);
+      assert.doesNotMatch(pkgShakeOnly, /exclude:[\s\S]*ShakeMenu\.swift/);
       assert.match(pkgShakeOnly, /\.define\("CAPGO_UPDATER_SHAKE_MENU"\)/);
       assert.doesNotMatch(pkgShakeOnly, /CAPGO_UPDATER_PREVIEW/);
 
@@ -178,7 +202,7 @@ function testConfigureRoundTrip() {
         path.join(tmpIosOnly, 'android', 'gradle.properties'),
         'utf8',
       );
-      assert.match(gradleUnchanged, /capgoUpdater\.shakeMenu\.include=true/);
+      assert.match(gradleUnchanged, /capgoUpdater\.shakeMenu\.include=false/);
     } finally {
       fs.rmSync(tmpIosOnly, { recursive: true, force: true });
     }
