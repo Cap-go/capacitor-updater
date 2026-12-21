@@ -3499,6 +3499,122 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertEqual(testPlugin.notifiedEventNames.filter { $0 == "noNeedUpdate" }.count, 0)
     }
 
+    func testVerifiedHandoffDiscardedAfterNewerBackgroundCheckCommittedDifferentBundle() {
+        let handoffBundle = makeOnlyDownloadBundle(id: "handoff-id", version: "2.0.0")
+        let committedBundle = makeOnlyDownloadBundle(id: "committed-id", version: "2.0.0")
+        let updater = FreshDownloadCapgoUpdater()
+        updater.currentBundleValue = makeOnlyDownloadBundle(
+            id: "live-id",
+            version: "1.0.0",
+            status: .SUCCESS
+        )
+        let testPlugin = TestableCapacitorUpdaterPlugin()
+        testPlugin.implementation = updater
+        testPlugin.setAutoUpdateModeForTesting("atBackground")
+        testPlugin.recordBackgroundCheckInstallSelectionCommittedForTesting(
+            generation: 2,
+            bundleId: committedBundle.getId()
+        )
+        XCTAssertFalse(
+            testPlugin.attemptQueueVerifiedHandoffBundleForTesting(
+                handoffBundle,
+                admittedBackgroundCheckGeneration: 1
+            )
+        )
+        XCTAssertNil(updater.lastSetNextBundleId)
+    }
+
+    func testCommittedInstallClearsSupersededPendingHandoff() {
+        let handoffBundle = makeOnlyDownloadBundle(id: "handoff-id", version: "2.0.0")
+        let committedBundle = makeOnlyDownloadBundle(id: "committed-id", version: "2.0.0")
+        let updater = FreshDownloadCapgoUpdater()
+        updater.currentBundleValue = makeOnlyDownloadBundle(
+            id: "live-id",
+            version: "1.0.0",
+            status: .SUCCESS
+        )
+        let testPlugin = TestableCapacitorUpdaterPlugin()
+        testPlugin.implementation = updater
+        testPlugin.setAutoUpdateModeForTesting("atBackground")
+        testPlugin.seedPendingVerifiedBundleHandoffForTesting(bundle: handoffBundle, generation: 1)
+        testPlugin.recordBackgroundCheckInstallSelectionCommittedForTesting(
+            generation: 2,
+            bundleId: committedBundle.getId()
+        )
+        testPlugin.flushPendingVerifiedBundleHandoffForTesting()
+        XCTAssertNil(updater.lastSetNextBundleId)
+    }
+
+    func testDiskHandoffLookupSkipsIncompleteWithoutDeleting() {
+        let downloading = makeOnlyDownloadBundle(id: "downloading-id", status: .DOWNLOADING, checksum: "")
+        let ready = makeOnlyDownloadBundle(id: "ready-id", checksum: "same-checksum")
+        let updater = FreshDownloadCapgoUpdater()
+        updater.currentBundleValue = makeOnlyDownloadBundle(
+            id: "live-id",
+            version: "1.0.0",
+            status: .SUCCESS
+        )
+        updater.existingBundleValue = downloading
+        updater.additionalVersionBundles = [ready]
+        let testPlugin = TestableCapacitorUpdaterPlugin()
+        testPlugin.implementation = updater
+        let found = testPlugin.findReusableStoredBundleForTesting(
+            version: "2.0.0",
+            expectedZipChecksum: "same-checksum",
+            cleanupIncomplete: false
+        )
+        XCTAssertEqual(found?.getId(), ready.getId())
+        XCTAssertEqual(updater.deleteCalls, 0)
+        XCTAssertEqual(
+            testPlugin.findReusableStoredBundleForTesting(
+                version: "2.0.0",
+                expectedZipChecksum: "same-checksum",
+                cleanupIncomplete: true
+            )?.getId(),
+            ready.getId()
+        )
+        XCTAssertEqual(updater.deleteCalls, 1)
+        XCTAssertEqual(updater.lastDeletedId, downloading.getId())
+    }
+
+    func testRevertFailedPreviewDoesNotReactivateWhenSessionEnded() {
+        let sessionActiveKey = "CapacitorUpdater.previewSession"
+        UserDefaults.standard.removeObject(forKey: sessionActiveKey)
+        defer { UserDefaults.standard.removeObject(forKey: sessionActiveKey) }
+
+        let plugin = TestableCapacitorUpdaterPlugin()
+        let updater = FreshDownloadCapgoUpdater()
+        updater.currentBundleValue = makeOnlyDownloadBundle(
+            id: "live-id",
+            version: "1.0.0",
+            status: .SUCCESS
+        )
+        plugin.implementation = updater
+        plugin.previewSessionEnabled = false
+        updater.previewSession = false
+        let rollback = CapacitorUpdaterPlugin.PreviewSelectionRollbackState(
+            previewSessionWasActive: true,
+            resetState: updater.captureResetState(),
+            stagedQueueGeneration: 0,
+            stagedActiveGeneration: 0,
+            previewTargetBundleId: nil,
+            previewTargetBundlePreviousStatus: nil,
+            appId: updater.appId,
+            previewAppId: nil,
+            previewPayloadUrl: nil,
+            previewName: nil,
+            previewSource: nil,
+            shakeMenuEnabled: false,
+            shakeChannelSelectorEnabled: false,
+            shakeMenuGesture: "shake",
+            activePreviewDefaultChannel: nil,
+            previewSessionAlertPending: false
+        )
+        plugin.revertFailedPreviewSelectionForTesting(rollback)
+        XCTAssertFalse(plugin.previewSessionEnabled)
+        XCTAssertFalse(updater.previewSession)
+    }
+
     func testOnlyDownloadModeBuiltinDoesNotNotifyWhenBuiltinIsCurrent() {
         let current = BundleInfo(
             id: BundleInfo.ID_BUILTIN,

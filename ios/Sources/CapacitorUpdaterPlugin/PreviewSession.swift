@@ -443,7 +443,7 @@ extension CapacitorUpdaterPlugin {
         return true
     }
 
-    private struct PreviewSelectionRollbackState {
+    internal struct PreviewSelectionRollbackState {
         let previewSessionWasActive: Bool
         let resetState: CapgoUpdater.ResetState
         let stagedQueueGeneration: UInt64
@@ -488,6 +488,10 @@ extension CapacitorUpdaterPlugin {
         )
     }
 
+    internal func revertFailedPreviewSelectionForTesting(_ rollback: PreviewSelectionRollbackState) {
+        self.revertFailedPreviewSelection(rollback)
+    }
+
     private func revertFailedPreviewSelection(_ rollback: PreviewSelectionRollbackState) {
         if let targetId = rollback.previewTargetBundleId,
            let previousStatus = rollback.previewTargetBundlePreviousStatus {
@@ -513,7 +517,8 @@ extension CapacitorUpdaterPlugin {
         self.shakeChannelSelectorEnabled = rollback.shakeChannelSelectorEnabled
         self.shakeMenuGesture = rollback.shakeMenuGesture
         self.syncShakeMenuGestureRecognizer()
-        if rollback.previewSessionWasActive {
+        if rollback.previewSessionWasActive,
+           UserDefaults.standard.bool(forKey: self.previewSessionDefaultsKey) {
             if let channel = rollback.activePreviewDefaultChannel, !channel.isEmpty {
                 self.applyRestoredDefaultChannelFromPreview(channel)
             }
@@ -524,6 +529,10 @@ extension CapacitorUpdaterPlugin {
                 rollback.previewSessionAlertPending,
                 forKey: self.previewSessionAlertPendingDefaultsKey
             )
+        } else if rollback.previewSessionWasActive {
+            self.previewSessionEnabled = false
+            self.previewSessionAlertPending = false
+            self.implementation.previewSession = false
         } else {
             if !self.restorePreviewPreviousDefaultChannel() {
                 logger.warn("Default channel preview restore will retry after failed preview selection")

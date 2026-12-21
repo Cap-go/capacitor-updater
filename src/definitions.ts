@@ -537,9 +537,11 @@ declare module '@capacitor/cli' {
        * Native shake/gesture menu code is compiled in when `shakeMenu`, `allowShakeChannelSelector`, or
        * `allowPreview` is `true`, or on Capacitor Updater v8 when the gesture keys are left unset and
        * {@link PluginsConfig.CapacitorUpdater.stripShakeMenu} is not `true` (v8 keeps legacy apps working with runtime
-       * `setShakeMenu` / `setShakeChannelSelector`). Set `stripShakeMenu: true` before `cap sync` to omit the native
-       * menu from the build. Preview session native code (`PreviewSession.swift` on iOS) follows
-       * {@link PluginsConfig.CapacitorUpdater.allowPreview} only, not this flag alone.
+       * `setShakeMenu` / `setShakeChannelSelector`). On v8, `allowPreview: true`, `shakeMenu: true`, and
+       * `allowShakeChannelSelector: true` override `stripShakeMenu: true` and keep the native menu in the build.
+       * Set `stripShakeMenu: true` before `cap sync` to omit the native menu when no v8 override applies. Preview
+       * session native code (`PreviewSession.swift` on iOS) follows {@link PluginsConfig.CapacitorUpdater.allowPreview}
+       * only, not this flag alone.
        *
        * @default false
        * @since  7.5.0
@@ -547,15 +549,17 @@ declare module '@capacitor/cli' {
       shakeMenu?: boolean;
 
       /**
-       * When `true` before `cap sync`, native shake/gesture menu sources are omitted from the iOS and Android build even
-       * on v8. When omitted on v8, native menu code stays included so runtime `setShakeMenu` /
-       * {@link CapacitorUpdaterPlugin.setShakeChannelSelector} can enable the gesture without a rebuild. On newer plugin
-       * majors, the menu is omitted unless `shakeMenu`, {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector},
-       * or {@link PluginsConfig.CapacitorUpdater.allowPreview} is `true`.
+       * When `true` before `cap sync`, native shake/gesture menu sources are omitted from the iOS and Android build.
+       * When omitted on v8, native menu code stays included so runtime `setShakeMenu` /
+       * {@link CapacitorUpdaterPlugin.setShakeChannelSelector} can enable the gesture without a rebuild. On v8,
+       * `shakeMenu: true`, {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector}, and
+       * {@link PluginsConfig.CapacitorUpdater.allowPreview} override `stripShakeMenu: true` and include the native menu.
+       * On plugin majors after v8, the menu is omitted unless one of those enable flags is `true`.
        *
-       * `cap sync` rejects this flag together with `shakeMenu: true`, {@link PluginsConfig.CapacitorUpdater.allowPreview},
-       * or {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector}: those options need the native menu in the
-       * build. Runtime {@link CapacitorUpdaterPlugin.setShakeChannelSelector} only works when native shake menu code was
+       * On plugin majors after v8, `cap sync` rejects `stripShakeMenu: true` together with `shakeMenu: true`,
+       * {@link PluginsConfig.CapacitorUpdater.allowPreview}, or {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector}
+       * because those options need the native menu in the build. v8 does not throw for that combination; the enable flags
+       * win. Runtime {@link CapacitorUpdaterPlugin.setShakeChannelSelector} only works when native shake menu code was
        * not stripped.
        *
        * @since 8.48.0
@@ -581,7 +585,8 @@ declare module '@capacitor/cli' {
        * The native gesture can be changed with {@link PluginsConfig.CapacitorUpdater.shakeMenuGesture}.
        *
        * Native shake/gesture menu code follows the same `cap sync` rules as {@link PluginsConfig.CapacitorUpdater.shakeMenu}
-       * (v8 includes it unless {@link PluginsConfig.CapacitorUpdater.stripShakeMenu} is `true`). Runtime
+       * (on v8, {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector} overrides
+       * {@link PluginsConfig.CapacitorUpdater.stripShakeMenu}; otherwise v8 includes the menu unless stripped). Runtime
        * {@link CapacitorUpdaterPlugin.setShakeChannelSelector} requires the native code to be present in the build.
        * Preview session native code (`PreviewSession.swift` on iOS) follows
        * {@link PluginsConfig.CapacitorUpdater.allowPreview} only.
