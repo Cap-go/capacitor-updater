@@ -340,6 +340,32 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return defaults.object(forKey: key) as? String
     }
 
+    /// Read-only restoration of URLs saved when `persistModifyUrl` was enabled at setter time.
+    static func resolvedModifyUrlsAtLoad(
+        persistModifyUrl: Bool,
+        defaults: UserDefaults,
+        configuredUpdateUrl: String,
+        configuredStatsUrl: String,
+        configuredChannelUrl: String
+    ) -> (updateUrl: String, statsUrl: String, channelUrl: String) {
+        guard persistModifyUrl else {
+            return (configuredUpdateUrl, configuredStatsUrl, configuredChannelUrl)
+        }
+        var updateUrl = configuredUpdateUrl
+        var statsUrl = configuredStatsUrl
+        var channelUrl = configuredChannelUrl
+        if let storedUpdateUrl = persistedEndpoint("CapacitorUpdater.updateUrl", enabled: true, defaults: defaults) {
+            updateUrl = storedUpdateUrl
+        }
+        if let storedStatsUrl = persistedEndpoint("CapacitorUpdater.statsUrl", enabled: true, defaults: defaults) {
+            statsUrl = storedStatsUrl
+        }
+        if let storedChannelUrl = persistedEndpoint("CapacitorUpdater.channelUrl", enabled: true, defaults: defaults) {
+            channelUrl = storedChannelUrl
+        }
+        return (updateUrl, statsUrl, channelUrl)
+    }
+
     private var allowManualBundleError = false
     #if CAPGO_UPDATER_PREVIEW
     var allowPreview = false
@@ -474,8 +500,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         autoSplashscreenLoader = getConfig().getBoolean("autoSplashscreenLoader", false)
         let splashscreenTimeoutValue = getConfig().getInt("autoSplashscreenTimeout", 10000)
         autoSplashscreenTimeout = max(0, splashscreenTimeoutValue)
-        updateUrl = getConfig().getString("updateUrl", CapacitorUpdaterPlugin.updateUrlDefault)!
-        if persistModifyUrl, getConfig().getBoolean("allowModifyUrl", false),
+        let configuredUpdateUrl = getConfig().getString("updateUrl", CapacitorUpdaterPlugin.updateUrlDefault)!
+        updateUrl = configuredUpdateUrl
+        if persistModifyUrl,
            let storedUpdateUrl = UserDefaults.standard.object(forKey: updateUrlDefaultsKey) as? String {
             updateUrl = storedUpdateUrl
             logger.info("Loaded persisted updateUrl")
@@ -558,17 +585,23 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         )
         #endif
         logger.info("appId \(implementation.appId)")
-        implementation.statsUrl = getConfig().getString("statsUrl", CapacitorUpdaterPlugin.statsUrlDefault)!
-        implementation.channelUrl = getConfig().getString("channelUrl", CapacitorUpdaterPlugin.channelUrlDefault)!
-        if persistModifyUrl, getConfig().getBoolean("allowModifyUrl", false) {
-            if let storedStatsUrl = UserDefaults.standard.object(forKey: statsUrlDefaultsKey) as? String {
-                implementation.statsUrl = storedStatsUrl
-                logger.info("Loaded persisted statsUrl")
-            }
-            if let storedChannelUrl = UserDefaults.standard.object(forKey: channelUrlDefaultsKey) as? String {
-                implementation.channelUrl = storedChannelUrl
-                logger.info("Loaded persisted channelUrl")
-            }
+        let configuredStatsUrl = getConfig().getString("statsUrl", CapacitorUpdaterPlugin.statsUrlDefault)!
+        let configuredChannelUrl = getConfig().getString("channelUrl", CapacitorUpdaterPlugin.channelUrlDefault)!
+        let resolvedModifyUrls = Self.resolvedModifyUrlsAtLoad(
+            persistModifyUrl: persistModifyUrl,
+            defaults: .standard,
+            configuredUpdateUrl: updateUrl,
+            configuredStatsUrl: configuredStatsUrl,
+            configuredChannelUrl: configuredChannelUrl
+        )
+        updateUrl = resolvedModifyUrls.updateUrl
+        implementation.statsUrl = resolvedModifyUrls.statsUrl
+        implementation.channelUrl = resolvedModifyUrls.channelUrl
+        if persistModifyUrl, implementation.statsUrl != configuredStatsUrl {
+            logger.info("Loaded persisted statsUrl")
+        }
+        if persistModifyUrl, implementation.channelUrl != configuredChannelUrl {
+            logger.info("Loaded persisted channelUrl")
         }
         if implementation.httpsOnly {
             for (label, value) in [("updateUrl", updateUrl), ("statsUrl", implementation.statsUrl), ("channelUrl", implementation.channelUrl)]

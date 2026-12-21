@@ -331,6 +331,38 @@ final class UpdateLifecycleTests: XCTestCase {
         wait(for: [done], timeout: max(seconds + 5, 10))
     }
 
+    func testPersistedModifyUrlsRestoreWhenPersistEnabledRegardlessOfAllowModifyUrl() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let configuredBase = "https://config.example.com"
+        defaults.set("https://stored.example.com/update", forKey: "CapacitorUpdater.updateUrl")
+        defaults.set("https://stored.example.com/stats", forKey: "CapacitorUpdater.statsUrl")
+        defaults.set("https://stored.example.com/channel", forKey: "CapacitorUpdater.channelUrl")
+
+        let restored = CapacitorUpdaterPlugin.resolvedModifyUrlsAtLoad(
+            persistModifyUrl: true,
+            defaults: defaults,
+            configuredUpdateUrl: configuredBase + "/update",
+            configuredStatsUrl: configuredBase + "/stats",
+            configuredChannelUrl: configuredBase + "/channel"
+        )
+        XCTAssertEqual(restored.updateUrl, "https://stored.example.com/update")
+        XCTAssertEqual(restored.statsUrl, "https://stored.example.com/stats")
+        XCTAssertEqual(restored.channelUrl, "https://stored.example.com/channel")
+
+        let configuredOnly = CapacitorUpdaterPlugin.resolvedModifyUrlsAtLoad(
+            persistModifyUrl: false,
+            defaults: defaults,
+            configuredUpdateUrl: configuredBase + "/update",
+            configuredStatsUrl: configuredBase + "/stats",
+            configuredChannelUrl: configuredBase + "/channel"
+        )
+        XCTAssertEqual(configuredOnly.updateUrl, configuredBase + "/update")
+        XCTAssertEqual(configuredOnly.statsUrl, configuredBase + "/stats")
+        XCTAssertEqual(configuredOnly.channelUrl, configuredBase + "/channel")
+    }
+
     func testPersistedEndpointsAndLiveAppIdSurviveFeatureChanges() throws {
         let suite = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
