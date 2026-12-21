@@ -518,7 +518,7 @@ extension CapacitorUpdaterPlugin {
             shakeMenuGesture: "shake",
             activePreviewDefaultChannel: nil,
             previewSessionAlertPending: false,
-            stagedChannelGeneration: 0
+            stagedChannelGeneration: stagedChannelGeneration
         )
         self.revertFailedPreviewSelection(rollback)
     }
@@ -587,10 +587,7 @@ extension CapacitorUpdaterPlugin {
     }
 
     private func restoreAppIdentityIfStillOwnedByPreviewSelection(_ rollback: PreviewSelectionRollbackState) {
-        self.defaultChannelStateLock.lock()
-        let stillOwned = self.channelGeneration == rollback.stagedChannelGeneration
-        self.defaultChannelStateLock.unlock()
-        if stillOwned {
+        if self.captureChannelGenerationForPreviewRollback() == rollback.stagedChannelGeneration {
             self.replaceAppIdentity(rollback.appId)
         }
     }
