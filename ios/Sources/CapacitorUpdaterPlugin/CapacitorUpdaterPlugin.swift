@@ -309,6 +309,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     /// Newest background check generation that queued or installed a distinct bundle selection.
     private var backgroundCheckLastCommittedInstallGeneration: UInt64?
     private var backgroundCheckLastCommittedInstallBundleId: String?
+    internal var directUpdateBeforeDownloadLockForTesting: (() -> Void)?
     internal var directUpdateBeforeStagingLockForTesting: (() -> Void)?
 
     // Lock to ensure cleanup completes before downloads start
@@ -3643,6 +3644,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             logger.info("Direct update of \(next.getId()) was superseded before staging.")
             return .supersededBeforeStaging
         }
+        self.directUpdateBeforeDownloadLockForTesting?()
         self.downloadLock.lock()
         self.directUpdateBeforeStagingLockForTesting?()
         if let admitted = admittedBackgroundCheckGeneration,

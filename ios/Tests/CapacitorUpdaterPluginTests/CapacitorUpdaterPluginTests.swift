@@ -4806,7 +4806,7 @@ class CapacitorUpdaterTests: XCTestCase {
         )
     }
 
-    func testDirectUpdateRevalidatesBackgroundCheckUnderDownloadAndNextLocks() throws {
+    func testDirectUpdateRejectsSupersededAdmissionAtInitialGuard() throws {
         let (testPlugin, implementation) = try makeSplashTimeoutPlugin()
         defer { clearDelayStorage() }
         let bundle = try XCTUnwrap(implementation.downloadedBundleValue)
@@ -4816,6 +4816,27 @@ class CapacitorUpdaterTests: XCTestCase {
             testPlugin.applyDownloadedBundleForDirectUpdateForTesting(
                 bundle,
                 admittedBackgroundCheckGeneration: staleAdmission
+            ),
+            .supersededBeforeStaging
+        )
+        XCTAssertEqual(implementation.stagePendingReloadCalls, 0)
+    }
+
+    func testDirectUpdateRevalidatesBackgroundCheckUnderDownloadAndNextLocks() throws {
+        let (testPlugin, implementation) = try makeSplashTimeoutPlugin()
+        defer {
+            testPlugin.directUpdateBeforeDownloadLockForTesting = nil
+            clearDelayStorage()
+        }
+        let bundle = try XCTUnwrap(implementation.downloadedBundleValue)
+        let admitted = testPlugin.captureBackgroundCheckGenerationForTesting()
+        testPlugin.directUpdateBeforeDownloadLockForTesting = {
+            testPlugin.supersedeInFlightBackgroundCheckGenerationForTesting()
+        }
+        XCTAssertEqual(
+            testPlugin.applyDownloadedBundleForDirectUpdateForTesting(
+                bundle,
+                admittedBackgroundCheckGeneration: admitted
             ),
             .supersededBeforeStaging
         )
