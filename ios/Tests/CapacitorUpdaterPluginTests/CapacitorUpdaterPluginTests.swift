@@ -4072,25 +4072,35 @@ class CapacitorUpdaterTests: XCTestCase {
     }
 
     func testPreviewStagingCapturesFreshTargetStatusUnderNextBundleLock() {
+        final class TargetStatusCapgoUpdater: FreshDownloadCapgoUpdater {
+            var targetBundle: BundleInfo!
+            override func getBundleInfo(id: String?) -> BundleInfo {
+                if id == targetBundle.getId() {
+                    return targetBundle
+                }
+                return super.getBundleInfo(id: id)
+            }
+            override func stageBundleActivation(id: String) -> Bool {
+                return id == targetBundle.getId()
+            }
+        }
         let plugin = TestableCapacitorUpdaterPlugin()
         plugin.logger = Logger(withTag: "TestLogger", options: Logger.Options(level: .silent))
-        let updater = FreshDownloadCapgoUpdater()
+        let updater = TargetStatusCapgoUpdater()
         updater.setLogger(Logger(withTag: "TestLogger", options: Logger.Options(level: .silent)))
         updater.currentBundleValue = makeOnlyDownloadBundle(
             id: "live-id",
             version: "1.0.0",
             status: .SUCCESS
         )
-        updater.builtinBundleValue = BundleInfo(
-            id: BundleInfo.ID_BUILTIN,
-            version: "builtin",
-            status: .PENDING,
-            downloaded: "",
-            checksum: ""
+        updater.targetBundle = makeOnlyDownloadBundle(
+            id: "preview-target-id",
+            version: "2.0.0",
+            status: .PENDING
         )
         plugin.implementation = updater
         // Even if an earlier candidate lookup saw SUCCESS, staging reads the live status under nextBundleLock.
-        let capturedStatus = plugin.captureRollbackTargetStatusAndStageForTesting(id: BundleInfo.ID_BUILTIN)
+        let capturedStatus = plugin.captureRollbackTargetStatusAndStageForTesting(id: "preview-target-id")
         XCTAssertEqual(capturedStatus, BundleStatus.PENDING.localizedString)
     }
 
