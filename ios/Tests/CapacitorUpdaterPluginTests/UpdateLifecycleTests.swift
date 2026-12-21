@@ -124,6 +124,24 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
         storedBundles[id ?? ""] ?? currentBundleValue
     }
 
+    override func canSet(bundle: BundleInfo) -> Bool {
+        let id = bundle.getId()
+        if storedBundles[id] != nil {
+            if bundle.isBuiltin() {
+                return true
+            }
+            let status = bundle.getStatus()
+            return status == BundleStatus.PENDING.storedValue
+                || status == BundleStatus.SUCCESS.storedValue
+        }
+        if let downloadedBundleValue, downloadedBundleValue.getId() == id {
+            let status = downloadedBundleValue.getStatus()
+            return status == BundleStatus.PENDING.storedValue
+                || status == BundleStatus.SUCCESS.storedValue
+        }
+        return super.canSet(bundle: bundle)
+    }
+
     override func hasStoredDownloadedBundle(id: String) -> Bool {
         if id == BundleInfo.ID_BUILTIN {
             return true
