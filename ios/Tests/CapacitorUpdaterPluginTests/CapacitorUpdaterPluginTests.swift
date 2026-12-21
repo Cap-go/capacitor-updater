@@ -3295,12 +3295,7 @@ class CapacitorUpdaterTests: XCTestCase {
         }
         XCTAssertEqual(notifyAdmissionReached.wait(timeout: .now() + 5.0), .success, file: file, line: line)
         testPlugin.simulateTimedOutDownloadInProgressForTesting()
-        let failedResponse = AppVersion()
-        failedResponse.error = "network down"
-        updater.latestResponse = failedResponse
-        DispatchQueue.global(qos: .userInitiated).async {
-            _ = testPlugin.backgroundDownload()
-        }
+        testPlugin.supersedeInFlightBackgroundCheckGenerationForTesting()
         XCTAssertTrue(releaseNotifyAdmission.signal(), file: file, line: line)
         wait(for: [notified], timeout: 5.0)
         wait(for: [firstDone], timeout: 5.0)
