@@ -3523,7 +3523,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     func captureChannelGenerationForPreviewRollback() -> UInt64 {
         self.defaultChannelStateLock.lock()
         defer { self.defaultChannelStateLock.unlock() }
-        return self.channelGeneration
+        return UInt64(self.channelGeneration)
     }
 
     internal func bumpActiveBundleGenerationForTesting() {
