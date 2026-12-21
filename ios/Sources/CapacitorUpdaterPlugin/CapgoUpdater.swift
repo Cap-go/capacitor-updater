@@ -871,6 +871,8 @@ import UIKit
                 self.flushPendingVersionBelowNativeStat()
                 if self.sendVersionBelowNativeStatIfNeeded(version: version, message: message, appId: statsAppId) {
                     self.removePendingVersionBelowNativeStat(version, appId: statsAppId)
+                } else if deferVersionBelowNativeStat {
+                    self.appendPendingVersionBelowNativeStat(version, appId: statsAppId)
                 }
             } else if deferVersionBelowNativeStat {
                 self.appendPendingVersionBelowNativeStat(version, appId: statsAppId)

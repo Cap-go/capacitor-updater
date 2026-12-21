@@ -331,6 +331,15 @@ private class FreshDownloadCapgoUpdater: CapgoUpdater {
         lastStatsMetadata = metadata
         return true
     }
+
+    #if CAPGO_UPDATER_PREVIEW
+    var previewFallbackId: String?
+
+    override func setPreviewFallbackBundle(fallback: String?) -> Bool {
+        previewFallbackId = fallback
+        return true
+    }
+    #endif
 }
 
 private final class SplashTimeoutCapgoUpdater: FreshDownloadCapgoUpdater {
@@ -3670,6 +3679,21 @@ class CapacitorUpdaterTests: XCTestCase {
         )
     }
 
+    func testFailedFirstPreviewEntryRevertClearsPreviewFallback() {
+        let plugin = TestableCapacitorUpdaterPlugin()
+        plugin.logger = Logger(withTag: "TestLogger", options: Logger.Options(level: .silent))
+        let updater = FreshDownloadCapgoUpdater()
+        updater.setLogger(Logger(withTag: "TestLogger", options: Logger.Options(level: .silent)))
+        plugin.implementation = updater
+        updater.previewFallbackId = "live-fallback"
+        plugin.revertFailedPreviewSelectionForTesting(
+            previewSessionWasActive: false,
+            resetState: updater.captureResetState(),
+            appId: updater.appId
+        )
+        XCTAssertNil(updater.previewFallbackId)
+    }
+
     func testRevertFailedPreviewDoesNotReactivateWhenSessionEnded() {
         let sessionActiveKey = "CapacitorUpdater.previewSession"
         UserDefaults.standard.removeObject(forKey: sessionActiveKey)
@@ -4742,6 +4766,26 @@ class CapacitorUpdaterTests: XCTestCase {
             success: { _, _ in onResolve() },
             error: { _ in }
         )
+    }
+
+    func testDirectUpdateRevalidatesBackgroundCheckBeforeStagingLock() throws {
+        let (testPlugin, implementation) = try makeSplashTimeoutPlugin()
+        defer { testPlugin.directUpdateBeforeStagingLockForTesting = nil; clearDelayStorage() }
+        let bundle = try XCTUnwrap(implementation.downloadedBundleValue)
+        let admitted = testPlugin.captureBackgroundCheckGenerationForTesting()
+        testPlugin.directUpdateBeforeStagingLockForTesting = {
+            testPlugin.supersedeInFlightBackgroundCheckGenerationForTesting()
+            _ = implementation.setNextBundle(next: BundleInfo.ID_BUILTIN)
+        }
+        XCTAssertEqual(
+            testPlugin.applyDownloadedBundleForDirectUpdateForTesting(
+                bundle,
+                admittedBackgroundCheckGeneration: admitted
+            ),
+            .supersededBeforeStaging
+        )
+        XCTAssertEqual(implementation.stagePendingReloadCalls, 0)
+        XCTAssertEqual(implementation.getNextBundle()?.getId(), BundleInfo.ID_BUILTIN)
     }
 
     func testDirectUpdateKeepsNextBundleQueuedByJsDuringReload() throws {

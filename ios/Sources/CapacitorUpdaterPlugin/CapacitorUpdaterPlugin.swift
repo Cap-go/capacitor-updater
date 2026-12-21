@@ -309,6 +309,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     /// Newest background check generation that queued or installed a distinct bundle selection.
     private var backgroundCheckLastCommittedInstallGeneration: UInt64?
     private var backgroundCheckLastCommittedInstallBundleId: String?
+    internal var directUpdateBeforeStagingLockForTesting: (() -> Void)?
 
     // Lock to ensure cleanup completes before downloads start
     private let cleanupLock = NSLock()
@@ -3640,9 +3641,16 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             logger.info("Direct update of \(next.getId()) was superseded before staging.")
             return .supersededBeforeStaging
         }
+        self.directUpdateBeforeStagingLockForTesting?()
         // Recheck the active bundle and stage under nextBundleLock (like queueBundleForNextBackgroundInstall),
         // so a concurrent JS set() of the same bundle is not staged and reloaded a second time.
         self.nextBundleLock.lock()
+        if let admitted = admittedBackgroundCheckGeneration,
+           !self.backgroundCheckGenerationStillCurrentUnlocked(admitted) {
+            self.nextBundleLock.unlock()
+            logger.info("Direct update of \(next.getId()) was superseded before staging.")
+            return .supersededBeforeStaging
+        }
         let activeBundle = self.implementation.getCurrentBundle()
         if activeBundle.getId() == next.getId() {
             self.nextBundleLock.unlock()
@@ -5448,6 +5456,20 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         backgroundCheckGeneration &+= 1
         downloadLock.unlock()
         clearAllRetainedNoNeedUpdateReplayOnMain()
+    }
+
+    func captureBackgroundCheckGenerationForTesting() -> UInt64 {
+        self.downloadLock.lock()
+        defer { self.downloadLock.unlock() }
+        return self.backgroundCheckGeneration
+    }
+
+    @discardableResult
+    func applyDownloadedBundleForDirectUpdateForTesting(
+        _ next: BundleInfo,
+        admittedBackgroundCheckGeneration: UInt64?
+    ) -> DirectUpdateResult {
+        self.applyDownloadedBundleForDirectUpdate(next, admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration)
     }
 
     func recordBackgroundCheckInstallSelectionCommittedForTesting(generation: UInt64, bundleId: String) {

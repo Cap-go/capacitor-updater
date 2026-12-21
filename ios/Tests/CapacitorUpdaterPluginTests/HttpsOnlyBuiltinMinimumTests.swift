@@ -211,6 +211,18 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         XCTAssertEqual(updater.sentStatsActions, ["version_below_native", "version_below_native"])
     }
 
+    func testBuiltinMinimumDefersWhenImmediateStatSendFails() throws {
+        let updater = FlakySendStatsCapgoUpdater()
+        updater.setLogger(Logger(withTag: "HttpsOnlyBuiltinMinimumTests", options: Logger.Options(level: .silent)))
+        updater.statsUrl = "https://example.com/stats"
+        updater.builtinMinimum = true
+        updater.versionBuild = "2.0.0"
+        XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9.9", deferVersionBelowNativeStat: true))
+        XCTAssertEqual(updater.sentStatsActions, [])
+        updater.flushPendingVersionBelowNativeStat()
+        XCTAssertEqual(updater.sentStatsActions, ["version_below_native"])
+    }
+
     func testVersionFloorRejectionMarkerOnlyAfterQueuedStat() throws {
         let flakyUpdater = FlakySendStatsCapgoUpdater()
         flakyUpdater.setLogger(Logger(withTag: "HttpsOnlyBuiltinMinimumTests", options: Logger.Options(level: .silent)))

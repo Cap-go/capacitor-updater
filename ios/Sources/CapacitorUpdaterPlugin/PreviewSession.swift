@@ -588,7 +588,7 @@ extension CapacitorUpdaterPlugin {
             self.previewSessionEnabled = false
             self.previewSessionAlertPending = false
             self.implementation.previewSession = false
-            self.cancelPreviewEntry(clearFallback: false, releasePreviewChannelTransition: false)
+            self.cancelPreviewEntry(clearFallback: true, releasePreviewChannelTransition: false)
         }
         self.restoreLiveBundleStateAfterFailedReload()
         self.commitFailedPreviewSelectionChannelRollback(
