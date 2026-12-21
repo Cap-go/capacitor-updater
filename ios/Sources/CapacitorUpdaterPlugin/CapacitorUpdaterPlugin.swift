@@ -316,6 +316,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private let cleanupStateLock = NSLock()
     let defaultChannelStateLock = NSRecursiveLock()
     private var channelGeneration = 0
+    private var appIdentityGeneration: UInt64 = 0
     internal var backgroundCheckNotifyAdmissionCheckpointForTesting: ((_ eventName: String, _ admitted: UInt64) -> Void)?
     #if CAPGO_UPDATER_PREVIEW
     private var preparingPreviewChannel = false
@@ -1187,17 +1188,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         channelGeneration &+= 1
     }
 
-    func previewSelectionAppIdRestoreStillOwned(rollbackAppId: String, stagedChannelGeneration: UInt64) -> Bool {
+    func commitFailedPreviewSelectionChannelRollback(appId: String, stagedAppIdentityGeneration: UInt64) {
         defaultChannelStateLock.lock()
         defer { defaultChannelStateLock.unlock() }
-        return UInt64(channelGeneration) == stagedChannelGeneration
-            && implementation.appId != rollbackAppId
-    }
-
-    func commitFailedPreviewSelectionChannelRollback(appId: String, restoreAppId: Bool) {
-        defaultChannelStateLock.lock()
-        defer { defaultChannelStateLock.unlock() }
-        if restoreAppId {
+        if UInt64(appIdentityGeneration) == stagedAppIdentityGeneration,
+           implementation.appId != appId {
+            appIdentityGeneration &+= 1
             channelGeneration &+= 1
             implementation.appId = appId
         }
@@ -1225,6 +1221,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         defer { defaultChannelStateLock.unlock() }
         guard implementation.appId != appId else { return }
         channelGeneration &+= 1
+        appIdentityGeneration &+= 1
         implementation.appId = appId
     }
 
@@ -3533,6 +3530,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         self.defaultChannelStateLock.lock()
         defer { self.defaultChannelStateLock.unlock() }
         return UInt64(self.channelGeneration)
+    }
+
+    func captureAppIdentityGenerationForPreviewRollback() -> UInt64 {
+        self.defaultChannelStateLock.lock()
+        defer { self.defaultChannelStateLock.unlock() }
+        return self.appIdentityGeneration
     }
 
     internal func bumpActiveBundleGenerationForTesting() {

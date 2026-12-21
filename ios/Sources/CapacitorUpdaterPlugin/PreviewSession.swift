@@ -461,10 +461,10 @@ extension CapacitorUpdaterPlugin {
         let shakeMenuGesture: String
         let activePreviewDefaultChannel: String?
         let previewSessionAlertPending: Bool
-        var stagedChannelGeneration: UInt64
+        var stagedAppIdentityGeneration: UInt64
 
-        mutating func recordPostSelectionChannelGeneration(_ generation: UInt64) {
-            stagedChannelGeneration = generation
+        mutating func recordPostSelectionAppIdentityGeneration(_ generation: UInt64) {
+            stagedAppIdentityGeneration = generation
         }
     }
 
@@ -474,7 +474,7 @@ extension CapacitorUpdaterPlugin {
     ) {
         self.updateCurrentPreviewSessionMetadata(from: preview)
         self.activatePreviewSessionState()
-        rollback.recordPostSelectionChannelGeneration(self.captureChannelGenerationForPreviewRollback())
+        rollback.recordPostSelectionAppIdentityGeneration(self.captureAppIdentityGenerationForPreviewRollback())
     }
 
     private func capturePreviewSelectionRollbackState(
@@ -500,7 +500,7 @@ extension CapacitorUpdaterPlugin {
             shakeMenuGesture: self.shakeMenuGesture,
             activePreviewDefaultChannel: self.previewSessionEnabled ? self.implementation.defaultChannel : nil,
             previewSessionAlertPending: self.previewSessionAlertPending,
-            stagedChannelGeneration: self.captureChannelGenerationForPreviewRollback()
+            stagedAppIdentityGeneration: self.captureAppIdentityGenerationForPreviewRollback()
         )
     }
 
@@ -508,7 +508,7 @@ extension CapacitorUpdaterPlugin {
         previewSessionWasActive: Bool,
         resetState: CapgoUpdater.ResetState,
         appId: String,
-        stagedChannelGeneration: UInt64 = 0
+        stagedAppIdentityGeneration: UInt64 = 0
     ) {
         let rollback = PreviewSelectionRollbackState(
             previewSessionWasActive: previewSessionWasActive,
@@ -527,16 +527,12 @@ extension CapacitorUpdaterPlugin {
             shakeMenuGesture: "shake",
             activePreviewDefaultChannel: nil,
             previewSessionAlertPending: false,
-            stagedChannelGeneration: stagedChannelGeneration
+            stagedAppIdentityGeneration: stagedAppIdentityGeneration
         )
         self.revertFailedPreviewSelection(rollback)
     }
 
     private func revertFailedPreviewSelection(_ rollback: PreviewSelectionRollbackState) {
-        let restoreAppId = self.previewSelectionAppIdRestoreStillOwned(
-            rollbackAppId: rollback.appId,
-            stagedChannelGeneration: rollback.stagedChannelGeneration
-        )
         if rollback.previewSessionWasActive,
            !UserDefaults.standard.bool(forKey: self.previewSessionDefaultsKey) {
             self.previewSessionEnabled = false
@@ -597,7 +593,7 @@ extension CapacitorUpdaterPlugin {
         self.restoreLiveBundleStateAfterFailedReload()
         self.commitFailedPreviewSelectionChannelRollback(
             appId: rollback.appId,
-            restoreAppId: restoreAppId
+            stagedAppIdentityGeneration: rollback.stagedAppIdentityGeneration
         )
     }
 

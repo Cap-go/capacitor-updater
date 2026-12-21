@@ -3645,7 +3645,7 @@ class CapacitorUpdaterTests: XCTestCase {
         let rollbackResetState = updater.captureResetState()
         plugin.replaceAppIdentity("preview.app")
         plugin.previewSessionEnabled = true
-        let postSelectionGeneration = plugin.captureChannelGenerationForPreviewRollback()
+        let postSelectionGeneration = plugin.captureAppIdentityGenerationForPreviewRollback()
         if let concurrentAppIdAfterStaging {
             plugin.replaceAppIdentity(concurrentAppIdAfterStaging)
         }
@@ -3654,7 +3654,7 @@ class CapacitorUpdaterTests: XCTestCase {
             previewSessionWasActive: false,
             resetState: rollbackResetState,
             appId: "live.app",
-            stagedChannelGeneration: postSelectionGeneration
+            stagedAppIdentityGeneration: postSelectionGeneration
         )
         XCTAssertEqual(updater.appId, expectedAppId, file: file, line: line)
     }
