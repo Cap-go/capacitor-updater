@@ -2711,7 +2711,7 @@ class CapacitorUpdaterTests: XCTestCase {
         )
 
         XCTAssertEqual(updater.statCount("version_below_native"), 1)
-        XCTAssertEqual(updater.sentStatsAppIdOverrides.last as String? ?? updater.appId, "live.app")
+        XCTAssertEqual(updater.sentStatsAppIdOverrides.last.flatMap { $0 } ?? updater.appId, "live.app")
         XCTAssertFalse(plugin.previewSessionEnabled)
         XCTAssertFalse(updater.previewSession)
     }
