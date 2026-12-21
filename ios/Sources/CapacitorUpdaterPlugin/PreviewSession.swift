@@ -461,7 +461,11 @@ extension CapacitorUpdaterPlugin {
         let shakeMenuGesture: String
         let activePreviewDefaultChannel: String?
         let previewSessionAlertPending: Bool
-        let stagedChannelGeneration: UInt64
+        var stagedChannelGeneration: UInt64
+
+        mutating func recordPostSelectionChannelGeneration(_ generation: UInt64) {
+            stagedChannelGeneration = generation
+        }
     }
 
     private func capturePreviewSelectionRollbackState(
@@ -494,7 +498,8 @@ extension CapacitorUpdaterPlugin {
     internal func revertFailedPreviewSelectionForTesting(
         previewSessionWasActive: Bool,
         resetState: CapgoUpdater.ResetState,
-        appId: String
+        appId: String,
+        stagedChannelGeneration: UInt64 = 0
     ) {
         let rollback = PreviewSelectionRollbackState(
             previewSessionWasActive: previewSessionWasActive,
@@ -763,7 +768,7 @@ extension CapacitorUpdaterPlugin {
                 return
             }
 
-            let rollback = self.capturePreviewSelectionRollbackState(
+            var rollback = self.capturePreviewSelectionRollbackState(
                 previewTargetBundleId: id,
                 previewTargetBundlePreviousStatus: candidate.getStatus()
             )
@@ -778,6 +783,7 @@ extension CapacitorUpdaterPlugin {
             let bundle = self.implementation.getBundleInfo(id: id)
             self.updateCurrentPreviewSessionMetadata(from: preview)
             self.activatePreviewSessionState()
+            rollback.recordPostSelectionChannelGeneration(self.captureChannelGenerationForPreviewRollback())
             guard self.reloadWithoutWaitingForAppReady() else {
                 self.revertFailedPreviewSelection(rollback)
                 self.hidePreviewTransitionLoader(reason: "set-preview-reload-failed")
@@ -823,7 +829,7 @@ extension CapacitorUpdaterPlugin {
             return false
         }
 
-        let rollback = self.capturePreviewSelectionRollbackState(
+        var rollback = self.capturePreviewSelectionRollbackState(
             previewTargetBundleId: id,
             previewTargetBundlePreviousStatus: candidate.getStatus()
         )
@@ -837,6 +843,7 @@ extension CapacitorUpdaterPlugin {
         let bundle = self.implementation.getBundleInfo(id: id)
         self.updateCurrentPreviewSessionMetadata(from: preview)
         self.activatePreviewSessionState()
+        rollback.recordPostSelectionChannelGeneration(self.captureChannelGenerationForPreviewRollback())
         guard self.reloadWithoutWaitingForAppReady() else {
             self.revertFailedPreviewSelection(rollback)
             self.hidePreviewTransitionLoader(reason: "set-preview-menu-reload-failed")

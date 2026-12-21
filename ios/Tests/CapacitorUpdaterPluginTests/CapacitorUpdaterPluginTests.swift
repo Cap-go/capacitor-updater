@@ -3673,6 +3673,55 @@ class CapacitorUpdaterTests: XCTestCase {
     }
 
     #if CAPGO_UPDATER_PREVIEW
+    func testFailedPreviewSelectionRollbackRestoresAppIdWithoutConcurrentSetAppId() {
+        let plugin = TestableCapacitorUpdaterPlugin()
+        plugin.logger = Logger(withTag: "TestLogger", options: Logger.Options(level: .silent))
+        let updater = FreshDownloadCapgoUpdater()
+        updater.setLogger(Logger(withTag: "TestLogger", options: Logger.Options(level: .silent)))
+        updater.appId = "live.app"
+        plugin.implementation = updater
+        plugin.previewSessionEnabled = false
+        updater.previewSession = false
+
+        let rollbackResetState = updater.captureResetState()
+        plugin.replaceAppIdentity("preview.app")
+        plugin.previewSessionEnabled = true
+        let postSelectionGeneration = plugin.captureChannelGenerationForPreviewRollback()
+
+        plugin.revertFailedPreviewSelectionForTesting(
+            previewSessionWasActive: false,
+            resetState: rollbackResetState,
+            appId: "live.app",
+            stagedChannelGeneration: postSelectionGeneration
+        )
+        XCTAssertEqual(updater.appId, "live.app")
+    }
+
+    func testFailedPreviewSelectionRollbackPreservesConcurrentSetAppId() {
+        let plugin = TestableCapacitorUpdaterPlugin()
+        plugin.logger = Logger(withTag: "TestLogger", options: Logger.Options(level: .silent))
+        let updater = FreshDownloadCapgoUpdater()
+        updater.setLogger(Logger(withTag: "TestLogger", options: Logger.Options(level: .silent)))
+        updater.appId = "live.app"
+        plugin.implementation = updater
+        plugin.previewSessionEnabled = false
+        updater.previewSession = false
+
+        let rollbackResetState = updater.captureResetState()
+        plugin.replaceAppIdentity("preview.app")
+        plugin.previewSessionEnabled = true
+        let postSelectionGeneration = plugin.captureChannelGenerationForPreviewRollback()
+        plugin.replaceAppIdentity("concurrent.app")
+
+        plugin.revertFailedPreviewSelectionForTesting(
+            previewSessionWasActive: false,
+            resetState: rollbackResetState,
+            appId: "live.app",
+            stagedChannelGeneration: postSelectionGeneration
+        )
+        XCTAssertEqual(updater.appId, "concurrent.app")
+    }
+
     func testRevertFailedPreviewDoesNotReactivateWhenSessionEnded() {
         let sessionActiveKey = "CapacitorUpdater.previewSession"
         UserDefaults.standard.removeObject(forKey: sessionActiveKey)
