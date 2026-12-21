@@ -886,7 +886,9 @@ import UIKit
 
     private func appendPendingVersionBelowNativeStat(_ version: String, appId: String) {
         versionFloorRejectionLock.lock()
-        pendingVersionBelowNativeStats.append(PendingVersionBelowNativeStat(appId: appId, version: version))
+        if !pendingVersionBelowNativeStats.contains(where: { $0.version == version && $0.appId == appId }) {
+            pendingVersionBelowNativeStats.append(PendingVersionBelowNativeStat(appId: appId, version: version))
+        }
         versionFloorRejectionLock.unlock()
     }
 
@@ -917,7 +919,6 @@ import UIKit
     /// Sends a latched `version_below_native` stat once stats can be queued (for example after plugin load).
     func flushPendingVersionBelowNativeStat() {
         if self.statsUrl.isEmpty {
-            _ = takePendingVersionBelowNativeStats()
             return
         }
         guard self.canQueueStats() else {
@@ -5098,8 +5099,6 @@ import UIKit
         return result
     }
 
-    /// Fills a missing link/comment on the stored record of `id` and returns it, or returns nil without writing
-    /// when the record or its folder no longer exists. Runs under `deleteLock` so it cannot race `delete`.
     /// Restores a bundle status only while the stored record still exists and is not being deleted.
     func restoreBundleStatusIfPresent(id: String, status: String) {
         self.deleteLock.lock()
@@ -5117,6 +5116,8 @@ import UIKit
         _ = self.saveBundleInfo(id: id, bundle: stored.setStatus(status: status))
     }
 
+    /// Fills a missing link/comment on the stored record of `id` and returns it, or returns nil without writing
+    /// when the record or its folder no longer exists. Runs under `deleteLock` so it cannot race `delete`.
     func fillStoredBundleMetadataIfPresent(id: String, link: String?, comment: String?) -> BundleInfo? {
         self.deleteLock.lock()
         defer { self.deleteLock.unlock() }

@@ -50,7 +50,7 @@ function isIntermediatePluginObject(entry, fullPath) {
 function parseDefinedSymbolText(symbolDump) {
   const defined = new Set();
   for (const line of symbolDump.split('\n')) {
-    const match = /^[0-9a-fA-F]+ ([A-Za-z]) (.+)$/.exec(line);
+    const match = /^[0-9a-fA-F]+ [tT] (.+)$/.exec(line);
     if (!match) {
       continue;
     }

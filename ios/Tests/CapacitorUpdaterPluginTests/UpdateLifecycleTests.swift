@@ -297,6 +297,8 @@ final class UpdateLifecycleTests: XCTestCase {
         UserDefaults.standard.removeObject(forKey: delayPreferencesKey)
         UserDefaults.standard.removeObject(forKey: delayConditionModeKey)
         UserDefaults.standard.removeObject(forKey: lastFailedBundleKey)
+        UserDefaults.standard.removeObject(forKey: "CapacitorUpdater.previewSession")
+        UserDefaults.standard.removeObject(forKey: "CapacitorUpdater.previewSessionAlertPending")
         resetRetryState()
         super.tearDown()
     }

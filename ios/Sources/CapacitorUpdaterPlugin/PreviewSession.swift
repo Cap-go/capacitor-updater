@@ -252,6 +252,7 @@ extension CapacitorUpdaterPlugin {
 
     func endActivePreviewSessionForStartupFloorRejection() {
         guard self.isPreviewSessionStateActive() else {
+            self.finishPreviewChannelTransition()
             return
         }
         logger.warn("Ending active preview session after startup version floor rejection")
@@ -520,6 +521,8 @@ extension CapacitorUpdaterPlugin {
             self.previewSessionEnabled = false
             self.previewSessionAlertPending = false
             self.implementation.previewSession = false
+            self.restoreLiveBundleStateAfterFailedReload()
+            self.finishPreviewChannelTransition()
             return
         }
         if let targetId = rollback.previewTargetBundleId,
@@ -618,10 +621,7 @@ extension CapacitorUpdaterPlugin {
                 logger.warn("Could not retire cancelled preview snapshot: \(error.localizedDescription)")
             }
         }
-        if clearFallback {
-            _ = self.implementation.setPreviewFallbackBundle(fallback: nil)
-        }
-        self.clearPreviewSessionPreferences()
+        self.clearPreviewSessionPreferences(clearPreviewFallback: clearFallback)
     }
 
     private func activatePreviewSessionState() {
@@ -1200,9 +1200,11 @@ extension CapacitorUpdaterPlugin {
         return getConfig().getString(key, defaultValue) ?? defaultValue
     }
 
-    private func clearPreviewSessionPreferences() {
+    private func clearPreviewSessionPreferences(clearPreviewFallback: Bool = true) {
         let keepDefaultChannelSnapshotFallback = self.hasPendingDefaultChannelPreviewSnapshot()
-        _ = self.implementation.setPreviewFallbackBundle(fallback: nil)
+        if clearPreviewFallback {
+            _ = self.implementation.setPreviewFallbackBundle(fallback: nil)
+        }
         UserDefaults.standard.removeObject(forKey: self.previewSessionDefaultsKey)
         UserDefaults.standard.removeObject(forKey: self.previewPreviousShakeMenuDefaultsKey)
         UserDefaults.standard.removeObject(forKey: self.previewPreviousShakeChannelSelectorDefaultsKey)

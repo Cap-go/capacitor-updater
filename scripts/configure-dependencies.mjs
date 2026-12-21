@@ -56,14 +56,15 @@ const BOOLEAN_KEYS = [
 ];
 
 function pluginMajorVersion() {
+  const pkgPath = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'package.json');
+  let version;
   try {
-    const pkgPath = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'package.json');
-    const version = JSON.parse(fs.readFileSync(pkgPath, 'utf8')).version;
-    const major = Number.parseInt(String(version).split('.')[0], 10);
-    return Number.isFinite(major) ? major : 0;
-  } catch {
-    return 8;
+    version = JSON.parse(fs.readFileSync(pkgPath, 'utf8')).version;
+  } catch (error) {
+    throw new Error(`Failed to read package.json for plugin major version: ${error}`);
   }
+  const major = Number.parseInt(String(version).split('.')[0], 10);
+  return Number.isFinite(major) ? major : 0;
 }
 
 const PLUGIN_MAJOR_VERSION = pluginMajorVersion();

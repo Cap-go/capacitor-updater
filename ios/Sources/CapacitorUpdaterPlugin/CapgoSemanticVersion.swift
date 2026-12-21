@@ -84,7 +84,7 @@ public struct CapgoSemanticVersion: Comparable, Hashable, CustomStringConvertibl
     /// Compares only `MAJOR.MINOR.PATCH` of two version strings, with numeric components of any length
     /// (no `Int` limit). Prerelease and build parts are ignored, missing minor/patch count as `0`, and extra
     /// components (a `2.0.0.4` native version) are ignored, like Android's floor parser.
-    /// Returns nil when either string does not start with a digit.
+    /// Returns nil when either string has no leading ASCII digit after build metadata and Unicode whitespace are removed.
     static func compareNumericCore(_ lhs: String, _ rhs: String) -> ComparisonResult? {
         guard let left = numericCore(lhs), let right = numericCore(rhs) else {
             return nil
@@ -142,13 +142,25 @@ public struct CapgoSemanticVersion: Comparable, Hashable, CustomStringConvertibl
     }
 
     private static func numericCore(_ string: String) -> [String]? {
-        let withoutBuild = string.split(separator: "+", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
-        let compact = stripFloorWhitespace(String(withoutBuild))
+        var withoutBuildScalars = String.UnicodeScalarView()
+        for scalar in string.unicodeScalars {
+            if scalar == "+" {
+                break
+            }
+            withoutBuildScalars.append(scalar)
+        }
+        let compact = stripFloorWhitespace(String(withoutBuildScalars))
         guard let firstScalar = compact.unicodeScalars.first, isFloorAsciiDigitScalar(firstScalar) else {
             return nil
         }
-        let corePart = compact.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
-        let tokens = splitFloorCoreTokens(String(corePart))
+        var coreScalars = String.UnicodeScalarView()
+        for scalar in compact.unicodeScalars {
+            if scalar == "-" {
+                break
+            }
+            coreScalars.append(scalar)
+        }
+        let tokens = splitFloorCoreTokens(String(coreScalars))
         return (0..<3).map { index in
             index < tokens.count ? tokens[index] : "0"
         }

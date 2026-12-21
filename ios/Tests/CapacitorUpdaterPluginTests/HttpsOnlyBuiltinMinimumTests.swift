@@ -101,7 +101,7 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("0.0.1"))
     }
 
-    /// Numeric components larger than Int still take part in the floor, matching Android.
+    /// Build metadata before the numeric core does not bypass the builtin minimum floor.
     func testBuiltinMinimumSkipsEmptyNumericCore() {
         let updater = makeUpdater()
         updater.builtinMinimum = true

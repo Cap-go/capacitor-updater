@@ -3380,8 +3380,7 @@ class CapacitorUpdaterTests: XCTestCase {
 
     private func runSupersededVerifiedAtBackgroundCheckRace(
         file: StaticString = #file,
-        line: UInt = #line,
-        onSupersedingGetLatest: ((FreshDownloadCapgoUpdater) -> Void)? = nil
+        line: UInt = #line
     ) -> (TestableCapacitorUpdaterPlugin, FreshDownloadCapgoUpdater, String) {
         let firstCheckEntered = OnceSignal()
         let releaseFirstCheck = OnceSignal()
@@ -3403,8 +3402,6 @@ class CapacitorUpdaterTests: XCTestCase {
                 if firstCheckEntered.signal() {
                     _ = releaseFirstCheck.wait(timeout: .now() + 5.0)
                 }
-            } else {
-                onSupersedingGetLatest?(updater)
             }
         }
 
@@ -3538,6 +3535,7 @@ class CapacitorUpdaterTests: XCTestCase {
         testPlugin.setAutoUpdateModeForTesting("atBackground")
         testPlugin.simulateTimedOutDownloadInProgressForTesting()
         testPlugin.supersedeInFlightBackgroundCheckGenerationForTesting()
+        testPlugin.supersedeInFlightBackgroundCheckGenerationForTesting()
         XCTAssertFalse(
             testPlugin.recordSupersededVerifiedBundleHandoffForTesting(
                 handoffBundle,
@@ -3582,14 +3580,17 @@ class CapacitorUpdaterTests: XCTestCase {
             status: .SUCCESS
         )
         updater.nextBundleValue = queued
+        updater.lastSetNextBundleId = queued.getId()
         let testPlugin = TestableCapacitorUpdaterPlugin()
         testPlugin.implementation = updater
         testPlugin.setAutoUpdateModeForTesting("atBackground")
         testPlugin.publishSuccessfulBackgroundInstallSelectionClearingNextForTesting(
             bundleId: BundleInfo.ID_BUILTIN,
-            admittedBackgroundCheckGeneration: 2
+            admittedBackgroundCheckGeneration: 2,
+            stagedQueueGeneration: 0
         )
         XCTAssertNil(updater.lastSetNextBundleId)
+        XCTAssertNil(updater.nextBundleValue)
         XCTAssertFalse(
             testPlugin.attemptQueueVerifiedHandoffBundleForTesting(
                 handoffBundle,
@@ -3611,12 +3612,14 @@ class CapacitorUpdaterTests: XCTestCase {
         testPlugin.implementation = updater
         testPlugin.setAutoUpdateModeForTesting("atBackground")
         testPlugin.seedPendingVerifiedBundleHandoffForTesting(bundle: handoffBundle, generation: 1)
+        XCTAssertNotNil(testPlugin.pendingVerifiedBundleHandoffGenerationForTesting())
         testPlugin.recordBackgroundCheckInstallSelectionCommittedForTesting(
             generation: 2,
             bundleId: committedBundle.getId()
         )
         testPlugin.flushPendingVerifiedBundleHandoffForTesting()
         XCTAssertNil(updater.lastSetNextBundleId)
+        XCTAssertNil(testPlugin.pendingVerifiedBundleHandoffGenerationForTesting())
     }
 
     func testDiskHandoffLookupSkipsIncompleteWithoutDeleting() {
