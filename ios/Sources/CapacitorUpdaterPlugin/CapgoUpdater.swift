@@ -917,6 +917,8 @@ import UIKit
     }
 
     /// Sends a latched `version_below_native` stat once stats can be queued (for example after plugin load).
+    /// An explicit flush while `statsUrl` is empty drops deferred entries (no stats endpoint configured).
+    /// Callers that defer during startup and later set `statsUrl` flush without calling this while empty.
     func flushPendingVersionBelowNativeStat() {
         if self.statsUrl.isEmpty {
             clearPendingVersionBelowNativeStat()

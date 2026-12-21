@@ -555,7 +555,6 @@ extension CapacitorUpdaterPlugin {
             stagedQueueGeneration: rollback.stagedQueueGeneration,
             stagedActiveGeneration: rollback.stagedActiveGeneration
         )
-        self.restoreAppIdentityIfStillOwnedByPreviewSelection(rollback)
         self.restorePreviewMetadataDefaults(
             appId: rollback.previewAppId,
             payloadUrl: rollback.previewPayloadUrl,
@@ -592,13 +591,10 @@ extension CapacitorUpdaterPlugin {
             self.cancelPreviewEntry(clearFallback: false, releasePreviewChannelTransition: false)
         }
         self.restoreLiveBundleStateAfterFailedReload()
-        self.finishPreviewChannelTransition()
-    }
-
-    private func restoreAppIdentityIfStillOwnedByPreviewSelection(_ rollback: PreviewSelectionRollbackState) {
-        if self.captureChannelGenerationForPreviewRollback() == rollback.stagedChannelGeneration {
-            self.replaceAppIdentity(rollback.appId)
-        }
+        self.commitFailedPreviewSelectionChannelRollback(
+            appId: rollback.appId,
+            stagedChannelGeneration: rollback.stagedChannelGeneration
+        )
     }
 
     private func restorePreviewMetadataDefaults(

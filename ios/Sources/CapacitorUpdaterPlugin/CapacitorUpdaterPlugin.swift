@@ -243,6 +243,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private enum DirectUpdateResult {
         case applied
         case alreadyActive
+        /// A newer background check finished before direct-update staging began.
+        case supersededBeforeStaging
         /// A concurrent set() activated another bundle during the reload; it owns the active state.
         case superseded
         /// The bundle was marked ERROR before it could be committed.
@@ -472,7 +474,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         let splashscreenTimeoutValue = getConfig().getInt("autoSplashscreenTimeout", 10000)
         autoSplashscreenTimeout = max(0, splashscreenTimeoutValue)
         updateUrl = getConfig().getString("updateUrl", CapacitorUpdaterPlugin.updateUrlDefault)!
-        if persistModifyUrl, let storedUpdateUrl = UserDefaults.standard.object(forKey: updateUrlDefaultsKey) as? String {
+        if persistModifyUrl, getConfig().getBoolean("allowModifyUrl", false),
+           let storedUpdateUrl = UserDefaults.standard.object(forKey: updateUrlDefaultsKey) as? String {
             updateUrl = storedUpdateUrl
             logger.info("Loaded persisted updateUrl")
         }
@@ -556,7 +559,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         logger.info("appId \(implementation.appId)")
         implementation.statsUrl = getConfig().getString("statsUrl", CapacitorUpdaterPlugin.statsUrlDefault)!
         implementation.channelUrl = getConfig().getString("channelUrl", CapacitorUpdaterPlugin.channelUrlDefault)!
-        if persistModifyUrl {
+        if persistModifyUrl, getConfig().getBoolean("allowModifyUrl", false) {
             if let storedStatsUrl = UserDefaults.standard.object(forKey: statsUrlDefaultsKey) as? String {
                 implementation.statsUrl = storedStatsUrl
                 logger.info("Loaded persisted statsUrl")
@@ -1180,6 +1183,18 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     func finishPreviewChannelTransition() {
         defaultChannelStateLock.lock()
         defer { defaultChannelStateLock.unlock() }
+        preparingPreviewChannel = false
+        channelGeneration &+= 1
+    }
+
+    func commitFailedPreviewSelectionChannelRollback(appId: String, stagedChannelGeneration: UInt64) {
+        defaultChannelStateLock.lock()
+        defer { defaultChannelStateLock.unlock() }
+        if UInt64(channelGeneration) == stagedChannelGeneration,
+           implementation.appId != appId {
+            channelGeneration &+= 1
+            implementation.appId = appId
+        }
         preparingPreviewChannel = false
         channelGeneration &+= 1
     }
@@ -3031,13 +3046,16 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             case .queued, .superseded:
                 break
             }
+            if queueResult == .queued, let admitted = admittedBackgroundCheckGeneration {
+                self.recordBackgroundCheckInstallSelectionCommittedUnlocked(
+                    generation: admitted,
+                    bundleId: next.getId()
+                )
+            }
         }
         if !ownsCommit {
             self.logger.info("Skipping next bundle queue because a newer background check superseded this one.")
             return .superseded
-        }
-        if queueResult == .queued, let admitted = admittedBackgroundCheckGeneration {
-            self.recordBackgroundCheckInstallSelectionCommitted(generation: admitted, bundleId: next.getId())
         }
         return queueResult
     }
@@ -3297,7 +3315,16 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
            !self.backgroundCheckGenerationStillCurrentUnlocked(admitted) {
             return .superseded
         }
-        return self.queueNextBundleUnderLocks(bundle)
+        let queueResult = self.queueNextBundleUnderLocks(bundle)
+        if queueResult == .queued,
+           let admitted = handoffCheckGeneration,
+           !bypassBackgroundCheckGenerationGuard {
+            self.recordBackgroundCheckInstallSelectionCommittedUnlocked(
+                generation: admitted,
+                bundleId: bundle.getId()
+            )
+        }
+        return queueResult
     }
 
     @discardableResult
@@ -3328,12 +3355,6 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             bypassBackgroundCheckGenerationGuard: bypassBackgroundCheckGenerationGuard
         ) {
         case .queued:
-            if let admitted = admittedBackgroundCheckGeneration {
-                self.recordBackgroundCheckInstallSelectionCommitted(
-                    generation: admitted,
-                    bundleId: bundle.getId()
-                )
-            }
             self.notifySupersededVerifiedUpdateAvailable(
                 bundle,
                 admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
@@ -3575,7 +3596,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         if let admitted = admittedBackgroundCheckGeneration,
            !self.backgroundCheckGenerationStillCurrent(admitted) {
             logger.info("Direct update of \(next.getId()) was superseded before staging.")
-            return .superseded
+            return .supersededBeforeStaging
         }
         // Recheck the active bundle and stage under nextBundleLock (like queueBundleForNextBackgroundInstall),
         // so a concurrent JS set() of the same bundle is not staged and reloaded a second time.
@@ -6652,6 +6673,22 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                 error: false,
                                 plannedDirectUpdate: plannedDirectUpdate,
                                 admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
+                            )
+                        } else if directUpdateResult == .supersededBeforeStaging {
+                            self.recordAndNotifySupersededVerifiedBundleHandoff(
+                                resolvedNext,
+                                admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
+                                retainUntilConsumed: false
+                            )
+                            self.endBackGroundTaskWithNotif(
+                                msg: "Update downloaded, check superseded before direct update staging",
+                                latestVersionName: latestVersionName,
+                                current: self.implementation.getCurrentBundle(),
+                                error: false,
+                                plannedDirectUpdate: plannedDirectUpdate,
+                                notifyNoNeedUpdate: false,
+                                admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
+                                clearSupersededRetainedReplay: true
                             )
                         } else if directUpdateResult == .superseded {
                             self.endBackGroundTaskWithNotif(
