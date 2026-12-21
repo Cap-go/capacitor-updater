@@ -2467,11 +2467,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     /// deleting incomplete leftovers on the way. Copies are only reused on an exact in-process fingerprint
     /// (manifest) or checksum (ZIP) match.
     private func retainedErrorBlocksAutomaticUpdate(
+        retainedError: BundleInfo?,
         latestVersionName: String,
         current: BundleInfo
     ) -> Bool {
-        let matchingBundles = self.implementation.getBundleInfosByVersionName(version: latestVersionName)
-        guard let retainedError = matchingBundles.first(where: { $0.isErrorStatus() }) else {
+        guard let retainedError else {
             return false
         }
         let interrupted = self.implementation.isInterruptedDownloadBundle(bundleId: retainedError.getId())
@@ -2481,6 +2481,18 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             current: current
         )
         return !(interrupted && retryable)
+    }
+
+    private func retainedErrorBlocksAutomaticUpdate(
+        latestVersionName: String,
+        current: BundleInfo
+    ) -> Bool {
+        let matchingBundles = self.implementation.getBundleInfosByVersionName(version: latestVersionName)
+        return self.retainedErrorBlocksAutomaticUpdate(
+            retainedError: matchingBundles.first(where: { $0.isErrorStatus() }),
+            latestVersionName: latestVersionName,
+            current: current
+        )
     }
 
     private func findReusableStoredBundle(
@@ -6296,18 +6308,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     // that is still under the retry cap. Main's coalescing tests rely on that block, including when
                     // the ERROR copy is listed after a newer same-version bundle.
                     let retainedError = versionSnapshot.retainedErrorBundle
-                    let retainedErrorBlocksAutoUpdate: Bool
-                    if let retainedError {
-                        let interrupted = self.implementation.isInterruptedDownloadBundle(bundleId: retainedError.getId())
-                        let retryable = self.shouldRetryDownloadForExistingBundle(
-                            retainedError,
-                            latestVersionName: latestVersionName,
-                            current: current
-                        )
-                        retainedErrorBlocksAutoUpdate = !(interrupted && retryable)
-                    } else {
-                        retainedErrorBlocksAutoUpdate = false
-                    }
+                    let retainedErrorBlocksAutoUpdate = self.retainedErrorBlocksAutomaticUpdate(
+                        retainedError: retainedError,
+                        latestVersionName: latestVersionName,
+                        current: current
+                    )
                     if retainedErrorBlocksAutoUpdate, let retainedError {
                         nextImpl = retainedError
                     } else if let requestedManifestEntries,
@@ -6532,16 +6537,13 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         // An interrupted-download ERROR that is still a retry candidate must not override a
                         // replacement this check just produced.
                         if let retainedError = self.implementation.getBundleInfosByVersionName(version: latestVersionName)
-                            .first(where: { $0.isErrorStatus() }) {
-                            let interrupted = self.implementation.isInterruptedDownloadBundle(bundleId: retainedError.getId())
-                            let retryable = self.shouldRetryDownloadForExistingBundle(
-                                retainedError,
-                                latestVersionName: latestVersionName,
-                                current: current
-                            )
-                            if !(interrupted && retryable) {
-                                nextImpl = retainedError
-                            }
+                            .first(where: { $0.isErrorStatus() }),
+                           self.retainedErrorBlocksAutomaticUpdate(
+                               retainedError: retainedError,
+                               latestVersionName: latestVersionName,
+                               current: current
+                           ) {
+                            nextImpl = retainedError
                         }
                     }
                     if nextImpl == nil && !needsDownload {
