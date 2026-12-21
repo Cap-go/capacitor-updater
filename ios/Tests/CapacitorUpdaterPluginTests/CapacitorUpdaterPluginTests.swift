@@ -2690,6 +2690,7 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertEqual(updaterDisabledStats.statCount("version_below_native"), 0)
 
         UserDefaults.standard.set("live.app", forKey: appIdKey)
+        UserDefaults.standard.set(true, forKey: sessionActiveKey)
 
         let plugin = TestableCapacitorUpdaterPlugin()
         plugin.logger = Logger(withTag: "TestLogger", options: Logger.Options(level: .silent))
@@ -2702,7 +2703,7 @@ class CapacitorUpdaterTests: XCTestCase {
         updater.currentBundleValue = belowFloor
         plugin.implementation = updater
         plugin.previewSessionEnabled = true
-        updater.previewSession = true
+        updater.previewSession = false
 
         _ = plugin.resetStartupBundleAndReportAppLaunchStartForTesting(
             resetWhenUpdate: false,
@@ -2710,9 +2711,9 @@ class CapacitorUpdaterTests: XCTestCase {
         )
 
         XCTAssertEqual(updater.statCount("version_below_native"), 1)
-        XCTAssertEqual(updater.sentStatsAppIdOverrides.last ?? updater.appId, "live.app")
-        XCTAssertTrue(plugin.previewSessionEnabled)
-        XCTAssertTrue(updater.previewSession)
+        XCTAssertEqual(updater.sentStatsAppIdOverrides.last as String? ?? updater.appId, "live.app")
+        XCTAssertFalse(plugin.previewSessionEnabled)
+        XCTAssertFalse(updater.previewSession)
     }
 
     func testStartupFloorRejectionEndsPreviewBeforeBuiltinReset() throws {
@@ -2735,7 +2736,6 @@ class CapacitorUpdaterTests: XCTestCase {
 
         let latestNativeKey = "LatestNativeBuildVersion"
         let sessionActiveKey = "CapacitorUpdater.previewSession"
-        UserDefaults.standard.set(true, forKey: sessionActiveKey)
         UserDefaults.standard.set("2.0.0", forKey: latestNativeKey)
         UserDefaults.standard.set(true, forKey: sessionActiveKey)
         defer {
