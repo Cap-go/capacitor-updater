@@ -1,4 +1,6 @@
+import io
 import os
+import zipfile
 import pathlib
 import signal
 import subprocess
@@ -67,6 +69,73 @@ class IOSFlowArtifactTests(unittest.TestCase):
         self.results.mkdir()
         self.artifacts = self.root / 'assets'
         self.artifacts.mkdir()
+
+    def run_smoke_helper(self, command):
+        smoke = (pathlib.Path(__file__).parent.parent / 'test-maestro-ios.sh').read_text()
+        start = smoke.index('run_with_timeout() {')
+        helper = smoke[start:smoke.index('\n}', start) + 2]
+        return self.run_shell(helper + '\nrun_with_timeout ' + command)
+
+    def test_smoke_interrupt_stops_nested_launch(self):
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signal=sig):
+                result = self.run_smoke_helper(
+                    f"""5 bash -c '(sleep 1; echo late-launch) & echo starting; kill -{sig.name[3:]} "$PPID"; wait'"""
+                )
+                self.assertEqual(result.returncode, 128 + sig, result.stderr)
+                self.assertEqual(result.stdout.strip(), 'starting')
+
+    def test_smoke_timeout_stops_nested_launch(self):
+        # A surviving child keeps the output pipe open and emits a late launch marker.
+        result = self.run_smoke_helper("""1 bash -c '(echo starting; sleep 3; echo late-launch) & wait'
+""")
+        self.assertEqual(result.returncode, 124, result.stderr)
+        self.assertEqual(result.stdout.strip(), 'starting')
+
+    def test_prebuilt_smoke_driver(self):
+        runner = 'maestro-driver-iosUITests-Runner'
+        lib = self.root / '.maestro/lib'
+        lib.mkdir(parents=True)
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, 'w') as bundle:
+            bundle.writestr(f'{runner}.app/Info.plist', 'fixture')
+        with zipfile.ZipFile(lib / 'maestro-ios-driver.jar', 'w') as jar:
+            jar.writestr(f'driver-iPhoneSimulator/Debug-iphonesimulator/{runner}.zip', archive.getvalue())
+        for name, body in {
+            'nc': 'exit "$FREE"',
+            'curl': 'echo "$*" >> "$HOME/calls"',
+            'xcrun': '''echo "$* port=${SIMCTL_CHILD_PORT:-}" >> "$HOME/calls"
+if [ "$2" = install ]; then test -f "$4/Info.plist"; else exit "$LAUNCH"; fi''',
+        }.items():
+            tool = self.root / name
+            tool.write_text('#!/bin/sh\n' + body + '\n')
+            tool.chmod(0o755)
+        script = pathlib.Path(__file__).with_name('start-ios-smoke-driver.sh')
+        calls = self.root / 'calls'
+        prepared = self.root / 'prepared'
+        prepared.mkdir()
+        subprocess.run(['bash', str(script), '--extract', str(prepared)],
+                       env={'HOME': str(self.root), 'PATH': f'{self.root}:/usr/bin:/bin'},
+                       check=True, timeout=5)
+        self.assertFalse(calls.exists())
+        # Launch must use the already extracted app.
+        (lib / 'maestro-ios-driver.jar').unlink()
+        for free, launch, expected in [('0', '0', 1), ('1', '7', 7), ('1', '0', 0)]:
+            work = self.root / f'work-{free}-{launch}'
+            work.mkdir()
+            calls.write_text('')
+            result = subprocess.run(['bash', str(script), 'selected', str(work), str(prepared)],
+                                    env={'HOME': str(self.root), 'PATH': f'{self.root}:/usr/bin:/bin',
+                                         'FREE': free, 'LAUNCH': launch},
+                                    capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, expected, result.stderr)
+            log = calls.read_text()
+            if free == '0':
+                self.assertEqual(log, '')
+                continue
+            self.assertIn(f'simctl install selected {prepared}/{runner}.app', log)
+            self.assertEqual(log.count('simctl launch selected dev.mobile.maestro-driver-iosUITests.xctrunner port=7001'), 1)
+            self.assertEqual('http://127.0.0.1:7001/status' in log, expected == 0)
 
     def run_shell(self, script, ending='pass'):
         return subprocess.run(
@@ -172,7 +241,10 @@ run_edge_case_once edge-direct-network-drop
         xcrun.write_text(f"""#!/bin/sh
 echo "$*" >> "$HOME/calls"
 if [ "$*" = "simctl list devices available" ]; then
-  echo "    iPhone 16e ({simulator}) (Shutdown)"
+  echo "-- iOS 18.5 --"
+  echo "    iPhone SE (3rd generation) ({simulator}) (Shutdown)"
+  echo "-- iOS 26.2 --"
+  echo "    iPhone 16e (11111111-2222-3333-4444-555555555555) (Shutdown)"
 fi
 """)
         sysctl = tools / 'sysctl'
@@ -222,6 +294,34 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
         self.assertNotIn('devicectl', calls)
         self.assertNotIn('bootout', calls)
         self.assertFalse(list(self.root.glob('capgo-ios-maestro-bin.*')))
+
+        for status, expected in [('ok', simulator), ('failed:simulator boot', '')]:
+            (state / 'status').write_text(status)
+            result = subprocess.run(['bash', str(script), 'wait-boot-id'], env=env,
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode == 0, bool(expected), result.stderr)
+            self.assertEqual(result.stdout.strip(), expected)
+
+    def test_server_precedes_boot_wait_and_failed_boot_blocks_scenario(self):
+        helper = self.root / 'scripts/maestro/ios-ci-bootstrap.sh'
+        helper.parent.mkdir(parents=True)
+        helper.write_text("""#!/bin/bash
+[[ "$1" == wait-boot-id && -f "$RESULTS_DIR/server" ]] || exit 2
+[[ "$TEST_END" == pass ]] || exit 7
+echo selected-device
+""")
+        helper.chmod(0o755)
+        script = f'''ROOT_DIR="{self.root}"
+WAIT_FOR_BOOT=1
+start_fake_server() {{ touch "$RESULTS_DIR/server"; }}
+run_selected_scenarios() {{ echo "$SIMULATOR_ID:$CAPGO_MAESTRO_IOS_DRIVER_PENDING"; }}
+''' + RUNNER[RUNNER.rindex('\nstart_fake_server\n'):]
+        result = self.run_shell(script)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), 'selected-device:1')
+        result = self.run_shell(script, 'fail')
+        self.assertEqual(result.returncode, 7, result.stderr)
+        self.assertEqual(result.stdout, '')
 
     def test_selection_failure_leaves_no_runner_directories(self):
         xcrun = self.root / 'xcrun'
