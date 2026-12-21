@@ -1187,11 +1187,17 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         channelGeneration &+= 1
     }
 
-    func commitFailedPreviewSelectionChannelRollback(appId: String, stagedChannelGeneration: UInt64) {
+    func previewSelectionAppIdRestoreStillOwned(rollbackAppId: String, stagedChannelGeneration: UInt64) -> Bool {
         defaultChannelStateLock.lock()
         defer { defaultChannelStateLock.unlock() }
-        if UInt64(channelGeneration) == stagedChannelGeneration,
-           implementation.appId != appId {
+        return UInt64(channelGeneration) == stagedChannelGeneration
+            && implementation.appId != rollbackAppId
+    }
+
+    func commitFailedPreviewSelectionChannelRollback(appId: String, restoreAppId: Bool) {
+        defaultChannelStateLock.lock()
+        defer { defaultChannelStateLock.unlock() }
+        if restoreAppId {
             channelGeneration &+= 1
             implementation.appId = appId
         }

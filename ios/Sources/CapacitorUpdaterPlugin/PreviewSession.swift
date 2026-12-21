@@ -533,6 +533,10 @@ extension CapacitorUpdaterPlugin {
     }
 
     private func revertFailedPreviewSelection(_ rollback: PreviewSelectionRollbackState) {
+        let restoreAppId = self.previewSelectionAppIdRestoreStillOwned(
+            rollbackAppId: rollback.appId,
+            stagedChannelGeneration: rollback.stagedChannelGeneration
+        )
         if rollback.previewSessionWasActive,
            !UserDefaults.standard.bool(forKey: self.previewSessionDefaultsKey) {
             self.previewSessionEnabled = false
@@ -593,7 +597,7 @@ extension CapacitorUpdaterPlugin {
         self.restoreLiveBundleStateAfterFailedReload()
         self.commitFailedPreviewSelectionChannelRollback(
             appId: rollback.appId,
-            stagedChannelGeneration: rollback.stagedChannelGeneration
+            restoreAppId: restoreAppId
         )
     }
 
