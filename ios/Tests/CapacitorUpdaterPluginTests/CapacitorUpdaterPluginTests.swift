@@ -3577,6 +3577,7 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertEqual(updater.lastDeletedId, downloading.getId())
     }
 
+    #if CAPGO_UPDATER_PREVIEW
     func testRevertFailedPreviewDoesNotReactivateWhenSessionEnded() {
         let sessionActiveKey = "CapacitorUpdater.previewSession"
         UserDefaults.standard.removeObject(forKey: sessionActiveKey)
@@ -3600,6 +3601,7 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertFalse(plugin.previewSessionEnabled)
         XCTAssertFalse(updater.previewSession)
     }
+    #endif
 
     func testOnlyDownloadModeBuiltinDoesNotNotifyWhenBuiltinIsCurrent() {
         let current = BundleInfo(
