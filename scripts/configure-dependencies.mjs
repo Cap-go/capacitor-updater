@@ -98,25 +98,32 @@ export function readFeatureFlags(configJson) {
 
   const preview = pluginConfig.allowPreview === true;
   const stripShakeMenu = pluginConfig.stripShakeMenu === true;
-  if (preview && stripShakeMenu) {
-    throw new Error(
-      'CapacitorUpdater.allowPreview cannot be combined with stripShakeMenu: true. Preview requires shake menu native code.',
-    );
-  }
-  if (stripShakeMenu && pluginConfig.allowShakeChannelSelector === true) {
-    throw new Error(
-      'CapacitorUpdater.allowShakeChannelSelector cannot be combined with stripShakeMenu: true. Channel selector requires shake menu native code.',
-    );
-  }
-  if (stripShakeMenu && pluginConfig.shakeMenu === true) {
-    throw new Error(
-      'CapacitorUpdater.shakeMenu cannot be combined with stripShakeMenu: true. Stripping removes native shake menu code that shakeMenu requires.',
-    );
-  }
   const runtimeShakeMenuEnabled =
     pluginConfig.shakeMenu === true || pluginConfig.allowShakeChannelSelector === true || preview;
+  const v8EnableOverridesStrip = PLUGIN_MAJOR_VERSION === 8 && stripShakeMenu && runtimeShakeMenuEnabled;
+  if (PLUGIN_MAJOR_VERSION !== 8) {
+    if (preview && stripShakeMenu) {
+      throw new Error(
+        'CapacitorUpdater.allowPreview cannot be combined with stripShakeMenu: true. Preview requires shake menu native code.',
+      );
+    }
+    if (stripShakeMenu && pluginConfig.allowShakeChannelSelector === true) {
+      throw new Error(
+        'CapacitorUpdater.allowShakeChannelSelector cannot be combined with stripShakeMenu: true. Channel selector requires shake menu native code.',
+      );
+    }
+    if (stripShakeMenu && pluginConfig.shakeMenu === true) {
+      throw new Error(
+        'CapacitorUpdater.shakeMenu cannot be combined with stripShakeMenu: true. Stripping removes native shake menu code that shakeMenu requires.',
+      );
+    }
+  }
   const v8DefaultShakeMenu = PLUGIN_MAJOR_VERSION === 8 && !stripShakeMenu;
-  const shakeMenu = stripShakeMenu ? false : (runtimeShakeMenuEnabled || v8DefaultShakeMenu);
+  const shakeMenu = v8EnableOverridesStrip
+    ? true
+    : stripShakeMenu
+      ? false
+      : runtimeShakeMenuEnabled || v8DefaultShakeMenu;
   const allowModifyUrl = pluginConfig.allowModifyUrl === true;
   const allowModifyAppId = pluginConfig.allowModifyAppId === true;
 

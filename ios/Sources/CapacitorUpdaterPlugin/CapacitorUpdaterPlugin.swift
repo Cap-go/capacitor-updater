@@ -3115,16 +3115,29 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         _ = self.attemptQueueVerifiedHandoffBundle(
             stored,
-            admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
+            admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
+            bypassBackgroundCheckGenerationGuard: true
         )
+    }
+
+    private func shouldDiscardVerifiedHandoffForNewerCommittedSelection(_ handoff: BundleInfo) -> Bool {
+        guard let queued = self.implementation.getNextBundle(),
+              !queued.isErrorStatus() else {
+            return false
+        }
+        return queued.getId() != handoff.getId()
     }
 
     @discardableResult
     private func attemptQueueVerifiedHandoffBundle(
         _ bundle: BundleInfo,
-        admittedBackgroundCheckGeneration: UInt64?
+        admittedBackgroundCheckGeneration: UInt64?,
+        bypassBackgroundCheckGenerationGuard: Bool = false
     ) -> Bool {
         guard self.shouldAutoSetNextBundle() else {
+            return false
+        }
+        if self.shouldDiscardVerifiedHandoffForNewerCommittedSelection(bundle) {
             return false
         }
         if self.implementation.getCurrentBundle().getId() == bundle.getId() {
@@ -3140,9 +3153,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         } catch {
             return false
         }
+        let generationForQueue = bypassBackgroundCheckGenerationGuard ? nil : admittedBackgroundCheckGeneration
         switch self.queueBundleForNextBackgroundInstall(
             bundle,
-            admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
+            admittedBackgroundCheckGeneration: generationForQueue
         ) {
         case .queued:
             self.notifySupersededVerifiedUpdateAvailable(
@@ -3193,18 +3207,19 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         if let pending = self.pendingVerifiedBundleHandoff {
             if consumeForOwningFailedCheck {
                 if let admitted = admittedBackgroundCheckGeneration,
-                   admitted == self.pendingVerifiedBundleHandoffForGeneration {
-                    handoff = pending
-                    self.pendingVerifiedBundleHandoff = nil
-                    self.pendingVerifiedBundleHandoffForGeneration = nil
+                   let pendingGeneration = self.pendingVerifiedBundleHandoffForGeneration {
+                    if pendingGeneration == admitted || pendingGeneration < admitted {
+                        handoff = pending
+                        self.pendingVerifiedBundleHandoff = nil
+                        self.pendingVerifiedBundleHandoffForGeneration = nil
+                    }
                 }
-            } else if !self.downloadInProgress {
-                let pendingGeneration = self.pendingVerifiedBundleHandoffForGeneration
-                if pendingGeneration != self.backgroundCheckGeneration {
+            } else if !self.downloadInProgress, let pendingGeneration = self.pendingVerifiedBundleHandoffForGeneration {
+                if pendingGeneration <= self.backgroundCheckGeneration {
+                    handoff = pending
                     self.pendingVerifiedBundleHandoff = nil
                     self.pendingVerifiedBundleHandoffForGeneration = nil
                 } else {
-                    handoff = pending
                     self.pendingVerifiedBundleHandoff = nil
                     self.pendingVerifiedBundleHandoffForGeneration = nil
                 }
@@ -3214,12 +3229,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         guard let bundle = handoff else {
             return
         }
-        if let queued = self.implementation.getNextBundle(),
-           queued.getId() != bundle.getId(),
-           !queued.isErrorStatus() {
-            return
-        }
-        _ = self.attemptQueueVerifiedHandoffBundle(bundle, admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration)
+        _ = self.attemptQueueVerifiedHandoffBundle(
+            bundle,
+            admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
+            bypassBackgroundCheckGenerationGuard: true
+        )
     }
 
     private func recordAndNotifySupersededVerifiedBundleHandoff(

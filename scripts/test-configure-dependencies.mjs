@@ -75,23 +75,21 @@ function testReadFeatureFlags() {
     readFeatureFlags(JSON.stringify({ plugins: { CapacitorUpdater: { stripShakeMenu: false } } })),
     v8DefaultShake,
   );
-  assert.throws(
-    () =>
-      readFeatureFlags(
-        JSON.stringify({
-          plugins: { CapacitorUpdater: { stripShakeMenu: true, allowShakeChannelSelector: true } },
-        }),
-      ),
-    /allowShakeChannelSelector cannot be combined with stripShakeMenu/,
+  assert.deepEqual(
+    readFeatureFlags(
+      JSON.stringify({
+        plugins: { CapacitorUpdater: { stripShakeMenu: true, allowShakeChannelSelector: true } },
+      }),
+    ),
+    { shakeMenu: true, preview: false, allowModifyUrl: false, allowModifyAppId: false },
   );
-  assert.throws(
-    () =>
-      readFeatureFlags(
-        JSON.stringify({
-          plugins: { CapacitorUpdater: { stripShakeMenu: true, shakeMenu: true } },
-        }),
-      ),
-    /shakeMenu cannot be combined with stripShakeMenu/,
+  assert.deepEqual(
+    readFeatureFlags(
+      JSON.stringify({
+        plugins: { CapacitorUpdater: { stripShakeMenu: true, shakeMenu: true } },
+      }),
+    ),
+    { shakeMenu: true, preview: false, allowModifyUrl: false, allowModifyAppId: false },
   );
 
   assert.deepEqual(
@@ -112,14 +110,13 @@ function testReadFeatureFlags() {
     () => readFeatureFlags(JSON.stringify({ plugins: { CapacitorUpdater: { allowPreview: 1 } } })),
     /CapacitorUpdater\.allowPreview must be a boolean/,
   );
-  assert.throws(
-    () =>
-      readFeatureFlags(
-        JSON.stringify({
-          plugins: { CapacitorUpdater: { allowPreview: true, stripShakeMenu: true } },
-        }),
-      ),
-    /allowPreview cannot be combined with stripShakeMenu/,
+  assert.deepEqual(
+    readFeatureFlags(
+      JSON.stringify({
+        plugins: { CapacitorUpdater: { allowPreview: true, stripShakeMenu: true } },
+      }),
+    ),
+    { shakeMenu: true, preview: true, allowModifyUrl: false, allowModifyAppId: false },
   );
 }
 
