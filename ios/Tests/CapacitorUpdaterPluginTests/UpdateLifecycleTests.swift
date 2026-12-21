@@ -159,6 +159,16 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
         return super.hasStoredDownloadedBundle(id: id)
     }
 
+    override func stagePendingReload(bundle: BundleInfo) -> Bool {
+        guard canSet(bundle: bundle) else {
+            return false
+        }
+        let pending = bundle.setStatus(status: BundleStatus.PENDING.storedValue)
+        storedBundles[pending.getId()] = pending
+        currentBundleValue = pending
+        return true
+    }
+
     override func list(raw: Bool = false) -> [BundleInfo] {
         let ids = Set(storedBundles.keys)
         var bundles = storedBundles.values.filter { ids.contains($0.getId()) }
