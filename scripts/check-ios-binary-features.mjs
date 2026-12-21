@@ -54,7 +54,7 @@ function parseDefinedSymbolText(symbolDump) {
     if (!match) {
       continue;
     }
-    defined.add(match[2].trim());
+    defined.add(match[1].trim());
   }
   return defined;
 }
