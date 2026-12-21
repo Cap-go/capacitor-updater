@@ -675,13 +675,22 @@ private final class ResetTrackingCapgoUpdater: CapgoUpdater {
 
     override func stagePendingReload(bundle: BundleInfo) -> Bool {
         stagePendingReloadCalls += 1
+        return stagePendingReloadResult
+    }
+
+    override func stageBundleActivation(id: String) -> Bool {
+        stagePendingReloadCalls += 1
         guard stagePendingReloadResult else {
             return false
         }
-        if let nextBundleValue, nextBundleValue.getId() == bundle.getId() {
-            self.nextBundleValue = bundle.setStatus(status: BundleStatus.PENDING.storedValue)
+        if let nextBundleValue, nextBundleValue.getId() == id {
+            self.nextBundleValue = nextBundleValue.setStatus(status: BundleStatus.PENDING.storedValue)
         }
-        currentBundleValue = bundle.setStatus(status: BundleStatus.PENDING.storedValue)
+        if let listed = listedBundles.first(where: { $0.getId() == id }) {
+            currentBundleValue = listed.setStatus(status: BundleStatus.PENDING.storedValue)
+        } else if let nextBundleValue, nextBundleValue.getId() == id {
+            currentBundleValue = nextBundleValue
+        }
         return true
     }
 

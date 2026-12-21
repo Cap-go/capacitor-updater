@@ -84,25 +84,6 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
     var previewFallbackId: String?
     private(set) var finalizeBundleActivationCalls = 0
 
-    override func stageBundleActivation(id: String) -> Bool {
-        let bundle = getBundleInfo(id: id)
-        currentBundleValue = bundle.setStatus(status: BundleStatus.PENDING.storedValue)
-        storedBundles[id] = currentBundleValue
-        return true
-    }
-
-    override func restoreBundleStatusIfPresent(id: String, status: String) {
-        guard var bundle = storedBundles[id],
-              bundle.getStatus() == BundleStatus.PENDING.storedValue else {
-            return
-        }
-        bundle = bundle.setStatus(status: status)
-        storedBundles[id] = bundle
-        if currentBundleValue.getId() == id {
-            currentBundleValue = bundle
-        }
-    }
-
     override func finalizeBundleActivation(bundle: BundleInfo, previousBundleName: String) {
         finalizeBundleActivationCalls += 1
         super.finalizeBundleActivation(bundle: bundle, previousBundleName: previousBundleName)
@@ -119,6 +100,29 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
     #endif
 
     var storedBundles: [String: BundleInfo] = [:]
+
+    override func stageBundleActivation(id: String) -> Bool {
+        let bundle = getBundleInfo(id: id)
+        guard canSet(bundle: bundle) else {
+            return false
+        }
+        let pending = bundle.setStatus(status: BundleStatus.PENDING.storedValue)
+        storedBundles[id] = pending
+        currentBundleValue = pending
+        return true
+    }
+
+    override func restoreBundleStatusIfPresent(id: String, status: String) {
+        guard var bundle = storedBundles[id],
+              bundle.getStatus() == BundleStatus.PENDING.storedValue else {
+            return
+        }
+        bundle = bundle.setStatus(status: status)
+        storedBundles[id] = bundle
+        if currentBundleValue.getId() == id {
+            currentBundleValue = bundle
+        }
+    }
 
     override func getBundleInfo(id: String?) -> BundleInfo {
         storedBundles[id ?? ""] ?? currentBundleValue
@@ -163,9 +167,8 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
         guard canSet(bundle: bundle) else {
             return false
         }
-        let pending = bundle.setStatus(status: BundleStatus.PENDING.storedValue)
-        storedBundles[pending.getId()] = pending
-        currentBundleValue = pending
+        storedBundles[bundle.getId()] = bundle
+        currentBundleValue = bundle
         return true
     }
 

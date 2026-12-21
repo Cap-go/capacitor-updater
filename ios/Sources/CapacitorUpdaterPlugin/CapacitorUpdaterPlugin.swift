@@ -4218,7 +4218,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             if pending.isBuiltin() {
                 didApplyPendingBundle = true
             } else {
-                didApplyPendingBundle = self.implementation.stagePendingReload(bundle: pending)
+                didApplyPendingBundle = self.implementation.stageBundleActivation(id: pending.getId())
             }
             if didApplyPendingBundle {
                 self.activeBundleGeneration &+= 1

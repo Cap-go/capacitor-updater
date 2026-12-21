@@ -4203,7 +4203,6 @@ import UIKit
             try self.requireVersionNotBelowBuiltin(bundle.getVersionName())
             let bundleDir = try self.getBundleDirectory(id: bundle.getId())
             self.setCurrentBundle(bundle: bundleDir.path)
-            self.setBundleStatus(id: bundle.getId(), status: BundleStatus.PENDING)
             return true
         } catch {
             return false
