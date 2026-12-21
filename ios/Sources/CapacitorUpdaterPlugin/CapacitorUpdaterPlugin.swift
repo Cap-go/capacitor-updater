@@ -3383,7 +3383,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         // A bypassed write must still lose to an admitted replacement check that has not decided yet: leave the
         // bundle in the pending slot so that check flushes it on failure or discards it on a no-offer result.
         if bypassBackgroundCheckGenerationGuard,
-           self.downloadInProgress,
+           self.hasUndecidedCurrentBackgroundCheckUnlocked(),
            let owner = ownerGeneration ?? handoffCheckGeneration,
            !self.backgroundCheckGenerationStillCurrentUnlocked(owner) {
             let stashGeneration = handoffCheckGeneration ?? owner
@@ -3398,8 +3398,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             replayClearToken = self.backgroundCheckGeneration
         }
         if queueResult == .queued,
-           let admitted = handoffCheckGeneration,
-           !bypassBackgroundCheckGenerationGuard {
+           let admitted = handoffCheckGeneration {
             self.recordBackgroundCheckInstallSelectionCommittedUnlocked(
                 generation: admitted,
                 bundleId: bundle.getId()
@@ -3498,7 +3497,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         self.pendingVerifiedBundleHandoff = bundle
         self.pendingVerifiedBundleHandoffForGeneration = candidateGeneration
-        let flushIdleHandoff = !self.downloadInProgress
+        let flushIdleHandoff = !self.hasUndecidedCurrentBackgroundCheckUnlocked()
         self.downloadLock.unlock()
         if flushIdleHandoff {
             return self.flushPendingVerifiedBundleHandoff(
@@ -3537,7 +3536,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         self.pendingVerifiedBundleHandoffForGeneration = nil
                     }
                 }
-            } else if !self.downloadInProgress, let pendingGeneration = self.pendingVerifiedBundleHandoffForGeneration {
+            } else if !self.hasUndecidedCurrentBackgroundCheckUnlocked(), let pendingGeneration = self.pendingVerifiedBundleHandoffForGeneration {
                 if pendingGeneration <= self.backgroundCheckGeneration {
                     handoff = pending
                     handoffCheckGeneration = pendingGeneration
@@ -3632,6 +3631,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         self.nextBundleLock.lock()
         defer { self.nextBundleLock.unlock() }
         return self.activeBundleGeneration
+    }
+
+    func captureBundleGenerationsForPreviewRollbackUnderNextBundleLock() -> (queued: UInt64, active: UInt64) {
+        (queued: self.queuedBundleGeneration, active: self.activeBundleGeneration)
     }
 
     func captureChannelGenerationForPreviewRollback() -> UInt64 {
@@ -5715,6 +5718,21 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         self.clearRetainedNoNeedUpdateReplayOnMainIfReplayTokenCurrent(replayToken)
     }
 
+    func simulateTimedOutAwaitingTakeoverForTesting() {
+        downloadLock.lock()
+        downloadInProgress = false
+        downloadActiveVersionName = nil
+        downloadStartTime = nil
+        downloadTimedOutAwaitingTakeover = true
+        downloadLock.unlock()
+    }
+
+    func selectionGenerationForQueuedInstallForTesting(bundleId: String) -> UInt64 {
+        downloadLock.lock()
+        defer { downloadLock.unlock() }
+        return self.selectionGenerationForQueuedInstallUnlocked(bundleId: bundleId)
+    }
+
     func flushPendingVerifiedBundleHandoffForTesting() {
         self.flushPendingVerifiedBundleHandoff(
             admittedBackgroundCheckGeneration: nil,
@@ -6143,11 +6161,31 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 downloadInProgress = false
                 downloadActiveVersionName = nil
                 downloadStartTime = nil
+                downloadTimedOutAwaitingTakeover = true
                 return false
             }
         }
 
         return true
+    }
+
+    /// True while the current background check has been admitted and has not yet completed or been superseded,
+    /// including after timeout clears `downloadInProgress` to allow a takeover. Caller must hold `downloadLock`.
+    private func hasUndecidedCurrentBackgroundCheckUnlocked() -> Bool {
+        self.downloadInProgress || self.downloadTimedOutAwaitingTakeover
+    }
+
+    /// Returns the background check generation that owns a queued bundle install, without blaming an
+    /// undecided in-progress replacement check or a later check admitted during reload. Caller holds `downloadLock`.
+    private func selectionGenerationForQueuedInstallUnlocked(bundleId: String) -> UInt64 {
+        if self.backgroundCheckLastCommittedInstallBundleId == bundleId,
+           let committedGeneration = self.backgroundCheckLastCommittedInstallGeneration {
+            return committedGeneration
+        }
+        if self.hasUndecidedCurrentBackgroundCheckUnlocked(), self.backgroundCheckGeneration > 0 {
+            return self.backgroundCheckGeneration - 1
+        }
+        return self.backgroundCheckGeneration
     }
 
     private func clearDownloadInProgressState(
@@ -6164,6 +6202,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         downloadInProgress = false
         downloadActiveVersionName = nil
         downloadStartTime = nil
+        downloadTimedOutAwaitingTakeover = false
         if discardOlderPendingHandoffOnSuccessfulNoOffer, let generation {
             if generation >= (self.backgroundCheckLastSuccessfulNoOfferGeneration ?? 0) {
                 self.backgroundCheckLastSuccessfulNoOfferGeneration = generation
@@ -6274,11 +6313,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         guard let url = URL(string: self.updateUrl) else {
             logger.error("Error no url or wrong format")
-            // Clear the flag if we return early
-            downloadLock.lock()
-            defer { downloadLock.unlock() }
-            downloadInProgress = false
-            downloadStartTime = nil
+            self.clearDownloadInProgressState(forCheckGeneration: admittedBackgroundCheckGeneration)
             return .unavailable
         }
 
@@ -7263,11 +7298,16 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             logger.info("Update delayed until delay conditions met")
             return false
         }
-        // Decide and activate under nextBundleLock, like set(), so a concurrent direct update sees this
-        // activation through activeBundleGeneration. The reload runs after releasing the lock.
+        // Decide and activate under downloadLock -> nextBundleLock, like set(), so a concurrent direct update sees
+        // this activation through activeBundleGeneration and we snapshot the owning selection generation before reload.
+        self.downloadLock.lock()
         self.nextBundleLock.lock()
         let current: BundleInfo = self.implementation.getCurrentBundle()
         let next: BundleInfo? = self.implementation.getNextBundle()
+        let stagedSelectionGeneration = next.map {
+            self.selectionGenerationForQueuedInstallUnlocked(bundleId: $0.getId())
+        }
+        self.downloadLock.unlock()
 
         if let next, self.shouldActivateQueuedBundle(next, current: current) {
             logger.info("Next bundle is: \(next.toString())")
@@ -7326,7 +7366,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             self.nextBundleLock.unlock()
             self.publishSuccessfulBackgroundInstallSelectionClearingNext(
                 bundleId: installedBundleId,
-                admittedBackgroundCheckGeneration: nil,
+                admittedBackgroundCheckGeneration: stagedSelectionGeneration,
                 stagedQueueGeneration: stagedQueueGeneration
             )
             return true

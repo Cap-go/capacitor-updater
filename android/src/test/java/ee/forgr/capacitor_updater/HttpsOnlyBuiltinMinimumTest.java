@@ -122,6 +122,15 @@ public class HttpsOnlyBuiltinMinimumTest {
         assertEquals(0, CapgoUpdater.compareCoreVersionStrings("2.\u00851.0", "2.1.0"));
         assertEquals(0, CapgoUpdater.compareCoreVersionStrings("2.1\u0301.0", "2.1.0"));
         assertEquals(-1, CapgoUpdater.compareCoreVersionStrings("2.\u001c1.0", "2.1.0"));
+
+        // ASCII-led versions with non-ASCII Unicode decimal digits in later components preserve base numeric values.
+        BigInteger[] fullwidthMinor = CapgoUpdater.parseCoreVersionComponents("1.\uff12.0");
+        assertEquals(BigInteger.ONE, fullwidthMinor[0]);
+        assertEquals(BigInteger.valueOf(2), fullwidthMinor[1]);
+        assertEquals(BigInteger.ZERO, fullwidthMinor[2]);
+        BigInteger[] mixedMinor = CapgoUpdater.parseCoreVersionComponents("1.2\uff10.0");
+        assertEquals(BigInteger.valueOf(20), mixedMinor[1]);
+        assertEquals(0, CapgoUpdater.compareCoreVersionStrings("1.\uff12.0", "1.2.0"));
     }
 
     @Test

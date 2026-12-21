@@ -495,17 +495,17 @@ extension CapacitorUpdaterPlugin {
         return (previousAppId, stagedAppIdentityGeneration)
     }
 
-    private func capturePreviewSelectionRollbackState(
+    private func capturePreviewSelectionRollbackStateUnderNextBundleLock(
         previewTargetBundleId: String? = nil,
         previewTargetBundlePreviousStatus: String? = nil
     ) -> PreviewSelectionRollbackState {
-        let stagedQueueGeneration = self.captureQueuedBundleGenerationForPreviewRollback()
-        let stagedActiveGeneration = self.captureActiveBundleGenerationForPreviewRollback()
+        let generations = self.captureBundleGenerationsForPreviewRollbackUnderNextBundleLock()
+        let previewWasActive = self.previewSessionEnabled
         return PreviewSelectionRollbackState(
-            previewSessionWasActive: self.previewSessionEnabled,
+            previewSessionWasActive: previewWasActive,
             resetState: self.implementation.captureResetState(),
-            stagedQueueGeneration: stagedQueueGeneration,
-            stagedActiveGeneration: stagedActiveGeneration,
+            stagedQueueGeneration: generations.queued,
+            stagedActiveGeneration: generations.active,
             previewTargetBundleId: previewTargetBundleId,
             previewTargetBundlePreviousStatus: previewTargetBundlePreviousStatus,
             appId: self.implementation.appId,
@@ -516,10 +516,32 @@ extension CapacitorUpdaterPlugin {
             shakeMenuEnabled: self.shakeMenuEnabled,
             shakeChannelSelectorEnabled: self.shakeChannelSelectorEnabled,
             shakeMenuGesture: self.shakeMenuGesture,
-            activePreviewDefaultChannel: self.previewSessionEnabled ? self.implementation.defaultChannel : nil,
+            activePreviewDefaultChannel: previewWasActive ? self.implementation.defaultChannel : nil,
             previewSessionAlertPending: self.previewSessionAlertPending,
             stagedAppIdentityGeneration: self.captureAppIdentityGenerationForPreviewRollback()
         )
+    }
+
+    private func captureRollbackAndStagePreviewActivation(
+        id: String
+    ) -> (rollback: PreviewSelectionRollbackState, previousBundleName: String)? {
+        // Lock order: nextBundleLock -> defaultChannelStateLock.
+        self.nextBundleLock.lock()
+        defer { self.nextBundleLock.unlock() }
+        let targetStatus = self.implementation.getBundleInfo(id: id).getStatus()
+        let rollback = self.capturePreviewSelectionRollbackStateUnderNextBundleLock(
+            previewTargetBundleId: id,
+            previewTargetBundlePreviousStatus: targetStatus
+        )
+        let previousBundleName = self.implementation.getCurrentBundle().getVersionName()
+        guard self.implementation.stageBundleActivation(id: id) else {
+            return nil
+        }
+        return (rollback, previousBundleName)
+    }
+
+    internal func captureRollbackTargetStatusAndStageForTesting(id: String) -> String? {
+        self.captureRollbackAndStagePreviewActivation(id: id)?.rollback.previewTargetBundlePreviousStatus
     }
 
     internal func revertFailedPreviewSelectionForTesting(
@@ -792,17 +814,14 @@ extension CapacitorUpdaterPlugin {
                 return
             }
 
-            var rollback = self.capturePreviewSelectionRollbackState(
-                previewTargetBundleId: id,
-                previewTargetBundlePreviousStatus: candidate.getStatus()
-            )
-            let previousBundleName = self.implementation.getCurrentBundle().getVersionName()
-            guard self.implementation.stageBundleActivation(id: id) else {
+            guard let staged = self.captureRollbackAndStagePreviewActivation(id: id) else {
                 self.cancelPreviewEntry()
                 self.hidePreviewTransitionLoader(reason: "set-preview-failed")
                 call.reject("Preview \(id) cannot be applied")
                 return
             }
+            var rollback = staged.rollback
+            let previousBundleName = staged.previousBundleName
 
             let bundle = self.implementation.getBundleInfo(id: id)
             self.stagePreviewSelectionIdentity(from: preview, rollback: &rollback)
@@ -851,16 +870,13 @@ extension CapacitorUpdaterPlugin {
             return false
         }
 
-        var rollback = self.capturePreviewSelectionRollbackState(
-            previewTargetBundleId: id,
-            previewTargetBundlePreviousStatus: candidate.getStatus()
-        )
-        let previousBundleName = self.implementation.getCurrentBundle().getVersionName()
-        guard self.implementation.stageBundleActivation(id: id) else {
+        guard let staged = self.captureRollbackAndStagePreviewActivation(id: id) else {
             self.cancelPreviewEntry()
             self.hidePreviewTransitionLoader(reason: "set-preview-menu-failed")
             return false
         }
+        var rollback = staged.rollback
+        let previousBundleName = staged.previousBundleName
 
         let bundle = self.implementation.getBundleInfo(id: id)
         self.stagePreviewSelectionIdentity(from: preview, rollback: &rollback)

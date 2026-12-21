@@ -1418,7 +1418,7 @@ public class CapgoUpdater {
             if (i < tokens.length) {
                 final String token = tokens[i];
                 int end = 0;
-                while (end < token.length() && isFloorAsciiDigit(token.charAt(end))) {
+                while (end < token.length() && Character.isDigit(token.charAt(end))) {
                     end++;
                 }
                 if (end == 0) {

@@ -3793,6 +3793,127 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertNil(testPlugin.pendingVerifiedBundleHandoffGenerationForTesting())
     }
 
+    func testBypassedHandoffCommitRecordsSelectionMarkerAgainstOlderHandoff() {
+        let olderBundleX = makeOnlyDownloadBundle(id: "bundle-x", version: "2.0.0")
+        let newerBundleY = makeOnlyDownloadBundle(id: "bundle-y", version: "2.1.0")
+        let updater = FreshDownloadCapgoUpdater()
+        updater.currentBundleValue = makeOnlyDownloadBundle(
+            id: "live-id",
+            version: "1.0.0",
+            status: .SUCCESS
+        )
+        let testPlugin = TestableCapacitorUpdaterPlugin()
+        testPlugin.implementation = updater
+        testPlugin.setAutoUpdateModeForTesting("atBackground")
+        testPlugin.supersedeInFlightBackgroundCheckGenerationForTesting()
+        testPlugin.supersedeInFlightBackgroundCheckGenerationForTesting()
+        testPlugin.supersedeInFlightBackgroundCheckGenerationForTesting()
+        // Check 2 recovers by queueing Y with bypassBackgroundCheckGenerationGuard: true after check 3 failed.
+        XCTAssertTrue(
+            testPlugin.attemptQueueVerifiedHandoffBundleForTesting(
+                newerBundleY,
+                admittedBackgroundCheckGeneration: 2
+            )
+        )
+        XCTAssertEqual(updater.lastSetNextBundleId, newerBundleY.getId())
+        // Simulate set(Y) activating Y and clearing the queue.
+        updater.currentBundleValue = newerBundleY
+        updater.nextBundleValue = nil
+        updater.lastSetNextBundleId = nil
+        // Older check 1 must not supersede Y via its recorded selection marker.
+        XCTAssertFalse(
+            testPlugin.recordSupersededVerifiedBundleHandoffForTesting(
+                olderBundleX,
+                admittedBackgroundCheckGeneration: 1
+            )
+        )
+        XCTAssertNil(updater.lastSetNextBundleId)
+        XCTAssertNil(testPlugin.pendingVerifiedBundleHandoffGenerationForTesting())
+    }
+
+    func testTimedOutReplacementStillBlocksBypassedHandoffUntilDecision() {
+        let handoffBundle = makeOnlyDownloadBundle(id: "handoff-id", version: "2.0.0")
+        let updater = FreshDownloadCapgoUpdater()
+        updater.currentBundleValue = makeOnlyDownloadBundle(
+            id: "live-id",
+            version: "1.0.0",
+            status: .SUCCESS
+        )
+        let testPlugin = TestableCapacitorUpdaterPlugin()
+        testPlugin.implementation = updater
+        testPlugin.setAutoUpdateModeForTesting("atBackground")
+        testPlugin.supersedeInFlightBackgroundCheckGenerationForTesting()
+        testPlugin.supersedeInFlightBackgroundCheckGenerationForTesting()
+        // Replacement check 2 timed out (clearing downloadInProgress) without a takeover yet.
+        testPlugin.simulateTimedOutAwaitingTakeoverForTesting()
+        XCTAssertFalse(
+            testPlugin.attemptQueueVerifiedHandoffBundleForTesting(
+                handoffBundle,
+                admittedBackgroundCheckGeneration: 1
+            )
+        )
+        XCTAssertNil(updater.lastSetNextBundleId)
+        XCTAssertEqual(testPlugin.pendingVerifiedBundleHandoffGenerationForTesting(), 1)
+        // When check 2 later completes with no offer, the deferred pending handoff is discarded.
+        testPlugin.clearDownloadInProgressStateForTesting(
+            forCheckGeneration: 2,
+            discardOlderPendingHandoffOnSuccessfulNoOffer: true
+        )
+        XCTAssertNil(updater.lastSetNextBundleId)
+        XCTAssertNil(testPlugin.pendingVerifiedBundleHandoffGenerationForTesting())
+    }
+
+    func testInvalidUpdateUrlEarlyReturnDrainsPendingVerifiedHandoff() {
+        let handoffBundle = makeOnlyDownloadBundle(id: "handoff-id", version: "2.0.0")
+        let updater = FreshDownloadCapgoUpdater()
+        updater.currentBundleValue = makeOnlyDownloadBundle(
+            id: "live-id",
+            version: "1.0.0",
+            status: .SUCCESS
+        )
+        let testPlugin = TestableCapacitorUpdaterPlugin()
+        testPlugin.logger = Logger(withTag: "TestLogger", options: Logger.Options(level: .silent))
+        updater.setLogger(Logger(withTag: "TestLogger", options: Logger.Options(level: .silent)))
+        testPlugin.implementation = updater
+        testPlugin.setAutoUpdateModeForTesting("atBackground")
+        testPlugin.setUpdateUrlForTesting("http://invalid host with spaces")
+        testPlugin.seedPendingVerifiedBundleHandoffForTesting(bundle: handoffBundle, generation: 1)
+        XCTAssertEqual(testPlugin.backgroundDownload(), .unavailable)
+        XCTAssertEqual(updater.lastSetNextBundleId, handoffBundle.getId())
+        XCTAssertNil(testPlugin.pendingVerifiedBundleHandoffGenerationForTesting())
+    }
+
+    func testQueuedInstallSelectionGenerationDoesNotBlameNewerReplacementCheck() {
+        let queuedBundle = makeOnlyDownloadBundle(id: "queued-id", version: "2.0.0")
+        let fallbackBundle = makeOnlyDownloadBundle(id: "fallback-id", version: "2.1.0")
+        let updater = FreshDownloadCapgoUpdater()
+        updater.currentBundleValue = makeOnlyDownloadBundle(
+            id: "live-id",
+            version: "1.0.0",
+            status: .SUCCESS
+        )
+        let testPlugin = TestableCapacitorUpdaterPlugin()
+        testPlugin.implementation = updater
+        testPlugin.setAutoUpdateModeForTesting("atBackground")
+        testPlugin.recordBackgroundCheckInstallSelectionCommittedForTesting(
+            generation: 1,
+            bundleId: queuedBundle.getId()
+        )
+        testPlugin.supersedeInFlightBackgroundCheckGenerationForTesting()
+        testPlugin.supersedeInFlightBackgroundCheckGenerationForTesting()
+        testPlugin.supersedeInFlightBackgroundCheckGenerationForTesting()
+        testPlugin.seedPendingVerifiedBundleHandoffForTesting(bundle: fallbackBundle, generation: 2)
+        // Publishing the queued install uses check 1 (which selected queuedBundle), not check 3.
+        let selectionGen = testPlugin.selectionGenerationForQueuedInstallForTesting(bundleId: queuedBundle.getId())
+        XCTAssertEqual(selectionGen, 1)
+        testPlugin.publishSuccessfulBackgroundInstallSelectionClearingNextForTesting(
+            bundleId: queuedBundle.getId(),
+            admittedBackgroundCheckGeneration: selectionGen,
+            stagedQueueGeneration: 0
+        )
+        XCTAssertEqual(testPlugin.pendingVerifiedBundleHandoffGenerationForTesting(), 2)
+    }
+
     func testCommittedInstallClearsSupersededPendingHandoff() {
         let handoffBundle = makeOnlyDownloadBundle(id: "handoff-id", version: "2.0.0")
         let committedBundle = makeOnlyDownloadBundle(id: "committed-id", version: "2.0.0")
@@ -3948,6 +4069,29 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertEqual(staged.previousAppId, "changed.app")
         XCTAssertEqual(updater.appId, "preview.app")
         XCTAssertEqual(staged.stagedAppIdentityGeneration, plugin.captureAppIdentityGenerationForPreviewRollback())
+    }
+
+    func testPreviewStagingCapturesFreshTargetStatusUnderNextBundleLock() {
+        let plugin = TestableCapacitorUpdaterPlugin()
+        plugin.logger = Logger(withTag: "TestLogger", options: Logger.Options(level: .silent))
+        let updater = FreshDownloadCapgoUpdater()
+        updater.setLogger(Logger(withTag: "TestLogger", options: Logger.Options(level: .silent)))
+        updater.currentBundleValue = makeOnlyDownloadBundle(
+            id: "live-id",
+            version: "1.0.0",
+            status: .SUCCESS
+        )
+        updater.builtinBundleValue = BundleInfo(
+            id: BundleInfo.ID_BUILTIN,
+            version: "builtin",
+            status: .PENDING,
+            downloaded: "",
+            checksum: ""
+        )
+        plugin.implementation = updater
+        // Even if an earlier candidate lookup saw SUCCESS, staging reads the live status under nextBundleLock.
+        let capturedStatus = plugin.captureRollbackTargetStatusAndStageForTesting(id: BundleInfo.ID_BUILTIN)
+        XCTAssertEqual(capturedStatus, BundleStatus.PENDING.localizedString)
     }
 
     func testStagePreviewFallbackReloadAdvancesActiveBundleGeneration() {
