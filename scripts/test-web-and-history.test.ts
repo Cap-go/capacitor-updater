@@ -1685,6 +1685,35 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
     expect(envDup.history.state).toEqual({ id: 2 });
   });
 
+  it('reconciles traversed entry in restored history before an earlier popstate listener calls pushState', async () => {
+    const env = installMockBrowser({
+      initialPath: '/b',
+      readyState: 'complete',
+      keepFlag: true,
+      stored: { stack: ['/a', '/b'], index: 1 },
+    });
+    env.window.__capgoKeepUrlPathAfterReload = true;
+    let pushed = false;
+    (
+      env.window as { addEventListener: (type: string, fn: Listener, opts?: { once?: boolean }) => void }
+    ).addEventListener('popstate', () => {
+      if (!pushed && String((env.window.location as { href: string }).href).endsWith('/c')) {
+        pushed = true;
+        env.history.pushState({}, '', '/e');
+      }
+    });
+    await loadHistoryFresh();
+    env.history.pushState({}, '', '/c');
+    env.history.pushState({}, '', '/d');
+    env.history.go(-1);
+    expect(pushed).toBe(true);
+    expect(env.browserStack).toEqual(['/a', '/b', '/c', '/e']);
+    expect(JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}')).toEqual({
+      stack: ['/a', '/b', '/c', '/e'],
+      index: 3,
+    });
+  });
+
   it('uses event.state rather than replaced history.state to disambiguate duplicate URL traversal identity', async () => {
     const env = installMockBrowser({
       initialPath: '/b',

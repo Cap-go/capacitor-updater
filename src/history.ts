@@ -758,7 +758,7 @@ if (isBrowser) {
       reconciledPopstateToken += 1;
       const token = reconciledPopstateToken;
       pendingReconciledToken = token;
-      Promise.resolve().then(() => {
+      void Promise.resolve().then(() => {
         if (pendingReconciledToken === token) {
           pendingReconciledToken = 0;
         }
@@ -823,7 +823,7 @@ if (isBrowser) {
       if (
         isRestoring ||
         isRewinding ||
-        hasRestored ||
+        lateRewindActive ||
         pendingReconciledToken !== 0 ||
         (!featureActive && !pendingNativeFlag)
       ) {
@@ -831,6 +831,17 @@ if (isBrowser) {
       }
       const preUrl = normalize();
       if (!preUrl) {
+        return;
+      }
+      if (hasRestored) {
+        const stored = readStored();
+        const currentTracked = stored.index >= 0 ? stored.stack[stored.index] : undefined;
+        if (currentTracked && preUrl !== currentTracked) {
+          restoredEntryCount = 0;
+          const updated = applyPopstateToStack(stored, preUrl);
+          writeStored(updated.stack, updated.index);
+          markPopstateReconciled();
+        }
         return;
       }
       const preState = history.state;
@@ -847,10 +858,7 @@ if (isBrowser) {
           } else {
             const preFingerprint = fingerprintHistoryState(preState);
             const hasOtherSameUrl = physicalStack.some((u, i) => i !== physicalIndex && u === preUrl);
-            traversed =
-              hasOtherSameUrl &&
-              preFingerprint !== physicalStateFingerprints[physicalIndex] &&
-              (preFingerprint !== null || physicalStateFingerprints[physicalIndex] !== null);
+            traversed = hasOtherSameUrl && preFingerprint !== physicalStateFingerprints[physicalIndex];
           }
         }
         if (traversed) {
