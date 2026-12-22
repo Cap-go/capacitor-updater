@@ -27,8 +27,10 @@ function stripBootstrapScriptTag(html) {
 function installIosWebViewStatsBootstrap(nativePublicDir, extConfig) {
   const destPath = path.join(nativePublicDir, BOOTSTRAP_PUBLIC_FILE_NAME);
   const indexPath = path.join(nativePublicDir, 'index.html');
-  const statsUrl = extConfig?.plugins?.CapacitorUpdater?.statsUrl;
-  if (statsUrl === '') {
+  const updaterConfig = extConfig?.plugins?.CapacitorUpdater ?? {};
+  const statsUrl = updaterConfig.statsUrl;
+  const allowModifyUrl = updaterConfig.allowModifyUrl === true;
+  if (statsUrl === '' && !allowModifyUrl) {
     fs.rmSync(destPath, { force: true });
     if (fs.existsSync(indexPath)) {
       const html = fs.readFileSync(indexPath, 'utf8');

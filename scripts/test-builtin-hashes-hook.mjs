@@ -291,6 +291,26 @@ try {
     'index.html must not change when statsUrl is empty',
   );
 
+  // Keep bootstrap installed when statsUrl is "" but allowModifyUrl lets runtime setStatsUrl enable stats.
+  const bootAllowModifyRun = runHook({
+    CAPACITOR_PLATFORM_NAME: 'ios',
+    CAPACITOR_ROOT_DIR: bootDisabledRoot,
+    CAPACITOR_CONFIG: JSON.stringify({
+      ios: { path: 'ios' },
+      plugins: { CapacitorUpdater: { statsUrl: '', allowModifyUrl: true } },
+    }),
+    CAPGO_WEBVIEW_STATS_BOOTSTRAP_PATH: bootstrapFixture,
+  });
+  assert(bootAllowModifyRun.status === 0, 'allowModifyUrl ios bootstrap hook must exit 0');
+  assert(
+    fs.existsSync(path.join(bootDisabledPublic, 'capgo-webview-stats-bootstrap.js')),
+    'bootstrap must stay installed when statsUrl is empty but allowModifyUrl is true',
+  );
+  assert(
+    fs.readFileSync(bootDisabledIndex, 'utf8').includes('capgo-webview-stats-bootstrap.js'),
+    'index.html must include bootstrap script when statsUrl is empty but allowModifyUrl is true',
+  );
+
   // Android untouched
   const bootAndroidRoot = path.join(tmp, 'boot-android-root');
   const bootAndroidPublic = path.join(bootAndroidRoot, 'android', 'app', 'src', 'main', 'assets', 'public');

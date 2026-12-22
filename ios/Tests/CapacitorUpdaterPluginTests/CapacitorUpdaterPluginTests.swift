@@ -4960,6 +4960,9 @@ class CapacitorUpdaterTests: XCTestCase {
 
     func testNotifyAppReadyReplaysKeepUrlPathWindowEventForLegacyBundles() throws {
         let plugin = TestableCapacitorUpdaterPlugin()
+        let implementation = HealthStatsCapgoUpdater()
+        implementation.setLogger(Logger.quietForTests())
+        plugin.implementation = implementation
         plugin.setKeepUrlPathAfterReloadForTesting(true)
 
         let callEnabled = try XCTUnwrap(CAPPluginCall(
