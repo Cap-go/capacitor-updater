@@ -153,6 +153,7 @@ if (isBrowser) {
     let originalReplaceState: typeof history.replaceState | null = null;
     let patchedPushState: typeof history.pushState | null = null;
     let patchedReplaceState: typeof history.replaceState | null = null;
+    let patchGeneration = 0;
 
     const applyNavigationToStack = (stored: StoredHistory, normalized: string, replace: boolean): StoredHistory => {
       let { stack, index } = stored;
@@ -350,6 +351,7 @@ if (isBrowser) {
       }
       const nativePushState = history.pushState;
       const nativeReplaceState = history.replaceState;
+      const generation = ++patchGeneration;
       originalPushState = nativePushState;
       originalReplaceState = nativeReplaceState;
 
@@ -359,7 +361,9 @@ if (isBrowser) {
         url?: string | URL | null,
       ) {
         const result = nativePushState.call(history, state, title, url as any);
-        record(url, false);
+        if (generation === patchGeneration) {
+          record(url, false);
+        }
         return result;
       };
 
@@ -369,7 +373,9 @@ if (isBrowser) {
         url?: string | URL | null,
       ) {
         const result = nativeReplaceState.call(history, state, title, url as any);
-        record(url, true);
+        if (generation === patchGeneration) {
+          record(url, true);
+        }
         return result;
       };
 
@@ -382,6 +388,7 @@ if (isBrowser) {
     };
 
     const unpatchHistory = () => {
+      patchGeneration += 1;
       if (originalPushState && history.pushState === patchedPushState) {
         history.pushState = originalPushState;
       }

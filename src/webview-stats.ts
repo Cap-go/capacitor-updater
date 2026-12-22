@@ -4,7 +4,16 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-type ReporterPayload = Record<string, string>;
+import {
+  type CapStatsWindow,
+  FLUSH_RETRY_MS,
+  MAX_FLUSH_RETRIES,
+  MAX_REPORTS,
+  type ReporterPayload,
+  asString,
+  installErrorCaptureListeners,
+  isNativeIos,
+} from './webview-stats-shared';
 
 type StoredSession = {
   id?: string;
@@ -14,27 +23,9 @@ type StoredSession = {
   updated_at?: string;
 };
 
-type CapWindow = Window & {
-  __capgoWebViewErrorReporterInstalled?: boolean;
-  __capgoWebViewSessionStartedAt?: string;
-  __capgoWebViewStartupQueue?: ReporterPayload[];
-  Capacitor?: {
-    isNativePlatform?: () => boolean;
-    getPlatform?: () => string;
-    Plugins?: {
-      CapacitorUpdater?: {
-        reportWebViewError?: (payload: ReporterPayload) => Promise<void> | void;
-      };
-    };
-  };
-};
+type CapWindow = CapStatsWindow;
 
-const MAX_REPORTS = 20;
-const MAX_FLUSH_RETRIES = 40;
-const FLUSH_RETRY_MS = 250;
 const HEARTBEAT_MS = 15000;
-const MAX_FIELD_CHARS = 2048;
-const MAX_STACK_CHARS = 4096;
 const SESSION_KEY = 'CapacitorUpdater.webViewSession';
 
 type NavTimingLike = {
@@ -47,10 +38,6 @@ type NavTimingLike = {
 type LegacyTimingLike = {
   navigationStart?: number;
 };
-
-function truncateText(text: string, maxChars: number): string {
-  return text.length <= maxChars ? text : `${text.slice(0, maxChars)}...`;
-}
 
 function getNavigationStartMs(): number {
   try {
@@ -89,11 +76,6 @@ function getNavigationTiming(): NavTimingLike | null {
   return null;
 }
 
-function isNativeIos(win: CapWindow): boolean {
-  const cap = win.Capacitor;
-  return cap?.isNativePlatform?.() === true && cap?.getPlatform?.() === 'ios';
-}
-
 let fallbackSessionCounter = 0;
 
 function generateSessionId(): string {
@@ -109,70 +91,6 @@ function generateSessionId(): string {
   }
   fallbackSessionCounter += 1;
   return `${Date.now()}-${fallbackSessionCounter}`;
-}
-
-function formatObjectValue(value: object): string {
-  if ('message' in value) {
-    const msg = (value as { message?: unknown }).message;
-    if (typeof msg === 'string') {
-      return truncateText(msg, MAX_FIELD_CHARS);
-    }
-  }
-  if (value instanceof Date) {
-    return truncateText(value.toISOString(), MAX_FIELD_CHARS);
-  }
-  if (typeof URL !== 'undefined' && value instanceof URL) {
-    return truncateText(value.href, MAX_FIELD_CHARS);
-  }
-  if (Array.isArray(value)) {
-    return truncateText(value.join(','), MAX_FIELD_CHARS);
-  }
-  const customToString = (value as { toString?: unknown }).toString;
-  if (typeof customToString === 'function' && customToString !== Object.prototype.toString) {
-    const rendered = customToString.call(value) as unknown;
-    if (typeof rendered === 'string') {
-      return truncateText(rendered, MAX_FIELD_CHARS);
-    }
-  }
-  return truncateText(Object.prototype.toString.call(value), MAX_FIELD_CHARS);
-}
-
-function asString(value: unknown): string {
-  try {
-    if (value === undefined) {
-      return '';
-    }
-    if (value === null) {
-      return 'null';
-    }
-    if (typeof value === 'string') {
-      return truncateText(value, MAX_FIELD_CHARS);
-    }
-    if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') {
-      return truncateText(`${value}`, MAX_FIELD_CHARS);
-    }
-    if (typeof value === 'symbol') {
-      return truncateText(value.toString(), MAX_FIELD_CHARS);
-    }
-    if (typeof value === 'object') {
-      return formatObjectValue(value);
-    }
-    return truncateText(Object.prototype.toString.call(value), MAX_FIELD_CHARS);
-  } catch {
-    return '';
-  }
-}
-
-function asStack(value: unknown): string {
-  try {
-    if (typeof value === 'object' && value !== null && 'stack' in value) {
-      const stack = (value as { stack?: unknown }).stack;
-      return typeof stack === 'string' ? truncateText(stack, MAX_STACK_CHARS) : '';
-    }
-    return '';
-  } catch {
-    return '';
-  }
 }
 
 function drainStartupQueue(win: CapWindow, send: (payload: ReporterPayload) => void): void {
@@ -425,57 +343,7 @@ export function installWebViewStatsReporter(): void {
   win.addEventListener('pagehide', markClean, true);
   win.addEventListener('beforeunload', markClean, true);
 
-  win.addEventListener(
-    'error',
-    (event: Event) => {
-      const errorEvent = event as ErrorEvent;
-      const target = errorEvent?.target as (EventTarget & { src?: string; href?: string; tagName?: string }) | null;
-      if (target && target !== win && (target.src || target.href)) {
-        send({
-          type: 'resource_error',
-          message: 'Resource failed to load',
-          source: asString(target.src || target.href),
-          tag_name: asString(target.tagName),
-        });
-        return;
-      }
-      send({
-        type: 'javascript_error',
-        message: asString(errorEvent?.message || errorEvent?.error),
-        source: asString(errorEvent?.filename),
-        line: asString(errorEvent?.lineno),
-        column: asString(errorEvent?.colno),
-        stack: asStack(errorEvent?.error),
-      });
-    },
-    true,
-  );
-
-  win.addEventListener(
-    'unhandledrejection',
-    (event: Event) => {
-      const reason = (event as PromiseRejectionEvent)?.reason;
-      send({
-        type: 'unhandled_rejection',
-        message: asString(reason),
-        stack: asStack(reason),
-      });
-    },
-    true,
-  );
-
-  document.addEventListener(
-    'securitypolicyviolation',
-    (event: Event) => {
-      const cspEvent = event as SecurityPolicyViolationEvent;
-      send({
-        type: 'security_policy_violation',
-        message: asString(cspEvent?.violatedDirective),
-        source: asString(cspEvent?.blockedURI),
-      });
-    },
-    true,
-  );
+  installErrorCaptureListeners(win, send);
 
   installLoadTimingReporters(win, navigationStartMs, resolveDurationMs, send);
 

@@ -1270,7 +1270,24 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
     expect(env.history.replaceState).toBe(origReplace);
   });
 
-  it('keeps retained bound History methods and host wrappers working after enabled=false cleanup', async () => {
+  const installHostHistoryWrappers = (env: MockBrowserEnv) => {
+    const retainedPush = env.history.pushState.bind(env.history);
+    const retainedReplace = env.history.replaceState.bind(env.history);
+    const hostCalls: string[] = [];
+    const hostPush = function hostPushWrapper(state: unknown, title: string, url?: string | URL | null) {
+      hostCalls.push(`push:${String(url)}`);
+      return retainedPush(state, title, url);
+    };
+    const hostReplace = function hostReplaceWrapper(state: unknown, title: string, url?: string | URL | null) {
+      hostCalls.push(`replace:${String(url)}`);
+      return retainedReplace(state, title, url);
+    };
+    env.history.pushState = hostPush;
+    env.history.replaceState = hostReplace;
+    return { hostCalls, hostPush, hostReplace };
+  };
+
+  it('keeps retained bound History methods and host wrappers working after enabled=false cleanup and avoids double-recording on re-enable', async () => {
     const env = installMockBrowser({ initialPath: '/fresh', readyState: 'complete' });
     (env.document as unknown as Record<string, unknown>).addEventListener = () => undefined;
     let flagCallback: ((payload: { enabled?: boolean }) => void) | null = null;
@@ -1290,19 +1307,7 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
     };
 
     await loadHistoryFresh();
-    const retainedPush = env.history.pushState.bind(env.history);
-    const retainedReplace = env.history.replaceState.bind(env.history);
-    const hostCalls: string[] = [];
-    const hostPush = function hostPushWrapper(state: unknown, title: string, url?: string | URL | null) {
-      hostCalls.push(`push:${String(url)}`);
-      return retainedPush(state, title, url);
-    };
-    const hostReplace = function hostReplaceWrapper(state: unknown, title: string, url?: string | URL | null) {
-      hostCalls.push(`replace:${String(url)}`);
-      return retainedReplace(state, title, url);
-    };
-    env.history.pushState = hostPush;
-    env.history.replaceState = hostReplace;
+    const { hostCalls, hostPush, hostReplace } = installHostHistoryWrappers(env);
 
     flagCallback!({ enabled: false });
     expect(env.history.pushState).toBe(hostPush);
@@ -1314,6 +1319,14 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
     expect(env.originalPushCalls).toContain('/after-push');
     expect(env.originalReplaceCalls).toContain('/after-replace');
     expect(env.sessionStorage.getItem('__capgo_history_stack__')).toBeNull();
+
+    // Re-enabling after cleanup must not let the stale retained wrapper double-record URLs.
+    flagCallback!({ enabled: true });
+    env.history.pushState({}, '', '/reenabled-route');
+    expect(JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}')).toEqual({
+      stack: ['/after-replace', '/reenabled-route'],
+      index: 1,
+    });
   });
 
   it('keeps retained bound History methods and host wrappers working after retry exhaustion', async () => {
@@ -1332,19 +1345,7 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
 
     try {
       await loadHistoryFresh();
-      const retainedPush = env2.history.pushState.bind(env2.history);
-      const retainedReplace = env2.history.replaceState.bind(env2.history);
-      const hostCalls: string[] = [];
-      const hostPush = function hostPushWrapper(state: unknown, title: string, url?: string | URL | null) {
-        hostCalls.push(`push:${String(url)}`);
-        return retainedPush(state, title, url);
-      };
-      const hostReplace = function hostReplaceWrapper(state: unknown, title: string, url?: string | URL | null) {
-        hostCalls.push(`replace:${String(url)}`);
-        return retainedReplace(state, title, url);
-      };
-      env2.history.pushState = hostPush;
-      env2.history.replaceState = hostReplace;
+      const { hostCalls, hostPush, hostReplace } = installHostHistoryWrappers(env2);
 
       while (retryCallbacks.length > 0) {
         retryCallbacks.shift()!();

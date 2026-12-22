@@ -117,7 +117,7 @@ function matchesNeedle(text, needle) {
   if (!needle.endsWith(':')) {
     return text.includes(needle);
   }
-  const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`);
   return new RegExp(`(?<![A-Za-z0-9_])${escaped}`).test(text);
 }
 
