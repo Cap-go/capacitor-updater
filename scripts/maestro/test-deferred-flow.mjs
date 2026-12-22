@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import process from 'node:process';
 
 const flowDir = new URL('../../.maestro/ios/', import.meta.url);
 const [, deferred] = Bun.YAML.parse(await readFile(new URL('live-update-deferred.yaml', flowDir), 'utf8'));
@@ -72,6 +73,6 @@ assert.equal(recovery[relaunch + 2]?.runFlow?.env?.CAPGO_MAESTRO_SUMMARY_WAIT_MS
 // Each case gets fresh Maestro globals and its own module cache.
 const fixture = fileURLToPath(new URL('test-applied-wait.mjs', import.meta.url));
 for (const args of [['120000', '2', '10000'], ['120000', 'Infinity', '30000'], ['8000', 'Infinity', '0']]) {
-  execFileSync('node', [fixture, ...args], { timeout: 5000 });
+  execFileSync(process.execPath, [fixture, ...args], { timeout: 5000 });
 }
 console.log('Deferred flow checks passed, including original, queued and active recovery states.');
