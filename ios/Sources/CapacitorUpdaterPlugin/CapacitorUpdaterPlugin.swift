@@ -134,6 +134,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             CAPPluginMethod(name: "getNextBundle", returnType: CAPPluginReturnPromise),
             CAPPluginMethod(name: "getFailedUpdate", returnType: CAPPluginReturnPromise),
             CAPPluginMethod(name: "getAppId", returnType: CAPPluginReturnPromise),
+            // Read-only / no-op compatibility stubs stay registered even in stripped builds
+            // so earlier-v9 OTA bundles awaiting them at startup do not abort before notifyAppReady().
+            CAPPluginMethod(name: "resetPreview", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "isShakeMenuEnabled", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "isShakeChannelSelectorEnabled", returnType: CAPPluginReturnPromise),
             // App Store update methods
             CAPPluginMethod(name: "getAppUpdateInfo", returnType: CAPPluginReturnPromise),
             CAPPluginMethod(name: "openAppStore", returnType: CAPPluginReturnPromise),
@@ -156,7 +161,6 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             CAPPluginMethod(name: "startPreviewSession", returnType: CAPPluginReturnPromise),
             CAPPluginMethod(name: "listPreviews", returnType: CAPPluginReturnPromise),
             CAPPluginMethod(name: "setPreview", returnType: CAPPluginReturnPromise),
-            CAPPluginMethod(name: "resetPreview", returnType: CAPPluginReturnPromise),
             CAPPluginMethod(name: "deletePreview", returnType: CAPPluginReturnPromise),
             CAPPluginMethod(name: "checkPreviewUpdate", returnType: CAPPluginReturnPromise),
             CAPPluginMethod(name: "updatePreview", returnType: CAPPluginReturnPromise)
@@ -165,9 +169,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         #if CAPGO_UPDATER_SHAKE_MENU
         methods.append(contentsOf: [
             CAPPluginMethod(name: "setShakeMenu", returnType: CAPPluginReturnPromise),
-            CAPPluginMethod(name: "isShakeMenuEnabled", returnType: CAPPluginReturnPromise),
-            CAPPluginMethod(name: "setShakeChannelSelector", returnType: CAPPluginReturnPromise),
-            CAPPluginMethod(name: "isShakeChannelSelectorEnabled", returnType: CAPPluginReturnPromise)
+            CAPPluginMethod(name: "setShakeChannelSelector", returnType: CAPPluginReturnPromise)
         ])
         #endif
         return methods
@@ -7135,9 +7137,26 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             "enabled": self.shakeChannelSelectorEnabled
         ])
     }
+    #else
+    @objc func isShakeMenuEnabled(_ call: CAPPluginCall) {
+        call.resolve([
+            "enabled": false,
+            "gesture": "shake"
+        ])
+    }
+
+    @objc func isShakeChannelSelectorEnabled(_ call: CAPPluginCall) {
+        call.resolve([
+            "enabled": false
+        ])
+    }
     #endif
 
     #if !CAPGO_UPDATER_PREVIEW
+    @objc func resetPreview(_ call: CAPPluginCall) {
+        call.resolve()
+    }
+
     /// Restores the saved live bundle and channel state if an installed app upgrades
     /// from a preview-enabled build to a stripped build while a preview session was active.
     private func cleanupLegacySessionIfNeeded() {

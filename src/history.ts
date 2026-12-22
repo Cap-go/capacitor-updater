@@ -154,7 +154,7 @@ if (isBrowser) {
 
     const applyNavigationToStack = (stored: StoredHistory, normalized: string, replace: boolean): StoredHistory => {
       let { stack, index } = stored;
-      if (stack.length === 0) {
+      if (stack.length === 0 || (!replace && index >= stack.length - 1)) {
         stack.push(normalized);
         index = stack.length - 1;
       } else if (replace) {
@@ -162,9 +162,6 @@ if (isBrowser) {
           index = stack.length - 1;
         }
         stack[index] = normalized;
-      } else if (index >= stack.length - 1) {
-        stack.push(normalized);
-        index = stack.length - 1;
       } else {
         stack = stack.slice(0, index + 1);
         stack.push(normalized);
@@ -453,6 +450,15 @@ if (isBrowser) {
       const RETRY_MS = 100;
       let retries = 0;
 
+      const queueRetry = () => {
+        if (retries >= MAX_RETRIES) {
+          discardPendingCapture();
+          return;
+        }
+        retries += 1;
+        setTimeout(scheduleRetry, RETRY_MS);
+      };
+
       const trySubscribe = (): boolean => {
         if (win.__capgoKeepUrlPathNativeSubscribed) {
           return true;
@@ -484,7 +490,13 @@ if (isBrowser) {
                 }
                 state.handle = handle ?? null;
               },
-              () => undefined,
+              () => {
+                if (epoch !== state.epoch) {
+                  return;
+                }
+                win.__capgoKeepUrlPathNativeSubscribed = false;
+                queueRetry();
+              },
             );
           } else if (result && typeof result === 'object') {
             state.handle = result as ListenerHandle;
@@ -500,12 +512,7 @@ if (isBrowser) {
         if (trySubscribe()) {
           return;
         }
-        if (retries >= MAX_RETRIES) {
-          discardPendingCapture();
-          return;
-        }
-        retries += 1;
-        setTimeout(scheduleRetry, RETRY_MS);
+        queueRetry();
       };
 
       if (!trySubscribe()) {
@@ -562,5 +569,3 @@ export function resubscribeKeepUrlPathSync(): void {
   }
   win.__capgoKeepUrlPathState?.resubscribe();
 }
-
-export {};

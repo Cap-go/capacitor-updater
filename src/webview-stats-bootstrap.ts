@@ -31,6 +31,32 @@ function truncateStartupText(text: string, maxChars: number): string {
   return text.length <= maxChars ? text : `${text.slice(0, maxChars)}...`;
 }
 
+function formatStartupObjectValue(value: object): string {
+  if ('message' in value) {
+    const msg = (value as { message?: unknown }).message;
+    if (typeof msg === 'string') {
+      return truncateStartupText(msg, MAX_STARTUP_FIELD_CHARS);
+    }
+  }
+  if (value instanceof Date) {
+    return truncateStartupText(value.toISOString(), MAX_STARTUP_FIELD_CHARS);
+  }
+  if (typeof URL !== 'undefined' && value instanceof URL) {
+    return truncateStartupText(value.href, MAX_STARTUP_FIELD_CHARS);
+  }
+  if (Array.isArray(value)) {
+    return truncateStartupText(value.join(','), MAX_STARTUP_FIELD_CHARS);
+  }
+  const customToString = (value as { toString?: unknown }).toString;
+  if (typeof customToString === 'function' && customToString !== Object.prototype.toString) {
+    const rendered = customToString.call(value) as unknown;
+    if (typeof rendered === 'string') {
+      return truncateStartupText(rendered, MAX_STARTUP_FIELD_CHARS);
+    }
+  }
+  return truncateStartupText(Object.prototype.toString.call(value), MAX_STARTUP_FIELD_CHARS);
+}
+
 function asStartupString(value: unknown): string {
   try {
     if (value === undefined) {
@@ -42,19 +68,14 @@ function asStartupString(value: unknown): string {
     if (typeof value === 'string') {
       return truncateStartupText(value, MAX_STARTUP_FIELD_CHARS);
     }
-    if (
-      typeof value === 'number' ||
-      typeof value === 'boolean' ||
-      typeof value === 'bigint' ||
-      typeof value === 'symbol'
-    ) {
-      return truncateStartupText(String(value), MAX_STARTUP_FIELD_CHARS);
+    if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') {
+      return truncateStartupText(`${value}`, MAX_STARTUP_FIELD_CHARS);
     }
-    if (typeof value === 'object' && 'message' in value) {
-      const msg = (value as { message?: unknown }).message;
-      if (typeof msg === 'string') {
-        return truncateStartupText(msg, MAX_STARTUP_FIELD_CHARS);
-      }
+    if (typeof value === 'symbol') {
+      return truncateStartupText(value.toString(), MAX_STARTUP_FIELD_CHARS);
+    }
+    if (typeof value === 'object') {
+      return formatStartupObjectValue(value);
     }
     return truncateStartupText(Object.prototype.toString.call(value), MAX_STARTUP_FIELD_CHARS);
   } catch {

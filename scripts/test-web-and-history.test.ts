@@ -698,12 +698,34 @@ describe('src/webview-stats.ts', () => {
       } as unknown as MockEvent);
       expect(reported.find((p) => p.type === 'unhandled_rejection')?.message).toBe('[object Object]');
 
+      env.dispatchWindowEvent({
+        type: 'unhandledrejection',
+        reason: new URL('https://example.com/a'),
+      } as unknown as MockEvent);
+      env.dispatchWindowEvent({
+        type: 'unhandledrejection',
+        reason: new Date('2026-01-01T00:00:00.000Z'),
+      } as unknown as MockEvent);
+      env.dispatchWindowEvent({
+        type: 'unhandledrejection',
+        reason: ['a', 'b'],
+      } as unknown as MockEvent);
+      env.dispatchWindowEvent({
+        type: 'unhandledrejection',
+        reason: { toString: () => 'custom failure' },
+      } as unknown as MockEvent);
+      const rejectionMessages = reported.filter((p) => p.type === 'unhandled_rejection').map((p) => p.message);
+      expect(rejectionMessages).toContain('https://example.com/a');
+      expect(rejectionMessages).toContain('2026-01-01T00:00:00.000Z');
+      expect(rejectionMessages).toContain('a,b');
+      expect(rejectionMessages).toContain('custom failure');
+
       const oversizedError = Object.assign(new Error('e'.repeat(3000)), { stack: 's'.repeat(5000) });
       env.dispatchWindowEvent({
         type: 'unhandledrejection',
         reason: oversizedError,
       } as unknown as MockEvent);
-      const bigEntry = reported.filter((p) => p.type === 'unhandled_rejection')[1];
+      const bigEntry = reported.filter((p) => p.type === 'unhandled_rejection').at(-1)!;
       expect(bigEntry.message).toHaveLength(2051);
       expect(bigEntry.message.endsWith('...')).toBe(true);
       expect(bigEntry.stack).toHaveLength(4099);
@@ -1001,6 +1023,102 @@ describe('src/js-logger.ts', () => {
       console.warn = origWarn;
       console.info = origInfo;
       console.debug = origDebug;
+    }
+  });
+
+  it('retries __capgoJSLog subscription after a rejected addListener promise', async () => {
+    const env = installMockBrowser({ initialPath: '/', readyState: 'complete' });
+    (env.document as unknown as Record<string, unknown>).addEventListener = () => undefined;
+    const origSetTimeout = globalThis.setTimeout;
+    const origInfo = console.info;
+    const retryCallbacks: (() => void)[] = [];
+    const calls: string[] = [];
+    let attempts = 0;
+    let activeCallback: ((payload: { level?: unknown; message?: unknown }) => void) | null = null;
+
+    globalThis.setTimeout = ((fn: () => void) => {
+      retryCallbacks.push(fn);
+      return 0 as unknown as ReturnType<typeof setTimeout>;
+    }) as typeof setTimeout;
+    console.info = (m: unknown) => calls.push(String(m));
+
+    env.window.Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      Plugins: {
+        CapacitorUpdater: {
+          addListener: (_eventName: string, cb: (payload: { level?: unknown; message?: unknown }) => void) => {
+            attempts += 1;
+            if (attempts === 1) {
+              return Promise.reject(new Error('bridge not ready'));
+            }
+            activeCallback = cb;
+            return Promise.resolve({ remove: async () => undefined });
+          },
+        },
+      },
+    };
+
+    try {
+      await import(`../src/js-logger.ts?test=${++importCounter}`);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(env.window.__capgoJSLoggerNativeSubscribed).toBe(false);
+      expect(retryCallbacks).toHaveLength(1);
+      retryCallbacks.shift()!();
+      expect(attempts).toBe(2);
+      expect(env.window.__capgoJSLoggerNativeSubscribed).toBe(true);
+      activeCallback!({ level: 'info', message: 'after-retry' });
+      expect(calls).toEqual(['after-retry']);
+    } finally {
+      globalThis.setTimeout = origSetTimeout;
+      console.info = origInfo;
+    }
+  });
+
+  it('retries __capgoKeepUrlPathAfterReload subscription after a rejected addListener promise', async () => {
+    const env = installMockBrowser({ initialPath: '/fresh', readyState: 'complete' });
+    (env.document as unknown as Record<string, unknown>).addEventListener = () => undefined;
+    const origSetTimeout = globalThis.setTimeout;
+    const retryCallbacks: (() => void)[] = [];
+    let attempts = 0;
+    let activeCallback: ((payload: { enabled?: boolean }) => void) | null = null;
+
+    globalThis.setTimeout = ((fn: () => void) => {
+      retryCallbacks.push(fn);
+      return 0 as unknown as ReturnType<typeof setTimeout>;
+    }) as typeof setTimeout;
+
+    env.window.Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      Plugins: {
+        CapacitorUpdater: {
+          addListener: (_eventName: string, cb: (payload: { enabled?: boolean }) => void) => {
+            attempts += 1;
+            if (attempts === 1) {
+              return Promise.reject(new Error('bridge not ready'));
+            }
+            activeCallback = cb;
+            return Promise.resolve({ remove: async () => undefined });
+          },
+        },
+      },
+    };
+
+    try {
+      await loadHistoryFresh();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(env.window.__capgoKeepUrlPathNativeSubscribed).toBe(false);
+      expect(retryCallbacks).toHaveLength(1);
+      retryCallbacks.shift()!();
+      expect(attempts).toBe(2);
+      expect(env.window.__capgoKeepUrlPathNativeSubscribed).toBe(true);
+      activeCallback!({ enabled: true });
+      expect(env.localStorage.getItem('__capgo_keep_url_path_after_reload')).toBe('1');
+    } finally {
+      globalThis.setTimeout = origSetTimeout;
     }
   });
 });

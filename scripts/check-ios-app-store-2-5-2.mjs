@@ -51,8 +51,8 @@ const FORBIDDEN_RULES = [
 
 const CALL_ASYNC_JS = /\b__callAsyncJavaScript\s*\(/g;
 const OBJC_BRIDGE_FILE = 'WKWebView+CapgoObjcBridge.swift';
-const DELIMITER_CHARS = new Set([...' \t\r\n([{},;=+-*%<>^~?:&|!']);
-const OPEN_DELIMITERS = new Set([...'([{,;:']);
+const DELIMITER_CHARS = new Set(' \t\r\n([{},;=+-*%<>^~?:&|!');
+const OPEN_DELIMITERS = new Set('([{,;:');
 const PREFIX_KEYWORDS = new Set([
   'return',
   'throw',
@@ -122,10 +122,32 @@ function isValidBareRegexEnd(source, pos, depth) {
   return !((prevCh === ' ' || prevCh === '\t') && !isEscaped(source, pos - 1));
 }
 
+function updateBareRegexTokenState(state, ch, source, pos) {
+  if (state.inClass) {
+    state.inClass = ch !== ']';
+    return 'continue';
+  }
+  if (ch === '[') {
+    state.inClass = true;
+    return 'continue';
+  }
+  if (ch === '(') {
+    state.depth += 1;
+    return 'continue';
+  }
+  if (ch === ')') {
+    state.depth -= 1;
+    return state.depth < 0 ? 'invalid' : 'continue';
+  }
+  if (ch === '/') {
+    return isValidBareRegexEnd(source, pos, state.depth) ? 'close' : 'invalid';
+  }
+  return 'continue';
+}
+
 function findBareRegexClose(source, start) {
+  const state = { depth: 0, inClass: false };
   let pos = start;
-  let depth = 0;
-  let inClass = false;
   while (pos < source.length) {
     const ch = source[pos];
     if (ch === '\n' || ch === '\r') {
@@ -138,19 +160,12 @@ function findBareRegexClose(source, start) {
       pos += 2;
       continue;
     }
-    if (inClass) {
-      inClass = ch !== ']';
-    } else if (ch === '[') {
-      inClass = true;
-    } else if (ch === '(') {
-      depth += 1;
-    } else if (ch === ')') {
-      depth -= 1;
-      if (depth < 0) {
-        return -1;
-      }
-    } else if (ch === '/') {
-      return isValidBareRegexEnd(source, pos, depth) ? pos : -1;
+    const status = updateBareRegexTokenState(state, ch, source, pos);
+    if (status === 'close') {
+      return pos;
+    }
+    if (status === 'invalid') {
+      return -1;
     }
     pos += 1;
   }

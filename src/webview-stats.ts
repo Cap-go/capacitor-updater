@@ -111,6 +111,32 @@ function generateSessionId(): string {
   return `${Date.now()}-${fallbackSessionCounter}`;
 }
 
+function formatObjectValue(value: object): string {
+  if ('message' in value) {
+    const msg = (value as { message?: unknown }).message;
+    if (typeof msg === 'string') {
+      return truncateText(msg, MAX_FIELD_CHARS);
+    }
+  }
+  if (value instanceof Date) {
+    return truncateText(value.toISOString(), MAX_FIELD_CHARS);
+  }
+  if (typeof URL !== 'undefined' && value instanceof URL) {
+    return truncateText(value.href, MAX_FIELD_CHARS);
+  }
+  if (Array.isArray(value)) {
+    return truncateText(value.join(','), MAX_FIELD_CHARS);
+  }
+  const customToString = (value as { toString?: unknown }).toString;
+  if (typeof customToString === 'function' && customToString !== Object.prototype.toString) {
+    const rendered = customToString.call(value) as unknown;
+    if (typeof rendered === 'string') {
+      return truncateText(rendered, MAX_FIELD_CHARS);
+    }
+  }
+  return truncateText(Object.prototype.toString.call(value), MAX_FIELD_CHARS);
+}
+
 function asString(value: unknown): string {
   try {
     if (value === undefined) {
@@ -122,19 +148,14 @@ function asString(value: unknown): string {
     if (typeof value === 'string') {
       return truncateText(value, MAX_FIELD_CHARS);
     }
-    if (
-      typeof value === 'number' ||
-      typeof value === 'boolean' ||
-      typeof value === 'bigint' ||
-      typeof value === 'symbol'
-    ) {
-      return truncateText(String(value), MAX_FIELD_CHARS);
+    if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') {
+      return truncateText(`${value}`, MAX_FIELD_CHARS);
     }
-    if (typeof value === 'object' && 'message' in value) {
-      const msg = (value as { message?: unknown }).message;
-      if (typeof msg === 'string') {
-        return truncateText(msg, MAX_FIELD_CHARS);
-      }
+    if (typeof value === 'symbol') {
+      return truncateText(value.toString(), MAX_FIELD_CHARS);
+    }
+    if (typeof value === 'object') {
+      return formatObjectValue(value);
     }
     return truncateText(Object.prototype.toString.call(value), MAX_FIELD_CHARS);
   } catch {
@@ -151,6 +172,101 @@ function asStack(value: unknown): string {
     return '';
   } catch {
     return '';
+  }
+}
+
+function drainStartupQueue(win: CapWindow, send: (payload: ReporterPayload) => void): void {
+  if (!Array.isArray(win.__capgoWebViewStartupQueue) || win.__capgoWebViewStartupQueue.length === 0) {
+    return;
+  }
+  const pendingStartup = win.__capgoWebViewStartupQueue.splice(0, MAX_REPORTS);
+  win.__capgoWebViewStartupQueue.length = 0;
+  for (const item of pendingStartup) {
+    if (item && typeof item === 'object') {
+      send({ ...item });
+    }
+  }
+}
+
+function installLoadTimingReporters(
+  win: CapWindow,
+  navigationStartMs: number,
+  resolveDurationMs: (recordedMs?: number) => string,
+  send: (payload: ReporterPayload) => void,
+): void {
+  let domContentLoadedSent = false;
+  const sendDomContentLoaded = (recordedMs?: number): void => {
+    if (domContentLoadedSent) {
+      return;
+    }
+    domContentLoadedSent = true;
+    send({
+      type: 'webview_dom_content_loaded',
+      message: 'WebView DOM content loaded',
+      duration_ms: resolveDurationMs(recordedMs),
+      page_started_at: String(navigationStartMs),
+    });
+  };
+
+  let pageLoadedSent = false;
+  const sendPageLoaded = (recordedMs?: number): void => {
+    if (pageLoadedSent) {
+      return;
+    }
+    pageLoadedSent = true;
+    send({
+      type: 'webview_page_loaded',
+      message: 'WebView page loaded',
+      duration_ms: resolveDurationMs(recordedMs),
+      page_started_at: String(navigationStartMs),
+    });
+  };
+
+  const initialNav = getNavigationTiming();
+  const domAlreadyLoaded =
+    document.readyState === 'complete' ||
+    (typeof initialNav?.domContentLoadedEventStart === 'number' && initialNav.domContentLoadedEventStart > 0);
+  if (domAlreadyLoaded) {
+    sendDomContentLoaded(initialNav?.domContentLoadedEventEnd || initialNav?.domContentLoadedEventStart);
+  } else {
+    document.addEventListener(
+      'DOMContentLoaded',
+      () => {
+        const nav = getNavigationTiming();
+        sendDomContentLoaded(nav?.domContentLoadedEventEnd || nav?.domContentLoadedEventStart);
+      },
+      true,
+    );
+    if (document.readyState === 'interactive') {
+      setTimeout(() => {
+        if (domContentLoadedSent) {
+          return;
+        }
+        const nav = getNavigationTiming();
+        if (
+          document.readyState === 'complete' ||
+          (typeof nav?.domContentLoadedEventStart === 'number' && nav.domContentLoadedEventStart > 0)
+        ) {
+          sendDomContentLoaded(nav?.domContentLoadedEventEnd || nav?.domContentLoadedEventStart);
+        }
+      }, 0);
+    }
+  }
+
+  if (document.readyState === 'complete') {
+    sendPageLoaded(initialNav?.loadEventEnd || initialNav?.loadEventStart);
+  } else {
+    win.addEventListener(
+      'load',
+      () => {
+        const nav = getNavigationTiming();
+        if (!domContentLoadedSent) {
+          sendDomContentLoaded(nav?.domContentLoadedEventEnd || nav?.domContentLoadedEventStart);
+        }
+        sendPageLoaded(nav?.loadEventEnd || nav?.loadEventStart);
+      },
+      true,
+    );
   }
 }
 
@@ -297,15 +413,7 @@ export function installWebViewStatsReporter(): void {
       previous_updated_at: asString(previous.updated_at),
     });
   }
-  if (Array.isArray(win.__capgoWebViewStartupQueue) && win.__capgoWebViewStartupQueue.length > 0) {
-    const pendingStartup = win.__capgoWebViewStartupQueue.splice(0, MAX_REPORTS);
-    win.__capgoWebViewStartupQueue.length = 0;
-    for (const item of pendingStartup) {
-      if (item && typeof item === 'object') {
-        send({ ...item });
-      }
-    }
-  }
+  drainStartupQueue(win, send);
   writeSession(true);
   setInterval(() => {
     writeSession(true);
@@ -369,79 +477,7 @@ export function installWebViewStatsReporter(): void {
     true,
   );
 
-  let domContentLoadedSent = false;
-  const sendDomContentLoaded = (recordedMs?: number): void => {
-    if (domContentLoadedSent) {
-      return;
-    }
-    domContentLoadedSent = true;
-    send({
-      type: 'webview_dom_content_loaded',
-      message: 'WebView DOM content loaded',
-      duration_ms: resolveDurationMs(recordedMs),
-      page_started_at: String(navigationStartMs),
-    });
-  };
-
-  let pageLoadedSent = false;
-  const sendPageLoaded = (recordedMs?: number): void => {
-    if (pageLoadedSent) {
-      return;
-    }
-    pageLoadedSent = true;
-    send({
-      type: 'webview_page_loaded',
-      message: 'WebView page loaded',
-      duration_ms: resolveDurationMs(recordedMs),
-      page_started_at: String(navigationStartMs),
-    });
-  };
-
-  const initialNav = getNavigationTiming();
-  const domAlreadyLoaded =
-    document.readyState === 'complete' ||
-    (typeof initialNav?.domContentLoadedEventStart === 'number' && initialNav.domContentLoadedEventStart > 0);
-  if (domAlreadyLoaded) {
-    sendDomContentLoaded(initialNav?.domContentLoadedEventEnd || initialNav?.domContentLoadedEventStart);
-  } else {
-    document.addEventListener(
-      'DOMContentLoaded',
-      () => {
-        const nav = getNavigationTiming();
-        sendDomContentLoaded(nav?.domContentLoadedEventEnd || nav?.domContentLoadedEventStart);
-      },
-      true,
-    );
-    if (document.readyState === 'interactive') {
-      setTimeout(() => {
-        if (!domContentLoadedSent) {
-          const nav = getNavigationTiming();
-          if (
-            document.readyState === 'complete' ||
-            (typeof nav?.domContentLoadedEventStart === 'number' && nav.domContentLoadedEventStart > 0)
-          ) {
-            sendDomContentLoaded(nav?.domContentLoadedEventEnd || nav?.domContentLoadedEventStart);
-          }
-        }
-      }, 0);
-    }
-  }
-
-  if (document.readyState === 'complete') {
-    sendPageLoaded(initialNav?.loadEventEnd || initialNav?.loadEventStart);
-  } else {
-    win.addEventListener(
-      'load',
-      () => {
-        const nav = getNavigationTiming();
-        if (!domContentLoadedSent) {
-          sendDomContentLoaded(nav?.domContentLoadedEventEnd || nav?.domContentLoadedEventStart);
-        }
-        sendPageLoaded(nav?.loadEventEnd || nav?.loadEventStart);
-      },
-      true,
-    );
-  }
+  installLoadTimingReporters(win, navigationStartMs, resolveDurationMs, send);
 
   document.addEventListener('deviceready', scheduleFlush, false);
   setTimeout(scheduleFlush, 0);

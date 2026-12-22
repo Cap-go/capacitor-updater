@@ -41,14 +41,16 @@ const OPTIONAL_FEATURE_SYMBOLS = [
   'setShakeChannelSelector',
   'listPreviews',
   'checkPreviewUpdate',
-  // Stripped optional ObjC plugin methods (colon-suffixed selectors avoid matching *ForTesting helpers)
+  // Stripped optional ObjC plugin methods (colon-suffixed selectors avoid matching *ForTesting helpers).
+  // Read-only/no-op stubs (resetPreview:, isShakeMenuEnabled:, isShakeChannelSelectorEnabled:) stay
+  // registered so earlier-v9 OTA bundles awaiting them at startup do not abort before notifyAppReady().
   'setUpdateUrl:',
   'setStatsUrl:',
   'setChannelUrl:',
   'setAppId:',
-  'resetPreview:',
-  'isShakeMenuEnabled:',
-  'isShakeChannelSelectorEnabled:',
+  'setPreview:',
+  'deletePreview:',
+  'updatePreview:',
   // autoSplashscreen WebKit bridge
   'capgo_callAsyncJavaScriptInPage',
   'callAsyncJavaScript',
@@ -111,6 +113,14 @@ function findPluginObjects(rootDir) {
   return results.sort((a, b) => a.localeCompare(b));
 }
 
+function matchesNeedle(text, needle) {
+  if (!needle.endsWith(':')) {
+    return text.includes(needle);
+  }
+  const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?<![A-Za-z0-9_])${escaped}`).test(text);
+}
+
 function main() {
   const [derivedDataDir, expectedMode] = process.argv.slice(2);
   if (!derivedDataDir || (expectedMode !== 'absent' && expectedMode !== 'present')) {
@@ -141,8 +151,8 @@ function main() {
   const callCheckSurface = `${symbolsOnly}\n${dataSelrefs}\n${dataConstSelrefs}`;
 
   const alwaysForbiddenFound = [
-    ...ALWAYS_FORBIDDEN_SYMBOLS.filter((needle) => combined.includes(needle)),
-    ...ALWAYS_FORBIDDEN_CALL_SELECTORS.filter((needle) => callCheckSurface.includes(needle)),
+    ...ALWAYS_FORBIDDEN_SYMBOLS.filter((needle) => matchesNeedle(combined, needle)),
+    ...ALWAYS_FORBIDDEN_CALL_SELECTORS.filter((needle) => matchesNeedle(callCheckSurface, needle)),
   ];
   if (alwaysForbiddenFound.length > 0) {
     console.error(
@@ -151,8 +161,8 @@ function main() {
     process.exit(1);
   }
 
-  const found = OPTIONAL_FEATURE_SYMBOLS.filter((needle) => combined.includes(needle));
-  const missing = OPTIONAL_FEATURE_SYMBOLS.filter((needle) => !combined.includes(needle));
+  const found = OPTIONAL_FEATURE_SYMBOLS.filter((needle) => matchesNeedle(combined, needle));
+  const missing = OPTIONAL_FEATURE_SYMBOLS.filter((needle) => !matchesNeedle(combined, needle));
 
   if (expectedMode === 'absent') {
     if (found.length > 0) {

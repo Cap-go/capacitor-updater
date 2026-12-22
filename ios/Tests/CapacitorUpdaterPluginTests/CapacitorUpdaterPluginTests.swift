@@ -4852,13 +4852,16 @@ class CapacitorUpdaterTests: XCTestCase {
         final class RecordingDelegationHandler: WebViewDelegationHandler {
             var didCommitCount = 0
 
-            func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+            func webView(_: WKWebView, didCommit _: WKNavigation!) {
                 didCommitCount += 1
             }
         }
 
+        let ignoreNavigation: (WKNavigation?) -> Void = { _ in /* intentionally unused in unit test */ }
+        let nilTargetProxy = CapgoNavigationCommitProxy(target: nil, onDidCommit: ignoreNavigation, onDidFail: ignoreNavigation)
         let webView = WKWebView(frame: .zero)
-        let nilTargetProxy = CapgoNavigationCommitProxy(target: nil, onDidCommit: { _ in }, onDidFail: { _ in })
+        webView.navigationDelegate = nilTargetProxy
+
         var nilTargetPolicy: WKNavigationActionPolicy?
         nilTargetProxy.webView(webView, decidePolicyFor: WKNavigationAction()) { policy in
             nilTargetPolicy = policy
@@ -4871,7 +4874,7 @@ class CapacitorUpdaterTests: XCTestCase {
         let proxy = CapgoNavigationCommitProxy(
             target: handler,
             onDidCommit: { _ in proxyCommitCount += 1 },
-            onDidFail: { _ in },
+            onDidFail: ignoreNavigation,
             onDidTerminate: { proxyTerminateCount += 1 }
         )
 
@@ -4892,7 +4895,11 @@ class CapacitorUpdaterTests: XCTestCase {
 
     func testReadyGuardAcceptsReplacementCommitAfterContentProcessTermination() {
         let plugin = TestableCapacitorUpdaterPlugin()
+        let ignoreNavigation: (WKNavigation?) -> Void = { _ in /* intentionally unused in unit test */ }
+        let guardDelegate = CapgoNavigationCommitProxy(target: nil, onDidCommit: ignoreNavigation, onDidFail: ignoreNavigation)
         let webView = WKWebView(frame: .zero)
+        webView.navigationDelegate = guardDelegate
+
         plugin.armReadyGuardForTesting(navigationTracked: true)
         let initialNav = webView.loadHTMLString("<html><body>initial</body></html>", baseURL: nil)
         plugin.recordPendingReloadNavigationForTesting(initialNav)
@@ -4906,6 +4913,49 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertTrue(plugin.isReadyNavigationCommittedForTesting)
         XCTAssertTrue(plugin.acceptsReadyCallForTesting())
         XCTAssertTrue(plugin.acceptsReadyCallForTesting(pageToken: "fresh-token"))
+    }
+
+    func testStrippedBuildDisabledFeatureCompatibilityStubs() throws {
+        let plugin = TestableCapacitorUpdaterPlugin()
+        let methodNames = Set(plugin.pluginMethods.map(\.name))
+        XCTAssertTrue(methodNames.contains("isShakeMenuEnabled"))
+        XCTAssertTrue(methodNames.contains("isShakeChannelSelectorEnabled"))
+        XCTAssertTrue(methodNames.contains("resetPreview"))
+
+        #if !CAPGO_UPDATER_SHAKE_MENU
+        var shakeMenuResult: [String: Any]?
+        let shakeMenuCall = try XCTUnwrap(CAPPluginCall(
+            callbackId: "shake-menu-stub",
+            options: [:],
+            success: { result, _ in shakeMenuResult = result?.data },
+            error: { _ in XCTFail("isShakeMenuEnabled stub should resolve") }
+        ))
+        plugin.isShakeMenuEnabled(shakeMenuCall)
+        XCTAssertEqual(shakeMenuResult?["enabled"] as? Bool, false)
+        XCTAssertEqual(shakeMenuResult?["gesture"] as? String, "shake")
+
+        var selectorResult: [String: Any]?
+        let selectorCall = try XCTUnwrap(CAPPluginCall(
+            callbackId: "shake-selector-stub",
+            options: [:],
+            success: { result, _ in selectorResult = result?.data },
+            error: { _ in XCTFail("isShakeChannelSelectorEnabled stub should resolve") }
+        ))
+        plugin.isShakeChannelSelectorEnabled(selectorCall)
+        XCTAssertEqual(selectorResult?["enabled"] as? Bool, false)
+        #endif
+
+        #if !CAPGO_UPDATER_PREVIEW
+        var resetResolved = false
+        let resetCall = try XCTUnwrap(CAPPluginCall(
+            callbackId: "reset-preview-stub",
+            options: [:],
+            success: { _, _ in resetResolved = true },
+            error: { _ in XCTFail("resetPreview stub should resolve") }
+        ))
+        plugin.resetPreview(resetCall)
+        XCTAssertTrue(resetResolved)
+        #endif
     }
 
     func testReadyGuardKvoFallbackTracksCommitForCustomDelegates() {

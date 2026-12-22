@@ -98,6 +98,14 @@ function subscribeNativeJSLogSync(win: CapWindow): void {
   const state = getLoggerState(win);
   let retries = 0;
 
+  const queueRetry = (): void => {
+    if (retries >= MAX_SUBSCRIBE_RETRIES) {
+      return;
+    }
+    retries += 1;
+    setTimeout(scheduleRetry, SUBSCRIBE_RETRY_MS);
+  };
+
   const trySubscribe = (): boolean => {
     if (win.__capgoJSLoggerNativeSubscribed) {
       return true;
@@ -124,7 +132,13 @@ function subscribeNativeJSLogSync(win: CapWindow): void {
             }
             state.handle = handle ?? null;
           },
-          () => undefined,
+          () => {
+            if (epoch !== state.epoch) {
+              return;
+            }
+            win.__capgoJSLoggerNativeSubscribed = false;
+            queueRetry();
+          },
         );
       } else if (result && typeof result === 'object') {
         state.handle = result as ListenerHandle;
@@ -137,11 +151,10 @@ function subscribeNativeJSLogSync(win: CapWindow): void {
   };
 
   const scheduleRetry = (): void => {
-    if (trySubscribe() || retries >= MAX_SUBSCRIBE_RETRIES) {
+    if (trySubscribe()) {
       return;
     }
-    retries += 1;
-    setTimeout(scheduleRetry, SUBSCRIBE_RETRY_MS);
+    queueRetry();
   };
 
   if (!trySubscribe()) {
